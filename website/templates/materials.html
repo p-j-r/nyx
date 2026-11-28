@@ -18,12 +18,11 @@
 
   <section class="vv-banner" aria-labelledby="open-db-fetch-heading" style="margin-bottom: 2rem;">
     <div class="card-kicker" style="margin-bottom: 0.45rem;">
-      <span>PULL DIRECTLY FROM PUBLIC RESEARCH DATABASES</span>
-      <span class="chip chip--accent">HTTPS → Validated TOML</span>
+      <span>OPEN MATERIAL REPOSITORIES</span>
     </div>
-    <h2 id="open-db-fetch-heading" style="margin-bottom: 0.5rem;">Don't hand-transcribe material constants — fetch and convert them directly</h2>
+    <h2 id="open-db-fetch-heading" style="margin-bottom: 0.5rem;">Fetch validated material data from public repositories</h2>
     <p style="margin-bottom: 0.85rem; max-width: 78ch;">
-      The bundled library below is only your offline starting point. With <code>fetch_material</code>, <code>search_remote_materials</code>, <code>list_remote_materials</code>, and <code>import_material</code>, <code>nyx</code> pulls curated presets or live entries over HTTPS from <strong>refractiveindex.info</strong>, <strong>AFLOW</strong>, the <strong>Materials Project</strong>, and <strong>NumBAT</strong>, validates units and stability, and saves ready-to-use TOML records that inherit seamlessly via <code>extends</code>.
+      The bundled library below is an offline starting point. Using <code>fetch_material</code>, <code>search_remote_materials</code>, <code>list_remote_materials</code>, and <code>import_material</code>, <code>nyx</code> retrieves entries over HTTPS from <strong>refractiveindex.info</strong>, <strong>AFLOW</strong>, the <strong>Materials Project</strong>, and <strong>NumBAT</strong>, checks units and stability, and writes TOML records that inherit from bundled baselines via <code>extends</code>.
     </p>
     <div class="solver-log" style="margin: 0;">
       <div class="solver-log-head">
@@ -59,7 +58,7 @@ fetch_material(source="rii:main/SiO2/Malitson", name="fused_silica_ref", add_to_
 
   <div class="section-head" style="margin-top: 2rem;">
     <div>
-      <div class="kicker"><span class="kicker-rule" aria-hidden="true"></span><span>OFFLINE STARTER CATALOGUE · materials/*.toml</span></div>
+      <div class="kicker"><span class="kicker-rule" aria-hidden="true"></span><span>BUNDLED BASELINES · materials/*.toml</span></div>
       <h2>Bundled Baseline Records ({{ mats | length | default(value=42) }} Public TOML Files)</h2>
     </div>
   </div>
@@ -80,21 +79,21 @@ fetch_material(source="rii:main/SiO2/Malitson", name="fused_silica_ref", add_to_
       <div class="search-wrap">
         <label class="sr-only" for="material-search">Search materials</label>
         <input id="material-search" class="search-input" type="search" data-filter-search placeholder="Search name, point group, citation..." autocomplete="off">
-        <span class="filter-count tabular" data-filter-count>{{ mats | length }} / {{ mats | length }}</span>
+        <span class="filter-count tabular" data-filter-count aria-live="polite" aria-atomic="true">{{ mats | length }} / {{ mats | length }}</span>
       </div>
     </div>
 
     {% if mats | length > 0 %}
       <div class="table-wrap">
-        <table class="data-table">
+        <table class="data-table" aria-label="Bundled baseline materials">
           <thead>
             <tr>
-              <th>Material</th>
-              <th>Kind</th>
-              <th>Point Group</th>
-              <th>T<sub>ref</sub> / ρ</th>
-              <th>Capabilities</th>
-              <th>Description &amp; Provenance</th>
+              <th scope="col">Material</th>
+              <th scope="col">Kind</th>
+              <th scope="col">Point Group</th>
+              <th scope="col">T<sub>ref</sub> / ρ</th>
+              <th scope="col">Capabilities</th>
+              <th scope="col">Description &amp; Provenance</th>
             </tr>
           </thead>
           <tbody>

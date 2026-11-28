@@ -3,7 +3,6 @@
     <a class="brand-lockup" href="{{ get_url(path='/') }}">
       <img class="brand-logo" src="{{ get_url(path='brand/nyx-mark.png') }}" alt="nyx logo" width="32" height="32">
       <span class="brand-wordmark">{{ config.title }}</span>
-      <span class="brand-stamp">{{ config.extra.version | default(value="v0.1.0") }} · RUST {{ config.extra.rust_version | default(value="1.99.1") }}</span>
     </a>
 
     {% set path_now = current_path | default(value="/") %}
@@ -26,7 +25,7 @@
               class="theme-toggle"
               data-theme-toggle
               aria-pressed="false"
-              title="Toggle light or dark monograph theme">
+              title="Toggle light or dark theme">
         <span aria-hidden="true">◐</span>
         <span data-theme-label>Light</span>
       </button>

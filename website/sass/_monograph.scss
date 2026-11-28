@@ -427,7 +427,10 @@
 }
 
 .prose {
-  max-width: var(--measure);
+  width: 100%;
+  max-width: min(var(--measure), 100%);
+  min-width: 0;
+  overflow-wrap: break-word;
 }
 
 .prose h2 {

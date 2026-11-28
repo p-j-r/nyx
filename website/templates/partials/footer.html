@@ -15,24 +15,24 @@
           <li><a href="{{ get_url(path='/benchmarks/') }}">Benchmarks &amp; V&amp;V Guide</a></li>
           <li><a href="{{ get_url(path='/materials/') }}">Open Materials &amp; Library</a></li>
           <li><a href="{{ get_url(path='/notes/') }}">Engineering Notes</a></li>
-          <li><a href="{{ get_url(path='/api/') }}">Command Catalogue ({{ config.extra.command_count | default(value=118) }})</a></li>
+          <li><a href="{{ get_url(path='/api/') }}">Scripting &amp; CLI API ({{ config.extra.command_count | default(value=118) }})</a></li>
         </ul>
       </div>
 
       <div>
-        <div class="footer-heading">Provenance &amp; Licence</div>
+        <div class="footer-heading">Provenance &amp; Governance</div>
         <ul class="footer-list">
           <li><a href="{{ config.extra.repo_url | default(value='https://github.com/p-j-r/nyx') }}" rel="noopener">GitHub Repository</a></li>
           <li><a href="{{ get_url(path='/install/') }}">Install &amp; AI Host Setup</a></li>
+          <li><a href="{{ get_url(path='/accessibility/') }}">Accessibility Statement</a></li>
           <li><a href="{{ get_url(path='/atom.xml') }}">Atom Feed</a></li>
-          <li style="color: var(--color-muted); font-size: 0.8rem;">{{ config.extra.licence | default(value="AGPL-3.0-only OR LicenseRef-nyx-Commercial") }}</li>
         </ul>
       </div>
     </div>
 
     <div class="footer-bottom">
-      <span>Copyright &copy; 2026 p-j-r · SI units (metres) · Wafer frame (x, y propagation, z normal)</span>
-      <span>API Catalog: <code>{{ config.extra.catalog_hash | default(value="b3:f4c059caae7ee3100bbf472db2c560bd") }}</code></span>
+      <span>Copyright &copy; 2026 Paul Joseph Robin (p-j-r)</span>
+      <span>{{ config.extra.licence | default(value="AGPL-3.0-only OR LicenseRef-nyx-Commercial") }}</span>
     </div>
   </div>
 </footer>

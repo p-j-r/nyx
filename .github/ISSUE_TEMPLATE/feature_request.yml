@@ -1,0 +1,24 @@
+name: Feature request
+description: Propose a physics study, validation target, workflow improvement, or UI capability
+title: "[feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or research use case
+      description: What simulation workflow, physics capability, or usability need motivates this request?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behaviour or API
+      description: How should it work across the GUI, `.nys` script API, CLI, or engine catalogue?
+
+  - type: textarea
+    id: references
+    attributes:
+      label: References, closed forms, or validation benchmarks (optional)
+      description: Literature citations, textbook closed forms, or reference datasets (e.g., for ASME V&V 20 verification).

@@ -190,4 +190,4 @@ shapes; several solutions become a temporal collection. A test resolves every re
 ## Where to read next
 
 [`docs/HOW_IT_WORKS.md`](docs/HOW_IT_WORKS.md) (what the program does), [`docs/architecture/README.md`](docs/architecture/README.md) (ADRs, the C4 model, the
-interface contracts), [`docs/api`](docs/api) (every command), [`CLAUDE.md`](CLAUDE.md) (layout, build, conventions and the version-control rules for work in this repository).
+interface contracts), [`docs/api`](docs/api) (every command), [`ACCESSIBILITY.md`](ACCESSIBILITY.md) (accessibility provisions, known limits, and barrier reporting), and [`CLAUDE.md`](CLAUDE.md) (layout, build, conventions and the version-control rules for work in this repository).

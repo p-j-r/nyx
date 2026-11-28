@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Report a security vulnerability (private)
+    url: https://github.com/p-j-r/nyx/security/advisories/new
+    about: Please do not open a public issue for security bugs; use GitHub Security Advisories instead.
+  - name: Accessibility statement & private barrier reporting
+    url: https://nyxart.org/accessibility/
+    about: Review implemented accessibility provisions, known limitations, and private email reporting options.
