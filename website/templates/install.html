@@ -8,7 +8,7 @@
   <header class="page-head">
     <div class="kicker">
       <span class="kicker-rule" aria-hidden="true"></span>
-      <span>{{ section.extra.kicker | default(value="PREBUILT INSTALLERS · SOURCE BUILDS · MCP HOST WIRING") }}</span>
+      <span>{{ section.extra.kicker | default(value="DIRECT INSTALLERS · SOURCE BUILDS · MCP HOST WIRING") }}</span>
     </div>
     <h1>{{ section.title }}</h1>
     {% if section.description %}
@@ -19,14 +19,17 @@
   <section aria-labelledby="prebuilt-installers-heading">
     <div class="section-head">
       <div>
-        <div class="kicker"><span class="kicker-rule" aria-hidden="true"></span><span>01 · RECOMMENDED QUICKSTART</span></div>
-        <h2 id="prebuilt-installers-heading">Download Prebuilt Installers &amp; Release Archives</h2>
+        <div class="kicker"><span class="kicker-rule" aria-hidden="true"></span><span>01 · PREBUILT INSTALLERS &amp; ARCHIVES</span></div>
+        <h2 id="prebuilt-installers-heading">Download Prebuilt Release ({{ config.extra.version | default(value="v0.1.0") }})</h2>
       </div>
-      <a class="btn btn-primary" href="{{ config.extra.repo_url | default(value='https://github.com/p-j-r/nyx') }}/releases/latest" rel="noopener">Download {{ config.extra.version | default(value="v0.1.0") }} on GitHub Releases →</a>
+      <div style="display: flex; flex-wrap: wrap; gap: 0.5rem;">
+        <a class="btn" data-release-page href="{{ config.extra.repo_url | default(value='https://github.com/p-j-r/nyx') }}/releases" rel="noopener">All Releases (<span data-release-tag>{{ config.extra.version | default(value="v0.1.0") }}</span>) →</a>
+        <a class="btn" data-release-asset="SHA256SUMS.txt" href="https://github.com/p-j-r/nyx/releases/download/v0.1.0/SHA256SUMS.txt" rel="noopener">SHA256SUMS.txt</a>
+      </div>
     </div>
 
     <p style="color: var(--color-muted); max-width: 74ch;">
-      Every release ships signed provenance attestations and six side-by-side executables (<code>nyx</code>, <code>nyx-worker</code>, <code>nyx-script-worker</code>, <code>nyx-mcp</code>, <code>nyx-connect</code>, and <code>nyx-uninstall</code>) with self-contained HDF5 storage — <strong>no external C HDF5 library, solver runtime, or Python installation is required</strong>.
+      Pick your platform below to download the installer GUI (<code>nyx-setup</code> / <code>.dmg</code>) or portable <code>.zip</code> archive directly. Every bundle includes all six side-by-side executables (<code>nyx</code>, <code>nyx-worker</code>, <code>nyx-script-worker</code>, <code>nyx-mcp</code>, <code>nyx-connect</code>, and <code>nyx-uninstall</code>) with self-contained HDF5 storage — <strong>no external C HDF5 library, solver runtime, or Python installation required</strong>.
     </p>
 
     <div class="platform-tabs" data-tabs>
@@ -37,10 +40,20 @@
       </div>
 
       <div class="tab-panel" role="tabpanel" id="panel-win" aria-labelledby="tab-win">
-        <p>Run the self-extracting GUI/CLI installer <code>nyx-setup-0.1.0-x86_64-pc-windows-msvc.exe</code>, or unpack portable <code>nyx-0.1.0-x86_64-pc-windows-msvc.zip</code> from <a href="{{ config.extra.repo_url | default(value='https://github.com/p-j-r/nyx') }}/releases/latest" rel="noopener">GitHub Releases</a>.</p>
+        <div style="display: flex; flex-wrap: wrap; gap: 0.65rem; margin-bottom: 1rem;">
+          <a class="btn btn-primary"
+             data-release-asset="nyx-setup-.*-x86_64-pc-windows-msvc\.exe$"
+             href="https://github.com/p-j-r/nyx/releases/download/v0.1.0/nyx-setup-0.1.0-x86_64-pc-windows-msvc.exe"
+             rel="noopener">↓ Download Installer GUI (.exe · <span data-asset-size>92.7 MB</span>)</a>
+          <a class="btn"
+             data-release-asset="nyx-.*-x86_64-pc-windows-msvc\.zip$"
+             href="https://github.com/p-j-r/nyx/releases/download/v0.1.0/nyx-0.1.0-x86_64-pc-windows-msvc.zip"
+             rel="noopener">↓ Portable Archive (.zip · <span data-asset-size>85.1 MB</span>)</a>
+        </div>
+        <p>Double-click <code>nyx-setup-0.1.0-x86_64-pc-windows-msvc.exe</code> for the guided desktop installer, or extract the <code>.zip</code> archive directly without admin rights. You can also script unattended installs from PowerShell:</p>
         <div class="solver-log">
           <div class="solver-log-head">
-            <span class="solver-log-title">POWERSHELL · INSTALLER QUICKSTART</span>
+            <span class="solver-log-title">POWERSHELL · UNATTENDED INSTALL &amp; VERIFY</span>
             <button type="button" class="btn-copy" data-copy-btn data-copy-text=".\nyx-setup-0.1.0-x86_64-pc-windows-msvc.exe install --user --yes">Copy</button>
           </div>
           <pre class="solver-log-pre"><code>.\nyx-setup-0.1.0-x86_64-pc-windows-msvc.exe install --user --yes
@@ -50,7 +63,17 @@ nyx --batch examples\15_soi_wire.nyx.json</code></pre>
       </div>
 
       <div class="tab-panel" role="tabpanel" id="panel-linux" aria-labelledby="tab-linux" hidden>
-        <p>Download <code>nyx-setup-0.1.0-x86_64-unknown-linux-gnu</code> (self-extracting installer) or <code>nyx-0.1.0-x86_64-unknown-linux-gnu.zip</code> (and <code>.nyxpack</code> bundle) from <a href="{{ config.extra.repo_url | default(value='https://github.com/p-j-r/nyx') }}/releases/latest" rel="noopener">GitHub Releases</a>.</p>
+        <div style="display: flex; flex-wrap: wrap; gap: 0.65rem; margin-bottom: 1rem;">
+          <a class="btn btn-primary"
+             data-release-asset="nyx-setup-.*-x86_64-unknown-linux-gnu$"
+             href="https://github.com/p-j-r/nyx/releases/download/v0.1.0/nyx-setup-0.1.0-x86_64-unknown-linux-gnu"
+             rel="noopener">↓ Download Self-Extracting Installer (<span data-asset-size>110.8 MB</span>)</a>
+          <a class="btn"
+             data-release-asset="nyx-.*-x86_64-unknown-linux-gnu\.zip$"
+             href="https://github.com/p-j-r/nyx/releases/download/v0.1.0/nyx-0.1.0-x86_64-unknown-linux-gnu.zip"
+             rel="noopener">↓ Portable Archive (.zip · <span data-asset-size>97.3 MB</span>)</a>
+        </div>
+        <p>Run the self-extracting installer GUI/CLI binary (<code>chmod +x</code> first), or unzip the portable binary bundle anywhere on your <code>PATH</code>:</p>
         <div class="solver-log">
           <div class="solver-log-head">
             <span class="solver-log-title">SHELL · INSTALLER QUICKSTART</span>
@@ -64,7 +87,25 @@ nyx --batch examples/15_soi_wire.nyx.json</code></pre>
       </div>
 
       <div class="tab-panel" role="tabpanel" id="panel-macos" aria-labelledby="tab-macos" hidden>
-        <p>Open <code>nyx-0.1.0-aarch64-apple-darwin.dmg</code> (Apple Silicon) or <code>nyx-0.1.0-x86_64-apple-darwin.dmg</code> (Intel) from <a href="{{ config.extra.repo_url | default(value='https://github.com/p-j-r/nyx') }}/releases/latest" rel="noopener">GitHub Releases</a> — bundles include <code>Nyx.app</code> and <code>Set Up CLI &amp; AI Hosts.app</code>.</p>
+        <div style="display: flex; flex-wrap: wrap; gap: 0.65rem; margin-bottom: 0.75rem;">
+          <a class="btn btn-primary"
+             data-release-asset="nyx-.*-aarch64-apple-darwin\.dmg$"
+             href="https://github.com/p-j-r/nyx/releases/download/v0.1.0/nyx-0.1.0-aarch64-apple-darwin.dmg"
+             rel="noopener">↓ Apple Silicon .dmg (arm64 · <span data-asset-size>92.0 MB</span>)</a>
+          <a class="btn"
+             data-release-asset="nyx-.*-aarch64-apple-darwin\.zip$"
+             href="https://github.com/p-j-r/nyx/releases/download/v0.1.0/nyx-0.1.0-aarch64-apple-darwin.zip"
+             rel="noopener">↓ Apple Silicon .zip (<span data-asset-size>83.1 MB</span>)</a>
+          <a class="btn"
+             data-release-asset="nyx-.*-x86_64-apple-darwin\.dmg$"
+             href="https://github.com/p-j-r/nyx/releases/download/v0.1.0/nyx-0.1.0-x86_64-apple-darwin.dmg"
+             rel="noopener">↓ Intel .dmg (x86_64 · <span data-asset-size>104.8 MB</span>)</a>
+          <a class="btn"
+             data-release-asset="nyx-.*-x86_64-apple-darwin\.zip$"
+             href="https://github.com/p-j-r/nyx/releases/download/v0.1.0/nyx-0.1.0-x86_64-apple-darwin.zip"
+             rel="noopener">↓ Intel .zip (<span data-asset-size>89.5 MB</span>)</a>
+        </div>
+        <p>The <code>.dmg</code> images contain <code>Nyx.app</code> and <code>Set Up CLI &amp; AI Hosts.app</code>. The portable <code>.zip</code> archives unpack straight into a standalone folder:</p>
         <div class="solver-log">
           <div class="solver-log-head">
             <span class="solver-log-title">MACOS · CLI &amp; SCRIPT CHECK</span>
@@ -87,7 +128,7 @@ nyx run script.nys --workspace ./run_dir</code></pre>
     </div>
 
     <p style="max-width: 74ch;">
-      The toolchain is pinned via <code>rust-toolchain.toml</code>. Always build in <code>--release</code> mode (unoptimised solvers are slow). Default CPU builds require zero GPU or C libraries; pass <code>--features gpu</code> to enable opt-in <code>wgpu</code> / WGSL compute acceleration for <code>FDTD</code> and <code>DGTD</code>.
+      The toolchain is pinned via <code>rust-toolchain.toml</code>. Always build in <code>--release</code> mode. Default CPU builds compile zero GPU or C dependencies; pass <code>--features gpu</code> to enable opt-in <code>wgpu</code> / WGSL compute shaders for <code>FDTD</code> and <code>DGTD</code>.
     </p>
 
     <div class="solver-log">
@@ -102,7 +143,7 @@ cargo run --release -p nyx
 # Optional: enable opt-in wgpu/WGSL GPU compute shaders
 cargo build --release --features gpu -p nyx
 
-# Verification &amp; packaging (optional):
+# Full test suite &amp; clippy (optional):
 cargo test --release --workspace
 cargo clippy --release --workspace --all-targets --no-deps -- -D warnings</code></pre>
     </div>

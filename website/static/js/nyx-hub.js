@@ -504,6 +504,51 @@
   }
 
   // ---------------------------------------------------------------------------
+  // Progressive Release Download Sync (GitHub Releases API)
+  // ---------------------------------------------------------------------------
+  async function initReleaseDownloads() {
+    const assetLinks = Array.from(document.querySelectorAll("[data-release-asset]"));
+    if (assetLinks.length === 0) return;
+
+    try {
+      const resp = await fetch("https://api.github.com/repos/p-j-r/nyx/releases?per_page=1", {
+        headers: { Accept: "application/vnd.github+json" },
+      });
+      if (!resp.ok) return;
+      const releases = await resp.json();
+      const rel = Array.isArray(releases) ? releases[0] : null;
+      if (!rel || !Array.isArray(rel.assets)) return;
+
+      if (rel.tag_name) {
+        document.querySelectorAll("[data-release-tag]").forEach((el) => {
+          el.textContent = rel.tag_name;
+        });
+      }
+      if (rel.html_url) {
+        document.querySelectorAll("[data-release-page]").forEach((el) => {
+          el.setAttribute("href", rel.html_url);
+        });
+      }
+
+      assetLinks.forEach((link) => {
+        const pattern = link.getAttribute("data-release-asset");
+        if (!pattern) return;
+        const re = new RegExp(pattern);
+        const match = rel.assets.find((a) => a && typeof a.name === "string" && re.test(a.name));
+        if (!match || !match.browser_download_url) return;
+
+        link.setAttribute("href", match.browser_download_url);
+        const sizeEl = link.querySelector("[data-asset-size]");
+        if (sizeEl && typeof match.size === "number" && match.size > 0) {
+          sizeEl.textContent = `${(match.size / (1024 * 1024)).toFixed(1)} MB`;
+        }
+      });
+    } catch (_) {
+      // Static v0.1.0 download URLs stay active if offline or rate-limited
+    }
+  }
+
+  // ---------------------------------------------------------------------------
   // Boot
   // ---------------------------------------------------------------------------
   document.addEventListener("DOMContentLoaded", () => {
@@ -514,5 +559,6 @@
     initFilters();
     initExpanders();
     initTabs();
+    initReleaseDownloads();
   });
 })();
