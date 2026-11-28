@@ -8,7 +8,7 @@
   <header class="page-head">
     <div class="kicker">
       <span class="kicker-rule" aria-hidden="true"></span>
-      <span>{{ section.extra.kicker | default(value="BUILD, RELEASE BUNDLES & MCP HOST WIRING") }}</span>
+      <span>{{ section.extra.kicker | default(value="PREBUILT INSTALLERS · SOURCE BUILDS · MCP HOST WIRING") }}</span>
     </div>
     <h1>{{ section.title }}</h1>
     {% if section.description %}
@@ -16,51 +16,58 @@
     {% endif %}
   </header>
 
-  <section aria-labelledby="platform-install-heading">
-    <h2 id="platform-install-heading">Platform Installation &amp; Source Build</h2>
-    <p style="color: var(--color-muted); max-width: 72ch;">
-      Results files use 100% pure-Rust <code>hdf5-pure</code> + <code>zlib-rs</code> (ADR 107): <strong>no external <code>HDF5_DIR</code>, C library, or <code>hdf5.dll</code> is required</strong> to build or run. Always build with <code>--release</code>.
+  <section aria-labelledby="prebuilt-installers-heading">
+    <div class="section-head">
+      <div>
+        <div class="kicker"><span class="kicker-rule" aria-hidden="true"></span><span>01 · RECOMMENDED QUICKSTART</span></div>
+        <h2 id="prebuilt-installers-heading">Download Prebuilt Installers &amp; Release Archives</h2>
+      </div>
+      <a class="btn btn-primary" href="{{ config.extra.repo_url | default(value='https://github.com/p-j-r/nyx') }}/releases/latest" rel="noopener">Download {{ config.extra.version | default(value="v0.1.0") }} on GitHub Releases →</a>
+    </div>
+
+    <p style="color: var(--color-muted); max-width: 74ch;">
+      Every release ships signed provenance attestations and six side-by-side executables (<code>nyx</code>, <code>nyx-worker</code>, <code>nyx-script-worker</code>, <code>nyx-mcp</code>, <code>nyx-connect</code>, and <code>nyx-uninstall</code>) with self-contained HDF5 storage — <strong>no external C HDF5 library, solver runtime, or Python installation is required</strong>.
     </p>
 
     <div class="platform-tabs" data-tabs>
       <div class="tablist" role="tablist" aria-label="Target operating system">
-        <button type="button" class="tab-btn" role="tab" id="tab-win" aria-controls="panel-win" aria-selected="true" tabindex="0">Windows</button>
-        <button type="button" class="tab-btn" role="tab" id="tab-linux" aria-controls="panel-linux" aria-selected="false" tabindex="-1">Linux</button>
-        <button type="button" class="tab-btn" role="tab" id="tab-macos" aria-controls="panel-macos" aria-selected="false" tabindex="-1">macOS</button>
-        <button type="button" class="tab-btn" role="tab" id="tab-cargo" aria-controls="panel-cargo" aria-selected="false" tabindex="-1">Cargo / Source</button>
+        <button type="button" class="tab-btn" role="tab" id="tab-win" aria-controls="panel-win" aria-selected="true" tabindex="0">Windows (x86_64)</button>
+        <button type="button" class="tab-btn" role="tab" id="tab-linux" aria-controls="panel-linux" aria-selected="false" tabindex="-1">Linux (x86_64)</button>
+        <button type="button" class="tab-btn" role="tab" id="tab-macos" aria-controls="panel-macos" aria-selected="false" tabindex="-1">macOS (arm64 / x86_64)</button>
       </div>
 
       <div class="tab-panel" role="tabpanel" id="panel-win" aria-labelledby="tab-win">
-        <p>Run the self-extracting <code>nyx-setup</code> bundle or extract the release <code>.zip</code> archive on <code>x86_64</code> Windows. Side-by-side binaries: <code>nyx.exe</code>, <code>nyx-worker.exe</code>, <code>nyx-script-worker.exe</code>, <code>nyx-mcp.exe</code>, <code>nyx-connect.exe</code>, and <code>nyx-uninstall.exe</code>.</p>
+        <p>Run the self-extracting GUI/CLI installer <code>nyx-setup-0.1.0-x86_64-pc-windows-msvc.exe</code>, or unpack portable <code>nyx-0.1.0-x86_64-pc-windows-msvc.zip</code> from <a href="{{ config.extra.repo_url | default(value='https://github.com/p-j-r/nyx') }}/releases/latest" rel="noopener">GitHub Releases</a>.</p>
         <div class="solver-log">
           <div class="solver-log-head">
-            <span class="solver-log-title">POWERSHELL · BATCH SOLVE &amp; LOCAL VVUQ GATE</span>
-            <button type="button" class="btn-copy" data-copy-btn data-copy-text="cargo build --release -p nyx -p nyx-script -p nyx-mcp -p nyx-connect">Copy</button>
+            <span class="solver-log-title">POWERSHELL · INSTALLER QUICKSTART</span>
+            <button type="button" class="btn-copy" data-copy-btn data-copy-text=".\nyx-setup-0.1.0-x86_64-pc-windows-msvc.exe install --user --yes">Copy</button>
           </div>
-          <pre class="solver-log-pre"><code>cargo run --release -p nyx
-.\tools\vvuq_ci.ps1 -Tier 1
-nyx --batch examples\01_capacitor.nyx.json</code></pre>
+          <pre class="solver-log-pre"><code>.\nyx-setup-0.1.0-x86_64-pc-windows-msvc.exe install --user --yes
+nyx-setup doctor
+nyx --batch examples\15_soi_wire.nyx.json</code></pre>
         </div>
       </div>
 
       <div class="tab-panel" role="tabpanel" id="panel-linux" aria-labelledby="tab-linux" hidden>
-        <p>Release archives bundle <code>nyx</code>, <code>nyx-worker</code>, <code>nyx-script-worker</code>, <code>nyx-mcp</code>, <code>nyx-connect</code>, and <code>nyx-uninstall</code> with <code>LICENSE</code> and <code>NOTICE</code> via <code>nyx-pack</code>.</p>
+        <p>Download <code>nyx-setup-0.1.0-x86_64-unknown-linux-gnu</code> (self-extracting installer) or <code>nyx-0.1.0-x86_64-unknown-linux-gnu.zip</code> (and <code>.nyxpack</code> bundle) from <a href="{{ config.extra.repo_url | default(value='https://github.com/p-j-r/nyx') }}/releases/latest" rel="noopener">GitHub Releases</a>.</p>
         <div class="solver-log">
           <div class="solver-log-head">
-            <span class="solver-log-title">SHELL · RELEASE BUNDLE &amp; CLI</span>
-            <button type="button" class="btn-copy" data-copy-btn data-copy-text="bash tools/package_dist.sh">Copy</button>
+            <span class="solver-log-title">SHELL · INSTALLER QUICKSTART</span>
+            <button type="button" class="btn-copy" data-copy-btn data-copy-text="chmod +x nyx-setup-0.1.0-x86_64-unknown-linux-gnu && ./nyx-setup-0.1.0-x86_64-unknown-linux-gnu install --user --yes">Copy</button>
           </div>
-          <pre class="solver-log-pre"><code>cargo run --release -p nyx
-bash tools/vvuq_ci.sh --tier 1
-bash tools/package_dist.sh</code></pre>
+          <pre class="solver-log-pre"><code>chmod +x nyx-setup-0.1.0-x86_64-unknown-linux-gnu
+./nyx-setup-0.1.0-x86_64-unknown-linux-gnu install --user --yes
+nyx-setup doctor
+nyx --batch examples/15_soi_wire.nyx.json</code></pre>
         </div>
       </div>
 
       <div class="tab-panel" role="tabpanel" id="panel-macos" aria-labelledby="tab-macos" hidden>
-        <p>Universal/native <code>arm64</code> and <code>x86_64</code> macOS release bundles ship as signed <code>.dmg</code> and <code>.nyxpack</code> archives generated by <code>nyx-pack</code>.</p>
+        <p>Open <code>nyx-0.1.0-aarch64-apple-darwin.dmg</code> (Apple Silicon) or <code>nyx-0.1.0-x86_64-apple-darwin.dmg</code> (Intel) from <a href="{{ config.extra.repo_url | default(value='https://github.com/p-j-r/nyx') }}/releases/latest" rel="noopener">GitHub Releases</a> — bundles include <code>Nyx.app</code> and <code>Set Up CLI &amp; AI Hosts.app</code>.</p>
         <div class="solver-log">
           <div class="solver-log-head">
-            <span class="solver-log-title">MACOS · HEADLESS &amp; SCRIPT CHECK</span>
+            <span class="solver-log-title">MACOS · CLI &amp; SCRIPT CHECK</span>
             <button type="button" class="btn-copy" data-copy-btn data-copy-text="nyx --batch examples/15_soi_wire.nyx.json">Copy</button>
           </div>
           <pre class="solver-log-pre"><code>nyx --batch examples/15_soi_wire.nyx.json
@@ -68,32 +75,49 @@ nyx check script.nys
 nyx run script.nys --workspace ./run_dir</code></pre>
         </div>
       </div>
+    </div>
+  </section>
 
-      <div class="tab-panel" role="tabpanel" id="panel-cargo" aria-labelledby="tab-cargo" hidden>
-        <p>Pinned to Rust <code>{{ config.extra.rust_version | default(value="1.99.1") }}</code> via <code>rust-toolchain.toml</code>. Build <code>nyx-script</code> before running <code>nyx-mcp</code> tests.</p>
-        <div class="solver-log">
-          <div class="solver-log-head">
-            <span class="solver-log-title">CARGO WORKSPACE · 15 CRATES</span>
-            <button type="button" class="btn-copy" data-copy-btn data-copy-text="cargo test --release --workspace">Copy</button>
-          </div>
-          <pre class="solver-log-pre"><code>cargo build --release -p nyx-script
+  <section class="section-band" aria-labelledby="source-build-heading">
+    <div class="section-head">
+      <div>
+        <div class="kicker"><span class="kicker-rule" aria-hidden="true"></span><span>02 · DIY / BUILD FROM SOURCE</span></div>
+        <h2 id="source-build-heading">Building Yourself with Cargo (Rust {{ config.extra.rust_version | default(value="1.99.1") }})</h2>
+      </div>
+    </div>
+
+    <p style="max-width: 74ch;">
+      The toolchain is pinned via <code>rust-toolchain.toml</code>. Always build in <code>--release</code> mode (unoptimised solvers are slow). Default CPU builds require zero GPU or C libraries; pass <code>--features gpu</code> to enable opt-in <code>wgpu</code> / WGSL compute acceleration for <code>FDTD</code> and <code>DGTD</code>.
+    </p>
+
+    <div class="solver-log">
+      <div class="solver-log-head">
+        <span class="solver-log-title">CARGO WORKSPACE · 15 CRATES</span>
+        <button type="button" class="btn-copy" data-copy-btn data-copy-text="cargo build --release -p nyx -p nyx-script -p nyx-mcp -p nyx-connect">Copy</button>
+      </div>
+      <pre class="solver-log-pre"><code>git clone https://github.com/p-j-r/nyx.git && cd nyx
+cargo build --release -p nyx -p nyx-script -p nyx-mcp -p nyx-connect
+cargo run --release -p nyx
+
+# Optional: enable opt-in wgpu/WGSL GPU compute shaders
+cargo build --release --features gpu -p nyx
+
+# Verification &amp; packaging (optional):
 cargo test --release --workspace
 cargo clippy --release --workspace --all-targets --no-deps -- -D warnings</code></pre>
-        </div>
-      </div>
     </div>
   </section>
 
   <section class="section-band" aria-labelledby="mcp-connect-heading">
     <div class="section-head">
       <div>
-        <div class="kicker"><span class="kicker-rule" aria-hidden="true"></span><span>CRATES · nyx-mcp &amp; nyx-connect</span></div>
+        <div class="kicker"><span class="kicker-rule" aria-hidden="true"></span><span>03 · AI HOSTS (nyx-mcp &amp; nyx-connect)</span></div>
         <h2 id="mcp-connect-heading">AI Host Setup via <code>nyx-connect</code></h2>
       </div>
     </div>
 
     <p style="max-width: 72ch;">
-      <code>nyx-mcp</code> exposes four script-session tools (<code>script_run</code>, <code>script_wait</code>, <code>script_check</code>, and <code>api</code>) over stdio. Register it automatically in Claude Code, Claude Desktop, Cursor, VS Code, Windsurf, and Antigravity using <code>nyx-connect</code> (or the window's Connect menu):
+      <code>nyx-mcp</code> exposes four script-session tools (<code>script_run</code>, <code>script_wait</code>, <code>script_check</code>, and <code>api</code>) over stdio. Register it automatically in Antigravity, Claude Code, Claude Desktop, Cursor, VS Code, or Windsurf using <code>nyx-connect</code> (or the desktop Connect menu):
     </p>
 
     <div class="solver-log">

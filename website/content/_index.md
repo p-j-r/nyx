@@ -1,13 +1,13 @@
 +++
-title = "nyx — Finite-Element Simulation for Photonics, Phononics & Quantum Circuits"
-description = "Pure-Rust finite-element workbench for waveguide modes, elastic anchor loss, 3D cavities, electrostatics, heat transfer, and superconducting quantum circuit quantisation."
+title = "nyx — Tools for future generations of computing technologies"
+description = "Multiphysics simulations for photonic, phononic, superconducting, MEMS, and electronic computational systems — driven identically from a desktop window, Monty scripts, headless batch CLI, or an MCP server."
 
 [extra]
-kicker = "RUST 1.99.1 WORKBENCH · v0.1.0 · AGPL-3.0-OR-LATER"
-hero_kicker = "RUST 1.99.1 WORKBENCH · v0.1.0 · AGPL-3.0-OR-LATER"
-hero_title = "Finite-element physics from first principles, in pure Rust."
-hero_subtitle = "Waveguide modes, elastic anchor loss, 3D curved-element cavities, Prager–Synge dual electrostatic bounds, and hierarchical superconducting circuit quantisation — driven identically from a desktop window, Monty scripts, headless batch CLI, or an MCP server."
-hero_lead = "Waveguide modes, elastic anchor loss, 3D curved-element cavities, Prager–Synge dual electrostatic bounds, and hierarchical superconducting circuit quantisation — driven identically from a desktop window, Monty scripts, headless batch CLI, or an MCP server."
+kicker = "MULTIPHYSICS & QUANTUM WORKBENCH · v0.1.0 · AGPL-3.0-OR-LATER"
+hero_kicker = "MULTIPHYSICS & QUANTUM WORKBENCH · v0.1.0 · AGPL-3.0-OR-LATER"
+hero_title = "Tools for future generations of computing technologies"
+hero_subtitle = "Multiphysics simulations for photonic, phononic, superconducting, MEMS, and electronic computational systems — driven identically from a desktop window, Monty scripts, headless batch CLI, or an MCP server."
+hero_lead = "Multiphysics simulations for photonic, phononic, superconducting, MEMS, and electronic computational systems — driven identically from a desktop window, Monty scripts, headless batch CLI, or an MCP server."
 bibtex = """@software{robin_nyx_2026,
   author  = {Robin, Paul Joseph},
   title   = {{nyx}: Finite-Element Simulation for Photonics, Phononics, Piezoelectrics, and Superconducting Quantum Circuits},
@@ -99,7 +99,7 @@ solver_log = [
 ]
 +++
 
-`nyx` is a desktop and headless finite-element workbench written in Rust `1.99.1` (`AGPL-3.0-only OR LicenseRef-nyx-Commercial`). All numerics — geometry evaluation, constrained Delaunay and 3D isosurface-stuffing meshing, finite-element assembly, sparse direct factorisations (`faer`), smoothed-aggregation algebraic multigrid, complex Krylov eigensolvers, and pure-Rust HDF5 storage (`hdf5-pure` + `zlib-rs`) — execute without any external C solver or Python runtime dependency.
+`nyx` is a desktop and headless multiphysics simulation workbench (`AGPL-3.0-only OR LicenseRef-nyx-Commercial`). Its default CPU engine — geometry evaluation, constrained Delaunay and 3D isosurface-stuffing meshing, finite-element and time-domain (`DGTD`/`FDTD`) kernels, sparse direct factorisations (`faer`), smoothed-aggregation algebraic multigrid, complex Krylov eigensolvers, and self-contained HDF5 storage (`hdf5-pure` + `zlib-rs`) — executes with zero external C solver or Python runtime dependencies. Opt-in GPU acceleration (`--features gpu`) currently runs portable WGSL compute shaders via `wgpu`, backed by hardware-agnostic `Vector` traits intended to transition to Rust-native GPU toolchains over time.
 
 ## One engine, four front-ends
 
