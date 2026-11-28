@@ -15,6 +15,8 @@ Like the solver port, the adaptation and structured-meshing core (`femmesh` in `
 
 ## How Simplex Splitting Damaged Structured Absorbing Layers
 
+{{ <interactive_figure src="figures/interactive/mesh_blocks.html" number="FIG 03" title="Interactive Colorfigure: Native Mixed Blocks vs Cut Tetrahedra" meta="Colorfigures · 3D Orbit" caption="Toggle **Cut into tets** and **Cutaway** to inspect how splitting structured hexahedral/prismatic shells introduces diagonal edges that break rotational symmetry and inflate Nédélec DOFs." height="560" /> }}
+
 Cutting tensor-product PML shells into simplices broke three physical properties simultaneously:
 
 1. **Bloated DOFs and oblique edge orientation:** Cutting quads, prisms, and hexahedra multiplied PML cell counts by 2×–6× and inflated 3D absorbing-layer Nédélec DOFs by 29%–57%, directly slowing `LBL^H` factorisations. Worse, diagonal tetrahedral edges skewed vector basis functions across normal attenuation and tangential propagation axes.
@@ -25,12 +27,17 @@ Cutting tensor-product PML shells into simplices broke three physical properties
 
 Concentric boundary extrusion also ended the older workflow (`ADR 0052`, `ADR 0069`) where users had to pad a dummy CAD box by `+thickness` and boolean-slice up to 26 corner domains by hand. Today `geom::Op::Pml` extrudes outward directly across seven canonical Cartesian, cylindrical, and spherical topologies, backed by `validate_pml_ray_invariance` so illegal spherical shells cutting flat multi-layer wafers ($\partial\_R \varepsilon \neq 0$) or cylindrical shells pierced by waveguides are caught before meshing.
 
+{{ <interactive_figure src="figures/interactive/pml_layers.html" number="FIG 04" title="Interactive Colorfigure: Structured Multi-Piece Absorbing Layers" meta="Colorfigures · 3D Orbit" caption="Click **Send a wave** or **Pull the absorber apart** to compare inline simplex DOF counts (`60,528`) against structured face/edge/corner PML shells (`5,112`)." height="560" /> }}
+
 ## Rough Edges Still Visible in Practice
 
 Even with native mixed cells and curved order-2 tetrahedra (`ADR 0082`, `ADR 0110`), `ROUGH_SPOTS.md` and benchmark validation runs record several meshing pathologies that users still encounter:
 
 - **200–300 nm planar fillet locking in `sheet3d`:** When densely sampled polygon arcs create tiny fillet chords along zero-thickness superconducting traces, 2D constrained Ruppert refinement exhausts `max_steiner_multiplier`, stalling volumetric FEM refinement (`365.6%` error on the S1.4 multi-qubit reference unless routed through 3-layer `planar_bem` at `4.04%` median error in `1.03 s`).
 - **Slanted rhombic periodic cells (`R29`):** Axis-aligned periodic boundary pairs match node counts reliably, whereas slanted `Polygon` walls in non-orthogonal hexagonal unit cells can trigger degenerate sub-nanometre segment repeats inside Ruppert splitting — mismatching vertex counts between paired Floquet walls unless run on rectangular supercells.
+
+{{ <interactive_figure src="figures/interactive/periodic_cell.html" number="FIG 05" title="Interactive Colorfigure: Periodic Boundary Pairs and Edge Classes" meta="Colorfigures · 3D Orbit" caption="Periodic Floquet pairing relies on matching surface node positions across translated boundaries; axis-aligned pairs preserve identical vertex classes while slanted walls risk asymmetric Ruppert splits." height="540" /> }}
+
 - **Curved geometry scope limits (`R32`, `R33`):** Enabling quadratic `curved` elements bends boundaries in `ems::cavity` and conformal `sheet3d_curve` arcs (`ADR 0121`), yet 3D `sms` and `dfs` still read straight cell geometry, and creases where two curved faces meet — or where a curved face meets a periodic twin — remain piecewise linear.
 - **Unscaled `add_size` local corner patches in `convergence_check` (`R11b`):** Standard uniform refinement scales global element sizes and wavelength rules while leaving explicit geometry `add_size` zones unchanged (`ADR 0061`). On anchor-loss MEMS resonators dominated by singular re-entrant corner stresses, bulk-only refinement can converge artificially slowly (~4% $Q$ shift between coarse steps) unless `scale_sizes` (`ADR 0112`) or corner patches are adjusted deliberately.
 

@@ -15,6 +15,8 @@ Merging `femsolve` into `femcore::linalg::driver` (`ADR 0033`) retired the dupli
 
 ## The Three Older Pieces That Survived
 
+{{ <interactive_figure src="figures/interactive/solver_dispatch.html" number="FIG A1" title="Interactive Colorfigure: Linear-Algebra Dispatch and Retained Solvers" meta="Colorfigures · 3D Orbit" caption="Switch **Workload** between lossless waveguides, 3D elasticity, 3D EM cavities, and tested-on-shelf solvers, or click **Trigger LU fallback** to trace the `LBL^H` backward-residual guard." height="560" /> }}
+
 ### 1. Real Block Arnoldi (`arnoldi_real`) for Lossless Optical Waveguides
 
 In a lossless 2D waveguide with tilted crystal anisotropy or a real cross-section, the eigenvalue pencil is real and non-symmetric. When the driver initially routed those solves through the library's Krylov–Schur eigensolver, complex arithmetic was used everywhere because the library lacked a real Schur decomposition with 2×2 blocks. On real non-normal waveguide pencils, that complex shift introduced spurious imaginary parts of 1e-8 to 1e-5 relative magnitude, preventing large meshes from reaching tolerance.
@@ -38,6 +40,8 @@ Because the library operator traits return vectors rather than `Result`, abortin
 ## Where Elegant Ideas Lost to Measurement
 
 Moving the solvers behind one facade exposed places where textbook expectations failed on real discretisations:
+
+{{ <interactive_figure src="figures/interactive/matrix_structure.html" number="FIG 08" title="Interactive Colorfigure: Sparse Matrix Structure and Fill-In" meta="Colorfigures · 3D Orbit" caption="Compare Nédélec edge-edge, coupling, and node-node sparsity blocks, toggle fill orderings (**Order**), and click **Factorise** to inspect how fill-in grows inside direct solves." height="560" /> }}
 
 - **Nested dissection lost to AMD on 3D elasticity (`FillOrdering::Auto`):** The library's `Auto` heuristic runs a second symbolic analysis with nested dissection and chooses whichever ordering produces fewer factor nonzeros. On scalar 3D Laplacians this cut fill by 30%, yet on 205,479-unknown `P2` 3D solid elasticity under parallel Cholesky, AMD beat `Auto` on both timing runs (4.68 s and 10.92 s vs 13.46 s and 17.78 s). `AMD` therefore stayed the default for standard elasticity.
 - **Symmetric indefinite `LBL^H` / `Sym LBL^T` broke the 3D EM bottleneck (`ADR 0117`):** Where nested dissection struggled on elasticity, exploiting symmetry transformed 3D $P\_2$ Nédélec curl-curl solves. Factorising indefinite Maxwell matrices with unsymmetric `COLAMD` LU stored both $L$ and $U$ with off-diagonal fill pivoting. Wiring `faer` supernodal Bunch–Kaufman `LBL^H` (for real-symmetric and Hermitian matrices) and `Sym LBL^T` (for non-conjugate complex-symmetric PML/IBC matrices) guarded by a 1-vector backward residual check (`<= 1e-8`) reduced factor nonzeros and RAM by 76%–77% and sped up factorisation 4–8× while falling back automatically to LU if any inter-supernode pivot fails.
