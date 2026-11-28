@@ -73,7 +73,7 @@ where
         return Err(EpsError::InvalidArgument("start vector has wrong length"));
     }
     // The decomposition needs `ncv + b` basis columns, which must fit in the space.
-    let default_ncv = (2 * nev).max(nev + 15).max(nev + 2 * b);
+    let default_ncv = (2 * nev).max(nev + 15).max(nev + 3 * b);
     let ncv = match opts.ncv {
         Some(c) => c,
         None => default_ncv,
@@ -138,8 +138,12 @@ where
 
     let (mut nconv, mut kept) = (0usize, 0usize);
     let mut its = 0usize;
+    let mut last_note = t_start;
     let reason;
     loop {
+        if crate::progress::check().is_err() {
+            return Err(EpsError::Cancelled);
+        }
         its += 1;
 
         // ---- Expand the Krylov–Schur decomposition from `kept` columns to `nv`.
@@ -218,6 +222,17 @@ where
         }
         if opts.record_history {
             history.push(HistoryEntry { cycle: its, nconv: k, nv, matvecs, errors: cycle_errs, ritz: cycle_ritz });
+        }
+        crate::progress::fraction((k as f64 / nev.max(1) as f64).clamp(0.0, 0.99));
+        if its == 1 || k > nconv || last_note.elapsed().as_secs_f64() >= 2.0 {
+            let active = if k < nev.min(nv) { &errs[k..nev.min(nv)] } else { &errs[..nev.min(nv)] };
+            let best = active.iter().copied().fold(f64::INFINITY, f64::min);
+            let worst = active.iter().copied().fold(0.0_f64, f64::max);
+            crate::progress::note(format!(
+                "Krylov-Schur restart {its}: converged {k}/{nev}, active residual {best:.1e}..{worst:.1e} (goal {:.0e}), {matvecs} matvecs",
+                opts.tol
+            ));
+            last_note = Instant::now();
         }
 
         let stop = if k >= nev {

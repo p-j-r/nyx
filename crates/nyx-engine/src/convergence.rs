@@ -1494,6 +1494,20 @@ fn pair_modes(
     }
 }
 
+fn skip_scalar_reason(name: &str) -> Option<&'static str> {
+    match name {
+        "scalar max |E| (V/m)" | "scalar max |B| (T)" => {
+            Some("pointwise field peak at conductor edges/corners is singular under refinement: not counted")
+        }
+        "scalar hdm_solves"
+        | "scalar symbolic_count"
+        | "scalar rom_dim"
+        | "scalar max_prom_residual"
+        | "scalar rom_sweep_seconds" => Some("solver telemetry scalar, not a physical observable: not counted"),
+        _ => None,
+    }
+}
+
 fn is_unit_fraction_name(name: &str) -> bool {
     name.strip_prefix("scalar ").and_then(|rest| mode_scalar(rest, usize::MAX)).is_some_and(|(head, _, _)| {
         let h = head.trim();
@@ -1847,7 +1861,7 @@ fn check(
             rows.push(row);
             continue;
         }
-        if matches!(q.name.as_str(), "scalar max |E| (V/m)" | "scalar max |B| (T)") {
+        if let Some(why) = skip_scalar_reason(&q.name) {
             let mut row = json!({
                 "quantity": q.name, "coarse": q.coarse, "refined": y,
                 "difference": y - x_prev, "relative": rel, "converged": tolerance.map(|_| true), "noise": true,
@@ -1855,8 +1869,7 @@ fn check(
             if let Some(m) = q.medium {
                 row["medium"] = json!(m);
             }
-            row["why"] =
-                json!("pointwise field peak at conductor edges/corners is singular under refinement: not counted");
+            row["why"] = json!(why);
             rows.push(row);
             continue;
         }
@@ -2099,7 +2112,7 @@ fn check(
 
         let mut ext_scalars = serde_json::Map::new();
         for (name, x_c, x_f) in &simple_pairs {
-            if is_noise(name, &noise) || matches!(name.as_str(), "scalar max |E| (V/m)" | "scalar max |B| (T)") {
+            if is_noise(name, &noise) || skip_scalar_reason(name).is_some() {
                 continue;
             }
             let val = if method == "richardson_log_spd" && *x_f > 1e-30 && *x_c > 1e-30 {
@@ -2281,5 +2294,22 @@ mod tests {
             Op::Pml { layers, .. } => assert_eq!(*layers, Expr::Num(5.0)),
             other => panic!("unexpected op: {other:?}"),
         }
+    }
+
+    #[test]
+    fn driven_sweep_telemetry_scalars_are_skipped_from_convergence_scoring() {
+        for name in [
+            "scalar hdm_solves",
+            "scalar symbolic_count",
+            "scalar rom_dim",
+            "scalar max_prom_residual",
+            "scalar rom_sweep_seconds",
+            "scalar max |E| (V/m)",
+            "scalar max |B| (T)",
+        ] {
+            assert!(skip_scalar_reason(name).is_some(), "expected {name} to be skipped");
+        }
+        assert!(skip_scalar_reason("scalar S21 (dB)").is_none());
+        assert!(skip_scalar_reason("eigenvalue[0].re").is_none());
     }
 }
