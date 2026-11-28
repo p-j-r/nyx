@@ -3,8 +3,6 @@ title = "nyx — Advanced Research Tools for future generations of computing tec
 description = "Multiphysics simulations for photonic, phononic, superconducting, MEMS, and electronic computational systems — driven identically from a desktop window, Monty scripts, headless batch CLI, or an MCP server."
 
 [extra]
-kicker = "MULTIPHYSICS & QUANTUM WORKBENCH · v0.1.0 · AGPL-3.0-OR-LATER"
-hero_kicker = "MULTIPHYSICS & QUANTUM WORKBENCH · v0.1.0 · AGPL-3.0-OR-LATER"
 hero_title = "Advanced Research Tools for future generations of computing technologies"
 hero_subtitle = "Multiphysics simulations for photonic, phononic, superconducting, MEMS, and electronic computational systems — driven identically from a desktop window, Monty scripts, headless batch CLI, or an MCP server."
 hero_lead = "Multiphysics simulations for photonic, phononic, superconducting, MEMS, and electronic computational systems — driven identically from a desktop window, Monty scripts, headless batch CLI, or an MCP server."

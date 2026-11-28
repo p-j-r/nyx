@@ -8,10 +8,6 @@
   <section class="hero-band">
     <div class="hero-grid">
       <div>
-        <div class="kicker">
-          <span class="kicker-rule" aria-hidden="true"></span>
-          <span>{{ section.extra.kicker | default(value="PURE-RUST FINITE-ELEMENT WORKBENCH") }}</span>
-        </div>
         <h1 class="hero-title">{{ section.extra.hero_title | default(value=section.title) }}</h1>
         <p class="hero-subtitle">{{ section.extra.hero_subtitle | default(value=config.description) }}</p>
 
@@ -27,7 +23,7 @@
             <span class="spec-ledger-value">{{ config.extra.crate_count | default(value=15) }} crates · Pure-Rust CPU core (Rust {{ config.extra.rust_version | default(value="1.99.1") }})</span>
           </div>
           <div class="spec-ledger-cell">
-            <span class="spec-ledger-label">Engine Catalogue</span>
+            <span class="spec-ledger-label">Script &amp; CLI API</span>
             <span class="spec-ledger-value">{{ config.extra.command_count | default(value=118) }} JSON-Schema commands</span>
           </div>
           <div class="spec-ledger-cell">
@@ -48,13 +44,8 @@
           {% set total_slides = slides | length %}
           <nyx-slideshow aria-label="Capability specimen plate slideshow">
             <div class="plate-slideshow">
-              <div class="plate-stage"
-                   role="button"
-                   tabindex="0"
-                   data-slide-stage
-                   title="Click plate or use arrows for next capability"
-                   aria-label="Click plate or press Enter to advance to next capability">
-                <div class="plate-hud-top">
+              <div class="plate-stage" data-slide-stage>
+                <div class="plate-hud-top" aria-hidden="true">
                   <span class="plate-id-pill" data-hud-plate-id>{{ first.plate_id | default(value="PLATE 01.1") }}</span>
                   <span class="plate-badge-pill" data-hud-badge>{{ first.badge | default(value="SPECIMEN") }}</span>
                 </div>
@@ -62,7 +53,7 @@
                 {% for slide in slides %}
                   <div class="plate-slide" data-slide {% if not loop.first %}hidden{% endif %}>
                     <img src="{{ get_url(path=slide.image) }}"
-                         alt="{{ slide.title | default(value='nyx capability plate') }}"
+                         alt="{{ slide.alt | default(value=slide.title | default(value='nyx capability plate')) }}"
                          {% if not loop.first %}loading="lazy"{% endif %}>
                     <script type="application/json" data-slide-json>{{ slide | json_encode | safe }}</script>
                   </div>
@@ -93,8 +84,9 @@
                 <h2 class="plate-caption-title" data-caption-title>{{ first.title | default(value="") }}</h2>
                 <p class="plate-caption-text" data-caption-text>{{ first.caption | default(value="") }}</p>
               </div>
+              <div class="sr-only" data-slide-announce aria-live="polite" aria-atomic="true"></div>
 
-              <div class="solver-log plate-solver-log" data-slideshow-log-target aria-live="polite">
+              <div class="solver-log plate-solver-log" data-slideshow-log-target aria-live="off">
                 <div class="solver-log-head">
                   <span class="solver-log-title">What the solver did · <span data-log-plate-id>{{ first.plate_id | default(value="PLATE 01.1") }}</span></span>
                   <button type="button"

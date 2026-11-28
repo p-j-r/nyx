@@ -168,21 +168,21 @@
         <div class="search-wrap">
           <label class="sr-only" for="bench-search">Search validation targets</label>
           <input id="bench-search" class="search-input" type="search" data-filter-search placeholder="Filter target ID, quantity, reference..." autocomplete="off">
-          <span class="filter-count tabular" data-filter-count>{{ targets | length }} / {{ targets | length }}</span>
+          <span class="filter-count tabular" data-filter-count aria-live="polite" aria-atomic="true">{{ targets | length }} / {{ targets | length }}</span>
         </div>
       </div>
 
       {% if targets | length > 0 %}
         <div class="table-wrap">
-          <table class="data-table">
+          <table class="data-table" aria-label="Validation benchmark targets">
             <thead>
               <tr>
-                <th>Target ID</th>
-                <th>Suite</th>
-                <th>Quantity</th>
-                <th>Reference</th>
-                <th>Tol / u<sub>val</sub></th>
-                <th>Description</th>
+                <th scope="col">Target ID</th>
+                <th scope="col">Suite</th>
+                <th scope="col">Quantity</th>
+                <th scope="col">Reference</th>
+                <th scope="col">Tol / u<sub>val</sub></th>
+                <th scope="col">Description</th>
               </tr>
             </thead>
             <tbody>

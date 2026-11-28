@@ -32,6 +32,21 @@
       Pick your platform below to download the installer GUI (<code>nyx-setup</code> / <code>.dmg</code>) or portable <code>.zip</code> archive directly. Every bundle includes all six side-by-side executables (<code>nyx</code>, <code>nyx-worker</code>, <code>nyx-script-worker</code>, <code>nyx-mcp</code>, <code>nyx-connect</code>, and <code>nyx-uninstall</code>) with self-contained HDF5 storage — <strong>no external C HDF5 library, solver runtime, or Python installation required</strong>.
     </p>
 
+    <aside class="callout callout--limit" aria-labelledby="signing-notice-heading" style="margin: 1rem 0 1.25rem;">
+      <div class="callout-title">
+        <span aria-hidden="true">▲</span>
+        <span id="signing-notice-heading">OS Security Prompts &amp; GitHub Build Attestations</span>
+      </div>
+      <div class="callout-body">
+        <p style="margin-bottom: 0.45rem;">
+          <code>nyx</code> intentionally does not purchase proprietary Apple Developer ID or Microsoft Authenticode code-signing certificates — as an independent open-source project, paying platform gatekeepers annual fees so local binaries can run without prompts is wrong in principle. As a result, Windows SmartScreen and macOS Gatekeeper warn on first launch.
+        </p>
+        <p style="margin-bottom: 0;">
+          Instead, every release binary is built openly on GitHub Actions, hashed in <code>SHA256SUMS.txt</code>, and signed with <strong>GitHub Artifact Attestations</strong> (<code>actions/attest-build-provenance</code>), so you can verify exact build provenance before running it via <code>gh attestation verify &lt;downloaded-file&gt; --repo p-j-r/nyx</code>.
+        </p>
+      </div>
+    </aside>
+
     <div class="platform-tabs" data-tabs>
       <div class="tablist" role="tablist" aria-label="Target operating system">
         <button type="button" class="tab-btn" role="tab" id="tab-win" aria-controls="panel-win" aria-selected="true" tabindex="0">Windows (x86_64)</button>
@@ -50,7 +65,14 @@
              href="https://github.com/p-j-r/nyx/releases/download/v0.1.0/nyx-0.1.0-x86_64-pc-windows-msvc.zip"
              rel="noopener">↓ Portable Archive (.zip · <span data-asset-size>85.1 MB</span>)</a>
         </div>
-        <p>Double-click <code>nyx-setup-0.1.0-x86_64-pc-windows-msvc.exe</code> for the guided desktop installer, or extract the <code>.zip</code> archive directly without admin rights. You can also script unattended installs from PowerShell:</p>
+        <p><strong>If Windows SmartScreen blocks the installer GUI:</strong></p>
+        <ol style="margin-top: 0.25rem; margin-bottom: 0.9rem; padding-left: 1.35rem;">
+          <li>Double-click <code>nyx-setup-0.1.0-x86_64-pc-windows-msvc.exe</code>.</li>
+          <li>On the <strong>"Windows protected your PC"</strong> dialog, click <strong>More info</strong>.</li>
+          <li>Click <strong>Run anyway</strong> to launch the installer GUI.</li>
+          <li><em>(Optional)</em> Verify GitHub build provenance first in PowerShell: <code>gh attestation verify nyx-setup-0.1.0-x86_64-pc-windows-msvc.exe --repo p-j-r/nyx</code> (or check <code>Get-FileHash</code> against <code>SHA256SUMS.txt</code>).</li>
+        </ol>
+        <p>Or extract the portable <code>.zip</code> without admin rights, or run an unattended PowerShell install:</p>
         <div class="solver-log">
           <div class="solver-log-head">
             <span class="solver-log-title">POWERSHELL · UNATTENDED INSTALL &amp; VERIFY</span>
@@ -73,7 +95,11 @@ nyx --batch examples\15_soi_wire.nyx.json</code></pre>
              href="https://github.com/p-j-r/nyx/releases/download/v0.1.0/nyx-0.1.0-x86_64-unknown-linux-gnu.zip"
              rel="noopener">↓ Portable Archive (.zip · <span data-asset-size>97.3 MB</span>)</a>
         </div>
-        <p>Run the self-extracting installer GUI/CLI binary (<code>chmod +x</code> first), or unzip the portable binary bundle anywhere on your <code>PATH</code>:</p>
+        <p><strong>If your desktop refuses to launch the downloaded installer:</strong></p>
+        <ol style="margin-top: 0.25rem; margin-bottom: 0.9rem; padding-left: 1.35rem;">
+          <li>Browsers save binaries without execute permission. Open <strong>Properties → Permissions</strong> in your file manager and enable <strong>Allow executing file as program</strong>, or run <code>chmod +x nyx-setup-0.1.0-x86_64-unknown-linux-gnu</code> before launching it.</li>
+          <li><em>(Optional)</em> Verify provenance first: <code>gh attestation verify nyx-setup-0.1.0-x86_64-unknown-linux-gnu --repo p-j-r/nyx</code> or <code>sha256sum -c SHA256SUMS.txt</code>.</li>
+        </ol>
         <div class="solver-log">
           <div class="solver-log-head">
             <span class="solver-log-title">SHELL · INSTALLER QUICKSTART</span>
@@ -105,15 +131,24 @@ nyx --batch examples/15_soi_wire.nyx.json</code></pre>
              href="https://github.com/p-j-r/nyx/releases/download/v0.1.0/nyx-0.1.0-x86_64-apple-darwin.zip"
              rel="noopener">↓ Intel .zip (<span data-asset-size>89.5 MB</span>)</a>
         </div>
-        <p>The <code>.dmg</code> images contain <code>Nyx.app</code> and <code>Set Up CLI &amp; AI Hosts.app</code>. The portable <code>.zip</code> archives unpack straight into a standalone folder:</p>
+        <p><strong>GUI install &amp; what to do when macOS Gatekeeper blocks launch:</strong></p>
+        <ol style="margin-top: 0.25rem; margin-bottom: 0.9rem; padding-left: 1.35rem;">
+          <li>Open the <code>.dmg</code> and drag <code>Nyx.app</code> into <strong>Applications</strong>, then open <code>Set Up CLI &amp; AI Hosts.app</code> if you want the CLI tools on <code>PATH</code> and AI host registration.</li>
+          <li>Because the bundles are ad-hoc signed rather than Apple-notarised, macOS Gatekeeper may block first launch (<em>"Apple could not verify Nyx"</em>). Open <strong>System Settings → Privacy &amp; Security</strong>, scroll down to <strong>Security</strong>, click <strong>Open Anyway</strong> next to <code>Nyx.app</code>, and confirm — or remove the quarantine attribute via <code>xattr -dr com.apple.quarantine /Applications/Nyx.app</code>.</li>
+          <li><em>(Optional)</em> Verify GitHub build provenance first: <code>gh attestation verify nyx-0.1.0-aarch64-apple-darwin.dmg --repo p-j-r/nyx</code>.</li>
+        </ol>
         <div class="solver-log">
           <div class="solver-log-head">
-            <span class="solver-log-title">MACOS · CLI &amp; SCRIPT CHECK</span>
-            <button type="button" class="btn-copy" data-copy-btn data-copy-text="nyx --batch examples/15_soi_wire.nyx.json">Copy</button>
+            <span class="solver-log-title">MACOS · TERMINAL INSTALL &amp; VERIFY</span>
+            <button type="button" class="btn-copy" data-copy-btn data-copy-text='hdiutil attach nyx-0.1.0-aarch64-apple-darwin.dmg && cp -R "/Volumes/nyx 0.1.0/Nyx.app" /Applications/ && xattr -dr com.apple.quarantine /Applications/Nyx.app && "/Volumes/nyx 0.1.0/Set Up CLI & AI Hosts.app/Contents/MacOS/nyx-setup" install --user --yes --from-app /Applications/Nyx.app && hdiutil detach "/Volumes/nyx 0.1.0"'>Copy</button>
           </div>
-          <pre class="solver-log-pre"><code>nyx --batch examples/15_soi_wire.nyx.json
-nyx check script.nys
-nyx run script.nys --workspace ./run_dir</code></pre>
+          <pre class="solver-log-pre"><code># Mount .dmg (use x86_64-apple-darwin.dmg on Intel Macs), install Nyx.app, and wire CLI
+hdiutil attach nyx-0.1.0-aarch64-apple-darwin.dmg
+cp -R "/Volumes/nyx 0.1.0/Nyx.app" /Applications/
+xattr -dr com.apple.quarantine /Applications/Nyx.app
+"/Volumes/nyx 0.1.0/Set Up CLI &amp; AI Hosts.app/Contents/MacOS/nyx-setup" install --user --yes --from-app /Applications/Nyx.app
+hdiutil detach "/Volumes/nyx 0.1.0"
+nyx-setup doctor</code></pre>
         </div>
       </div>
     </div>

@@ -20,7 +20,7 @@
       if (label) {
         label.textContent = isDark ? "Dark" : "Light";
       }
-      btn.title = isDark ? "Switch to light monograph theme" : "Switch to dark monograph theme";
+      btn.title = isDark ? "Switch to light theme" : "Switch to dark theme";
     };
 
     const current = document.documentElement.getAttribute("data-theme") || "light";
@@ -154,6 +154,7 @@
       this.logCopy = this.querySelector("[data-log-copy]");
       this.logMetrics = this.querySelector("[data-log-metrics]");
       this.logStdout = this.querySelector("[data-log-stdout]");
+      this.announceEl = this.querySelector("[data-slide-announce]");
 
       if (this.slides.length === 0) return;
 
@@ -165,7 +166,7 @@
       this._timer = null;
 
       this.bindEvents();
-      this.render(0, true);
+      this.render(0, true, false);
       this.syncTimer();
     }
 
@@ -198,27 +199,27 @@
         this.toggleBtn.textContent = this.manualPaused ? "Paused" : "Auto · 6s";
       }
       if (!paused && this.slides.length > 1) {
-        this._timer = window.setTimeout(() => this.next(), SLIDE_DURATION_MS);
+        this._timer = window.setTimeout(() => this.next(false), SLIDE_DURATION_MS);
       }
     }
 
-    goTo(nextIdx) {
+    goTo(nextIdx, announce = false) {
       const n = this.slides.length;
       const wrapped = ((nextIdx % n) + n) % n;
       this.index = wrapped;
-      this.render(wrapped, true);
+      this.render(wrapped, true, announce);
       this.syncTimer();
     }
 
-    next() {
-      this.goTo(this.index + 1);
+    next(announce = false) {
+      this.goTo(this.index + 1, announce);
     }
 
-    prev() {
-      this.goTo(this.index - 1);
+    prev(announce = false) {
+      this.goTo(this.index - 1, announce);
     }
 
-    render(idx, restartAnim) {
+    render(idx, restartAnim, announce = false) {
       const total = this.slides.length;
       const active = this.slides[idx];
 
@@ -282,24 +283,27 @@
       if (this.logStdout) {
         this.logStdout.textContent = lines.join("\n");
       }
+      if (announce && this.announceEl) {
+        this.announceEl.textContent = `Slide ${idx + 1} of ${total}: ${title}`;
+      }
     }
 
     bindEvents() {
       if (this.stage) {
-        this.stage.addEventListener("click", () => this.next());
+        this.stage.addEventListener("click", () => this.next(true));
         this.stage.addEventListener("keydown", (ev) => {
           if (ev.key === "Enter" || ev.key === " ") {
             ev.preventDefault();
-            this.next();
+            this.next(true);
           }
         });
       }
 
       if (this.prevBtn) {
-        this.prevBtn.addEventListener("click", () => this.prev());
+        this.prevBtn.addEventListener("click", () => this.prev(true));
       }
       if (this.nextBtn) {
-        this.nextBtn.addEventListener("click", () => this.next());
+        this.nextBtn.addEventListener("click", () => this.next(true));
       }
       if (this.toggleBtn) {
         this.toggleBtn.addEventListener("click", () => {
@@ -309,16 +313,16 @@
       }
 
       this.segments.forEach((seg, i) => {
-        seg.addEventListener("click", () => this.goTo(i));
+        seg.addEventListener("click", () => this.goTo(i, true));
       });
 
       this.addEventListener("keydown", (ev) => {
         if (ev.key === "ArrowLeft") {
           ev.preventDefault();
-          this.prev();
+          this.prev(true);
         } else if (ev.key === "ArrowRight") {
           ev.preventDefault();
-          this.next();
+          this.next(true);
         }
       });
 
@@ -549,6 +553,20 @@
   }
 
   // ---------------------------------------------------------------------------
+  // Keyboard-Accessible Scrollable Regions (Code, Equations, Data Tables)
+  // ---------------------------------------------------------------------------
+  function initScrollableRegions() {
+    document.querySelectorAll("pre, .katex-display, .table-wrap").forEach((el) => {
+      if (!el.hasAttribute("tabindex")) {
+        el.setAttribute("tabindex", "0");
+      }
+      if (el.tagName === "PRE" && !el.hasAttribute("aria-label") && !el.hasAttribute("aria-labelledby")) {
+        el.setAttribute("aria-label", "Code block");
+      }
+    });
+  }
+
+  // ---------------------------------------------------------------------------
   // Boot
   // ---------------------------------------------------------------------------
   document.addEventListener("DOMContentLoaded", () => {
@@ -559,6 +577,8 @@
     initFilters();
     initExpanders();
     initTabs();
+    initScrollableRegions();
     initReleaseDownloads();
   });
+  window.addEventListener("load", initScrollableRegions);
 })();

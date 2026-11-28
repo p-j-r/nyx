@@ -71,6 +71,21 @@ jobs:
       - name: Build Zola static site
         run: zola --root website build
 
+      - name: Set up Node.js for accessibility audit
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run automated axe-core & MathML accessibility audit
+        run: |
+          zola --root website build --base-url http://127.0.0.1:4173 --output-dir /tmp/nyx-public-a11y
+          mkdir -p /tmp/nyx-a11y
+          npm --prefix /tmp/nyx-a11y install --no-save --no-audit --no-fund playwright-core axe-core
+          if [ ! -x /usr/bin/google-chrome ] && [ ! -x /usr/bin/chromium ] && [ ! -x /usr/bin/chromium-browser ]; then
+            /tmp/nyx-a11y/node_modules/.bin/playwright install chromium
+          fi
+          NODE_PATH=/tmp/nyx-a11y/node_modules node website/scripts/a11y-check.mjs /tmp/nyx-public-a11y --port 4173
+
       - name: Upload GitHub Pages artifact
         if: github.event_name != 'pull_request'
         uses: actions/upload-pages-artifact@v3

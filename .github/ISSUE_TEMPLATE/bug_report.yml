@@ -1,0 +1,48 @@
+name: Bug report
+description: Report a defect in a solver, mesher, desktop GUI, scripting host, installer, or website
+title: "[bug]: "
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component / Crate
+      options:
+        - nyx-ems (Electromagnetics)
+        - nyx-sms (Solid mechanics & piezoelectrics)
+        - nyx-dfs (Electrostatics, magnetostatics & heat)
+        - geom / femcore meshing & adaptation
+        - nyx-engine / nyx-script / nyx-mcp
+        - nyx-analysis / storage (HDF5 / figures)
+        - Desktop GUI (nyx)
+        - Installer & packaging (nyx-setup / nyx-pack)
+        - Website (nyxart.org)
+    validations:
+      required: true
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary, expected vs actual behaviour
+      description: Describe what went wrong, including any solver diagnostics, error messages, or convergence mismatch.
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproduction
+      description: Commands, minimal `.nyx.json` / `.nys` snippet, or website steps to reproduce.
+      render: bash
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Version, OS, thread settings (`NYX_THREADS`), and CPU vs opt-in `--features gpu`.
+      placeholder: |
+        - nyx version / commit:
+        - OS & architecture:
+        - Backend: CPU / GPU (`--features gpu`)
