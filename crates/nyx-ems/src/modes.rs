@@ -335,7 +335,7 @@ pub fn solve_mode_pairs(asm: &ModeAssembly, n_target: f64, evanescent: bool, k: 
     out.sort_by(|a, b| {
         let da = ((a.0 .0 - target.0).powi(2) + (a.0 .1 - target.1).powi(2)).sqrt();
         let db = ((b.0 .0 - target.0).powi(2) + (b.0 .1 - target.1).powi(2)).sqrt();
-        da.partial_cmp(&db).unwrap()
+        da.total_cmp(&db)
     });
     Ok(Modes {
         neff: out.iter().map(|o| o.0).collect(),

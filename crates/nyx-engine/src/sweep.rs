@@ -317,6 +317,7 @@ impl Engine {
         let mut e = Engine::with(self.registry.clone(), self.mesher.clone());
         e.set_base_library_arc(self.base_library().clone());
         e.project = self.project.clone();
+        e.path_root = self.path_root.clone();
         e.owner = self.owner.clone();
         e.memory_wait_timeout = self.memory_wait_timeout;
         e
@@ -351,7 +352,16 @@ impl Engine {
             .filter(|c| c.access == crate::commands::Access::Edit)
             .map(|c| c.name)
             .filter(|n| {
-                !matches!(n.as_str(), "project_new" | "project_load" | "project_open" | "store_open" | "open_results")
+                !matches!(
+                    n.as_str(),
+                    "project_new"
+                        | "project_load"
+                        | "project_open"
+                        | "store_open"
+                        | "open_results"
+                        | "import_gds"
+                        | "import_material"
+                )
             })
             .collect()
     }
@@ -580,6 +590,7 @@ impl Engine {
         let post_analyses = opts.post_analyses.clone();
         let qmc_for_job = qmc.clone();
         let ckpt_for_job = checkpoint_path.clone();
+        let path_root = self.path_root.clone();
 
         let job_id = self.jobs.submit(submit, move |progress| {
             run_streaming_qmc_job(
@@ -596,6 +607,7 @@ impl Engine {
                 retain_amr_data,
                 ckpt_for_job,
                 checkpoint_lzf,
+                path_root,
             )
         });
         self.pending.insert(job_id, Pending::QmcSweep { sweep: id });
@@ -912,6 +924,7 @@ fn run_streaming_qmc_job(
     retain_amr_data: bool,
     checkpoint_path: Option<String>,
     checkpoint_lzf: bool,
+    path_root: Option<std::path::PathBuf>,
 ) -> Result<JobOutput, Error> {
     let n_samples = qmc.samples.len();
     let mut rows = Vec::with_capacity(n_samples);
@@ -950,6 +963,7 @@ fn run_streaming_qmc_job(
         let mut sample_eng = Engine::with(registry.clone(), mesher.clone());
         sample_eng.set_base_library_arc(base_library.clone());
         sample_eng.project = base_project.clone();
+        sample_eng.path_root = path_root.clone();
 
         let pre_check: Result<_, Error> = (|| {
             for edit in &edits {
@@ -1062,6 +1076,7 @@ fn run_streaming_qmc_job(
             let mut tmp = Engine::with(registry.clone(), mesher.clone());
             tmp.set_base_library_arc(base_library.clone());
             tmp.project = sample_eng.project.clone();
+            tmp.path_root = path_root.clone();
             tmp.model = Some((mesh_key, solved_model.clone()));
             let now = Instant::now();
             for res in std::mem::take(&mut results) {

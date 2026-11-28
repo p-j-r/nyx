@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-nyx-Commercial
+// SPDX-License-Identifier: BSD-2-Clause
 // Copyright (C) 2026 p-j-r
 //! Verification tests for AF-5: 1-DOF endpoint-anchored perpendicular-bisector circular arc
 //! fitting (`geom::poly_batch::fit_contour_arcs`), `LShape::Contour`, concave-arc `arrange`

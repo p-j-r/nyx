@@ -267,8 +267,14 @@ impl NyxReader {
 
     /// Reads raw dataset bytes only after checking datatype size and dataspace dimensions against [`ReadBudgetConfig`].
     pub fn read_raw_checked(&self, ds: &Dataset) -> Result<Vec<u8>> {
+        let mut total_bytes = 0u64;
+        self.read_raw_checked_with_budget(ds, &mut total_bytes, "raw_dataset")
+    }
+
+    /// Reads raw dataset bytes while charging `total_bytes` against [`ReadBudgetConfig`].
+    pub fn read_raw_checked_with_budget(&self, ds: &Dataset, total_bytes: &mut u64, context: &str) -> Result<Vec<u8>> {
         let elem_bytes = u64::from(ds.datatype()?.type_size()).max(1);
-        self.check_dataset_budget(ds, elem_bytes)?;
+        self.check_dataset_budget_tracked(ds, elem_bytes, total_bytes, context)?;
         Ok(ds.read_raw()?)
     }
 
@@ -452,11 +458,21 @@ impl NyxReader {
 
     /// Reads `/results/<physics>/cell_fields_meta` component descriptors if present.
     pub fn read_packed_components_meta(&self, physics: &str) -> Result<Option<Vec<PackedComponentMeta>>> {
+        let mut total_bytes = 0u64;
+        self.read_packed_components_meta_with_budget(physics, &mut total_bytes)
+    }
+
+    /// Reads `/results/<physics>/cell_fields_meta` while charging cumulative bytes against `total_bytes`.
+    pub fn read_packed_components_meta_with_budget(
+        &self,
+        physics: &str,
+        total_bytes: &mut u64,
+    ) -> Result<Option<Vec<PackedComponentMeta>>> {
         let meta_path = format!("results/{physics}/cell_fields_meta");
         let Ok(ds) = self.file.dataset(&meta_path) else {
             return Ok(None);
         };
-        self.check_dataset_budget(&ds, 1)?;
+        self.check_dataset_budget_tracked(&ds, 1, total_bytes, &meta_path)?;
         let bytes = ds.read_u8()?;
         let parsed: Vec<PackedComponentMeta> = serde_json::from_slice(&bytes)?;
         Ok(Some(parsed))
@@ -959,15 +975,35 @@ fn packed_1d_slice_range(
     Ok((mode_elems, mode_bytes, start))
 }
 
+fn attr_approx_bytes(attrs: &HashMap<String, AttrValue>) -> u64 {
+    attrs
+        .iter()
+        .map(|(k, v)| {
+            let v_bytes = if let Some(s) = v.as_str() {
+                s.len() as u64
+            } else if let Some(a) = v.as_strings() {
+                a.iter().map(|s| s.len() as u64 + 8).sum()
+            } else if let Some(a) = v.to_i64s() {
+                (a.len() as u64).saturating_mul(8)
+            } else {
+                16
+            };
+            (k.len() as u64).saturating_add(v_bytes)
+        })
+        .sum()
+}
+
 fn walk_group_checked(reader: &NyxReader, grp: &Group, depth: usize, total_bytes: &mut u64) -> Result<usize> {
     if depth > reader.budget.max_group_depth {
         bail!("group recursion depth {} exceeds configured limit {}", depth, reader.budget.max_group_depth);
     }
     let mut local_bytes = 0usize;
-    let _ = grp.attrs()?;
+    let gattrs = grp.attrs()?;
+    reader.account_bytes(total_bytes, attr_approx_bytes(&gattrs), "group_attrs")?;
     for ds_name in grp.datasets()? {
         let ds = grp.dataset(&ds_name)?;
-        let _ = ds.attrs()?;
+        let dattrs = ds.attrs()?;
+        reader.account_bytes(total_bytes, attr_approx_bytes(&dattrs), &ds_name)?;
         let elem_bytes = u64::from(ds.datatype()?.type_size()).max(1);
         reader.check_dataset_budget_tracked(&ds, elem_bytes, total_bytes, &ds_name)?;
         let raw = ds.read_raw()?;

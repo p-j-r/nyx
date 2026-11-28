@@ -499,6 +499,9 @@ fn cavity_3d_spherical_pml() -> B {
 #[test]
 #[ignore = "writes examples/ at the repository root"]
 fn write_the_examples() {
+    if std::env::var("NYX_WRITE_EXAMPLES").as_deref() != Ok("1") {
+        return;
+    }
     capacitor().save("01_capacitor");
     cantilever().save("02_cantilever");
     heated_plate().save("03_heated_plate");

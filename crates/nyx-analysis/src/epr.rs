@@ -513,7 +513,7 @@ pub fn project_rom_modes(rom: &CircuitRom, ports: &[RomPort]) -> Result<Vec<Mode
                 picked.push((cands[k].0, cands[k].1, cands[k].2.clone(), Some(m_idx)));
             }
         }
-        picked.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        picked.sort_by(|a, b| a.0.total_cmp(&b.0));
         picked
     } else {
         cands.into_iter().map(|(f, k0, v)| (f, k0, v, None)).collect()

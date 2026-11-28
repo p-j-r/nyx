@@ -595,7 +595,10 @@ pub fn run_queue(workspace: &Path, o: &RunnerOptions) -> Result<(), String> {
             Some(head) if !q.paused() => {
                 tick += 1;
                 served.insert(head.request.owner.clone(), tick);
-                run_item(&q, head, o, &lease);
+                if !run_item(&q, head, o, &lease) {
+                    // Lease lost to another worker: exit without touching order.json or unlinking the new owner's lease.
+                    return Ok(());
+                }
                 idle_since = std::time::Instant::now();
             }
             Some(_) => idle_since = std::time::Instant::now(),
@@ -618,15 +621,16 @@ pub fn run_queue(workspace: &Path, o: &RunnerOptions) -> Result<(), String> {
     }
 }
 
-/// Runs one item to its end and records the outcome in the item.
+/// Runs one item to its end and records the outcome in the item, returning `false` if the worker lease was lost mid-run.
 #[cfg(feature = "hdf5")]
-fn run_item(q: &SharedQueue, item: &Item, o: &RunnerOptions, lease: &Lease) {
+fn run_item(q: &SharedQueue, item: &Item, o: &RunnerOptions, lease: &Lease) -> bool {
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::Arc;
     let dir = q.item_dir(&item.request.id);
     let progress = femcore::progress::Progress::new();
     let pid = Arc::new(AtomicU32::new(0));
     let stop = Arc::new(AtomicBool::new(false));
+    let lease_lost = Arc::new(AtomicBool::new(false));
     let started = now_ms();
     let mk = |state: &str, p: &femcore::progress::Progress, child: u32| {
         let st = p.status();
@@ -645,13 +649,18 @@ fn run_item(q: &SharedQueue, item: &Item, o: &RunnerOptions, lease: &Lease) {
     write_state(&dir, &mk("running", &progress, 0));
     // the one writer of state.json while the item runs: it shows the stage, keeps the lease alive and turns the cancel marker into a cancel
     let watcher = {
-        let (progress, pid, stop, dir) = (progress.clone(), pid.clone(), stop.clone(), dir.clone());
+        let (progress, pid, stop, lease_lost, dir) =
+            (progress.clone(), pid.clone(), stop.clone(), lease_lost.clone(), dir.clone());
         let lease = Lease { path: lease.path.clone(), token: lease.token.clone() };
         std::thread::spawn(move || {
             let mut last = String::new();
             let mut written = std::time::Instant::now();
             while !stop.load(Ordering::SeqCst) {
-                lease.beat();
+                if !lease.beat() {
+                    lease_lost.store(true, Ordering::SeqCst);
+                    progress.cancel();
+                    break;
+                }
                 if dir.join("cancel").exists() {
                     progress.cancel();
                 }
@@ -706,6 +715,10 @@ fn run_item(q: &SharedQueue, item: &Item, o: &RunnerOptions, lease: &Lease) {
     })();
     stop.store(true, Ordering::SeqCst);
     let _ = watcher.join();
+    if lease_lost.load(Ordering::SeqCst) {
+        // Another runner has taken over the workspace lease; do not overwrite item state or history.
+        return false;
+    }
     let mut s = mk("failed", &progress, pid.load(Ordering::SeqCst));
     s.ended_ms = Some(now_ms());
     match outcome {
@@ -739,6 +752,7 @@ fn run_item(q: &SharedQueue, item: &Item, o: &RunnerOptions, lease: &Lease) {
         Err(e) => s.error = Some(json!({ "code": e.code(), "message": e.to_string() })),
     }
     write_state(&dir, &s);
+    true
 }
 
 /// Non-blocking watcher state for an item submitted to the workspace queue (`Lane::Shared`).

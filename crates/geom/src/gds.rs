@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-nyx-Commercial
+// SPDX-License-Identifier: BSD-2-Clause
 // Copyright (C) 2026 p-j-r
 //! Pure-Rust binary GDSII stream parser, hierarchy flattener, `PATH` expander, keyhole/boolean
 //! polygon merger (`arrange` + `poly_batch`), island splitter, and `TEXT` pin matcher.

@@ -1273,6 +1273,7 @@ impl ConvergenceJob {
                         save_fields: true,
                         post_analyses: Vec::new(),
                         retain_amr_data: false,
+                        path_root: scratch.path_root.clone(),
                     };
                     let done = crate::worker::run_remote(&spec, progress)?;
                     if let Some(err) = done.failed {

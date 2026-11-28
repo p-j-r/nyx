@@ -200,6 +200,7 @@ fn os_running_in_root(root: &Path) -> Vec<RunningProc> {
 
     let me = std::process::id();
     let mut out = Vec::new();
+    // SAFETY: Win32 toolhelp/process APIs receive valid handles/stack buffers (`pe.dw_size` set) and all opened handles are closed.
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if snap.is_null() || snap == INVALID_HANDLE_VALUE {
@@ -253,6 +254,7 @@ fn os_terminate_pid(pid: u32) -> Result<()> {
         fn WaitForSingleObject(h: *mut c_void, ms: u32) -> u32;
         fn CloseHandle(h: *mut c_void) -> i32;
     }
+    // SAFETY: `OpenProcess`, `TerminateProcess`, `WaitForSingleObject`, and `CloseHandle` are Win32 FFI calls checked for null handles before use.
     unsafe {
         let h = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, 0, pid);
         if h.is_null() {
@@ -344,8 +346,17 @@ fn os_running_in_root(_root: &Path) -> Vec<RunningProc> {
     vec![]
 }
 
+/// Rejects sentinel/process-group/overflow PIDs (`0`, `1`, or `> i32::MAX`) so `libc::kill` cannot signal `-1` or caller's process group.
+pub(crate) fn is_valid_kill_pid(pid: u32) -> bool {
+    pid > 1 && pid <= i32::MAX as u32
+}
+
 #[cfg(unix)]
 fn os_terminate_pid(pid: u32) -> Result<()> {
+    if !is_valid_kill_pid(pid) {
+        return Ok(());
+    }
+    // SAFETY: `pid` is validated to lie in `2..=i32::MAX` so `pid as libc::pid_t` cannot trigger special `kill(0|-1|<-1)` semantics.
     unsafe {
         if libc::kill(pid as libc::pid_t, libc::SIGTERM) != 0 {
             return Ok(());
@@ -353,12 +364,14 @@ fn os_terminate_pid(pid: u32) -> Result<()> {
     }
     for _ in 0..20 {
         std::thread::sleep(Duration::from_millis(50));
+        // SAFETY: `pid` is validated in `2..=i32::MAX`; signal `0` performs existence/permission probing only.
         unsafe {
             if libc::kill(pid as libc::pid_t, 0) != 0 {
                 return Ok(());
             }
         }
     }
+    // SAFETY: `pid` is validated in `2..=i32::MAX` and still alive after SIGTERM grace period.
     unsafe {
         let _ = libc::kill(pid as libc::pid_t, libc::SIGKILL);
     }
@@ -368,4 +381,19 @@ fn os_terminate_pid(pid: u32) -> Result<()> {
 #[cfg(not(any(windows, unix)))]
 fn os_terminate_pid(_pid: u32) -> Result<()> {
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_valid_kill_pid;
+
+    #[test]
+    fn valid_kill_pid_rejects_sentinel_and_overflow_pids() {
+        assert!(!is_valid_kill_pid(0));
+        assert!(!is_valid_kill_pid(1));
+        assert!(!is_valid_kill_pid((i32::MAX as u32) + 1));
+        assert!(!is_valid_kill_pid(u32::MAX));
+        assert!(is_valid_kill_pid(2));
+        assert!(is_valid_kill_pid(i32::MAX as u32));
+    }
 }

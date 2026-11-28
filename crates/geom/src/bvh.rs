@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-nyx-Commercial
+// SPDX-License-Identifier: BSD-2-Clause
 // Copyright (C) 2026 p-j-r
 //! Zero-dependency flat `Vec`-backed 2D AABB bounding volume hierarchy (`AabbBvh2`) and complex
 //! spatial index (`ComplexBvh`) for $O(\log N)$ region, loop, and edge queries.

@@ -240,8 +240,12 @@ impl Drop for AdvisoryLock {
 }
 
 fn pid_is_alive(pid: u32) -> bool {
+    if !crate::process::is_valid_kill_pid(pid) {
+        return false;
+    }
     #[cfg(unix)]
     {
+        // SAFETY: `pid` is validated in `2..=i32::MAX` above; signal `0` probes process existence without sending a signal.
         unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
     }
     #[cfg(windows)]
@@ -253,6 +257,7 @@ fn pid_is_alive(pid: u32) -> bool {
             fn GetExitCodeProcess(h: *mut c_void, code: *mut u32) -> i32;
             fn CloseHandle(h: *mut c_void) -> i32;
         }
+        // SAFETY: `OpenProcess`, `GetExitCodeProcess`, and `CloseHandle` are Win32 FFI calls; null handle is checked before reading exit code and closed unconditionally.
         unsafe {
             let h = OpenProcess(0x1000 /* PROCESS_QUERY_LIMITED_INFORMATION */, 0, pid);
             if h.is_null() {
@@ -384,7 +389,9 @@ fn check_free_disk_space(target_dir: &Path, needed_bytes: u64) -> Result<()> {
         use std::ffi::CString;
         use std::os::unix::ffi::OsStrExt;
         if let Ok(c) = CString::new(check_path.as_os_str().as_bytes()) {
+            // SAFETY: `libc::statvfs` is a plain C struct safe to zero-initialize before out-parameter population.
             let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+            // SAFETY: `c` is a valid NUL-terminated `CString` path and `st` is a valid initialized `libc::statvfs` out-pointer.
             if unsafe { libc::statvfs(c.as_ptr(), &mut st) } == 0 {
                 let avail = (st.f_bavail as u64).saturating_mul(st.f_frsize as u64);
                 if avail < needed_bytes {
@@ -418,6 +425,7 @@ fn check_free_disk_space(target_dir: &Path, needed_bytes: u64) -> Result<()> {
         let mut avail: u64 = 0;
         let mut total: u64 = 0;
         let mut free_total: u64 = 0;
+        // SAFETY: `w` is NUL-terminated UTF-16 and `avail`/`total`/`free_total` are valid stack `u64` out-pointers.
         if unsafe { GetDiskFreeSpaceExW(w.as_ptr(), &mut avail, &mut total, &mut free_total) } != 0
             && avail < needed_bytes
         {

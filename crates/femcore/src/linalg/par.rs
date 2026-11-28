@@ -105,9 +105,13 @@ impl<'a, T> RawCols<'a, T> {
     }
 
     /// Mutable tile `start..end` of column `c` with release bounds checks.
+    ///
+    /// # Safety
+    /// Callers MUST ensure that no two live mutable slices handed out by `chunk_mut` on the same
+    /// `RawCols` overlap in `(c, start..end)`.
     #[allow(clippy::mut_from_ref)]
     #[inline]
-    pub fn chunk_mut(&self, c: usize, start: usize, end: usize) -> &'a mut [T] {
+    pub unsafe fn chunk_mut(&self, c: usize, start: usize, end: usize) -> &'a mut [T] {
         assert!(
             c < self.ncols && start <= end && end <= self.n,
             "RawCols::chunk_mut out of bounds: c={c}/{} range={start}..{end}/{}",
@@ -128,8 +132,11 @@ mod tests {
     fn raw_cols_disjoint_tiles_work() {
         let mut buf = vec![0usize; 12];
         let cols = RawCols::new(&mut buf, 4, 3);
-        cols.chunk_mut(0, 0, 2).copy_from_slice(&[1, 2]);
-        cols.chunk_mut(2, 1, 4).copy_from_slice(&[7, 8, 9]);
+        // SAFETY: `(0, 0..2)` and `(2, 1..4)` are disjoint tiles.
+        unsafe {
+            cols.chunk_mut(0, 0, 2).copy_from_slice(&[1, 2]);
+            cols.chunk_mut(2, 1, 4).copy_from_slice(&[7, 8, 9]);
+        }
         assert_eq!(&buf[0..4], &[1, 2, 0, 0]);
         assert_eq!(&buf[8..12], &[0, 7, 8, 9]);
     }
@@ -153,7 +160,8 @@ mod tests {
     fn raw_cols_rejects_oob_col() {
         let mut buf = [0u8; 8];
         let cols = RawCols::new(&mut buf, 4, 2);
-        let _ = cols.chunk_mut(2, 0, 1);
+        // SAFETY: Intentional bounds-check panic test with OOB column index `2 >= 2`.
+        let _ = unsafe { cols.chunk_mut(2, 0, 1) };
     }
 
     #[test]
@@ -171,7 +179,8 @@ mod tests {
             let e = (s + chunk).min(n);
             let mut sum = 0usize;
             for c in 0..ncols {
-                let tile = cols.chunk_mut(c, s, e);
+                // SAFETY: Each `ci` owns disjoint rows `s..e`, processed sequentially across `c`.
+                let tile = unsafe { cols.chunk_mut(c, s, e) };
                 for (offset, slot) in tile.iter_mut().enumerate() {
                     let v = (c + 1) * 100 + s + offset;
                     *slot = v;
@@ -194,7 +203,8 @@ mod tests {
     fn raw_cols_rejects_oob_rows() {
         let mut buf = [0u8; 8];
         let cols = RawCols::new(&mut buf, 4, 2);
-        let _ = cols.chunk_mut(0, 2, 5);
+        // SAFETY: Intentional bounds-check panic test with OOB row range `2..5` for `n = 4`.
+        let _ = unsafe { cols.chunk_mut(0, 2, 5) };
     }
 }
 
@@ -226,11 +236,13 @@ mod kani_proofs {
         // Disjoint tiles: either different columns or non-overlapping row ranges.
         kani::assume(c1 != c2 || e1 <= s2 || e2 <= s1);
 
-        let slice1 = cols.chunk_mut(c1, s1, e1);
+        // SAFETY: `kani::assume` above guarantees `(c1, s1..e1)` and `(c2, s2..e2)` are disjoint.
+        let slice1 = unsafe { cols.chunk_mut(c1, s1, e1) };
         for v in slice1.iter_mut() {
             *v = 1;
         }
-        let slice2 = cols.chunk_mut(c2, s2, e2);
+        // SAFETY: Disjoint from `slice1`, which is also no longer live.
+        let slice2 = unsafe { cols.chunk_mut(c2, s2, e2) };
         for v in slice2.iter_mut() {
             *v = 2;
         }

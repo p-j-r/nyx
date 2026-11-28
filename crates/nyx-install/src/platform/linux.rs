@@ -273,6 +273,7 @@ impl PlatformBackend for LinuxBackend {
     fn check_elevation(&self, scope: InstallScope, allow_root_user: bool) -> Result<()> {
         #[cfg(unix)]
         {
+            // SAFETY: `libc::geteuid` is always safe to call and takes no pointers.
             let euid = unsafe { libc::geteuid() };
             match scope {
                 InstallScope::System if euid != 0 => {
@@ -541,8 +542,10 @@ fn dlopen_probe(names: &[&str]) -> bool {
     use std::ffi::CString;
     for name in names {
         let Ok(c) = CString::new(*name) else { continue };
+        // SAFETY: `c` is a valid NUL-terminated `CString` alive across the `dlopen` call.
         let h = unsafe { libc::dlopen(c.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
         if !h.is_null() {
+            // SAFETY: `h` is a non-null handle returned by `libc::dlopen` above and closed once here.
             unsafe {
                 libc::dlclose(h);
             }

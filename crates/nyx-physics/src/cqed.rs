@@ -7,9 +7,38 @@
 //! carrying exact multi-port capacitances, inductances, TLS interface metadata, Craig–Bampton reduced-order models, and driven
 //! S/Z/Y parameters.
 
+use crate::error::Error;
 use crate::result::{Scalar, SolveResult};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+
+fn check_finite_slice(vals: &[f64], ctx: &str) -> Result<(), Error> {
+    if vals.iter().any(|v| !v.is_finite()) {
+        return Err(Error::NonFinite(format!("cQED payload '{ctx}' contains NaN or Inf")));
+    }
+    Ok(())
+}
+
+fn check_finite_mat(rows: &[Vec<f64>], ctx: &str) -> Result<(), Error> {
+    for row in rows {
+        check_finite_slice(row, ctx)?;
+    }
+    Ok(())
+}
+
+fn check_finite_opt_mat(opt: &Option<Vec<Vec<f64>>>, ctx: &str) -> Result<(), Error> {
+    if let Some(m) = opt {
+        check_finite_mat(m, ctx)?;
+    }
+    Ok(())
+}
+
+fn check_finite_cvec(vals: &[[f64; 2]], ctx: &str) -> Result<(), Error> {
+    if vals.iter().any(|[re, im]| !re.is_finite() || !im.is_finite()) {
+        return Err(Error::NonFinite(format!("cQED payload '{ctx}' contains non-finite complex entry")));
+    }
+    Ok(())
+}
 
 /// Scalar key carrying `CapacitanceMatrixData` on a multi-terminal `dfs` electrostatic result.
 pub const CAPACITANCE_KEY: &str = "capacitance matrix";
@@ -59,8 +88,21 @@ impl ElectroAmrData {
         decode_json(ELECTRO_AMR_KEY, result)
     }
 
+    pub fn validate_finite(&self) -> Result<(), Error> {
+        check_finite_slice(&self.eta2, "electro_amr.eta2")?;
+        if !self.total_eta.is_finite() {
+            return Err(Error::NonFinite("cQED payload 'electro_amr.total_eta' is not finite".into()));
+        }
+        Ok(())
+    }
+
     pub fn scalar(&self) -> (String, Scalar) {
         encode_json(ELECTRO_AMR_KEY, self)
+    }
+
+    pub fn try_scalar(&self) -> Result<(String, Scalar), Error> {
+        self.validate_finite()?;
+        Ok(self.scalar())
     }
 
     pub fn strip_from(result: &mut SolveResult) {
@@ -97,8 +139,43 @@ impl CapacitanceMatrixData {
         decode_json(CAPACITANCE_KEY, result)
     }
 
+    pub fn validate_finite(&self) -> Result<(), Error> {
+        check_finite_mat(&self.maxwell_matrix_f, "capacitance.maxwell_matrix_f")?;
+        check_finite_mat(&self.mutual_matrix_f, "capacitance.mutual_matrix_f")?;
+        check_finite_mat(&self.ec_matrix_hz, "capacitance.ec_matrix_hz")?;
+        check_finite_opt_mat(&self.maxwell_lower_matrix_f, "capacitance.maxwell_lower_matrix_f")?;
+        check_finite_opt_mat(&self.maxwell_upper_matrix_f, "capacitance.maxwell_upper_matrix_f")?;
+        check_finite_opt_mat(&self.maxwell_mid_matrix_f, "capacitance.maxwell_mid_matrix_f")?;
+        check_finite_opt_mat(&self.maxwell_error_bound_f, "capacitance.maxwell_error_bound_f")?;
+        check_finite_opt_mat(&self.conductance_matrix_s, "capacitance.conductance_matrix_s")?;
+        if let Some(qm) = &self.q_dielectric_matrix {
+            for row in qm {
+                for v in row.iter().flatten() {
+                    if v.is_nan() {
+                        return Err(Error::NonFinite(
+                            "cQED payload 'capacitance.q_dielectric_matrix' contains NaN".into(),
+                        ));
+                    }
+                }
+            }
+        }
+        for rec in &self.adapt_history {
+            if !rec.total_eta.is_finite() || rec.max_rel_delta.is_some_and(|d| !d.is_finite()) {
+                return Err(Error::NonFinite(
+                    "cQED payload 'capacitance.adapt_history' contains non-finite value".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn scalar(&self) -> (String, Scalar) {
         encode_json(CAPACITANCE_KEY, self)
+    }
+
+    pub fn try_scalar(&self) -> Result<(String, Scalar), Error> {
+        self.validate_finite()?;
+        Ok(self.scalar())
     }
 }
 
@@ -115,8 +192,17 @@ impl InductanceMatrixData {
         decode_json(INDUCTANCE_KEY, result)
     }
 
+    pub fn validate_finite(&self) -> Result<(), Error> {
+        check_finite_mat(&self.inductance_matrix_h, "inductance.inductance_matrix_h")
+    }
+
     pub fn scalar(&self) -> (String, Scalar) {
         encode_json(INDUCTANCE_KEY, self)
+    }
+
+    pub fn try_scalar(&self) -> Result<(String, Scalar), Error> {
+        self.validate_finite()?;
+        Ok(self.scalar())
     }
 }
 
@@ -175,8 +261,34 @@ impl TlsMeta {
         decode_json(TLS_META_KEY, result)
     }
 
+    pub fn validate_finite(&self) -> Result<(), Error> {
+        for v in self.domain_eps_r.values() {
+            if !v.is_finite() {
+                return Err(Error::NonFinite("cQED payload 'tls.domain_eps_r' contains non-finite value".into()));
+            }
+        }
+        for v in self.sheet_thickness_m.values() {
+            if !v.is_finite() {
+                return Err(Error::NonFinite("cQED payload 'tls.sheet_thickness_m' contains non-finite value".into()));
+            }
+        }
+        if let Some(ifaces) = &self.interfaces {
+            for spec in [&ifaces.ma, &ifaces.ms, &ifaces.sa].into_iter().flatten() {
+                if !spec.thickness_m.is_finite() || !spec.eps_r.is_finite() || !spec.tan_delta.is_finite() {
+                    return Err(Error::NonFinite("cQED payload 'tls.interfaces' contains non-finite value".into()));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn scalar(&self) -> (String, Scalar) {
         encode_json(TLS_META_KEY, self)
+    }
+
+    pub fn try_scalar(&self) -> Result<(String, Scalar), Error> {
+        self.validate_finite()?;
+        Ok(self.scalar())
     }
 }
 
@@ -238,8 +350,49 @@ impl CircuitRom {
         decode_json(CIRCUIT_ROM_KEY, result)
     }
 
+    pub fn validate_finite(&self) -> Result<(), Error> {
+        check_finite_mat(&self.k_r, "circuit_rom.k_r")?;
+        check_finite_mat(&self.c_r, "circuit_rom.c_r")?;
+        check_finite_mat(&self.m_r, "circuit_rom.m_r")?;
+        check_finite_mat(&self.b_r, "circuit_rom.b_r")?;
+        check_finite_mat(&self.c_port_f, "circuit_rom.c_port_f")?;
+        for p in &self.ports {
+            let opt_bad = [p.l_j_h, p.e_j_hz, p.e_l_hz, p.squid_asymmetry, p.z0_ohm]
+                .into_iter()
+                .flatten()
+                .any(|x| !x.is_finite());
+            if opt_bad
+                || !p.c_j_f.is_finite()
+                || !p.phi_ext_rad.is_finite()
+                || !p.n_g.is_finite()
+                || p.direction.iter().any(|x| !x.is_finite())
+            {
+                return Err(Error::NonFinite("cQED payload 'circuit_rom.ports' contains non-finite value".into()));
+            }
+        }
+        for m in &self.modes {
+            if !m.freq_hz.is_finite()
+                || m.q_factor.is_some_and(f64::is_nan)
+                || !m.u_elec_j.is_finite()
+                || !m.u_mag_vol_j.is_finite()
+                || !m.u_kin_ibc_j.is_finite()
+            {
+                return Err(Error::NonFinite("cQED payload 'circuit_rom.modes' contains non-finite value".into()));
+            }
+            check_finite_slice(&m.u_ind_jj_j, "circuit_rom.modes.u_ind_jj_j")?;
+            check_finite_cvec(&m.v_mj, "circuit_rom.modes.v_mj")?;
+            check_finite_cvec(&m.i_mj, "circuit_rom.modes.i_mj")?;
+        }
+        Ok(())
+    }
+
     pub fn scalar(&self) -> (String, Scalar) {
         encode_json(CIRCUIT_ROM_KEY, self)
+    }
+
+    pub fn try_scalar(&self) -> Result<(String, Scalar), Error> {
+        self.validate_finite()?;
+        Ok(self.scalar())
     }
 }
 
@@ -267,8 +420,60 @@ impl DrivenPortData {
         decode_json(DRIVEN_PORT_KEY, result)
     }
 
+    pub fn validate_finite(&self) -> Result<(), Error> {
+        check_finite_slice(&self.freqs_hz, "driven_port.freqs_hz")?;
+        check_finite_slice(&self.anchor_freqs_hz, "driven_port.anchor_freqs_hz")?;
+        if !self.max_residual.is_finite() {
+            return Err(Error::NonFinite("cQED payload 'driven_port.max_residual' is not finite".into()));
+        }
+        for row in &self.z0_ohm {
+            check_finite_cvec(row, "driven_port.z0_ohm")?;
+        }
+        for (mat, name) in [
+            (&self.s_matrix, "driven_port.s_matrix"),
+            (&self.z_matrix, "driven_port.z_matrix"),
+            (&self.y_matrix, "driven_port.y_matrix"),
+        ] {
+            for plane in mat {
+                for row in plane {
+                    check_finite_cvec(row, name)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn scalar(&self) -> (String, Scalar) {
         encode_json(DRIVEN_PORT_KEY, self)
+    }
+
+    pub fn try_scalar(&self) -> Result<(String, Scalar), Error> {
+        self.validate_finite()?;
+        Ok(self.scalar())
+    }
+}
+
+/// Verifies that any cQED JSON payload stored under `key` parses cleanly (no silent `NaN`/`Inf` -> `null` corruption) and contains finite floats.
+pub fn validate_cqed_scalar(key: &str, text: &str) -> Result<(), Error> {
+    let parse_err = |what: &str, e: serde_json::Error| {
+        Error::NonFinite(format!("cQED payload '{what}' is invalid or contains non-finite numbers: {e}"))
+    };
+    match key {
+        ELECTRO_AMR_KEY => {
+            serde_json::from_str::<ElectroAmrData>(text).map_err(|e| parse_err(key, e))?.validate_finite()
+        }
+        CAPACITANCE_KEY => {
+            serde_json::from_str::<CapacitanceMatrixData>(text).map_err(|e| parse_err(key, e))?.validate_finite()
+        }
+        INDUCTANCE_KEY => {
+            serde_json::from_str::<InductanceMatrixData>(text).map_err(|e| parse_err(key, e))?.validate_finite()
+        }
+        TLS_META_KEY => serde_json::from_str::<TlsMeta>(text).map_err(|e| parse_err(key, e))?.validate_finite(),
+        CIRCUIT_ROM_KEY => serde_json::from_str::<CircuitRom>(text).map_err(|e| parse_err(key, e))?.validate_finite(),
+        DRIVEN_PORT_KEY => {
+            serde_json::from_str::<DrivenPortData>(text).map_err(|e| parse_err(key, e))?.validate_finite()
+        }
+        _ => Ok(()),
     }
 }
 

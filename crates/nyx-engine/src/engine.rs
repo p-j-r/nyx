@@ -609,6 +609,7 @@ impl Engine {
                     save_fields,
                     post_analyses: post_analyses.clone(),
                     retain_amr_data,
+                    path_root: self.path_root.clone(),
                 }),
                 (Some(why), _) if explicit => return Err(Error::invalid(format!("`isolate` is not possible: {why}"))),
                 _ => None,
@@ -860,6 +861,7 @@ impl Engine {
             save_fields: opts.save_fields,
             post_analyses: opts.post_analyses.clone(),
             retain_amr_data: opts.retain_amr_data || self.project.mesh.retain_amr_data,
+            path_root: self.path_root.clone(),
         };
         let item = crate::shared_queue::NewItem {
             owner: self.owner.clone(),

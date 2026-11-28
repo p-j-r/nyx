@@ -16,16 +16,52 @@ const ROW_CHUNK32: usize = 512;
 /// bandwidth. Products accumulate in double precision.
 #[derive(Clone, Debug, Default)]
 pub struct Csr32 {
-    pub nrows: usize,
-    pub indptr: Vec<usize>,
-    pub indices: Vec<u32>,
-    pub data: Vec<f32>,
+    pub(super) nrows: usize,
+    pub(super) indptr: Vec<usize>,
+    pub(super) indices: Vec<u32>,
+    pub(super) data: Vec<f32>,
 }
 
 
 impl Csr32 {
+    /// Builds a validated `Csr32`, rejecting malformed row pointers, length mismatches, or out-of-range column indices.
+    pub fn try_new(
+        nrows: usize,
+        ncols: usize,
+        indptr: Vec<usize>,
+        indices: Vec<u32>,
+        data: Vec<f32>,
+    ) -> Result<Self, &'static str> {
+        if indptr.len() != nrows.checked_add(1).ok_or("nrows overflow")? {
+            return Err("Csr32 indptr length != nrows + 1");
+        }
+        if indptr.first().copied() != Some(0) {
+            return Err("Csr32 indptr[0] != 0");
+        }
+        for w in indptr.windows(2) {
+            if w[0] > w[1] {
+                return Err("Csr32 indptr is not monotonic");
+            }
+        }
+        let nnz = *indptr.last().ok_or("empty indptr")?;
+        if indices.len() != nnz || data.len() != nnz {
+            return Err("Csr32 indices/data length != indptr[nrows]");
+        }
+        if indices.iter().any(|&c| (c as usize) >= ncols) {
+            return Err("Csr32 column index out of bounds");
+        }
+        Ok(Self { nrows, indptr, indices, data })
+    }
+
     pub fn from_csr(a: &RCsr) -> Csr32 {
-        Csr32 { nrows: a.nrows(), indptr: a.indptr().to_vec(), indices: a.indices().to_vec(), data: a.values().iter().map(|&v| v as f32).collect() }
+        Self::try_new(
+            a.nrows(),
+            a.ncols(),
+            a.indptr().to_vec(),
+            a.indices().to_vec(),
+            a.values().iter().map(|&v| v as f32).collect(),
+        )
+        .expect("Csr32::from_csr received invalid RCsr")
     }
     pub fn nnz(&self) -> usize {
         self.indices.len()
@@ -58,4 +94,17 @@ impl Csr32 {
 #[inline]
 pub fn dot(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Csr32;
+
+    #[test]
+    fn csr32_try_new_validates_invariants() {
+        assert!(Csr32::try_new(2, 2, vec![0, 1, 2], vec![0, 1], vec![1.0, 2.0]).is_ok());
+        assert!(Csr32::try_new(2, 2, vec![0, 1], vec![0], vec![1.0]).is_err());
+        assert!(Csr32::try_new(2, 2, vec![0, 2, 1], vec![0], vec![1.0]).is_err());
+        assert!(Csr32::try_new(1, 2, vec![0, 1], vec![2], vec![1.0]).is_err());
+    }
 }

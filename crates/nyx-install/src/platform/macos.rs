@@ -191,6 +191,7 @@ impl PlatformBackend for MacosBackend {
     fn check_elevation(&self, scope: InstallScope, allow_root_user: bool) -> Result<()> {
         #[cfg(unix)]
         {
+            // SAFETY: `libc::geteuid` is always safe to call and takes no pointers.
             let euid = unsafe { libc::geteuid() };
             match scope {
                 InstallScope::System if euid != 0 => {

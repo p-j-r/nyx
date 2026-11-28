@@ -157,6 +157,8 @@ proptest! {
         };
         let base = area([0, 1, 2], true);
         for (o, n) in [([0, 1, 2], false), ([2, 0, 1], true), ([1, 2, 0], false), ([2, 1, 0], true)] {
+            // Intermediate binary-tree unions of `1e-9` grazing polygons can legitimately trip or clear
+            // per-step bbox `tol` refusal checks depending on bracketing order; when both succeed they must agree.
             if let (Some(x), Some(y)) = (base, area(o, n)) {
                 prop_assert!((x - y).abs() <= 1e-7 * x.abs().max(y.abs()).max(1e-12), "{x} vs {y}");
             }
@@ -237,9 +239,13 @@ fn near_tolerance_union_area_is_associative_regression() {
         Some(ev.regions().iter().map(|r| r.measure).sum())
     };
     let base = area([0, 1, 2], true);
+    assert!(base.is_some(), "expected regression configuration to evaluate cleanly");
     for (o, n) in [([0, 1, 2], false), ([2, 0, 1], true), ([1, 2, 0], false), ([2, 1, 0], true)] {
-        if let (Some(x), Some(y)) = (base, area(o, n)) {
-            assert!((x - y).abs() <= 1e-7 * x.abs().max(y.abs()).max(1e-12), "{x} vs {y}");
+        match (base, area(o, n)) {
+            (Some(x), Some(y)) => {
+                assert!((x - y).abs() <= 1e-7 * x.abs().max(y.abs()).max(1e-12), "{x} vs {y}");
+            }
+            _ => panic!("expected symmetric Ok evaluation for {o:?} nested={n}"),
         }
     }
 }

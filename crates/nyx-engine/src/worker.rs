@@ -43,6 +43,8 @@ pub(crate) struct RemoteSpec {
     pub post_analyses: Vec<Value>,
     /// keep transient cellwise `ElectroAmrData` indicators on `SolveResult`
     pub retain_amr_data: bool,
+    /// optional sandbox root from parent `Engine`
+    pub path_root: Option<PathBuf>,
 }
 
 /// The modes handed to a worker for a warm start (none for the first point, which only records).
@@ -174,6 +176,9 @@ fn serve_job(dir: &Path) -> Result<(), String> {
     let mut e = Engine::with(crate::registry(), Arc::new(crate::meshing::FemcoreMesher));
     e.set_base_library(library);
     e.set_project(project);
+    if let Some(root) = job.get("path_root").and_then(Value::as_str) {
+        e.set_path_root(Some(Path::new(root)))?;
+    }
     if std::env::var("NYX_WORKER_DRILL").as_deref() == Ok("abort") {
         // a crash drill for the tests: the process dies the way one does when the allocator gives up, with no answer
         std::process::abort();
@@ -335,6 +340,7 @@ pub(crate) fn write_job_files(dir: &Path, spec: &RemoteSpec) -> Result<(), Error
             "save_fields": spec.save_fields,
             "retain_amr_data": spec.retain_amr_data,
             "post_analyses": spec.post_analyses,
+            "path_root": spec.path_root.as_ref().map(|p| p.to_string_lossy().into_owned()),
         })
         .to_string(),
     )

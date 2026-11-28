@@ -167,7 +167,7 @@ pub fn search(q: &Query, entries: &[Entry]) -> Vec<Hit> {
             hits.push(Hit { index, score, reasons });
         }
     }
-    hits.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap().then(entries[b.index].wf.touched.cmp(&entries[a.index].wf.touched)));
+    hits.sort_by(|a, b| b.score.total_cmp(&a.score).then(entries[b.index].wf.touched.cmp(&entries[a.index].wf.touched)));
     hits
 }
 

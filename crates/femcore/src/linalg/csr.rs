@@ -371,7 +371,8 @@ impl<T: Scalar> Csr<T> {
         let ys = par::RawCols::new(y, n, 1);
         let parts = par::chunk_map(n.div_ceil(CHUNK), par::worth_parallel(self.nnz()), |c| {
             let (s, e) = (c * CHUNK, ((c + 1) * CHUNK).min(n));
-            let yc = ys.chunk_mut(0, s, e);
+            // SAFETY: Each chunk `c` owns disjoint output rows `s..e`.
+            let yc = unsafe { ys.chunk_mut(0, s, e) };
             self.rows_into(s, x, yc);
             T::k_dotc(&x[s..e], yc)
         });
