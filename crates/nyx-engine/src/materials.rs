@@ -226,6 +226,19 @@ pub fn study_wavelength(p: &dyn Physics, spec: &ProblemSpec) -> Option<f64> {
     (f > 0.0 && f.is_finite()).then(|| 299_792_458.0 / f)
 }
 
+fn has_thermal(m: &MaterialSpec) -> bool {
+    m.thermal.conductivity.is_some()
+        || m.thermal.specific_heat.is_some()
+        || m.thermal.expansion.is_some()
+        || m.thermal.conductivity_t.is_some()
+        || m.thermal.specific_heat_t.is_some()
+        || m.thermal.expansion_t.is_some()
+}
+
+fn has_electrical(m: &MaterialSpec) -> bool {
+    m.electrical.permittivity.is_some() || m.electrical.permeability.is_some() || m.electrical.conductivity.is_some()
+}
+
 pub(crate) fn describe(m: &MaterialSpec) -> Value {
     json!({
         "format": m.format,
@@ -240,15 +253,8 @@ pub(crate) fn describe(m: &MaterialSpec) -> Value {
         "residual_stress": m.residual_stress,
         "elastic": m.elastic.as_ref().map(|e| json!({ "class": format!("{:?}", e.detect_class()) })),
         "optical": m.optical.is_some(),
-        "thermal": m.thermal.conductivity.is_some()
-            || m.thermal.specific_heat.is_some()
-            || m.thermal.expansion.is_some()
-            || m.thermal.conductivity_t.is_some()
-            || m.thermal.specific_heat_t.is_some()
-            || m.thermal.expansion_t.is_some(),
-        "electrical": m.electrical.permittivity.is_some()
-            || m.electrical.permeability.is_some()
-            || m.electrical.conductivity.is_some(),
+        "thermal": has_thermal(m),
+        "electrical": has_electrical(m),
         "dielectric": m.dielectric.is_some(),
         "superconducting": m.superconducting.is_some(),
         "piezoelectric": m.piezoelectric.is_some(),
@@ -295,6 +301,8 @@ impl Engine {
                 "point_group": m.point_group.map(|p| p.as_str()),
                 "in_project": self.project.materials.keys().any(|k| k.eq_ignore_ascii_case(&m.name)),
                 "optical": m.optical.is_some(),
+                "thermal": has_thermal(m),
+                "electrical": has_electrical(m),
                 "elastic": m.elastic.is_some(),
                 "dielectric": m.dielectric.is_some(),
                 "superconducting": m.superconducting.is_some(),

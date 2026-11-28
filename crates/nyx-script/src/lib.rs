@@ -25,6 +25,7 @@ use std::path::PathBuf;
 pub mod convert;
 pub mod host;
 pub mod kernel;
+pub mod lint;
 pub mod stubs;
 pub mod trace;
 
