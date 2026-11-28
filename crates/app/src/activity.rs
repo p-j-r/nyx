@@ -26,6 +26,8 @@ pub struct Row {
     pub priority: u8,
     pub owner: String,
     pub cancel_requested: bool,
+    pub wf_id: Option<String>,
+    pub wf_title: Option<String>,
 }
 
 /// The running and waiting jobs, running first, waiting in the order they will start.
@@ -56,6 +58,8 @@ impl Activity {
                     priority: e["priority"].as_u64().unwrap_or(2).clamp(1, 3) as u8,
                     owner: e["owner"].as_str().unwrap_or("").to_string(),
                     cancel_requested: e["cancel_requested"] == true,
+                    wf_id: None,
+                    wf_title: None,
                 })
             })
             .collect();
@@ -90,7 +94,11 @@ impl Activity {
         let mut parts: Vec<String> = vec![];
         match self.running() {
             Some(r) => {
-                parts.push(r.label.clone());
+                if let Some(title) = &r.wf_title {
+                    parts.push(format!("{title} · {}", r.label));
+                } else {
+                    parts.push(r.label.clone());
+                }
                 if r.cancel_requested {
                     parts.push("stopping".into());
                 } else if !r.stage.is_empty() {
@@ -142,7 +150,24 @@ pub fn priority_word(p: u8) -> &'static str {
 impl App {
     /// The engine's queue as it is now.
     pub fn activity(&self) -> Activity {
-        Activity::of(&self.engine.queue_list(None, None), self.engine.jobs().paused())
+        let mut a = Activity::of(&self.engine.queue_list(None, None), self.engine.jobs().paused());
+        if let Some(rc) = &self.shell.run {
+            let wf_title = self
+                .shell
+                .open
+                .get(&rc.wf_id)
+                .map(|w| w.title())
+                .or_else(|| self.shell.entries.iter().find(|e| e.wf.id == rc.wf_id).map(|e| e.wf.title.clone()));
+            let job_id = self.job.as_ref().map(|j| j.0);
+            let single_row = a.rows.len() == 1;
+            for r in &mut a.rows {
+                if job_id.is_some_and(|id| r.id == id) || (single_row && r.running) {
+                    r.wf_id = Some(rc.wf_id.clone());
+                    r.wf_title = wf_title.clone();
+                }
+            }
+        }
+        a
     }
 
     /// The busy chip: glyph, words and the counts, in the activity tint; a click opens the queue popover. Drawn only while something runs or waits.
@@ -179,6 +204,7 @@ impl App {
         }
         let activity = self.activity();
         let mut act: Vec<(Action, u64)> = vec![];
+        let mut jump_to: Option<String> = None;
         let area = egui::Area::new(egui::Id::unique("queue-popover"))
             .order(egui::Order::Foreground)
             .anchor(Align2::RIGHT_TOP, Vec2::new(-12.0, 52.0))
@@ -201,7 +227,9 @@ impl App {
                             }
                             ui.label(RichText::new(&r.label).strong());
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.small_button("Cancel").clicked() {
+                                if r.cancel_requested {
+                                    ui.add_enabled_ui(false, |ui| ui.small_button("Stopping…"));
+                                } else if ui.small_button("Cancel").clicked() {
                                     act.push((Action::Cancel, r.id));
                                 }
                                 if !r.running {
@@ -217,6 +245,15 @@ impl App {
                                 }
                             });
                         });
+                        if let Some(title) = &r.wf_title {
+                            if let Some(wid) = &r.wf_id {
+                                if ui.link(RichText::new(title).strong()).on_hover_text("Switch to this workflow").clicked() {
+                                    jump_to = Some(wid.clone());
+                                }
+                            } else {
+                                ui.label(RichText::new(title).strong());
+                            }
+                        }
                         let mut detail: Vec<String> = vec![];
                         if r.running {
                             detail.push(if r.stage.is_empty() { "starting".to_string() } else { r.stage.clone() });
@@ -268,6 +305,13 @@ impl App {
                     }
                 }
             }
+        }
+        if let Some(wid) = jump_to {
+            if !self.shell.tabs.iter().any(|t| t == &wid) && self.shell.open.contains_key(&wid) {
+                self.shell.tabs.push(wid.clone());
+            }
+            self.show_workflow(&wid);
+            self.show_queue = false;
         }
         if esc || outside {
             self.show_queue = false;
@@ -329,16 +373,24 @@ impl App {
         let v = self.validated_of(&physics);
         let state = validation_state(v.state);
         let ctx = ui.ctx().clone();
-        let can_check = v.state != nyx_engine::validated::Validation::Checked && self.active().as_deref() == Some(physics.as_str()) && !self.convergence_running();
+        let not_affordable = v.state == nyx_engine::validated::Validation::NotAffordable;
+        let show_check = v.state != nyx_engine::validated::Validation::Checked
+            && self.active().as_deref() == Some(physics.as_str())
+            && !self.convergence_running();
+        let can_check = show_check && !not_affordable;
         let mut check = false;
         ui.horizontal_wrapped(|ui| {
             kit::status(ui, state, state.word());
             ui.monospace(RichText::new(format!("[{}]", v.tier.as_str())).small().color(theme::muted(&ctx)));
             ui.label(RichText::new(v.reason.clone()).color(theme::muted(&ctx)));
-            if can_check {
+            if show_check {
                 let label = format!("Check convergence (x{}, tolerance {:e})", self.conv_factor, self.conv_tol);
-                if ui.small_button(label).on_hover_text("Solves again on a finer mesh and compares every eigenvalue, value and number of the result; the factor and tolerance are set in the Study tab").clicked() {
-                    check = true;
+                if can_check {
+                    if ui.small_button(label).on_hover_text("Solves again on a finer mesh and compares every eigenvalue, value and number of the result; the factor and tolerance are set in the Study tab").clicked() {
+                        check = true;
+                    }
+                } else {
+                    ui.add_enabled(false, egui::Button::new(label)).on_disabled_hover_text(&v.reason);
                 }
             }
         });
@@ -409,5 +461,15 @@ mod tests {
     fn a_job_of_another_owner_says_who_asked() {
         assert_eq!(asked_by("ai"), Some("asked by an assistant"));
         assert_eq!(asked_by("gui"), None);
+    }
+
+    #[test]
+    fn chip_text_prefixes_workflow_title_when_present() {
+        let mut a = Activity::of(&[entry(1, "running", "Solving EM waves", 0, 1)], false);
+        assert_eq!(a.rows[0].wf_id, None);
+        assert_eq!(a.rows[0].wf_title, None);
+        a.rows[0].wf_id = Some("wf1".into());
+        a.rows[0].wf_title = Some("Waveguide".into());
+        assert_eq!(a.chip_text(), "Waveguide · Solving EM waves");
     }
 }

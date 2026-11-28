@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use nyx_engine::Engine;
-use nyx_script::kernel::{Kernel, Step};
+use nyx_script::kernel::{destructive_commands, Kernel, Step};
 use nyx_script::{Limits, Options};
 use serde_json::{json, Value};
 
@@ -274,4 +274,110 @@ fn network_commands_are_refused_in_script_mode() {
     )
     .unwrap();
     assert_eq!(res, json!([true, true]));
+}
+
+#[test]
+fn destructive_commands_detects_direct_and_dynamic_calls_and_ignores_comments_and_strings() {
+    let src = r#"
+# nyx.project_new(dim=2)
+msg = "nyx.project_open(path='a.nyx.json')"
+nyx.project_info()
+nyx.call("project_info")
+nyx.project_new(dim=2, title="first")
+nyx.call("project_load", path="b.nyx.json")
+def helper():
+    nyx.remove_feature(name="core")
+    nyx.project_new(dim=3)
+nyx.call("remove_material", name="Si")
+"#;
+    assert_eq!(
+        destructive_commands(src),
+        vec!["project_new", "project_load", "remove_feature", "remove_material"]
+    );
+    assert!(destructive_commands("def broken(:").is_empty());
+}
+
+#[test]
+fn mesh_export_open_and_sweep_table_yield_running_and_dry_run_convergence_returns_plan() {
+    let mut e = Engine::new();
+    let mut k = kernel(&e, Limits::default());
+    go(&mut k, &mut e, MODEL).unwrap();
+
+    // convergence_check(dry_run=True) returns the plan immediately without starting a job
+    let Step::Done(dry) = k
+        .run(&mut e, "dry.nys", "nyx.convergence_check(physics='ems', dry_run=True)", None, Some(Duration::ZERO), true)
+        .unwrap()
+    else {
+        panic!("dry_run convergence_check must return immediately");
+    };
+    assert_eq!(dry.calls, 1);
+    assert!(dry.value.is_object(), "{}", dry.value);
+    assert!(k.waiting().is_none());
+
+    // Make the mesh finer so mesh_build, export_results, open_results, and sweep_table outlast a short deadline
+    go(&mut k, &mut e, "nyx.set_mesh(h=4e-8, adapt_scale=0.4)").unwrap();
+
+    // mesh_build yields Step::Running then completes on wait
+    let first = k.run(&mut e, "mesh.nys", "nyx.mesh_build()", None, Some(Duration::ZERO), true).unwrap();
+    let Step::Running(p) = first else {
+        panic!("expected mesh_build to yield Step::Running on 0ms wait");
+    };
+    assert!(p.waiting.contains("mesh_build"), "{}", p.waiting);
+    assert!(k.waiting_job().is_some());
+    let Step::Done(done) = k.wait(&mut e, Some(Duration::from_secs(60))).unwrap() else {
+        panic!("expected mesh_build to finish");
+    };
+    assert_eq!(done.calls, 1);
+    assert!(done.value.is_object(), "{}", done.value);
+
+    // Solve once so export_results and open_results have a result to write and reload
+    go(&mut k, &mut e, "nyx.solve_run(physics='ems')").unwrap();
+
+    let first = k.run(&mut e, "exp.nys", "nyx.export_results(path='res.h5')", None, Some(Duration::ZERO), true).unwrap();
+    let Step::Running(p) = first else {
+        panic!("expected export_results to yield Step::Running on 0ms wait");
+    };
+    assert!(p.waiting.contains("export_results"), "{}", p.waiting);
+    assert!(k.waiting_job().is_some());
+    let Step::Done(done) = k.wait(&mut e, Some(Duration::from_secs(60))).unwrap() else {
+        panic!("expected export_results to finish");
+    };
+    assert_eq!(done.calls, 1);
+    assert!(done.value.get("path").is_some(), "{}", done.value);
+
+    let first = k.run(&mut e, "open.nys", "nyx.open_results(path='res.h5')", None, Some(Duration::ZERO), true).unwrap();
+    let Step::Running(p) = first else {
+        panic!("expected open_results to yield Step::Running on 0ms wait");
+    };
+    assert!(p.waiting.contains("open_results"), "{}", p.waiting);
+    assert!(k.waiting_job().is_some());
+    let Step::Done(done) = k.wait(&mut e, Some(Duration::from_secs(60))).unwrap() else {
+        panic!("expected open_results to finish");
+    };
+    assert_eq!(done.calls, 1);
+
+    // sweep_table with wait_s > 0 yields Step::Running with waiting_job() == None and finishes on wait
+    let sw = go(
+        &mut k,
+        &mut e,
+        "nyx.sweep_run(series={'cmd': 'set_param', 'args': {'name': 'w'}, 'field': 'value', 'values': [4.5e-7, 5.0e-7]})",
+    )
+    .unwrap();
+    let sweep_id = sw["sweep"].as_u64().unwrap();
+    let err = go(&mut k, &mut e, &format!("nyx.sweep_table(sweep={sweep_id}, wait_s=-1.0)")).unwrap_err();
+    assert!(err.contains("wait_s"), "{err}");
+
+    let first = k
+        .run(&mut e, "sw.nys", &format!("nyx.sweep_table(sweep={sweep_id}, wait_s=120.0)"), None, Some(Duration::from_millis(1)), true)
+        .unwrap();
+    let Step::Running(p) = first else {
+        panic!("expected sweep_table to yield Step::Running on 1ms wait");
+    };
+    assert!(p.waiting.contains("sweep_table"), "{}", p.waiting);
+    assert!(k.waiting_job().is_none(), "sweep_table has no single job id");
+    let Step::Done(done) = k.wait(&mut e, Some(Duration::from_secs(120))).unwrap() else {
+        panic!("expected sweep_table to complete");
+    };
+    assert_eq!(done.value["complete"], json!(true), "{}", done.value);
+    assert_eq!(done.calls, 1);
 }

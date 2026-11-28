@@ -165,7 +165,33 @@ impl Active {
             _ => return None,
         };
         let spec = self.point_spec(p.value);
-        let rec = RunRecord { sec: p.seconds, status, params: params_of(&spec), metrics: p.metrics.clone(), error: p.error.clone(), ..Default::default() };
+        let physics = self.base["active"]
+            .as_str()
+            .map(str::to_string)
+            .or_else(|| {
+                self.base["physics"]
+                    .as_array()
+                    .and_then(|arr| arr.first())
+                    .and_then(|s| s["physics"].as_str())
+                    .map(str::to_string)
+            });
+        let study = physics.as_deref().and_then(|code| {
+            self.base["physics"]
+                .as_array()
+                .and_then(|arr| arr.iter().find(|s| s["physics"].as_str() == Some(code)))
+                .and_then(|s| s["study"]["kind"].as_str())
+                .map(str::to_string)
+        });
+        let rec = RunRecord {
+            sec: p.seconds,
+            status,
+            params: params_of(&spec),
+            metrics: p.metrics.clone(),
+            error: p.error.clone(),
+            physics,
+            study,
+            ..Default::default()
+        };
         Some((rec, spec))
     }
 }
@@ -323,7 +349,7 @@ impl App {
                 }
             });
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("From");
             ui.add(egui::TextEdit::singleline(&mut f.from).desired_width(96.0));
             ui.label("to");
@@ -467,5 +493,33 @@ mod tests {
         let spec: Value = serde_json::from_str(&a.point_spec(4.5e-7)).unwrap();
         assert_eq!(spec["geometry"]["params"][0]["value"], json!(4.5e-7));
         assert_eq!(spec["geometry"]["params"][1]["value"], json!(2.2e-7));
+    }
+
+    #[test]
+    fn record_of_populates_physics_and_study_from_active_spec() {
+        let base = json!({
+            "active": "dfs",
+            "physics": [{ "physics": "dfs", "study": { "kind": "electrostatic" } }],
+            "geometry": { "params": [{ "name": "w", "value": 1e-6 }] }
+        });
+        let a = Active {
+            wf_id: "w".into(),
+            exp: "e1".into(),
+            id: 1,
+            param: "w".into(),
+            base,
+            points: vec![Pt {
+                value: 2e-6,
+                state: "done".into(),
+                stage: String::new(),
+                seconds: 0.4,
+                metrics: BTreeMap::new(),
+                error: None,
+                recorded: false,
+            }],
+        };
+        let (rec, _) = a.record_of(0).expect("finished point produces RunRecord");
+        assert_eq!(rec.physics.as_deref(), Some("dfs"));
+        assert_eq!(rec.study.as_deref(), Some("electrostatic"));
     }
 }

@@ -242,18 +242,20 @@ pub fn contour_eigs<T: FaerScalar>(
             }
             Ok((y, tf, t.elapsed().as_secs_f64()))
         };
-        let results: Vec<NodeSolve> = if workers == 1 {
-            vec![solve_node(&mut facs[0], chunk[0])]
+        let results: Vec<NodeSolve> = if workers > 1 && crate::par::threads() > 1 {
+            use rayon::prelude::*;
+            let _ = crate::par::threads();
+            facs[..chunk.len()]
+                .par_iter_mut()
+                .zip(chunk.par_iter().copied())
+                .map(|(f, j)| solve_node(f, j))
+                .collect()
         } else {
-            std::thread::scope(|sc| {
-                let solve_node = &solve_node;
-                let handles: Vec<_> = facs
-                    .iter_mut()
-                    .zip(chunk.iter().copied())
-                    .map(|(f, j)| sc.spawn(move || solve_node(f, j)))
-                    .collect();
-                handles.into_iter().map(|h| h.join().expect("worker thread")).collect()
-            })
+            facs[..chunk.len()]
+                .iter_mut()
+                .zip(chunk.iter().copied())
+                .map(|(f, j)| solve_node(f, j))
+                .collect()
         };
         let wall = t0.elapsed().as_secs_f64();
         // Fold in node order so that the result does not depend on the number of workers.

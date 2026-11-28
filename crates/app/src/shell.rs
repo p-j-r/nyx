@@ -88,6 +88,9 @@ pub struct OpenWf {
     pub draft_buf: String,
     pub focus: Option<String>,
     pub sweep: crate::sweepui::Form,
+    pub load_error: Option<String>,
+    pub nys: crate::sheets::ScriptTabState,
+    pub study_params_cache: HashMap<String, HashMap<(String, String), serde_json::Value>>,
 }
 
 impl OpenWf {
@@ -123,6 +126,9 @@ impl OpenWf {
             draft_buf: String::new(),
             focus: None,
             sweep: Default::default(),
+            load_error: None,
+            nys: Default::default(),
+            study_params_cache: HashMap::new(),
         }
     }
 
@@ -236,6 +242,10 @@ pub struct Shell {
     pub confirm_cancel: bool,
     /// scripts left out of the file being shared
     pub share_exclude: Vec<String>,
+    /// workflow id whose script drawer state currently lives in `App::nys`
+    pub nys_owner: Option<String>,
+    /// in-place run-results load target `(workflow id, experiment id, run id)`
+    pub opening_run: Option<(String, String, String)>,
 }
 
 impl Shell {
@@ -281,6 +291,8 @@ impl Shell {
             notice: None,
             confirm_cancel: false,
             share_exclude: vec![],
+            nys_owner: None,
+            opening_run: None,
         }
     }
 
@@ -501,12 +513,134 @@ impl App {
         Ok(p.to_json())
     }
 
+    /// Load error on the active workflow tab, if its experiment spec failed to load.
+    pub fn active_load_error(&self) -> Option<&str> {
+        let Page::Workflow(ref wid) = self.shell.page else { return None };
+        self.shell.open.get(wid).and_then(|w| w.load_error.as_deref())
+    }
+
+    /// Clears the live model, results, and editing buffers so a failed load never shows a stale workflow's geometry or results.
+    pub fn clear_live_model(&mut self) {
+        self.shell.loaded = None;
+        self.shell.live_run = None;
+        self.engine.set_project(nyx_engine::Project::new("", 2));
+        self.doc = crate::state::Doc::default();
+        self.results.clear();
+        self.current = None;
+        self.show_results = false;
+        self.geom_edit = self.engine.project().geometry.clone();
+        self.mesh_edit = self.engine.project().mesh.clone();
+        self.geom_ui = Default::default();
+        self.feedback.reset();
+        self.bc_labels.clear();
+        self.domain_names.clear();
+        self.rule_errors.clear();
+        self.geometry_dirty = false;
+        self.picking = None;
+        self.picked.clear();
+        self.suggestions.clear();
+        self.convergence = None;
+        self.study_params_cache.clear();
+    }
+
+    /// Saves and restores per-workflow `.nys` drawer state across tab/page transitions; hides the drawer outside workflows.
+    pub fn sync_nys_on_page_change(&mut self, next_wf: Option<&str>) {
+        let prev = self.shell.nys_owner.take();
+        if prev.as_deref() == next_wf {
+            if next_wf.is_none() && self.nys.open {
+                self.nys.open = false;
+            }
+            return;
+        }
+        if let Some(prev_id) = prev {
+            let snap = self.nys.tab_state();
+            if let Some(w) = self.shell.open.get_mut(&prev_id) {
+                w.nys = snap;
+            }
+        }
+        if let Some(next_id) = next_wf {
+            let restored = self.shell.open.get(next_id).map(|w| w.nys.clone()).unwrap_or_default();
+            self.nys.apply_tab_state(restored);
+            self.shell.nys_owner = Some(next_id.to_string());
+        } else {
+            self.nys.apply_tab_state(Default::default());
+            self.shell.nys_owner = None;
+        }
+    }
+
+    pub fn inspector_width_saved(&self) -> Option<f32> {
+        self.shell.ws.as_ref().and_then(|ws| ws.settings.inspector_width)
+    }
+
+    pub fn save_inspector_width(&mut self, width: Option<f32>) {
+        if let Some(ws) = &mut self.shell.ws {
+            if ws.settings.inspector_width != width {
+                ws.settings.inspector_width = width;
+                let _ = ws.save_settings();
+            }
+        }
+    }
+
+    /// Loads stored fields (`results.h5`) for run `rid` of workflow `wid`/`eid` into the open workflow tab.
+    pub fn load_run_results(&mut self, wid: &str, eid: &str, rid: &str) {
+        if self.refuse_while_busy() {
+            return;
+        }
+        let Some(w) = self.shell.open.get(wid) else { return };
+        let Some(d) = &w.dir else { return };
+        let exp_dir = d.root.join(eid);
+        let run_dir = d.run_dir(eid, rid);
+        let mut h5_path = run_dir.join("results.h5");
+        if let Some(r) = w.runs.iter().find(|r| r.id == rid) {
+            if let Some(art) = r.artifacts.iter().find(|a| a.kind == "result" || a.path.ends_with(".h5")) {
+                let p_run = run_dir.join(&art.path);
+                let p_exp = exp_dir.join(&art.path);
+                if p_exp.exists() {
+                    h5_path = p_exp;
+                } else if p_run.exists() {
+                    h5_path = p_run;
+                }
+            }
+        }
+        if !h5_path.exists() {
+            self.status = format!("Run {rid} has recorded scalars only — no results.h5 was saved; press Compute to generate fields.");
+            return;
+        }
+        match self.engine.start_open_results(h5_path.to_str().unwrap_or_default()) {
+            Ok(job) => {
+                self.shell.opening_run = Some((wid.to_string(), eid.to_string(), rid.to_string()));
+                self.started(job, crate::app::JobKind::Open, format!("Loading {rid}"), true);
+                self.status = format!("Loading stored fields for run {rid}");
+            }
+            Err(e) => self.set_error(e.to_string()),
+        }
+    }
+
+    fn physics_and_study_of(spec_json: &str) -> (Option<String>, Option<String>) {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(spec_json) else {
+            return (None, None);
+        };
+        let active = v.get("active").and_then(|a| a.as_str());
+        let arr = v.get("physics").and_then(|p| p.as_array());
+        let spec = arr.and_then(|list| {
+            active
+                .and_then(|id| list.iter().find(|s| s.get("physics").and_then(|x| x.as_str()) == Some(id)))
+                .or_else(|| list.first())
+        });
+        let Some(s) = spec else { return (active.map(str::to_string), None) };
+        let phys = s.get("physics").and_then(|x| x.as_str()).map(str::to_string);
+        let study = s.get("study").and_then(|st| st.get("kind")).and_then(|x| x.as_str()).map(str::to_string);
+        (phys, study)
+    }
+
     /// The engine has a new project (opened, or made): the window takes over its geometry and settings and meshes it.
     fn adopt_project(&mut self) {
         self.doc = crate::state::Doc::default();
         self.results.clear();
         self.current = None;
         self.show_results = false;
+        self.convergence = None;
+        self.study_params_cache.clear();
         self.geom_ui = Default::default();
         self.adopt();
         self.project_path = None;
@@ -517,9 +651,16 @@ impl App {
     /// Stores the live project in its workflow when it changed (called about once a second, and before anything that replaces it).
     pub fn flush(&mut self) {
         let Some((wid, eid)) = self.shell.loaded.clone() else { return };
+        if self.shell.open.get(&wid).is_some_and(|w| w.load_error.is_some()) {
+            return;
+        }
         let Ok(spec) = self.spec_json() else { return };
         let h = spec_key(&spec);
+        let cache_snap = self.study_params_cache.clone();
         let Some(w) = self.shell.open.get_mut(&wid) else { return };
+        if !cache_snap.is_empty() || w.study_params_cache.contains_key(&eid) {
+            w.study_params_cache.insert(eid.clone(), cache_snap);
+        }
         if w.dir.is_none() {
             w.draft_spec = spec.clone();
         }
@@ -594,13 +735,24 @@ impl App {
                 Ok(_) => {
                     self.adopt_project();
                     let h = spec_key(&spec);
+                    let mut restored_cache = HashMap::new();
                     if let Some(w) = self.shell.open.get_mut(wid) {
                         w.last_hash = h;
+                        w.load_error = None;
+                        restored_cache = w.study_params_cache.get(eid).cloned().unwrap_or_default();
                     }
+                    self.study_params_cache = restored_cache;
                     self.shell.loaded = Some((wid.to_string(), eid.to_string()));
                     self.status = "Draft workflow (nothing is saved until you change something).".into();
                 }
-                Err(e) => self.set_error(format!("Draft {wid}: {e}")),
+                Err(e) => {
+                    let msg = format!("Draft {wid}: {e}");
+                    self.clear_live_model();
+                    if let Some(w) = self.shell.open.get_mut(wid) {
+                        w.load_error = Some(msg.clone());
+                    }
+                    self.set_error(msg);
+                }
             }
             return;
         };
@@ -609,14 +761,25 @@ impl App {
             Ok(_) => {
                 self.adopt_project();
                 let h = self.spec_json().map(|x| spec_key(&x)).unwrap_or_default();
+                let mut restored_cache = HashMap::new();
                 if let Some(w) = self.shell.open.get_mut(wid) {
                     w.last_hash = h;
+                    w.load_error = None;
                     w.notes = w.dir.as_ref().map(|d| d.notes()).unwrap_or_default();
+                    restored_cache = w.study_params_cache.get(eid).cloned().unwrap_or_default();
                 }
+                self.study_params_cache = restored_cache;
                 self.shell.loaded = Some((wid.to_string(), eid.to_string()));
                 self.status = format!("Opened {}", path.display());
             }
-            Err(e) => self.set_error(format!("{}: {e}", path.display())),
+            Err(e) => {
+                let msg = format!("{}: {e}", path.display());
+                self.clear_live_model();
+                if let Some(w) = self.shell.open.get_mut(wid) {
+                    w.load_error = Some(msg.clone());
+                }
+                self.set_error(msg);
+            }
         }
     }
 
@@ -655,6 +818,7 @@ impl App {
     pub fn show_workflow(&mut self, id: &str) {
         self.flush();
         self.shell.page = Page::Workflow(id.to_string());
+        self.sync_nys_on_page_change(Some(id));
         let eid = self.shell.open.get(id).map(|w| w.exp.clone()).unwrap_or_default();
         if self.shell.loaded.as_ref() != Some(&(id.to_string(), eid.clone())) {
             self.load_experiment(id, &eid);
@@ -685,12 +849,20 @@ impl App {
         match start {
             Start::Example(path) => {
                 if self.cmd("project_open", serde_json::json!({ "path": path.to_str().unwrap_or_default() })).is_none() {
+                    self.shell.open.remove(&id);
+                    self.shell.tabs.retain(|t| t != &id);
                     return;
                 }
             }
-            Start::Results(_) => return,
+            Start::Results(_) => {
+                self.shell.open.remove(&id);
+                self.shell.tabs.retain(|t| t != &id);
+                return;
+            }
             Start::Blank { physics, three_d } => {
                 if let Err(e) = crate::examples::blank(&mut self.engine, &physics, three_d) {
+                    self.shell.open.remove(&id);
+                    self.shell.tabs.retain(|t| t != &id);
                     self.set_error(e);
                     return;
                 }
@@ -705,12 +877,38 @@ impl App {
     /// The results file the window was opening on a job is in: its project is the engine's, so the draft workflow is made around it and the
     /// stored results are put on show.
     pub(crate) fn finish_open(&mut self, summary: &serde_json::Value) {
+        if let Some((wid, eid, rid)) = self.shell.opening_run.take() {
+            self.adopt();
+            self.project_path = None;
+            self.convergence = None;
+            self.study_params_cache.clear();
+            self.take_solved(summary);
+            let phys = self.current.and_then(|i| self.results.get(i).and_then(|r| r.physics.clone())).unwrap_or_default();
+            let next_hash = self.spec_json().map(|x| spec_key(&x)).ok();
+            if let Some(w) = self.shell.open.get_mut(&wid) {
+                w.sub = Sub::Main;
+                w.tab = crate::state::Tab::Results;
+                w.load_error = None;
+                if let Some(h) = next_hash {
+                    w.last_hash = h;
+                }
+            }
+            self.shell.loaded = Some((wid.clone(), eid.clone()));
+            self.shell.live_run = Some(LiveRun { wf_id: wid.clone(), exp: eid, run: rid.clone(), physics: phys });
+            self.shell.page = Page::Workflow(wid.clone());
+            self.sync_nys_on_page_change(Some(&wid));
+            self.shell.sheet = Sheet::None;
+            self.status = format!("Loaded stored fields for run {rid}");
+            return;
+        }
         let title = self.opening.take().unwrap_or_else(|| "Results".into());
         let id = nyx_engine::facade::store::util::short_id();
         let mut w = OpenWf::new(id.clone());
         w.draft_title = title.trim().to_string();
         self.shell.open.insert(id.clone(), w);
         self.shell.tabs.push(id.clone());
+        self.convergence = None;
+        self.study_params_cache.clear();
         self.adopt();
         self.project_path = None;
         self.take_solved(summary);
@@ -727,7 +925,8 @@ impl App {
             w.last_hash = spec_key(&spec);
         }
         self.shell.loaded = Some((id.clone(), "e1".into()));
-        self.shell.page = Page::Workflow(id);
+        self.shell.page = Page::Workflow(id.clone());
+        self.sync_nys_on_page_change(Some(&id));
         self.shell.sheet = Sheet::None;
         self.status = if shown { format!("Opened {title}: its project, mesh and results. Nothing is saved until you change something.") } else { "New workflow. Nothing is saved until you change something.".into() };
     }
@@ -740,6 +939,9 @@ impl App {
             self.flush();
             self.shell.loaded = None;
         }
+        if self.shell.nys_owner.as_deref() == Some(id) {
+            self.sync_nys_on_page_change(None);
+        }
         self.shell.tabs.retain(|t| t != id);
         if self.shell.run.as_ref().is_none_or(|r| r.wf_id != id) {
             self.shell.open.remove(id);
@@ -751,6 +953,7 @@ impl App {
             } else {
                 self.shell.page = Page::Dashboard;
                 self.shell.loaded = None;
+                self.sync_nys_on_page_change(None);
             }
         }
         self.shell.closed.push(id.to_string());
@@ -766,6 +969,10 @@ impl App {
             self.compute();
             return;
         }
+        if self.active_load_error().is_some() {
+            self.set_error("This workflow failed to load; fix or restore it before computing.");
+            return;
+        }
         let Page::Workflow(wid) = self.shell.page.clone() else {
             self.status = "Open a workflow to compute.".into();
             return;
@@ -776,6 +983,9 @@ impl App {
         }
         if self.shell.loaded.as_ref().map(|l| &l.0) != Some(&wid) {
             self.show_workflow(&wid);
+            if self.active_load_error().is_some() {
+                return;
+            }
         }
         let Some((_, eid)) = self.shell.loaded.clone() else { return };
         let Ok(spec) = self.spec_json() else { return };
@@ -800,8 +1010,17 @@ impl App {
     /// A solve finished well: writes its run record (the context `rc` was taken when the solve was taken) and keeps the log with it. Returns the run.
     pub fn record_ok(&mut self, rc: RunCtx, res: &nyx_engine::facade::physics::SolveResult) -> Option<LiveRun> {
         let (wf_id, exp) = (rc.wf_id.clone(), rc.exp.clone());
-        let rec = RunRecord { sec: res.seconds, status: RunStatus::Ok, params: rc.params.clone(), metrics: crate::spans::span("metrics_of", || nyx_engine::store_link::metrics_of(res)), ..Default::default() };
-        self.write_run(rc, rec, Some(res.log.join("\n"))).map(|run| LiveRun { wf_id, exp, run, physics: res.physics.clone() })
+        let (_, study) = Self::physics_and_study_of(&rc.spec_json);
+        let rec = RunRecord {
+            sec: res.seconds,
+            status: RunStatus::Ok,
+            params: rc.params.clone(),
+            metrics: crate::spans::span("metrics_of", || nyx_engine::store_link::metrics_of(res)),
+            physics: Some(res.physics.clone()),
+            study,
+            ..Default::default()
+        };
+        self.write_run(rc, rec, Some(res.log.join("\n")), true).map(|run| LiveRun { wf_id, exp, run, physics: res.physics.clone() })
     }
 
     /// A convergence check of the result on show has finished: when the engine says the result now rests on a check, the verdict goes into the
@@ -842,30 +1061,63 @@ impl App {
     }
 
     /// A solve failed or was cancelled.
-    pub fn record_end(&mut self, status: RunStatus, error: Option<String>) {
+    pub fn record_end(&mut self, status: RunStatus, error: Option<String>, job_log: &[String]) {
         let Some(rc) = self.shell.run.take() else { return };
-        let rec = RunRecord { sec: rc.started.elapsed().as_secs_f64(), status, params: rc.params.clone(), error, ..Default::default() };
-        self.write_run(rc, rec, None);
+        let (physics, study) = Self::physics_and_study_of(&rc.spec_json);
+        let rec = RunRecord {
+            sec: rc.started.elapsed().as_secs_f64(),
+            status,
+            params: rc.params.clone(),
+            error,
+            physics,
+            study,
+            ..Default::default()
+        };
+        let log = (!job_log.is_empty()).then(|| job_log.join("\n"));
+        self.write_run(rc, rec, log, false);
     }
 
-    fn write_run(&mut self, rc: RunCtx, mut rec: RunRecord, log: Option<String>) -> Option<String> {
+    fn write_run(&mut self, rc: RunCtx, mut rec: RunRecord, log: Option<String>, export_h5: bool) -> Option<String> {
         let w = self.shell.open.get_mut(&rc.wf_id)?;
-        if log.is_some() {
-            rec.artifacts.push(nyx_engine::facade::store::runs::Artifact { kind: "log".into(), path: "log.txt".into(), bytes: 0 });
+        let rid = {
+            let d = w.dir.as_ref()?;
+            let (existing, _) = d.runs(&rc.exp);
+            if rec.id.is_empty() {
+                nyx_engine::facade::store::runs::next_id(&existing)
+            } else {
+                rec.id.clone()
+            }
+        };
+        rec.id = rid.clone();
+        if let Some(ref text) = log {
+            rec.artifacts.push(nyx_engine::facade::store::runs::Artifact {
+                kind: "log".into(),
+                path: format!("runs/{rid}/log.txt"),
+                bytes: text.len() as u64,
+            });
+        }
+        if export_h5 {
             #[cfg(feature = "hdf5")]
-            rec.artifacts.push(nyx_engine::facade::store::runs::Artifact { kind: "result".into(), path: "results.h5".into(), bytes: 0 });
+            rec.artifacts.push(nyx_engine::facade::store::runs::Artifact {
+                kind: "result".into(),
+                path: format!("runs/{rid}/results.h5"),
+                bytes: 0,
+            });
         }
         let res = crate::spans::span("record_run", || w.dir.as_mut().map(|d| d.record_run(&rc.exp, rec, &rc.spec_json)))?;
         match res {
             Ok(r) => {
                 let d = w.dir.as_mut()?;
+                let dir = d.run_dir(&rc.exp, &r.id);
                 if let Some(text) = log {
-                    let dir = d.run_dir(&rc.exp, &r.id);
                     let _ = std::fs::create_dir_all(&dir);
                     let _ = std::fs::write(dir.join("log.txt"), text);
+                }
+                if export_h5 {
                     // written on an engine job, from a snapshot of what the engine holds now: the window does not wait for the file
                     #[cfg(feature = "hdf5")]
                     {
+                        let _ = std::fs::create_dir_all(&dir);
                         let target = dir.join("results.h5").to_string_lossy().into_owned();
                         match crate::spans::span("start_export", || self.engine.start_export_results(&target, false)) {
                             Ok(job) => {
@@ -907,6 +1159,18 @@ impl App {
             }
         }
         self.shell_shortcuts(&ctx);
+        match self.shell.page.clone() {
+            Page::Workflow(ref id) => {
+                if self.shell.nys_owner.as_deref() != Some(id.as_str()) {
+                    self.sync_nys_on_page_change(Some(id));
+                }
+            }
+            _ => {
+                if self.shell.nys_owner.is_some() || self.nys.open {
+                    self.sync_nys_on_page_change(None);
+                }
+            }
+        }
         if self.shell.logo.is_none() {
             self.shell.logo = load_logo(&ctx);
         }
@@ -914,8 +1178,22 @@ impl App {
             self.refresh_entries();
         }
         egui::Panel::top("tabbar").frame(egui::Frame::new().fill(theme::card(&ctx)).inner_margin(egui::Margin::symmetric(14, 8)).stroke(egui::Stroke::new(1.0, theme::line(&ctx)))).show(ui, |ui| self.top_bar(ui));
-        // the script is a dock on the right, beside the page, not a sheet over it (ADR 124)
-        if self.nys.open {
+        if let Some(err) = self.error.clone() {
+            egui::Panel::top("shell_error")
+                .frame(egui::Frame::new().fill(theme::card(&ctx)).inner_margin(egui::Margin::symmetric(14, 6)).stroke(egui::Stroke::new(1.0, theme::danger(&ctx))))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(err).color(theme::danger(&ctx)).strong());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Dismiss").clicked() {
+                                self.error = None;
+                            }
+                        });
+                    });
+                });
+        }
+        // the script is a dock on the right, beside the workflow page, not a sheet over it (ADR 124)
+        if self.nys.open && matches!(self.shell.page, Page::Workflow(_)) {
             self.script_dock(ui);
         }
         match self.shell.page.clone() {
@@ -924,6 +1202,7 @@ impl App {
             Page::Settings => self.settings_ui(ui),
         }
         self.sheets_ui(&ctx);
+        self.nys_confirm_dialog(&ctx);
         self.cancel_dialog(&ctx);
         if let Some(n) = self.shell.notice.clone() {
             egui::Area::new(egui::Id::unique("notice")).order(egui::Order::Tooltip).anchor(egui::Align2::CENTER_BOTTOM, [0.0, -24.0]).show(&ctx, |ui| {
@@ -995,6 +1274,7 @@ impl App {
                 p => {
                     self.flush();
                     self.shell.page = p;
+                    self.sync_nys_on_page_change(None);
                 }
             }
         }
@@ -1057,7 +1337,15 @@ impl App {
                 let on = self.shell.page == Page::Workflow(id.clone());
                 let title = &titles[ids.iter().position(|i| i == id).unwrap_or(0)];
                 let running = running_wf.as_deref() == Some(id.as_str());
-                let state = if running { crate::kit::State::Running } else if w.dir.is_none() { crate::kit::State::Idle } else { crate::kit::State::Done };
+                let state = if running {
+                    crate::kit::State::Running
+                } else if w.load_error.is_some() {
+                    crate::kit::State::Failed
+                } else if w.dir.is_none() {
+                    crate::kit::State::Idle
+                } else {
+                    crate::kit::State::Done
+                };
                 let hit = crate::kit::tab(ui, ("tab", id), title, on, Some(state), true);
                 hit.select.clone().on_hover_text(format!("{} · {}", w.title(), state.word()));
                 if hit.select.clicked() {
@@ -1097,6 +1385,7 @@ impl App {
             if go_dash {
                 self.flush();
                 self.shell.page = Page::Dashboard;
+                self.sync_nys_on_page_change(None);
                 self.refresh_entries();
             }
             if let Some(id) = show {
@@ -1110,6 +1399,7 @@ impl App {
                 if ui.add(egui::Button::new("Settings").min_size(Vec2::new(0.0, 32.0))).clicked() {
                     self.flush();
                     self.shell.page = Page::Settings;
+                    self.sync_nys_on_page_change(None);
                 }
                 let search = ui.add(egui::Button::new(RichText::new(search_label).color(theme::muted(&ctx))).min_size(Vec2::new(search_w, 32.0)));
                 if search.clicked() {
@@ -1238,9 +1528,15 @@ impl App {
             return;
         }
         let (mut stop, mut keep) = (false, false);
+        let child_workers = self.child_workers;
         let esc_closed = crate::kit::modal(ctx, "cancel", 460.0, |ui| {
             ui.label(RichText::new("Stop this run?").strong().size(18.0));
-            ui.label(crate::kit::muted(ui, "The solver stops at its next safe point; a factorisation in progress has to finish first. Earlier results stay as they are, and the run is recorded as cancelled."));
+            let msg = if child_workers {
+                "The solver process stops immediately. Earlier results stay as they are, and the run is recorded as cancelled."
+            } else {
+                "The solver stops at its next safe point; a factorisation in progress has to finish first. Earlier results stay as they are, and the run is recorded as cancelled."
+            };
+            ui.label(crate::kit::muted(ui, msg));
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 if crate::kit::danger(ui, "Stop the run").clicked() {

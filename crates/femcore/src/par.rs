@@ -70,30 +70,22 @@ pub fn fold_chunks_mut<T: Send, F>(data: &mut [T], chunk: usize, nthreads: usize
 where
     F: Fn(usize, &mut [T]) -> f64 + Sync,
 {
+    let chunk = chunk.max(1);
     let n = data.len();
-    let nchunks = n.div_ceil(chunk.max(1));
+    let nchunks = n.div_ceil(chunk);
     let mut partial = vec![0.0f64; nchunks];
-    if nthreads <= 1 || nchunks < 2 {
+    if nthreads > 1 && nchunks >= 2 && threads() > 1 {
+        use rayon::prelude::*;
+        let _ = threads();
+        let f = &f;
+        data.par_chunks_mut(chunk)
+            .zip(partial.par_iter_mut())
+            .enumerate()
+            .for_each(|(ci, (d, p))| *p = f(ci * chunk, d));
+    } else {
         for (ci, (d, p)) in data.chunks_mut(chunk).zip(partial.iter_mut()).enumerate() {
             *p = f(ci * chunk, d);
         }
-    } else {
-        let nt = nthreads.min(nchunks);
-        // static round-robin assignment of (chunk index, chunk, partial slot) triples
-        let mut work: Vec<Vec<(usize, &mut [T], &mut f64)>> = (0..nt).map(|_| Vec::new()).collect();
-        for (ci, (d, p)) in data.chunks_mut(chunk).zip(partial.iter_mut()).enumerate() {
-            work[ci % nt].push((ci, d, p));
-        }
-        std::thread::scope(|s| {
-            let f = &f;
-            for w in work {
-                s.spawn(move || {
-                    for (ci, d, p) in w {
-                        *p = f(ci * chunk, d);
-                    }
-                });
-            }
-        });
     }
     partial.iter().sum()
 }
@@ -103,14 +95,28 @@ pub fn sum_range<F>(n: usize, chunk: usize, nthreads: usize, f: F) -> f64
 where
     F: Fn(usize) -> f64 + Sync,
 {
-    let mut idx = vec![(); n];
-    fold_chunks_mut(&mut idx, chunk, nthreads, |start, c| {
+    let chunk = chunk.max(1);
+    if n == 0 {
+        return 0.0;
+    }
+    let nchunks = n.div_ceil(chunk);
+    let eval_chunk = |ci: usize| {
+        let start = ci * chunk;
+        let end = (start + chunk).min(n);
         let mut s = 0.0;
-        for k in 0..c.len() {
-            s += f(start + k);
+        for i in start..end {
+            s += f(i);
         }
         s
-    })
+    };
+    let partial: Vec<f64> = if nthreads > 1 && nchunks >= 2 && threads() > 1 {
+        use rayon::prelude::*;
+        let _ = threads();
+        (0..nchunks).into_par_iter().map(eval_chunk).collect()
+    } else {
+        (0..nchunks).map(eval_chunk).collect()
+    };
+    partial.iter().sum()
 }
 
 pub use crate::linalg::par::{chunk_map, for_chunks_mut, for_each_mut, worth_parallel};

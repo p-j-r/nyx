@@ -265,3 +265,28 @@ fn breakdown_in_invariant_subspace_continues() {
     }
     assert!(res.breakdowns > 0);
 }
+
+#[test]
+fn krylov_schur_cancels_at_restart_boundary_and_logs_progress() {
+    use femcore::linalg::eps::EpsError;
+    use femcore::progress::{self, Progress};
+
+    let n = 120;
+    let a = laplacian_1d(n);
+    let p = Progress::new();
+    let _g = progress::install(&p);
+    let opts = EpsOptions { which: Which::SmallestReal, tol: 1e-10, block_size: 2, ..EpsOptions::hermitian(2) };
+    let res = krylov_schur(&a, None, None, &opts).unwrap();
+    assert_eq!(res.reason, EpsReason::Converged);
+    assert!(res.ncv >= 2 + 3 * 2);
+    let log = p.log();
+    assert!(
+        log.iter().any(|l| l.contains("Krylov-Schur restart 1:") && l.contains("matvecs")),
+        "expected progress note in log, got {log:?}"
+    );
+
+    // Pre-cancelled progress stops cleanly at the restart boundary with EpsError::Cancelled.
+    p.cancel();
+    let err = krylov_schur(&a, None, None, &opts).unwrap_err();
+    assert_eq!(err, EpsError::Cancelled);
+}

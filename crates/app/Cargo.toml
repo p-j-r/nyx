@@ -25,6 +25,7 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 femcore = { path = "../femcore" }
 
 [features]
+default = ["hdf5"]
 # the results of every run in HDF5 files (pure-Rust hdf5-pure + zlib-rs; requires no external HDF5_DIR or DLL)
 hdf5 = ["nyx-engine/hdf5"]
 

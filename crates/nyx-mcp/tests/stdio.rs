@@ -440,6 +440,35 @@ fn script_wait_can_abandon_a_waiting_script() {
     assert_eq!(h.script("kept")["value"], 7);
 }
 
+#[test]
+fn ping_and_tools_list_respond_promptly_while_script_waits_on_sweep_table_and_cancel_works() {
+    worker_present();
+    let mut h = Host::start();
+    h.init("2025-06-18");
+    let src = format!(
+        "{MODEL}{HEAVY}sw = nyx.sweep_run(series={{'cmd': 'set_param', 'args': {{'name': 'w'}}, 'field': 'value', 'values': [4.5e-7, 5.0e-7]}})\nnyx.sweep_table(sweep=sw['sweep'], wait_s=60.0)"
+    );
+    let wait_req = h.send_request("tools/call", json!({ "name": "script_run", "arguments": { "source": src, "allow_destructive": true, "wait_s": 60 } }));
+    std::thread::sleep(std::time::Duration::from_millis(500));
+
+    let ping = h.send_request("ping", json!({}));
+    let r = h.read();
+    assert_eq!(r["id"], json!(ping), "ping must be answered while sweep_table waits: {r}");
+    assert_eq!(r["result"], json!({}));
+
+    let list = h.send_request("tools/list", json!({}));
+    let r = h.read();
+    assert_eq!(r["id"], json!(list), "tools/list must be answered while sweep_table waits: {r}");
+    assert!(r["result"]["tools"].is_array(), "{r}");
+
+    h.send(json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": wait_req, "reason": "test" } }));
+    let cancel = h.send_request("tools/call", json!({ "name": "script_wait", "arguments": { "cancel": true } }));
+    let r = h.read();
+    assert_eq!(r["id"], json!(cancel), "cancelled request must not send a reply: {r}");
+    assert_eq!(ok(&r)["status"], "cancelled");
+    assert_eq!(h.script("1 + 1")["value"], 2);
+}
+
 // ------------------------------------------------------------------------------------------------------------------------ the gate of S7
 
 /// A server whose scripts may name files under `root` (the repository, for the example projects).

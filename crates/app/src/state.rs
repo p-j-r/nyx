@@ -60,6 +60,14 @@ impl Doc {
         self.source = source.into();
         self.mesh_error = None;
     }
+
+    /// Clears any stale mesh and records a mesh error message.
+    pub fn set_mesh_error(&mut self, err: impl Into<String>) {
+        self.model = None;
+        self.mesh = None;
+        self.view = None;
+        self.mesh_error = Some(err.into());
+    }
 }
 
 /// A field in the flat form the window reads: scalars keep their name, a vector `E` is `|E|`, `Ex`, `Ez`.
