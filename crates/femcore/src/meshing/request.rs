@@ -455,17 +455,19 @@ pub(crate) fn summarise_native_mesh(
                     || plan.opts.singular_edges.as_deref() == Some("quarter_point");
                 let curved_cells: Vec<usize> =
                     (0..cm.n_cells()).filter(|&c| md.cell_is_curved(c)).collect();
-                let mut tmp_tet_mesh: Option<crate::mesh::SimplexMesh> = None;
+                let mut tmp_tet_mesh: Option<(crate::mesh::SimplexMesh, Vec<Option<usize>>)> = None;
                 let min_sj = curved_cells
                     .iter()
                     .map(|&c| {
                         if cm.types[c] == CellType::Tet && (want_qp || md.cell_is_qp(c)) {
-                            let sm = tmp_tet_mesh.get_or_insert_with(|| {
+                            let (sm, tet_idx_of) = tmp_tet_mesh.get_or_insert_with(|| {
                                 let pts: Vec<f64> = cm.points.iter().flatten().copied().collect();
                                 let mut tet_cells = Vec::new();
                                 let mut tet_labels = Vec::new();
-                                for ci in 0..cm.n_cells() {
+                                let mut tet_idx_of = vec![None; cm.n_cells()];
+                                for (ci, slot) in tet_idx_of.iter_mut().enumerate() {
                                     if cm.types[ci] == CellType::Tet {
+                                        *slot = Some(tet_labels.len());
                                         tet_cells.extend_from_slice(cm.cell(ci));
                                         tet_labels.push(cm.label[ci]);
                                     }
@@ -482,10 +484,14 @@ pub(crate) fn summarise_native_mesh(
                                 if !cm.qp_edges.is_empty() {
                                     s.set_qp_edges(&cm.qp_edges);
                                 }
-                                s
+                                (s, tet_idx_of)
                             });
-                            if c < sm.n_cells() && (sm.cell_is_qp(c) || !sm.has_qp()) {
-                                crate::meshing::curve3::scaled_jacobian_min_interior_q8(sm, c)
+                            if let Some(ti) = tet_idx_of[c] {
+                                if sm.cell_is_qp(ti) || !sm.has_qp() {
+                                    crate::meshing::curve3::scaled_jacobian_min_interior_q8(sm, ti)
+                                } else {
+                                    mixed_cell_scaled_jacobian_min(cm, &md, c)
+                                }
                             } else {
                                 mixed_cell_scaled_jacobian_min(cm, &md, c)
                             }
@@ -738,4 +744,53 @@ pub fn report_schema() -> Value {
             "warnings": { "type": "array", "items": { "type": "string" }, "description": "requests the mesher could not honour; absent when none" }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mesh::cells::{CellMesh, CellType};
+
+    #[test]
+    fn curved_summary_maps_tet_index_when_prisms_precede_tets() {
+        // Cell 0 is a prism before Cell 1 (a curved QP tet): previously indexed `sm` by mixed cell index `c = 1` OOB.
+        let cm = CellMesh::<3> {
+            points: vec![
+                [0.0, 0.0, -1.0],
+                [1.0, 0.0, -1.0],
+                [0.0, 1.0, -1.0],
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+            ],
+            types: vec![CellType::Prism, CellType::Tet],
+            offsets: vec![0, 6, 10],
+            conn: vec![0, 1, 2, 3, 4, 5, 3, 4, 5, 6],
+            label: vec![1, 1],
+            facet_offsets: vec![0],
+            facet_conn: Vec::new(),
+            facet_label: Vec::new(),
+            edge_nodes: vec![([3, 6], [0.02, 0.02, 0.25])],
+            quad_face_nodes: Vec::new(),
+            qp_edges: vec![[3, 6]],
+        };
+        let mut m = geom::model::Model::new_3d();
+        let b = m.box_("dom", (-1.0, -1.0, -1.0), (1.0, 1.0, 1.0));
+        m.overlay(&[("dom", b)]);
+        let g = crate::meshing::mesh_model(&m.list, &MeshPlan::simple(2.0)).unwrap();
+        let rep = summarise_native_mesh(
+            &Mesh::D3(cm),
+            &g.labels,
+            &g.eval,
+            &MeshPlan::simple(1.0),
+            None,
+            None,
+            &[],
+            &[],
+        );
+        let curved = rep.curved.expect("CurvedSummary present on QP tet");
+        assert_eq!(curved.cells, 1);
+        assert!(curved.min_scaled_jacobian > 0.0 && curved.min_scaled_jacobian <= 1.0);
+    }
 }

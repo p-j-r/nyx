@@ -577,9 +577,9 @@ impl Problem {
         Ok(())
     }
 
-    /// The rules of the axisymmetric study that do not need the mesh (ADR 68): no boundary load, no Floquet pair, no low-reflecting boundary
-    /// (its damping matrix has no `r` weight, rough spot D1), only zero constraints, and a layer cannot absorb towards the axis. A problem of
-    /// another study passes. The mesh rule (the half plane lies in `x >= 0`) is checked by `cross_section::solve_axisymmetric`.
+    /// The rules of the axisymmetric study that do not need the mesh (ADR 68): no boundary load, no Floquet pair,
+    /// only zero constraints, and a layer cannot absorb towards the axis. A problem of another study passes. The mesh
+    /// rule (the half plane lies in `x >= 0`) is checked by `cross_section::solve_axisymmetric`.
     pub fn check_axisymmetric(&self) -> Result<(), Error> {
         self.check_study_open_domains()?;
         let Study::AxisymmetricEigenfrequency { azimuthal_order, .. } = self.study else {
@@ -593,11 +593,6 @@ impl Problem {
         for bc in &self.bcs {
             match &bc.kind {
                 BcKind::Load(_) => return Err(Error::invalid("a boundary load belongs to the static study")),
-                BcKind::LowReflecting => {
-                    return Err(Error::Unsupported(
-                        "a low-reflecting boundary is not available in the axisymmetric study yet (its damping matrix has no r weight, rough spot D1): use a perfectly matched layer".into(),
-                    ))
-                }
                 BcKind::Fixed { fixed, values } => {
                     if (0..3).any(|k| fixed[k] && values[k] != 0.0) {
                         return Err(Error::invalid(
@@ -612,7 +607,8 @@ impl Problem {
                         "floating equipotential electrodes are only defined for axisymmetric azimuthal order m = 0",
                     ));
                 }
-                BcKind::Ground
+                BcKind::LowReflecting
+                | BcKind::Ground
                 | BcKind::Potential(_)
                 | BcKind::SurfaceCharge(_)
                 | BcKind::FloatingPotential { .. }

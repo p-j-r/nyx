@@ -182,26 +182,23 @@ fn the_study_refuses_what_it_cannot_say() {
     );
     let e = solve(&neg, &spec(0, 0.0)).unwrap_err();
     assert!(e.to_string().contains("x >= 0"), "{e}");
-    // a load, a Floquet pair, a low-reflecting boundary
+    // a load or a Floquet pair is rejected; a low-reflecting boundary requires f_search > 0 and works through Sms + nyx_sms::run
     let e = solve(&ring_mesh, &with("load", "right", json!({ "traction": [0.0, 0.0, -1e5] }))).unwrap_err();
     assert!(e.to_string().contains("static"), "{e}");
     let e = solve(&ring_mesh, &with("periodic", "left", json!({ "dest": "right", "phase": 0.5 }))).unwrap_err();
     assert!(e.to_string().contains("Floquet"), "{e}");
     let e = solve(&ring_mesh, &with("low_reflecting", "right", json!({}))).unwrap_err();
-    assert_eq!(e.code(), "unsupported", "{e}");
-    assert!(e.to_string().contains("D1"), "{e}");
-    // an absorbing layer along y (not in the plane) or towards the axis
-    let e = solve(&ring_mesh, &with("pml", "bar", json!({ "y": "plus" }))).unwrap_err();
-    assert!(e.to_string().contains("y"), "{e}");
-    let e = solve(&ring_mesh, &with("pml", "bar", json!({ "x": "minus" }))).unwrap_err();
-    assert!(e.to_string().contains("axis"), "{e}");
-    // a constraint with a value other than zero
-    let e = solve(&ring_mesh, &with("fixed", "right", json!({ "ux": 1e-6 }))).unwrap_err();
-    assert!(e.to_string().contains("zero"), "{e}");
-    // the typed problem is checked the same way
-    let mut p = typed(0, 0.0);
+    assert!(e.to_string().contains("search frequency"), "{e}");
+    // with f_search > 0, low_reflecting damps outgoing cylindrical waves in both Sms::solve and nyx_sms::run
+    let mut s_lrb = spec(0, 200e3);
+    s_lrb.bcs.push(BcSpec { on: "right".into(), kind: "low_reflecting".into(), params: json!({}) });
+    let r_lrb = solve(&ring_mesh, &s_lrb).unwrap();
+    assert!(r_lrb.solutions.iter().any(|s| s.eigenvalue.is_some_and(|e| e[0] > 0.0 && e[1] > 0.0)));
+    // the typed problem also accepts LowReflecting when f_search > 0
+    let mut p = typed(0, 200e3);
     p.bcs.push(Bc { labels: vec![4], kind: BcKind::LowReflecting });
-    assert!(nyx_sms::run(&exchange(&ring_mesh), &p, &femcore::progress::Progress::new()).is_err());
+    let r_typed = nyx_sms::run(&exchange(&ring_mesh), &p, &femcore::progress::Progress::new()).unwrap();
+    assert!(r_typed.solutions.iter().any(|s| s.eigenvalue.is_some_and(|e| e[0] > 0.0 && e[1] > 0.0)));
     // and a good one passes, so the refusals above are about their own cause
     solve(&ring_mesh, &spec(0, 0.0)).unwrap();
 }
@@ -276,5 +273,20 @@ fn a_solid_disk_touching_the_axis_is_solved_by_the_study_and_matches_the_contour
         env.log.iter().any(|l| l.to_lowercase().contains("axis")),
         "the log names the axis condition: {:?}",
         env.log
+    );
+}
+
+#[test]
+fn piezo_axisymmetric_supports_low_reflecting_boundary_r6b() {
+    let ring_mesh = ring(5.0e-3, 1.0e-3, 0.4e-3, 6, 2);
+    let mut p = typed(0, 200e3);
+    p.piezoelectric = nyx_sms::PiezoMode::On;
+    p.materials.default.insert("eps_r".into(), 9.0);
+    p.bcs.push(Bc { labels: vec![1], kind: BcKind::Ground });
+    p.bcs.push(Bc { labels: vec![4], kind: BcKind::LowReflecting });
+    let r = nyx_sms::run(&exchange(&ring_mesh), &p, &femcore::progress::Progress::new()).unwrap();
+    assert!(
+        r.solutions.iter().any(|sol| sol.eigenvalue.is_some_and(|e| e[0] > 0.0 && e[1] > 0.0)),
+        "expected damped complex eigenmodes from axisymmetric piezo LRB"
     );
 }

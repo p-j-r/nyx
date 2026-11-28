@@ -718,13 +718,18 @@ fn eval_rom_with_vars(ctx: &RomEvalCtx<'_>, vals: &[f64]) -> Result<RomEvalValue
         extra_tan_delta_bulk = vals[idx] - nom_td;
     }
 
+    let mut drawn_ej_sum: Vec<Option<f64>> = vec![None; rom.ports.len()];
+    let mut squid_state: Vec<Option<(f64, f64, f64)>> = vec![None; rom.ports.len()];
+
     for (vi, b) in vars_meta.iter().enumerate() {
         let val = vals[vi];
         match b {
             RomVarBinding::LjPort(p_idx) => {
                 let p = &mut rom.ports[*p_idx];
                 p.l_j_h = Some(val);
-                p.e_j_hz = Some(scale / val);
+                let ej_sum = scale / val;
+                p.e_j_hz = Some(ej_sum);
+                drawn_ej_sum[*p_idx] = Some(ej_sum);
                 clear_port_override(&mut eval_params, &p.name, "lj_override");
                 clear_port_override(&mut eval_params, &p.name, "ej_hz_override");
             }
@@ -732,6 +737,7 @@ fn eval_rom_with_vars(ctx: &RomEvalCtx<'_>, vals: &[f64]) -> Result<RomEvalValue
                 let p = &mut rom.ports[*p_idx];
                 p.e_j_hz = Some(val);
                 p.l_j_h = Some(scale / val);
+                drawn_ej_sum[*p_idx] = Some(val);
                 clear_port_override(&mut eval_params, &p.name, "lj_override");
                 clear_port_override(&mut eval_params, &p.name, "ej_hz_override");
             }
@@ -744,18 +750,16 @@ fn eval_rom_with_vars(ctx: &RomEvalCtx<'_>, vals: &[f64]) -> Result<RomEvalValue
             RomVarBinding::SquidAsymmetry { p_idx, ej_sum_hz, flux_phi0 } => {
                 let p = &mut rom.ports[*p_idx];
                 p.squid_asymmetry = Some(val);
-                let ej_eff = squid_effective_ej(*ej_sum_hz, *flux_phi0, val);
-                p.e_j_hz = (ej_eff > 0.0).then_some(ej_eff);
-                p.l_j_h = (ej_eff > 0.0).then(|| scale / ej_eff);
+                let st = squid_state[*p_idx].get_or_insert((*ej_sum_hz, *flux_phi0, val));
+                st.2 = val;
                 clear_port_override(&mut eval_params, &p.name, "squid_asymmetry");
                 clear_port_override(&mut eval_params, &p.name, "squid_flux_phi0");
                 clear_port_override(&mut eval_params, &p.name, "ej_hz_override");
             }
             RomVarBinding::SquidFlux { p_idx, ej_sum_hz, asymmetry } => {
                 let p = &mut rom.ports[*p_idx];
-                let ej_eff = squid_effective_ej(*ej_sum_hz, val, *asymmetry);
-                p.e_j_hz = (ej_eff > 0.0).then_some(ej_eff);
-                p.l_j_h = (ej_eff > 0.0).then(|| scale / ej_eff);
+                let st = squid_state[*p_idx].get_or_insert((*ej_sum_hz, val, *asymmetry));
+                st.1 = val;
                 p.phi_ext_rad = 2.0 * PI * val;
                 clear_port_override(&mut eval_params, &p.name, "squid_flux_phi0");
                 clear_port_override(&mut eval_params, &p.name, "flux_phi0");
@@ -776,6 +780,16 @@ fn eval_rom_with_vars(ctx: &RomEvalCtx<'_>, vals: &[f64]) -> Result<RomEvalValue
                 rom.ports[*p_idx].z0_ohm = Some(val);
             }
             RomVarBinding::TanDeltaBulk => {}
+        }
+    }
+
+    for (p_idx, st_opt) in squid_state.into_iter().enumerate() {
+        if let Some((base_ej_sum, flux_phi0, asymmetry)) = st_opt {
+            let ej_sum = drawn_ej_sum[p_idx].unwrap_or(base_ej_sum);
+            let ej_eff = squid_effective_ej(ej_sum, flux_phi0, asymmetry);
+            let p = &mut rom.ports[p_idx];
+            p.e_j_hz = (ej_eff > 0.0).then_some(ej_eff);
+            p.l_j_h = (ej_eff > 0.0).then(|| scale / ej_eff);
         }
     }
 

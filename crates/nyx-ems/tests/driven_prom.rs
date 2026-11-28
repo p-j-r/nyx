@@ -1188,3 +1188,131 @@ fn fr33_driven_solver_backends_and_factor_backend_logging() {
         Ems.solve(&exchange, &make_spec("bogus_solver", 1e-6, json!(null)), &mut Ctx::new(&resolver)).unwrap_err();
     assert!(matches!(err_bad, Error::Invalid(_)), "unknown solver must return Error::Invalid, got {err_bad:?}");
 }
+
+#[test]
+fn p1_driven_emits_order1_cell_fields_and_separates_hdm_vs_prom_residual() {
+    let m = femcore::testkit::block(10.0e-3, 20.0e-3, 5.0e-3, 2, 3, 2);
+    let exchange = Mesh::from_solver_mesh(&m).unwrap();
+    let mut spec = ProblemSpec::new("ems", 1, "driven");
+    spec.study.params = json!({
+        "f_min": 8.0e9,
+        "f_max": 9.0e9,
+        "n_points": 5,
+        "prom_tol": 1.0e-2,
+        "max_hdm_solves": 1
+    });
+    spec.materials.insert("air".into(), MaterialAssign::Props([("eps_r".into(), 1.0)].into()));
+    spec.bcs.push(BcSpec {
+        on: "y0".into(),
+        kind: "lumped_port".into(),
+        params: json!({ "name": "p1", "Z_0": 50.0, "direction": [0.0, 0.0, 1.0] }),
+    });
+    spec.bcs.push(BcSpec {
+        on: "y1".into(),
+        kind: "lumped_port".into(),
+        params: json!({ "name": "p2", "Z_0": 50.0, "direction": [0.0, 0.0, 1.0] }),
+    });
+    let res = Ems.solve(&exchange, &spec, &mut Ctx::new(&BlockResolver)).unwrap();
+    assert_eq!(res.order, 1);
+    let sol = &res.solutions[0];
+    assert_eq!(sol.fields[0].values.len(), m.n_dofs(1));
+    assert!(!sol.cell_fields.is_empty());
+    for cf in &sol.cell_fields {
+        assert_eq!(cf.nloc, 4, "P1 driven cell_field '{}' must have nloc=4", cf.name);
+        assert_eq!(cf.re.len(), m.n_cells() * 4);
+    }
+    let diag = res.diagnostics.as_ref().unwrap();
+    assert!(
+        diag.max_algebraic_residual < 1.0e-10,
+        "HDM algebraic residual should be machine-small even with 1 PROM anchor, got {:e}",
+        diag.max_algebraic_residual
+    );
+    assert!(res.error_budget.as_ref().unwrap().model_truncation_rel.is_some());
+}
+
+#[test]
+fn mixed_cpw_even_lumped_port_matches_simplex_polarity_and_width() {
+    use femcore::mesh::mixed::MixedDiscretisation;
+    use nyx_ems::{solve_driven, solve_driven_mixed, LumpedPortBc, Problem, Study};
+
+    let mut m = Model::new_3d();
+    let (w_box, l_tot, h_sub, h_air) = (400e-6, 560e-6, 200e-6, 200e-6);
+    let (w_trace, s_gap, l_port) = (80e-6, 40e-6, 120e-6);
+    let si = m.box_("si", (-w_box / 2.0, 0.0, -h_sub), (w_box / 2.0, l_tot, 0.0));
+    let air = m.box_("air", (-w_box / 2.0, 0.0, 0.0), (w_box / 2.0, l_tot, h_air));
+    let gl = m.rect("gl_2d", (-w_box / 2.0, 0.0), (-w_trace / 2.0 - s_gap, l_tot));
+    let gr = m.rect("gr_2d", (w_trace / 2.0 + s_gap, 0.0), (w_box / 2.0, l_tot));
+    let tr = m.rect("tr_2d", (-w_trace / 2.0, 0.0), (w_trace / 2.0, l_tot - l_port));
+    let p_l = m.rect("p_l", (-w_trace / 2.0 - s_gap, 0.0), (-w_trace / 2.0, l_port));
+    let p_r = m.rect("p_r", (w_trace / 2.0, 0.0), (w_trace / 2.0 + s_gap, l_port));
+    let p1_both = m.union("p1_both_2d", &[p_l, p_r]);
+    let p2_end = m.rect("p2_end_2d", (-w_trace / 2.0, l_tot - l_port), (w_trace / 2.0, l_tot));
+    for (n, s) in [("gl", gl), ("gr", gr), ("tr", tr), ("p1_both", p1_both), ("p2_end", p2_end)] {
+        m.sheet(n, s, 0.0);
+    }
+    m.overlay(&[("si", si), ("air", air)]);
+    let g = mesh_model(&m.list, &MeshPlan::simple(140e-6)).unwrap();
+
+    let mut prob = Problem::new(
+        Study::Driven {
+            f_min: 6.0e9,
+            f_max: 7.0e9,
+            n_points: 2,
+            freqs_hz: None,
+            prom_tol: None,
+            max_hdm_solves: 4,
+            strict_prom_tol: false,
+            seed_freqs_hz: Vec::new(),
+            solver: "auto".into(),
+            blr_tol: 1e-4,
+        },
+        1,
+    );
+    if let Some(d) = g.domain("si") {
+        prob.materials.set(d, "eps_r", 11.45);
+    }
+    if let Some(d) = g.domain("air") {
+        prob.materials.set(d, "eps_r", 1.0);
+    }
+    for sh in ["gl", "gr", "tr"] {
+        prob.pec.extend(g.boundary(sh));
+    }
+    prob.lumped_ports = vec![
+        LumpedPortBc {
+            name: "p1".into(),
+            labels: g.boundary("p1_both"),
+            z0: 50.0,
+            direction: [1.0, 0.0, 0.0],
+            complex_damping: false,
+            mode: "cpw_even".into(),
+        },
+        LumpedPortBc {
+            name: "p2".into(),
+            labels: g.boundary("p2_end"),
+            z0: 50.0,
+            direction: [0.0, 1.0, 0.0],
+            complex_damping: false,
+            mode: "single".into(),
+        },
+    ];
+
+    let res_s = solve_driven(&g.mesh, &prob).unwrap();
+    let mdisc = MixedDiscretisation::from_simplex_mesh(&g.mesh).unwrap();
+    let ex_mesh = Mesh::from_solver_mesh(&g.mesh).unwrap();
+    let res_m = solve_driven_mixed(&ex_mesh, &mdisc, &prob).unwrap();
+    let d_s = DrivenPortData::of(&res_s).unwrap();
+    let d_m = DrivenPortData::of(&res_m).unwrap();
+    for k in 0..d_s.freqs_hz.len() {
+        for p in 0..2 {
+            for q in 0..2 {
+                let s0 = c(d_s.s_matrix[k][p][q][0], d_s.s_matrix[k][p][q][1]);
+                let s1 = c(d_m.s_matrix[k][p][q][0], d_m.s_matrix[k][p][q][1]);
+                assert!(
+                    (s0 - s1).norm() < 1e-10,
+                    "mixed vs simplex S[{p}][{q}] at f={} mismatch: {s0:?} vs {s1:?}",
+                    d_s.freqs_hz[k]
+                );
+            }
+        }
+    }
+}

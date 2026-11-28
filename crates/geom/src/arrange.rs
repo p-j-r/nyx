@@ -587,8 +587,17 @@ pub fn arrange_with(
             acc[sg.prim as usize].1 += c.length(sg.a, sg.b);
         }
         for (pi, (a2, per)) in acc.iter().enumerate() {
+            if prims[pi].segs.is_empty() {
+                continue;
+            }
+            if *per <= 0.0 || !per.is_finite() {
+                return Err(GeomError(format!(
+                    "'{}' has degenerate zero perimeter and cannot be arranged",
+                    prims[pi].name
+                )));
+            }
             let thick = a2.abs() / per;
-            if thick <= band {
+            if !thick.is_finite() || thick <= band {
                 return Err(GeomError(format!(
                     "'{}' is only about {:.2e} m thick, which is below the smallest distinguishable feature ({:.1e} m = 64 tolerances of this model); make it thicker or remove it",
                     prims[pi].name, thick, band
@@ -613,10 +622,11 @@ pub fn arrange_with(
     }
     pairs.sort_unstable();
 
-    // 3. raw intersections, cached by content hash; misses computed (in parallel) and stored in pair order
-    let key = |i: usize, j: usize| (segs[i].h.min(segs[j].h), segs[i].h.max(segs[j].h));
+    // 3. raw intersections, cached by content hash + tolerance bits; misses computed (in parallel) and stored in pair order
+    let tol_bits = tol.to_bits();
+    let key = |i: usize, j: usize| (segs[i].h.min(segs[j].h), segs[i].h.max(segs[j].h), tol_bits);
     let mut missing: Vec<(usize, usize)> = vec![];
-    let mut missing_keys: std::collections::HashSet<(u64, u64)> = std::collections::HashSet::new();
+    let mut missing_keys: std::collections::HashSet<(u64, u64, u64)> = std::collections::HashSet::new();
     for &(i, j) in &pairs {
         if segs[i].cid != segs[j].cid {
             let k = key(i, j);

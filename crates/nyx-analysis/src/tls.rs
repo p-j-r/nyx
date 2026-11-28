@@ -1562,6 +1562,49 @@ fn integrate_tls_3d(
     Ok((nominal, plateau_pair))
 }
 
+fn build_r0_plateau_check(
+    nominal: &PreparedTls3d,
+    plateau_pair: Option<(PreparedTls3d, PreparedTls3d)>,
+    p: &TlsParams,
+) -> Option<R0PlateauCheck> {
+    if !p.check_r0_plateau {
+        return None;
+    }
+    let d_film = nominal.d_film_default;
+    let r0 = nominal.r0;
+    let (p_ma_int, p_ms_int, p_sa_int, p_ma_e, p_ms_e, p_sa_e, lt_nom) = nominal.eval_core(p, d_film);
+    let p_total = p_ma_int + p_ms_int + p_sa_int + p_ma_e + p_ms_e + p_sa_e;
+    let q_tls = if lt_nom > 0.0 { 1.0 / lt_nom } else { f64::INFINITY };
+    if let Some((prep_lo, prep_hi)) = plateau_pair {
+        let (ma_i_lo, ms_i_lo, sa_i_lo, ma_e_lo, ms_e_lo, sa_e_lo, lt_lo) = prep_lo.eval_core(p, d_film);
+        let p_lo = ma_i_lo + ms_i_lo + sa_i_lo + ma_e_lo + ms_e_lo + sa_e_lo;
+        let q_lo = if lt_lo > 0.0 { 1.0 / lt_lo } else { f64::INFINITY };
+        let (ma_i_hi, ms_i_hi, sa_i_hi, ma_e_hi, ms_e_hi, sa_e_hi, lt_hi) = prep_hi.eval_core(p, d_film);
+        let p_hi = ma_i_hi + ms_i_hi + sa_i_hi + ma_e_hi + ms_e_hi + sa_e_hi;
+        let q_hi = if lt_hi > 0.0 { 1.0 / lt_hi } else { f64::INFINITY };
+        let p_min = p_lo.min(p_total).min(p_hi);
+        let p_max = p_lo.max(p_total).max(p_hi);
+        let max_rel_spread = (p_max - p_min) / p_total.max(1e-30);
+        Some(R0PlateauCheck {
+            applicable: true,
+            r0_values_m: vec![prep_lo.r0, r0, prep_hi.r0],
+            p_total_values: vec![p_lo, p_total, p_hi],
+            q_tls_values: vec![q_lo, q_tls, q_hi],
+            max_rel_spread,
+            is_plateau_stable: max_rel_spread <= 0.05,
+        })
+    } else {
+        Some(R0PlateauCheck {
+            applicable: false,
+            r0_values_m: vec![r0],
+            p_total_values: vec![p_total],
+            q_tls_values: vec![q_tls],
+            max_rel_spread: 0.0,
+            is_plateau_stable: true,
+        })
+    }
+}
+
 fn run_tls_3d(
     disc: &Discretisation,
     ef: &EFieldAccessor<'_>,
@@ -1571,48 +1614,7 @@ fn run_tls_3d(
     is_p1_field: bool,
 ) -> Result<TlsReport, Error> {
     let (nominal, plateau_pair) = integrate_tls_3d(disc, ef, meta, p, c_e, is_p1_field, p.check_r0_plateau)?;
-    let d_film = nominal.d_film_default;
-    let r0 = nominal.r0;
-    let (p_ma_int, p_ms_int, p_sa_int, p_ma_e, p_ms_e, p_sa_e, _) = nominal.eval_core(p, d_film);
-    let p_total = p_ma_int + p_ms_int + p_sa_int + p_ma_e + p_ms_e + p_sa_e;
-
-    let r0_plateau_check = if p.check_r0_plateau {
-        if let Some((prep_lo, prep_hi)) = plateau_pair {
-            let (ma_i_lo, ms_i_lo, sa_i_lo, ma_e_lo, ms_e_lo, sa_e_lo, lt_lo) = prep_lo.eval_core(p, d_film);
-            let p_lo = ma_i_lo + ms_i_lo + sa_i_lo + ma_e_lo + ms_e_lo + sa_e_lo;
-            let q_lo = if lt_lo > 0.0 { 1.0 / lt_lo } else { f64::INFINITY };
-            let (ma_i_hi, ms_i_hi, sa_i_hi, ma_e_hi, ms_e_hi, sa_e_hi, lt_hi) = prep_hi.eval_core(p, d_film);
-            let p_hi = ma_i_hi + ms_i_hi + sa_i_hi + ma_e_hi + ms_e_hi + sa_e_hi;
-            let q_hi = if lt_hi > 0.0 { 1.0 / lt_hi } else { f64::INFINITY };
-            let (_, _, _, _, _, _, lt_nom) = nominal.eval_core(p, d_film);
-            let q_tls = if lt_nom > 0.0 { 1.0 / lt_nom } else { f64::INFINITY };
-            let p_min = p_lo.min(p_total).min(p_hi);
-            let p_max = p_lo.max(p_total).max(p_hi);
-            let max_rel_spread = (p_max - p_min) / p_total.max(1e-30);
-            Some(R0PlateauCheck {
-                applicable: true,
-                r0_values_m: vec![prep_lo.r0, r0, prep_hi.r0],
-                p_total_values: vec![p_lo, p_total, p_hi],
-                q_tls_values: vec![q_lo, q_tls, q_hi],
-                max_rel_spread,
-                is_plateau_stable: max_rel_spread <= 0.05,
-            })
-        } else {
-            let (_, _, _, _, _, _, lt_nom) = nominal.eval_core(p, d_film);
-            let q_tls = if lt_nom > 0.0 { 1.0 / lt_nom } else { f64::INFINITY };
-            Some(R0PlateauCheck {
-                applicable: false,
-                r0_values_m: vec![r0],
-                p_total_values: vec![p_total],
-                q_tls_values: vec![q_tls],
-                max_rel_spread: 0.0,
-                is_plateau_stable: true,
-            })
-        }
-    } else {
-        None
-    };
-
+    let r0_plateau_check = build_r0_plateau_check(&nominal, plateau_pair, p);
     Ok(nominal.eval(p, None, r0_plateau_check))
 }
 
@@ -1682,6 +1684,7 @@ pub(crate) struct PreparedQuasiMode {
     pub(crate) terminal_voltages_v: Vec<f64>,
     pub(crate) prepared: PreparedTls,
     pub(crate) params: TlsParams,
+    pub(crate) r0_plateau_check: Option<R0PlateauCheck>,
 }
 
 pub(crate) fn prepare_quasi_electrostatic_tls(
@@ -1690,6 +1693,17 @@ pub(crate) fn prepare_quasi_electrostatic_tls(
     modal_voltages: &[Vec<f64>],
     modal_freqs_hz: &[f64],
     params: &Value,
+) -> Result<Vec<PreparedQuasiMode>, Error> {
+    prepare_quasi_electrostatic_tls_inner(electro_mesh, electro_result, modal_voltages, modal_freqs_hz, params, false)
+}
+
+fn prepare_quasi_electrostatic_tls_inner(
+    electro_mesh: &Mesh,
+    electro_result: &SolveResult,
+    modal_voltages: &[Vec<f64>],
+    modal_freqs_hz: &[f64],
+    params: &Value,
+    compute_plateau: bool,
 ) -> Result<Vec<PreparedQuasiMode>, Error> {
     if modal_voltages.is_empty() {
         return Err(Error::invalid("modal_voltages must contain at least one mode voltage vector"));
@@ -1727,9 +1741,22 @@ pub(crate) fn prepare_quasi_electrostatic_tls(
         let mut p_mode = p.clone();
         p_mode.solution = m_idx;
         let is_p1_field = result_is_order_1(&ef, electro_result);
-        let prepared = match disc.dim {
-            2 => PreparedTls::Dim2(prepare_tls_2d(&disc, &ef, &meta, 0.5)?),
-            3 => PreparedTls::Dim3(integrate_tls_3d(&disc, &ef, &meta, &p_mode, 0.5, is_p1_field, false)?.0),
+        let (prepared, r0_plateau_check) = match disc.dim {
+            2 => (PreparedTls::Dim2(prepare_tls_2d(&disc, &ef, &meta, 0.5)?), None),
+            3 => {
+                let (nominal, plateau_pair) = integrate_tls_3d(
+                    &disc,
+                    &ef,
+                    &meta,
+                    &p_mode,
+                    0.5,
+                    is_p1_field,
+                    compute_plateau && p_mode.check_r0_plateau,
+                )?;
+                let plateau =
+                    if compute_plateau { build_r0_plateau_check(&nominal, plateau_pair, &p_mode) } else { None };
+                (PreparedTls::Dim3(nominal), plateau)
+            }
             d => {
                 return Err(Error::invalid(format!(
                     "tls_participation_quasi_electrostatic supports 2D and 3D meshes, not {d}D"
@@ -1742,6 +1769,7 @@ pub(crate) fn prepare_quasi_electrostatic_tls(
             terminal_voltages_v: v_m.clone(),
             prepared,
             params: p_mode,
+            r0_plateau_check,
         });
     }
     Ok(out)
@@ -1784,25 +1812,19 @@ pub fn tls_participation_quasi_electrostatic(
     modal_freqs_hz: &[f64],
     params: &Value,
 ) -> Result<Vec<QuasiElectrostaticTlsMode>, Error> {
-    let prepared =
-        prepare_quasi_electrostatic_tls(electro_mesh, electro_result, modal_voltages, modal_freqs_hz, params)?;
+    let prepared = prepare_quasi_electrostatic_tls_inner(
+        electro_mesh,
+        electro_result,
+        modal_voltages,
+        modal_freqs_hz,
+        params,
+        true,
+    )?;
     let mut out = Vec::with_capacity(prepared.len());
     for item in prepared {
         let mut rep = match &item.prepared {
             PreparedTls::Dim2(d2) => d2.eval(&item.params),
-            PreparedTls::Dim3(_) => {
-                let disc = discretise(electro_mesh)?;
-                let synth_sol = synthesize_linear_combination_solution(
-                    &electro_result.solutions,
-                    &item.terminal_voltages_v,
-                    disc.dim,
-                    disc.n_cells(),
-                )?;
-                let ef = EFieldAccessor::new(&synth_sol, disc.dim, disc.n_cells())?;
-                let meta = TlsMeta::of(electro_result).unwrap_or_default();
-                let is_p1_field = result_is_order_1(&ef, electro_result);
-                run_tls_3d(&disc, &ef, &meta, &item.params, 0.5, is_p1_field)?
-            }
+            PreparedTls::Dim3(d3) => d3.eval(&item.params, None, item.r0_plateau_check),
         };
         let t1_tls_s = if item.freq_hz > 0.0 && rep.loss_tan_total > 0.0 && rep.q_tls.is_finite() {
             rep.q_tls / (2.0 * PI * item.freq_hz)

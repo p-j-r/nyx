@@ -1709,8 +1709,32 @@ fn solve_axisymmetric_piezo(mesh: &Discretisation, spec: &Problem, m: f64) -> Re
     let (axis_mech_pairs, axis_rel_u, axis_phi_fixed, axis_dofs) =
         crate::axisym::axis_constraints_piezo(mesh, order, m)?;
 
-    let (k_full, m_uu, c_uu_full) =
-        crate::axisym::assemble_axisym_piezo_simplex(mesh, &mats, order, m, resolved.as_ref())?;
+    let lrb_labels: Vec<i32> = spec
+        .bcs
+        .iter()
+        .filter(|b| matches!(b.kind, BcKind::LowReflecting))
+        .flat_map(|b| b.labels.iter().copied())
+        .collect();
+    if !lrb_labels.is_empty() && f_search <= 0.0 {
+        return Err(
+            "low-reflecting boundaries need a search frequency (the problem is quadratic in the frequency)".into()
+        );
+    }
+
+    let (k_full, m_uu, c_eta) = crate::axisym::assemble_axisym_piezo_simplex(mesh, &mats, order, m, resolved.as_ref())?;
+    let c_lrb = if lrb_labels.is_empty() {
+        None
+    } else {
+        let c6_raw: Vec<M6> = mats.iter().map(|mat| mat.c6).collect();
+        let rho_raw: Vec<f64> = mats.iter().map(|mat| mat.rho).collect();
+        Some(to_complex(&crate::lrb::damping_matrix_axisym(mesh, &c6_raw, &rho_raw, &lrb_labels, order, 3)))
+    };
+    let c_uu_full = match (c_eta, c_lrb) {
+        (Some(ce), Some(cl)) => Some(femcore::linalg::csr::Csr::axpby(c(1.0, 0.0), &ce, c(1.0, 0.0), &cl)),
+        (Some(ce), None) => Some(ce),
+        (None, Some(cl)) => Some(cl),
+        (None, None) => None,
+    };
     let pml_cells: Vec<bool> =
         (0..mesh.n_cells()).map(|ci| resolved.as_ref().is_some_and(|r| r.contains(mesh.cell_labels[ci]))).collect();
     let has_pml = pml_cells.iter().any(|&p| p);
@@ -1735,7 +1759,7 @@ fn solve_axisymmetric_piezo(mesh: &Discretisation, spec: &Problem, m: f64) -> Re
         axis_dofs,
         rel_u: axis_rel_u,
         rel_p_local: Vec::new(),
-        lrb_labels: &[],
+        lrb_labels: &lrb_labels,
         pml_cells,
         diagnostics,
         has_pml,
@@ -1788,8 +1812,42 @@ fn solve_axisymmetric_piezo_mixed(
     let (axis_mech_pairs, axis_rel_u, axis_phi_fixed, axis_dofs) =
         crate::axisym::axis_constraints_piezo_mixed(mixed, &dof_map, m)?;
 
-    let (k_full, m_uu, c_uu_full) =
+    let lrb_labels: Vec<i32> = spec
+        .bcs
+        .iter()
+        .filter(|b| matches!(b.kind, BcKind::LowReflecting))
+        .flat_map(|b| b.labels.iter().copied())
+        .collect();
+    if !lrb_labels.is_empty() && f_search <= 0.0 {
+        return Err(
+            "low-reflecting boundaries need a search frequency (the problem is quadratic in the frequency)".into()
+        );
+    }
+
+    let (k_full, m_uu, c_eta) =
         crate::axisym::assemble_axisym_piezo_mixed(mixed, &dof_map, &mats, m, resolved.as_ref())?;
+    let c_lrb = if lrb_labels.is_empty() {
+        None
+    } else {
+        let c6_raw: Vec<M6> = mats.iter().map(|mat| mat.c6).collect();
+        let rho_raw: Vec<f64> = mats.iter().map(|mat| mat.rho).collect();
+        Some(to_complex(&crate::lrb::damping_matrix_mixed_weighted(
+            mixed,
+            &dof_map,
+            &c6_raw,
+            &rho_raw,
+            &lrb_labels,
+            3,
+            1.0,
+            true,
+        )))
+    };
+    let c_uu_full = match (c_eta, c_lrb) {
+        (Some(ce), Some(cl)) => Some(femcore::linalg::csr::Csr::axpby(c(1.0, 0.0), &ce, c(1.0, 0.0), &cl)),
+        (Some(ce), None) => Some(ce),
+        (None, Some(cl)) => Some(cl),
+        (None, None) => None,
+    };
     let pml_cells: Vec<bool> =
         (0..mixed.n_cells()).map(|ci| resolved.as_ref().is_some_and(|r| r.contains(mixed.cell_labels[ci]))).collect();
     let has_pml = pml_cells.iter().any(|&p| p);
@@ -1817,7 +1875,7 @@ fn solve_axisymmetric_piezo_mixed(
         axis_dofs,
         rel_u: axis_rel_u,
         rel_p_local: Vec::new(),
-        lrb_labels: &[],
+        lrb_labels: &lrb_labels,
         pml_cells,
         diagnostics,
         has_pml,

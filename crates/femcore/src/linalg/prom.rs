@@ -721,6 +721,7 @@ pub struct ImageProm<'a, O: PromOperator> {
     pub u_b: Vec<Vec<C>>,
     pub b_norm2: Vec<f64>,
     pub u_aq: Vec<Vec<Vec<C>>>,
+    max_hdm_residual: f64,
     terms_hat_t: Vec<CCsr>,
     b_drive_hat: Vec<Vec<C>>,
     b_recv_hat: Vec<Vec<C>>,
@@ -773,6 +774,7 @@ impl<'a, O: PromOperator> ImageProm<'a, O> {
             u_b,
             b_norm2,
             u_aq: vec![Vec::new(); m_terms],
+            max_hdm_residual: 0.0,
             terms_hat_t,
             b_drive_hat,
             b_recv_hat,
@@ -782,6 +784,12 @@ impl<'a, O: PromOperator> ImageProm<'a, O> {
     #[inline]
     pub fn dim(&self) -> usize {
         self.q_cols.len()
+    }
+
+    /// Maximum relative algebraic backward residual measured across full-order HDM anchor solves.
+    #[inline]
+    pub fn max_hdm_residual(&self) -> f64 {
+        self.max_hdm_residual
     }
 
     /// Returns projected port vectors `b_r_recv[q_basis][port]` used for port recovery ($\mathbf{b}_p^T \hat{\mathbf{x}}_q$).
@@ -936,6 +944,8 @@ impl<'a, O: PromOperator> ImageProm<'a, O> {
 
         // 1. Value solve: A(omega_a) Y = RHS(omega_a)
         let y0_cols = solver.update_and_solve(omega_a, &a_mat, &rhs_0)?;
+        let bw = backward_residual_many(&a_mat, &rhs_0, &y0_cols);
+        self.max_hdm_residual = self.max_hdm_residual.max(bw);
 
         // 2. First derivative solve on the SAME factorization:
         //    A(omega_a) Y' = RHS'(omega_a) - A'(omega_a) Y
@@ -1065,6 +1075,7 @@ pub struct PromSweepSummary {
     pub rom_dim: usize,
     pub anchor_freqs_hz: Vec<f64>,
     pub max_residual: f64,
+    pub max_hdm_residual: f64,
     pub prom_residuals: Vec<f64>,
     pub rom_sweep_seconds: f64,
 }
@@ -1099,6 +1110,7 @@ where
     let mut rom_dim = 0usize;
     let mut anchor_freqs_hz = Vec::new();
     let mut max_residual = 0.0_f64;
+    let mut max_hdm_residual = 0.0_f64;
     let mut prom_residuals = vec![0.0_f64; freqs_hz.len()];
     let mut rom_sweep_seconds = 0.0_f64;
 
@@ -1213,6 +1225,7 @@ where
         }
 
         max_residual = max_residual.max(band_worst_res);
+        max_hdm_residual = max_hdm_residual.max(prom.max_hdm_residual());
         rom_dim += prom.dim();
         prom_residuals[band.clone()].copy_from_slice(&band_res);
         on_band(band, b_omegas, &prom, &xr_band)?;
@@ -1224,7 +1237,15 @@ where
         ));
     }
 
-    Ok(PromSweepSummary { hdm_solves, rom_dim, anchor_freqs_hz, max_residual, prom_residuals, rom_sweep_seconds })
+    Ok(PromSweepSummary {
+        hdm_solves,
+        rom_dim,
+        anchor_freqs_hz,
+        max_residual,
+        max_hdm_residual,
+        prom_residuals,
+        rom_sweep_seconds,
+    })
 }
 
 #[cfg(test)]

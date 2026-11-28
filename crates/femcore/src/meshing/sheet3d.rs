@@ -784,7 +784,9 @@ fn coarsen_2d_once(
                 let w_sig = a_old.signum();
                 let w_floor = 1e-6 * a_old.abs() * dz_eff;
                 for [p0, p1, p2, p3] in [[uf, vf, cf, cc], [uf, vf, cc, uc]] {
-                    if w_sig * det3(sub3(p1, p0), sub3(p2, p0), sub3(p3, p0)) <= w_floor {
+                    if w_sig * det3(sub3(p1, p0), sub3(p2, p0), sub3(p3, p0)) <= w_floor
+                        || tet_scaled_jacobian(p0, p1, p2, p3) < min_tet_scaled_jacobian
+                    {
                         prism_ok = false;
                         break;
                     }
@@ -2749,7 +2751,12 @@ fn extrude_overlay_2d_inner(
     // Coalesce coplanar non-sheet cap patches on coarsened z-planes (`level_of_zp[zp] > 0`) that belong to
     // the same unfrozen cell component and carry identical BC/region semantics onto one canonical `face_label`,
     // remapping and pruning `labels` consistently so no active boundary ID can ever lose all its facets.
-    let mut label_remap: HashMap<i32, i32> = HashMap::new();
+    let level0_ids: std::collections::BTreeSet<i32> = cap_at
+        .iter()
+        .filter(|&(&(_, czp), _)| level_of_zp[czp] == 0)
+        .map(|(_, &fi)| face_label[fi])
+        .collect();
+    let mut label_remap: std::collections::BTreeMap<i32, i32> = std::collections::BTreeMap::new();
     for zp in 0..nz {
         let m = level_of_zp[zp];
         if m == 0 {
@@ -2762,7 +2769,8 @@ fn extrude_overlay_2d_inner(
             }
         }
         type CapSigKey = (usize, String, Option<u32>, Option<u32>, Option<i32>, Vec<usize>);
-        let mut by_comp_sig: HashMap<CapSigKey, Vec<(u32, usize)>> = HashMap::new();
+        let mut by_comp_sig: std::collections::BTreeMap<CapSigKey, Vec<(u32, usize)>> =
+            std::collections::BTreeMap::new();
         for (&(cell, czp), &fi) in &cap_at {
             if czp != zp || cx.faces[fi].is_sheet() {
                 continue;
@@ -2787,11 +2795,11 @@ fn extrude_overlay_2d_inner(
                 .iter()
                 .filter(|&&(c, _)| cell_has_tri.get(c as usize).copied().unwrap_or(false))
                 .map(|&(_, fi)| face_label[fi])
-                .min()
+                .min_by_key(|id| (!level0_ids.contains(id), *id))
                 .unwrap_or_else(|| face_label[members[0].1]);
             for &(_, fi) in &members {
                 let old_id = face_label[fi];
-                if old_id != canon_id {
+                if old_id != canon_id && !level0_ids.contains(&old_id) {
                     label_remap.insert(old_id, canon_id);
                     face_label[fi] = canon_id;
                 }
@@ -2799,8 +2807,11 @@ fn extrude_overlay_2d_inner(
         }
     }
     if !label_remap.is_empty() {
-        let mut absorbed_entities: HashMap<i32, Vec<u32>> = HashMap::new();
+        let mut absorbed_entities: std::collections::BTreeMap<i32, Vec<u32>> = std::collections::BTreeMap::new();
         labels.boundaries.retain(|b| {
+            if level0_ids.contains(&b.id) {
+                return true;
+            }
             if let Some(&target) = label_remap.get(&b.id) {
                 absorbed_entities.entry(target).or_default().extend(b.entities.iter().copied());
                 false

@@ -753,7 +753,7 @@ fn cavity_3d_te101_q0_and_2port_driven_s21_parity_vv20() {
         cav.driven_s21_clt_tolerances.f_r_tol_rel,
         0.0,
     );
-    verify_asme_vv20(&f_tol, f_drv, (f_drv - f_qep).abs().max(f_qep * 1e-5));
+    verify_asme_vv20(&f_tol, f_drv, f_qep * 1e-3);
 
     let q_tol = inline_target(
         "driven_s21_ql_vs_qep",
@@ -766,5 +766,5 @@ fn cavity_3d_te101_q0_and_2port_driven_s21_parity_vv20() {
         cav.driven_s21_clt_tolerances.q_l_tol_rel,
         0.0,
     );
-    verify_asme_vv20(&q_tol, ql_drv, (ql_drv - ql_qep).abs().max(ql_qep * 5e-3));
+    verify_asme_vv20(&q_tol, ql_drv, ql_qep * 2e-2);
 }

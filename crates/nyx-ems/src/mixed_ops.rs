@@ -1663,7 +1663,7 @@ pub fn assemble_lumped_ports_3d_mixed(
             return Err(format!("lumped_port '{}' selects no facets", bc.name));
         }
 
-        let (n_hat, d_hat, w_hat, u_min, u_max, length_m, width_m) =
+        let (n_hat, d_hat, w_hat, u_min, u_max, length_m, mut width_m) =
             sheet_geometry_mixed(mesh, &face_to_cell, ned, &p_facets, bc.direction, "lumped_port", &bc.name)?;
 
         let mut b_full = vec![0.0; n];
@@ -1690,9 +1690,13 @@ pub fn assemble_lumped_ports_3d_mixed(
             } else {
                 (comps[1].clone(), comps[0].clone())
             };
-            for (sign, slot_fcs) in [(0.5_f64, &left_fcs), (-0.5_f64, &right_fcs)] {
-                let (_, _, _, _, _, _, slot_w) =
-                    sheet_geometry_mixed(mesh, &face_to_cell, ned, slot_fcs, bc.direction, "lumped_port", &bc.name)?;
+            let (_, _, _, _, _, _, width_l) =
+                sheet_geometry_mixed(mesh, &face_to_cell, ned, &left_fcs, bc.direction, "lumped_port", &bc.name)?;
+            let (_, _, _, _, _, _, width_r) =
+                sheet_geometry_mixed(mesh, &face_to_cell, ned, &right_fcs, bc.direction, "lumped_port", &bc.name)?;
+            width_m = 0.5 * (width_l + width_r);
+            // Balanced even-mode functional: b_even = 0.5 * (b_R - b_L) (matches simplex `ports.rs`)
+            for (sign, slot_fcs, slot_w) in [(-0.5_f64, &left_fcs, width_l), (0.5_f64, &right_fcs, width_r)] {
                 let scale = sign / slot_w.max(1e-30);
                 for &f in slot_fcs {
                     let (_, _, _, bnd_dofs, _, weights, psi_q) =

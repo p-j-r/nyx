@@ -1208,7 +1208,7 @@ fn build_driven_solution(
 ) -> Solution {
     let x = asm.red.expand(x_red);
     let geo = geometry(mesh);
-    let lamn = local_bary(3, 2);
+    let lamn = local_bary(3, asm.order);
     let nloc = lamn.len();
     let nc = mesh.n_cells();
     let nb = asm.ned.nb();
@@ -1254,7 +1254,7 @@ fn build_driven_solution(
     let rot = if big.norm() > 0.0 { big.conj() / big.norm() } else { c(1.0, 0.0) };
     let mag: Vec<f64> = e.iter().map(|v| (v[0].norm_sqr() + v[1].norm_sqr() + v[2].norm_sqr()).sqrt()).collect();
     let s = 1.0 / mag.iter().cloned().fold(0.0, f64::max).max(1e-300);
-    let avg = |vals: Vec<f64>| node_average(mesh, &vals.iter().map(|x| x * s).collect::<Vec<f64>>(), 1, 2);
+    let avg = |vals: Vec<f64>| node_average(mesh, &vals.iter().map(|x| x * s).collect::<Vec<f64>>(), 1, asm.order);
 
     let fields = vec![
         Field::scalar("|E|", "a.u.", avg(mag)),
@@ -1263,7 +1263,7 @@ fn build_driven_solution(
         Field::scalar("Re Ez", "a.u.", avg(e.iter().map(|v| (v[2] * rot).re).collect())),
     ];
 
-    let mut cells = CellFields::new(mesh, 2);
+    let mut cells = CellFields::new(mesh, asm.order);
     for (k, name) in ["Ex", "Ey", "Ez"].iter().enumerate() {
         let z: Vec<C> = e.iter().map(|v| v[k]).collect();
         cells.push_complex(*name, "V/m", z.iter().map(|x| x.re).collect(), z.iter().map(|x| x.im).collect());
@@ -1635,7 +1635,7 @@ fn eval_driven_sweep_pass(
         rom_sweep_seconds += summary.rom_sweep_seconds;
         diag.solver_kind = format!("prom_{backend_name}");
         diag.per_mode_residuals = summary.prom_residuals;
-        diag.max_algebraic_residual = diag.max_algebraic_residual.max(max_residual).max(max_conv_res);
+        diag.max_algebraic_residual = diag.max_algebraic_residual.max(summary.max_hdm_residual).max(max_conv_res);
         diag.set_model_truncation_rel(max_residual);
         // Non-separable scattered-field right-hand sides are solved at full order on one factorization per frequency (FR-36).
         if let Some(m) = exc_mesh {
@@ -2156,7 +2156,7 @@ fn build_excitation_solution(
 ) -> Solution {
     let x = asm.red.expand(x_red);
     let geo = geometry(mesh);
-    let lamn = local_bary(3, 2);
+    let lamn = local_bary(3, asm.order);
     let nloc = lamn.len();
     let nc = mesh.n_cells();
     let nb = asm.ned.nb();
@@ -2223,14 +2223,14 @@ fn build_excitation_solution(
     let rot = if big.norm() > 0.0 { big.conj() / big.norm() } else { c(1.0, 0.0) };
     let mag: Vec<f64> = et.iter().map(|v| (v[0].norm_sqr() + v[1].norm_sqr() + v[2].norm_sqr()).sqrt()).collect();
     let s = 1.0 / mag.iter().cloned().fold(0.0, f64::max).max(1e-300);
-    let avg = |vals: Vec<f64>| node_average(mesh, &vals.iter().map(|v| v * s).collect::<Vec<f64>>(), 1, 2);
+    let avg = |vals: Vec<f64>| node_average(mesh, &vals.iter().map(|v| v * s).collect::<Vec<f64>>(), 1, asm.order);
     let fields = vec![
         Field::scalar("|E|", "a.u.", avg(mag)),
         Field::scalar("Re Ex", "a.u.", avg(et.iter().map(|v| (v[0] * rot).re).collect())),
         Field::scalar("Re Ey", "a.u.", avg(et.iter().map(|v| (v[1] * rot).re).collect())),
         Field::scalar("Re Ez", "a.u.", avg(et.iter().map(|v| (v[2] * rot).re).collect())),
     ];
-    let mut cells = CellFields::new(mesh, 2);
+    let mut cells = CellFields::new(mesh, asm.order);
     let mut push = |prefix: &str, unit: &str, data: &[[C; 3]]| {
         for (k, comp) in ["x", "y", "z"].iter().enumerate() {
             cells.push_complex(
@@ -2724,13 +2724,14 @@ fn build_driven_solution_mixed(
 ) -> Solution {
     let x = asm.red.expand(x_red);
     let isos: Vec<IsoparametricCell> = (0..mixed.n_cells()).map(|ci| IsoparametricCell::from_mesh(mixed, ci)).collect();
+    let order = asm.order;
     let nsc = simplex.n_cells();
-    let nloc = 10usize;
+    let nloc = local_bary(3, order).len();
     let mut scratch = NedEvalScratch::new();
     let mut w = Vec::new();
     let mut cu = Vec::new();
 
-    let sampled = proj.sample_simplex_cell_nodes(mixed, 2, |mc, xi| {
+    let sampled = proj.sample_simplex_cell_nodes(mixed, order, |mc, xi| {
         eval_cell_basis_3d(mixed, ned, mc, &isos[mc], xi, &mut scratch, &mut w, &mut cu);
         let cdofs = ned.cell_dofs(mc);
         let mut val = [c(0.0, 0.0); 3];
@@ -2752,7 +2753,7 @@ fn build_driven_solution_mixed(
     let rot = if big.norm() > 0.0 { big.conj() / big.norm() } else { c(1.0, 0.0) };
     let mag: Vec<f64> = e.iter().map(|v| (v[0].norm_sqr() + v[1].norm_sqr() + v[2].norm_sqr()).sqrt()).collect();
     let s = 1.0 / mag.iter().cloned().fold(0.0, f64::max).max(1e-300);
-    let avg = |vals: Vec<f64>| node_average(simplex, &vals.iter().map(|v| v * s).collect::<Vec<f64>>(), 1, 2);
+    let avg = |vals: Vec<f64>| node_average(simplex, &vals.iter().map(|v| v * s).collect::<Vec<f64>>(), 1, order);
 
     let fields = vec![
         Field::scalar("|E|", "a.u.", avg(mag)),
@@ -2761,7 +2762,7 @@ fn build_driven_solution_mixed(
         Field::scalar("Re Ez", "a.u.", avg(e.iter().map(|v| (v[2] * rot).re).collect())),
     ];
 
-    let mut cells = CellFields::new(simplex, 2);
+    let mut cells = CellFields::new(simplex, order);
     for (k, name) in ["Ex", "Ey", "Ez"].iter().enumerate() {
         let z: Vec<C> = e.iter().map(|v| v[k]).collect();
         cells.push_complex(*name, "V/m", z.iter().map(|v| v.re).collect(), z.iter().map(|v| v.im).collect());

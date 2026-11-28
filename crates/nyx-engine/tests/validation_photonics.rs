@@ -508,6 +508,6 @@ fn bragg_band_edges_swg_3d_bloch_and_leaky_radiation_alpha_vv20() {
             0.0,
         ),
         alpha_rad1,
-        u_num_two_grid(alpha_rad1, alpha_rad2, 1.5, 2.0).max((alpha_rad1 - alpha_rad2).abs()),
+        u_num_two_grid(alpha_rad1, alpha_rad2, 1.5, 2.0),
     );
 }

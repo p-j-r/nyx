@@ -293,21 +293,22 @@ fn fit_closed_full_circle(pts: &[V2], arc_tol: f64) -> Option<DSeg> {
         syz += 0.5 * q[1] * dz;
     }
     let det = sxx * syy - sxy * sxy;
-    if det.abs() <= 1e-30 {
+    let trace = sxx + syy;
+    if trace <= 0.0 || det.abs() <= 1e-18 * trace * trace {
         return None;
     }
     let mut c = [mean[0] + (syy * sxz - sxy * syz) / det, mean[1] + (sxx * syz - sxy * sxz) / det];
 
     for _ in 0..8 {
         let r: f64 = pts.iter().map(|&p| dist2(p, c)).sum::<f64>() / n as f64;
-        if r <= 1e-15 {
+        if !(r > 0.0 && r.is_finite()) {
             return None;
         }
         let (mut j00, mut j01, mut j11, mut g0, mut g1) = (0.0, 0.0, 0.0, 0.0, 0.0);
         for &p in pts {
             let d = sub2(c, p);
             let rho = norm2(d);
-            if rho <= 1e-15 {
+            if rho <= 1e-15 * r {
                 continue;
             }
             let ux = d[0] / rho;
@@ -320,7 +321,8 @@ fn fit_closed_full_circle(pts: &[V2], arc_tol: f64) -> Option<DSeg> {
             g1 += f * uy;
         }
         let d_j = j00 * j11 - j01 * j01;
-        if d_j.abs() <= 1e-30 {
+        let j_tr = j00 + j11;
+        if j_tr <= 0.0 || d_j.abs() <= 1e-18 * j_tr * j_tr {
             break;
         }
         let dx = (j11 * g0 - j01 * g1) / d_j;
