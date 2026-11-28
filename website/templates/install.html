@@ -39,7 +39,7 @@
       </div>
       <div class="callout-body">
         <p style="margin-bottom: 0.45rem;">
-          <code>nyx</code> intentionally does not purchase proprietary Apple Developer ID or Microsoft Authenticode code-signing certificates — as an independent open-source project, paying platform gatekeepers annual fees so local binaries can run without prompts is wrong in principle. As a result, Windows SmartScreen and macOS Gatekeeper warn on first launch.
+          <code>nyx</code> intentionally does not purchase proprietary Apple Developer ID or Microsoft Authenticode code-signing certificates; paying platform gatekeepers annual fees so local binaries can run without prompts is wrong in principle. As a result, Windows SmartScreen and macOS Gatekeeper warn on first launch.
         </p>
         <p style="margin-bottom: 0;">
           Instead, every release binary is built openly on GitHub Actions, hashed in <code>SHA256SUMS.txt</code>, and signed with <strong>GitHub Artifact Attestations</strong> (<code>actions/attest-build-provenance</code>), so you can verify exact build provenance before running it via <code>gh attestation verify &lt;downloaded-file&gt; --repo p-j-r/nyx</code>.
