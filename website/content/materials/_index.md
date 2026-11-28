@@ -4,7 +4,7 @@ description = "Pull validated constitutive data directly from refractiveindex.in
 template = "materials.html"
 +++
 
-Every material in `nyx` — whether fetched on demand from a public repository or loaded from the local library — compiles into a plain-text TOML file (`format = 2`, validated against `docs/architecture/contracts/material_schema.v2.json`) where **every physical quantity carries an explicit unit** (`"496.8 GPa"`, `"2500 kg/m^3"`, `"1395 ueV"`). Missing units, positive-definiteness violations, or wavelengths evaluated outside a formula's declared `range = [min, max]` are rejected immediately with the exact table and key name — silent extrapolation is forbidden.
+Every material in `nyx` — whether fetched on demand from a public repository or loaded from the local library — compiles into a plain-text TOML file (`format = 2`, validated against `docs/architecture/contracts/material_schema.v2.json`) where every physical quantity carries an explicit unit ("496.8 GPa", "2500 kg/m^3", "1395 ueV"). Missing units, positive-definiteness violations, or wavelengths evaluated outside a formula's declared `range = [min, max]` are rejected immediately with the exact table and key name — silent extrapolation is not permitted.
 
 ## Constitutive Sections & Crystallography
 

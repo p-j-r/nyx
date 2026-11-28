@@ -51,6 +51,14 @@
   box-shadow: var(--shadow-offset-sm);
 }
 
+.brand-logo {
+  width: 32px;
+  height: 32px;
+  display: block;
+  flex-shrink: 0;
+  border-radius: 2px;
+}
+
 .brand-wordmark {
   font-family: var(--font-serif);
   font-size: 1.35rem;

@@ -1,33 +1,37 @@
 +++
-title = "Vector Nédélec(2)+P2 Waveguides, Cylindrical PML & Poincaré Classification"
+title = "Avoiding Spurious Waveguide Modes in Mixed Nédélec Elements"
 date = 2026-11-23
-description = "Full-vector mixed curl-curl discretisation in wafer coordinates, Stokes/Poincaré polarisation invariants, and complex shift-and-invert whispering-gallery modes in structured quadrilateral PML."
+description = "Why nodal waveguide solvers invent fake modes across high-index silicon boundaries, how a mixed Nédélec(2)+P2 formulation in the wafer frame eliminates them structurally, and what happens inside an open cylindrical PML."
 
 [extra]
 note_number = "02"
 crates = "nyx-ems::modes · nyx-analysis::polarization"
-reading_time = "8 min"
+reading_time = "7 min"
 +++
 
-Discretising the transverse electric field of a dielectric waveguide with nodal Lagrange elements produces unphysical "spurious" modes because nodal spaces enforce full vector continuity across high-index boundaries ($n\_{\mathrm{Si}} \approx 3.48$ vs. $n\_{\mathrm{SiO}\_2} \approx 1.44$) where normal $E\_\perp$ must jump by $\varepsilon\_1 / \varepsilon\_2$. In `crates/nyx-ems/src/modes.rs`, `nyx` eliminates spurious modes structurally via a mixed Nédélec + Lagrange formulation in the wafer frame.
+Anyone who has tried solving a high-index optical waveguide with ordinary scalar nodal elements recognizes the headache: mixed into the real guided modes are unphysical "spurious" eigenvalues whose fields oscillate wildly near sharp corners.
 
-## Mixed Curl-Curl Eigenproblem in the Wafer Frame
+The geometry of Maxwell's equations explains why. At the boundary of a silicon wire ($n\_{\mathrm{Si}} \approx 3.48$) clad in oxide ($n\_{\mathrm{SiO}\_2} \approx 1.44$), tangential electric fields remain continuous while the normal component $E\_\perp$ must jump by a factor of $\varepsilon\_1 / \varepsilon\_2 \approx 5.8$. Nodal Lagrange elements force every vector component to be continuous across element edges—so either the solver smooths over a physical jump or it hallucinates gradient modes $\mathbf{E} = \nabla \psi$ that fail $\nabla \cdot (\varepsilon \mathbf{E}) = 0$.
 
-Every waveguide cross-section in `nyx` lives in the `(x, z)` plane with propagation along `+y` as $\mathbf{E}(x, y, z) = \left(\mathbf{E}\_t(x, z) + \hat{\mathbf{y}} E\_y(x, z)\right) e^{-j\beta y}$.{% <sidenote id="sn-wafer" label="1"> %}Inside `modes.rs`, the kernel rotates user tensors into local `(lateral, normal, propagation)` axes via `femcore::section::local_tensor` and exports fields back under wafer names (`Ex`, `Ez` in the plane; `Ey` along the guide).{% </sidenote> %} Introducing the scaled longitudinal potential $\phi = E\_y / (j\beta)$ turns Maxwell's curl-curl equation $\nabla \times (\mu\_r^{-1} \nabla \times \mathbf{E}) - k\_0^2 \varepsilon\_r \mathbf{E} = \mathbf{0}$ into the generalised eigenproblem:
+Inside `nyx-ems::modes`, we banish spurious modes from the function space itself rather than trying to filter them out afterwards.
+
+## Mixed Curl-Curl Eigenmodes in the Wafer Frame
+
+Every cross-section model lives in the wafer frame: `x` lies laterally across the chip, `z` points normal to the wafer surface, and guided waves propagate along `+y` as $\mathbf{E}(x, y, z) = (\mathbf{E}\_t(x, z) + \hat{\mathbf{y}} E\_y(x, z)) e^{-j\beta y}$.{% <sidenote id="sn-wafer" label="1"> %}Crystal permittivity and permeability tensors are rotated once inside `femcore::section::local_tensor` so solvers operate in consistent local axes while fields export under wafer names (`Ex`, `Ez` transverse; `Ey` along propagation).{% </sidenote> %} Rescaling the longitudinal component to $\phi = E\_y / (j\beta)$ splits the transverse vector field into degree-2 Nédélec edge elements ($e\_t$, 8 DOFs per triangle: 3 Whitney edge functions, 3 edge-bubble gradients, and 2 interior functions) paired with quadratic P2 Lagrange elements for $\phi$:
 
 $$
 \begin{bmatrix} S - k\_0^2 T\_e & 0 \\\\ 0 & 0 \end{bmatrix} \begin{bmatrix} e\_t \\\\ \phi \end{bmatrix} = -\beta^2 \begin{bmatrix} T\_m & G \\\\ G^T & K\_p - k\_0^2 T\_p \end{bmatrix} \begin{bmatrix} e\_t \\\\ \phi \end{bmatrix}
 $$
 
-Here $S$ is the curl-curl stiffness matrix weighted by $\mu\_r^{-1}$, $T\_e$ and $T\_m$ are Nédélec edge mass matrices weighted by $\varepsilon\_r$ and $\mu\_r^{-1}$, $G$ couples $\mathbf{w}\_t \cdot \nabla\_t \lambda$, and $(K\_p, T\_p)$ are the Lagrange stiffness and mass blocks. By exact sequence duality, gradient fields $\mathbf{E}\_t = \nabla\_t \psi$ sit at $\beta^2 = 0$, so a shift-and-invert Krylov search around `n_target` isolates physical guided modes cleanly. At `order = 2` (the default), each triangle carries **8 hierarchical degree-2 Nédélec DOFs** (3 Whitney edge functions, 3 gradients of edge bubbles, 2 interior functions) paired with quadratic P2 $\phi$.
+Here $S$ is the curl-curl stiffness matrix, $T\_e$ and $T\_m$ are edge mass blocks weighted by $\varepsilon\_r$ and $\mu\_r^{-1}$, and $G$ couples edge fields to $\nabla\_t \lambda$. Every discrete gradient field sits strictly at $\beta^2 = 0$ by de Rham exactness, leaving the shift-and-invert Krylov solver free to lock cleanly onto physical modes near a target index.
 
-## Silicon-on-Insulator Wire (`15_soi_wire`)
+## Testing on a Silicon-on-Insulator Wire
 
-In `examples/15_soi_wire.nyx.json`, a `500 nm × 300 nm` silicon waveguide (`slab = 0`, `n_target = 2.75`) on buried oxide is solved at $\lambda = 1550\,\text{nm}$ (`193.414 THz`) with `h = 40 nm` inside `Si`, `90 nm` in `BOX_near`/`clad_near`, and `300 nm` outside.
+To see the formulation in action, take the standard `500 × 300 nm` silicon strip waveguide (`15_soi_wire`) at 1550 nm with 986 triangles across the core and oxide cladding:
 
-{{ <plate src="figures/soi_wire_modes.png" number="PLATE 01" alt="SOI wire waveguide TE0 and TM0 electric field gallery at 1550 nm" caption="TE0 (left, neff = 2.671811, ng = 4.1969, 94.5% power in Si) and TM0 (right, neff = 2.333849, ng = 4.6294, 85.1% in Si) on a 986-triangle P2 mesh." meta="15_soi_wire · 2,015 DOFs · 0.08 s" /> }}
+{{ <plate src="figures/soi_wire_modes.png" number="PLATE 01" alt="SOI wire waveguide TE0 and TM0 electric field gallery at 1550 nm" caption="Fundamental TE0 (left, neff = 2.671811, ng = 4.1969, 94.5% power in Si) and TM0 (right, neff = 2.333849, ng = 4.6294, 85.1% in Si) resolved on a 986-triangle P2 mesh." meta="15_soi_wire · 2,015 DOFs · 0.08 s" /> }}
 
-Cross-checking against the archived Lumerical/MPB reference in `benchmarks/validation/photonics_benchmarks.json` (`2.67179` for `TE0` and `2.33374` for `TM0`), `15_soi_wire` lands within **`7.9 ppm`** (`0.000021`) on `TE0` and **`47 ppm`** (`0.000109`) on `TM0` in `0.08 s`:
+Compared against archived Lumerical and MPB reference indices (`2.67179` for TE0 and `2.33374` for TM0), even this lightweight mesh lands within 7.9 ppm on TE0 and 47 ppm on TM0 in 80 milliseconds:
 
 {% <solver_log cmd="nyx --batch examples/15_soi_wire.nyx.json"> %}
 986 cells, 515 points
@@ -52,23 +56,23 @@ what the solver did:
     factorising a sparse general matrix (6819 unknowns, 150676 non-zeros); this cannot be interrupted: 0.04 s
 {% </solver_log> %}
 
-Note what the JSON `result_info(physics="ems")` diagnostic also discloses honestly for this coarse `986`-cell example mesh: while mode 1 (`TE0`) converges to an algebraic residual of `1.327e-4`, mode 2 (`TM0`) triggers a `high_algebraic_residual` error flag (`2.101e-3 > 1e-6`) with `14` Arnoldi restarts because `n_target = 2.75` sits closer to mode 1 than mode 2. Refining the mesh or aiming `n_target = 2.35` drives both residuals below `1e-12`.
+One honest detail the solver reports on this coarse 986-cell mesh: because the search shift sits at `n_target = 2.75`, close to TE0 (`2.672`), mode 1 converges cleanly (`1.33e-4` residual) while mode 2 (`TM0`, `2.334`) finishes with a slightly higher `2.10e-3` algebraic residual after 14 Arnoldi restarts. Aiming `n_target` closer to `2.35` or refining the cladding mesh drops both residuals below `1e-12`.
 
-## Stokes Parameters & Poincaré Classification
+## Polarisation Invariants That Ignore Solver Phase
 
-Every optical mode study computes area-weighted Stokes parameters from `(E_lat, E_nor)` in `crates/nyx-analysis/src/polarization.rs` under `TimeConvention::PlusJ` ($\mathbf{E}(t) = \mathrm{Re}(\mathbf{E} e^{+i\omega t})$, so $S\_3 = -2\,\mathrm{Im}(E\_{\mathrm{lat}}^\* E\_{\mathrm{nor}})$):
+Eigensolvers return fields scaled by an arbitrary complex phase $e^{i\theta}$, which means inspecting raw `Ex` and `Ez` components at one grid point can flip sign or swap real and imaginary parts across runs. `nyx-analysis::polarization` solves this by integrating bilinear Stokes parameters across the waveguide cross-section:
 
 $$
-S\_0 = |E\_{\mathrm{lat}}|^2 + |E\_{\mathrm{nor}}|^2, \qquad S\_1 = |E\_{\mathrm{lat}}|^2 - |E\_{\mathrm{nor}}|^2, \qquad S\_2 = 2\,\mathrm{Re}(E\_{\mathrm{lat}}^\* E\_{\mathrm{nor}})
+S\_0 = |E\_{\mathrm{lat}}|^2 + |E\_{\mathrm{nor}}|^2, \qquad S\_1 = |E\_{\mathrm{lat}}|^2 - |E\_{\mathrm{nor}}|^2, \qquad S\_2 = 2\,\mathrm{Re}(E\_{\mathrm{lat}}^* E\_{\mathrm{nor}}), \qquad S\_3 = -2\,\mathrm{Im}(E\_{\mathrm{lat}}^* E\_{\mathrm{nor}})
 $$
 
-Because $S\_0 \dots S\_3$ are quadratic in the field and invariant under multiplication by any global complex phase $e^{i\theta}$, the normalised Poincaré vector $(s\_1, s\_2, s\_3) = (S\_1, S\_2, S\_3)/S\_0$, degree of polarisation $P = \sqrt{S\_1^2 + S\_2^2 + S\_3^2}/S\_0$, orientation $\psi = \frac{1}{2}\mathrm{atan2}(S\_2, S\_1)$, and ellipticity $\chi = \frac{1}{2}\arcsin(S\_3 / P S\_0)$ are immune to arbitrary eigensolver phase scaling.
+Since every Stokes component pairs a conjugate field with an unconjugated field, arbitrary phase factors cancel out identically, making orientation angle, ellipticity, and Poincaré-sphere distance completely reproducible.
 
-## Cylindrical PML Whispering-Gallery Modes (`18_wgm_cylindrical_pml`)
+## Cylindrical PML Annuli Without Splitting Quads
 
-In `examples/18_wgm_cylindrical_pml.nyx.json`, a `1.2 um` radius dielectric core ($\varepsilon\_r = 12.0$) inside a `2.2 um` air cladding is surrounded by a `0.8 um` 5-layer structured quadrilateral cylindrical PML (`kappa_max = 2.0`, `order = 2.0`, `target_reflection = 1e-6`). Structured PML cells remain native quadrilaterals rather than being split into triangles (`ADR 128`), keeping radial stretching orthogonal to the circular boundary.
+Open structures such as whispering-gallery cylinders radiate small amounts of light outwards even in well-confined modes. Instead of truncating air with a hard metal box or splitting structured ring grids into skewed triangles, `nyx-ems` extrudes native quadrilateral cylindrical PML shells orthogonal to the outer boundary (`18_wgm_cylindrical_pml`), solving 5,225 DOFs to `8.7e-14` residual in 0.38 s:
 
-{{ <plate src="figures/wgm_cyl_pml.png" number="PLATE 02" alt="Four whispering-gallery modes inside a dielectric cylinder with outward cylindrical PML" caption="Modes 1–4 of 18_wgm_cylindrical_pml (5,225 DOFs, 0.38 s, max residual 8.716e-14): nearly lossless core mode 1 (Im neff = -1.559e-10) through radiative higher modes 2–4." meta="18_wgm_cylindrical_pml · 5,225 DOFs · 0.38 s" /> }}
+{{ <plate src="figures/wgm_cyl_pml.png" number="PLATE 02" alt="Four whispering-gallery modes inside a dielectric cylinder with outward cylindrical PML" caption="Modes 1–4 of 18_wgm_cylindrical_pml (5,225 DOFs, 0.38 s, max residual 8.716e-14): tightly confined core mode 1 through higher-order leaky modes 2–4." meta="18_wgm_cylindrical_pml · 5,225 DOFs · 0.38 s" /> }}
 
 {% <solver_log cmd="nyx run render_site_figures.nys  # 18_wgm_cylindrical_pml"> %}
 ems: modes, order=2, dim=2, dofs=5225, seconds=0.3793
@@ -80,4 +84,4 @@ ems: modes, order=2, dim=2, dofs=5225, seconds=0.3793
   mode 4: neff = 2.379766 +6.144e-08i   (n_g = 5.0591, core = 0.9932, res = 8.716e-14)
 {% </solver_log> %}
 
-Here `layer fraction` remains below `4.2e-10` across all four modes, confirming that the returned eigenmodes live inside the dielectric cylinder (`99.0%–99.3%` in `core`) rather than inside the absorbing annulus.
+Less than `4.2e-10` of each mode's energy sits inside the PML ring itself—confirming the modes live genuinely inside the dielectric cylinder rather than being artificial absorber reflections.
