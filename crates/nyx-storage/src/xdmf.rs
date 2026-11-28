@@ -3,9 +3,9 @@
 //! Direct-path ParaView XDMF 3.0 companion XML generator eliminating HDF5 `/viz` hard links.
 
 use crate::sweep::atomic_write_bytes;
-use crate::{MeshData, ModeHeader};
-use anyhow::Result;
-use std::path::Path;
+use crate::{cell_order_text, link_name, MeshData, ModeHeader};
+use anyhow::{bail, Result};
+use std::path::{Path, PathBuf};
 
 /// Sanitizes a `nyx` field dataset name like `"00_|E|"` or `"03_Re Ex"` into its legacy `/viz` link name (`"_E_"`, `"Re_Ex"`).
 pub fn viz_link_name(field_dataset_name: &str) -> String {
@@ -142,4 +142,205 @@ pub fn write_direct_xdmf(
 ) -> Result<()> {
     let xml = generate_direct_xdmf(h5_filename, mesh, physics, headers, field_datasets);
     atomic_write_bytes(xdmf_path, xml.as_bytes())
+}
+
+const NYX_XDMF_NOTE: &str = "Index of a nyx results file, made for nyx and its tools only. Do not open it with ParaView, VisIt or another XDMF viewer: the cells of a quadratic mesh are listed in the cell node order of nyx (see CellNodeOrder), not in the order those programs assume, so they would draw them wrongly.";
+
+/// Target viewer mode for XDMF 3.0 index generation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum XdmfTarget {
+    /// Nyx-native node order referencing `/results/<physics>/{points,cells}` with `CellNodeOrder` info.
+    NyxOnly,
+    /// Straight-edge / ParaView P1 geometry referencing `/mesh/{points,cells}`.
+    ParaViewStraight,
+}
+
+/// Lightweight nodal field descriptor for XDMF attribute blocks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct XdmfFieldRef {
+    pub name: String,
+    pub components: Vec<String>,
+}
+
+/// Lightweight per-solution descriptor for XDMF grids.
+#[derive(Clone, Debug, PartialEq)]
+pub struct XdmfSolutionGrid {
+    pub value: Option<f64>,
+    pub fields: Vec<XdmfFieldRef>,
+}
+
+/// Lightweight per-physics descriptor for XDMF collections.
+#[derive(Clone, Debug, PartialEq)]
+pub struct XdmfPhysicsGrid {
+    pub code: String,
+    pub study: String,
+    pub dim: usize,
+    pub order: usize,
+    pub n_cells: usize,
+    pub n_dofs: usize,
+    pub cell_nloc: usize,
+    pub solutions: Vec<XdmfSolutionGrid>,
+}
+
+fn xml_escape_attr(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn results_topology(dim: usize, order: usize) -> &'static str {
+    match (dim, order) {
+        (2, 1) => "Triangle",
+        (3, 1) => "Tetrahedron",
+        (2, _) => "Triangle_6",
+        (_, _) => "Tetrahedron_10",
+    }
+}
+
+/// Generates an XDMF 3.0 companion XML string for `nyx-results` v4 files.
+pub fn generate_results_xdmf(
+    h5_filename: &str,
+    has_curved: bool,
+    mesh_n_points: usize,
+    mesh_n_cells: usize,
+    mesh_dim: usize,
+    physics: &[XdmfPhysicsGrid],
+    target: XdmfTarget,
+) -> String {
+    let h5_esc = xml_escape_attr(h5_filename);
+    let mut xml = String::with_capacity(8192);
+    xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    xml.push_str("<!DOCTYPE Xdmf SYSTEM \"Xdmf.dtd\" []>\n");
+    xml.push_str("<Xdmf Version=\"3.0\">\n");
+    xml.push_str(&format!("  <!--{}-->\n", NYX_XDMF_NOTE));
+    xml.push_str("  <Domain>\n");
+    xml.push_str(&format!("    <Information Name=\"Note\" Value=\"{}\"/>\n", xml_escape_attr(NYX_XDMF_NOTE)));
+    if has_curved {
+        xml.push_str("    <Information Name=\"CurvedEdgesIgnored\" Value=\"mesh contains curved mid-edge geometry nodes that XDMF linear/quadratic cell topology indexes without curved surface projection\"/>\n");
+    }
+
+    for p in physics {
+        let ord = if p.order == 2 { 2 } else { 1 };
+        let base = format!("/results/{}", link_name(&p.code));
+        let (topo, n_cells, nloc, n_pts, cells_path, pts_path, cell_order) = match target {
+            XdmfTarget::NyxOnly => (
+                results_topology(p.dim, ord),
+                p.n_cells,
+                p.cell_nloc,
+                p.n_dofs,
+                format!("{base}/cells"),
+                format!("{base}/points"),
+                cell_order_text(p.dim, ord),
+            ),
+            XdmfTarget::ParaViewStraight => (
+                results_topology(mesh_dim, 1),
+                mesh_n_cells,
+                mesh_dim + 1,
+                mesh_n_points,
+                "/mesh/cells".to_string(),
+                "/mesh/points".to_string(),
+                cell_order_text(mesh_dim, 1),
+            ),
+        };
+        let geom_type = if p.dim == 2 { "XY" } else { "XYZ" };
+        let times_ok = p.solutions.len() > 1
+            && p.study.contains("transient")
+            && p.solutions.iter().all(|s| s.value.is_some())
+            && p.solutions.windows(2).all(|w| w[1].value >= w[0].value);
+        let collection = p.solutions.len() > 1;
+        let pad = if collection { "      " } else { "    " };
+        if collection {
+            xml.push_str(&format!(
+                "    <Grid Name=\"{}\" GridType=\"Collection\" CollectionType=\"Temporal\">\n",
+                xml_escape_attr(&p.code)
+            ));
+        }
+        for (k, s) in p.solutions.iter().enumerate() {
+            xml.push_str(&format!(
+                "{pad}<Grid Name=\"{}\" GridType=\"Uniform\">\n",
+                xml_escape_attr(&format!("{}_solution_{k}", p.code))
+            ));
+            if collection {
+                let tv = if times_ok { s.value.unwrap_or(k as f64) } else { k as f64 };
+                xml.push_str(&format!("{pad}  <Time Value=\"{tv:e}\"/>\n"));
+            }
+            xml.push_str(&format!(
+                "{pad}  <Topology TopologyType=\"{topo}\" NumberOfElements=\"{n_cells}\">\n"
+            ));
+            xml.push_str(&format!("{pad}    <Information Name=\"CellNodeOrder\" Value=\"{cell_order}\"/>\n"));
+            xml.push_str(&format!(
+                "{pad}    <DataItem Dimensions=\"{n_cells} {nloc}\" NumberType=\"UInt\" Precision=\"4\" Format=\"HDF\">{h5_esc}:{}</DataItem>\n",
+                xml_escape_attr(&cells_path)
+            ));
+            xml.push_str(&format!("{pad}  </Topology>\n"));
+            xml.push_str(&format!("{pad}  <Geometry GeometryType=\"{geom_type}\">\n"));
+            xml.push_str(&format!(
+                "{pad}    <DataItem Dimensions=\"{n_pts} {}\" NumberType=\"Float\" Precision=\"8\" Format=\"HDF\">{h5_esc}:{}</DataItem>\n",
+                p.dim,
+                xml_escape_attr(&pts_path)
+            ));
+            xml.push_str(&format!("{pad}  </Geometry>\n"));
+            for (i, f) in s.fields.iter().enumerate() {
+                let m = f.components.len();
+                let attr_type = match m {
+                    0 => "Scalar",
+                    3 => "Vector",
+                    _ => "Matrix",
+                };
+                xml.push_str(&format!(
+                    "{pad}  <Attribute Name=\"{}\" AttributeType=\"{attr_type}\" Center=\"Node\">\n",
+                    xml_escape_attr(&f.name)
+                ));
+                if m > 0 {
+                    xml.push_str(&format!(
+                        "{pad}    <Information Name=\"Components\" Value=\"{}\"/>\n",
+                        xml_escape_attr(&f.components.join(" "))
+                    ));
+                }
+                let dims = if m == 0 { n_pts.to_string() } else { format!("{n_pts} {m}") };
+                let src = format!("{base}/solution_{k}/fields/{i:02}_{}", link_name(&f.name));
+                xml.push_str(&format!(
+                    "{pad}    <DataItem Dimensions=\"{dims}\" NumberType=\"Float\" Precision=\"8\" Format=\"HDF\">{h5_esc}:{}</DataItem>\n",
+                    xml_escape_attr(&src)
+                ));
+                xml.push_str(&format!("{pad}  </Attribute>\n"));
+            }
+            xml.push_str(&format!("{pad}</Grid>\n"));
+        }
+        if collection {
+            xml.push_str("    </Grid>\n");
+        }
+    }
+    xml.push_str("  </Domain>\n");
+    xml.push_str("</Xdmf>\n");
+    xml
+}
+
+/// Atomically writes an XDMF 3.0 companion index next to `h5_path` (`<stem>.xdmf`).
+pub fn write_results_xdmf(
+    h5_path: &Path,
+    has_curved: bool,
+    mesh_n_points: usize,
+    mesh_n_cells: usize,
+    mesh_dim: usize,
+    physics: &[XdmfPhysicsGrid],
+    target: XdmfTarget,
+) -> Result<PathBuf> {
+    if mesh_n_cells == 0 || mesh_n_points == 0 {
+        bail!("cannot write XDMF index for a results file with no saved mesh/fields");
+    }
+    let h5_filename = h5_path.file_name().and_then(|n| n.to_str()).ok_or_else(|| anyhow::anyhow!("bad file name"))?;
+    let xml = generate_results_xdmf(h5_filename, has_curved, mesh_n_points, mesh_n_cells, mesh_dim, physics, target);
+    let out = h5_path.with_extension("xdmf");
+    atomic_write_bytes(&out, xml.as_bytes())?;
+    Ok(out)
 }

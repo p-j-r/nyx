@@ -343,7 +343,7 @@ impl StoreLink {
                     )
                     .map_err(Error::invalid)?;
                     if fields_saved {
-                        let x = crate::xdmf::write_xdmf(&path, mesh, &refs).map_err(Error::invalid)?;
+                        let x = crate::h5io::write_xdmf(&path, mesh, &refs).map_err(Error::invalid)?;
                         extra.push(Artifact {
                             kind: "result".into(),
                             path: format!("runs/{id}/results.xdmf"),

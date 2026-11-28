@@ -32,8 +32,6 @@ pub mod jobs;
 pub mod material_fetch;
 pub mod material_warnings;
 pub mod materials;
-#[cfg(feature = "hdf5")]
-pub mod xdmf;
 
 pub mod apiref;
 pub mod commandlist;

@@ -6,10 +6,14 @@
 use crate::reader::{attr_i64, attr_str, NyxV3Summary};
 use crate::sweep::{atomic_rename, staging_path_for};
 use crate::xdmf::viz_link_name;
-use crate::{FieldStorageLayout, MeshData, ModeHeader, PackedComponentMeta};
+use crate::{
+    cell_order_text, link_name, FieldStorageLayout, MeshData, ModeHeader, PackedComponentMeta, PhysicsResultRecord,
+    ResultsFileRecord, ScalarRecord,
+};
 use anyhow::{anyhow, bail, Result};
 use hdf5_pure::{
-    make_f64_type, make_i32_type, make_u32_type, AttrValue, DeflateLevel, File, FileBuilder, GroupBuilder, MaxExtent,
+    make_f64_type, make_i32_type, make_u32_type, make_u8_type, AttrValue, DatasetBuilder, DeflateLevel, File,
+    FileBuilder, GroupBuilder, MaxExtent,
 };
 use std::path::Path;
 
@@ -58,6 +62,10 @@ fn write_mesh_group(fb: &mut FileBuilder, mesh: &MeshData) -> Result<()> {
         let pts_flat: Vec<f64> = mesh.edge_node_points.iter().flat_map(|p| p.iter().copied()).collect();
         put_u32_2d(&mut mg, "edge_node_pairs", &pairs_flat, [n_curved, 2]);
         put_f64_2d(&mut mg, "edge_node_points", &pts_flat, [n_curved, 3]);
+    }
+    if !mesh.qp_edge_pairs.is_empty() {
+        let qp_flat: Vec<u32> = mesh.qp_edge_pairs.iter().flat_map(|p| p.iter().copied()).collect();
+        put_u32_2d(&mut mg, "qp_edge_pairs", &qp_flat, [mesh.qp_edge_pairs.len(), 2]);
     }
 
     fb.add_group(mg.finish());
@@ -146,7 +154,7 @@ pub fn write_nyx_packed(
 
     let mut fb = FileBuilder::new();
     fb.set_attr("format", AttrValue::VarLenString("nyx-results".into()));
-    fb.set_attr("version", AttrValue::I64(4));
+    fb.set_attr("version", AttrValue::I32(4));
     fb.set_attr("writer", AttrValue::VarLenString("nyx".into()));
     fb.set_attr("processes", AttrValue::I64(1));
     fb.create_dataset("project").with_u8_data(project_json);
@@ -238,7 +246,7 @@ pub fn init_nyx_packed_streaming(
 
     let mut fb = FileBuilder::new();
     fb.set_attr("format", AttrValue::VarLenString("nyx-results".into()));
-    fb.set_attr("version", AttrValue::I64(4));
+    fb.set_attr("version", AttrValue::I32(4));
     fb.set_attr("writer", AttrValue::VarLenString("nyx".into()));
     fb.set_attr("processes", AttrValue::I64(1));
     fb.create_dataset("project").with_u8_data(project_json);
@@ -479,5 +487,421 @@ pub fn write_nyx_v3(summary: &NyxV3Summary, target_path: &Path) -> Result<()> {
     let tmp_path = staging_path_for(target_path)?;
     fb.write(&tmp_path)?;
     atomic_rename(&tmp_path, target_path)?;
+    Ok(())
+}
+
+fn text_attr_checked(s: &str) -> Result<AttrValue> {
+    if s.contains('\0') {
+        bail!("text could not be stored (it contains a NUL character)");
+    }
+    Ok(AttrValue::VarLenString(s.to_string()))
+}
+
+fn v4_chunk_dims(rows: usize, cols: usize) -> Vec<u64> {
+    match 32768usize.checked_div(cols) {
+        None => vec![rows.min(32768) as u64],
+        Some(q) => vec![rows.min(q.max(1)) as u64, cols as u64],
+    }
+}
+
+fn apply_v4_numeric_filter(ds: &mut DatasetBuilder, len: usize, rows: usize, cols: usize, layout: FieldStorageLayout) {
+    if rows == 0 {
+        return;
+    }
+    match layout {
+        FieldStorageLayout::L1LegacyGzip3 if len >= 4096 => {
+            let chunks = v4_chunk_dims(rows, cols);
+            ds.with_chunks(&chunks).with_deflate(DeflateLevel::Three);
+        }
+        FieldStorageLayout::L2ShuffleLzfPacked if len >= 128 => {
+            let chunks = v4_chunk_dims(rows, cols);
+            ds.with_chunks(&chunks).with_shuffle().with_deflate(DeflateLevel::Three);
+        }
+        _ => {}
+    }
+}
+
+fn fill_v4_f64<'a>(
+    ds: &'a mut DatasetBuilder,
+    data: &[f64],
+    cols: usize,
+    layout: FieldStorageLayout,
+) -> &'a mut DatasetBuilder {
+    if data.is_empty() {
+        ds.with_dtype(make_f64_type());
+        if cols == 0 {
+            ds.with_shape(&[0]);
+        } else {
+            ds.with_shape(&[0, cols as u64]);
+        }
+        return ds;
+    }
+    let rows = data.len().checked_div(cols).unwrap_or(data.len());
+    ds.with_f64_data(data);
+    if cols == 0 {
+        ds.with_shape(&[rows as u64]);
+    } else {
+        ds.with_shape(&[rows as u64, cols as u64]);
+    }
+    apply_v4_numeric_filter(ds, data.len(), rows, cols, layout);
+    ds
+}
+
+fn fill_v4_u32<'a>(
+    ds: &'a mut DatasetBuilder,
+    data: &[u32],
+    cols: usize,
+    layout: FieldStorageLayout,
+) -> &'a mut DatasetBuilder {
+    if data.is_empty() {
+        ds.with_dtype(make_u32_type());
+        if cols == 0 {
+            ds.with_shape(&[0]);
+        } else {
+            ds.with_shape(&[0, cols as u64]);
+        }
+        return ds;
+    }
+    let rows = data.len().checked_div(cols).unwrap_or(data.len());
+    ds.with_u32_data(data);
+    if cols == 0 {
+        ds.with_shape(&[rows as u64]);
+    } else {
+        ds.with_shape(&[rows as u64, cols as u64]);
+    }
+    apply_v4_numeric_filter(ds, data.len(), rows, cols, layout);
+    ds
+}
+
+fn fill_v4_i32<'a>(
+    ds: &'a mut DatasetBuilder,
+    data: &[i32],
+    cols: usize,
+    layout: FieldStorageLayout,
+) -> &'a mut DatasetBuilder {
+    if data.is_empty() {
+        ds.with_dtype(make_i32_type());
+        if cols == 0 {
+            ds.with_shape(&[0]);
+        } else {
+            ds.with_shape(&[0, cols as u64]);
+        }
+        return ds;
+    }
+    let rows = data.len().checked_div(cols).unwrap_or(data.len());
+    ds.with_i32_data(data);
+    if cols == 0 {
+        ds.with_shape(&[rows as u64]);
+    } else {
+        ds.with_shape(&[rows as u64, cols as u64]);
+    }
+    apply_v4_numeric_filter(ds, data.len(), rows, cols, layout);
+    ds
+}
+
+fn fill_v4_u8<'a>(ds: &'a mut DatasetBuilder, data: &[u8], layout: FieldStorageLayout) -> &'a mut DatasetBuilder {
+    if data.is_empty() {
+        return ds.with_dtype(make_u8_type()).with_shape(&[0]);
+    }
+    ds.with_u8_data(data).with_shape(&[data.len() as u64]);
+    if data.len() >= 4096 && layout != FieldStorageLayout::L3ContiguousPacked {
+        ds.with_chunks(&[data.len().min(32768) as u64]).with_deflate(DeflateLevel::Three);
+    }
+    ds
+}
+
+fn packable_record_cell_fields(
+    r: &PhysicsResultRecord,
+    n_cells: usize,
+) -> Option<(usize, Vec<PackedComponentMeta>)> {
+    if r.solutions.is_empty() || n_cells == 0 {
+        return None;
+    }
+    let first = &r.solutions[0].cell_fields;
+    if first.is_empty() {
+        return None;
+    }
+    let nloc = first[0].nloc;
+    if nloc == 0 {
+        return None;
+    }
+    let field_len = n_cells.checked_mul(nloc)?;
+    let meta: Vec<PackedComponentMeta> = first
+        .iter()
+        .map(|f| PackedComponentMeta {
+            name: f.name.clone(),
+            unit: f.unit.clone(),
+            nloc: f.nloc,
+            has_im: !f.im.is_empty(),
+        })
+        .collect();
+    for s in &r.solutions {
+        if s.cell_fields.len() != meta.len() {
+            return None;
+        }
+        for (f, m) in s.cell_fields.iter().zip(&meta) {
+            if f.name != m.name || f.unit != m.unit || f.nloc != nloc || f.re.len() != field_len {
+                return None;
+            }
+            if m.has_im {
+                if f.im.len() != field_len {
+                    return None;
+                }
+            } else if !f.im.is_empty() {
+                return None;
+            }
+        }
+    }
+    Some((nloc, meta))
+}
+
+fn build_record_packed_cell_fields(
+    r: &PhysicsResultRecord,
+    meta: &[PackedComponentMeta],
+    field_len: usize,
+) -> (usize, Vec<f64>) {
+    let any_im = meta.iter().any(|m| m.has_im);
+    let ri = if any_im { 2 } else { 1 };
+    let mut packed = Vec::with_capacity(r.solutions.len() * meta.len() * field_len * ri);
+    if any_im {
+        for s in &r.solutions {
+            for (f, m) in s.cell_fields.iter().zip(meta) {
+                if m.has_im {
+                    for (&re, &im) in f.re.iter().zip(&f.im) {
+                        packed.push(re);
+                        packed.push(im);
+                    }
+                } else {
+                    for &re in &f.re {
+                        packed.push(re);
+                        packed.push(0.0);
+                    }
+                }
+            }
+        }
+    } else {
+        for s in &r.solutions {
+            for f in &s.cell_fields {
+                packed.extend_from_slice(&f.re);
+            }
+        }
+    }
+    (ri, packed)
+}
+
+fn serialize_scalar_records(scalars: &[(String, ScalarRecord)]) -> String {
+    let items: Vec<serde_json::Value> = scalars
+        .iter()
+        .map(|(n, v)| match v {
+            ScalarRecord::Num(x) => serde_json::json!([n, x]),
+            ScalarRecord::Text(t) => serde_json::json!([n, t]),
+        })
+        .collect();
+    serde_json::Value::Array(items).to_string()
+}
+
+/// Writes a full `nyx-results` v4 HDF5 file (`I32(4)` version, `/project`, `/provenance`, `/mesh`, `/results`)
+/// atomically via a temporary staging file + rename without timestamp attributes (0-byte-diff reproducibility).
+pub fn write_results_v4(path: &Path, record: &ResultsFileRecord, layout: FieldStorageLayout) -> Result<()> {
+    let mut fb = FileBuilder::new();
+    let p = &record.provenance;
+    fb.set_attr("writer", text_attr_checked(&p.writer)?);
+    fb.set_attr("processes", AttrValue::I64(p.processes));
+    fb.set_attr("format", text_attr_checked("nyx-results")?);
+    fb.set_attr("version", AttrValue::I32(4));
+    fb.set_attr("nyx_version", text_attr_checked(&p.nyx_version)?);
+    fb.set_attr("git_commit", text_attr_checked(&p.git_commit)?);
+    fb.set_attr("rustc_version", text_attr_checked(&p.rustc_version)?);
+    fb.set_attr("nyx_threads", AttrValue::I64(p.nyx_threads));
+    fb.set_attr("nyx_factor_threads", AttrValue::I64(p.nyx_factor_threads));
+
+    if !record.fields_saved {
+        fb.set_attr("fields_saved", AttrValue::I64(0));
+        fb.set_attr("mesh_dim", AttrValue::I64(record.mesh_dim as i64));
+        fb.set_attr("mesh_points", AttrValue::I64(record.mesh_points_count as i64));
+        fb.set_attr("mesh_cells", AttrValue::I64(record.mesh_cells_count as i64));
+    }
+
+    fill_v4_u8(fb.create_dataset("project"), record.project_json.as_bytes(), layout);
+
+    let mut prov = fb.create_group("provenance");
+    let validated = if p.validated_json.is_empty() { b"{}".as_slice() } else { &p.validated_json };
+    let materials = if p.materials_json.is_empty() { b"{}".as_slice() } else { &p.materials_json };
+    fill_v4_u8(prov.create_dataset("validated_json"), validated, layout);
+    fill_v4_u8(prov.create_dataset("materials_json"), materials, layout);
+    fb.add_group(prov.finish());
+
+    let d = record.mesh_dim;
+    if record.fields_saved {
+        let mesh = &record.mesh;
+        if mesh.edge_node_pairs.len() != mesh.edge_node_points.len() {
+            bail!(
+                "MeshData curved edge mismatch: {} pairs vs {} points",
+                mesh.edge_node_pairs.len(),
+                mesh.edge_node_points.len()
+            );
+        }
+        let mut m = fb.create_group("mesh");
+        fill_v4_f64(m.create_dataset("points"), &mesh.points, d, layout);
+        fill_v4_u32(m.create_dataset("cells"), &mesh.cells, d + 1, layout);
+        fill_v4_i32(m.create_dataset("cell_labels"), &mesh.cell_labels, 0, layout);
+        fill_v4_u32(m.create_dataset("facets"), &mesh.facets, d, layout);
+        fill_v4_i32(m.create_dataset("facet_labels"), &mesh.facet_labels, 0, layout);
+        if !mesh.edge_node_pairs.is_empty() {
+            let pairs: Vec<u32> = mesh.edge_node_pairs.iter().flat_map(|e| *e).collect();
+            let pos: Vec<f64> = mesh.edge_node_points.iter().flat_map(|e| *e).collect();
+            fill_v4_u32(m.create_dataset("edge_node_pairs"), &pairs, 2, layout);
+            fill_v4_f64(m.create_dataset("edge_node_points"), &pos, 3, layout);
+        }
+        if !mesh.qp_edge_pairs.is_empty() {
+            let qp_pairs: Vec<u32> = mesh.qp_edge_pairs.iter().flat_map(|e| *e).collect();
+            fill_v4_u32(m.create_dataset("qp_edge_pairs"), &qp_pairs, 2, layout);
+        }
+        fb.add_group(m.finish());
+    }
+
+    let mut root = fb.create_group("results");
+    let n_cells = record.mesh_cells_count;
+    for (code, r) in &record.results {
+        let mut g = root.create_group(&link_name(code));
+        g.set_attr("physics", text_attr_checked(code)?);
+        g.set_attr("study", text_attr_checked(&r.study)?);
+        g.set_attr("order", AttrValue::I64(r.order as i64));
+        g.set_attr("dim", AttrValue::I64(r.dim as i64));
+        g.set_attr("dofs", AttrValue::I64(r.dofs as i64));
+        g.set_attr("seconds", AttrValue::F64(r.seconds));
+        g.set_attr("n_solutions", AttrValue::I64(r.solutions.len() as i64));
+        if !record.fields_saved {
+            g.set_attr("fields_saved", AttrValue::I64(0));
+        }
+
+        let ord = if r.order == 2 { 2 } else { 1 };
+        if record.fields_saved {
+            fill_v4_f64(g.create_dataset("points"), &r.dof_points, d, layout);
+            fill_v4_u32(g.create_dataset("cells"), &r.dof_cells, r.cell_nloc, layout);
+        }
+        g.set_attr("cell_order", text_attr_checked(cell_order_text(d, ord))?);
+
+        let scalars_text = serialize_scalar_records(&r.scalars);
+        fill_v4_u8(g.create_dataset("scalars"), scalars_text.as_bytes(), layout);
+        let log_text = serde_json::to_string(&r.log)?;
+        fill_v4_u8(g.create_dataset("log"), log_text.as_bytes(), layout);
+        let diag_bytes = r.diagnostics_json.as_deref().unwrap_or(b"null");
+        fill_v4_u8(g.create_dataset("diagnostics_json"), diag_bytes, layout);
+        let budget_bytes = r.error_budget_json.as_deref().unwrap_or(b"null");
+        fill_v4_u8(g.create_dataset("error_budget_json"), budget_bytes, layout);
+
+        let m_sol = r.solutions.len();
+        if m_sol == 0 {
+            g.create_dataset("eigenvalues").with_dtype(make_f64_type()).with_shape(&[0, 2]);
+        } else {
+            let mut eig_flat = Vec::with_capacity(m_sol * 2);
+            for s in &r.solutions {
+                let [re, im] = s.eigenvalue.unwrap_or([s.value.unwrap_or(0.0), 0.0]);
+                eig_flat.push(re);
+                eig_flat.push(im);
+            }
+            fill_v4_f64(g.create_dataset("eigenvalues"), &eig_flat, 2, layout);
+        }
+
+        let packed_info = if record.fields_saved && layout != FieldStorageLayout::L1LegacyGzip3 {
+            packable_record_cell_fields(r, n_cells)
+        } else {
+            None
+        };
+        let effective_layout =
+            if !record.fields_saved || packed_info.is_some() || r.solutions.iter().all(|s| s.cell_fields.is_empty()) {
+                layout
+            } else {
+                FieldStorageLayout::L1LegacyGzip3
+            };
+        g.set_attr("field_layout", text_attr_checked(effective_layout.as_str())?);
+
+        if record.fields_saved {
+            if let Some((nloc_cf, ref meta)) = packed_info {
+                let field_len = n_cells * nloc_cf;
+                let (ri, packed) = build_record_packed_cell_fields(r, meta, field_len);
+                let c_comp = meta.len() as u64;
+                let ri_u64 = ri as u64;
+                let ds_packed = g.create_dataset("cell_fields_packed").with_f64_data(&packed).with_shape(&[
+                    m_sol as u64,
+                    c_comp,
+                    n_cells as u64,
+                    nloc_cf as u64,
+                    ri_u64,
+                ]);
+                if layout == FieldStorageLayout::L2ShuffleLzfPacked {
+                    ds_packed
+                        .with_chunks(&[1, c_comp, n_cells as u64, nloc_cf as u64, ri_u64])
+                        .with_shuffle()
+                        .with_lzf();
+                }
+                let meta_bytes = serde_json::to_vec(meta)?;
+                fill_v4_u8(g.create_dataset("cell_fields_meta"), &meta_bytes, layout);
+            }
+        }
+
+        for (k, s) in r.solutions.iter().enumerate() {
+            let mut sg = g.create_group(&format!("solution_{k}"));
+            sg.set_attr("label", text_attr_checked(&s.label)?);
+            if let Some(v) = s.value {
+                sg.set_attr("value", AttrValue::F64(v));
+            }
+            if let Some([re, im]) = s.eigenvalue {
+                sg.set_attr("eig_re", AttrValue::F64(re));
+                sg.set_attr("eig_im", AttrValue::F64(im));
+            }
+
+            if record.fields_saved {
+                let mut fg = sg.create_group("fields");
+                let order: Vec<&str> = s.fields.iter().map(|f| f.name.as_str()).collect();
+                fg.set_attr("order", text_attr_checked(&serde_json::to_string(&order)?)?);
+                for (i, f) in s.fields.iter().enumerate() {
+                    let comp_json = serde_json::to_string(&f.components)?;
+                    let ds =
+                        fill_v4_f64(fg.create_dataset(&format!("{i:02}_{}", link_name(&f.name))), &f.values, 0, layout);
+                    ds.set_attr("name", text_attr_checked(&f.name)?)
+                        .set_attr("unit", text_attr_checked(&f.unit)?)
+                        .set_attr("components", text_attr_checked(&comp_json)?);
+                }
+                sg.add_group(fg.finish());
+
+                if packed_info.is_none() && !s.cell_fields.is_empty() {
+                    let mut cg = sg.create_group("cell_fields");
+                    for (i, f) in s.cell_fields.iter().enumerate() {
+                        let mut fgp = cg.create_group(&format!("{i:02}_{}", link_name(&f.name)));
+                        fgp.set_attr("name", text_attr_checked(&f.name)?);
+                        fgp.set_attr("unit", text_attr_checked(&f.unit)?);
+                        fgp.set_attr("nloc", AttrValue::I64(f.nloc as i64));
+                        fill_v4_f64(fgp.create_dataset("re"), &f.re, 0, FieldStorageLayout::L1LegacyGzip3);
+                        if !f.im.is_empty() {
+                            fill_v4_f64(fgp.create_dataset("im"), &f.im, 0, FieldStorageLayout::L1LegacyGzip3);
+                        }
+                        cg.add_group(fgp.finish());
+                    }
+                    sg.add_group(cg.finish());
+                }
+            }
+
+            g.add_group(sg.finish());
+        }
+        root.add_group(g.finish());
+    }
+    fb.add_group(root.finish());
+
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let tmp_path = staging_path_for(path)?;
+    if let Err(err) = fb.write(&tmp_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    if let Err(err) = atomic_rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
     Ok(())
 }

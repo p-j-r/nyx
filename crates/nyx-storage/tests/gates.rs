@@ -613,6 +613,7 @@ fn gate3_ec02_ec06_ec07_ec08_bm5_roundtrip_compression_filters_ieee_sweep() -> R
         points: (0..2048).map(|i| (i as f64) * 1e-8 - 5e-6).collect(),
         edge_node_pairs: vec![[0, 1], [1, 2], [2, 0]],
         edge_node_points: vec![[0.1e-6, 0.2e-6, 0.0], [0.3e-6, 0.4e-6, 0.0], [-0.1e-6, 0.0, 0.0]],
+        qp_edge_pairs: Vec::new(),
     };
     let headers_2d: Vec<ModeHeader> = (0..n_modes_2d)
         .map(|k| ModeHeader {
@@ -700,6 +701,7 @@ fn gate3_ec02_ec06_ec07_ec08_bm5_roundtrip_compression_filters_ieee_sweep() -> R
         points: (0..10500).map(|i| (i as f64) * 1e-8).collect(),
         edge_node_pairs: Vec::new(),
         edge_node_points: Vec::new(),
+        qp_edge_pairs: Vec::new(),
     };
     let headers_3d: Vec<ModeHeader> = (0..n_modes_3d)
         .map(|k| ModeHeader {
@@ -1113,6 +1115,7 @@ fn gate4_ec09_bounded_memory_600mb_3d_tet10_single_mode_slice() -> Result<()> {
         points: vec![0.0f64; 48],
         edge_node_pairs: Vec::new(),
         edge_node_points: Vec::new(),
+        qp_edge_pairs: Vec::new(),
     };
     let headers: Vec<ModeHeader> = (0..n_modes)
         .map(|k| ModeHeader {

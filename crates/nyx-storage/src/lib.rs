@@ -10,10 +10,17 @@ pub mod xdmf;
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 
-pub use reader::{fuzz_walk_untrusted, NyxReader, NyxSolutionData, NyxV3Summary};
+pub use reader::{
+    fuzz_walk_untrusted, read_results_v4, read_results_v4_summary, NyxReader, NyxSolutionData, NyxV3Summary,
+};
 pub use sweep::{atomic_rename, atomic_write_bytes, SkippedSweepPoint, SweepCheckpoint, SweepPoint};
-pub use writer::{append_solved_mode_in_place, init_nyx_packed_streaming, write_nyx_packed, write_nyx_v3};
-pub use xdmf::{generate_direct_xdmf, viz_link_name, write_direct_xdmf};
+pub use writer::{
+    append_solved_mode_in_place, init_nyx_packed_streaming, write_nyx_packed, write_nyx_v3, write_results_v4,
+};
+pub use xdmf::{
+    generate_direct_xdmf, generate_results_xdmf, viz_link_name, write_direct_xdmf, write_results_xdmf,
+    XdmfFieldRef, XdmfPhysicsGrid, XdmfSolutionGrid, XdmfTarget,
+};
 
 /// Dataset storage layout for FEM cell and nodal fields.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -97,7 +104,7 @@ impl ReadBudgetConfig {
 }
 
 /// Complete mesh topology, connectivity, coordinates, and optional curved-edge geometry.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct MeshData {
     pub cell_topology: String,
     pub element_family: String,
@@ -115,6 +122,151 @@ pub struct MeshData {
     pub edge_node_pairs: Vec<[u32; 2]>,
     #[serde(default)]
     pub edge_node_points: Vec<[f64; 3]>,
+    #[serde(default)]
+    pub qp_edge_pairs: Vec<[u32; 2]>,
+}
+
+/// Name usable as an HDF5 link: `/` is the path separator; empty or `"."` is prefixed with `_`.
+pub fn link_name(name: &str) -> String {
+    let n: String = name.chars().map(|c| if c == '/' { '_' } else { c }).collect();
+    if n.is_empty() || n == "." {
+        format!("_{n}")
+    } else {
+        n
+    }
+}
+
+/// Text of the `cell_order` attribute describing node ordering for cell fields and `cells`.
+pub fn cell_order_text(dim: usize, order: usize) -> &'static str {
+    match (dim, order) {
+        (2, 1) => "v0 v1 v2",
+        (3, 1) => "v0 v1 v2 v3",
+        (2, _) => "v0 v1 v2 e01 e02 e12",
+        _ => "v0 v1 v2 v3 e01 e02 e03 e12 e13 e23",
+    }
+}
+
+/// Scalar output value stored in `/results/<physics>/scalars`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum ScalarRecord {
+    Num(f64),
+    Text(String),
+}
+
+/// Deterministic run provenance and serialized check/material metadata stored on root & `/provenance`.
+#[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ProvenanceRecord {
+    pub writer: String,
+    pub processes: i64,
+    pub nyx_version: String,
+    pub git_commit: String,
+    pub rustc_version: String,
+    pub nyx_threads: i64,
+    pub nyx_factor_threads: i64,
+    pub validated_json: Vec<u8>,
+    pub materials_json: Vec<u8>,
+}
+
+/// Nodal field payload in `nyx-results` v4 (`fields/<idx>_<name>`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FieldRecord {
+    pub name: String,
+    pub unit: String,
+    pub components: Vec<String>,
+    pub values: Vec<f64>,
+}
+
+impl FieldRecord {
+    pub fn new(name: String, unit: String, components: Vec<String>, values: Vec<f64>) -> Self {
+        Self { name, unit, components, values }
+    }
+}
+
+/// Per-cell field component payload (`cell_fields_packed` in L2/L3 or `cell_fields/<idx>_<name>` in L1).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CellFieldRecord {
+    pub name: String,
+    pub unit: String,
+    pub nloc: usize,
+    pub re: Vec<f64>,
+    pub im: Vec<f64>,
+}
+
+impl CellFieldRecord {
+    pub fn new(name: String, unit: String, nloc: usize, re: Vec<f64>, im: Vec<f64>) -> Self {
+        Self { name, unit, nloc, re, im }
+    }
+}
+
+/// Single solution entry inside a solved physics group (`solution_<k>`).
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
+pub struct SolutionRecord {
+    pub label: String,
+    pub value: Option<f64>,
+    pub eigenvalue: Option<[f64; 2]>,
+    pub fields: Vec<FieldRecord>,
+    pub cell_fields: Vec<CellFieldRecord>,
+}
+
+/// All datasets and metadata for one solved physics (`/results/<physics>`).
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
+pub struct PhysicsResultRecord {
+    pub physics: String,
+    pub study: String,
+    pub order: u8,
+    pub dim: u8,
+    pub dofs: usize,
+    pub seconds: f64,
+    pub scalars: Vec<(String, ScalarRecord)>,
+    pub log: Vec<String>,
+    pub diagnostics_json: Option<Vec<u8>>,
+    pub error_budget_json: Option<Vec<u8>>,
+    /// Flattened `[dofs, dim]` coordinates for `/results/<physics>/points` (empty when omitted).
+    pub dof_points: Vec<f64>,
+    /// Flattened `[n_cells, cell_nloc]` connectivity for `/results/<physics>/cells` (empty when omitted).
+    pub dof_cells: Vec<u32>,
+    /// Number of local DOFs per cell for `dof_cells`.
+    pub cell_nloc: usize,
+    pub solutions: Vec<SolutionRecord>,
+}
+
+/// Complete `nyx-results` v4 file payload transferred across crate boundaries without solver/mesh types.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ResultsFileRecord {
+    pub project_json: String,
+    pub mesh: MeshData,
+    pub mesh_dim: usize,
+    pub mesh_points_count: usize,
+    pub mesh_cells_count: usize,
+    pub fields_saved: bool,
+    pub provenance: ProvenanceRecord,
+    pub results: Vec<(String, PhysicsResultRecord)>,
+}
+
+/// Lightweight per-physics summary read without loading heavy mesh or field datasets.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PhysicsSummaryRecord {
+    pub physics: String,
+    pub study: String,
+    pub order: u8,
+    pub dim: u8,
+    pub dofs: usize,
+    pub seconds: f64,
+    pub solutions: usize,
+    pub scalars: Vec<(String, ScalarRecord)>,
+    pub diagnostics_json: Option<Vec<u8>>,
+    pub error_budget_json: Option<Vec<u8>>,
+}
+
+/// Lightweight metadata summary of a `nyx-results` v3/v4 file.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ResultsSummaryRecord {
+    pub project: String,
+    pub dim: usize,
+    pub points: usize,
+    pub cells: usize,
+    pub results: Vec<(String, PhysicsSummaryRecord)>,
+    pub materials_json: Option<Vec<u8>>,
 }
 
 /// Eigenvalue and label summary for a single mode or solution.

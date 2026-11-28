@@ -48,6 +48,7 @@ fn sample_mesh() -> MeshData {
         ],
         edge_node_pairs: Vec::new(),
         edge_node_points: Vec::new(),
+        qp_edge_pairs: Vec::new(),
     }
 }
 

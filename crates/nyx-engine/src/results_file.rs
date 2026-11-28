@@ -63,7 +63,7 @@ pub fn write_snapshot(snapshot: &Snapshot, path: &str, parallel: bool, atomic: b
                 json!({ "path": path, "writer": "parallel", "written_by_this_process": false, "physics": physics }),
             );
         }
-        let xdmf = crate::xdmf::write_xdmf(p, &mesh, &refs).map_err(Error::invalid)?;
+        let xdmf = crate::h5io::write_xdmf(p, &mesh, &refs).map_err(Error::invalid)?;
         Ok(
             json!({ "path": path, "xdmf": xdmf, "bytes": crate::h5io::file_bytes(p), "physics": physics, "writer": if parallel { "parallel" } else { "serial" } }),
         )
