@@ -119,6 +119,8 @@ run_tier2() {
     cargo test --release -p femcore --features portable-kernels --test portable_kernels
   run_step "femcore linalg_contract (--features portable-kernels)" \
     cargo test --release -p femcore --features portable-kernels --test linalg_contract
+  run_step "femcore extra-solvers feature tests" \
+    cargo test --release -p femcore --features extra-solvers --lib --test linalg
 }
 
 run_tier3() {

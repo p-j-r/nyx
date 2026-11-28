@@ -245,6 +245,7 @@ fn operator_fusion_hooks_are_exercised_and_exact() {
 
 // ---- MINRES and BiCGStab ------------------------------------------------------------------
 
+#[cfg(feature = "extra-solvers")]
 #[test]
 fn minres_solves_an_indefinite_symmetric_system_where_cg_breaks_down() {
     use femcore::linalg::ksp::{Minres, MinresOptions};
@@ -266,6 +267,7 @@ fn minres_solves_an_indefinite_symmetric_system_where_cg_breaks_down() {
     assert!(!cg.reason.is_converged(), "CG unexpectedly converged on an indefinite matrix");
 }
 
+#[cfg(feature = "extra-solvers")]
 #[test]
 fn minres_with_an_spd_preconditioner_on_a_hermitian_complex_matrix() {
     use femcore::linalg::ksp::{Minres, MinresOptions};
@@ -302,6 +304,7 @@ fn minres_with_an_spd_preconditioner_on_a_hermitian_complex_matrix() {
     assert!(ax.iter().zip(&b).map(|(p, q)| (*p - *q).norm_sqr()).sum::<f64>().sqrt() < 1e-6 * norm(&b));
 }
 
+#[cfg(feature = "extra-solvers")]
 #[test]
 fn bicgstab_solves_nonsymmetric_real_and_complex_symmetric_systems() {
     use femcore::linalg::ilu::Ilu;
@@ -351,6 +354,7 @@ fn bicgstab_solves_nonsymmetric_real_and_complex_symmetric_systems() {
 
 // ---- COCR and IDR(s) -----------------------------------------------------------------------
 
+#[cfg(feature = "extra-solvers")]
 #[test]
 fn cocr_solves_complex_symmetric_systems() {
     use femcore::linalg::ilu::Ic;
@@ -381,6 +385,7 @@ fn cocr_solves_complex_symmetric_systems() {
     }
 }
 
+#[cfg(feature = "extra-solvers")]
 #[test]
 fn idrs_solves_nonsymmetric_and_complex_systems_for_several_shadow_dimensions() {
     use femcore::linalg::ilu::Ilu;

@@ -24,7 +24,7 @@
 //! Written from the Hiptmair–Xu paper (2007) and Kolev–Vassilevski (2009), not from hypre's code.
 
 use crate::linalg::amg::{
-    Amg, AmgF32, AmgOptions, CsrF32, SmootherKind, chebyshev_smooth, chebyshev_smooth_f32,
+    Amg, AmgF32, AmgOptions, CsrF32, ScratchPool, SmootherKind, chebyshev_smooth, chebyshev_smooth_f32,
     estimate_dinv_a_spectral_radius, f32_safe_scale, gauss_seidel, gauss_seidel_f32,
 };
 use crate::linalg::csr::Csr;
@@ -36,7 +36,6 @@ use crate::linalg::linop::Preconditioner;
 use crate::linalg::par;
 use crate::linalg::scalar::{C64, Scalar};
 use crate::linalg::vecops::{self, CHUNK};
-use std::cell::RefCell;
 
 #[derive(Debug, Clone)]
 pub struct AmsOptions {
@@ -74,7 +73,7 @@ pub struct Ams<T: FaerScalar> {
     pit: [Csr<T>; 3],
     amg_pi: [Amg<T>; 3],
     sweeps: usize,
-    scratch: RefCell<Scratch<T>>,
+    scratch: ScratchPool<Scratch<T>>,
 }
 
 impl<T: FaerScalar> Ams<T> {
@@ -120,7 +119,6 @@ impl<T: FaerScalar> Ams<T> {
         } else {
             1.0
         };
-        let z = |n: usize| vec![T::ZERO; n];
         let to3 = |mut v: Vec<Csr<T>>| -> [Csr<T>; 3] {
             let c = v.pop().unwrap();
             let b = v.pop().unwrap();
@@ -145,7 +143,13 @@ impl<T: FaerScalar> Ams<T> {
             pit: to3(pits),
             amg_pi: to3a(amgs),
             sweeps: opts.smoother_sweeps,
-            scratch: RefCell::new(Scratch { x: z(ne), res: z(ne), tmp_edge: z(ne), tmp_node: z(nn), corr_node: z(nn) }),
+            scratch: ScratchPool::new(move || Scratch {
+                x: vec![T::ZERO; ne],
+                res: vec![T::ZERO; ne],
+                tmp_edge: vec![T::ZERO; ne],
+                tmp_node: vec![T::ZERO; nn],
+                corr_node: vec![T::ZERO; nn],
+            }),
         })
     }
 
@@ -179,7 +183,7 @@ impl<T: FaerScalar> Ams<T> {
 
 impl<T: FaerScalar> Preconditioner<T> for Ams<T> {
     fn apply(&self, b: &[T], z: &mut [T]) {
-        let mut guard = self.scratch.borrow_mut();
+        let mut guard = self.scratch.borrow();
         let sc = &mut *guard;
         sc.x.fill(T::ZERO);
         match self.smoother {
@@ -266,7 +270,7 @@ pub struct AmsF32 {
     pi: [CsrF32; 3],
     pit: [CsrF32; 3],
     amg_pi: [AmgF32; 3],
-    scratch: RefCell<ScratchAmsF32>,
+    scratch: ScratchPool<ScratchAmsF32>,
 }
 
 impl AmsF32 {
@@ -331,7 +335,7 @@ impl AmsF32 {
             pi: [pi0, pi1, pi2],
             pit: [pit0, pit1, pit2],
             amg_pi: [amg0, amg1, amg2],
-            scratch: RefCell::new(ScratchAmsF32 {
+            scratch: ScratchPool::new(move || ScratchAmsF32 {
                 rhs: vec![0.0; ne],
                 x: vec![0.0; ne],
                 res: vec![0.0; ne],
@@ -369,7 +373,7 @@ impl AmsF32 {
 impl Preconditioner<f64> for AmsF32 {
     fn apply(&self, b: &[f64], z: &mut [f64]) {
         let (to_s, from_s) = f32_safe_scale(b);
-        let mut guard = self.scratch.borrow_mut();
+        let mut guard = self.scratch.borrow();
         let sc = &mut *guard;
         for (dst, &src) in sc.rhs.iter_mut().zip(b) {
             *dst = (src * to_s) as f32;
@@ -674,7 +678,7 @@ pub struct AmsP2<T: FaerScalar> {
     g2: Option<(Csr<T>, Csr<T>, Amg<T>)>,
     sweeps: usize,
     coarse_sweeps: usize,
-    scratch: RefCell<ScratchP2<T>>,
+    scratch: ScratchPool<ScratchP2<T>>,
 }
 
 impl<T: FaerScalar> AmsP2<T> {
@@ -717,7 +721,6 @@ impl<T: FaerScalar> AmsP2<T> {
         let inv_diag: Vec<T> =
             a.diagonal().into_iter().map(|d| if d == T::ZERO { T::ONE } else { T::ONE / d }).collect();
 
-        let z = |k: usize| vec![T::ZERO; k];
         Ok(Self {
             a: a.clone(),
             inv_diag,
@@ -728,14 +731,14 @@ impl<T: FaerScalar> AmsP2<T> {
             g2,
             sweeps: opts.smoother_sweeps,
             coarse_sweeps: opts.coarse_sweeps.max(1),
-            scratch: RefCell::new(ScratchP2 {
-                x: z(n),
-                res: z(n),
-                tmp_p2: z(n),
-                tmp_p1: z(ne),
-                corr_p1: z(ne),
-                tmp_g2: z(ng2),
-                corr_g2: z(ng2),
+            scratch: ScratchPool::new(move || ScratchP2 {
+                x: vec![T::ZERO; n],
+                res: vec![T::ZERO; n],
+                tmp_p2: vec![T::ZERO; n],
+                tmp_p1: vec![T::ZERO; ne],
+                corr_p1: vec![T::ZERO; ne],
+                tmp_g2: vec![T::ZERO; ng2],
+                corr_g2: vec![T::ZERO; ng2],
             }),
         })
     }
@@ -795,7 +798,7 @@ impl<T: FaerScalar> AmsP2<T> {
 
 impl<T: FaerScalar> Preconditioner<T> for AmsP2<T> {
     fn apply(&self, b: &[T], z: &mut [T]) {
-        let mut guard = self.scratch.borrow_mut();
+        let mut guard = self.scratch.borrow();
         let sc = &mut *guard;
         sc.x.fill(T::ZERO);
         for _ in 0..self.sweeps {
@@ -1054,12 +1057,19 @@ impl<T: FaerScalar> AmsFgmresSolver<T> {
 
     /// Solves `A X = B` across multiple right-hand-side columns using deterministic FGMRES/GMRES.
     pub fn solve_many(&self, rhs_cols: &[Vec<T>]) -> (Vec<Vec<T>>, AmsFgmresStats) {
-        let mut xs = Vec::with_capacity(rhs_cols.len());
+        let solved: Vec<(Vec<T>, AmsFgmresStats)> = if rhs_cols.len() > 1 && crate::par::threads() > 1 {
+            crate::par::map_chunks(rhs_cols, 1, |cols| cols.iter().map(|b| self.solve_one(b)).collect::<Vec<_>>())
+                .into_iter()
+                .flatten()
+                .collect()
+        } else {
+            rhs_cols.iter().map(|b| self.solve_one(b)).collect()
+        };
+        let mut xs = Vec::with_capacity(solved.len());
         let mut total_iterations = 0usize;
         let mut max_relative_residual = 0.0f64;
         let mut all_converged = true;
-        for b in rhs_cols {
-            let (x, st) = self.solve_one(b);
+        for (x, st) in solved {
             total_iterations += st.total_iterations;
             max_relative_residual = max_relative_residual.max(st.max_relative_residual);
             all_converged &= st.all_converged;
@@ -1226,5 +1236,56 @@ mod tests {
         assert!(st.all_converged, "P2 AMS+FGMRES did not converge: {st:?}");
         assert!(st.max_relative_residual < 1e-8, "P2 residual {:e}", st.max_relative_residual);
         assert!(st.preconditioner_nnz > 0);
+    }
+
+    #[test]
+    fn amg_and_ams_preconditioners_are_send_sync_and_parallel_solve_many_deterministic() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Amg<f64>>();
+        assert_send_sync::<Amg<C64>>();
+        assert_send_sync::<AmgF32>();
+        assert_send_sync::<Ams<f64>>();
+        assert_send_sync::<Ams<C64>>();
+        assert_send_sync::<AmsF32>();
+        assert_send_sync::<AmsP2<f64>>();
+        assert_send_sync::<AmsP2<C64>>();
+        assert_send_sync::<AmsFgmresSolver<f64>>();
+        assert_send_sync::<AmsFgmresSolver<C64>>();
+
+        let cube = nedelec_cube(4);
+        let k = cube.stiffness.to_complex();
+        let m = cube.mass.to_complex();
+        let c_damp = Csr::axpby(C64::new(0.4, 0.0), &m, C64::ZERO, &m);
+        let opts = AmsFgmresOptions { rtol: 1e-9, max_it: 250, restart: 40, ..Default::default() };
+        let solver = AmsFgmresSolver::new_shifted_complex_p1(
+            &k,
+            Some(&c_damp),
+            &m,
+            3.2,
+            &cube.gradient,
+            &cube.edge_vectors,
+            opts,
+        )
+        .unwrap();
+        let n = solver.dim();
+        let rhs_cols = vec![
+            random_vector::<C64>(n, 101),
+            random_vector::<C64>(n, 102),
+            random_vector::<C64>(n, 103),
+        ];
+        let run_in = |nt: usize| {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(nt).build().unwrap();
+            pool.install(|| solver.solve_many(&rhs_cols))
+        };
+        let (s1, st1) = run_in(1);
+        let (s4, st4) = run_in(4);
+        assert!(st1.all_converged && st4.all_converged);
+        assert_eq!(st1.total_iterations, st4.total_iterations);
+        for (c1, c4) in s1.iter().zip(&s4) {
+            for (a, b) in c1.iter().zip(c4) {
+                assert_eq!(a.re.to_bits(), b.re.to_bits());
+                assert_eq!(a.im.to_bits(), b.im.to_bits());
+            }
+        }
     }
 }

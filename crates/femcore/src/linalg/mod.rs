@@ -4,21 +4,22 @@
 //! complex scalars. Ported from the staging crate `femsolve` of the inspired-rust-port repository (BSD-2-Clause; where
 //! each module comes from is in `docs/ports/solvers/PROVENANCE.md`, the notices in `docs/ports/NOTICES.md`).
 //!
-//! * eigen: thick-restart block Krylov-Schur (`eps`), Jacobi-Davidson (`jd`), LOBPCG (`lobpcg`), Chebyshev filtering
-//!   (`chebfsi`), contour integrals (`contour`), nonlinear and quadratic problems (`nep`, `toar`, `nleigs`), eigenvalue
+//! * eigen: thick-restart block Krylov-Schur (`eps`), Jacobi-Davidson (`jd`), LOBPCG (`lobpcg`),
+//!   nonlinear problems (`nep`; with `extra-solvers`: `chebfsi`, `contour`, `nleigs`), eigenvalue
 //!   derivatives and mode tracking (`sens`); shift-and-invert with symbolic factorisation reuse (`direct`, `problem`)
-//! * linear: Krylov methods (`ksp`: CG, COCG, GMRES, MINRES, BiCGStab, COCR, IDR(s), QMR, GCRO-DR), preconditioners
-//!   (`pc`, `ilu`, `schwarz`, `fieldsplit`, `amg`, `ams`, `ads`), mixed precision (`mixed`), block low-rank and sparse LU
-//!   (`blr`, `sparse_lu`, `ordering`), low-rank tools (`lowrank`)
-//! * time, nonlinear, optimisation: `ts`, `snes`, `opt`, `expm`, reduced-order frequency sweeps (`sweep`)
+//! * linear: Krylov methods (`ksp`: CG, COCG, GMRES, FGMRES; with `extra-solvers`: MINRES, BiCGStab, COCR, IDR(s), QMR, GCRO-DR),
+//!   preconditioners (`pc`, `ilu`, `amg`, `ams`; with `extra-solvers`: `schwarz`, `ads`, `mixed`), block low-rank
+//!   (`blr`, `ordering`), low-rank tools (`lowrank`)
+//! * time, nonlinear, optimisation: `snes`, `opt`, `expm` (and `ts` with `extra-solvers`)
 //! * plumbing: `csr` (interchange matrix), `linop` (operator and preconditioner traits), `scalar`, `kernels`, `vecops`,
-//!   `basis`, `par` (deterministic chunking on the shared nyx pool), `mm` and `bundle` (Matrix Market export of problems)
+//!   `basis`, `par` (deterministic chunking on the shared nyx pool)
 //!
 //! These modules are independent of the older modules of `femcore` (`eigen`, `lobpcg`, `amg`, ...), which still run the
 //! physics; the new solvers are reached through `femcore::linalg::...`. `docs/ports/solvers/NYX_INTEGRATION.md` is the
 //! author's plan for swapping them in one by one; `docs/ports/solvers/STATUS.md` says what was measured. All parallel
 //! kernels run on the pool of `crate::par` (`NYX_THREADS`) and give the same bits for any thread count.
 
+#[cfg(feature = "extra-solvers")]
 pub mod ads;
 pub mod amg;
 pub mod amg_elastic;
@@ -26,8 +27,9 @@ pub mod ams;
 pub mod basis;
 pub mod arnoldi_real;
 pub mod blr;
+#[cfg(feature = "extra-solvers")]
 pub mod bsr;
-pub mod bundle;
+#[cfg(feature = "extra-solvers")]
 pub mod chebfsi;
 pub mod contour;
 pub mod csr;
@@ -40,7 +42,6 @@ pub mod equilibrate;
 pub mod prom;
 pub mod expm;
 pub mod faer_glue;
-pub mod fieldsplit;
 pub mod gpu;
 pub mod ilu;
 pub mod jd;
@@ -50,10 +51,12 @@ pub mod linop;
 pub mod lobpcg;
 pub mod lowrank;
 pub mod matfree;
+#[doc(hidden)]
 pub mod maxwell;
+#[cfg(feature = "extra-solvers")]
 pub mod mixed;
-pub mod mm;
 pub mod nep;
+#[cfg(feature = "extra-solvers")]
 pub mod nleigs;
 pub mod opt;
 pub mod ordering;
@@ -62,12 +65,11 @@ pub mod pc;
 pub mod problem;
 pub mod rng;
 pub mod scalar;
+#[cfg(feature = "extra-solvers")]
 pub mod schwarz;
 pub mod sens;
 pub mod snes;
-pub mod sparse_lu;
-pub mod sweep;
-pub mod toar;
+#[cfg(feature = "extra-solvers")]
 pub mod ts;
 pub mod vecops;
 

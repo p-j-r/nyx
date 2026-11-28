@@ -1639,11 +1639,29 @@ pub(crate) fn solve_heat_states_with_source_checked<const D: usize, S: SourceFie
                             true,
                         ) {
                             Ok((u, _, _)) => free.iter().map(|&i| u[i]).collect(),
-                            Err(_) if spec.solver == LinearSolver::Auto => DirectSolver::new(&kff, true)?.solve(&rhs0),
+                            Err(_) if spec.solver == LinearSolver::Auto => {
+                                let s0 = DirectSolver::new(&kff, true)?;
+                                let (u, chk) = s0.solve_checked(&kff, &rhs0);
+                                if !chk.algebraic_residual.is_finite() || chk.algebraic_residual > 1e-3 {
+                                    return Err(format!(
+                                        "steady heat direct fallback backward residual too large: {:.3e}",
+                                        chk.algebraic_residual
+                                    ));
+                                }
+                                u
+                            }
                             Err(e) => return Err(e),
                         }
                     } else {
-                        DirectSolver::new(&kff, true)?.solve(&rhs0)
+                        let s0 = DirectSolver::new(&kff, true)?;
+                        let (u, chk) = s0.solve_checked(&kff, &rhs0);
+                        if !chk.algebraic_residual.is_finite() || chk.algebraic_residual > 1e-3 {
+                            return Err(format!(
+                                "steady heat direct solve backward residual too large: {:.3e}",
+                                chk.algebraic_residual
+                            ));
+                        }
+                        u
                     };
                     let coords = mesh.dof_coordinates(order);
                     let mut y0 =

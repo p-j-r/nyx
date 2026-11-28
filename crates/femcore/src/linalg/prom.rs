@@ -486,7 +486,6 @@ pub enum SparseDrivenSolver {
     },
     Blr {
         solver: Option<Box<ShiftedBlrLu<C>>>,
-        a_cur: CCsr,
         tol: f64,
     },
 }
@@ -499,7 +498,7 @@ impl SparseDrivenSolver {
     /// Creates a driven sparse solver, routing to general `LU` when `is_non_symmetric` is `true` (`FR-34`).
     pub fn new_with_symmetry(requested: &str, blr_tol: f64, is_non_symmetric: bool) -> Self {
         if requested == "blr" {
-            Self::Blr { solver: None, a_cur: CCsr::zeros(0, 0), tol: blr_tol }
+            Self::Blr { solver: None, tol: blr_tol }
         } else {
             Self::Direct {
                 solver: None,
@@ -523,13 +522,11 @@ impl SparseDrivenSolver {
                     Ok(())
                 }
             },
-            Self::Blr { solver, a_cur, tol } => match solver.as_mut() {
+            Self::Blr { solver, tol } => match solver.as_mut() {
                 Some(s) => {
-                    *a_cur = CCsr::zeros(0, 0);
                     s.replace_matrices(a_mat, None).map_err(|e| format!("BLR matrix update failed: {e}"))?;
                     crate::par::on_factor_pool(|| s.set_shift(c(0.0, 0.0)))
                         .map_err(|e| format!("BLR numeric factorisation failed: {e}"))?;
-                    *a_cur = a_mat.clone();
                     Ok(())
                 }
                 None => {
@@ -539,7 +536,6 @@ impl SparseDrivenSolver {
                     crate::par::on_factor_pool(|| blr.set_shift(c(0.0, 0.0)))
                         .map_err(|e| format!("BLR numeric factorisation failed: {e}"))?;
                     *solver = Some(Box::new(blr));
-                    *a_cur = a_mat.clone();
                     Ok(())
                 }
             },
@@ -552,12 +548,13 @@ impl SparseDrivenSolver {
                 let s = solver.as_ref().ok_or("Direct solver has not been factorized yet")?;
                 Ok(s.solve_many(rhs_cols))
             }
-            Self::Blr { solver, a_cur, tol } => {
+            Self::Blr { solver, tol } => {
                 let s = solver.as_ref().ok_or("BLR solver has not been factorized yet")?;
                 if *tol <= 0.0 {
                     return Ok(s.solve_many(rhs_cols));
                 }
                 let n = s.dim();
+                let a_cur = s.matrix_a();
                 let mut out = Vec::with_capacity(rhs_cols.len());
                 for b in rhs_cols {
                     let mut x = vec![c(0.0, 0.0); n];

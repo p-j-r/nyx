@@ -100,7 +100,7 @@ Every source, test, example, data and doc file of the repository maps to the ADR
 | `crates/femcore/src/linalg/equilibrate.rs` | 129, 106, 33 | 8-pass symmetric Ruiz equilibration (`RCsr`, `CCsr`, affine term terms) shared by `nyx-sms` and `nyx-ems` |
 | `crates/femcore/src/linalg/prom.rs` | 129, 106, 33, 133 | multi-port Hermite + isometric-QR reduced-order model (`PROM`) sweep builder shared by `nyx-ems` and `nyx-sms` (Phase 3 QR/solve residual diagnostics) |
 | `crates/femcore/src/linalg/{device,gpu}.rs` | 146, 33, 8, 11, 131, 133 | FR-43a device `Vector` trait, fixed-order `tree_reduce_sum`, `SellCSigma`, `Csr64` u64 sparse indexing, and opt-in shared `wgpu` WGSL compute kernels (`GpuContext`, `GpuVecF32`, `GpuSellCSigmaF32`, `GpuAmgF32`) |
-| `crates/femcore/src/linalg/*` | 33, 8, 11, 117, 125, 127, 129, 131, 132, 133, 146 | ported solver library; `driver.rs` is the door the kernels use, `csr.rs` the one matrix type, `amg.rs`/`ams.rs` Chebyshev & mixed-precision `AmgF32`/`AmsF32`, `amg_elastic/` the elasticity multigrid, `arnoldi_real.rs` the real waveguide eigensolver, `direct.rs` pivot/inertia/backward-residual diagnostics, perturbed-shift unshift, & R31 recovery |
+| `crates/femcore/src/linalg/*` | 33, 8, 11, 117, 125, 127, 129, 131, 132, 133, 146 | ported solver library; `driver/` is the door the kernels use, `csr.rs` the one matrix type, `amg.rs`/`ams.rs` `Sync` Chebyshev & mixed-precision `AmgF32`/`AmsF32`, `amg_elastic/` the elasticity multigrid, `arnoldi_real.rs` the real waveguide eigensolver, `direct.rs` pivot/inertia/backward-residual diagnostics, perturbed-shift unshift, & R31 recovery; upcoming-physics solvers gated behind `extra-solvers` |
 | `crates/femcore/src/mesh/mod.rs` | 4, 82, 131 | `SimplexMesh`, the solver contract (was `mesh.rs`; `SimplexMesh::check()`) |
 | `crates/femcore/src/mesh/view.rs` | 4 | draw-only mesh |
 | `crates/femcore/src/mesh/cells.rs` | 5, 82 | per-cell-type mesh (was `meshers/cellmesh.rs`) |
@@ -205,10 +205,9 @@ Every source, test, example, data and doc file of the repository maps to the ADR
 | `crates/femcore/tests/topology_filter.rs` | 142, 8, 82, 133 | Helmholtz PDE filter self-adjointness and chain rule, SIMP/RAMP/plasmon-safe optical derivatives, 2D/3D CAD harmonic shape velocity, and `NYX_THREADS` bit-determinism tests |
 | `crates/femcore/tests/fr43_accel.rs` | 146, 33, 8, 11, 131, 133 | FR-43a verification suite: `CpuVec` 0-ULP parity, Chebyshev `Amg`, mixed-precision `AmgF32`/`AmsF32`, `SellCSigma`, `Csr64`, `NYX_THREADS` determinism, and `wgpu` discrete GPU kernels |
 | `crates/femcore/tests/*` | 9, 12, 133 | physics tests: solid, solid_pml, anisotropic, common, `material_range_and_uncertainty` |
-| `crates/femcore/examples/fs_*.rs` | 8 | ported CLI tools |
 | `crates/femcore/examples/mesh_*.rs` | 7, 16 | mesher studies |
 | `crates/femcore/examples/*` | none | benchmarks and studies; the numbers are in the history |
-| `crates/femcore/Cargo.toml` | 13, 8, 11, 146 | feature `portable-kernels` and opt-in feature `gpu` |
+| `crates/femcore/Cargo.toml` | 13, 8, 11, 146 | features `portable-kernels`, opt-in `gpu`, and opt-in `extra-solvers` |
 | `crates/nyx-storage/*` | 107, 62, 99, 131, 133 | pure-Rust HDF5 storage engine (`hdf5-pure` + `zlib-rs`), packed 5D Shuffle+LZF layout, streaming reader/writer with `max_solutions` & byte budgets, XDMF, sweep checkpoint (`SkippedSweepPoint`) |
 | `crates/nyx-store/*` | 14, 39, 130, 131, 133 | JSON specs, settings (`scale_mode`, `zoom`), `.nys`/`.xdmf` archive rules, `store_run` `1.1` (`BuildProvenance`, `RuntimeProvenance`, `RunDiagnosticsSummary`, optional `Convergence` GCI, `material_hashes`), and the card function (39) |
 | `crates/app/src/{tokens,theme,kit,menu,regions,activity,sweepui,cvd}.rs` | 88, 123, 124, 130, 133 | colour tokens as data, the looks built from them (`weak_text_color`), the widgets, the one table of actions (palette and native menu), the colour slots of regions (solid, hatched, grey), the busy chip, queue popover and stale band from the engine queue, the Sweep section of the Build page, the colour-vision simulation of the scripted shots |

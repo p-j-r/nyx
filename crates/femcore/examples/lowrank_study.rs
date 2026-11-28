@@ -5,9 +5,9 @@
 //! would compress). `cargo run --release --example lowrank_study`
 use femcore::linalg::Csr;
 use femcore::linalg::csr::laplacian_2d;
+use femcore::linalg::direct::{Definiteness, ShiftedFactorization, ShiftedSolver};
 use femcore::linalg::lowrank::{Hodlr, HodlrOptions};
 use femcore::linalg::rng::random_vector;
-use femcore::linalg::sparse_lu::{LuOptions, SparseLu};
 use std::time::Instant;
 
 fn main() {
@@ -67,13 +67,15 @@ fn main() {
             }
         }
         let ni = interior.len();
-        let lu = SparseLu::factor(&Csr::from_triplets(ni, ni, &tii).unwrap(), &LuOptions::default()).unwrap();
+        let a_ii = Csr::from_triplets(ni, ni, &tii).unwrap();
+        let mut lu = ShiftedFactorization::new(&a_ii, None, Definiteness::General).unwrap();
+        lu.set_shift(0.0).unwrap();
         let ns = sep.len();
         let mut s = vec![0.0; ns * ns];
         for jj in 0..ns {
             let mut col = vec![0.0; ni];
             ais[jj].iter().for_each(|&(i, v)| col[i] = v);
-            lu.solve_in_place(&mut col);
+            lu.solve_block_in_place(&mut col, 1).unwrap();
             for ii in 0..ns {
                 let mut v = if ii == jj {
                     4.0

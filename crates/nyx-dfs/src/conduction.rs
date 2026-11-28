@@ -355,7 +355,13 @@ pub fn conduction_fields(
     let ones = vec![1.0; nc];
     let m1 = assemble_mass(mesh, order, &ones);
     let m1_solver = DirectSolver::new(&m1, true)?;
-    let q_nodal = m1_solver.solve(&b_joule);
+    let (q_nodal, chk) = m1_solver.solve_checked(&m1, &b_joule);
+    if !chk.algebraic_residual.is_finite() || chk.algebraic_residual > 1e-3 {
+        return Err(format!(
+            "conduction mass-projection solve backward residual too large: {:.3e}",
+            chk.algebraic_residual
+        ));
+    }
 
     let e_nodal = node_average(mesh, &e_cell, dim, order);
     let j_nodal = node_average(mesh, &j_cell, dim, order);
@@ -582,7 +588,14 @@ pub fn solve_conduction_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult
         }
     }
     let m1_mixed = assemble_mass_mixed(&mixed, &dof_map, &vec![1.0; mixed.n_cells()]);
-    let q_mixed_nodal = DirectSolver::new(&m1_mixed, true)?.solve(&b_mixed);
+    let m1_mixed_solver = DirectSolver::new(&m1_mixed, true)?;
+    let (q_mixed_nodal, chk_mixed) = m1_mixed_solver.solve_checked(&m1_mixed, &b_mixed);
+    if !chk_mixed.algebraic_residual.is_finite() || chk_mixed.algebraic_residual > 1e-3 {
+        return Err(format!(
+            "mixed conduction mass-projection solve backward residual too large: {:.3e}",
+            chk_mixed.algebraic_residual
+        ));
+    }
     let q_simplex_raw = proj.project_lagrange_blocks(&mixed, &dof_map, &q_mixed_nodal, 1, order);
     // Rescale projected simplex Q_joule so simplex integral matches exact mixed P_joule
     let m1_simp = assemble_mass(&simplex, order, &vec![1.0; simplex.n_cells()]);

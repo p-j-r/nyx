@@ -28,6 +28,22 @@ bytemuck = { version = "1", features = ["derive"], optional = true }
 portable-kernels = []
 # Opt-in hardware acceleration: pure-Rust wgpu + WGSL compute kernels for f32 SpMV, reductions, and AMG V-cycles.
 gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
+# Opt-in upcoming-physics solvers (transient elastodynamics/ODEs `ts`, H(div) `ads`, rational Krylov `nleigs`,
+# contour CIRR, Chebyshev FSI, mixed-precision GMRES-IR, Schwarz DD, BSR/SymCsr, HODLR, and extra KSP variants).
+# Compiled and tested in Tier 2/3 CI; kept out of the default build until wired into physics crates.
+extra-solvers = []
+
+[[example]]
+name = "ts_bench"
+required-features = ["extra-solvers"]
+
+[[example]]
+name = "lowrank_study"
+required-features = ["extra-solvers"]
+
+[[example]]
+name = "spmv_formats"
+required-features = ["extra-solvers"]
 [dev-dependencies]
 proptest = "1"
 

@@ -255,7 +255,13 @@ pub fn compute_ac_loss(
             let solver = DirectSolver::new(&kff, true)?;
 
             // Step 1: Pure 2nd-order perturbation y^(1) = K_ff^-1 r_free
-            let y1_list = solver.solve_many(&r_free_list);
+            let (y1_list, chk1) = solver.solve_many_checked(&kff, &r_free_list);
+            if !chk1.algebraic_residual.is_finite() || chk1.algebraic_residual > 1e-3 {
+                return Err(format!(
+                    "AC loss 2nd-order Schur solve backward residual too large: {:.3e}",
+                    chk1.algebraic_residual
+                ));
+            }
             let mut dc2 = vec![vec![0.0; n_term]; n_term];
             for i in 0..n_term {
                 for j in i..n_term {
@@ -280,7 +286,13 @@ pub fn compute_ac_loss(
                         ky.into_iter().map(|v| -v * inv_omega).collect()
                     })
                     .collect();
-                let x_new = solver.solve_many(&kloss_y_list);
+                let (x_new, chkx) = solver.solve_many_checked(&kff, &kloss_y_list);
+                if !chkx.algebraic_residual.is_finite() || chkx.algebraic_residual > 1e-3 {
+                    return Err(format!(
+                        "AC loss coupled-Schur x solve backward residual too large: {:.3e}",
+                        chkx.algebraic_residual
+                    ));
+                }
 
                 // y_new = K_ff^-1 (r_free + K_{loss,ff} x_new)
                 let rhs_y_list: Vec<Vec<f64>> = (0..n_term)
@@ -289,7 +301,13 @@ pub fn compute_ac_loss(
                         (0..n_free).map(|a| r_free_list[j][a] + kx[a] * inv_omega).collect()
                     })
                     .collect();
-                let y_new = solver.solve_many(&rhs_y_list);
+                let (y_new, chky) = solver.solve_many_checked(&kff, &rhs_y_list);
+                if !chky.algebraic_residual.is_finite() || chky.algebraic_residual > 1e-3 {
+                    return Err(format!(
+                        "AC loss coupled-Schur y solve backward residual too large: {:.3e}",
+                        chky.algebraic_residual
+                    ));
+                }
 
                 let mut max_diff = 0.0_f64;
                 let mut max_norm = 1e-300_f64;

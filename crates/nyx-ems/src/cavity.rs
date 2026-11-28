@@ -879,7 +879,13 @@ pub fn solve_maxwell_mms<S: femcore::vvuq::SourceField<3>>(
         let ad = a_fd.matvec(&u_dir);
         let f_free: Vec<C> = free.iter().enumerate().map(|(i, &gd)| rhs[gd] - ad[i]).collect();
         let solver = femcore::linalg::driver::DirectSolver::new(&a_ff, false)?;
-        let u_free = solver.solve(&f_free);
+        let (u_free, chk) = solver.solve_checked(&a_ff, &f_free);
+        if !chk.algebraic_residual.is_finite() || chk.algebraic_residual > 1e-3 {
+            return Err(format!(
+                "Maxwell MMS direct solve backward residual too large: {:.3e}",
+                chk.algebraic_residual
+            ));
+        }
         for (i, &gd) in free.iter().enumerate() {
             u[gd] = u_free[i];
         }

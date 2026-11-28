@@ -118,6 +118,9 @@ try {
             Invoke-Checked "femcore linalg_contract (--features portable-kernels)" {
                 cargo test --release -p femcore --features portable-kernels --test linalg_contract
             }
+            Invoke-Checked "femcore extra-solvers feature tests" {
+                cargo test --release -p femcore --features extra-solvers --lib --test linalg
+            }
         }
         3 {
             Invoke-Checked "Build nyx-script worker, nyx-worker & nyx-connect fake_mcp" {

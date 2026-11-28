@@ -204,7 +204,10 @@ fn recover_phi_real(k_pp: &RCsr, k_pu: &RCsr, u_vecs: &[Vec<f64>]) -> Result<Vec
         let pu = k_pu.matvec(u);
         let rhs: Vec<f64> = pu.iter().map(|&v| -v).collect();
         let rhs_hat = scale_vec(&rhs, &d_p);
-        let p_hat = solver.solve(&rhs_hat);
+        let (p_hat, chk) = solver.solve_checked(&k_pp_hat, &rhs_hat);
+        if !chk.algebraic_residual.is_finite() || chk.algebraic_residual > 1e-3 {
+            return Err(format!("electrical Schur solve backward residual too large: {:.3e}", chk.algebraic_residual));
+        }
         out.push(scale_vec(&p_hat, &d_p));
     }
     Ok(out)
@@ -223,7 +226,10 @@ pub(crate) fn recover_phi_complex(k_pp: &CCsr, k_pu: &CCsr, u_vecs: &[Vec<C64>])
         let pu = k_pu.matvec(u);
         let rhs: Vec<C64> = pu.iter().map(|&v| -v).collect();
         let rhs_hat = scale_vec(&rhs, &d_p);
-        let p_hat = solver.solve(&rhs_hat);
+        let (p_hat, chk) = solver.solve_checked(&k_pp_hat, &rhs_hat);
+        if !chk.algebraic_residual.is_finite() || chk.algebraic_residual > 1e-3 {
+            return Err(format!("electrical Schur solve backward residual too large: {:.3e}", chk.algebraic_residual));
+        }
         out.push(scale_vec(&p_hat, &d_p));
     }
     Ok(out)

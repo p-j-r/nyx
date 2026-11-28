@@ -1533,7 +1533,13 @@ pub(crate) fn solve_spd_mixed(
         free.iter().enumerate().map(|(a, &i)| f[i] - kx[a]).collect()
     };
     let solver = DirectSolver::new(&kff, true)?;
-    let u_free = solver.solve(&rhs);
+    let (u_free, chk) = solver.solve_checked(&kff, &rhs);
+    if !chk.algebraic_residual.is_finite() || chk.algebraic_residual > 1e-3 {
+        return Err(format!(
+            "mixed-cell direct Cholesky solve backward residual too large: {:.3e}",
+            chk.algebraic_residual
+        ));
+    }
     for (a, &i) in free.iter().enumerate() {
         u[i] = u_free[a];
     }
