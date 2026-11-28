@@ -1,10 +1,10 @@
 +++
-title = "Materials Library"
-description = "Unit-explicit format = 2 TOML constitutive models, crystallographic Z-X-Z Euler tensors, dispersion formulas, Mattis–Bardeen superconductors, and remote fetching."
+title = "Open Materials & Constitutive Library"
+description = "Pull validated constitutive data directly from refractiveindex.info, AFLOW, Materials Project, and NumBAT into unit-explicit TOML, or extend 42 bundled baseline files."
 template = "materials.html"
 +++
 
-Every material in `nyx` is a plain-text TOML file (`format = 2`, validated against `docs/architecture/contracts/material_schema.v2.json`) in which **every physical quantity carries an explicit unit** (`"496.8 GPa"`, `"2500 kg/m^3"`, `"1395 ueV"`). Missing units, positive-definiteness violations, or wavelengths evaluated outside a formula's declared `range = [min, max]` are rejected immediately with the exact table and key name — silent extrapolation is forbidden.
+Every material in `nyx` — whether fetched on demand from a public repository or loaded from the local library — compiles into a plain-text TOML file (`format = 2`, validated against `docs/architecture/contracts/material_schema.v2.json`) where **every physical quantity carries an explicit unit** (`"496.8 GPa"`, `"2500 kg/m^3"`, `"1395 ueV"`). Missing units, positive-definiteness violations, or wavelengths evaluated outside a formula's declared `range = [min, max]` are rejected immediately with the exact table and key name — silent extrapolation is forbidden.
 
 ## Constitutive Sections & Crystallography
 

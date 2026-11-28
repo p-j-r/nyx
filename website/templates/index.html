@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 
-{% block title %}{{ section.title | default(value=config.title) }} — Pure-Rust Multiphysics &amp; cQED Workbench{% endblock title %}
+{% block title %}{{ section.title | default(value=config.title) }} — Multiphysics Simulation Workbench{% endblock title %}
 {% block description %}{{ section.description | default(value=config.description) }}{% endblock description %}
 
 {% block content %}
@@ -17,27 +17,26 @@
 
         <div class="hero-actions">
           <a class="btn btn-primary" href="{{ get_url(path='/install/') }}">Install &amp; Quickstart</a>
-          <a class="btn" href="{{ get_url(path='/specimens/') }}">Specimens</a>
-          <a class="btn" href="{{ get_url(path='/benchmarks/') }}">V&amp;V Scorecard</a>
+          <a class="btn" href="{{ get_url(path='/benchmarks/') }}">Benchmarks</a>
           <a class="btn" href="{{ get_url(path='/notes/') }}">Engineering Notes</a>
         </div>
 
         <div class="spec-ledger" aria-label="Engine specifications">
           <div class="spec-ledger-cell">
             <span class="spec-ledger-label">Workspace</span>
-            <span class="spec-ledger-value">{{ config.extra.crate_count | default(value=15) }} crates · Rust {{ config.extra.rust_version | default(value="1.99.1") }}</span>
+            <span class="spec-ledger-value">{{ config.extra.crate_count | default(value=15) }} crates · Pure-Rust CPU core (Rust {{ config.extra.rust_version | default(value="1.99.1") }})</span>
           </div>
           <div class="spec-ledger-cell">
             <span class="spec-ledger-label">Engine Catalogue</span>
             <span class="spec-ledger-value">{{ config.extra.command_count | default(value=118) }} JSON-Schema commands</span>
           </div>
           <div class="spec-ledger-cell">
-            <span class="spec-ledger-label">Material Library</span>
-            <span class="spec-ledger-value">{{ config.extra.material_count | default(value=42) }} public TOML records (format = 2)</span>
+            <span class="spec-ledger-label">Open Materials</span>
+            <span class="spec-ledger-value">On-demand DB fetch + {{ config.extra.material_count | default(value=42) }} TOML</span>
           </div>
           <div class="spec-ledger-cell">
             <span class="spec-ledger-label">Results Storage</span>
-            <span class="spec-ledger-value">Pure-Rust HDF5 + zlib-rs</span>
+            <span class="spec-ledger-value">Self-contained HDF5 + zlib-rs</span>
           </div>
         </div>
       </div>
@@ -177,7 +176,7 @@
         <div class="kicker"><span class="kicker-rule" aria-hidden="true"></span><span>02 · PHYSICS KERNELS</span></div>
         <h2>Strictly isolated PDE solvers on a shared FEM core</h2>
       </div>
-      <a class="btn btn-mono" href="{{ get_url(path='/specimens/') }}">View Specimen Gallery →</a>
+      <a class="btn btn-mono" href="{{ get_url(path='/notes/') }}">Read Engineering Notes →</a>
     </div>
 
     <div class="grid-3">

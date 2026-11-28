@@ -1,6 +1,6 @@
 base_url = "https://nyxart.org/"
 title = "nyx"
-description = "Coupled multiphysics & cQED finite-element simulation workbench in pure Rust"
+description = "Multiphysics simulation workbench for photonic, phononic, superconducting, MEMS, and electronic computational systems."
 compile_sass = true
 minify_html = false
 build_search_index = true
@@ -31,10 +31,9 @@ rust_version = "1.99.1"
 
 nav = [
   { name = "Overview", url = "/" },
-  { name = "Specimens", url = "/specimens/" },
   { name = "Benchmarks", url = "/benchmarks/" },
   { name = "Materials", url = "/materials/" },
-  { name = "Notes", url = "/notes/" },
+  { name = "Engineering Notes", url = "/notes/" },
   { name = "API", url = "/api/" },
   { name = "Install", url = "/install/" },
 ]
