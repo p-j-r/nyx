@@ -2,18 +2,18 @@
   <div class="container">
     <div class="footer-grid">
       <div>
-        <div class="footer-heading">nyx · Pure-Rust Multiphysics Workbench</div>
+        <div class="footer-heading">nyx · Multiphysics Simulation Workbench</div>
         <p style="font-size: 0.875rem; color: var(--color-muted); max-width: 44ch;">
-          Fifteen crates in Rust {{ config.extra.rust_version | default(value="1.99.1") }}. One engine driving the desktop window, <code>*.nys</code> scripts, and the stdio MCP server with identical JSON Schemas and pure-Rust HDF5 output.
+          Fifteen crates in Rust {{ config.extra.rust_version | default(value="1.99.1") }}. One engine driving the desktop window, <code>*.nys</code> scripts, and the stdio MCP server with identical JSON Schemas and self-contained HDF5 results.
         </p>
       </div>
 
       <div>
         <div class="footer-heading">Sections</div>
         <ul class="footer-list">
-          <li><a href="{{ get_url(path='/specimens/') }}">Specimens &amp; Examples</a></li>
-          <li><a href="{{ get_url(path='/benchmarks/') }}">V&amp;V &amp; SQuADDS Benchmarks</a></li>
-          <li><a href="{{ get_url(path='/materials/') }}">Material Library ({{ config.extra.material_count | default(value=42) }} public TOML)</a></li>
+          <li><a href="{{ get_url(path='/install/') }}">Install &amp; Quickstart</a></li>
+          <li><a href="{{ get_url(path='/benchmarks/') }}">Benchmarks &amp; V&amp;V Guide</a></li>
+          <li><a href="{{ get_url(path='/materials/') }}">Open Materials &amp; Library</a></li>
           <li><a href="{{ get_url(path='/notes/') }}">Engineering Notes</a></li>
           <li><a href="{{ get_url(path='/api/') }}">Command Catalogue ({{ config.extra.command_count | default(value=118) }})</a></li>
         </ul>

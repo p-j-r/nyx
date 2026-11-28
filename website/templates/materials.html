@@ -8,13 +8,36 @@
   <header class="page-head">
     <div class="kicker">
       <span class="kicker-rule" aria-hidden="true"></span>
-      <span>{{ section.extra.kicker | default(value="FORMAT = 2 TOML LIBRARY · materials/*.toml") }}</span>
+      <span>{{ section.extra.kicker | default(value="ON-DEMAND OPEN DATABASES · fetch_material & search_remote_materials") }}</span>
     </div>
     <h1>{{ section.title }}</h1>
     {% if section.description %}
       <p class="lead">{{ section.description }}</p>
     {% endif %}
   </header>
+
+  <section class="vv-banner" aria-labelledby="open-db-fetch-heading" style="margin-bottom: 2rem;">
+    <div class="card-kicker" style="margin-bottom: 0.45rem;">
+      <span>PULL DIRECTLY FROM PUBLIC RESEARCH DATABASES</span>
+      <span class="chip chip--accent">HTTPS → Validated TOML</span>
+    </div>
+    <h2 id="open-db-fetch-heading" style="margin-bottom: 0.5rem;">Don't hand-transcribe material constants — fetch and convert them directly</h2>
+    <p style="margin-bottom: 0.85rem; max-width: 78ch;">
+      The bundled library below is only your offline starting point. With <code>fetch_material</code>, <code>search_remote_materials</code>, <code>list_remote_materials</code>, and <code>import_material</code>, <code>nyx</code> pulls curated presets or live entries over HTTPS from <strong>refractiveindex.info</strong>, <strong>AFLOW</strong>, the <strong>Materials Project</strong>, and <strong>NumBAT</strong>, validates units and stability, and saves ready-to-use TOML records that inherit seamlessly via <code>extends</code>.
+    </p>
+    <div class="solver-log" style="margin: 0;">
+      <div class="solver-log-head">
+        <span class="solver-log-title">CLI &amp; ENGINE · FETCH &amp; SEARCH PUBLIC DATABASES</span>
+        <button type="button" class="btn-copy" data-copy-btn data-copy-text="nyx material fetch rii main/Si/nk/Green-2008 --extends silicon --name silicon_green --save">Copy</button>
+      </div>
+      <pre class="solver-log-pre"><code># Fetch curated or live entries and extend a bundled baseline cleanly
+nyx material fetch rii main/Si/nk/Green-2008 --extends silicon --name silicon_green --save
+
+# Or from Monty scripts / MCP commands:
+search_remote_materials(query="LiNbO3", source="all", live=true)
+fetch_material(source="rii:main/SiO2/Malitson", name="fused_silica_ref", add_to_project=true)</code></pre>
+    </div>
+  </section>
 
   {% if section.content %}
     <div class="prose" style="margin-bottom: 2rem;">
@@ -33,6 +56,13 @@
       {% set mats = raw %}
     {% endif %}
   {% endif %}
+
+  <div class="section-head" style="margin-top: 2rem;">
+    <div>
+      <div class="kicker"><span class="kicker-rule" aria-hidden="true"></span><span>OFFLINE STARTER CATALOGUE · materials/*.toml</span></div>
+      <h2>Bundled Baseline Records ({{ mats | length | default(value=42) }} Public TOML Files)</h2>
+    </div>
+  </div>
 
   <div data-filter-root>
     <div class="filter-toolbar">

@@ -8,13 +8,42 @@
   <header class="page-head">
     <div class="kicker">
       <span class="kicker-rule" aria-hidden="true"></span>
-      <span>{{ section.extra.kicker | default(value="ASME V&V 20 · SQUADDS PARITY SCORECARD") }}</span>
+      <span>{{ section.extra.kicker | default(value="VERIFICATION, VALIDATION & HARDWARE BENCHMARKS") }}</span>
     </div>
     <h1>{{ section.title }}</h1>
     {% if section.description %}
       <p class="lead">{{ section.description }}</p>
     {% endif %}
   </header>
+
+  <section style="margin-bottom: 2rem;" aria-labelledby="vv-primer-heading">
+    <div class="section-head">
+      <div>
+        <div class="kicker"><span class="kicker-rule" aria-hidden="true"></span><span>PLAIN-ENGLISH GUIDE</span></div>
+        <h2 id="vv-primer-heading">New to V&amp;V? What Verification &amp; Validation Mean</h2>
+      </div>
+    </div>
+
+    <div class="grid-3">
+      <article class="card">
+        <div class="card-kicker"><span>01 · VERIFICATION</span><span>THE MATH CHECK</span></div>
+        <h3 class="card-title">"Are we solving the equations right?"</h3>
+        <p class="card-desc">Verification tests the software against problems with known exact answers and checks whether refining the simulation mesh makes the answer converge smoothly. That mesh uncertainty is quantified explicitly as $u_{\text{num}}$ instead of guessing.</p>
+      </article>
+
+      <article class="card">
+        <div class="card-kicker"><span>02 · VALIDATION</span><span>THE REALITY CHECK</span></div>
+        <h3 class="card-title">"Are we solving the right equations?"</h3>
+        <p class="card-desc">Validation compares simulation outputs ($S$) against real physical hardware measurements or established reference solvers ($D$, such as Ansys Q3D/HFSS, Palace, or NAFEMS) while accounting for real-world fabrication and material uncertainty.</p>
+      </article>
+
+      <article class="card">
+        <div class="card-kicker"><span>03 · ASME V&amp;V 20</span><span>THE PASS/FAIL RULE</span></div>
+        <h3 class="card-title">Why both tolerance and error bars must pass</h3>
+        <p class="card-desc">In many benchmarks, a noisy model can look "within uncertainty" simply because its error bars are huge. ASME V&amp;V 20 forbids that: the error $|S - D|$ must stay within <em>both</em> the hard accuracy ceiling and the combined uncertainty band simultaneously.</p>
+      </article>
+    </div>
+  </section>
 
   <section class="vv-banner" aria-labelledby="vv20-rule-heading">
     <div class="card-kicker" style="margin-bottom: 0.45rem;">
@@ -85,10 +114,11 @@
   <aside class="callout callout--limit" style="margin-bottom: 2.25rem;">
     <div class="callout-title">
       <span aria-hidden="true">▲</span>
-      <span>Honest Known Limits on Unmodified HEAD (Documented in SQUADDS Report §1.2)</span>
+      <span>Honest Known Limits &amp; Architecture Disclosures</span>
     </div>
     <div class="callout-body">
       <ul>
+        <li><strong>Opt-In GPU Kernels Use <code>wgpu</code> / WGSL Shaders Today (ADR 146):</strong> While the default workspace solvers run in pure Rust on CPU with zero GPU dependencies, the optional <code>--features gpu</code> compute kernels (<code>femcore::linalg::gpu</code>, <code>fdtd::gpu</code>, <code>dgtd_gpu</code>) are currently written in <strong>WGSL shaders executed through <code>wgpu</code></strong> (Vulkan / DX12 / Metal) — not yet Rust on the GPU. Long-term, the backend-agnostic <code>Vector</code> / <code>DeviceLinearOperator</code> traits are designed to transition to Rust-native GPU toolchains (such as <code>CubeCL</code> or <code>rust-gpu</code>) once portable <code>f64</code> support matures.</li>
         <li><strong>S1.4 / Ref.0 Narrow-Gap Volumetric Locking:</strong> Ruppert 2D refinement near dense 200–300 nm fillet chords in <code>sheet3d</code> exhausts <code>max_steiner_multiplier</code> (<code>365.6%</code> error on S1.4 volumetric FEM); 3-layer <code>planar_bem</code> bypasses this at <code>4.04%</code> self-capacitance median error in <code>1.03 s</code>.</li>
         <li><strong><code>ems::cavity</code> Port-Exclusion Box on P1 Narrow Gaps:</strong> Guarding <code>rank1</code> lumped port/JJ sheets prevents Krylov–Schur stalls (163/163 EM ok) but caps local port capacitance accuracy (<code>kappa</code> HT median <code>435.8%</code>).</li>
         <li><strong>3D <code>ems</code> Parallel <code>faer</code> Direct Factorisation Drift:</strong> While <code>dfs</code> AMG is bitwise identical (<code>0.000e0</code>), 3D <code>ems</code> parallel sparse LU/LDL<sup>T</sup> exhibits <code>3.59e-10</code> to <code>1.15e-7</code> relative drift between <code>NYX_THREADS=1</code> and <code>8</code>.</li>
