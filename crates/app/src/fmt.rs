@@ -75,41 +75,68 @@ pub fn si(v: f64, unit: &str) -> String {
     }
 }
 
-/// The unit a metric key ends with ("max_u_m" is in metres), when the last word is a physical unit.
+/// Splits a metric key into `(stem, unit)` when it ends with a known compound or physical unit suffix.
 /// Parameter keys ("parameter_w", "w", "r_w") never carry an implicit SI unit suffix.
-pub fn unit_of(key: &str) -> Option<&'static str> {
+fn split_unit(key: &str) -> Option<(&str, &'static str)> {
     if key.starts_with("parameter_") {
         return None;
     }
+    const COMPOUND_UNITS: [(&str, &str); 8] = [
+        ("_v_m", "V/m"),
+        ("_a_m", "A/m"),
+        ("_m_s", "m/s"),
+        ("_rad_m", "rad/m"),
+        ("_db_cm", "dB/cm"),
+        ("_w_m2", "W/m²"),
+        ("_f_m", "F/m"),
+        ("_j_m", "J/m"),
+    ];
+    for (suffix, unit) in COMPOUND_UNITS {
+        if let Some(stem) = key.strip_suffix(suffix) {
+            if !stem.is_empty() {
+                return Some((stem, unit));
+            }
+        }
+    }
     let (stem, last) = key.rsplit_once('_')?;
-    match last {
-        "pa" => return Some("Pa"),
-        "hz" => return Some("Hz"),
-        "kg" => return Some("kg"),
-        "rad" => return Some("rad"),
-        _ => {}
-    }
-    const SINGLE_UNITS: [(&str, &str); 8] = [("m", "m"), ("s", "s"), ("k", "K"), ("w", "W"), ("v", "V"), ("n", "N"), ("j", "J"), ("a", "A")];
-    const METRIC_PREFIXES: [&str; 22] = [
-        "max_", "min_", "mean_", "avg_", "total_", "rms_", "peak_", "net_", "freq_", "time_", "power_", "energy_", "force_", "temp_",
-        "temperature_", "voltage_", "potential_", "current_", "disp_", "displacement_", "wavelength_", "charge_",
-    ];
-    const METRIC_STEMS: [&str; 20] = [
-        "max", "min", "mean", "avg", "total", "rms", "peak", "net", "freq", "frequency", "time", "power", "energy", "force", "temp",
-        "temperature", "voltage", "potential", "current", "displacement",
-    ];
-    let is_metric = METRIC_PREFIXES.iter().any(|p| stem.starts_with(p)) || METRIC_STEMS.contains(&stem);
-    if !is_metric {
-        return None;
-    }
-    SINGLE_UNITS.iter().find(|(w, _)| *w == last).map(|(_, u)| *u)
+    let unit = match last {
+        "pa" => Some("Pa"),
+        "hz" => Some("Hz"),
+        "kg" => Some("kg"),
+        "rad" => Some("rad"),
+        _ => {
+            const SINGLE_UNITS: [(&str, &str); 8] = [("m", "m"), ("s", "s"), ("k", "K"), ("w", "W"), ("v", "V"), ("n", "N"), ("j", "J"), ("a", "A")];
+            const METRIC_PREFIXES: [&str; 22] = [
+                "max_", "min_", "mean_", "avg_", "total_", "rms_", "peak_", "net_", "freq_", "time_", "power_", "energy_", "force_", "temp_",
+                "temperature_", "voltage_", "potential_", "current_", "disp_", "displacement_", "wavelength_", "charge_",
+            ];
+            const METRIC_STEMS: [&str; 20] = [
+                "max", "min", "mean", "avg", "total", "rms", "peak", "net", "freq", "frequency", "time", "power", "energy", "force", "temp",
+                "temperature", "voltage", "potential", "current", "displacement",
+            ];
+            let is_metric = METRIC_PREFIXES.iter().any(|p| stem.starts_with(p)) || METRIC_STEMS.contains(&stem);
+            if !is_metric {
+                return None;
+            }
+            SINGLE_UNITS.iter().find(|(w, _)| *w == last).map(|(_, u)| *u)
+        }
+    };
+    unit.map(|u| (stem, u))
+}
+
+/// The unit a metric key ends with ("max_u_m" is in metres), when the last word is a physical unit.
+/// Parameter keys ("parameter_w", "w", "r_w") never carry an implicit SI unit suffix.
+pub fn unit_of(key: &str) -> Option<&'static str> {
+    split_unit(key).map(|(_, u)| u)
 }
 
 /// "max_von_mises_pa" as "Max von Mises [Pa]": first word capitalised, a few names spelled right, the unit in brackets.
 pub fn key_label(key: &str) -> String {
     let clean = key.strip_prefix("parameter_").filter(|s| !s.is_empty()).unwrap_or(key);
-    let unit = unit_of(key);
-    let stem = if unit.is_some() { clean.rsplit_once('_').map(|(s, _)| s).unwrap_or(clean) } else { clean };
+    let (stem, unit) = match split_unit(key) {
+        Some((s, u)) => (s, Some(u)),
+        None => (clean, None),
+    };
     let words: Vec<String> = stem
         .split('_')
         .filter(|w| !w.is_empty())
@@ -123,6 +150,7 @@ pub fn key_label(key: &str) -> String {
                 "pml" => Some("PML"),
                 "te" => Some("TE"),
                 "tm" => Some("TM"),
+                "e" => Some("E"),
                 "re" => Some("(real)"),
                 "im" => Some("(imaginary)"),
                 _ => None,
@@ -143,10 +171,50 @@ pub fn key_label(key: &str) -> String {
 
 fn is_length_param(key: &str) -> bool {
     let k = key.strip_prefix("parameter_").filter(|s| !s.is_empty()).unwrap_or(key);
+    if k.starts_with("share_in_")
+        || k.contains("_share")
+        || k.contains("_fraction")
+        || k.starts_with('q')
+        || k.starts_with("neff")
+        || k.starts_with("n_b")
+        || k.starts_with("n_g")
+    {
+        return false;
+    }
     ["width", "height", "thick", "diam", "wavelength", "layer", "box", "gap", "radius", "pitch", "period"].iter().any(|w| k.contains(w))
         || k.starts_with('l')
         || matches!(k, "w" | "t" | "h" | "r" | "d" | "g")
         || ["w_", "h_", "t_", "r_", "d_", "g_"].iter().any(|p| k.starts_with(p))
+}
+
+fn format_scalar(v: f64) -> String {
+    if v.is_finite() && v.fract() == 0.0 && v.abs() < 1e9 {
+        format!("{v:.0}")
+    } else if v != 0.0 && (v.abs() < 1e-3 || v.abs() >= 1e6) {
+        format!("{v:.3e}")
+    } else {
+        format!("{v:.4}")
+    }
+}
+
+/// Formats a metric value: uses SI prefixes when `unit_of(key)` finds a unit, and never treats the key as a length parameter.
+pub fn metric_value(key: &str, v: f64) -> String {
+    if let Some(u) = unit_of(key) {
+        if v.is_finite() {
+            return si(v, u);
+        }
+    }
+    format_scalar(v)
+}
+
+/// Formats a geometric parameter value: shows small lengths in nm, otherwise uses scalar formatting.
+pub fn param_value(key: &str, v: f64) -> String {
+    if v != 0.0 && v.abs() < 1e-3 && is_length_param(key) {
+        let s = format!("{:.3}", v * 1e9);
+        format!("{} nm", s.trim_end_matches('0').trim_end_matches('.'))
+    } else {
+        format_scalar(v)
+    }
 }
 
 /// A number as the runs table shows it: SI prefixes when the key names a unit, whole numbers without decimals, lengths of a parameter in nm,
@@ -157,17 +225,7 @@ pub fn value(key: &str, v: f64) -> String {
             return si(v, u);
         }
     }
-    let lengthy = v != 0.0 && v.abs() < 1e-3 && is_length_param(key);
-    if lengthy {
-        let s = format!("{:.3}", v * 1e9);
-        format!("{} nm", s.trim_end_matches('0').trim_end_matches('.'))
-    } else if v.is_finite() && v.fract() == 0.0 && v.abs() < 1e9 {
-        format!("{v:.0}")
-    } else if v != 0.0 && (v.abs() < 1e-3 || v.abs() >= 1e6) {
-        format!("{v:.3e}")
-    } else {
-        format!("{v:.4}")
-    }
+    param_value(key, v)
 }
 
 #[cfg(test)]
@@ -250,5 +308,38 @@ mod tests {
         assert_eq!(value("parameter_h_si", 3e-7), "300 nm");
         assert_eq!(value("parameter_k", 3.5), "3.5000");
         assert_eq!(value("neff_re", 2.4), "2.4000");
+    }
+
+    #[test]
+    fn metric_value_never_formats_dimensionless_metrics_as_lengths() {
+        let s_box = metric_value("share_in_box_1", 8.488141e-6);
+        assert!(!s_box.contains("nm"), "got {s_box}");
+        assert_eq!(s_box, "8.488e-6");
+
+        let s_frac = metric_value("layer_fraction_1", 1e-5);
+        assert!(!s_frac.contains("nm"), "got {s_frac}");
+        assert_eq!(s_frac, "1.000e-5");
+
+        assert!(!value("share_in_box_1", 8.488141e-6).contains("nm"));
+        assert!(!value("layer_fraction_1", 1e-5).contains("nm"));
+        assert!(!value("q_factor", 1e-5).contains("nm"));
+        assert!(!value("n_g_box", 1e-5).contains("nm"));
+        assert!(!value("n_b_layer", 1e-5).contains("nm"));
+        assert!(!value("box_share", 1e-5).contains("nm"));
+        assert_eq!(param_value("parameter_w", 5e-7), "500 nm");
+    }
+
+    #[test]
+    fn compound_units_match_before_single_letter_units() {
+        assert_eq!(key_label("max_e_v_m"), "Max E [V/m]");
+        assert_eq!(unit_of("max_e_v_m"), Some("V/m"));
+        assert_eq!(metric_value("max_e_v_m", 1.6), "1.6 V/m");
+        assert_eq!(unit_of("max_h_a_m"), Some("A/m"));
+        assert_eq!(unit_of("velocity_m_s"), Some("m/s"));
+        assert_eq!(unit_of("beta_rad_m"), Some("rad/m"));
+        assert_eq!(unit_of("loss_db_cm"), Some("dB/cm"));
+        assert_eq!(unit_of("poynting_w_m2"), Some("W/m²"));
+        assert_eq!(unit_of("cap_f_m"), Some("F/m"));
+        assert_eq!(unit_of("energy_j_m"), Some("J/m"));
     }
 }

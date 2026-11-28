@@ -66,6 +66,7 @@ pub struct NysRunResult {
     pub value: Value,
     pub calls: u64,
     pub seconds: f64,
+    pub target_wf: Option<String>,
 }
 
 /// A message from a helper thread (the optional Python script) to the window.
@@ -169,6 +170,10 @@ pub struct App {
     pub deferred: VecDeque<crate::shell::Deferred>,
     /// form state of the Materials tab's on-demand download / import panel
     pub mat_fetch: crate::state::MaterialFetchForm,
+    /// cached study parameter maps keyed by `(physics_id, study_kind)` so switching study kinds preserves edits
+    pub study_params_cache: HashMap<(String, String), Value>,
+    /// whether this window runs solves in isolated child worker processes (`solve_in_child_processes`)
+    pub child_workers: bool,
     /// last seen surface / viewport state for multi-frame repaint bursts on resize, maximize, scale, or theme change
     last_inner_rect: Option<egui::Rect>,
     last_maximized: Option<bool>,
@@ -259,6 +264,8 @@ impl App {
             connect_status: vec![],
             connect_note: None,
             mat_fetch: Default::default(),
+            study_params_cache: HashMap::new(),
+            child_workers: false,
             ctx,
             last_inner_rect: None,
             last_maximized: None,
@@ -431,10 +438,13 @@ impl App {
             quantities: (!quantities.is_empty()).then_some(quantities),
             ..Default::default()
         };
+        if self.active_load_error().is_some() {
+            self.set_error("This workflow failed to load; fix or restore it before checking convergence.");
+            return;
+        }
         match self.engine.start_convergence_limited(&active, self.conv_factor, Some(self.conv_tol), &matching, &opts, limits) {
             Ok(id) => {
                 self.waiting.retain(|w| w.kind != JobKind::Convergence);
-                self.convergence = None;
                 self.started(id, JobKind::Convergence, "Checking convergence".into(), true);
             }
             Err(e) => self.set_error(format!("convergence: {e}")),
@@ -531,6 +541,10 @@ impl App {
         let _ = g.0.flush();
     }
 
+    pub fn cancel_requested(&self) -> bool {
+        self.job.as_ref().is_some_and(|j| j.1.is_cancelled())
+    }
+
     pub fn cancel_job(&mut self) {
         if let Some((id, _, true)) = &self.job {
             self.engine.jobs().cancel(*id);
@@ -539,7 +553,7 @@ impl App {
     }
 
     /// True (and a message in the status bar) when a job is running and a new one cannot start.
-    fn refuse_while_busy(&mut self) -> bool {
+    pub(crate) fn refuse_while_busy(&mut self) -> bool {
         if let Some((what, _)) = &self.busy {
             self.status = format!("Busy ({what}): wait for it to finish{}", if self.job.as_ref().is_some_and(|j| j.2) { " or cancel it" } else { "" });
             return true;
@@ -548,16 +562,31 @@ impl App {
     }
 
     pub fn rebuild_mesh(&mut self) {
+        if self.active_load_error().is_some() {
+            return;
+        }
         if self.busy.is_some() {
             self.queued = Some(Queued::Rebuild);
             return;
         }
         if !self.push_edits() {
+            let msg = self.error.clone().unwrap_or_else(|| "Invalid geometry or mesh settings".into());
+            self.doc.set_mesh_error(msg);
+            self.results.clear();
+            self.current = None;
+            self.show_results = false;
             return;
         }
         match self.engine.start_mesh() {
             Ok(id) => self.started(id, JobKind::Mesh, "Building mesh".into(), true),
-            Err(e) => self.set_error(format!("Geometry: {e}")),
+            Err(e) => {
+                let msg = format!("Geometry: {e}");
+                self.doc.set_mesh_error(msg.clone());
+                self.results.clear();
+                self.current = None;
+                self.show_results = false;
+                self.set_error(msg);
+            }
         }
     }
 
@@ -565,6 +594,7 @@ impl App {
     /// fails its job and not the window, and a cancel stops it at once (productivity plan P4, ADR 86). Called by `main`, not by `App::new`: a test
     /// binary must not be its own worker.
     pub fn solve_in_child_processes(&mut self) {
+        self.child_workers = true;
         self.engine.set_self_as_worker(true);
         // what solves cost on this machine is learned in the workspace folder, for the memory estimates of later solves (ADR 86)
         let root = std::env::var_os("NYX_WORKSPACE").map(PathBuf::from).unwrap_or_else(nyx_engine::facade::store::workspace::default_root);
@@ -625,6 +655,10 @@ impl App {
 
     /// Solves the active physics (with the physics it takes fields from), meshing first when the geometry or mesh settings changed.
     pub fn compute(&mut self) {
+        if self.active_load_error().is_some() {
+            self.set_error("This workflow failed to load; fix or restore it before computing.");
+            return;
+        }
         // in a workspace every Compute is one run record and the workflow page is locked while it runs, so the shell keeps one solve at a time;
         // without one a Compute behind a running job waits in the queue
         if self.refuse_unless_queueable() || (self.shell.active() && self.refuse_while_busy()) {
@@ -656,6 +690,7 @@ impl App {
 
     pub(crate) fn poll(&mut self) {
         self.poll_sweep();
+        self.poll_material_fetch();
         while let Ok((generation, msg)) = self.rx.try_recv() {
             match msg {
                 Msg::Script(Ok(t)) => self.script_output = Some(t),
@@ -687,11 +722,12 @@ impl App {
                 }
             }
             // only the job that is running clears the busy state
-            let started = if self.job.as_ref().map(|j| j.0) == Some(id) {
+            let (started, job_log) = if self.job.as_ref().map(|j| j.0) == Some(id) {
+                let log = self.engine.jobs().log(id);
                 self.job = None;
-                self.busy.take().map(|b| b.1)
+                (self.busy.take().map(|b| b.1), log)
             } else {
-                None
+                (None, vec![])
             };
             self.forget_validated();
             let kind = self.job_kind.take();
@@ -707,8 +743,22 @@ impl App {
                     self.error = None;
                     self.status = format!("Mesh build cancelled after {took:.1} s; the previous mesh is unchanged");
                 }
-                (Some(JobKind::Mesh), Err(e)) => self.set_error(format!("Geometry: {e}")),
+                (Some(JobKind::Mesh), Err(e)) => {
+                    let msg = format!("Geometry: {e}");
+                    self.doc.set_mesh_error(msg.clone());
+                    self.results.clear();
+                    self.current = None;
+                    self.show_results = false;
+                    self.set_error(msg);
+                }
                 (Some(JobKind::Convergence), Ok(v)) => {
+                    for rv in &mut self.results {
+                        if let Some(phys) = &rv.physics {
+                            if let Some((r, _)) = self.engine.result(phys) {
+                                rv.result = r.clone();
+                            }
+                        }
+                    }
                     self.convergence = Some(v);
                     self.note_check_in_run();
                     self.status = format!("Convergence checked ({took:.1} s)");
@@ -721,20 +771,22 @@ impl App {
                 (Some(JobKind::Open), Ok(summary)) => self.finish_open(&summary),
                 (Some(JobKind::Open), Err(nyx_engine::facade::physics::Error::Cancelled)) => {
                     self.opening = None;
+                    self.shell.opening_run = None;
                     self.status = "Opening the results file cancelled; nothing was changed".into();
                 }
                 (Some(JobKind::Open), Err(e)) => {
                     self.opening = None;
+                    self.shell.opening_run = None;
                     self.set_error(e.to_string());
                 }
                 (Some(JobKind::Solve), Ok(summary)) => self.take_solved(&summary),
                 (Some(JobKind::Solve), Err(nyx_engine::facade::physics::Error::Cancelled)) => {
                     self.error = None;
-                    self.record_end(nyx_engine::facade::store::runs::RunStatus::Cancelled, None);
+                    self.record_end(nyx_engine::facade::store::runs::RunStatus::Cancelled, None, &job_log);
                     self.status = format!("Solve cancelled after {took:.1} s; the previous results are unchanged");
                 }
                 (Some(JobKind::Solve), Err(e)) => {
-                    self.record_end(nyx_engine::facade::store::runs::RunStatus::Failed, Some(e.to_string()));
+                    self.record_end(nyx_engine::facade::store::runs::RunStatus::Failed, Some(e.to_string()), &job_log);
                     self.set_error(e.to_string())
                 }
                 (None, _) => {}
@@ -873,6 +925,10 @@ impl App {
     // ------------------------------------------------------------- files
 
     pub fn save_project(&mut self, as_new: bool) {
+        if self.active_load_error().is_some() {
+            self.set_error("This workflow failed to load; fix or restore it before saving.");
+            return;
+        }
         let path = if as_new || self.project_path.is_none() {
             rfd::FileDialog::new().add_filter("nyx project (JSON)", &["json"]).set_file_name("project.nyx.json").save_file()
         } else {
@@ -892,6 +948,10 @@ impl App {
     /// File > Export as script: the project as a script that rebuilds it (`project_script`, ADR 94), written where an agent finds it by name, the
     /// MCP server's `scripts` folder. The window's buffered edits are pushed first, as Save does, so the script is what the person sees.
     pub fn export_script(&mut self) {
+        if self.active_load_error().is_some() {
+            self.set_error("This workflow failed to load; fix or restore it before exporting.");
+            return;
+        }
         if !self.push_edits() {
             return;
         }
@@ -918,6 +978,8 @@ impl App {
             return;
         }
         if self.cmd("project_open", json!({ "path": path.to_str().unwrap_or_default() })).is_some() {
+            self.convergence = None;
+            self.study_params_cache.clear();
             self.adopt();
             self.project_path = Some(path.to_path_buf());
             self.rebuild_mesh();
@@ -931,6 +993,8 @@ impl App {
             return;
         };
         if self.cmd("project_open", json!({ "path": e.path.to_str().unwrap_or_default() })).is_some() {
+            self.convergence = None;
+            self.study_params_cache.clear();
             self.adopt();
             self.project_path = None;
             self.rebuild_mesh();
@@ -1021,6 +1085,12 @@ impl App {
     }
 
     pub fn open_nys_script(&mut self) {
+        if self.shell.active() && !matches!(self.shell.page, crate::shell::Page::Workflow(_)) {
+            return;
+        }
+        if let crate::shell::Page::Workflow(ref id) = self.shell.page {
+            self.shell.nys_owner = Some(id.clone());
+        }
         self.shell.sheet = crate::shell::Sheet::None;
         self.nys.open = true;
         if self.nys.code.trim().is_empty() {
@@ -1030,6 +1100,9 @@ impl App {
 
     /// The key and the button of the script: opens the dock, or closes it when it is open.
     pub fn toggle_nys_script(&mut self) {
+        if self.shell.active() && !matches!(self.shell.page, crate::shell::Page::Workflow(_)) {
+            return;
+        }
         if self.nys.open {
             self.nys.open = false;
         } else {
@@ -1088,6 +1161,11 @@ impl App {
         let code = self.nys.code.trim_start_matches('\u{feff}').to_string();
         let name = self.nys.path.as_ref().and_then(|p| p.file_name()).and_then(|n| n.to_str()).unwrap_or("script.nys").to_string();
         let root = self.nys_root();
+        let child_workers = self.child_workers;
+        let target_wf = match &self.shell.page {
+            crate::shell::Page::Workflow(wid) => Some(wid.clone()),
+            _ => self.shell.nys_owner.clone(),
+        };
         self.nys.running = true;
         self.nys.check_msg = None;
         self.nys.output = None;
@@ -1096,7 +1174,7 @@ impl App {
         std::thread::spawn(move || {
             let started = Instant::now();
             let mut eng = Engine::new();
-            eng.set_self_as_worker(false);
+            eng.set_self_as_worker(child_workers);
             eng.set_owner("gui");
             let _ = eng.call("project_load", &json!({ "json": spec }));
             let opts = nyx_script::Options::new(root);
@@ -1121,6 +1199,7 @@ impl App {
                     value: out.value,
                     calls: out.calls,
                     seconds: started.elapsed().as_secs_f64(),
+                    target_wf,
                 }
             });
             let _ = tx.send((0, Msg::NysDone(res)));
@@ -1141,6 +1220,11 @@ impl App {
             Ok(out) => {
                 let project_json = out.engine.project().to_json();
                 self.engine = *out.engine;
+                if self.child_workers {
+                    self.solve_in_child_processes();
+                }
+                self.convergence = None;
+                self.study_params_cache.clear();
                 self.adopt();
                 self.forget_validated();
                 if let Some(m) = out.model {
@@ -1164,9 +1248,15 @@ impl App {
                 if let Some(i) = active.as_ref().and_then(|a| self.results.iter().position(|r| r.physics.as_deref() == Some(a.as_str()))) {
                     self.current = Some(i);
                 }
-                if let crate::shell::Page::Workflow(wid) = self.shell.page.clone() {
-                    if self.ensure_dir(&wid) {
-                        self.flush();
+                let record_wf = out.target_wf.or_else(|| match &self.shell.page {
+                    crate::shell::Page::Workflow(wid) => Some(wid.clone()),
+                    _ => None,
+                });
+                if let Some(wid) = record_wf {
+                    if self.shell.open.contains_key(&wid) && self.ensure_dir(&wid) {
+                        if self.shell.loaded.as_ref().map(|l| &l.0) == Some(&wid) {
+                            self.flush();
+                        }
                         if let Some(r) = active_res.or_else(|| out.results.first().map(|(_, r)| r.clone())) {
                             let eid = self.shell.open.get(&wid).map(|w| w.exp.clone()).unwrap_or_else(|| "e1".into());
                             let spec = self.spec_json().unwrap_or(project_json);
@@ -1210,6 +1300,8 @@ impl App {
     pub fn new_project(&mut self, physics: &str, three_d: bool, what: &str) {
         match examples::blank(&mut self.engine, physics, three_d) {
             Ok(()) => {
+                self.convergence = None;
+                self.study_params_cache.clear();
                 self.adopt();
                 self.project_path = None;
                 self.rebuild_mesh();
@@ -1503,6 +1595,10 @@ impl App {
                 ui.label(&self.status);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if let Some(ref err) = self.doc.mesh_error {
+                    ui.colored_label(crate::theme::danger(ui.ctx()), format!("Mesh error: {err}"));
+                    return;
+                }
                 let order = self.active().and_then(|a| self.engine.project().spec(&a).map(|s| s.order as usize)).unwrap_or(2);
                 if let Some(m) = &self.doc.mesh {
                     ui.weak(format!("{}  |  {}D  |  {} points  {} cells  |  P{} nodes: {}", self.doc.source, m.dim, m.n_points(), m.n_cells(), order, m.n_dofs(order)));
@@ -1593,9 +1689,13 @@ impl App {
         let cmap = self.colormap;
         let (show_edges, show_numbers, show_results) = (self.show_edges, self.show_numbers, self.show_results);
         // while the geometry is being edited the exact model is drawn, not the mesh of an earlier version
-        let preview = if self.tab == Tab::Geometry && (self.geometry_dirty || self.geom_edit != self.engine.project().geometry) { self.geom_ui.preview.clone() } else { None };
-        let show_results = show_results && preview.is_none();
-        let view = preview.or_else(|| self.doc.view.clone());
+        let editing_geom = self.tab == Tab::Geometry && (self.geometry_dirty || self.geom_edit != self.engine.project().geometry);
+        let edit_geom_err = if editing_geom { self.geom_ui.error().map(str::to_string) } else { None };
+        let mesh_err = self.doc.mesh_error.clone();
+        let blocked_err = edit_geom_err.or(mesh_err);
+        let preview = if editing_geom && blocked_err.is_none() { self.geom_ui.preview.clone() } else { None };
+        let show_results = show_results && preview.is_none() && blocked_err.is_none();
+        let view = if blocked_err.is_some() { None } else { preview.or_else(|| self.doc.view.clone()) };
 
         let stale = if show_results { self.current.and_then(|i| self.stale_reason(i)) } else { None };
         let out = match (self.current, view) {
@@ -1632,7 +1732,16 @@ impl App {
             }
             _ => self.vp.show(ui, Content::Empty, false, &ink),
         };
-        if let Some(why) = stale {
+        if let Some(err) = blocked_err {
+            let ctx = ui.ctx().clone();
+            let rect = out.rect.shrink(14.0);
+            ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                crate::kit::card(ui, crate::theme::card(&ctx), crate::theme::danger(&ctx), 12, |ui| {
+                    ui.label(RichText::new("Geometry / mesh error").strong().color(crate::theme::danger(&ctx)));
+                    ui.label(err);
+                });
+            });
+        } else if let Some(why) = stale {
             // on the plot itself, so a stale field is never read as current; the button to solve again is in the Results tab and its panel.
             // A small chip in the style of the trust chip (an amber ring and the word), not a filled amber band over the data; the reason is its tooltip (ADR 123)
             let ctx = ui.ctx().clone();
@@ -1816,9 +1925,16 @@ impl App {
         }
         if esc && self.busy.is_some() {
             if self.shell.active() {
-                // Esc never cancels silently in the shell: it asks first
-                self.shell.confirm_cancel = true;
-            } else {
+                // Esc never cancels silently in the shell: it asks first, unless a dialog/sheet/queue already owns Esc
+                if !self.show_queue
+                    && self.shell.sheet == crate::shell::Sheet::None
+                    && !self.shell.confirm_cancel
+                    && !self.cancel_requested()
+                    && self.nys.confirm_destructive.is_none()
+                {
+                    self.shell.confirm_cancel = true;
+                }
+            } else if !self.cancel_requested() {
                 self.cancel_job();
             }
         }
@@ -3539,8 +3655,12 @@ nyx.result_info(physics=\"ems\")
             a.nys.check_msg
         );
 
-        // Click "Run script" and poll until done
+        // Click "Run script": destructive script opens confirmation modal first, then "Replace current workflow" runs it
         gui_click_text(&mut a, "Run script");
+        assert!(a.nys.confirm_destructive.is_some(), "destructive nyx.project_new script must open confirmation dialog");
+        assert!(!a.nys.running, "script must not run before confirmation");
+        gui_frame(&mut a, egui::RawInput::default());
+        gui_click_text(&mut a, "Replace current workflow");
         let t0 = Instant::now();
         while a.nys.running {
             gui_frame(&mut a, egui::RawInput::default());
@@ -3793,5 +3913,191 @@ nyx.result_info(physics=\"ems\")
         a.tab = Tab::Results;
         a.show_results = true;
         frame(&ctx, |ui| a.inspector(ui));
+    }
+
+    #[test]
+    fn convergence_check_does_not_mark_displayed_result_stale() {
+        let mut a = app();
+        a.load_example(example("02_cantilever"));
+        wait_idle(&mut a, 30);
+
+        a.compute();
+        wait_idle(&mut a, 120);
+        assert!(a.error.is_none(), "{:?}", a.error);
+        assert_eq!(a.stale_reason(0), None);
+
+        a.conv_grids = 2;
+        a.conv_tol = 0.5;
+        a.conv_factor = 0.7;
+        a.check_convergence();
+        wait_idle(&mut a, 120);
+        assert!(a.error.is_none(), "{:?}", a.error);
+        assert!(a.convergence.is_some(), "convergence payload should be populated");
+        assert_eq!(
+            a.stale_reason(0),
+            None,
+            "displayed result must remain current after convergence check attaches Check"
+        );
+
+        a.new_project("dfs", false, "Electrostatics, 2D");
+        wait_idle(&mut a, 30);
+        assert!(a.convergence.is_none(), "switching to a new project must clear prior convergence result");
+    }
+
+    #[test]
+    fn failed_workflow_load_clears_stale_model_and_disables_compute() {
+        let root = std::env::temp_dir().join(format!("nyx-f3-load-err-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+
+        let mut a = app();
+        wait_idle(&mut a, 30);
+        a.attach_workspace(root.clone());
+
+        a.new_draft("Good WF", crate::shell::Start::Blank { physics: "dfs".into(), three_d: false });
+        wait_idle(&mut a, 30);
+        let good_id = match &a.shell.page {
+            crate::shell::Page::Workflow(id) => id.clone(),
+            other => panic!("expected workflow page, got {other:?}"),
+        };
+        assert!(a.ensure_dir(&good_id));
+        a.flush();
+
+        a.new_draft("Broken WF", crate::shell::Start::Blank { physics: "ems".into(), three_d: false });
+        wait_idle(&mut a, 30);
+        let bad_id = match &a.shell.page {
+            crate::shell::Page::Workflow(id) => id.clone(),
+            other => panic!("expected workflow page, got {other:?}"),
+        };
+        assert!(a.ensure_dir(&bad_id));
+        a.flush();
+
+        let bad_spec = a.shell.open[&bad_id].dir.as_ref().unwrap().spec_path("e1");
+        std::fs::write(&bad_spec, "{ not valid json").unwrap();
+
+        a.show_workflow(&good_id);
+        wait_idle(&mut a, 30);
+        assert!(a.doc.mesh.is_some());
+
+        a.show_workflow(&bad_id);
+        wait_idle(&mut a, 30);
+        assert!(a.active_load_error().is_some(), "broken workflow must record load_error");
+        assert!(a.error.is_some(), "broken workflow must set shell error banner");
+        assert!(a.doc.mesh.is_none(), "stale mesh from previous workflow must be cleared");
+        assert!(a.results.is_empty(), "stale results must be cleared");
+        assert!(a.shell.loaded.is_none(), "broken workflow must not pretend to be loaded");
+        assert!(!a.ensure_dir(&bad_id), "ensure_dir must refuse when load_error is present");
+
+        a.shell_compute();
+        assert!(a.busy.is_none(), "shell_compute must refuse to run on broken workflow");
+
+        let texts = gui_frame(&mut a, egui::RawInput::default());
+        assert!(
+            texts.iter().any(|(t, _)| t.contains("Could not open this workflow")),
+            "failed load card must render in CentralPanel"
+        );
+        assert!(
+            texts.iter().any(|(t, _)| t == "Dismiss"),
+            "dismissible error banner must render in shell mode"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn invalid_mesh_edit_sets_mesh_error_and_clears_results() {
+        let mut a = app();
+        a.load_example(example("02_cantilever"));
+        wait_idle(&mut a, 30);
+        a.compute();
+        wait_idle(&mut a, 120);
+        assert!(!a.results.is_empty());
+
+        a.mesh_edit.h = -1.0;
+        a.rebuild_mesh();
+        assert!(a.doc.mesh_error.is_some(), "invalid mesh settings must set doc.mesh_error");
+        assert!(a.results.is_empty(), "stale results must be cleared on mesh failure");
+        assert!(!a.show_results);
+
+        let ctx = a.ctx.clone();
+        frame(&ctx, |ui| a.viewport_ui(ui));
+    }
+
+    #[test]
+    fn study_switch_preserves_params_cache_and_driven_defaults() {
+        let mut a = app();
+        wait_idle(&mut a, 30);
+        a.new_project("ems", false, "Wave optics, 2D");
+        wait_idle(&mut a, 30);
+
+        let ctx = a.ctx.clone();
+        a.tab = Tab::Study;
+        frame(&ctx, |ui| a.inspector(ui));
+
+        // Switch from modes -> driven and verify driven defaults exist
+        if let Some(p) = a.engine.registry().get("ems") {
+            let driven = p.studies().into_iter().find(|s| s.kind == "driven").expect("ems has driven study");
+            let mut spec = a.engine.project().spec("ems").unwrap().clone();
+            a.study_params_cache.insert(("ems".into(), spec.study.kind.clone()), spec.study.params.clone());
+            spec.study.kind = "driven".into();
+            spec.study.params = Value::Null;
+            crate::forms::fill_study_defaults(&driven.kind, &driven.params, &mut spec.study.params);
+            assert!(
+                spec.study.params.get("f_min").is_some() && spec.study.params.get("f_max").is_some(),
+                "driven study must populate frequency sweep defaults: {}",
+                spec.study.params
+            );
+            spec.study.params["f_min"] = json!(1.8e14);
+            a.study_params_cache.insert(("ems".into(), "driven".into()), spec.study.params.clone());
+
+            let restored = a.study_params_cache.get(&("ems".into(), "driven".into())).cloned().unwrap();
+            assert_eq!(restored["f_min"], json!(1.8e14));
+        }
+    }
+
+    #[test]
+    fn per_workflow_nys_drawer_state_and_worker_flags() {
+        let root = std::env::temp_dir().join(format!("nyx-nys-per-wf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+
+        let mut a = app();
+        wait_idle(&mut a, 30);
+        a.attach_workspace(root.clone());
+
+        a.new_draft("WF One", crate::shell::Start::Blank { physics: "dfs".into(), three_d: false });
+        wait_idle(&mut a, 30);
+        let wf1 = match &a.shell.page {
+            crate::shell::Page::Workflow(id) => id.clone(),
+            other => panic!("expected workflow page, got {other:?}"),
+        };
+        a.open_nys_script();
+        a.nys.code = "nyx.project_info()\n".into();
+        assert!(a.nys.open);
+
+        a.new_draft("WF Two", crate::shell::Start::Blank { physics: "ems".into(), three_d: false });
+        wait_idle(&mut a, 30);
+        let wf2 = match &a.shell.page {
+            crate::shell::Page::Workflow(id) => id.clone(),
+            other => panic!("expected workflow page, got {other:?}"),
+        };
+        assert_ne!(wf1, wf2);
+        assert!(!a.nys.open, "switching to wf2 should have its own closed script drawer");
+
+        // Switch to Dashboard: drawer must stay hidden and Ctrl+Shift+R must not open it on Dashboard
+        a.flush();
+        a.shell.page = crate::shell::Page::Dashboard;
+        a.sync_nys_on_page_change(None);
+        a.toggle_nys_script();
+        assert!(!a.nys.open, "Script drawer must not open on Dashboard");
+
+        // Switch back to WF One: drawer and code restore
+        a.show_workflow(&wf1);
+        wait_idle(&mut a, 30);
+        assert!(a.nys.open, "wf1 drawer open state must restore");
+        assert_eq!(a.nys.code, "nyx.project_info()\n");
+
+        assert!(!a.cancel_requested());
+        assert!(!a.child_workers);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -13,6 +13,16 @@ use nyx_engine::facade::store::util::{ago, now_secs};
 use nyx_engine::facade::store::versions::{self, VersionKind};
 use nyx_engine::facade::store::ShareLevel;
 
+/// Per-workflow-tab `.nys` script editor state stored on `OpenWf`.
+#[derive(Clone, Default)]
+pub struct ScriptTabState {
+    pub open: bool,
+    pub code: String,
+    pub path: Option<std::path::PathBuf>,
+    pub check_msg: Option<Result<String, String>>,
+    pub output: Option<Result<String, String>>,
+}
+
 /// State of the in-window `.nys` script editor and runner sheet.
 #[derive(Default)]
 pub struct ScriptSheet {
@@ -22,6 +32,30 @@ pub struct ScriptSheet {
     pub check_msg: Option<Result<String, String>>,
     pub output: Option<Result<String, String>>,
     pub running: bool,
+    pub confirm_destructive: Option<Vec<String>>,
+}
+
+impl ScriptSheet {
+    /// Snapshot the per-tab script fields so `OpenWf` can preserve them across tab switches.
+    pub fn tab_state(&self) -> ScriptTabState {
+        ScriptTabState {
+            open: self.open,
+            code: self.code.clone(),
+            path: self.path.clone(),
+            check_msg: self.check_msg.clone(),
+            output: self.output.clone(),
+        }
+    }
+
+    /// Restore per-tab script fields after switching back to a workflow tab.
+    pub fn apply_tab_state(&mut self, s: ScriptTabState) {
+        self.open = s.open;
+        self.code = s.code;
+        self.path = s.path;
+        self.check_msg = s.check_msg;
+        self.output = s.output;
+        self.confirm_destructive = None;
+    }
 }
 
 /// Start-from cards: (title, text, index in `examples::list()`, or `None` when it starts blank)
@@ -39,9 +73,11 @@ impl App {
     pub fn sheets_ui(&mut self, ctx: &egui::Context) {
         // in the window of the shell the script is a dock (`script_dock`, ADR 124); the plain window of the tests keeps the sheet
         if self.nys.open && !self.shell.active() {
-            if kit::modal(ctx, "nys_script", 920.0, |ui| self.sheet_script(ui)) {
+            let had_confirm = self.nys.confirm_destructive.is_some();
+            if kit::modal(ctx, "nys_script", 920.0, |ui| self.sheet_script(ui)) && !had_confirm {
                 self.nys.open = false;
             }
+            self.nys_confirm_dialog(ctx);
             return;
         }
         let close = match self.shell.sheet {
@@ -71,11 +107,36 @@ impl App {
 
     fn sheet_script(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        let editor_id = ui.make_persistent_id("nys_code_editor");
+        if self.shell.sheet == Sheet::None && self.nys.confirm_destructive.is_none() && !self.shell.confirm_cancel {
+            let editor_focused = ctx.memory(|m| m.has_focus(editor_id));
+            let can_run = !self.nys.running && self.busy.is_none();
+            let can_esc = self.busy.is_none();
+            let (cmd_shift_enter, cmd_enter, esc) = ctx.input_mut(|i| {
+                (
+                    i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::Enter),
+                    if can_run { i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter) } else { false },
+                    if can_esc { i.consume_key(egui::Modifiers::NONE, egui::Key::Escape) } else { false },
+                )
+            });
+            if cmd_shift_enter {
+                self.check_nys_script();
+            } else if cmd_enter {
+                self.request_run_nys_script();
+            }
+            if esc {
+                if editor_focused {
+                    ctx.memory_mut(|m| m.surrender_focus(editor_id));
+                } else {
+                    self.nys.open = false;
+                }
+            }
+        }
         ui.horizontal(|ui| {
             ui.label(RichText::new("Script").strong().size(15.0));
             ui.label(kit::muted(ui, ".nys"));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("✕").on_hover_text("Close the script (Ctrl+Shift+R)").clicked() {
+                if ui.small_button("✕").on_hover_text("Close the script (Esc or Ctrl+Shift+R)").clicked() {
                     self.nys.open = false;
                 }
             });
@@ -84,10 +145,10 @@ impl App {
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
             let can_run = !self.nys.running && self.busy.is_none();
-            if kit::primary_enabled(ui, can_run, if self.nys.running { "Running..." } else { "Run script" }).on_hover_text("Run the script on the open setup").clicked() {
-                self.run_nys_script();
+            if kit::primary_enabled(ui, can_run, if self.nys.running { "Running..." } else { "Run script   Ctrl+Enter" }).on_hover_text("Run the script on the open setup (Ctrl+Enter)").clicked() {
+                self.request_run_nys_script();
             }
-            if kit::ghost(ui, "Check").on_hover_text("Parse and validate every nyx command and argument without running").clicked() {
+            if kit::ghost(ui, "Check   Ctrl+Shift+Enter").on_hover_text("Parse and validate every nyx command and argument without running (Ctrl+Shift+Enter)").clicked() {
                 self.check_nys_script();
             }
             if kit::ghost(ui, "Fill from model").on_hover_text("Replace the editor contents with the .nys commands that build the current model").clicked() {
@@ -119,6 +180,7 @@ impl App {
         egui::ScrollArea::vertical().id_salt("nys_code_scroll").max_height(editor_h).auto_shrink([false, false]).show(ui, |ui| {
             ui.add(
                 egui::TextEdit::multiline(&mut self.nys.code)
+                    .id(editor_id)
                     .code_editor()
                     .desired_rows((editor_h / row_h).floor().max(6.0) as usize)
                     .desired_width(f32::INFINITY)
@@ -127,6 +189,89 @@ impl App {
             );
         });
         self.script_messages(ui, &ctx);
+    }
+
+    /// Runs the `.nys` script unless it calls destructive commands (`nyx.project_new`, `remove_*`, etc.), in which case a confirmation modal is opened first.
+    pub fn request_run_nys_script(&mut self) {
+        if self.nys.running {
+            return;
+        }
+        if let Some((what, _)) = &self.busy {
+            self.status = format!("Busy ({what}): wait for it to finish{}", if self.job.as_ref().is_some_and(|j| j.2) { " or cancel it" } else { "" });
+            return;
+        }
+        let cmds = nyx_script::kernel::destructive_commands(&self.nys.code);
+        if !cmds.is_empty() {
+            self.nys.confirm_destructive = Some(cmds);
+            return;
+        }
+        self.run_nys_script();
+    }
+
+    /// Ensures the current workflow is persisted and names its current version `"Before script"` before a destructive script runs.
+    pub fn snapshot_before_script(&mut self) {
+        if let Some(wid) = self.shell.current_mut().map(|w| w.id.clone()) {
+            let _ = self.push_edits();
+            let _ = self.ensure_dir(&wid);
+            self.flush();
+            if let Some(d) = self.shell.open.get_mut(&wid).and_then(|w| w.dir.as_mut()) {
+                let v = d.wf.version;
+                let _ = d.name_version(v, "Before script");
+            }
+        }
+    }
+
+    /// Confirmation modal shown before running a `.nys` script that contains destructive commands.
+    pub fn nys_confirm_dialog(&mut self, ctx: &egui::Context) {
+        let Some(cmds) = self.nys.confirm_destructive.clone() else { return };
+        enum ConfirmAct {
+            NewWorkflow,
+            Replace,
+            Cancel,
+        }
+        let mut action = None;
+        let esc_closed = kit::modal(ctx, "nys_confirm", 520.0, |ui| {
+            ui.label(RichText::new("Script replaces the open model").strong().size(18.0));
+            ui.add_space(4.0);
+            let cmd_list = cmds.iter().map(|c| format!("nyx.{c}")).collect::<Vec<_>>().join(", ");
+            ui.label(kit::muted(ui, format!("This script calls {cmd_list}, which replaces or modifies the currently open model.")));
+            ui.add_space(10.0);
+            ui.horizontal_wrapped(|ui| {
+                if self.shell.active() && kit::primary(ui, "Run in new workflow").clicked() {
+                    action = Some(ConfirmAct::NewWorkflow);
+                }
+                if kit::danger(ui, "Replace current workflow").clicked() {
+                    action = Some(ConfirmAct::Replace);
+                }
+                if ui.button("Cancel").clicked() {
+                    action = Some(ConfirmAct::Cancel);
+                }
+            });
+        });
+        match action {
+            Some(ConfirmAct::NewWorkflow) => {
+                let code = self.nys.code.clone();
+                let path = self.nys.path.clone();
+                self.nys.confirm_destructive = None;
+                self.new_draft("Scripted workflow", Start::Blank { physics: "ems".into(), three_d: false });
+                self.nys.code = code;
+                self.nys.path = path;
+                self.nys.open = true;
+                self.run_nys_script();
+            }
+            Some(ConfirmAct::Replace) => {
+                self.nys.confirm_destructive = None;
+                self.snapshot_before_script();
+                self.run_nys_script();
+            }
+            Some(ConfirmAct::Cancel) => {
+                self.nys.confirm_destructive = None;
+            }
+            None if esc_closed => {
+                self.nys.confirm_destructive = None;
+            }
+            None => {}
+        }
     }
 
     fn load_nys_file(&mut self) {
@@ -1044,6 +1189,29 @@ mod tests {
         assert!(a.nys.open);
         assert!(!a.nys.code.trim().is_empty(), "prefilled with project_script");
         let mut out = ctx.run_ui(Default::default(), |ui| a.sheets_ui(ui.ctx()));
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn script_tab_state_round_trips_and_destructive_scripts_prompt() {
+        let ctx = egui::Context::default();
+        let mut a = App::with_context(ctx.clone());
+        a.nys.open = true;
+        a.nys.code = "nyx.project_new(title='X', dim=2)".into();
+        let saved = a.nys.tab_state();
+        a.nys.apply_tab_state(ScriptTabState::default());
+        assert!(!a.nys.open);
+        assert!(a.nys.code.is_empty());
+        a.nys.apply_tab_state(saved);
+        assert!(a.nys.open);
+
+        a.busy = None;
+        a.job = None;
+        a.job_kind = None;
+        a.request_run_nys_script();
+        assert_eq!(a.nys.confirm_destructive.as_deref(), Some(&["project_new".to_string()][..]));
+        assert!(!a.nys.running);
+        let mut out = ctx.run_ui(Default::default(), |ui| a.nys_confirm_dialog(ui.ctx()));
         out.textures_delta.clear();
     }
 }

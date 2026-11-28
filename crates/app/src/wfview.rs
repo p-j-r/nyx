@@ -85,6 +85,9 @@ impl App {
 
     /// Makes sure the workflow of the tab has a folder (a draft gets one on its first change). `false` when that failed.
     pub(crate) fn ensure_dir(&mut self, id: &str) -> bool {
+        if self.shell.open.get(id).is_some_and(|w| w.load_error.is_some()) {
+            return false;
+        }
         if self.shell.open.get(id).is_some_and(|w| w.dir.is_some()) {
             return true;
         }
@@ -227,13 +230,57 @@ impl App {
             Act::Script => self.toggle_nys_script(),
             // a run was clicked (or the polarization asked for): the field of the result on show, in the viewport, with the Results tab beside it
             Act::Field(rid) => {
-                if let Some(w) = self.shell.open.get_mut(id) {
-                    w.focus = Some(rid);
-                    w.tab = Tab::Results;
-                    w.sub = Sub::Main;
+                let info = self.shell.open.get(id).and_then(|w| {
+                    let r = w.runs.iter().find(|r| r.id == rid)?;
+                    Some((w.exp.clone(), r.status, w.dir.as_ref().map(|d| (d.root.join(&w.exp), d.run_dir(&w.exp, &rid), r.artifacts.clone()))))
+                });
+                if let Some((exp, status, paths)) = info {
+                    if status != RunStatus::Ok {
+                        if let Some(w) = self.shell.open.get_mut(id) {
+                            w.focus = Some(rid);
+                            w.show_failed = true;
+                        }
+                        return;
+                    }
+                    let is_live = self
+                        .shell
+                        .live_run
+                        .as_ref()
+                        .is_some_and(|lr| lr.wf_id == id && lr.exp == exp && lr.run == rid)
+                        && !self.results.is_empty();
+                    if is_live {
+                        if let Some(w) = self.shell.open.get_mut(id) {
+                            w.focus = Some(rid);
+                            w.tab = Tab::Results;
+                            w.sub = Sub::Main;
+                        }
+                        self.tab = Tab::Results;
+                        self.show_results = self.current.is_some();
+                        return;
+                    }
+                    let has_h5 = paths.is_some_and(|(exp_dir, run_dir, arts)| {
+                        run_dir.join("results.h5").exists()
+                            || arts.iter().any(|a| {
+                                (a.kind == "result" || a.path.ends_with(".h5"))
+                                    && (exp_dir.join(&a.path).exists() || run_dir.join(&a.path).exists())
+                            })
+                    });
+                    if let Some(w) = self.shell.open.get_mut(id) {
+                        w.focus = Some(rid.clone());
+                    }
+                    if has_h5 {
+                        self.load_run_results(id, &exp, &rid);
+                    } else {
+                        if let Some(w) = self.shell.open.get_mut(id) {
+                            w.tab = Tab::Results;
+                            w.sub = Sub::Main;
+                        }
+                        self.tab = Tab::Results;
+                        self.current = None;
+                        self.show_results = false;
+                        self.status = format!("Run {rid} has recorded scalars only — no results.h5 saved; press Compute to generate fields.");
+                    }
                 }
-                self.tab = Tab::Results;
-                self.show_results = self.current.is_some();
             }
         }
     }
@@ -301,7 +348,7 @@ impl App {
                             self.shell.version_sel = None;
                             ui.close();
                         }
-                        if ui.button("Share / export").clicked() {
+                        if ui.add_enabled(w.load_error.is_none(), egui::Button::new("Share / export")).on_disabled_hover_text("Fix or restore this workflow before sharing").clicked() {
                             self.shell.sheet = Sheet::Share;
                             ui.close();
                         }
@@ -338,15 +385,21 @@ impl App {
                         }
                     });
                     // the words of the save state give way to one word when the title leaves little room; the whole sentence is the tooltip
-                    let (text, short) = match (&w.dir, w.saved_at) {
-                        (None, _) => ("Draft: nothing is saved until you change something".to_string(), "Draft"),
-                        (Some(_), Some(t)) => (format!("Saved automatically · {}", ago(now_secs() - t.elapsed().as_secs() as i64, now_secs())), "Saved"),
-                        (Some(d), None) => (format!("Saved · {}", ago(d.wf.touched_secs(), now_secs())), "Saved"),
+                    let failed = w.load_error.is_some();
+                    let (text, short, state) = if let Some(err) = &w.load_error {
+                        (format!("Failed to load · {err}"), "Failed to load", kit::State::Failed)
+                    } else {
+                        match (&w.dir, w.saved_at) {
+                            (None, _) => ("Draft: nothing is saved until you change something".to_string(), "Draft", kit::State::Idle),
+                            (Some(_), Some(t)) => (format!("Saved automatically · {}", ago(now_secs() - t.elapsed().as_secs() as i64, now_secs())), "Saved", kit::State::Done),
+                            (Some(d), None) => (format!("Saved · {}", ago(d.wf.touched_secs(), now_secs())), "Saved", kit::State::Done),
+                        }
                     };
                     let wide = ui.painter().layout_no_wrap(text.clone(), egui::TextStyle::Body.resolve(ui.style()), theme::muted(&ctx)).size().x;
                     let shown = if wide + 24.0 <= ui.available_width() { text.clone() } else { short.to_string() };
-                    ui.label(kit::muted(ui, shown)).on_hover_text(text);
-                    kit::glyph(ui, if w.dir.is_some() { kit::State::Done } else { kit::State::Idle });
+                    let lbl = if failed { RichText::new(shown).color(theme::danger(&ctx)) } else { kit::muted(ui, shown) };
+                    ui.label(lbl).on_hover_text(text);
+                    kit::glyph(ui, state);
                 });
                 if changed {
                     acts.push(Act::Tags(tags));
@@ -401,18 +454,19 @@ impl App {
 
     /// The physics of the project as one dropdown (ADR 124): choose the one on show, add another, remove the one on show. A switch changes what the window shows, not the
     /// workflow (`shell::spec_key`).
-    fn physics_menu(&mut self, ui: &mut egui::Ui, locked: bool) {
+    fn physics_menu(&mut self, ui: &mut egui::Ui, disabled: bool) {
         let in_project: Vec<String> = self.engine.project().physics.iter().map(|s| s.physics.clone()).collect();
         let free: Vec<String> = self.engine.registry().ids().iter().map(|s| s.to_string()).filter(|i| !in_project.contains(i)).collect();
         let active = self.active().unwrap_or_default();
         let shown = if active.is_empty() { "none".to_string() } else { self.physics_name(&active) };
-        ui.add_enabled_ui(!locked, |ui| {
+        ui.add_enabled_ui(!disabled, |ui| {
             egui::ComboBox::from_id_salt("wf_physics").selected_text(format!("Physics: {shown}")).show_ui(ui, |ui| {
                 for p in &in_project {
                     if ui.selectable_label(active == *p, self.physics_name(p)).clicked() && active != *p {
                         self.cmd("set_active", serde_json::json!({ "physics": p }));
                         self.picking = None;
                         self.rules_dirty = true;
+                        self.current = self.results.iter().position(|r| r.physics.as_deref() == Some(p.as_str()));
                     }
                 }
                 if !free.is_empty() && in_project.len() < 3 {
@@ -423,6 +477,7 @@ impl App {
                             self.cmd("set_active", serde_json::json!({ "physics": id }));
                             self.picking = None;
                             self.rules_dirty = true;
+                            self.current = self.results.iter().position(|r| r.physics.as_deref() == Some(id.as_str()));
                         }
                     }
                 }
@@ -432,6 +487,8 @@ impl App {
                         self.cmd("remove_physics", serde_json::json!({ "physics": active }));
                         self.picking = None;
                         self.rules_dirty = true;
+                        let next_active = self.active();
+                        self.current = next_active.as_ref().and_then(|a| self.results.iter().position(|r| r.physics.as_deref() == Some(a.as_str())));
                     }
                 }
             });
@@ -442,6 +499,7 @@ impl App {
     /// the script and the one filled button, Compute. While a run of this workflow goes, only what it is doing and Cancel.
     fn wf_bar(&mut self, ui: &mut egui::Ui, w: &mut OpenWf, acts: &mut Vec<Act>, locked: bool) {
         let ctx = ui.ctx().clone();
+        let load_bad = w.load_error.is_some();
         egui::Panel::top("wf_bar").frame(egui::Frame::new().fill(theme::page(&ctx)).inner_margin(egui::Margin::symmetric(16, 8)).stroke(egui::Stroke::new(1.0, theme::line(&ctx)))).show(ui, |ui| {
             // in a narrow window (or beside the script dock) what is shown goes to a row of its own: nothing overlaps
             let narrow = ui.available_width() < 960.0;
@@ -450,7 +508,7 @@ impl App {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
                 self.experiment_menu(ui, w, acts, locked);
-                self.physics_menu(ui, locked);
+                self.physics_menu(ui, locked || load_bad);
                 if locked {
                     kit::glyph(ui, kit::State::Running);
                     ui.label(RichText::new("Running").strong());
@@ -463,7 +521,7 @@ impl App {
                 show_inline = !locked && !narrow && rem >= 580.0;
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if actions_inline {
-                        self.bar_actions(ui, acts, locked);
+                        self.bar_actions(ui, w, acts, locked);
                     }
                     if show_inline {
                         self.bar_show(ui, w, acts);
@@ -479,22 +537,53 @@ impl App {
             if !actions_inline && !locked {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| self.bar_actions(ui, acts, locked));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| self.bar_actions(ui, w, acts, locked));
                 });
             }
         });
     }
 
     /// Compute (the one filled button) and Script, or Cancel while this workflow runs. Drawn right to left: the last one added is the leftmost.
-    fn bar_actions(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Act>, locked: bool) {
+    fn bar_actions(&mut self, ui: &mut egui::Ui, w: &OpenWf, acts: &mut Vec<Act>, locked: bool) {
         if locked {
-            if kit::danger(ui, "Cancel   Esc").clicked() {
+            if self.cancel_requested() {
+                ui.add_enabled(false, egui::Button::new("Cancelling…")).on_disabled_hover_text("Stop already requested; waiting for the solver");
+            } else if kit::danger(ui, "Cancel   Esc").clicked() {
                 acts.push(Act::Cancel);
             }
             return;
         }
-        let can = self.busy.is_none() && self.doc.mesh.is_some();
-        if kit::primary_enabled(ui, can, "Compute   F5").on_disabled_hover_text(if self.busy.is_some() { "Something else is running" } else { "There is no mesh to solve on yet" }).clicked() {
+        let load_bad = w.load_error.is_some();
+        let geom_err = if self.tab == Tab::Geometry && (self.geometry_dirty || self.geom_edit != self.engine.project().geometry) {
+            self.geom_ui.error().map(str::to_string)
+        } else {
+            None
+        };
+        let mesh_err = self.doc.mesh_error.clone();
+        let can = !load_bad && self.busy.is_none() && self.doc.mesh.is_some() && geom_err.is_none() && mesh_err.is_none();
+        let why = if load_bad {
+            "Fix or restore this workflow before computing".to_string()
+        } else if self.busy.is_some() {
+            let running_title = self
+                .shell
+                .run
+                .as_ref()
+                .and_then(|r| self.shell.open.get(&r.wf_id).map(|ow| ow.title()))
+                .or_else(|| self.busy.as_ref().map(|(what, _)| what.clone()))
+                .unwrap_or_else(|| "Another job".into());
+            format!("{running_title} is currently running")
+        } else if let Some(err) = geom_err.or(mesh_err) {
+            format!("Fix geometry or mesh first: {err}")
+        } else {
+            "There is no mesh to solve on yet".to_string()
+        };
+        let btn = kit::primary_enabled(ui, can, "Compute   F5");
+        let btn = if can {
+            btn.on_hover_text("Solve the active physics on the current mesh (F5)")
+        } else {
+            btn.on_disabled_hover_text(why)
+        };
+        if btn.clicked() {
             acts.push(Act::Compute);
         }
         if kit::ghost(ui, "Script").on_hover_text("Write, load, check or run a .nys script in a dock on the right (Ctrl+Shift+R)").clicked() {
@@ -502,35 +591,44 @@ impl App {
         }
     }
 
-    /// What is shown: the three views of the model, and the runs from the second run on. Drawn right to left (the runs first, `Show` last).
+    /// What is shown: the three views of the model, and the runs from the first run on. Drawn right to left (the runs first, `Show` last).
     fn bar_show(&mut self, ui: &mut egui::Ui, w: &mut OpenWf, acts: &mut Vec<Act>) {
         ui.add_space(6.0);
-        let runs = w.runs.iter().filter(|r| r.status == RunStatus::Ok).count();
-        if runs >= 2 || matches!(w.sub, Sub::Runs | Sub::Compare) {
-            let on = matches!(w.sub, Sub::Runs | Sub::Compare);
-            if ui.selectable_label(on, format!("Runs ({runs})")).on_hover_text("The table, the plot and the comparison of the runs of this experiment").clicked() {
-                acts.push(Act::Sub(Sub::Runs));
+        let load_bad = w.load_error.is_some();
+        ui.add_enabled_ui(!load_bad, |ui| {
+            let ok_runs = w.runs.iter().filter(|r| r.status == RunStatus::Ok).count();
+            let failed_runs = w.runs.len().saturating_sub(ok_runs);
+            if !w.runs.is_empty() || matches!(w.sub, Sub::Runs | Sub::Compare) {
+                let on = matches!(w.sub, Sub::Runs | Sub::Compare);
+                let lbl = if failed_runs > 0 {
+                    format!("Runs ({ok_runs}, {failed_runs} failed)")
+                } else {
+                    format!("Runs ({ok_runs})")
+                };
+                if ui.selectable_label(on, lbl).on_hover_text("The table, the plot and the comparison of the runs of this experiment").clicked() {
+                    acts.push(Act::Sub(Sub::Runs));
+                }
             }
-        }
-        let in_model = w.sub == Sub::Main;
-        let has_result = !self.results.is_empty();
-        if ui.add_enabled(has_result, egui::Button::selectable(in_model && self.show_results, "Result")).on_disabled_hover_text("Compute first: there is no result to show").clicked() {
-            self.show_results = true;
-            w.sub = Sub::Main;
-            w.tab = Tab::Results;
-            self.tab = Tab::Results;
-        }
-        if ui.selectable_label(in_model && !self.show_results && self.show_edges, "Mesh").on_hover_text("The mesh the study solves on").clicked() {
-            self.show_edges = true;
-            self.show_results = false;
-            w.sub = Sub::Main;
-        }
-        if ui.selectable_label(in_model && !self.show_results && !self.show_edges, "Geometry").on_hover_text("The regions of the model").clicked() {
-            self.show_edges = false;
-            self.show_results = false;
-            w.sub = Sub::Main;
-        }
-        ui.label(kit::muted(ui, "Show"));
+            let in_model = w.sub == Sub::Main;
+            let has_result = !self.results.is_empty();
+            if ui.add_enabled(has_result, egui::Button::selectable(in_model && self.show_results, "Result")).on_disabled_hover_text("Compute first: there is no result to show").clicked() {
+                self.show_results = true;
+                w.sub = Sub::Main;
+                w.tab = Tab::Results;
+                self.tab = Tab::Results;
+            }
+            if ui.selectable_label(in_model && !self.show_results && self.show_edges, "Mesh").on_hover_text("The mesh the study solves on").clicked() {
+                self.show_edges = true;
+                self.show_results = false;
+                w.sub = Sub::Main;
+            }
+            if ui.selectable_label(in_model && !self.show_results && !self.show_edges, "Geometry").on_hover_text("The regions of the model").clicked() {
+                self.show_edges = false;
+                self.show_results = false;
+                w.sub = Sub::Main;
+            }
+            ui.label(kit::muted(ui, "Show"));
+        });
     }
 
     // ------------------------------------------------------------------------------------------------------ the model
@@ -541,10 +639,52 @@ impl App {
             self.wf_live(ui, w, acts);
             return;
         }
+        if let Some(err) = w.load_error.clone() {
+            let ctx = ui.ctx().clone();
+            let path = w.dir.as_ref().map(|d| d.spec_path(&w.exp).display().to_string());
+            let has_dir = w.dir.is_some();
+            egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::page(&ctx)).inner_margin(egui::Margin::same(24))).show(ui, |ui| {
+                kit::card(ui, theme::card(&ctx), theme::danger(&ctx), 18, |ui| {
+                    ui.set_max_width(680.0);
+                    ui.label(RichText::new("Could not open this workflow").strong().size(18.0).color(theme::danger(&ctx)));
+                    ui.add_space(6.0);
+                    ui.label(err);
+                    if let Some(p) = path {
+                        ui.add_space(4.0);
+                        ui.label(kit::mono(p).color(theme::muted(&ctx)).size(12.5));
+                    }
+                    ui.add_space(12.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if kit::primary(ui, "Retry load").clicked() {
+                            acts.push(Act::LoadExp(w.exp.clone()));
+                        }
+                        if ui.add_enabled(has_dir, egui::Button::new("Versions…")).clicked() {
+                            self.shell.sheet = Sheet::Versions;
+                            self.shell.version_sel = None;
+                        }
+                        if ui.add_enabled(has_dir, egui::Button::new("Open folder")).clicked() {
+                            acts.push(Act::OpenFolder);
+                        }
+                        if kit::ghost(ui, "Close tab").clicked() {
+                            acts.push(Act::Close);
+                        }
+                    });
+                });
+            });
+            return;
+        }
         self.wf_inspector(ui, w, acts);
-        let strip = match &self.doc.mesh {
-            Some(m) => format!("Mesh · {}D · {} points · {} cells · {} boundary facets", m.dim, m.n_points(), m.n_cells(), m.n_facets()),
-            None => "Mesh · not built yet".into(),
+        let strip = if let Some(err) = self.doc.mesh_error.as_deref().or_else(|| {
+            (self.tab == Tab::Geometry && (self.geometry_dirty || self.geom_edit != self.engine.project().geometry))
+                .then(|| self.geom_ui.error())
+                .flatten()
+        }) {
+            format!("Mesh · error: {err}")
+        } else {
+            match &self.doc.mesh {
+                Some(m) => format!("Mesh · {}D · {} points · {} cells · {} boundary facets", m.dim, m.n_points(), m.n_cells(), m.n_facets()),
+                None => "Mesh · not built yet".into(),
+            }
         };
         self.wf_viewport(ui, &strip);
     }
@@ -555,8 +695,11 @@ impl App {
         let zoom = ctx.zoom_factor();
         let avail = ui.available_width();
         let max_panel = (avail * 0.62).max(460.0);
-        let default_w = (400.0 * zoom.clamp(1.0, 1.35)).min(max_panel);
-        egui::Panel::left("wf_inspector").default_size(default_w).size_range(300.0..=max_panel).resizable(true).frame(egui::Frame::new().fill(theme::card(&ctx)).inner_margin(egui::Margin::same(14)).stroke(egui::Stroke::new(1.0, theme::line(&ctx)))).show(ui, |ui| {
+        let default_w = (440.0 * zoom.clamp(1.0, 1.35)).min(max_panel);
+        let initial_w = self.inspector_width_saved().map(|v| v.clamp(340.0, max_panel)).unwrap_or(default_w);
+        let gen_id = ctx.data(|d| d.get_temp::<u64>(egui::Id::unique("wf_inspector_gen")).unwrap_or(0));
+        let panel_id = egui::Id::unique(("wf_inspector", gen_id));
+        let resp = egui::Panel::left(panel_id).default_size(initial_w).size_range(340.0..=max_panel).resizable(true).frame(egui::Frame::new().fill(theme::card(&ctx)).inner_margin(egui::Margin::same(14)).stroke(egui::Stroke::new(1.0, theme::line(&ctx)))).show(ui, |ui| {
             const TABS: [Tab; 5] = [Tab::Geometry, Tab::Materials, Tab::Physics, Tab::Study, Tab::Results];
             let on = TABS.iter().position(|t| *t == w.tab).unwrap_or(0);
             let labels: Vec<&str> = TABS.iter().map(|t| t.name()).collect();
@@ -598,6 +741,27 @@ impl App {
                 }
             });
         });
+        let rect = resp.response.rect;
+        let grip = egui::Rect::from_min_max(egui::pos2(rect.right() - 8.0, rect.top()), rect.right_bottom());
+        let grip_resp = ui.interact(grip, egui::Id::unique("wf_inspector_grip"), egui::Sense::click());
+        let pill_color = if grip_resp.hovered() { theme::accent(&ctx) } else { theme::edge(&ctx) };
+        let pill = egui::Rect::from_center_size(egui::pos2(rect.right() - 2.0, rect.center().y), egui::vec2(3.0, 32.0));
+        ui.painter().rect_filled(pill, 2.0, pill_color);
+        let pointer_down = ctx.input(|i| i.pointer.any_down());
+        let resizing_key = egui::Id::unique("wf_inspector_resizing");
+        if pointer_down && grip_resp.hovered() {
+            ctx.data_mut(|d| d.insert_temp(resizing_key, true));
+        } else if !pointer_down && ctx.data(|d| d.get_temp::<bool>(resizing_key).unwrap_or(false)) {
+            ctx.data_mut(|d| d.insert_temp(resizing_key, false));
+            self.save_inspector_width(Some(rect.width()));
+        }
+        if grip_resp.on_hover_text("Drag edge to resize · double-click to reset width").double_clicked() {
+            self.save_inspector_width(None);
+            ctx.data_mut(|d| {
+                d.insert_temp(egui::Id::unique("wf_inspector_gen"), gen_id + 1);
+                d.insert_temp(resizing_key, false);
+            });
+        }
     }
 
     /// The viewport, always there. Under it, when the result has several modes, the strip of the solutions; under that the status line with the facts of the mesh.
@@ -657,10 +821,13 @@ impl App {
             kit::card(ui, theme::warm(&ctx), theme::activity(&ctx), 16, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    if self.doc.mesh.is_some() {
+                    if status.cancelled {
+                        ui.label(RichText::new("Cancelling…").color(theme::activity_text(&ctx)).strong());
+                        ui.label(kit::muted(ui, "›"));
+                    } else if self.doc.mesh.is_some() {
                         ui.label(RichText::new("Mesh ready").color(theme::success(ui.ctx())).strong());
+                        ui.label(kit::muted(ui, "›"));
                     }
-                    ui.label(kit::muted(ui, "›"));
                     ui.label(RichText::new(if status.stage.is_empty() { "Starting".to_string() } else { status.stage.clone() }).strong().size(16.0));
                 });
                 ui.add_space(6.0);
@@ -877,8 +1044,10 @@ impl App {
                         ui.label("No columns yet.");
                     }
                 });
+                let n_failed = w.runs.iter().filter(|r| r.status != RunStatus::Ok).count();
+                let failed_lbl = if n_failed > 0 { format!("Show failed ({n_failed})") } else { "Show failed".to_string() };
                 ui.toggle_value(&mut w.by_version, "Group by version");
-                ui.toggle_value(&mut w.show_failed, "Show failed");
+                ui.toggle_value(&mut w.show_failed, failed_lbl);
                 if kit::ghost(ui, "Export CSV").clicked() {
                     acts.push(Act::ExportCsv);
                 }
@@ -891,6 +1060,20 @@ impl App {
         });
     }
 
+    fn metric_priority(k: &str) -> u8 {
+        match k {
+            "neff_re" => 0,
+            "neff_im" => 1,
+            "loss_db_per_cm" | "loss_db_cm" => 2,
+            "f1_hz" | "f_re_1_hz" | "eigenvalue_re" => 3,
+            "q1" | "q_1" => 4,
+            "value_1" => 5,
+            "gamma" | "confinement" => 6,
+            "te_fraction" | "tm_fraction" | "dofs" | "solve_seconds" => 50,
+            _ => 20,
+        }
+    }
+
     fn runs_table(&mut self, ui: &mut egui::Ui, w: &mut OpenWf, filter: &Filter, acts: &mut Vec<Act>) {
         let ctx = ui.ctx().clone();
         let mut pk: Vec<String> = w.runs.iter().flat_map(|r| r.params.keys().cloned()).collect();
@@ -898,11 +1081,26 @@ impl App {
         pk.dedup();
         pk.retain(|k| !w.hidden_cols.contains(&format!("params.{k}")));
         let mut mk: Vec<String> = w.runs.iter().flat_map(|r| r.metrics.keys().cloned()).filter(|k| !matches!(k.as_str(), "n_solutions")).collect();
-        mk.sort();
+        mk.sort_by(|a, b| Self::metric_priority(a).cmp(&Self::metric_priority(b)).then_with(|| a.cmp(b)));
         mk.dedup();
         mk.retain(|k| !w.hidden_cols.contains(&format!("metrics.{k}")));
+        let ok_count = w.runs.iter().filter(|r| r.status == RunStatus::Ok).count();
+        let failed_count = w.runs.len().saturating_sub(ok_count);
+        if ok_count == 0 && failed_count > 0 && !w.show_failed {
+            kit::plain_card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(kit::muted(ui, format!("{} hidden by default.", crate::fmt::plural(failed_count, "failed or cancelled run"))));
+                    if kit::ghost(ui, "Show failed").clicked() {
+                        w.show_failed = true;
+                    }
+                });
+            });
+            ui.add_space(4.0);
+        }
         let mut rows: Vec<(usize, &RunRecord)> = w.runs.iter().enumerate().filter(|(_, r)| filter.matches(r) && (w.show_failed || r.status == RunStatus::Ok)).collect();
-        let hidden = w.runs.len() - rows.len();
+        let matched_total = w.runs.iter().filter(|r| filter.matches(r)).count();
+        let hidden_by_query = w.runs.len().saturating_sub(matched_total);
+        let hidden_failed = matched_total.saturating_sub(rows.len());
         let sort = w.sort.clone();
         rows.sort_by(|(_, a), (_, b)| {
             let key = |r: &RunRecord| -> f64 {
@@ -937,12 +1135,15 @@ impl App {
                 if on { w.desc = !w.desc } else { w.sort = key.into(); w.desc = true }
             }
         };
+        let focused_failed = w.focus.as_ref().and_then(|fid| w.runs.iter().find(|r| &r.id == fid && r.status != RunStatus::Ok)).cloned();
+        let reserve_h = if focused_failed.is_some() { 190.0 } else { 40.0 };
         egui::ScrollArea::horizontal().show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 ui.add_space(52.0);
                 head(ui, w, "run", "run", 120.0);
                 head(ui, w, "version", "version", 64.0);
+                ui.add_sized([58.0, 22.0], egui::Label::new(RichText::new("Conv").size(12.0).strong().color(theme::muted(&ctx))));
                 for k in &mk {
                     head(ui, w, k, &format!("metrics.{k}"), widths(k));
                 }
@@ -953,11 +1154,12 @@ impl App {
             });
             ui.separator();
             let h = 26.0;
-            egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(ui.available_height() - 40.0).show_rows(ui, h, n_rows, |ui, range| {
+            egui::ScrollArea::vertical().auto_shrink([false, false]).max_height((ui.available_height() - reserve_h).max(120.0)).show_rows(ui, h, n_rows, |ui, range| {
                 for &ri in &order[range] {
                     let r = w.runs[ri].clone();
                     let sel = w.selected.contains(&r.id);
-                    let fill = if sel { theme::tint(&ctx) } else { Color32::TRANSPARENT };
+                    let focused = w.focus.as_deref() == Some(r.id.as_str());
+                    let fill = if sel || focused { theme::tint(&ctx) } else { Color32::TRANSPARENT };
                     let rect_resp = egui::Frame::new().fill(fill).corner_radius(6).show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
@@ -974,11 +1176,21 @@ impl App {
                                 acts.push(Act::Field(r.id.clone()));
                             }
                             ui.add_sized([64.0, h - 4.0], egui::Label::new(kit::mono(format!("v{}", r.version))));
+                            match &r.convergence {
+                                Some(c) => {
+                                    let (txt, col) = if c.passed { ("Pass", theme::success(&ctx)) } else { ("Fail", theme::danger(&ctx)) };
+                                    ui.add_sized([58.0, h - 4.0], egui::Label::new(RichText::new(txt).color(col).strong()))
+                                        .on_hover_text(format!("{} (worst relative {:.2e})", c.observable, c.worst_relative));
+                                }
+                                None => {
+                                    ui.add_sized([58.0, h - 4.0], egui::Label::new(kit::muted(ui, "—")));
+                                }
+                            }
                             for k in &mk {
-                                ui.add_sized([widths(k), h - 4.0], egui::Label::new(kit::mono(r.metrics.get(k).map(|v| fmt_value(k, *v)).unwrap_or_default())));
+                                ui.add_sized([widths(k), h - 4.0], egui::Label::new(kit::mono(r.metrics.get(k).map(|v| crate::fmt::metric_value(k, *v)).unwrap_or_default())));
                             }
                             for k in &pk {
-                                ui.add_sized([widths(k), h - 4.0], egui::Label::new(kit::mono(r.params.get(k).map(|v| fmt_value(k, *v)).unwrap_or_default())));
+                                ui.add_sized([widths(k), h - 4.0], egui::Label::new(kit::mono(r.params.get(k).map(|v| crate::fmt::param_value(k, *v)).unwrap_or_default())));
                             }
                             ui.add_sized([70.0, h - 4.0], egui::Label::new(kit::mono(format!("{:.2} s", r.sec))));
                         });
@@ -987,7 +1199,42 @@ impl App {
                 }
             });
         });
-        ui.label(kit::muted(ui, format!("{} of {} match · {} hidden by the filter{}", n_rows, crate::fmt::plural(w.runs.len(), "run"), hidden, if w.show_failed { "" } else { " · failed and cancelled runs are hidden unless you ask for them" })).size(12.5));
+        if let Some(ref fr) = focused_failed {
+            ui.add_space(6.0);
+            let log_text = w.dir.as_ref().and_then(|d| {
+                let exp_dir = d.root.join(&w.exp);
+                let run_dir = d.run_dir(&w.exp, &fr.id);
+                let p = run_dir.join("log.txt");
+                if p.exists() {
+                    std::fs::read_to_string(p).ok()
+                } else {
+                    fr.artifacts.iter().find(|a| a.kind == "log" || a.path.ends_with("log.txt")).and_then(|a| {
+                        std::fs::read_to_string(exp_dir.join(&a.path)).ok().or_else(|| std::fs::read_to_string(run_dir.join(&a.path)).ok())
+                    })
+                }
+            });
+            kit::plain_card(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("Run {} · {:?}", fr.id, fr.status)).strong().color(theme::danger(&ctx)));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Close details").clicked() {
+                            w.focus = None;
+                        }
+                    });
+                });
+                if let Some(ref err) = fr.error {
+                    let mut err_buf = err.clone();
+                    ui.add(egui::TextEdit::multiline(&mut err_buf).desired_rows(2).desired_width(f32::INFINITY).font(egui::TextStyle::Monospace));
+                }
+                if let Some(mut text) = log_text {
+                    egui::ScrollArea::vertical().max_height(84.0).show(ui, |ui| {
+                        ui.add(egui::TextEdit::multiline(&mut text).desired_rows(3).desired_width(f32::INFINITY).font(egui::TextStyle::Monospace));
+                    });
+                }
+            });
+        }
+        ui.label(kit::muted(ui, format!("{} of {} match · {} filtered out · {} failed/cancelled hidden", n_rows, crate::fmt::plural(w.runs.len(), "run"), hidden_by_query, hidden_failed)).size(12.5));
     }
 
     // ------------------------------------------------------------------------------------------------------ compare, fields, model
@@ -1021,7 +1268,7 @@ impl App {
                     for (i, r) in runs.iter().enumerate() {
                         kit::card(ui, theme::card(&ctx), colors[i % colors.len()], 10, |ui| {
                             ui.label(RichText::new(r.id.split('_').next().unwrap_or(&r.id)).color(colors[i % colors.len()]).monospace());
-                            ui.label(RichText::new(r.metrics.get(&w.compare_metric).map(|v| format!("{v:.4}")).unwrap_or_default()).monospace().size(20.0).strong());
+                            ui.label(RichText::new(r.metrics.get(&w.compare_metric).map(|v| crate::fmt::metric_value(&w.compare_metric, *v)).unwrap_or_default()).monospace().size(20.0).strong());
                         });
                     }
                 });
@@ -1053,7 +1300,7 @@ impl App {
                         };
                         row(ui, "version", runs.iter().map(|r| format!("v{}", r.version)).collect());
                         for (kind, k) in keys {
-                            let vals = runs.iter().map(|r| if kind == "params" { r.params.get(&k).map(|v| fmt_value(&k, *v)).unwrap_or_default() } else { r.metrics.get(&k).map(|v| fmt_value(&k, *v)).unwrap_or_default() }).collect();
+                            let vals = runs.iter().map(|r| if kind == "params" { r.params.get(&k).map(|v| crate::fmt::param_value(&k, *v)).unwrap_or_default() } else { r.metrics.get(&k).map(|v| crate::fmt::metric_value(&k, *v)).unwrap_or_default() }).collect();
                             row(ui, &k, vals);
                         }
                         row(ui, "time", runs.iter().map(|r| format!("{:.2} s", r.sec)).collect());

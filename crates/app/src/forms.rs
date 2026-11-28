@@ -35,6 +35,27 @@ pub fn fill_required(descs: &[ParamDesc], value: &mut Value) {
     }
 }
 
+/// Populates required defaults for a study and, for a `driven` study without non-empty `freqs_hz`, inserts `f_min` and `f_max` defaults if absent.
+pub fn fill_study_defaults(study_kind: &str, descs: &[ParamDesc], value: &mut Value) {
+    fill_required(descs, value);
+    if study_kind == "driven" {
+        let m = value.as_object_mut().expect("an object");
+        let has_freqs = m
+            .get("freqs_hz")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty());
+        if !has_freqs {
+            for name in ["f_min", "f_max"] {
+                if !m.contains_key(name) {
+                    if let Some(d) = descs.iter().find(|d| d.name == name) {
+                        m.insert(d.name.clone(), default_value(d));
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn label(d: &ParamDesc) -> String {
     if d.unit.is_empty() {
         d.label.clone()
@@ -43,19 +64,16 @@ fn label(d: &ParamDesc) -> String {
     }
 }
 
-/// Draws one row per parameter and writes what the person changes into `value` (an object; `Null` becomes one). A parameter that was not
+/// Draws one row per parameter and writes what the person changes into `value` (creating an object from `Null` only when edited). A parameter that was not
 /// touched stays absent, so the physics' default applies. True when something changed.
 pub fn param_form(ui: &mut Ui, salt: &str, descs: &[ParamDesc], value: &mut Value) -> bool {
     if descs.is_empty() {
         return false;
     }
-    if !value.is_object() {
-        *value = Value::Object(Map::new());
-    }
     let mut changed = false;
     egui::Grid::new(format!("form_{salt}")).num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
         for d in descs {
-            let given = value.get(&d.name).cloned();
+            let given = value.as_object().and_then(|m| m.get(&d.name)).cloned();
             let mut set: Option<Value> = None;
             let resp_label = ui.label(label(d));
             if !d.doc.is_empty() {
@@ -140,6 +158,9 @@ pub fn param_form(ui: &mut Ui, salt: &str, descs: &[ParamDesc], value: &mut Valu
                 }
             }
             if let Some(v) = set {
+                if !value.is_object() {
+                    *value = Value::Object(Map::new());
+                }
                 value.as_object_mut().expect("an object").insert(d.name.clone(), v);
                 changed = true;
             }
@@ -147,4 +168,79 @@ pub fn param_form(ui: &mut Ui, salt: &str, descs: &[ParamDesc], value: &mut Valu
         }
     });
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn num_desc(name: &str, required: bool, default: f64) -> ParamDesc {
+        ParamDesc {
+            name: name.into(),
+            label: name.into(),
+            unit: "Hz".into(),
+            doc: String::new(),
+            required,
+            kind: ParamKind::Number { default, min: None, max: None },
+        }
+    }
+
+    fn numbers_desc(name: &str) -> ParamDesc {
+        ParamDesc {
+            name: name.into(),
+            label: name.into(),
+            unit: "Hz".into(),
+            doc: String::new(),
+            required: false,
+            kind: ParamKind::Numbers { default: vec![] },
+        }
+    }
+
+    #[test]
+    fn param_form_does_not_mutate_null_on_readonly_draw() {
+        let descs = vec![num_desc("tol", false, 1e-6)];
+        let mut value = Value::Null;
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let changed = param_form(ui, "readonly_test", &descs, &mut value);
+            assert!(!changed);
+        });
+        out.textures_delta.clear();
+        assert_eq!(value, Value::Null);
+    }
+
+    #[test]
+    fn fill_study_defaults_populates_driven_bounds_unless_freqs_hz_given() {
+        let descs = vec![
+            num_desc("f_min", false, 1e9),
+            num_desc("f_max", false, 2e9),
+            numbers_desc("freqs_hz"),
+            num_desc("n_points", true, 11.0),
+            num_desc("optional_bc", false, 0.0),
+        ];
+
+        let mut v = Value::Null;
+        fill_study_defaults("driven", &descs, &mut v);
+        assert_eq!(v.get("f_min"), Some(&json!(1e9)));
+        assert_eq!(v.get("f_max"), Some(&json!(2e9)));
+        assert_eq!(v.get("n_points"), Some(&json!(11.0)));
+        assert!(v.get("optional_bc").is_none());
+
+        let mut v_empty_freqs = json!({ "freqs_hz": [] });
+        fill_study_defaults("driven", &descs, &mut v_empty_freqs);
+        assert_eq!(v_empty_freqs.get("f_min"), Some(&json!(1e9)));
+        assert_eq!(v_empty_freqs.get("f_max"), Some(&json!(2e9)));
+
+        let mut v_with_freqs = json!({ "freqs_hz": [1.5e9] });
+        fill_study_defaults("driven", &descs, &mut v_with_freqs);
+        assert!(v_with_freqs.get("f_min").is_none());
+        assert!(v_with_freqs.get("f_max").is_none());
+        assert_eq!(v_with_freqs.get("n_points"), Some(&json!(11.0)));
+
+        let mut v_other = Value::Null;
+        fill_study_defaults("modes", &descs, &mut v_other);
+        assert!(v_other.get("f_min").is_none());
+        assert!(v_other.get("f_max").is_none());
+        assert_eq!(v_other.get("n_points"), Some(&json!(11.0)));
+    }
 }

@@ -161,11 +161,16 @@ impl App {
     pub fn feedback_lines(&mut self, ui: &mut Ui) {
         let mut ask = false;
         let problem = self.feedback.problem.clone();
+        let geom_err = self.geom_ui.error().map(str::to_string);
         let size = self.feedback.size.clone();
         ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 40.0), egui::Layout::top_down(egui::Align::Min), |ui| {
             ui.set_min_height(40.0);
             if let Some(p) = problem {
                 kit::status(ui, State::Failed, format!("Problem: {p}"));
+                return;
+            }
+            if let Some(e) = geom_err {
+                kit::status(ui, State::Failed, format!("Geometry: {e}"));
                 return;
             }
             let muted = |ui: &Ui, t: String| kit::muted(ui, t).size(12.5);

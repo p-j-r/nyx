@@ -58,12 +58,12 @@ impl State {
         self.boundaries.clear();
         self.warnings.clear();
         self.error = None;
+        self.ev = None;
+        self.preview = None;
         if let Err(e) = list.validate() {
             self.error = Some(e.to_string());
             return;
         }
-        self.ev = None;
-        self.preview = None;
         match nyx_engine::facade::geomdrive::evaluate(list).and_then(|ev| ev.label_map().map(|lm| (ev, lm)).map_err(|e| e.to_string())) {
             Ok((ev, lm)) => {
                 self.warnings = ev.warnings.clone();
@@ -83,6 +83,11 @@ impl State {
             .filter(|(_, _, k)| *k == RegionKind::Pml)
             .map(|(_, id, _)| *id)
             .collect()
+    }
+
+    /// The current geometry validation or evaluation error, if any.
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
     }
 }
 
@@ -286,6 +291,14 @@ fn row(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> bool) -> bool {
     .inner
 }
 
+fn row_wrapped(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> bool) -> bool {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(label).weak());
+        add(ui)
+    })
+    .inner
+}
+
 fn exprs<const N: usize>(ui: &mut Ui, label: &str, v: &mut [Expr; N]) -> bool {
     row(ui, label, |ui| {
         let mut c = false;
@@ -354,7 +367,7 @@ fn id_list(ui: &mut Ui, label: &str, ids: &mut Vec<FeatureId>, prior: &[(Feature
         c = true;
     }
     if ui.small_button("+").clicked() {
-        if let Some((i, _)) = prior.last() {
+        if let Some((i, _)) = prior.iter().find(|(i, _)| !ids.contains(i)).or_else(|| prior.last()) {
             ids.push(*i);
             c = true;
         }
@@ -633,7 +646,7 @@ fn op_form(ui: &mut Ui, op: &mut Op, prior: &[(FeatureId, String)], ev: Option<&
             axis,
             layer_grading,
         } => {
-            row(ui, "growth mode", |ui| {
+            row_wrapped(ui, "growth mode", |ui| {
                 let mut ch = false;
                 if ui.selectable_value(mode, PmlGrowMode::Outward, "outward (exterior)").changed() {
                     *window = None;
@@ -648,7 +661,7 @@ fn op_form(ui: &mut Ui, op: &mut Op, prior: &[(FeatureId, String)], ev: Option<&
                 c |= ch;
                 ch
             });
-            row(ui, "coordinates", |ui| {
+            row_wrapped(ui, "coordinates", |ui| {
                 let mut ch = false;
                 for (val, label) in [
                     (PmlCoordKind::Auto, "auto"),
@@ -669,7 +682,7 @@ fn op_form(ui: &mut Ui, op: &mut Op, prior: &[(FeatureId, String)], ev: Option<&
                 }
             }
             if matches!(*coord, PmlCoordKind::Auto | PmlCoordKind::Cartesian) || *mode == PmlGrowMode::Inward {
-                row(ui, "sides (none: all)", |ui| {
+                row_wrapped(ui, "sides (none: all)", |ui| {
                     let mut ch = false;
                     for s in [Side::XMin, Side::XMax, Side::YMin, Side::YMax, Side::ZMin, Side::ZMax] {
                         let mut on = sides.contains(&s);
@@ -691,7 +704,7 @@ fn op_form(ui: &mut Ui, op: &mut Op, prior: &[(FeatureId, String)], ev: Option<&
             c |= optional(ui, "layer grading", layer_grading);
             c |= one(ui, "grading order", grading);
             if matches!(*coord, PmlCoordKind::Cylindrical | PmlCoordKind::Spherical) {
-                row(ui, "center (x, y, z)", |ui| {
+                row_wrapped(ui, "center (x, y, z)", |ui| {
                     let mut on = center.is_some();
                     let mut ch = ui.checkbox(&mut on, "").changed();
                     if ch {
@@ -706,7 +719,7 @@ fn op_form(ui: &mut Ui, op: &mut Op, prior: &[(FeatureId, String)], ev: Option<&
                     ch
                 });
                 if *coord == PmlCoordKind::Cylindrical {
-                    row(ui, "cylinder axis", |ui| {
+                    row_wrapped(ui, "cylinder axis", |ui| {
                         let mut on = axis.is_some();
                         let mut ch = ui.checkbox(&mut on, "").changed();
                         if ch {
@@ -722,7 +735,7 @@ fn op_form(ui: &mut Ui, op: &mut Op, prior: &[(FeatureId, String)], ev: Option<&
                     });
                 }
             }
-            row(ui, "regions (none: all)", |ui| {
+            row_wrapped(ui, "regions (none: all)", |ui| {
                 let mut text = regions.join(", ");
                 let ch = ui.add(TextEdit::singleline(&mut text).desired_width(200.0)).changed();
                 if ch {
@@ -774,10 +787,16 @@ fn e2(a: f64, b: f64) -> [Expr; 2] {
     [Expr::Num(a), Expr::Num(b)]
 }
 
-/// A new feature of the given kind with plausible values, referring to the latest earlier features where it needs inputs.
+fn is_post_op(op: &Op) -> bool {
+    matches!(op, Op::Overlay { .. } | Op::Pml { .. } | Op::Size { .. } | Op::Tag { .. } | Op::Cut { .. } | Op::Periodic { .. })
+}
+
+/// A new feature of the given kind with plausible values, referring to the latest earlier shape features where it needs inputs.
 fn default_op(kind: &str, list: &FeatureList) -> Option<Op> {
-    let last = list.features.last().map(|f| f.id);
-    let before = list.features.iter().rev().nth(1).map(|f| f.id);
+    let pos = list.features.iter().position(|f| is_post_op(&f.op)).unwrap_or(list.features.len());
+    let shapes: Vec<FeatureId> = list.features[..pos].iter().filter(|f| !is_post_op(&f.op)).map(|f| f.id).collect();
+    let last = shapes.last().copied();
+    let before = shapes.iter().rev().nth(1).copied();
     let three = |v: f64| [Expr::Num(v), Expr::Num(v), Expr::Num(v)];
     Some(match kind {
         "Rect" => Op::Rect { min: e2(0.0, 0.0), max: e2(1.0, 1.0) },
@@ -801,9 +820,9 @@ fn default_op(kind: &str, list: &FeatureList) -> Option<Op> {
         "Pattern" => Op::Pattern { input: last?, kind: PatternKind::Linear { step: [Expr::Num(1.0), Expr::Num(0.0), Expr::Num(0.0)] }, n: Expr::Num(3.0) },
         "Overlay" => {
             let regions = list
-                .features
+                .features[..pos]
                 .iter()
-                .filter(|f| !matches!(f.op, Op::Overlay { .. } | Op::Pml { .. } | Op::Size { .. } | Op::Tag { .. } | Op::Cut { .. } | Op::Periodic { .. }))
+                .filter(|f| !is_post_op(&f.op))
                 .map(|f| RegionDef { name: f.name.clone(), input: f.id, kind: RegionKind::Material, pinned_id: None })
                 .collect();
             Op::Overlay { regions, pins: vec![], naming: NameScheme::Feature }
@@ -856,8 +875,13 @@ pub fn show(ui: &mut Ui, st: &mut State, list: &mut FeatureList) -> bool {
     if let Some(e) = &st.error {
         ui.colored_label(crate::theme::danger(ui.ctx()), e);
     }
-    if let Some(n) = &st.notice {
-        ui.colored_label(crate::theme::danger(ui.ctx()), n);
+    if let Some(n) = st.notice.clone() {
+        ui.horizontal_wrapped(|ui| {
+            ui.colored_label(crate::theme::danger(ui.ctx()), n);
+            if ui.small_button("dismiss").clicked() {
+                st.notice = None;
+            }
+        });
     }
     for w in &st.warnings {
         ui.colored_label(crate::theme::activity_text(ui.ctx()), w);
@@ -914,13 +938,17 @@ pub fn show(ui: &mut Ui, st: &mut State, list: &mut FeatureList) -> bool {
     // ---- features
     ui.add_space(6.0);
     ui.label(RichText::new("Features").strong());
-    let heads: Vec<(FeatureId, String)> = list.features.iter().map(|f| (f.id, f.name.clone())).collect();
+    let heads: Vec<(FeatureId, String, bool)> = list.features.iter().map(|f| (f.id, f.name.clone(), is_post_op(&f.op))).collect();
     let used: Vec<FeatureId> = list.features.iter().flat_map(|f| f.op.inputs()).collect();
     let mut remove = None;
     let mut move_by: Option<(usize, isize)> = None;
     let n_features = list.features.len();
     for (k, f) in list.features.iter_mut().enumerate() {
-        let prior = &heads[..k];
+        let prior: Vec<(FeatureId, String)> = heads[..k]
+            .iter()
+            .filter(|(_, _, post)| !post)
+            .map(|(id, name, _)| (*id, name.clone()))
+            .collect();
         let title = format!("{}  ·  {} {}", f.name, f.op.kind(), summary(&f.op));
         let default_open = n_features <= 4 || st.last_added == Some(f.id);
         egui::CollapsingHeader::new(RichText::new(title).color(if f.suppressed { ui.visuals().weak_text_color() } else { ui.visuals().text_color() }))
@@ -954,18 +982,19 @@ pub fn show(ui: &mut Ui, st: &mut State, list: &mut FeatureList) -> bool {
                             ui.weak("made by code");
                         }
                     });
-                    op_form(ui, &mut f.op, prior, st.ev.as_ref());
+                    op_form(ui, &mut f.op, &prior, st.ev.as_ref());
                 });
             });
         if st.last_added == Some(f.id) {
             st.last_added = None;
         }
     }
-    st.notice = None;
+    let mut notice_set = false;
     if let Some(k) = remove {
         let id = list.features[k].id;
         if used.contains(&id) {
             st.notice = Some(format!("'{}' is used by another feature; remove or change that one first", list.features[k].name));
+            notice_set = true;
         } else {
             list.features.remove(k);
         }
@@ -977,6 +1006,7 @@ pub fn show(ui: &mut Ui, st: &mut State, list: &mut FeatureList) -> bool {
             if list.validate().is_err() {
                 list.features.swap(k, j as usize);
                 st.notice = Some("a feature cannot come before the features it refers to".into());
+                notice_set = true;
             }
         }
     }
@@ -1005,19 +1035,25 @@ pub fn show(ui: &mut Ui, st: &mut State, list: &mut FeatureList) -> bool {
                 while list.features.iter().any(|f| f.name == format!("{lower}_{n}")) {
                     n += 1;
                 }
-                let is_post = matches!(op, Op::Overlay { .. } | Op::Pml { .. } | Op::Size { .. } | Op::Tag { .. } | Op::Cut { .. } | Op::Periodic { .. });
-                let pos = if is_post {
+                let pos = if is_post_op(&op) {
                     list.features.len()
                 } else {
                     list.features
                         .iter()
-                        .position(|f| matches!(f.op, Op::Overlay { .. } | Op::Pml { .. } | Op::Size { .. } | Op::Tag { .. } | Op::Cut { .. } | Op::Periodic { .. }))
+                        .position(|f| is_post_op(&f.op))
                         .unwrap_or(list.features.len())
                 };
                 list.features.insert(pos, Feature { id, name: format!("{lower}_{n}"), op, suppressed: false, origin: Origin::Gui, tags: vec![] });
                 st.last_added = Some(id);
             }
-            None => st.notice = Some(format!("a {kind} needs an earlier feature to refer to")),
+            None => {
+                st.notice = Some(if matches!(kind, "Union" | "Intersect" | "Difference") {
+                    format!("a {kind} needs at least two earlier shapes — add another shape first")
+                } else {
+                    format!("a {kind} needs an earlier feature to refer to")
+                });
+                notice_set = true;
+            }
         }
     }
 
@@ -1079,6 +1115,9 @@ pub fn show(ui: &mut Ui, st: &mut State, list: &mut FeatureList) -> bool {
     // keep the JSON text in step with the form once it is closed again
     if *list != before {
         st.json = None;
+        if !notice_set {
+            st.notice = None;
+        }
     }
     *list != before
 }
@@ -1184,5 +1223,81 @@ mod tests {
         list.params.push(Param { name: "bad".into(), value: Expr::Text("zz+1".into()) });
         st.refresh(&list);
         assert!(st.values[2].1.is_err());
+    }
+
+    #[test]
+    fn refresh_clears_preview_and_ev_when_validate_fails() {
+        let mut m = Model::new_2d();
+        let r = m.rect("plate_box", (0.0, 0.0), (1.0, 0.5));
+        m.overlay(&[("plate", r)]);
+        let mut list = m.list;
+        let mut st = State::default();
+        st.refresh(&list);
+        assert!(st.error().is_none());
+        assert!(st.preview.is_some());
+        assert!(st.ev.is_some());
+
+        // Break validation (duplicate feature name)
+        let r2 = Feature { id: 3, name: "plate_box".into(), op: Op::Rect { min: e2(0.0, 0.0), max: e2(0.5, 0.5) }, suppressed: false, origin: Origin::Gui, tags: vec![] };
+        list.features.insert(1, r2);
+        st.refresh(&list);
+        assert!(st.error().is_some());
+        assert!(st.preview.is_none());
+        assert!(st.ev.is_none());
+    }
+
+    #[test]
+    fn adding_features_on_plate_never_references_overlay_id_2() {
+        let plate_list = || {
+            let mut m = Model::new_2d();
+            let r = m.rect("plate_box", (0.0, 0.0), (1.0, 0.5));
+            m.overlay(&[("plate", r)]);
+            m.list
+        };
+
+        // 1-input ops and Pml succeed and never reference Overlay id 2
+        for kind in ["Transform", "Pattern", "Pml"] {
+            let mut list = plate_list();
+            assert_eq!(list.features[0].id, 1);
+            assert_eq!(list.features[1].id, 2);
+            let op = default_op(kind, &list).unwrap_or_else(|| panic!("expected default for {kind}"));
+            assert!(!op.inputs().contains(&2), "{kind} referenced Overlay id 2: {:?}", op.inputs());
+            let pos = if is_post_op(&op) {
+                list.features.len()
+            } else {
+                list.features.iter().position(|f| is_post_op(&f.op)).unwrap_or(list.features.len())
+            };
+            list.features.insert(pos, Feature { id: 3, name: format!("{}_3", kind.to_lowercase()), op, suppressed: false, origin: Origin::Gui, tags: vec![] });
+            list.validate().unwrap_or_else(|e| panic!("{kind}: {e}"));
+        }
+
+        // 2-input ops refuse when only 1 shape + 1 Overlay exist (never fall back to Overlay id 2)
+        for kind in ["Union", "Intersect", "Difference"] {
+            let list = plate_list();
+            assert!(default_op(kind, &list).is_none(), "{kind} should return None with < 2 shapes");
+        }
+
+        // With 2 shapes + 1 Overlay, 2-input ops reference only shape IDs and validate cleanly
+        for kind in ["Union", "Intersect", "Difference"] {
+            let mut list = plate_list();
+            let pos0 = list.features.iter().position(|f| is_post_op(&f.op)).unwrap();
+            list.features.insert(
+                pos0,
+                Feature {
+                    id: 3,
+                    name: "circle_3".into(),
+                    op: default_op("Circle", &list).unwrap(),
+                    suppressed: false,
+                    origin: Origin::Gui,
+                    tags: vec![],
+                },
+            );
+            let op = default_op(kind, &list).unwrap_or_else(|| panic!("expected default for {kind} with 2 shapes"));
+            assert!(!op.inputs().contains(&2), "{kind} referenced Overlay id 2: {:?}", op.inputs());
+            assert_eq!(op.inputs().len(), 2);
+            let pos = list.features.iter().position(|f| is_post_op(&f.op)).unwrap_or(list.features.len());
+            list.features.insert(pos, Feature { id: 4, name: format!("{}_4", kind.to_lowercase()), op, suppressed: false, origin: Origin::Gui, tags: vec![] });
+            list.validate().unwrap_or_else(|e| panic!("{kind}: {e}"));
+        }
     }
 }
