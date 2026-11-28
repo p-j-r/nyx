@@ -111,6 +111,9 @@ pub fn metrics_of(res: &SolveResult) -> BTreeMap<String, f64> {
         if let Some([re, im]) = s.eigenvalue {
             m.insert("eigenvalue_re".into(), re);
             m.insert("eigenvalue_im".into(), im);
+            if res.physics == "ems" && res.study == "modes" {
+                m.insert("neff_re".into(), re);
+            }
         }
     }
     m.insert("n_solutions".into(), res.solutions.len() as f64);
@@ -261,6 +264,7 @@ impl StoreLink {
         let materials_prov = crate::provenance::resolve_materials_for_project(project, self.library.as_deref());
         let material_hashes: BTreeMap<String, String> =
             materials_prov.iter().map(|(k, v)| (k.clone(), v.blake3.clone())).collect();
+        let active_physics = project.active.as_deref().or_else(|| project.physics.first().map(|s| s.physics.as_str()));
         let mut rec = RunRecord {
             id: id.clone(),
             t: created_utc.clone(),
@@ -270,6 +274,8 @@ impl StoreLink {
             build: Some(crate::provenance::build_provenance()),
             runtime: Some(crate::provenance::runtime_provenance(created_utc)),
             material_hashes: (!material_hashes.is_empty()).then_some(material_hashes),
+            physics: active_physics.map(str::to_string),
+            study: active_physics.and_then(|code| project.spec(code)).map(|s| s.study.kind.clone()),
             ..Default::default()
         };
         for p in project.geometry.params.iter().filter_map(|p| match p.value {
@@ -299,6 +305,10 @@ impl StoreLink {
             RunOutcome::Solved(results) => {
                 rec.status = RunStatus::Ok;
                 rec.diagnostics = crate::provenance::summarize_diagnostics(results);
+                if !results.is_empty() {
+                    rec.physics = Some(results.iter().map(|r| r.physics.as_str()).collect::<Vec<_>>().join(","));
+                    rec.study = Some(results.iter().map(|r| r.study.as_str()).collect::<Vec<_>>().join(","));
+                }
                 for r in results {
                     let prefix = if results.len() > 1 { format!("{}_", r.physics) } else { String::new() };
                     for (k, v) in metrics_of(r) {
@@ -461,6 +471,8 @@ mod tests {
             )
             .unwrap();
         assert!(r_full.artifacts.iter().any(|a| a.kind == "script" && a.path.ends_with(".nys")));
+        assert_eq!(r_full.physics.as_deref(), Some("dfs"));
+        assert_eq!(r_full.study.as_deref(), Some("electrostatic"));
         if cfg!(feature = "hdf5") {
             assert!(r_full.artifacts.iter().any(|a| a.path.ends_with("/results.xdmf")));
             assert!(r_full.artifacts.iter().any(|a| a.path.ends_with("/results.h5")));
@@ -481,5 +493,26 @@ mod tests {
         assert!(!r_light.artifacts.iter().any(|a| a.path.ends_with("/results.xdmf")));
 
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn metrics_of_emits_neff_re_alongside_eigenvalue_re_for_ems_modes() {
+        let res = nyx_physics::SolveResult {
+            physics: "ems".into(),
+            study: "modes".into(),
+            order: 2,
+            dim: 2,
+            dofs: 100,
+            seconds: 0.2,
+            solutions: vec![nyx_physics::Solution {
+                label: "mode 1".into(),
+                eigenvalue: Some([2.44, 1e-6]),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let m = super::metrics_of(&res);
+        assert_eq!(m.get("eigenvalue_re").copied(), Some(2.44));
+        assert_eq!(m.get("neff_re").copied(), Some(2.44));
     }
 }

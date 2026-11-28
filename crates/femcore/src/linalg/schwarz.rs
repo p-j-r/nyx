@@ -15,7 +15,7 @@
 //!   non-overlapping parts, tried first, are discontinuous and gave no benefit: 28/41/54 iterations for
 //!   4/16/64 subdomains.) The coarse correction needs overlap ≥ 1 to be useful.
 //!
-//! The subdomain solves are independent. `workers > 1` runs them on scoped threads; the local
+//! The subdomain solves are independent. `workers > 1` runs them on the shared worker pool; the local
 //! corrections are added in subdomain order, so the result does not depend on the number of
 //! workers (bit for bit). Partitions are given as a dof → part map: [`contiguous_partition`] (what PETSc
 //! uses for a sequential `PCASM` with `-pc_asm_blocks`) or [`graph_partition`] (breadth-first
@@ -308,21 +308,17 @@ impl<T: FaerScalar> Schwarz<T> {
 impl<T: FaerScalar + Send + Sync> Schwarz<T> {
     fn local_solves(&self, r: &[T], bufs: &mut [Vec<T>]) {
         let w = self.workers.min(self.domains.len()).max(1);
-        if w == 1 {
+        if w > 1 && crate::par::threads() > 1 {
+            use rayon::prelude::*;
+            let _ = crate::par::threads();
+            self.domains
+                .par_iter()
+                .zip(bufs.par_iter_mut())
+                .for_each(|(d, b)| Self::solve_domain(d, r, b));
+        } else {
             for (d, b) in self.domains.iter().zip(bufs.iter_mut()) {
                 Self::solve_domain(d, r, b);
             }
-        } else {
-            let chunk = self.domains.len().div_ceil(w);
-            std::thread::scope(|sc| {
-                for (ds, bs) in self.domains.chunks(chunk).zip(bufs.chunks_mut(chunk)) {
-                    sc.spawn(move || {
-                        for (d, b) in ds.iter().zip(bs.iter_mut()) {
-                            Self::solve_domain(d, r, b);
-                        }
-                    });
-                }
-            });
         }
     }
 }

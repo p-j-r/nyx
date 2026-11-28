@@ -741,49 +741,83 @@ fn run_item(q: &SharedQueue, item: &Item, o: &RunnerOptions, lease: &Lease) {
     write_state(&dir, &s);
 }
 
-/// Hands a solve to the queue of the workspace and waits for it there, as one job of this engine: writes the item, makes sure a queue worker is
-/// running, shows where the item is (its place in the queue, then the queue worker's stage) as the job's progress, turns a cancel of the job into
-/// the cancel marker, and when the item ends reads its results like a worker's. `id_slot` and `own` tell the engine which item is its own.
+/// Non-blocking watcher state for an item submitted to the workspace queue (`Lane::Shared`).
 #[cfg(feature = "hdf5")]
-pub(crate) fn run_shared(
-    q: &SharedQueue,
-    program: &Path,
-    n: &NewItem,
-    spec: &crate::worker::RemoteSpec,
-    progress: &std::sync::Arc<femcore::progress::Progress>,
-    id_slot: &std::sync::Mutex<Option<String>>,
-    own: &std::sync::Mutex<std::collections::BTreeSet<String>>,
-) -> Result<crate::worker::RemoteDone, Error> {
-    if progress.is_cancelled() {
-        return Err(Error::Cancelled);
-    }
-    let id = q.submit(n, spec)?;
-    *id_slot.lock().expect("shared id") = Some(id.clone());
-    own.lock().expect("own items").insert(id.clone());
-    let forget = |id: &str| {
-        own.lock().expect("own items").remove(id);
-    };
-    if let Err(e) = q.ensure_runner(program) {
-        q.cancel(&id);
-        q.remove(&id);
-        forget(&id);
-        return Err(e);
-    }
-    let base = progress.log();
-    let (since, mut cancel_sent, mut last_start) = (std::time::Instant::now(), false, std::time::Instant::now());
-    let finished = loop {
-        if progress.is_cancelled() && !cancel_sent {
+pub(crate) struct SharedWatch {
+    q: SharedQueue,
+    program: PathBuf,
+    id: String,
+    own: std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
+    base: Vec<String>,
+    since: std::time::Instant,
+    cancel_sent: bool,
+    last_start: std::time::Instant,
+    finished: bool,
+}
+
+#[cfg(feature = "hdf5")]
+impl SharedWatch {
+    /// Submits an item to `q`, ensures a queue worker is alive, and returns a non-blocking watcher.
+    pub(crate) fn start(
+        q: SharedQueue,
+        program: PathBuf,
+        n: &NewItem,
+        spec: &crate::worker::RemoteSpec,
+        progress: &std::sync::Arc<femcore::progress::Progress>,
+        id_slot: &std::sync::Mutex<Option<String>>,
+        own: std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
+    ) -> Result<SharedWatch, Error> {
+        if progress.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let id = q.submit(n, spec)?;
+        *id_slot.lock().expect("shared id") = Some(id.clone());
+        own.lock().expect("own items").insert(id.clone());
+        if let Err(e) = q.ensure_runner(&program) {
             q.cancel(&id);
-            cancel_sent = true;
+            q.remove(&id);
+            own.lock().expect("own items").remove(&id);
+            return Err(e);
+        }
+        Ok(SharedWatch {
+            q,
+            program,
+            id,
+            own,
+            base: progress.log(),
+            since: std::time::Instant::now(),
+            cancel_sent: false,
+            last_start: std::time::Instant::now(),
+            finished: false,
+        })
+    }
+
+    fn forget(&mut self) {
+        if !self.finished {
+            self.finished = true;
+            self.own.lock().expect("own items").remove(&self.id);
+        }
+    }
+
+    /// Performs one non-blocking poll of the workspace queue item.
+    pub(crate) fn step(
+        &mut self,
+        progress: &std::sync::Arc<femcore::progress::Progress>,
+    ) -> Option<Result<crate::worker::RemoteDone, Error>> {
+        if progress.is_cancelled() && !self.cancel_sent {
+            self.q.cancel(&self.id);
+            self.cancel_sent = true;
         }
         // a queue worker that ended (it was killed, or it ended just as the item was written) is replaced by the next one who looks
-        if !q.runner_alive() && last_start.elapsed() > Duration::from_secs(2) {
-            let _ = q.ensure_runner(program);
-            last_start = std::time::Instant::now();
+        if !self.q.runner_alive() && self.last_start.elapsed() > Duration::from_secs(2) {
+            let _ = self.q.ensure_runner(&self.program);
+            self.last_start = std::time::Instant::now();
         }
-        let Some(item) = q.item(&id) else {
-            forget(&id);
-            return Err(Error::Solver("the item was removed from the queue by someone else before it finished".into()));
+        let Some(item) = self.q.item(&self.id) else {
+            self.forget();
+            return Some(Err(Error::Solver(
+                "the item was removed from the queue by someone else before it finished".into(),
+            )));
         };
         match &item.state {
             None => {
@@ -792,49 +826,75 @@ pub(crate) fn run_shared(
                     (_, Some(p)) => format!("queued: place {p} in the queue of the workspace"),
                     _ => "queued: waiting for the queue worker".to_string(),
                 };
-                progress.mirror(&text, since.elapsed().as_secs_f64(), None, None);
+                progress.mirror(&text, self.since.elapsed().as_secs_f64(), None, None);
+                None
             }
             Some(s) if !s.is_finished() => {
-                let mut log = base.clone();
+                let mut log = self.base.clone();
                 log.extend(s.log.iter().cloned());
                 progress.mirror(&s.stage, s.stage_seconds, s.fraction, Some(log));
+                None
             }
-            Some(s) => break s.clone(),
+            Some(s) => {
+                // BUG-1: mirror final solver log lines before finalizing cancelled/failed/done runs
+                let mut log = self.base.clone();
+                log.extend(s.log.iter().cloned());
+                progress.mirror(&s.stage, s.stage_seconds, s.fraction, Some(log));
+                let dir = self.q.item_dir(&self.id);
+                let result = if s.state == "cancelled" {
+                    Err(Error::Cancelled)
+                } else {
+                    let d = json!({
+                        "error": s.error, "has_results": s.has_results,
+                        "peak_working_set": s.peak_working_set, "peak_commit": s.peak_commit,
+                    });
+                    crate::worker::read_done(&d, &dir, Some(progress)).map(|mut done| {
+                        done.run.shared = true;
+                        done
+                    })
+                };
+                self.q.remove(&self.id);
+                self.forget();
+                Some(result)
+            }
         }
-        std::thread::sleep(Duration::from_millis(100));
-    };
-    let dir = q.item_dir(&id);
-    let result = if finished.state == "cancelled" {
-        Err(Error::Cancelled)
-    } else {
-        let d = json!({
-            "error": finished.error, "has_results": finished.has_results,
-            "peak_working_set": finished.peak_working_set, "peak_commit": finished.peak_commit,
-        });
-        crate::worker::read_done(&d, &dir, Some(progress)).map(|mut done| {
-            done.run.shared = true;
-            done
-        })
-    };
-    q.remove(&id);
-    forget(&id);
-    result
+    }
+}
+
+#[cfg(feature = "hdf5")]
+impl Drop for SharedWatch {
+    fn drop(&mut self) {
+        self.forget();
+    }
 }
 
 #[cfg(not(feature = "hdf5"))]
-pub(crate) fn run_shared(
-    _q: &SharedQueue,
-    _program: &Path,
-    _n: &NewItem,
-    _spec: &crate::worker::RemoteSpec,
-    _progress: &std::sync::Arc<femcore::progress::Progress>,
-    _id_slot: &std::sync::Mutex<Option<String>>,
-    _own: &std::sync::Mutex<std::collections::BTreeSet<String>>,
-) -> Result<crate::worker::RemoteDone, Error> {
-    Err(Error::Unsupported(
-        "this build of nyx has no HDF5 support, which the shared queue needs to hand results back; solve in this process"
-            .into(),
-    ))
+pub(crate) struct SharedWatch;
+
+#[cfg(not(feature = "hdf5"))]
+impl SharedWatch {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start(
+        _q: SharedQueue,
+        _program: PathBuf,
+        _n: &NewItem,
+        _spec: &crate::worker::RemoteSpec,
+        _progress: &std::sync::Arc<femcore::progress::Progress>,
+        _id_slot: &std::sync::Mutex<Option<String>>,
+        _own: std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
+    ) -> Result<SharedWatch, Error> {
+        Err(Error::Unsupported(
+            "this build of nyx has no HDF5 support, which the shared queue needs to hand results back; solve in this process"
+                .into(),
+        ))
+    }
+
+    pub(crate) fn step(
+        &mut self,
+        _progress: &std::sync::Arc<femcore::progress::Progress>,
+    ) -> Option<Result<crate::worker::RemoteDone, Error>> {
+        None
+    }
 }
 
 // ------------------------------------------------------------------------------------------------------------------ the command line

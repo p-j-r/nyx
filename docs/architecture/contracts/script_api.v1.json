@@ -22,6 +22,9 @@
       "commands": [
         "solve_run",
         "convergence_check",
+        "mesh_build",
+        "export_results",
+        "open_results",
         "job_wait",
         "queue_wait"
       ],
@@ -39,6 +42,9 @@
     "waiting_commands": [
       "solve_run",
       "convergence_check",
+      "mesh_build",
+      "export_results",
+      "open_results",
       "job_wait",
       "queue_wait"
     ],

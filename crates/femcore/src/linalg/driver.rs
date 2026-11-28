@@ -16,7 +16,7 @@ use crate::progress;
 use crate::linalg::csr::Csr;
 pub use crate::linalg::direct::{FactorBackend, FactorDiagnostics, FactorStats, Used};
 use crate::linalg::direct::{Definiteness, ShiftedFactorization, ShiftedSolver};
-use crate::linalg::eps::{EpsOptions, EpsReason, Kind, Which, krylov_schur};
+use crate::linalg::eps::{EpsError, EpsOptions, EpsReason, Kind, Which, krylov_schur};
 use crate::linalg::faer_glue::FaerScalar;
 use crate::linalg::linop::LinearOperator;
 use crate::linalg::problem::Symmetry;
@@ -352,12 +352,21 @@ impl<T: Scalar, O: LinearOperator<T>> LinearOperator<T> for Guarded<'_, T, O> {
     }
 }
 
+/// Default finite restart bound for shift-and-invert Krylov-Schur so large 3D meshes never
+/// fall back to `max(100, 2 * n / ncv)` (10,000+ restarts).
+const SHIFT_INVERT_MAX_RESTARTS: usize = 200;
+
 /// The `nev` eigenpairs of `A x = lambda B x` nearest `sigma` (block Krylov-Schur on the shift-and-invert operator). `sym` says whether
 /// the pencil is Hermitian with `B` positive definite and the shift real (then eigenvectors are `B`-orthonormal and the Cholesky
 /// factorisation is available through `definiteness`), or general (complex symmetric PML pencils, tilted crystals). Cancels with the
 /// error `"cancelled"`.
 #[allow(clippy::too_many_arguments)]
 pub fn eigs_near<T: FaerScalar>(a: &Csr<T>, b: &Csr<T>, sigma: T, nev: usize, sym: Symmetry, definiteness: Definiteness, opts: &EigenOptions, project: Option<Projector<'_, T>>) -> Result<Pairs<T>, String> {
+    eigs_near_capped(a, b, sigma, nev, sym, definiteness, opts, None, project)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eigs_near_capped<T: FaerScalar>(a: &Csr<T>, b: &Csr<T>, sigma: T, nev: usize, sym: Symmetry, definiteness: Definiteness, opts: &EigenOptions, max_dim: Option<usize>, project: Option<Projector<'_, T>>) -> Result<Pairs<T>, String> {
     let n = a.nrows();
     if nev == 0 || nev >= n {
         return Err("number of eigenvalues must be between 1 and n-1".into());
@@ -386,11 +395,18 @@ pub fn eigs_near<T: FaerScalar>(a: &Csr<T>, b: &Csr<T>, sigma: T, nev: usize, sy
         Symmetry::Hermitian => Kind::Hermitian,
         Symmetry::General => Kind::General,
     };
+    let default_ncv = (2 * nev).max(nev + 15).max(nev + 3 * block);
+    let ncv = match (opts.ncv, max_dim) {
+        (c, _) if c > 0 => Some(c),
+        (_, Some(cap)) if cap > 0 => Some(default_ncv.min(cap)),
+        _ => None,
+    };
     let eps = EpsOptions {
         which: Which::LargestMagnitude,
         tol: opts.tol,
         block_size: block,
-        ncv: if opts.ncv > 0 { Some(opts.ncv) } else { None },
+        ncv,
+        max_it: Some(SHIFT_INVERT_MAX_RESTARTS),
         nev,
         original_shift: Some(effective_sigma.to_c64()),
         ..match kind {
@@ -401,7 +417,9 @@ pub fn eigs_near<T: FaerScalar>(a: &Csr<T>, b: &Csr<T>, sigma: T, nev: usize, sy
     let op = Guarded { inner: ParShiftInvert { fac: &fac, b, min_n: opts.par_solve_min_n }, project, _t: std::marker::PhantomData };
     let weight: Option<&dyn LinearOperator<T>> = if sym == Symmetry::Hermitian { Some(b) } else { None };
     let res = match catch_unwind(AssertUnwindSafe(|| krylov_schur(&op, weight, warm_start.as_deref(), &eps))) {
-        Ok(r) => r.map_err(|e| format!("the eigensolver failed: {e}"))?,
+        Ok(Ok(r)) => r,
+        Ok(Err(EpsError::Cancelled)) => return Err(progress::CANCELLED.into()),
+        Ok(Err(e)) => return Err(format!("the eigensolver failed: {e}")),
         Err(payload) if payload.is::<CancelUnwind>() => return Err(progress::CANCELLED.into()),
         Err(payload) => resume_unwind(payload),
     };
@@ -744,9 +762,9 @@ pub struct CEigPairs {
 }
 
 /// Complex pencil (PML, tilted crystals, Floquet phases), nearest the complex shift; `project` as in [`eigs_sym`].
-pub fn eigs_complex_projected(a: &CCsr, b: &CCsr, sigma: C64, nev: usize, tol: f64, _max_dim: usize, project: Option<Projector<C64>>) -> Result<CEigPairs, String> {
+pub fn eigs_complex_projected(a: &CCsr, b: &CCsr, sigma: C64, nev: usize, tol: f64, max_dim: usize, project: Option<Projector<C64>>) -> Result<CEigPairs, String> {
     let opts = EigenOptions { par_solve_min_n: par_solve_min_n_complex(), ..opts_of(tol, 0) };
-    let p = eigs_near(a, b, sigma, nev, Symmetry::General, Definiteness::General, &opts, project)?;
+    let p = eigs_near_capped(a, b, sigma, nev, Symmetry::General, Definiteness::General, &opts, (max_dim > 0).then_some(max_dim), project)?;
     Ok(CEigPairs {
         values: p.values,
         vectors: p.vectors,
@@ -793,6 +811,7 @@ pub fn eigs_quadratic_complex(a0: &CCsr, a1: &CCsr, a2: &CCsr, sigma: C64, nev: 
     progress::check()?;
 
     let tol_eff = tol_override().unwrap_or(tol);
+    let tol_inner = (tol_eff * 0.05).max(1e-14).min(tol_eff);
     let mut block = nev.min(8);
     let ticket = crate::warm::begin("qep_shift_invert", 2 * n, nev);
     let warm_start: Option<Vec<C64>> = ticket.as_ref().and_then(|t| t.start_columns::<C64>());
@@ -801,9 +820,10 @@ pub fn eigs_quadratic_complex(a0: &CCsr, a1: &CCsr, a2: &CCsr, sigma: C64, nev: 
     }
     let eps = EpsOptions {
         which: Which::LargestMagnitude,
-        tol: tol_eff,
+        tol: tol_inner,
         block_size: block,
         ncv: None,
+        max_it: Some(SHIFT_INVERT_MAX_RESTARTS),
         nev,
         ..EpsOptions::general(nev)
     };
@@ -813,7 +833,9 @@ pub fn eigs_quadratic_complex(a0: &CCsr, a1: &CCsr, a2: &CCsr, sigma: C64, nev: 
         _t: std::marker::PhantomData,
     };
     let res = match catch_unwind(AssertUnwindSafe(|| krylov_schur(&op, None, warm_start.as_deref(), &eps))) {
-        Ok(r) => r.map_err(|e| format!("the quadratic eigensolver failed: {e}"))?,
+        Ok(Ok(r)) => r,
+        Ok(Err(EpsError::Cancelled)) => return Err(progress::CANCELLED.into()),
+        Ok(Err(e)) => return Err(format!("the quadratic eigensolver failed: {e}")),
         Err(payload) if payload.is::<CancelUnwind>() => return Err(progress::CANCELLED.into()),
         Err(payload) => resume_unwind(payload),
     };
@@ -1574,5 +1596,19 @@ mod tests {
         assert!(p.converged);
         assert!((p.values[0] - C64::new(2.0, 0.0)).norm() < 1e-11, "exact eigenvalue biased by shift perturbation: {:?}", p.values[0]);
         assert!(p.residuals[0] < 1e-11, "residual={:?}", p.residuals[0]);
+    }
+
+    #[test]
+    fn eigs_complex_projected_respects_max_dim() {
+        let ac = CCsr::from_triplets(
+            30,
+            30,
+            &(0..30).map(|i| (i, i, C64::new(((i + 1) as f64) * 100.0, 0.5))).collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let mc = CCsr::identity(30);
+        let cp = eigs_complex_projected(&ac, &mc, C64::new(90.0, 0.0), 3, 1e-10, 12, None).unwrap();
+        assert!(cp.converged);
+        assert!(cp.dim <= 12, "expected dim <= 12, got {}", cp.dim);
     }
 }

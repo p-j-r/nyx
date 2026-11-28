@@ -9,7 +9,7 @@ use crate::shell::Sheet;
 use crate::theme;
 use eframe::egui::{self, RichText, Sense, Vec2};
 use nyx_engine::facade::store::util::{ago, now_secs};
-use nyx_engine::facade::store::{Entry, Status, WorkflowDir};
+use nyx_engine::facade::store::{Card, Entry, Status, WorkflowDir};
 
 pub fn physics_label(p: &str) -> &'static str {
     match p {
@@ -20,6 +20,21 @@ pub fn physics_label(p: &str) -> &'static str {
         "dfs" => "Diffusion",
         "sms" => "Solid mechanics",
         _ => "Other",
+    }
+}
+
+/// Human-readable physics category for an experiment card, differentiating `dfs` sub-physics by study kind.
+pub fn card_physics_label(card: &Card) -> &'static str {
+    if card.physics == "dfs" {
+        match card.study.as_str() {
+            "electrostatic" => "Electrostatics",
+            "heat_stationary" | "heat_transient" => "Heat transfer",
+            "magnetostatic" => "Magnetostatics",
+            "conduction" => "Electrical conduction",
+            _ => "Diffusion",
+        }
+    } else {
+        physics_label(&card.physics)
     }
 }
 
@@ -53,7 +68,7 @@ impl App {
 
     fn entry_matches_filters(&self, e: &Entry) -> bool {
         let s = &self.shell;
-        (s.dash_physics.is_empty() || e.wf.experiments.iter().any(|x| physics_label(&x.card.physics) == s.dash_physics))
+        (s.dash_physics.is_empty() || e.wf.experiments.iter().any(|x| card_physics_label(&x.card) == s.dash_physics))
             && (s.dash_status.is_empty() || format!("{:?}", e.wf.status).eq_ignore_ascii_case(&s.dash_status))
             && (s.dash_material.is_empty() || e.wf.experiments.iter().any(|x| x.card.keywords.iter().any(|k| k.eq_ignore_ascii_case(&s.dash_material))))
     }
@@ -109,7 +124,7 @@ impl App {
 
     fn dashboard_search(&mut self, ui: &mut egui::Ui) {
         let entries = self.shell.entries.clone();
-        let mut physics: Vec<&str> = entries.iter().flat_map(|e| e.wf.experiments.iter().map(|x| physics_label(&x.card.physics))).collect();
+        let mut physics: Vec<&str> = entries.iter().flat_map(|e| e.wf.experiments.iter().map(|x| card_physics_label(&x.card))).collect();
         physics.sort();
         physics.dedup();
         let mut materials: Vec<String> = entries.iter().flat_map(|e| e.wf.experiments.iter().flat_map(|x| x.card.keywords.iter().filter(|k| matches!(k.as_str(), "Si" | "SiO2" | "Al2O3" | "Si3N4" | "air")).cloned())).collect();
@@ -202,12 +217,15 @@ impl App {
             for &i in &sec.running {
                 let e = &entries[i];
                 let mut cancel = false;
+                let cancelling = self.job.as_ref().is_some_and(|j| j.1.is_cancelled());
                 kit::card(ui, theme::warm(&ctx), theme::activity(&ctx), 16, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(&e.wf.title).strong().size(18.0));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if kit::danger(ui, "Cancel").clicked() {
+                            if cancelling {
+                                ui.add_enabled_ui(false, |ui| kit::danger(ui, "Cancelling…"));
+                            } else if kit::danger(ui, "Cancel").clicked() {
                                 cancel = true;
                             }
                         });
@@ -216,7 +234,14 @@ impl App {
                     if let Some(j) = &self.job {
                         let st = j.1.status();
                         ui.add_space(6.0);
-                        ui.label(RichText::new(if st.stage.is_empty() { "Starting".to_string() } else { st.stage.clone() }).strong());
+                        let stage_text = if st.cancelled {
+                            "Cancelling…".to_string()
+                        } else if st.stage.is_empty() {
+                            "Starting".to_string()
+                        } else {
+                            st.stage.clone()
+                        };
+                        ui.label(RichText::new(stage_text).strong());
                         kit::bar(ui, st.fraction.map(|f| f as f32), 360.0);
                         ui.label(kit::mono(format!("{}  elapsed {:.0}:{:02.0}", st.fraction.map(|f| format!("{:.0} %", 100.0 * f)).unwrap_or_else(|| "no percentage reported yet".into()), (st.total_seconds / 60.0).floor(), st.total_seconds % 60.0)));
                     }
@@ -396,4 +421,22 @@ fn workflow_card(ui: &mut egui::Ui, e: &Entry, spark: &[f64], width: f32) -> egu
         ui.painter().rect_stroke(r.response.rect, 12.0, egui::Stroke::new(1.5, theme::accent(&ctx)), egui::StrokeKind::Inside);
     }
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn card_physics_label_maps_dfs_studies_and_other_physics() {
+        let card = |physics: &str, study: &str| Card { physics: physics.into(), study: study.into(), ..Default::default() };
+        assert_eq!(card_physics_label(&card("dfs", "electrostatic")), "Electrostatics");
+        assert_eq!(card_physics_label(&card("dfs", "heat_stationary")), "Heat transfer");
+        assert_eq!(card_physics_label(&card("dfs", "heat_transient")), "Heat transfer");
+        assert_eq!(card_physics_label(&card("dfs", "magnetostatic")), "Magnetostatics");
+        assert_eq!(card_physics_label(&card("dfs", "conduction")), "Electrical conduction");
+        assert_eq!(card_physics_label(&card("dfs", "other")), "Diffusion");
+        assert_eq!(card_physics_label(&card("ems", "modes")), "EM waves");
+        assert_eq!(card_physics_label(&card("sms", "eigenfrequency")), "Solid mechanics");
+    }
 }

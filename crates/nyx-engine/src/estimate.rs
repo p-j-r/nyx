@@ -45,8 +45,15 @@ pub struct Estimate {
     pub exponent: f64,
 }
 
-/// A power law `ln y = a + p ln x` fitted to `(x, y)`; `None` for fewer than two different x.
+/// A power law `ln y = a + p ln x` fitted to `(x, y)`; `None` for fewer than two meaningfully different x.
 fn fit(points: &[(f64, f64)]) -> Option<(f64, f64)> {
+    if points.len() < 2 {
+        return None;
+    }
+    let (lo, hi) = points.iter().fold((f64::INFINITY, 0.0_f64), |(lo, hi), (x, _)| (lo.min(*x), hi.max(*x)));
+    if !(lo > 0.0 && hi / lo >= 1.4) {
+        return None;
+    }
     let n = points.len() as f64;
     let (sx, sy) = points.iter().fold((0.0, 0.0), |(a, b), (x, y)| (a + x.ln(), b + y.ln()));
     let (mx, my) = (sx / n, sy / n);
@@ -65,12 +72,17 @@ pub fn estimate(rows: &[Row], chain: &str, dim: u8, cells: u64) -> Option<Estima
         rows.iter().filter(|r| r.chain == chain && r.dim == dim && r.cells > 0 && r.peak_working_set > 0).collect();
     let mem: Vec<(f64, f64)> = same.iter().map(|r| (r.cells as f64, r.peak_working_set as f64)).collect();
     let (_, p) = fit(&mem)?;
-    // a fit through noise can have a silly exponent; memory of a direct solver does not fall with size or grow faster than the cube
-    let p = p.clamp(0.5, 3.0);
+    // a fit through noise can have a silly exponent; memory of a sparse solver follows physical dimension bounds
+    let max_p = if dim >= 3 { 2.2 } else { 1.8 };
+    let p = p.clamp(0.5, max_p);
     // with the exponent clamped the intercept is the mean of ln y - p ln x
     let a = mem.iter().map(|(x, y)| y.ln() - p * x.ln()).sum::<f64>() / mem.len() as f64;
     let predict = |x: f64| (a + p * x.ln()).exp();
-    let worst = mem.iter().map(|(x, y)| (predict(*x) / y - 1.0).abs()).fold(0.0, f64::max);
+    // P90 relative residual clamped to [0.10, 1.0] so a single mixed-order outlier cannot inflate the margin 10x
+    let mut errs: Vec<f64> = mem.iter().map(|(x, y)| (predict(*x) / y - 1.0).abs()).collect();
+    errs.sort_by(f64::total_cmp);
+    let p90_idx = ((errs.len().saturating_sub(1)) as f64 * 0.9).round() as usize;
+    let margin = errs.get(p90_idx).copied().unwrap_or(0.10).clamp(0.10, 1.0);
     let x = cells as f64;
     let bytes = predict(x);
     let seconds = {
@@ -80,7 +92,7 @@ pub fn estimate(rows: &[Row], chain: &str, dim: u8, cells: u64) -> Option<Estima
     let (lo, hi) = same.iter().fold((u64::MAX, 0), |(lo, hi), r| (lo.min(r.cells), hi.max(r.cells)));
     Some(Estimate {
         bytes: bytes as u64,
-        bytes_with_margin: (bytes * (1.0 + worst.max(0.10))) as u64,
+        bytes_with_margin: (bytes * (1.0 + margin)) as u64,
         seconds,
         runs: same.len(),
         extrapolated: cells < lo || cells > hi,
@@ -471,5 +483,41 @@ mod tests {
         assert!(estimate(&rows, "ems:driven:lblt:p1", 3, 150_000).is_none());
         assert!(estimate(&rows, "ems:driven:blr:p1", 3, 150_000).is_none());
         assert!(estimate(&rows, "ems:driven:ams_fgmres:p1", 3, 150_000).is_none());
+    }
+
+    #[test]
+    fn noisy_and_narrow_3d_history_never_extrapolates_unrealistically() {
+        // Near-identical cell counts must not fit a steep slope
+        let narrow = [row(1_000, 0.30), row(1_050, 1.50)];
+        assert!(estimate(&narrow, "ems", 3, 8_167).is_none());
+
+        // Mixed-order / noisy historical 3D runs + one large outlier extrapolated to 8,167 cells (L1 regression)
+        let noisy = [
+            row(500, 0.25),
+            row(650, 0.32),
+            row(800, 0.44),
+            row(950, 0.55),
+            row(1_100, 3.50), // mixed-order outlier (~6x larger than neighbors)
+            row(1_250, 0.80),
+            row(1_500, 1.15),
+        ];
+        let est = estimate(&noisy, "ems", 3, 8_167).unwrap();
+        assert!(est.extrapolated);
+        assert!(est.exponent <= 2.2, "3D exponent must be clamped <= 2.2, got {}", est.exponent);
+        // Must stay realistic (well below the old 122.3 GB blow-up) and margin capped at <= 2x
+        assert!(
+            est.bytes_with_margin <= 50_000_000_000,
+            "bogus 3D extrapolation: {} GB",
+            est.bytes_with_margin as f64 / 1e9
+        );
+        assert!(est.bytes_with_margin <= est.bytes * 2, "{est:?}");
+
+        // 2D exponent is bounded at 1.8
+        let rows_2d = [
+            Row { dim: 2, ..row(1_000, 0.1) },
+            Row { dim: 2, ..row(2_000, 0.8) }, // raw slope = 3.0
+        ];
+        let est_2d = estimate(&rows_2d, "ems", 2, 8_000).unwrap();
+        assert!((est_2d.exponent - 1.8).abs() < 1e-12, "{est_2d:?}");
     }
 }

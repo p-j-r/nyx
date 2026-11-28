@@ -16,7 +16,7 @@ use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 pub type JobId = u64;
@@ -153,7 +153,25 @@ pub struct JobInfo {
     pub seconds: f64,
 }
 
+/// One tick of a polled job (`Lane::Shared` watcher).
+pub(crate) enum PollStep {
+    Pending,
+    Done(Box<Result<JobOutput, Error>>),
+}
+
+impl PollStep {
+    pub(crate) fn done(res: Result<JobOutput, Error>) -> Self {
+        Self::Done(Box::new(res))
+    }
+}
+
 type Work = Box<dyn FnOnce(Arc<Progress>) -> Result<JobOutput, Error> + Send>;
+type PolledWork = Box<dyn FnMut(&Arc<Progress>) -> PollStep + Send>;
+
+enum SlotWork {
+    Once(Work),
+    Polled(PolledWork),
+}
 
 struct Inner {
     state: JobState,
@@ -162,7 +180,7 @@ struct Inner {
     priority: u8,
     held: bool,
     started: Option<Instant>,
-    work: Option<Work>,
+    work: Option<SlotWork>,
 }
 
 struct Slot {
@@ -190,10 +208,34 @@ struct Sched {
     tick: u64,
 }
 
+#[derive(Default)]
+struct PolledState {
+    active: Vec<(Arc<Slot>, PolledWork)>,
+    started: bool,
+    shutdown: bool,
+    woken: bool,
+}
+
+#[derive(Default)]
+struct PolledHub {
+    state: Mutex<PolledState>,
+    cv: Condvar,
+}
+
 struct Shared {
     next: AtomicU64,
     slots: Mutex<BTreeMap<JobId, Arc<Slot>>>,
     sched: Mutex<Sched>,
+    polled: Arc<PolledHub>,
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        if let Ok(mut p) = self.polled.state.lock() {
+            p.shutdown = true;
+        }
+        self.polled.cv.notify_all();
+    }
 }
 
 #[derive(Clone)]
@@ -274,7 +316,10 @@ fn pump(shared: &Arc<Shared>) {
             let tick = sched.tick;
             sched.served.insert(slot.owner.clone(), tick);
             if let Some(work) = work {
-                spawn(shared.clone(), slot, work);
+                match work {
+                    SlotWork::Once(w) => spawn(shared.clone(), slot, w),
+                    SlotWork::Polled(w) => enqueue_polled(shared, slot, w),
+                }
             }
             started = true;
         }
@@ -284,27 +329,112 @@ fn pump(shared: &Arc<Shared>) {
     }
 }
 
+fn finish_slot(slot: &Arc<Slot>, r: Result<JobOutput, Error>) {
+    let mut g = slot.inner.lock().expect("job slot");
+    g.seconds = g.started.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
+    g.state = match &r {
+        Ok(_) => JobState::Done,
+        Err(Error::Cancelled) => JobState::Cancelled,
+        Err(e) => JobState::Failed(e.to_string()),
+    };
+    g.outcome = Some(r);
+    slot.done.notify_all();
+}
+
+fn panic_to_error(p: Box<dyn std::any::Any + Send>) -> Error {
+    let text = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned());
+    Error::Solver(format!("the job stopped unexpectedly: {}", text.unwrap_or_else(|| "panic".into())))
+}
+
 fn spawn(shared: Arc<Shared>, slot: Arc<Slot>, work: Work) {
     let progress = slot.progress.clone();
     std::thread::spawn(move || {
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(progress))).unwrap_or_else(|p| {
-            let text = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned());
-            Err(Error::Solver(format!("the job stopped unexpectedly: {}", text.unwrap_or_else(|| "panic".into()))))
-        });
-        {
-            let mut g = slot.inner.lock().expect("job slot");
-            g.seconds = g.started.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
-            g.state = match &r {
-                Ok(_) => JobState::Done,
-                Err(Error::Cancelled) => JobState::Cancelled,
-                Err(e) => JobState::Failed(e.to_string()),
-            };
-            g.outcome = Some(r);
-            slot.done.notify_all();
-        }
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(progress)))
+            .unwrap_or_else(|p| Err(panic_to_error(p)));
+        finish_slot(&slot, r);
         // the lane is free: the next queued job starts without anyone asking
         pump(&shared);
     });
+}
+
+fn enqueue_polled(shared: &Arc<Shared>, slot: Arc<Slot>, work: PolledWork) {
+    let spawn_watcher = {
+        let mut p = shared.polled.state.lock().expect("polled queue");
+        p.active.push((slot, work));
+        p.woken = true;
+        if p.started {
+            false
+        } else {
+            p.started = true;
+            true
+        }
+    };
+    shared.polled.cv.notify_one();
+    if spawn_watcher {
+        let weak = Arc::downgrade(shared);
+        let hub = shared.polled.clone();
+        let _ = std::thread::Builder::new().name("nyx-shared-watcher".into()).spawn(move || watcher_loop(weak, hub));
+    }
+}
+
+fn watcher_loop(weak: Weak<Shared>, hub: Arc<PolledHub>) {
+    loop {
+        let (batch, shared) = {
+            let mut p = hub.state.lock().expect("polled queue");
+            loop {
+                if p.shutdown {
+                    return;
+                }
+                if !p.active.is_empty() {
+                    break;
+                }
+                p = hub.cv.wait(p).expect("polled queue");
+            }
+            let Some(shared) = weak.upgrade() else {
+                return;
+            };
+            p.woken = false;
+            (std::mem::take(&mut p.active), shared)
+        };
+        let mut still_active = Vec::with_capacity(batch.len());
+        let mut any_finished = false;
+        for (slot, mut work) in batch {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&slot.progress)));
+            match res {
+                Ok(PollStep::Pending) => still_active.push((slot, work)),
+                Ok(PollStep::Done(r)) => {
+                    drop(work);
+                    finish_slot(&slot, *r);
+                    any_finished = true;
+                }
+                Err(p) => {
+                    drop(work);
+                    finish_slot(&slot, Err(panic_to_error(p)));
+                    any_finished = true;
+                }
+            }
+        }
+        if any_finished {
+            pump(&shared);
+        }
+        let wait_needed = {
+            let mut p = hub.state.lock().expect("polled queue");
+            still_active.append(&mut p.active);
+            p.active = still_active;
+            if p.shutdown {
+                return;
+            }
+            !p.active.is_empty() && !p.woken
+        };
+        // Drop strong reference before waiting so `Shared::drop` runs when external `JobRunner` handles are dropped.
+        drop(shared);
+        if wait_needed {
+            let p = hub.state.lock().expect("polled queue");
+            if !p.shutdown && !p.active.is_empty() && !p.woken {
+                let _ = hub.cv.wait_timeout(p, Duration::from_millis(100));
+            }
+        }
+    }
 }
 
 impl JobRunner {
@@ -322,6 +452,7 @@ impl JobRunner {
                     served: BTreeMap::new(),
                     tick: 0,
                 }),
+                polled: Arc::new(PolledHub::default()),
             }),
         }
     }
@@ -340,6 +471,18 @@ impl JobRunner {
     where
         F: FnOnce(Arc<Progress>) -> Result<JobOutput, Error> + Send + 'static,
     {
+        self.submit_work(spec, SlotWork::Once(Box::new(work)))
+    }
+
+    /// Submits a polled job driven by the single shared watcher thread until `step` returns `PollStep::Done`.
+    pub(crate) fn submit_polled<F>(&self, spec: Submit, step: F) -> JobId
+    where
+        F: FnMut(&Arc<Progress>) -> PollStep + Send + 'static,
+    {
+        self.submit_work(spec, SlotWork::Polled(Box::new(step)))
+    }
+
+    fn submit_work(&self, spec: Submit, work: SlotWork) -> JobId {
         let id = self.shared.next.fetch_add(1, Ordering::SeqCst) + 1;
         if let (true, Some(key)) = (spec.supersede, &spec.key) {
             // the request this one replaces has not started: it never runs
@@ -370,7 +513,7 @@ impl JobRunner {
                 priority: spec.priority.max(1),
                 held: spec.hold,
                 started: None,
-                work: Some(Box::new(work)),
+                work: Some(work),
             }),
             done: Condvar::new(),
         });
@@ -463,6 +606,10 @@ impl JobRunner {
         }
         if s.inner.lock().expect("job slot").state == JobState::Running {
             s.progress.cancel();
+            if let Ok(mut p) = self.shared.polled.state.lock() {
+                p.woken = true;
+            }
+            self.shared.polled.cv.notify_one();
             return true;
         }
         false
@@ -601,5 +748,49 @@ impl JobRunner {
                 .take()
                 .unwrap_or_else(|| Err(Error::invalid(format!("the outcome of job {id} was already taken")))),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn submit_polled_uses_single_watcher_thread_and_wakes_on_cancel() {
+        let runner = JobRunner::new();
+        let threads = Arc::new(Mutex::new(std::collections::HashSet::new()));
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let mut ids = Vec::new();
+        for i in 0..4 {
+            let threads = threads.clone();
+            let ticks = ticks.clone();
+            let mut n = 0usize;
+            let spec = Submit::new(&format!("polled-{i}"), Lane::Shared);
+            ids.push(runner.submit_polled(spec, move |p| {
+                if let Some(name) = std::thread::current().name() {
+                    threads.lock().unwrap().insert(name.to_string());
+                }
+                ticks.fetch_add(1, Ordering::SeqCst);
+                if p.is_cancelled() {
+                    return PollStep::done(Err(Error::Cancelled));
+                }
+                n += 1;
+                if n >= 2 && i < 3 {
+                    PollStep::done(Ok(JobOutput::Exported(serde_json::json!(i))))
+                } else {
+                    PollStep::Pending
+                }
+            }));
+        }
+        for &id in &ids[..3] {
+            assert!(runner.wait(id).is_ok());
+        }
+        assert!(runner.cancel(ids[3]));
+        assert!(matches!(runner.wait(ids[3]), Err(Error::Cancelled)));
+        let seen = threads.lock().unwrap();
+        assert_eq!(seen.len(), 1, "expected 1 watcher thread, saw {seen:?}");
+        assert!(seen.contains("nyx-shared-watcher"));
+        assert!(ticks.load(Ordering::SeqCst) >= 7);
     }
 }

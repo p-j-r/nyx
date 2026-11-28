@@ -18,6 +18,89 @@ use std::collections::BTreeMap;
 
 // ------------------------------------------------------------------ helpers
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StudyCategory {
+    Eigenvalue,
+    ScalarField,
+    Driven,
+}
+
+fn classify_study(physics: &str, study_kind: &str) -> StudyCategory {
+    match (physics, study_kind) {
+        ("ems", "modes" | "cavity" | "axisymmetric_modes" | "bloch" | "nonlinear_modes") => StudyCategory::Eigenvalue,
+        ("ems", _) => StudyCategory::Driven,
+        ("sms", "eigenfrequency" | "axisymmetric_eigenfrequency" | "modes") => StudyCategory::Eigenvalue,
+        ("sms", "driven") => StudyCategory::Driven,
+        ("sms", _) => StudyCategory::ScalarField,
+        ("dfs", _) => StudyCategory::ScalarField,
+        _ if study_kind.contains("eigen") || matches!(study_kind, "modes" | "cavity" | "bloch") => StudyCategory::Eigenvalue,
+        _ if study_kind.contains("driven") || matches!(study_kind, "dgtd" | "fdtd" | "eme") => StudyCategory::Driven,
+        _ => StudyCategory::ScalarField,
+    }
+}
+
+fn incompatible_bcs(physics: &str, study_kind: &str, bcs: &[nyx_engine::facade::physics::BcSpec]) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    for (i, bc) in bcs.iter().enumerate() {
+        let k = bc.kind.as_str();
+        let bad_reason: Option<&'static str> = match physics {
+            "dfs" => match study_kind {
+                "electrostatic" if !matches!(k, "potential" | "ground" | "surface_charge" | "terminal" | "open" | "far_field" | "infinite_element") => {
+                    Some("only valid in conduction/thermal/magnetostatic studies")
+                }
+                "conduction" if !matches!(k, "voltage" | "potential" | "ground" | "current_density") => {
+                    Some("only valid in electrostatic/thermal/magnetostatic studies")
+                }
+                "heat_stationary" if !matches!(k, "temperature" | "flux" | "convection" | "radiation" | "far_field" | "infinite_element") => {
+                    Some("only valid in non-thermal studies")
+                }
+                "heat_transient" if !matches!(k, "temperature" | "flux" | "convection" | "radiation") => {
+                    Some("not supported in transient heat transfer")
+                }
+                "magnetostatic" if !matches!(k, "london_sheet" | "current_terminal" | "flux_loop" | "ground" | "far_field" | "infinite_element") => {
+                    Some("only valid in non-magnetostatic studies")
+                }
+                _ => None,
+            },
+            "sms" => match k {
+                "load" | "infinite_element" if study_kind != "static" => Some("only supported in static elasticity"),
+                "low_reflecting" | "periodic" if !matches!(study_kind, "eigenfrequency" | "modes" | "driven") => {
+                    Some("not supported in static or axisymmetric eigenfrequency studies")
+                }
+                "pml" if study_kind == "static" => Some("requires a dynamic study"),
+                "terminal" if study_kind != "driven" => Some("requires a driven study"),
+                "conductor" if bc.params.get("role").and_then(Value::as_str) == Some("terminal") && study_kind != "driven" => {
+                    Some("conductor terminal role requires a driven study")
+                }
+                _ => None,
+            },
+            "ems" => match k {
+                "periodic" if !matches!(study_kind, "cavity" | "bloch" | "driven" | "nonlinear_driven" | "dgtd" | "fdtd") => {
+                    Some("not supported by this electromagnetic study")
+                }
+                "lumped_jj" if !matches!(study_kind, "cavity" | "driven" | "dgtd") => Some("only supported in cavity, driven, or DGTD studies"),
+                "lumped_port" if !matches!(study_kind, "cavity" | "driven" | "nonlinear_driven" | "dgtd") => {
+                    Some("only supported in cavity, driven, nonlinear driven, or DGTD studies")
+                }
+                "waveport" if !matches!(study_kind, "driven" | "eme" | "nonlinear_driven" | "dgtd" | "fdtd") => {
+                    Some("requires a driven, EME, DGTD, or FDTD study")
+                }
+                "diffraction_port" | "plane_wave" | "gaussian_beam" | "astigmatic_gaussian_beam" | "thin_lens_beam" | "dipole"
+                    if !matches!(study_kind, "driven" | "dgtd" | "fdtd") =>
+                {
+                    Some("requires a driven or time-domain study")
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(reason) = bad_reason {
+            out.push((i, format!("Condition {} ({}): {}", i + 1, bc.kind, reason)));
+        }
+    }
+    out
+}
+
 pub fn fmt_num(n: f64) -> String {
     if n == 0.0 {
         "0".into()
@@ -670,57 +753,61 @@ impl App {
         }
     }
 
+    /// Polls any background material download/search channel without spinning UI repaints.
+    pub(crate) fn poll_material_fetch(&mut self) {
+        use crate::state::MaterialBgMsg;
+        let Some(rx) = &self.mat_fetch.pending else { return };
+        if let Ok(msg) = rx.try_recv() {
+            self.mat_fetch.pending = None;
+            self.mat_fetch.busy_label = None;
+            match msg {
+                MaterialBgMsg::Fetched { result } => match result {
+                    Ok((nm, toml_text, save_dir)) => match self.engine.add_material(&nm, &toml_text) {
+                        Ok(_) => {
+                            let mut note = format!("Added '{nm}' to project.");
+                            if let Some(dir) = save_dir {
+                                let _ = std::fs::create_dir_all(&dir);
+                                let path = dir.join(format!("{nm}.toml"));
+                                if std::fs::write(&path, &toml_text).is_ok() {
+                                    note = format!("Added '{nm}' to project and saved {}.", path.display());
+                                }
+                            }
+                            self.mat_fetch.is_error = false;
+                            self.mat_fetch.message = Some(note);
+                        }
+                        Err(e) => {
+                            self.mat_fetch.is_error = true;
+                            self.mat_fetch.message = Some(e.to_string());
+                        }
+                    },
+                    Err(e) => {
+                        self.mat_fetch.is_error = true;
+                        self.mat_fetch.message = Some(e);
+                    }
+                },
+                MaterialBgMsg::Searched { result } => match result {
+                    Ok(v) => {
+                        let mut rows = v["catalog_matches"].as_array().cloned().unwrap_or_default();
+                        if let Some(live) = v["live_matches"].as_array() {
+                            rows.extend(live.iter().cloned());
+                        }
+                        self.mat_fetch.is_error = false;
+                        self.mat_fetch.message = Some(format!("Found {} matching record(s).", rows.len()));
+                        self.mat_fetch.search_results = rows;
+                    }
+                    Err(e) => {
+                        self.mat_fetch.is_error = true;
+                        self.mat_fetch.message = Some(e);
+                    }
+                },
+            }
+        }
+    }
+
     /// Collapsed panel to download curated presets, search open databases asynchronously, or convert pasted database payloads (`refractiveindex.info`, `AFLOW`, `Materials Project`, `NumBAT`).
     fn material_import_panel(&mut self, ui: &mut Ui) {
         use crate::state::MaterialBgMsg;
-        if let Some(rx) = &self.mat_fetch.pending {
-            ui.ctx().request_repaint();
-            if let Ok(msg) = rx.try_recv() {
-                self.mat_fetch.pending = None;
-                self.mat_fetch.busy_label = None;
-                match msg {
-                    MaterialBgMsg::Fetched { result } => match result {
-                        Ok((nm, toml_text, save_dir)) => match self.engine.add_material(&nm, &toml_text) {
-                            Ok(_) => {
-                                let mut note = format!("Added '{nm}' to project.");
-                                if let Some(dir) = save_dir {
-                                    let _ = std::fs::create_dir_all(&dir);
-                                    let path = dir.join(format!("{nm}.toml"));
-                                    if std::fs::write(&path, &toml_text).is_ok() {
-                                        note = format!("Added '{nm}' to project and saved {}.", path.display());
-                                    }
-                                }
-                                self.mat_fetch.is_error = false;
-                                self.mat_fetch.message = Some(note);
-                            }
-                            Err(e) => {
-                                self.mat_fetch.is_error = true;
-                                self.mat_fetch.message = Some(e.to_string());
-                            }
-                        },
-                        Err(e) => {
-                            self.mat_fetch.is_error = true;
-                            self.mat_fetch.message = Some(e);
-                        }
-                    },
-                    MaterialBgMsg::Searched { result } => match result {
-                        Ok(v) => {
-                            let mut rows = v["catalog_matches"].as_array().cloned().unwrap_or_default();
-                            if let Some(live) = v["live_matches"].as_array() {
-                                rows.extend(live.iter().cloned());
-                            }
-                            self.mat_fetch.is_error = false;
-                            self.mat_fetch.message = Some(format!("Found {} matching record(s).", rows.len()));
-                            self.mat_fetch.search_results = rows;
-                        }
-                        Err(e) => {
-                            self.mat_fetch.is_error = true;
-                            self.mat_fetch.message = Some(e);
-                        }
-                    },
-                }
-            }
-        }
+        self.poll_material_fetch();
         let is_busy = self.mat_fetch.pending.is_some();
         let catalog = nyx_engine::material_fetch::remote_catalog();
         let formats = ["rii", "aflow", "mp", "numbat"];
@@ -762,6 +849,7 @@ impl App {
                         let (tx, rx) = std::sync::mpsc::channel();
                         self.mat_fetch.pending = Some(rx);
                         self.mat_fetch.busy_label = Some(format!("downloading {}", preset.id));
+                        let ctx = ui.ctx().clone();
                         std::thread::spawn(move || {
                             let res = (|| -> Result<(String, String, Option<std::path::PathBuf>), String> {
                                 let url = nyx_engine::material_fetch::resolve_remote_url(preset.format, preset.target).map_err(|e| e.to_string())?;
@@ -770,6 +858,7 @@ impl App {
                                 Ok((name_ov, toml, save_dir))
                             })();
                             let _ = tx.send(MaterialBgMsg::Fetched { result: res });
+                            ctx.request_repaint();
                         });
                     }
                 });
@@ -788,10 +877,12 @@ impl App {
                     let (tx, rx) = std::sync::mpsc::channel();
                     self.mat_fetch.pending = Some(rx);
                     self.mat_fetch.busy_label = Some(format!("searching '{q}'"));
+                    let ctx = ui.ctx().clone();
                     std::thread::spawn(move || {
                         let eng = nyx_engine::Engine::new();
                         let res = eng.search_remote_materials(&q, None, None, live, key.as_deref()).map_err(|e| e.to_string());
                         let _ = tx.send(MaterialBgMsg::Searched { result: res });
+                        ctx.request_repaint();
                     });
                 }
             });
@@ -845,6 +936,7 @@ impl App {
                     let (tx, rx) = std::sync::mpsc::channel();
                     self.mat_fetch.pending = Some(rx);
                     self.mat_fetch.busy_label = Some(format!("downloading {src}"));
+                    let ctx = ui.ctx().clone();
                     std::thread::spawn(move || {
                         let mut eng = nyx_engine::Engine::new();
                         let res = eng
@@ -856,6 +948,7 @@ impl App {
                             })
                             .map_err(|e| e.to_string());
                         let _ = tx.send(MaterialBgMsg::Fetched { result: res });
+                        ctx.request_repaint();
                     });
                 }
             });
@@ -1051,7 +1144,7 @@ impl App {
             .any(|k| matches!(k.kind.as_str(), "pml" | "infinite_element"));
         let mut add_from_geom = false;
         if !kinds.is_empty() {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 egui::ComboBox::from_id_salt(format!("bc_add_{active}")).selected_text("+ add condition").show_ui(ui, |ui| {
                     for k in &kinds {
                         if ui.selectable_label(false, &k.name).clicked() {
@@ -1069,6 +1162,26 @@ impl App {
                         .clicked()
                 {
                     add_from_geom = true;
+                }
+            });
+        }
+        let incompat = incompatible_bcs(&active, &spec.study.kind, &spec.bcs);
+        if !incompat.is_empty() {
+            ui.add_space(4.0);
+            crate::kit::card(ui, theme::warm(ui.ctx()), theme::activity(ui.ctx()), 10, |ui| {
+                ui.label(RichText::new(format!("Incompatible boundary conditions for study '{}'", spec.study.kind)).strong().color(theme::activity_text(ui.ctx())));
+                for (_, msg) in &incompat {
+                    ui.weak(msg);
+                }
+                if ui.button("Remove incompatible conditions").clicked() {
+                    let bad: std::collections::BTreeSet<usize> = incompat.iter().map(|(idx, _)| *idx).collect();
+                    let mut idx = 0usize;
+                    spec.bcs.retain(|_| {
+                        let keep = !bad.contains(&idx);
+                        idx += 1;
+                        keep
+                    });
+                    self.rules_dirty = true;
                 }
             });
         }
@@ -1102,13 +1215,21 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             for s in &studies {
                 if ui.selectable_label(spec.study.kind == s.kind, &s.name).on_hover_text(&s.doc).clicked() && spec.study.kind != s.kind {
+                    self.study_params_cache.insert((active.clone(), spec.study.kind.clone()), spec.study.params.clone());
                     spec.study.kind = s.kind.clone();
-                    spec.study.params = Value::Null;
-                    forms::fill_required(&s.params, &mut spec.study.params);
+                    spec.study.params = self.study_params_cache.remove(&(active.clone(), s.kind.clone())).unwrap_or(Value::Null);
+                    forms::fill_study_defaults(&s.kind, &s.params, &mut spec.study.params);
                 }
             }
         });
         if let Some(s) = studies.iter().find(|s| s.kind == spec.study.kind) {
+            if s.kind == "driven"
+                && spec.study.params.get("f_min").is_none()
+                && spec.study.params.get("f_max").is_none()
+                && spec.study.params.get("freqs_hz").is_none()
+            {
+                forms::fill_study_defaults(&s.kind, &s.params, &mut spec.study.params);
+            }
             ui.add(egui::Label::new(RichText::new(&s.doc).weak()).wrap());
             let runs_here = match s.dims {
                 nyx_engine::facade::physics::Dims::Two => dim == 2,
@@ -1143,6 +1264,26 @@ impl App {
                 }
             }
         }
+        let incompat = incompatible_bcs(&active, &spec.study.kind, &spec.bcs);
+        if !incompat.is_empty() {
+            ui.add_space(4.0);
+            crate::kit::card(ui, theme::warm(ui.ctx()), theme::activity(ui.ctx()), 10, |ui| {
+                ui.label(RichText::new(format!("Incompatible boundary conditions for study '{}'", spec.study.kind)).strong().color(theme::activity_text(ui.ctx())));
+                for (_, msg) in &incompat {
+                    ui.weak(msg);
+                }
+                if ui.button("Remove incompatible conditions").clicked() {
+                    let bad: std::collections::BTreeSet<usize> = incompat.iter().map(|(idx, _)| *idx).collect();
+                    let mut idx = 0usize;
+                    spec.bcs.retain(|_| {
+                        let keep = !bad.contains(&idx);
+                        idx += 1;
+                        keep
+                    });
+                    self.rules_dirty = true;
+                }
+            });
+        }
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.label("element order");
@@ -1156,32 +1297,61 @@ impl App {
         ui.add_space(4.0);
         ui.separator();
         ui.label(RichText::new("Mesh convergence").strong());
-        ui.weak("Solves again on a finer mesh and compares every eigenvalue and scalar. Do this before you trust a number.");
+        let study_cat = classify_study(&active, &spec.study.kind);
+        let conv_blurb = match study_cat {
+            StudyCategory::Eigenvalue => "Solves again on a finer mesh and compares eigenmodes and scalars. Do this before you trust a number.",
+            StudyCategory::Driven => "Solves again on a finer mesh and compares port parameters, transmission and field scalars. Do this before you trust a number.",
+            StudyCategory::ScalarField => "Solves again on a finer mesh and compares global field functionals and boundary scalars. Do this before you trust a number.",
+        };
+        ui.weak(conv_blurb);
+        let v_info = self.validated_of(&active);
+        let not_affordable = v_info.state == nyx_engine::validated::Validation::NotAffordable;
+        let can_check = self.job_kind != Some(crate::app::JobKind::Open) && !not_affordable;
         let mut start = false;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("finer by");
             num_id(ui, "conv_f", &mut self.conv_factor);
             ui.label("tolerance");
             num_id(ui, "conv_tol", &mut self.conv_tol);
-            start = ui.add_enabled(self.job_kind != Some(crate::app::JobKind::Open), egui::Button::new(if self.busy.is_some() { "Queue convergence check" } else { "Check convergence" })).clicked();
+            let check_btn = ui.add_enabled(
+                can_check,
+                egui::Button::new(if self.busy.is_some() { "Queue convergence check" } else { "Check convergence" }),
+            );
+            let check_btn = if not_affordable {
+                check_btn.on_disabled_hover_text("Mesh refinement check is not affordable at the current problem size; raise limits or coarsen the mesh.")
+            } else {
+                check_btn
+            };
+            start = check_btn.clicked();
         });
+        let allow_log_spd = active == "dfs" && spec.study.kind == "electrostatic";
+        if !allow_log_spd && self.conv_extrapolate == "richardson_log_spd" {
+            self.conv_extrapolate = "none".into();
+        }
+        if study_cat != StudyCategory::Eigenvalue {
+            self.conv_match = "index".into();
+        }
         ui.horizontal_wrapped(|ui| {
             ui.label("grids");
             ui.selectable_value(&mut self.conv_grids, 2, "2");
             ui.selectable_value(&mut self.conv_grids, 3, "3 (GCI)");
-            ui.label("match");
-            egui::ComboBox::from_id_salt("conv_match")
-                .selected_text(self.conv_match.as_str())
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.conv_match, "index".into(), "index");
-                    ui.selectable_value(&mut self.conv_match, "nearest".into(), "nearest");
-                });
+            if study_cat == StudyCategory::Eigenvalue {
+                ui.label("match");
+                egui::ComboBox::from_id_salt("conv_match")
+                    .selected_text(self.conv_match.as_str())
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.conv_match, "index".into(), "index");
+                        ui.selectable_value(&mut self.conv_match, "nearest".into(), "nearest");
+                    });
+            }
             ui.label("extrapolate");
             egui::ComboBox::from_id_salt("conv_extrap")
                 .selected_text(self.conv_extrapolate.as_str())
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut self.conv_extrapolate, "none".into(), "none");
-                    ui.selectable_value(&mut self.conv_extrapolate, "richardson_log_spd".into(), "richardson_log_spd");
+                    if allow_log_spd {
+                        ui.selectable_value(&mut self.conv_extrapolate, "richardson_log_spd".into(), "richardson_log_spd");
+                    }
                     ui.selectable_value(&mut self.conv_extrapolate, "richardson_linear".into(), "richardson_linear");
                 });
         });
@@ -1248,6 +1418,42 @@ impl App {
                     ui.end_row();
                 }
             });
+        } else if let Some(check) = v_info.check {
+            ui.colored_label(
+                if check.passed { crate::theme::success(ui.ctx()) } else { crate::theme::activity_text(ui.ctx()) },
+                format!(
+                    "{} (worst relative {:.2e}; {})",
+                    if check.passed { "converged" } else { "NOT converged" },
+                    check.worst_relative,
+                    check.observable(),
+                ),
+            );
+            if let (Some(reff), Some(g21)) = (check.r_eff, check.gci_21) {
+                let obs = check.observed_order.map_or("--".into(), |p| format!("{p:.2}"));
+                let reg = check.gci_regime.as_deref().unwrap_or("--");
+                ui.weak(format!("GCI: regime={reg}, r_eff={reff:.2}, p_obs={obs}, GCI_21={g21:.2e}"));
+            }
+        } else if let crate::shell::Page::Workflow(ref wid) = self.shell.page {
+            if let Some(rec) = self.shell.open.get(wid).and_then(|w| {
+                w.runs.iter().rev().find(|r| {
+                    r.status == nyx_engine::facade::store::runs::RunStatus::Ok
+                        && r.convergence.is_some()
+                        && (r.physics.as_deref() == Some(active.as_str()) || r.physics.is_none())
+                })
+            }) {
+                if let Some(ref c) = rec.convergence {
+                    ui.colored_label(
+                        if c.passed { crate::theme::success(ui.ctx()) } else { crate::theme::activity_text(ui.ctx()) },
+                        format!(
+                            "Recorded on {}: {} (worst relative {:.2e}; {})",
+                            rec.id,
+                            if c.passed { "converged" } else { "NOT converged" },
+                            c.worst_relative,
+                            c.observable,
+                        ),
+                    );
+                }
+            }
         }
         // what the check left the result on show as (it is the engine's state, so a check of another problem does not count)
         self.validated_line(ui);
@@ -1269,6 +1475,73 @@ impl App {
 
     fn tab_results(&mut self, ui: &mut Ui) {
         let Some(mut cur) = self.current else {
+            let mut action: Option<(String, String, String, bool)> = None;
+            if let crate::shell::Page::Workflow(wid) = self.shell.page.clone() {
+                if let Some(w) = self.shell.open.get(&wid) {
+                    let run = w
+                        .focus
+                        .as_ref()
+                        .and_then(|fid| w.runs.iter().find(|r| &r.id == fid))
+                        .or_else(|| w.runs.iter().rev().find(|r| r.status == nyx_engine::facade::store::runs::RunStatus::Ok))
+                        .or_else(|| w.runs.last())
+                        .cloned();
+                    if let Some(r) = run {
+                        self.tab_heading(ui, "Results");
+                        let tag = match (&r.physics, &r.study) {
+                            (Some(p), Some(s)) => format!(" · {p} / {s}"),
+                            (Some(p), None) => format!(" · {p}"),
+                            _ => String::new(),
+                        };
+                        ui.label(RichText::new(format!("Run {}{tag}", r.id)).strong());
+                        ui.weak(format!("{} · {:.2} s · {:?}", r.t, r.sec, r.status));
+                        if !r.metrics.is_empty() {
+                            ui.add_space(6.0);
+                            egui::Grid::new("recorded_run_metrics").num_columns(2).spacing([14.0, 4.0]).show(ui, |ui| {
+                                for (k, v) in &r.metrics {
+                                    ui.label(crate::fmt::key_label(k));
+                                    ui.monospace(crate::fmt::metric_value(k, *v));
+                                    ui.end_row();
+                                }
+                            });
+                        }
+                        if let Some(ref c) = r.convergence {
+                            ui.add_space(4.0);
+                            ui.colored_label(
+                                if c.passed { crate::theme::success(ui.ctx()) } else { crate::theme::activity_text(ui.ctx()) },
+                                format!("Convergence: {} (worst relative {:.2e})", if c.passed { "Pass" } else { "Fail" }, c.worst_relative),
+                            );
+                        }
+                        let has_h5 = w.dir.as_ref().is_some_and(|d| {
+                            let exp_dir = d.root.join(&w.exp);
+                            let run_dir = d.run_dir(&w.exp, &r.id);
+                            run_dir.join("results.h5").exists()
+                                || r.artifacts.iter().any(|a| {
+                                    (a.kind == "result" || a.path.ends_with(".h5"))
+                                        && (exp_dir.join(&a.path).exists() || run_dir.join(&a.path).exists())
+                                })
+                        });
+                        ui.add_space(8.0);
+                        if has_h5 {
+                            if crate::kit::primary(ui, "Load stored fields").clicked() {
+                                action = Some((wid.clone(), w.exp.clone(), r.id.clone(), true));
+                            }
+                        } else {
+                            ui.weak("Recorded scalars only — no results.h5 saved for this run; press Compute to generate fields.");
+                        }
+                        if crate::kit::ghost(ui, "View all runs").clicked() {
+                            action = Some((wid.clone(), w.exp.clone(), r.id.clone(), false));
+                        }
+                        if let Some((wid, exp, rid, load_h5)) = action {
+                            if load_h5 {
+                                self.load_run_results(&wid, &exp, &rid);
+                            } else if let Some(w) = self.shell.open.get_mut(&wid) {
+                                w.sub = crate::shell::Sub::Runs;
+                            }
+                        }
+                        return;
+                    }
+                }
+            }
             ui.weak("No results yet. Press Compute.");
             return;
         };

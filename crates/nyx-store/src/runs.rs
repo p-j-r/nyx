@@ -170,6 +170,12 @@ pub struct RunRecord {
     /// BLAKE3 digests of resolved materials used by the project (`store_run` `1.1`)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub material_hashes: Option<BTreeMap<String, String>>,
+    /// physics code(s) solved by this run (optional: older runs load without it)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physics: Option<String>,
+    /// study kind(s) solved by this run (optional: older runs load without it)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub study: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
