@@ -624,47 +624,54 @@ impl Engine {
         let hold_item = opts.hold;
         // a point of a warm sweep (P5b): a point that waits for its predecessor does so only in the shared lane, where it holds nothing
         let warm_link = opts.warm.clone();
-        let (jobs_handle, warm_wait) = (self.jobs.clone(), shared.is_some());
+        let jobs_handle = self.jobs.clone();
         let estimate_slot: Arc<std::sync::Mutex<Option<crate::estimate::Estimate>>> = Default::default();
         let (history, probe, force, slot) =
             (self.history.clone(), self.memory_probe.clone(), opts.force, estimate_slot.clone());
         let slot_id = shared_id.clone();
         let used_shared = shared.is_some();
-        let id = self.jobs.submit(submit, {
+        let id = if let Some((q, spec, program)) = shared {
+            let mut sm = SharedSolve {
+                phase: SharedPhase::Init,
+                _cell_guard: None,
+                cached,
+                stages,
+                mesh_key,
+                gate,
+                mesher,
+                project: project.clone(),
+                sizing,
+                history,
+                chain,
+                slot,
+                warm_link,
+                jobs_handle,
+                registry,
+                solve_keys,
+                save_fields,
+                post_analyses,
+                wait_timeout,
+                q,
+                spec,
+                program,
+                owner,
+                priority,
+                label,
+                stamp_now,
+                hold_item,
+                force,
+                slot_id,
+                own_items,
+            };
+            self.jobs.submit_polled(submit, move |progress| sm.tick(progress))
+        } else {
             let project = project.clone();
-            move |progress| {
+            self.jobs.submit(submit, move |progress| {
                 // the mesh: the one the engine held when the request was made, else one an earlier request built, else built here
-                let mut model = match cached {
-                    Some(m) => m,
-                    None => {
-                        let _stage = femcore::progress::install(&progress);
-                        match stages.mesh(&mesh_key) {
-                            Some(m) => {
-                                let _s =
-                                    femcore::progress::stage("mesh: the same mesh was built by an earlier request");
-                                m
-                            }
-                            None => {
-                                // jobs that wait in the workspace queue mesh one at a time (and the one before may have built this mesh)
-                                let _gate = shared.as_ref().map(|_| gate.lock().expect("mesh gate"));
-                                match stages.mesh(&mesh_key) {
-                                    Some(m) => m,
-                                    None => {
-                                        let m = Arc::new(mesher.mesh(&project.geometry, &project.mesh, sizing.as_ref())?);
-                                        stages.put_mesh(&mesh_key, &m);
-                                        m
-                                    }
-                                }
-                            }
-                        }
-                    }
-                };
+                let mut model =
+                    resolve_solve_mesh(cached, &stages, &mesh_key, None, &mesher, &project, &sizing, &progress)?;
                 stages.put_mesh(&mesh_key, &model);
                 // what this solve is expected to cost, from the solves this machine has run; it starts only when the memory is there
-                if shared.is_some() {
-                    // the queue worker has appended rows since this engine read the file
-                    history.reload();
-                }
                 let est = history.estimate(
                     &crate::estimate::chain_key_for_project(&project, &chain),
                     model.mesh().dim() as u8,
@@ -672,21 +679,18 @@ impl Engine {
                 );
                 if let Some(est) = &est {
                     *slot.lock().expect("estimate") = Some(est.clone());
-                    // a solve handed to the queue is admitted there, when it is its turn and the memory is free then
-                    if shared.is_none() {
-                        crate::estimate::admit(est, force, &probe, &progress, wait_timeout)?;
-                    }
+                    crate::estimate::admit(est, force, &probe, &progress, wait_timeout)?;
                 }
                 // what a warm sweep hands from one point to the next: the cell is filled when this job ends, however it ends
                 let _cell_guard = warm_link.as_ref().map(|l| l.guard());
                 let resolved = match &warm_link {
-                    Some(l) => Some(l.resolve(&jobs_handle, warm_wait, &progress)?),
+                    Some(l) => Some(l.resolve(&jobs_handle, false, &progress)?),
                     None => None,
                 };
                 let mut warm_done: Option<crate::reuse::WarmDone> = None;
                 let mut own_models: BTreeMap<String, Arc<MeshedModel>> = BTreeMap::new();
-                let (results, failed, worker, fields_saved, post_out) = match (&shared, &remote) {
-                    (_, None) => {
+                let (results, failed, worker, fields_saved, post_out) = match &remote {
+                    None => {
                         let base = model.clone();
                         let run = |progress: Arc<femcore::progress::Progress>| {
                             let out = crate::solve::run_chain_models(
@@ -711,8 +715,7 @@ impl Engine {
                         };
                         model = next_model;
                         // the physics meshed on their own keep their own mesh (ADR 135); the others are stored on the project mesh
-                        own_models =
-                            models.into_iter().filter(|(code, _)| project.has_own_mesh(code)).collect();
+                        own_models = models.into_iter().filter(|(code, _)| project.has_own_mesh(code)).collect();
                         let mut pa_out = Vec::new();
                         if f.is_none() && !post_analyses.is_empty() {
                             let mut tmp = Engine::with(registry.clone(), mesher.clone());
@@ -748,7 +751,8 @@ impl Engine {
                                 &chain.iter().map(String::as_str).collect::<Vec<_>>(),
                             )
                             .unwrap_or_else(|_| chain.clone());
-                            restored.sort_by_key(|res| order.iter().position(|o| o == &res.physics).unwrap_or(usize::MAX));
+                            restored
+                                .sort_by_key(|res| order.iter().position(|o| o == &res.physics).unwrap_or(usize::MAX));
                             r = restored;
                             pa_out = pa_res?;
                         }
@@ -764,121 +768,41 @@ impl Engine {
                         }
                         (r, f, None, save_fields, pa_out)
                     }
-                    (shared, Some(spec)) => {
+                    Some(spec) => {
                         let mut spec_w = spec.clone();
                         if let Some(rs) = &resolved {
                             spec_w.warm = Some(crate::worker::WarmIo { input: rs.bytes.clone() });
                         }
-                        let done = match shared {
-                            Some((q, _, program)) => {
-                                let item = crate::shared_queue::NewItem {
-                                    owner: owner.clone(),
-                                    priority,
-                                    label: label.clone(),
-                                    stamp: stamp_now.clone(),
-                                    hold: hold_item,
-                                    force,
-                                    estimate: est.clone(),
-                                    save_fields,
-                                    post_analyses: post_analyses.clone(),
-                                    memory_wait_timeout_s: wait_timeout,
-                                };
-                                crate::shared_queue::run_shared(q, program, &item, &spec_w, &progress, &slot_id, &own_items)?
-                            }
-                            None => crate::worker::run_remote(&spec_w, &progress)?,
-                        };
+                        let done = crate::worker::run_remote(&spec_w, &progress)?;
                         if resolved.is_some() {
                             warm_done = Some(crate::reuse::WarmDone {
                                 bytes: done.warm_out.clone().map(Arc::new),
                                 calls: done.warm_calls.clone(),
                             });
                         }
-                        {
-                            // the last word of the log: what the process cost (the log shown is the worker's, mirrored, until now)
-                            let _installed = femcore::progress::install(&progress);
-                            femcore::progress::note(format!("worker process: {}", worker_words(&done.run)));
-                        }
-                        if done.fields_saved {
-                            if let Some(m) = &done.mesh {
-                                if !crate::worker::same_mesh(m, &model.solver_mesh()) {
-                                    if crate::amr::project_uses_amr(&project, &chain)
-                                        && m.dim == model.solver_mesh().dim
-                                    {
-                                        model = Arc::new(
-                                            MeshedModel::new(
-                                                m.clone(),
-                                                model.evaluated().clone(),
-                                                model.labels().clone(),
-                                                project.mesh.sweep.is_some(),
-                                            )?
-                                            .with_amr_adapted(),
-                                        );
-                                    } else {
-                                        return Err(Error::Solver(
-                                            "the worker meshed the project to something else than this process did, so its results cannot be shown on this mesh (a worker of another version of nyx?)".into(),
-                                        ));
-                                    }
-                                }
-                            }
-                        }
-                        // in the order they were solved, which the file does not keep
-                        let order: Vec<String> = crate::solve::project_solve_order(
-                            &registry,
-                            &project,
-                            &chain.iter().map(String::as_str).collect::<Vec<_>>(),
-                        )
-                        .unwrap_or_else(|_| chain.clone());
-                        let mut stored = done.results;
-                        stored.sort_by_key(|(code, _)| order.iter().position(|o| o == code).unwrap_or(usize::MAX));
-                        (
-                            stored.into_iter().map(|(_, r)| r).collect(),
-                            done.failed,
-                            Some(done.run),
-                            done.fields_saved,
-                            done.post_analyses,
-                        )
+                        let (next_model, r, f, w, fs, pa) =
+                            apply_remote_done(done, model, &registry, &project, &chain, &progress)?;
+                        model = next_model;
+                        (r, f, w, fs, pa)
                     }
                 };
-                match failed {
-                    Some(Error::Cancelled) => return Err(Error::Cancelled),
-                    Some(e) if results.is_empty() => return Err(e),
-                    _ => {}
-                }
-                let cells = model.mesh().n_cells();
-                // a solve started from another's modes is not kept as the coarse solve of a convergence check: the check solves cold
-                let warm_applied = warm_done.as_ref().is_some_and(|d| d.calls.iter().any(|c| c["warm"] == json!(true)));
-                if !warm_applied {
-                    for r in &results {
-                        if let Some(k) = solve_keys.get(&r.physics) {
-                            stages.put_solve(&solve_key(k, &chain), &Arc::new(SolveSummary::of(r, cells)));
-                        }
-                    }
-                }
-                let reuse = match (&warm_link, &resolved) {
-                    (Some(l), Some(rs)) => {
-                        let calls = warm_done.as_ref().map(|d| d.calls.clone()).unwrap_or_default();
-                        Some(crate::reuse::reuse_json(l, rs, &calls))
-                    }
-                    _ => None,
-                };
-                if let (Some(l), Some(d)) = (&warm_link, warm_done) {
-                    // only a solve that finished its whole chain hands its modes on
-                    if failed.is_none() {
-                        l.mine.set(d);
-                    }
-                }
-                Ok(JobOutput::Solved {
+                finish_solved(
                     model,
-                    models: own_models,
+                    own_models,
                     results,
                     failed,
                     worker,
-                    reuse,
                     fields_saved,
-                    post_analyses: post_out,
-                })
-            }
-        });
+                    post_out,
+                    &stages,
+                    &solve_keys,
+                    &chain,
+                    &warm_link,
+                    resolved.as_ref(),
+                    warm_done,
+                )
+            })
+        };
         match purpose {
             Purpose::Current => {
                 self.pending
@@ -1470,5 +1394,324 @@ impl Engine {
 impl Default for Engine {
     fn default() -> Self {
         Engine::new()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_solve_mesh(
+    cached: Option<Arc<MeshedModel>>,
+    stages: &Stages,
+    mesh_key: &str,
+    gate: Option<&std::sync::Mutex<()>>,
+    mesher: &Arc<dyn Mesher>,
+    project: &Project,
+    sizing: &Option<Sizing>,
+    progress: &Arc<femcore::progress::Progress>,
+) -> Result<Arc<MeshedModel>, Error> {
+    if let Some(m) = cached {
+        return Ok(m);
+    }
+    let _stage = femcore::progress::install(progress);
+    if let Some(m) = stages.mesh(mesh_key) {
+        let _s = femcore::progress::stage("mesh: the same mesh was built by an earlier request");
+        return Ok(m);
+    }
+    let _gate = gate.map(|g| g.lock().expect("mesh gate"));
+    if let Some(m) = stages.mesh(mesh_key) {
+        return Ok(m);
+    }
+    let m = Arc::new(mesher.mesh(&project.geometry, &project.mesh, sizing.as_ref())?);
+    stages.put_mesh(mesh_key, &m);
+    Ok(m)
+}
+
+#[allow(clippy::type_complexity)]
+fn apply_remote_done(
+    done: crate::worker::RemoteDone,
+    mut model: Arc<MeshedModel>,
+    registry: &Registry,
+    project: &Project,
+    chain: &[String],
+    progress: &Arc<femcore::progress::Progress>,
+) -> Result<(Arc<MeshedModel>, Vec<SolveResult>, Option<Error>, Option<crate::jobs::WorkerRun>, bool, Vec<Value>), Error>
+{
+    {
+        // the last word of the log: what the process cost (the log shown is the worker's, mirrored, until now)
+        let _installed = femcore::progress::install(progress);
+        femcore::progress::note(format!("worker process: {}", worker_words(&done.run)));
+    }
+    if done.fields_saved {
+        if let Some(m) = &done.mesh {
+            if !crate::worker::same_mesh(m, &model.solver_mesh()) {
+                if crate::amr::project_uses_amr(project, chain) && m.dim == model.solver_mesh().dim {
+                    model = Arc::new(
+                        MeshedModel::new(
+                            m.clone(),
+                            model.evaluated().clone(),
+                            model.labels().clone(),
+                            project.mesh.sweep.is_some(),
+                        )?
+                        .with_amr_adapted(),
+                    );
+                } else {
+                    return Err(Error::Solver(
+                        "the worker meshed the project to something else than this process did, so its results cannot be shown on this mesh (a worker of another version of nyx?)".into(),
+                    ));
+                }
+            }
+        }
+    }
+    // in the order they were solved, which the file does not keep
+    let order: Vec<String> =
+        crate::solve::project_solve_order(registry, project, &chain.iter().map(String::as_str).collect::<Vec<_>>())
+            .unwrap_or_else(|_| chain.to_vec());
+    let mut stored = done.results;
+    stored.sort_by_key(|(code, _)| order.iter().position(|o| o == code).unwrap_or(usize::MAX));
+    Ok((
+        model,
+        stored.into_iter().map(|(_, r)| r).collect(),
+        done.failed,
+        Some(done.run),
+        done.fields_saved,
+        done.post_analyses,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_solved(
+    model: Arc<MeshedModel>,
+    own_models: BTreeMap<String, Arc<MeshedModel>>,
+    results: Vec<SolveResult>,
+    failed: Option<Error>,
+    worker: Option<crate::jobs::WorkerRun>,
+    fields_saved: bool,
+    post_analyses: Vec<Value>,
+    stages: &Stages,
+    solve_keys: &BTreeMap<String, String>,
+    chain: &[String],
+    warm_link: &Option<crate::reuse::WarmLink>,
+    resolved: Option<&crate::reuse::Resolved>,
+    warm_done: Option<crate::reuse::WarmDone>,
+) -> Result<JobOutput, Error> {
+    match failed {
+        Some(Error::Cancelled) => return Err(Error::Cancelled),
+        Some(e) if results.is_empty() => return Err(e),
+        _ => {}
+    }
+    let cells = model.mesh().n_cells();
+    // a solve started from another's modes is not kept as the coarse solve of a convergence check: the check solves cold
+    let warm_applied = warm_done.as_ref().is_some_and(|d| d.calls.iter().any(|c| c["warm"] == json!(true)));
+    if !warm_applied {
+        for r in &results {
+            if let Some(k) = solve_keys.get(&r.physics) {
+                stages.put_solve(&solve_key(k, chain), &Arc::new(SolveSummary::of(r, cells)));
+            }
+        }
+    }
+    let reuse = match (warm_link, resolved) {
+        (Some(l), Some(rs)) => {
+            let calls = warm_done.as_ref().map(|d| d.calls.clone()).unwrap_or_default();
+            Some(crate::reuse::reuse_json(l, rs, &calls))
+        }
+        _ => None,
+    };
+    if let (Some(l), Some(d)) = (warm_link, warm_done) {
+        // only a solve that finished its whole chain hands its modes on
+        if failed.is_none() {
+            l.mine.set(d);
+        }
+    }
+    Ok(JobOutput::Solved { model, models: own_models, results, failed, worker, reuse, fields_saved, post_analyses })
+}
+
+enum SharedPhase {
+    Init,
+    WaitingWarm {
+        model: Arc<MeshedModel>,
+        est: Option<crate::estimate::Estimate>,
+        since: Instant,
+    },
+    Submit {
+        model: Arc<MeshedModel>,
+        resolved: Option<crate::reuse::Resolved>,
+        est: Option<crate::estimate::Estimate>,
+    },
+    Watching {
+        model: Arc<MeshedModel>,
+        resolved: Option<crate::reuse::Resolved>,
+        watch: crate::shared_queue::SharedWatch,
+    },
+    Done,
+}
+
+struct SharedSolve {
+    phase: SharedPhase,
+    _cell_guard: Option<crate::reuse::CellGuard>,
+    cached: Option<Arc<MeshedModel>>,
+    stages: Arc<Stages>,
+    mesh_key: String,
+    gate: Arc<std::sync::Mutex<()>>,
+    mesher: Arc<dyn Mesher>,
+    project: Project,
+    sizing: Option<Sizing>,
+    history: Arc<crate::estimate::History>,
+    chain: Vec<String>,
+    slot: Arc<std::sync::Mutex<Option<crate::estimate::Estimate>>>,
+    warm_link: Option<crate::reuse::WarmLink>,
+    jobs_handle: JobRunner,
+    registry: Registry,
+    solve_keys: BTreeMap<String, String>,
+    save_fields: bool,
+    post_analyses: Vec<Value>,
+    wait_timeout: Option<f64>,
+    q: crate::shared_queue::SharedQueue,
+    spec: crate::worker::RemoteSpec,
+    program: PathBuf,
+    owner: String,
+    priority: u8,
+    label: String,
+    stamp_now: String,
+    hold_item: bool,
+    force: bool,
+    slot_id: Arc<std::sync::Mutex<Option<String>>>,
+    own_items: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
+}
+
+impl SharedSolve {
+    fn tick(&mut self, progress: &Arc<femcore::progress::Progress>) -> crate::jobs::PollStep {
+        use crate::jobs::PollStep;
+        loop {
+            match std::mem::replace(&mut self.phase, SharedPhase::Done) {
+                SharedPhase::Init => {
+                    self._cell_guard = self.warm_link.as_ref().map(|l| l.guard());
+                    if progress.is_cancelled() {
+                        return PollStep::done(Err(Error::Cancelled));
+                    }
+                    let model = match resolve_solve_mesh(
+                        self.cached.take(),
+                        &self.stages,
+                        &self.mesh_key,
+                        Some(&self.gate),
+                        &self.mesher,
+                        &self.project,
+                        &self.sizing,
+                        progress,
+                    ) {
+                        Ok(m) => m,
+                        Err(e) => return PollStep::done(Err(e)),
+                    };
+                    self.stages.put_mesh(&self.mesh_key, &model);
+                    // the queue worker has appended rows since this engine read the file
+                    self.history.reload();
+                    let est = self.history.estimate(
+                        &crate::estimate::chain_key_for_project(&self.project, &self.chain),
+                        model.mesh().dim() as u8,
+                        model.mesh().n_cells() as u64,
+                    );
+                    if let Some(est) = &est {
+                        *self.slot.lock().expect("estimate") = Some(est.clone());
+                    }
+                    self.phase = SharedPhase::WaitingWarm { model, est, since: Instant::now() };
+                }
+                SharedPhase::WaitingWarm { model, est, since } => {
+                    let resolved = match &self.warm_link {
+                        Some(l) => match l.try_resolve(&self.jobs_handle, true, progress) {
+                            Ok(Some(r)) => Some(r),
+                            Ok(None) => {
+                                progress.mirror(
+                                    "waiting for the previous point of the sweep (its modes are this point's start)",
+                                    since.elapsed().as_secs_f64(),
+                                    None,
+                                    None,
+                                );
+                                self.phase = SharedPhase::WaitingWarm { model, est, since };
+                                return PollStep::Pending;
+                            }
+                            Err(e) => return PollStep::done(Err(e)),
+                        },
+                        None => None,
+                    };
+                    self.phase = SharedPhase::Submit { model, resolved, est };
+                }
+                SharedPhase::Submit { model, resolved, est } => {
+                    if progress.is_cancelled() {
+                        return PollStep::done(Err(Error::Cancelled));
+                    }
+                    let mut spec_w = self.spec.clone();
+                    if let Some(rs) = &resolved {
+                        spec_w.warm = Some(crate::worker::WarmIo { input: rs.bytes.clone() });
+                    }
+                    let item = crate::shared_queue::NewItem {
+                        owner: self.owner.clone(),
+                        priority: self.priority,
+                        label: self.label.clone(),
+                        stamp: self.stamp_now.clone(),
+                        hold: self.hold_item,
+                        force: self.force,
+                        estimate: est,
+                        save_fields: self.save_fields,
+                        post_analyses: self.post_analyses.clone(),
+                        memory_wait_timeout_s: self.wait_timeout,
+                    };
+                    let watch = match crate::shared_queue::SharedWatch::start(
+                        self.q.clone(),
+                        self.program.clone(),
+                        &item,
+                        &spec_w,
+                        progress,
+                        &self.slot_id,
+                        self.own_items.clone(),
+                    ) {
+                        Ok(w) => w,
+                        Err(e) => return PollStep::done(Err(e)),
+                    };
+                    self.phase = SharedPhase::Watching { model, resolved, watch };
+                }
+                SharedPhase::Watching { model, resolved, mut watch } => match watch.step(progress) {
+                    None => {
+                        self.phase = SharedPhase::Watching { model, resolved, watch };
+                        return PollStep::Pending;
+                    }
+                    Some(Err(e)) => return PollStep::done(Err(e)),
+                    Some(Ok(done)) => {
+                        let warm_done = resolved.as_ref().map(|_| crate::reuse::WarmDone {
+                            bytes: done.warm_out.clone().map(Arc::new),
+                            calls: done.warm_calls.clone(),
+                        });
+                        let (next_model, results, failed, worker, fields_saved, post_out) = match apply_remote_done(
+                            done,
+                            model,
+                            &self.registry,
+                            &self.project,
+                            &self.chain,
+                            progress,
+                        ) {
+                            Ok(v) => v,
+                            Err(e) => return PollStep::done(Err(e)),
+                        };
+                        return PollStep::done(finish_solved(
+                            next_model,
+                            BTreeMap::new(),
+                            results,
+                            failed,
+                            worker,
+                            fields_saved,
+                            post_out,
+                            &self.stages,
+                            &self.solve_keys,
+                            &self.chain,
+                            &self.warm_link,
+                            resolved.as_ref(),
+                            warm_done,
+                        ));
+                    }
+                },
+                SharedPhase::Done => {
+                    return PollStep::done(Err(Error::Solver(
+                        "shared solve state machine ticked after completion".into(),
+                    )));
+                }
+            }
+        }
     }
 }

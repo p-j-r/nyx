@@ -104,6 +104,56 @@ impl WarmLink {
         WarmLink { source: input.map_or(WarmSource::Cold, WarmSource::Bytes), mine, index: 0 }
     }
 
+    /// Non-blocking single step of `resolve`: returns `Ok(Some(resolved))` when ready or cold, `Ok(None)` when waiting for the predecessor.
+    pub(crate) fn try_resolve(
+        &self,
+        jobs: &JobRunner,
+        wait: bool,
+        progress: &Arc<femcore::progress::Progress>,
+    ) -> Result<Option<Resolved>, Error> {
+        match &self.source {
+            WarmSource::Cold => {
+                Ok(Some(Resolved { bytes: None, from: None, why_cold: Some("the first point of the sweep") }))
+            }
+            WarmSource::Bytes(b) => Ok(Some(Resolved { bytes: Some(b.clone()), from: None, why_cold: None })),
+            WarmSource::Cell { cell, job, index } => {
+                if let Some(d) = cell.get() {
+                    return Ok(Some(match d.bytes {
+                        Some(b) => Resolved { bytes: Some(b), from: Some(*index), why_cold: None },
+                        None => Resolved {
+                            bytes: None,
+                            from: Some(*index),
+                            why_cold: Some("the previous point left no modes (it failed or was cancelled)"),
+                        },
+                    }));
+                }
+                let open = jobs.info(*job).is_some_and(|i| i.state.is_open());
+                if !open {
+                    // the job ended after setting the cell, or never ran: look once more, then give up
+                    return Ok(Some(match cell.get().and_then(|d| d.bytes) {
+                        Some(b) => Resolved { bytes: Some(b), from: Some(*index), why_cold: None },
+                        None => Resolved {
+                            bytes: None,
+                            from: Some(*index),
+                            why_cold: Some("the previous point did not run"),
+                        },
+                    }));
+                }
+                if !wait {
+                    return Ok(Some(Resolved {
+                        bytes: None,
+                        from: Some(*index),
+                        why_cold: Some("the previous point had not finished when this one started"),
+                    }));
+                }
+                if progress.is_cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                Ok(None)
+            }
+        }
+    }
+
     /// Finds what to start from. With `wait` a point whose predecessor is still running waits for it (and stops at once on its own cancel);
     /// without, or when the predecessor can no longer finish, it is cold.
     pub fn resolve(
@@ -112,55 +162,18 @@ impl WarmLink {
         wait: bool,
         progress: &Arc<femcore::progress::Progress>,
     ) -> Result<Resolved, Error> {
-        match &self.source {
-            WarmSource::Cold => {
-                Ok(Resolved { bytes: None, from: None, why_cold: Some("the first point of the sweep") })
+        let _installed = femcore::progress::install(progress);
+        let mut _stage = None;
+        loop {
+            if let Some(r) = self.try_resolve(jobs, wait, progress)? {
+                return Ok(r);
             }
-            WarmSource::Bytes(b) => Ok(Resolved { bytes: Some(b.clone()), from: None, why_cold: None }),
-            WarmSource::Cell { cell, job, index } => {
-                let _installed = femcore::progress::install(progress);
-                let mut _stage = None;
-                loop {
-                    if let Some(d) = cell.get() {
-                        return Ok(match d.bytes {
-                            Some(b) => Resolved { bytes: Some(b), from: Some(*index), why_cold: None },
-                            None => Resolved {
-                                bytes: None,
-                                from: Some(*index),
-                                why_cold: Some("the previous point left no modes (it failed or was cancelled)"),
-                            },
-                        });
-                    }
-                    let open = jobs.info(*job).is_some_and(|i| i.state.is_open());
-                    if !open {
-                        // the job ended after setting the cell, or never ran: look once more, then give up
-                        return Ok(match cell.get().and_then(|d| d.bytes) {
-                            Some(b) => Resolved { bytes: Some(b), from: Some(*index), why_cold: None },
-                            None => Resolved {
-                                bytes: None,
-                                from: Some(*index),
-                                why_cold: Some("the previous point did not run"),
-                            },
-                        });
-                    }
-                    if !wait {
-                        return Ok(Resolved {
-                            bytes: None,
-                            from: Some(*index),
-                            why_cold: Some("the previous point had not finished when this one started"),
-                        });
-                    }
-                    if progress.is_cancelled() {
-                        return Err(Error::Cancelled);
-                    }
-                    if _stage.is_none() {
-                        _stage = Some(femcore::progress::stage(
-                            "waiting for the previous point of the sweep (its modes are this point's start)",
-                        ));
-                    }
-                    std::thread::sleep(Duration::from_millis(50));
-                }
+            if _stage.is_none() {
+                _stage = Some(femcore::progress::stage(
+                    "waiting for the previous point of the sweep (its modes are this point's start)",
+                ));
             }
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
 }
