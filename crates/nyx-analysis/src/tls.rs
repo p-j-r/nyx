@@ -17,6 +17,7 @@
 //!   optional substrate-trenching (`trench_depth_m >= 0`) corner contributions.
 
 use crate::epr::EPS0;
+use crate::samples::{curved_tri_area_at, curved_tri_nodes, tet_curved_ct};
 use crate::Analysis;
 use femcore::fem::{facet_rule, geometry, quad_rule, shape};
 use femcore::linalg::scalar::{Scalar, C64};
@@ -423,12 +424,19 @@ fn prepare_tls_2d(
 
     let mut u_elec_j = 0.0;
     for (ci, &eps_ci) in cell_eps.iter().enumerate().take(nc) {
+        let p6_opt = curved_tri_nodes(disc, ci);
         let mut cell_e2 = 0.0;
         for (q, sh) in shapes.iter().enumerate() {
             let e = ef.eval_with_shapes(ci, sh);
-            cell_e2 += quad.w[q] * norm_sq3(&e);
+            let area = if let Some(p6) = &p6_opt {
+                let l = &quad.lam[q];
+                curved_tri_area_at(p6, &[l[0], l[1], l[2]])
+            } else {
+                geo.vol[ci]
+            };
+            cell_e2 += quad.w[q] * area * norm_sq3(&e);
         }
-        u_elec_j += c_e * EPS0 * eps_ci * geo.vol[ci] * cell_e2;
+        u_elec_j += c_e * EPS0 * eps_ci * cell_e2;
     }
     if u_elec_j <= 0.0 {
         return Err(Error::invalid("electric field has zero stored energy"));
@@ -931,6 +939,7 @@ pub(crate) fn detect_sheet_perimeter_3d(disc: &Discretisation, meta: &TlsMeta, c
 
     let mut sa_tris: Vec<[u32; 3]> = Vec::new();
     let mut has_vertical_sa_trench = false;
+    let mut vertical_sa_trench_edges: BTreeSet<(u32, u32)> = BTreeSet::new();
 
     // Compute substrate slab bounding box (`eps > 1.5`) so outer finite-die chip sidewalls and backside
     // facets are cleanly distinguished from circuit-plane SA facets and local shallow interior SA trenches (FR-25):
@@ -988,6 +997,9 @@ pub(crate) fn detect_sheet_perimeter_3d(disc: &Discretisation, meta: &TlsMeta, c
                 let dz_facet = z_max_tri - z_min_tri;
                 if !has_sub_cells || (dz_facet < 0.25 * sub_z_span && z_min_tri > sub_lo[2] + 0.5 * sub_z_span) {
                     has_vertical_sa_trench = true;
+                    for (a, b) in [(key[0], key[1]), (key[1], key[2]), (key[0], key[2])] {
+                        vertical_sa_trench_edges.insert((a.min(b), a.max(b)));
+                    }
                 } else {
                     continue;
                 }
@@ -1016,7 +1028,11 @@ pub(crate) fn detect_sheet_perimeter_3d(disc: &Discretisation, meta: &TlsMeta, c
     let mut total_perim_len = 0.0;
     for (&(a, b), &cnt) in &sheet_edge_count {
         let e = (a, b);
-        if cnt == 1 && !ext_edges.contains(&e) && !cavity_cond_edges.contains(&e) {
+        if cnt == 1
+            && !ext_edges.contains(&e)
+            && !cavity_cond_edges.contains(&e)
+            && !vertical_sa_trench_edges.contains(&e)
+        {
             let pa = pt3(disc, a);
             let pb = pt3(disc, b);
             let ab = sub3(pb, pa);
@@ -1341,12 +1357,19 @@ fn integrate_tls_3d(
     let mut u_elec_j = 0.0;
     let mut cell_energy = vec![0.0; nc];
     for ci in 0..nc {
-        let mut e2_sum = 0.0;
+        let ct_opt = tet_curved_ct(disc, ci);
+        let mut e2_vol = 0.0;
         for (q, sh) in shapes3.iter().enumerate() {
             let e = ef.eval_with_shapes(ci, sh);
-            e2_sum += quad3.w[q] * norm_sq3(&e);
+            let vol = if let Some(ct) = &ct_opt {
+                let p = &quad3.lam[q];
+                ct.jacobian(&[p[0], p[1], p[2], p[3]]).1.abs() / 6.0
+            } else {
+                geo.vol[ci]
+            };
+            e2_vol += quad3.w[q] * vol * norm_sq3(&e);
         }
-        let ue = c_e * EPS0 * cell_eps[ci] * geo.vol[ci] * e2_sum;
+        let ue = c_e * EPS0 * cell_eps[ci] * e2_vol;
         cell_energy[ci] = ue;
         u_elec_j += ue;
     }
@@ -1506,16 +1529,24 @@ fn integrate_tls_3d(
                 if d_max <= r0_val {
                     u_tube_val += cell_energy[ci];
                 } else {
-                    let scale = c_e * EPS0 * cell_eps[ci] * geo.vol[ci];
+                    let ct_opt = tet_curved_ct(disc, ci);
+                    let base_scale = c_e * EPS0 * cell_eps[ci];
                     for (q, &(l4, w_ref)) in sub_tet.iter().enumerate() {
-                        let x = [
-                            l4[0] * pts[0][0] + l4[1] * pts[1][0] + l4[2] * pts[2][0] + l4[3] * pts[3][0],
-                            l4[0] * pts[0][1] + l4[1] * pts[1][1] + l4[2] * pts[2][1] + l4[3] * pts[3][1],
-                            l4[0] * pts[0][2] + l4[1] * pts[1][2] + l4[2] * pts[2][2] + l4[3] * pts[3][2],
-                        ];
+                        let (x, vol) = if let Some(ct) = &ct_opt {
+                            (ct.position(&l4), ct.jacobian(&l4).1.abs() / 6.0)
+                        } else {
+                            (
+                                [
+                                    l4[0] * pts[0][0] + l4[1] * pts[1][0] + l4[2] * pts[2][0] + l4[3] * pts[3][0],
+                                    l4[0] * pts[0][1] + l4[1] * pts[1][1] + l4[2] * pts[2][1] + l4[3] * pts[3][1],
+                                    l4[0] * pts[0][2] + l4[1] * pts[1][2] + l4[2] * pts[2][2] + l4[3] * pts[3][2],
+                                ],
+                                geo.vol[ci],
+                            )
+                        };
                         if perim.bvh.min_dist_sq(x) <= r0_sq {
                             let e = ef.eval_with_shapes(ci, &sub_tet_shapes[q]);
-                            u_tube_val += scale * w_ref * norm_sq3(&e);
+                            u_tube_val += base_scale * vol * w_ref * norm_sq3(&e);
                         }
                     }
                 }
@@ -2197,5 +2228,40 @@ mod tests {
         assert_eq!(j2["i_edge"], json!(0.0));
         assert!(j2["h_edge_mean_m"].as_f64().unwrap() > 0.0);
         assert!(j2["convergence_check"]["h_edge_mean_m"].as_f64().unwrap() > 0.0);
+    }
+
+    #[test]
+    fn fr25_per_edge_filtering_retains_unresolved_thin_edges_alongside_cavity() {
+        // Hybrid chip: one 3D cavity conductor tri (`lab = 20`) whose shared edge is resolved,
+        // paired with a zero-thickness sheet tri (`lab = 10`) on an interior interface whose other
+        // perimeter edges remain unresolved. Per-edge filtering must suppress only the resolved edge
+        // while keeping the unresolved sheet perimeter active (`!has_resolved_3d_step`).
+        let pts = vec![
+            -2.0, -2.0, -2.0, 2.0, -2.0, -2.0, 0.0, 2.0, -2.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0,
+            0.0,
+        ];
+        // Two tets on z=0 plane sharing [4,5,6] (one above, one below) so [4,5,6] is an interior tri.
+        let sm = femcore::mesh::SimplexMesh::new(
+            3,
+            pts,
+            vec![4, 5, 6, 3, 4, 5, 6, 0, 0, 1, 2, 4, 1, 2, 3, 5],
+            vec![2, 1, 1, 2],
+            vec![4, 5, 6, 3, 4, 5],
+            vec![10, 20],
+        );
+        let mesh = Mesh::from_solver_mesh(&sm).unwrap();
+        let disc = mesh.discretise().unwrap();
+        let meta = TlsMeta {
+            domain_eps_r: [(1, 11.45), (2, 1.0)].into_iter().collect(),
+            sheet_labels: vec![10],
+            conductor_labels: vec![10, 20],
+            ..Default::default()
+        };
+        let cell_eps = vec![1.0, 11.45, 11.45, 1.0];
+        let perim = detect_sheet_perimeter_3d(&disc, &meta, &cell_eps);
+        // Edge (4, 5) is shared with cavity_cond tri [3, 4, 5] (`lab = 20`) -> excluded per-edge;
+        // Edges (5, 6) and (4, 6) stay in `perim.bvh`!
+        assert!(!perim.has_resolved_3d_step);
+        assert_eq!(perim.bvh.len(), 2, "expected only the 2 unresolved edges to remain in perimeter BVH");
     }
 }

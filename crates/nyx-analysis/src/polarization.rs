@@ -107,7 +107,7 @@ impl Stokes {
         (s[0] * s[0] + s[1] * s[1] + s[2] * s[2]).sqrt().min(1.0)
     }
 
-    /// Orientation of the major axis in degrees, in (-90, 90], measured from x towards y.
+    /// Orientation of the major axis in degrees, in (-90, 90], measured from the lateral axis towards the normal axis.
     pub fn psi_deg(&self) -> f64 {
         0.5 * self.s2.atan2(self.s1).to_degrees()
     }
@@ -146,9 +146,9 @@ pub struct Sample {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PolClass {
-    /// linear, along x
+    /// linear, along the lateral axis
     QuasiTe,
-    /// linear, along y
+    /// linear, along the normal axis
     QuasiTm,
     /// linear, along +45 degrees
     LinearPlus45,
@@ -176,6 +176,15 @@ impl PolClass {
             PolClass::Circular { ccw: true } => "circular CCW",
             PolClass::Circular { ccw: false } => "circular CW",
             PolClass::Hybrid => "hybrid",
+        }
+    }
+
+    /// Formats the polarization class naming `lat` for `QuasiTe` and `nor` for `QuasiTm`.
+    pub fn label_in(&self, lat: char, nor: char) -> String {
+        match self {
+            PolClass::QuasiTe => format!("quasi-TE ({lat})"),
+            PolClass::QuasiTm => format!("quasi-TM ({nor})"),
+            _ => self.label().to_string(),
         }
     }
 }
@@ -209,15 +218,20 @@ pub struct ModeReport {
     pub psi_deg: f64,
     /// `integral |E_lat|^2 / integral (|E_lat|^2 + |E_nor|^2)`; equals `(1 + s1) / 2` of the integrated vector
     pub te_fraction: f64,
-    /// share of the field along the propagation axis (y in the wafer frame): `integral |E_prop|^2 / integral |E|^2`
+    /// share of the field along the propagation axis: `integral |E_prop|^2 / integral |E|^2`
     pub long_fraction: f64,
     pub class: PolClass,
 }
 
 impl ModeReport {
     pub fn summary_line(&self) -> String {
+        self.summary_line_in(['x', 'z', 'y'])
+    }
+
+    /// Formats a one-line summary using `(lat, nor, prop)` axis labels from `FieldFrame`.
+    pub fn summary_line_in(&self, axes: [char; 3]) -> String {
         format!(
-            "s = ({:+.3}, {:+.3}, {:+.3})  P = {:.3}  chi = {:+.1} deg  psi = {:+.1} deg  TE = {:.3}  Ey = {:.3}  {}",
+            "s = ({:+.3}, {:+.3}, {:+.3})  P = {:.3}  chi = {:+.1} deg  psi = {:+.1} deg  TE = {:.3}  E{} = {:.3}  {}",
             self.sphere[0],
             self.sphere[1],
             self.sphere[2],
@@ -225,8 +239,9 @@ impl ModeReport {
             self.chi_deg,
             self.psi_deg,
             self.te_fraction,
+            axes[2],
             self.long_fraction,
-            self.class.label()
+            self.class.label_in(axes[0], axes[1])
         )
     }
 }

@@ -221,10 +221,12 @@ pub fn read(path: &Path) -> (Vec<RunRecord>, usize) {
 
 pub fn parse(text: &str) -> (Vec<RunRecord>, usize) {
     let mut runs: Vec<RunRecord> = vec![];
+    let mut by_id: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut bad = 0;
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
         if let Ok(p) = serde_json::from_str::<PatchLine>(line) {
-            if let Some(r) = runs.iter_mut().find(|r| r.id == p.id) {
+            if let Some(&idx) = by_id.get(&p.id) {
+                let r = &mut runs[idx];
                 if let Some(s) = p.patch.star {
                     r.star = s;
                 }
@@ -239,6 +241,8 @@ pub fn parse(text: &str) -> (Vec<RunRecord>, usize) {
                 }
             }
         } else if let Ok(r) = serde_json::from_str::<RunRecord>(line) {
+            let idx = runs.len();
+            by_id.entry(r.id.clone()).or_insert(idx);
             runs.push(r);
         } else {
             bad += 1;
@@ -589,5 +593,30 @@ mod tests {
         let (parsed, bad) = parse(&line);
         assert_eq!(bad, 0);
         assert_eq!(parsed[0], rec);
+    }
+
+    #[test]
+    fn parse_indexed_patches_handle_many_runs_preserving_last_patch() {
+        let mut buf = String::new();
+        for i in 0..200 {
+            let r = run(&format!("r{i:04}"), (i as f64) * 1e-9, 1.0 + i as f64);
+            buf.push_str(&serde_json::to_string(&r).unwrap());
+            buf.push('\n');
+        }
+        for i in [0, 77, 199] {
+            let patch = PatchLine {
+                id: format!("r{i:04}"),
+                patch: RunPatch { star: Some(true), note: Some(format!("note-{i}")), ..Default::default() },
+            };
+            buf.push_str(&serde_json::to_string(&patch).unwrap());
+            buf.push('\n');
+        }
+        let (runs, bad) = parse(&buf);
+        assert_eq!(bad, 0);
+        assert_eq!(runs.len(), 200);
+        assert!(runs[0].star && runs[0].note == "note-0");
+        assert!(runs[77].star && runs[77].note == "note-77");
+        assert!(runs[199].star && runs[199].note == "note-199");
+        assert!(!runs[10].star);
     }
 }

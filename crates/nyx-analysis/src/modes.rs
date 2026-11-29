@@ -65,6 +65,8 @@ pub struct AnalysisOptions {
     /// about 1e-4 (a square core in uniform oxide), so the default is larger than the eigensolver tolerance
     pub degeneracy_tol: f64,
     pub resolve_axis: ResolveAxis,
+    /// physical `(lateral, normal, propagation)` axis names from `FieldFrame` (`['x', 'z', 'y']` by default)
+    pub frame_axes: [char; 3],
 }
 
 impl Default for AnalysisOptions {
@@ -74,6 +76,7 @@ impl Default for AnalysisOptions {
             value_label: "neff".into(),
             degeneracy_tol: 5e-4,
             resolve_axis: ResolveAxis::S1,
+            frame_axes: ['x', 'z', 'y'],
         }
     }
 }
@@ -114,6 +117,7 @@ pub struct GroupReport {
 #[derive(Clone, Debug)]
 pub struct ModeAnalysis {
     pub value_label: String,
+    pub frame_axes: [char; 3],
     pub rows: Vec<ModeRow>,
     pub groups: Vec<GroupReport>,
 }
@@ -262,13 +266,15 @@ pub fn analyze_modes(modes: &[ModeInput], opts: &AnalysisOptions) -> ModeAnalysi
         };
         groups.push(GroupReport { members, invariant, overlap, resolved, note });
     }
-    ModeAnalysis { value_label: opts.value_label.clone(), rows, groups }
+    ModeAnalysis { value_label: opts.value_label.clone(), frame_axes: opts.frame_axes, rows, groups }
 }
 
 impl ModeAnalysis {
     /// Plain-text table, one line per mode, then one block per degenerate group.
     #[allow(clippy::write_literal)] // the header cells are literals next to the label of the first column
     pub fn table(&self) -> String {
+        let [lat, nor, prop] = self.frame_axes;
+        let long_col = format!("E{prop}");
         let mut s = String::new();
         let _ = writeln!(
             s,
@@ -278,7 +284,7 @@ impl ModeAnalysis {
             self.value_label,
             format!("Im {}", self.value_label),
             "TE",
-            "Ey",
+            long_col,
             "P",
             "s1",
             "s2",
@@ -304,7 +310,7 @@ impl ModeAnalysis {
                         m.sphere[1],
                         m.sphere[2],
                         g,
-                        m.class.label()
+                        m.class.label_in(lat, nor)
                     );
                 }
                 None => {
@@ -323,7 +329,7 @@ impl ModeAnalysis {
             let names: Vec<String> = g.members.iter().map(|&i| format!("{}", i + 1)).collect();
             let _ = writeln!(s, "\nG{}: modes {} are degenerate; their individual polarization depends on the solver's choice of mixture.", gi + 1, names.join(", "));
             if let Some(m) = &g.invariant {
-                let _ = writeln!(s, "  group (independent of the mixture): {}", m.summary_line());
+                let _ = writeln!(s, "  group (independent of the mixture): {}", m.summary_line_in(self.frame_axes));
             }
             if g.overlap > 0.05 {
                 let _ = writeln!(
@@ -333,14 +339,18 @@ impl ModeAnalysis {
                 );
             }
             if let Some(r) = &g.resolved {
-                let axis = match r.axis {
-                    ResolveAxis::S1 => "x/y",
+                let axis_label;
+                let axis: &str = match r.axis {
+                    ResolveAxis::S1 => {
+                        axis_label = format!("{lat}/{nor}");
+                        &axis_label
+                    }
                     ResolveAxis::S2 => "+-45 deg",
                     ResolveAxis::S3 => "circular",
                 };
                 for (k, rep) in r.reports.iter().enumerate() {
                     if let Some(m) = rep {
-                        let _ = writeln!(s, "  resolved ({axis}) {}: {}", k + 1, m.summary_line());
+                        let _ = writeln!(s, "  resolved ({axis}) {}: {}", k + 1, m.summary_line_in(self.frame_axes));
                     }
                 }
             }
@@ -354,12 +364,13 @@ impl ModeAnalysis {
     /// One line per mode that has an intensity, in the form the mode studies used to put in their result scalars `polarization N`
     /// (class, TE share, longitudinal share, degree of polarization, the point on the sphere). Returned as `(mode number, text)`.
     pub fn summary_lines(&self) -> Vec<(usize, String)> {
+        let [lat, nor, prop] = self.frame_axes;
         let mut out = vec![];
         for (i, r) in self.rows.iter().enumerate() {
             if let Some(m) = &r.report {
                 let text = format!(
-                    "{}  TE {:.3}  Ey {:.3}  P {:.3}  s = ({:+.3}, {:+.3}, {:+.3})",
-                    m.class.label(),
+                    "{}  TE {:.3}  E{prop} {:.3}  P {:.3}  s = ({:+.3}, {:+.3}, {:+.3})",
+                    m.class.label_in(lat, nor),
                     m.te_fraction,
                     m.long_fraction,
                     m.dop,
@@ -397,7 +408,7 @@ impl ModeAnalysis {
                         m.psi_deg,
                         m.te_fraction,
                         m.long_fraction,
-                        m.class.label(),
+                        m.class.label_in(self.frame_axes[0], self.frame_axes[1]),
                         g
                     );
                 }
@@ -617,5 +628,18 @@ mod tests {
         let svg = an.sphere_svg(300.0);
         assert!(svg.starts_with("<svg") && svg.ends_with("</svg>") && !svg.contains("NaN"));
         assert_eq!(svg.matches("font-weight=\"700\"").count(), 2);
+    }
+
+    #[test]
+    fn rotated_field_frame_updates_te_tm_and_longitudinal_axis_labels() {
+        let (a, b) = te_tm();
+        let opts = AnalysisOptions { frame_axes: ['x', 'y', 'z'], ..Default::default() };
+        let an = analyze_modes(&[input("TE", 2.4, a), input("TM", 1.9, b)], &opts);
+        let tbl = an.table();
+        assert!(tbl.contains("Ez"), "table missing Ez header: {tbl}");
+        assert!(tbl.contains("quasi-TE (x)") && tbl.contains("quasi-TM (y)"), "table: {tbl}");
+        let lines = an.summary_lines();
+        assert!(lines[0].1.contains("quasi-TE (x)") && lines[0].1.contains("Ez"));
+        assert!(lines[1].1.contains("quasi-TM (y)"));
     }
 }

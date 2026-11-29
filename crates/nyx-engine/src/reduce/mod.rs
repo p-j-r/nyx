@@ -1,0 +1,1743 @@
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-nyx-Commercial
+// Copyright (C) 2026 p-j-r
+//! Whole-array operations on results (productivity plan N1, ADR 90): `field`, `field_op`, `integrate`, `extremum`, `probe`, `line_cut`,
+//! `overlap` and `confinement` as engine commands. A script, the MCP server and the window's Results tab call these same commands.
+//!
+//! **Handles are values.** A handle is a small JSON tree, not an id the engine keeps: a leaf `{"field": "Ex", "physics": "ems", "solution": 0}`
+//! (what `field` returns), a number, or `{"op": "mul", "args": [a, b]}` with the operations `add sub mul div neg abs abs2 re im conj sqrt pow`
+//! (`pow` takes `"n"`, a whole number 1 to 16). A bare string stands for a leaf of the request's `physics` and `solution`. The tree is parsed
+//! into `femcore::fieldexpr::Tree` and evaluated there, so a formula of N2 and a handle are one request with one evaluator. Because nothing is
+//! kept, a handle cannot go stale in the engine; it is resolved against the stored results each time it is used, and the answer says whether
+//! the result it read is `stale`.
+//!
+//! **What a leaf reads.** The un-averaged per-cell fields of a solution (`cell_fields`: `Ex`, `uz`, ..., complex when the solve is) when one has
+//! the name; else a node-averaged field by its flat name (`T`, `V`, `|E|`; real, one value per dof). Both are Lagrange P1 or P2 interpolants
+//! on the cells of the mesh the result was solved on (the result keeps that mesh, so a result is read on its own cells whatever the project's
+//! mesh is now).
+//!
+//! **Fields of results on different meshes (ADR 135).** The first leaf of a request fixes the primary mesh. A leaf whose result was solved
+//! on another mesh (a physics meshed on its own, `Project::mesh_by_physics`) is not refused: `femcore::transfer` samples it directly at the
+//! degree-4 quadrature points of every primary cell (for `integrate`, `overlap` and `confinement`, exact for any polynomial of the source
+//! order even when the primary mesh has a lower element order or coarser cells) and at the local nodes of every primary cell (for `extremum`,
+//! `probe`, `line_cut` and boundary integrals), each point read only in source cells of the same canonical region as its primary cell so a
+//! field that jumps at an interface is never smeared. A primary point whose region the other mesh does not have (an active-domain subset)
+//! reads 0. The answer carries `cross_mesh_transfer: true` and `cross_mesh` with the snapped and missing quadrature-point counts.
+//!
+//! **Quadrature (the rule S5 must reproduce bit for bit).** Integrals use the degree-4 symmetric rule of `femcore::fem::quad_rule` (6 points
+//! on a triangle, 14 on a tetrahedron), exact for the product of two P2 fields, so `|E|^2` of a P2 field is exact up to rounding; an
+//! integrand of higher degree (a product of three fields, `sqrt`, a quotient) carries the quadrature error. At each point every leaf is the
+//! interpolant `sum_a N_a(q) v_a` (a in local node order, starting from 0.0) and the tree is evaluated on those values. A cell adds
+//! `vol * sum_q (w_q * f_q)`; cells are summed in blocks of `BLOCK` consecutive cell numbers in cell order and the blocks in block order, so the
+//! sum has the same bits for any thread count. With `revolution` the integrand at each point is multiplied by `2 pi r` (r is mesh axis 0; the
+//! mesh must be 2D); the default is the plane measure, and an answer says which was used.
+//!
+//! **Boundary integrals (N2b).** `integrate` with `boundary` sums over the faces of a named boundary instead of the cells: the facet rule of
+//! `fem::facet_rule` (3-point Gauss on an edge, the degree-4 triangle rule on a face) at points mapped into the barycentric coordinates of the
+//! cell each face is read in, `measure * sum_q (w_q f_q)` per face, in blocks of `BLOCK` faces in face order. A face next to two cells (an
+//! interface) is read in the cell of the region `side`; the normal `nx ny nz` points out of that cell. See ADR 90, N2b.
+//!
+//! **Maxima** are taken over the values at the nodes of the cells (the vertices, and the edge midpoints of a P2 mesh), not over the interpolant:
+//! the true maximum of a P2 field between nodes can be larger. A node shared by cells has one value per cell (the fields are not averaged);
+//! all of them count. **Points** (`probe`, `line_cut`) are in mesh axes (a 2D mesh: x then z of the wafer; 3D: x, y, z); a point outside the
+//! mesh gives `inside: false` and a null value, not an error; a point on the face between cells is read in the cell with the lowest number.
+
+use crate::engine::Engine;
+use femcore::fem::shape;
+use femcore::fieldexpr::{Fun, Op, Tree, MAX_POWER};
+use femcore::formula::{self, Names};
+use femcore::linalg::csr::C;
+use femcore::mesh::SimplexMesh;
+use nyx_physics::{Error, LabelResolver, SolveResult};
+use serde_json::{json, Value};
+use std::sync::Arc;
+
+use crate::meshing::MeshedModel;
+
+type R = Result<Value, Error>;
+
+/// Consecutive cells summed together before the blocks are added in order.
+pub const BLOCK: usize = 2048;
+/// Barycentric slack for "the point is inside the cell".
+const INSIDE: f64 = 1e-10;
+const MAX_DEPTH: usize = 64;
+const MAX_POINTS: usize = 200_000;
+
+/// What a leaf reads (N2): a field, a coordinate, a material value or the indicator of a region. All of them live on the mesh of one result.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum What {
+    Field,
+    /// a wafer coordinate, 0 x, 1 y, 2 z; `name` is its letter
+    Coord(usize),
+    /// the value of a property of the material of each cell, under the descriptor name in `name`, at the wavelength given (m), else the study's
+    Material(Option<f64>),
+    /// 1 in the cells of the region `name`, else 0
+    Region,
+    /// a component of the unit normal of a boundary facet (wafer axis 0 x, 1 y, 2 z); only in an `integrate` over a `boundary`
+    Normal(usize),
+}
+
+/// One leaf of an expression: a named field of one solution of one physics (or, with `what`, a coordinate, a material value, a region).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Spec {
+    pub physics: String,
+    pub solution: usize,
+    pub name: String,
+    pub what: What,
+}
+
+/// Where the arguments say a bare name comes from.
+#[derive(Clone)]
+pub(crate) struct Defaults {
+    physics: Option<String>,
+    solution: usize,
+    /// `wavelength` of the request: where the materials are read for a dispersive model (m); None is the wavelength of the study
+    wavelength: Option<f64>,
+    /// the request integrates over a `boundary`, so `nx ny nz` mean something
+    boundary: bool,
+    /// the request evaluates over a batch of `solutions`, so bare field handles follow `solution`
+    batch_solutions: bool,
+}
+
+enum Kind {
+    /// index into `Solution::cell_fields`
+    Cell(usize),
+    /// the node-averaged values of the field, one per dof
+    Dof(Vec<f64>),
+    /// a wafer coordinate (0 x, 1 y, 2 z), interpolated from the coordinates of the nodes
+    Coord(usize),
+    /// one value per cell, the same at every point of the cell (a material value, a region indicator): not interpolated
+    Const(Vec<f64>),
+    /// a component of the normal of the facet being integrated (set per facet by the boundary integral, 0 elsewhere)
+    Normal(usize),
+    /// a field solved on another mesh, sampled directly at the degree-4 quadrature points (`quad_re[c * nq + q]`) and at the local nodes
+    /// (`node_re[c * nloc + a]`) of every cell of the primary mesh (ADR 135); `*_im` empty for a real field
+    Transferred { quad_re: Vec<f64>, quad_im: Vec<f64>, node_re: Vec<f64>, node_im: Vec<f64>, order: usize },
+}
+
+struct Leaf {
+    res: Arc<SolveResult>,
+    sol: usize,
+    kind: Kind,
+    complex: bool,
+    unit: String,
+}
+
+/// How the side of an interior boundary or sheet is chosen in `integrate`.
+enum SideSpec {
+    /// Domain label(s) of the region on one side of the interface/sheet.
+    Domains(Vec<i32>),
+    /// Signed wafer axis `(axis: 0=x, 1=y, 2=z, positive: true for +axis side, false for -axis side)`
+    /// for a sheet embedded inside a single homogeneous region (`rb == ra`).
+    Axis(usize, bool),
+}
+
+/// A face of a boundary: its vertices (the first `dim` used) and the cells next to it as (cell, local number of its vertex opposite the face).
+struct Face {
+    v: [u32; 3],
+    cells: Vec<(usize, usize)>,
+}
+
+/// The leaves of one request resolved against the stored results, and the mesh they live on.
+pub(crate) struct Prep {
+    leaves: Vec<Leaf>,
+    model: Arc<MeshedModel>,
+    mesh: Arc<SimplexMesh>,
+    order: usize,
+    nloc: usize,
+    physics: Vec<String>,
+    /// some leaf was solved on another mesh and was transferred onto this one (ADR 135), with the nodes snapped to their region and the
+    /// nodes whose region the other mesh does not have (read as 0)
+    cross_mesh: Option<(usize, usize)>,
+}
+
+fn invalid<T>(text: impl Into<String>) -> Result<T, Error> {
+    Err(Error::invalid(text))
+}
+
+fn slot(specs: &mut Vec<Spec>, s: Spec) -> usize {
+    match specs.iter().position(|x| *x == s) {
+        Some(i) => i,
+        None => {
+            specs.push(s);
+            specs.len() - 1
+        }
+    }
+}
+
+fn same_mesh(a: &SimplexMesh, b: &SimplexMesh) -> bool {
+    femcore::transfer::same_simplex_mesh(a, b)
+}
+
+/// A leaf computed on the mesh of its own result moved onto the primary mesh of the request (ADR 135): a field is sampled directly at the
+/// degree-4 quadrature points and at the local nodes of every primary cell, a per-cell value at the centre of every primary cell, each
+/// point read only in the source cells of the same canonical region as its primary cell (`femcore::transfer`). Coordinates and normals are
+/// the same on any mesh and stay as they are.
+#[allow(clippy::too_many_arguments)]
+fn transfer_leaf(
+    kind: Kind,
+    sol: &nyx_physics::Solution,
+    src_model: &MeshedModel,
+    src_mesh: &SimplexMesh,
+    src_order: usize,
+    base_model: &MeshedModel,
+    base_mesh: &SimplexMesh,
+    base_order: usize,
+    stats: &mut (usize, usize),
+) -> Result<Kind, Error> {
+    use femcore::transfer::{canonical_name, SourceField, SourceMesh, TransferIndex, TransferOptions};
+    let err = |e: femcore::transfer::TransferError| Error::invalid(e.to_string());
+    if matches!(kind, Kind::Coord(_) | Kind::Normal(_) | Kind::Transferred { .. }) {
+        return Ok(kind);
+    }
+    let src_names = src_model.domain_name_map();
+    let base_names = base_model.domain_name_map();
+    let index =
+        TransferIndex::new(SourceMesh::Simplex(src_mesh), &src_names, TransferOptions::default()).map_err(err)?;
+    let mut both = |field: SourceField| -> Result<(Vec<f64>, Vec<f64>), Error> {
+        let q = index.sample_quadrature(&field, base_mesh, &base_names, 4).map_err(err)?;
+        let n = index.sample_cell_nodes(&field, base_mesh, &base_names, base_order).map_err(err)?;
+        stats.0 += q.snapped;
+        stats.1 += q.missing;
+        Ok((q.values, n.values))
+    };
+    match kind {
+        Kind::Cell(i) => {
+            let f = sol.cell_fields.get(i).ok_or_else(|| Error::invalid("a cell field of the result is missing"))?;
+            let (quad_re, node_re) = both(SourceField::Cell { values: &f.re, order: src_order })?;
+            let (quad_im, node_im) = if f.im.is_empty() {
+                (vec![], vec![])
+            } else {
+                both(SourceField::Cell { values: &f.im, order: src_order })?
+            };
+            Ok(Kind::Transferred { quad_re, quad_im, node_re, node_im, order: src_order })
+        }
+        Kind::Dof(vals) => {
+            let (quad_re, node_re) = both(SourceField::Nodal { values: &vals, ncomp: 1, order: src_order })?;
+            Ok(Kind::Transferred { quad_re, quad_im: vec![], node_re, node_im: vec![], order: src_order })
+        }
+        Kind::Const(v) => {
+            let d = base_mesh.dim;
+            let mut points = Vec::with_capacity(base_mesh.n_cells() * d);
+            let names: Vec<String> = base_mesh.cell_labels.iter().map(|&l| canonical_name(&base_names, l)).collect();
+            for c in 0..base_mesh.n_cells() {
+                let vs = base_mesh.cell(c);
+                for k in 0..d {
+                    points.push(vs.iter().map(|&x| base_mesh.point(x as usize)[k]).sum::<f64>() / vs.len() as f64);
+                }
+            }
+            let domains: Vec<Option<&str>> = names.iter().map(|n| Some(n.as_str())).collect();
+            let s = index.eval_at_points(&SourceField::PerCell { values: &v }, &points, &domains).map_err(err)?;
+            stats.0 += s.snapped;
+            stats.1 += s.missing;
+            Ok(Kind::Const(s.values))
+        }
+        other => Ok(other),
+    }
+}
+
+#[inline]
+fn cell_vol(mesh: &SimplexMesh, c: usize) -> f64 {
+    let v = mesh.cell(c);
+    let x0 = mesh.point(v[0] as usize);
+    if mesh.dim == 2 {
+        let x1 = mesh.point(v[1] as usize);
+        let x2 = mesh.point(v[2] as usize);
+        let det = (x1[0] - x0[0]) * (x2[1] - x0[1]) - (x1[1] - x0[1]) * (x2[0] - x0[0]);
+        det.abs() / 2.0
+    } else {
+        let x1 = mesh.point(v[1] as usize);
+        let x2 = mesh.point(v[2] as usize);
+        let x3 = mesh.point(v[3] as usize);
+        let m0 = [x1[0] - x0[0], x1[1] - x0[1], x1[2] - x0[2]];
+        let m1 = [x2[0] - x0[0], x2[1] - x0[1], x2[2] - x0[2]];
+        let m2 = [x3[0] - x0[0], x3[1] - x0[1], x3[2] - x0[2]];
+        let c00 = m1[1] * m2[2] - m1[2] * m2[1];
+        let c01 = m1[2] * m2[0] - m1[0] * m2[2];
+        let c02 = m1[0] * m2[1] - m1[1] * m2[0];
+        let det = m0[0] * c00 + m0[1] * c01 + m0[2] * c02;
+        det.abs() / 6.0
+    }
+}
+
+fn interp(n: &[f64], loc: &[C]) -> C {
+    let (mut re, mut im) = (0.0, 0.0);
+    for a in 0..n.len() {
+        re += n[a] * loc[a].re;
+        im += n[a] * loc[a].im;
+    }
+    C::new(re, im)
+}
+
+mod dag;
+mod eval;
+mod extremum;
+mod locator;
+mod namer;
+
+use dag::Region;
+use extremum::{attach_quadrature_warnings, quadrature_warnings};
+use locator::{locate, number_array, pair, Locator};
+use namer::{tensor_component, BatchExpr, Namer, AXES};
+impl Engine {
+    fn defaults(&self, args: &Value) -> Result<Defaults, Error> {
+        let physics = match args.get("physics") {
+            None | Some(Value::Null) => {
+                (self.results.len() == 1).then(|| self.results.keys().next().cloned()).flatten()
+            }
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(o) => return invalid(format!("`physics` must be text, not {o}")),
+        };
+        let solution = match args.get("solution") {
+            None | Some(Value::Null) => 0,
+            Some(v) => v.as_u64().ok_or_else(|| Error::invalid("`solution` must be a whole number"))? as usize,
+        };
+        let wavelength = match args.get("wavelength") {
+            None | Some(Value::Null) => None,
+            Some(v) => match v.as_f64() {
+                Some(w) if w > 0.0 && w.is_finite() => Some(w),
+                _ => return invalid("`wavelength` must be a positive number of metres"),
+            },
+        };
+        let boundary = args.get("boundary").is_some_and(|v| !v.is_null());
+        Ok(Defaults { physics, solution, wavelength, boundary, batch_solutions: false })
+    }
+
+    /// Resolves `solutions` (`"all"` or `[0, 1, ...]`) or falls back to `vec![d.solution]`.
+    /// Refuses if both `solution` and `solutions` are explicitly passed, or if `solutions` is empty / out-of-range.
+    fn parse_solutions(&self, args: &Value, d: &Defaults) -> Result<(Vec<usize>, bool), Error> {
+        let Some(sols_val) = args.get("solutions").filter(|v| !v.is_null()) else {
+            return Ok((vec![d.solution], false));
+        };
+        if args.get("solution").is_some_and(|v| !v.is_null()) {
+            return invalid("give `solution` or `solutions`, not both");
+        }
+        let physics = d.physics.as_deref().ok_or_else(|| {
+            Error::invalid(format!(
+                "give `physics` with `solutions` (the results are: {})",
+                self.results.keys().cloned().collect::<Vec<_>>().join(", ")
+            ))
+        })?;
+        let stored = self.results.get(physics).ok_or_else(|| {
+            Error::invalid(format!(
+                "there is no result for '{physics}' yet; solve first{}",
+                if self.results.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (the results are: {})", self.results.keys().cloned().collect::<Vec<_>>().join(", "))
+                }
+            ))
+        })?;
+        let n_sol = stored.result.solutions.len();
+        match sols_val {
+            Value::String(s) if s == "all" => {
+                if n_sol == 0 {
+                    return invalid(format!("the result of '{physics}' has no solutions"));
+                }
+                Ok(((0..n_sol).collect(), true))
+            }
+            Value::Array(arr) => {
+                if arr.is_empty() {
+                    return invalid("`solutions` cannot be empty");
+                }
+                let mut out = Vec::with_capacity(arr.len());
+                for v in arr {
+                    let idx = v.as_u64().ok_or_else(|| {
+                        Error::invalid("`solutions` must be \"all\" or a list of whole solution numbers")
+                    })? as usize;
+                    if idx >= n_sol {
+                        return invalid(format!("the result of '{physics}' has {n_sol} solutions; there is no {idx}"));
+                    }
+                    out.push(idx);
+                }
+                Ok((out, true))
+            }
+            _ => invalid("`solutions` must be \"all\" or a list of whole solution numbers"),
+        }
+    }
+
+    fn parse_expr(&self, v: &Value, d: &Defaults, specs: &mut Vec<Spec>, depth: usize) -> Result<Tree, Error> {
+        if depth > MAX_DEPTH {
+            return invalid("the expression is nested too deeply");
+        }
+        let leaf = |name: &str, physics: Option<&str>, solution: usize, specs: &mut Vec<Spec>| -> Result<Tree, Error> {
+            let physics = physics.ok_or_else(|| {
+                Error::invalid(format!(
+                    "the field '{name}' needs a physics: give `physics` (the results are: {})",
+                    self.results.keys().cloned().collect::<Vec<_>>().join(", ")
+                ))
+            })?;
+            Ok(Tree::Leaf(slot(
+                specs,
+                Spec { physics: physics.to_string(), solution, name: name.to_string(), what: What::Field },
+            )))
+        };
+        match v {
+            Value::Number(n) => Ok(Tree::num(n.as_f64().ok_or_else(|| Error::invalid("a number is out of range"))?)),
+            Value::String(s) => self.parse_text(s, d, specs),
+            Value::Object(m) => {
+                if let Some(f) = m.get("field") {
+                    let name = f.as_str().ok_or_else(|| Error::invalid("`field` must be the name of a field"))?;
+                    let physics = match m.get("physics") {
+                        Some(Value::String(p)) => Some(p.as_str()),
+                        _ => d.physics.as_deref(),
+                    };
+                    let solution = if d.batch_solutions {
+                        d.solution
+                    } else {
+                        match m.get("solution") {
+                            Some(s) => {
+                                s.as_u64().ok_or_else(|| Error::invalid("`solution` must be a whole number"))? as usize
+                            }
+                            None => d.solution,
+                        }
+                    };
+                    return leaf(name, physics, solution, specs);
+                }
+                if let Some(n) = m.get("num").or_else(|| m.get("const")) {
+                    return match n {
+                        Value::Number(x) => Ok(Tree::num(x.as_f64().unwrap_or(f64::NAN))),
+                        Value::Array(a) if a.len() == 2 => match (a[0].as_f64(), a[1].as_f64()) {
+                            (Some(re), Some(im)) => Ok(Tree::Num(C::new(re, im))),
+                            _ => invalid("`num` pairs are [re, im] numbers"),
+                        },
+                        _ => invalid("`num` is a number or a pair [re, im]"),
+                    };
+                }
+                if let Some(c) = m.get("coord") {
+                    let axis = match c {
+                        Value::String(s) => ["x", "y", "z"]
+                            .iter()
+                            .position(|a| a == s)
+                            .ok_or_else(|| Error::invalid("`coord` must be \"x\", \"y\" or \"z\""))?,
+                        Value::Number(n) => n
+                            .as_u64()
+                            .filter(|&a| a < 3)
+                            .ok_or_else(|| Error::invalid("`coord` axis must be 0, 1 or 2"))?
+                            as usize,
+                        _ => return invalid("`coord` must be \"x\", \"y\" or \"z\""),
+                    };
+                    let physics = match m.get("physics").and_then(Value::as_str) {
+                        Some(p) => p,
+                        None => d.physics.as_deref().ok_or_else(|| Error::invalid("give `physics`"))?,
+                    };
+                    return Ok(Tree::Leaf(slot(
+                        specs,
+                        Spec {
+                            physics: physics.to_string(),
+                            solution: 0,
+                            name: AXES[axis].to_string(),
+                            what: What::Coord(axis),
+                        },
+                    )));
+                }
+                if let Some(n) = m.get("normal") {
+                    if !d.boundary {
+                        return invalid(
+                            "`nx`, `ny` and `nz` are the normal of a boundary: they exist in `integrate` with `boundary`",
+                        );
+                    }
+                    let axis = match n {
+                        Value::String(s) => ["nx", "ny", "nz"]
+                            .iter()
+                            .position(|a| a == s)
+                            .or_else(|| ["x", "y", "z"].iter().position(|a| a == s))
+                            .ok_or_else(|| Error::invalid("`normal` must be \"nx\", \"ny\" or \"nz\""))?,
+                        Value::Number(n) => n
+                            .as_u64()
+                            .filter(|&a| a < 3)
+                            .ok_or_else(|| Error::invalid("`normal` axis must be 0, 1 or 2"))?
+                            as usize,
+                        _ => return invalid("`normal` must be \"nx\", \"ny\" or \"nz\""),
+                    };
+                    let physics = match m.get("physics").and_then(Value::as_str) {
+                        Some(p) => p,
+                        None => d.physics.as_deref().ok_or_else(|| Error::invalid("give `physics`"))?,
+                    };
+                    return Ok(Tree::Leaf(slot(
+                        specs,
+                        Spec {
+                            physics: physics.to_string(),
+                            solution: 0,
+                            name: format!("n{}", AXES[axis]),
+                            what: What::Normal(axis),
+                        },
+                    )));
+                }
+                if let Some(mat) = m.get("material").and_then(Value::as_str) {
+                    let mut namer = Namer { engine: self, d, specs, missing: None, unknown: false };
+                    return namer.material(mat).map_err(|e| namer.missing.take().unwrap_or_else(|| Error::invalid(e)));
+                }
+                if let Some(reg) = m.get("region").and_then(Value::as_str) {
+                    let mut namer = Namer { engine: self, d, specs, missing: None, unknown: false };
+                    return namer.region(reg).map_err(|e| namer.missing.take().unwrap_or_else(|| Error::invalid(e)));
+                }
+                let op = m
+                    .get("op")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| Error::invalid("an expression object has `field`, `num` or `op`"))?;
+                let args: &[Value] = m
+                    .get("args")
+                    .and_then(Value::as_array)
+                    .map(Vec::as_slice)
+                    .ok_or_else(|| Error::invalid(format!("the operation '{op}' needs `args`, a list")))?;
+                let mut sub = Vec::with_capacity(args.len());
+                for a in args {
+                    sub.push(self.parse_expr(a, d, specs, depth + 1)?);
+                }
+                let one = |sub: Vec<Tree>| -> Result<Tree, Error> {
+                    if sub.len() != 1 {
+                        return invalid(format!("'{op}' takes one argument, not {}", sub.len()));
+                    }
+                    Ok(sub.into_iter().next().expect("one argument"))
+                };
+                let two = |sub: Vec<Tree>| -> Result<(Tree, Tree), Error> {
+                    if sub.len() != 2 {
+                        return invalid(format!("'{op}' takes two arguments, not {}", sub.len()));
+                    }
+                    let mut it = sub.into_iter();
+                    Ok((it.next().expect("two arguments"), it.next().expect("two arguments")))
+                };
+                let fold = |op_: Op, sub: Vec<Tree>| -> Result<Tree, Error> {
+                    if sub.len() < 2 {
+                        return invalid(format!("'{op}' takes at least two arguments"));
+                    }
+                    let mut it = sub.into_iter();
+                    let first = it.next().expect("an argument");
+                    Ok(it.fold(first, |acc, t| Tree::Bin(op_, Box::new(acc), Box::new(t))))
+                };
+                match op {
+                    "add" => fold(Op::Add, sub),
+                    "mul" => fold(Op::Mul, sub),
+                    "sub" | "div" => {
+                        let (a, b) = two(sub)?;
+                        Ok(Tree::Bin(if op == "sub" { Op::Sub } else { Op::Div }, Box::new(a), Box::new(b)))
+                    }
+                    "neg" => Ok(Tree::Neg(Box::new(one(sub)?))),
+                    "abs" | "abs2" | "re" | "im" | "conj" | "sqrt" => {
+                        let f = match op {
+                            "abs" => Fun::Abs,
+                            "abs2" => Fun::Abs2,
+                            "re" => Fun::Re,
+                            "im" => Fun::Im,
+                            "conj" => Fun::Conj,
+                            _ => Fun::Sqrt,
+                        };
+                        Ok(Tree::Call(f, Box::new(one(sub)?)))
+                    }
+                    "pow" => {
+                        let n = m
+                            .get("n")
+                            .and_then(Value::as_u64)
+                            .filter(|n| (1..=MAX_POWER as u64).contains(n))
+                            .ok_or_else(|| {
+                                Error::invalid(format!("`pow` needs `n`, a whole number from 1 to {MAX_POWER}"))
+                            })?;
+                        Ok(Tree::Pow(Box::new(one(sub)?), n as u32))
+                    }
+                    other => invalid(format!(
+                        "no operation '{other}' (they are: add, sub, mul, div, neg, abs, abs2, re, im, conj, sqrt, pow)"
+                    )),
+                }
+            }
+            other => invalid(format!("an expression is a field name, a number or an object, not {other}")),
+        }
+    }
+
+    /// A string in an expression: the exact name of a field (`Ex`, `|E|`, `Re Ex`: what a bare string always meant), else a formula
+    /// (`femcore::formula`, N2). A string that is not a formula either and reads like a name is reported as a missing field.
+    fn parse_text(&self, text: &str, d: &Defaults, specs: &mut Vec<Spec>) -> Result<Tree, Error> {
+        let plain = |s: &str| {
+            !s.chars().any(|c| "+-*/^()<>=!,[]\"'`.:".contains(c)) && !s.contains(" and ") && !s.contains(" or ")
+        };
+        if let Some(p) = d.physics.as_deref() {
+            let named = self
+                .results
+                .get(p)
+                .and_then(|st| st.result.solutions.get(d.solution))
+                .is_some_and(|sol| Self::field_names(sol).iter().any(|n| n == text));
+            if named {
+                return Ok(Tree::Leaf(slot(
+                    specs,
+                    Spec { physics: p.to_string(), solution: d.solution, name: text.to_string(), what: What::Field },
+                )));
+            }
+        }
+        let mut namer = Namer { engine: self, d, specs, missing: None, unknown: false };
+        match formula::parse(text, &mut namer) {
+            Ok(t) => Ok(t),
+            Err(e) => {
+                if let Some(m) = namer.missing.take() {
+                    return Err(m);
+                }
+                if namer.unknown && plain(text.trim()) {
+                    // a name that is no field and no formula: say which fields there are, as a missing field always did
+                    let physics = d.physics.as_deref().ok_or_else(|| {
+                        Error::invalid(format!(
+                            "the field '{text}' needs a physics: give `physics` (the results are: {})",
+                            self.results.keys().cloned().collect::<Vec<_>>().join(", ")
+                        ))
+                    })?;
+                    namer.specs.push(Spec {
+                        physics: physics.to_string(),
+                        solution: d.solution,
+                        name: text.to_string(),
+                        what: What::Field,
+                    });
+                    return Ok(Tree::Leaf(namer.specs.len() - 1));
+                }
+                Err(Error::invalid(format!("the formula '{text}' does not read: {e}")))
+            }
+        }
+    }
+
+    /// The value of a material property in each cell of the mesh a result was solved on: the problem's materials as the solver saw them
+    /// (library or inline numbers, the optical model at the wavelength of the study), under the descriptor name (`eps_r`, `rho`, ...).
+    /// A property that is a tensor in some material of the mesh is refused rather than read as its scalar default.
+    fn material_values(
+        &self,
+        s: &Spec,
+        wavelength: Option<f64>,
+        model: &Arc<MeshedModel>,
+        mesh: &SimplexMesh,
+    ) -> Result<(Vec<f64>, String), Error> {
+        let p = crate::physics_for(&self.registry, &s.physics)?;
+        let spec = self.project.spec(&s.physics).ok_or_else(|| {
+            Error::invalid(format!("the project has no problem for '{}', so its materials are not known", s.physics))
+        })?;
+        let props = p.properties();
+        let component = tensor_component(&s.name);
+        let base = component.map_or(s.name.as_str(), |(b, _, _)| b);
+        let desc = props.iter().find(|d| d.name == base).ok_or_else(|| {
+            Error::invalid(format!(
+                "'{}' has no material property '{}' (it has: {})",
+                s.physics,
+                s.name,
+                props.iter().map(|d| d.name.clone()).collect::<Vec<_>>().join(", ")
+            ))
+        })?;
+        let mut ctx = nyx_physics::Ctx::new(model.as_ref());
+        ctx.library = Some(self.library()?);
+        ctx.wavelength = wavelength.or_else(|| crate::materials::study_wavelength(p, spec));
+        let m = nyx_physics::decode::materials_by_label(spec, &ctx, &props)?;
+        let kind = match base {
+            "eps_r" => Some(femcore::props::TensorKind::Permittivity),
+            "k" => Some(femcore::props::TensorKind::Conductivity),
+            "alpha" => Some(femcore::props::TensorKind::Expansion),
+            _ => None,
+        };
+        if let (Some((_, i, j)), Some(kind)) = (component, kind) {
+            // the tensor the solver used, in wafer axes (x, y, z) with the crystal orientation applied; an isotropic material is `v I`
+            let t = m.cell_tensor(mesh, kind, desc.default).map_err(Error::invalid)?;
+            return Ok((t.iter().map(|c| c[i][j]).collect(), desc.unit.clone()));
+        }
+        let tensor = |a: &femcore::material::Anisotropy| match s.name.as_str() {
+            "eps_r" => a.permittivity.is_some(),
+            "k" => a.conductivity.is_some(),
+            "alpha" => a.expansion.is_some(),
+            _ => false,
+        };
+        if mesh.domain_labels().iter().any(|l| m.aniso.get(l).is_some_and(tensor)) {
+            return invalid(format!(
+                "'{n}' is a tensor in a material of this mesh (an anisotropic or rotated crystal): read its entries {n}_xx, {n}_yy, {n}_zz, {n}_xy, {n}_xz, {n}_yz (wafer axes)",
+                n = s.name
+            ));
+        }
+        let v = m.cell_values(mesh, &s.name, desc.default).map_err(Error::invalid)?;
+        Ok((v, desc.unit.clone()))
+    }
+
+    /// The names a solution offers: its cell fields and its flat fields.
+    fn field_names(sol: &nyx_physics::Solution) -> Vec<String> {
+        let mut v: Vec<String> = sol.cell_fields.iter().map(|f| f.name.clone()).collect();
+        for (n, _, _) in sol.flat_fields() {
+            if !v.contains(&n) {
+                v.push(n);
+            }
+        }
+        v
+    }
+
+    /// Resolves the leaves against the stored results.
+    pub(crate) fn prepare(&self, specs: &[Spec]) -> Result<Prep, Error> {
+        let mut base: Option<(Arc<MeshedModel>, Arc<SimplexMesh>, usize)> = None;
+        let mut leaves = Vec::with_capacity(specs.len());
+        let mut physics: Vec<String> = vec![];
+        let mut cross = false;
+        let mut stats = (0usize, 0usize);
+        for s in specs {
+            let stored = self.results.get(&s.physics).ok_or_else(|| {
+                Error::invalid(format!(
+                    "there is no result for '{}' yet; solve first{}",
+                    s.physics,
+                    if self.results.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" (the results are: {})", self.results.keys().cloned().collect::<Vec<_>>().join(", "))
+                    }
+                ))
+            })?;
+            if !physics.contains(&s.physics) {
+                physics.push(s.physics.clone());
+            }
+            let res = &stored.result;
+            let sol = res.solutions.get(s.solution).ok_or_else(|| {
+                Error::invalid(format!(
+                    "the result of '{}' has {} solutions; there is no {}",
+                    s.physics,
+                    res.solutions.len(),
+                    s.solution
+                ))
+            })?;
+            let mesh = stored.model.solver_mesh();
+            let order = res.field_sample_order();
+            let nloc = mesh.nloc(order);
+            // the first leaf fixes the primary mesh; a leaf of a result solved on another mesh is transferred onto it (ADR 135)
+            let foreign = match &base {
+                Some((m, b, _)) => !Arc::ptr_eq(m, &stored.model) && !same_mesh(b, &mesh),
+                None => false,
+            };
+            let (kind, complex, unit) = match &s.what {
+                What::Coord(a) => (Kind::Coord(*a), false, "m".to_string()),
+                What::Normal(a) => (Kind::Normal(*a), false, String::new()),
+                What::Region => {
+                    // a region indicator is read on the primary mesh directly
+                    let (rmodel, rmesh) = match (&base, foreign) {
+                        (Some((m, b, _)), true) => (m.clone(), b.clone()),
+                        _ => (stored.model.clone(), mesh.clone()),
+                    };
+                    let labels = rmodel.domains(&s.name)?;
+                    let v: Vec<f64> =
+                        rmesh.cell_labels.iter().map(|l| if labels.contains(l) { 1.0 } else { 0.0 }).collect();
+                    if !v.contains(&1.0) {
+                        return invalid(format!("the region '{}' has no cells", s.name));
+                    }
+                    (Kind::Const(v), false, String::new())
+                }
+                What::Material(wavelength) => {
+                    let (v, unit) = self.material_values(s, *wavelength, &stored.model, &mesh)?;
+                    (Kind::Const(v), false, unit)
+                }
+                What::Field => {
+                    if let Some(i) = sol.cell_fields.iter().position(|f| f.name == s.name) {
+                        let f = &sol.cell_fields[i];
+                        if f.nloc != nloc
+                            || f.re.len() != mesh.n_cells() * nloc
+                            || (!f.im.is_empty() && f.im.len() != f.re.len())
+                        {
+                            return invalid(format!(
+                                "the field '{}' of '{}' does not fit its mesh ({} values for {} cells of {} nodes)",
+                                s.name,
+                                s.physics,
+                                f.re.len(),
+                                mesh.n_cells(),
+                                nloc
+                            ));
+                        }
+                        (Kind::Cell(i), !f.im.is_empty(), f.unit.clone())
+                    } else if let Some((_, unit, vals)) = sol.flat_fields().into_iter().find(|(n, _, _)| *n == s.name) {
+                        if vals.len() != mesh.n_dofs(order) {
+                            return invalid(format!(
+                                "the field '{}' of '{}' has {} values for {} dofs",
+                                s.name,
+                                s.physics,
+                                vals.len(),
+                                mesh.n_dofs(order)
+                            ));
+                        }
+                        (Kind::Dof(vals), false, unit)
+                    } else {
+                        return invalid(format!(
+                            "'{}' has no field '{}' in solution {} (the fields are: {})",
+                            s.physics,
+                            s.name,
+                            s.solution,
+                            Self::field_names(sol).join(", ")
+                        ));
+                    }
+                }
+            };
+            match &base {
+                None => base = Some((stored.model.clone(), mesh, order)),
+                Some((m, b, o)) => {
+                    if foreign {
+                        let kind = if matches!(s.what, What::Region) {
+                            kind
+                        } else {
+                            transfer_leaf(kind, sol, &stored.model, &mesh, order, m, b, *o, &mut stats)?
+                        };
+                        cross = true;
+                        leaves.push(Leaf { res: res.clone(), sol: s.solution, kind, complex, unit });
+                        continue;
+                    }
+                    if *o != order {
+                        return invalid(format!(
+                            "'{}' is solved at order {order} and an earlier field at order {o}; an expression reads fields of one order",
+                            s.physics
+                        ));
+                    }
+                }
+            }
+            leaves.push(Leaf { res: res.clone(), sol: s.solution, kind, complex, unit });
+        }
+        let (model, mesh, order) = base.ok_or_else(|| Error::invalid("the expression reads no field"))?;
+        let nloc = mesh.nloc(order);
+        Ok(Prep { leaves, model, mesh, order, nloc, physics, cross_mesh: cross.then_some(stats) })
+    }
+
+    /// Parses expressions that share one leaf table (each a handle, a name or a number), resolved against the stored results.
+    pub(crate) fn expressions(&self, args: &Value, exprs: &[&Value]) -> Result<(Vec<Tree>, Prep), Error> {
+        let d = self.defaults(args)?;
+        self.expressions_for_solutions(&d, &[d.solution], false, exprs)
+    }
+
+    /// Parses `exprs` across `solutions` (`sol_idx` outer, `expr_idx` inner) against one deduplicated `Prep`.
+    pub(crate) fn expressions_for_solutions(
+        &self,
+        d: &Defaults,
+        solutions: &[usize],
+        batch_solutions: bool,
+        exprs: &[&Value],
+    ) -> Result<(Vec<Tree>, Prep), Error> {
+        fn can_remap(v: &Value, batch_solutions: bool) -> bool {
+            match v {
+                Value::Number(_) => true,
+                Value::String(s) => !s.contains(':'),
+                Value::Object(m) => {
+                    if m.contains_key("field") {
+                        return batch_solutions || !m.contains_key("solution");
+                    }
+                    if let Some(args) = m.get("args").and_then(Value::as_array) {
+                        return args.iter().all(|a| can_remap(a, batch_solutions));
+                    }
+                    true
+                }
+                _ => false,
+            }
+        }
+        fn remap_tree(t: &Tree, sol: usize, specs: &mut Vec<Spec>) -> Tree {
+            match t {
+                Tree::Num(z) => Tree::Num(*z),
+                Tree::Leaf(i) => {
+                    let mut s = specs[*i].clone();
+                    if matches!(s.what, What::Field) {
+                        s.solution = sol;
+                    }
+                    Tree::Leaf(slot(specs, s))
+                }
+                Tree::Neg(a) => Tree::Neg(Box::new(remap_tree(a, sol, specs))),
+                Tree::Bin(op, a, b) => {
+                    Tree::Bin(*op, Box::new(remap_tree(a, sol, specs)), Box::new(remap_tree(b, sol, specs)))
+                }
+                Tree::Call(f, a) => Tree::Call(*f, Box::new(remap_tree(a, sol, specs))),
+                Tree::Call2(f, a, b) => {
+                    Tree::Call2(*f, Box::new(remap_tree(a, sol, specs)), Box::new(remap_tree(b, sol, specs)))
+                }
+                Tree::Pow(a, n) => Tree::Pow(Box::new(remap_tree(a, sol, specs)), *n),
+                Tree::Cmp(c, a, b) => {
+                    Tree::Cmp(*c, Box::new(remap_tree(a, sol, specs)), Box::new(remap_tree(b, sol, specs)))
+                }
+                Tree::Where(c, a, b) => Tree::Where(
+                    Box::new(remap_tree(c, sol, specs)),
+                    Box::new(remap_tree(a, sol, specs)),
+                    Box::new(remap_tree(b, sol, specs)),
+                ),
+            }
+        }
+
+        let mut specs = vec![];
+        let mut trees = Vec::with_capacity(solutions.len() * exprs.len());
+        let remappable = solutions.len() > 1 && exprs.iter().all(|e| can_remap(e, batch_solutions));
+        if remappable {
+            let sol0 = solutions[0];
+            let mut d_sol = d.clone();
+            d_sol.solution = sol0;
+            d_sol.batch_solutions = batch_solutions;
+            for e in exprs {
+                trees.push(self.parse_expr(e, &d_sol, &mut specs, 0)?);
+            }
+            let n_exprs = exprs.len();
+            for &sol in &solutions[1..] {
+                for e_idx in 0..n_exprs {
+                    let remapped = remap_tree(&trees[e_idx], sol, &mut specs);
+                    trees.push(remapped);
+                }
+            }
+        } else {
+            for &sol in solutions {
+                let mut d_sol = d.clone();
+                d_sol.solution = sol;
+                d_sol.batch_solutions = batch_solutions;
+                for e in exprs {
+                    trees.push(self.parse_expr(e, &d_sol, &mut specs, 0)?);
+                }
+            }
+        }
+        // an expression of numbers only (`1` for an area) still needs a mesh to integrate over: the one of the default result
+        if specs.is_empty() {
+            if let Some(p) = &d.physics {
+                let sol = solutions.first().copied().unwrap_or(d.solution);
+                specs.push(Spec { physics: p.clone(), solution: sol, name: "x".into(), what: What::Coord(0) });
+            }
+        }
+        let prep = self.prepare(&specs)?;
+        let flags = prep.complex_flags();
+        let check_count = if remappable { exprs.len() } else { trees.len() };
+        let n_exprs = exprs.len();
+        for (idx, t) in trees.iter().take(check_count).enumerate() {
+            let e = exprs[idx % n_exprs];
+            t.check(&flags).map_err(|m| match e {
+                Value::String(s) => Error::invalid(format!("the formula '{s}': {m}")),
+                _ => Error::invalid(m),
+            })?;
+        }
+        Ok((trees, prep))
+    }
+
+    fn one_expr(&self, args: &Value, key: &str) -> Result<(Tree, Prep), Error> {
+        let e = args
+            .get(key)
+            .ok_or_else(|| Error::invalid(format!("`{key}` is required: a field name, a number or an expression")))?;
+        let (mut t, p) = self.expressions(args, &[e])?;
+        Ok((t.remove(0), p))
+    }
+
+    /// Adds the staleness of what an answer read, and whether a field was transferred from another mesh (ADR 135).
+    fn decorate(&self, v: &mut Value, p: &Prep) {
+        self.decorate_physics(v, &p.physics);
+        if let Some((snapped, missing)) = p.cross_mesh {
+            v["cross_mesh_transfer"] = json!(true);
+            v["cross_mesh"] = json!({
+                "primary_physics": p.physics.first(),
+                "sampling": "direct degree-4 quadrature points of the primary mesh, read only in source cells of the same region",
+                "snapped_points": snapped,
+                "missing_points": missing,
+                "snapped_nodes": snapped,
+                "missing_nodes": missing,
+            });
+        }
+    }
+
+    fn decorate_physics(&self, v: &mut Value, physics: &[String]) {
+        let stale = physics.iter().any(|k| self.is_stale(k));
+        let age = physics
+            .iter()
+            .filter_map(|k| self.result_age(k))
+            .fold(None, |m: Option<f64>, a| Some(m.map_or(a, |m| m.max(a))));
+        v["physics"] = json!(physics);
+        v["stale"] = json!(stale);
+        v["age_s"] = json!(age);
+        v["validated"] = self.validated_of(physics);
+    }
+
+    /// The names of the regions of the mesh a result was solved on (what the Results tab offers to reduce over).
+    pub fn result_regions(&self, physics: &str) -> Vec<String> {
+        self.results.get(physics).map(|s| s.model.regions().into_iter().map(|(_, n)| n).collect()).unwrap_or_default()
+    }
+    // ------------------------------------------------------------------------------------------------------------- commands
+
+    /// `field`: a handle to a field of a solution, with what it holds. A vector name (`E` when `Ex`, `Ez` exist) answers one handle per component.
+    pub(crate) fn cmd_field(&self, args: &Value) -> R {
+        let d = self.defaults(args)?;
+        let name = args
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| Error::invalid("`name` is required: the field, e.g. \"Ex\""))?;
+        let physics = d.physics.clone().ok_or_else(|| {
+            Error::invalid(format!(
+                "give `physics` (the results are: {})",
+                self.results.keys().cloned().collect::<Vec<_>>().join(", ")
+            ))
+        })?;
+        let handle = |n: &str| json!({ "field": n, "physics": physics, "solution": d.solution });
+        let describe = |n: &str| -> Result<Value, Error> {
+            let spec = Spec { physics: physics.clone(), solution: d.solution, name: n.to_string(), what: What::Field };
+            let p = self.prepare(std::slice::from_ref(&spec))?;
+            let l = &p.leaves[0];
+            Ok(json!({
+                "handle": handle(n), "name": n, "unit": l.unit, "complex": l.complex,
+                "source": match l.kind { Kind::Cell(_) => "cell", Kind::Dof(_) => "dof", _ => "formula" },
+                "order": p.order, "cells": p.mesh.n_cells(), "nodes_per_cell": p.nloc,
+            }))
+        };
+        let stored = self
+            .results
+            .get(&physics)
+            .ok_or_else(|| Error::invalid(format!("there is no result for '{physics}' yet; solve first")))?;
+        let sol = stored.result.solutions.get(d.solution).ok_or_else(|| {
+            Error::invalid(format!(
+                "the result has {} solutions; there is no {}",
+                stored.result.solutions.len(),
+                d.solution
+            ))
+        })?;
+        let names = Self::field_names(sol);
+        let mut out = if names.iter().any(|n| n == name) {
+            describe(name)?
+        } else {
+            let comps: Vec<(String, String)> = ["x", "y", "z"]
+                .iter()
+                .map(|c| (c.to_string(), format!("{name}{c}")))
+                .filter(|(_, n)| sol.cell_fields.iter().any(|f| f.name == *n))
+                .collect();
+            if comps.len() < 2 {
+                return invalid(format!(
+                    "'{physics}' has no field '{name}' in solution {} (the fields are: {})",
+                    d.solution,
+                    names.join(", ")
+                ));
+            }
+            let mut m = serde_json::Map::new();
+            for (c, n) in &comps {
+                m.insert(c.clone(), describe(n)?);
+            }
+            json!({ "name": name, "components": Value::Object(m) })
+        };
+        self.decorate_physics(&mut out, std::slice::from_ref(&physics));
+        Ok(out)
+    }
+
+    /// `field_op`: arithmetic on handles. The operation is checked against the results (every leaf must resolve) and the handle comes back.
+    pub(crate) fn cmd_field_op(&self, args: &Value) -> R {
+        let op = args.get("op").cloned().ok_or_else(|| Error::invalid("`op` is required"))?;
+        let list = args.get("args").cloned().ok_or_else(|| Error::invalid("`args` is required: the operands"))?;
+        let mut e = json!({ "op": op, "args": list });
+        if let Some(n) = args.get("n") {
+            e["n"] = n.clone();
+        }
+        let (tree, prep) = self.expressions(args, &[&e])?;
+        let flags: Vec<bool> = prep.leaves.iter().map(|l| l.complex).collect();
+        let mut out = json!({ "handle": e, "complex": !tree[0].is_real_valued(&flags) });
+        self.decorate(&mut out, &prep);
+        Ok(out)
+    }
+}
+
+// ------------------------------------------------------------------------------------------------------------- evaluation
+
+impl Engine {
+    fn revolution(args: &Value) -> bool {
+        args.get("revolution").and_then(Value::as_bool).unwrap_or(false)
+    }
+
+    fn region_arg(args: &Value) -> Option<&str> {
+        args.get("region").and_then(Value::as_str)
+    }
+
+    /// A note when a result of a study named `axisymmetric...` is integrated without the revolution weight.
+    fn axisym_note(&self, p: &Prep, revolution: bool, out: &mut Value) {
+        if !revolution
+            && p.physics.iter().any(|k| self.results.get(k).is_some_and(|s| s.result.study.contains("axisym")))
+        {
+            out["note"] = json!(
+                "this is an axisymmetric result: pass `revolution: true` for the 2 pi r weight of a body of revolution"
+            );
+        }
+    }
+
+    pub(crate) fn cmd_integrate(&self, args: &Value) -> R {
+        let raw_expr = args
+            .get("expr")
+            .ok_or_else(|| Error::invalid("`expr` is required: a field name, a number or an expression"))?;
+        let batch_expr = BatchExpr::from_value(raw_expr)?;
+        let by_region = match args.get("by_region") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return invalid("`by_region` must be true or false"),
+        };
+        let d = self.defaults(args)?;
+        let (sol_indices, has_solutions_arg) = self.parse_solutions(args, &d)?;
+        let is_batch = has_solutions_arg || by_region || batch_expr.is_multi();
+        let rev = Self::revolution(args);
+        if !is_batch {
+            let (tree, p) = self.one_expr(args, "expr")?;
+            if let Some(b) = args.get("boundary").filter(|v| !v.is_null()) {
+                return self.integrate_over_boundary(args, &tree, &p, b, rev);
+            }
+            if args.get("side").is_some_and(|v| !v.is_null()) {
+                return invalid("`side` goes with `boundary`: the region an interface is read in");
+            }
+            let region = p.region(Self::region_arg(args))?;
+            let s = p.integrate(&tree, &region, rev)?;
+            let real = tree.is_real_valued(&p.complex_flags());
+            let mut out = json!({
+                "value": if real { json!(s.re) } else { pair(s.re, s.im) }, "complex": !real,
+                "measure": s.measure, "cells": region.cells, "revolution": rev, "region": Self::region_arg(args),
+            });
+            self.axisym_note(&p, rev, &mut out);
+            attach_quadrature_warnings(&mut out, quadrature_warnings(std::slice::from_ref(&tree), &p, rev));
+            self.decorate(&mut out, &p);
+            return Ok(out);
+        }
+
+        let expr_vals = batch_expr.values();
+        let (trees, p) = self.expressions_for_solutions(&d, &sol_indices, has_solutions_arg, &expr_vals)?;
+        if let Some(b) = args.get("boundary").filter(|v| !v.is_null()) {
+            if by_region {
+                return invalid(
+                    "give `boundary` or `by_region`, not both: a boundary integral sums over facets, not regions",
+                );
+            }
+            return self.integrate_over_boundary_batch(args, &batch_expr, &sol_indices, &trees, &p, b);
+        }
+        if args.get("side").is_some_and(|v| !v.is_null()) {
+            return invalid("`side` goes with `boundary`: the region an interface is read in");
+        }
+        let reg_arg = Self::region_arg(args);
+        let region = p.region(reg_arg)?;
+        let dom_map = if by_region { Some(p.build_domain_map(&region, reg_arg)?) } else { None };
+        let batch = p.integrate_batch(&trees, &region, dom_map.as_ref(), rev)?;
+        let flags = p.complex_flags();
+        let real_flags: Vec<bool> = trees.iter().map(|t| t.is_real_valued(&flags)).collect();
+        let n_exprs = expr_vals.len();
+        let val_of = |t_idx: usize, (re, im): (f64, f64)| -> Value {
+            if real_flags[t_idx] {
+                json!(re)
+            } else {
+                pair(re, im)
+            }
+        };
+        let pack_values = |base: usize, slice: &[(f64, f64)]| -> Value {
+            match &batch_expr {
+                BatchExpr::Single(_) => val_of(base, slice[0]),
+                BatchExpr::List(_) => Value::Array((0..n_exprs).map(|e| val_of(base + e, slice[e])).collect()),
+                BatchExpr::Map(entries) => {
+                    let mut m = serde_json::Map::with_capacity(n_exprs);
+                    for (e, (k, _)) in entries.iter().enumerate() {
+                        m.insert(k.clone(), val_of(base + e, slice[e]));
+                    }
+                    Value::Object(m)
+                }
+            }
+        };
+
+        let mut sol_entries = Vec::with_capacity(sol_indices.len());
+        for (s_idx, &sol_id) in sol_indices.iter().enumerate() {
+            let base = s_idx * n_exprs;
+            let vals = pack_values(base, &batch.total[base..base + n_exprs]);
+            let mut sol_obj = serde_json::Map::new();
+            sol_obj.insert("solution".into(), json!(sol_id));
+            if matches!(batch_expr, BatchExpr::Single(_)) {
+                sol_obj.insert("value".into(), vals.clone());
+            }
+            sol_obj.insert("values".into(), vals);
+            if let Some(dm) = &dom_map {
+                let mut reg_map = serde_json::Map::with_capacity(dm.names.len());
+                for (d_idx, dom_name) in dm.names.iter().enumerate() {
+                    let r_vals = pack_values(base, &batch.region_totals[d_idx][base..base + n_exprs]);
+                    reg_map.insert(dom_name.clone(), r_vals);
+                }
+                sol_obj.insert("regions".into(), Value::Object(reg_map));
+            }
+            sol_obj.insert("measure".into(), json!(batch.measure));
+            sol_obj.insert("cells".into(), json!(region.cells));
+            sol_entries.push(Value::Object(sol_obj));
+        }
+
+        let mut out = json!({
+            "batch": true,
+            "by_region": by_region,
+            "solutions": sol_entries,
+            "measure": batch.measure,
+            "cells": region.cells,
+            "revolution": rev,
+            "region": reg_arg,
+        });
+        if let Some(dm) = &dom_map {
+            let mut rm = serde_json::Map::with_capacity(dm.names.len());
+            let mut rc = serde_json::Map::with_capacity(dm.names.len());
+            for (d_idx, dom_name) in dm.names.iter().enumerate() {
+                rm.insert(dom_name.clone(), json!(batch.region_measures[d_idx]));
+                rc.insert(dom_name.clone(), json!(dm.cells[d_idx]));
+            }
+            out["region_measures"] = Value::Object(rm);
+            out["region_cells"] = Value::Object(rc);
+        }
+        if out["solutions"].as_array().is_some_and(|a| a.len() == 1) {
+            let first = out["solutions"][0].clone();
+            out["values"] = first["values"].clone();
+            if matches!(batch_expr, BatchExpr::Single(_)) {
+                out["value"] = first["value"].clone();
+                out["complex"] = json!(!real_flags[0]);
+            }
+            if by_region {
+                out["regions"] = first["regions"].clone();
+            }
+        }
+        self.axisym_note(&p, rev, &mut out);
+        attach_quadrature_warnings(&mut out, quadrature_warnings(&trees, &p, rev));
+        self.decorate(&mut out, &p);
+        Ok(out)
+    }
+
+    /// `integrate` over the facets of a named boundary (ADR 90, N2b): a line integral on a 2D mesh, a surface integral on a 3D one.
+    fn integrate_over_boundary(&self, args: &Value, tree: &Tree, p: &Prep, boundary: &Value, rev: bool) -> R {
+        let (name, side_arg, facets) = Self::resolve_boundary_facets(args, p, boundary)?;
+        let s = p.integrate_boundary(tree, &facets, rev)?;
+        let real = tree.is_real_valued(&p.complex_flags());
+        let mut out = json!({
+            "value": if real { json!(s.re) } else { pair(s.re, s.im) }, "complex": !real,
+            "measure": s.measure, "facets": facets.len(), "revolution": rev, "boundary": name, "side": side_arg,
+            "on": if p.mesh.dim == 2 { "a line (the edges of the boundary)" } else { "a surface (the faces of the boundary)" },
+            "normal": "nx, ny, nz: the unit normal in wafer axes, out of the cell each facet is read in",
+        });
+        self.axisym_note(p, rev, &mut out);
+        attach_quadrature_warnings(&mut out, quadrature_warnings(std::slice::from_ref(tree), p, rev));
+        self.decorate(&mut out, p);
+        Ok(out)
+    }
+
+    fn integrate_over_boundary_batch(
+        &self,
+        args: &Value,
+        batch_expr: &BatchExpr,
+        sol_indices: &[usize],
+        trees: &[Tree],
+        p: &Prep,
+        boundary: &Value,
+    ) -> R {
+        let rev = Self::revolution(args);
+        let (name, side_arg, facets) = Self::resolve_boundary_facets(args, p, boundary)?;
+        let batch = p.integrate_boundary_batch(trees, &facets, rev)?;
+        let flags = p.complex_flags();
+        let real_flags: Vec<bool> = trees.iter().map(|t| t.is_real_valued(&flags)).collect();
+        let n_exprs = batch_expr.values().len();
+        let val_of = |t_idx: usize, (re, im): (f64, f64)| -> Value {
+            if real_flags[t_idx] {
+                json!(re)
+            } else {
+                pair(re, im)
+            }
+        };
+        let pack_values = |base: usize, slice: &[(f64, f64)]| -> Value {
+            match batch_expr {
+                BatchExpr::Single(_) => val_of(base, slice[0]),
+                BatchExpr::List(_) => Value::Array((0..n_exprs).map(|e| val_of(base + e, slice[e])).collect()),
+                BatchExpr::Map(entries) => {
+                    let mut m = serde_json::Map::with_capacity(n_exprs);
+                    for (e, (k, _)) in entries.iter().enumerate() {
+                        m.insert(k.clone(), val_of(base + e, slice[e]));
+                    }
+                    Value::Object(m)
+                }
+            }
+        };
+        let mut sol_entries = Vec::with_capacity(sol_indices.len());
+        for (s_idx, &sol_id) in sol_indices.iter().enumerate() {
+            let base = s_idx * n_exprs;
+            let vals = pack_values(base, &batch.total[base..base + n_exprs]);
+            let mut sol_obj = serde_json::Map::new();
+            sol_obj.insert("solution".into(), json!(sol_id));
+            if matches!(batch_expr, BatchExpr::Single(_)) {
+                sol_obj.insert("value".into(), vals.clone());
+            }
+            sol_obj.insert("values".into(), vals);
+            sol_obj.insert("measure".into(), json!(batch.measure));
+            sol_obj.insert("facets".into(), json!(facets.len()));
+            sol_entries.push(Value::Object(sol_obj));
+        }
+        let mut out = json!({
+            "batch": true,
+            "by_region": false,
+            "solutions": sol_entries,
+            "measure": batch.measure,
+            "facets": facets.len(),
+            "revolution": rev,
+            "boundary": name,
+            "side": side_arg,
+            "on": if p.mesh.dim == 2 { "a line (the edges of the boundary)" } else { "a surface (the faces of the boundary)" },
+            "normal": "nx, ny, nz: the unit normal in wafer axes, out of the cell each facet is read in",
+        });
+        if out["solutions"].as_array().is_some_and(|a| a.len() == 1) {
+            let first = out["solutions"][0].clone();
+            out["values"] = first["values"].clone();
+            if matches!(batch_expr, BatchExpr::Single(_)) {
+                out["value"] = first["value"].clone();
+                out["complex"] = json!(!real_flags[0]);
+            }
+        }
+        self.axisym_note(p, rev, &mut out);
+        attach_quadrature_warnings(&mut out, quadrature_warnings(trees, p, rev));
+        self.decorate(&mut out, p);
+        Ok(out)
+    }
+
+    fn resolve_boundary_facets<'a>(
+        args: &'a Value,
+        p: &Prep,
+        boundary: &'a Value,
+    ) -> Result<(&'a str, Option<&'a str>, Vec<Face>), Error> {
+        let name = boundary.as_str().filter(|s| !s.trim().is_empty()).ok_or_else(|| {
+            Error::invalid("`boundary` is the name of a boundary, or a selector that picks boundaries (e.g. \"outer & plane(z = 0)\")")
+        })?;
+        if Self::region_arg(args).is_some_and(|r| !r.trim().is_empty()) {
+            return invalid(
+                "give `boundary` or `region`, not both: a boundary integral has no region (an interface takes `side`)",
+            );
+        }
+        let labels = p.model.boundaries(name)?;
+        let side_arg = match args.get("side") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if !s.trim().is_empty() => Some(s.as_str()),
+            Some(_) => {
+                return invalid("`side` is the name of a region (or \"+z\" / \"-z\" for a sheet inside one region)")
+            }
+        };
+        let side = match side_arg.map(str::trim) {
+            None => None,
+            Some("+x") => Some(SideSpec::Axis(0, true)),
+            Some("-x") => Some(SideSpec::Axis(0, false)),
+            Some("+y") => Some(SideSpec::Axis(1, true)),
+            Some("-y") => Some(SideSpec::Axis(1, false)),
+            Some("+z") => Some(SideSpec::Axis(2, true)),
+            Some("-z") => Some(SideSpec::Axis(2, false)),
+            Some(s) => Some(SideSpec::Domains(p.model.domains(s)?)),
+        };
+        let facets = p.boundary_faces(&labels, side.as_ref(), name)?;
+        Ok((name, side_arg, facets))
+    }
+
+    pub(crate) fn cmd_extremum(&self, args: &Value) -> R {
+        let (tree, p) = self.one_expr(args, "expr")?;
+        if !tree.is_real_valued(&p.complex_flags()) {
+            return invalid("the expression is complex and has no order: wrap it in abs, abs2, re or im");
+        }
+        let op = args.get("op").and_then(Value::as_str).unwrap_or("max");
+        if op != "max" && op != "min" {
+            return invalid("`op` is \"max\" or \"min\"");
+        }
+        let use_interior = match args.get("interior") {
+            None | Some(Value::Null) => false,
+            Some(v) => v.as_bool().ok_or_else(|| Error::invalid("`interior` must be true or false"))?,
+        };
+        let region = p.region(Self::region_arg(args))?;
+        let found = p.extremum_with_interior(&tree, &region, op == "max")?;
+        let (v, c, a) = found.nodal;
+        let mut out = json!({
+            "op": op, "value": v, "cell": c, "node": a, "point": p.node_point(c, a), "region": Self::region_arg(args),
+            "at": "the nodes of the cells (not between them)",
+        });
+        if let Some((iv, ic, ilam)) = found.interior {
+            let ipoint = p.bary_point(ic, &ilam);
+            let rel_diff = (iv - v).abs() / iv.abs().max(v.abs()).max(1.0e-30);
+            if use_interior {
+                out["nodal_value"] = json!(v);
+                out["value"] = json!(iv);
+                out["cell"] = json!(ic);
+                out["node"] = Value::Null;
+                out["point"] = json!(ipoint);
+                out["barycentric"] = json!(ilam);
+                out["at"] = json!("P2 interior (sub-sampled and Newton-refined over candidate cells)");
+            } else {
+                out["interior_extremum"] = json!({
+                    "value": iv,
+                    "cell": ic,
+                    "barycentric": ilam,
+                    "point": ipoint,
+                    "rel_diff": rel_diff,
+                });
+                let sev = if rel_diff > 1.0e-4 {
+                    nyx_physics::DiagnosticSeverity::Warning
+                } else {
+                    nyx_physics::DiagnosticSeverity::Info
+                };
+                out["warnings"] = json!([nyx_physics::DiagnosticWarning {
+                    code: "p2_interior_extremum_exceeds_nodal".into(),
+                    severity: sev,
+                    message: format!(
+                        "P2 interior {op} ({iv:.6e} in cell {ic}) exceeds nodal extremum ({v:.6e}) by {:.2e} relative; pass `interior: true` to promote it",
+                        rel_diff
+                    ),
+                }]);
+            }
+        }
+        self.decorate(&mut out, &p);
+        Ok(out)
+    }
+
+    fn sample(&self, p: &Prep, tree: &Tree, points: &[Vec<f64>]) -> Value {
+        let loc = Locator::new(&p.mesh);
+        let nloc = p.nloc;
+        let flags = p.complex_flags();
+        let real = tree.is_real_valued(&flags);
+        let (mut re, mut im, mut inside, mut cells) = (vec![], vec![], vec![], vec![]);
+        let mut local = vec![C::new(0.0, 0.0); p.leaves.len() * nloc];
+        let mut dofs = vec![];
+        let mut work = Vec::with_capacity(p.leaves.len());
+        for pt in points {
+            match locate(&p.mesh, &loc, pt) {
+                Some(l) => {
+                    p.gather(l.cell, &mut dofs, &mut local);
+                    let (n, _) = shape(&l.lam, p.order);
+                    let v = p.at_point(tree, &local, &n, None, &mut work);
+                    re.push(json!(v.re));
+                    im.push(json!(v.im));
+                    inside.push(true);
+                    cells.push(json!(l.cell));
+                }
+                None => {
+                    re.push(Value::Null);
+                    im.push(Value::Null);
+                    inside.push(false);
+                    cells.push(Value::Null);
+                }
+            }
+        }
+        let mut out = json!({ "values": re, "inside": inside, "cells": cells, "complex": !real });
+        if !real {
+            out["im"] = json!(im);
+        }
+        out
+    }
+
+    pub(crate) fn cmd_probe(&self, args: &Value) -> R {
+        let (tree, p) = self.one_expr(args, "expr")?;
+        p.reject_normal()?;
+        let dim = p.mesh.dim;
+        let pts = args
+            .get("points")
+            .and_then(Value::as_array)
+            .ok_or_else(|| Error::invalid("`points` is required: a list of points"))?;
+        if pts.is_empty() || pts.len() > MAX_POINTS {
+            return invalid(format!("`points` holds 1 to {MAX_POINTS} points"));
+        }
+        let points: Vec<Vec<f64>> = pts.iter().map(|x| number_array(x, "points", dim)).collect::<Result<_, _>>()?;
+        let mut out = self.sample(&p, &tree, &points);
+        out["points"] = json!(points);
+        self.decorate(&mut out, &p);
+        Ok(out)
+    }
+
+    pub(crate) fn cmd_line_cut(&self, args: &Value) -> R {
+        let (tree, p) = self.one_expr(args, "expr")?;
+        p.reject_normal()?;
+        let dim = p.mesh.dim;
+        let from = number_array(args.get("from").unwrap_or(&Value::Null), "from", dim)?;
+        let to = number_array(args.get("to").unwrap_or(&Value::Null), "to", dim)?;
+        let n = args.get("n").and_then(Value::as_u64).unwrap_or(101) as usize;
+        if !(2..=MAX_POINTS).contains(&n) {
+            return invalid(format!("`n`, the number of points, is 2 to {MAX_POINTS}"));
+        }
+        let length = (0..dim).map(|k| (to[k] - from[k]) * (to[k] - from[k])).sum::<f64>().sqrt();
+        let mut s = Vec::with_capacity(n);
+        let points: Vec<Vec<f64>> = (0..n)
+            .map(|i| {
+                let t = i as f64 / (n - 1) as f64;
+                s.push(length * t);
+                (0..dim).map(|k| from[k] + (to[k] - from[k]) * t).collect()
+            })
+            .collect();
+        let mut out = self.sample(&p, &tree, &points);
+        out["s"] = json!(s);
+        out["from"] = json!(from);
+        out["to"] = json!(to);
+        self.decorate(&mut out, &p);
+        Ok(out)
+    }
+
+    /// The expressions of a list argument (`a`, `b`, `fields`): one expression, or a list of components.
+    fn components<'a>(args: &'a Value, key: &str) -> Result<Vec<&'a Value>, Error> {
+        match args.get(key) {
+            None | Some(Value::Null) => invalid(format!("`{key}` is required: a field, or a list of components")),
+            Some(Value::Array(a)) if a.is_empty() => invalid(format!("`{key}` is empty")),
+            Some(Value::Array(a)) => Ok(a.iter().collect()),
+            Some(v) => Ok(vec![v]),
+        }
+    }
+
+    pub(crate) fn cmd_overlap(&self, args: &Value) -> R {
+        let (a, b) = (Self::components(args, "a")?, Self::components(args, "b")?);
+        if a.len() != b.len() {
+            return invalid(format!("`a` has {} components and `b` {}; they must match", a.len(), b.len()));
+        }
+        let all: Vec<&Value> = a.iter().chain(b.iter()).copied().collect();
+        let (trees, p) = self.expressions(args, &all)?;
+        let (ta, tb) = trees.split_at(a.len());
+        let sum = |mut it: Vec<Tree>| -> Tree {
+            let first = it.remove(0);
+            it.into_iter().fold(first, |acc, t| Tree::Bin(Op::Add, Box::new(acc), Box::new(t)))
+        };
+        let cross = sum(ta
+            .iter()
+            .zip(tb)
+            .map(|(x, y)| Tree::Bin(Op::Mul, Box::new(Tree::Call(Fun::Conj, Box::new(x.clone()))), Box::new(y.clone())))
+            .collect());
+        let na = sum(ta.iter().map(|x| Tree::Call(Fun::Abs2, Box::new(x.clone()))).collect());
+        let nb = sum(tb.iter().map(|x| Tree::Call(Fun::Abs2, Box::new(x.clone()))).collect());
+        let region = p.region(Self::region_arg(args))?;
+        let rev = Self::revolution(args);
+        let x = p.integrate(&cross, &region, rev)?;
+        let (xa, xb) = (p.integrate(&na, &region, rev)?, p.integrate(&nb, &region, rev)?);
+        let coefficient = (x.re * x.re + x.im * x.im) / (xa.re * xb.re);
+        let mut out = json!({
+            "overlap": pair(x.re, x.im), "norm_a": xa.re, "norm_b": xb.re, "coefficient": coefficient,
+            "cells": region.cells, "revolution": rev, "region": Self::region_arg(args),
+            "meaning": "overlap = the integral of sum_k conj(a_k) b_k; norm = the integral of sum_k |c_k|^2; coefficient = |overlap|^2 / (norm_a norm_b), 0 to 1",
+        });
+        self.axisym_note(&p, rev, &mut out);
+        self.decorate(&mut out, &p);
+        Ok(out)
+    }
+
+    pub(crate) fn cmd_confinement(&self, args: &Value) -> R {
+        let key = if args.get("fields").is_some() { "fields" } else { "expr" };
+        let mut comps = Self::components(args, key)?;
+        // an optional real weight (a formula: `eps_r` for the energy fraction) multiplies the integrand at every point; without one the tree is as it always was
+        let weight_arg = args.get("weight").filter(|v| !v.is_null());
+        if let Some(w) = weight_arg {
+            comps.push(w);
+        }
+        let by_region = match args.get("by_region") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return invalid("`by_region` must be true or false"),
+        };
+        if args.get("region").is_some_and(|v| !v.is_null()) && args.get("regions").is_some_and(|v| !v.is_null()) {
+            return invalid("give `region` or `regions`, not both");
+        }
+        let explicit_regions: Option<Vec<String>> = match args.get("regions").filter(|v| !v.is_null()) {
+            Some(Value::Array(arr)) => {
+                if arr.is_empty() {
+                    return invalid("`regions` cannot be empty");
+                }
+                let mut v = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let s = item
+                        .as_str()
+                        .filter(|s| !s.trim().is_empty())
+                        .ok_or_else(|| Error::invalid("`regions` must be a list of region names"))?;
+                    v.push(s.to_string());
+                }
+                Some(v)
+            }
+            Some(_) => return invalid("`regions` must be a list of region names"),
+            None => match args.get("region") {
+                Some(Value::Array(arr)) => {
+                    if arr.is_empty() {
+                        return invalid("`region` list cannot be empty");
+                    }
+                    let mut v = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        let s = item
+                            .as_str()
+                            .filter(|s| !s.trim().is_empty())
+                            .ok_or_else(|| Error::invalid("`region` list must contain region names"))?;
+                        v.push(s.to_string());
+                    }
+                    Some(v)
+                }
+                _ => None,
+            },
+        };
+        let d = self.defaults(args)?;
+        let (sol_indices, has_solutions_arg) = self.parse_solutions(args, &d)?;
+        let is_batch = has_solutions_arg || by_region || explicit_regions.is_some();
+        let (all_trees, p) = self.expressions_for_solutions(&d, &sol_indices, has_solutions_arg, &comps)?;
+        let flags = p.complex_flags();
+        let n_comps = comps.len();
+        let mut power_trees = Vec::with_capacity(sol_indices.len());
+        for s_idx in 0..sol_indices.len() {
+            let mut trees: Vec<Tree> = all_trees[s_idx * n_comps..(s_idx + 1) * n_comps].to_vec();
+            let weight = weight_arg.map(|_| trees.pop().expect("the weight"));
+            if weight.as_ref().is_some_and(|w| !w.is_real_valued(&flags)) {
+                return invalid("`weight` must be real: wrap a complex formula in abs, abs2, re or im");
+            }
+            let mut it = trees.into_iter().map(|t| Tree::Call(Fun::Abs2, Box::new(t)));
+            let first = it.next().expect("a component");
+            let mut power = it.fold(first, |acc, t| Tree::Bin(Op::Add, Box::new(acc), Box::new(t)));
+            if let Some(w) = weight {
+                power = Tree::Bin(Op::Mul, Box::new(w), Box::new(power));
+            }
+            power_trees.push(power);
+        }
+        let rev = Self::revolution(args);
+        let meaning = if weight_arg.is_some() {
+            "the integral of weight * sum_k |c_k|^2 over the region divided by the same over the whole mesh"
+        } else {
+            "the integral of sum_k |c_k|^2 over the region divided by the same over the whole mesh (no material weight)"
+        };
+        if !is_batch {
+            let part = p.region(Some(
+                Self::region_arg(args)
+                    .ok_or_else(|| Error::invalid("`region` is required: the region the fraction is of"))?,
+            ))?;
+            let batch = p.confinement_batch(&power_trees, std::slice::from_ref(&part), rev)?;
+            let inside = batch.inside[0][0];
+            let total = batch.total[0];
+            let mut out = json!({
+                "fraction": inside / total, "inside": inside, "total": total, "cells": part.cells,
+                "revolution": rev, "region": Self::region_arg(args),
+                "weighted": weight_arg.is_some(),
+                "meaning": meaning,
+            });
+            self.axisym_note(&p, rev, &mut out);
+            self.decorate(&mut out, &p);
+            return Ok(out);
+        }
+
+        let target_regions: Vec<(String, Region)> = if let Some(names) = &explicit_regions {
+            let mut v = Vec::with_capacity(names.len());
+            for name in names {
+                v.push((name.clone(), p.region(Some(name))?));
+            }
+            v
+        } else if by_region {
+            let reg_arg = Self::region_arg(args);
+            let filter_reg = p.region(reg_arg)?;
+            let dm = p.build_domain_map(&filter_reg, reg_arg)?;
+            let n_cells = p.mesh.n_cells();
+            dm.names
+                .into_iter()
+                .enumerate()
+                .map(|(d_idx, name)| {
+                    let mask: Vec<bool> = (0..n_cells).map(|c| dm.cell_dom[c] == d_idx).collect();
+                    let cells = dm.cells[d_idx];
+                    (name, Region { mask, cells })
+                })
+                .collect()
+        } else {
+            let r_name = Self::region_arg(args)
+                .ok_or_else(|| Error::invalid("`region` is required: the region the fraction is of"))?;
+            vec![(r_name.to_string(), p.region(Some(r_name))?)]
+        };
+
+        let regs_only: Vec<Region> =
+            target_regions.iter().map(|(_, r)| Region { mask: r.mask.clone(), cells: r.cells }).collect();
+        let batch = p.confinement_batch(&power_trees, &regs_only, rev)?;
+        let multi_region = by_region || explicit_regions.is_some();
+        let mut sol_entries = Vec::with_capacity(sol_indices.len());
+        for (s_idx, &sol_id) in sol_indices.iter().enumerate() {
+            let tot = batch.total[s_idx];
+            let mut sol_obj = serde_json::Map::new();
+            sol_obj.insert("solution".into(), json!(sol_id));
+            let mut reg_fracs = serde_json::Map::with_capacity(target_regions.len());
+            let mut reg_insides = serde_json::Map::with_capacity(target_regions.len());
+            for (r_idx, (r_name, _)) in target_regions.iter().enumerate() {
+                let ins = batch.inside[r_idx][s_idx];
+                reg_fracs.insert(r_name.clone(), json!(ins / tot));
+                reg_insides.insert(r_name.clone(), json!(ins));
+            }
+            if !multi_region {
+                let ins = batch.inside[0][s_idx];
+                sol_obj.insert("fraction".into(), json!(ins / tot));
+                sol_obj.insert("inside".into(), json!(ins));
+                sol_obj.insert("total".into(), json!(tot));
+                sol_obj.insert("cells".into(), json!(target_regions[0].1.cells));
+                sol_obj.insert("region".into(), json!(target_regions[0].0));
+                sol_obj.insert("regions".into(), Value::Object(reg_fracs.clone()));
+                sol_obj.insert("fractions".into(), Value::Object(reg_fracs));
+            } else {
+                sol_obj.insert("regions".into(), Value::Object(reg_fracs.clone()));
+                sol_obj.insert("fractions".into(), Value::Object(reg_fracs));
+                sol_obj.insert("inside".into(), Value::Object(reg_insides));
+                sol_obj.insert("total".into(), json!(tot));
+            }
+            sol_entries.push(Value::Object(sol_obj));
+        }
+
+        let mut region_cells = serde_json::Map::with_capacity(target_regions.len());
+        for (r_name, reg) in &target_regions {
+            region_cells.insert(r_name.clone(), json!(reg.cells));
+        }
+        let mut out = json!({
+            "batch": true,
+            "by_region": multi_region,
+            "solutions": sol_entries,
+            "region_cells": Value::Object(region_cells),
+            "revolution": rev,
+            "region": Self::region_arg(args),
+            "weighted": weight_arg.is_some(),
+            "meaning": meaning,
+        });
+        if out["solutions"].as_array().is_some_and(|a| a.len() == 1) {
+            let first = out["solutions"][0].clone();
+            out["regions"] = first["regions"].clone();
+            out["fractions"] = first["fractions"].clone();
+            out["inside"] = first["inside"].clone();
+            out["total"] = first["total"].clone();
+            if !multi_region {
+                out["fraction"] = first["fraction"].clone();
+                out["cells"] = first["cells"].clone();
+            }
+        }
+        self.axisym_note(&p, rev, &mut out);
+        self.decorate(&mut out, &p);
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn integrate_works_on_both_sides_of_interior_sheets_and_geometry_names_exposes_sheet_edges() {
+        let mut e = Engine::new();
+        let mut call =
+            |cmd: &str, args: Value| -> Value { e.call(cmd, &args).unwrap_or_else(|err| panic!("{cmd}: {err}")) };
+        call("project_new", json!({ "title": "3D sheet integrate", "dim": 3, "h": 40e-6 }));
+        call("add_box", json!({ "name": "sub", "min": [-100e-6, -100e-6, -80e-6], "max": [100e-6, 100e-6, 0.0] }));
+        call("add_box", json!({ "name": "vac", "min": [-100e-6, -100e-6, 0.0], "max": [100e-6, 100e-6, 80e-6] }));
+        call(
+            "add_polygons",
+            json!({
+                "name": "pad_1_poly",
+                "polygons": [[[-40e-6, -40e-6], [40e-6, -40e-6], [40e-6, 40e-6], [-40e-6, 40e-6]]]
+            }),
+        );
+        call("add_sheet", json!({ "name": "pad_1", "input": "pad_1_poly", "z": 0.0 }));
+        call("add_rect", json!({ "name": "bridge_rect", "min": [-20e-6, -20e-6], "max": [20e-6, 20e-6] }));
+        call("add_sheet", json!({ "name": "bridge", "input": "bridge_rect", "z": 30e-6 }));
+        call(
+            "add_overlay",
+            json!({
+                "regions": [
+                    { "name": "substrate", "input": "sub" },
+                    { "name": "vacuum", "input": "vac" }
+                ]
+            }),
+        );
+
+        let names = call("geometry_names", json!({}));
+        let bnds: Vec<&str> = names["boundaries"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+        assert!(bnds.contains(&"pad_1") && bnds.contains(&"pad_1:edge"), "boundaries: {bnds:?}");
+        assert!(bnds.contains(&"bridge") && bnds.contains(&"bridge:edge"), "boundaries: {bnds:?}");
+
+        call("add_physics", json!({ "physics": "dfs", "study": "heat_stationary", "order": 1 }));
+        call("set_material", json!({ "physics": "dfs", "region": "substrate", "material": { "k": 10.0 } }));
+        call("set_material", json!({ "physics": "dfs", "region": "vacuum", "material": { "k": 1.0 } }));
+        call(
+            "add_condition",
+            json!({ "physics": "dfs", "on": "pad_1", "kind": "temperature", "params": { "value": 1.0 } }),
+        );
+        call(
+            "add_condition",
+            json!({ "physics": "dfs", "on": "outer", "kind": "temperature", "params": { "value": 0.0 } }),
+        );
+        call("solve_run", json!({}));
+
+        // 1. Sheet on substrate|vacuum interface (z = 0): side="substrate" vs side="vacuum"
+        let pad_area = 80e-6 * 80e-6;
+        let r_sub = call("integrate", json!({ "expr": "nz", "boundary": "pad_1", "side": "substrate" }));
+        let r_vac = call("integrate", json!({ "expr": "nz", "boundary": "pad_1", "side": "vacuum" }));
+        // Out of substrate (-z side) points in +z (+pad_area); out of vacuum (+z side) points in -z (-pad_area)
+        assert!((r_sub["measure"].as_f64().unwrap() - pad_area).abs() < 1e-12 * pad_area);
+        assert!((r_vac["measure"].as_f64().unwrap() - pad_area).abs() < 1e-12 * pad_area);
+        assert!((r_sub["value"].as_f64().unwrap() - pad_area).abs() < 1e-11 * pad_area);
+        assert!((r_vac["value"].as_f64().unwrap() + pad_area).abs() < 1e-11 * pad_area);
+
+        // Material property k differs across pad_1 (10 in substrate, 1 in vacuum)
+        let k_sub = call("integrate", json!({ "expr": "k", "boundary": "pad_1", "side": "substrate" }));
+        let k_vac = call("integrate", json!({ "expr": "k", "boundary": "pad_1", "side": "vacuum" }));
+        assert!((k_sub["value"].as_f64().unwrap() - 10.0 * pad_area).abs() < 1e-11 * pad_area);
+        assert!((k_vac["value"].as_f64().unwrap() - 1.0 * pad_area).abs() < 1e-11 * pad_area);
+
+        // 2. Sheet embedded inside homogeneous vacuum (z = 30e-6, rb == ra): side="-z", side="+z", and side="vacuum"
+        let br_area = 40e-6 * 40e-6;
+        let br_mz = call("integrate", json!({ "expr": "nz", "boundary": "bridge", "side": "-z" }));
+        let br_pz = call("integrate", json!({ "expr": "nz", "boundary": "bridge", "side": "+z" }));
+        let br_vac = call("integrate", json!({ "expr": "nz", "boundary": "bridge", "side": "vacuum" }));
+        assert!((br_mz["value"].as_f64().unwrap() - br_area).abs() < 1e-11 * br_area);
+        assert!((br_pz["value"].as_f64().unwrap() + br_area).abs() < 1e-11 * br_area);
+        assert!((br_vac["value"].as_f64().unwrap() - br_area).abs() < 1e-11 * br_area);
+    }
+}

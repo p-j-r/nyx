@@ -10,7 +10,7 @@ use crate::modeview::{align, AlignOptions, AlignedMode};
 use crate::raster::{raster_field, text_width, ColouredTri};
 use crate::section::Section;
 pub use crate::view3d::{Camera3d, ClipBox, EdgeMode, PlaneSpec};
-use nyx_physics::{discretise, Discretisation, Error, Mesh, Scalar, SolveResult};
+use nyx_physics::{discretise, Discretisation, Error, FieldFrame, Mesh, Scalar, SolveResult};
 
 /// Colour maps of the figures. The tables are those of the window (`crates/app/src/colormap.rs`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -369,7 +369,10 @@ pub fn mode_figure_on(disc: &Discretisation, result: &SolveResult, o: &FigureOpt
             result.solutions.len()
         )));
     }
-    let opts = AlignOptions { family: o.family.clone(), core: o.core.clone(), ..Default::default() };
+    const AXES: [char; 3] = ['x', 'y', 'z'];
+    let frame = FieldFrame::of(result);
+    let prop_char = frame.as_ref().map(|f| AXES[f.propagation]).unwrap_or('y');
+    let opts = AlignOptions { family: o.family.clone(), core: o.core.clone(), propagation: prop_char };
     let mut prep = vec![];
     for &k in &picks {
         prep.push(Prepared { k, mode: align(&section, &result.solutions[k], &opts)? });
@@ -461,7 +464,8 @@ pub fn mode_figure_on(disc: &Discretisation, result: &SolveResult, o: &FigureOpt
         let mw = window_of(idx);
         let warp_len = warp_frac * (mw[1] - mw[0]);
         let (head, sub) = mode_lines(result, p.k);
-        let (ix, iz) = (axis_of(m, 'x'), axis_of(m, 'z'));
+        let (ax0, ax1) = frame.as_ref().map(|f| (AXES[f.lateral], AXES[f.normal])).unwrap_or(('x', 'z'));
+        let (ix, iz) = (axis_of(m, ax0), axis_of(m, ax1));
         let shift = |i: usize| -> [f64; 2] {
             let q = section.xz[i];
             match (ix, iz) {

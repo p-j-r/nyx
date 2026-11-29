@@ -29,6 +29,7 @@
 #![allow(clippy::needless_range_loop)]
 
 use crate::epr::{EPS0, E_CHARGE, PLANCK_H};
+use crate::samples::tet_curved_ct;
 use crate::tls::{detect_sheet_perimeter_3d, pt3, subdivided_tet_quad, EFieldAccessor};
 use crate::Analysis;
 use femcore::fem::{geometry, quad_rule, shape};
@@ -189,7 +190,8 @@ fn project_onto_stieltjes_cone(raw: &[Vec<f64>]) -> Result<Vec<Vec<f64>>, String
     let mut p_spd = vec![vec![0.0; n]; n];
     let inv_norm_hi_sq = 2.0 / ((n + 1) as f64);
 
-    for _iter in 0..40 {
+    for _iter in 0..80 {
+        let x_prev = x.clone();
         // 1. Project onto Z-matrix cone
         let mut y = vec![vec![0.0; n]; n];
         for i in 0..n {
@@ -273,6 +275,16 @@ fn project_onto_stieltjes_cone(raw: &[Vec<f64>]) -> Result<Vec<Vec<f64>>, String
             }
         }
         x = xs;
+        let max_diff = (0..n)
+            .flat_map(|i| (0..n).map(move |j| (i, j)))
+            .map(|(i, j)| (x[i][j] - x_prev[i][j]).abs())
+            .fold(0.0_f64, f64::max);
+        let min_eig = eigs.iter().copied().fold(f64::INFINITY, f64::min);
+        let feas_off = (0..n).all(|i| ((i + 1)..n).all(|j| x[i][j] <= 1.0e-13 * max_diag));
+        let feas_row = (0..n).all(|i| x[i].iter().sum::<f64>() >= -1.0e-13 * max_diag);
+        if max_diff <= 1.0e-13 * max_diag && min_eig >= 0.5 * eig_floor && feas_off && feas_row {
+            break;
+        }
     }
 
     // Final exact boundary polish guaranteeing X_ij <= 0 (i != j) and \sum_j X_ij >= 0 (hence diagonally dominant SPD)
@@ -333,7 +345,8 @@ pub fn extrapolate_open_box_maxwell(
     let (raw_min_eig, raw_offdiag_pos_ratio) = maxwell_min_eig_and_offdiag_pos_ratio(&raw)?;
     let has_neg_row_sum = (0..n).any(|i| raw[i].iter().sum::<f64>() < -1.0e-15 * raw[i][i].abs());
     let needs_stieltjes_proj = (raw_offdiag_pos_ratio > 0.0 && raw_offdiag_pos_ratio <= 0.05)
-        || (raw_offdiag_pos_ratio <= 0.05 && (raw_min_eig <= 0.0 || has_neg_row_sum));
+        || raw_min_eig <= 0.0
+        || (raw_offdiag_pos_ratio <= 0.05 && has_neg_row_sum);
 
     let (projected_stieltjes_f, used_projection) =
         if needs_stieltjes_proj { (project_onto_stieltjes_cone(&raw)?, true) } else { (raw.clone(), false) };
@@ -581,15 +594,25 @@ pub(crate) fn prepare_3d_thickness_gram(
     let mut c00_vol = 0.0;
     let mut non_zero_cells = 0usize;
     for ci in 0..nc {
+        let ct_opt = tet_curved_ct(&disc, ci);
         let mut cell_e2 = 0.0;
+        let mut cell_e2_vol = 0.0;
         for (q, sh) in shapes3.iter().enumerate() {
             let e = accessors[0].eval_real_with_shapes(ci, sh);
-            cell_e2 += quad3.w[q] * (e[0] * e[0] + e[1] * e[1] + e[2] * e[2]);
+            let e2 = e[0] * e[0] + e[1] * e[1] + e[2] * e[2];
+            cell_e2 += quad3.w[q] * e2;
+            let vol = if let Some(ct) = &ct_opt {
+                let p = &quad3.lam[q];
+                ct.jacobian(&[p[0], p[1], p[2], p[3]]).1.abs() / 6.0
+            } else {
+                geo.vol[ci]
+            };
+            cell_e2_vol += quad3.w[q] * vol * e2;
         }
         if cell_e2 > 0.0 {
             non_zero_cells += 1;
         }
-        c00_vol += EPS0 * cell_eps[ci] * geo.vol[ci] * cell_e2;
+        c00_vol += EPS0 * cell_eps[ci] * cell_e2_vol;
     }
     if c00_vol <= 0.0 || (nc > 16 && non_zero_cells * 4 < nc) {
         return Err(Error::invalid(
@@ -628,10 +651,17 @@ pub(crate) fn prepare_3d_thickness_gram(
         if d_min > r0 + h_tet {
             continue;
         }
-        let vol_scale = (EPS0 * cell_eps[ci] * geo.vol[ci]) / r0;
+        let ct_opt = tet_curved_ct(&disc, ci);
+        let base_scale = (EPS0 * cell_eps[ci]) / r0;
         if d_max <= r0 {
             for (q, sh) in shapes3.iter().enumerate() {
-                let w = vol_scale * quad3.w[q];
+                let vol = if let Some(ct) = &ct_opt {
+                    let p = &quad3.lam[q];
+                    ct.jacobian(&[p[0], p[1], p[2], p[3]]).1.abs() / 6.0
+                } else {
+                    geo.vol[ci]
+                };
+                let w = base_scale * vol * quad3.w[q];
                 for t_idx in 0..n_term {
                     e_at_q[t_idx] = accessors[t_idx].eval_real_with_shapes(ci, sh);
                 }
@@ -645,13 +675,20 @@ pub(crate) fn prepare_3d_thickness_gram(
             }
         } else {
             for (q, &(l4, w_ref)) in sub_tet.iter().enumerate() {
-                let x = [
-                    l4[0] * pts[0][0] + l4[1] * pts[1][0] + l4[2] * pts[2][0] + l4[3] * pts[3][0],
-                    l4[0] * pts[0][1] + l4[1] * pts[1][1] + l4[2] * pts[2][1] + l4[3] * pts[3][1],
-                    l4[0] * pts[0][2] + l4[1] * pts[1][2] + l4[2] * pts[2][2] + l4[3] * pts[3][2],
-                ];
+                let (x, vol) = if let Some(ct) = &ct_opt {
+                    (ct.position(&l4), ct.jacobian(&l4).1.abs() / 6.0)
+                } else {
+                    (
+                        [
+                            l4[0] * pts[0][0] + l4[1] * pts[1][0] + l4[2] * pts[2][0] + l4[3] * pts[3][0],
+                            l4[0] * pts[0][1] + l4[1] * pts[1][1] + l4[2] * pts[2][1] + l4[3] * pts[3][1],
+                            l4[0] * pts[0][2] + l4[1] * pts[1][2] + l4[2] * pts[2][2] + l4[3] * pts[3][2],
+                        ],
+                        geo.vol[ci],
+                    )
+                };
                 if perim.bvh.min_dist_sq(x) <= r0_sq {
-                    let w = vol_scale * w_ref;
+                    let w = base_scale * vol * w_ref;
                     let sh = &sub_tet_shapes[q];
                     for t_idx in 0..n_term {
                         e_at_q[t_idx] = accessors[t_idx].eval_real_with_shapes(ci, sh);
@@ -1342,11 +1379,30 @@ pub(crate) fn run_capacitance_matrix_from_thickness(
 
     let reduced_terminals: Vec<String> = sig_indices.iter().map(|&i| cap.terminals[i].clone()).collect();
     let maxwell_reduced_f = reduce_maxwell_matrix(active_maxwell, &sig_indices, &ground_indices, eliminate, true)?;
-    let reduced_bounds = match (thickness_corr.is_none(), &cap.maxwell_lower_matrix_f, &cap.maxwell_upper_matrix_f) {
-        (true, Some(low), Some(up)) => {
+    let reduced_bounds = match (thickness_corr.is_some(), &cap.maxwell_lower_matrix_f, &cap.maxwell_upper_matrix_f) {
+        (false, Some(low), Some(up)) => {
             let red_low = reduce_maxwell_matrix(low, &sig_indices, &ground_indices, eliminate, false)?;
             let red_up = reduce_maxwell_matrix(up, &sig_indices, &ground_indices, eliminate, true)?;
             Some((red_low, red_up))
+        }
+        (true, Some(low), Some(up)) if low.len() == n && up.len() == n && cap.maxwell_matrix_f.len() == n => {
+            // Propagate symmetric finite-thickness shift delta_C = active_maxwell - C_0 onto the Prager-Synge envelope.
+            let mut low_s = low.clone();
+            let mut up_s = up.clone();
+            for i in 0..n {
+                for j in 0..n {
+                    let d = active_maxwell[i][j] - cap.maxwell_matrix_f[i][j];
+                    low_s[i][j] += d;
+                    up_s[i][j] += d;
+                }
+            }
+            match (
+                reduce_maxwell_matrix(&low_s, &sig_indices, &ground_indices, eliminate, false),
+                reduce_maxwell_matrix(&up_s, &sig_indices, &ground_indices, eliminate, true),
+            ) {
+                (Ok(red_low), Ok(red_up)) => Some((red_low, red_up)),
+                _ => None,
+            }
         }
         _ => None,
     };
