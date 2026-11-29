@@ -12,18 +12,20 @@
 
 /* ---------- palettes ---------- */
 const PALS = {
-  mustard: { l:'#f4b829', m:'#d49c1f', d:'#4e4a18' },
-  tomato:  { l:'#ef6a4c', m:'#cf5038', d:'#4a2219' },
-  mint:    { l:'#93d3b0', m:'#71b693', d:'#1f4034' },
-  cobalt:  { l:'#76a0e2', m:'#5a82c6', d:'#1c2948' },
-  blush:   { l:'#f3a6bb', m:'#d8869c', d:'#4b2430' },
+  amber:    { l:'#FFBD59', m:'#D9962B', d:'#6B4300' },
+  plum:     { l:'#D96AA4', m:'#9B084D', d:'#4B1231' },
+  teal:     { l:'#5FC08C', m:'#3A9A6B', d:'#1A4B33' },
+  cobalt:   { l:'#569FD6', m:'#2A81C2', d:'#163D5E' },
+  lavender: { l:'#B69AF8', m:'#8763DF', d:'#3B256B' },
 };
+const PAL_ALIAS = { mustard:'amber', tomato:'plum', mint:'teal', blush:'lavender' };
+const palKey = k => PALS[k] ? k : (PAL_ALIAS[k] && PALS[PAL_ALIAS[k]] ? PAL_ALIAS[k] : 'amber');
 const METAL   = { l:'#eef0f0', m:'#c6ccce', d:'#8f989b' };
 const CLEAR   = { l:'#e4f2f4', m:'#c4dfe4', d:'#97b9c0' };
 const CERAMIC = { l:'#fbfaf3', m:'#e3e0d2', d:'#bdb8a6' };
 const DARK    = { l:'#55504a', m:'#3d3935', d:'#272421' };
-const INK = '#231e16';
-const SHADOW = '#41538f';
+const INK = '#1D1224';
+const SHADOW = '#531F55';
 
 /* ---------- projection (x = depth toward viewer-right, y = toward viewer-left, z = up) ---------- */
 const C = Math.cos(Math.PI/6), S = Math.sin(Math.PI/6);
@@ -194,7 +196,7 @@ const castShadow = (pts3, z0=0, clip=null) => { const k = SHADOW_LEN / SHADOW_K,
   return clip ? clipTo(clip, s) : s; };
 // A board for the object to stand on (a tray, a desk top, a counter): a rounded slab from (x0,y0) to (x1,y1), h thick.
 // Draw it first; then castShadow(points, h, boardTop(x0,y0,x1,y1,h,r)) so shadows lie on it and stop at its edge.
-const BOARD = { l:'#e6e1d4', m:'#cfc8b8', d:'#aaa293' }, WOOD = { l:'#d9a86c', m:'#bf8a4f', d:'#8e6236' };
+const BOARD = { l:'#ECE8EE', m:'#D8D1DC', d:'#B7AEC0' }, WOOD = { l:'#d9a86c', m:'#bf8a4f', d:'#8e6236' };
 const boardTop = (x0,y0,x1,y1,h=3,r=5) => on(PZ(h), rrUV(x0,y0,x1,y1,r));
 function board(x0,y0,x1,y1,h=3,r=5,m=BOARD){
   const A = on(PZ(0), rrUV(x0,y0,x1,y1,r)), B = boardTop(x0,y0,x1,y1,h,r);
@@ -212,7 +214,7 @@ function tag(p3, dx, dy, text, on=false){
   const k = INK_K, [X,Y] = P(...p3), fs = u ? 10*u : 8.6*k, h = u ? 17*u : fs*1.8, w = u ? h*(n > 9 ? 1.3 : 1) : text.length*fs*.62 + fs*1.5, cx = X + dx*k, cy = Y + dy*k;
   return `<g class="tag${on ? ' on' : ''}" data-n="${n}" data-t="${text}"><path d="M${f(X)} ${f(Y)}L${f(cx)} ${f(cy)}" fill="none" stroke="${INK}" stroke-width="1"/>`
     + `<circle cx="${f(X)}" cy="${f(Y)}" r="${f(1.3*k)}" fill="${INK}"/>`
-    + `<rect x="${f(cx-w/2)}" y="${f(cy-h/2)}" width="${f(w)}" height="${f(h)}" rx="${f(h/2)}" fill="${on ? 'var(--accent,#f4b829)' : '#fff4d6'}" stroke="${INK}" stroke-width="1.2"/>`
+    + `<rect x="${f(cx-w/2)}" y="${f(cy-h/2)}" width="${f(w)}" height="${f(h)}" rx="${f(h/2)}" fill="${on ? 'var(--accent,#FFBD59)' : '#FFF6E5'}" stroke="${INK}" stroke-width="1.2"/>`
     + `<text x="${f(cx)}" y="${f(cy+fs*.36)}" font-size="${f(fs)}" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-weight="800" letter-spacing=".04em" fill="${INK}">${u ? n : text}</text></g>`;
 }
 const clipTo = (pts3, inner) => { const id = 'k' + (++_clipN); return `<clipPath id="${id}"><path d="${pd(pts3)}"/></clipPath><g clip-path="url(#${id})">${inner}</g>`; };
@@ -227,7 +229,7 @@ const inkScale = svg => INK_K === 1 ? svg : svg.replace(/stroke-width="([\d.]+)"
 
 /* ---------- page shell ---------- */
 const CORE_CSS = `
-  :root{--paper:#f2efe7;--ink:#231e16;--muted:#5a5244;--rule:#ddd6c8}
+  :root{--paper:#F6F4F7;--ink:#1D1224;--muted:#5C5062;--rule:#E2DCE5}
   *{box-sizing:border-box} html,body{margin:0;height:100%}
   body{background-color:var(--paper);
     background-image:url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='320' height='320'><filter id='p'><feTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='3' stitchTiles='stitch'/><feColorMatrix values='0 0 0 0 .42  0 0 0 0 .39  0 0 0 0 .33  .16 0 0 0 0'/></filter><rect width='100%' height='100%' filter='url(%23p)'/></svg>");
@@ -249,8 +251,9 @@ const CORE_CSS = `
   .toast{position:absolute;left:0;z-index:3;font-size:11.5px;letter-spacing:.06em;text-transform:uppercase;background:var(--paper);
     border:1.5px solid var(--ink);border-radius:8px;padding:4px 9px;box-shadow:2px 2px 0 var(--ink);opacity:0;transition:opacity .2s;pointer-events:none;max-width:240px}
   .toast.show{opacity:1}
-  .made-with{width:100%;max-width:760px;margin-top:18px;text-align:right;font-size:11px;letter-spacing:.1em;text-transform:uppercase}
-  .made-with a{color:var(--muted);text-decoration:none} .made-with a:hover{color:var(--ink)}
+  .made-with{width:100%;max-width:760px;margin-top:12px;text-align:right;font-size:11px;letter-spacing:.06em}
+  .made-with a{color:var(--muted);text-decoration:none;border-bottom:1px dotted var(--muted);padding-bottom:1px} .made-with a:hover{color:#820C4F;border-bottom-color:#820C4F}
+  html.embed body{padding:8px 14px 10px} html.embed header{display:none} html.embed .made-with{margin-top:8px}
   .stats{position:absolute;top:4px;right:0;display:flex;flex-direction:column;align-items:flex-end;gap:10px;z-index:2;text-align:right}
   .stat .k{font-size:11px;font-weight:700;letter-spacing:.12em;text-transform:uppercase;color:var(--muted)}
   .stat .v{font-size:34px;font-weight:800;line-height:1.05;letter-spacing:-.01em;font-variant-numeric:tabular-nums;color:var(--ink)}
@@ -266,7 +269,7 @@ const CORE_CSS = `
     padding:8px;width:max-content;max-width:min(300px,62vw);position:absolute;left:calc(100% + 10px);top:-4px;z-index:3}
   .stepwrap.open .chips{display:flex}
   .chip{white-space:nowrap;font:inherit;font-size:11.5px;font-weight:700;color:var(--ink);background:var(--paper);border:1.5px solid var(--ink);border-radius:8px;padding:4px 8px;cursor:pointer;box-shadow:2px 2px 0 var(--ink)}
-  .chip:hover{background:var(--accent,#f4b829);transform:translate(-1px,-1px)}
+  .chip:hover{background:var(--accent,#FFBD59);transform:translate(-1px,-1px)}
   .chip.current{background:var(--ink);color:var(--paper)} .chip.current:hover{background:var(--ink);transform:none}
   .chip.off{opacity:.45} .chip.off:hover{transform:none;background:var(--paper)}
   
@@ -292,7 +295,7 @@ const filterFor = k => `<filter id="hand" x="-3%" y="-3%" width="106%" height="1
   <feComposite in="g2" in2="wob" operator="in"/></filter>`;
 
 /* mountFigure({
-     fig:'10', title:'Photo booth', hint:'click the curtain…',
+     fig:'03', title:'Photo booth', hint:'click the curtain…',
      size:[W,D,H],                 // bounding box, used to frame the view (shadow range included)
      palette:'mustard',            // default PALS key
      state:{...},                  // figure state (st.pal is built in)
@@ -348,10 +351,15 @@ function bakeNoise(svg){
   }
 }
 function mountFigure(cfg){
-  document.title = cfg.title;
+  const _q0 = new URLSearchParams(location.search);
+  const _isEmbed = _q0.get('embed') === '1';
+  if (_isEmbed) document.documentElement.classList.add('embed');
+  const _figRaw = _q0.get('fig');
+  const _figHeading = _figRaw ? `${_figRaw} — ${cfg.title}` : `Fig. ${cfg.fig} — ${cfg.title}`;
+  document.title = _figHeading;
   const style = document.createElement('style'); style.textContent = CORE_CSS; document.head.appendChild(style);
   document.body.innerHTML = `
-    <header><h1>Fig. ${cfg.fig} — ${cfg.title}</h1></header>
+    <header><h1>${_figHeading}</h1></header>
     <div class="stage">
       ${cfg.buttons && cfg.buttons.length ? `<div class="actions" id="btns"></div>` : ''}
       ${cfg.stats ? '<div class="stats" id="stats"></div>' : ''}
@@ -366,15 +374,15 @@ function mountFigure(cfg){
       <div class="ctl"><label>View</label><div class="row"><button id="vreset">Front view</button><button id="vspin" aria-pressed="false">Turntable</button></div></div>
       <div class="ctl" id="lblctl" hidden><label>Labels</label><div class="row"><button id="lbl" aria-pressed="true">On</button></div></div>
     </div>
-    ${cfg.credit === false ? '' : '<footer class="made-with"><a href="https://april-zhu.com/colorfigures" target="_blank" rel="noopener">Made with Colorfigures ↗</a></footer>'}`;
+    <footer class="made-with"><a href="https://april-zhu.com/colorfigures" target="_blank" rel="noopener">Colorfigures by April Zhu · Get the skill ↗</a></footer>`;
   const st = cfg.state || {};            // kept as the same object, so a figure may hold on to it
-  if (!st.pal) st.pal = cfg.palette || 'mustard';
+  st.pal = palKey(st.pal || cfg.palette || 'amber');
   if (st.az == null) st.az = 105;
   const q = new URLSearchParams(location.search);
   // a figure turns all the way round only once it has been checked from every side (turn:'full'); otherwise it turns
   // +-60 deg around the front, where it was drawn. ?free=1 unlocks it for testing.
   CAM_LIM = cfg.turn === 'full' || q.get('free') === '1' ? null : 60;
-  if (PALS[q.get('pal')]) st.pal = q.get('pal');
+  if (q.get('pal')) st.pal = palKey(q.get('pal'));
   if (cfg.params) cfg.params(st, q);
 
   // frame on the object itself: centred, filling ~60% of the width / ~78% of the height of a 4:3 view.
@@ -388,8 +396,8 @@ function mountFigure(cfg){
   // the object fills ~74% of the width / ~88% of the height, nudged right of centre so the buttons (top left) stay clear
   // on a phone (FIG_A, from the gallery) the frame grows taller than 4:3, as far as the object needs, so tall machines fill it;
   // the spare height goes mostly below; the object stays centred (its shadow may run off the edge, by the owner's call)
-  const PA = window.FIG_A ? FIG_A() : .75, A = PA === .75 ? .75 : Math.min(PA, Math.max(.75, bh/.88/(bw/.74)*1.08)), vbW = Math.max(bw/.74, bh/.88/A), vbH = vbW*A;
-  OX = (vbW-bw)/2 + (PA === .75 ? vbW*.06 : 0) - Math.min(...xs); OY = (PA === .75 ? vbH*.04 : (vbH - bh)*.3) - Math.min(...ys);   // sit a little high: shadows fall downward
+  const PA = window.FIG_A ? FIG_A() : .75, A = PA === .75 ? .75 : Math.min(PA, Math.max(.75, bh/.80/(bw/.62)*1.08)), vbW = Math.max(bw/.62, bh/.80/A), vbH = vbW*A;
+  OX = (vbW-bw)/2 + (PA === .75 ? vbW*.08 : 0) - Math.min(...xs); OY = (PA === .75 ? vbH*.05 : (vbH - bh)*.28) - Math.min(...ys);   // generous margins so callouts and buttons stay clear
   const svg = document.getElementById('fig');
   svg.setAttribute('viewBox', `0 0 ${f(vbW)} ${f(vbH)}`);
   INK_K = vbW / INK_REF_VB;
@@ -532,7 +540,7 @@ function xrCallouts(items, B){
       const ex = px - side*w/2;
       s += `<g class="tag${c.on ? ' on' : ''}" data-n="${c.n}" data-t="${c.text}"><path d="M${f(c.X)} ${f(c.Y)}L${f(ex + side*-4*k)} ${f(c.py)}L${f(ex)} ${f(c.py)}" fill="none" stroke="${INK}" stroke-width="1"/>`
         + `<circle cx="${f(c.X)}" cy="${f(c.Y)}" r="${f(1.4*k)}" fill="${INK}"/>`
-        + `<rect x="${f(px - w/2)}" y="${f(c.py - hgt/2)}" width="${f(w)}" height="${f(hgt)}" rx="${f(hgt/2)}" fill="${c.on ? 'var(--accent,#f4b829)' : '#fff4d6'}" stroke="${INK}" stroke-width="1.2"/>`
+        + `<rect x="${f(px - w/2)}" y="${f(c.py - hgt/2)}" width="${f(w)}" height="${f(hgt)}" rx="${f(hgt/2)}" fill="${c.on ? 'var(--accent,#FFBD59)' : '#FFF6E5'}" stroke="${INK}" stroke-width="1.2"/>`
         + `<text x="${f(px)}" y="${f(c.py + fs*.36)}" font-size="${f(fs)}" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-weight="800" letter-spacing=".04em" fill="${INK}">${u ? c.n : c.text}</text></g>`;
     }
   }
@@ -610,7 +618,7 @@ function mountKeypad(spec){
       transition:transform .05s,box-shadow .05s}
     .kpad .go small{font:700 8px ui-monospace,Menlo,monospace;opacity:.85;letter-spacing:.08em;margin-top:2px}
     .kpad .down{transform:translateY(2px);box-shadow:0 1px 0 var(--ink)}
-    .kpad .k.down{background:var(--accent,#f4b829)}
+    .kpad .k.down{background:var(--accent,#FFBD59)}
     .kpad .go.down{transform:translateY(3px);box-shadow:0 1px 0 var(--ink),inset 0 -3px 0 rgba(0,0,0,.18)}
     @media (max-width:560px){.kpad{gap:22px;padding:10px 16px}.kpad .dp{grid-template-columns:repeat(3,44px);grid-template-rows:repeat(var(--rows),44px)}
       .kpad .k,.kpad .hub{width:44px;height:44px;font-size:15px}.kpad .go{width:74px;height:74px}}`;
@@ -720,7 +728,7 @@ function sphereSvg(st){ const pr = PRESETS[st.preset], [cx, cy] = P(...SC), rad 
   const sv = pr.s, tipP = sph(sv);
   s += ink(pd([SC, tipP], false), 3.2).replace(INK, ACC) + ink(pd([SC, tipP], false), 1.1);
   cloud.filter(c => front(c.p)).forEach(c => s += dotAt(c.p, cr(c), ACC, .9));
-  s += dotAt(tipP, 3.1, '#fff4d6');
+  s += dotAt(tipP, 3.1, '#FFF6E5');
   s += `<circle cx="${f(cx)}" cy="${f(cy)}" r="${f(rad)}" fill="none" stroke="${INK}" stroke-width="2.2"/>`;
   return s; }
 
@@ -738,7 +746,7 @@ function plateSvg(st){ const pr = PRESETS[st.preset], J = jones(pr.s, st.conv), 
   // the two components as bars on the axes, with guides
   s += `<path d="${pd([pt(0, 0), pt(T[0], 0)], false)}" stroke="${CX}" stroke-width="3" stroke-linecap="round" fill="none"/><path d="${pd([pt(0, 0), pt(0, T[1])], false)}" stroke="${CZ}" stroke-width="3" stroke-linecap="round" fill="none"/>`;
   s += `<path d="${pd([pt(T[0], 0), TP, pt(0, T[1])], false)}" stroke="${INK}" stroke-width=".6" stroke-opacity=".55" stroke-dasharray="1.4 1.8" fill="none"/>`;
-  s += dotAt(TP, 2.6, '#fff4d6');
+  s += dotAt(TP, 2.6, '#FFF6E5');
   return s; }
 
 /* ---------- scene ---------- */
@@ -766,7 +774,7 @@ let ui;
 function report(st){ const pr = PRESETS[st.preset], s = pr.s, p = Math.hypot(...s), chi = p > 0 ? .5*Math.asin(Math.max(-1, Math.min(1, s[2]/p)))*180/Math.PI : 0, psi = .5*Math.atan2(s[1], s[0])*180/Math.PI, J = jones(s, st.conv);
   return { p, chi, psi, cls:classify(s), J, ratio: J.a > 1e-6 ? J.b/J.a : Infinity }; }
 ui = mountFigure({
-  fig:'13', turn:'full', title:'Polarization on the Sphere', credit:false,
+  fig:'10', turn:'full', title:'Polarization on the Sphere', credit:false,
   size:[BW, BD, SC[2] + SR + 4], center:[BW/2, BD/2], palette:'mint',
   state:{ preset:0, conv:'plus', run:false, dots:true, t:.9 },
   scene,
@@ -795,8 +803,8 @@ html body .kpad .go small{display:none}html body .kpad .go.down{transform:transl
   if (room < fig.clientHeight) fig.style.maxHeight = Math.max(320, room) + "px"; };
   addEventListener("load", () => requestAnimationFrame(fit)); addEventListener("resize", fit); setTimeout(fit, 400); })();</script><style>.zwrap{position:relative}.zwrap.on{overflow:hidden}@media (min-width:561px){.zwrap.on{overflow:visible}html.zoomed,html.zoomed body{overflow:hidden}}.zwrap #fig{transform-origin:0 0}
 .zchip{position:absolute;right:2px;bottom:6px;display:flex;align-items:center;gap:2px;font:600 11px ui-monospace,Menlo,monospace;
- background:rgba(242,239,231,.88);border:1px solid rgba(35,30,22,.25);border-radius:999px;padding:2px;z-index:3;user-select:none}
-.zchip button{all:unset;cursor:pointer;min-width:22px;height:22px;line-height:22px;text-align:center;border-radius:999px;color:#231e16}
+ background:rgba(246,244,247,.90);border:1px solid rgba(35,30,22,.25);border-radius:999px;padding:2px;z-index:3;user-select:none}
+.zchip button{all:unset;cursor:pointer;min-width:22px;height:22px;line-height:22px;text-align:center;border-radius:999px;color:#1D1224}
 .zchip button:hover{background:rgba(35,30,22,.08)}.zchip .zp{min-width:44px}</style>
 <script>(() => { const fig = document.getElementById("fig"); if (!fig) return;
   const wrap = document.createElement("div"); wrap.className = "zwrap"; fig.parentNode.insertBefore(wrap, fig); wrap.appendChild(fig);
@@ -841,10 +849,10 @@ html body .kpad .go small{display:none}html body .kpad .go.down{transform:transl
 })();</script><style>.toast{position:absolute!important;left:50%!important;right:auto!important;top:6%!important;bottom:auto!important;z-index:4!important;
   transform:translate(-50%,8px)!important;opacity:0!important;pointer-events:none!important;display:flex!important;align-items:center;gap:8px;
   width:max-content;max-width:min(86%,440px);white-space:normal!important;font:600 12.5px/1.35 ui-monospace,Menlo,monospace!important;
-  letter-spacing:.01em!important;text-transform:none!important;color:#231e16!important;background:#fff1bf!important;
+  letter-spacing:.01em!important;text-transform:none!important;color:#1D1224!important;background:#fff1bf!important;
   border:1px solid rgba(35,30,22,.28)!important;border-radius:8px!important;box-shadow:0 8px 22px rgba(35,30,22,.16)!important;
   padding:7px 13px 7px 9px!important;transition:opacity .18s ease,transform .18s ease!important}
-.toast::before{content:"!";flex:none;width:17px;height:17px;border-radius:50%;background:#231e16;color:#fff1bf;font:800 11px/17px ui-monospace,Menlo,monospace;text-align:center}
+.toast::before{content:"!";flex:none;width:17px;height:17px;border-radius:50%;background:#1D1224;color:#fff1bf;font:800 11px/17px ui-monospace,Menlo,monospace;text-align:center}
 .toast.show{opacity:1!important;transform:translate(-50%,0)!important}</style>
 <script>(() => { const cap = () => { const t = document.getElementById("toast"); if (!t) return; const s = t.textContent;
   if (s && s[0] !== s[0].toUpperCase()) t.textContent = s[0].toUpperCase() + s.slice(1); };
@@ -852,15 +860,15 @@ html body .kpad .go small{display:none}html body .kpad .go.down{transform:transl
     const zw = document.querySelector(".zwrap"); if (zw && t.parentNode !== zw) zw.appendChild(t);   // sits on the figure itself
     new MutationObserver(cap).observe(t, { childList: true, characterData: true, subtree: true }); cap(); };
   watch(); const st = document.querySelector(".stage"); if (st) new MutationObserver(watch).observe(st, { childList: true }); })();</script><script>(() => { const fix = () => { const art = document.getElementById('art'); if (!art) return;
-    for (const el of art.querySelectorAll('[fill="#41538f" i]')){ let top = null, a = el.parentElement;
+    for (const el of art.querySelectorAll('[fill="#531F55" i]')){ let top = null, a = el.parentElement;
       while (a && a !== art){ const o = a.getAttribute('opacity'); if (o !== null && +o < 1) top = a; a = a.parentElement; }
       if (top) top.parentNode.insertBefore(el, top); } };
   const go = () => { const art = document.getElementById('art'); if (!art) return setTimeout(go, 50); fix(); new MutationObserver(fix).observe(art, { childList: true }); };
   if (document.readyState === 'loading') addEventListener('DOMContentLoaded', go); else go(); })();</script><style>.lgd{display:none}@media (max-width:560px){html:not(.nolabels) .lgd.has{display:grid}}
-.lgd{grid-template-columns:1fr 1fr;gap:2px 8px;margin:4px 0 12px;font:700 10.5px/1.25 ui-monospace,Menlo,monospace;letter-spacing:.03em;color:#231e16}
+.lgd{grid-template-columns:1fr 1fr;gap:2px 8px;margin:4px 0 12px;font:700 10.5px/1.25 ui-monospace,Menlo,monospace;letter-spacing:.03em;color:#1D1224}
 .lgd button{all:unset;display:flex;align-items:center;gap:6px;cursor:pointer;padding:4px;border-radius:7px;-webkit-tap-highlight-color:transparent}
-.lgd b{flex:none;min-width:17px;height:17px;padding:0 3px;box-sizing:border-box;border-radius:999px;border:1.2px solid #231e16;background:#fff4d6;text-align:center;font:800 10px/15px ui-monospace,Menlo,monospace}
-.lgd .on b{background:var(--accent,#f4b829)}.lgd .sel{background:rgba(35,30,22,.09)}.lgd .sel b{background:#231e16;color:#fff4d6}</style>
+.lgd b{flex:none;min-width:17px;height:17px;padding:0 3px;box-sizing:border-box;border-radius:999px;border:1.2px solid #1D1224;background:#FFF6E5;text-align:center;font:800 10px/15px ui-monospace,Menlo,monospace}
+.lgd .on b{background:var(--accent,#FFBD59)}.lgd .sel{background:rgba(35,30,22,.09)}.lgd .sel b{background:#1D1224;color:#FFF6E5}</style>
 <script>(() => { const fig = document.getElementById("fig"); if (!fig) return;
   const lg = document.createElement("div"); lg.className = "lgd"; const at = document.querySelector(".zwrap") || fig; at.parentNode.insertBefore(lg, at.nextSibling);
   const hs = document.createElement("style"); document.head.appendChild(hs);
@@ -873,7 +881,7 @@ html body .kpad .go small{display:none}html body .kpad .go.down{transform:transl
       const at = g => { const r = g.querySelector("rect"); return r ? [+r.getAttribute("x") + r.getAttribute("width")/2, +r.getAttribute("y")] : [0, 0]; };
       gs.map(g => [g.dataset.t, ...at(g)]).sort((a, b) => ((a[1] > cx) - (b[1] > cx)) || a[2] - b[2]).forEach(([t]) => { if (!num.has(t)) num.set(t, num.size + 1); }); }
     for (const g of gs){ const n = String(num.get(g.dataset.t)); if (g.dataset.n !== n){ g.dataset.n = n; const t = g.querySelector("text"); if (t) t.textContent = n; } } };
-  const mark = () => { hs.textContent = sel ? `#fig .tag[data-n="${sel}"] rect{fill:#231e16!important}#fig .tag[data-n="${sel}"] text{fill:#fff4d6}#fig .tag[data-n="${sel}"] path{stroke-width:2.4}` : "";
+  const mark = () => { hs.textContent = sel ? `#fig .tag[data-n="${sel}"] rect{fill:#1D1224!important}#fig .tag[data-n="${sel}"] text{fill:#FFF6E5}#fig .tag[data-n="${sel}"] path{stroke-width:2.4}` : "";
     for (const x of lg.children) x.classList.toggle("sel", +x.dataset.n === sel); };
   const upd = () => { q = 0; const m = new Map();
     if (innerWidth <= 560) for (const g of fig.querySelectorAll(".tag[data-n]")){ const n = +g.dataset.n; if (!m.has(n)) m.set(n, [g.dataset.t, g.classList.contains("on")]); }
