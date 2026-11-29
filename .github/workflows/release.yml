@@ -249,7 +249,10 @@ jobs:
           cd ..
           rm -rf public-release
           mkdir -p public-release
-          for f in release-assets/nyx-setup-* release-assets/nyx-*-windows-msvc.zip release-assets/nyx-*-linux-gnu.zip release-assets/nyx-*-apple-darwin.dmg; do
+          for f in release-assets/nyx-setup-* release-assets/nyx-*-windows-msvc.zip release-assets/nyx-*-linux-gnu.zip release-assets/nyx-*-apple-darwin.dmg release-assets/nyx-*-apple-darwin.zip; do
+            case "$f" in
+              *.blake3) continue ;;
+            esac
             if [ -f "$f" ]; then
               cp "$f" public-release/
             fi
