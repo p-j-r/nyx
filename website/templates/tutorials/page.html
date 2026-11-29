@@ -24,6 +24,9 @@
         {% if page.extra.commands %}
           <span>Commands: <code>{{ page.extra.commands }}</code></span>
         {% endif %}
+        {% if page.extra.paper %}
+          <span>Reference: {{ page.extra.paper }}</span>
+        {% endif %}
         <a href="{{ get_url(path='/tutorials/') }}">All Tutorials</a>
       </div>
     </header>
@@ -57,7 +60,7 @@
         <nav class="note-pager" aria-label="Adjacent tutorials">
           {% if page.lower %}
             <a class="note-pager-link" href="{{ page.lower.permalink }}">
-              <span class="note-pager-dir">← Previous Tutorial</span>
+              <span class="note-pager-dir">← Previous{% if page.lower.extra.kind is defined and page.lower.extra.kind == "application_note" %} App Note{% else %} Tutorial{% endif %}</span>
               <span class="note-pager-title">{{ page.lower.title }}</span>
             </a>
           {% else %}
@@ -66,7 +69,7 @@
 
           {% if page.higher %}
             <a class="note-pager-link" href="{{ page.higher.permalink }}" style="text-align: right;">
-              <span class="note-pager-dir">Next Tutorial →</span>
+              <span class="note-pager-dir">Next{% if page.higher.extra.kind is defined and page.higher.extra.kind == "application_note" %} App Note{% else %} Tutorial{% endif %} →</span>
               <span class="note-pager-title">{{ page.higher.title }}</span>
             </a>
           {% endif %}
