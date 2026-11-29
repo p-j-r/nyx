@@ -6,16 +6,21 @@
 //! `Delta C_ij^(2) = +(K_loss v_i)_f^T K_ff^-1 (K_loss v_j)_f > 0` (and converged complex Schur complement
 //! when `max_c tan_delta_eff(c) > 1e-2`), and the safe dielectric quality factor matrix `Q_ij = omega |C_ij| / |G_ij|`.
 
-use crate::common::plane_tensors;
+use crate::common::{
+    assemble_farfield_robin_mixed, assemble_ie_outer_robin_mixed, assemble_laplace_ie_mixed,
+    classify_ie_outer_facets_mixed, farfield_centroid_mixed, plane_tensors, plane_tensors_mixed, ResolvedIeDomain,
+};
 use crate::electro::{
     assemble_electrostatics, assemble_laplace_curved_3d, assemble_laplace_tensor_curved_3d, prepare_electro_mesh,
     solve_electrostatics, EPS0,
 };
 use crate::problem::{BcKind, Problem};
 use femcore::fem::*;
+use femcore::fem_mixed::MixedLagrangeDofMap;
 use femcore::linalg::csr::RCsr as Csr;
 use femcore::linalg::driver::DirectSolver;
-use femcore::material;
+use femcore::material::{self, M3};
+use femcore::mesh::mixed::MixedDiscretisation;
 use nyx_physics::{CapacitanceMatrixData, Discretisation, SolveResult};
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::PI;
@@ -71,35 +76,20 @@ fn add_farfield_loss_boundary(
     k_cond
 }
 
-/// Evaluates the per-cell real permittivity tensor `eps_r(c)`, effective loss conductivity tensor
-/// `sigma_eff(c) = omega * eps_0 * eps_r_im(c) + sigma(c)`, and maximum effective loss tangent `max_c tan_delta_eff(c)`.
-///
-/// Returns `Ok((Option<Csr>, max_tan_delta_eff))`, where the `Csr` is `None` when total loss is zero across all cells.
-pub fn assemble_cond_loss_matrix(
-    mesh: &Discretisation,
-    spec: &Problem,
-    freq_hz: Option<f64>,
-) -> Result<(Option<Csr>, f64), String> {
-    let order = spec.order.max(1);
-    let nc = mesh.n_cells();
-    let omega = freq_hz.filter(|&f| f > 0.0 && f.is_finite()).map_or(0.0, |f| 2.0 * PI * f);
-    let has_curved = mesh.dim == 3 && mesh.has_curved();
-
-    let mut has_tensor_loss = false;
-    for an in spec.materials.aniso.values() {
-        if an.permittivity_im.is_some() || an.conductivity.is_some() || an.permittivity.is_some() {
-            has_tensor_loss = true;
-            break;
-        }
-    }
+fn eval_cell_loss_params(spec: &Problem, cell_labels: &[i32], omega: f64) -> (f64, Option<Vec<f64>>, Option<Vec<M3>>) {
+    let nc = cell_labels.len();
+    let has_tensor_loss = spec
+        .materials
+        .aniso
+        .values()
+        .any(|an| an.permittivity_im.is_some() || an.conductivity.is_some() || an.permittivity.is_some());
 
     let mut max_tan_delta_eff = 0.0_f64;
     let mut max_cond_loss = 0.0_f64;
 
     if !has_tensor_loss {
         let mut cond_coeff = vec![0.0; nc];
-        for c in 0..nc {
-            let lab = mesh.cell_labels[c];
+        for (c, &lab) in cell_labels.iter().enumerate() {
             let eps_r = spec.materials.get(lab, "eps_r").unwrap_or(1.0);
             let td_scalar = spec.materials.get(lab, "tan_delta").unwrap_or(0.0);
             let eps_im = spec.materials.get(lab, "eps_r_im").unwrap_or(eps_r * td_scalar);
@@ -112,21 +102,11 @@ pub fn assemble_cond_loss_matrix(
                 max_tan_delta_eff = max_tan_delta_eff.max(td_eff.abs());
             }
         }
-        if max_cond_loss <= 0.0 {
-            return Ok((None, 0.0));
-        }
-        let k_cond = if has_curved {
-            assemble_laplace_curved_3d(mesh, order, &cond_coeff)?
-        } else {
-            assemble_laplace(mesh, order, &cond_coeff)
-        };
-        let k_cond = add_farfield_loss_boundary(mesh, spec, order, FarFieldPermittivity::Scalar(&cond_coeff), k_cond);
-        return Ok((Some(k_cond), max_tan_delta_eff));
+        return if max_cond_loss <= 0.0 { (0.0, None, None) } else { (max_tan_delta_eff, Some(cond_coeff), None) };
     }
 
     let mut loss_tensors = vec![[[0.0; 3]; 3]; nc];
-    for c in 0..nc {
-        let lab = mesh.cell_labels[c];
+    for (c, &lab) in cell_labels.iter().enumerate() {
         let eps_r_scalar = spec.materials.get(lab, "eps_r").unwrap_or(1.0);
         let td_scalar = spec.materials.get(lab, "tan_delta").unwrap_or(0.0);
         let eps_im_scalar = spec.materials.get(lab, "eps_r_im").unwrap_or(0.0);
@@ -181,8 +161,38 @@ pub fn assemble_cond_loss_matrix(
     }
 
     if max_cond_loss <= 0.0 {
-        return Ok((None, 0.0));
+        (0.0, None, None)
+    } else {
+        (max_tan_delta_eff, None, Some(loss_tensors))
     }
+}
+
+/// Evaluates the per-cell real permittivity tensor `eps_r(c)`, effective loss conductivity tensor
+/// `sigma_eff(c) = omega * eps_0 * eps_r_im(c) + sigma(c)`, and maximum effective loss tangent `max_c tan_delta_eff(c)`.
+///
+/// Returns `Ok((Option<Csr>, max_tan_delta_eff))`, where the `Csr` is `None` when total loss is zero across all cells.
+pub fn assemble_cond_loss_matrix(
+    mesh: &Discretisation,
+    spec: &Problem,
+    freq_hz: Option<f64>,
+) -> Result<(Option<Csr>, f64), String> {
+    let order = spec.order.max(1);
+    let omega = freq_hz.filter(|&f| f > 0.0 && f.is_finite()).map_or(0.0, |f| 2.0 * PI * f);
+    let has_curved = mesh.dim == 3 && mesh.has_curved();
+
+    let (max_tan_delta_eff, cond_coeff_opt, loss_tensors_opt) = eval_cell_loss_params(spec, &mesh.cell_labels, omega);
+    if let Some(cond_coeff) = cond_coeff_opt {
+        let k_cond = if has_curved {
+            assemble_laplace_curved_3d(mesh, order, &cond_coeff)?
+        } else {
+            assemble_laplace(mesh, order, &cond_coeff)
+        };
+        let k_cond = add_farfield_loss_boundary(mesh, spec, order, FarFieldPermittivity::Scalar(&cond_coeff), k_cond);
+        return Ok((Some(k_cond), max_tan_delta_eff));
+    }
+    let Some(loss_tensors) = loss_tensors_opt else {
+        return Ok((None, 0.0));
+    };
 
     let t_plane = plane_tensors(mesh, loss_tensors);
     let k_cond = if has_curved {
@@ -191,6 +201,92 @@ pub fn assemble_cond_loss_matrix(
         assemble_laplace_tensor(mesh, order, &t_plane)
     };
     let k_cond = add_farfield_loss_boundary(mesh, spec, order, FarFieldPermittivity::Tensor(&t_plane), k_cond);
+    Ok((Some(k_cond), max_tan_delta_eff))
+}
+
+fn add_farfield_loss_boundary_mixed(
+    mixed: &MixedDiscretisation,
+    dof_map: &MixedLagrangeDofMap,
+    ie_map: &BTreeMap<i32, ResolvedIeDomain>,
+    spec: &Problem,
+    loss_perm: FarFieldPermittivity<'_>,
+    mut k_cond: Csr,
+) -> Csr {
+    let mut volt_labels = BTreeMap::new();
+    for bc in &spec.bcs {
+        if matches!(bc.kind, BcKind::Potential(_) | BcKind::Ground | BcKind::Terminal(_)) {
+            for &l in &bc.labels {
+                volt_labels.insert(l, ());
+            }
+        }
+    }
+    let ref_labels: Vec<i32> = volt_labels.keys().copied().collect();
+    let (lo, hi) = mixed.bbox();
+    let default_origin = [0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1]), 0.5 * (lo[2] + hi[2])];
+    for bc in &spec.bcs {
+        match &bc.kind {
+            BcKind::Open { origin } if mixed.dim == 3 => {
+                let r0 = origin.unwrap_or(default_origin);
+                let k_open = assemble_farfield_robin_mixed(mixed, dof_map, &bc.labels, 1, 1.0, r0, 1.0, loss_perm);
+                k_cond = k_cond.add_scaled(&k_open, 1.0);
+            }
+            BcKind::FarField { order: ff_order, decay_power, center } => {
+                let ff_labs: Vec<i32> = bc.labels.iter().copied().filter(|l| !volt_labels.contains_key(l)).collect();
+                if !ff_labs.is_empty() {
+                    let c = center.unwrap_or_else(|| farfield_centroid_mixed(mixed, &ref_labels));
+                    let k_far = assemble_farfield_robin_mixed(
+                        mixed,
+                        dof_map,
+                        &ff_labs,
+                        *ff_order,
+                        *decay_power,
+                        c,
+                        1.0,
+                        loss_perm,
+                    );
+                    k_cond = k_cond.add_scaled(&k_far, 1.0);
+                }
+            }
+            _ => {}
+        }
+    }
+    let (_, ie_exp_facets) = classify_ie_outer_facets_mixed(mixed, ie_map);
+    if !ie_exp_facets.is_empty() {
+        let k_ie_rob = assemble_ie_outer_robin_mixed(mixed, dof_map, &ie_exp_facets, ie_map, 1.0, loss_perm);
+        k_cond = k_cond.add_scaled(&k_ie_rob, 1.0);
+    }
+    k_cond
+}
+
+pub(crate) fn assemble_cond_loss_matrix_mixed(
+    mixed: &MixedDiscretisation,
+    dof_map: &MixedLagrangeDofMap,
+    ie_map: &BTreeMap<i32, ResolvedIeDomain>,
+    spec: &Problem,
+    freq_hz: Option<f64>,
+) -> Result<(Option<Csr>, f64), String> {
+    let omega = freq_hz.filter(|&f| f > 0.0 && f.is_finite()).map_or(0.0, |f| 2.0 * PI * f);
+    let (max_tan_delta_eff, cond_coeff_opt, loss_tensors_opt) = eval_cell_loss_params(spec, &mixed.cell_labels, omega);
+    if let Some(cond_coeff) = cond_coeff_opt {
+        let k_cond = assemble_laplace_ie_mixed(mixed, dof_map, &cond_coeff, None, ie_map);
+        let k_cond = add_farfield_loss_boundary_mixed(
+            mixed,
+            dof_map,
+            ie_map,
+            spec,
+            FarFieldPermittivity::Scalar(&cond_coeff),
+            k_cond,
+        );
+        return Ok((Some(k_cond), max_tan_delta_eff));
+    }
+    let Some(loss_tensors) = loss_tensors_opt else {
+        return Ok((None, 0.0));
+    };
+    let t_plane = plane_tensors_mixed(mixed, loss_tensors);
+    let dummy_coeff = vec![0.0; mixed.n_cells()];
+    let k_cond = assemble_laplace_ie_mixed(mixed, dof_map, &dummy_coeff, Some(&t_plane), ie_map);
+    let k_cond =
+        add_farfield_loss_boundary_mixed(mixed, dof_map, ie_map, spec, FarFieldPermittivity::Tensor(&t_plane), k_cond);
     Ok((Some(k_cond), max_tan_delta_eff))
 }
 
@@ -206,9 +302,38 @@ pub fn compute_ac_loss(
     v_all: &[Vec<f64>],
     base_maxwell_matrix_f: &[Vec<f64>],
 ) -> Result<AcLossResult, String> {
+    let (k_cond_opt, max_tan_delta_eff) = assemble_cond_loss_matrix(mesh, spec, freq_hz)?;
+    compute_ac_loss_from_matrix(freq_hz, k_cond_opt, max_tan_delta_eff, k, free, v_all, base_maxwell_matrix_f)
+}
+
+/// Mixed-mesh variant of [`compute_ac_loss`] for `Quad`/`Prism`/`Hex` electrostatics.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_ac_loss_mixed(
+    mixed: &MixedDiscretisation,
+    dof_map: &MixedLagrangeDofMap,
+    ie_map: &BTreeMap<i32, ResolvedIeDomain>,
+    spec: &Problem,
+    freq_hz: Option<f64>,
+    k: &Csr,
+    free: &[usize],
+    v_all: &[Vec<f64>],
+    base_maxwell_matrix_f: &[Vec<f64>],
+) -> Result<AcLossResult, String> {
+    let (k_cond_opt, max_tan_delta_eff) = assemble_cond_loss_matrix_mixed(mixed, dof_map, ie_map, spec, freq_hz)?;
+    compute_ac_loss_from_matrix(freq_hz, k_cond_opt, max_tan_delta_eff, k, free, v_all, base_maxwell_matrix_f)
+}
+
+fn compute_ac_loss_from_matrix(
+    freq_hz: Option<f64>,
+    k_cond_opt: Option<Csr>,
+    max_tan_delta_eff: f64,
+    k: &Csr,
+    free: &[usize],
+    v_all: &[Vec<f64>],
+    base_maxwell_matrix_f: &[Vec<f64>],
+) -> Result<AcLossResult, String> {
     let n_term = v_all.len();
     let omega = freq_hz.filter(|&f| f > 0.0 && f.is_finite()).map_or(0.0, |f| 2.0 * PI * f);
-    let (k_cond_opt, max_tan_delta_eff) = assemble_cond_loss_matrix(mesh, spec, freq_hz)?;
 
     let Some(k_cond) = k_cond_opt else {
         return Ok(AcLossResult {

@@ -236,6 +236,7 @@ Every source, test, example, data and doc file of the repository maps to the ADR
 | `crates/nyx-physics/*` | 25, 19, 113, 118, 120, 121, 129, 131, 133, 142 | the Physics trait (`Physics::sensitivity`), envelope, descriptors, registry, `check_mesh`, `SolveResult` diagnostics/error budgets (`2.1`), and `check_result_finite` |
 | `crates/nyx-dfs/tests/golden/*` | 10, 41, 132 | the dfs goldens, moved unchanged from femcore, plus Phase 2 `es3d_curved_coax` and `mag3d_mixed_loop` |
 | `crates/nyx-dfs/src/ac_loss.rs` | 121, 103 | quasi-electrostatic AC dielectric conductance $G_{ij}(\omega)$, $Q_{ij}$ matrix, and positive complex Schur $\Delta C^{(2)} > 0$ |
+| `crates/nyx-dfs/src/common/*.rs` | 41, 120, 128 | shared `dfs` tensor/gradient helpers, `femcore::pml::StaticIeDomain`-delegating mixed IE resolution, mixed-cell Laplace/source/Robin assemblers, and `SourceField` MMS helpers |
 | `crates/nyx-dfs/src/magneto.rs` | 103, 132 | gauge-stabilized London magnetostatics (`cross_section`, `planar_stream`, `mixed_3d`), `SourceField` MMS, and inductance matrix extraction |
 | `crates/nyx-dfs/src/planar_bem.rs` | 115, 103, 121 | 2D layered-dielectric static & complex-loss boundary-element capacitance solver (`planar_bem`, image series + Wilton panels) |
 | `crates/nyx-dfs/tests/ac_loss_electro.rs` | 121, 103 | $13\,\mathrm{GHz}$ silicon loss participation, DC $\sigma$ conductance, and strong-loss positive $\Delta C^{(2)} > 0$ tests |

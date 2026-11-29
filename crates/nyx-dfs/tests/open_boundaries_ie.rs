@@ -1110,3 +1110,50 @@ fn test_heat_transient_rejects_infinite_element_with_actionable_guard() {
         "unexpected Dfs::solve error: {msg}"
     );
 }
+
+#[test]
+fn pure_nedelec_3d_magnetostatics_ams_fgmres_matches_direct_solver() {
+    use femcore::props::LinearSolver;
+
+    let mesh_mixed = build_equatorial_loop_magneto_mesh(0.4, 1.0, &[1.2, 1.5, 1.8], None);
+    let bcs = vec![
+        Bc { labels: vec![BND_INNER], kind: BcKind::FluxLoop { name: "loop".into(), flux_wb: 1.0 } },
+        Bc { labels: vec![BND_OUTER], kind: BcKind::Ground },
+    ];
+
+    let mut spec_dir = magnetostatics_problem("mixed_3d", bcs.clone());
+    spec_dir.solver = LinearSolver::Direct;
+    let mut spec_iter = spec_dir.clone();
+    spec_iter.solver = LinearSolver::Iterative;
+
+    // 1. MixedDiscretisation (Tet + Prism) pure Nedelec (n_sverts == 0)
+    let res_m_dir = solve_magnetostatics_mixed(&mesh_mixed, &spec_dir).expect("mixed direct solve");
+    let res_m_iter = solve_magnetostatics_mixed(&mesh_mixed, &spec_iter).expect("mixed AMS-FGMRES solve");
+    assert_eq!(
+        res_m_iter.diagnostics.as_ref().map(|d| d.solver_kind.as_str()),
+        Some("ams_fgmres"),
+        "Iterative pure-Nedelec mixed solve must report ams_fgmres"
+    );
+    let l_m_dir = InductanceMatrixData::of(&res_m_dir).unwrap().inductance_matrix_h[0][0];
+    let l_m_iter = InductanceMatrixData::of(&res_m_iter).unwrap().inductance_matrix_h[0][0];
+    assert!(
+        (l_m_iter - l_m_dir).abs() / l_m_dir.abs() < 1e-6,
+        "mixed AMS-FGMRES inductance {l_m_iter} differs from Direct {l_m_dir}"
+    );
+
+    // 2. Pure-simplex Discretisation (n_sverts == 0)
+    let simplex = mesh_mixed.discretise().expect("discretise to simplex");
+    let res_s_dir = nyx_dfs::solve_magnetostatics(&simplex, &spec_dir).expect("simplex direct solve");
+    let res_s_iter = nyx_dfs::solve_magnetostatics(&simplex, &spec_iter).expect("simplex AMS-FGMRES solve");
+    assert_eq!(
+        res_s_iter.diagnostics.as_ref().map(|d| d.solver_kind.as_str()),
+        Some("ams_fgmres"),
+        "Iterative pure-Nedelec simplex solve must report ams_fgmres"
+    );
+    let l_s_dir = InductanceMatrixData::of(&res_s_dir).unwrap().inductance_matrix_h[0][0];
+    let l_s_iter = InductanceMatrixData::of(&res_s_iter).unwrap().inductance_matrix_h[0][0];
+    assert!(
+        (l_s_iter - l_s_dir).abs() / l_s_dir.abs() < 1e-6,
+        "simplex AMS-FGMRES inductance {l_s_iter} differs from Direct {l_s_dir}"
+    );
+}

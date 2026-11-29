@@ -28,7 +28,7 @@ use femcore::fem_mixed::{
 };
 use femcore::linalg::csr::{c, CCoo, CCsr, Coo, RCsr, C};
 use femcore::linalg::par;
-use femcore::material::M3;
+use femcore::material::{M3, M6};
 use femcore::mesh::mixed::MixedDiscretisation;
 use femcore::mesh::SimplexMesh;
 use femcore::periodic::{congruence_fast, congruence_real, match_vertices, nodal_relations, phase_factor, Reduction};
@@ -539,6 +539,12 @@ fn build_piezo_constraints(
             }
             BcKind::Conductor { role, value, charge, name, z0_ohm } => {
                 let cd = get_conductor_dofs(&bc.labels);
+                if !cd.is_empty() && cd.iter().all(|&dof| !has_dielectric_cell[dof]) {
+                    return Err(format!(
+                        "electrical conductor condition ({role:?}) on domain(s) {:?} has no adjacent active dielectric cells",
+                        bc.labels
+                    ));
+                }
                 match role {
                     ConductorRole::Ground => {
                         for &dof in &cd {
@@ -2345,6 +2351,325 @@ fn assemble_pml_mass_mixed(
     all.to_csr()
 }
 
+#[inline]
+fn accumulate_viscous_qp_complex(
+    dm: &[f64],
+    ns: usize,
+    d: usize,
+    nloc: usize,
+    gc: &[C],
+    w_k: C,
+    bc: &mut [C],
+    ke: &mut [C],
+) {
+    let nd = d * nloc;
+    b_matrix_c(gc, nloc, d, bc);
+    for r in 0..ns {
+        for j in 0..nd {
+            let db_rj: C = (0..ns).fold(c(0.0, 0.0), |acc, t| acc + bc[t * nd + j] * dm[r * ns + t]);
+            let wb = w_k * db_rj;
+            for i in 0..=j {
+                ke[i * nd + j] += bc[r * nd + i] * wb;
+            }
+        }
+    }
+}
+
+#[inline]
+fn mirror_upper_c(n: usize, ke: &mut [C]) {
+    for i in 0..n {
+        for j in (i + 1)..n {
+            ke[j * n + i] = ke[i * n + j];
+        }
+    }
+}
+
+fn assemble_pml_viscous_simplex(
+    mesh: &SimplexMesh,
+    eta6: &[M6],
+    order: usize,
+    plane: Plane,
+    thickness: f64,
+    resolved_pml: &ResolvedPmlDomains,
+) -> CCsr {
+    let d = mesh.dim;
+    let n1 = mesh.n_dofs(order);
+    let n = d * n1;
+    let thk = if d == 2 { thickness } else { 1.0 };
+    let re = RefElement::new(d, order, if order > 1 { 2 * (order - 1) } else { 1 });
+    let re_pml = RefElement::new(d, order, 2 * order + 2);
+    let geo = geometry(mesh);
+    let nloc = re.nloc;
+    let nd = d * nloc;
+    let ns = if d == 2 { 3 } else { 6 };
+    let nc = mesh.n_cells();
+    let chunk_size = 512usize;
+    let nchunks = nc.div_ceil(chunk_size).max(1);
+
+    let blocks = par::chunk_map(nchunks, par::worth_parallel(nc), |cid| {
+        let mut coo = CCoo::new(n, n);
+        let mut scratch = Vec::new();
+        let mut full = Vec::with_capacity(nd);
+        let mut grad = vec![0.0; nloc * d];
+        let mut gc = vec![c(0.0, 0.0); nloc * d];
+        let mut bc = vec![c(0.0, 0.0); ns * nd];
+        let mut ke = vec![c(0.0, 0.0); nd * nd];
+        let c0 = cid * chunk_size;
+        let c1 = ((cid + 1) * chunk_size).min(nc);
+        for ci in c0..c1 {
+            if eta6[ci].iter().flatten().all(|&v| v == 0.0) {
+                continue;
+            }
+            let dom = mesh.cell_labels[ci];
+            let dm = crate::solid::d_matrix(&eta6[ci], d, plane);
+            let vol_thk = geo.vol[ci] * thk;
+            ke.fill(c(0.0, 0.0));
+            if resolved_pml.contains(dom) {
+                let cv = mesh.cell(ci);
+                for q in 0..re_pml.w.len() {
+                    shape_gradients(&re_pml, &geo, ci, q, &mut grad);
+                    let lam = simplex_barycentric(&re_pml, q, d, order);
+                    let mut x_phys = [0.0; 3];
+                    for corner in 0..=d {
+                        let pt = mesh.point(cv[corner] as usize);
+                        for k in 0..d {
+                            x_phys[k] += lam[corner] * pt[k];
+                        }
+                    }
+                    let x_w = wafer_point(&x_phys[..d], d);
+                    let (jac, loss) = resolved_pml.eval_jacobian(dom, x_w, d, false);
+                    for a in 0..nloc {
+                        for i in 0..d {
+                            let mut acc = c(0.0, 0.0);
+                            for k in 0..d {
+                                acc += jac.j_inv[k][i] * grad[a * d + k];
+                            }
+                            gc[a * d + i] = acc;
+                        }
+                    }
+                    let w_k = jac.det * (re_pml.w[q] * vol_thk) * loss;
+                    accumulate_viscous_qp_complex(&dm, ns, d, nloc, &gc, w_k, &mut bc, &mut ke);
+                }
+            } else {
+                for q in 0..re.w.len() {
+                    shape_gradients(&re, &geo, ci, q, &mut grad);
+                    for a in 0..nloc * d {
+                        gc[a] = c(grad[a], 0.0);
+                    }
+                    let w_k = c(re.w[q] * vol_thk, 0.0);
+                    accumulate_viscous_qp_complex(&dm, ns, d, nloc, &gc, w_k, &mut bc, &mut ke);
+                }
+            }
+            mirror_upper_c(nd, &mut ke);
+            mesh.cell_dofs(ci, order, &mut scratch);
+            full.clear();
+            for comp in 0..d {
+                full.extend(scratch[..nloc].iter().map(|&gd| gd + comp * n1));
+            }
+            coo.push_block(&full, &full, &ke);
+        }
+        coo
+    });
+
+    let mut all = CCoo::new(n, n);
+    for b in blocks {
+        all.extend(&b);
+    }
+    all.to_csr()
+}
+
+fn assemble_pml_viscous_mixed(
+    mixed: &MixedDiscretisation,
+    dof_map: &MixedLagrangeDofMap,
+    eta6: &[M6],
+    plane: Plane,
+    thickness: f64,
+    resolved_pml: &ResolvedPmlDomains,
+) -> CCsr {
+    let d = mixed.dim;
+    let space = dof_map.space;
+    let order = space.order();
+    let n1 = dof_map.n_dofs;
+    let n = d * n1;
+    let thk = if d == 2 { thickness } else { 1.0 };
+    let ns = if d == 2 { 3 } else { 6 };
+    let nc = mixed.n_cells();
+    let chunk_size = 256usize;
+    let nchunks = nc.div_ceil(chunk_size).max(1);
+
+    let blocks = par::chunk_map(nchunks, par::worth_parallel(nc), |cid| {
+        let mut coo = CCoo::new(n, n);
+        let mut vals = Vec::new();
+        let mut dxi = Vec::new();
+        let mut sn = Vec::new();
+        let mut sdn = Vec::new();
+        let mut grad = Vec::new();
+        let mut gc = Vec::new();
+        let mut bc = Vec::new();
+        let mut ke = Vec::new();
+        let mut full = Vec::new();
+        let c0 = cid * chunk_size;
+        let c1 = ((cid + 1) * chunk_size).min(nc);
+        for ci in c0..c1 {
+            if eta6[ci].iter().flatten().all(|&v| v == 0.0) {
+                continue;
+            }
+            let dom = mixed.cell_labels[ci];
+            let ct = mixed.cell_type(ci);
+            let iso = IsoparametricCell::from_mesh(mixed, ci);
+            let in_pml = resolved_pml.contains(dom);
+            let deg = if in_pml || iso.curved { 2 * order + 4 } else { 2 * order + 2 };
+            let rule = quad_rule_mixed(ct, deg);
+            let cdofs = dof_map.cell_dofs(ci);
+            let nloc = cdofs.len();
+            let nd = d * nloc;
+            let dm = crate::solid::d_matrix(&eta6[ci], d, plane);
+            grad.resize(nloc * d, 0.0);
+            gc.resize(nloc * d, c(0.0, 0.0));
+            bc.resize(ns * nd, c(0.0, 0.0));
+            ke.clear();
+            ke.resize(nd * nd, c(0.0, 0.0));
+            for (xi, &wq) in rule.pts.iter().zip(&rule.w) {
+                let jg = iso.eval_into(xi, &mut sn, &mut sdn);
+                lagrange_shape_into(ct, space, xi, &mut vals, &mut dxi);
+                for a in 0..nloc {
+                    let gp = jg.map_grad(dxi[a]);
+                    grad[a * d..a * d + d].copy_from_slice(&gp[..d]);
+                }
+                let w_k = if in_pml {
+                    let x_w = wafer_point(&jg.x[..d], d);
+                    let (jac, loss) = resolved_pml.eval_jacobian(dom, x_w, d, false);
+                    for a in 0..nloc {
+                        for i in 0..d {
+                            let mut acc = c(0.0, 0.0);
+                            for k in 0..d {
+                                acc += jac.j_inv[k][i] * grad[a * d + k];
+                            }
+                            gc[a * d + i] = acc;
+                        }
+                    }
+                    jac.det * (wq * jg.det.abs() * thk) * loss
+                } else {
+                    for a in 0..nloc * d {
+                        gc[a] = c(grad[a], 0.0);
+                    }
+                    c(wq * jg.det.abs() * thk, 0.0)
+                };
+                accumulate_viscous_qp_complex(&dm, ns, d, nloc, &gc, w_k, &mut bc, &mut ke);
+            }
+            mirror_upper_c(nd, &mut ke);
+            full.clear();
+            for comp in 0..d {
+                full.extend(cdofs.iter().map(|&gd| gd + comp * n1));
+            }
+            coo.push_block(&full, &full, &ke);
+        }
+        coo
+    });
+
+    let mut all = CCoo::new(n, n);
+    for b in blocks {
+        all.extend(&b);
+    }
+    all.to_csr()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_damping_mech_simplex(
+    mesh: &SimplexMesh,
+    spec: &Problem,
+    constraints: &PiezoConstraints,
+    mats: &[PiezoCellMat],
+    rho: &[f64],
+    lrb_labels: &[i32],
+    has_visc: bool,
+    any_pml: bool,
+    resolved_pml: &ResolvedPmlDomains,
+) -> CCsr {
+    let d = mesh.dim;
+    let thk = if d == 2 { spec.thickness } else { 1.0 };
+    let mut c_uu_c = CCsr::zeros(constraints.n_mech, constraints.n_mech);
+    if has_visc {
+        let eta_wafer: Vec<_> = mats.iter().map(|m| m.eta).collect();
+        let cv = if any_pml {
+            constraints.restrict_mech_csr(&assemble_pml_viscous_simplex(
+                mesh,
+                &eta_wafer,
+                spec.order,
+                spec.plane,
+                spec.thickness,
+                resolved_pml,
+            ))
+        } else {
+            constraints
+                .restrict_mech_csr(&crate::solid::assemble_solid(
+                    mesh,
+                    &eta_wafer,
+                    spec.order,
+                    spec.plane,
+                    spec.thickness,
+                ))
+                .to_complex()
+        };
+        c_uu_c = CCsr::axpby(c(1.0, 0.0), &c_uu_c, c(1.0, 0.0), &cv);
+    }
+    if !lrb_labels.is_empty() {
+        let c6_arr: Vec<_> = mats.iter().map(|m| m.c6).collect();
+        let cl = constraints.restrict_mech_csr(&damping_matrix(mesh, &c6_arr, rho, lrb_labels, spec.order, d));
+        let cl_sc = if d == 2 { thk } else { 1.0 };
+        c_uu_c = CCsr::axpby(c(1.0, 0.0), &c_uu_c, c(cl_sc, 0.0), &cl.to_complex());
+    }
+    c_uu_c
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_damping_mech_mixed(
+    mixed: &MixedDiscretisation,
+    dof_map: &MixedLagrangeDofMap,
+    spec: &Problem,
+    constraints: &PiezoConstraints,
+    mats: &[PiezoCellMat],
+    rho: &[f64],
+    lrb_labels: &[i32],
+    has_visc: bool,
+    any_pml: bool,
+    resolved_pml: &ResolvedPmlDomains,
+) -> CCsr {
+    let d = mixed.dim;
+    let thk = if d == 2 { spec.thickness } else { 1.0 };
+    let mut c_uu_c = CCsr::zeros(constraints.n_mech, constraints.n_mech);
+    if has_visc {
+        let eta_wafer: Vec<_> = mats.iter().map(|m| m.eta).collect();
+        let cv = if any_pml {
+            constraints.restrict_mech_csr(&assemble_pml_viscous_mixed(
+                mixed,
+                dof_map,
+                &eta_wafer,
+                spec.plane,
+                spec.thickness,
+                resolved_pml,
+            ))
+        } else {
+            constraints
+                .restrict_mech_csr(&crate::solid::assemble_solid_mixed(
+                    mixed,
+                    dof_map,
+                    &eta_wafer,
+                    spec.plane,
+                    spec.thickness,
+                ))
+                .to_complex()
+        };
+        c_uu_c = CCsr::axpby(c(1.0, 0.0), &c_uu_c, c(1.0, 0.0), &cv);
+    }
+    if !lrb_labels.is_empty() {
+        let c6_arr: Vec<_> = mats.iter().map(|m| m.c6).collect();
+        let cl = constraints.restrict_mech_csr(&damping_matrix_mixed(mixed, dof_map, &c6_arr, rho, lrb_labels, d, thk));
+        c_uu_c = CCsr::axpby(c(1.0, 0.0), &c_uu_c, c(1.0, 0.0), &cl.to_complex());
+    }
+    c_uu_c
+}
+
 /// Extracts a sub-block CSR `a[rows, cols]` where `rows`, `cols` are ascending local indices.
 pub(crate) fn sub_csr<T: femcore::linalg::scalar::Scalar>(
     a: &femcore::linalg::csr::Csr<T>,
@@ -2476,25 +2801,18 @@ pub fn assemble_piezo_eigen_simplex(mesh: &SimplexMesh, spec: &Problem) -> Resul
         let mr_c = congruence_fast(&constraints.red_u, &m_uu_c);
 
         let c_uu_red_c = if has_damping {
-            let mut c_uu_r = RCsr::zeros(constraints.n_mech, constraints.n_mech);
-            if has_visc {
-                let eta_wafer: Vec<_> = mats.iter().map(|m| m.eta).collect();
-                let cv = constraints.restrict_mech_csr(&crate::solid::assemble_solid(
-                    mesh,
-                    &eta_wafer,
-                    order,
-                    spec.plane,
-                    spec.thickness,
-                ));
-                c_uu_r = RCsr::axpby(1.0, &c_uu_r, 1.0, &cv);
-            }
-            if !lrb_labels.is_empty() {
-                let c6_arr: Vec<_> = mats.iter().map(|m| m.c6).collect();
-                let cl = constraints.restrict_mech_csr(&damping_matrix(mesh, &c6_arr, &rho, &lrb_labels, order, d));
-                let cl_sc = if d == 2 { thk } else { 1.0 };
-                c_uu_r = RCsr::axpby(1.0, &c_uu_r, cl_sc, &cl);
-            }
-            Some(congruence_fast(&constraints.red_u, &c_uu_r.to_complex()))
+            let c_uu_c = assemble_damping_mech_simplex(
+                mesh,
+                spec,
+                &constraints,
+                &mats,
+                &rho,
+                &lrb_labels,
+                has_visc,
+                any_pml,
+                &resolved_pml,
+            );
+            Some(congruence_fast(&constraints.red_u, &c_uu_c))
         } else {
             None
         };
@@ -2659,32 +2977,19 @@ pub fn assemble_piezo_eigen_mixed(
         let mr_c = congruence_fast(&constraints.red_u, &m_uu_c);
 
         let c_uu_red_c = if has_damping {
-            let mut c_uu_r = RCsr::zeros(constraints.n_mech, constraints.n_mech);
-            if has_visc {
-                let eta_wafer: Vec<_> = mats.iter().map(|m| m.eta).collect();
-                let cv = constraints.restrict_mech_csr(&crate::solid::assemble_solid_mixed(
-                    mixed,
-                    dof_map,
-                    &eta_wafer,
-                    spec.plane,
-                    spec.thickness,
-                ));
-                c_uu_r = RCsr::axpby(1.0, &c_uu_r, 1.0, &cv);
-            }
-            if !lrb_labels.is_empty() {
-                let c6_arr: Vec<_> = mats.iter().map(|m| m.c6).collect();
-                let cl = constraints.restrict_mech_csr(&damping_matrix_mixed(
-                    mixed,
-                    dof_map,
-                    &c6_arr,
-                    &rho,
-                    &lrb_labels,
-                    d,
-                    thk,
-                ));
-                c_uu_r = RCsr::axpby(1.0, &c_uu_r, 1.0, &cl);
-            }
-            Some(congruence_fast(&constraints.red_u, &c_uu_r.to_complex()))
+            let c_uu_c = assemble_damping_mech_mixed(
+                mixed,
+                dof_map,
+                spec,
+                &constraints,
+                &mats,
+                &rho,
+                &lrb_labels,
+                has_visc,
+                any_pml,
+                &resolved_pml,
+            );
+            Some(congruence_fast(&constraints.red_u, &c_uu_c))
         } else {
             None
         };
@@ -2833,25 +3138,17 @@ pub(crate) fn assemble_piezo_driven_simplex(mesh: &SimplexMesh, spec: &Problem) 
     };
 
     let c_uu_full = if has_damping {
-        let mut c_uu_r = RCsr::zeros(constraints.n_mech, constraints.n_mech);
-        if has_visc {
-            let eta_wafer: Vec<_> = mats.iter().map(|m| m.eta).collect();
-            let cv = constraints.restrict_mech_csr(&crate::solid::assemble_solid(
-                mesh,
-                &eta_wafer,
-                order,
-                spec.plane,
-                spec.thickness,
-            ));
-            c_uu_r = RCsr::axpby(1.0, &c_uu_r, 1.0, &cv);
-        }
-        if !lrb_labels.is_empty() {
-            let c6_arr: Vec<_> = mats.iter().map(|m| m.c6).collect();
-            let cl = constraints.restrict_mech_csr(&damping_matrix(mesh, &c6_arr, &rho, &lrb_labels, order, d));
-            let cl_sc = if d == 2 { thk } else { 1.0 };
-            c_uu_r = RCsr::axpby(1.0, &c_uu_r, cl_sc, &cl);
-        }
-        Some(c_uu_r.to_complex())
+        Some(assemble_damping_mech_simplex(
+            mesh,
+            spec,
+            &constraints,
+            &mats,
+            &rho,
+            &lrb_labels,
+            has_visc,
+            any_pml,
+            &resolved_pml,
+        ))
     } else {
         None
     };
@@ -2971,32 +3268,18 @@ pub(crate) fn assemble_piezo_driven_mixed(
     };
 
     let c_uu_full = if has_damping {
-        let mut c_uu_r = RCsr::zeros(constraints.n_mech, constraints.n_mech);
-        if has_visc {
-            let eta_wafer: Vec<_> = mats.iter().map(|m| m.eta).collect();
-            let cv = constraints.restrict_mech_csr(&crate::solid::assemble_solid_mixed(
-                mixed,
-                dof_map,
-                &eta_wafer,
-                spec.plane,
-                spec.thickness,
-            ));
-            c_uu_r = RCsr::axpby(1.0, &c_uu_r, 1.0, &cv);
-        }
-        if !lrb_labels.is_empty() {
-            let c6_arr: Vec<_> = mats.iter().map(|m| m.c6).collect();
-            let cl = constraints.restrict_mech_csr(&damping_matrix_mixed(
-                mixed,
-                dof_map,
-                &c6_arr,
-                &rho,
-                &lrb_labels,
-                d,
-                thk,
-            ));
-            c_uu_r = RCsr::axpby(1.0, &c_uu_r, 1.0, &cl);
-        }
-        Some(c_uu_r.to_complex())
+        Some(assemble_damping_mech_mixed(
+            mixed,
+            dof_map,
+            spec,
+            &constraints,
+            &mats,
+            &rho,
+            &lrb_labels,
+            has_visc,
+            any_pml,
+            &resolved_pml,
+        ))
     } else {
         None
     };

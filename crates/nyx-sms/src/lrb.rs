@@ -454,7 +454,7 @@ pub(crate) fn solve_lrb_mixed(
 ) -> Result<SolveResult, String> {
     if f_search <= 0.0 {
         return Err(
-            "low-reflecting boundaries need a search frequency (the problem is quadratic in the frequency)".into()
+            "low-reflecting boundaries and viscoelastic damping need a positive search frequency (the problem is quadratic in the frequency)".into()
         );
     }
     if !spec.periodic.is_empty() {
@@ -596,7 +596,7 @@ pub fn assemble_lrb(
     crate::problem::check_simplex_straight(mesh)?;
     if f_search <= 0.0 {
         return Err(
-            "low-reflecting boundaries need a search frequency (the problem is quadratic in the frequency)".into()
+            "low-reflecting boundaries and viscoelastic damping need a positive search frequency (the problem is quadratic in the frequency)".into()
         );
     }
     if !spec.periodic.is_empty() {

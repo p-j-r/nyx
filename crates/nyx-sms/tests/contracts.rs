@@ -505,3 +505,52 @@ fn viscoelastic_eigenfrequency_yields_akhiezer_quality_factor() {
     let q_exact = 1.0 / (2.0 * std::f64::consts::PI * f0 * tau);
     assert!((q1 - q_exact).abs() / q_exact < 1e-2, "expected Q1 ~ {q_exact} from Kelvin-Voigt viscosity, got {q1}");
 }
+
+#[test]
+fn viscoelastic_eigenfrequency_rejects_nonpositive_f_search() {
+    use nyx_sms::{Bc, BcKind, Problem, Study};
+    let mesh = femcore::testkit::rect(1.0, 0.1, 4, 2);
+    let ex = exchange(&mesh);
+    let mut p = Problem::new(Study::Eigenfrequency { n_modes: 1, f_search: 0.0 }, 1);
+    for (k, v) in [("E", 100e9), ("nu", 0.25), ("rho", 2500.0), ("eta", 1.0e4)] {
+        p.materials.default.insert(k.into(), v);
+    }
+    p.bcs = vec![Bc { labels: vec![1], kind: BcKind::Fixed { fixed: [true; 3], values: [0.0; 3] } }];
+    let err = nyx_sms::run(&ex, &p, &femcore::progress::Progress::new())
+        .expect_err("viscoelastic eigenfrequency with f_search <= 0 must error");
+    assert!(
+        err.to_string().contains("positive search frequency"),
+        "unexpected error for viscoelastic f_search == 0: {err}"
+    );
+}
+
+#[test]
+fn piezo_pml_viscous_damping_assembles_complex_stretched_c_uu() {
+    use femcore::props::{Pml, PmlDir};
+    use nyx_sms::{Bc, BcKind, Problem, Study};
+    let mut mesh = femcore::testkit::rect(2.0, 0.2, 8, 2);
+    for ci in 0..mesh.n_cells() {
+        let vs = mesh.cell(ci);
+        let cx = vs.iter().map(|&v| mesh.point(v as usize)[0]).sum::<f64>() / vs.len() as f64;
+        mesh.cell_labels[ci] = if cx > 1.0 { 2 } else { 1 };
+    }
+    let mut p = Problem::new(Study::Eigenfrequency { n_modes: 1, f_search: 1.0e3 }, 1);
+    for dom in [1, 2] {
+        for (k, v) in [("E", 70e9), ("nu", 0.3), ("rho", 2500.0), ("eta", 1.0e4), ("eps_r", 10.0)] {
+            p.materials.set(dom, k, v);
+        }
+    }
+    let mut pml = Pml::auto_cartesian(PmlDir::Plus, PmlDir::Off, PmlDir::Off);
+    pml.bounds = Some(([1.0, 0.0, 0.0], [2.0, 0.0, 0.2]));
+    p.materials.pml.insert(2, pml);
+    p.bcs = vec![
+        Bc { labels: vec![1], kind: BcKind::Fixed { fixed: [true; 3], values: [0.0; 3] } },
+        Bc { labels: vec![1], kind: BcKind::Ground },
+    ];
+    let asm = nyx_sms::piezo_asm::assemble_piezo_eigen_simplex(&mesh, &p).unwrap();
+    let c_uu = asm.c_uu_red_c.expect("viscous piezo eigen assembly must populate c_uu_red_c");
+    assert!(
+        c_uu.values().iter().any(|z| z.im.abs() > 1e-6),
+        "PML-stretched viscous damping matrix c_uu_red_c must have nonzero imaginary entries"
+    );
+}

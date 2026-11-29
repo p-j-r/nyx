@@ -803,17 +803,24 @@ pub fn amg_wanted(dim: usize, n_free: usize) -> bool {
     n_free > if dim == 3 { AMG_THRESHOLD_3D } else { AMG_THRESHOLD }
 }
 
-/// Near-nullspace of the operator in node-major dof order: constants for a scalar field, the rigid
-/// body modes for displacements, with entries at constrained dofs set to zero.
-fn near_nullspace(mesh: &SimplexMesh, order: usize, ncomp: usize, is_fixed: &[bool], perm: &[usize]) -> Vec<Vec<f64>> {
-    let dim = mesh.dim;
+/// Near-nullspace of the operator in node-major dof order from raw interleaved coordinates (`stride >= dim`),
+/// with entries at constrained dofs set to zero.
+fn near_nullspace_from_coords(
+    dim: usize,
+    coords: &[f64],
+    stride: usize,
+    ncomp: usize,
+    is_fixed: &[bool],
+    perm: &[usize],
+) -> Vec<Vec<f64>> {
     let n = is_fixed.len();
     let n1 = n / ncomp;
-    let coords = mesh.dof_coordinates(order);
     let mut centre = vec![0.0; dim];
-    for p in coords.chunks(dim) {
-        for a in 0..dim {
-            centre[a] += p[a] / n1 as f64;
+    if n1 > 0 {
+        for node in 0..n1 {
+            for a in 0..dim {
+                centre[a] += coords[node * stride + a] / n1 as f64;
+            }
         }
     }
     let mut ns: Vec<Vec<f64>> = vec![];
@@ -831,15 +838,16 @@ fn near_nullspace(mesh: &SimplexMesh, order: usize, ncomp: usize, is_fixed: &[bo
         for r in 0..nrot {
             let mut v = vec![0.0; n];
             for node in 0..n1 {
-                let p: Vec<f64> = (0..dim).map(|a| coords[node * dim + a] - centre[a]).collect();
-                let (x, y, z) = (p[0], p[1], if dim == 3 { p[2] } else { 0.0 });
+                let p0 = coords[node * stride] - centre[0];
+                let p1 = coords[node * stride + 1] - centre[1];
+                let p2 = if dim == 3 { coords[node * stride + 2] - centre[2] } else { 0.0 };
                 let rot: [f64; 3] = if dim == 2 {
-                    [-y, x, 0.0]
+                    [-p1, p0, 0.0]
                 } else {
                     match r {
-                        0 => [0.0, -z, y],
-                        1 => [z, 0.0, -x],
-                        _ => [-y, x, 0.0],
+                        0 => [0.0, -p2, p1],
+                        1 => [p2, 0.0, -p0],
+                        _ => [-p1, p0, 0.0],
                     }
                 };
                 for c in 0..dim {
@@ -966,31 +974,10 @@ impl AmgSystem {
         mut opts: crate::linalg::amg_elastic::AmgOptions,
     ) -> Result<AmgSystem, String> {
         let t_setup = std::time::Instant::now();
-        let n = a.nrows();
+        let (n, is_fixed, dscale, perm, mp) = Self::prepare_permuted(ncomp, a, fixed);
+        let coords = mesh.dof_coordinates(order);
+        let ns = near_nullspace_from_coords(mesh.dim, &coords, mesh.dim, ncomp, &is_fixed, &perm);
         let n1 = n / ncomp;
-        let mut is_fixed = vec![false; n];
-        for &i in fixed {
-            is_fixed[i] = true;
-        }
-        let diag = a.diagonal();
-        let dscale = {
-            let (mut s, mut c) = (0.0, 0usize);
-            for i in 0..n {
-                if !is_fixed[i] {
-                    s += diag[i].abs();
-                    c += 1;
-                }
-            }
-            if c > 0 && s > 0.0 { s / c as f64 } else { 1.0 }
-        };
-        // node-major ordering (all components of a node together); the constrained copy is only an intermediate
-        // (as large as the matrix itself), so it is freed as soon as the permuted one exists
-        let perm: Vec<usize> = (0..n).map(|r| (r % ncomp) * n1 + r / ncomp).collect();
-        let mp = {
-            let m = Self::constrained(a, &is_fixed, dscale);
-            m.submatrix(&perm, &perm)
-        };
-        let ns = near_nullspace(mesh, order, ncomp, &is_fixed, &perm);
         if opts.line_smooth && ncomp == 1 && mesh.dim == 3 && opts.p1_columns.is_empty() {
             let (p1_cols, p2_cols) = detect_vertical_columns(mesh, order);
             opts.p1_columns = p1_cols;
@@ -1017,12 +1004,70 @@ impl AmgSystem {
         } else {
             crate::linalg::amg_elastic::Amg::new(&mp, ns, ncomp, &opts)?
         };
+        Ok(Self::finish(is_fixed, dscale, perm, mp, amg, fixed, t_setup))
+    }
+
+    /// Builds an [`AmgSystem`] directly from raw nodal coordinates (`coords` with `stride >= dim` per scalar DOF),
+    /// supporting native mixed meshes (`Tri`/`Quad`/`Tet`/`Prism`/`Hex`) without simplex-edge prolongation.
+    pub fn new_from_coords(
+        dim: usize,
+        coords: &[f64],
+        stride: usize,
+        ncomp: usize,
+        a: &Csr,
+        fixed: &[usize],
+        opts: crate::linalg::amg_elastic::AmgOptions,
+    ) -> Result<AmgSystem, String> {
+        let t_setup = std::time::Instant::now();
+        let (_n, is_fixed, dscale, perm, mp) = Self::prepare_permuted(ncomp, a, fixed);
+        let ns = near_nullspace_from_coords(dim, coords, stride, ncomp, &is_fixed, &perm);
+        let amg = crate::linalg::amg_elastic::Amg::new(&mp, ns, ncomp, &opts)?;
+        Ok(Self::finish(is_fixed, dscale, perm, mp, amg, fixed, t_setup))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn prepare_permuted(ncomp: usize, a: &Csr, fixed: &[usize]) -> (usize, Vec<bool>, f64, Vec<usize>, Csr) {
+        let n = a.nrows();
+        let n1 = n / ncomp;
+        let mut is_fixed = vec![false; n];
+        for &i in fixed {
+            is_fixed[i] = true;
+        }
+        let diag = a.diagonal();
+        let dscale = {
+            let (mut s, mut c) = (0.0, 0usize);
+            for i in 0..n {
+                if !is_fixed[i] {
+                    s += diag[i].abs();
+                    c += 1;
+                }
+            }
+            if c > 0 && s > 0.0 { s / c as f64 } else { 1.0 }
+        };
+        let perm: Vec<usize> = (0..n).map(|r| (r % ncomp) * n1 + r / ncomp).collect();
+        let mp = {
+            let m = Self::constrained(a, &is_fixed, dscale);
+            m.submatrix(&perm, &perm)
+        };
+        (n, is_fixed, dscale, perm, mp)
+    }
+
+    fn finish(
+        is_fixed: Vec<bool>,
+        dscale: f64,
+        perm: Vec<usize>,
+        mp: Csr,
+        amg: crate::linalg::amg_elastic::Amg,
+        fixed: &[usize],
+        t_setup: std::time::Instant,
+    ) -> AmgSystem {
+        let n = is_fixed.len();
         let free = free_dofs(n, fixed);
         let mut inv = vec![0usize; n];
         for (pos, &full) in perm.iter().enumerate() {
             inv[full] = pos;
         }
-        Ok(AmgSystem { n, perm, is_fixed, free, inv, dscale, mp, amg, setup_seconds: t_setup.elapsed().as_secs_f64() })
+        AmgSystem { n, perm, is_fixed, free, inv, dscale, mp, amg, setup_seconds: t_setup.elapsed().as_secs_f64() }
     }
 
     fn constrained(a: &Csr, is_fixed: &[bool], dscale: f64) -> Csr {

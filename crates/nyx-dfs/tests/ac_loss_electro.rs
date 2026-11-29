@@ -275,3 +275,48 @@ fn silicon_library_at_13ghz_and_anisotropic_tensor_loss_decode_without_optical_e
     assert!(an2.permittivity_im.is_some());
     assert!(an2.conductivity.is_some());
 }
+
+#[test]
+fn mixed_quad_electrostatics_ac_loss_populates_conductance_and_q_matrix() {
+    use femcore::mesh::cells::{CellMesh, CellType};
+    use nyx_physics::Mesh;
+
+    let (nx, ny) = (4usize, 4usize);
+    let mut cm = CellMesh::<2>::new();
+    for j in 0..=ny {
+        for i in 0..=nx {
+            cm.points.push([i as f64 / nx as f64, j as f64 / ny as f64]);
+        }
+    }
+    let vid = |i: usize, j: usize| -> u32 { (j * (nx + 1) + i) as u32 };
+    for j in 0..ny {
+        for i in 0..nx {
+            cm.push_cell(CellType::Quad, &[vid(i, j), vid(i + 1, j), vid(i + 1, j + 1), vid(i, j + 1)], 1);
+        }
+    }
+    for i in 0..nx {
+        cm.push_facet(&[vid(i, 0), vid(i + 1, 0)], 10);
+        cm.push_facet(&[vid(i, ny), vid(i + 1, ny)], 11);
+    }
+
+    let mesh = Mesh::D2(cm);
+    let freq = 10.0e9;
+    let tan_delta = 1.0e-4;
+    let mut spec = Problem::new(Study::Electrostatic, 2);
+    spec.freq = freq;
+    spec.materials.set(1, "eps_r", 10.0);
+    spec.materials.set(1, "tan_delta", tan_delta);
+    spec.bcs = vec![
+        Bc { labels: vec![10], kind: BcKind::Ground },
+        Bc { labels: vec![11], kind: BcKind::Terminal("top".into()) },
+    ];
+
+    let res = nyx_dfs::solve_electrostatics_mixed(&mesh, &spec).expect("mixed Quad AC-loss solve must succeed");
+    let cap = CapacitanceMatrixData::of(&res).expect("capacitance payload must be present");
+    let g_mat = cap.conductance_matrix_s.as_ref().expect("mixed conductance_matrix_s must be populated");
+    let q_mat = cap.q_dielectric_matrix.as_ref().expect("mixed q_dielectric_matrix must be populated");
+    assert!(g_mat[0][0] > 0.0, "G_00 must be positive, got {}", g_mat[0][0]);
+    let q00 = q_mat[0][0].expect("Q_00 must be Some");
+    let q_expected = 1.0 / tan_delta;
+    assert!((q00 - q_expected).abs() / q_expected < 1e-3, "mixed Q_00 = {q00} must match 1/tan_delta = {q_expected}");
+}

@@ -875,7 +875,12 @@ fn extract_3d_panels_and_stack(
         }
     }
 
-    let (eps_bot, grounded_backplane, t_sub_eff) = if below_doms.len() >= 2 {
+    let (eps_bot, grounded_backplane, t_sub_eff) = if below_doms.len() > 2 {
+        return Err(format!(
+            "planar_bem supports at most 2 dielectric regions below z = {z_sheet:.3e} m (substrate + bottom half-space), found {}",
+            below_doms.len()
+        ));
+    } else if below_doms.len() == 2 {
         let d_bot = below_doms[1].0;
         let e_bot = dom_eps.get(&d_bot).copied().unwrap_or(1.0);
         (e_bot, bot_grounded, t_sub)

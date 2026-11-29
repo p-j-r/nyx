@@ -1376,7 +1376,7 @@ pub fn solve_pml_modes(asm: &PmlAssembly) -> Result<PmlSolve, String> {
         .values
         .iter()
         .enumerate()
-        .filter(|(i, _)| asm.red.is_none() || rg_res.get(*i).is_none_or(|r| *r < 1e-6))
+        .filter(|(i, _)| rg_res.get(*i).is_none_or(|r| *r < 1e-6))
         .map(|(i, l)| {
             let mut f = l.sqrt() / (2.0 * std::f64::consts::PI);
             if f.re < 0.0 {
@@ -1386,7 +1386,7 @@ pub fn solve_pml_modes(asm: &PmlAssembly) -> Result<PmlSolve, String> {
         })
         .collect();
     freqs.sort_by(|a, b| a.1.re.partial_cmp(&b.1.re).unwrap());
-    if asm.red.is_some() && freqs.is_empty() {
+    if freqs.is_empty() {
         return Err("no eigenfrequencies converged near the shift".into());
     }
     let residuals: Vec<f64> = freqs.iter().map(|&(i, _)| rg_res.get(i).copied().unwrap_or(0.0)).collect();

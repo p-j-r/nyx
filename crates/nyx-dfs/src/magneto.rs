@@ -22,21 +22,22 @@ use crate::common::{
 };
 use crate::diag::DfsDiag;
 use crate::problem::{BcKind, Problem, Study};
-use femcore::edge_mixed::{eval_cell_basis_3d, NedEvalScratch, NedMixed};
+use femcore::edge_mixed::{build_ams_p1_from_masks, eval_cell_basis_3d, NedEvalScratch, NedMixed};
 use femcore::fem::*;
 use femcore::fem_mixed::{
     cell_corner_ref_coords, eval_facet_jacobian, facet_lagrange_shape, facet_rule_mixed, quad_rule_mixed,
     IsoparametricCell, LagrangeSpace, MixedLagrangeDofMap,
 };
 use femcore::fields::{local_bary, node_average, CellFields};
+use femcore::linalg::ams::{solve_ams_fgmres_many, AmsFgmresOptions};
 use femcore::linalg::csr::{Coo, RCsr as Csr};
-use femcore::linalg::driver::{dense_eigh, DirectSolveCheck, DirectSolver};
+use femcore::linalg::driver::{backward_residual_many, dense_eigh, DirectSolver};
 use femcore::mesh::mixed::MixedDiscretisation;
 use femcore::props::LinearSolver;
 use femcore::vvuq::{SourceField, UniformSource};
 use nyx_physics::{
-    cell_fields_of, discretise, discretise_mixed, Discretisation, Field, InductanceMatrixData, Mesh,
-    MixedToSimplexProjector, Scalar, Solution, SolveResult,
+    cell_fields_of, discretise, discretise_mixed, DiagnosticSeverity, Discretisation, Field, InductanceMatrixData,
+    Mesh, MixedToSimplexProjector, Scalar, Solution, SolveResult,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::PI;
@@ -1057,7 +1058,56 @@ where
     Ok((metas, rhs_u_list, c_flux_list))
 }
 
-type Mixed3dFluxoidResult = (Vec<Vec<f64>>, Vec<Vec<f64>>, Vec<String>, DirectSolveCheck);
+type Mixed3dFluxoidResult = (Vec<Vec<f64>>, Vec<Vec<f64>>, Vec<String>, DfsDiag);
+
+fn build_simplex_ams_topo(mesh: &Discretisation, fixed: &[usize], ground_labels: &[i32]) -> (Csr, Vec<[f64; 3]>) {
+    let n_edges = mesh.n_edges();
+    let n_pts = mesh.n_points();
+    let mut fixed_edges = vec![false; n_edges];
+    for &d in fixed {
+        if d < n_edges {
+            fixed_edges[d] = true;
+        }
+    }
+    let mut fixed_verts = vec![false; n_pts];
+    for f in 0..mesh.n_facets() {
+        if ground_labels.contains(&mesh.facet_labels[f]) {
+            for &v in mesh.facet(f) {
+                fixed_verts[v as usize] = true;
+            }
+        }
+    }
+    if n_pts > 0 && fixed_verts.iter().all(|&b| !b) {
+        // Pure Neumann/Robin: pin one scalar vertex so G^T K G is strictly SPD without altering im(G).
+        fixed_verts[0] = true;
+    }
+    let free_edges: Vec<usize> = (0..n_edges).filter(|&e| !fixed_edges[e]).collect();
+    let mut vert_map = vec![usize::MAX; n_pts];
+    let mut n_fv = 0usize;
+    for (v, &is_fixed) in fixed_verts.iter().enumerate() {
+        if !is_fixed {
+            vert_map[v] = n_fv;
+            n_fv += 1;
+        }
+    }
+    let mut g_coo = Coo::new(free_edges.len(), n_fv);
+    let mut ev = Vec::with_capacity(free_edges.len());
+    let edges = mesh.edges();
+    for (row, &eid) in free_edges.iter().enumerate() {
+        let (a, b) = edges[eid];
+        let (v_lo, v_hi) = if a < b { (a as usize, b as usize) } else { (b as usize, a as usize) };
+        if vert_map[v_lo] != usize::MAX {
+            g_coo.push(row, vert_map[v_lo], -1.0);
+        }
+        if vert_map[v_hi] != usize::MAX {
+            g_coo.push(row, vert_map[v_hi], 1.0);
+        }
+        let pa = mesh.point(v_lo);
+        let pb = mesh.point(v_hi);
+        ev.push([pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]]);
+    }
+    (g_coo.to_csr(), ev)
+}
 
 #[allow(clippy::too_many_arguments)]
 fn solve_mixed_3d_fluxoids_and_inductance<P, E>(
@@ -1074,6 +1124,8 @@ fn solve_mixed_3d_fluxoids_and_inductance<P, E>(
     edge_of: E,
     n_edges: usize,
     n_sverts: usize,
+    solver_pref: LinearSolver,
+    ams_topo: Option<(&Csr, &[[f64; 3]])>,
 ) -> Result<Mixed3dFluxoidResult, String>
 where
     P: Fn(u32) -> [f64; 3],
@@ -1100,12 +1152,89 @@ where
     }
 
     let kff = k_mag.submatrix(&free, &free);
-    let solver = DirectSolver::new(&kff, true)?;
-    let (w_sols_free, chk) = solver.solve_many_checked(&kff, &rhs_w_free_list);
-    let log = vec![format!(
-        "3D mixed_3d London magnetostatics: 1 factorization ({n_free} free dofs: {n_edges} Nedelec edges + {n_sverts} sheet phi_s nodes on {} deduplicated triangles) served {n_exc} excitation(s)",
-        dedup_sheets.len()
-    )];
+    let use_ams = n_sverts == 0
+        && n_free > 0
+        && ams_topo.is_some()
+        && (solver_pref == LinearSolver::Iterative || (solver_pref == LinearSolver::Auto && n_free >= 20_000));
+
+    let (w_sols_free, log, diag) = if use_ams {
+        let (g_free, ev_free) = ams_topo.unwrap();
+        let opts = AmsFgmresOptions { rtol: 1e-10, max_it: 400, restart: 50, ..Default::default() };
+        match solve_ams_fgmres_many(&kff, None, g_free, ev_free, &rhs_w_free_list, &opts) {
+            Ok((sols, stats)) => {
+                let bw_rel = backward_residual_many(&kff, &rhs_w_free_list, &sols);
+                let max_rel = bw_rel.max(stats.max_relative_residual);
+                if bw_rel.is_finite() && bw_rel <= 1e-6 {
+                    let mut diag = DfsDiag::new("ams_fgmres");
+                    diag.record_amg(stats.total_iterations, max_rel, true);
+                    diag.solver_kind = "ams_fgmres".to_string();
+                    let note = format!(
+                        "3D mixed_3d pure-Nedelec AMS-FGMRES ({n_free} free edges, {} iters, rel_bw {bw_rel:.2e}) served {n_exc} excitation(s)",
+                        stats.total_iterations
+                    );
+                    (sols, vec![note], diag)
+                } else if solver_pref == LinearSolver::Auto {
+                    let solver = DirectSolver::new(&kff, true)?;
+                    let (sols_dir, chk) = solver.solve_many_checked(&kff, &rhs_w_free_list);
+                    let mut diag = DfsDiag::new(chk.solver_kind);
+                    diag.absorb_direct(&chk);
+                    diag.push_warning(
+                        "ams_fallback_to_direct",
+                        DiagnosticSeverity::Warning,
+                        format!(
+                            "AMS-FGMRES backward residual {bw_rel:.2e} exceeded 1e-6; fell back to direct Cholesky"
+                        ),
+                    );
+                    let note = format!(
+                        "3D mixed_3d direct Cholesky fallback ({n_free} free edges) served {n_exc} excitation(s)"
+                    );
+                    (sols_dir, vec![note], diag)
+                } else {
+                    let mut diag = DfsDiag::new("ams_fgmres");
+                    diag.record_amg(stats.total_iterations, max_rel, false);
+                    diag.solver_kind = "ams_fgmres".to_string();
+                    diag.push_warning(
+                        "amg_not_converged",
+                        DiagnosticSeverity::Error,
+                        format!(
+                            "AMS-FGMRES backward residual {bw_rel:.2e} exceeded 1e-6 after {} iterations",
+                            stats.total_iterations
+                        ),
+                    );
+                    let note = format!(
+                        "3D mixed_3d pure-Nedelec AMS-FGMRES NOT converged ({n_free} free edges, {} iters, rel_bw {bw_rel:.2e})",
+                        stats.total_iterations
+                    );
+                    (sols, vec![note], diag)
+                }
+            }
+            Err(err) if solver_pref == LinearSolver::Auto => {
+                let solver = DirectSolver::new(&kff, true)?;
+                let (sols_dir, chk) = solver.solve_many_checked(&kff, &rhs_w_free_list);
+                let mut diag = DfsDiag::new(chk.solver_kind);
+                diag.absorb_direct(&chk);
+                diag.push_warning(
+                    "ams_fallback_to_direct",
+                    DiagnosticSeverity::Warning,
+                    format!("AMS-FGMRES setup/solve failed ({err}); fell back to direct Cholesky"),
+                );
+                let note =
+                    format!("3D mixed_3d direct Cholesky fallback ({n_free} free edges) served {n_exc} excitation(s)");
+                (sols_dir, vec![note], diag)
+            }
+            Err(err) => return Err(format!("AMS-FGMRES solver failed: {err}")),
+        }
+    } else {
+        let solver = DirectSolver::new(&kff, true)?;
+        let (sols, chk) = solver.solve_many_checked(&kff, &rhs_w_free_list);
+        let mut diag = DfsDiag::new(chk.solver_kind);
+        diag.absorb_direct(&chk);
+        let note = format!(
+            "3D mixed_3d London magnetostatics: 1 factorization ({n_free} free dofs: {n_edges} Nedelec edges + {n_sverts} sheet phi_s nodes on {} deduplicated triangles) served {n_exc} excitation(s)",
+            dedup_sheets.len()
+        );
+        (sols, vec![note], diag)
+    };
 
     let mut w_flux = vec![vec![0.0; n_total]; n_exc];
     let mut u_flux = Vec::with_capacity(n_exc);
@@ -1209,7 +1338,7 @@ where
         }
     }
 
-    Ok((l_mat, u_all, log, chk))
+    Ok((l_mat, u_all, log, diag))
 }
 
 fn mixed_3d_fields(mesh: &Discretisation, order: usize, a_edges: &[f64]) -> (Vec<Field>, CellFields) {
@@ -1643,7 +1772,15 @@ fn solve_mixed_3d_impl<S: SourceField<3>>(
     )?;
 
     let fixed: Vec<usize> = fixed_set.into_iter().collect();
-    let (l_mat, u_all, log, chk) = solve_mixed_3d_fluxoids_and_inductance(
+    let n_free_est = n_total.saturating_sub(fixed.len());
+    let ams_topo = if n_sverts == 0
+        && (spec.solver == LinearSolver::Iterative || (spec.solver == LinearSolver::Auto && n_free_est >= 20_000))
+    {
+        Some(build_simplex_ams_topo(mesh, &fixed, &ground_labels))
+    } else {
+        None
+    };
+    let (l_mat, u_all, log, diag) = solve_mixed_3d_fluxoids_and_inductance(
         &excitations,
         &metas,
         &dedup_sheets,
@@ -1657,9 +1794,9 @@ fn solve_mixed_3d_impl<S: SourceField<3>>(
         |a, b| Some(mesh.edge_index(a, b)),
         n_edges,
         n_sverts,
+        spec.solver,
+        ams_topo.as_ref().map(|(g, ev)| (g, ev.as_slice())),
     )?;
-    let mut diag = DfsDiag::new(chk.solver_kind);
-    diag.absorb_direct(&chk);
     let (diagnostics, error_budget) = diag.finish();
 
     let n_exc = excitations.len();
@@ -1684,7 +1821,6 @@ fn solve_mixed_3d_impl<S: SourceField<3>>(
     }
 
     push_inductance_scalars(&mut scalars, &excitations, &l_mat, "mixed_3d");
-    let _ = LinearSolver::Auto;
 
     let first_edges = u_all[0][..n_edges].to_vec();
     Ok((
@@ -2443,7 +2579,38 @@ fn solve_mixed_3d_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult, Stri
     )?;
 
     let fixed: Vec<usize> = fixed_set.into_iter().collect();
-    let (l_mat, u_all, log, chk) = solve_mixed_3d_fluxoids_and_inductance(
+    let n_free_est = n_total.saturating_sub(fixed.len());
+    let ams_p1 = if n_sverts == 0
+        && (spec.solver == LinearSolver::Iterative || (spec.solver == LinearSolver::Auto && n_free_est >= 20_000))
+    {
+        let mut fixed_edges = vec![false; n_edges];
+        for &d in &fixed {
+            if d < n_edges {
+                fixed_edges[d] = true;
+            }
+        }
+        let mut fixed_verts = vec![false; mixed.n_points()];
+        for f in 0..mixed.n_facets() {
+            if ground_labels.contains(&mixed.facet_labels[f]) {
+                for &v in mixed.facet(f) {
+                    fixed_verts[v as usize] = true;
+                }
+            }
+        }
+        for &f in &ie_rat_facets {
+            for &v in mixed.facet(f) {
+                fixed_verts[v as usize] = true;
+            }
+        }
+        if mixed.n_points() > 0 && fixed_verts.iter().all(|&b| !b) {
+            fixed_verts[0] = true;
+        }
+        let p1 = build_ams_p1_from_masks(&mixed, &ned.vkey, &fixed_edges, &fixed_verts);
+        (p1.free_edges.len() == n_free_est).then_some(p1)
+    } else {
+        None
+    };
+    let (l_mat, u_all, log, diag) = solve_mixed_3d_fluxoids_and_inductance(
         &excitations,
         &metas,
         &dedup_sheets,
@@ -2457,10 +2624,10 @@ fn solve_mixed_3d_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult, Stri
         |a, b| mixed.edge_index(a, b),
         n_edges,
         n_sverts,
+        spec.solver,
+        ams_p1.as_ref().map(|p1| (&p1.gradient_p1, p1.edge_vectors.as_slice())),
     )?;
 
-    let mut diag = crate::diag::DfsDiag::new("direct");
-    diag.absorb_direct(&chk);
     let (diagnostics, error_budget) = diag.finish();
 
     let n_exc = excitations.len();

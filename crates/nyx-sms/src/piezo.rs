@@ -422,7 +422,7 @@ pub(crate) fn solve_piezo_complex_schur(input: &PiezoComplexEigenInput<'_>) -> R
     let k_uu = crate::piezo_asm::sub_csr(k_red, 0, n_u, 0, n_u);
     let k_up = crate::piezo_asm::sub_csr(k_red, 0, n_u, n_u, n_tot);
 
-    let mut candidates: Vec<(C64, Vec<C64>, f64)> = Vec::with_capacity(res.values.len());
+    let mut raw_modes: Vec<(C64, Vec<C64>)> = Vec::with_capacity(res.values.len());
     for (i, &th) in res.values.iter().enumerate() {
         if th.norm() == 0.0 || th.norm() < th_cut {
             continue;
@@ -436,9 +436,14 @@ pub(crate) fn solve_piezo_complex_schur(input: &PiezoComplexEigenInput<'_>) -> R
         if un <= 1e-300 {
             continue;
         }
-        let mut u: Vec<C64> = u_raw.iter().map(|&z| z / un).collect();
-        let p_vec = recover_phi_complex(k_pp, k_pu, &[u.clone()])?.pop().unwrap_or_default();
+        let u: Vec<C64> = u_raw.iter().map(|&z| z / un).collect();
+        raw_modes.push((s, u));
+    }
+    let u_batch: Vec<Vec<C64>> = raw_modes.iter().map(|(_, u)| u.clone()).collect();
+    let p_batch = recover_phi_complex(k_pp, k_pu, &u_batch)?;
 
+    let mut candidates: Vec<(C64, Vec<C64>, f64)> = Vec::with_capacity(raw_modes.len());
+    for ((s, mut u), p_vec) in raw_modes.into_iter().zip(p_batch) {
         k_uu.spmv(&u, &mut r0);
         if k_up.ncols() > 0 {
             let mut ku_p = vec![C64::ZERO; n_u];

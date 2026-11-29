@@ -36,8 +36,10 @@ fn assert_json_value_close(path: &str, want: &Value, got: &Value, scale: f64, to
             }
         }
         (Value::Object(a), Value::Object(b)) => {
+            // Legacy golden snapshots written before `testkit::record` added `"l2"` lack `"l2"` on field stats.
+            let legacy_no_l2 = !a.contains_key("l2") && b.contains_key("l2");
             let mut ka: Vec<_> = a.keys().collect();
-            let mut kb: Vec<_> = b.keys().collect();
+            let mut kb: Vec<_> = b.keys().filter(|k| !(legacy_no_l2 && k.as_str() == "l2")).collect();
             ka.sort();
             kb.sort();
             if ka != kb {

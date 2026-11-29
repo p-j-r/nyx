@@ -540,7 +540,8 @@ pub fn solve_conduction_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult
         );
     }
 
-    let (v_mixed, note, diag) = solve_spd_mixed_checked(spec.solver, &k, &f, &fixed, &vals)?;
+    let coords = dof_map.dof_coordinates(&mixed);
+    let (v_mixed, note, diag) = solve_spd_mixed_checked(spec.solver, mixed.dim, &coords, &k, &f, &fixed, &vals)?;
     let log: Vec<String> = note.into_iter().collect();
     let (diagnostics, error_budget) = diag.finish();
 

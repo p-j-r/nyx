@@ -33,8 +33,8 @@ use femcore::mesh::mixed::{
     cell_local_edges, cell_local_quad_faces, cell_local_tri_faces, sorted_tri_face, FacetType, MixedDiscretisation,
     QUAD_EDGES, TRI_EDGES,
 };
-use femcore::pml::ie_exponential_stretch_1d;
-use femcore::props::{LinearSolver, Materials, Pml, PmlCoord, PmlDir, TensorKind};
+use femcore::pml::{infer_ie_curvilinear_extents, IeJacobian, StaticIeDomain, StaticIeProfile};
+use femcore::props::{LinearSolver, Materials, TensorKind};
 use femcore::vvuq::{SourceField, UniformSource};
 use nyx_physics::{
     cell_fields_of, CellField, Discretisation, Field, Mesh, MixedToSimplexProjector, Scalar, Solution, SolveResult,
@@ -364,124 +364,16 @@ pub fn assemble_solid(mesh: &Discretisation, c6: &[M6], order: usize, plane: Pla
 
 // ------------------------------------------------------------------ Static Infinite Elements (`ResolvedIeDomains`)
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct IeJacobian {
-    pub j_inv: [[f64; 3]; 3],
-    pub det: f64,
-    pub r_tilde: f64,
-}
-
-impl IeJacobian {
-    #[inline]
-    fn identity() -> Self {
-        Self { j_inv: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], det: 1.0, r_tilde: 1.0 }
-    }
-}
-
 #[derive(Clone, Debug)]
 pub(crate) struct ResolvedIeDomain {
     pub ie: InfiniteElement,
-    pub pml: Pml,
-    pub bounds: ([f64; 3], [f64; 3]),
+    pub inner: StaticIeDomain,
 }
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ResolvedIeDomains {
     pub domains: BTreeMap<i32, ResolvedIeDomain>,
     pub diagnostics: Vec<String>,
-}
-
-fn permute_real_wafer_to_2d(m: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
-    const P: [usize; 3] = [0, 2, 1];
-    let mut out = [[0.0; 3]; 3];
-    for i in 0..3 {
-        for j in 0..3 {
-            out[i][j] = m[P[i]][P[j]];
-        }
-    }
-    out
-}
-
-fn normalize_ie_axis(axis: [f64; 3], dim: usize) -> [f64; 3] {
-    let n = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
-    if n > 1e-30 {
-        [axis[0] / n, axis[1] / n, axis[2] / n]
-    } else if dim == 2 {
-        [0.0, 1.0, 0.0]
-    } else {
-        [0.0, 0.0, 1.0]
-    }
-}
-
-fn infer_ie_curvilinear_extents(pml: &mut Pml, pts_wafer: &[[f64; 3]], dim: usize) {
-    if pts_wafer.is_empty() {
-        return;
-    }
-    match &mut pml.coord {
-        PmlCoord::Cartesian => {}
-        PmlCoord::Spherical { center, r_in, thickness } => {
-            if *thickness <= 0.0 {
-                let (mut r_lo, mut r_hi) = (f64::INFINITY, 0.0_f64);
-                for p in pts_wafer {
-                    let dx = [p[0] - center[0], p[1] - center[1], p[2] - center[2]];
-                    let r = (dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2]).sqrt();
-                    r_lo = r_lo.min(r);
-                    r_hi = r_hi.max(r);
-                }
-                if r_hi > r_lo {
-                    *r_in = r_lo;
-                    *thickness = r_hi - r_lo;
-                }
-            }
-        }
-        PmlCoord::Cylindrical { center, axis, r_in, r_thickness, radial_on, axial, z_in, z_thickness } => {
-            let a_hat = normalize_ie_axis(*axis, dim);
-            let (mut r_lo, mut r_hi) = (f64::INFINITY, 0.0_f64);
-            let (mut z_lo, mut z_hi) = (f64::INFINITY, f64::NEG_INFINITY);
-            for p in pts_wafer {
-                let d = [p[0] - center[0], p[1] - center[1], p[2] - center[2]];
-                let zeta = d[0] * a_hat[0] + d[1] * a_hat[1] + d[2] * a_hat[2];
-                let rv = [d[0] - zeta * a_hat[0], d[1] - zeta * a_hat[1], d[2] - zeta * a_hat[2]];
-                let r = (rv[0] * rv[0] + rv[1] * rv[1] + rv[2] * rv[2]).sqrt();
-                r_lo = r_lo.min(r);
-                r_hi = r_hi.max(r);
-                z_lo = z_lo.min(zeta);
-                z_hi = z_hi.max(zeta);
-            }
-            if *radial_on && *r_thickness <= 0.0 && r_hi > r_lo {
-                *r_in = r_lo;
-                *r_thickness = r_hi - r_lo;
-            }
-            if *axial != PmlDir::Off && *z_thickness <= 0.0 && z_hi > z_lo {
-                *z_in = if *axial == PmlDir::Plus { z_lo } else { z_hi };
-                *z_thickness = z_hi - z_lo;
-            }
-        }
-    }
-}
-
-/// Evaluates `(s_u, inv_su, du_tilde)` along a 1D IE ray `t in [0, 1]` of physical thickness `length`.
-/// Computes `inv_su` directly without dividing by `s_u`, so at `t = 1` (`q = 0`) for `Rational`
-/// `inv_su == 0.0` with zero `Inf`/`NaN`.
-#[inline]
-fn eval_ie_ray_1d(ie: &InfiniteElement, t: f64, length: f64, default_pole: f64) -> (f64, f64, f64, f64) {
-    let t = t.clamp(0.0, 1.0);
-    let len = length.max(1e-300);
-    let d_pole = ie.pole_dist.unwrap_or(default_pole).max(1e-30);
-    match ie.profile {
-        IeProfile::Rational => {
-            let q = (1.0 - t).clamp(0.0, 1.0);
-            let q_safe = q.max(1e-12);
-            let s_u = d_pole / (len * q_safe * q_safe);
-            let inv_su = (len * q * q) / d_pole;
-            let du = (d_pole * t) / q_safe;
-            (s_u, inv_su, du, d_pole)
-        }
-        IeProfile::Exponential => {
-            let (s_u, du) = ie_exponential_stretch_1d(t, len, ie.decay);
-            (s_u, 1.0 / s_u, du, d_pole)
-        }
-    }
 }
 
 impl ResolvedIeDomains {
@@ -529,7 +421,21 @@ impl ResolvedIeDomains {
                 IeProfile::Exponential => "exponential + outer 1st-order spring Robin",
             };
             diagnostics.push(format!("static infinite element on domain {dom}: {prof_name}"));
-            domains.insert(dom, ResolvedIeDomain { ie: ie.clone(), pml, bounds });
+            let profile = match ie.profile {
+                IeProfile::Rational => StaticIeProfile::Rational,
+                IeProfile::Exponential => StaticIeProfile::Exponential,
+            };
+            let inner = StaticIeDomain {
+                profile,
+                pml,
+                d_pole: ie.pole_dist.unwrap_or(1.0).max(1e-30),
+                pole_dist: ie.pole_dist,
+                decay: ie.decay,
+                center: [0.0; 3],
+                bounds,
+                clamp_outer: ie.clamp_outer,
+            };
+            domains.insert(dom, ResolvedIeDomain { ie: ie.clone(), inner });
         }
         Self { domains, diagnostics }
     }
@@ -559,240 +465,17 @@ impl ResolvedIeDomains {
         sdn: &[[f64; 3]],
         dim: usize,
     ) -> IeJacobian {
-        let x_w = femcore::section::wafer_point(&jg.x[..dim], dim);
         let Some(rd) = self.domains.get(&dom) else {
             return IeJacobian::identity();
         };
-        if !iso.curved {
-            if let PmlCoord::Spherical { center, r_in, thickness } = rd.pml.coord {
-                if thickness > 0.0 {
-                    let mut u = 0.0;
-                    let mut g_m = [0.0; 3];
-                    for (b, node) in iso.nodes.iter().enumerate() {
-                        let pw = femcore::section::wafer_point(&node[..dim], dim);
-                        let dx = [pw[0] - center[0], pw[1] - center[1], pw[2] - center[2]];
-                        let rb = (dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2]).sqrt();
-                        u += sn[b] * rb;
-                        let gp = jg.map_grad(sdn[b]);
-                        for k in 0..dim {
-                            g_m[k] += rb * gp[k];
-                        }
-                    }
-                    if u < r_in {
-                        return IeJacobian::identity();
-                    }
-                    let g_w = if dim == 2 { [g_m[0], 0.0, g_m[1]] } else { g_m };
-                    let r_vec = [x_w[0] - center[0], x_w[1] - center[1], x_w[2] - center[2]];
-                    let c1 = r_vec[0] * g_w[0] + r_vec[1] * g_w[1] + r_vec[2] * g_w[2];
-                    let r_scale = thickness.max(r_in.abs()).max(1e-30);
-                    if u > 1e-15 * r_scale && c1 > 1e-15 * u {
-                        let t = ((u - r_in) / thickness).clamp(0.0, 1.0);
-                        let default_pole = if r_in > 0.0 { r_in } else { thickness };
-                        let (s_r, inv_sr, du_r, d_pole) = eval_ie_ray_1d(&rd.ie, t, thickness, default_pole);
-                        let r_tilde = (r_in + du_r).max(1e-12 * r_scale);
-                        let q_rem = (1.0 - t).clamp(0.0, 1.0);
-                        let (gamma, inv_gamma) = match rd.ie.profile {
-                            IeProfile::Rational => {
-                                let q_safe = q_rem.max(1e-12);
-                                let num = r_in * q_safe + d_pole * t;
-                                (num / (u * q_safe), (u * q_rem) / (r_in * q_rem + d_pole * t).max(1e-300))
-                            }
-                            IeProfile::Exponential => (r_tilde / u, u / r_tilde.max(1e-300)),
-                        };
-                        let ratio = c1 / u;
-                        let sigma = (1.0 - ratio) * gamma + ratio * s_r;
-                        let inv_sigma = if rd.ie.profile == IeProfile::Rational && q_rem <= 1e-6 {
-                            inv_sr / ratio.max(1e-300)
-                        } else {
-                            1.0 / sigma.max(1e-300)
-                        };
-                        let coeff = (inv_gamma - inv_sigma) / c1;
-                        let mut j_inv_w = [[0.0; 3]; 3];
-                        for p in 0..3 {
-                            for q_idx in 0..3 {
-                                let diag = if p == q_idx { inv_gamma } else { 0.0 };
-                                j_inv_w[p][q_idx] = diag - coeff * r_vec[p] * g_w[q_idx];
-                            }
-                        }
-                        if dim == 2 {
-                            j_inv_w[1][1] = 1.0;
-                            return IeJacobian {
-                                j_inv: permute_real_wafer_to_2d(j_inv_w),
-                                det: gamma * sigma,
-                                r_tilde,
-                            };
-                        }
-                        return IeJacobian { j_inv: j_inv_w, det: gamma * gamma * sigma, r_tilde };
-                    }
-                }
-            }
-        }
-        self.eval_jacobian(dom, x_w, dim)
+        rd.inner.eval_cell_jacobian_real(iso, jg, sn, sdn, dim)
     }
 
     pub(crate) fn eval_jacobian(&self, dom: i32, x_w: [f64; 3], dim: usize) -> IeJacobian {
         let Some(rd) = self.domains.get(&dom) else {
             return IeJacobian::identity();
         };
-        let (lo, hi) = rd.bounds;
-        match rd.pml.coord {
-            PmlCoord::Cartesian => {
-                let dirs = if dim == 2 { [rd.pml.x, PmlDir::Off, rd.pml.z] } else { [rd.pml.x, rd.pml.y, rd.pml.z] };
-                let mut s_w = [1.0; 3];
-                let mut inv_w = [1.0; 3];
-                let mut x_tilde = x_w;
-                let mut r_scale = 0.0_f64;
-                for a in 0..3 {
-                    let len = (hi[a] - lo[a]).max(1e-300);
-                    r_scale = r_scale.max(len).max(lo[a].abs()).max(hi[a].abs());
-                    let (t, default_pole) = match dirs[a] {
-                        PmlDir::Off => continue,
-                        PmlDir::Plus => {
-                            let pole = if lo[a] > 1e-12 * len { lo[a] } else { len };
-                            (((x_w[a] - lo[a]) / len).clamp(0.0, 1.0), pole)
-                        }
-                        PmlDir::Minus => {
-                            let pole = if hi[a] < -1e-12 * len { -hi[a] } else { len };
-                            (((hi[a] - x_w[a]) / len).clamp(0.0, 1.0), pole)
-                        }
-                    };
-                    let (su, inv_su, du, _) = eval_ie_ray_1d(&rd.ie, t, len, default_pole);
-                    s_w[a] = su;
-                    inv_w[a] = inv_su;
-                    x_tilde[a] = match dirs[a] {
-                        PmlDir::Plus => lo[a] + du,
-                        PmlDir::Minus => hi[a] - du,
-                        PmlDir::Off => x_w[a],
-                    };
-                }
-                let mut j_inv_w = [[0.0; 3]; 3];
-                for a in 0..3 {
-                    j_inv_w[a][a] = inv_w[a];
-                }
-                let det = if dim == 2 { s_w[0] * s_w[2] } else { s_w[0] * s_w[1] * s_w[2] };
-                let r_tilde = if dim == 2 {
-                    x_tilde[0].hypot(x_tilde[2])
-                } else {
-                    (x_tilde[0] * x_tilde[0] + x_tilde[1] * x_tilde[1] + x_tilde[2] * x_tilde[2]).sqrt()
-                }
-                .max(1e-12 * r_scale.max(1e-30));
-                let j_inv = if dim == 2 { permute_real_wafer_to_2d(j_inv_w) } else { j_inv_w };
-                IeJacobian { j_inv, det, r_tilde }
-            }
-            PmlCoord::Cylindrical { center, axis, r_in, r_thickness, radial_on, axial, z_in, z_thickness } => {
-                let a_hat = normalize_ie_axis(axis, dim);
-                let d_vec = [x_w[0] - center[0], x_w[1] - center[1], x_w[2] - center[2]];
-                let zeta = d_vec[0] * a_hat[0] + d_vec[1] * a_hat[1] + d_vec[2] * a_hat[2];
-                let r_vec = [d_vec[0] - zeta * a_hat[0], d_vec[1] - zeta * a_hat[1], d_vec[2] - zeta * a_hat[2]];
-                let r = (r_vec[0] * r_vec[0] + r_vec[1] * r_vec[1] + r_vec[2] * r_vec[2]).sqrt();
-                let r_scale = r_thickness.max(r_in.abs()).max(z_thickness).max(1e-30);
-
-                let (mut s_r, mut inv_sr, mut s_phi, mut inv_sphi, mut r_tilde_cyl) = (1.0, 1.0, 1.0, 1.0, r);
-                if radial_on && r_thickness > 0.0 && r >= r_in {
-                    let t_r = ((r - r_in) / r_thickness).clamp(0.0, 1.0);
-                    let default_pole = if r_in > 0.0 { r_in } else { r_thickness };
-                    let (sr_v, inv_sr_v, du_r, d_pole) = eval_ie_ray_1d(&rd.ie, t_r, r_thickness, default_pole);
-                    s_r = sr_v;
-                    inv_sr = inv_sr_v;
-                    r_tilde_cyl = r_in + du_r;
-                    if r > 1e-15 * r_scale {
-                        match rd.ie.profile {
-                            IeProfile::Rational => {
-                                let q = (1.0 - t_r).clamp(0.0, 1.0);
-                                let q_safe = q.max(1e-12);
-                                let num = r_in * q_safe + d_pole * t_r;
-                                s_phi = num / (r * q_safe);
-                                inv_sphi = (r * q) / (r_in * q + d_pole * t_r).max(1e-300);
-                            }
-                            IeProfile::Exponential => {
-                                s_phi = r_tilde_cyl / r;
-                                inv_sphi = r / r_tilde_cyl.max(1e-300);
-                            }
-                        }
-                    } else {
-                        s_phi = s_r;
-                        inv_sphi = inv_sr;
-                    }
-                }
-
-                let (mut s_zeta, mut inv_szeta, mut zeta_tilde) = (1.0, 1.0, zeta);
-                if dim == 3 && axial != PmlDir::Off && z_thickness > 0.0 {
-                    let raw_tz = match axial {
-                        PmlDir::Plus => (zeta - z_in) / z_thickness,
-                        PmlDir::Minus => (z_in - zeta) / z_thickness,
-                        PmlDir::Off => 0.0,
-                    };
-                    if raw_tz >= 0.0 {
-                        let t_z = raw_tz.clamp(0.0, 1.0);
-                        let default_pole = if z_in.abs() > 1e-12 * z_thickness { z_in.abs() } else { z_thickness };
-                        let (sz_v, inv_sz_v, du_z, _) = eval_ie_ray_1d(&rd.ie, t_z, z_thickness, default_pole);
-                        s_zeta = sz_v;
-                        inv_szeta = inv_sz_v;
-                        zeta_tilde = if axial == PmlDir::Plus { z_in + du_z } else { z_in - du_z };
-                    }
-                }
-
-                let r_hat = if r > 1e-30 { [r_vec[0] / r, r_vec[1] / r, r_vec[2] / r] } else { [0.0; 3] };
-                let mut j_inv_w = [[0.0; 3]; 3];
-                let dinv_r = inv_sr - inv_sphi;
-                for p in 0..3 {
-                    for q in 0..3 {
-                        let id_pq = if p == q { 1.0 } else { 0.0 };
-                        let pa = a_hat[p] * a_hat[q];
-                        let pr = r_hat[p] * r_hat[q];
-                        j_inv_w[p][q] = inv_sphi * (id_pq - pa) + dinv_r * pr + inv_szeta * pa;
-                    }
-                }
-                let det = if dim == 2 { s_r * s_phi } else { s_r * s_phi * s_zeta };
-                let r_tilde = if dim == 2 { r_tilde_cyl } else { r_tilde_cyl.hypot(zeta_tilde) }.max(1e-12 * r_scale);
-                let j_inv = if dim == 2 { permute_real_wafer_to_2d(j_inv_w) } else { j_inv_w };
-                IeJacobian { j_inv, det, r_tilde }
-            }
-            PmlCoord::Spherical { center, r_in, thickness } => {
-                if thickness <= 0.0 {
-                    return IeJacobian::identity();
-                }
-                let r_vec = [x_w[0] - center[0], x_w[1] - center[1], x_w[2] - center[2]];
-                let big_r = (r_vec[0] * r_vec[0] + r_vec[1] * r_vec[1] + r_vec[2] * r_vec[2]).sqrt();
-                if big_r < r_in {
-                    return IeJacobian::identity();
-                }
-                let r_scale = thickness.max(r_in.abs()).max(1e-30);
-                let t = ((big_r - r_in) / thickness).clamp(0.0, 1.0);
-                let default_pole = if r_in > 0.0 { r_in } else { thickness };
-                let (s_r, inv_sr, du_r, d_pole) = eval_ie_ray_1d(&rd.ie, t, thickness, default_pole);
-                let r_tilde = (r_in + du_r).max(1e-12 * r_scale);
-                let (s_om, inv_som) = if big_r > 1e-15 * r_scale {
-                    match rd.ie.profile {
-                        IeProfile::Rational => {
-                            let q = (1.0 - t).clamp(0.0, 1.0);
-                            let q_safe = q.max(1e-12);
-                            let num = r_in * q_safe + d_pole * t;
-                            (num / (big_r * q_safe), (big_r * q) / (r_in * q + d_pole * t).max(1e-300))
-                        }
-                        IeProfile::Exponential => (r_tilde / big_r, big_r / r_tilde.max(1e-300)),
-                    }
-                } else {
-                    (s_r, inv_sr)
-                };
-                let r_hat =
-                    if big_r > 1e-30 { [r_vec[0] / big_r, r_vec[1] / big_r, r_vec[2] / big_r] } else { [0.0; 3] };
-                let mut j_inv_w = [[0.0; 3]; 3];
-                let dinv = inv_sr - inv_som;
-                for p in 0..3 {
-                    for q in 0..3 {
-                        let id_pq = if p == q { 1.0 } else { 0.0 };
-                        let pr = r_hat[p] * r_hat[q];
-                        j_inv_w[p][q] = inv_som * id_pq + dinv * pr;
-                    }
-                }
-                if dim == 2 {
-                    j_inv_w[1][1] = 1.0;
-                    return IeJacobian { j_inv: permute_real_wafer_to_2d(j_inv_w), det: s_r * s_om, r_tilde };
-                }
-                IeJacobian { j_inv: j_inv_w, det: s_r * s_om * s_om, r_tilde }
-            }
-        }
+        rd.inner.eval_jacobian_real(x_w, dim)
     }
 
     pub(crate) fn outer_clamped_dofs(
@@ -813,7 +496,8 @@ impl ResolvedIeDomains {
         let d = mixed.dim;
         crate::pml::outer_faces_mixed_where(mixed, dof_map, &spec.inactive, &protected, |dom, pts_w| {
             self.domains.get(&dom).is_some_and(|rd| {
-                rd.ie.clamp_outer && crate::pml::is_outer_termination_face(&rd.pml, rd.bounds, pts_w, d, false)
+                rd.ie.clamp_outer
+                    && crate::pml::is_outer_termination_face(&rd.inner.pml, rd.inner.bounds, pts_w, d, false)
             })
         })
     }
@@ -999,7 +683,7 @@ pub(crate) fn collect_exponential_ie_faces(
                 continue;
             }
             let pts_w = fv.map(|v| femcore::section::wafer_point(mixed.point(v as usize), 2));
-            if crate::pml::is_outer_termination_face(&rd.pml, rd.bounds, &pts_w, 2, false) {
+            if crate::pml::is_outer_termination_face(&rd.inner.pml, rd.inner.bounds, &pts_w, 2, false) {
                 faces.push((ci, FacetType::Edge2, fv.to_vec()));
             }
         }
@@ -1033,7 +717,7 @@ pub(crate) fn collect_exponential_ie_faces(
                 continue;
             }
             let pts_w = fv.map(|v| femcore::section::wafer_point(mixed.point(v as usize), 3));
-            if crate::pml::is_outer_termination_face(&rd.pml, rd.bounds, &pts_w, 3, false) {
+            if crate::pml::is_outer_termination_face(&rd.inner.pml, rd.inner.bounds, &pts_w, 3, false) {
                 faces.push((ci, FacetType::Tri3, fv.to_vec()));
             }
         }
@@ -1047,7 +731,7 @@ pub(crate) fn collect_exponential_ie_faces(
                 continue;
             }
             let pts_w = fv.map(|v| femcore::section::wafer_point(mixed.point(v as usize), 3));
-            if crate::pml::is_outer_termination_face(&rd.pml, rd.bounds, &pts_w, 3, false) {
+            if crate::pml::is_outer_termination_face(&rd.inner.pml, rd.inner.bounds, &pts_w, 3, false) {
                 faces.push((ci, FacetType::Quad4, fv.to_vec()));
             }
         }
@@ -3188,7 +2872,7 @@ fn solve_variant_mixed_with_source<const D: usize, S: SourceField<D>>(
                 .filter(|b| matches!(b.kind, BcKind::LowReflecting))
                 .flat_map(|b| b.labels.iter().copied())
                 .collect();
-            if !lrb_labels.is_empty() || (spec.materials.has_viscosity() && *f_search > 0.0) {
+            if !lrb_labels.is_empty() || spec.materials.has_viscosity() {
                 return crate::lrb::solve_lrb_mixed(
                     raw_mesh,
                     mixed,
@@ -3374,7 +3058,7 @@ fn solve_variant_with_source<const D: usize, S: SourceField<D>>(
                 .filter(|b| matches!(b.kind, BcKind::LowReflecting))
                 .flat_map(|b| b.labels.iter().copied())
                 .collect();
-            if !lrb_labels.is_empty() || (spec.materials.has_viscosity() && *f_search > 0.0) {
+            if !lrb_labels.is_empty() || spec.materials.has_viscosity() {
                 return crate::lrb::solve_lrb(mesh, spec, &st, &k, &m, &rho, &lrb_labels, *n_modes, *f_search, t0);
             }
             let free = free_dofs(n, &st.fixed);

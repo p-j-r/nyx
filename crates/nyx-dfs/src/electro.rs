@@ -1365,118 +1365,31 @@ pub fn solve_electrostatics_with_source_and_robin<const D: usize, S: SourceField
             m_work.qp_edge_list().len()
         ));
     }
-    let mut v_all = vec![vec![0.0; n]; n_term];
-    for j in 0..n_term {
-        for (&d, &val) in fixed.iter().zip(&vals_list[j]) {
-            v_all[j][d] = val;
+    let tol = {
+        let base_tol = if spec.tol > 0.0 { spec.tol } else { 1e-10 };
+        if need_rt {
+            base_tol.min(1e-11)
+        } else {
+            base_tol
         }
-    }
-
-    let mut diag = DfsDiag::new("direct_chol");
-    if n_free > 0 {
-        let kff = asm.k.submatrix(&free, &free);
-        let kfx = asm.k.submatrix(&free, &fixed);
-        let rhs_list: Vec<Vec<f64>> = vals_list
-            .iter()
-            .map(|vals| {
-                let kx = kfx.matvec(vals);
-                free.iter().enumerate().map(|(a, &i)| asm.f[i] - kx[a]).collect()
-            })
-            .collect();
-        let solve_direct = |log: &mut Vec<String>, diag: &mut DfsDiag| -> Result<Vec<Vec<f64>>, String> {
-            let solver = DirectSolver::new(&kff, true)?;
-            let (sols, chk) = solver.solve_many_checked(&kff, &rhs_list);
-            diag.absorb_direct(&chk);
-            log.push(format!(
-                "direct Cholesky: 1 factorization ({n_free} free dofs) served {n_term} terminal right-hand side(s)"
-            ));
-            Ok(sols)
-        };
-
-        if use_amg {
+    };
+    let (v_all, mut diag) = solve_terminal_systems(
+        use_amg,
+        spec.solver,
+        &asm.k,
+        &asm.f,
+        &fixed,
+        &free,
+        &vals_list,
+        tol,
+        || {
             let opts =
                 femcore::linalg::amg_elastic::AmgOptions { line_smooth: spec.amg_line_smooth, ..Default::default() };
-            let sys = AmgSystem::new_with(m_work, order, 1, &asm.k, &fixed, opts)?;
-            let base_tol = if spec.tol > 0.0 { spec.tol } else { 1e-10 };
-            let tol = if need_rt { base_tol.min(1e-11) } else { base_tol };
-            let mut amg_rhs_list = Vec::with_capacity(n_term);
-            let mut fv_list = Vec::with_capacity(n_term);
-            for j in 0..n_term {
-                let ku = asm.k.matvec(&v_all[j]);
-                let rhs: Vec<f64> = (0..n).map(|i| asm.f[i] - ku[i]).collect();
-                let fv: Vec<(usize, f64)> = fixed.iter().copied().zip(vals_list[j].iter().copied()).collect();
-                amg_rhs_list.push(rhs);
-                fv_list.push(fv);
-            }
-            let (u_all, its, worst_rel) = sys.solve_block_with(None, &amg_rhs_list, &fv_list, tol, 600);
-            let u_free_all: Vec<Vec<f64>> = (0..n_term).map(|j| free.iter().map(|&i| u_all[j][i]).collect()).collect();
-            let bw_rel = backward_residual_many(&kff, &rhs_list, &u_free_all);
-            let max_rel = worst_rel.max(bw_rel);
-            let amg_ok = worst_rel.is_finite() && worst_rel <= tol * 2.0;
-            if amg_ok {
-                for j in 0..n_term {
-                    for &i in &free {
-                        v_all[j][i] = u_all[j][i];
-                    }
-                }
-                diag.record_amg(its, max_rel, true);
-                log.push(format!(
-                    "AMG-CG: 1 hierarchy setup ({} levels {:?}{}, {:.1} s) served {n_term} terminal right-hand side(s) ({its} block iterations, max residual {max_rel:.1e})",
-                    sys.n_levels(),
-                    sys.sizes(),
-                    if sys.line_smooth_active() {
-                        format!(", {} vertical-line columns", sys.n_line_columns())
-                    } else {
-                        String::new()
-                    },
-                    sys.setup_seconds
-                ));
-            } else if spec.solver == LinearSolver::Auto || n_free <= 50_000 {
-                let sols = solve_direct(&mut log, &mut diag)?;
-                for j in 0..n_term {
-                    for (a, &i) in free.iter().enumerate() {
-                        v_all[j][i] = sols[j][a];
-                    }
-                }
-                diag.push_warning(
-                    "amg_fallback_to_direct",
-                    DiagnosticSeverity::Warning,
-                    format!(
-                        "AMG block CG residual {worst_rel:.2e} exceeded tight threshold {:.2e}; fell back to direct Cholesky",
-                        tol * 2.0
-                    ),
-                );
-            } else {
-                for j in 0..n_term {
-                    for &i in &free {
-                        v_all[j][i] = u_all[j][i];
-                    }
-                }
-                diag.record_amg(its, max_rel, false);
-                diag.push_warning(
-                    "amg_not_converged",
-                    DiagnosticSeverity::Error,
-                    format!(
-                        "the iterative AMG solver did not converge (residual {worst_rel:.2e} > {:.2e} after {its} iterations)",
-                        tol * 2.0
-                    ),
-                );
-                log.push(format!(
-                    "AMG-CG: NOT converged ({its} iterations, residual {worst_rel:.2e} > {:.2e})",
-                    tol * 2.0
-                ));
-            }
-        } else {
-            let sols = solve_direct(&mut log, &mut diag)?;
-            for j in 0..n_term {
-                for (a, &i) in free.iter().enumerate() {
-                    v_all[j][i] = sols[j][a];
-                }
-            }
-        }
-    } else {
-        log.push(format!("0 free dofs: {n_term} terminal right-hand side(s) determined by boundary constraints"));
-    }
+            AmgSystem::new_with(m_work, order, 1, &asm.k, &fixed, opts)
+        },
+        "free dofs",
+        &mut log,
+    )?;
 
     let kv_all: Vec<Vec<f64>> = v_all.iter().map(|v| asm.k.matvec(v)).collect();
     let mut c_raw = vec![vec![0.0; n_term]; n_term];
@@ -1715,6 +1628,131 @@ pub fn solve_electrostatics_with_source_and_robin<const D: usize, S: SourceField
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn solve_terminal_systems(
+    use_amg: bool,
+    solver_pref: LinearSolver,
+    k: &Csr,
+    f: &[f64],
+    fixed: &[usize],
+    free: &[usize],
+    vals_list: &[Vec<f64>],
+    tol: f64,
+    build_amg: impl FnOnce() -> Result<AmgSystem, String>,
+    dof_label: &str,
+    log: &mut Vec<String>,
+) -> Result<(Vec<Vec<f64>>, DfsDiag), String> {
+    let n = k.nrows();
+    let n_term = vals_list.len();
+    let n_free = free.len();
+    let mut v_all = vec![vec![0.0; n]; n_term];
+    for j in 0..n_term {
+        for (&d, &val) in fixed.iter().zip(&vals_list[j]) {
+            v_all[j][d] = val;
+        }
+    }
+    let mut diag = DfsDiag::new("direct_chol");
+    if n_free == 0 {
+        log.push(format!("0 free dofs: {n_term} terminal right-hand side(s) determined by boundary constraints"));
+        return Ok((v_all, diag));
+    }
+
+    let kff = k.submatrix(free, free);
+    let kfx = k.submatrix(free, fixed);
+    let rhs_list: Vec<Vec<f64>> = vals_list
+        .iter()
+        .map(|vals| {
+            let kx = kfx.matvec(vals);
+            free.iter().enumerate().map(|(a, &i)| f[i] - kx[a]).collect()
+        })
+        .collect();
+    let solve_direct = |log: &mut Vec<String>, diag: &mut DfsDiag| -> Result<Vec<Vec<f64>>, String> {
+        let solver = DirectSolver::new(&kff, true)?;
+        let (sols, chk) = solver.solve_many_checked(&kff, &rhs_list);
+        diag.absorb_direct(&chk);
+        log.push(format!(
+            "direct Cholesky: 1 factorization ({n_free} {dof_label}) served {n_term} terminal right-hand side(s)"
+        ));
+        Ok(sols)
+    };
+
+    if use_amg {
+        let sys = build_amg()?;
+        let mut amg_rhs_list = Vec::with_capacity(n_term);
+        let mut fv_list = Vec::with_capacity(n_term);
+        for j in 0..n_term {
+            let ku = k.matvec(&v_all[j]);
+            let rhs: Vec<f64> = (0..n).map(|i| f[i] - ku[i]).collect();
+            let fv: Vec<(usize, f64)> = fixed.iter().copied().zip(vals_list[j].iter().copied()).collect();
+            amg_rhs_list.push(rhs);
+            fv_list.push(fv);
+        }
+        let (u_all, its, worst_rel) = sys.solve_block_with(None, &amg_rhs_list, &fv_list, tol, 600);
+        let u_free_all: Vec<Vec<f64>> = (0..n_term).map(|j| free.iter().map(|&i| u_all[j][i]).collect()).collect();
+        let bw_rel = backward_residual_many(&kff, &rhs_list, &u_free_all);
+        let max_rel = worst_rel.max(bw_rel);
+        diag = DfsDiag::new("amg_pcg");
+        if max_rel.is_finite() && max_rel <= tol * 2.0 {
+            for j in 0..n_term {
+                for &i in free {
+                    v_all[j][i] = u_all[j][i];
+                }
+            }
+            diag.record_amg(its, max_rel, true);
+            log.push(format!(
+                "AMG-CG: 1 hierarchy setup ({} levels {:?}{}, {:.1} s) served {n_term} terminal right-hand side(s) ({its} block iterations, max residual {max_rel:.1e})",
+                sys.n_levels(),
+                sys.sizes(),
+                if sys.line_smooth_active() {
+                    format!(", {} vertical-line columns", sys.n_line_columns())
+                } else {
+                    String::new()
+                },
+                sys.setup_seconds
+            ));
+        } else if solver_pref == LinearSolver::Auto || n_free <= 50_000 {
+            let sols = solve_direct(log, &mut diag)?;
+            for j in 0..n_term {
+                for (a, &i) in free.iter().enumerate() {
+                    v_all[j][i] = sols[j][a];
+                }
+            }
+            diag.push_warning(
+                "amg_fallback_to_direct",
+                DiagnosticSeverity::Warning,
+                format!(
+                    "AMG block CG residual {max_rel:.2e} exceeded tight threshold {:.2e}; fell back to direct Cholesky",
+                    tol * 2.0
+                ),
+            );
+        } else {
+            for j in 0..n_term {
+                for &i in free {
+                    v_all[j][i] = u_all[j][i];
+                }
+            }
+            diag.record_amg(its, max_rel, false);
+            diag.push_warning(
+                "amg_not_converged",
+                DiagnosticSeverity::Error,
+                format!(
+                    "the iterative AMG solver did not converge (residual {max_rel:.2e} > {:.2e} after {its} iterations)",
+                    tol * 2.0
+                ),
+            );
+            log.push(format!("AMG-CG: NOT converged ({its} iterations, residual {max_rel:.2e} > {:.2e})", tol * 2.0));
+        }
+    } else {
+        let sols = solve_direct(log, &mut diag)?;
+        for j in 0..n_term {
+            for (a, &i) in free.iter().enumerate() {
+                v_all[j][i] = sols[j][a];
+            }
+        }
+    }
+    Ok((v_all, diag))
+}
+
 fn electrostatics_fields_mixed(
     mixed: &MixedDiscretisation,
     dof_map: &MixedLagrangeDofMap,
@@ -1929,7 +1967,9 @@ pub fn solve_electrostatics_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveRe
             fixed = pairs.iter().map(|p| p.0).collect();
             vals = pairs.iter().map(|p| p.1).collect();
         }
-        let (v_mixed, solver_note, diag) = solve_spd_mixed_checked(spec.solver, &k, &f, &fixed, &vals)?;
+        let coords = dof_map.dof_coordinates(&mixed);
+        let (v_mixed, solver_note, diag) =
+            solve_spd_mixed_checked(spec.solver, mixed.dim, &coords, &k, &f, &fixed, &vals)?;
         let (fields, cell_fields, v_simplex) =
             electrostatics_fields_mixed(&mixed, &dof_map, &simplex, &proj, order, &v_mixed);
         let en = norm_of(&components(&fields[1].values, mixed.dim));
@@ -2019,39 +2059,32 @@ pub fn solve_electrostatics_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveRe
         })
         .collect();
 
-    let mut v_all = vec![vec![0.0; n]; n_term];
-    for j in 0..n_term {
-        for (&d, &val) in fixed.iter().zip(&vals_list[j]) {
-            v_all[j][d] = val;
-        }
-    }
-
+    let use_amg = match spec.solver {
+        LinearSolver::Direct => false,
+        LinearSolver::Iterative => true,
+        LinearSolver::Auto => n_free >= 12_000,
+    } && !fixed.is_empty()
+        && n_free > 0;
+    let tol = if spec.tol > 0.0 { spec.tol } else { 1e-10 };
     let mut log = Vec::new();
-    let mut diag = DfsDiag::new("direct_chol");
-    if n_free > 0 {
-        let kff = k.submatrix(&free, &free);
-        let kfx = k.submatrix(&free, &fixed);
-        let rhs_list: Vec<Vec<f64>> = vals_list
-            .iter()
-            .map(|vals| {
-                let kx = kfx.matvec(vals);
-                free.iter().enumerate().map(|(a, &i)| f[i] - kx[a]).collect()
-            })
-            .collect();
-        let solver = DirectSolver::new(&kff, true)?;
-        let (sols, chk) = solver.solve_many_checked(&kff, &rhs_list);
-        diag.absorb_direct(&chk);
-        for j in 0..n_term {
-            for (a, &i) in free.iter().enumerate() {
-                v_all[j][i] = sols[j][a];
-            }
-        }
-        log.push(format!(
-            "direct Cholesky: 1 factorization ({n_free} free mixed-cell dofs) served {n_term} terminal right-hand side(s)"
-        ));
-    } else {
-        log.push(format!("0 free dofs: {n_term} terminal right-hand side(s) determined by boundary constraints"));
-    }
+    let (v_all, diag) = solve_terminal_systems(
+        use_amg,
+        spec.solver,
+        &k,
+        &f,
+        &fixed,
+        &free,
+        &vals_list,
+        tol,
+        || {
+            let opts =
+                femcore::linalg::amg_elastic::AmgOptions { line_smooth: spec.amg_line_smooth, ..Default::default() };
+            let coords = dof_map.dof_coordinates(&mixed);
+            AmgSystem::new_from_coords(mixed.dim, &coords, mixed.dim, 1, &k, &fixed, opts)
+        },
+        "free mixed-cell dofs",
+        &mut log,
+    )?;
 
     let kv_all: Vec<Vec<f64>> = v_all.iter().map(|v| k.matvec(v)).collect();
     let mut c_raw = vec![vec![0.0; n_term]; n_term];
@@ -2085,6 +2118,27 @@ pub fn solve_electrostatics_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveRe
             maxwell_matrix_f[i][j] = sym;
             maxwell_matrix_f[j][i] = sym;
         }
+    }
+
+    let ac = crate::ac_loss::compute_ac_loss_mixed(
+        &mixed,
+        &dof_map,
+        &ie_map,
+        spec,
+        (spec.freq > 0.0).then_some(spec.freq),
+        &k,
+        &free,
+        &v_all,
+        &maxwell_matrix_f,
+    )?;
+    maxwell_matrix_f = ac.corrected_maxwell_matrix_f;
+    if ac.conductance_matrix_s.is_some() || ac.q_dielectric_matrix.is_some() {
+        log.push(format!(
+            "ac_loss: evaluated dielectric conductance/Q matrices (freq = {:.3e} Hz, max tan_delta_eff = {:.3e}{})",
+            spec.freq,
+            ac.max_tan_delta_eff,
+            if ac.delta_c_second_order_f.is_some() { ", applied complex Schur Delta C" } else { "" }
+        ));
     }
 
     let mut mutual_matrix_f = vec![vec![0.0; n_term]; n_term];
@@ -2157,6 +2211,8 @@ pub fn solve_electrostatics_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveRe
         maxwell_matrix_f,
         mutual_matrix_f,
         ec_matrix_hz,
+        conductance_matrix_s: ac.conductance_matrix_s,
+        q_dielectric_matrix: ac.q_dielectric_matrix,
         ..Default::default()
     };
     scalars.push(cap_data.scalar());

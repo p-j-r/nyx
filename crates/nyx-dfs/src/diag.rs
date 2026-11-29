@@ -89,21 +89,17 @@ pub(crate) fn solve_spd_direct_checked(
     Ok((u, chk, n_free))
 }
 
-/// Solves `K u = f` with `u[fixed] = values` via AMG-CG or direct sparse Cholesky, enforcing
-/// `worst_rel <= tol * 2.0` on iterative solves (falling back to direct if `Auto` or affordable,
-/// else marking `converged = false` + Error warning) and populating [`DfsDiag`].
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn solve_spd_checked(
-    mesh: &Discretisation,
-    order: usize,
-    ncomp: usize,
+fn solve_spd_with_amg_or_direct(
+    use_amg: bool,
     solver_pref: LinearSolver,
     k: &Csr,
     f: &[f64],
     fixed: &[usize],
     values: &[f64],
     tol: f64,
-    line_smooth: bool,
+    build_amg: impl FnOnce() -> Result<AmgSystem, String>,
+    direct_label: &str,
 ) -> Result<(Vec<f64>, Option<String>, DfsDiag), String> {
     let n = k.nrows();
     let free = free_dofs(n, fixed);
@@ -115,15 +111,9 @@ pub(crate) fn solve_spd_checked(
         }
         return Ok((u, Some("0 free dofs: determined by boundary constraints".into()), DfsDiag::new("direct_chol")));
     }
-    let use_amg = match solver_pref {
-        LinearSolver::Direct => false,
-        LinearSolver::Iterative => true,
-        LinearSolver::Auto => amg_wanted(mesh.dim, n_free),
-    } && !fixed.is_empty();
 
     if use_amg {
-        let opts = AmgOptions { line_smooth, ..Default::default() };
-        let sys = AmgSystem::new_with(mesh, order, ncomp, k, fixed, opts)?;
+        let sys = build_amg()?;
         let mut uvec = vec![0.0; n];
         for (&d, &v) in fixed.iter().zip(values) {
             uvec[d] = v;
@@ -146,16 +136,16 @@ pub(crate) fn solve_spd_checked(
         };
         let x_free: Vec<f64> = free.iter().map(|&i| x[i]).collect();
         let bw_rel = backward_residual_many(&kff, std::slice::from_ref(&rhs_free), std::slice::from_ref(&x_free));
-        let worst_rel = rel.max(bw_rel);
+        let max_rel = rel.max(bw_rel);
         let mut diag = DfsDiag::new("amg_pcg");
-        if worst_rel.is_finite() && worst_rel <= tol * 2.0 {
-            diag.record_amg(its, worst_rel, true);
+        if max_rel.is_finite() && max_rel <= tol * 2.0 {
+            diag.record_amg(its, max_rel, true);
             let note = format!(
                 "AMG-CG ({} levels {:?}, {} iterations, residual {:.1e})",
                 sys.n_levels(),
                 sys.sizes(),
                 its,
-                worst_rel
+                max_rel
             );
             return Ok((x, Some(note), diag));
         }
@@ -174,48 +164,102 @@ pub(crate) fn solve_spd_checked(
                 "amg_fallback_to_direct",
                 DiagnosticSeverity::Warning,
                 format!(
-                    "AMG-CG residual {rel:.2e} exceeded tight bound {:.2e}; fell back to direct Cholesky",
+                    "AMG-CG residual {max_rel:.2e} exceeded tight bound {:.2e}; fell back to direct Cholesky",
                     tol * 2.0
                 ),
             );
-            let note =
-                format!("AMG-CG residual {rel:.2e} exceeded 2*tol; direct Cholesky fallback ({n_free} free dofs)");
+            let note = format!(
+                "AMG-CG residual {max_rel:.2e} exceeded 2*tol; direct Cholesky fallback ({n_free} {direct_label})"
+            );
             return Ok((u, Some(note), diag));
         }
-        diag.record_amg(its, worst_rel, false);
+        diag.record_amg(its, max_rel, false);
         diag.push_warning(
             "amg_not_converged",
             DiagnosticSeverity::Error,
-            format!("AMG-CG failed to reach 2*tol ({:.2e}): residual = {rel:.2e} after {its} iterations", tol * 2.0),
+            format!(
+                "AMG-CG failed to reach 2*tol ({:.2e}): residual = {max_rel:.2e} after {its} iterations",
+                tol * 2.0
+            ),
         );
-        let note = format!("AMG-CG NOT converged ({its} iterations, residual {rel:.2e} > {:.2e})", tol * 2.0);
+        let note = format!("AMG-CG NOT converged ({its} iterations, residual {max_rel:.2e} > {:.2e})", tol * 2.0);
         return Ok((x, Some(note), diag));
     }
 
     let (u, chk, n_free) = solve_spd_direct_checked(k, f, fixed, values)?;
     let mut diag = DfsDiag::new(chk.solver_kind);
     diag.absorb_direct(&chk);
-    let note = format!("direct Cholesky ({n_free} free dofs, eps_alg = {:.2e})", chk.algebraic_residual);
+    let note = format!("direct Cholesky ({n_free} {direct_label}, eps_alg = {:.2e})", chk.algebraic_residual);
     Ok((u, Some(note), diag))
 }
 
-/// Checked variant of `common::solve_spd_mixed`.
+/// Solves `K u = f` with `u[fixed] = values` via AMG-CG or direct sparse Cholesky, enforcing
+/// `worst_rel <= tol * 2.0` on iterative solves (falling back to direct if `Auto` or affordable,
+/// else marking `converged = false` + Error warning) and populating [`DfsDiag`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn solve_spd_checked(
+    mesh: &Discretisation,
+    order: usize,
+    ncomp: usize,
+    solver_pref: LinearSolver,
+    k: &Csr,
+    f: &[f64],
+    fixed: &[usize],
+    values: &[f64],
+    tol: f64,
+    line_smooth: bool,
+) -> Result<(Vec<f64>, Option<String>, DfsDiag), String> {
+    let n = k.nrows();
+    let n_free = n.saturating_sub(fixed.len());
+    let use_amg = match solver_pref {
+        LinearSolver::Direct => false,
+        LinearSolver::Iterative => true,
+        LinearSolver::Auto => amg_wanted(mesh.dim, n_free),
+    } && !fixed.is_empty();
+    let opts = AmgOptions { line_smooth, ..Default::default() };
+    solve_spd_with_amg_or_direct(
+        use_amg,
+        solver_pref,
+        k,
+        f,
+        fixed,
+        values,
+        tol,
+        || AmgSystem::new_with(mesh, order, ncomp, k, fixed, opts),
+        "free dofs",
+    )
+}
+
+/// Solves a real SPD system `K u = f` with Dirichlet constraints `(fixed, vals)` on a
+/// `MixedDiscretisation` using `AmgSystem::new_from_coords` (for `Iterative` or large `Auto`)
+/// or direct sparse Cholesky.
 pub(crate) fn solve_spd_mixed_checked(
-    _solver_pref: LinearSolver,
+    solver_pref: LinearSolver,
+    dim: usize,
+    coords: &[f64],
     k: &Csr,
     f: &[f64],
     fixed: &[usize],
     vals: &[f64],
 ) -> Result<(Vec<f64>, Option<String>, DfsDiag), String> {
-    let (u, chk, n_free) = solve_spd_direct_checked(k, f, fixed, vals)?;
-    let mut diag = DfsDiag::new(chk.solver_kind);
-    diag.absorb_direct(&chk);
-    let note = if n_free == 0 {
-        Some("0 free dofs: determined by boundary constraints".into())
-    } else {
-        Some(format!("direct Cholesky ({n_free} free mixed-cell dofs, eps_alg = {:.2e})", chk.algebraic_residual))
-    };
-    Ok((u, note, diag))
+    let n = k.nrows();
+    let n_free = n.saturating_sub(fixed.len());
+    let use_amg = match solver_pref {
+        LinearSolver::Direct => false,
+        LinearSolver::Iterative => true,
+        LinearSolver::Auto => n_free >= 12_000,
+    } && !fixed.is_empty();
+    solve_spd_with_amg_or_direct(
+        use_amg,
+        solver_pref,
+        k,
+        f,
+        fixed,
+        vals,
+        1e-10,
+        || AmgSystem::new_from_coords(dim, coords, dim, 1, k, fixed, AmgOptions::default()),
+        "free mixed-cell dofs",
+    )
 }
 
 /// Checked replacement for `AmgSystem::solve_free` accepting `matrix: Option<&Csr>`, `n`, and `free`,
