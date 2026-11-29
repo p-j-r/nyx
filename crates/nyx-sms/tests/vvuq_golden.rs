@@ -166,7 +166,7 @@ fn golden_solid_3d_lrb_viscoelastic_parsed_json_parity() {
     let got = summarize_value(&res);
 
     let path: PathBuf = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/golden/solid_3d_lrb_viscoelastic.json");
-    if std::env::var_os("NYX_WRITE_VVUQ_GOLDEN").is_some() {
+    if std::env::var("NYX_WRITE_GOLDEN").is_ok_and(|w| w == "solid_3d_lrb_viscoelastic" || w == "ALL") {
         std::fs::write(&path, format!("{}\n", serde_json::to_string_pretty(&got).unwrap())).unwrap();
         return;
     }

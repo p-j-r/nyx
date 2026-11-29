@@ -3220,6 +3220,7 @@ fn solve_variant_mixed_with_source<const D: usize, S: SourceField<D>>(
             order_idx.sort_by(|&a, &b| pairs.values[a].partial_cmp(&pairs.values[b]).unwrap());
             let mut solutions = Vec::new();
             let mut scalars = Vec::new();
+            let mut mode_scalars = Vec::new();
             for (j, &i) in order_idx.iter().enumerate() {
                 let freq = pairs.values[i].max(0.0).sqrt() / (2.0 * std::f64::consts::PI);
                 let mut u = vec![0.0; n];
@@ -3252,7 +3253,15 @@ fn solve_variant_mixed_with_source<const D: usize, S: SourceField<D>>(
                     value: Some(freq),
                     ..Default::default()
                 });
-                scalars.push((format!("f{} (Hz)", j + 1), Scalar::Num(freq)));
+                nyx_physics::push_mode_scalar(
+                    &mut scalars,
+                    &mut mode_scalars,
+                    j,
+                    "f",
+                    "Hz",
+                    format!("f{} (Hz)", j + 1),
+                    Scalar::Num(freq),
+                );
             }
             let mut log = vec![format!(
                 "Krylov dimension {}{}",
@@ -3271,6 +3280,7 @@ fn solve_variant_mixed_with_source<const D: usize, S: SourceField<D>>(
                 dim: d as u8,
                 solutions,
                 scalars,
+                mode_scalars,
                 log,
                 seconds: t0.elapsed().as_secs_f64(),
                 dofs: n,
@@ -3377,6 +3387,7 @@ fn solve_variant_with_source<const D: usize, S: SourceField<D>>(
             order_idx.sort_by(|&a, &b| pairs.values[a].partial_cmp(&pairs.values[b]).unwrap());
             let mut solutions = vec![];
             let mut scalars = vec![];
+            let mut mode_scalars = vec![];
             for (j, &i) in order_idx.iter().enumerate() {
                 let freq = pairs.values[i].max(0.0).sqrt() / (2.0 * std::f64::consts::PI);
                 let mut u = vec![0.0; n];
@@ -3395,7 +3406,15 @@ fn solve_variant_with_source<const D: usize, S: SourceField<D>>(
                     value: Some(freq),
                     ..Default::default()
                 });
-                scalars.push((format!("f{} (Hz)", j + 1), Scalar::Num(freq)));
+                nyx_physics::push_mode_scalar(
+                    &mut scalars,
+                    &mut mode_scalars,
+                    j,
+                    "f",
+                    "Hz",
+                    format!("f{} (Hz)", j + 1),
+                    Scalar::Num(freq),
+                );
             }
             let mut log = vec![format!(
                 "Krylov dimension {}{}",
@@ -3419,6 +3438,7 @@ fn solve_variant_with_source<const D: usize, S: SourceField<D>>(
                 dim: d as u8,
                 solutions,
                 scalars,
+                mode_scalars,
                 log,
                 seconds: t0.elapsed().as_secs_f64(),
                 dofs: n,

@@ -601,8 +601,8 @@ pub fn optomechanics_with_meshes(
         )));
     }
     let dim = opt_disc.dim;
-    let opt_order = (opt_result.order as usize).clamp(1, 2);
-    let mech_order = (mech_result.order as usize).clamp(1, 2);
+    let opt_order = opt_result.field_sample_order();
+    let mech_order = mech_result.field_sample_order();
     let ly = if dim == 2 { opts.length_m } else { 1.0 };
 
     let opt_sol = opt_result.solutions.get(opts.optical_mode_index).ok_or_else(|| {

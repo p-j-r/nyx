@@ -145,3 +145,58 @@ fn optional_null_parameters_use_default_while_required_null_is_refused() {
     s.study.params = json!({ "freq": null });
     assert!(err(&s).contains("'freq'") && err(&s).contains("required"));
 }
+
+#[test]
+fn physics_schema_exposes_format_and_dispersive_property() {
+    struct DispMock;
+    impl Physics for DispMock {
+        fn id(&self) -> &'static str {
+            "dsp"
+        }
+        fn name(&self) -> &'static str {
+            "Dispersive mock"
+        }
+        fn studies(&self) -> Vec<StudyDesc> {
+            vec![StudyDesc {
+                kind: "modes".into(),
+                name: "Modes".into(),
+                doc: "".into(),
+                dims: Dims::Both,
+                params: vec![],
+            }]
+        }
+        fn bc_kinds(&self) -> Vec<BcDesc> {
+            vec![]
+        }
+        fn properties(&self) -> Vec<PropDesc> {
+            vec![PropDesc::new("eps_r", "Permittivity", "", PropKind::Dispersive, &[], Some(1.0))]
+        }
+        fn params(&self) -> Vec<ParamDesc> {
+            vec![]
+        }
+        fn fields(&self, _: &str) -> Vec<FieldDesc> {
+            vec![]
+        }
+        fn exports(&self) -> Vec<FieldLink> {
+            vec![]
+        }
+        fn imports(&self) -> Vec<FieldLink> {
+            vec![]
+        }
+        fn sizing(&self, _: &ProblemSpec, _: Option<&std::sync::Arc<femcore::material::Library>>) -> Sizing {
+            Sizing { order: 1, headroom: 1.0, wavelengths: Default::default() }
+        }
+        fn validate(&self, _: &ProblemSpec, _: &Mesh) -> Result<(), Error> {
+            Ok(())
+        }
+        fn solve(&self, _: &Mesh, _: &ProblemSpec, _: &mut Ctx) -> Result<SolveResult, Error> {
+            Ok(SolveResult { physics: "dsp".into(), ..Default::default() })
+        }
+    }
+    let schema = physics_schema(&DispMock);
+    assert_eq!(schema["properties"]["format"]["const"], json!(PROBLEM_FORMAT));
+    let req = schema["required"].as_array().unwrap();
+    assert!(!req.iter().any(|v| v == "format"));
+    let disp = &schema["properties"]["materials"]["additionalProperties"]["oneOf"][1]["properties"]["eps_r"];
+    assert_eq!(disp["oneOf"].as_array().unwrap().len(), 2);
+}

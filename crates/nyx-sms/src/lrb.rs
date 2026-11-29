@@ -488,6 +488,7 @@ pub(crate) fn solve_lrb_mixed(
     order_idx.sort_by(|&a, &b| solved.omegas[a].re.partial_cmp(&solved.omegas[b].re).unwrap());
     let mut solutions = Vec::new();
     let mut scalars = Vec::new();
+    let mut mode_scalars = Vec::new();
     let mut unstable_count = 0usize;
     for (j, &i) in order_idx.iter().enumerate() {
         let f = solved.omegas[i] / (2.0 * std::f64::consts::PI);
@@ -507,9 +508,25 @@ pub(crate) fn solve_lrb_mixed(
             format!("mode {}: {:.6e} {:+.3e}i Hz (Q = {:.3e})", j + 1, f.re, f.im, q)
         };
         solutions.push(Solution { label, fields, cell_fields, value: Some(f.re), ..Default::default() });
-        scalars.push((format!("f{} (Hz)", j + 1), Scalar::Text(format!("{:.8e} {:+.4e}i", f.re, f.im))));
+        nyx_physics::push_mode_scalar(
+            &mut scalars,
+            &mut mode_scalars,
+            j,
+            "f",
+            "Hz",
+            format!("f{} (Hz)", j + 1),
+            Scalar::Text(format!("{:.8e} {:+.4e}i", f.re, f.im)),
+        );
         if q.is_finite() {
-            scalars.push((format!("Q{}", j + 1), Scalar::Num(q)));
+            nyx_physics::push_mode_scalar(
+                &mut scalars,
+                &mut mode_scalars,
+                j,
+                "Q",
+                "",
+                format!("Q{}", j + 1),
+                Scalar::Num(q),
+            );
         }
     }
     let mut log = vec![format!(
@@ -530,6 +547,7 @@ pub(crate) fn solve_lrb_mixed(
         dim: d as u8,
         solutions,
         scalars,
+        mode_scalars,
         log,
         seconds: t0.elapsed().as_secs_f64(),
         dofs: n,
@@ -636,6 +654,7 @@ pub fn lrb_fields(mesh: &Discretisation, asm: &LrbAssembly, solved: &LrbSolve) -
     order_idx.sort_by(|&a, &b| omegas[a].re.partial_cmp(&omegas[b].re).unwrap());
     let mut solutions = vec![];
     let mut scalars = vec![];
+    let mut mode_scalars = vec![];
     let mut unstable_count = 0usize;
     for (j, &i) in order_idx.iter().enumerate() {
         let f = omegas[i] / (2.0 * std::f64::consts::PI);
@@ -661,9 +680,25 @@ pub fn lrb_fields(mesh: &Discretisation, asm: &LrbAssembly, solved: &LrbSolve) -
             value: Some(f.re),
             ..Default::default()
         });
-        scalars.push((format!("f{} (Hz)", j + 1), Scalar::Text(format!("{:.8e} {:+.4e}i", f.re, f.im))));
+        nyx_physics::push_mode_scalar(
+            &mut scalars,
+            &mut mode_scalars,
+            j,
+            "f",
+            "Hz",
+            format!("f{} (Hz)", j + 1),
+            Scalar::Text(format!("{:.8e} {:+.4e}i", f.re, f.im)),
+        );
         if q.is_finite() {
-            scalars.push((format!("Q{}", j + 1), Scalar::Num(q)));
+            nyx_physics::push_mode_scalar(
+                &mut scalars,
+                &mut mode_scalars,
+                j,
+                "Q",
+                "",
+                format!("Q{}", j + 1),
+                Scalar::Num(q),
+            );
         }
     }
     let mut log = vec![format!(
@@ -683,6 +718,7 @@ pub fn lrb_fields(mesh: &Discretisation, asm: &LrbAssembly, solved: &LrbSolve) -
         dim: d as u8,
         solutions,
         scalars,
+        mode_scalars,
         log,
         dofs: n,
         diagnostics: Some(diagnostics),

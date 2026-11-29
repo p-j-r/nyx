@@ -110,9 +110,9 @@ fn a_ring_in_the_wafer_frame_has_the_frozen_frequencies_of_the_model_axes() {
     let b = 57.6;
     // wafer axes: c axis tilted from the normal z towards x (the radial direction)
     let wafer = ring_frequencies(&sapphire_ring(&tilt_about_y(b), m), m);
-    // frozen when the same ring was described in the model axes of the (r, z) half-plane (NYX_WRITE_GOLDEN=1 rewrites the file)
+    // frozen when the same ring was described in the model axes of the (r, z) half-plane (NYX_WRITE_GOLDEN=ring_model_axes rewrites the file)
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/ring_model_axes.json");
-    if std::env::var("NYX_WRITE_GOLDEN").is_ok() {
+    if std::env::var("NYX_WRITE_GOLDEN").is_ok_and(|w| w == "ring_model_axes" || w == "ALL") {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let text = format!("{{\"description\": \"sapphire ring, c axis 57.6 deg from z towards r, model axes (r, z, theta), azimuthal order 2: lowest elastic frequencies (Hz)\", \"m\": 2, \"frequencies\": {:?}}}\n", wafer);
         std::fs::write(&path, text).unwrap();

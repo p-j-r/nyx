@@ -351,6 +351,7 @@ fn r11a_mode_scalar_metadata_takes_precedence_and_keeps_legacy_fallback() {
                 log: vec![],
                 diagnostics: None,
                 error_budget: None,
+                mode_scalars: Vec::new(),
             })
         }
     }
@@ -594,12 +595,14 @@ fn reduce_p2_interior_extremum_and_quadrature_warning() {
                         nloc,
                         re: vals,
                         im: vec![],
+                        sample_order: None,
                     }],
                 }],
                 scalars: vec![],
                 log: vec![],
                 diagnostics: None,
                 error_budget: None,
+                mode_scalars: Vec::new(),
             })
         }
     }

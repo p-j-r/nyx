@@ -19,7 +19,6 @@ use nyx_physics::{
     CapacitanceMatrixData, DiagnosticSeverity, DiagnosticWarning, Error, Scalar, SolveResult, SpatialErrorEstimate,
     CAPACITANCE_KEY,
 };
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -424,24 +423,18 @@ impl TrackFilter {
 /// Optional scalar key storing `Vec<ModeScalarMeta>` (`R11a`) so solvers can attach explicit `mode_index` metadata to per-mode scalars.
 pub const MODE_SCALAR_META_KEY: &str = "mode scalar metadata";
 
-/// Structured per-mode scalar metadata (`R11a`), replacing brittle trailing-digit string heuristics when present while preserving legacy fallback.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ModeScalarMeta {
-    pub name: String,
-    pub base: String,
-    #[serde(default)]
-    pub unit: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mode_index: Option<usize>,
-}
+pub use nyx_physics::ModeScalarMeta;
 
 /// Encodes `entries` as a `Scalar::Text` entry under [`MODE_SCALAR_META_KEY`].
 pub fn encode_mode_scalar_meta(entries: &[ModeScalarMeta]) -> (String, Scalar) {
     (MODE_SCALAR_META_KEY.to_string(), Scalar::Text(serde_json::to_string(entries).unwrap_or_else(|_| "[]".into())))
 }
 
-/// Decodes optional [`ModeScalarMeta`] entries attached to `r`.
+/// Decodes [`ModeScalarMeta`] entries from `SolveResult::mode_scalars` first (`v2.2`), falling back to legacy `MODE_SCALAR_META_KEY`.
 pub fn decode_mode_scalar_meta(r: &SolveResult) -> Vec<ModeScalarMeta> {
+    if !r.mode_scalars.is_empty() {
+        return r.mode_scalars.clone();
+    }
     r.scalars
         .iter()
         .find(|(k, _)| k == MODE_SCALAR_META_KEY)
@@ -2312,5 +2305,29 @@ mod tests {
         }
         assert!(skip_scalar_reason("scalar S21 (dB)").is_none());
         assert!(skip_scalar_reason("eigenvalue[0].re").is_none());
+    }
+
+    #[test]
+    fn structured_mode_scalars_field_drives_pairing_without_name_heuristics() {
+        let mut r = SolveResult {
+            physics: "ems".into(),
+            study: "cavity".into(),
+            order: 1,
+            dim: 3,
+            solutions: vec![nyx_physics::Solution::default(), nyx_physics::Solution::default()],
+            ..Default::default()
+        };
+        nyx_physics::push_mode_scalar(
+            &mut r.scalars,
+            &mut r.mode_scalars,
+            1,
+            "freq_split",
+            "Hz",
+            "custom_tag_alpha".into(),
+            Scalar::Num(6.5e9),
+        );
+        let meta = decode_mode_scalar_meta(&r);
+        assert_eq!(meta.len(), 1);
+        assert_eq!(mode_scalar_of(&r, &meta, "custom_tag_alpha"), Some(("freq_split".into(), "Hz".into(), 1)));
     }
 }

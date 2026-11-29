@@ -218,6 +218,7 @@ pub(crate) fn solve_floquet_mixed(
     let (_simplex, proj) = MixedToSimplexProjector::from_mesh(raw_mesh, mixed).map_err(|e| e.to_string())?;
     let mut solutions = Vec::new();
     let mut scalars = Vec::new();
+    let mut mode_scalars = Vec::new();
     for (j, &(freq, i)) in solved.modes.iter().enumerate() {
         let u: Vec<C> = asm.red.expand(&solved.vectors[i]);
         let (fields, cell_fields) = crate::solid::complex_mode_fields_mixed(mixed, dof_map, &proj, spec.order, &u);
@@ -228,7 +229,15 @@ pub(crate) fn solve_floquet_mixed(
             value: Some(freq),
             ..Default::default()
         });
-        scalars.push((format!("f{} (Hz)", j + 1), Scalar::Num(freq)));
+        nyx_physics::push_mode_scalar(
+            &mut scalars,
+            &mut mode_scalars,
+            j,
+            "f",
+            "Hz",
+            format!("f{} (Hz)", j + 1),
+            Scalar::Num(freq),
+        );
     }
     let log = vec![format!(
         "{} Floquet-periodic pair(s): {n} dofs, {nred} after constraints; complex Hermitian eigenproblem, Krylov dimension {}{}",
@@ -249,6 +258,7 @@ pub(crate) fn solve_floquet_mixed(
         dim: d as u8,
         solutions,
         scalars,
+        mode_scalars,
         log,
         seconds: t0.elapsed().as_secs_f64(),
         dofs: n,
@@ -348,6 +358,7 @@ pub fn floquet_fields(
     let d = mesh.dim;
     let mut solutions = vec![];
     let mut scalars = vec![];
+    let mut mode_scalars = vec![];
     for (j, &(freq, i)) in solved.modes.iter().enumerate() {
         let u: Vec<C> = asm.red.expand(&solved.vectors[i]);
         let (fields, cells) = crate::solid::complex_mode_fields(mesh, order, &u);
@@ -358,7 +369,15 @@ pub fn floquet_fields(
             value: Some(freq),
             ..Default::default()
         });
-        scalars.push((format!("f{} (Hz)", j + 1), Scalar::Num(freq)));
+        nyx_physics::push_mode_scalar(
+            &mut scalars,
+            &mut mode_scalars,
+            j,
+            "f",
+            "Hz",
+            format!("f{} (Hz)", j + 1),
+            Scalar::Num(freq),
+        );
     }
     let log = vec![format!(
         "{} Floquet-periodic pair(s): {n} dofs, {nred} after constraints; complex Hermitian eigenproblem, Krylov dimension {}{}",
@@ -379,6 +398,7 @@ pub fn floquet_fields(
         dim: d as u8,
         solutions,
         scalars,
+        mode_scalars,
         log,
         dofs: n,
         diagnostics: Some(diagnostics),

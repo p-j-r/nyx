@@ -174,11 +174,18 @@ pub struct FieldRecord {
     pub unit: String,
     pub components: Vec<String>,
     pub values: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_order: Option<u8>,
 }
 
 impl FieldRecord {
     pub fn new(name: String, unit: String, components: Vec<String>, values: Vec<f64>) -> Self {
-        Self { name, unit, components, values }
+        Self { name, unit, components, values, sample_order: None }
+    }
+
+    pub fn with_sample_order(mut self, sample_order: Option<u8>) -> Self {
+        self.sample_order = sample_order;
+        self
     }
 }
 
@@ -190,11 +197,18 @@ pub struct CellFieldRecord {
     pub nloc: usize,
     pub re: Vec<f64>,
     pub im: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_order: Option<u8>,
 }
 
 impl CellFieldRecord {
     pub fn new(name: String, unit: String, nloc: usize, re: Vec<f64>, im: Vec<f64>) -> Self {
-        Self { name, unit, nloc, re, im }
+        Self { name, unit, nloc, re, im, sample_order: None }
+    }
+
+    pub fn with_sample_order(mut self, sample_order: Option<u8>) -> Self {
+        self.sample_order = sample_order;
+        self
     }
 }
 
@@ -221,6 +235,11 @@ pub struct PhysicsResultRecord {
     pub log: Vec<String>,
     pub diagnostics_json: Option<Vec<u8>>,
     pub error_budget_json: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode_scalars_json: Option<Vec<u8>>,
+    /// Polynomial order used to sample `/results/<physics>/{points,cells}` (`None` falls back to `order`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field_sample_order: Option<u8>,
     /// Flattened `[dofs, dim]` coordinates for `/results/<physics>/points` (empty when omitted).
     pub dof_points: Vec<f64>,
     /// Flattened `[n_cells, cell_nloc]` connectivity for `/results/<physics>/cells` (empty when omitted).
@@ -285,6 +304,8 @@ pub struct PackedComponentMeta {
     pub unit: String,
     pub nloc: usize,
     pub has_im: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_order: Option<u8>,
 }
 
 /// Exact 0-ULP (`to_bits()`) comparison of two `f64` slices.

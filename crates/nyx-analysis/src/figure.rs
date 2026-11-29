@@ -357,7 +357,7 @@ pub fn mode_figure_on(disc: &Discretisation, result: &SolveResult, o: &FigureOpt
     if result.solutions.is_empty() {
         return Err(Error::invalid("the result has no solutions to draw"));
     }
-    let section = Section::new(disc, result.order as usize, o.at).map_err(Error::invalid)?;
+    let section = Section::new(disc, result.field_sample_order(), o.at).map_err(Error::invalid)?;
     let picks: Vec<usize> = match &o.modes {
         Some(m) => m.clone(),
         None => (0..result.solutions.len().min(o.max_modes.max(1))).collect(),

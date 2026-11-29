@@ -1123,6 +1123,7 @@ pub fn fdtd_fields(asm: &FdtdAssembly, solved: &FdtdSolve) -> Result<SolveResult
         seconds: solved.solve_seconds + t0.elapsed().as_secs_f64(),
         solutions,
         scalars,
+        mode_scalars: Vec::new(),
         log,
         diagnostics: Some(diagnostics),
         error_budget: Some(error_budget),

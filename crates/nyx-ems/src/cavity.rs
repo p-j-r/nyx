@@ -40,9 +40,7 @@ use femcore::linalg::csr::RCsr as Csr;
 use femcore::linalg::csr::{c, CCoo, CCsr, C};
 use femcore::linalg::driver::EigOpts;
 use femcore::mesh::mixed::{FacetType, MixedDiscretisation, QUAD_EDGES, TRI_EDGES};
-use nyx_physics::{
-    cell_fields_of, Discretisation, Field, Mesh, MixedToSimplexProjector, Scalar, Solution, SolveResult,
-};
+use nyx_physics::{Discretisation, Field, Mesh, MixedToSimplexProjector, Scalar, Solution, SolveResult};
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::f64::consts::PI;
@@ -1889,6 +1887,8 @@ pub fn emw_eigen_fields(
     let nb = ned.nb();
     let mut solutions = vec![];
     let mut scalars = vec![];
+    let mut mode_scalars = vec![];
+    let so = (order != 2).then_some(2);
     let mut mode_energy_rows = Vec::with_capacity(freqs.len());
     let mut max_equip_err = 0.0_f64;
     let has_sheets = asm.has_cqed || !problem.pec.is_empty();
@@ -2007,6 +2007,11 @@ pub fn emw_eigen_fields(
             )?;
             fields.push(Field::scalar("Q_opt", "W/m^3", q_opt));
         }
+        if let Some(o) = so {
+            for f in &mut fields {
+                f.sample_order = Some(o);
+            }
+        }
 
         let mut cells = CellFields::new(mesh, 2);
         let (e_scale, e_unit) = if asm.has_cqed { (rot * s_e, "V/m") } else { (rot * s, "a.u.") };
@@ -2123,37 +2128,141 @@ pub fn emw_eigen_fields(
             solutions.push(Solution {
                 label: format!("mode {}: {:.6e} {:+.3e}i Hz (Q = {:.3e})", j + 1, f.re, f.im, q),
                 fields,
-                cell_fields: cell_fields_of(&cells),
+                cell_fields: nyx_physics::cell_fields_of_with_order(&cells, so),
                 value: Some(f.re),
                 eigenvalue: Some([f.re, f.im]),
             });
-            scalars.push((format!("f{} (Hz)", j + 1), Scalar::Text(format!("{:.8e} {:+.4e}i", f.re, f.im))));
-            scalars.push((format!("Q{}", j + 1), Scalar::Num(q)));
+            nyx_physics::push_mode_scalar(
+                &mut scalars,
+                &mut mode_scalars,
+                j,
+                "f",
+                "Hz",
+                format!("f{} (Hz)", j + 1),
+                Scalar::Text(format!("{:.8e} {:+.4e}i", f.re, f.im)),
+            );
+            nyx_physics::push_mode_scalar(
+                &mut scalars,
+                &mut mode_scalars,
+                j,
+                "Q",
+                "",
+                format!("Q{}", j + 1),
+                Scalar::Num(q),
+            );
         } else {
             solutions.push(Solution {
                 label: format!("mode {}: {:.6} GHz", j + 1, f.re / 1e9),
                 fields,
-                cell_fields: cell_fields_of(&cells),
+                cell_fields: nyx_physics::cell_fields_of_with_order(&cells, so),
                 value: Some(f.re),
                 eigenvalue: Some([f.re, f.im]),
             });
-            scalars.push((format!("f{} (Hz)", j + 1), Scalar::Num(f.re)));
+            nyx_physics::push_mode_scalar(
+                &mut scalars,
+                &mut mode_scalars,
+                j,
+                "f",
+                "Hz",
+                format!("f{} (Hz)", j + 1),
+                Scalar::Num(f.re),
+            );
         }
-        scalars.push((format!("f re {} (Hz)", j + 1), Scalar::Num(f.re)));
-        scalars.push((format!("f im {} (Hz)", j + 1), Scalar::Num(f.im)));
-        scalars.push((format!("layer fraction {}", j + 1), Scalar::Num(m_metrics.layer_fraction)));
-        scalars.push((format!("Ex share {}", j + 1), Scalar::Num(m_metrics.comp_shares[0])));
-        scalars.push((format!("Ey share {}", j + 1), Scalar::Num(m_metrics.comp_shares[1])));
-        scalars.push((format!("Ez share {}", j + 1), Scalar::Num(m_metrics.comp_shares[2])));
+        nyx_physics::push_mode_scalar(
+            &mut scalars,
+            &mut mode_scalars,
+            j,
+            "f re",
+            "Hz",
+            format!("f re {} (Hz)", j + 1),
+            Scalar::Num(f.re),
+        );
+        nyx_physics::push_mode_scalar(
+            &mut scalars,
+            &mut mode_scalars,
+            j,
+            "f im",
+            "Hz",
+            format!("f im {} (Hz)", j + 1),
+            Scalar::Num(f.im),
+        );
+        nyx_physics::push_mode_scalar(
+            &mut scalars,
+            &mut mode_scalars,
+            j,
+            "layer fraction",
+            "",
+            format!("layer fraction {}", j + 1),
+            Scalar::Num(m_metrics.layer_fraction),
+        );
+        nyx_physics::push_mode_scalar(
+            &mut scalars,
+            &mut mode_scalars,
+            j,
+            "Ex share",
+            "",
+            format!("Ex share {}", j + 1),
+            Scalar::Num(m_metrics.comp_shares[0]),
+        );
+        nyx_physics::push_mode_scalar(
+            &mut scalars,
+            &mut mode_scalars,
+            j,
+            "Ey share",
+            "",
+            format!("Ey share {}", j + 1),
+            Scalar::Num(m_metrics.comp_shares[1]),
+        );
+        nyx_physics::push_mode_scalar(
+            &mut scalars,
+            &mut mode_scalars,
+            j,
+            "Ez share",
+            "",
+            format!("Ez share {}", j + 1),
+            Scalar::Num(m_metrics.comp_shares[2]),
+        );
         for &(label, share) in &m_metrics.domain_shares {
-            scalars.push((format!("share in domain {label} {}", j + 1), Scalar::Num(share)));
+            nyx_physics::push_mode_scalar(
+                &mut scalars,
+                &mut mode_scalars,
+                j,
+                "share in domain",
+                "",
+                format!("share in domain {label} {}", j + 1),
+                Scalar::Num(share),
+            );
         }
         if let Some(ky) = asm.y_periodic_ky {
             let k0_m = (2.0 * PI * f.re / C0).max(1e-300);
-            scalars.push((format!("n_B {}", j + 1), Scalar::Num(ky / k0_m)));
-            scalars.push((format!("v_g {} (m/s)", j + 1), Scalar::Num(m_metrics.vg)));
+            nyx_physics::push_mode_scalar(
+                &mut scalars,
+                &mut mode_scalars,
+                j,
+                "n_B",
+                "",
+                format!("n_B {}", j + 1),
+                Scalar::Num(ky / k0_m),
+            );
+            nyx_physics::push_mode_scalar(
+                &mut scalars,
+                &mut mode_scalars,
+                j,
+                "v_g",
+                "m/s",
+                format!("v_g {} (m/s)", j + 1),
+                Scalar::Num(m_metrics.vg),
+            );
             if m_metrics.vg.abs() > 1e-9 * C0 {
-                scalars.push((format!("n_g {}", j + 1), Scalar::Num(C0 / m_metrics.vg)));
+                nyx_physics::push_mode_scalar(
+                    &mut scalars,
+                    &mut mode_scalars,
+                    j,
+                    "n_g",
+                    "",
+                    format!("n_g {}", j + 1),
+                    Scalar::Num(C0 / m_metrics.vg),
+                );
             }
         }
     }
@@ -2212,10 +2321,11 @@ pub fn emw_eigen_fields(
     Ok(SolveResult {
         physics: "ems".into(),
         study: "cavity".into(),
-        order: 2,
+        order: order as u8,
         dim: 3,
         solutions,
         scalars,
+        mode_scalars,
         log,
         dofs: n,
         seconds: 0.0,
@@ -3052,6 +3162,8 @@ pub fn emw_eigen_fields_mixed(
 
     let mut solutions = Vec::with_capacity(freqs.len());
     let mut scalars = Vec::new();
+    let mut mode_scalars = Vec::new();
+    let so = (order != 2).then_some(2);
     let mut mode_energy_rows = Vec::with_capacity(freqs.len());
     let mut max_equip_err = 0.0_f64;
     let pert_eval = if !asm.pert_ibc_tris.is_empty() {
@@ -3151,6 +3263,11 @@ pub fn emw_eigen_fields_mixed(
                 2,
             )?;
             fields.push(Field::scalar("Q_opt", "W/m^3", q_opt));
+        }
+        if let Some(o) = so {
+            for f in &mut fields {
+                f.sample_order = Some(o);
+            }
         }
 
         let mut cells = CellFields::new(&simplex, 2);
@@ -3266,37 +3383,141 @@ pub fn emw_eigen_fields_mixed(
             solutions.push(Solution {
                 label: format!("mode {}: {:.6e} {:+.3e}i Hz (Q = {:.3e})", j + 1, f.re, f.im, q),
                 fields,
-                cell_fields: cell_fields_of(&cells),
+                cell_fields: nyx_physics::cell_fields_of_with_order(&cells, so),
                 value: Some(f.re),
                 eigenvalue: Some([f.re, f.im]),
             });
-            scalars.push((format!("f{} (Hz)", j + 1), Scalar::Text(format!("{:.8e} {:+.4e}i", f.re, f.im))));
-            scalars.push((format!("Q{}", j + 1), Scalar::Num(q)));
+            nyx_physics::push_mode_scalar(
+                &mut scalars,
+                &mut mode_scalars,
+                j,
+                "f",
+                "Hz",
+                format!("f{} (Hz)", j + 1),
+                Scalar::Text(format!("{:.8e} {:+.4e}i", f.re, f.im)),
+            );
+            nyx_physics::push_mode_scalar(
+                &mut scalars,
+                &mut mode_scalars,
+                j,
+                "Q",
+                "",
+                format!("Q{}", j + 1),
+                Scalar::Num(q),
+            );
         } else {
             solutions.push(Solution {
                 label: format!("mode {}: {:.6} GHz", j + 1, f.re / 1e9),
                 fields,
-                cell_fields: cell_fields_of(&cells),
+                cell_fields: nyx_physics::cell_fields_of_with_order(&cells, so),
                 value: Some(f.re),
                 eigenvalue: Some([f.re, f.im]),
             });
-            scalars.push((format!("f{} (Hz)", j + 1), Scalar::Num(f.re)));
+            nyx_physics::push_mode_scalar(
+                &mut scalars,
+                &mut mode_scalars,
+                j,
+                "f",
+                "Hz",
+                format!("f{} (Hz)", j + 1),
+                Scalar::Num(f.re),
+            );
         }
-        scalars.push((format!("f re {} (Hz)", j + 1), Scalar::Num(f.re)));
-        scalars.push((format!("f im {} (Hz)", j + 1), Scalar::Num(f.im)));
-        scalars.push((format!("layer fraction {}", j + 1), Scalar::Num(m_metrics.layer_fraction)));
-        scalars.push((format!("Ex share {}", j + 1), Scalar::Num(m_metrics.comp_shares[0])));
-        scalars.push((format!("Ey share {}", j + 1), Scalar::Num(m_metrics.comp_shares[1])));
-        scalars.push((format!("Ez share {}", j + 1), Scalar::Num(m_metrics.comp_shares[2])));
+        nyx_physics::push_mode_scalar(
+            &mut scalars,
+            &mut mode_scalars,
+            j,
+            "f re",
+            "Hz",
+            format!("f re {} (Hz)", j + 1),
+            Scalar::Num(f.re),
+        );
+        nyx_physics::push_mode_scalar(
+            &mut scalars,
+            &mut mode_scalars,
+            j,
+            "f im",
+            "Hz",
+            format!("f im {} (Hz)", j + 1),
+            Scalar::Num(f.im),
+        );
+        nyx_physics::push_mode_scalar(
+            &mut scalars,
+            &mut mode_scalars,
+            j,
+            "layer fraction",
+            "",
+            format!("layer fraction {}", j + 1),
+            Scalar::Num(m_metrics.layer_fraction),
+        );
+        nyx_physics::push_mode_scalar(
+            &mut scalars,
+            &mut mode_scalars,
+            j,
+            "Ex share",
+            "",
+            format!("Ex share {}", j + 1),
+            Scalar::Num(m_metrics.comp_shares[0]),
+        );
+        nyx_physics::push_mode_scalar(
+            &mut scalars,
+            &mut mode_scalars,
+            j,
+            "Ey share",
+            "",
+            format!("Ey share {}", j + 1),
+            Scalar::Num(m_metrics.comp_shares[1]),
+        );
+        nyx_physics::push_mode_scalar(
+            &mut scalars,
+            &mut mode_scalars,
+            j,
+            "Ez share",
+            "",
+            format!("Ez share {}", j + 1),
+            Scalar::Num(m_metrics.comp_shares[2]),
+        );
         for &(label, share) in &m_metrics.domain_shares {
-            scalars.push((format!("share in domain {label} {}", j + 1), Scalar::Num(share)));
+            nyx_physics::push_mode_scalar(
+                &mut scalars,
+                &mut mode_scalars,
+                j,
+                "share in domain",
+                "",
+                format!("share in domain {label} {}", j + 1),
+                Scalar::Num(share),
+            );
         }
         if let Some(ky) = asm.y_periodic_ky {
             let k0_m = (2.0 * PI * f.re / C0).max(1e-300);
-            scalars.push((format!("n_B {}", j + 1), Scalar::Num(ky / k0_m)));
-            scalars.push((format!("v_g {} (m/s)", j + 1), Scalar::Num(m_metrics.vg)));
+            nyx_physics::push_mode_scalar(
+                &mut scalars,
+                &mut mode_scalars,
+                j,
+                "n_B",
+                "",
+                format!("n_B {}", j + 1),
+                Scalar::Num(ky / k0_m),
+            );
+            nyx_physics::push_mode_scalar(
+                &mut scalars,
+                &mut mode_scalars,
+                j,
+                "v_g",
+                "m/s",
+                format!("v_g {} (m/s)", j + 1),
+                Scalar::Num(m_metrics.vg),
+            );
             if m_metrics.vg.abs() > 1e-9 * C0 {
-                scalars.push((format!("n_g {}", j + 1), Scalar::Num(C0 / m_metrics.vg)));
+                nyx_physics::push_mode_scalar(
+                    &mut scalars,
+                    &mut mode_scalars,
+                    j,
+                    "n_g",
+                    "",
+                    format!("n_g {}", j + 1),
+                    Scalar::Num(C0 / m_metrics.vg),
+                );
             }
         }
     }
@@ -3363,10 +3584,11 @@ pub fn emw_eigen_fields_mixed(
     Ok(SolveResult {
         physics: "ems".into(),
         study: "cavity".into(),
-        order: 2,
+        order: order as u8,
         dim: 3,
         solutions,
         scalars,
+        mode_scalars,
         log,
         dofs: n,
         seconds: 0.0,

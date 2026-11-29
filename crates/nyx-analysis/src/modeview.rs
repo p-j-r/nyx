@@ -267,7 +267,7 @@ mod tests {
                     (z.0 * c - z.1 * sn, z.0 * sn + z.1 * c)
                 })
                 .unzip();
-            CellField { name: name.into(), unit: "a.u.".into(), nloc: 3, re, im }
+            CellField { name: name.into(), unit: "a.u.".into(), nloc: 3, re, im, sample_order: None }
         };
         let ux: Vec<f64> = xs.iter().zip(&zs).map(|(x, z)| 0.3 + 0.5 * x - 0.2 * z).collect();
         let uz: Vec<f64> = xs.iter().zip(&zs).map(|(x, z)| 1.0 - 0.6 * x + 0.1 * z).collect();

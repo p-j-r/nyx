@@ -2855,6 +2855,7 @@ pub fn nonlinear_driven_fields(
         dim: 3,
         solutions,
         scalars,
+        mode_scalars: Vec::new(),
         log: vec![format!(
             "nonlinear_driven ({}, {}): {} step(s), {} Newton iterations, {} factorizations ({} symbolic)",
             asm.resolved_process.as_str(),
@@ -3826,6 +3827,7 @@ pub fn nonlinear_modes_fields(
         dim: 2,
         solutions,
         scalars,
+        mode_scalars: Vec::new(),
         log: vec![format!(
             "nonlinear_modes: neff(0) = {:.6}, gamma = {:.4e} 1/(W*m), A_eff = {:.4e} m^2, {} power step(s)",
             solved.neff_linear.re, solved.gamma_w_inv_m_inv, solved.a_eff_m2, n_steps

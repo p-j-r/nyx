@@ -180,6 +180,7 @@ fn arb_solution() -> impl Strategy<Value = Solution> {
                         nloc: 1,
                         re,
                         im,
+                        sample_order: None,
                     })
                 },
             ),
@@ -230,6 +231,7 @@ fn arb_clean_solve_result() -> impl Strategy<Value = SolveResult> {
             log,
             diagnostics: None,
             error_budget: None,
+            mode_scalars: Vec::new(),
         })
 }
 

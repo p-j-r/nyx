@@ -1295,6 +1295,7 @@ pub fn solve_electrostatics_with_source_and_robin<const D: usize, S: SourceField
                 ..Default::default()
             }],
             scalars,
+            mode_scalars: Vec::new(),
             log: solver_note.into_iter().collect(),
             seconds: t0.elapsed().as_secs_f64(),
             dofs: asm.k.nrows(),
@@ -1705,6 +1706,7 @@ pub fn solve_electrostatics_with_source_and_robin<const D: usize, S: SourceField
         dim: m_work.dim as u8,
         solutions,
         scalars,
+        mode_scalars: Vec::new(),
         log,
         seconds: t0.elapsed().as_secs_f64(),
         dofs: n,
@@ -1968,6 +1970,7 @@ pub fn solve_electrostatics_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveRe
                 ..Default::default()
             }],
             scalars,
+            mode_scalars: Vec::new(),
             log: solver_note.into_iter().collect(),
             seconds: t0.elapsed().as_secs_f64(),
             dofs: n,
@@ -2167,6 +2170,7 @@ pub fn solve_electrostatics_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveRe
         dim: mixed.dim as u8,
         solutions,
         scalars,
+        mode_scalars: Vec::new(),
         log,
         seconds: t0.elapsed().as_secs_f64(),
         dofs: n,

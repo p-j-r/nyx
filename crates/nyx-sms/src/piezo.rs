@@ -1844,6 +1844,7 @@ fn build_eigen_result(
     let n_mech = asm.constraints.n_mech;
     let mut solutions = Vec::with_capacity(solved.freqs.len());
     let mut scalars = Vec::new();
+    let mut mode_scalars = Vec::new();
     let mut unstable_count = 0usize;
     let report_complex = asm.has_pml || asm.has_damping || (asm.is_complex && !asm.is_hermitian);
 
@@ -1873,7 +1874,15 @@ fn build_eigen_result(
 
         let (label, val_f) = if !report_complex {
             let f_val = raw_f.re;
-            scalars.push((format!("f{} (Hz)", j + 1), Scalar::Num(f_val)));
+            nyx_physics::push_mode_scalar(
+                &mut scalars,
+                &mut mode_scalars,
+                j,
+                "f",
+                "Hz",
+                format!("f{} (Hz)", j + 1),
+                Scalar::Num(f_val),
+            );
             (format!("mode {}: {:.6} Hz", j + 1, f_val), f_val)
         } else if asm.has_pml {
             let scale2 = scale * scale;
@@ -1894,6 +1903,7 @@ fn build_eigen_result(
                 asm.has_pml,
                 asm.has_interior,
                 &mut scalars,
+                &mut mode_scalars,
                 &mut unstable_count,
             )
         } else {
@@ -1913,17 +1923,65 @@ fn build_eigen_result(
             } else {
                 format!("mode {}: {:.6e} {:+.3e}i Hz (Q = {:.3e})", j + 1, raw_f.re, raw_f.im, q)
             };
-            scalars.push((format!("f{} (Hz)", j + 1), Scalar::Text(format!("{:.8e} {:+.4e}i", raw_f.re, raw_f.im))));
+            nyx_physics::push_mode_scalar(
+                &mut scalars,
+                &mut mode_scalars,
+                j,
+                "f",
+                "Hz",
+                format!("f{} (Hz)", j + 1),
+                Scalar::Text(format!("{:.8e} {:+.4e}i", raw_f.re, raw_f.im)),
+            );
             if q.is_finite() {
-                scalars.push((format!("Q{}", j + 1), Scalar::Num(q)));
+                nyx_physics::push_mode_scalar(
+                    &mut scalars,
+                    &mut mode_scalars,
+                    j,
+                    "Q",
+                    "",
+                    format!("Q{}", j + 1),
+                    Scalar::Num(q),
+                );
             }
-            scalars.push((format!("f re {} (Hz)", j + 1), Scalar::Num(raw_f.re)));
-            scalars.push((format!("f im {} (Hz)", j + 1), Scalar::Num(raw_f.im)));
+            nyx_physics::push_mode_scalar(
+                &mut scalars,
+                &mut mode_scalars,
+                j,
+                "f re",
+                "Hz",
+                format!("f re {} (Hz)", j + 1),
+                Scalar::Num(raw_f.re),
+            );
+            nyx_physics::push_mode_scalar(
+                &mut scalars,
+                &mut mode_scalars,
+                j,
+                "f im",
+                "Hz",
+                format!("f im {} (Hz)", j + 1),
+                Scalar::Num(raw_f.im),
+            );
             (lbl, raw_f.re)
         };
 
-        scalars.push((format!("mechanical energy share {}", j + 1), Scalar::Num(mech_share)));
-        scalars.push((format!("electrical energy share {}", j + 1), Scalar::Num(elec_share)));
+        nyx_physics::push_mode_scalar(
+            &mut scalars,
+            &mut mode_scalars,
+            j,
+            "mechanical energy share",
+            "",
+            format!("mechanical energy share {}", j + 1),
+            Scalar::Num(mech_share),
+        );
+        nyx_physics::push_mode_scalar(
+            &mut scalars,
+            &mut mode_scalars,
+            j,
+            "electrical energy share",
+            "",
+            format!("electrical energy share {}", j + 1),
+            Scalar::Num(elec_share),
+        );
 
         solutions.push(Solution { label, fields, cell_fields, value: Some(val_f), ..Default::default() });
     }
@@ -1978,6 +2036,7 @@ fn build_eigen_result(
         dim: d as u8,
         solutions,
         scalars,
+        mode_scalars,
         log,
         seconds: t0.elapsed().as_secs_f64(),
         dofs: asm.constraints.n_tot,

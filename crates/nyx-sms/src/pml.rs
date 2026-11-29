@@ -1408,6 +1408,7 @@ pub(crate) fn push_pml_mode_scalars_and_label(
     any_pml: bool,
     has_interior: bool,
     scalars: &mut Vec<(String, Scalar)>,
+    mode_scalars: &mut Vec<nyx_physics::ModeScalarMeta>,
     unstable_count: &mut usize,
 ) -> (String, f64) {
     let is_amplifying = f.im < -AMPLIFYING_IM_TOL * f.re.abs().max(1e-30);
@@ -1420,17 +1421,57 @@ pub(crate) fn push_pml_mode_scalars_and_label(
     } else {
         format!("mode {}: {:.6e} {:+.3e}i Hz", j + 1, f.re, f.im)
     };
-    scalars.push((format!("f{} (Hz)", j + 1), Scalar::Text(format!("{:.8e} {:+.4e}i", f.re, f.im))));
+    nyx_physics::push_mode_scalar(
+        scalars,
+        mode_scalars,
+        j,
+        "f",
+        "Hz",
+        format!("f{} (Hz)", j + 1),
+        Scalar::Text(format!("{:.8e} {:+.4e}i", f.re, f.im)),
+    );
     if q.is_finite() {
-        scalars.push((format!("Q{}", j + 1), Scalar::Num(q)));
+        nyx_physics::push_mode_scalar(scalars, mode_scalars, j, "Q", "", format!("Q{}", j + 1), Scalar::Num(q));
     }
-    scalars.push((format!("layer fraction {}", j + 1), Scalar::Num(layer_fraction)));
-    scalars.push((format!("f re {} (Hz)", j + 1), Scalar::Num(f.re)));
-    scalars.push((format!("f im {} (Hz)", j + 1), Scalar::Num(f.im)));
+    nyx_physics::push_mode_scalar(
+        scalars,
+        mode_scalars,
+        j,
+        "layer fraction",
+        "",
+        format!("layer fraction {}", j + 1),
+        Scalar::Num(layer_fraction),
+    );
+    nyx_physics::push_mode_scalar(
+        scalars,
+        mode_scalars,
+        j,
+        "f re",
+        "Hz",
+        format!("f re {} (Hz)", j + 1),
+        Scalar::Num(f.re),
+    );
+    nyx_physics::push_mode_scalar(
+        scalars,
+        mode_scalars,
+        j,
+        "f im",
+        "Hz",
+        format!("f im {} (Hz)", j + 1),
+        Scalar::Num(f.im),
+    );
     if has_interior && any_pml {
         let two_pi = 2.0 * std::f64::consts::PI;
         let p_pml = (two_pi * f.re) * (two_pi * f.im) * phys_mass_norm;
-        scalars.push((format!("P_pml {} (W)", j + 1), Scalar::Num(p_pml)));
+        nyx_physics::push_mode_scalar(
+            scalars,
+            mode_scalars,
+            j,
+            "P_pml",
+            "W",
+            format!("P_pml {} (W)", j + 1),
+            Scalar::Num(p_pml),
+        );
     }
     (label, f.re)
 }
@@ -1479,6 +1520,7 @@ pub fn pml_fields(mesh: &Discretisation, asm: &PmlAssembly, solved: &PmlSolve) -
     let n1 = n / d;
     let mut solutions = vec![];
     let mut scalars = vec![];
+    let mut mode_scalars = vec![];
     let mut unstable_count = 0usize;
 
     for (j, &(i, raw_f)) in solved.freqs.iter().enumerate() {
@@ -1513,6 +1555,7 @@ pub fn pml_fields(mesh: &Discretisation, asm: &PmlAssembly, solved: &PmlSolve) -
             asm.any_pml,
             asm.has_interior,
             &mut scalars,
+            &mut mode_scalars,
             &mut unstable_count,
         );
         solutions.push(Solution {
@@ -1537,6 +1580,7 @@ pub fn pml_fields(mesh: &Discretisation, asm: &PmlAssembly, solved: &PmlSolve) -
         dim: d as u8,
         solutions,
         scalars,
+        mode_scalars,
         log,
         dofs: n,
         diagnostics: Some(diagnostics),
@@ -1556,6 +1600,7 @@ fn pml_fields_mixed(
     let n1 = dof_map.n_dofs;
     let mut solutions = Vec::new();
     let mut scalars = Vec::new();
+    let mut mode_scalars = Vec::new();
     let mut unstable_count = 0usize;
 
     for (j, &(i, raw_f)) in solved.freqs.iter().enumerate() {
@@ -1590,6 +1635,7 @@ fn pml_fields_mixed(
             asm.any_pml,
             asm.has_interior,
             &mut scalars,
+            &mut mode_scalars,
             &mut unstable_count,
         );
         solutions.push(Solution { label, fields, cell_fields, value: Some(f_re), ..Default::default() });
@@ -1608,6 +1654,7 @@ fn pml_fields_mixed(
         dim: d as u8,
         solutions,
         scalars,
+        mode_scalars,
         log,
         dofs: n,
         diagnostics: Some(diagnostics),

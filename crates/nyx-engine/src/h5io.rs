@@ -208,7 +208,7 @@ pub fn write_results_with_full_provenance(
     let rec_results = results
         .iter()
         .map(|(code, r)| {
-            let ord = if r.order == 2 { 2 } else { 1 };
+            let ord = r.field_sample_order();
             let (dof_points, dof_cells, cell_nloc) = if !save_fields {
                 (Vec::new(), Vec::new(), 0)
             } else {
@@ -228,6 +228,7 @@ pub fn write_results_with_full_provenance(
                         .iter()
                         .map(|f| {
                             FieldRecord::new(f.name.clone(), f.unit.clone(), f.components.clone(), f.values.clone())
+                                .with_sample_order(f.sample_order)
                         })
                         .collect();
                     let cell_fields = s
@@ -235,6 +236,7 @@ pub fn write_results_with_full_provenance(
                         .iter()
                         .map(|f| {
                             CellFieldRecord::new(f.name.clone(), f.unit.clone(), f.nloc, f.re.clone(), f.im.clone())
+                                .with_sample_order(f.sample_order)
                         })
                         .collect();
                     SolutionRecord {
@@ -251,6 +253,8 @@ pub fn write_results_with_full_provenance(
                 serde_json::to_vec(&r.diagnostics).map_err(s_err)?,
                 serde_json::to_vec(&r.error_budget).map_err(s_err)?,
             );
+            let ms_json =
+                (!r.mode_scalars.is_empty()).then(|| serde_json::to_vec(&r.mode_scalars).map_err(s_err)).transpose()?;
             Ok((
                 code.clone(),
                 PhysicsResultRecord {
@@ -264,6 +268,8 @@ pub fn write_results_with_full_provenance(
                     log: r.log.clone(),
                     diagnostics_json: Some(diag),
                     error_budget_json: Some(eb),
+                    mode_scalars_json: ms_json,
+                    field_sample_order: Some(ord as u8),
                     dof_points,
                     dof_cells,
                     cell_nloc,
@@ -362,16 +368,36 @@ pub fn read_results_with_budget(path: &Path, budget: ReadBudgetConfig) -> Result
                     let fields = s
                         .fields
                         .into_iter()
-                        .map(|f| Field { name: f.name, unit: f.unit, components: f.components, values: f.values })
+                        .map(|f| Field {
+                            name: f.name,
+                            unit: f.unit,
+                            components: f.components,
+                            values: f.values,
+                            sample_order: f.sample_order,
+                        })
                         .collect();
                     let cell_fields = s
                         .cell_fields
                         .into_iter()
-                        .map(|f| CellField { name: f.name, unit: f.unit, nloc: f.nloc, re: f.re, im: f.im })
+                        .map(|f| CellField {
+                            name: f.name,
+                            unit: f.unit,
+                            nloc: f.nloc,
+                            re: f.re,
+                            im: f.im,
+                            sample_order: f.sample_order,
+                        })
                         .collect();
                     Solution { label: s.label, value: s.value, eigenvalue: s.eigenvalue, fields, cell_fields }
                 })
                 .collect();
+            let mode_scalars = r
+                .mode_scalars_json
+                .as_deref()
+                .filter(|b| !b.is_empty())
+                .map(|b| serde_json::from_slice(b).map_err(s_err))
+                .transpose()?
+                .unwrap_or_default();
             Ok((
                 k,
                 SolveResult {
@@ -385,6 +411,7 @@ pub fn read_results_with_budget(path: &Path, budget: ReadBudgetConfig) -> Result
                     log: r.log,
                     diagnostics: opt_json(&r.diagnostics_json)?,
                     error_budget: opt_json(&r.error_budget_json)?,
+                    mode_scalars,
                     solutions,
                 },
             ))
@@ -408,7 +435,7 @@ pub fn write_xdmf(
     let grids: Vec<XdmfPhysicsGrid> = results
         .iter()
         .map(|(code, r)| {
-            let ord = if r.order == 2 { 2 } else { 1 };
+            let ord = r.field_sample_order();
             let solutions = r
                 .solutions
                 .iter()

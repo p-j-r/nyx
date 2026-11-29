@@ -534,7 +534,7 @@ fn prepare_mode<'a>(
     mode_periodic_phase: f64,
 ) -> Result<EvalMode<'a>, Error> {
     let sol = &result.solutions[k];
-    let order = if result.order == 2 { 2 } else { 1 };
+    let order = result.field_sample_order();
     let nloc = mesh.nloc(order);
     let nc = mesh.n_cells();
 
@@ -1401,7 +1401,7 @@ fn render_slice_3d(
                         if !draw_face {
                             continue;
                         }
-                        let sub_tris: &[[usize; 3]] = if result.order == 2 || mesh.has_curved() {
+                        let sub_tris: &[[usize; 3]] = if result.field_sample_order() == 2 || mesh.has_curved() {
                             &[
                                 [fv[0], mids[0], mids[1]],
                                 [mids[0], fv[1], mids[2]],
@@ -1991,7 +1991,7 @@ fn render_cutaway_3d(
                             if !keep_face {
                                 continue;
                             }
-                            let sub_tris: &[[usize; 3]] = if result.order == 2 || mesh.has_curved() {
+                            let sub_tris: &[[usize; 3]] = if result.field_sample_order() == 2 || mesh.has_curved() {
                                 &[
                                     [fv[0], mids[0], mids[1]],
                                     [mids[0], fv[1], mids[2]],

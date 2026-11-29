@@ -1572,6 +1572,7 @@ pub fn solve_planar_bem_with_stack(
         dim: mesh.dim as u8,
         solutions,
         scalars,
+        mode_scalars: Vec::new(),
         log,
         seconds: t0.elapsed().as_secs_f64(),
         dofs: n_panels,

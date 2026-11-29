@@ -17,8 +17,12 @@ pub fn record(r: &SolveResult) -> Value {
         for (name, _unit, v) in s.flat_fields() {
             let n = v.len();
             let l1: f64 = v.iter().map(|x| x.abs()).sum();
+            let l2: f64 = v.iter().map(|x| x * x).sum::<f64>().sqrt();
             let mx = v.iter().fold(0.0f64, |m, x| m.max(x.abs()));
-            fields.insert(name, json!({"n": n, "l1": l1, "max": mx, "probe": [v[0], v[n / 3], v[n / 2], v[n - 1]]}));
+            fields.insert(
+                name,
+                json!({"n": n, "l1": l1, "l2": l2, "max": mx, "probe": [v[0], v[n / 3], v[n / 2], v[n - 1]]}),
+            );
         }
         sols.push(json!({"neff": s.eigenvalue.map(|e| json!([e[0], e[1]])), "value": s.value, "fields": fields}));
     }
@@ -87,8 +91,8 @@ pub fn golden(dir: &std::path::Path, name: &str, r: &SolveResult, tol: f64) {
     if ["emw_", "es_", "heat_", "solid_"].iter().any(|p| name.starts_with(p)) {
         assert!(r.solutions.iter().all(|s| !s.cell_fields.is_empty()), "{name}: a solution without cell fields");
     }
-    // NYX_WRITE_GOLDEN=1 writes every file, NYX_WRITE_GOLDEN=<prefix> only the files whose name starts with the prefix
-    if std::env::var("NYX_WRITE_GOLDEN").is_ok_and(|w| w == "1" || name.starts_with(&w)) {
+    // Explicit exact name or "ALL" only: avoids accidental broad rewrites from `NYX_WRITE_GOLDEN=1` or prefix collisions (H-08).
+    if std::env::var("NYX_WRITE_GOLDEN").is_ok_and(|w| w == "ALL" || w == name) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, serde_json::to_string_pretty(&got).unwrap() + "\n").unwrap();
         return;
@@ -120,6 +124,15 @@ pub fn golden(dir: &std::path::Path, name: &str, r: &SolveResult, tol: f64) {
                     let want_fields = want_sols.get(i).and_then(|ws| ws["fields"].as_object());
                     if let (Some(wf), Some(gf)) = (want_fields, sol["fields"].as_object_mut()) {
                         gf.retain(|k, _| wf.contains_key(k) || !ADDITIVE_FR39_FIELD_NAMES.contains(&k.as_str()));
+                        for (fk, fv) in gf.iter_mut() {
+                            if let (Some(wobj), Some(gobj)) =
+                                (wf.get(fk).and_then(|x| x.as_object()), fv.as_object_mut())
+                            {
+                                if !wobj.contains_key("l2") {
+                                    gobj.remove("l2");
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -198,13 +211,14 @@ pub fn cell_fields_reproduce_the_plot_fields(mesh: &crate::Discretisation, r: &S
         let flat = sol.flat_fields();
         let find = |n: &str| flat.iter().find(|(name, _, _)| name == n);
         for f in &sol.cell_fields {
-            assert_eq!(f.nloc, mesh.nloc(r.order as usize));
+            let ord = f.effective_order(r.order);
+            assert_eq!(f.nloc, mesh.nloc(ord));
             assert_eq!(f.re.len(), mesh.n_cells() * f.nloc, "{}", f.name);
             assert!(f.im.is_empty() || f.im.len() == f.re.len(), "{}", f.name);
             let plot = find(&f.name).or_else(|| find(&format!("Re {}", f.name))).unwrap_or_else(|| {
                 panic!("cell field {} has no plot field in {:?}", f.name, flat.iter().map(|p| &p.0).collect::<Vec<_>>())
             });
-            let avg = femcore::fields::node_average(mesh, &f.re, 1, r.order as usize);
+            let avg = femcore::fields::node_average(mesh, &f.re, 1, ord);
             let scale = plot.2.iter().fold(0.0f64, |m, x| m.max(x.abs())).max(1e-300);
             let worst = avg.iter().zip(&plot.2).fold(0.0f64, |m, (a, b)| m.max((a - b).abs()));
             assert!(

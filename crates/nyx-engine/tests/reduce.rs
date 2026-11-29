@@ -107,8 +107,14 @@ impl Physics for Fld {
                 ezi.push(ez.1);
             }
         }
-        let cf =
-            |name: &str, re: Vec<f64>, im: Vec<f64>| CellField { name: name.into(), unit: "a.u.".into(), nloc, re, im };
+        let cf = |name: &str, re: Vec<f64>, im: Vec<f64>| CellField {
+            name: name.into(),
+            unit: "a.u.".into(),
+            nloc,
+            re,
+            im,
+            sample_order: None,
+        };
         let mut t: Vec<f64> = (0..sm.n_points()).map(|i| polys(&scaled(sm.point(i))).0).collect();
         for &(a, b) in sm.edges() {
             let mid: Vec<f64> = (0..dim).map(|d| 0.5 * (sm.point(a as usize)[d] + sm.point(b as usize)[d])).collect();
@@ -1327,6 +1333,7 @@ impl Physics for MultiFld {
                 nloc,
                 re,
                 im,
+                sample_order: None,
             };
             solutions.push(Solution {
                 label: format!("mode {}", m + 1),

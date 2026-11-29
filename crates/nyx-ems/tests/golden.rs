@@ -168,7 +168,10 @@ fn check_or_write_new_value_golden(name: &str, got: &Value, tol: f64) {
                 }
             }
             (Value::Object(a), Value::Object(b)) => {
-                let (mut ka, mut kb): (Vec<_>, Vec<_>) = (a.keys().collect(), b.keys().collect());
+                // Legacy golden snapshots written before `testkit::record` added `"l2"` lack `"l2"` on field stats.
+                let legacy_no_l2 = !a.contains_key("l2") && b.contains_key("l2");
+                let mut ka: Vec<_> = a.keys().collect();
+                let mut kb: Vec<_> = b.keys().filter(|k| !(legacy_no_l2 && k.as_str() == "l2")).collect();
                 ka.sort();
                 kb.sort();
                 if ka != kb {

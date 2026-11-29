@@ -1367,6 +1367,7 @@ pub fn read_results_v4(path: &Path, budget: ReadBudgetConfig) -> Result<ResultsF
             serde_json::from_str(&read_v4_text(&g, "log", &budget, &mut total_read_bytes)?).unwrap_or_default();
         let diagnostics_json = read_v4_optional_bytes(&g, "diagnostics_json", &budget, &mut total_read_bytes)?;
         let error_budget_json = read_v4_optional_bytes(&g, "error_budget_json", &budget, &mut total_read_bytes)?;
+        let mode_scalars_json = read_v4_optional_bytes(&g, "mode_scalars_json", &budget, &mut total_read_bytes)?;
         let mut r = PhysicsResultRecord {
             physics: opt_attr_str(&g_attrs, "physics").unwrap_or_else(|| name.clone()),
             study: opt_attr_str(&g_attrs, "study").unwrap_or_default(),
@@ -1378,6 +1379,8 @@ pub fn read_results_v4(path: &Path, budget: ReadBudgetConfig) -> Result<ResultsF
             log,
             diagnostics_json,
             error_budget_json,
+            mode_scalars_json,
+            field_sample_order: None,
             dof_points: Vec::new(),
             dof_cells: Vec::new(),
             cell_nloc: 0,
@@ -1446,6 +1449,7 @@ pub fn read_results_v4(path: &Path, budget: ReadBudgetConfig) -> Result<ResultsF
                     let ds_attrs = ds.attrs().map_err(|x| anyhow!("HDF5 {n}: {x}"))?;
                     let values = ds.read_f64().map_err(|x| anyhow!("HDF5 {n}: {x}"))?;
                     add_v4_total_bytes(&mut total_read_bytes, (values.len() as u64) * 8, &budget, &n)?;
+                    let sample_order = ds_attrs.get("sample_order").and_then(|v| v.as_i64()).filter(|&o| o > 0).map(|o| o as u8);
                     s.fields.push(FieldRecord {
                         name: opt_attr_str(&ds_attrs, "name").unwrap_or_else(|| n.clone()),
                         unit: opt_attr_str(&ds_attrs, "unit").unwrap_or_default(),
@@ -1453,6 +1457,7 @@ pub fn read_results_v4(path: &Path, budget: ReadBudgetConfig) -> Result<ResultsF
                             .and_then(|t| serde_json::from_str(&t).ok())
                             .unwrap_or_default(),
                         values,
+                        sample_order,
                     });
                 }
 
@@ -1484,6 +1489,7 @@ pub fn read_results_v4(path: &Path, budget: ReadBudgetConfig) -> Result<ResultsF
                             nloc: cm.nloc,
                             re,
                             im,
+                            sample_order: cm.sample_order,
                         });
                     }
                 } else if let Ok(cg) = sg.group("cell_fields") {
@@ -1505,12 +1511,14 @@ pub fn read_results_v4(path: &Path, budget: ReadBudgetConfig) -> Result<ResultsF
                             }
                             Err(_) => Vec::new(),
                         };
+                        let sample_order = fgp_attrs.get("sample_order").and_then(|v| v.as_i64()).filter(|&o| o > 0).map(|o| o as u8);
                         s.cell_fields.push(CellFieldRecord {
                             name: opt_attr_str(&fgp_attrs, "name").unwrap_or_else(|| n.clone()),
                             unit: opt_attr_str(&fgp_attrs, "unit").unwrap_or_default(),
                             nloc: opt_attr_i64(&fgp_attrs, "nloc"),
                             re,
                             im,
+                            sample_order,
                         });
                     }
                 }

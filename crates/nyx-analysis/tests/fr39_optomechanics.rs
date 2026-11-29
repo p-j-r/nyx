@@ -139,9 +139,30 @@ fn build_synthetic_results(
             value: Some(2.65),
             fields: vec![],
             cell_fields: vec![
-                CellField { name: "Ex".into(), unit: "V/m".into(), nloc: nloc_opt, re: cf_ex, im: vec![] },
-                CellField { name: "Ey".into(), unit: "V/m".into(), nloc: nloc_opt, re: cf_ey, im: vec![] },
-                CellField { name: "Ez".into(), unit: "V/m".into(), nloc: nloc_opt, re: cf_ez, im: vec![] },
+                CellField {
+                    name: "Ex".into(),
+                    unit: "V/m".into(),
+                    nloc: nloc_opt,
+                    re: cf_ex,
+                    im: vec![],
+                    sample_order: None,
+                },
+                CellField {
+                    name: "Ey".into(),
+                    unit: "V/m".into(),
+                    nloc: nloc_opt,
+                    re: cf_ey,
+                    im: vec![],
+                    sample_order: None,
+                },
+                CellField {
+                    name: "Ez".into(),
+                    unit: "V/m".into(),
+                    nloc: nloc_opt,
+                    re: cf_ez,
+                    im: vec![],
+                    sample_order: None,
+                },
             ],
             ..Default::default()
         }],
@@ -205,8 +226,22 @@ fn build_synthetic_results(
                 ),
             ],
             cell_fields: vec![
-                CellField { name: "ux".into(), unit: "m".into(), nloc: nloc_mech, re: cf_ux, im: vec![] },
-                CellField { name: "uz".into(), unit: "m".into(), nloc: nloc_mech, re: cf_uz, im: vec![] },
+                CellField {
+                    name: "ux".into(),
+                    unit: "m".into(),
+                    nloc: nloc_mech,
+                    re: cf_ux,
+                    im: vec![],
+                    sample_order: None,
+                },
+                CellField {
+                    name: "uz".into(),
+                    unit: "m".into(),
+                    nloc: nloc_mech,
+                    re: cf_uz,
+                    im: vec![],
+                    sample_order: None,
+                },
             ],
             ..Default::default()
         }],

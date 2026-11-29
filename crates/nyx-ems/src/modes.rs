@@ -515,6 +515,7 @@ pub fn solve_waveguide(mesh: &Discretisation, problem: &Problem) -> Result<Solve
     }
     let mut solutions = vec![];
     let mut scalars = vec![];
+    let mut mode_scalars = vec![];
     let neff_c: Vec<_> = modes.neff.iter().map(|&(re, im)| c(re, im)).collect();
     let et_c: Vec<Vec<_>> = modes.et.iter().map(|v| v.iter().map(|&x| c(x, 0.0)).collect()).collect();
     let phi_c: Vec<Vec<_>> = modes.phi.iter().map(|v| v.iter().map(|&x| c(x, 0.0)).collect()).collect();
@@ -530,8 +531,16 @@ pub fn solve_waveguide(mesh: &Discretisation, problem: &Problem) -> Result<Solve
             eigenvalue: Some([re, im]),
             ..Default::default()
         });
-        scalars.push((format!("neff {}", j + 1), Scalar::Text(txt)));
-        mode_metrics[j].push_scalars(j + 1, &mut scalars);
+        nyx_physics::push_mode_scalar(
+            &mut scalars,
+            &mut mode_scalars,
+            j,
+            "neff",
+            "",
+            format!("neff {}", j + 1),
+            Scalar::Text(txt),
+        );
+        mode_metrics[j].push_scalars(j + 1, &mut scalars, &mut mode_scalars);
     }
     let mut log = vec![];
     if !modes.converged {
@@ -551,6 +560,7 @@ pub fn solve_waveguide(mesh: &Discretisation, problem: &Problem) -> Result<Solve
         dim: 2,
         solutions,
         scalars,
+        mode_scalars,
         log,
         seconds: t0.elapsed().as_secs_f64(),
         dofs: mesh.n_dofs(problem.order),
@@ -634,6 +644,7 @@ pub fn solve_waveguide_mixed(
 
     let mut solutions = Vec::with_capacity(modes.neff.len());
     let mut scalars = Vec::new();
+    let mut mode_scalars = Vec::new();
     for j in 0..modes.neff.len() {
         let (re, im) = modes.neff[j];
         let txt = if im.abs() > 1e-9 * re.abs().max(1.0) { format!("{re:.6} {im:+.4}i") } else { format!("{re:.6}") };
@@ -646,8 +657,16 @@ pub fn solve_waveguide_mixed(
             eigenvalue: Some([re, im]),
             ..Default::default()
         });
-        scalars.push((format!("neff {}", j + 1), Scalar::Text(txt)));
-        mode_metrics[j].push_scalars(j + 1, &mut scalars);
+        nyx_physics::push_mode_scalar(
+            &mut scalars,
+            &mut mode_scalars,
+            j,
+            "neff",
+            "",
+            format!("neff {}", j + 1),
+            Scalar::Text(txt),
+        );
+        mode_metrics[j].push_scalars(j + 1, &mut scalars, &mut mode_scalars);
     }
     let mut log = Vec::new();
     if !modes.converged {
@@ -667,6 +686,7 @@ pub fn solve_waveguide_mixed(
         dim: 2,
         solutions,
         scalars,
+        mode_scalars,
         log,
         seconds: t0.elapsed().as_secs_f64(),
         dofs: phi_map.n_dofs,

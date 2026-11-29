@@ -1142,7 +1142,7 @@ pub(crate) fn subdivided_tet_quad(n_sub: usize) -> Vec<([f64; 4], f64)> {
 }
 
 fn result_is_order_1(ef: &EFieldAccessor<'_>, result: &SolveResult) -> bool {
-    ef.order == 1 || result.order == 1 || result.log.iter().any(|l| l.starts_with("Nedelec order 1,"))
+    ef.order == 1 || result.order == 1
 }
 
 #[derive(Clone, Debug)]
@@ -1666,11 +1666,19 @@ fn synthesize_linear_combination_solution(
 
     let ez_name = first_ef.ez.name.clone();
     let unit = first_ef.ex.unit.clone();
-    let mut cell_fields = vec![CellField { name: "Ex".into(), unit: unit.clone(), nloc, re: ex_re, im: Vec::new() }];
+    let mut cell_fields =
+        vec![CellField { name: "Ex".into(), unit: unit.clone(), nloc, re: ex_re, im: Vec::new(), sample_order: None }];
     if let Some(ey) = ey_re {
-        cell_fields.push(CellField { name: "Ey".into(), unit: unit.clone(), nloc, re: ey, im: Vec::new() });
+        cell_fields.push(CellField {
+            name: "Ey".into(),
+            unit: unit.clone(),
+            nloc,
+            re: ey,
+            im: Vec::new(),
+            sample_order: None,
+        });
     }
-    cell_fields.push(CellField { name: ez_name, unit, nloc, re: ez_re, im: Vec::new() });
+    cell_fields.push(CellField { name: ez_name, unit, nloc, re: ez_re, im: Vec::new(), sample_order: None });
 
     Ok(Solution { cell_fields, ..Default::default() })
 }
@@ -2035,6 +2043,7 @@ mod tests {
                         nloc,
                         re: vec![ex_val; nc * nloc],
                         im: Vec::new(),
+                        sample_order: None,
                     },
                     CellField {
                         name: "Ey".into(),
@@ -2042,6 +2051,7 @@ mod tests {
                         nloc,
                         re: vec![ey_val; nc * nloc],
                         im: Vec::new(),
+                        sample_order: None,
                     },
                     CellField {
                         name: "Ez".into(),
@@ -2049,6 +2059,7 @@ mod tests {
                         nloc,
                         re: vec![ez_val; nc * nloc],
                         im: Vec::new(),
+                        sample_order: None,
                     },
                 ],
                 ..Default::default()
@@ -2149,8 +2160,22 @@ mod tests {
         };
         let sol2 = Solution {
             cell_fields: vec![
-                CellField { name: "Ex".into(), unit: "V/m".into(), nloc: 3, re: vec![1.0e4; nc2 * 3], im: Vec::new() },
-                CellField { name: "Ez".into(), unit: "V/m".into(), nloc: 3, re: vec![2.0e4; nc2 * 3], im: Vec::new() },
+                CellField {
+                    name: "Ex".into(),
+                    unit: "V/m".into(),
+                    nloc: 3,
+                    re: vec![1.0e4; nc2 * 3],
+                    im: Vec::new(),
+                    sample_order: None,
+                },
+                CellField {
+                    name: "Ez".into(),
+                    unit: "V/m".into(),
+                    nloc: 3,
+                    re: vec![2.0e4; nc2 * 3],
+                    im: Vec::new(),
+                    sample_order: None,
+                },
             ],
             ..Default::default()
         };

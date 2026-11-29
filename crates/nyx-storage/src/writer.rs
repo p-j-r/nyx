@@ -633,6 +633,7 @@ fn packable_record_cell_fields(
             unit: f.unit.clone(),
             nloc: f.nloc,
             has_im: !f.im.is_empty(),
+            sample_order: f.sample_order,
         })
         .collect();
     for s in &r.solutions {
@@ -640,7 +641,12 @@ fn packable_record_cell_fields(
             return None;
         }
         for (f, m) in s.cell_fields.iter().zip(&meta) {
-            if f.name != m.name || f.unit != m.unit || f.nloc != nloc || f.re.len() != field_len {
+            if f.name != m.name
+                || f.unit != m.unit
+                || f.nloc != nloc
+                || f.sample_order != m.sample_order
+                || f.re.len() != field_len
+            {
                 return None;
             }
             if m.has_im {
@@ -775,7 +781,7 @@ pub fn write_results_v4(path: &Path, record: &ResultsFileRecord, layout: FieldSt
             g.set_attr("fields_saved", AttrValue::I64(0));
         }
 
-        let ord = if r.order == 2 { 2 } else { 1 };
+        let ord = if r.field_sample_order.unwrap_or(r.order) == 2 { 2 } else { 1 };
         if record.fields_saved {
             fill_v4_f64(g.create_dataset("points"), &r.dof_points, d, layout);
             fill_v4_u32(g.create_dataset("cells"), &r.dof_cells, r.cell_nloc, layout);
@@ -784,6 +790,9 @@ pub fn write_results_v4(path: &Path, record: &ResultsFileRecord, layout: FieldSt
 
         let scalars_text = serialize_scalar_records(&r.scalars);
         fill_v4_u8(g.create_dataset("scalars"), scalars_text.as_bytes(), layout);
+        if let Some(ms) = r.mode_scalars_json.as_deref().filter(|b| !b.is_empty() && *b != b"[]") {
+            fill_v4_u8(g.create_dataset("mode_scalars_json"), ms, layout);
+        }
         let log_text = serde_json::to_string(&r.log)?;
         fill_v4_u8(g.create_dataset("log"), log_text.as_bytes(), layout);
         let diag_bytes = r.diagnostics_json.as_deref().unwrap_or(b"null");
@@ -863,6 +872,9 @@ pub fn write_results_v4(path: &Path, record: &ResultsFileRecord, layout: FieldSt
                     ds.set_attr("name", text_attr_checked(&f.name)?)
                         .set_attr("unit", text_attr_checked(&f.unit)?)
                         .set_attr("components", text_attr_checked(&comp_json)?);
+                    if let Some(so) = f.sample_order {
+                        ds.set_attr("sample_order", AttrValue::I64(so as i64));
+                    }
                 }
                 sg.add_group(fg.finish());
 
@@ -873,6 +885,9 @@ pub fn write_results_v4(path: &Path, record: &ResultsFileRecord, layout: FieldSt
                         fgp.set_attr("name", text_attr_checked(&f.name)?);
                         fgp.set_attr("unit", text_attr_checked(&f.unit)?);
                         fgp.set_attr("nloc", AttrValue::I64(f.nloc as i64));
+                        if let Some(so) = f.sample_order {
+                            fgp.set_attr("sample_order", AttrValue::I64(so as i64));
+                        }
                         fill_v4_f64(fgp.create_dataset("re"), &f.re, 0, FieldStorageLayout::L1LegacyGzip3);
                         if !f.im.is_empty() {
                             fill_v4_f64(fgp.create_dataset("im"), &f.im, 0, FieldStorageLayout::L1LegacyGzip3);

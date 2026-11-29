@@ -65,6 +65,7 @@ fn build_seed_bytes(layout: FieldStorageLayout) -> Vec<u8> {
         unit: "V/m".into(),
         nloc: 4,
         has_im: true,
+        sample_order: None,
     }];
     let n_vals = headers.len() * components.len() * mesh.cells_shape[0] * mesh.cells_shape[1] * 2;
     let packed = (0..n_vals).map(|i| (i as f64) * 0.125).collect::<Vec<_>>();

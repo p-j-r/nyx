@@ -969,7 +969,7 @@ impl Engine {
                 ))
             })?;
             let mesh = stored.model.solver_mesh();
-            let order = res.order as usize;
+            let order = res.field_sample_order();
             let nloc = mesh.nloc(order);
             // the first leaf fixes the primary mesh; a leaf of a result solved on another mesh is transferred onto it (ADR 135)
             let foreign = match &base {

@@ -653,6 +653,7 @@ pub fn solve_axisymmetric(mesh: &Discretisation, problem: &Problem) -> Result<So
     let modes = solve_axisym_pairs(&asm, f_search, n_modes)?;
     let mut solutions = vec![];
     let mut scalars = vec![];
+    let mut mode_scalars = vec![];
     for (j, f) in modes.freqs_c.iter().enumerate() {
         let (fields, cells) = axisym_fields_cells(mesh, &mat, &modes, j);
         let lossy = f.im.abs() > 1e-12 * f.re.abs().max(1.0);
@@ -669,10 +670,34 @@ pub fn solve_axisymmetric(mesh: &Discretisation, problem: &Problem) -> Result<So
             eigenvalue: lossy.then_some([f.re, f.im]),
         });
         if lossy {
-            scalars.push((format!("f{} (Hz)", j + 1), Scalar::Text(format!("{:.8e} {:+.4e}i", f.re, f.im))));
-            scalars.push((format!("Q{}", j + 1), Scalar::Num(f.re / (2.0 * f.im.abs()))));
+            nyx_physics::push_mode_scalar(
+                &mut scalars,
+                &mut mode_scalars,
+                j,
+                "f",
+                "Hz",
+                format!("f{} (Hz)", j + 1),
+                Scalar::Text(format!("{:.8e} {:+.4e}i", f.re, f.im)),
+            );
+            nyx_physics::push_mode_scalar(
+                &mut scalars,
+                &mut mode_scalars,
+                j,
+                "Q",
+                "",
+                format!("Q{}", j + 1),
+                Scalar::Num(f.re / (2.0 * f.im.abs())),
+            );
         } else {
-            scalars.push((format!("f{} (Hz)", j + 1), Scalar::Num(f.re)));
+            nyx_physics::push_mode_scalar(
+                &mut scalars,
+                &mut mode_scalars,
+                j,
+                "f",
+                "Hz",
+                format!("f{} (Hz)", j + 1),
+                Scalar::Num(f.re),
+            );
         }
     }
     let mut log = vec![format!("azimuthal order {azimuthal_order}, {} dofs, shift {:.4e} Hz", asm.n_tot, f_search)];
@@ -690,6 +715,7 @@ pub fn solve_axisymmetric(mesh: &Discretisation, problem: &Problem) -> Result<So
         dim: 2,
         solutions,
         scalars,
+        mode_scalars,
         log,
         seconds: t0.elapsed().as_secs_f64(),
         dofs: asm.n_tot,
@@ -723,6 +749,7 @@ pub fn solve_axisymmetric_mixed(
     let (simplex, proj) = MixedToSimplexProjector::from_mesh(mesh, mixed).map_err(|e| e.to_string())?;
     let mut solutions = Vec::with_capacity(modes.freqs_c.len());
     let mut scalars = Vec::new();
+    let mut mode_scalars = Vec::new();
     for (j, f) in modes.freqs_c.iter().enumerate() {
         let (fields, cells) = axisym_fields_cells_mixed(mixed, &ned, &phi_map, &simplex, &proj, &modes, j);
         let lossy = f.im.abs() > 1e-12 * f.re.abs().max(1.0);
@@ -739,10 +766,34 @@ pub fn solve_axisymmetric_mixed(
             eigenvalue: lossy.then_some([f.re, f.im]),
         });
         if lossy {
-            scalars.push((format!("f{} (Hz)", j + 1), Scalar::Text(format!("{:.8e} {:+.4e}i", f.re, f.im))));
-            scalars.push((format!("Q{}", j + 1), Scalar::Num(f.re / (2.0 * f.im.abs()))));
+            nyx_physics::push_mode_scalar(
+                &mut scalars,
+                &mut mode_scalars,
+                j,
+                "f",
+                "Hz",
+                format!("f{} (Hz)", j + 1),
+                Scalar::Text(format!("{:.8e} {:+.4e}i", f.re, f.im)),
+            );
+            nyx_physics::push_mode_scalar(
+                &mut scalars,
+                &mut mode_scalars,
+                j,
+                "Q",
+                "",
+                format!("Q{}", j + 1),
+                Scalar::Num(f.re / (2.0 * f.im.abs())),
+            );
         } else {
-            scalars.push((format!("f{} (Hz)", j + 1), Scalar::Num(f.re)));
+            nyx_physics::push_mode_scalar(
+                &mut scalars,
+                &mut mode_scalars,
+                j,
+                "f",
+                "Hz",
+                format!("f{} (Hz)", j + 1),
+                Scalar::Num(f.re),
+            );
         }
     }
     let mut log = vec![format!(
@@ -762,6 +813,7 @@ pub fn solve_axisymmetric_mixed(
         dim: 2,
         solutions,
         scalars,
+        mode_scalars,
         log,
         seconds: t0.elapsed().as_secs_f64(),
         dofs: asm.n_tot,

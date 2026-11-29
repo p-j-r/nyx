@@ -22,6 +22,7 @@ pub mod contract;
 pub mod cqed;
 pub mod decode;
 pub mod desc;
+pub mod diag;
 pub mod error;
 pub mod frame;
 pub mod physics;
@@ -43,6 +44,7 @@ pub use decode::{
     MaterialAudit, MaterialClampEvent,
 };
 pub use desc::*;
+pub use diag::DiagBuilder;
 pub use error::Error;
 /// Native mixed-cell discretisation (`Tri`+`Quad` in 2D, `Tet`+`Prism`+`Hex` in 3D) without splitting structured cells.
 pub use femcore::mesh::mixed::{FacetType, MixedDiscretisation};
@@ -78,8 +80,9 @@ pub fn check_mesh(mesh: &Mesh) -> Result<(), Error> {
 pub use physics::{Ctx, LabelResolver, Physics, TransferredField};
 pub use registry::Registry;
 pub use result::{
-    cell_fields_back, cell_fields_of, CellField, DiagnosticSeverity, DiagnosticWarning, Field, MixedToSimplexProjector,
-    NumericalErrorBudget, Scalar, Solution, SolveResult, SolverDiagnostics, SpatialErrorEstimate,
+    cell_fields_back, cell_fields_of, cell_fields_of_with_order, push_mode_scalar, CellField, DiagnosticSeverity,
+    DiagnosticWarning, Field, MixedToSimplexProjector, ModeScalarMeta, NumericalErrorBudget, Scalar, Solution,
+    SolveResult, SolverDiagnostics, SpatialErrorEstimate,
 };
 pub use sensitivity::{
     ConstraintSpec, ContinuationStage, DesignParam, EvaluatedTopologyParam, OptimizeSense, OptimizeSpec,

@@ -446,12 +446,14 @@ mod tests {
                     nloc: 1,
                     re: vec![0.1, 0.2, 0.3],
                     im: vec![0.0, -0.1, 0.0],
+                    sample_order: None,
                 }],
             }],
             scalars: vec![("f1".into(), Scalar::Num(1.5e9)), ("note".into(), Scalar::Text("ok".into()))],
             log: vec![],
             diagnostics: None,
             error_budget: None,
+            mode_scalars: Vec::new(),
         }
     }
 

@@ -741,6 +741,7 @@ pub fn solve_waveguide_complex(mesh: &Discretisation, problem: &Problem) -> Resu
     let mut modes = solve_mode_pairs_complex(&asm, target, n_ask)?;
     let mut solutions = vec![];
     let mut scalars = vec![];
+    let mut mode_scalars = vec![];
     let mut mode_metrics = compute_waveguide_2d_metrics(mesh, problem, freq, &modes.neff, &modes.et, &modes.phi)?;
     if has_pml && !modes.neff.is_empty() {
         let mut keep: Vec<usize> =
@@ -804,12 +805,28 @@ pub fn solve_waveguide_complex(mesh: &Discretisation, problem: &Problem) -> Resu
             eigenvalue: Some([z.re, z.im]),
             ..Default::default()
         });
-        scalars.push((format!("neff {}", j + 1), Scalar::Text(txt)));
+        nyx_physics::push_mode_scalar(
+            &mut scalars,
+            &mut mode_scalars,
+            j,
+            "neff",
+            "",
+            format!("neff {}", j + 1),
+            Scalar::Text(txt),
+        );
         let q = if z.im.abs() > 0.0 && z.re > 0.0 { z.re / (2.0 * z.im.abs()) } else { f64::INFINITY };
         if q.is_finite() {
-            scalars.push((format!("Q {} = Re/(2|Im|) of neff", j + 1), Scalar::Num(q)));
+            nyx_physics::push_mode_scalar(
+                &mut scalars,
+                &mut mode_scalars,
+                j,
+                "Q",
+                "",
+                format!("Q {} = Re/(2|Im|) of neff", j + 1),
+                Scalar::Num(q),
+            );
         }
-        mode_metrics[j].push_scalars(j + 1, &mut scalars);
+        mode_metrics[j].push_scalars(j + 1, &mut scalars, &mut mode_scalars);
     }
     let mut log = vec!["complex mode analysis (PML or complex materials)".to_string()];
     if !modes.converged {
@@ -826,6 +843,7 @@ pub fn solve_waveguide_complex(mesh: &Discretisation, problem: &Problem) -> Resu
         dim: 2,
         solutions,
         scalars,
+        mode_scalars,
         log,
         seconds: t0.elapsed().as_secs_f64(),
         dofs: mesh.n_dofs(problem.order),
@@ -844,18 +862,80 @@ pub(crate) struct WaveguideModeMetrics {
 }
 
 impl WaveguideModeMetrics {
-    pub fn push_scalars(&self, mode_num: usize, scalars: &mut Vec<(String, Scalar)>) {
-        scalars.push((format!("v_g {mode_num} (m/s)"), Scalar::Num(self.vg)));
+    pub fn push_scalars(
+        &self,
+        mode_num: usize,
+        scalars: &mut Vec<(String, Scalar)>,
+        mode_scalars: &mut Vec<nyx_physics::ModeScalarMeta>,
+    ) {
+        let mode_index = mode_num.saturating_sub(1);
+        nyx_physics::push_mode_scalar(
+            scalars,
+            mode_scalars,
+            mode_index,
+            "v_g",
+            "m/s",
+            format!("v_g {mode_num} (m/s)"),
+            Scalar::Num(self.vg),
+        );
         if self.vg.abs() > 1e-9 * C0 {
-            scalars.push((format!("n_g {mode_num}"), Scalar::Num(C0 / self.vg)));
+            nyx_physics::push_mode_scalar(
+                scalars,
+                mode_scalars,
+                mode_index,
+                "n_g",
+                "",
+                format!("n_g {mode_num}"),
+                Scalar::Num(C0 / self.vg),
+            );
         }
-        scalars.push((format!("Ex share {mode_num}"), Scalar::Num(self.comp_shares[0])));
-        scalars.push((format!("Ey share {mode_num}"), Scalar::Num(self.comp_shares[1])));
-        scalars.push((format!("Ez share {mode_num}"), Scalar::Num(self.comp_shares[2])));
+        nyx_physics::push_mode_scalar(
+            scalars,
+            mode_scalars,
+            mode_index,
+            "Ex share",
+            "",
+            format!("Ex share {mode_num}"),
+            Scalar::Num(self.comp_shares[0]),
+        );
+        nyx_physics::push_mode_scalar(
+            scalars,
+            mode_scalars,
+            mode_index,
+            "Ey share",
+            "",
+            format!("Ey share {mode_num}"),
+            Scalar::Num(self.comp_shares[1]),
+        );
+        nyx_physics::push_mode_scalar(
+            scalars,
+            mode_scalars,
+            mode_index,
+            "Ez share",
+            "",
+            format!("Ez share {mode_num}"),
+            Scalar::Num(self.comp_shares[2]),
+        );
         for &(label, share) in &self.domain_shares {
-            scalars.push((format!("share in domain {label} {mode_num}"), Scalar::Num(share)));
+            nyx_physics::push_mode_scalar(
+                scalars,
+                mode_scalars,
+                mode_index,
+                "share in domain",
+                "",
+                format!("share in domain {label} {mode_num}"),
+                Scalar::Num(share),
+            );
         }
-        scalars.push((format!("layer fraction {mode_num}"), Scalar::Num(self.layer_fraction)));
+        nyx_physics::push_mode_scalar(
+            scalars,
+            mode_scalars,
+            mode_index,
+            "layer fraction",
+            "",
+            format!("layer fraction {mode_num}"),
+            Scalar::Num(self.layer_fraction),
+        );
     }
 }
 
@@ -1472,6 +1552,7 @@ pub fn solve_waveguide_complex_mixed(
     };
     let mut solutions = Vec::with_capacity(modes.neff.len());
     let mut scalars = Vec::new();
+    let mut mode_scalars = Vec::new();
     for j in 0..modes.neff.len() {
         let z = modes.neff[j];
         let txt = format!("{:.6} {:+.3e}i", z.re, z.im);
@@ -1487,12 +1568,28 @@ pub fn solve_waveguide_complex_mixed(
             eigenvalue: Some([z.re, z.im]),
             ..Default::default()
         });
-        scalars.push((format!("neff {}", j + 1), Scalar::Text(txt)));
+        nyx_physics::push_mode_scalar(
+            &mut scalars,
+            &mut mode_scalars,
+            j,
+            "neff",
+            "",
+            format!("neff {}", j + 1),
+            Scalar::Text(txt),
+        );
         let q = if z.im.abs() > 0.0 && z.re > 0.0 { z.re / (2.0 * z.im.abs()) } else { f64::INFINITY };
         if q.is_finite() {
-            scalars.push((format!("Q {} = Re/(2|Im|) of neff", j + 1), Scalar::Num(q)));
+            nyx_physics::push_mode_scalar(
+                &mut scalars,
+                &mut mode_scalars,
+                j,
+                "Q",
+                "",
+                format!("Q {} = Re/(2|Im|) of neff", j + 1),
+                Scalar::Num(q),
+            );
         }
-        mode_metrics[j].push_scalars(j + 1, &mut scalars);
+        mode_metrics[j].push_scalars(j + 1, &mut scalars, &mut mode_scalars);
     }
 
     let mut log = vec!["complex mixed mode analysis (Tri+Quad, PML or complex materials)".to_string()];
@@ -1510,6 +1607,7 @@ pub fn solve_waveguide_complex_mixed(
         dim: 2,
         solutions,
         scalars,
+        mode_scalars,
         log,
         seconds: t0.elapsed().as_secs_f64(),
         dofs: asm.n_tot,
