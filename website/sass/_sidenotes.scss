@@ -69,13 +69,29 @@
   text-decoration: underline;
 }
 
-.note-body {
+.note-body,
+.tutorial-body {
   max-width: 68ch;
   position: relative;
   counter-reset: sidenote-counter note-h2;
 }
 
-.note-body h2 {
+.tutorial-article {
+  display: block;
+  max-width: 82ch;
+}
+
+.tutorial-article .note-toc {
+  max-width: 100%;
+}
+
+.tutorial-body,
+.tutorial-body.prose {
+  max-width: min(82ch, 100%);
+}
+
+.note-body h2,
+.tutorial-body h2 {
   counter-increment: note-h2;
   counter-reset: note-h3;
   margin-top: 2.5rem;
@@ -83,7 +99,8 @@
   border-top: 1px solid var(--color-separator);
 }
 
-.note-body h2::before {
+.note-body h2::before,
+.tutorial-body h2::before {
   content: counter(note-h2, decimal-leading-zero) " ";
   font-family: var(--font-mono);
   font-size: 0.85rem;
@@ -92,12 +109,14 @@
   vertical-align: baseline;
 }
 
-.note-body h3 {
+.note-body h3,
+.tutorial-body h3 {
   counter-increment: note-h3;
   margin-top: 1.75rem;
 }
 
-.note-body h3::before {
+.note-body h3::before,
+.tutorial-body h3::before {
   content: counter(note-h2) "." counter(note-h3) " ";
   font-family: var(--font-mono);
   font-size: 0.82rem;

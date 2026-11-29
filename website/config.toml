@@ -31,6 +31,7 @@ rust_version = "1.99.1"
 
 nav = [
   { name = "Overview", url = "/" },
+  { name = "Tutorials", url = "/tutorials/" },
   { name = "Benchmarks", url = "/benchmarks/" },
   { name = "Materials", url = "/materials/" },
   { name = "Engineering Notes", url = "/notes/" },

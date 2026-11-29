@@ -19,6 +19,8 @@ In that original layout (`L1LegacyGzip3`), saving a 14-mode 3D mechanical or ele
 
 Just swapping the reader was not enough; changing the on-disk layout solved the scaling bottleneck (`FieldStorageLayout::L2ShuffleLzfPacked`):
 
+{{ <interactive_figure src="figures/interactive/packed_hdf5_chunks.html" number="FIG A3" title="Interactive Colorfigure: Packed 5D HDF5 Chunks and Streaming" meta="Colorfigures · 3D Orbit" caption="Compare legacy `L1LegacyGzip3` scattered datasets against pure-Rust `L2ShuffleLzfPacked` (`[M, C, N_c, N_v, R]`), toggle **Byte-shuffle lanes**, or lift a single chunk with **Stream 1 mode**." height="560" /> }}
+
 - All $M$ modes of a physics study pack into one 5D dataset, `/results/<physics>/cell_fields_packed`, shaped `[M, C, N_c, N_v, R]` (`R = 1` for real fields, `R = 2` when any component is complex).
 - Each mode occupies one chunk `[1, C, N_c, N_v, R]` filtered with HDF5's standard byte-shuffle (`id = 2`) followed by `LZF` (`id = 32000`), leaving every file readable directly by vanilla Python `h5py` without custom filter plugins.
 - Byte-shuffling IEEE-754 mantissa and exponent lanes ahead of `LZF` cut file size by 3.2× (reaching 16.3× compression on 3D `Tet10` meshes) and accelerated writes 4.2× compared to `Deflate(3)`.
@@ -31,6 +33,8 @@ One legacy promise was cut cleanly during that work: the old `phdf5` MPI-IO para
 Reproducing regression baselines requires numerical answers not to wander when a run moves from 1 core to 8. Standard parallel `.sum()` folds over `rayon` iterators reassociate floating-point rounding differently whenever work-stealing schedules shift chunks between threads.
 
 `ADR 0011` solved thread-count drift by enforcing fixed-size chunking in `femcore::par` and `femcore::linalg::par`: parallel element assembly and vector reductions always partition into chunk sizes independent of thread count (`NYX_THREADS`), accumulate per-chunk partials, and fold chunks strictly in index order. Across electrostatics, adaptation, DGTD, FDTD, and post-processing, `NYX_THREADS=1` and `NYX_THREADS=8` match to zero ULPs.
+
+{{ <interactive_figure src="figures/interactive/fixed_chunk_determinism.html" number="FIG A4" title="Interactive Colorfigure: Fixed-Chunk Parallelism and GPU Dispatch" meta="Colorfigures · 3D Orbit" caption="Switch **Reduction path** between fixed-size CPU chunks (`0 ULP` drift), dynamic `.sum()` work-stealing, and the `wgpu`/WGSL two-level shared-memory binary tree with CPU fallbacks." height="560" /> }}
 
 Where determinism does *not* hold is documented just as explicitly:
 

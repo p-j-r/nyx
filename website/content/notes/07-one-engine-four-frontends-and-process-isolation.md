@@ -21,6 +21,8 @@ One architectural boundary is guarded with unusual strictness: **`geom` must nev
 
 Every tracked file in the repository must also match a row in `docs/architecture/CODE_TO_ADR.md`, checked mechanically by `check_code_to_adr.sh` so new modules cannot drift into the tree without an architectural owner.
 
+{{ <interactive_figure src="figures/interactive/geometry_domains.html" number="FIG 01" title="Interactive Colorfigure: Geometry Evaluation Without FEM Dependencies" meta="Colorfigures · 3D Orbit" caption="Inside `geom` (isolated from `femcore`), ordered features resolve into integer domains, split into PML sub-regions, or sweep along `+y` before any mesh or solver crate touches the model." height="560" /> }}
+
 ## Why Monty Beat Starlark and Rhai for `*.nys` Scripts
 
 With a single command catalogue driving the desktop window, headless CLI, and MCP server (`ADR 0057`), scripted parameter studies still needed loops and conditionals that flat JSON command lists could not express (`ADR 0089`). Re-introducing CPython would have violated `ADR 0013` (zero Python runtime required to build or use `nyx`). The scripting spike (`ADR 0093`) wired all 118 commands into three pure-Rust embeddable candidates:
@@ -36,6 +38,8 @@ Running Monty inside an isolated child binary (`nyx-script-worker`) resolved tha
 Executing a 3D finite-element cavity can demand 10.7 GB to 22 GB of RAM (`ADR 0086`), and sparse direct factorisations inside `faer` cannot be cleanly interrupted mid-call. Running solves directly inside the GUI window or MCP daemon created two unacceptable failures: an out-of-memory panic crashed the whole interface along with unsaved edits, and clicking Stop waited up to several minutes for a multi-gigabyte factorisation to finish before checking cancellation.
 
 `nyx` therefore isolates every `solve_run` job in a child worker process by default (controlled via `isolate`), trading ~0.07 s startup latency on trivial 0.01 s 2D runs (or ~7% overhead at 39,000 unknowns) for three concrete properties:
+
+{{ <interactive_figure src="figures/interactive/process_isolation.html" number="FIG A2" title="Interactive Colorfigure: Four Front-Ends and Process Isolation" meta="Colorfigures · 3D Orbit" caption="Use the **Scenario** menu to step through normal `solve_run` telemetry, 40 ms mid-flight LU cancellation (`< 1.5 s`), isolated worker OOM failures, and `nyx-script-worker` path-guard sandboxing." height="560" /> }}
 
 1. **Sub-1.5 s cancellation:** Polling cancel every 40 ms and killing the child process stops even a mid-flight 3D LU factorisation cleanly, and worker aborts fail only that job (`tests/worker_crash.rs`).
 2. **Real process-level memory telemetry:** Measuring `/proc` watermarks on Linux or process peak working set on Windows belongs strictly to one isolated solve rather than a long-lived GUI session.

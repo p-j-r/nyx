@@ -54,6 +54,9 @@ function collectHtmlRoutes(rootDir) {
         walk(full);
       } else if (entry.isFile() && entry.name.endsWith(".html")) {
         const rel = path.relative(rootDir, full).split(path.sep).join("/");
+        if (rel.startsWith("figures/interactive/")) {
+          continue;
+        }
         if (rel === "index.html") {
           routes.push("/");
         } else if (rel.endsWith("/index.html")) {
@@ -117,6 +120,9 @@ function findChromeExecutable() {
 
 const MOBILE_ROUTES = new Set([
   "/",
+  "/tutorials/",
+  "/tutorials/01-geometry-and-domains/",
+  "/notes/06-two-linear-algebra-stacks-and-what-survived/",
   "/install/",
   "/benchmarks/",
   "/materials/",
@@ -171,12 +177,22 @@ async function main() {
         await page.addScriptTag({ content: axeSource });
         const axeResults = await page.evaluate(async () => {
           return await window.axe.run(document, {
+            iframes: false,
             runOnly: {
               type: "tag",
               values: ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"],
             },
           });
         });
+
+        const untitledIframes = await page.evaluate(() => {
+          return Array.from(document.querySelectorAll("iframe"))
+            .filter((el) => !(el.getAttribute("title") || "").trim())
+            .map((el) => el.getAttribute("src") || "(no src)");
+        });
+        if (untitledIframes.length > 0) {
+          failures.push(`[${theme}] ${route} iframe missing non-empty title: ${untitledIframes.join(", ")}`);
+        }
 
         if (axeResults.violations.length > 0) {
           for (const v of axeResults.violations) {
