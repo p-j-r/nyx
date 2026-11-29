@@ -380,7 +380,7 @@ pub(crate) fn quadratic_modes_complex_checked(
     }
     let (ac, bc) = (a.to_csr(), b.to_csr());
     // lambda = i omega = s * mu; shift sits on the scaled positive imaginary axis
-    let pairs = eigs_complex(&ac, &bc, c(0.0, omega_s / s), nev, 1e-9, 600)?;
+    let pairs = eigs_complex(&ac, &bc, c(0.0, omega_s / s), nev, 1e-10, 600)?;
     let mut omegas = vec![];
     let mut vecs = vec![];
     let mut residuals = vec![];

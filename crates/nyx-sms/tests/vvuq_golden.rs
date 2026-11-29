@@ -162,6 +162,12 @@ fn collect_json_diffs(got: &Value, exp: &Value, path: &str, diffs: &mut Vec<Stri
 fn golden_solid_3d_lrb_viscoelastic_parsed_json_parity() {
     let res = canonical_3d_lrb_viscoelastic_result();
     assert_eq!(res.solutions.len(), 3);
+    let diag = res.diagnostics.as_ref().expect("diagnostics");
+    assert!(
+        diag.max_algebraic_residual < 1e-9,
+        "QEP modes must be converged to < 1e-9, got {:.3e}",
+        diag.max_algebraic_residual
+    );
     assert!(res.scalar("Q1").is_some_and(|q| q.is_finite() && q > 0.0));
     let got = summarize_value(&res);
 
