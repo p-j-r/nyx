@@ -386,3 +386,72 @@ fn mesh_export_open_and_sweep_table_yield_running_and_dry_run_convergence_return
     assert_eq!(done.value["complete"], json!(true), "{}", done.value);
     assert_eq!(done.calls, 1);
 }
+
+#[test]
+fn unknown_kwarg_suggests_closest_parameter_with_did_you_mean() {
+    let mut e = Engine::new();
+    let mut k = kernel(&e, Limits::default());
+
+    for (src, bad, good) in [
+        ("nyx.set_param(nam='w', value=1)", "nam", "name"),
+        ("nyx.aio.solve_run(physcs='ems')", "physcs", "physics"),
+        ("nyx.call('set_param', nam='w', value=1)", "nam", "name"),
+    ] {
+        let err = k.check(&mut e, "lint.nys", src).unwrap_err();
+        assert!(err.contains(bad) && err.contains("did you mean") && err.contains(good), "{src}: {err}");
+        let run_err = k.run(&mut e, "lint.nys", src, None, None, true).unwrap_err();
+        assert!(run_err.contains(bad) && run_err.contains("did you mean") && run_err.contains(good), "{src}: {run_err}");
+    }
+
+    // **kwargs splat must not be rejected statically
+    k.check(&mut e, "splat.nys", "kw = {'name': 'w', 'value': 1}\nnyx.set_param(**kw)").unwrap();
+    k.check(&mut e, "call_splat.nys", "kw = {'name': 'w', 'value': 1}\nnyx.call('set_param', **kw)").unwrap();
+}
+
+#[test]
+fn case_insensitive_axis_z_passes_static_check() {
+    let mut e = Engine::new();
+    let mut k = kernel(&e, Limits::default());
+
+    k.check(&mut e, "axis.nys", "nyx.add_cylinder(base=[0, 0, 0], axis='z', r=1.0, h=1.0)").unwrap();
+    k.check(&mut e, "axis_pml.nys", "nyx.add_absorbing_layer(axis='z')").unwrap();
+    // Non-literal expressions (variables, f-strings, calls) are never rejected
+    k.check(&mut e, "dyn.nys", "ax = 'z'\nnyx.add_cylinder(base=[0, 0, 0], axis=ax, r=1.0, h=1.0)").unwrap();
+}
+
+#[test]
+fn invalid_enum_string_literal_fails_static_check() {
+    let mut e = Engine::new();
+    let mut k = kernel(&e, Limits::default());
+
+    for (src, bad, suggestion) in [
+        ("nyx.add_physics(physics='emz')", "emz", "ems"),
+        ("nyx.set_mesh(pml_mode='aut')", "aut", "auto"),
+        ("nyx.add_cylinder(base=[0, 0, 0], axis='w', r=1.0, h=1.0)", "w", "X"),
+        ("nyx.figure(physics='ems', path='out.png', plane='q')", "q", "x"),
+    ] {
+        let err = k.check(&mut e, "enum.nys", src).unwrap_err();
+        assert!(err.contains(bad) && err.contains("did you mean") && err.contains(suggestion), "{src}: {err}");
+        let run_err = k.run(&mut e, "enum.nys", src, None, None, true).unwrap_err();
+        assert!(run_err.contains(bad) && run_err.contains("did you mean") && run_err.contains(suggestion), "{src}: {run_err}");
+    }
+}
+
+#[test]
+fn runtime_traceback_hides_prelude_and_rewrites_filename() {
+    let mut e = Engine::new();
+    let mut k = kernel(&e, Limits::default());
+
+    let err = go(&mut k, &mut e, "a = 1\nnyx.set_param(name='w', value=None)\n").unwrap_err();
+    assert!(!err.contains("_nyx_host"), "traceback leaked _nyx_host: {err}");
+    assert!(!err.contains("<python-input-0>"), "traceback leaked <python-input-0>: {err}");
+    assert!(!err.contains("<python-input-"), "traceback leaked <python-input-*>: {err}");
+    assert!(err.contains("t.nys"), "traceback should name active script: {err}");
+    assert!(err.contains("line 2") && err.contains("set_param") && err.contains("RuntimeError"), "{err}");
+
+    // Also through a user-defined helper function
+    let err2 = go(&mut k, &mut e, "def helper():\n    nyx.set_param(name='w', value=None)\nhelper()\n").unwrap_err();
+    assert!(!err2.contains("_nyx_host"), "traceback leaked _nyx_host: {err2}");
+    assert!(!err2.contains("<python-input-"), "traceback leaked <python-input-*>: {err2}");
+    assert!(err2.contains("t.nys") && err2.contains("helper") && err2.contains("RuntimeError"), "{err2}");
+}

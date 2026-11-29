@@ -22,10 +22,212 @@ use crate::model::*;
 use crate::runs::{self, RunPatch, RunRecord};
 use crate::util::*;
 use crate::versions::{self, Version, VersionKind};
+use serde::{Deserialize, Serialize};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// Automatic versions closer than this on the same experiment (and with no run on the earlier one) are merged.
 pub const MERGE_SECS: i64 = 300;
+
+/// Metadata stored inside `<workflow_root>/workflow.lock`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LockInfo {
+    pub pid: u32,
+    pub started_at: i64,
+    pub heartbeat: i64,
+    pub token: String,
+}
+
+const LOCK_STALE_SECS: i64 = 15;
+
+#[cfg(windows)]
+fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const STILL_ACTIVE: u32 = 259;
+    extern "system" {
+        fn OpenProcess(dwDesiredAccess: u32, bInheritHandle: i32, dwProcessId: u32) -> *mut std::ffi::c_void;
+        fn GetExitCodeProcess(hProcess: *mut std::ffi::c_void, lpExitCode: *mut u32) -> i32;
+        fn CloseHandle(hObject: *mut std::ffi::c_void) -> i32;
+    }
+    // SAFETY: Standard Win32 process handle query; handle is always closed when non-null.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return std::io::Error::last_os_error().raw_os_error() == Some(5);
+        }
+        let mut exit_code: u32 = 0;
+        let ok = GetExitCodeProcess(handle, &mut exit_code);
+        CloseHandle(handle);
+        ok != 0 && exit_code == STILL_ACTIVE
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn is_pid_alive(pid: u32) -> bool {
+    pid > 0 && Path::new(&format!("/proc/{pid}")).exists()
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    // SAFETY: Signal 0 only probes process existence without sending a signal.
+    unsafe {
+        if kill(pid as i32, 0) == 0 {
+            return true;
+        }
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(1)
+}
+
+#[cfg(all(not(windows), not(unix)))]
+fn is_pid_alive(_pid: u32) -> bool {
+    false
+}
+
+fn read_lock_info(path: &Path) -> Result<LockInfo, String> {
+    let mut last_err = String::new();
+    for attempt in 0..10 {
+        match std::fs::read_to_string(path) {
+            Ok(text) => match serde_json::from_str::<LockInfo>(&text) {
+                Ok(info) => return Ok(info),
+                Err(e) => last_err = e.to_string(),
+            },
+            Err(e) => last_err = e.to_string(),
+        }
+        if attempt < 9 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    Err(io_err(path, last_err))
+}
+
+/// Advisory exclusive lock on `<workflow_root>/workflow.lock` with heartbeat and token verification.
+#[derive(Debug)]
+pub struct WorkflowLock {
+    path: PathBuf,
+    pub info: LockInfo,
+}
+
+impl WorkflowLock {
+    fn try_create(path: &Path) -> std::io::Result<WorkflowLock> {
+        let now = now_secs();
+        let info = LockInfo {
+            pid: std::process::id(),
+            started_at: now,
+            heartbeat: now,
+            token: short_id(),
+        };
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+        let json = serde_json::to_string(&info).map_err(std::io::Error::other)?;
+        f.write_all(json.as_bytes())?;
+        f.flush()?;
+        drop(f);
+        Ok(WorkflowLock { path: path.to_path_buf(), info })
+    }
+
+    /// Acquires `<root>/workflow.lock`. Returns `Ok(Ok(lock))` on success, or `Ok(Err(holder))` if an active lock is held.
+    pub fn acquire(root: &Path) -> Result<Result<WorkflowLock, LockInfo>, String> {
+        std::fs::create_dir_all(root).map_err(|e| io_err(root, e))?;
+        let path = root.join("workflow.lock");
+        for _ in 0..3 {
+            match Self::try_create(&path) {
+                Ok(lock) => {
+                    let on_disk = read_lock_info(&path)?;
+                    if on_disk.token == lock.info.token {
+                        return Ok(Ok(lock));
+                    }
+                    std::mem::forget(lock);
+                    return Ok(Err(on_disk));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let existing = match read_lock_info(&path) {
+                        Ok(info) => info,
+                        Err(_) if !path.exists() => continue,
+                        Err(err) => return Err(err),
+                    };
+                    let stale = now_secs() - existing.heartbeat > LOCK_STALE_SECS;
+                    if stale && !is_pid_alive(existing.pid) {
+                        let _ = std::fs::remove_file(&path);
+                        continue;
+                    }
+                    return Ok(Err(existing));
+                }
+                Err(e) => return Err(io_err(&path, e)),
+            }
+        }
+        match read_lock_info(&path) {
+            Ok(existing) => Ok(Err(existing)),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Updates the heartbeat timestamp in `workflow.lock` if this lock still owns the token on disk.
+    pub fn refresh(&mut self) -> Result<(), String> {
+        let on_disk = read_lock_info(&self.path)?;
+        if on_disk.token != self.info.token {
+            return Err(format!("{}: workflow lock was taken over", self.path.display()));
+        }
+        self.info.heartbeat = now_secs();
+        let json = serde_json::to_string(&self.info).map_err(|e| e.to_string())?;
+        write_atomic(&self.path, json.as_bytes()).map_err(|e| io_err(&self.path, e))
+    }
+
+    /// Forcibly replaces any existing lock at `<root>/workflow.lock` with a new lock owned by this process.
+    pub fn take_over(root: &Path) -> Result<WorkflowLock, String> {
+        std::fs::create_dir_all(root).map_err(|e| io_err(root, e))?;
+        let path = root.join("workflow.lock");
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io_err(&path, e)),
+        }
+        let lock = Self::try_create(&path).map_err(|e| io_err(&path, e))?;
+        let on_disk = read_lock_info(&path)?;
+        if on_disk.token != lock.info.token {
+            std::mem::forget(lock);
+            return Err(format!("{}: workflow lock was taken over concurrently", path.display()));
+        }
+        Ok(lock)
+    }
+
+    fn remove_if_owned(&self) -> Result<(), String> {
+        let Ok(text) = std::fs::read_to_string(&self.path) else {
+            return Ok(());
+        };
+        let Ok(on_disk) = serde_json::from_str::<LockInfo>(&text) else {
+            return Ok(());
+        };
+        if on_disk.token == self.info.token {
+            match std::fs::remove_file(&self.path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(io_err(&self.path, e)),
+            }
+        }
+        Ok(())
+    }
+
+    /// Releases the lock if its token still matches the file on disk.
+    pub fn release(self) -> Result<(), String> {
+        let res = self.remove_if_owned();
+        std::mem::forget(self);
+        res
+    }
+}
+
+impl Drop for WorkflowLock {
+    fn drop(&mut self) {
+        let _ = self.remove_if_owned();
+    }
+}
 
 #[derive(Debug)]
 pub struct WorkflowDir {
@@ -34,6 +236,7 @@ pub struct WorkflowDir {
     /// Makes the search card of an experiment from its spec value. The default reads only the title; the engine sets its own
     /// (`create_with`, `open_with`), because the store does not know what a project looks like (R21, R25).
     pub card_of: CardFn,
+    loaded_manifest_hash: String,
 }
 
 /// A function from the value of a spec to its card.
@@ -90,7 +293,7 @@ impl WorkflowDir {
         let root = workspace.join(format!("{}_{}", slug(title), wf.id));
         std::fs::create_dir_all(&root).map_err(|e| io_err(&root, e))?;
         wf.experiments.clear();
-        let mut d = WorkflowDir { root, wf, card_of };
+        let mut d = WorkflowDir { root, wf, card_of, loaded_manifest_hash: String::new() };
         d.add_experiment("Experiment 1", spec_json, None)?;
         d.write_gitignore()?;
         Ok(d)
@@ -103,17 +306,38 @@ impl WorkflowDir {
     /// Like `open` with the function that makes cards from specs.
     pub fn open_with(root: &Path, card_of: CardFn) -> Result<WorkflowDir, String> {
         let p = root.join("workflow.json");
-        let text = std::fs::read_to_string(&p).map_err(|e| io_err(&p, e))?;
+        let bytes = std::fs::read(&p).map_err(|e| io_err(&p, e))?;
+        let loaded_manifest_hash = hash_bytes(&bytes);
+        let text = String::from_utf8(bytes).map_err(|e| io_err(&p, e))?;
         let wf: Workflow = serde_json::from_str(&text).map_err(|e| io_err(&p, format!("not a nyx workflow: {e}")))?;
         if wf.nyx > FORMAT {
             return Err(format!("{}: made with a newer nyx (format {}, this one reads {FORMAT})", p.display(), wf.nyx));
         }
-        Ok(WorkflowDir { root: root.to_path_buf(), wf, card_of })
+        Ok(WorkflowDir { root: root.to_path_buf(), wf, card_of, loaded_manifest_hash })
     }
 
-    pub fn save(&self) -> Result<(), String> {
+    pub fn loaded_manifest_hash(&self) -> &str {
+        &self.loaded_manifest_hash
+    }
+
+    pub fn save(&mut self) -> Result<(), String> {
+        let p = self.manifest_path();
+        if !self.loaded_manifest_hash.is_empty() || p.exists() {
+            let disk_bytes = std::fs::read(&p).map_err(|e| io_err(&p, e))?;
+            let disk_hash = hash_bytes(&disk_bytes);
+            if disk_hash != self.loaded_manifest_hash {
+                return Err(format!(
+                    "{}: workflow.json was modified on disk by another process (expected {}, found {}); refusing to overwrite",
+                    p.display(),
+                    self.loaded_manifest_hash,
+                    disk_hash
+                ));
+            }
+        }
         let text = serde_json::to_string_pretty(&self.wf).map_err(|e| e.to_string())?;
-        write_atomic(&self.manifest_path(), text.as_bytes()).map_err(|e| io_err(&self.manifest_path(), e))
+        write_atomic(&p, text.as_bytes()).map_err(|e| io_err(&p, e))?;
+        self.loaded_manifest_hash = hash_bytes(text.as_bytes());
+        Ok(())
     }
 
     /// Edited, ran or noted: the dashboard's three-day clock restarts. Looking at a workflow never calls this.
@@ -127,7 +351,7 @@ impl WorkflowDir {
         if p.exists() {
             return Ok(());
         }
-        write_atomic(&p, b"# meshes and heavy results stay out of git\n*/runs/*/*.h5\n*/runs/*/*.hdf5\n*/runs/*/*.mesh\n*.tmp*\n").map_err(|e| io_err(&p, e))
+        write_atomic(&p, b"# meshes and heavy results stay out of git\n*/runs/*/*.h5\n*/runs/*/*.hdf5\n*/runs/*/*.mesh\n*.tmp*\nworkflow.lock\n").map_err(|e| io_err(&p, e))
     }
 
     // ------------------------------------------------------------------------------------------------------ experiments
@@ -445,8 +669,74 @@ pub(crate) mod tests {
         assert!(stale.digest_is_stale());
         stale.rebuild_digest(&e1).unwrap();
         assert!(!stale.digest_is_stale());
-        assert!(d.root.join(".gitignore").exists());
+        let gitignore = std::fs::read_to_string(d.root.join(".gitignore")).unwrap();
+        assert!(gitignore.contains("workflow.lock"));
         assert_eq!(d.sparkline(&e1), [2.44]);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn workflow_lock_acquire_conflict_refresh_take_over_and_release() {
+        let ws = tmp("lock");
+        let mut lock1 = WorkflowLock::acquire(&ws).unwrap().expect("initial acquire succeeds");
+        assert!(ws.join("workflow.lock").is_file());
+        assert_eq!(lock1.info.pid, std::process::id());
+
+        // Second acquire while first is alive returns Ok(Err(holder))
+        let err_info = WorkflowLock::acquire(&ws).unwrap().expect_err("second acquire must conflict");
+        assert_eq!(err_info, lock1.info);
+
+        // Refresh updates heartbeat while token matches
+        lock1.refresh().unwrap();
+
+        // Take over replaces the lock with a new token; dropping old lock does NOT delete new lock
+        let lock2 = WorkflowLock::take_over(&ws).unwrap();
+        assert_ne!(lock2.info.token, lock1.info.token);
+        assert!(lock1.refresh().is_err(), "old lock lost ownership");
+        drop(lock1);
+        assert!(ws.join("workflow.lock").is_file(), "dropping stale handle must not remove taken-over lock");
+
+        // Explicit release removes the lock file and allows re-acquiring
+        lock2.release().unwrap();
+        assert!(!ws.join("workflow.lock").exists());
+
+        // Stale & dead lock is automatically cleaned up and re-acquired
+        let dead = LockInfo {
+            pid: u32::MAX - 1,
+            started_at: now_secs() - 100,
+            heartbeat: now_secs() - 30,
+            token: "deadtoken".into(),
+        };
+        std::fs::write(ws.join("workflow.lock"), serde_json::to_string(&dead).unwrap()).unwrap();
+        let lock3 = WorkflowLock::acquire(&ws).unwrap().expect("stale dead lock should be reclaimed");
+        assert_ne!(lock3.info.token, "deadtoken");
+        drop(lock3);
+        assert!(!ws.join("workflow.lock").exists(), "Drop must remove owned lock");
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn save_rejects_concurrent_external_manifest_modification() {
+        let ws = tmp("manifest-hash");
+        let mut d1 = WorkflowDir::create(&ws, "Shared", "gui", &spec_json(5e-7, 4)).unwrap();
+        let mut d2 = WorkflowDir::open(&d1.root).unwrap();
+        assert_eq!(d1.loaded_manifest_hash(), d2.loaded_manifest_hash());
+
+        // First writer saves cleanly and updates its own loaded_manifest_hash
+        d1.set_pinned(true).unwrap();
+        assert_ne!(d1.loaded_manifest_hash(), d2.loaded_manifest_hash());
+        d1.set_title("Shared v2").unwrap();
+
+        // Second writer with stale loaded_manifest_hash refuses to clobber
+        let err = d2.set_title("Clobber").unwrap_err();
+        assert!(err.contains("modified on disk"), "{err}");
+
+        // Disk still holds d1's changes, not d2's
+        let on_disk = WorkflowDir::open(&d1.root).unwrap();
+        assert!(on_disk.wf.pinned);
+        assert_eq!(on_disk.wf.title, "Shared v2");
+
         let _ = std::fs::remove_dir_all(&ws);
     }
 

@@ -3,15 +3,18 @@
 //! The sheets that open over the shell (new workflow, search palette, versions, share, open a received file) and the settings page.
 
 use crate::app::App;
-use crate::examples;
+use crate::examples::{self, BlankDim, Example};
 use crate::kit;
 use crate::shell::{Page, Sheet, Start};
 use crate::theme;
-use eframe::egui::{self, RichText};
+use eframe::egui::{self, Color32, RichText};
 use nyx_engine::facade::store::archive::{ExportOptions, Limits};
 use nyx_engine::facade::store::util::{ago, now_secs};
-use nyx_engine::facade::store::versions::{self, VersionKind};
-use nyx_engine::facade::store::ShareLevel;
+use nyx_engine::facade::store::versions::{Change, VersionKind};
+use nyx_engine::facade::store::{ShareLevel, Status, WorkflowDir};
+use nyx_engine::facade::physics::ParamDesc;
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Per-workflow-tab `.nys` script editor state stored on `OpenWf`.
 #[derive(Clone, Default)]
@@ -21,6 +24,9 @@ pub struct ScriptTabState {
     pub path: Option<std::path::PathBuf>,
     pub check_msg: Option<Result<String, String>>,
     pub output: Option<Result<String, String>>,
+    pub expanded: bool,
+    pub error_lines: Vec<(usize, String)>,
+    pub pending_fill: Option<String>,
 }
 
 /// State of the in-window `.nys` script editor and runner sheet.
@@ -33,6 +39,9 @@ pub struct ScriptSheet {
     pub output: Option<Result<String, String>>,
     pub running: bool,
     pub confirm_destructive: Option<Vec<String>>,
+    pub expanded: bool,
+    pub error_lines: Vec<(usize, String)>,
+    pub pending_fill: Option<String>,
 }
 
 impl ScriptSheet {
@@ -44,6 +53,9 @@ impl ScriptSheet {
             path: self.path.clone(),
             check_msg: self.check_msg.clone(),
             output: self.output.clone(),
+            expanded: self.expanded,
+            error_lines: self.error_lines.clone(),
+            pending_fill: self.pending_fill.clone(),
         }
     }
 
@@ -54,27 +66,117 @@ impl ScriptSheet {
         self.path = s.path;
         self.check_msg = s.check_msg;
         self.output = s.output;
+        self.expanded = s.expanded;
+        self.error_lines = s.error_lines;
+        self.pending_fill = s.pending_fill;
         self.confirm_destructive = None;
     }
 }
 
-/// Start-from cards: (title, text, index in `examples::list()`, or `None` when it starts blank)
-const TEMPLATES: [(&str, &str, Option<usize>); 7] = [
-    ("Optical waveguide", "Strip or rib cross-section, modes and n_eff", Some(14)),
-    ("Strip on sapphire", "Optical and acoustic modes of a silicon strip", Some(12)),
-    ("Rectangular cavity", "3D electromagnetic eigenmodes of a box", Some(13)),
-    ("Vibrating structure", "Solid mechanics, eigenfrequencies", Some(1)),
-    ("Heat transfer", "Stationary or transient temperature", Some(2)),
-    ("Electrostatics", "Potentials, fields, capacitance", Some(0)),
+/// Start-from cards: `(title, subtitle, example filename prefix or None when blank)`.
+const TEMPLATES: [(&str, &str, Option<&str>); 7] = [
+    ("Optical waveguide", "Strip or rib cross-section, modes and n_eff", Some("15_soi_wire")),
+    ("Strip on sapphire", "Optical and acoustic modes of a silicon strip", Some("13_silicon_on_sapphire")),
+    ("Rectangular cavity", "3D electromagnetic eigenmodes of a box", Some("14_box_cavity")),
+    ("Vibrating structure", "Solid mechanics, eigenfrequencies", Some("08_sapphire_cantilever")),
+    ("Heat transfer", "Stationary or transient temperature", Some("03_heated_plate")),
+    ("Electrostatics", "Potentials, fields, capacitance", Some("01_capacitor")),
     ("Blank experiment", "Choose physics, dimension and geometry yourself", None),
 ];
 
+/// Goal-oriented presets for the Blank experiment starting point: `(label, physics_id, study_kind)`.
+const BLANK_PRESETS: [(&str, &str, &str); 6] = [
+    ("EM waves", "ems", ""),
+    ("Electrostatics", "dfs", "electrostatic"),
+    ("Heat transfer", "dfs", "heat_stationary"),
+    ("Magnetostatics", "dfs", "magnetostatic"),
+    ("Electrical conduction", "dfs", "conduction"),
+    ("Solid mechanics", "sms", ""),
+];
+
+#[derive(Clone, Debug)]
+struct NewDialogExtra {
+    blank_preset: usize,
+    blank_dim: BlankDim,
+    examples_q: String,
+    examples_physics: String,
+}
+
+impl Default for NewDialogExtra {
+    fn default() -> Self {
+        Self {
+            blank_preset: 0,
+            blank_dim: BlankDim::TwoD,
+            examples_q: String::new(),
+            examples_physics: String::new(),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ShareSizeKey {
+    wf_id: String,
+    version: u32,
+    run_count: usize,
+    only_current: bool,
+    exp: String,
+    exclude: Vec<String>,
+    exports_len: usize,
+}
+
+#[derive(Clone)]
+struct ShareSizeCache {
+    key: ShareSizeKey,
+    sizes: [(ShareLevel, u64); 3],
+    computed_at: std::time::Instant,
+}
+
+fn template_example(prefix: &str) -> Option<Example> {
+    examples::list().into_iter().find(|e| e.filename.starts_with(prefix))
+}
+
+fn blank_preset_for(physics: &str, study: &str) -> usize {
+    BLANK_PRESETS
+        .iter()
+        .position(|(_, p, s)| *p == physics && (s.is_empty() || *s == study))
+        .unwrap_or(0)
+}
+
+fn blank_dim_from_label(dim_label: &str) -> BlankDim {
+    match dim_label {
+        "3D solid" => BlankDim::ThreeDSolid,
+        "3D swept" => BlankDim::ThreeDSwept,
+        _ => BlankDim::TwoD,
+    }
+}
+
+/// Returns `base` or `"{base} 2"`, `"{base} 3"`, ... so default workflow titles stay unique among active workflows.
+fn unique_workflow_title<'a>(base: &str, existing: impl IntoIterator<Item = &'a str>) -> String {
+    let base = base.trim();
+    let taken: BTreeSet<String> = existing.into_iter().map(|s| s.trim().to_ascii_lowercase()).collect();
+    if !taken.contains(&base.to_ascii_lowercase()) {
+        return base.to_string();
+    }
+    let mut n = 2usize;
+    loop {
+        let cand = format!("{base} {n}");
+        if !taken.contains(&cand.to_ascii_lowercase()) {
+            return cand;
+        }
+        n += 1;
+    }
+}
+
 impl App {
     pub fn sheets_ui(&mut self, ctx: &egui::Context) {
+        if self.shell.page != Page::Settings {
+            ctx.data_mut(|d| d.insert_temp(egui::Id::unique("nyx_last_non_settings_page"), self.shell.page.clone()));
+        }
         // in the window of the shell the script is a dock (`script_dock`, ADR 124); the plain window of the tests keeps the sheet
         if self.nys.open && !self.shell.active() {
             let had_confirm = self.nys.confirm_destructive.is_some();
-            if kit::modal(ctx, "nys_script", 920.0, |ui| self.sheet_script(ui)) && !had_confirm {
+            let modal_w = if self.nys.expanded { 1140.0 } else { 920.0 };
+            if kit::modal(ctx, "nys_script", modal_w, |ui| self.sheet_script(ui)) && !had_confirm {
                 self.nys.open = false;
             }
             self.nys_confirm_dialog(ctx);
@@ -82,7 +184,7 @@ impl App {
         }
         let close = match self.shell.sheet {
             Sheet::None => return,
-            Sheet::New => kit::modal(ctx, "new", 940.0, |ui| self.sheet_new(ui)),
+            Sheet::New => kit::modal(ctx, "new", 960.0, |ui| self.sheet_new(ui)),
             Sheet::Palette => kit::modal(ctx, "palette", 860.0, |ui| self.sheet_palette(ui)),
             Sheet::Versions => kit::modal(ctx, "versions", 1000.0, |ui| self.sheet_versions(ui)),
             Sheet::Share => kit::modal(ctx, "share", 820.0, |ui| self.sheet_share(ui)),
@@ -97,16 +199,35 @@ impl App {
     /// The script as a dock on the right of the window (ADR 124): the model stays in view, the editor takes the height, the check and the output sit under it.
     pub fn script_dock(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        egui::Panel::right("nys_dock")
-            .default_size(460.0)
-            .size_range(340.0..=900.0)
+        let avail = ui.available_width().max(640.0);
+        let (panel_id, default_w, min_w, max_w) = if self.nys.expanded {
+            let w = (avail * 0.74).clamp(640.0, (avail - 80.0).max(640.0));
+            ("nys_dock_full", w, 520.0, (avail - 40.0).max(640.0))
+        } else {
+            let w = (avail * 0.42).clamp(480.0, 720.0);
+            ("nys_dock", w, 340.0, (avail * 0.80).max(760.0))
+        };
+        egui::Panel::right(panel_id)
+            .default_size(default_w)
+            .size_range(min_w..=max_w)
             .resizable(true)
             .frame(egui::Frame::new().fill(theme::card(&ctx)).inner_margin(egui::Margin::same(12)).stroke(egui::Stroke::new(1.0, theme::line(&ctx))))
             .show(ui, |ui| self.sheet_script(ui));
     }
 
-    fn sheet_script(&mut self, ui: &mut egui::Ui) {
+    fn sync_nys_error_lines(&mut self, ctx: &egui::Context) {
+        let fp = (self.nys.check_msg.clone(), self.nys.output.clone());
+        let fp_id = egui::Id::unique("nyx_nys_diag_fp");
+        let prev = ctx.data(|d| d.get_temp::<(Option<Result<String, String>>, Option<Result<String, String>>)>(fp_id));
+        if prev.as_ref() != Some(&fp) {
+            self.nys.error_lines = parse_error_lines(&self.nys.check_msg, &self.nys.output);
+            ctx.data_mut(|d| d.insert_temp(fp_id, fp));
+        }
+    }
+
+    pub fn sheet_script(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        self.sync_nys_error_lines(&ctx);
         let editor_id = ui.make_persistent_id("nys_code_editor");
         if self.shell.sheet == Sheet::None && self.nys.confirm_destructive.is_none() && !self.shell.confirm_cancel {
             let editor_focused = ctx.memory(|m| m.has_focus(editor_id));
@@ -125,7 +246,9 @@ impl App {
                 self.request_run_nys_script();
             }
             if esc {
-                if editor_focused {
+                if self.nys.pending_fill.is_some() {
+                    self.nys.pending_fill = None;
+                } else if editor_focused {
                     ctx.memory_mut(|m| m.surrender_focus(editor_id));
                 } else {
                     self.nys.open = false;
@@ -139,6 +262,11 @@ impl App {
                 if ui.small_button("✕").on_hover_text("Close the script (Esc or Ctrl+Shift+R)").clicked() {
                     self.nys.open = false;
                 }
+                let toggle_label = if self.nys.expanded { "Dock" } else { "Full view" };
+                if ui.small_button(toggle_label).on_hover_text("Toggle between docked and expanded script editor").clicked() {
+                    self.nys.expanded = !self.nys.expanded;
+                }
+                ui.label(kit::muted(ui, "Ctrl+Shift+R · Esc").size(11.5));
             });
         });
         ui.label(kit::muted(ui, "Python syntax, run on the open setup by nyx-script-worker. What it changes shows in the model at once.").size(12.5));
@@ -151,8 +279,22 @@ impl App {
             if kit::ghost(ui, "Check   Ctrl+Shift+Enter").on_hover_text("Parse and validate every nyx command and argument without running (Ctrl+Shift+Enter)").clicked() {
                 self.check_nys_script();
             }
-            if kit::ghost(ui, "Fill from model").on_hover_text("Replace the editor contents with the .nys commands that build the current model").clicked() {
-                self.fill_nys_from_model();
+            if kit::ghost(ui, "Fill from model").on_hover_text("Compare or replace the editor contents with the .nys commands that build the current model").clicked() {
+                if self.nys.code.trim().is_empty() {
+                    self.fill_nys_from_model();
+                } else {
+                    let _ = self.push_edits();
+                    if let Ok(v) = self.engine.call("project_script", &serde_json::json!({})) {
+                        if let Some(s) = v["script"].as_str() {
+                            if s == self.nys.code {
+                                self.nys.pending_fill = None;
+                                self.status = "Script editor already matches the current model.".into();
+                            } else {
+                                self.nys.pending_fill = Some(s.to_string());
+                            }
+                        }
+                    }
+                }
             }
             ui.menu_button("File ▾", |ui| {
                 if ui.button("Load .nys...").clicked() {
@@ -168,23 +310,182 @@ impl App {
         if let Some(p) = &self.nys.path {
             ui.label(kit::mono(p.display().to_string()).size(12.0));
         }
+        if let Some(pending) = self.nys.pending_fill.clone() {
+            ui.add_space(6.0);
+            let mut replace = false;
+            let mut cancel = false;
+            kit::card(ui, theme::raised(&ctx), theme::accent(&ctx), 10, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Preview model fill").strong());
+                    ui.label(kit::muted(ui, "(- editor, + current model)").size(12.0));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Cancel").clicked() {
+                            cancel = true;
+                        }
+                        if kit::primary(ui, "Replace editor with model").clicked() {
+                            replace = true;
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                let diff = lcs_line_diff(&self.nys.code, &pending);
+                let add_bg = theme::with_alpha(theme::success(&ctx), 28);
+                let del_bg = theme::with_alpha(theme::danger(&ctx), 28);
+                egui::ScrollArea::both()
+                    .id_salt("nys_diff_scroll")
+                    .max_height(180.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        for d in &diff {
+                            let (prefix, text, col, bg) = match d {
+                                DiffLine::Same(l) => ("  ", l.as_str(), theme::muted(&ctx), Color32::TRANSPARENT),
+                                DiffLine::Del(l) => ("- ", l.as_str(), theme::danger(&ctx), del_bg),
+                                DiffLine::Add(l) => ("+ ", l.as_str(), theme::success(&ctx), add_bg),
+                            };
+                            let line_str = format!("{prefix}{text}");
+                            let resp = egui::Frame::new().fill(bg).inner_margin(egui::Margin::symmetric(4, 1)).show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.add(egui::Label::new(RichText::new(line_str).monospace().size(12.0).color(col)).extend());
+                            });
+                            let _ = resp;
+                        }
+                    });
+            });
+            if replace {
+                self.nys.code = pending;
+                self.nys.pending_fill = None;
+                self.nys.check_msg = None;
+                self.nys.error_lines.clear();
+            } else if cancel {
+                self.nys.pending_fill = None;
+            }
+        }
         ui.add_space(4.0);
-        // the editor takes what the messages under it leave
+        // Reserve space for messages and the collapsed automation notes below the editor
         let has_msgs = self.nys.running || self.nys.check_msg.is_some() || self.nys.output.is_some();
-        let editor_h = if has_msgs { (ui.available_height() * 0.58).max(160.0) } else { (ui.available_height() - 8.0).max(160.0) };
-        let row_h = ui.text_style_height(&egui::TextStyle::Monospace).max(10.0);
-        egui::ScrollArea::vertical().id_salt("nys_code_scroll").max_height(editor_h).auto_shrink([false, false]).show(ui, |ui| {
-            ui.add(
-                egui::TextEdit::multiline(&mut self.nys.code)
-                    .id(editor_id)
-                    .code_editor()
-                    .desired_rows((editor_h / row_h).floor().max(6.0) as usize)
-                    .desired_width(f32::INFINITY)
-                    .lock_focus(true)
-                    .hint_text("# Write .nys commands here, e.g.\n# mesh_build()\n# solve()"),
-            );
-        });
+        let footer_reserve = 32.0;
+        let avail_h = (ui.available_height() - footer_reserve).max(160.0);
+        let editor_h = if has_msgs { (avail_h * 0.56).max(150.0) } else { (avail_h - 6.0).max(160.0) };
+        let mono_font = egui::TextStyle::Monospace.resolve(ui.style());
+        let row_h = ui.fonts_mut(|f| f.row_height(&mono_font)).max(12.0);
+        let char_w = ui.fonts_mut(|f| f.glyph_width(&mono_font, '0')).max(6.0);
+        let line_count = self.nys.code.split('\n').count().max(1);
+        let digits = line_count.to_string().len().max(2);
+        let gutter_w = digits as f32 * char_w + 26.0;
+        let error_map: BTreeMap<usize, String> = self.nys.error_lines.iter().cloned().collect();
+        let error_set: BTreeSet<usize> = error_map.keys().copied().collect();
+
+        let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _wrap_width: f32| {
+            let job = nys_highlight_layout(ui.ctx(), buf.as_str(), mono_font.clone(), &error_set);
+            ui.fonts_mut(|f| f.layout_job(job))
+        };
+
+        egui::Frame::new()
+            .fill(theme::card(&ctx))
+            .stroke(egui::Stroke::new(1.0, theme::edge(&ctx)))
+            .corner_radius(8)
+            .show(ui, |ui| {
+                egui::ScrollArea::both()
+                    .id_salt("nys_code_scroll")
+                    .max_height(editor_h)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            let est_h = (line_count as f32 * row_h + 10.0).max(editor_h - 2.0);
+                            let (gutter_alloc, _) = ui.allocate_exact_size(egui::vec2(gutter_w, est_h), egui::Sense::hover());
+                            let out = egui::TextEdit::multiline(&mut self.nys.code)
+                                .id(editor_id)
+                                .code_editor()
+                                .frame(egui::Frame::NONE)
+                                .margin(egui::Margin::symmetric(8, 4))
+                                .desired_rows((editor_h / row_h).floor().max(6.0) as usize)
+                                .desired_width(f32::INFINITY)
+                                .lock_focus(true)
+                                .layouter(&mut layouter)
+                                .hint_text("# Write .nys commands here, e.g.\n# nyx.mesh_build()\n# nyx.solve_run()")
+                                .show(ui);
+
+                            // Paint gutter aligned 1:1 with the laid-out rows of the TextEdit galley
+                            let full_gutter = egui::Rect::from_min_max(
+                                gutter_alloc.min,
+                                egui::pos2(gutter_alloc.max.x, gutter_alloc.max.y.max(out.response.rect.bottom())),
+                            );
+                            let p = ui.painter();
+                            p.rect_filled(full_gutter, 0.0, theme::page(&ctx));
+                            p.line_segment(
+                                [egui::pos2(full_gutter.right(), full_gutter.top()), egui::pos2(full_gutter.right(), full_gutter.bottom())],
+                                egui::Stroke::new(1.0, theme::line(&ctx)),
+                            );
+
+                            let rows = &out.galley.rows;
+                            let mut logical_line = 1usize;
+                            if rows.is_empty() {
+                                let y = out.galley_pos.y;
+                                p.text(
+                                    egui::pos2(full_gutter.right() - 6.0, y + row_h * 0.5),
+                                    egui::Align2::RIGHT_CENTER,
+                                    "1",
+                                    mono_font.clone(),
+                                    theme::muted(&ctx),
+                                );
+                            } else {
+                                for (idx, row) in rows.iter().enumerate() {
+                                    let row_top = out.galley_pos.y + row.rect().top();
+                                    let row_bot = out.galley_pos.y + row.rect().bottom();
+                                    let row_mid_y = (row_top + row_bot) * 0.5;
+                                    let is_line_start = idx == 0 || rows[idx - 1].ends_with_newline;
+                                    if is_line_start {
+                                        let err_msg = error_map.get(&logical_line);
+                                        if let Some(msg) = err_msg {
+                                            let g_row = egui::Rect::from_min_max(
+                                                egui::pos2(full_gutter.left(), row_top),
+                                                egui::pos2(full_gutter.right(), row_bot),
+                                            );
+                                            p.rect_filled(g_row, 0.0, theme::syntax_error_bg(&ctx));
+                                            let c_row = egui::Rect::from_min_max(
+                                                egui::pos2(out.response.rect.left(), row_top),
+                                                egui::pos2(out.response.rect.right(), row_bot),
+                                            );
+                                            p.rect_filled(c_row, 0.0, theme::syntax_error_bg(&ctx));
+                                            p.text(
+                                                egui::pos2(full_gutter.left() + 5.0, row_mid_y),
+                                                egui::Align2::LEFT_CENTER,
+                                                "●",
+                                                mono_font.clone(),
+                                                theme::danger(&ctx),
+                                            );
+                                            ui.interact(g_row, ui.scope_id().with(("err_ln", logical_line)), egui::Sense::hover())
+                                                .on_hover_text(msg);
+                                        }
+                                        let num_col = if err_msg.is_some() { theme::danger(&ctx) } else { theme::muted(&ctx) };
+                                        p.text(
+                                            egui::pos2(full_gutter.right() - 6.0, row_mid_y),
+                                            egui::Align2::RIGHT_CENTER,
+                                            logical_line.to_string(),
+                                            mono_font.clone(),
+                                            num_col,
+                                        );
+                                    }
+                                    if row.ends_with_newline {
+                                        logical_line += 1;
+                                    }
+                                }
+                            }
+                        });
+                    });
+            });
         self.script_messages(ui, &ctx);
+        ui.add_space(4.0);
+        egui::CollapsingHeader::new("Automation & MCP notes")
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.label(kit::muted(ui, "• `.nys` scripts use Python syntax in the sandboxed nyx-script-worker with `nyx.*` commands preloaded.").size(12.0));
+                ui.label(kit::muted(ui, "• `params` dict: passes sweep or automation arguments (e.g. `w = params.get(\"w\", 500e-9)`).").size(12.0));
+                ui.label(kit::muted(ui, "• `allow_destructive`: destructive calls (`nyx.project_new`, `remove_*`) prompt in the GUI and require `allow_destructive=true` in MCP `script_run`.").size(12.0));
+                ui.label(kit::muted(ui, "• CLI automation: run `nyx run script.nys` (or `nyx check script.nys`) headlessly without opening the window.").size(12.0));
+            });
     }
 
     /// Runs the `.nys` script unless it calls destructive commands (`nyx.project_new`, `remove_*`, etc.), in which case a confirmation modal is opened first.
@@ -277,6 +578,8 @@ impl App {
                     self.nys.code = text.trim_start_matches('\u{feff}').to_string();
                     self.nys.path = Some(p);
                     self.nys.check_msg = None;
+                    self.nys.error_lines.clear();
+                    self.nys.pending_fill = None;
                 }
                 Err(e) => self.set_error(format!("Could not read script: {e}")),
             }
@@ -321,7 +624,7 @@ impl App {
                     kit::plain_card(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.label(RichText::new("Script output").strong().color(theme::success(ctx)));
-                        egui::ScrollArea::vertical().id_salt("nys_out_scroll").max_height(180.0).show(ui, |ui| {
+                        egui::ScrollArea::vertical().id_salt("nys_out_scroll").max_height(160.0).show(ui, |ui| {
                             ui.add(egui::TextEdit::multiline(&mut text.as_str()).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY));
                         });
                     });
@@ -330,7 +633,7 @@ impl App {
                     kit::card(ui, theme::raised(ctx), theme::danger(ctx), 10, |ui| {
                         ui.set_width(ui.available_width());
                         ui.colored_label(theme::danger(ctx), RichText::new("Script run failed").strong());
-                        egui::ScrollArea::vertical().id_salt("nys_err_scroll").max_height(180.0).show(ui, |ui| {
+                        egui::ScrollArea::vertical().id_salt("nys_err_scroll").max_height(160.0).show(ui, |ui| {
                             ui.label(kit::mono(err.as_str()).size(12.0));
                         });
                     });
@@ -341,70 +644,155 @@ impl App {
 
     // ------------------------------------------------------------------------------------------------------ new workflow
 
+    fn active_workflow_titles(&self) -> Vec<String> {
+        let mut titles: Vec<String> = self.shell.open.values().map(|w| w.title()).collect();
+        for e in &self.shell.entries {
+            if e.wf.status == Status::Active {
+                titles.push(e.wf.title.clone());
+            }
+        }
+        titles
+    }
+
+    fn default_new_title(&self, base: &str) -> String {
+        let existing = self.active_workflow_titles();
+        unique_workflow_title(base, existing.iter().map(String::as_str))
+    }
+
     fn sheet_new(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        let extra_id = egui::Id::unique("nyx_new_dialog_extra");
+        let mut extra = ctx.data(|d| d.get_temp::<NewDialogExtra>(extra_id)).unwrap_or_default();
+        let sel = self.shell.new.template.min(TEMPLATES.len() - 1);
+        let blank_idx = TEMPLATES.len() - 1;
+        let is_blank = sel == blank_idx;
+        let default_base = if is_blank {
+            BLANK_PRESETS.get(extra.blank_preset).map(|(l, _, _)| *l).unwrap_or("Blank experiment")
+        } else {
+            TEMPLATES[sel].0
+        };
+        let suggested_title = self.default_new_title(default_base);
+
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.label(kit::title("Start a workflow", 36.0));
                 ui.label(kit::muted(ui, "Pick a starting point. You can add more experiments to it later, and nothing is saved until you change something."));
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.shell.new.title).hint_text("Name (optional)").desired_width(260.0));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.shell.new.title)
+                        .hint_text(format!("Name (default: {suggested_title})"))
+                        .desired_width(260.0),
+                );
             });
         });
         ui.add_space(8.0);
         kit::label_caps(ui, "Start from", "");
         ui.add_space(4.0);
-        let sel = self.shell.new.template;
-        let w = (ui.available_width() - 3.0 * 12.0) / 4.0;
-        for row in 0..TEMPLATES.len().div_ceil(4) {
+        let cols_per_row = if ui.available_width() >= 680.0 { 4 } else { 2 };
+        let w = (ui.available_width() - (cols_per_row as f32 - 1.0) * 12.0) / cols_per_row as f32;
+        for row in 0..TEMPLATES.len().div_ceil(cols_per_row) {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 12.0;
-                for col in 0..4 {
-                    let i = row * 4 + col;
-                    let Some(&(title, text, _)) = TEMPLATES.get(i) else { break };
+                for col in 0..cols_per_row {
+                    let i = row * cols_per_row + col;
+                    let Some(&(title, text, prefix)) = TEMPLATES.get(i) else { break };
                     let on = sel == i;
-                    let r = egui::Frame::new().fill(if on { theme::tint(&ctx) } else { theme::card(&ctx) }).stroke(egui::Stroke::new(if on { 2.0 } else { 1.0 }, if on { theme::accent(&ctx) } else { theme::line(&ctx) })).corner_radius(12).inner_margin(egui::Margin::same(12)).show(ui, |ui| ui.vertical(|ui| {
-                        ui.set_width(w - 26.0);
-                        ui.set_min_height(86.0);
-                        ui.label(RichText::new(title).strong());
-                        ui.label(kit::muted(ui, text).size(12.5));
-                    }));
+                    let r = egui::Frame::new()
+                        .fill(if on { theme::tint(&ctx) } else { theme::card(&ctx) })
+                        .stroke(egui::Stroke::new(if on { 2.0 } else { 1.0 }, if on { theme::accent(&ctx) } else { theme::line(&ctx) }))
+                        .corner_radius(12)
+                        .inner_margin(egui::Margin::same(12))
+                        .show(ui, |ui| {
+                            ui.vertical(|ui| {
+                                ui.set_width((w - 26.0).max(120.0));
+                                ui.set_min_height(86.0);
+                                ui.label(RichText::new(title).strong());
+                                ui.label(kit::muted(ui, text).size(12.5));
+                            })
+                        });
                     let resp = ui.interact(r.response.rect, ui.scope_id().with(("tpl", i)), egui::Sense::click());
                     if resp.clicked() {
                         self.shell.new.template = i;
+                        if let Some(ex) = prefix.and_then(template_example) {
+                            self.shell.new.physics = ex.physics.clone();
+                            self.shell.new.three_d = ex.dim_label != "2D";
+                            extra.blank_dim = blank_dim_from_label(&ex.dim_label);
+                            extra.blank_preset = blank_preset_for(&ex.physics, &ex.study);
+                        }
                     }
                 }
             });
             ui.add_space(8.0);
         }
         ui.separator();
-        ui.horizontal(|ui| {
-            let blank = self.shell.new.template == TEMPLATES.len() - 1;
-            ui.add_enabled_ui(blank, |ui| {
+        if is_blank {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Physics");
-                let ids: Vec<String> = self.engine.registry().ids().iter().map(|s| s.to_string()).collect();
-                egui::ComboBox::from_id_salt("new_phys").selected_text(self.physics_name(&self.shell.new.physics)).show_ui(ui, |ui| {
-                    for p in ids {
-                        let name = self.physics_name(&p);
-                        ui.selectable_value(&mut self.shell.new.physics, p, name);
+                for (pi, (label, phys, _)) in BLANK_PRESETS.iter().enumerate() {
+                    if kit::pill(ui, extra.blank_preset == pi, *label).clicked() {
+                        extra.blank_preset = pi;
+                        self.shell.new.physics = (*phys).to_string();
+                    }
+                }
+            });
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Dimension");
+                for (dim, label) in [
+                    (BlankDim::TwoD, "2D section"),
+                    (BlankDim::ThreeDSwept, "3D extruded (swept)"),
+                    (BlankDim::ThreeDSolid, "3D solid (CAD-style)"),
+                ] {
+                    if ui.selectable_label(extra.blank_dim == dim, label).clicked() {
+                        extra.blank_dim = dim;
+                        self.shell.new.three_d = dim != BlankDim::TwoD;
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if kit::primary(ui, "Create workflow").clicked() {
+                        ctx.data_mut(|d| d.insert_temp(extra_id, extra.clone()));
+                        self.create_from_template();
+                        return;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.shell.sheet = Sheet::None;
                     }
                 });
-                ui.label("Dimension");
-                ui.selectable_value(&mut self.shell.new.three_d, false, "2D section");
-                ui.selectable_value(&mut self.shell.new.three_d, true, "3D");
             });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if kit::primary(ui, "Create workflow").clicked() {
-                    self.create_from_template();
-                }
-                if ui.button("Cancel").clicked() {
-                    self.shell.sheet = Sheet::None;
-                }
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                ui.add_enabled_ui(false, |ui| {
+                    ui.label("Physics");
+                    let tpl_ex = TEMPLATES[sel].2.and_then(template_example);
+                    let phys_label = tpl_ex
+                        .as_ref()
+                        .map(|ex| crate::fmt::physics_sub_label(&ex.physics, &ex.study).to_string())
+                        .unwrap_or_else(|| self.physics_name(&self.shell.new.physics));
+                    kit::readonly_chip(ui, &phys_label);
+                    ui.label("Dimension");
+                    let dim_text = match extra.blank_dim {
+                        BlankDim::TwoD => "2D section",
+                        BlankDim::ThreeDSwept => "3D extruded (swept)",
+                        BlankDim::ThreeDSolid => "3D solid (CAD-style)",
+                    };
+                    kit::readonly_chip(ui, dim_text);
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if kit::primary(ui, "Create workflow").clicked() {
+                        ctx.data_mut(|d| d.insert_temp(extra_id, extra.clone()));
+                        self.create_from_template();
+                        return;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.shell.sheet = Sheet::None;
+                    }
+                });
             });
-        });
+        }
         ui.separator();
-        ui.horizontal(|ui| {
+        let all_examples = examples::list();
+        ui.horizontal_wrapped(|ui| {
             ui.label(kit::muted(ui, "Or"));
             if ui.link("Open a .nyx someone shared").clicked() {
                 self.shell.sheet = Sheet::None;
@@ -415,41 +803,179 @@ impl App {
                 self.pick_nyx_file();
             }
             if ui.link("Write/run a .nys script...").clicked() {
-                let title = if self.shell.new.title.trim().is_empty() { "Scripted workflow".to_string() } else { self.shell.new.title.trim().to_string() };
+                let title = if self.shell.new.title.trim().is_empty() {
+                    self.default_new_title("Scripted workflow")
+                } else {
+                    self.shell.new.title.trim().to_string()
+                };
                 self.new_draft(&title, Start::Blank { physics: "ems".into(), three_d: false });
                 self.open_nys_script();
             }
-            if ui.link(format!("Browse all {} examples", examples::list().len())).clicked() {
+            if ui.link(format!("Browse all {} examples", all_examples.len())).clicked() {
                 self.shell.new.all_examples = !self.shell.new.all_examples;
             }
         });
         if self.shell.new.all_examples {
-            egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
-                for e in examples::list() {
-                    if ui.link(&e.title).clicked() {
-                        let title = if self.shell.new.title.trim().is_empty() { e.title.split('(').next().unwrap_or(&e.title).trim().to_string() } else { self.shell.new.title.clone() };
-                        self.new_draft(&title, Start::Example(e.path.clone()));
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut extra.examples_q)
+                        .hint_text("Search examples by title, study, material...")
+                        .desired_width(260.0),
+                );
+                if kit::pill(ui, extra.examples_physics.is_empty(), "All").clicked() {
+                    extra.examples_physics.clear();
+                }
+                for label in ["EM waves", "Solid mechanics", "Electrostatics", "Heat transfer", "Magnetostatics", "Electrical conduction"] {
+                    let has_any = all_examples.iter().any(|e| crate::fmt::physics_sub_label(&e.physics, &e.study) == label);
+                    if has_any && kit::pill(ui, extra.examples_physics == label, label).clicked() {
+                        extra.examples_physics = label.to_string();
                     }
                 }
             });
+            ui.add_space(6.0);
+            let q_toks: Vec<String> = extra.examples_q.split_whitespace().map(|s| s.to_lowercase()).collect();
+            let filtered: Vec<&Example> = all_examples
+                .iter()
+                .filter(|e| {
+                    let phys_lbl = crate::fmt::physics_sub_label(&e.physics, &e.study);
+                    if !extra.examples_physics.is_empty() && phys_lbl != extra.examples_physics {
+                        return false;
+                    }
+                    if q_toks.is_empty() {
+                        return true;
+                    }
+                    let study_lbl = crate::fmt::human_study_name(&e.physics, &e.study);
+                    let hay = format!("{} {} {} {} {} {}", e.title, e.filename, phys_lbl, study_lbl, e.dim_label, e.materials.join(" ")).to_lowercase();
+                    q_toks.iter().all(|tok| hay.contains(tok))
+                })
+                .collect();
+            let mut chosen_example: Option<Example> = None;
+            egui::ScrollArea::vertical().id_salt("all_examples_grid").max_height(260.0).show(ui, |ui| {
+                if filtered.is_empty() {
+                    ui.label(kit::muted(ui, "No examples match this filter."));
+                } else {
+                    let cols = if ui.available_width() >= 560.0 { 2 } else { 1 };
+                    let card_w = (ui.available_width() - (cols as f32 - 1.0) * 10.0) / cols as f32;
+                    for row in filtered.chunks(cols) {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            for e in row {
+                                let short_title = e.title.split('(').next().unwrap_or(&e.title).trim();
+                                let phys_lbl = crate::fmt::physics_sub_label(&e.physics, &e.study);
+                                let study_lbl = crate::fmt::human_study_name(&e.physics, &e.study);
+                                let resp = egui::Frame::new()
+                                    .fill(theme::card(&ctx))
+                                    .stroke(egui::Stroke::new(1.0, theme::line(&ctx)))
+                                    .corner_radius(10)
+                                    .inner_margin(egui::Margin::same(10))
+                                    .show(ui, |ui| {
+                                        ui.set_width((card_w - 22.0).max(160.0));
+                                        ui.set_min_height(74.0);
+                                        ui.label(RichText::new(short_title).strong());
+                                        ui.label(kit::muted(ui, format!("{phys_lbl} · {study_lbl}")).size(12.0));
+                                        ui.add_space(4.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            kit::readonly_chip(ui, &e.dim_label);
+                                            for mat in e.materials.iter().take(3) {
+                                                kit::chip(ui, mat.as_str());
+                                            }
+                                        });
+                                    })
+                                    .response;
+                                let click = ui.interact(resp.rect, ui.scope_id().with(("ex_card", &e.filename)), egui::Sense::click());
+                                if click.hovered() {
+                                    ui.painter().rect_stroke(resp.rect, 10.0, egui::Stroke::new(1.5, theme::accent(&ctx)), egui::StrokeKind::Inside);
+                                }
+                                if click.clicked() {
+                                    chosen_example = Some((*e).clone());
+                                }
+                            }
+                        });
+                        ui.add_space(6.0);
+                    }
+                }
+            });
+            if let Some(e) = chosen_example {
+                let base = e.title.split('(').next().unwrap_or(&e.title).trim();
+                let title = if self.shell.new.title.trim().is_empty() {
+                    self.default_new_title(base)
+                } else {
+                    self.shell.new.title.trim().to_string()
+                };
+                self.new_draft(&title, Start::Example(e.path));
+                self.shell.new = Default::default();
+                ctx.data_mut(|d| d.remove::<NewDialogExtra>(extra_id));
+                return;
+            }
         }
+        ctx.data_mut(|d| d.insert_temp(extra_id, extra));
     }
 
     fn create_from_template(&mut self) {
-        let n = &self.shell.new;
-        let (title, start) = match TEMPLATES[n.template] {
-            (t, _, Some(i)) => match examples::list().get(i) {
-                Some(e) => (t.to_string(), Start::Example(e.path.clone())),
-                None => {
+        let extra_id = egui::Id::unique("nyx_new_dialog_extra");
+        let extra = self.ctx.data(|d| d.get_temp::<NewDialogExtra>(extra_id)).unwrap_or_default();
+        let tpl_idx = self.shell.new.template.min(TEMPLATES.len() - 1);
+        let user_title = self.shell.new.title.trim().to_string();
+
+        match TEMPLATES[tpl_idx] {
+            (t, _, Some(prefix)) => {
+                let Some(e) = template_example(prefix) else {
                     self.set_error("The example for this card was not found: the `examples` folder is missing (set NYX_EXAMPLES).");
                     return;
+                };
+                let name = if user_title.is_empty() { self.default_new_title(t) } else { user_title };
+                self.new_draft(&name, Start::Example(e.path));
+            }
+            (_, _, None) => {
+                let (preset_label, preset_phys, preset_study) = BLANK_PRESETS
+                    .get(extra.blank_preset)
+                    .copied()
+                    .unwrap_or(("EM waves", "ems", ""));
+                let phys = if self.shell.new.physics.is_empty() { preset_phys.to_string() } else { self.shell.new.physics.clone() };
+                let study = if phys == preset_phys { preset_study } else { "" };
+                let dim = if self.shell.new.three_d && extra.blank_dim == BlankDim::TwoD {
+                    BlankDim::ThreeDSwept
+                } else if !self.shell.new.three_d && extra.blank_dim != BlankDim::TwoD {
+                    BlankDim::TwoD
+                } else {
+                    extra.blank_dim
+                };
+                let base_name = if phys == preset_phys { preset_label.to_string() } else { self.physics_name(&phys) };
+                let name = if user_title.is_empty() { self.default_new_title(&base_name) } else { user_title };
+                self.new_draft(&name, Start::Blank { physics: phys.clone(), three_d: dim != BlankDim::TwoD });
+                if !study.is_empty() || dim == BlankDim::ThreeDSolid {
+                    let v = examples::blank_with(&phys, study, dim);
+                    if !v.is_null() {
+                        if let Ok(json_str) = serde_json::to_string_pretty(&v) {
+                            if self.cmd("project_load", serde_json::json!({ "json": json_str })).is_some() {
+                                self.doc = crate::state::Doc::default();
+                                self.results.clear();
+                                self.current = None;
+                                self.show_results = false;
+                                self.convergence = None;
+                                self.study_params_cache.clear();
+                                self.geom_ui = Default::default();
+                                self.adopt();
+                                self.project_path = None;
+                                self.tab = crate::state::Tab::Geometry;
+                                if let Some((wid, _)) = self.shell.loaded.clone() {
+                                    let spec = self.spec_json().unwrap_or(json_str);
+                                    if let Some(w) = self.shell.open.get_mut(&wid) {
+                                        w.spec0 = spec.clone();
+                                        w.draft_spec = spec.clone();
+                                        w.last_hash = crate::shell::spec_key(&spec);
+                                    }
+                                }
+                                self.rebuild_mesh();
+                            }
+                        }
+                    }
                 }
-            },
-            (t, _, None) => (t.to_string(), Start::Blank { physics: n.physics.clone(), three_d: n.three_d }),
-        };
-        let name = if n.title.trim().is_empty() { title } else { n.title.trim().to_string() };
-        self.new_draft(&name, start);
+            }
+        }
         self.shell.new = Default::default();
+        self.ctx.data_mut(|d| d.remove::<NewDialogExtra>(extra_id));
     }
 
     // ------------------------------------------------------------------------------------------------------ palette
@@ -599,6 +1125,14 @@ impl App {
         let runs_all: Vec<nyx_engine::facade::store::runs::RunRecord> = d.wf.experiments.iter().flat_map(|e| d.runs(&e.id).0).collect();
         let root = d.root.clone();
         let sel = self.shell.version_sel.unwrap_or_else(|| hist.last().map(|v| v.n).unwrap_or(0));
+        let selected_ver = hist.iter().find(|v| v.n == sel).cloned();
+        let new_proj = selected_ver.as_ref().and_then(|v| d.read_frozen(&v.spec_hash).ok()).and_then(|t| serde_json::from_str::<Value>(&t).ok());
+        let old_proj = selected_ver
+            .as_ref()
+            .and_then(|v| v.prev_hash.as_deref())
+            .and_then(|h| d.read_frozen(h).ok())
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok());
+
         let mut restore = None;
         let mut fork = None;
         let mut name: Option<(u32, String)> = None;
@@ -645,7 +1179,7 @@ impl App {
                 }
             });
             let ui = &mut cols[1];
-            if let Some(v) = hist.iter().find(|v| v.n == sel) {
+            if let Some(v) = &selected_ver {
                 let prev = v.n.saturating_sub(1);
                 kit::label_caps(ui, &format!("What changed in v{}", v.n), &if prev > 0 { format!("from the version before it in this experiment ({})", v.experiment) } else { String::new() });
                 kit::plain_card(ui, |ui| {
@@ -654,7 +1188,25 @@ impl App {
                         if v.changes.is_empty() {
                             ui.label(kit::mono(if v.prev_hash.is_none() { "Created.\nThe first version of this experiment." } else { "No change in the setup." }));
                         } else {
-                            ui.label(kit::mono(versions::render(&v.changes)).size(12.5));
+                            let grouped = group_version_changes(
+                                &v.changes,
+                                self.engine.registry(),
+                                old_proj.as_ref(),
+                                new_proj.as_ref(),
+                            );
+                            for (tab_name, entries) in grouped {
+                                if entries.is_empty() {
+                                    continue;
+                                }
+                                ui.label(RichText::new(tab_name.to_uppercase()).size(11.5).strong().color(theme::accent(&ctx)));
+                                for (label, detail, raw_path) in entries {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(RichText::new(label).strong().size(12.5)).on_hover_text(&raw_path);
+                                        ui.label(kit::mono(detail).size(12.0));
+                                    });
+                                }
+                                ui.add_space(4.0);
+                            }
                         }
                     });
                     ui.add_space(4.0);
@@ -718,6 +1270,26 @@ impl App {
 
     // ------------------------------------------------------------------------------------------------------ share
 
+    fn compute_share_sizes(&self, d: &WorkflowDir, only_opt: Option<&[String]>, exclude: &[String]) -> [(ShareLevel, u64); 3] {
+        let mut sizes = nyx_engine::facade::store::archive::sizes(d, only_opt)
+            .unwrap_or([(ShareLevel::Recipe, 0), (ShareLevel::Results, 0), (ShareLevel::Meshes, 0)]);
+        let mut wf = d.wf.clone();
+        if let Some(only) = only_opt {
+            wf.experiments.retain(|e| only.contains(&e.id));
+        }
+        wf.pinned = false;
+        wf.scripts_approved = false;
+        let wf_bytes = serde_json::to_string_pretty(&wf).map(|s| s.len() as u64).unwrap_or(0);
+        let excluded_bytes: u64 = exclude
+            .iter()
+            .map(|rel| std::fs::metadata(d.root.join(rel)).map(|m| m.len()).unwrap_or(0))
+            .sum();
+        for (_, sz) in &mut sizes {
+            *sz = sz.saturating_add(wf_bytes).saturating_sub(excluded_bytes);
+        }
+        sizes
+    }
+
     fn sheet_share(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let Page::Workflow(id) = self.shell.page.clone() else {
@@ -731,9 +1303,49 @@ impl App {
             ui.label(kit::muted(ui, "Nothing is saved yet. Change something first, then share."));
             return;
         };
+        if self.shell.share_level == ShareLevel::Meshes {
+            self.shell.share_level = ShareLevel::Recipe;
+        }
         let only = vec![w.exp.clone()];
         let only_opt: Option<&[String]> = if self.shell.share_only_current { Some(&only) } else { None };
-        let sizes = nyx_engine::facade::store::archive::sizes(d, only_opt).unwrap_or([(ShareLevel::Recipe, 0), (ShareLevel::Results, 0), (ShareLevel::Meshes, 0)]);
+        let run_count: usize = d.wf.experiments.iter().map(|e| e.runs.count).sum();
+        let mut exclude_sorted = self.shell.share_exclude.clone();
+        exclude_sorted.sort();
+        let cache_key = ShareSizeKey {
+            wf_id: id.clone(),
+            version: d.wf.version,
+            run_count,
+            only_current: self.shell.share_only_current,
+            exp: w.exp.clone(),
+            exclude: exclude_sorted,
+            exports_len: self.exports.len(),
+        };
+        let cache_id = egui::Id::unique("nyx_share_size_cache");
+        let cached = ctx.data(|data| data.get_temp::<ShareSizeCache>(cache_id));
+        let sizes = match cached {
+            Some(c) if c.key == cache_key && (self.exports.is_empty() || c.computed_at.elapsed().as_secs_f32() < 1.5) => c.sizes,
+            _ => {
+                let s = self.compute_share_sizes(d, only_opt, &self.shell.share_exclude);
+                ctx.data_mut(|data| {
+                    data.insert_temp(
+                        cache_id,
+                        ShareSizeCache { key: cache_key, sizes: s, computed_at: std::time::Instant::now() },
+                    );
+                });
+                s
+            }
+        };
+        let recipe_size = sizes.iter().find(|(l, _)| *l == ShareLevel::Recipe).map(|(_, s)| *s).unwrap_or(0);
+        let results_size = sizes.iter().find(|(l, _)| *l == ShareLevel::Results).map(|(_, s)| *s).unwrap_or(0);
+        let heavy_bytes = results_size.saturating_sub(recipe_size);
+        let exporting_results = self
+            .exports
+            .values()
+            .any(|p| std::path::Path::new(p).starts_with(&d.root));
+        if heavy_bytes == 0 && self.shell.share_level == ShareLevel::Results {
+            self.shell.share_level = ShareLevel::Recipe;
+        }
+
         let n_exp = d.wf.experiments.len();
         let exp_title = d.wf.experiment(&w.exp).map(|e| e.title.clone()).unwrap_or_default();
         let script_names = nyx_engine::facade::store::archive::scripts_of(d);
@@ -747,7 +1359,7 @@ impl App {
         ui.label(kit::muted(ui, "One small file. The other person opens it in nyx and it rebuilds the setup on their machine."));
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            if kit::pill(ui, !self.shell.share_only_current, format!("Whole workflow · {n_exp} experiments")).clicked() {
+            if kit::pill(ui, !self.shell.share_only_current, format!("Whole workflow · {}", crate::fmt::plural(n_exp, "experiment"))).clicked() {
                 self.shell.share_only_current = false;
             }
             if kit::pill(ui, self.shell.share_only_current, format!("Only {exp_title}")).clicked() {
@@ -756,22 +1368,39 @@ impl App {
         });
         ui.add_space(8.0);
         for (lvl, size) in sizes {
+            if lvl == ShareLevel::Meshes {
+                continue;
+            }
+            let enabled = lvl != ShareLevel::Results || heavy_bytes > 0;
             let on = self.shell.share_level == lvl;
-            let r = egui::Frame::new().fill(if on { theme::tint(&ctx) } else { theme::card(&ctx) }).stroke(egui::Stroke::new(if on { 1.5 } else { 1.0 }, if on { theme::accent(&ctx) } else { theme::line(&ctx) })).corner_radius(12).inner_margin(egui::Margin::same(12)).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new(lvl.name()).strong().size(16.0));
-                        ui.label(kit::muted(ui, match lvl {
-                            ShareLevel::Recipe => "Geometry, materials, mesh and solver settings, run table, versions, notes. Recommended.",
-                            ShareLevel::Results => "Adds the saved result files, so they can look without re-solving.",
-                            ShareLevel::Meshes => "Adds mesh files. nyx does not store meshes yet, so this equals the level before.",
-                        }).size(12.5));
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(kit::mono(human(size))));
-                });
-            });
-            if ui.interact(r.response.rect, ui.scope_id().with(("lvl", lvl.name())), egui::Sense::click()).clicked() {
+            let subtitle = match lvl {
+                ShareLevel::Recipe => "Geometry, materials, mesh and solver settings, run table, versions, notes. Recommended.",
+                ShareLevel::Results if heavy_bytes > 0 => "Adds the saved result files, so they can look without re-solving.",
+                ShareLevel::Results if exporting_results => "Exporting results… heavy result files are still being written.",
+                ShareLevel::Results => "No saved result files yet.",
+                ShareLevel::Meshes => "",
+            };
+            let clicked = ui
+                .add_enabled_ui(enabled, |ui| {
+                    let r = egui::Frame::new()
+                        .fill(if on { theme::tint(&ctx) } else { theme::card(&ctx) })
+                        .stroke(egui::Stroke::new(if on { 1.5 } else { 1.0 }, if on { theme::accent(&ctx) } else { theme::line(&ctx) }))
+                        .corner_radius(12)
+                        .inner_margin(egui::Margin::same(12))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.label(RichText::new(lvl.name()).strong().size(16.0));
+                                    ui.label(kit::muted(ui, subtitle).size(12.5));
+                                });
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(kit::mono(human(size))));
+                            });
+                        });
+                    ui.interact(r.response.rect, ui.scope_id().with(("lvl", lvl.name())), egui::Sense::click()).clicked()
+                })
+                .inner;
+            if enabled && clicked {
                 self.shell.share_level = lvl;
             }
             ui.add_space(4.0);
@@ -806,14 +1435,14 @@ impl App {
         });
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            ui.label(kit::mono(&file_name));
+            if kit::ghost(ui, "Zip whole folder").on_hover_text("Everything including result files, as a plain .zip").clicked() {
+                save = Some(("zip", ShareLevel::Meshes, false));
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if kit::primary(ui, "Save .nyx").clicked() {
                     save = Some(("nyx", self.shell.share_level, strip));
                 }
-                if kit::ghost(ui, "Zip whole folder").on_hover_text("Everything including result files, as a plain .zip").clicked() {
-                    save = Some(("zip", ShareLevel::Meshes, false));
-                }
+                ui.label(kit::mono(format!("Output: {file_name}")));
             });
         });
         if !self.shell.share_msg.is_empty() {
@@ -946,13 +1575,36 @@ impl App {
         let mut s = ws.settings.clone();
         let root = ws.root.clone();
         let before = s.clone();
+        let mut go_back = false;
+        let mut reveal_root = false;
+        let (auto_base, eff_zoom) = crate::shell::resolve_effective_scale(
+            "auto",
+            s.zoom,
+            self.shell.display_phys,
+            crate::shell::nyx_scale_env(),
+            self.shell.script_scale,
+        );
+        let auto_label = if (eff_zoom - auto_base).abs() > 0.01 && s.scale_mode == "auto" {
+            format!("Automatic ({:.0}%, now {:.0}%)", auto_base * 100.0, eff_zoom * 100.0)
+        } else {
+            format!("Automatic ({:.0}%)", auto_base * 100.0)
+        };
+
         egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::page(&ctx)).inner_margin(egui::Margin::symmetric(40, 24))).show(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                ui.label(kit::title("Settings", 42.0));
-                ui.label(kit::muted(ui, "Only what you would actually change. Everything else picks a good default."));
+                ui.horizontal(|ui| {
+                    if kit::ghost(ui, "← Back").clicked() {
+                        go_back = true;
+                    }
+                    ui.add_space(8.0);
+                    ui.vertical(|ui| {
+                        ui.label(kit::title("Settings", 42.0));
+                        ui.label(kit::muted(ui, "Only what you would actually change. Everything else picks a good default."));
+                    });
+                });
                 ui.add_space(10.0);
-                ui.columns(2, |cols| {
-                    let ui = &mut cols[0];
+
+                let mut render_left = |ui: &mut egui::Ui, s: &mut nyx_engine::facade::store::Settings| {
                     kit::plain_card(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.label(RichText::new("WHERE THINGS LIVE").size(12.5).strong());
@@ -962,7 +1614,7 @@ impl App {
                             ui.label(kit::muted(ui, "Under WSL, the default workspace lives under /home/<user>/Documents/nyx inside Linux (separate from Windows Documents\\nyx unless NYX_WORKSPACE is set).").size(12.5));
                         }
                         if ui.link("Open in file manager").clicked() {
-                            self.reveal(&root);
+                            reveal_root = true;
                         }
                     });
                     ui.add_space(10.0);
@@ -971,7 +1623,7 @@ impl App {
                         ui.label(RichText::new("COMPUTING").size(12.5).strong());
                         ui.horizontal(|ui| {
                             ui.label("Run at once");
-                            ui.label(kit::mono("1 experiment"));
+                            kit::readonly_chip(ui, "1 experiment");
                         });
                         ui.label(kit::muted(ui, "One solve runs at a time: the solvers already use every core.").size(12.5));
                     });
@@ -981,8 +1633,13 @@ impl App {
                         ui.label(RichText::new("SHARING").size(12.5).strong());
                         ui.horizontal(|ui| {
                             ui.label("Default level");
-                            egui::ComboBox::from_id_salt("share_default").selected_text(s.share_default.name()).show_ui(ui, |ui| {
-                                for l in ShareLevel::ALL {
+                            let shown = if s.share_default == ShareLevel::Meshes {
+                                ShareLevel::Recipe.name()
+                            } else {
+                                s.share_default.name()
+                            };
+                            egui::ComboBox::from_id_salt("share_default").selected_text(shown).show_ui(ui, |ui| {
+                                for l in [ShareLevel::Recipe, ShareLevel::Results] {
                                     ui.selectable_value(&mut s.share_default, l, l.name());
                                 }
                             });
@@ -990,10 +1647,12 @@ impl App {
                         ui.checkbox(&mut s.strip_paths, "Strip personal paths");
                         ui.horizontal(|ui| {
                             ui.label("Run shared scripts");
-                            ui.label(kit::mono("ask first"));
+                            kit::readonly_chip(ui, "ask first");
                         });
                     });
-                    let ui = &mut cols[1];
+                };
+
+                let render_right = |ui: &mut egui::Ui, s: &mut nyx_engine::facade::store::Settings, app_classic: &mut bool, app_status: &mut String, app_sheet: &mut Sheet| {
                     kit::plain_card(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.label(RichText::new("DASHBOARD TIDY-UP").size(12.5).strong());
@@ -1032,7 +1691,7 @@ impl App {
                         ui.horizontal_wrapped(|ui| {
                             ui.label("Interface size");
                             for (t, l) in [
-                                ("auto", "Automatic"),
+                                ("auto", auto_label.as_str()),
                                 ("100%", "100%"),
                                 ("125%", "125%"),
                                 ("150%", "150%"),
@@ -1074,37 +1733,68 @@ impl App {
                             }
                         });
                         ui.label(kit::muted(ui, "Material: regions of one material share a colour. Region: every region has its own. Eight colours are solid, the next eight are hatched, further regions are grey; the number chip and the legend always say which is which.").size(12.5));
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label("Length");
-                            ui.label(kit::mono("nm"));
+                            let len_display = match s.length_unit.as_str() {
+                                "auto" => "Auto",
+                                "um" => "µm",
+                                other => other,
+                            };
+                            egui::ComboBox::from_id_salt("settings_length_unit")
+                                .selected_text(len_display)
+                                .show_ui(ui, |ui| {
+                                    for (val, label) in [
+                                        ("auto", "Auto (SI prefix)"),
+                                        ("nm", "nm"),
+                                        ("µm", "µm"),
+                                        ("mm", "mm"),
+                                        ("m", "m"),
+                                    ] {
+                                        ui.selectable_value(&mut s.length_unit, val.to_string(), label);
+                                    }
+                                });
                             ui.label("Frequency");
-                            ui.label(kit::mono("THz"));
+                            let freq_display = if s.frequency_unit == "auto" { "Auto" } else { s.frequency_unit.as_str() };
+                            egui::ComboBox::from_id_salt("settings_freq_unit")
+                                .selected_text(freq_display)
+                                .show_ui(ui, |ui| {
+                                    for (val, label) in [
+                                        ("auto", "Auto (SI prefix)"),
+                                        ("Hz", "Hz"),
+                                        ("kHz", "kHz"),
+                                        ("MHz", "MHz"),
+                                        ("GHz", "GHz"),
+                                        ("THz", "THz"),
+                                    ] {
+                                        ui.selectable_value(&mut s.frequency_unit, val.to_string(), label);
+                                    }
+                                });
                         });
-                        ui.label(kit::muted(ui, "Unit choice is fixed for now; the numbers are always stored in SI.").size(12.5));
-                        if ui.checkbox(&mut self.shell.classic, "Use the classic layout (menus and six tabs)").changed() {
-                            self.status = "Layout changed.".into();
+                        ui.label(kit::muted(ui, "Display units for inspector values and runs; numbers are always stored in SI.").size(12.5));
+                        if ui.checkbox(app_classic, "Use the classic layout (menus and tab bar)").changed() {
+                            *app_status = "Layout changed.".into();
                         }
                         if ui.link("About nyx and licences").clicked() {
-                            self.shell.sheet = Sheet::About;
+                            *app_sheet = Sheet::About;
                         }
                     });
-                    ui.add_space(10.0);
-                    kit::plain_card(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(RichText::new("ASSISTANT").size(12.5).strong());
-                        ui.checkbox(&mut s.assistant, "Let an AI assistant work in nyx");
-                        ui.add_enabled_ui(s.assistant, |ui| {
-                            egui::ComboBox::from_id_salt("assist_level").selected_text(s.assistant_level.clone()).show_ui(ui, |ui| {
-                                for l in ["Read results only", "Read results and queue runs", "Ask before changing a setup"] {
-                                    ui.selectable_value(&mut s.assistant_level, l.to_string(), l);
-                                }
-                            });
-                        });
-                        ui.label(kit::muted(ui, "Off by default. This records what you allow; no assistant is connected in this version, so nothing can act yet.").size(12.5));
+                };
+
+                if ui.available_width() >= 780.0 {
+                    ui.columns(2, |cols| {
+                        render_left(&mut cols[0], &mut s);
+                        render_right(&mut cols[1], &mut s, &mut self.shell.classic, &mut self.status, &mut self.shell.sheet);
                     });
-                });
+                } else {
+                    render_left(ui, &mut s);
+                    ui.add_space(10.0);
+                    render_right(ui, &mut s, &mut self.shell.classic, &mut self.status, &mut self.shell.sheet);
+                }
             });
         });
+        if reveal_root {
+            self.reveal(&root);
+        }
         if s != before {
             ctx.request_repaint(); // `sync_look` applies the look at the start of the next frame
             if let Some(ws) = &mut self.shell.ws {
@@ -1115,7 +1805,514 @@ impl App {
             }
             self.refresh_entries();
         }
+        if go_back {
+            let prev = ctx.data(|d| d.get_temp::<Page>(egui::Id::unique("nyx_last_non_settings_page")));
+            match prev {
+                Some(Page::Workflow(wid)) if self.shell.open.contains_key(&wid) => self.show_workflow(&wid),
+                _ if prev.is_none() && self.shell.loaded.as_ref().is_some_and(|(wid, _)| self.shell.open.contains_key(wid)) => {
+                    if let Some((wid, _)) = self.shell.loaded.clone() {
+                        self.show_workflow(&wid);
+                    }
+                }
+                _ => {
+                    self.shell.page = Page::Dashboard;
+                    self.sync_nys_on_page_change(None);
+                    self.refresh_entries();
+                }
+            }
+        }
     }
+}
+
+// ------------------------------------------------------------------------------------------------------ syntax, diagnostics, diff & version helpers
+
+/// Parses 1-based `(line, message)` pairs from `check_msg` and `output` diagnostic strings.
+pub(crate) fn parse_error_lines(check_msg: &Option<Result<String, String>>, output: &Option<Result<String, String>>) -> Vec<(usize, String)> {
+    let mut by_line: BTreeMap<usize, String> = BTreeMap::new();
+    for res in [check_msg, output].into_iter().flatten() {
+        let Err(err) = res else { continue };
+        for raw_line in err.lines() {
+            let line_str = raw_line.trim();
+            if line_str.is_empty() {
+                continue;
+            }
+            if let Some(ln) = extract_line_number(line_str) {
+                by_line
+                    .entry(ln)
+                    .and_modify(|e| {
+                        if !e.contains(line_str) {
+                            e.push('\n');
+                            e.push_str(line_str);
+                        }
+                    })
+                    .or_insert_with(|| line_str.to_string());
+            }
+        }
+    }
+    by_line.into_iter().collect()
+}
+
+fn extract_line_number(s: &str) -> Option<usize> {
+    // Pattern 1: `line 12` (case-insensitive, e.g. `File "script.nys", line 12, in ...`)
+    let lower = s.to_ascii_lowercase();
+    let mut search_from = 0;
+    while let Some(pos) = lower[search_from..].find("line ") {
+        let idx = search_from + pos;
+        let boundary_ok = idx == 0 || matches!(lower.as_bytes()[idx - 1], b' ' | b',' | b'(' | b'\t');
+        if boundary_ok {
+            let rest = &s[idx + 5..];
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(n) = digits.parse::<usize>() {
+                if n > 0 {
+                    return Some(n);
+                }
+            }
+        }
+        search_from = idx + 5;
+    }
+    // Pattern 2: `<script>:<line>: ...`
+    for (i, ch) in s.char_indices() {
+        if ch == ':' && i > 1 {
+            let prefix = &s[..i];
+            if prefix.ends_with("http") || prefix.ends_with("https") || (prefix.len() == 1 && prefix.chars().all(|c| c.is_ascii_alphabetic())) {
+                continue;
+            }
+            let rest = &s[i + 1..];
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if !digits.is_empty() && rest[digits.len()..].starts_with(':') {
+                if let Ok(n) = digits.parse::<usize>() {
+                    if n > 0 {
+                        return Some(n);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DiffLine {
+    Same(String),
+    Del(String),
+    Add(String),
+}
+
+/// Computes a line-level LCS diff between `old` and `new`.
+fn lcs_line_diff(old: &str, new: &str) -> Vec<DiffLine> {
+    let a: Vec<&str> = old.lines().collect();
+    let b: Vec<&str> = new.lines().collect();
+    let (m, n) = (a.len(), b.len());
+    let mut dp = vec![vec![0usize; n + 1]; m + 1];
+    for i in (0..m).rev() {
+        for j in (0..n).rev() {
+            dp[i][j] = if a[i] == b[j] {
+                dp[i + 1][j + 1] + 1
+            } else {
+                dp[i + 1][j].max(dp[i][j + 1])
+            };
+        }
+    }
+    let mut out = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    while i < m && j < n {
+        if a[i] == b[j] {
+            out.push(DiffLine::Same(a[i].to_string()));
+            i += 1;
+            j += 1;
+        } else if dp[i + 1][j] >= dp[i][j + 1] {
+            out.push(DiffLine::Del(a[i].to_string()));
+            i += 1;
+        } else {
+            out.push(DiffLine::Add(b[j].to_string()));
+            j += 1;
+        }
+    }
+    while i < m {
+        out.push(DiffLine::Del(a[i].to_string()));
+        i += 1;
+    }
+    while j < n {
+        out.push(DiffLine::Add(b[j].to_string()));
+        j += 1;
+    }
+    out
+}
+
+const PY_KEYWORDS: &[&str] = &[
+    "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class",
+    "continue", "def", "del", "elif", "else", "except", "finally", "for", "from", "global",
+    "if", "import", "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise",
+    "return", "try", "while", "with", "yield",
+];
+
+fn is_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_'
+}
+
+fn is_ident_cont(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// Builds an unwrapped (`wrap.max_width = INFINITY`) syntax-highlighted `LayoutJob` using only `theme::syntax_*` colors.
+fn nys_highlight_layout(ctx: &egui::Context, text: &str, font: egui::FontId, error_lines: &BTreeSet<usize>) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = f32::INFINITY;
+
+    let col_text = theme::text(ctx);
+    let col_kw = theme::syntax_keyword(ctx);
+    let col_str = theme::syntax_string(ctx);
+    let col_cmt = theme::syntax_comment(ctx);
+    let col_num = theme::syntax_number(ctx);
+    let col_call = theme::syntax_call(ctx);
+    let err_bg = theme::syntax_error_bg(ctx);
+    let err_stroke = egui::Stroke::new(1.0, theme::danger(ctx));
+
+    let push_span = |job: &mut egui::text::LayoutJob, slice: &str, color: Color32, line_no: &mut usize| {
+        let mut start = 0;
+        for (idx, ch) in slice.char_indices() {
+            if ch == '\n' {
+                if idx > start {
+                    let has_err = error_lines.contains(line_no);
+                    job.append(
+                        &slice[start..idx],
+                        0.0,
+                        egui::TextFormat {
+                            font_id: font.clone(),
+                            color,
+                            background: if has_err { err_bg } else { Color32::TRANSPARENT },
+                            underline: if has_err { err_stroke } else { egui::Stroke::NONE },
+                            ..Default::default()
+                        },
+                    );
+                }
+                job.append(
+                    "\n",
+                    0.0,
+                    egui::TextFormat { font_id: font.clone(), color, ..Default::default() },
+                );
+                *line_no += 1;
+                start = idx + 1;
+            }
+        }
+        if start < slice.len() {
+            let has_err = error_lines.contains(line_no);
+            job.append(
+                &slice[start..],
+                0.0,
+                egui::TextFormat {
+                    font_id: font.clone(),
+                    color,
+                    background: if has_err { err_bg } else { Color32::TRANSPARENT },
+                    underline: if has_err { err_stroke } else { egui::Stroke::NONE },
+                    ..Default::default()
+                },
+            );
+        }
+    };
+
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut line_no = 1usize;
+
+    while i < len {
+        let b = bytes[i];
+        // Comment `# ...`
+        if b == b'#' {
+            let start = i;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            push_span(&mut job, &text[start..i], col_cmt, &mut line_no);
+            continue;
+        }
+        // String literal (single, double, or triple-quoted)
+        if b == b'"' || b == b'\'' {
+            let start = i;
+            let q = b;
+            let triple = i + 2 < len && bytes[i + 1] == q && bytes[i + 2] == q;
+            i += if triple { 3 } else { 1 };
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    let next_len = text[i + 1..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+                    i += 1 + next_len;
+                    continue;
+                }
+                if triple {
+                    if i + 2 < len && bytes[i] == q && bytes[i + 1] == q && bytes[i + 2] == q {
+                        i += 3;
+                        break;
+                    }
+                } else if bytes[i] == q || bytes[i] == b'\n' {
+                    if bytes[i] == q {
+                        i += 1;
+                    }
+                    break;
+                }
+                let ch_len = text[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+                i += ch_len;
+            }
+            push_span(&mut job, &text[start..i], col_str, &mut line_no);
+            continue;
+        }
+        // Number literal
+        if b.is_ascii_digit() || (b == b'.' && i + 1 < len && bytes[i + 1].is_ascii_digit()) {
+            let start = i;
+            if b == b'0' && i + 1 < len && matches!(bytes[i + 1], b'x' | b'X' | b'b' | b'B' | b'o' | b'O') {
+                i += 2;
+                while i < len && (bytes[i].is_ascii_hexdigit() || bytes[i] == b'_') {
+                    i += 1;
+                }
+            } else {
+                while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'_' || bytes[i] == b'.') {
+                    i += 1;
+                }
+                if i < len && matches!(bytes[i], b'e' | b'E') {
+                    i += 1;
+                    if i < len && matches!(bytes[i], b'+' | b'-') {
+                        i += 1;
+                    }
+                    while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                        i += 1;
+                    }
+                }
+            }
+            push_span(&mut job, &text[start..i], col_num, &mut line_no);
+            continue;
+        }
+        // Identifier / keyword / function call
+        if is_ident_start(b) {
+            let start = i;
+            // String prefix like f"..." or r"..."
+            if matches!(b, b'f' | b'F' | b'r' | b'R' | b'b' | b'B') && i + 1 < len && matches!(bytes[i + 1], b'"' | b'\'') {
+                i += 1;
+                push_span(&mut job, &text[start..i], col_str, &mut line_no);
+                continue;
+            }
+            while i < len && is_ident_cont(bytes[i]) {
+                i += 1;
+            }
+            let ident = &text[start..i];
+            let mut look = i;
+            while look < len && bytes[look] == b' ' {
+                look += 1;
+            }
+            let is_call = look < len && bytes[look] == b'(';
+            let col = if PY_KEYWORDS.contains(&ident) {
+                col_kw
+            } else if is_call || ident == "nyx" {
+                col_call
+            } else {
+                col_text
+            };
+            push_span(&mut job, ident, col, &mut line_no);
+            continue;
+        }
+        // Single character / punctuation / newline / UTF-8 char
+        let ch_len = text[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        push_span(&mut job, &text[i..i + ch_len], col_text, &mut line_no);
+        i += ch_len;
+    }
+
+    job
+}
+
+fn translate_mesh_field(field: &str) -> &'static str {
+    match field {
+        "h" => "Global element size",
+        "adapt_scale" => "Adaptive scale",
+        "physics_sizing" => "Physics-based sizing",
+        "points_per_wavelength" => "Points per wavelength",
+        "pml_mode" => "PML meshing mode",
+        "structured_pml" => "Structured PML",
+        "max_dev" => "Curve deviation limit",
+        "curved" => "Curved elements",
+        "gap_cells" => "Gap cells",
+        "z_coarsen" => "Vertical z coarsening",
+        "adapt_grade" => "Mesh gradation",
+        "adapt_max_cells" => "Adaptive max cells",
+        "max_cells" => "Max cells",
+        "dz_min" => "Min z slab thickness",
+        "max_z_slabs" => "Max z slabs",
+        "z_growth_ratio" => "z slab growth ratio",
+        "max_steiner_multiplier" => "Steiner point limit",
+        "strict_mesh" => "Strict mesh checks",
+        "singular_edges" => "Edge singularity enrichment",
+        "quarter_point_xi" => "Quarter-point xi",
+        "corner_grading" => "Corner grading",
+        "target_tol" => "Target error tolerance",
+        "adapt_passes" => "AMR passes",
+        "adapt_rel_tol" => "AMR relative tolerance",
+        "adapt_growth" => "AMR cell growth factor",
+        "retain_amr_data" => "Retain AMR indicators",
+        "active_domains" => "Active meshed regions",
+        _ => "",
+    }
+}
+
+fn find_param_label<'a>(params: &'a [ParamDesc], name: &str) -> Option<&'a str> {
+    params.iter().find(|p| p.name == name).map(|p| p.label.as_str())
+}
+
+fn translate_version_change(
+    c: &Change,
+    registry: &nyx_engine::facade::physics::Registry,
+    old_proj: Option<&Value>,
+    new_proj: Option<&Value>,
+) -> (&'static str, String) {
+    let proj = new_proj.or(old_proj);
+    let parts: Vec<&str> = c.path.split('.').collect();
+    let (tab, label) = match parts.as_slice() {
+        ["geometry", "dim"] => ("Geometry", "Dimension".to_string()),
+        ["geometry", "features", idx_str, rest @ ..] => {
+            let feat_name = idx_str
+                .parse::<usize>()
+                .ok()
+                .and_then(|i| {
+                    new_proj
+                        .and_then(|p| p.get("geometry")?.get("features")?.get(i)?.get("name")?.as_str())
+                        .or_else(|| old_proj.and_then(|p| p.get("geometry")?.get("features")?.get(i)?.get("name")?.as_str()))
+                })
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("Feature {}", idx_str));
+            let tail = if rest.is_empty() { String::new() } else { format!(" · {}", rest.join(".")) };
+            ("Geometry", format!("{feat_name}{tail}"))
+        }
+        ["geometry", "params", idx_str, rest @ ..] => {
+            let pname = idx_str
+                .parse::<usize>()
+                .ok()
+                .and_then(|i| {
+                    new_proj
+                        .and_then(|p| p.get("geometry")?.get("params")?.get(i)?.get("name")?.as_str())
+                        .or_else(|| old_proj.and_then(|p| p.get("geometry")?.get("params")?.get(i)?.get("name")?.as_str()))
+                })
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("Parameter {}", idx_str));
+            let tail = if rest.is_empty() { String::new() } else { format!(" · {}", rest.join(".")) };
+            ("Geometry", format!("{pname}{tail}"))
+        }
+        ["geometry", rest @ ..] => ("Geometry", rest.join(".")),
+        ["materials", name, rest @ ..] => {
+            let tail = if rest.is_empty() { String::new() } else { format!(" · {}", rest.join(".")) };
+            ("Materials", format!("Project material {name}{tail}"))
+        }
+        ["strict_material_range"] => ("Materials", "Strict material temperature range".to_string()),
+        ["mesh", "sweep", idx_str, field] => {
+            let n = idx_str.parse::<usize>().map(|i| i + 1).unwrap_or(1);
+            let f = match *field {
+                "thickness" => "Thickness",
+                "n" => "Elements",
+                "fill" => "Fill region",
+                "domain_offset" => "Domain offset",
+                other => other,
+            };
+            ("Study & Mesh", format!("Sweep layer {n} · {f}"))
+        }
+        ["mesh", field, ..] => {
+            let lbl = translate_mesh_field(field);
+            ("Study & Mesh", if lbl.is_empty() { format!("Mesh · {field}") } else { lbl.to_string() })
+        }
+        ["mesh_by_physics", phys, field, ..] => {
+            let p_name = registry.get(phys).map(|p| p.name()).unwrap_or(phys);
+            let lbl = translate_mesh_field(field);
+            let f = if lbl.is_empty() { *field } else { lbl };
+            ("Study & Mesh", format!("{p_name} mesh · {f}"))
+        }
+        ["coupled_loop", rest @ ..] => ("Study & Mesh", format!("Coupled loop · {}", rest.join("."))),
+        ["physics" | "specs", idx_str, rest @ ..] => {
+            let idx = idx_str.parse::<usize>().ok();
+            let phys_obj = idx.and_then(|i| {
+                new_proj
+                    .and_then(|p| p.get("physics").or_else(|| p.get("specs"))?.get(i))
+                    .or_else(|| old_proj.and_then(|p| p.get("physics").or_else(|| p.get("specs"))?.get(i)))
+            });
+            let phys_id = phys_obj.and_then(|o| o.get("physics")?.as_str()).unwrap_or("");
+            let phys_desc = registry.get(phys_id);
+            let phys_prefix = phys_desc.map(|p| p.name()).filter(|_| {
+                proj.and_then(|p| p.get("physics").or_else(|| p.get("specs"))?.as_array())
+                    .is_some_and(|a| a.len() > 1)
+            });
+            let with_phys = |s: String| match phys_prefix {
+                Some(pn) => format!("{pn} · {s}"),
+                None => s,
+            };
+            match rest {
+                ["materials", region, prop @ ..] => {
+                    let tail = if prop.is_empty() { String::new() } else { format!(" · {}", prop.join(".")) };
+                    ("Materials", with_phys(format!("{region} material{tail}")))
+                }
+                ["bcs", bc_idx, bc_rest @ ..] => {
+                    let bc_obj = bc_idx.parse::<usize>().ok().and_then(|j| {
+                        new_proj
+                            .and_then(|p| p.get("physics").or_else(|| p.get("specs"))?.get(idx?)?.get("bcs")?.get(j))
+                            .or_else(|| old_proj.and_then(|p| p.get("physics").or_else(|| p.get("specs"))?.get(idx?)?.get("bcs")?.get(j)))
+                    });
+                    let bc_kind = bc_obj.and_then(|b| b.get("kind")?.as_str()).unwrap_or("condition");
+                    let bc_on = bc_obj.and_then(|b| b.get("on")?.as_str()).unwrap_or("");
+                    let bc_desc = phys_desc.and_then(|p| p.bc_kinds().into_iter().find(|b| b.kind == bc_kind));
+                    let bc_name = bc_desc.as_ref().map(|b| b.name.as_str()).unwrap_or(bc_kind);
+                    let head = if bc_on.is_empty() { bc_name.to_string() } else { format!("{bc_name} ({bc_on})") };
+                    let tail = match bc_rest {
+                        ["params", param_name] => {
+                            let pl = bc_desc.as_ref().and_then(|b| find_param_label(&b.params, param_name)).unwrap_or(param_name);
+                            format!(" · {pl}")
+                        }
+                        [] => String::new(),
+                        other => format!(" · {}", other.join(".")),
+                    };
+                    ("Conditions", with_phys(format!("{head}{tail}")))
+                }
+                ["study", "kind"] => ("Study & Mesh", with_phys("Study type".to_string())),
+                ["study", "params", param_name, ..] => {
+                    let study_kind = phys_obj.and_then(|o| o.get("study")?.get("kind")?.as_str()).unwrap_or("");
+                    let study_desc = phys_desc.and_then(|p| p.studies().into_iter().find(|s| s.kind == study_kind));
+                    let lbl = study_desc
+                        .as_ref()
+                        .and_then(|s| find_param_label(&s.params, param_name))
+                        .unwrap_or(param_name);
+                    ("Study & Mesh", with_phys(lbl.to_string()))
+                }
+                ["order"] => ("Study & Mesh", with_phys("Element order".to_string())),
+                ["params", param_name, ..] => {
+                    let p_params = phys_desc.map(|p| p.params()).unwrap_or_default();
+                    let lbl = find_param_label(&p_params, param_name).unwrap_or(param_name);
+                    ("Study & Mesh", with_phys(lbl.to_string()))
+                }
+                other => ("Study & Mesh", with_phys(other.join("."))),
+            }
+        }
+        ["title"] => ("General", "Workflow title".to_string()),
+        ["active"] => ("General", "Active physics".to_string()),
+        _ => ("General", c.path.clone()),
+    };
+    (tab, label)
+}
+
+#[allow(clippy::type_complexity)]
+fn group_version_changes(
+    changes: &[Change],
+    registry: &nyx_engine::facade::physics::Registry,
+    old_proj: Option<&Value>,
+    new_proj: Option<&Value>,
+) -> Vec<(&'static str, Vec<(String, String, String)>)> {
+    const TABS: [&str; 5] = ["Geometry", "Materials", "Conditions", "Study & Mesh", "General"];
+    let mut by_tab: BTreeMap<&'static str, Vec<(String, String, String)>> = BTreeMap::new();
+    for t in TABS {
+        by_tab.insert(t, Vec::new());
+    }
+    for c in changes {
+        let (tab, label) = translate_version_change(c, registry, old_proj, new_proj);
+        let detail = match (&c.from, &c.to) {
+            (Some(a), Some(b)) => format!("{a} → {b}"),
+            (None, Some(b)) => format!("added: {b}"),
+            (Some(a), None) => format!("removed (was {a})"),
+            _ => String::new(),
+        };
+        by_tab.entry(tab).or_default().push((label, detail, c.path.clone()));
+    }
+    TABS.into_iter().map(|t| (t, by_tab.remove(t).unwrap_or_default())).collect()
 }
 
 fn action_matches_query(it: &crate::menu::Item, q_raw: &str) -> bool {
@@ -1193,13 +2390,22 @@ mod tests {
         let ctx = egui::Context::default();
         let mut a = App::with_context(ctx.clone());
         a.nys.open = true;
+        a.nys.expanded = true;
+        a.nys.error_lines = vec![(1, "script.nys:1: bad call".into())];
+        a.nys.pending_fill = Some("nyx.mesh_build()".into());
         a.nys.code = "nyx.project_new(title='X', dim=2)".into();
         let saved = a.nys.tab_state();
         a.nys.apply_tab_state(ScriptTabState::default());
         assert!(!a.nys.open);
+        assert!(!a.nys.expanded);
+        assert!(a.nys.error_lines.is_empty());
+        assert!(a.nys.pending_fill.is_none());
         assert!(a.nys.code.is_empty());
         a.nys.apply_tab_state(saved);
         assert!(a.nys.open);
+        assert!(a.nys.expanded);
+        assert_eq!(a.nys.error_lines.len(), 1);
+        assert_eq!(a.nys.pending_fill.as_deref(), Some("nyx.mesh_build()"));
 
         a.busy = None;
         a.job = None;
@@ -1209,5 +2415,87 @@ mod tests {
         assert!(!a.nys.running);
         let mut out = ctx.run_ui(Default::default(), |ui| a.nys_confirm_dialog(ui.ctx()));
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn error_lines_lcs_diff_and_highlight_work() {
+        let chk = Some(Err("script.nys:3: unknown command `nyx.foo`".to_string()));
+        let out = Some(Err("File \"script.nys\", line 7, in <module>\nRuntimeError: boom".to_string()));
+        let parsed = parse_error_lines(&chk, &out);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].0, 3);
+        assert_eq!(parsed[1].0, 7);
+
+        let diff = lcs_line_diff("a = 1\nb = 2\nc = 3", "a = 1\nb = 99\nc = 3\nd = 4");
+        assert_eq!(
+            diff,
+            vec![
+                DiffLine::Same("a = 1".into()),
+                DiffLine::Del("b = 2".into()),
+                DiffLine::Add("b = 99".into()),
+                DiffLine::Same("c = 3".into()),
+                DiffLine::Add("d = 4".into()),
+            ]
+        );
+
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut errs = BTreeSet::new();
+        errs.insert(2);
+        let job = nys_highlight_layout(
+            &ctx,
+            "# comment\nif True:\n    nyx.mesh_build(h=1e-7, name='a')\n",
+            egui::FontId::monospace(13.0),
+            &errs,
+        );
+        assert_eq!(job.wrap.max_width, f32::INFINITY);
+        assert!(!job.sections.is_empty());
+    }
+
+    #[test]
+    fn templates_lookup_and_unique_title_and_version_translation() {
+        if let Some(vib) = template_example("08_sapphire_cantilever") {
+            assert_eq!(vib.physics, "sms");
+            assert_eq!(vib.study, "eigenfrequency");
+        }
+        assert_eq!(unique_workflow_title("Optical waveguide", ["Other"]), "Optical waveguide");
+        assert_eq!(unique_workflow_title("Optical waveguide", ["Optical waveguide"]), "Optical waveguide 2");
+        assert_eq!(
+            unique_workflow_title("Optical waveguide", ["Optical waveguide", "Optical waveguide 2"]),
+            "Optical waveguide 3"
+        );
+
+        let reg = nyx_engine::Engine::new().registry().clone();
+        let proj = serde_json::json!({
+            "geometry": { "features": [{ "name": "core" }] },
+            "physics": [{
+                "physics": "dfs",
+                "study": { "kind": "heat_transient", "params": { "t_end": 10.0 } },
+                "bcs": [{ "kind": "temperature", "on": "xmin", "params": { "T": 300.0 } }],
+                "materials": { "plate": "silicon" }
+            }],
+            "mesh": { "h": 0.05 }
+        });
+        let changes = vec![
+            Change { path: "physics.0.study.params.t_end".into(), from: Some("5".into()), to: Some("10".into()) },
+            Change { path: "mesh.h".into(), from: Some("0.1".into()), to: Some("0.05".into()) },
+            Change { path: "geometry.features.0.op.Rect.max.0".into(), from: Some("1".into()), to: Some("2".into()) },
+            Change { path: "physics.0.materials.plate".into(), from: Some("air".into()), to: Some("silicon".into()) },
+            Change { path: "physics.0.bcs.0.params.T".into(), from: Some("293".into()), to: Some("300".into()) },
+            Change { path: "title".into(), from: Some("A".into()), to: Some("B".into()) },
+        ];
+        let grouped = group_version_changes(&changes, &reg, None, Some(&proj));
+        assert_eq!(grouped.len(), 5);
+        assert_eq!(grouped[0].0, "Geometry");
+        assert!(grouped[0].1[0].0.starts_with("core"));
+        assert_eq!(grouped[1].0, "Materials");
+        assert!(grouped[1].1[0].0.contains("plate"));
+        assert_eq!(grouped[2].0, "Conditions");
+        assert!(grouped[2].1[0].0.contains("xmin"));
+        assert_eq!(grouped[3].0, "Study & Mesh");
+        assert_eq!(grouped[3].1[0].0, "End time");
+        assert_eq!(grouped[3].1[1].0, "Global element size");
+        assert_eq!(grouped[4].0, "General");
+        assert_eq!(grouped[4].1[0].0, "Workflow title");
     }
 }

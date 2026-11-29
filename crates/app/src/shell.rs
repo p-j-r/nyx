@@ -12,6 +12,7 @@
 use crate::app::App;
 use crate::theme;
 use eframe::egui::{self, RichText, Vec2};
+use nyx_engine::facade::store::flow::{LockInfo, WorkflowLock};
 use nyx_engine::facade::store::runs::{RunPatch, RunRecord, RunStatus};
 use nyx_engine::facade::store::util::{hash_bytes, now_secs};
 use nyx_engine::facade::store::{Entry, Settings, Workspace, WorkflowDir};
@@ -91,6 +92,12 @@ pub struct OpenWf {
     pub load_error: Option<String>,
     pub nys: crate::sheets::ScriptTabState,
     pub study_params_cache: HashMap<String, HashMap<(String, String), serde_json::Value>>,
+    pub read_only: bool,
+    pub lock_holder: Option<LockInfo>,
+    pub workflow_lock: Option<WorkflowLock>,
+    pub undo: HashMap<String, Vec<String>>,
+    pub redo: HashMap<String, Vec<String>>,
+    pub undo_head: Option<String>,
 }
 
 impl OpenWf {
@@ -129,6 +136,12 @@ impl OpenWf {
             load_error: None,
             nys: Default::default(),
             study_params_cache: HashMap::new(),
+            read_only: false,
+            lock_holder: None,
+            workflow_lock: None,
+            undo: HashMap::new(),
+            redo: HashMap::new(),
+            undo_head: None,
         }
     }
 
@@ -165,7 +178,7 @@ pub struct LiveRun {
 /// frame that takes a result was 53 to 63 ms: the run record is 9 to 17 ms of file writes and the dashboard refresh 4 to 6 ms; plan P3).
 pub enum Deferred {
     /// the run record of a solve that was just taken
-    Record { rc: RunCtx, result: std::sync::Arc<nyx_engine::facade::physics::SolveResult> },
+    Record { rc: RunCtx, result: std::sync::Arc<nyx_engine::facade::physics::SolveResult>, job_log: Vec<String> },
     /// the dashboard's list of workflows, after a run was written
     RefreshEntries,
 }
@@ -246,6 +259,13 @@ pub struct Shell {
     pub nys_owner: Option<String>,
     /// in-place run-results load target `(workflow id, experiment id, run id)`
     pub opening_run: Option<(String, String, String)>,
+    pub prev_page: Option<Page>,
+    pub zoom_toast: Option<(String, Instant)>,
+    pub undo_toast: Option<(String, Instant)>,
+    pub tab_menu_q: String,
+    pub tabbar_bottom_y: f32,
+    pub last_lock_heartbeat: Instant,
+    pub last_open_req_poll: Instant,
 }
 
 impl Shell {
@@ -293,6 +313,13 @@ impl Shell {
             share_exclude: vec![],
             nys_owner: None,
             opening_run: None,
+            prev_page: None,
+            zoom_toast: None,
+            undo_toast: None,
+            tab_menu_q: String::new(),
+            tabbar_bottom_y: 78.0,
+            last_lock_heartbeat: Instant::now(),
+            last_open_req_poll: Instant::now() - Duration::from_secs(5),
         }
     }
 
@@ -433,6 +460,12 @@ impl App {
         } else {
             (ctx.zoom_factor() * factor).clamp(0.5, 3.0)
         };
+        let msg = if self.shell.ws.is_some() {
+            format!("Zoom {:.0}% (Automatic base {:.0}%)", next * 100.0, self.shell.base_scale * 100.0)
+        } else {
+            format!("Zoom {:.0}%", next * 100.0)
+        };
+        self.shell.zoom_toast = Some((msg, Instant::now()));
         self.apply_zoom_factor(ctx, next);
     }
 
@@ -446,6 +479,12 @@ impl App {
         } else {
             1.0
         };
+        let msg = if self.shell.ws.is_some() {
+            format!("Zoom {:.0}% (Automatic base {:.0}%)", next * 100.0, self.shell.base_scale * 100.0)
+        } else {
+            format!("Zoom {:.0}%", next * 100.0)
+        };
+        self.shell.zoom_toast = Some((msg, Instant::now()));
         self.apply_zoom_factor(ctx, next);
     }
 
@@ -541,6 +580,7 @@ impl App {
         self.suggestions.clear();
         self.convergence = None;
         self.study_params_cache.clear();
+        self.solved_projects.clear();
     }
 
     /// Saves and restores per-workflow `.nys` drawer state across tab/page transitions; hides the drawer outside workflows.
@@ -641,6 +681,7 @@ impl App {
         self.show_results = false;
         self.convergence = None;
         self.study_params_cache.clear();
+        self.solved_projects.clear();
         self.geom_ui = Default::default();
         self.adopt();
         self.project_path = None;
@@ -651,7 +692,7 @@ impl App {
     /// Stores the live project in its workflow when it changed (called about once a second, and before anything that replaces it).
     pub fn flush(&mut self) {
         let Some((wid, eid)) = self.shell.loaded.clone() else { return };
-        if self.shell.open.get(&wid).is_some_and(|w| w.load_error.is_some()) {
+        if self.shell.open.get(&wid).is_some_and(|w| w.load_error.is_some() || w.read_only) {
             return;
         }
         let Ok(spec) = self.spec_json() else { return };
@@ -684,8 +725,14 @@ impl App {
                     w.saved_at = Some(Instant::now());
                 }
                 Err(e) => {
-                    let e = format!("Could not save the workflow: {e}");
-                    self.set_error(e);
+                    if e.contains("modified on disk") {
+                        // Preserve in-memory edits and surface the conflict once without repeatedly failing every tick.
+                        w.draft_spec = spec;
+                        w.last_hash = h;
+                        self.set_error(format!("Save conflict: workflow.json changed on disk (your edits stay in memory; Reload or Take over before saving): {e}"));
+                    } else {
+                        self.set_error(format!("Could not save the workflow: {e}"));
+                    }
                 }
             }
         }
@@ -695,6 +742,9 @@ impl App {
     pub fn persist_draft(&mut self, wid: &str, spec: &str) -> Result<(), String> {
         let Some(root) = self.shell.ws.as_ref().map(|w| w.root.clone()) else { return Err("no workspace".into()) };
         let Some(w) = self.shell.open.get_mut(wid) else { return Err("no such workflow".into()) };
+        if w.read_only {
+            return Err("workflow is read-only".into());
+        }
         let title = if w.draft_title.trim().is_empty() { "Untitled workflow".to_string() } else { w.draft_title.trim().to_string() };
         // the very first version is the spec the draft started from; this change is then committed on top of it
         let first = if w.spec0.is_empty() { spec.to_string() } else { w.spec0.clone() };
@@ -705,6 +755,11 @@ impl App {
                 }
                 if !w.notes.is_empty() {
                     let _ = d.set_notes(&w.notes);
+                }
+                if let Ok(Ok(lock)) = WorkflowLock::acquire(&d.root) {
+                    w.workflow_lock = Some(lock);
+                    w.read_only = false;
+                    w.lock_holder = None;
                 }
                 w.last_hash = spec_key(&first);
                 w.dir = Some(d);
@@ -735,10 +790,12 @@ impl App {
                 Ok(_) => {
                     self.adopt_project();
                     let h = spec_key(&spec);
+                    let spec_now = self.spec_json().unwrap_or(spec);
                     let mut restored_cache = HashMap::new();
                     if let Some(w) = self.shell.open.get_mut(wid) {
                         w.last_hash = h;
                         w.load_error = None;
+                        w.undo_head = Some(spec_now);
                         restored_cache = w.study_params_cache.get(eid).cloned().unwrap_or_default();
                     }
                     self.study_params_cache = restored_cache;
@@ -760,11 +817,13 @@ impl App {
         match self.engine.call("project_open", &serde_json::json!({ "path": path.to_str().unwrap_or_default() })) {
             Ok(_) => {
                 self.adopt_project();
-                let h = self.spec_json().map(|x| spec_key(&x)).unwrap_or_default();
+                let spec_now = self.spec_json().unwrap_or_default();
+                let h = spec_key(&spec_now);
                 let mut restored_cache = HashMap::new();
                 if let Some(w) = self.shell.open.get_mut(wid) {
                     w.last_hash = h;
                     w.load_error = None;
+                    w.undo_head = (!spec_now.is_empty()).then_some(spec_now);
                     w.notes = w.dir.as_ref().map(|d| d.notes()).unwrap_or_default();
                     restored_cache = w.study_params_cache.get(eid).cloned().unwrap_or_default();
                 }
@@ -789,7 +848,18 @@ impl App {
             let Some(entry) = self.shell.ws.as_ref().and_then(|w| w.find(id)) else { return };
             match WorkflowDir::open_with(&entry.dir, nyx_engine::store_link::card_of) {
                 Ok(mut d) => {
-                    if d.digest_is_stale() {
+                    let mut read_only = false;
+                    let mut lock_holder = None;
+                    let mut workflow_lock = None;
+                    match WorkflowLock::acquire(&d.root) {
+                        Ok(Ok(lock)) => workflow_lock = Some(lock),
+                        Ok(Err(holder)) => {
+                            read_only = true;
+                            lock_holder = Some(holder);
+                        }
+                        Err(e) => self.set_error(format!("Could not acquire workflow lock: {e}")),
+                    }
+                    if !read_only && d.digest_is_stale() {
                         for eid in d.wf.experiments.iter().map(|e| e.id.clone()).collect::<Vec<_>>() {
                             let _ = d.rebuild_digest(&eid);
                         }
@@ -798,6 +868,9 @@ impl App {
                     w.exp = d.wf.experiments.last().map(|e| e.id.clone()).unwrap_or_else(|| "e1".into());
                     w.tags = d.wf.tags.clone();
                     w.dir = Some(d);
+                    w.read_only = read_only;
+                    w.lock_holder = lock_holder;
+                    w.workflow_lock = workflow_lock;
                     self.shell.open.insert(id.to_string(), w);
                 }
                 Err(e) => {
@@ -822,6 +895,286 @@ impl App {
         let eid = self.shell.open.get(id).map(|w| w.exp.clone()).unwrap_or_default();
         if self.shell.loaded.as_ref() != Some(&(id.to_string(), eid.clone())) {
             self.load_experiment(id, &eid);
+        }
+    }
+
+    /// Takes over an active `workflow.lock` held by another process and reloads the workflow manifest/experiment from disk.
+    pub fn take_over_workflow_lock(&mut self, wid: &str) {
+        let Some(root) = self.shell.open.get(wid).and_then(|w| w.dir.as_ref()).map(|d| d.root.clone()) else {
+            return;
+        };
+        match WorkflowLock::take_over(&root) {
+            Ok(lock) => {
+                if let Some(w) = self.shell.open.get_mut(wid) {
+                    w.workflow_lock = Some(lock);
+                    w.read_only = false;
+                    w.lock_holder = None;
+                }
+                self.reload_workflow_from_disk(wid);
+                self.status = "Took over workflow lock and reloaded from disk.".into();
+            }
+            Err(e) => self.set_error(format!("Could not take over workflow lock: {e}")),
+        }
+    }
+
+    /// Reloads a workflow's manifest, lock state, runs, and active experiment from disk.
+    pub fn reload_workflow_from_disk(&mut self, wid: &str) {
+        let Some(root) = self.shell.open.get(wid).and_then(|w| w.dir.as_ref()).map(|d| d.root.clone()) else {
+            return;
+        };
+        match WorkflowDir::open_with(&root, nyx_engine::store_link::card_of) {
+            Ok(mut d) => {
+                let mut read_only = false;
+                let mut lock_holder = None;
+                let already_locked = self.shell.open.get(wid).is_some_and(|w| w.workflow_lock.is_some());
+                let mut new_lock = None;
+                if !already_locked {
+                    match WorkflowLock::acquire(&root) {
+                        Ok(Ok(lock)) => new_lock = Some(lock),
+                        Ok(Err(holder)) => {
+                            read_only = true;
+                            lock_holder = Some(holder);
+                        }
+                        Err(e) => self.set_error(format!("Could not check workflow lock: {e}")),
+                    }
+                }
+                if !read_only && d.digest_is_stale() {
+                    for eid in d.wf.experiments.iter().map(|e| e.id.clone()).collect::<Vec<_>>() {
+                        let _ = d.rebuild_digest(&eid);
+                    }
+                }
+                let mut eid = self.shell.open.get(wid).map(|w| w.exp.clone()).unwrap_or_else(|| "e1".into());
+                if d.wf.experiment(&eid).is_none() {
+                    eid = d.wf.experiments.last().map(|e| e.id.clone()).unwrap_or_else(|| "e1".into());
+                }
+                if let Some(w) = self.shell.open.get_mut(wid) {
+                    w.tags = d.wf.tags.clone();
+                    w.dir = Some(d);
+                    if !already_locked {
+                        w.workflow_lock = new_lock;
+                        w.read_only = read_only;
+                        w.lock_holder = lock_holder;
+                    }
+                    w.exp = eid.clone();
+                    w.reload_runs();
+                }
+                if self.shell.loaded.as_ref().is_some_and(|(l_wid, _)| l_wid == wid) {
+                    self.shell.loaded = None;
+                    self.load_experiment(wid, &eid);
+                }
+                self.refresh_entries();
+            }
+            Err(e) => self.set_error(format!("Could not reload workflow: {e}")),
+        }
+    }
+
+    /// Records a spec snapshot for the currently loaded experiment whenever its spec changed, preserving redo until a fresh edit occurs.
+    pub fn record_undo_snapshot(&mut self, ctx: &egui::Context) {
+        if self.busy.is_some() || ctx.input(|i| i.pointer.any_down()) {
+            return;
+        }
+        let Some((wid, eid)) = self.shell.loaded.clone() else { return };
+        if self.shell.page != Page::Workflow(wid.clone()) {
+            return;
+        }
+        if self.shell.open.get(&wid).is_none_or(|w| w.load_error.is_some() || w.exp != eid) {
+            return;
+        }
+        let Ok(spec) = self.spec_json() else { return };
+        let Some(w) = self.shell.open.get_mut(&wid) else { return };
+        match w.undo_head.as_deref() {
+            None => {
+                w.undo_head = Some(spec);
+            }
+            Some(prev) => {
+                if spec_key(&spec) != spec_key(prev) {
+                    let prev_owned = prev.to_string();
+                    let stack = w.undo.entry(eid.clone()).or_default();
+                    stack.push(prev_owned);
+                    while stack.len() > 50 {
+                        stack.remove(0);
+                    }
+                    w.redo.entry(eid).or_default().clear();
+                    w.undo_head = Some(spec);
+                }
+            }
+        }
+    }
+
+    /// Restores the previous spec snapshot for the active experiment.
+    pub fn undo_edit(&mut self) {
+        if self.busy.is_some() {
+            self.status = "Cannot undo while a job is running.".into();
+            return;
+        }
+        let Some((wid, eid)) = self.shell.loaded.clone() else {
+            self.status = "Nothing to undo.".into();
+            return;
+        };
+        let cur_spec_live = self.spec_json().ok();
+        let prev_spec = {
+            let Some(w) = self.shell.open.get_mut(&wid) else {
+                self.status = "Nothing to undo.".into();
+                return;
+            };
+            if w.load_error.is_some() {
+                return;
+            }
+            let Some(prev) = w.undo.get_mut(&eid).and_then(Vec::pop) else {
+                self.status = "Nothing to undo.".into();
+                return;
+            };
+            let cur = cur_spec_live.or_else(|| w.undo_head.clone());
+            if let Some(cur_spec) = cur {
+                w.redo.entry(eid.clone()).or_default().push(cur_spec);
+            }
+            w.undo_head = Some(prev.clone());
+            prev
+        };
+        match self.engine.call("project_load", &serde_json::json!({ "json": prev_spec })) {
+            Ok(_) => {
+                let cur_tab = self.tab;
+                self.adopt_project();
+                self.tab = cur_tab;
+                self.rules_dirty = true;
+                self.shell.undo_toast = Some(("Undid last edit".into(), Instant::now()));
+                self.status = "Undid last edit.".into();
+            }
+            Err(e) => self.set_error(e.to_string()),
+        }
+    }
+
+    /// Re-applies the most recently undone spec snapshot for the active experiment.
+    pub fn redo_edit(&mut self) {
+        if self.busy.is_some() {
+            self.status = "Cannot redo while a job is running.".into();
+            return;
+        }
+        let Some((wid, eid)) = self.shell.loaded.clone() else {
+            self.status = "Nothing to redo.".into();
+            return;
+        };
+        let cur_spec_live = self.spec_json().ok();
+        let next_spec = {
+            let Some(w) = self.shell.open.get_mut(&wid) else {
+                self.status = "Nothing to redo.".into();
+                return;
+            };
+            if w.load_error.is_some() {
+                return;
+            }
+            let Some(next) = w.redo.get_mut(&eid).and_then(Vec::pop) else {
+                self.status = "Nothing to redo.".into();
+                return;
+            };
+            let cur = cur_spec_live.or_else(|| w.undo_head.clone());
+            if let Some(cur_spec) = cur {
+                let u = w.undo.entry(eid.clone()).or_default();
+                u.push(cur_spec);
+                while u.len() > 50 {
+                    u.remove(0);
+                }
+            }
+            w.undo_head = Some(next.clone());
+            next
+        };
+        match self.engine.call("project_load", &serde_json::json!({ "json": next_spec })) {
+            Ok(_) => {
+                let cur_tab = self.tab;
+                self.adopt_project();
+                self.tab = cur_tab;
+                self.rules_dirty = true;
+                self.shell.undo_toast = Some(("Redid edit".into(), Instant::now()));
+                self.status = "Redid edit.".into();
+            }
+            Err(e) => self.set_error(e.to_string()),
+        }
+    }
+
+    /// Reverts the active experiment to the version of its last recorded run.
+    pub fn revert_to_last_run(&mut self) {
+        if self.busy.is_some() {
+            self.status = "Cannot revert while a job is running.".into();
+            return;
+        }
+        let Some(wid) = self.ensure_active_workflow() else { return };
+        if self.shell.open.get(&wid).is_some_and(|w| w.read_only) {
+            self.set_error("Workflow is read-only; take over the lock before reverting.");
+            return;
+        }
+        self.flush();
+        let (eid, last_run_ver) = {
+            let Some(w) = self.shell.open.get(&wid) else { return };
+            (w.exp.clone(), w.runs.last().map(|r| r.version))
+        };
+        let Some(v) = last_run_ver else {
+            self.status = "No run recorded yet in this experiment.".into();
+            return;
+        };
+        let cur_spec = self.spec_json().ok();
+        let res = self.shell.open.get_mut(&wid).and_then(|w| w.dir.as_mut()).map(|d| d.restore(v));
+        match res {
+            Some(Ok((restored_eid, text))) => {
+                if let Some(w) = self.shell.open.get_mut(&wid) {
+                    if let Some(cur) = cur_spec.or_else(|| w.undo_head.clone()) {
+                        let u = w.undo.entry(eid.clone()).or_default();
+                        u.push(cur);
+                        while u.len() > 50 {
+                            u.remove(0);
+                        }
+                    }
+                    w.redo.entry(eid.clone()).or_default().clear();
+                }
+                if restored_eid == eid {
+                    match self.engine.call("project_load", &serde_json::json!({ "json": text })) {
+                        Ok(_) => {
+                            let cur_tab = self.tab;
+                            self.adopt_project();
+                            self.tab = cur_tab;
+                            self.rules_dirty = true;
+                            let h = spec_key(&text);
+                            if let Some(w) = self.shell.open.get_mut(&wid) {
+                                w.last_hash = h;
+                                w.undo_head = Some(text);
+                            }
+                            self.shell.loaded = Some((wid.clone(), eid));
+                        }
+                        Err(e) => {
+                            self.set_error(e.to_string());
+                            return;
+                        }
+                    }
+                } else {
+                    self.shell.loaded = None;
+                    self.load_experiment(&wid, &restored_eid);
+                }
+                self.shell.undo_toast = Some((format!("Reverted to v{v} (last run)"), Instant::now()));
+                self.status = format!("Reverted to v{v} (last run)");
+            }
+            Some(Err(e)) => self.set_error(e),
+            None => {}
+        }
+    }
+
+    /// Leaves `Page::Settings` back to the last non-Settings page (or Dashboard).
+    pub fn leave_settings(&mut self, ctx: &egui::Context) {
+        let prev = self
+            .shell
+            .prev_page
+            .take()
+            .or_else(|| ctx.data(|d| d.get_temp::<Page>(egui::Id::unique("nyx_last_non_settings_page"))));
+        match prev {
+            Some(Page::Workflow(wid)) if self.shell.open.contains_key(&wid) => self.show_workflow(&wid),
+            _ if prev.is_none() && self.shell.loaded.as_ref().is_some_and(|(wid, _)| self.shell.open.contains_key(wid)) => {
+                if let Some((wid, _)) = self.shell.loaded.clone() {
+                    self.show_workflow(&wid);
+                }
+            }
+            _ => {
+                self.shell.page = Page::Dashboard;
+                self.sync_nys_on_page_change(None);
+                self.refresh_entries();
+            }
         }
     }
 
@@ -923,6 +1276,7 @@ impl App {
             w.spec0 = spec.clone();
             w.draft_spec = spec.clone();
             w.last_hash = spec_key(&spec);
+            w.undo_head = (!spec.is_empty()).then_some(spec);
         }
         self.shell.loaded = Some((id.clone(), "e1".into()));
         self.shell.page = Page::Workflow(id.clone());
@@ -944,7 +1298,11 @@ impl App {
         }
         self.shell.tabs.retain(|t| t != id);
         if self.shell.run.as_ref().is_none_or(|r| r.wf_id != id) {
-            self.shell.open.remove(id);
+            if let Some(mut w) = self.shell.open.remove(id) {
+                if let Some(lock) = w.workflow_lock.take() {
+                    let _ = lock.release();
+                }
+            }
         }
         if self.shell.page == Page::Workflow(id.to_string()) {
             let next = self.shell.tabs.last().cloned();
@@ -965,32 +1323,29 @@ impl App {
 
     /// Compute with a run record: stores the spec, remembers what is being solved and starts the solve.
     pub fn shell_compute(&mut self) {
-        if !self.shell.active() {
+        if !self.shell.active() && self.shell.loaded.is_none() {
             self.compute();
-            return;
-        }
-        if self.active_load_error().is_some() {
-            self.set_error("This workflow failed to load; fix or restore it before computing.");
             return;
         }
         let Page::Workflow(wid) = self.shell.page.clone() else {
             self.status = "Open a workflow to compute.".into();
             return;
         };
-        if self.busy.is_some() {
-            self.compute();
-            return;
-        }
         if self.shell.loaded.as_ref().map(|l| &l.0) != Some(&wid) {
             self.show_workflow(&wid);
-            if self.active_load_error().is_some() {
-                return;
-            }
+        }
+        if self.shell.open.get(&wid).is_some_and(|w| w.read_only) {
+            self.set_error("This workflow is read-only (locked by another process). Click Take over before computing.");
+            return;
+        }
+        if let Err(why) = self.can_compute() {
+            self.set_error(why);
+            return;
         }
         let Some((_, eid)) = self.shell.loaded.clone() else { return };
         let Ok(spec) = self.spec_json() else { return };
-        // a run needs a folder: a draft gets it now (the run is its first change)
-        if self.shell.open.get(&wid).is_some_and(|w| w.dir.is_none()) && self.persist_draft(&wid, &spec).is_err() {
+        // a run needs a folder: a draft gets it now (the run is its first change) when a workspace is attached
+        if self.shell.active() && self.shell.open.get(&wid).is_some_and(|w| w.dir.is_none()) && self.persist_draft(&wid, &spec).is_err() {
             return;
         }
         // a run is tied to the version that holds exactly this spec, which names the physics on show: the store decides whether that is a new version
@@ -1008,9 +1363,15 @@ impl App {
     }
 
     /// A solve finished well: writes its run record (the context `rc` was taken when the solve was taken) and keeps the log with it. Returns the run.
-    pub fn record_ok(&mut self, rc: RunCtx, res: &nyx_engine::facade::physics::SolveResult) -> Option<LiveRun> {
+    pub fn record_ok(&mut self, rc: RunCtx, res: &nyx_engine::facade::physics::SolveResult, job_log: &[String]) -> Option<LiveRun> {
         let (wf_id, exp) = (rc.wf_id.clone(), rc.exp.clone());
         let (_, study) = Self::physics_and_study_of(&rc.spec_json);
+        let (mesh_hash, mesh_cells) = self
+            .doc
+            .mesh
+            .as_deref()
+            .map(|m| (Some(nyx_engine::vvuq_report::canonical_mesh_blake3(m)), Some(m.n_cells() as u64)))
+            .unwrap_or((None, None));
         let rec = RunRecord {
             sec: res.seconds,
             status: RunStatus::Ok,
@@ -1018,9 +1379,18 @@ impl App {
             metrics: crate::spans::span("metrics_of", || nyx_engine::store_link::metrics_of(res)),
             physics: Some(res.physics.clone()),
             study,
+            mesh_hash,
+            mesh_cells,
             ..Default::default()
         };
-        self.write_run(rc, rec, Some(res.log.join("\n")), true).map(|run| LiveRun { wf_id, exp, run, physics: res.physics.clone() })
+        let mut merged: Vec<String> = Vec::with_capacity(job_log.len() + res.log.len());
+        for line in job_log.iter().chain(res.log.iter()) {
+            if !line.trim().is_empty() && !merged.iter().any(|existing| existing == line) {
+                merged.push(line.clone());
+            }
+        }
+        let log = (!merged.is_empty()).then(|| merged.join("\n"));
+        self.write_run(rc, rec, log, true).map(|run| LiveRun { wf_id, exp, run, physics: res.physics.clone() })
     }
 
     /// A convergence check of the result on show has finished: when the engine says the result now rests on a check, the verdict goes into the
@@ -1052,8 +1422,8 @@ impl App {
     /// Does the next piece of work that followed a solve; one piece per call, and `poll` is called once per frame.
     pub fn run_deferred(&mut self) {
         match self.deferred.pop_front() {
-            Some(Deferred::Record { rc, result }) => {
-                self.shell.live_run = crate::spans::span("record_ok", || self.record_ok(rc, &result));
+            Some(Deferred::Record { rc, result, job_log }) => {
+                self.shell.live_run = crate::spans::span("record_ok", || self.record_ok(rc, &result, &job_log));
             }
             Some(Deferred::RefreshEntries) => crate::spans::span("refresh_entries", || self.refresh_entries()),
             None => {}
@@ -1064,6 +1434,12 @@ impl App {
     pub fn record_end(&mut self, status: RunStatus, error: Option<String>, job_log: &[String]) {
         let Some(rc) = self.shell.run.take() else { return };
         let (physics, study) = Self::physics_and_study_of(&rc.spec_json);
+        let (mesh_hash, mesh_cells) = self
+            .doc
+            .mesh
+            .as_deref()
+            .map(|m| (Some(nyx_engine::vvuq_report::canonical_mesh_blake3(m)), Some(m.n_cells() as u64)))
+            .unwrap_or((None, None));
         let rec = RunRecord {
             sec: rc.started.elapsed().as_secs_f64(),
             status,
@@ -1071,6 +1447,8 @@ impl App {
             error,
             physics,
             study,
+            mesh_hash,
+            mesh_cells,
             ..Default::default()
         };
         let log = (!job_log.is_empty()).then(|| job_log.join("\n"));
@@ -1089,6 +1467,7 @@ impl App {
             }
         };
         rec.id = rid.clone();
+        let log = log.filter(|text| !text.trim().is_empty());
         if let Some(ref text) = log {
             rec.artifacts.push(nyx_engine::facade::store::runs::Artifact {
                 kind: "log".into(),
@@ -1121,7 +1500,8 @@ impl App {
                         let target = dir.join("results.h5").to_string_lossy().into_owned();
                         match crate::spans::span("start_export", || self.engine.start_export_results(&target, false)) {
                             Ok(job) => {
-                                self.exports.insert(job, target);
+                                self.exports.insert(job, target.clone());
+                                self.export_runs.insert(job, (rc.wf_id.clone(), rc.exp.clone(), r.id.clone(), target));
                             }
                             Err(e) => self.error = Some(format!("Results file: {e}")),
                         }
@@ -1151,6 +1531,11 @@ impl App {
     pub fn shell_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.sync_look(&ctx);
+        if self.shell.page != Page::Settings {
+            let cur = self.shell.page.clone();
+            self.shell.prev_page = Some(cur.clone());
+            ctx.data_mut(|d| d.insert_temp(egui::Id::unique("nyx_last_non_settings_page"), cur));
+        }
         #[cfg(windows)]
         {
             let clicked = self.shell.native_menu.as_ref().map(|m| m.take()).unwrap_or_default();
@@ -1158,6 +1543,18 @@ impl App {
                 self.do_act(&ctx, act);
             }
         }
+        if self.shell.page == Page::Settings
+            && self.shell.sheet == Sheet::None
+            && !self.show_queue
+            && !self.shell.confirm_cancel
+            && self.nys.confirm_destructive.is_none()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.leave_settings(&ctx);
+        }
+        self.poll_open_request(&ctx);
+        self.refresh_workflow_locks();
+        self.record_undo_snapshot(&ctx);
         self.shell_shortcuts(&ctx);
         match self.shell.page.clone() {
             Page::Workflow(ref id) => {
@@ -1177,7 +1574,12 @@ impl App {
         if self.shell.last_refresh.elapsed() > Duration::from_secs(5) && self.shell.page == Page::Dashboard {
             self.refresh_entries();
         }
-        egui::Panel::top("tabbar").frame(egui::Frame::new().fill(theme::card(&ctx)).inner_margin(egui::Margin::symmetric(14, 8)).stroke(egui::Stroke::new(1.0, theme::line(&ctx)))).show(ui, |ui| self.top_bar(ui));
+        let bar_resp = egui::Panel::top("tabbar")
+            .frame(egui::Frame::new().fill(theme::card(&ctx)).inner_margin(egui::Margin::symmetric(14, 8)).stroke(egui::Stroke::new(1.0, theme::line(&ctx))))
+            .show(ui, |ui| self.top_bar(ui));
+        let tabbar_bottom = bar_resp.response.rect.bottom();
+        self.shell.tabbar_bottom_y = tabbar_bottom;
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("tabbar_bottom_y"), tabbar_bottom));
         if let Some(err) = self.error.clone() {
             egui::Panel::top("shell_error")
                 .frame(egui::Frame::new().fill(theme::card(&ctx)).inner_margin(egui::Margin::symmetric(14, 6)).stroke(egui::Stroke::new(1.0, theme::danger(&ctx))))
@@ -1192,14 +1594,52 @@ impl App {
                     });
                 });
         }
-        // the script is a dock on the right, beside the workflow page, not a sheet over it (ADR 124)
-        if self.nys.open && matches!(self.shell.page, Page::Workflow(_)) {
-            self.script_dock(ui);
+        if let Page::Workflow(ref wid) = self.shell.page.clone() {
+            if let Some(holder) = self.shell.open.get(wid).filter(|w| w.read_only).map(|w| w.lock_holder.clone()) {
+                let mut do_take_over = false;
+                let mut do_reload = false;
+                egui::Panel::top("wf_readonly_banner")
+                    .frame(egui::Frame::new().fill(theme::warm(&ctx)).inner_margin(egui::Margin::symmetric(14, 6)).stroke(egui::Stroke::new(1.0, theme::activity(&ctx))))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            crate::kit::glyph(ui, crate::kit::State::Waiting);
+                            let msg = match &holder {
+                                Some(h) => format!("Read-only: another nyx process (PID {}) holds the lock on this workflow. Autosave is disabled.", h.pid),
+                                None => "Read-only: another process holds the lock on this workflow. Autosave is disabled.".to_string(),
+                            };
+                            ui.label(RichText::new(msg).color(theme::activity_text(&ctx)).strong());
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("Reload").on_hover_text("Reload workflow from disk and re-check lock").clicked() {
+                                    do_reload = true;
+                                }
+                                if ui.small_button("Take over").on_hover_text("Take ownership of workflow.lock and reload from disk").clicked() {
+                                    do_take_over = true;
+                                }
+                            });
+                        });
+                    });
+                if do_take_over {
+                    self.take_over_workflow_lock(wid);
+                } else if do_reload {
+                    self.reload_workflow_from_disk(wid);
+                }
+            }
         }
-        match self.shell.page.clone() {
-            Page::Dashboard => self.dashboard_ui(ui),
-            Page::Workflow(id) => self.workflow_ui(ui, &id),
-            Page::Settings => self.settings_ui(ui),
+        let full_script = self.nys.open && self.nys.expanded && matches!(self.shell.page, Page::Workflow(_));
+        if full_script {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(theme::card(&ctx)).inner_margin(egui::Margin::same(16)))
+                .show(ui, |ui| self.sheet_script(ui));
+        } else {
+            // the script is a dock on the right, beside the workflow page, not a sheet over it (ADR 124)
+            if self.nys.open && matches!(self.shell.page, Page::Workflow(_)) {
+                self.script_dock(ui);
+            }
+            match self.shell.page.clone() {
+                Page::Dashboard => self.dashboard_ui(ui),
+                Page::Workflow(id) => self.workflow_ui(ui, &id),
+                Page::Settings => self.settings_ui(ui),
+            }
         }
         self.sheets_ui(&ctx);
         self.nys_confirm_dialog(&ctx);
@@ -1216,6 +1656,7 @@ impl App {
                 });
             });
         }
+        self.render_bottom_toasts(&ctx);
         if self.shell.last_tick.elapsed() > Duration::from_millis(1200) {
             self.shell.last_tick = Instant::now();
             if !ctx.input(|i| i.pointer.any_down()) && self.shell.run.is_none() {
@@ -1223,6 +1664,95 @@ impl App {
             }
         }
         ctx.request_repaint_after(Duration::from_millis(1200));
+    }
+
+    fn refresh_workflow_locks(&mut self) {
+        if self.shell.ws.is_none() || self.shell.last_lock_heartbeat.elapsed() < Duration::from_secs(5) {
+            return;
+        }
+        self.shell.last_lock_heartbeat = Instant::now();
+        let mut lost: Vec<(String, PathBuf)> = vec![];
+        for (wid, w) in &mut self.shell.open {
+            if let Some(lock) = w.workflow_lock.as_mut() {
+                if lock.refresh().is_err() {
+                    if let Some(d) = &w.dir {
+                        lost.push((wid.clone(), d.root.clone()));
+                    }
+                }
+            }
+        }
+        for (wid, root) in lost {
+            if let Some(w) = self.shell.open.get_mut(&wid) {
+                if let Some(lock) = w.workflow_lock.take() {
+                    std::mem::forget(lock);
+                }
+                w.read_only = true;
+                if let Ok(Err(holder)) = WorkflowLock::acquire(&root) {
+                    w.lock_holder = Some(holder);
+                }
+                self.shell.notice = Some(format!("Workflow '{}' lock was taken over by another process; switched to read-only.", w.title()));
+            }
+        }
+    }
+
+    fn poll_open_request(&mut self, ctx: &egui::Context) {
+        let Some(root) = self.shell.ws.as_ref().map(|w| w.root.clone()) else { return };
+        let focused = ctx.input(|i| i.focused);
+        if !focused && self.shell.last_open_req_poll.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        self.shell.last_open_req_poll = Instant::now();
+        let req_path = root.join("open-request.json");
+        if !req_path.is_file() {
+            return;
+        }
+        let Ok(text) = std::fs::read_to_string(&req_path) else { return };
+        let _ = std::fs::remove_file(&req_path);
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+            if let Some(p) = v.get("path").and_then(|s| s.as_str()).filter(|s| !s.is_empty()) {
+                self.open_path(PathBuf::from(p));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+        }
+    }
+
+    fn render_bottom_toasts(&mut self, ctx: &egui::Context) {
+        let ttl = Duration::from_secs(2);
+        if self.shell.zoom_toast.as_ref().is_some_and(|(_, t)| t.elapsed() > ttl) {
+            self.shell.zoom_toast = None;
+        }
+        if self.shell.undo_toast.as_ref().is_some_and(|(_, t)| t.elapsed() > ttl) {
+            self.shell.undo_toast = None;
+        }
+        let mut pills: Vec<(&'static str, String)> = vec![];
+        if let Some((msg, _)) = &self.shell.zoom_toast {
+            pills.push(("zoom_toast", msg.clone()));
+        }
+        if let Some((msg, _)) = &self.shell.undo_toast {
+            pills.push(("undo_toast", msg.clone()));
+        }
+        if pills.is_empty() {
+            return;
+        }
+        let base_y = if self.shell.notice.is_some() { -74.0 } else { -24.0 };
+        for (idx, (id_key, msg)) in pills.into_iter().enumerate() {
+            let y = base_y - (idx as f32) * 38.0;
+            egui::Area::new(egui::Id::unique(id_key))
+                .order(egui::Order::Tooltip)
+                .interactable(false)
+                .anchor(egui::Align2::CENTER_BOTTOM, [0.0, y])
+                .show(ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(theme::card(ctx))
+                        .stroke(egui::Stroke::new(1.0, theme::edge(ctx)))
+                        .corner_radius(egui::CornerRadius::same(16))
+                        .inner_margin(egui::Margin::symmetric(14, 6))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(msg).color(theme::text(ctx)));
+                        });
+                });
+        }
+        ctx.request_repaint_after(Duration::from_millis(250));
     }
 
     fn shell_shortcuts(&mut self, ctx: &egui::Context) {
@@ -1236,7 +1766,7 @@ impl App {
                     )
                 })
         };
-        let (k, n, w, o, tab, shift, t) = ctx.input(|i| (
+        let (k, n, w, o, tab, shift, t, z_undo, z_redo) = ctx.input(|i| (
             key_cmd(i, egui::Key::K, false),
             key_cmd(i, egui::Key::N, false),
             key_cmd(i, egui::Key::W, false),
@@ -1245,7 +1775,20 @@ impl App {
             i.modifiers.shift
                 || i.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, modifiers, .. } if modifiers.shift)),
             key_cmd(i, egui::Key::T, true),
+            key_cmd(i, egui::Key::Z, false),
+            key_cmd(i, egui::Key::Y, false) || key_cmd(i, egui::Key::Z, true),
         ));
+        let no_blocking_sheet = self.shell.sheet == Sheet::None
+            && !self.show_queue
+            && !self.shell.confirm_cancel
+            && self.nys.confirm_destructive.is_none();
+        if !ctx.egui_wants_keyboard_input() && no_blocking_sheet {
+            if z_undo {
+                self.undo_edit();
+            } else if z_redo {
+                self.redo_edit();
+            }
+        }
         if k {
             self.shell.sheet = if self.shell.sheet == Sheet::Palette { Sheet::None } else { Sheet::Palette };
             self.shell.palette_q.clear();
@@ -1283,6 +1826,7 @@ impl App {
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let running_wf = self.shell.run.as_ref().map(|r| r.wf_id.clone());
+        let sweep_running_wf = self.sweep.as_ref().filter(|sw| !sw.complete()).map(|sw| sw.wf_id.clone());
         let activity = self.activity();
         let busy_visible = !activity.is_idle() || activity.paused || self.show_queue;
         let busy_w = if busy_visible {
@@ -1304,22 +1848,25 @@ impl App {
             let mut go_dash = crate::kit::tab(ui, "dashboard", "Dashboard", on_dash, None, false).select.clicked();
             let mut close = None;
             let mut show = None;
+            let mut open_recent = None;
             let gap = ui.spacing().item_spacing.x;
             let font_btn = egui::TextStyle::Button.resolve(ui.style());
-            let settings_w = ui.painter().layout_no_wrap("Settings".into(), font_btn, theme::text(&ctx)).size().x + 28.0;
+            let settings_w = ui.painter().layout_no_wrap("Settings".into(), font_btn.clone(), theme::text(&ctx)).size().x + 28.0;
             let avail_after_dash = ui.available_width();
             let search_full = avail_after_dash >= 620.0;
             let search_w = if search_full { 250.0 } else { 150.0 };
             let search_label = if search_full { "Search or run anything        Ctrl K" } else { "Search  Ctrl K" };
             let busy_reserve = if busy_w > 0.0 { busy_w + gap } else { 0.0 };
-            let controls_reserve = 34.0 + gap + 34.0 + gap + busy_reserve + search_w + gap + settings_w + 12.0;
+            let ids: Vec<String> = self.shell.tabs.iter().filter(|i| self.shell.open.contains_key(*i)).cloned().collect();
+            let active = ids.iter().position(|i| self.shell.page == Page::Workflow(i.clone()));
+            let max_menu_label = if ids.is_empty() { "▾".to_string() } else { format!("+{} ▾", ids.len()) };
+            let menu_reserve = ui.painter().layout_no_wrap(max_menu_label, font_btn, theme::text(&ctx)).size().x + 24.0;
+            let controls_reserve = 34.0 + gap + menu_reserve + gap + busy_reserve + search_w + gap + settings_w + 16.0;
             let max_tabs_w = (avail_after_dash - controls_reserve).max(0.0);
             // the workflow tabs that fit (ADR 124): the titles shorten before a tab is dropped, and a tab that does not fit whole is not drawn (the ▾ menu lists them all);
             // nothing scrolls, so no tab is ever half out of view
-            let ids: Vec<String> = self.shell.tabs.iter().filter(|i| self.shell.open.contains_key(*i)).cloned().collect();
-            let active = ids.iter().position(|i| self.shell.page == Page::Workflow(i.clone()));
             let mut chars = 22;
-            let (titles, from, to) = loop {
+            let (mut titles, from, to) = loop {
                 let titles: Vec<String> = ids.iter().map(|i| crate::fmt::ellipsize(&self.shell.open[i].title(), chars)).collect();
                 let widths: Vec<f32> = titles.iter().map(|t| crate::kit::tab_width(ui, t, true, true)).collect();
                 let (from, to) = if max_tabs_w >= 48.0 {
@@ -1332,11 +1879,24 @@ impl App {
                 }
                 chars -= 2;
             };
-            for id in &ids[from..to] {
+            if to > from && to - from == 1 {
+                let idx = from;
+                if crate::kit::tab_width(ui, &titles[idx], true, true) > max_tabs_w {
+                    let full_title = self.shell.open[&ids[idx]].title();
+                    let clamped = crate::fmt::ellipsize_to_width(&full_title, max_tabs_w, |t| {
+                        crate::kit::tab_width(ui, t, true, true)
+                    });
+                    if crate::kit::tab_width(ui, &clamped, true, true) <= max_tabs_w {
+                        titles[idx] = clamped;
+                    }
+                }
+            }
+            for (pos_in_slice, id) in ids[from..to].iter().enumerate() {
                 let w = &self.shell.open[id];
                 let on = self.shell.page == Page::Workflow(id.clone());
-                let title = &titles[ids.iter().position(|i| i == id).unwrap_or(0)];
-                let running = running_wf.as_deref() == Some(id.as_str());
+                let title = &titles[from + pos_in_slice];
+                let running = running_wf.as_deref() == Some(id.as_str())
+                    || sweep_running_wf.as_deref() == Some(id.as_str());
                 let state = if running {
                     crate::kit::State::Running
                 } else if w.load_error.is_some() {
@@ -1363,20 +1923,66 @@ impl App {
             if ui.add(egui::Button::new(RichText::new("+").size(18.0)).min_size(Vec2::new(34.0, 34.0))).on_hover_text("New workflow (Ctrl+N)").clicked() {
                 self.shell.sheet = Sheet::New;
             }
-            ui.menu_button("▾", |ui| {
+            let hidden = ids.len().saturating_sub(to - from);
+            let menu_label = if hidden > 0 { format!("+{hidden} ▾") } else { "▾".to_string() };
+            ui.menu_button(menu_label, |ui| {
+                ui.set_min_width(250.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.shell.tab_menu_q)
+                        .hint_text("Filter open or recent…")
+                        .desired_width(236.0),
+                );
+                let q = self.shell.tab_menu_q.trim().to_ascii_lowercase();
+                ui.add_space(4.0);
+                crate::kit::label_caps(ui, "Open tabs", "");
+                let mut any_open = false;
+                for id in self.shell.tabs.clone() {
+                    let Some(w) = self.shell.open.get(&id) else { continue };
+                    let title = w.title();
+                    if !q.is_empty() && !title.to_ascii_lowercase().contains(&q) {
+                        continue;
+                    }
+                    any_open = true;
+                    let on = self.shell.page == Page::Workflow(id.clone());
+                    ui.horizontal(|ui| {
+                        if ui.selectable_label(on, &title).clicked() {
+                            show = Some(id.clone());
+                            ui.close();
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("×").on_hover_text("Close tab").clicked() {
+                                close = Some(id.clone());
+                            }
+                        });
+                    });
+                }
+                if !any_open {
+                    ui.label(crate::kit::muted(ui, "No matching open tabs"));
+                }
+                let recent: Vec<(String, String)> = self
+                    .shell
+                    .entries
+                    .iter()
+                    .filter(|e| !self.shell.tabs.contains(&e.wf.id))
+                    .filter(|e| q.is_empty() || e.wf.title.to_ascii_lowercase().contains(&q))
+                    .take(8)
+                    .map(|e| (e.wf.id.clone(), e.wf.title.clone()))
+                    .collect();
+                if !recent.is_empty() {
+                    ui.separator();
+                    crate::kit::label_caps(ui, "Recent", "");
+                    for (rid, rtitle) in recent {
+                        if ui.button(rtitle).clicked() {
+                            open_recent = Some(rid);
+                            ui.close();
+                        }
+                    }
+                }
+                ui.separator();
                 if ui.selectable_label(on_dash, "Dashboard").clicked() {
                     go_dash = true;
                     ui.close();
                 }
-                for id in self.shell.tabs.clone() {
-                    let Some(w) = self.shell.open.get(&id) else { continue };
-                    let on = self.shell.page == Page::Workflow(id.clone());
-                    if ui.selectable_label(on, w.title()).clicked() {
-                        show = Some(id.clone());
-                        ui.close();
-                    }
-                }
-                ui.separator();
                 if ui.button("New workflow (Ctrl+N)").clicked() {
                     self.shell.sheet = Sheet::New;
                     ui.close();
@@ -1388,6 +1994,9 @@ impl App {
                 self.sync_nys_on_page_change(None);
                 self.refresh_entries();
             }
+            if let Some(id) = open_recent {
+                self.open_tab(&id, true);
+            }
             if let Some(id) = show {
                 self.show_workflow(&id);
             }
@@ -1398,6 +2007,11 @@ impl App {
                 ui.spacing_mut().item_spacing.x = 10.0;
                 if ui.add(egui::Button::new("Settings").min_size(Vec2::new(0.0, 32.0))).clicked() {
                     self.flush();
+                    if self.shell.page != Page::Settings {
+                        let prev = self.shell.page.clone();
+                        self.shell.prev_page = Some(prev.clone());
+                        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("nyx_last_non_settings_page"), prev));
+                    }
                     self.shell.page = Page::Settings;
                     self.sync_nys_on_page_change(None);
                 }

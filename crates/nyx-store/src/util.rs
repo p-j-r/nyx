@@ -147,7 +147,9 @@ pub fn hash_file(path: &Path) -> std::io::Result<String> {
 pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+        if !dir.as_os_str().is_empty() {
+            std::fs::create_dir_all(dir)?;
+        }
     }
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("tmp");
@@ -162,9 +164,24 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-    std::fs::rename(&tmp, path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })
+    for attempt in 0..=50 {
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(e)
+                if attempt < 50
+                    && (e.kind() == std::io::ErrorKind::PermissionDenied
+                        || matches!(e.raw_os_error(), Some(5 | 32))) =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&tmp);
+    Err(std::io::Error::other("rename failed"))
 }
 
 pub fn io_err(path: &Path, e: impl std::fmt::Display) -> String {
@@ -199,5 +216,17 @@ mod tests {
         assert_eq!(slug("SOI TE modes: sweep!"), "soi-te-modes-sweep");
         assert_eq!(slug("..//"), "workflow");
         assert_eq!(ago(0, 90_000), "yesterday");
+    }
+
+    #[test]
+    fn write_atomic_overwrites_cleanly_without_leftover_temps() {
+        let dir = std::env::temp_dir().join(format!("nyx-store-atomic-{}", short_id()));
+        let path = dir.join("manifest.json");
+        write_atomic(&path, b"first").unwrap();
+        write_atomic(&path, b"second").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"second");
+        let entries: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(entries, ["manifest.json"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

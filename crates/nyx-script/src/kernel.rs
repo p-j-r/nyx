@@ -29,7 +29,7 @@ use nyx_engine::Engine;
 use serde_json::{json, Value};
 
 use crate::convert::{args_json, from_object, to_object};
-use crate::{find_worker, stubs, trace, Limits, Options, Outcome};
+use crate::{find_worker, lint, stubs, trace, Limits, Options, Outcome};
 
 /// The commands that wait for a job. Each is served by starting the job and polling it, and each has an `nyx.aio` twin.
 pub const POLLABLE: &[&str] = &["solve_run", "convergence_check", "mesh_build", "export_results", "open_results", "job_wait", "queue_wait"];
@@ -230,10 +230,31 @@ fn params_input(params: &Value) -> NamedValues {
     i
 }
 
+/// Filters internal prelude frames and rewrites `<python-input-*>` filenames to the active script name.
+fn clean_exception(exc: &MontyException, script_name: &str) -> MontyException {
+    let frames = exc
+        .traceback()
+        .iter()
+        .filter(|f| {
+            f.filename != "<python-input-0>"
+                && !f.preview_line.as_deref().is_some_and(|l| l.contains("_nyx_host"))
+                && !f.frame_name.as_deref().is_some_and(|n| n.starts_with("_nyx_"))
+        })
+        .cloned()
+        .map(|mut f| {
+            if f.filename.starts_with("<python-input-") && f.filename.ends_with('>') {
+                f.filename = script_name.to_string();
+            }
+            f
+        })
+        .collect();
+    MontyException::with_traceback(exc.exc_type(), exc.message().map(str::to_owned), frames).with_data(exc.data().clone())
+}
+
 /// What the pool's error means to the person who wrote the script.
-pub(crate) fn explain(e: PoolError, limits: &Limits) -> String {
+pub(crate) fn explain(e: PoolError, limits: &Limits, script_name: &str) -> String {
     match e {
-        PoolError::Runtime(exc) => exc.to_string(),
+        PoolError::Runtime(exc) => clean_exception(&exc, script_name).to_string(),
         PoolError::Typing(t) => format!("the script failed the static check, nothing ran:\n{t}"),
         PoolError::Timeout { timeout } => format!("the script computed for more than {timeout:?} and was stopped (limit `seconds` = {} s of script time; engine time is not counted)", limits.seconds),
         PoolError::Crashed { cause, .. } => format!(
@@ -371,6 +392,7 @@ pub struct Kernel {
     rt: Arc<tokio::runtime::Runtime>,
     pool: Pool,
     repl: ReplConfig,
+    active_script_name: String,
     limits: Limits,
     opts: Options,
     session: Option<Checkout>,
@@ -427,11 +449,13 @@ impl Kernel {
         cfg.max_checkouts_per_worker = Some(1);
         // a hang the sandbox's own limits cannot see (the time between two commands, counted without the engine's answers)
         cfg.request_timeout = Some(feed_timeout.saturating_add(Duration::from_secs(10)));
-        let pool = rt.block_on(Pool::new(cfg)).map_err(|e| explain(e, &limits))?;
+        let pool = rt.block_on(Pool::new(cfg)).map_err(|e| explain(e, &limits, &repl.script_name))?;
+        let active_script_name = repl.script_name.clone();
         Ok(Kernel {
             rt: Arc::new(rt),
             pool,
             repl,
+            active_script_name,
             limits,
             opts,
             session: None,
@@ -450,6 +474,7 @@ impl Kernel {
     /// script: `nyx run` and `nyx check` name their file; the MCP server's kernel, which serves many scripts, keeps a neutral one.
     pub fn set_script_name(&mut self, name: &str) {
         self.repl.script_name = name.to_string();
+        self.active_script_name = name.to_string();
     }
 
     /// What the script that has not finished is waiting for.
@@ -487,9 +512,11 @@ impl Kernel {
         // a branch on a value of the point in a function given as a formula (S6): refused before anything runs, with the line. It reads this
         // script only: a function defined by an earlier script and given as a formula here is not seen
         trace::guard(name, src)?;
+        lint::check(name, src, engine).map_err(|e| format!("the script failed the static check:\n{e}"))?;
         if let Some(w) = self.waiting() {
             return Err(format!("a script is still running, waiting for {w}: continue it with script_wait, or abandon it with script_wait cancel"));
         }
+        self.active_script_name = name.to_string();
         self.calls = 0;
         self.allow_destructive = allow_destructive;
         self.out.lock().unwrap_or_else(|p| p.into_inner()).clear();
@@ -563,6 +590,7 @@ impl Kernel {
     pub fn check(&mut self, engine: &mut Engine, name: &str, src: &str) -> Result<(), String> {
         let src = src.strip_prefix('\u{feff}').unwrap_or(src);
         trace::guard(name, src)?;
+        lint::check(name, src, engine).map_err(|e| format!("the script failed the static check:\n{e}"))?;
         let rt = self.rt.clone();
         let mut s = self.open_session(engine)?;
         let mut on_print = printer!(self);
@@ -575,7 +603,7 @@ impl Kernel {
             Ok(_) => Ok(()),
             // pre-command evaluation runs with empty `params = {}`; allow missing `params[...]` lookup (`KeyError`) while still failing real runtime errors
             Err(PoolError::Runtime(exc)) if exc.exc_type() == ExcType::KeyError => Ok(()),
-            Err(e) => Err(explain(e, &self.limits)),
+            Err(e) => Err(explain(e, &self.limits, name)),
         }
     }
 
@@ -586,16 +614,16 @@ impl Kernel {
     /// so the script's tracebacks keep the script's line numbers.
     fn open_session(&mut self, engine: &Engine) -> Result<Checkout, String> {
         let rt = self.rt.clone();
-        let mut c = rt.block_on(self.pool.checkout(&self.repl)).map_err(|e| explain(e, &self.limits))?;
+        let mut c = rt.block_on(self.pool.checkout(&self.repl)).map_err(|e| explain(e, &self.limits, &self.active_script_name))?;
         let mut on_print = printer!(self);
         if let Some(d) = &self.dump {
-            rt.block_on(c.restore(d.clone(), vec![], &mut on_print)).map_err(|e| explain(e, &self.limits))?;
+            rt.block_on(c.restore(d.clone(), vec![], &mut on_print)).map_err(|e| explain(e, &self.limits, &self.active_script_name))?;
             if self.session.is_none() {
                 self.session_suspensions = 0;
             }
             return Ok(c);
         }
-        match rt.block_on(c.feed(trace::prelude(engine), nyx_module(engine), vec![], true, &mut on_print)).map_err(|e| explain(e, &self.limits))? {
+        match rt.block_on(c.feed(trace::prelude(engine), nyx_module(engine), vec![], true, &mut on_print)).map_err(|e| explain(e, &self.limits, &self.active_script_name))? {
             TurnEvent::Complete(_) => {}
             _ => return Err("internal error: the script prelude paused".to_string()),
         }
@@ -708,7 +736,7 @@ impl Kernel {
             PoolError::Finished | PoolError::Timeout { .. } | PoolError::Crashed { .. } => false,
             _ => false,
         };
-        let m = explain(e, &self.limits);
+        let m = explain(e, &self.limits, &self.active_script_name);
         if soft {
             Fail::Soft(m)
         } else {

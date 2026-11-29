@@ -166,13 +166,19 @@ impl Workspace {
                 sec.earlier.push(i);
             }
         }
-        // pinned first, then by recency
-        cand.sort_by_key(|&i| (!entries[i].wf.pinned, std::cmp::Reverse(entries[i].wf.touched_secs())));
+        // pinned first, then by recency, then wf.id descending for deterministic order on equal timestamps
+        cand.sort_by(|&a, &b| {
+            (!entries[a].wf.pinned, std::cmp::Reverse(entries[a].wf.touched_secs()), std::cmp::Reverse(entries[a].wf.id.as_str()))
+                .cmp(&(!entries[b].wf.pinned, std::cmp::Reverse(entries[b].wf.touched_secs()), std::cmp::Reverse(entries[b].wf.id.as_str())))
+        });
         let room = s.dashboard_cap.saturating_sub(sec.running.len());
         let (keep, fall) = cand.split_at(room.min(cand.len()));
         sec.recent = keep.to_vec();
         sec.earlier.extend_from_slice(fall);
-        sec.earlier.sort_by_key(|&i| std::cmp::Reverse(entries[i].wf.touched_secs()));
+        sec.earlier.sort_by(|&a, &b| {
+            (std::cmp::Reverse(entries[a].wf.touched_secs()), std::cmp::Reverse(entries[a].wf.id.as_str()))
+                .cmp(&(std::cmp::Reverse(entries[b].wf.touched_secs()), std::cmp::Reverse(entries[b].wf.id.as_str())))
+        });
         sec
     }
 
@@ -304,5 +310,22 @@ mod tests {
         assert!(d.run_dir("e1", &rs[0].id).join("results.h5").exists());
         assert!(d.run_dir("e1", &rs[2].id).join("results.h5").exists());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn equal_timestamp_sections_sort_deterministically_by_id() {
+        let now = 1_800_000_000;
+        let ws = Workspace { root: PathBuf::new(), settings: Settings { dashboard_cap: 10, ..Default::default() } };
+        let mut a = entry("A", 0, now);
+        a.wf.id = "0000001aa".into();
+        let mut b = entry("B", 0, now);
+        b.wf.id = "0000002bb".into();
+        let mut c = entry("C", 10, now);
+        c.wf.id = "0000003cc".into();
+        let mut d = entry("D", 10, now);
+        d.wf.id = "0000004dd".into();
+        let s = ws.sections(&[a, b, c, d], &[], now);
+        assert_eq!(s.recent, [1, 0]);
+        assert_eq!(s.earlier, [3, 2]);
     }
 }

@@ -27,7 +27,7 @@ impl Tab {
         match self {
             Tab::Geometry => "Geometry",
             Tab::Materials => "Materials",
-            Tab::Physics => "Physics",
+            Tab::Physics => "Conditions",
             Tab::Study => "Study",
             Tab::Results => "Results",
             Tab::Analysis => "Analysis",
@@ -68,6 +68,25 @@ impl Doc {
         self.view = None;
         self.mesh_error = Some(err.into());
     }
+
+    /// Clears any loaded model, mesh, view, and mesh error.
+    pub fn clear_mesh(&mut self) {
+        self.model = None;
+        self.mesh = None;
+        self.view = None;
+        self.mesh_error = None;
+    }
+}
+
+/// Hover and selection state shared between the viewport canvas and inspector panels.
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
+pub struct CanvasHover {
+    pub hovered_feature: Option<u64>,
+    pub selected_feature: Option<u64>,
+    pub hovered_domain: Option<i32>,
+    pub hovered_boundary: Option<i32>,
+    pub clicked_domain: Option<i32>,
+    pub clicked_boundary: Option<i32>,
 }
 
 /// A field in the flat form the window reads: scalars keep their name, a vector `E` is `|E|`, `Ex`, `Ez`.
@@ -136,6 +155,18 @@ pub struct ResultView {
     pub disp_cache: Option<(usize, Arc<Vec<f32>>)>,
     /// polarization of the modes (Stokes parameters, Poincare sphere); an analysis is computed from a result, it is not part of it
     pub analysis: Option<ModeAnalysis>,
+    /// time/mode animation playback state
+    pub playing: bool,
+    pub last_step: Option<std::time::Instant>,
+    /// 3D clip plane axis (`0=X, 1=Y, 2=Z`)
+    pub clip_axis: Option<u8>,
+    /// normalized bounding-box clip fraction (`0.0..=1.0`)
+    pub clip_offset: f32,
+    pub clip_invert: bool,
+    /// surface opacity (`0.0..=1.0`, default `1.0`)
+    pub surface_alpha: f32,
+    /// draw undeformed wireframe outline beneath deformed field
+    pub show_undeformed: bool,
 }
 
 impl ResultView {
@@ -155,7 +186,28 @@ impl ResultView {
         }
         let field = sols.first().and_then(|s| s.fields.iter().position(|f| f.name == "|u|" || f.name == "T" || f.name == "V" || f.name == "|E|")).unwrap_or(0);
         let has_disp = sols.iter().any(|s| s.disp.is_some());
-        ResultView { name, physics, result, sols, display, sol: 0, field, manual_range: None, warp: if has_disp { auto_warp } else { 0.0 }, auto_warp, values_cache: None, disp_cache: None, analysis: None }
+        ResultView {
+            name,
+            physics,
+            result,
+            sols,
+            display,
+            sol: 0,
+            field,
+            manual_range: None,
+            warp: if has_disp { auto_warp } else { 0.0 },
+            auto_warp,
+            values_cache: None,
+            disp_cache: None,
+            analysis: None,
+            playing: false,
+            last_step: None,
+            clip_axis: None,
+            clip_offset: 1.0,
+            clip_invert: false,
+            surface_alpha: 1.0,
+            show_undeformed: false,
+        }
     }
 
     pub fn solution(&self) -> &ViewSolution {
@@ -300,5 +352,31 @@ impl Default for MaterialFetchForm {
             pending: None,
             busy_label: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tab_physics_is_named_conditions() {
+        assert_eq!(Tab::Physics.name(), "Conditions");
+    }
+
+    #[test]
+    fn doc_clear_mesh_resets_fields() {
+        let mut doc = Doc { mesh_error: Some("err".into()), source: "test".into(), ..Default::default() };
+        doc.clear_mesh();
+        assert!(doc.model.is_none());
+        assert!(doc.mesh.is_none());
+        assert!(doc.view.is_none());
+        assert!(doc.mesh_error.is_none());
+    }
+
+    #[test]
+    fn canvas_hover_defaults_to_none() {
+        let h = CanvasHover::default();
+        assert_eq!(h, CanvasHover { hovered_feature: None, selected_feature: None, hovered_domain: None, hovered_boundary: None, clicked_domain: None, clicked_boundary: None });
     }
 }

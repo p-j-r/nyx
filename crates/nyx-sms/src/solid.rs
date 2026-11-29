@@ -2947,18 +2947,21 @@ fn solve_variant_mixed_with_source<const D: usize, S: SourceField<D>>(
                     Scalar::Num(freq),
                 );
             }
-            let mut log = vec![format!(
-                "Krylov dimension {}{}",
-                pairs.dim,
-                if pairs.converged { "" } else { " (not fully converged)" }
-            )];
+            let solver_kind = "shift_invert_lanczos";
+            let mut log = Vec::new();
+            if solver_kind != "lobpcg_amg" && pairs.dim > 0 {
+                log.push(format!(
+                    "Krylov dimension {}{}",
+                    pairs.dim,
+                    if pairs.converged { "" } else { " (not fully converged)" }
+                ));
+            }
             if st.fixed.is_empty() {
                 log.push(
                     "no fixed boundary: the first six (3D) or three (2D) modes are rigid-body motions at ~0 Hz".into(),
                 );
             }
-            let (diagnostics, error_budget) =
-                crate::diag::SmsDiag::from_eig_pairs("shift_invert_lanczos", &pairs).finish();
+            let (diagnostics, error_budget) = crate::diag::SmsDiag::from_eig_pairs(solver_kind, &pairs).finish();
             Ok(SolveResult {
                 order: order as u8,
                 dim: d as u8,
@@ -3100,16 +3103,19 @@ fn solve_variant_with_source<const D: usize, S: SourceField<D>>(
                     Scalar::Num(freq),
                 );
             }
-            let mut log = vec![format!(
-                "Krylov dimension {}{}",
-                pairs.dim,
-                if pairs.converged { "" } else { " (not fully converged)" }
-            )];
             let solver_kind = if eig_note.as_deref().is_some_and(|s| s.contains("LOBPCG")) {
                 "lobpcg_amg"
             } else {
                 "shift_invert_lanczos"
             };
+            let mut log = Vec::new();
+            if solver_kind != "lobpcg_amg" && pairs.dim > 0 {
+                log.push(format!(
+                    "Krylov dimension {}{}",
+                    pairs.dim,
+                    if pairs.converged { "" } else { " (not fully converged)" }
+                ));
+            }
             log.extend(eig_note);
             if st.fixed.is_empty() {
                 log.push(

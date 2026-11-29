@@ -96,10 +96,34 @@ fn near(a: f64, b: f64) -> bool {
     (a - b).abs() <= TOL * b.abs().max(1e-300)
 }
 
+fn physics_display_name(physics: &str, study: &str) -> &'static str {
+    match (physics.to_ascii_lowercase().as_str(), study.to_ascii_lowercase().as_str()) {
+        ("dfs", "electrostatic") | ("electrostatics", _) => "Electrostatics",
+        ("dfs", "heat_stationary" | "heat_transient") | ("heat", _) => "Heat transfer",
+        ("dfs", "magnetostatic") | ("magnetostatics", _) => "Magnetostatics",
+        ("dfs", "conduction") => "Electrical conduction",
+        ("solid" | "sms", _) => "Solid mechanics",
+        ("emw" | "ems", _) => "EM waves",
+        ("dfs", _) => "Diffusion",
+        _ => "",
+    }
+}
+
 fn haystack(wf: &Workflow) -> String {
     let mut h = format!("{} {} {:?}", wf.title, wf.tags.join(" "), wf.status);
     for e in &wf.experiments {
-        h += &format!(" {} {} {} {} {} {}", e.title, e.card.summary, e.card.keywords.join(" "), e.card.materials.join(" "), e.card.physics, e.card.geometry.family);
+        let human_physics = physics_display_name(&e.card.physics, &e.card.study);
+        h += &format!(
+            " {} {} {} {} {} {} {} {}",
+            e.title,
+            e.card.summary,
+            e.card.keywords.join(" "),
+            e.card.materials.join(" "),
+            e.card.physics,
+            e.card.study,
+            human_physics,
+            e.card.geometry.family
+        );
     }
     h.to_lowercase()
 }
@@ -167,7 +191,12 @@ pub fn search(q: &Query, entries: &[Entry]) -> Vec<Hit> {
             hits.push(Hit { index, score, reasons });
         }
     }
-    hits.sort_by(|a, b| b.score.total_cmp(&a.score).then(entries[b.index].wf.touched.cmp(&entries[a.index].wf.touched)));
+    hits.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| entries[b.index].wf.touched.cmp(&entries[a.index].wf.touched))
+            .then_with(|| entries[b.index].wf.id.cmp(&entries[a.index].wf.id))
+    });
     hits
 }
 
@@ -250,5 +279,63 @@ mod tests {
         assert!(search(&Query::parse(""), &es).is_empty());
         let u = q.understood().join(" | ");
         assert!(u.contains("size 300 nm") && u.contains("sos (also silicon on sapphire"), "{u}");
+    }
+
+    #[test]
+    fn haystack_indexes_study_and_human_physics_names_and_ties_are_deterministic() {
+        let mut e1 = entry("Cap A", &[], &[], &[]);
+        e1.wf.id = "0000001aa".into();
+        e1.wf.touched = "2026-11-28T10:00:00Z".into();
+        e1.wf.experiments[0].card.physics = "dfs".into();
+        e1.wf.experiments[0].card.study = "electrostatic".into();
+
+        let mut e2 = entry("Thermal B", &[], &[], &[]);
+        e2.wf.id = "0000002bb".into();
+        e2.wf.touched = "2026-11-28T10:00:00Z".into();
+        e2.wf.experiments[0].card.physics = "dfs".into();
+        e2.wf.experiments[0].card.study = "heat_stationary".into();
+
+        let mut e3 = entry("Mag C", &[], &[], &[]);
+        e3.wf.id = "0000003cc".into();
+        e3.wf.touched = "2026-11-28T10:00:00Z".into();
+        e3.wf.experiments[0].card.physics = "dfs".into();
+        e3.wf.experiments[0].card.study = "magnetostatic".into();
+
+        let mut e4 = entry("Cond D", &[], &[], &[]);
+        e4.wf.id = "0000004dd".into();
+        e4.wf.touched = "2026-11-28T10:00:00Z".into();
+        e4.wf.experiments[0].card.physics = "dfs".into();
+        e4.wf.experiments[0].card.study = "conduction".into();
+
+        let mut e5 = entry("Beam E", &[], &[], &[]);
+        e5.wf.id = "0000005ee".into();
+        e5.wf.touched = "2026-11-28T10:00:00Z".into();
+        e5.wf.experiments[0].card.physics = "sms".into();
+        e5.wf.experiments[0].card.study = "eigenfrequency".into();
+
+        let mut e6 = entry("Wave F", &[], &[], &[]);
+        e6.wf.id = "0000006ff".into();
+        e6.wf.touched = "2026-11-28T10:00:00Z".into();
+        e6.wf.experiments[0].card.physics = "ems".into();
+        e6.wf.experiments[0].card.study = "modes".into();
+
+        let es = vec![e1, e2, e3, e4, e5, e6];
+        assert_eq!(search(&Query::parse("Electrostatics"), &es).iter().map(|h| h.index).collect::<Vec<_>>(), [0]);
+        assert_eq!(search(&Query::parse("Heat transfer"), &es).iter().map(|h| h.index).collect::<Vec<_>>(), [1]);
+        assert_eq!(search(&Query::parse("Magnetostatics"), &es).iter().map(|h| h.index).collect::<Vec<_>>(), [2]);
+        assert_eq!(search(&Query::parse("Electrical conduction"), &es).iter().map(|h| h.index).collect::<Vec<_>>(), [3]);
+        assert_eq!(search(&Query::parse("Solid mechanics"), &es).iter().map(|h| h.index).collect::<Vec<_>>(), [4]);
+        assert_eq!(search(&Query::parse("EM waves"), &es).iter().map(|h| h.index).collect::<Vec<_>>(), [5]);
+        assert_eq!(search(&Query::parse("eigenfrequency"), &es).iter().map(|h| h.index).collect::<Vec<_>>(), [4]);
+
+        // Equal score and equal timestamp tie-break deterministically by descending wf.id regardless of input order
+        let mut t1 = entry("Shared title", &[], &[], &[]);
+        t1.wf.id = "0000001aa".into();
+        t1.wf.touched = "2026-11-28T10:00:00Z".into();
+        let mut t2 = entry("Shared title", &[], &[], &[]);
+        t2.wf.id = "0000009zz".into();
+        t2.wf.touched = "2026-11-28T10:00:00Z".into();
+        let hits = search(&Query::parse("shared"), &[t1, t2]);
+        assert_eq!(hits.iter().map(|h| h.index).collect::<Vec<_>>(), [1, 0]);
     }
 }

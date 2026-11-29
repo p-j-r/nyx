@@ -60,7 +60,7 @@ pub fn prelude(engine: &Engine) -> String {
         s.push_str(&format!("    def {n}(self, *a, **kw):\n        return _nyx_host.aio.{n}(*a, **kw)\n\n"));
     }
     s.push_str("\nclass _Nyx:\n    def __init__(self):\n        self.aio = _NyxAio()\n\n");
-    s.push_str("    def call(self, name, *a, **kw):\n        return _nyx_host.call(name, *_nyx_pos(a), **_nyx_kw(kw))\n\n");
+    s.push_str("    def call(self, *a, **kw):\n        if len(a) == 0:\n            return _nyx_host.call(**_nyx_kw(kw))\n        return _nyx_host.call(a[0], *_nyx_pos(a[1:]), **_nyx_kw(kw))\n\n");
     for c in engine.catalog() {
         let takes_formula = c
             .schema

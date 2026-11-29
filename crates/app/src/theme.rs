@@ -88,6 +88,40 @@ pub fn success(ctx: &egui::Context) -> Color32 {
 pub fn danger(ctx: &egui::Context) -> Color32 {
     role(ctx, tokens::DANGER)
 }
+
+/// Syntax highlighting: Python / `.nys` keywords (`def`, `for`, `if`, `import`, ...).
+pub fn syntax_keyword(ctx: &egui::Context) -> Color32 {
+    role(ctx, tokens::ACCENT)
+}
+
+/// Syntax highlighting: string literals.
+pub fn syntax_string(ctx: &egui::Context) -> Color32 {
+    role(ctx, tokens::SUCCESS)
+}
+
+/// Syntax highlighting: `# ...` comments.
+pub fn syntax_comment(ctx: &egui::Context) -> Color32 {
+    role(ctx, tokens::MUTED)
+}
+
+/// Syntax highlighting: numeric literals.
+pub fn syntax_number(ctx: &egui::Context) -> Color32 {
+    role(ctx, tokens::ACTIVITY_TEXT)
+}
+
+/// Syntax highlighting: function and `nyx.*` method calls.
+pub fn syntax_call(ctx: &egui::Context) -> Color32 {
+    match mode(ctx) {
+        Mode::Light => rgb(tokens::regions(Mode::Dark)[0]),
+        Mode::Dark => rgb(tokens::regions(Mode::Light)[0]),
+    }
+}
+
+/// Syntax highlighting: subtle background highlight for lines with static-check or runtime errors.
+pub fn syntax_error_bg(ctx: &egui::Context) -> Color32 {
+    with_alpha(danger(ctx), if is_dark(ctx) { 48 } else { 32 })
+}
+
 /// The black scrim behind a sheet and under a shadow (a veil, not a palette colour).
 pub fn scrim(alpha: u8) -> Color32 {
     Color32::from_black_alpha(alpha)
@@ -216,14 +250,80 @@ pub fn resolve_contrast(setting: &str) -> bool {
     }
 }
 
+fn keyboard_nav_id() -> egui::Id {
+    egui::Id::unique("nyx-keyboard-nav")
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct KeyboardNavState {
+    pass_nr: u64,
+    active: bool,
+}
+
+/// Tracks whether keyboard navigation (`Tab`, `Shift+Tab`, arrow keys) happened more recently than a pointer press,
+/// so keyboard focus rings appear on keyboard traversal and do not linger after mouse clicks.
+pub fn keyboard_nav(ctx: &egui::Context) -> bool {
+    let pass = ctx.cumulative_pass_nr();
+    let mut state = ctx.data(|d| d.get_temp::<KeyboardNavState>(keyboard_nav_id())).unwrap_or_default();
+    if state.pass_nr != pass || state.pass_nr == 0 {
+        let (key_nav, pointer_down) = ctx.input(|i| {
+            let k = i.events.iter().any(|e| {
+                matches!(
+                    e,
+                    egui::Event::Key {
+                        key: egui::Key::Tab
+                            | egui::Key::ArrowUp
+                            | egui::Key::ArrowDown
+                            | egui::Key::ArrowLeft
+                            | egui::Key::ArrowRight,
+                        pressed: true,
+                        ..
+                    }
+                )
+            });
+            let p = i.events.iter().any(|e| matches!(e, egui::Event::PointerButton { pressed: true, .. }));
+            (k, p)
+        });
+        let mut active = state.active;
+        if pointer_down {
+            active = false;
+        }
+        if key_nav {
+            active = true;
+        }
+        if active != state.active {
+            sync_focus_stroke(ctx, active);
+        }
+        state = KeyboardNavState { pass_nr: pass, active };
+        ctx.data_mut(|d| d.insert_temp(keyboard_nav_id(), state));
+    }
+    state.active
+}
+
+fn active_stroke(m: Mode, high: bool, keyboard_focus: bool) -> Stroke {
+    if keyboard_focus {
+        Stroke::new(2.0, rgb(tokens::ACCENT.get(m)))
+    } else {
+        let edge_role = if high { tokens::CONTROL_EDGE_HIGH } else { tokens::CONTROL_EDGE };
+        Stroke::new(if high { 1.5 } else { 1.0 }, rgb(edge_role.get(m)))
+    }
+}
+
+fn sync_focus_stroke(ctx: &egui::Context, keyboard_focus: bool) {
+    let high = look(ctx).high_contrast;
+    ctx.set_visuals_of(Theme::Light, build_visuals_with_focus(Mode::Light, high, keyboard_focus));
+    ctx.set_visuals_of(Theme::Dark, build_visuals_with_focus(Mode::Dark, high, keyboard_focus));
+}
+
 /// Light visuals (what tests and the first frame use).
 pub fn apply(ctx: &egui::Context) {
     apply_mode(ctx, false);
 }
 
-/// The full `Visuals` of one look. Neutral fills come from the tokens, the focus ring is the 2 px accent stroke of `widgets.active` (egui draws
-/// a focused widget with the active visuals), every control has a 3:1 edge and dividers use the separator colour only.
-fn build_visuals(m: Mode, high: bool) -> Visuals {
+/// The full `Visuals` of one look. Neutral fills come from the tokens, `selection.stroke` is the 2 px accent ring,
+/// mouse-active `widgets.active` uses a subtle edge stroke unless keyboard navigation is active (`keyboard_nav`),
+/// every control has a 3:1 edge and dividers use the separator colour only.
+fn build_visuals_with_focus(m: Mode, high: bool, keyboard_focus: bool) -> Visuals {
     let g = |p: Pair| rgb(p.get(m));
     let mut v = if m == Mode::Dark { Visuals::dark() } else { Visuals::light() };
     let edge_role = if high { tokens::CONTROL_EDGE_HIGH } else { tokens::CONTROL_EDGE };
@@ -235,7 +335,7 @@ fn build_visuals(m: Mode, high: bool) -> Visuals {
     v.override_text_color = Some(text);
     v.weak_text_color = Some(g(tokens::MUTED));
     v.selection.bg_fill = card.lerp_to_gamma(accent, 0.30);
-    v.selection.stroke = Stroke::new(1.0, accent);
+    v.selection.stroke = Stroke::new(2.0, accent);
     v.hyperlink_color = accent;
     v.warn_fg_color = g(tokens::ACTIVITY_TEXT);
     v.error_fg_color = g(tokens::DANGER);
@@ -257,7 +357,7 @@ fn build_visuals(m: Mode, high: bool) -> Visuals {
     v.widgets.hovered.bg_stroke = Stroke::new(1.0, accent);
     v.widgets.active.bg_fill = tint;
     v.widgets.active.weak_bg_fill = tint;
-    v.widgets.active.bg_stroke = Stroke::new(2.0, accent);
+    v.widgets.active.bg_stroke = active_stroke(m, high, keyboard_focus);
     v.widgets.open.bg_fill = raised;
     v.widgets.open.weak_bg_fill = raised;
     v.widgets.open.bg_stroke = Stroke::new(1.0, edge);
@@ -274,8 +374,9 @@ pub fn apply_mode(ctx: &egui::Context, dark: bool) {
 /// never switches on its own.
 pub fn apply_look(ctx: &egui::Context, look: Look) {
     ctx.data_mut(|d| d.insert_temp(look_id(), look));
-    ctx.set_visuals_of(Theme::Light, build_visuals(Mode::Light, look.high_contrast));
-    ctx.set_visuals_of(Theme::Dark, build_visuals(Mode::Dark, look.high_contrast));
+    let kb = ctx.data(|d| d.get_temp::<KeyboardNavState>(keyboard_nav_id())).is_some_and(|s| s.active);
+    ctx.set_visuals_of(Theme::Light, build_visuals_with_focus(Mode::Light, look.high_contrast, kb));
+    ctx.set_visuals_of(Theme::Dark, build_visuals_with_focus(Mode::Dark, look.high_contrast, kb));
     let (dark, motion) = (look.dark, look.reduce_motion);
     // spacing and fonts belong to the style of each theme: set them on both, or a switch of theme would lose them
     ctx.all_styles_mut(|style| {
@@ -347,4 +448,63 @@ pub fn install_fonts(ctx: &egui::Context) {
         add("mono", b, &[FontFamily::Monospace], true);
     }
     ctx.set_fonts(fonts);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn focus_visuals_and_keyboard_nav_distinguish_mouse_vs_keyboard() {
+        let ctx = egui::Context::default();
+        apply(&ctx);
+        assert_eq!(ctx.global_style().visuals.selection.stroke.width, 2.0);
+        assert_eq!(ctx.global_style().visuals.widgets.active.bg_stroke.width, 1.0);
+
+        let mut tab_in = egui::RawInput::default();
+        tab_in.events.push(egui::Event::Key {
+            key: egui::Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let mut out = ctx.run_ui(tab_in, |ui| {
+            assert!(keyboard_nav(ui.ctx()));
+        });
+        out.textures_delta.clear();
+        assert_eq!(ctx.global_style().visuals.widgets.active.bg_stroke.width, 2.0);
+
+        let mut click_in = egui::RawInput::default();
+        click_in.events.push(egui::Event::PointerButton {
+            pos: egui::pos2(10.0, 10.0),
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let mut out = ctx.run_ui(click_in, |ui| {
+            assert!(!keyboard_nav(ui.ctx()));
+        });
+        out.textures_delta.clear();
+        assert_eq!(ctx.global_style().visuals.widgets.active.bg_stroke.width, 1.0);
+    }
+
+    #[test]
+    fn syntax_tokens_differ_and_work_in_both_modes() {
+        let ctx = egui::Context::default();
+        for dark in [false, true] {
+            apply_mode(&ctx, dark);
+            let kw = syntax_keyword(&ctx);
+            let st = syntax_string(&ctx);
+            let cm = syntax_comment(&ctx);
+            let nm = syntax_number(&ctx);
+            let cl = syntax_call(&ctx);
+            let err = syntax_error_bg(&ctx);
+            assert_ne!(kw, st);
+            assert_ne!(kw, cm);
+            assert_ne!(st, cl);
+            assert_ne!(nm, cm);
+            assert!(err.a() > 0 && err.a() < 255);
+        }
+    }
 }

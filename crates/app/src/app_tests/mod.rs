@@ -326,10 +326,10 @@ fn a_result_on_show_says_when_the_model_changed() {
     assert_eq!(a.stale_reason(i), None);
     // an edit of the Geometry tab that was not applied: the engine does not know it yet, the window does
     nyx_engine::geometry::set_param(&mut a.geom_edit, "w", &json!(6.0e-7)).unwrap();
-    assert_eq!(a.stale_reason(i), Some("Geometry or Mesh edits are not applied yet"));
+    assert_eq!(a.stale_reason(i), Some("Geometry edits are not applied yet"));
     // applied: now the engine says so
     assert!(a.push_edits(), "{:?}", a.error);
-    assert_eq!(a.stale_reason(i), Some("the model changed since this solve"));
+    assert_eq!(a.stale_reason(i), Some("Geometry changed since this solve"));
     // the band is drawn on a headless context without a panic, with the button to solve again
     let ctx = a.ctx.clone();
     frame(&ctx, |ui| {
@@ -345,7 +345,7 @@ fn a_result_on_show_says_when_the_model_changed() {
     let j = b.current.expect("a result on show");
     assert_eq!(b.stale_reason(j), None);
     b.cmd("set_study", json!({ "physics": "ems", "kind": "modes", "params": { "freq": 190.0e12, "n_modes": 2, "n_target": 2.75 } }));
-    assert_eq!(b.stale_reason(j), Some("the model changed since this solve"));
+    assert_eq!(b.stale_reason(j), Some("Study changed since this solve"));
 }
 
 /// A sweep started from a workflow (UX plan U5): the points are jobs of the engine's queue that the chip and the popover show, each finished
@@ -1072,12 +1072,22 @@ fn gui_click_combo_item(a: &mut App, item: &str) {
         gui_click_at(a, rect.center());
         return;
     }
-    let popup_pos = gui_find_text(&texts, "air")
-        .or_else(|| gui_find_text(&texts, "numbers"))
+    if gui_find_text(&texts, "Search materials…").is_some() {
+        let mut raw = egui::RawInput::default();
+        raw.events.push(egui::Event::Text(item.to_string()));
+        texts = gui_frame(a, raw);
+        if let Some(rect) = texts.iter().rev().find(|(t, _)| t == item).map(|(_, r)| *r) {
+            gui_click_at(a, rect.center());
+            return;
+        }
+    }
+    let popup_pos = gui_find_text(&texts, "Diamond")
+        .or_else(|| gui_find_text(&texts, "Fused silica"))
+        .or_else(|| gui_find_text(&texts, "air"))
         .or_else(|| gui_find_text(&texts, "aluminium"))
         .unwrap_or_else(|| panic!("open material ComboBox popup not found while looking for '{item}'; texts={texts:?}"))
         .center();
-    for _ in 0..8 {
+    for _ in 0..16 {
         let mut raw = egui::RawInput::default();
         raw.events.push(egui::Event::PointerMoved(popup_pos));
         gui_frame_sized_scroll(a, raw, E2E_SCREEN, -200.0);
@@ -1204,8 +1214,7 @@ fn e2e_gui_clicks_blank_to_soi_300nm() {
 
     // Click "Blank experiment", select ems and 2D, type "soi300_blank_gui" into the title field, click "Create workflow"
     gui_click_text(&mut a, "Blank experiment");
-    gui_click_text(&mut a, "Electromagnetic waves");
-    gui_click_text(&mut a, "Electromagnetic waves");
+    gui_click_text(&mut a, "EM waves");
     gui_click_text(&mut a, "2D section");
     let modal_inputs: Vec<egui::Rect> = gui_focusable_rects(&a)
         .into_iter()
@@ -1280,7 +1289,36 @@ fn e2e_gui_clicks_blank_to_soi_300nm() {
     assert_eq!(y_params_ready - y_params_pending, 0.0, "Parameters shifted vertically during feedback transition");
     assert_eq!(y_features_ready - y_features_pending, 0.0, "Features shifted vertically during feedback transition");
 
-    // Set element size h (m) to "220 nm"
+    // Add 2nd parameter and set w = 500 nm (5e-7) and h_si = 300 nm (3e-7) while Parameters is visible
+    gui_click_text(&mut a, "+ parameter");
+    assert_eq!(a.geom_edit.params.len(), 2);
+    let texts = gui_frame(&mut a, egui::RawInput::default());
+    let params_hdr = gui_find_text(&texts, "Parameters").unwrap();
+    let add_param = gui_find_text(&texts, "+ parameter").unwrap();
+    let mut pboxes: Vec<egui::Rect> = gui_focusable_rects(&a)
+        .into_iter()
+        .map(|(_, _, r)| r)
+        .filter(|r| r.center().y > params_hdr.max.y && r.center().y < add_param.min.y && r.max.x < 700.0)
+        .collect();
+    pboxes.sort_by_key(|a| (a.center().y as i32 / 14, a.min.x as i32));
+    assert_eq!(pboxes.len(), 4, "expected 4 parameter boxes (2 rows x 2 cols): {pboxes:?}");
+    gui_type_in_rect(&mut a, pboxes[0], "w");
+    gui_type_in_rect(&mut a, pboxes[1], "500 nm");
+    gui_type_in_rect(&mut a, pboxes[2], "h_si");
+    gui_type_in_rect(&mut a, pboxes[3], "300 nm");
+    assert_eq!(a.geom_edit.params[0].name, "w");
+    assert_eq!(a.geom_edit.params[0].value, nyx_engine::facade::geom::expr::Expr::Num(5e-7));
+    assert_eq!(a.geom_edit.params[1].name, "h_si");
+    assert_eq!(a.geom_edit.params[1].value, nyx_engine::facade::geom::expr::Expr::Num(3e-7));
+
+    // Scroll down to Mesh section and set element size h (m) to "220 nm"
+    for _ in 0..8 {
+        let t = gui_frame(&mut a, egui::RawInput::default());
+        if gui_find_text(&t, "adaptive mesh").is_some() && gui_find_text(&t, "element size h (m)").is_some() {
+            break;
+        }
+        gui_scroll_inspector(&mut a, -220.0);
+    }
     let texts = gui_frame(&mut a, egui::RawInput::default());
     let h_label = gui_find_text(&texts, "element size h (m)").expect("element size h (m) label");
     let h_box = gui_focusable_rects(&a)
@@ -1306,38 +1344,26 @@ fn e2e_gui_clicks_blank_to_soi_300nm() {
     gui_type_in_rect(&mut a, sf_box, "0.85");
     assert_eq!(a.mesh_edit.adapt_scale, Some(0.85));
 
-    // Add 2nd parameter and set w = 500 nm (5e-7) and h_si = 300 nm (3e-7)
-    gui_click_text(&mut a, "+ parameter");
-    assert_eq!(a.geom_edit.params.len(), 2);
-    let texts = gui_frame(&mut a, egui::RawInput::default());
-    let params_hdr = gui_find_text(&texts, "Parameters").unwrap();
-    let add_param = gui_find_text(&texts, "+ parameter").unwrap();
-    let mut pboxes: Vec<egui::Rect> = gui_focusable_rects(&a)
-        .into_iter()
-        .map(|(_, _, r)| r)
-        .filter(|r| r.center().y > params_hdr.max.y && r.center().y < add_param.min.y && r.max.x < 700.0)
-        .collect();
-    pboxes.sort_by_key(|a| (a.center().y as i32 / 14, a.min.x as i32));
-    assert_eq!(pboxes.len(), 4, "expected 4 parameter boxes (2 rows x 2 cols): {pboxes:?}");
-    gui_type_in_rect(&mut a, pboxes[0], "w");
-    gui_type_in_rect(&mut a, pboxes[1], "500 nm");
-    gui_type_in_rect(&mut a, pboxes[2], "h_si");
-    gui_type_in_rect(&mut a, pboxes[3], "300 nm");
-    assert_eq!(a.geom_edit.params[0].name, "w");
-    assert_eq!(a.geom_edit.params[0].value, nyx_engine::facade::geom::expr::Expr::Num(5e-7));
-    assert_eq!(a.geom_edit.params[1].name, "h_si");
-    assert_eq!(a.geom_edit.params[1].value, nyx_engine::facade::geom::expr::Expr::Num(3e-7));
-
-    // Scroll the Geometry inspector down so the Features section is in the centre of the viewport
-    gui_scroll_inspector(&mut a, -420.0);
+    // Scroll the Geometry inspector so the Features section and both "✕" buttons are visible
+    for _ in 0..8 {
+        let t = gui_frame(&mut a, egui::RawInput::default());
+        if let Some(fh) = gui_find_text(&t, "Features") {
+            let rms = t.iter().filter(|(s, r)| s == "✕" && r.max.x < 700.0 && r.center().y > fh.max.y).count();
+            if rms >= 2 {
+                break;
+            }
+        }
+        gui_scroll_inspector(&mut a, 220.0);
+    }
 
     // Remove the default 'regions' overlay and 'plate_box' rectangle via GUI clicks
-    // (clicking the bottom-most "remove" button first removes 'regions', then 'plate_box')
+    // (clicking the bottom-most "✕" button in the feature list first removes 'regions', then 'plate_box')
     for _ in 0..2 {
         let texts = gui_frame(&mut a, egui::RawInput::default());
+        let features_hdr = gui_find_text(&texts, "Features").expect("Features heading");
         let rm_rect = texts
             .iter()
-            .filter(|(t, _)| t == "remove")
+            .filter(|(t, r)| t == "✕" && r.max.x < 700.0 && r.center().y > features_hdr.max.y)
             .map(|(_, r)| *r)
             .max_by(|a, b| a.center().y.partial_cmp(&b.center().y).unwrap())
             .expect("remove feature button");
@@ -1352,16 +1378,55 @@ fn e2e_gui_clicks_blank_to_soi_300nm() {
         ("r_si", ["-w/2", "0"], ["w/2", "h_si"]),
     ];
     for (fname, min_xz, max_xz) in rect_specs {
+        for _ in 0..8 {
+            let t = gui_frame(&mut a, egui::RawInput::default());
+            if let Some(btn) = t.iter().find(|(s, r)| s == "+ add feature" && r.max.x < 700.0).map(|(_, r)| *r) {
+                if btn.min.y >= 245.0 && btn.max.y <= E2E_SCREEN.y - 24.0 {
+                    break;
+                }
+                gui_scroll_inspector(&mut a, if btn.min.y < 245.0 { 220.0 } else { -220.0 });
+            } else {
+                gui_scroll_inspector(&mut a, -220.0);
+            }
+        }
         gui_click_text(&mut a, "+ add feature");
         gui_click_text(&mut a, "Rect");
 
+        for _ in 0..8 {
+            let t = gui_frame(&mut a, egui::RawInput::default());
+            let name_y = t.iter().filter(|(s, r)| s == "name" && r.max.x < 700.0).map(|(_, r)| r.min.y).max_by(|x, y| x.partial_cmp(y).unwrap());
+            let max_y = t.iter().filter(|(s, _)| s == "max (x, z)").map(|(_, r)| r.max.y).max_by(|x, y| x.partial_cmp(y).unwrap());
+            match (name_y, max_y) {
+                (Some(ny), Some(my)) if ny >= 245.0 && my <= E2E_SCREEN.y - 24.0 => break,
+                (Some(ny), _) if ny < 245.0 => {
+                    gui_scroll_inspector(&mut a, 220.0);
+                }
+                _ => {
+                    gui_scroll_inspector(&mut a, -220.0);
+                }
+            }
+        }
+
         let texts = gui_frame(&mut a, egui::RawInput::default());
-        let active_chk = texts
+        let name_lbl = texts
             .iter()
-            .filter(|(t, _)| t == "active")
+            .filter(|(t, r)| t == "name" && r.max.x < 700.0)
             .map(|(_, r)| *r)
             .max_by(|a, b| a.center().y.partial_cmp(&b.center().y).unwrap())
-            .expect("active checkbox in Rect feature");
+            .expect("name label in Rect feature");
+        let fboxes: Vec<egui::Rect> = gui_focusable_rects(&a)
+            .into_iter()
+            .map(|(_, _, r)| r)
+            .filter(|r| r.max.x < 700.0 && r.min.y >= 245.0 && r.max.y <= E2E_SCREEN.y - 8.0)
+            .collect();
+        let name_box = fboxes
+            .iter()
+            .copied()
+            .find(|r| (r.center().y - name_lbl.center().y).abs() < 12.0 && r.min.x >= name_lbl.max.x - 4.0)
+            .expect("feat_name box");
+        gui_type_in_rect(&mut a, name_box, fname);
+
+        let texts = gui_frame(&mut a, egui::RawInput::default());
         let min_lbl = texts
             .iter()
             .filter(|(t, _)| t == "min (x, z)")
@@ -1374,13 +1439,11 @@ fn e2e_gui_clicks_blank_to_soi_300nm() {
             .map(|(_, r)| *r)
             .max_by(|a, b| a.center().y.partial_cmp(&b.center().y).unwrap())
             .expect("max (x, z) label");
-
-        let fboxes: Vec<egui::Rect> = gui_focusable_rects(&a).into_iter().map(|(_, _, r)| r).filter(|r| r.max.x < 700.0).collect();
-        let name_box = fboxes
-            .iter()
-            .copied()
-            .find(|r| (r.center().y - active_chk.center().y).abs() < 12.0 && r.max.x <= active_chk.min.x + 8.0)
-            .expect("feat_name box");
+        let fboxes: Vec<egui::Rect> = gui_focusable_rects(&a)
+            .into_iter()
+            .map(|(_, _, r)| r)
+            .filter(|r| r.max.x < 700.0 && r.min.y >= 245.0 && r.max.y <= E2E_SCREEN.y - 8.0)
+            .collect();
         let mut min_boxes: Vec<egui::Rect> = fboxes
             .iter()
             .copied()
@@ -1396,19 +1459,34 @@ fn e2e_gui_clicks_blank_to_soi_300nm() {
         assert_eq!(min_boxes.len(), 2, "expected 2 min (x, z) boxes for {fname}");
         assert_eq!(max_boxes.len(), 2, "expected 2 max (x, z) boxes for {fname}");
 
-        gui_type_in_rect(&mut a, name_box, fname);
         gui_type_in_rect(&mut a, min_boxes[0], min_xz[0]);
         gui_type_in_rect(&mut a, min_boxes[1], min_xz[1]);
         gui_type_in_rect(&mut a, max_boxes[0], max_xz[0]);
         gui_type_in_rect(&mut a, max_boxes[1], max_xz[1]);
 
         // Collapse this Rect feature header so the inspector stays compact for the next feature
-        let hdr_needle = format!("{fname}  ·  Rect");
-        gui_click_text(&mut a, &hdr_needle);
+        let texts = gui_frame(&mut a, egui::RawInput::default());
+        let hdr_rect = texts
+            .iter()
+            .filter(|(t, r)| t == fname && r.max.x < 700.0)
+            .map(|(_, r)| *r)
+            .next()
+            .unwrap_or_else(|| panic!("feature header '{fname}' not found"));
+        gui_click_at(&mut a, hdr_rect.center());
     }
 
     // Add Overlay feature and name the 3 regions BOX, Clad, Si
-    gui_scroll_inspector(&mut a, -500.0);
+    for _ in 0..8 {
+        let t = gui_frame(&mut a, egui::RawInput::default());
+        if let Some(btn) = t.iter().find(|(s, r)| s == "+ add feature" && r.max.x < 700.0).map(|(_, r)| *r) {
+            if btn.min.y >= 245.0 && btn.max.y <= E2E_SCREEN.y - 24.0 {
+                break;
+            }
+            gui_scroll_inspector(&mut a, if btn.min.y < 245.0 { 220.0 } else { -220.0 });
+        } else {
+            gui_scroll_inspector(&mut a, -220.0);
+        }
+    }
     gui_click_text(&mut a, "+ add feature");
     let mut texts = gui_frame(&mut a, egui::RawInput::default());
     if !texts.iter().any(|(t, _)| t == "Overlay") {
@@ -1455,6 +1533,13 @@ fn e2e_gui_clicks_blank_to_soi_300nm() {
     gui_type_in_rect(&mut a, rboxes[2], "Si");
 
     // Click "Build mesh"
+    for _ in 0..8 {
+        let t = gui_frame(&mut a, egui::RawInput::default());
+        if gui_find_text(&t, "Build mesh").is_some() {
+            break;
+        }
+        gui_scroll_inspector(&mut a, -220.0);
+    }
     gui_click_text(&mut a, "Build mesh");
     wait_idle(&mut a, 60);
     assert!(a.error.is_none(), "mesh build error: {:?}", a.error);
@@ -1494,7 +1579,7 @@ fn e2e_gui_clicks_blank_to_soi_300nm() {
 
     // Set wavelength 1550 nm (freq ≈ 193.414e12), n_target = 2.85, n_modes = 4, P2
     let texts = gui_frame(&mut a, egui::RawInput::default());
-    let lam_lbl = gui_find_text(&texts, "wavelength λ₀ (vacuum) [m]").expect("wavelength helper label");
+    let lam_lbl = gui_find_text(&texts, "λ₀ [m]").expect("wavelength helper label");
     let lam_box = gui_focusable_rects(&a)
         .into_iter()
         .map(|(_, _, r)| r)

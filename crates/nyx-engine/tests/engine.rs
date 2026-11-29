@@ -403,7 +403,7 @@ fn a_project_is_stored_solved_into_the_run_table_and_reopened() {
     let card = nyx_store::WorkflowDir::open_with(&folder, nyx_engine::store_link::card_of).unwrap().wf.experiments[0]
         .card
         .clone();
-    assert!(card.summary.starts_with("2D, 4 features, 3 regions, tst const"), "{}", card.summary);
+    assert!(card.summary.starts_with("2D · tst (const) · 3 regions"), "{}", card.summary);
     assert!(card.keywords.contains(&"silicon".to_string()));
 
     // reopen in a new engine: the same project

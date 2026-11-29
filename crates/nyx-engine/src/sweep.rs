@@ -767,7 +767,7 @@ impl Engine {
         let mut reuse: Option<Value> = None;
         let mut pt_fields_saved = true;
         let mut pt_post_analyses: Vec<Value> = Vec::new();
-        let (state, error, run, numbers, dofs, cells) = match outcome {
+        let (state, error, run, numbers, dofs, cells, mesh_hash) = match outcome {
             Ok(JobOutput::Solved {
                 model,
                 results,
@@ -794,6 +794,7 @@ impl Engine {
                     dofs.insert(r.physics.clone(), json!(r.dofs));
                 }
                 let cells = model.mesh().n_cells();
+                let mesh_hash = crate::vvuq_report::canonical_mesh_blake3(&mesh);
                 if let Some(r) = results.last() {
                     for (k, v) in crate::store_link::metrics_of(r) {
                         metrics.insert(k, json!(v));
@@ -812,7 +813,7 @@ impl Engine {
                             fields_saved,
                             &[],
                         );
-                        ("failed", Some(e.to_string()), run, numbers, dofs, Some(cells))
+                        ("failed", Some(e.to_string()), run, numbers, dofs, Some(cells), Some(mesh_hash))
                     }
                     None => {
                         self.learn(&project, &results, cells as u64, model.mesh().dim() as u8, &worker);
@@ -826,7 +827,7 @@ impl Engine {
                             fields_saved,
                             &pt_post_analyses,
                         );
-                        ("done", None, run, numbers, dofs, Some(cells))
+                        ("done", None, run, numbers, dofs, Some(cells), Some(mesh_hash))
                     }
                 }
             }
@@ -836,6 +837,7 @@ impl Engine {
                 Value::Null,
                 Map::new(),
                 Map::new(),
+                None,
                 None,
             ),
             Err(e) => {
@@ -847,7 +849,7 @@ impl Engine {
                     self.record_point(&project, RunOutcome::Failed(&e), seconds, &log, None, None, true, &[])
                 };
                 let state = if matches!(e, Error::Cancelled) { "cancelled" } else { "failed" };
-                (state, Some(e.to_string()), run, Map::new(), Map::new(), None)
+                (state, Some(e.to_string()), run, Map::new(), Map::new(), None, None)
             }
         };
         let (label, edits) = match self.sweeps.get(&sweep).and_then(|s| s.points.get(index)) {
@@ -856,7 +858,7 @@ impl Engine {
         };
         let row = json!({
             "index": index, "label": label, "edits": edits, "job": id, "state": state, "error": error,
-            "numbers": numbers, "metrics": metrics, "unknowns": dofs, "cells": cells, "seconds": seconds, "run": run,
+            "numbers": numbers, "metrics": metrics, "unknowns": dofs, "cells": cells, "mesh_hash": mesh_hash, "seconds": seconds, "run": run,
         });
         let mut row = row;
         if let Some(r) = reuse {
@@ -1054,6 +1056,7 @@ fn run_streaming_qmc_job(
         );
 
         let cells = solved_model.mesh().n_cells();
+        let mesh_hash = crate::vvuq_report::canonical_mesh_blake3(&solved_model.solver_mesh());
         let mut numbers = Map::new();
         let mut dofs = Map::new();
         for r in &results {
@@ -1179,6 +1182,7 @@ fn run_streaming_qmc_job(
             "metrics": metrics,
             "unknowns": dofs,
             "cells": cells,
+            "mesh_hash": mesh_hash,
             "seconds": elapsed,
         });
         if !pt_post_analyses.is_empty() {

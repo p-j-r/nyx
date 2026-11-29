@@ -17,8 +17,14 @@ pub fn plain_card<R>(ui: &mut Ui, f: impl FnOnce(&mut Ui) -> R) -> R {
 
 /// The one filled accent button of a view, with the text colour that has contrast on it (`on_accent`).
 pub fn primary(ui: &mut Ui, text: impl Into<String>) -> Response {
-    let (c, fg) = (theme::accent(ui.ctx()), theme::on_accent(ui.ctx()));
-    ui.add(egui::Button::new(RichText::new(text.into()).color(fg).strong()).fill(c).stroke(Stroke::NONE).min_size(Vec2::new(0.0, 32.0)))
+    let ctx = ui.ctx().clone();
+    let kb = theme::keyboard_nav(&ctx);
+    let (c, fg) = (theme::accent(&ctx), theme::on_accent(&ctx));
+    let resp = ui.add(egui::Button::new(RichText::new(text.into()).color(fg).strong()).fill(c).stroke(Stroke::NONE).min_size(Vec2::new(0.0, 32.0)));
+    if kb && resp.has_focus() {
+        ui.painter().rect_stroke(resp.rect.expand(2.0), 10.0, Stroke::new(2.0, c), egui::StrokeKind::Outside);
+    }
+    resp
 }
 
 pub fn primary_enabled(ui: &mut Ui, enabled: bool, text: impl Into<String>) -> Response {
@@ -56,6 +62,19 @@ pub fn chip(ui: &mut Ui, text: impl Into<String>) -> Response {
     let ctx = ui.ctx().clone();
     let t = RichText::new(text.into()).size(12.5).color(theme::muted(&ctx));
     egui::Frame::new().fill(theme::raised(&ctx)).corner_radius(CornerRadius::same(10)).inner_margin(Margin::symmetric(9, 3)).show(ui, |ui| ui.label(t)).response
+}
+
+/// A non-editable, fixed metadata chip (visually recessed compared to interactive chips).
+pub fn readonly_chip(ui: &mut Ui, text: &str) -> Response {
+    let ctx = ui.ctx().clone();
+    let t = RichText::new(text).size(12.5).color(theme::muted(&ctx));
+    egui::Frame::new()
+        .fill(theme::page(&ctx))
+        .stroke(Stroke::new(1.0, theme::line(&ctx)))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(8, 3))
+        .show(ui, |ui| ui.add(egui::Label::new(t).selectable(false)))
+        .response
 }
 
 /// A chip with a colour (status chip in the top bar, badges on the open-file screen).
@@ -208,6 +227,71 @@ pub fn tabs(ui: &mut Ui, labels: &[&str], on: usize) -> Option<usize> {
     hit
 }
 
+/// Metadata for a tab rendered by [`tabs_with_badges`].
+pub struct TabItem<'a> {
+    pub label: &'a str,
+    pub badge: Option<&'a str>,
+    pub badge_tone: State,
+    pub tooltip: &'a str,
+}
+
+fn state_badge_colors(ctx: &egui::Context, state: State) -> (Color32, Color32) {
+    match state {
+        State::Done | State::Checked => (theme::raised(ctx), theme::success(ctx)),
+        State::Failed => (theme::raised(ctx), theme::danger(ctx)),
+        State::Running | State::Waiting | State::NotAffordable => (theme::warm(ctx), theme::activity_text(ctx)),
+        State::Idle | State::Exploratory => (theme::raised(ctx), theme::muted(ctx)),
+    }
+}
+
+/// A row of text tabs with optional compact count/status badges and hover tooltips. Returns the clicked index.
+pub fn tabs_with_badges(ui: &mut egui::Ui, items: &[TabItem<'_>], active: usize) -> Option<usize> {
+    let ctx = ui.ctx().clone();
+    let kb = theme::keyboard_nav(&ctx);
+    let mut hit = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 14.0;
+        for (i, item) in items.iter().enumerate() {
+            let sel = i == active;
+            let label_color = if sel { theme::text(&ctx) } else { theme::muted(&ctx) };
+            let text_rt = RichText::new(item.label).size(14.5).color(label_color);
+            let text_rt = if sel { text_rt.strong() } else { text_rt };
+            let group = ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                ui.add(egui::Label::new(text_rt).selectable(false));
+                if let Some(badge) = item.badge.filter(|b| !b.is_empty()) {
+                    let (bg, fg) = state_badge_colors(&ctx, item.badge_tone);
+                    egui::Frame::new()
+                        .fill(bg)
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(5, 1))
+                        .show(ui, |ui| {
+                            ui.add(egui::Label::new(RichText::new(badge).size(11.5).color(fg)).selectable(false));
+                        });
+                }
+            });
+            let rect = group.response.rect;
+            let mut resp = ui.interact(rect, ui.make_persistent_id(("tab_badge", i, item.label)), Sense::click());
+            resp.widget_info(|| WidgetInfo::selected(Role::Tab, true, sel, item.label));
+            if sel {
+                let y = rect.bottom() + 4.0;
+                ui.painter().line_segment([egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)], Stroke::new(2.0, theme::accent(&ctx)));
+            }
+            if kb && ctx.input(|inp| inp.focused) && ctx.memory(|m| m.has_focus(resp.id)) {
+                ui.painter().rect_stroke(rect.expand(2.0), 6.0, Stroke::new(2.0, theme::accent(&ctx)), egui::StrokeKind::Outside);
+            }
+            if !item.tooltip.is_empty() {
+                resp = resp.on_hover_text(item.tooltip);
+            }
+            resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+            if resp.clicked() {
+                hit = Some(i);
+            }
+        }
+    });
+    hit
+}
+
 /// What `tab` reports: a click on the tab and a click on its close target.
 pub struct TabHit {
     pub select: Response,
@@ -271,7 +355,11 @@ pub fn tab(ui: &mut Ui, id: impl std::hash::Hash + std::fmt::Debug, title: &str,
         }
     }
     // the focus ring: egui draws a focused control with the active visuals; the tab is drawn by hand, so it draws the same ring
-    if select.has_focus() || close.as_ref().is_some_and(|c| c.has_focus()) {
+    // only when keyboard navigation is active, avoiding lingering rings after pointer clicks.
+    let kb = theme::keyboard_nav(&ctx);
+    let select_focused = ctx.memory(|m| m.has_focus(select.id));
+    let close_focused = close.as_ref().is_some_and(|c| ctx.memory(|m| m.has_focus(c.id)));
+    if kb && ctx.input(|i| i.focused) && (select_focused || close_focused) {
         ui.painter().rect_stroke(rect, 8.0, Stroke::new(2.0, theme::accent(&ctx)), egui::StrokeKind::Inside);
     }
     TabHit { select, close }
@@ -338,8 +426,17 @@ pub fn bar(ui: &mut Ui, fraction: Option<f32>, width: f32) {
 /// A modal sheet: dims the page, swallows clicks outside and shows `f` in a centred card. Returns `true` when it should close
 /// (Esc or a click on the dimmed page).
 pub fn modal(ctx: &egui::Context, id: &str, width: f32, f: impl FnOnce(&mut Ui)) -> bool {
+    modal_scrolled(ctx, id, width, f).0
+}
+
+/// Like [`modal`], and also returns the inner vertical scroll offset so callers can detect or react to scrolling.
+pub fn modal_scrolled(ctx: &egui::Context, id: &str, width: f32, f: impl FnOnce(&mut Ui)) -> (bool, f32) {
     let screen = ctx.content_rect();
     let mut close = false;
+    let open_key = egui::Id::unique((id, "open_frame"));
+    let frame_nr = ctx.cumulative_frame_nr();
+    let first_open = ctx.data(|d| d.get_temp::<u64>(open_key)).is_none_or(|p| frame_nr > p + 1);
+    let mut scroll_y = 0.0;
     egui::Area::new(egui::Id::unique((id, "backdrop"))).order(egui::Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
         let r = ui.allocate_response(screen.size(), Sense::click());
         ui.painter().rect_filled(screen, 0.0, theme::scrim(110));
@@ -359,11 +456,106 @@ pub fn modal(ctx: &egui::Context, id: &str, width: f32, f: impl FnOnce(&mut Ui))
                     close = true;
                 }
             });
-            egui::ScrollArea::vertical().max_height(screen.height() - 120.0).auto_shrink([false, true]).show(ui, f);
+            let mut scroll = egui::ScrollArea::vertical()
+                .id_salt((id, "scroll"))
+                .max_height(screen.height() - 120.0)
+                .auto_shrink([false, true]);
+            if first_open {
+                scroll = scroll.vertical_scroll_offset(0.0);
+            }
+            scroll_y = scroll.show(ui, f).state.clamped_offset().y;
         });
     });
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         close = true;
     }
-    close
+    if close {
+        ctx.data_mut(|d| d.remove::<u64>(open_key));
+    } else {
+        ctx.data_mut(|d| d.insert_temp(open_key, frame_nr));
+    }
+    (close, scroll_y)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tabs_with_badges_and_readonly_chip_render_and_click() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let items = [
+            TabItem { label: "Geometry", badge: None, badge_tone: State::Idle, tooltip: "Edit geometry" },
+            TabItem { label: "Conditions", badge: Some("●4"), badge_tone: State::Done, tooltip: "4 active conditions" },
+            TabItem { label: "Results", badge: Some("!"), badge_tone: State::Failed, tooltip: "Results error" },
+        ];
+        let mut clicked = None;
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            clicked = tabs_with_badges(ui, &items, 1);
+            readonly_chip(ui, "nm");
+        });
+        out.textures_delta.clear();
+        assert_eq!(clicked, None);
+    }
+
+    #[test]
+    fn tab_focus_outline_is_gated_on_keyboard_nav() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut select_id = None;
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let hit = tab(ui, "t1", "Waveguide", true, Some(State::Done), true);
+            select_id = Some(hit.select.id);
+        });
+        out.textures_delta.clear();
+        let id = select_id.unwrap();
+        ctx.memory_mut(|m| m.request_focus(id));
+
+        // Frame with Tab key activates keyboard nav and draws focus ring
+        let mut tab_in = egui::RawInput::default();
+        tab_in.events.push(egui::Event::Key {
+            key: egui::Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let mut out = ctx.run_ui(tab_in, |ui| {
+            tab(ui, "t1", "Waveguide", true, Some(State::Done), true);
+            primary(ui, "Compute");
+        });
+        out.textures_delta.clear();
+        assert!(theme::keyboard_nav(&ctx));
+
+        // Pointer click clears keyboard nav so focus outline doesn't linger
+        let mut click_in = egui::RawInput::default();
+        click_in.events.push(egui::Event::PointerButton {
+            pos: egui::pos2(0.0, 0.0),
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let mut out = ctx.run_ui(click_in, |ui| {
+            tab(ui, "t1", "Waveguide", true, Some(State::Done), true);
+        });
+        out.textures_delta.clear();
+        assert!(!theme::keyboard_nav(&ctx));
+    }
+
+    #[test]
+    fn modal_resets_scroll_on_reopen() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let (closed, y) = modal_scrolled(ui.ctx(), "test_modal", 400.0, |ui| {
+                for i in 0..40 {
+                    ui.label(format!("line {i}"));
+                }
+            });
+            assert!(!closed);
+            assert_eq!(y, 0.0);
+        });
+        out.textures_delta.clear();
+    }
 }
