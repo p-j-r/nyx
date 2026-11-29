@@ -1,14 +1,15 @@
-{% component interactive_figure(src: string, title: string, number: string = "FIG", caption: string = "", meta: string = "", height: string = "640") %}
+{% component interactive_figure(src: string, title: string, number: string = "FIG", caption: string = "", meta: string = "", height: string = "620") %}
+{% set fig_q = number | urlencode %}
 <figure class="specimen-plate interactive-figure">
   <div class="specimen-plate-bar">
     <span class="specimen-plate-id">{{ number }}</span>
     <span class="interactive-figure-meta">{% if meta %}{{ meta }} · {% endif %}Drag to orbit · Double-click to reset</span>
-    <a class="interactive-figure-open" href="{{ get_url(path=src) }}" target="_blank" rel="noopener">Open full view ↗</a>
+    <a class="interactive-figure-open" href="{{ get_url(path=src) }}?fig={{ fig_q }}" target="_blank" rel="noopener">Open full view ↗</a>
   </div>
   <div class="interactive-figure-stage">
     <iframe
       class="interactive-figure-frame"
-      src="{{ get_url(path=src) }}"
+      src="{{ get_url(path=src) }}?embed=1&fig={{ fig_q }}"
       title="{{ title }}"
       loading="lazy"
       style="height: {{ height }}px;"

@@ -7,3 +7,5 @@ sort_by = "date"
 +++
 
 Notes on the numerical formulations, architectural decisions, retained legacy solvers, and empirical trade-offs across `geom`, `femcore`, `nyx-dfs`, `nyx-sms`, `nyx-ems`, `nyx-analysis`, `nyx-storage`, and `nyx-engine`. Each note grounds its claims directly in the repository source, benchmarks, and decision records — including what did not work and what stayed on the shelf.
+
+*Interactive architecture diagrams in Notes 06–09 use [Colorfigures](https://april-zhu.com/colorfigures) by April Zhu (MIT Licence), adapted to match the `nyx` palette — open any diagram's corner link to explore her skill.*

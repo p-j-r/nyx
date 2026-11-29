@@ -7,3 +7,5 @@ sort_by = "weight"
 +++
 
 Every interaction in the `nyx` desktop application executes through the same [118 versioned engine commands](/api/) exposed to headless `*.nys` scripts (`nyx run`), CLI batches (`nyx --batch`), and MCP clients (`nyx-mcp`). These six tutorials pair interactive isometric figures with step-by-step **Desktop GUI** instructions and equivalent **Monty Script (`*.nys`)** code.
+
+*Interactive isometric illustrations use [Colorfigures](https://april-zhu.com/colorfigures) by April Zhu (MIT Licence), adapted to match the `nyx` monograph palette — follow the corner link on any figure to get her skill.*
