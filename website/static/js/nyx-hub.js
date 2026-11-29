@@ -13,6 +13,27 @@
     const btn = document.querySelector("[data-theme-toggle]");
     if (!btn) return;
 
+    const darkMedia = window.matchMedia
+      ? window.matchMedia("(prefers-color-scheme: dark)")
+      : null;
+
+    const systemTheme = () => (darkMedia && darkMedia.matches ? "dark" : "light");
+
+    const getSavedTheme = () => {
+      try {
+        const saved = localStorage.getItem("nyx-theme");
+        return saved === "dark" || saved === "light" ? saved : null;
+      } catch (_) {
+        return null;
+      }
+    };
+
+    const effectiveTheme = () => {
+      const attr = document.documentElement.getAttribute("data-theme");
+      if (attr === "dark" || attr === "light") return attr;
+      return systemTheme();
+    };
+
     const syncBtn = (theme) => {
       const isDark = theme === "dark";
       btn.setAttribute("aria-pressed", String(isDark));
@@ -23,19 +44,55 @@
       btn.title = isDark ? "Switch to light theme" : "Switch to dark theme";
     };
 
-    const current = document.documentElement.getAttribute("data-theme") || "light";
-    syncBtn(current);
+    const applyStored = (saved) => {
+      if (saved === "dark" || saved === "light") {
+        document.documentElement.setAttribute("data-theme", saved);
+      } else {
+        document.documentElement.removeAttribute("data-theme");
+      }
+      syncBtn(effectiveTheme());
+    };
+
+    syncBtn(effectiveTheme());
 
     btn.addEventListener("click", () => {
-      const prev = document.documentElement.getAttribute("data-theme") || "light";
-      const next = prev === "dark" ? "light" : "dark";
-      document.documentElement.setAttribute("data-theme", next);
-      try {
-        localStorage.setItem("nyx-theme", next);
-      } catch (_) {
-        // Ignore storage restrictions
+      const next = effectiveTheme() === "dark" ? "light" : "dark";
+      if (next === systemTheme()) {
+        document.documentElement.removeAttribute("data-theme");
+        try {
+          localStorage.removeItem("nyx-theme");
+        } catch (_) {
+          // Ignore storage restrictions
+        }
+      } else {
+        document.documentElement.setAttribute("data-theme", next);
+        try {
+          localStorage.setItem("nyx-theme", next);
+        } catch (_) {
+          // Ignore storage restrictions
+        }
       }
       syncBtn(next);
+    });
+
+    if (darkMedia) {
+      const onSystemChange = () => {
+        if (!getSavedTheme()) {
+          document.documentElement.removeAttribute("data-theme");
+          syncBtn(systemTheme());
+        }
+      };
+      if (typeof darkMedia.addEventListener === "function") {
+        darkMedia.addEventListener("change", onSystemChange);
+      } else if (typeof darkMedia.addListener === "function") {
+        darkMedia.addListener(onSystemChange);
+      }
+    }
+
+    window.addEventListener("storage", (ev) => {
+      if (ev.key === "nyx-theme" || ev.key === null) {
+        applyStored(getSavedTheme());
+      }
     });
   }
 
@@ -47,9 +104,57 @@
     const menu = document.querySelector("[data-nav-menu]");
     if (!toggle || !menu) return;
 
-    toggle.addEventListener("click", () => {
-      const open = menu.classList.toggle("is-open");
+    const desktopMedia = window.matchMedia
+      ? window.matchMedia("(min-width: 921px)")
+      : null;
+
+    if ("popover" in HTMLElement.prototype && typeof menu.hidePopover === "function") {
+      menu.querySelectorAll(".nav-link").forEach((link) => {
+        link.addEventListener("click", () => {
+          if (menu.matches(":popover-open")) {
+            menu.hidePopover();
+          }
+        });
+      });
+
+      if (desktopMedia) {
+        const closeOnDesktop = (ev) => {
+          if (ev.matches && menu.matches(":popover-open")) {
+            menu.hidePopover();
+          }
+        };
+        if (typeof desktopMedia.addEventListener === "function") {
+          desktopMedia.addEventListener("change", closeOnDesktop);
+        } else if (typeof desktopMedia.addListener === "function") {
+          desktopMedia.addListener(closeOnDesktop);
+        }
+      }
+      return;
+    }
+
+    // Legacy fallback when Popover API is unavailable
+    toggle.setAttribute("aria-expanded", "false");
+    const setOpen = (open) => {
+      menu.classList.toggle("is-open", open);
       toggle.setAttribute("aria-expanded", String(open));
+    };
+
+    toggle.addEventListener("click", () => {
+      setOpen(!menu.classList.contains("is-open"));
+    });
+
+    document.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape" && menu.classList.contains("is-open")) {
+        setOpen(false);
+        toggle.focus();
+      }
+    });
+
+    document.addEventListener("click", (ev) => {
+      if (!menu.classList.contains("is-open")) return;
+      if (!menu.contains(ev.target) && !toggle.contains(ev.target)) {
+        setOpen(false);
+      }
     });
   }
 
@@ -483,10 +588,20 @@
           tab.setAttribute("aria-selected", String(active));
           tab.setAttribute("tabindex", active ? "0" : "-1");
           if (panels[i]) {
-            panels[i].hidden = !active;
+            if (active) {
+              panels[i].removeAttribute("hidden");
+            } else {
+              panels[i].setAttribute("hidden", "until-found");
+            }
           }
         });
       };
+
+      panels.forEach((panel, i) => {
+        panel.addEventListener("beforematch", () => {
+          activate(i);
+        });
+      });
 
       tabs.forEach((tab, i) => {
         tab.addEventListener("click", () => activate(i));
@@ -501,6 +616,15 @@
             const prev = (i - 1 + tabs.length) % tabs.length;
             activate(prev);
             tabs[prev].focus();
+          } else if (ev.key === "Home") {
+            ev.preventDefault();
+            activate(0);
+            tabs[0].focus();
+          } else if (ev.key === "End") {
+            ev.preventDefault();
+            const last = tabs.length - 1;
+            activate(last);
+            tabs[last].focus();
           }
         });
       });

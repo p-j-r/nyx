@@ -239,6 +239,7 @@ nyx-slideshow {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  text-wrap: auto;
 }
 
 .plate-caption-text {
@@ -276,15 +277,12 @@ nyx-slideshow {
 }
 
 .plate-solver-log .solver-log-cmd {
-  height: 2.4rem;
+  min-height: 2.4rem;
   white-space: nowrap;
   overflow-x: auto;
   overflow-y: hidden;
-  scrollbar-width: none;
-}
-
-.plate-solver-log .solver-log-cmd::-webkit-scrollbar {
-  display: none;
+  scrollbar-width: thin;
+  scrollbar-color: #484252 transparent;
 }
 
 .plate-solver-log .solver-log-pre {

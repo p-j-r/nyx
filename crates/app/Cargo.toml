@@ -28,6 +28,8 @@ femcore = { path = "../femcore" }
 default = ["hdf5"]
 # the results of every run in HDF5 files (pure-Rust hdf5-pure + zlib-rs; requires no external HDF5_DIR or DLL)
 hdf5 = ["nyx-engine/hdf5"]
+# opt-in wgpu GPU compute acceleration for linear algebra and time-domain EM studies (ADR 146)
+gpu = ["nyx-engine/gpu"]
 
 [target."cfg(windows)".dependencies]
 muda = { version = "0.21.2", default-features = false }

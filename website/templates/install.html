@@ -29,7 +29,7 @@
     </div>
 
     <p style="color: var(--color-muted); max-width: 74ch;">
-      Pick your platform below to download the installer GUI (<code>nyx-setup</code> / <code>.dmg</code>) or portable <code>.zip</code> archive directly. Every bundle includes all six side-by-side executables (<code>nyx</code>, <code>nyx-worker</code>, <code>nyx-script-worker</code>, <code>nyx-mcp</code>, <code>nyx-connect</code>, and <code>nyx-uninstall</code>) with self-contained HDF5 storage — <strong>no external C HDF5 library, solver runtime, or Python installation required</strong>.
+      Pick your platform below to download the installer GUI (<code>nyx-setup</code> / <code>.dmg</code>) or portable <code>.zip</code> archive directly. Every bundle includes all six side-by-side executables (<code>nyx</code>, <code>nyx-worker</code>, <code>nyx-script-worker</code>, <code>nyx-mcp</code>, <code>nyx-connect</code>, and <code>nyx-uninstall</code>) with built-in pure-Rust <code>wgpu</code>/WGSL GPU compute acceleration (Vulkan / DirectX 12 / Metal) with automatic CPU fallback and self-contained HDF5 storage — <strong>no external CUDA, C HDF5 library, solver runtime, or Python installation required</strong>.
     </p>
 
     <aside class="callout callout--limit" aria-labelledby="signing-notice-heading" style="margin: 1rem 0 1.25rem;">
@@ -84,7 +84,7 @@ nyx --batch examples\15_soi_wire.nyx.json</code></pre>
         </div>
       </div>
 
-      <div class="tab-panel" role="tabpanel" id="panel-linux" aria-labelledby="tab-linux" hidden>
+      <div class="tab-panel" role="tabpanel" id="panel-linux" aria-labelledby="tab-linux" hidden="until-found">
         <div style="display: flex; flex-wrap: wrap; gap: 0.65rem; margin-bottom: 1rem;">
           <a class="btn btn-primary"
              data-release-asset="nyx-setup-.*-x86_64-unknown-linux-gnu$"
@@ -112,7 +112,7 @@ nyx --batch examples/15_soi_wire.nyx.json</code></pre>
         </div>
       </div>
 
-      <div class="tab-panel" role="tabpanel" id="panel-macos" aria-labelledby="tab-macos" hidden>
+      <div class="tab-panel" role="tabpanel" id="panel-macos" aria-labelledby="tab-macos" hidden="until-found">
         <div style="display: flex; flex-wrap: wrap; gap: 0.65rem; margin-bottom: 0.75rem;">
           <a class="btn btn-primary"
              data-release-asset="nyx-.*-aarch64-apple-darwin\.dmg$"
