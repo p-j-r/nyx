@@ -9,14 +9,17 @@ use crate::shell::{Page, Sheet, Sub};
 use crate::state::Tab;
 use eframe::egui;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Act {
     New,
     Open,
     ScriptEditor,
     ExportScript,
+    ExportCsv,
     CloseTab,
     Quit,
+    Undo,
+    Redo,
     Palette,
     Dashboard,
     ShowGeometry,
@@ -26,6 +29,7 @@ pub enum Act {
     ShowSweep,
     ShowResults,
     ShowRuns,
+    PanelWidth(f32),
     Settings,
     ZoomIn,
     ZoomOut,
@@ -35,9 +39,12 @@ pub enum Act {
     CheckConvergence,
     Stop,
     Versions,
+    RevertToLastRun,
     Share,
     Notes,
     OpenFolder,
+    HelpShortcuts,
+    HelpDocs,
     About,
 }
 
@@ -51,34 +58,43 @@ pub struct Item {
 }
 
 /// Menus in order; the items of a menu in the order of this table.
-pub const ACTIONS: [Item; 28] = [
+pub const ACTIONS: [Item; 37] = [
     Item { menu: "File", label: "New workflow", keys: "Ctrl+N", act: Act::New },
     Item { menu: "File", label: "Open a .nyx file", keys: "Ctrl+O", act: Act::Open },
     Item { menu: "File", label: "Script (.nys)...", keys: "Ctrl+Shift+R", act: Act::ScriptEditor },
     Item { menu: "File", label: "Export as .nys script...", keys: "", act: Act::ExportScript },
+    Item { menu: "File", label: "Export CSV...", keys: "", act: Act::ExportCsv },
     Item { menu: "File", label: "Close tab", keys: "Ctrl+W", act: Act::CloseTab },
     Item { menu: "File", label: "Quit", keys: "", act: Act::Quit },
+    Item { menu: "Edit", label: "Undo", keys: "Ctrl+Z", act: Act::Undo },
+    Item { menu: "Edit", label: "Redo", keys: "Ctrl+Y", act: Act::Redo },
     Item { menu: "Edit", label: "Search or run anything", keys: "Ctrl+K", act: Act::Palette },
     Item { menu: "View", label: "Dashboard", keys: "", act: Act::Dashboard },
     Item { menu: "View", label: "Geometry", keys: "Alt+1", act: Act::ShowGeometry },
     Item { menu: "View", label: "Materials", keys: "Alt+2", act: Act::ShowMaterials },
-    Item { menu: "View", label: "Physics and conditions", keys: "Alt+3", act: Act::ShowPhysics },
-    Item { menu: "View", label: "Study and solver", keys: "Alt+4", act: Act::ShowStudy },
-    Item { menu: "View", label: "Sweep", keys: "Alt+5", act: Act::ShowSweep },
-    Item { menu: "View", label: "Results", keys: "Alt+6", act: Act::ShowResults },
-    Item { menu: "View", label: "Runs, plots and compare", keys: "", act: Act::ShowRuns },
-    Item { menu: "View", label: "Settings", keys: "", act: Act::Settings },
+    Item { menu: "View", label: "Conditions", keys: "Alt+3", act: Act::ShowPhysics },
+    Item { menu: "View", label: "Study", keys: "Alt+4", act: Act::ShowStudy },
+    Item { menu: "View", label: "Results", keys: "Alt+5", act: Act::ShowResults },
+    Item { menu: "View", label: "Sweep", keys: "Alt+6", act: Act::ShowSweep },
+    Item { menu: "View", label: "Runs, plots and compare", keys: "Alt+7", act: Act::ShowRuns },
+    Item { menu: "View", label: "Panel width: Compact", keys: "", act: Act::PanelWidth(360.0) },
+    Item { menu: "View", label: "Panel width: Standard", keys: "", act: Act::PanelWidth(440.0) },
+    Item { menu: "View", label: "Panel width: Wide", keys: "", act: Act::PanelWidth(560.0) },
     Item { menu: "View", label: "Zoom in", keys: "Ctrl+=", act: Act::ZoomIn },
     Item { menu: "View", label: "Zoom out", keys: "Ctrl+-", act: Act::ZoomOut },
-    Item { menu: "View", label: "Actual size", keys: "Ctrl+0", act: Act::ZoomReset },
+    Item { menu: "View", label: "Reset zoom", keys: "Ctrl+0", act: Act::ZoomReset },
+    Item { menu: "View", label: "Settings", keys: "", act: Act::Settings },
     Item { menu: "Run", label: "Compute the open experiment", keys: "F5", act: Act::Compute },
     Item { menu: "Run", label: "Build mesh", keys: "", act: Act::BuildMesh },
     Item { menu: "Run", label: "Check mesh convergence", keys: "", act: Act::CheckConvergence },
     Item { menu: "Run", label: "Stop the run", keys: "Esc", act: Act::Stop },
     Item { menu: "Workflow", label: "Versions...", keys: "", act: Act::Versions },
+    Item { menu: "Workflow", label: "Revert to last run", keys: "", act: Act::RevertToLastRun },
     Item { menu: "Workflow", label: "Share / Export .nyx...", keys: "", act: Act::Share },
     Item { menu: "Workflow", label: "Workflow notes", keys: "", act: Act::Notes },
     Item { menu: "Workflow", label: "Open workflow folder", keys: "", act: Act::OpenFolder },
+    Item { menu: "Help", label: "Keyboard shortcuts", keys: "", act: Act::HelpShortcuts },
+    Item { menu: "Help", label: "Documentation", keys: "", act: Act::HelpDocs },
     Item { menu: "Help", label: "About nyx and licences", keys: "", act: Act::About },
 ];
 
@@ -127,14 +143,19 @@ impl App {
         egui::MenuBar::new().ui(ui, |ui| {
             for name in menus() {
                 ui.menu_button(name, |ui| {
-                    ui.set_min_width(240.0);
+                    ui.set_min_width(260.0);
+                    let row_w = ui.available_width().max(260.0);
+                    let mut first = true;
                     for it in ACTIONS.iter().filter(|it| it.menu == name) {
-                        let text = if it.keys.is_empty() {
-                            it.label.to_string()
-                        } else {
-                            format!("{:<34}  {}", it.label, it.keys)
-                        };
-                        if ui.button(text).clicked() {
+                        if !first && separator_before(it.act) {
+                            ui.separator();
+                        }
+                        first = false;
+                        let mut btn = egui::Button::new(it.label).min_size(egui::vec2(row_w, 24.0));
+                        if !it.keys.is_empty() {
+                            btn = btn.shortcut_text(it.keys);
+                        }
+                        if ui.add(btn).clicked() {
                             chosen = Some(it.act);
                             ui.close();
                         }
@@ -164,12 +185,18 @@ impl App {
                 self.shell.sheet = Sheet::None;
                 self.export_script();
             }
+            Act::ExportCsv => {
+                self.shell.sheet = Sheet::None;
+                self.export_csv();
+            }
             Act::CloseTab => {
                 if let Page::Workflow(id) = self.shell.page.clone() {
                     self.close_tab(&id);
                 }
             }
             Act::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Act::Undo => self.undo_edit(),
+            Act::Redo => self.redo_edit(),
             Act::Palette => {
                 self.shell.sheet = Sheet::Palette;
                 self.shell.palette_q.clear();
@@ -178,6 +205,7 @@ impl App {
                 self.shell.sheet = Sheet::None;
                 self.flush();
                 self.shell.page = Page::Dashboard;
+                self.sync_nys_on_page_change(None);
             }
             Act::ShowGeometry => self.show_tab(Tab::Geometry, Sub::Main, false),
             Act::ShowMaterials => self.show_tab(Tab::Materials, Sub::Main, false),
@@ -186,8 +214,20 @@ impl App {
             Act::ShowSweep => self.show_tab(Tab::Study, Sub::Main, true),
             Act::ShowResults => self.show_tab(Tab::Results, Sub::Main, false),
             Act::ShowRuns => self.show_tab(Tab::Results, Sub::Runs, false),
+            Act::PanelWidth(w) => {
+                self.shell.sheet = Sheet::None;
+                self.save_inspector_width(Some(w));
+                let gen_key = egui::Id::unique("wf_inspector_gen");
+                let next_gen = ctx.data(|d| d.get_temp::<u64>(gen_key).unwrap_or(0)) + 1;
+                ctx.data_mut(|d| d.insert_temp(gen_key, next_gen));
+            }
             Act::Settings => {
                 self.shell.sheet = Sheet::None;
+                if self.shell.page != Page::Settings {
+                    let prev = self.shell.page.clone();
+                    self.shell.prev_page = Some(prev.clone());
+                    ctx.data_mut(|d| d.insert_temp(egui::Id::unique("nyx_last_non_settings_page"), prev));
+                }
                 self.shell.page = Page::Settings;
             }
             Act::ZoomIn => self.step_user_zoom(ctx, 1.1),
@@ -222,6 +262,10 @@ impl App {
                     }
                 }
             }
+            Act::RevertToLastRun => {
+                self.shell.sheet = Sheet::None;
+                self.revert_to_last_run();
+            }
             Act::Share => {
                 if self.ensure_active_workflow().is_some() {
                     self.shell.sheet = Sheet::Share;
@@ -245,8 +289,35 @@ impl App {
                     }
                 }
             }
+            Act::HelpShortcuts => {
+                self.shell.notice = Some(
+                    "Shortcuts: Ctrl+K Command palette · F5 Compute · Alt+1..7 Tabs · Ctrl+N New · Ctrl+O Open · Ctrl+W Close · Ctrl+Shift+R Script · Ctrl+=/−/0 Zoom"
+                        .into(),
+                );
+            }
+            Act::HelpDocs => {
+                self.shell.notice = Some("Run `nyx api list` in a terminal for the engine reference, or open Help > About nyx.".into());
+            }
             Act::About => self.shell.sheet = Sheet::About,
         }
+    }
+}
+
+fn separator_before(act: Act) -> bool {
+    match act {
+        Act::ScriptEditor
+        | Act::CloseTab
+        | Act::Palette
+        | Act::ShowGeometry
+        | Act::ZoomIn
+        | Act::Settings
+        | Act::BuildMesh
+        | Act::Stop
+        | Act::Share
+        | Act::Notes
+        | Act::About => true,
+        Act::PanelWidth(w) => (w - 360.0).abs() < 1.0,
+        _ => false,
     }
 }
 
@@ -363,5 +434,34 @@ mod tests {
         a.do_act(&ctx, Act::ScriptEditor);
         assert!(a.nys.open);
         assert!(!a.nys.code.trim().is_empty());
+    }
+
+    #[test]
+    fn menu_labels_shortcuts_and_bar_ui_are_aligned() {
+        let find = |act: Act| ACTIONS.iter().find(|i| i.act == act).expect("action in table");
+        assert_eq!(find(Act::ShowPhysics).label, "Conditions");
+        assert_eq!(find(Act::ShowPhysics).keys, "Alt+3");
+        assert_eq!(find(Act::ShowStudy).label, "Study");
+        assert_eq!(find(Act::ShowStudy).keys, "Alt+4");
+        assert_eq!(find(Act::ShowResults).label, "Results");
+        assert_eq!(find(Act::ShowResults).keys, "Alt+5");
+        assert_eq!(find(Act::ShowSweep).label, "Sweep");
+        assert_eq!(find(Act::ShowSweep).keys, "Alt+6");
+        assert_eq!(find(Act::ShowRuns).label, "Runs, plots and compare");
+        assert_eq!(find(Act::ShowRuns).keys, "Alt+7");
+        assert_eq!(find(Act::ZoomReset).label, "Reset zoom");
+        assert_eq!(find(Act::Undo).keys, "Ctrl+Z");
+        assert_eq!(find(Act::Redo).keys, "Ctrl+Y");
+        assert_eq!(find(Act::ExportCsv).menu, "File");
+        assert_eq!(find(Act::RevertToLastRun).menu, "Workflow");
+        assert_eq!(find(Act::HelpShortcuts).menu, "Help");
+        assert_eq!(find(Act::HelpDocs).menu, "Help");
+
+        let ctx = egui::Context::default();
+        let mut a = App::with_context(ctx.clone());
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            egui::Panel::top("menu_test").show(ui, |ui| a.bar_ui(ui));
+        });
+        out.textures_delta.clear();
     }
 }
