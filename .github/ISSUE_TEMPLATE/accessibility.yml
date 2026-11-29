@@ -1,0 +1,60 @@
+name: Accessibility report
+description: Report an accessibility barrier in nyx (website, desktop window, CLI, figures, or documentation)
+title: "[a11y]: "
+labels: ["accessibility"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for holding `nyx` accountable on accessibility. See [`ACCESSIBILITY.md`](https://github.com/p-j-r/nyx/blob/main/ACCESSIBILITY.md) for what is currently implemented, known limitations, and best-effort triage expectations.
+
+        If you prefer not to share assistive-technology details or personal context in a public issue, you can email **Paul Joseph Robin** privately at [pauljr1363@outlook.com](mailto:pauljr1363@outlook.com).
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Where did you encounter the barrier?
+      options:
+        - Website (nyxart.org)
+        - Desktop application (nyx GUI)
+        - CLI, scripts (.nys), or MCP server
+        - Exported figures, plots, or colormaps
+        - Documentation / Engineering Notes
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: barrier_type
+    attributes:
+      label: Kind of barrier (select any that apply)
+      options:
+        - label: Keyboard navigation or focus visibility
+        - label: Colour contrast or colour-vision deficiency (CVD)
+        - label: Screen reader or assistive technology compatibility
+        - label: Zoom, DPI/text scaling, or mobile reflow
+        - label: Motion or animation
+        - label: Mathematical equations, data tables, or figures
+        - label: Other
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened, and what blocked you?
+      description: Describe the barrier and what behaviour would have unblocked you.
+      placeholder: "Example: When tabbing through /notes/... in Firefox, focus jumps unexpectedly before..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps, URL, or command to reproduce
+      description: Page URL, CLI command, UI panel, or colormap setting involved.
+      placeholder: "URL / steps..."
+
+  - type: input
+    id: environment
+    attributes:
+      label: Environment & assistive technology (optional)
+      description: OS, browser or `nyx` version, zoom/theme setting, and any screen reader or assistive tool (only share what you are comfortable sharing publicly).
+      placeholder: "e.g., Windows 11, Firefox 132, NVDA 2024.4, Dark theme, 150% zoom"

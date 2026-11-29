@@ -95,6 +95,8 @@
   display: flex;
   flex-direction: column;
   gap: 0.75rem;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .card--shadow,
@@ -147,7 +149,7 @@
   font-weight: 500;
   border-radius: var(--radius-hairline);
   border: 1px solid var(--color-separator);
-  background: var(--color-raised);
+  background: transparent;
   color: var(--color-text);
   white-space: nowrap;
 }
@@ -214,6 +216,8 @@
 .specimen-plate-id {
   color: var(--color-plate-text);
   font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .specimen-plate-media {
@@ -308,9 +312,11 @@
   padding: 0;
   color: inherit;
   white-space: nowrap;
+  overflow-wrap: normal;
 }
 
-.solver-log-pre {
+.solver-log-pre,
+.solver-log-code pre {
   margin: 0;
   border: 0;
   border-radius: 0;
@@ -329,6 +335,8 @@
   border: 1px solid var(--color-separator);
   border-left: 3px solid var(--color-accent);
   border-radius: var(--radius-card);
+  min-width: 0;
+  max-width: 100%;
 }
 
 .callout--theorem {
@@ -484,6 +492,8 @@
   border-radius: var(--radius-card);
   box-shadow: var(--shadow-offset);
   margin-bottom: 2rem;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .scorecard-grid {
@@ -603,4 +613,128 @@
   color: var(--color-muted);
   font-family: var(--font-mono);
   font-size: 0.85rem;
+}
+
+// Interactive Colorfigures Embeds
+.interactive-figure-stage {
+  background: #efede6;
+  width: 100%;
+  overflow: hidden;
+}
+
+.interactive-figure-frame {
+  display: block;
+  width: 100%;
+  border: 0;
+  background: #efede6;
+}
+
+.interactive-figure-meta {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: center;
+}
+
+.interactive-figure-open,
+.prose .interactive-figure-open,
+.interactive-figure-open:visited {
+  display: inline-flex;
+  align-items: center;
+  min-height: 24px;
+  padding: 0.12rem 0.5rem;
+  color: var(--color-plate-text);
+  background: #24272D;
+  border: 1px solid #484252;
+  border-radius: var(--radius-hairline);
+  text-decoration: none;
+  white-space: nowrap;
+  font-size: 0.72rem;
+}
+
+.interactive-figure-open:hover,
+.prose .interactive-figure-open:hover {
+  color: #FFFFFF;
+  background: #2E323A;
+  border-color: #7D738C;
+}
+
+@media (max-width: 640px) {
+  .interactive-figure .specimen-plate-bar {
+    flex-wrap: wrap;
+    row-gap: 0.35rem;
+  }
+
+  .interactive-figure-meta {
+    order: 3;
+    flex-basis: 100%;
+    text-align: left;
+  }
+
+  .interactive-figure-frame {
+    height: 540px !important;
+  }
+}
+
+// Tutorial Desktop GUI / Monty Script Paired Tabs
+.tutorial-pair {
+  margin: 1.35rem 0 1.75rem;
+}
+
+.tutorial-pair-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem 0.75rem;
+  background: var(--color-raised);
+  border-bottom: 1px solid var(--color-separator);
+  padding-left: 1rem;
+}
+
+.tutorial-pair-title {
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--color-text);
+  padding: 0.45rem 0;
+}
+
+.tutorial-pair .tablist {
+  border-bottom: 0;
+}
+
+.tutorial-pair .tab-btn {
+  border-right: 0;
+  border-left: 1px solid var(--color-separator);
+  min-height: 36px;
+}
+
+.tutorial-pair .tab-panel > :last-child {
+  margin-bottom: 0;
+}
+
+@media (max-width: 640px) {
+  .tutorial-pair-head {
+    padding-left: 0;
+  }
+
+  .tutorial-pair-title {
+    padding: 0.6rem 0.85rem 0.25rem;
+    flex-basis: 100%;
+  }
+
+  .tutorial-pair .tablist {
+    width: 100%;
+    border-top: 1px solid var(--color-separator);
+  }
+
+  .tutorial-pair .tab-btn {
+    border-left: 0;
+    border-right: 1px solid var(--color-separator);
+  }
 }

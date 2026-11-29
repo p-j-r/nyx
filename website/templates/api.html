@@ -55,11 +55,11 @@
         <div class="search-wrap">
           <label class="sr-only" for="api-search">Search commands</label>
           <input id="api-search" class="search-input" type="search" data-filter-search placeholder="Search {{ config.extra.command_count | default(value=118) }} commands (press /)..." autocomplete="off">
-          <span class="filter-count tabular" data-filter-count>{{ cmds | length }} / {{ cmds | length }}</span>
+          <span class="filter-count tabular" data-filter-count aria-live="polite" aria-atomic="true">{{ cmds | length }} / {{ cmds | length }}</span>
         </div>
       </div>
 
-      <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem; border-top: 1px solid var(--color-separator); padding-top: 0.65rem;">
+      <div role="group" aria-label="Filter commands by access level" style="display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem; border-top: 1px solid var(--color-separator); padding-top: 0.65rem;">
         <span style="font-family: var(--font-mono); font-size: 0.72rem; color: var(--color-muted); margin-right: 0.35rem;">ACCESS:</span>
         <button type="button" class="filter-pill" data-filter-btn data-filter-group="access" data-filter-value="all" aria-pressed="true">All</button>
         <button type="button" class="filter-pill" data-filter-btn data-filter-group="access" data-filter-value="read" aria-pressed="false">read</button>
@@ -70,14 +70,14 @@
 
     {% if cmds | length > 0 %}
       <div class="table-wrap">
-        <table class="data-table">
+        <table class="data-table" aria-label="Engine command catalogue">
           <thead>
             <tr>
-              <th>Command</th>
-              <th>Access</th>
-              <th>Category</th>
-              <th>Summary &amp; Schema</th>
-              <th>Inspect</th>
+              <th scope="col">Command</th>
+              <th scope="col">Access</th>
+              <th scope="col">Category</th>
+              <th scope="col">Summary &amp; Schema</th>
+              <th scope="col">Inspect</th>
             </tr>
           </thead>
           <tbody>

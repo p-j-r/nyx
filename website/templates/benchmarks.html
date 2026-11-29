@@ -19,28 +19,28 @@
   <section style="margin-bottom: 2rem;" aria-labelledby="vv-primer-heading">
     <div class="section-head">
       <div>
-        <div class="kicker"><span class="kicker-rule" aria-hidden="true"></span><span>PLAIN-ENGLISH GUIDE</span></div>
-        <h2 id="vv-primer-heading">New to V&amp;V? What Verification &amp; Validation Mean</h2>
+        <div class="kicker"><span class="kicker-rule" aria-hidden="true"></span><span>METHODOLOGY · VERIFICATION &amp; VALIDATION</span></div>
+        <h2 id="vv-primer-heading">How verification, validation, and uncertainty fit together</h2>
       </div>
     </div>
 
     <div class="grid-3">
       <article class="card">
-        <div class="card-kicker"><span>01 · VERIFICATION</span><span>THE MATH CHECK</span></div>
-        <h3 class="card-title">"Are we solving the equations right?"</h3>
-        <p class="card-desc">Verification tests the software against problems with known exact answers and checks whether refining the simulation mesh makes the answer converge smoothly. That mesh uncertainty is quantified explicitly as $u_{\text{num}}$ instead of guessing.</p>
+        <div class="card-kicker"><span>01 · VERIFICATION</span><span>EQUATIONS &amp; MESH</span></div>
+        <h3 class="card-title">Checking the discretisation against exact math</h3>
+        <p class="card-desc">Verification tests each solver against problems with closed-form solutions and measures how fast answers converge as a mesh is refined, tracking the numerical discretisation error $u_{\text{num}}$ explicitly.</p>
       </article>
 
       <article class="card">
-        <div class="card-kicker"><span>02 · VALIDATION</span><span>THE REALITY CHECK</span></div>
-        <h3 class="card-title">"Are we solving the right equations?"</h3>
-        <p class="card-desc">Validation compares simulation outputs ($S$) against real physical hardware measurements or established reference solvers ($D$, such as Ansys Q3D/HFSS, Palace, or NAFEMS) while accounting for real-world fabrication and material uncertainty.</p>
+        <div class="card-kicker"><span>02 · VALIDATION</span><span>MEASUREMENTS &amp; CROSS-CODE</span></div>
+        <h3 class="card-title">Comparing predictions against real hardware</h3>
+        <p class="card-desc">Validation checks simulated outputs ($S$) against physical lab measurements or independent reference solvers ($D$, such as Ansys Q3D/HFSS, Palace, or NAFEMS) alongside fabrication and measurement uncertainty.</p>
       </article>
 
       <article class="card">
-        <div class="card-kicker"><span>03 · ASME V&amp;V 20</span><span>THE PASS/FAIL RULE</span></div>
-        <h3 class="card-title">Why both tolerance and error bars must pass</h3>
-        <p class="card-desc">In many benchmarks, a noisy model can look "within uncertainty" simply because its error bars are huge. ASME V&amp;V 20 forbids that: the error $|S - D|$ must stay within <em>both</em> the hard accuracy ceiling and the combined uncertainty band simultaneously.</p>
+        <div class="card-kicker"><span>03 · ASME V&amp;V 20</span><span>COMBINED CRITERION</span></div>
+        <h3 class="card-title">Bounding both discrepancy and uncertainty</h3>
+        <p class="card-desc">Following ASME V&amp;V 20, passing requires the comparison error $|S - D|$ to stay simultaneously within the domain tolerance ceiling and within the expanded combined uncertainty band ($k\,u_{\text{val}}$).</p>
       </article>
     </div>
   </section>
@@ -50,16 +50,16 @@
       <span>ASME V&amp;V 20 QUANTITATIVE VALIDATION GATE</span>
       <span class="status-badge status-badge--pass">✓ EXPLICIT AND RULE</span>
     </div>
-    <h2 id="vv20-rule-heading" style="margin-bottom: 0.5rem;">Never report a simulation number without a quantified numerical error estimate</h2>
+    <h2 id="vv20-rule-heading" style="margin-bottom: 0.5rem;">Every benchmark pairs its result with an explicit error budget</h2>
     <p style="margin-bottom: 0.65rem; max-width: 78ch;">
-      Every benchmark is governed by the validation comparison error $E = S - D$ against validation uncertainty $u_{\text{val}} = \sqrt{u_{\text{num}}^2 + u_{\text{input}}^2 + u_D^2}$. A result passes <strong>only</strong> when both conditions hold simultaneously (<code>passed: rows_passed &amp;&amp; top_passed</code> in <code>nyx-engine::validated</code>):
+      In <code>nyx-engine::validated</code>, each suite compares the simulation result $E = S - D$ against the combined validation uncertainty $u_{\text{val}} = \sqrt{u_{\text{num}}^2 + u_{\text{input}}^2 + u_D^2}$. A suite passes only when both conditions hold together (<code>passed: rows_passed &amp;&amp; top_passed</code>):
     </p>
     <div class="grid-2" style="gap: 0.85rem;">
       <div class="chip" style="white-space: normal; padding: 0.55rem 0.75rem; justify-content: flex-start;">
         <strong>1.</strong>&nbsp;<span>$|E| \le k\,u_{\text{val}}$ ($k = 2$ for ~95% coverage) across every tracked scalar &amp; eigenvalue</span>
       </div>
       <div class="chip" style="white-space: normal; padding: 0.55rem 0.75rem; justify-content: flex-start;">
-        <strong>AND 2.</strong>&nbsp;<span>$u_{\text{num}}$ (3-grid Roache GCI or Prager–Synge equilibrated flux bound) is explicitly computed, bounded, and reported alongside $E$</span>
+        <strong>AND 2.</strong>&nbsp;<span>$u_{\text{num}}$ (3-grid Roache GCI or Prager–Synge equilibrated flux bound) stays bounded inside the tolerance ceiling</span>
       </div>
     </div>
   </section>
@@ -67,7 +67,7 @@
   <section style="margin-bottom: 2.25rem;" aria-label="SQuADDS benchmark parity scorecard">
     <div class="section-head">
       <div>
-        <div class="kicker"><span class="kicker-rule" aria-hidden="true"></span><span>UNMODIFIED HEAD · 418-RUN SQUADDS PROTOCOL</span></div>
+        <div class="kicker"><span class="kicker-rule" aria-hidden="true"></span><span>BASELINE 418-RUN SQUADDS EVALUATION</span></div>
         <h2>Verified Parity Scorecard</h2>
       </div>
       <span class="chip">Seed SHA256("nyx-squadds-v2")</span>
@@ -118,11 +118,11 @@
     </div>
     <div class="callout-body">
       <ul>
-        <li><strong>Opt-In GPU Kernels Use <code>wgpu</code> / WGSL Shaders Today (ADR 146):</strong> While the default workspace solvers run in pure Rust on CPU with zero GPU dependencies, the optional <code>--features gpu</code> compute kernels (<code>femcore::linalg::gpu</code>, <code>fdtd::gpu</code>, <code>dgtd_gpu</code>) are currently written in <strong>WGSL shaders executed through <code>wgpu</code></strong> (Vulkan / DX12 / Metal) — not yet Rust on the GPU. Long-term, the backend-agnostic <code>Vector</code> / <code>DeviceLinearOperator</code> traits are designed to transition to Rust-native GPU toolchains (such as <code>CubeCL</code> or <code>rust-gpu</code>) once portable <code>f64</code> support matures.</li>
-        <li><strong>S1.4 / Ref.0 Narrow-Gap Volumetric Locking:</strong> Ruppert 2D refinement near dense 200–300 nm fillet chords in <code>sheet3d</code> exhausts <code>max_steiner_multiplier</code> (<code>365.6%</code> error on S1.4 volumetric FEM); 3-layer <code>planar_bem</code> bypasses this at <code>4.04%</code> self-capacitance median error in <code>1.03 s</code>.</li>
-        <li><strong><code>ems::cavity</code> Port-Exclusion Box on P1 Narrow Gaps:</strong> Guarding <code>rank1</code> lumped port/JJ sheets prevents Krylov–Schur stalls (163/163 EM ok) but caps local port capacitance accuracy (<code>kappa</code> HT median <code>435.8%</code>).</li>
-        <li><strong>3D <code>ems</code> Parallel <code>faer</code> Direct Factorisation Drift:</strong> While <code>dfs</code> AMG is bitwise identical (<code>0.000e0</code>), 3D <code>ems</code> parallel sparse LU/LDL<sup>T</sup> exhibits <code>3.59e-10</code> to <code>1.15e-7</code> relative drift between <code>NYX_THREADS=1</code> and <code>8</code>.</li>
-        <li><strong><code>WM1 W2</code> BCS Reactance &amp; <code>MUNINN</code> P1 TLS Concentration:</strong> Coarse ~135 µm P1 CPW edges with lossless BCS <code>ibc_tris</code> shift <code>f_r</code> by <code>-9.6%</code>; P1 Nédélec without edge singularity grading under-concentrates <code>p_interface</code> while preserving exact experimental T<sub>1</sub> ordering (<code>Ancilla 12.82 ms &gt; Qubit 11.22 ms &gt; Env 8.19 ms</code>).</li>
+        <li><strong>Opt-In GPU Kernels Use <code>wgpu</code> / WGSL Shaders Today (ADR 146):</strong> While the default workspace solvers run in pure Rust on CPU with zero GPU dependencies, the optional <code>--features gpu</code> compute kernels (<code>femcore::linalg::gpu</code>, <code>fdtd::gpu</code>, <code>dgtd_gpu</code>) are currently written in <strong>WGSL shaders executed through <code>wgpu</code></strong> (Vulkan / DX12 / Metal) — not yet Rust on the GPU. Long-term, the backend-agnostic <code>Vector</code> / <code>DeviceLinearOperator</code> traits are designed to transition to Rust-native GPU toolchains (such as <code>CubeCL</code> or <code>rust-gpu</code>) once portable f64 support matures.</li>
+        <li><strong>S1.4 / Ref.0 Narrow-Gap Volumetric Locking:</strong> Ruppert 2D refinement near dense 200–300 nm fillet chords in <code>sheet3d</code> exhausts <code>max_steiner_multiplier</code> (365.6% error on S1.4 volumetric FEM); 3-layer <code>planar_bem</code> bypasses this at 4.04% self-capacitance median error in 1.03 s.</li>
+        <li><strong><code>ems::cavity</code> Port-Exclusion Box on P1 Narrow Gaps:</strong> Guarding <code>rank1</code> lumped port/JJ sheets prevents Krylov–Schur stalls (163/163 EM ok) but caps local port capacitance accuracy (kappa HT median 435.8%).</li>
+        <li><strong>3D <code>ems</code> Parallel <code>faer</code> Direct Factorisation Drift:</strong> While <code>dfs</code> AMG is bitwise identical (0.000e0), 3D <code>ems</code> parallel sparse LU/LDL<sup>T</sup> exhibits 3.59e-10 to 1.15e-7 relative drift between <code>NYX_THREADS=1</code> and 8.</li>
+        <li><strong><code>WM1 W2</code> BCS Reactance &amp; <code>MUNINN</code> P1 TLS Concentration:</strong> Coarse ~135 µm P1 CPW edges with lossless BCS <code>ibc_tris</code> shift f_r by −9.6%; P1 Nédélec without edge singularity grading under-concentrates <code>p_interface</code> while preserving exact experimental T<sub>1</sub> ordering (Ancilla 12.82 ms &gt; Qubit 11.22 ms &gt; Env 8.19 ms).</li>
       </ul>
     </div>
   </aside>
@@ -168,21 +168,21 @@
         <div class="search-wrap">
           <label class="sr-only" for="bench-search">Search validation targets</label>
           <input id="bench-search" class="search-input" type="search" data-filter-search placeholder="Filter target ID, quantity, reference..." autocomplete="off">
-          <span class="filter-count tabular" data-filter-count>{{ targets | length }} / {{ targets | length }}</span>
+          <span class="filter-count tabular" data-filter-count aria-live="polite" aria-atomic="true">{{ targets | length }} / {{ targets | length }}</span>
         </div>
       </div>
 
       {% if targets | length > 0 %}
         <div class="table-wrap">
-          <table class="data-table">
+          <table class="data-table" aria-label="Validation benchmark targets">
             <thead>
               <tr>
-                <th>Target ID</th>
-                <th>Suite</th>
-                <th>Quantity</th>
-                <th>Reference</th>
-                <th>Tol / u<sub>val</sub></th>
-                <th>Description</th>
+                <th scope="col">Target ID</th>
+                <th scope="col">Suite</th>
+                <th scope="col">Quantity</th>
+                <th scope="col">Reference</th>
+                <th scope="col">Tol / u<sub>val</sub></th>
+                <th scope="col">Description</th>
               </tr>
             </thead>
             <tbody>

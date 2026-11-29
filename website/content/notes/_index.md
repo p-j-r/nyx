@@ -1,9 +1,9 @@
 +++
 title = "Engineering Notes"
-description = "Deep-dive technical monographs on nyx solver mathematics, finite-element discretisations, verification methodology, and honest failure disclosures."
+description = "Technical articles on nyx solver mathematics, finite-element discretisations, architecture decisions, retained solvers, and honest engineering limits."
 template = "notes/list.html"
 page_template = "notes/page.html"
 sort_by = "date"
 +++
 
-Technical monographs documenting the numerical formulations, algebraic invariants, and verification benchmarks implemented across `femcore`, `nyx-dfs`, `nyx-sms`, `nyx-ems`, and `nyx-analysis`. Each note grounds its equations directly in the repository source and pairs them with verbatim solver logs and rendered plates.
+Notes on the numerical formulations, architectural decisions, retained legacy solvers, and empirical trade-offs across `geom`, `femcore`, `nyx-dfs`, `nyx-sms`, `nyx-ems`, `nyx-analysis`, `nyx-storage`, and `nyx-engine`. Each note grounds its claims directly in the repository source, benchmarks, and decision records — including what did not work and what stayed on the shelf.

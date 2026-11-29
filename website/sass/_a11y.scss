@@ -1,0 +1,54 @@
+// Accessibility preferences: high-contrast & Windows Forced Colors
+
+@media (prefers-contrast: more) {
+  :root,
+  :root:not([data-theme="light"]),
+  [data-theme="light"],
+  [data-theme="dark"] {
+    --color-control-edge: var(--color-control-edge-high);
+    --color-separator: var(--color-control-edge-high);
+  }
+
+  :focus-visible {
+    outline: 3px solid var(--color-accent);
+    outline-offset: 2px;
+  }
+
+  a {
+    text-decoration-thickness: 2px;
+  }
+}
+
+@media (forced-colors: active) {
+  :focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
+
+  .btn,
+  .btn-primary,
+  .btn-copy,
+  .btn-copy--surface,
+  .filter-pill,
+  .tab-btn,
+  .theme-toggle,
+  .nav-toggle,
+  .plate-ctrl-btn,
+  .card,
+  .specimen-card,
+  .callout,
+  .vv-banner,
+  .platform-tabs,
+  .table-wrap {
+    border: 1px solid CanvasText;
+  }
+
+  .btn-primary,
+  .filter-pill[aria-pressed="true"],
+  .tab-btn[aria-selected="true"],
+  .nav-link.is-active,
+  .plate-ctrl-btn[aria-pressed="true"] {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+}

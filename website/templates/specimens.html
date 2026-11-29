@@ -47,7 +47,7 @@
       <div class="search-wrap">
         <label class="sr-only" for="specimen-search">Search specimens</label>
         <input id="specimen-search" class="search-input" type="search" data-filter-search placeholder="Filter specimens (press /)..." autocomplete="off">
-        <span class="filter-count tabular" data-filter-count>{{ items | length }} / {{ items | length }}</span>
+        <span class="filter-count tabular" data-filter-count aria-live="polite" aria-atomic="true">{{ items | length }} / {{ items | length }}</span>
       </div>
     </div>
 

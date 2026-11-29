@@ -1,0 +1,30 @@
+{% component gui_code(id: string, title: string = "Desktop GUI & Equivalent Script", cli: string = "") %}
+{% set parts = body | split(pat="---CODE---") %}
+{% set gui_md = parts[0] | default(value="") | trim %}
+{% set code_raw = parts[1] | default(value="") | trim %}
+{% set fenced = "```python
+" ~ code_raw ~ "
+```" %}
+<div class="platform-tabs tutorial-pair" data-tabs>
+<div class="tutorial-pair-head">
+<span class="tutorial-pair-title">{{ title }}</span>
+<div class="tablist" role="tablist" aria-label="{{ title }}">
+<button type="button" class="tab-btn" role="tab" id="tab-{{ id }}-gui" aria-controls="panel-{{ id }}-gui" aria-selected="true" tabindex="0">Desktop GUI</button>
+<button type="button" class="tab-btn" role="tab" id="tab-{{ id }}-code" aria-controls="panel-{{ id }}-code" aria-selected="false" tabindex="-1">Monty Script (*.nys)</button>
+</div>
+</div>
+<div class="tab-panel" role="tabpanel" id="panel-{{ id }}-gui" aria-labelledby="tab-{{ id }}-gui">
+{{ gui_md | markdown | safe }}
+</div>
+<div class="tab-panel" role="tabpanel" id="panel-{{ id }}-code" aria-labelledby="tab-{{ id }}-code" hidden>
+<div class="solver-log" style="margin: 0;">
+<div class="solver-log-head">
+<span class="solver-log-title">EQUIVALENT SCRIPT (*.NYS)</span>
+<button type="button" class="btn-copy" data-copy-btn data-copy-target="#code-{{ id }}">Copy</button>
+</div>
+{% if cli %}<div class="solver-log-cmd"><code>$ {{ cli }}</code></div>{% endif %}
+<div id="code-{{ id }}" class="solver-log-code">{{ fenced | markdown | safe }}</div>
+</div>
+</div>
+</div>
+{% endcomponent gui_code %}

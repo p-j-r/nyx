@@ -1,33 +1,33 @@
 +++
-title = "Elastic Perfectly Matched Layers, Axisymmetric Regularity & MEMS Anchor Loss"
+title = "Measuring MEMS Anchor Loss With Complex Coordinate Stretching"
 date = 2026-11-25
-description = "Curvilinear complex coordinate stretching across Cartesian, cylindrical, and spherical topologies, Christoffel backward-wave checks, and Bindel–Govindjee MEMS anchor loss."
+description = "How curvilinear Perfectly Matched Layers turn radiation into the substrate into a direct quality-factor readout, why anisotropic backward waves can destabilise an absorber, and how axisymmetric regularity tames r = 0."
 
 [extra]
 note_number = "04"
 crates = "femcore::pml · nyx-sms::pml · nyx-sms::axisym"
-reading_time = "8 min"
+reading_time = "7 min"
 +++
 
-A mechanical resonator anchored to a semi-infinite wafer loses energy by radiating elastic waves through its support post into the bulk substrate. Truncating the substrate with a rigid clamp reflects those outgoing waves back into the resonator, destroying the quality factor $Q$; truncating with a simple viscous dashpot (`lrb`) absorbs waves cleanly only near normal incidence and turns the eigenproblem quadratic in $\omega$.
+Clamp the base of a finite MEMS wafer block rigidly and every mechanical mode looks artificially lossless: elastic waves travelling down the support stem simply bounce off the outer mesh wall and echo back into the resonator. Swap the clamp for a viscous dashpot (`lrb`) and waves hitting at oblique angles still reflect, while the frequency dependence turns the eigenproblem quadratic.
 
-In `crates/femcore/src/pml.rs` and `crates/nyx-sms/src/pml.rs`, `nyx` surrounds the finite substrate with a **curvilinear complex-coordinate-stretched Perfectly Matched Layer (PML)** across Cartesian, cylindrical, and spherical topologies, yielding a complex linear generalised eigenproblem $K(\tilde{\mathbf{x}})\mathbf{u} = \omega^2 M(\tilde{\mathbf{x}})\mathbf{u}$ whose complex frequencies $f = f\_{\mathrm{re}} + i f\_{\mathrm{im}}$ directly measure radiation damping via $Q = \mathrm{Re}(f) / (2|\mathrm{Im}(f)|)$.
+Surround the substrate instead with a curvilinear Perfectly Matched Layer (`femcore::pml` and `nyx-sms::pml`) and the system stays a linear generalised eigenproblem $K(\tilde{\mathbf{x}})\mathbf{u} = \omega^2 M(\tilde{\mathbf{x}})\mathbf{u}$. Outgoing waves decay smoothly inside the absorbing collar, leaving complex eigenfrequencies $f = f\_{\mathrm{re}} + i f\_{\mathrm{im}}$ that report anchor radiation damping directly as $Q = \mathrm{Re}(f) / (2|\mathrm{Im}(f)|)$.
 
-## Complex Coordinate Stretching & Transformation Pullback
+## Pulling Back Strains Without Complex Conjugation
 
-Under `nyx`'s $e^{+i\omega t}$ engineering time convention, outgoing waves decay inside the absorbing layer when real spatial coordinates are continued into the fourth quadrant with a complex stretch function along each active normal direction:
+Under `nyx`'s $e^{+i\omega t}$ time convention, outgoing waves decay whenever real spatial coordinates continue into the fourth complex quadrant along each active absorbing normal:
 
 $$
 s(t) = \kappa(t) - i \psi(t), \qquad \kappa(t) \ge 1, \quad \psi(t) \ge 0, \quad t \in [0, 1]
 $$
 
-where $t = 0$ marks the physical interface and $t = 1$ the clamped outer PML wall (`OUTER_T_TOL = 1e-5`). At every quadrature point, `femcore::pml::pml_jacobian` forms the $3 \times 3$ metric Jacobian $J\_s = \partial \tilde{\mathbf{x}} / \partial \mathbf{x}$, its analytical inverse $J\_s^{-1}$, and its complex determinant $\det J\_s$. Because variational energy integration uses the **non-conjugated complex-symmetric bilinear form**, strain gradients pull back via $J\_s^{-T}$ and volume elements scale by $\det J\_s$ without complex conjugation.{% <sidenote id="sn-pml-order" label="1"> %}Polynomial grading (`order = 2.0`, `kappa_max = 2.0`) avoids reflection at the physical-to-PML interface where $s(0) = 1$, while real evanescent stretching $\kappa(t) > 1$ accelerates decay of non-propagating near-field tails.{% </sidenote> %}
+At each quadrature point, `pml_jacobian` evaluates the metric Jacobian $J\_s = \partial \tilde{\mathbf{x}} / \partial \mathbf{x}$, its analytical inverse, and $\det J\_s$. One mathematical detail makes or breaks convergence: variational assembly must use the **non-conjugated complex-symmetric bilinear form**, pulling strains back via $J\_s^{-T}$ and scaling element volumes by $\det J\_s$ rather than conjugating shape derivatives.{% <sidenote id="sn-pml-order" label="1"> %}A quadratic grading ramp (`order = 2.0`) keeps $s(0) = 1$ at the substrate interface so mesh transitions stay reflectionless, while real stretching $\kappa > 1$ damps evanescent near-field tails faster inside compact boxes.{% </sidenote> %}
 
-## Cantilever Anchor Loss (`11_anchor_loss`)
+## Watching Substrate Modes Separate From Beam Modes
 
-In `examples/11_anchor_loss.nyx.json`, a `20 mm × 300 mm` elastic beam ($E = 200\,\text{GPa}$, $\nu = 0.3$, $\rho = 7850\,\text{kg/m}^3$, plane strain, P2) rests on a `600 mm × 350 mm` substrate flanked on `-x`, `+x`, and `-z` by 5-layer Cartesian PML wings (`thickness = 0.2 m`, `strength = 3.0`). Solving `4,832` DOFs takes `0.086 s` (`9` restarts, max algebraic residual `6.255e-12`).
+In `examples/11_anchor_loss.nyx.json`, a `20 mm × 300 mm` steel beam rests atop a `600 mm × 350 mm` substrate flanked on three sides by 5-layer Cartesian PML wings. Solving 4,832 P2 DOFs takes 0.086 seconds and cleanly separates sharp beam bending modes from continuous damped waves inside the substrate:
 
-{{ <plate src="figures/anchor_loss_modes.png" number="PLATE 03" alt="Six elastic-PML eigenmodes of a beam anchored to a PML substrate" caption="Modes 1–6 of 11_anchor_loss (4,832 DOFs, 0.086 s): flexural beam modes 1, 2, and 6 (Q = 14,444.6, 1,239.9, and 119.3) contrasted with strongly damped substrate-PML modes 3–5 (Q = 1.46–1.61)." meta="11_anchor_loss · sms::eigenfrequency · 4,832 DOFs" /> }}
+{{ <plate src="figures/anchor_loss_modes.png" number="PLATE 03" alt="Six elastic-PML eigenmodes of a beam anchored to a PML substrate" caption="First six modes of 11_anchor_loss (4,832 DOFs, 0.086 s): flexural beam resonances (modes 1, 2, and 6; Q = 14,444.6 down to 119.3) stand apart from strongly absorbed substrate modes 3–5 (Q = 1.46–1.61)." meta="11_anchor_loss · sms::eigenfrequency · 4,832 DOFs" /> }}
 
 {% <solver_log cmd="nyx run render_site_figures.nys  # 11_anchor_loss"> %}
 sms: eigenfrequency, order=2, dim=2, dofs=4832, seconds=0.0858
@@ -42,16 +42,16 @@ sms: eigenfrequency, order=2, dim=2, dofs=4832, seconds=0.0858
   unstable_modes = 0
 {% </solver_log> %}
 
-Notice how `layer fraction` — the share of kinetic energy inside the PML domains — cleanly distinguishes physical resonator modes (`2.71e-7` on mode 1, `9.09e-5` on mode 2, `5.75e-3` on mode 6) from continuous-spectrum Berenger substrate modes (`0.27–0.52` on modes 3–5, `Q < 2`).
+Notice how `layer_frac`—the fraction of elastic energy sitting inside the PML collar—acts as an automatic physical classifier: true cantilever modes keep 99.4% to 99.9999% of their motion in the beam and substrate core, whereas spurious box modes (`3`, `4`, `5`) dump 27% to 52% of their energy straight into the absorber with $Q < 2$.
 
-## Christoffel Backward-Wave Stabilisation & Axisymmetric Disks
+## Taming Anisotropic Backward Waves & $r = 0$ Regularity
 
-In anisotropic crystals, slowness surfaces can exhibit concave regions where phase and group velocities point in opposite directions along a PML normal ($\mathbf{v}\_p \cdot \mathbf{v}\_g < 0$). Left unchecked, standard stretching turns a backward wave into an exponentially *growing* mode (`Im f < 0`, `unstable_modes > 0`). Before assembly, `nyx-sms::pml` calls `backward_wave_mpml_ratio` (`femcore::meshing::physics_size`) on the wafer-rotated stiffness tensor `domain_wafer_stiffness` to detect backward-wave cones and apply real stretching stabilization (`PmlStabilization`).
+Single-crystal substrates add a nasty physical trap: along concave regions of the Christoffel slowness surface, a wave's group velocity and phase velocity can point in opposite directions ($\mathbf{v}\_p \cdot \mathbf{v}\_g < 0$). Feed one of those backward-wave cones into a standard complex stretch and the PML flips from an absorber into an amplifier (`Im f < 0`), seeding unstable growing modes. Before assembling element matrices, `nyx-sms::pml` inspects the wafer-rotated stiffness tensor via `backward_wave_mpml_ratio`, applying multi-axial real stretching stabilisation automatically whenever backward cones cross an absorbing boundary.
 
-For bodies of revolution (`sms::axisymmetric_eigenfrequency`, `crates/nyx-sms/src/axisym.rs`), displacement varies as $e^{-i m \theta}$ in $(r, z, \theta)$. Whenever a mesh touches the symmetry axis $r = 0$, regularity forces exact Dirichlet constraints (`axis r = 0: N dofs, K held at zero`):
+For circular disk resonators modelled in cylindrical coordinates (`sms::axisymmetric_eigenfrequency`), azimuthal displacement varies as $e^{-i m \theta}$ and the $1/r$ hoop-strain terms require exact regularity right on the symmetry axis $r = 0$:
 
-- $m = 0$ (torsional / radial-axial): $u\_r = u\_\theta = 0$ at $r = 0$.
-- $|m| = 1$ (flexural): $u\_z = 0$ at $r = 0$.
-- $|m| \ge 2$ (whispering-gallery / higher azimuthal): $u\_r = u\_z = u\_\theta = 0$ at $r = 0$.
+- Torsional and radial-axial breathing modes ($m = 0$) clamp radial and twist motion ($u\_r = u\_\theta = 0$).
+- Flexural tilt modes ($|m| = 1$) clamp axial lift ($u\_z = 0$).
+- Higher whispering-gallery harmonics ($|m| \ge 2$) vanish completely on axis ($u\_r = u\_z = u\_\theta = 0$).
 
-Cylindrical PML wings stretch $r \to \tilde{r}$ on $+x$, $+z$, and $-z$ (never towards $r = 0$), scaling $1/r$ hoop-strain terms and volume weights by $\tilde{r}/r$. In `crates/nyx-engine/tests/validation_mems_piezo.rs`, this axisymmetric PML kernel is verified against Bindel & Govindjee (2005) on a polysilicon radial-contour disk-on-post ($R = 6\,\mu\text{m}$, $f\_0 = 450.155\,\text{MHz}$) for both closed-form frequency and PML thickness/strength invariance.
+Validated against Bindel and Govindjee's 2005 polysilicon disk-on-post benchmark (`R = 6 µm`, `450.155 MHz`), cylindrical PML wings remain invariant across absorber thickness and damping strength without spuriously pinning the axis.

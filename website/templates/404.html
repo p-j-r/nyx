@@ -7,16 +7,16 @@
   <header class="page-head">
     <div class="kicker">
       <span class="kicker-rule" aria-hidden="true"></span>
-      <span>STATUS 404 · MONOGRAPH INDEX</span>
+      <span>STATUS 404</span>
     </div>
-    <h1>Specimen or document not found</h1>
-    <p class="lead">The requested path does not exist in this build of the <code>nyx</code> monograph.</p>
+    <h1>Page not found</h1>
+    <p class="lead">The requested page does not exist on nyxart.org.</p>
   </header>
 
   <div class="hero-actions">
     <a class="btn btn-primary" href="{{ get_url(path='/') }}">Return to Overview</a>
-    <a class="btn" href="{{ get_url(path='/specimens/') }}">Specimens</a>
-    <a class="btn" href="{{ get_url(path='/api/') }}">API Catalogue</a>
+    <a class="btn" href="{{ get_url(path='/benchmarks/') }}">Benchmarks</a>
+    <a class="btn" href="{{ get_url(path='/api/') }}">Scripting &amp; CLI API</a>
   </div>
 </div>
 {% endblock content %}
