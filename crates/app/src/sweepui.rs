@@ -15,9 +15,79 @@ use crate::kit::{self, State};
 use crate::shell::{params_of, OpenWf};
 use crate::theme;
 use eframe::egui::{self, RichText};
+use nyx_engine::facade::geom::expr::Expr;
+use nyx_engine::facade::geom::model::Param;
+use nyx_engine::facade::physics::ParamKind;
 use nyx_engine::facade::store::runs::{RunRecord, RunStatus};
-use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
+
+const DEFAULT_QMC_SEED: u64 = 0x4E59_585F_514D_4304;
+
+/// How multi-parameter sweep combinations are generated.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SweepMode {
+    #[default]
+    Grid,
+    Zip,
+    Lhs,
+    Sobol,
+}
+
+impl SweepMode {
+    pub const ALL: [SweepMode; 4] = [SweepMode::Grid, SweepMode::Zip, SweepMode::Lhs, SweepMode::Sobol];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Grid => "Grid",
+            Self::Zip => "Zip",
+            Self::Lhs => "LHS",
+            Self::Sobol => "Sobol",
+        }
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self {
+            Self::Grid => "Cartesian product of every axis",
+            Self::Zip => "Paired point-by-point across axes",
+            Self::Lhs => "Deterministic Latin Hypercube samples",
+            Self::Sobol => "Low-discrepancy Sobol QMC samples",
+        }
+    }
+}
+
+/// Which parameter an axis varies: a geometry `Expr::Num` parameter or a numeric study parameter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SweepTarget {
+    Geom(String),
+    Study { physics: String, study: String, param: String },
+}
+
+impl SweepTarget {
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Geom(n) => n,
+            Self::Study { param, .. } => param,
+        }
+    }
+}
+
+/// One swept parameter axis in the Sweep form.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SweepAxis {
+    pub target: SweepTarget,
+    pub from: String,
+    pub to: String,
+    pub n: usize,
+}
+
+#[derive(Clone, Debug)]
+struct ParamOption {
+    target: SweepTarget,
+    value: f64,
+    unit: String,
+    label: String,
+}
 
 /// What the engine's dry run says a sweep will cost.
 #[derive(Clone, Debug, PartialEq)]
@@ -32,7 +102,12 @@ pub struct Plan {
 impl Plan {
     /// "5 points: 5 meshes, 5 solves"
     pub fn words(&self) -> String {
-        format!("{}: {}, {}", fmt::plural(self.points, "point"), if self.meshes == 1 { "1 mesh".to_string() } else { format!("{} meshes", self.meshes) }, fmt::plural(self.solves, "solve"))
+        format!(
+            "{}: {}, {}",
+            fmt::plural(self.points, "point"),
+            if self.meshes == 1 { "1 mesh".to_string() } else { format!("{} meshes", self.meshes) },
+            fmt::plural(self.solves, "solve")
+        )
     }
 }
 
@@ -45,15 +120,35 @@ pub struct Form {
     pub from: String,
     pub to: String,
     pub n: usize,
+    /// 1 or more swept parameter axes (geometry `Expr::Num` or numeric study parameters)
+    pub axes: Vec<SweepAxis>,
+    /// combination / sampling strategy across axes
+    pub mode: SweepMode,
     /// the plan for the last values that were planned, with the text it was planned for
     plan: Option<(String, Plan)>,
     /// the metric the chart shows ("" = the one the Analysis page plots)
     pub metric: String,
+    /// axis index plotted on X in `sweep_chart`
+    chart_axis: usize,
+    /// last `(param, from, to, n)` synced with `axes[0]`, to detect external mutations to legacy fields
+    last_legacy: Option<(String, String, String, usize)>,
 }
 
 impl Default for Form {
     fn default() -> Self {
-        Form { shown: false, param: String::new(), from: String::new(), to: String::new(), n: 5, plan: None, metric: String::new() }
+        Form {
+            shown: false,
+            param: String::new(),
+            from: String::new(),
+            to: String::new(),
+            n: 5,
+            axes: vec![],
+            mode: SweepMode::Grid,
+            plan: None,
+            metric: String::new(),
+            chart_axis: 0,
+            last_legacy: None,
+        }
     }
 }
 
@@ -66,34 +161,52 @@ pub fn values(from: f64, to: f64, n: usize) -> Vec<f64> {
     }
 }
 
-/// A number as typed: plain, with an exponent ("450e-9"), or with a length unit ("450 nm", "1.5 um").
+/// A number as typed: plain, with an exponent ("450e-9"), or with an SI unit ("450 nm", "1.5 um", "193 THz", "5 ms").
 pub fn parse_number(s: &str) -> Option<f64> {
-    let s = s.trim();
-    if let Ok(v) = s.parse::<f64>() {
-        return v.is_finite().then_some(v);
+    fmt::parse_quantity_si(s)
+}
+
+fn format_value_for_target(target: &SweepTarget, unit: &str, v: f64, units: fmt::DisplayUnits) -> String {
+    match target {
+        SweepTarget::Geom(name) => fmt::param_value_with(name, v, units),
+        SweepTarget::Study { param, .. } => match unit {
+            "m" => fmt::length_with(v, units.length),
+            "Hz" => fmt::freq_with(v, units.frequency),
+            "" => fmt::param_value_with(param, v, units),
+            u => fmt::si(v, u),
+        },
     }
-    // the exponent is part of the text, so "450 nm" is exactly 450e-9 and not 450 times a rounded 1e-9
-    for (unit, exp) in [("nm", -9), ("um", -6), ("µm", -6), ("mm", -3), ("cm", -2), ("m", 0)] {
-        if let Some(num) = s.strip_suffix(unit) {
-            let num = num.trim();
-            if num.parse::<f64>().is_ok() && !num.contains(['e', 'E']) {
-                return format!("{num}e{exp}").parse::<f64>().ok().filter(|v| v.is_finite());
-            }
-        }
-    }
-    None
+}
+
+fn default_bounds_for(opt: &ParamOption, units: fmt::DisplayUnits) -> (String, String) {
+    let (lo, hi) = if opt.value == 0.0 || !opt.value.is_finite() {
+        (0.0, 1.0)
+    } else if opt.value < 0.0 {
+        (opt.value * 1.2, opt.value * 0.8)
+    } else {
+        (opt.value * 0.8, opt.value * 1.2)
+    };
+    (
+        format_value_for_target(&opt.target, &opt.unit, lo, units),
+        format_value_for_target(&opt.target, &opt.unit, hi, units),
+    )
 }
 
 /// One point of a running or finished sweep.
 #[derive(Clone, Debug)]
 pub struct Pt {
     pub value: f64,
+    pub values: Vec<f64>,
+    pub label: String,
+    pub job_id: Option<u64>,
     /// the engine's state: queued, running, done, failed, cancelled
     pub state: String,
     pub stage: String,
     pub seconds: f64,
     pub metrics: BTreeMap<String, f64>,
     pub error: Option<String>,
+    pub mesh_cells: Option<u64>,
+    pub mesh_hash: Option<String>,
     pub recorded: bool,
 }
 
@@ -129,8 +242,9 @@ pub struct Active {
     pub exp: String,
     pub id: u64,
     pub param: String,
-    /// the project the sweep started from, as the shell stores a spec (each point's spec is this with the parameter set)
-    base: Value,
+    pub axes: Vec<(SweepTarget, String)>,
+    /// the project the sweep started from, as the shell stores a spec (each point's spec is this with the parameters set)
+    pub base: Value,
     pub points: Vec<Pt>,
 }
 
@@ -143,15 +257,52 @@ impl Active {
         self.finished() == self.points.len()
     }
 
+    fn apply_target_to_spec(v: &mut Value, target: &SweepTarget, val: f64) {
+        match target {
+            SweepTarget::Geom(name) => {
+                if let Some(list) = v["geometry"]["params"].as_array_mut() {
+                    for p in list.iter_mut() {
+                        if p["name"] == json!(name) {
+                            p["value"] = json!(val);
+                        }
+                    }
+                }
+            }
+            SweepTarget::Study { physics, param, .. } => {
+                if let Some(list) = v["physics"].as_array_mut() {
+                    for spec in list.iter_mut() {
+                        if spec["physics"].as_str() == Some(physics.as_str()) {
+                            if !spec["study"]["params"].is_object() {
+                                spec["study"]["params"] = json!({});
+                            }
+                            spec["study"]["params"][param] = json!(val);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// The spec a point solved: the sweep's project with the parameter set to the point's value.
     pub fn point_spec(&self, value: f64) -> String {
         let mut v = self.base.clone();
-        if let Some(list) = v["geometry"]["params"].as_array_mut() {
-            for p in list.iter_mut() {
-                if p["name"] == json!(self.param) {
-                    p["value"] = json!(value);
-                }
-            }
+        if let Some((target, _)) = self.axes.first() {
+            Self::apply_target_to_spec(&mut v, target, value);
+        } else {
+            Self::apply_target_to_spec(&mut v, &SweepTarget::Geom(self.param.clone()), value);
+        }
+        v.to_string()
+    }
+
+    /// The spec point `i` solved, updating all swept geometry and study parameters.
+    pub fn point_spec_for(&self, i: usize) -> String {
+        let Some(p) = self.points.get(i) else { return self.base.to_string() };
+        if self.axes.is_empty() || p.values.is_empty() {
+            return self.point_spec(p.value);
+        }
+        let mut v = self.base.clone();
+        for ((target, _), &val) in self.axes.iter().zip(&p.values) {
+            Self::apply_target_to_spec(&mut v, target, val);
         }
         v.to_string()
     }
@@ -164,7 +315,13 @@ impl Active {
             "failed" => RunStatus::Failed,
             _ => return None,
         };
-        let spec = self.point_spec(p.value);
+        let spec = self.point_spec_for(i);
+        let mut params = params_of(&spec);
+        for ((target, _), &val) in self.axes.iter().zip(&p.values) {
+            if let SweepTarget::Study { param, .. } = target {
+                params.insert(param.clone(), val);
+            }
+        }
         let physics = self.base["active"]
             .as_str()
             .map(str::to_string)
@@ -185,11 +342,13 @@ impl Active {
         let rec = RunRecord {
             sec: p.seconds,
             status,
-            params: params_of(&spec),
+            params,
             metrics: p.metrics.clone(),
             error: p.error.clone(),
             physics,
             study,
+            mesh_cells: p.mesh_cells,
+            mesh_hash: p.mesh_hash.clone(),
             ..Default::default()
         };
         Some((rec, spec))
@@ -201,37 +360,340 @@ pub fn numeric_params(list: &nyx_engine::facade::geom::model::FeatureList) -> Ve
     list.params
         .iter()
         .filter_map(|p| match &p.value {
-            nyx_engine::facade::geom::expr::Expr::Num(v) => Some((p.name.clone(), *v)),
+            Expr::Num(v) => Some((p.name.clone(), *v)),
             _ => None,
         })
         .collect()
 }
 
-impl App {
-    fn sweep_args(&self, f: &Form) -> Option<Value> {
-        let (from, to) = (parse_number(&f.from)?, parse_number(&f.to)?);
-        let vals = values(from, to, f.n);
-        if f.param.is_empty() || vals.is_empty() {
-            return None;
+fn generate_grid_coords(axis_vals: &[Vec<f64>]) -> Vec<Vec<f64>> {
+    let mut out = vec![vec![]];
+    for vals in axis_vals {
+        let mut next = Vec::with_capacity(out.len().saturating_mul(vals.len()));
+        for prefix in &out {
+            for &v in vals {
+                let mut row = prefix.clone();
+                row.push(v);
+                next.push(row);
+            }
         }
-        let points: Vec<Value> = vals
+        out = next;
+    }
+    out
+}
+
+fn total_point_count(axes: &[SweepAxis], mode: SweepMode) -> Option<usize> {
+    if axes.is_empty() {
+        return Some(0);
+    }
+    match mode {
+        SweepMode::Grid => {
+            let mut total = 1usize;
+            for a in axes {
+                total = total.checked_mul(a.n)?;
+            }
+            Some(total)
+        }
+        SweepMode::Zip | SweepMode::Lhs | SweepMode::Sobol => Some(axes[0].n),
+    }
+}
+
+impl App {
+    fn sweep_display_units(&self) -> fmt::DisplayUnits {
+        let s = self.shell.settings();
+        fmt::DisplayUnits::from_settings(&s.length_unit, &s.frequency_unit)
+    }
+
+    fn sweep_param_options(&self) -> Vec<ParamOption> {
+        let units = self.sweep_display_units();
+        let mut out: Vec<ParamOption> = vec![];
+        for (name, v) in numeric_params(&self.geom_edit) {
+            let target = SweepTarget::Geom(name.clone());
+            let val_str = format_value_for_target(&target, "m", v, units);
+            out.push(ParamOption {
+                target,
+                value: v,
+                unit: String::new(),
+                label: format!("{name}  (geom · {val_str})"),
+            });
+        }
+        let proj = self.engine.project();
+        let active_code = self.active();
+        let mut specs: Vec<&nyx_engine::facade::physics::ProblemSpec> = proj.physics.iter().collect();
+        specs.sort_by_key(|s| usize::from(active_code.as_deref() != Some(s.physics.as_str())));
+        for spec in specs {
+            let Some(phys) = self.engine.registry().get(&spec.physics) else { continue };
+            let studies = phys.studies();
+            let Some(study_desc) = studies.iter().find(|s| s.kind == spec.study.kind) else { continue };
+            for d in &study_desc.params {
+                if let ParamKind::Number { default, .. } = &d.kind {
+                    let v = spec.study.params.get(&d.name).and_then(Value::as_f64).unwrap_or(*default);
+                    let target = SweepTarget::Study {
+                        physics: spec.physics.clone(),
+                        study: spec.study.kind.clone(),
+                        param: d.name.clone(),
+                    };
+                    let val_str = format_value_for_target(&target, &d.unit, v, units);
+                    out.push(ParamOption {
+                        target,
+                        value: v,
+                        unit: d.unit.clone(),
+                        label: format!("{}  ({} · {} · {val_str})", d.name, spec.physics, spec.study.kind),
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    fn resolve_target_from_name(&self, name: &str, options: &[ParamOption]) -> SweepTarget {
+        options
             .iter()
-            .map(|v| json!({ "label": format!("{} = {}", f.param, fmt::si(*v, "m")), "edits": [{ "cmd": "set_param", "args": { "name": f.param, "value": v } }] }))
+            .find(|o| o.target.name() == name)
+            .map(|o| o.target.clone())
+            .unwrap_or_else(|| SweepTarget::Geom(name.to_string()))
+    }
+
+    fn effective_axes(&self, f: &Form, options: &[ParamOption]) -> Vec<SweepAxis> {
+        if !f.axes.is_empty() {
+            return f.axes.clone();
+        }
+        if f.param.is_empty() {
+            return vec![];
+        }
+        vec![SweepAxis {
+            target: self.resolve_target_from_name(&f.param, options),
+            from: f.from.clone(),
+            to: f.to.clone(),
+            n: f.n,
+        }]
+    }
+
+    fn unit_for_target<'a>(&self, target: &SweepTarget, options: &'a [ParamOption]) -> &'a str {
+        options
+            .iter()
+            .find(|o| &o.target == target)
+            .map(|o| o.unit.as_str())
+            .unwrap_or("")
+    }
+
+    fn sync_form_axes(&self, f: &mut Form, options: &[ParamOption]) {
+        let units = self.sweep_display_units();
+        let legacy_now = (f.param.clone(), f.from.clone(), f.to.clone(), f.n);
+        if f.axes.is_empty() {
+            if !f.param.is_empty() || !f.from.is_empty() || !f.to.is_empty() {
+                let target = if f.param.is_empty() {
+                    options.first().map(|o| o.target.clone()).unwrap_or_else(|| SweepTarget::Geom(String::new()))
+                } else {
+                    self.resolve_target_from_name(&f.param, options)
+                };
+                f.axes.push(SweepAxis {
+                    target,
+                    from: f.from.clone(),
+                    to: f.to.clone(),
+                    n: f.n.clamp(1, MAX_POINTS),
+                });
+            } else if let Some(first) = options.first() {
+                let (from, to) = default_bounds_for(first, units);
+                f.axes.push(SweepAxis {
+                    target: first.target.clone(),
+                    from,
+                    to,
+                    n: f.n.clamp(1, MAX_POINTS),
+                });
+            }
+        } else if let Some(prev) = &f.last_legacy {
+            if *prev != legacy_now {
+                if !f.param.is_empty() {
+                    f.axes[0].target = self.resolve_target_from_name(&f.param, options);
+                }
+                f.axes[0].from = f.from.clone();
+                f.axes[0].to = f.to.clone();
+                f.axes[0].n = f.n.clamp(1, MAX_POINTS);
+            }
+        }
+
+        // Replace stale targets if a parameter was renamed/removed or study kind changed.
+        if !options.is_empty() {
+            for axis in &mut f.axes {
+                if !options.iter().any(|o| o.target == axis.target) {
+                    if let Some(opt) = options.iter().find(|o| o.target.name() == axis.target.name()).or_else(|| options.first()) {
+                        axis.target = opt.target.clone();
+                        if axis.from.is_empty() && axis.to.is_empty() {
+                            let (from, to) = default_bounds_for(opt, units);
+                            axis.from = from;
+                            axis.to = to;
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(a0) = f.axes.first() {
+            f.param = a0.target.name().to_string();
+            f.from = a0.from.clone();
+            f.to = a0.to.clone();
+            f.n = a0.n;
+        }
+        f.last_legacy = Some((f.param.clone(), f.from.clone(), f.to.clone(), f.n));
+    }
+
+    fn build_point_edits(&self, axes: &[SweepAxis], coords: &[f64]) -> Vec<Value> {
+        let mut edits = vec![];
+        let mut study_updates: BTreeMap<(String, String), Map<String, Value>> = BTreeMap::new();
+        for (axis, &val) in axes.iter().zip(coords) {
+            match &axis.target {
+                SweepTarget::Geom(name) => {
+                    edits.push(json!({ "cmd": "set_param", "args": { "name": name, "value": val } }));
+                }
+                SweepTarget::Study { physics, study, param } => {
+                    let entry = study_updates
+                        .entry((physics.clone(), study.clone()))
+                        .or_insert_with(|| {
+                            self.engine
+                                .project()
+                                .spec(physics)
+                                .and_then(|s| s.study.params.as_object().cloned())
+                                .unwrap_or_default()
+                        });
+                    entry.insert(param.clone(), json!(val));
+                }
+            }
+        }
+        for ((physics, kind), params) in study_updates {
+            edits.push(json!({
+                "cmd": "set_study",
+                "args": { "physics": physics, "kind": kind, "params": params }
+            }));
+        }
+        edits
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn sweep_points_and_args(&self, f: &Form) -> Result<(Vec<(SweepTarget, String)>, Vec<(Vec<f64>, String, Vec<Value>)>, Value), String> {
+        let options = self.sweep_param_options();
+        let axes = self.effective_axes(f, &options);
+        if axes.is_empty() {
+            return Err("Select at least one parameter to sweep.".into());
+        }
+        let Some(total) = total_point_count(&axes, f.mode) else {
+            return Err(format!("Sweep exceeds the {MAX_POINTS}-point limit."));
+        };
+        if total == 0 {
+            return Err("A sweep needs at least 1 point.".into());
+        }
+        if total > MAX_POINTS {
+            return Err(format!(
+                "Sweep has {total} points (limit is {MAX_POINTS}); reduce points or switch from Grid to Zip/LHS/Sobol."
+            ));
+        }
+
+        let mut parsed_bounds = Vec::with_capacity(axes.len());
+        for a in &axes {
+            if a.target.name().is_empty() {
+                return Err("Select a parameter for every axis.".into());
+            }
+            let (Some(lo), Some(hi)) = (parse_number(&a.from), parse_number(&a.to)) else {
+                return Err("Type each end as a number (450e-9) or with an SI unit (450 nm, 193 THz, 5 ms).".into());
+            };
+            if a.n == 0 {
+                return Err("Each axis needs at least 1 point.".into());
+            }
+            parsed_bounds.push((lo, hi));
+        }
+
+        let coords_list: Vec<Vec<f64>> = match f.mode {
+            SweepMode::Grid => {
+                let per_axis: Vec<Vec<f64>> = axes
+                    .iter()
+                    .zip(&parsed_bounds)
+                    .map(|(a, (lo, hi))| values(*lo, *hi, a.n))
+                    .collect();
+                generate_grid_coords(&per_axis)
+            }
+            SweepMode::Zip => {
+                let n = axes[0].n;
+                let per_axis: Vec<Vec<f64>> = parsed_bounds.iter().map(|(lo, hi)| values(*lo, *hi, n)).collect();
+                (0..n).map(|i| per_axis.iter().map(|col| col[i]).collect()).collect()
+            }
+            SweepMode::Lhs => {
+                let n = axes[0].n;
+                let unit = nyx_engine::qmc::generate_lhs_unit(n, axes.len(), DEFAULT_QMC_SEED).map_err(|e| e.to_string())?;
+                unit.into_iter()
+                    .map(|row| {
+                        row.iter()
+                            .zip(&parsed_bounds)
+                            .map(|(&u, &(lo, hi))| lo + u.clamp(0.0, 1.0) * (hi - lo))
+                            .collect()
+                    })
+                    .collect()
+            }
+            SweepMode::Sobol => {
+                let n = axes[0].n;
+                let unit = nyx_engine::qmc::generate_sobol_unit(n, axes.len(), DEFAULT_QMC_SEED, false, 1).map_err(|e| e.to_string())?;
+                unit.into_iter()
+                    .map(|row| {
+                        row.iter()
+                            .zip(&parsed_bounds)
+                            .map(|(&u, &(lo, hi))| lo + u.clamp(0.0, 1.0) * (hi - lo))
+                            .collect()
+                    })
+                    .collect()
+            }
+        };
+
+        let units = self.sweep_display_units();
+        let axis_meta: Vec<(SweepTarget, String)> = axes
+            .iter()
+            .map(|a| (a.target.clone(), self.unit_for_target(&a.target, &options).to_string()))
             .collect();
-        Some(json!({ "points": points, "name": format!("{} sweep", f.param) }))
+        let mut points_out = Vec::with_capacity(coords_list.len());
+        let mut points_json = Vec::with_capacity(coords_list.len());
+        for coords in coords_list {
+            let label = axis_meta
+                .iter()
+                .zip(&coords)
+                .map(|((t, u), &v)| format!("{} = {}", t.name(), format_value_for_target(t, u, v, units)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let edits = self.build_point_edits(&axes, &coords);
+            points_json.push(json!({ "label": label, "edits": edits }));
+            points_out.push((coords, label, edits));
+        }
+
+        let sweep_name = axes.iter().map(|a| a.target.name()).collect::<Vec<_>>().join(" × ");
+        let args = json!({ "points": points_json, "name": format!("{sweep_name} sweep") });
+        Ok((axis_meta, points_out, args))
+    }
+
+    #[allow(dead_code)]
+    fn sweep_args(&self, f: &Form) -> Option<Value> {
+        self.sweep_points_and_args(f).ok().map(|(_, _, args)| args)
     }
 
     /// The engine's dry run of the sweep the form describes (planned again only when the form changed).
     fn sweep_plan(&self, f: &mut Form) -> Option<Plan> {
-        let args = self.sweep_args(f)?;
+        let args = match self.sweep_points_and_args(f) {
+            Ok((_, _, args)) => args,
+            Err(msg) => {
+                let pts = total_point_count(&f.axes, f.mode).unwrap_or(MAX_POINTS + 1);
+                return Some(Plan { points: pts, meshes: 0, solves: 0, problems: vec![msg] });
+            }
+        };
         let text = json!({ "cmd": "sweep_run", "args": args }).to_string();
         if let Some((t, p)) = &f.plan {
             if *t == text {
                 return Some(p.clone());
             }
         }
+        let n_points = args["points"].as_array().map(|a| a.len()).unwrap_or(0);
         let rep = self.engine.check_list(&text);
-        let plan = Plan { points: f.n, meshes: rep.meshes, solves: rep.solves, problems: rep.problems.iter().map(|p| p.message.clone()).collect() };
+        let plan = Plan {
+            points: n_points,
+            meshes: rep.meshes,
+            solves: rep.solves,
+            problems: rep.problems.iter().map(|p| p.message.clone()).collect(),
+        };
         f.plan = Some((text, plan.clone()));
         Some(plan)
     }
@@ -248,19 +710,44 @@ impl App {
         if !self.push_edits() {
             return;
         }
-        let Some(args) = self.sweep_args(f) else { return };
+        let Ok((axes_meta, built_pts, args)) = self.sweep_points_and_args(f) else { return };
         let Some(r) = self.cmd("sweep_run", args.clone()) else { return };
         let Some(id) = r["sweep"].as_u64() else { return };
-        let base: Value = serde_json::from_str(&self.spec_json().unwrap_or_default()).unwrap_or(Value::Null);
-        let points = args["points"]
+        let job_ids: Vec<Option<u64>> = r["points"]
             .as_array()
-            .map(|ps| ps.iter().map(|p| p["edits"][0]["args"]["value"].as_f64().unwrap_or(f64::NAN)).collect::<Vec<_>>())
-            .unwrap_or_default()
+            .map(|ps| ps.iter().map(|p| p["job"].as_u64()).collect())
+            .unwrap_or_default();
+        let base: Value = serde_json::from_str(&self.spec_json().unwrap_or_default()).unwrap_or(Value::Null);
+        let n_pts = built_pts.len();
+        let points = built_pts
             .into_iter()
-            .map(|value| Pt { value, state: "queued".into(), stage: String::new(), seconds: 0.0, metrics: BTreeMap::new(), error: None, recorded: false })
+            .enumerate()
+            .map(|(i, (values, label, _))| Pt {
+                value: values.first().copied().unwrap_or(f64::NAN),
+                values,
+                label,
+                job_id: job_ids.get(i).copied().flatten(),
+                state: "queued".into(),
+                stage: String::new(),
+                seconds: 0.0,
+                metrics: BTreeMap::new(),
+                error: None,
+                mesh_cells: None,
+                mesh_hash: None,
+                recorded: false,
+            })
             .collect();
-        self.sweep = Some(Active { wf_id: wf_id.to_string(), exp, id, param: f.param.clone(), base, points });
-        self.status = format!("Sweep of {} started: {} queued", f.param, fmt::plural(f.n, "point"));
+        let primary_param = axes_meta.first().map(|(t, _)| t.name().to_string()).unwrap_or_else(|| f.param.clone());
+        self.sweep = Some(Active {
+            wf_id: wf_id.to_string(),
+            exp,
+            id,
+            param: primary_param.clone(),
+            axes: axes_meta,
+            base,
+            points,
+        });
+        self.status = format!("Sweep of {} started: {} queued", primary_param, fmt::plural(n_pts, "point"));
     }
 
     /// Reads the sweep's table from the engine (which applies the points that finished) and records each finished point as a run.
@@ -279,6 +766,10 @@ impl App {
                 p.stage = r["stage"].as_str().unwrap_or("").to_string();
                 p.seconds = r["seconds"].as_f64().unwrap_or(p.seconds);
                 p.error = r["error"].as_str().map(String::from);
+                p.mesh_cells = r["cells"].as_u64().or(p.mesh_cells);
+                if let Some(h) = r["mesh_hash"].as_str() {
+                    p.mesh_hash = Some(h.to_string());
+                }
                 if let Some(m) = r["metrics"].as_object() {
                     p.metrics = m.iter().filter_map(|(k, v)| v.as_f64().map(|x| (k.clone(), x))).collect();
                 }
@@ -320,66 +811,199 @@ impl App {
         self.cmd("sweep_cancel", json!({ "sweep": id }));
     }
 
+    fn create_geometry_param(&mut self) -> Option<String> {
+        let used: BTreeSet<String> = self.geom_edit.params.iter().map(|p| p.name.clone()).collect();
+        let mut idx = self.geom_edit.params.len() + 1;
+        let name = loop {
+            let candidate = format!("p{idx}");
+            if !used.contains(&candidate) {
+                break candidate;
+            }
+            idx += 1;
+        };
+        self.geom_edit.params.push(Param { name: name.clone(), value: Expr::Num(1.0) });
+        self.geometry_dirty = true;
+        let _ = self.push_edits();
+        Some(name)
+    }
+
     /// The section in the Build inspector.
     pub fn sweep_section(&mut self, ui: &mut egui::Ui, w: &mut OpenWf, acts: &mut Vec<crate::wfview::Act>) {
         let ctx = ui.ctx().clone();
-        let params = numeric_params(&self.geom_edit);
-        let f = &mut w.sweep;
-        ui.label(kit::muted(ui, "Vary one parameter of the model over a range. Each point is a run of this workflow; the points wait in the queue behind anything you start yourself."));
+        let units = self.sweep_display_units();
+        let geom_params = numeric_params(&self.geom_edit);
+        let options = self.sweep_param_options();
+        ui.label(kit::muted(
+            ui,
+            "Vary one or more geometry or study parameters. Each point is a run of this workflow; the points wait in the queue behind anything you start yourself.",
+        ));
         ui.add_space(6.0);
-        if params.is_empty() {
-            ui.label(kit::muted(ui, "This model has no numeric parameter to vary. Add one in the Geometry tab (a named number the geometry uses)."));
+
+        if geom_params.is_empty() && options.is_empty() {
+            ui.label(kit::muted(
+                ui,
+                "This model has no numeric parameter to vary. Create a geometry parameter or add a study with numeric parameters.",
+            ));
+            ui.add_space(4.0);
+            if ui.button("+ Create parameter").clicked() {
+                if let Some(name) = self.create_geometry_param() {
+                    let units = self.sweep_display_units();
+                    let opt = ParamOption {
+                        target: SweepTarget::Geom(name.clone()),
+                        value: 1.0,
+                        unit: String::new(),
+                        label: name.clone(),
+                    };
+                    let (from, to) = default_bounds_for(&opt, units);
+                    w.sweep.param = name;
+                    w.sweep.from = from;
+                    w.sweep.to = to;
+                    w.sweep.axes = vec![SweepAxis { target: opt.target, from: w.sweep.from.clone(), to: w.sweep.to.clone(), n: w.sweep.n.clamp(1, MAX_POINTS) }];
+                    w.sweep.last_legacy = Some((w.sweep.param.clone(), w.sweep.from.clone(), w.sweep.to.clone(), w.sweep.n));
+                }
+            }
             return;
         }
-        if !params.iter().any(|(n, _)| *n == f.param) {
-            let (n, v) = &params[0];
-            f.param = n.clone();
-            f.from = format!("{:.6e}", v * 0.8);
-            f.to = format!("{:.6e}", v * 1.2);
-        }
-        ui.horizontal(|ui| {
-            ui.label("Parameter");
-            egui::ComboBox::from_id_salt("sweep-param").selected_text(f.param.clone()).show_ui(ui, |ui| {
-                for (n, v) in &params {
-                    if ui.selectable_label(*n == f.param, format!("{n}  (now {v:e})")).clicked() && *n != f.param {
-                        f.param = n.clone();
-                        f.from = format!("{:.6e}", v * 0.8);
-                        f.to = format!("{:.6e}", v * 1.2);
+
+        if geom_params.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(kit::muted(ui, "No numeric geometry parameters yet."));
+                if ui.small_button("+ Create parameter").clicked() {
+                    if let Some(name) = self.create_geometry_param() {
+                        let units = self.sweep_display_units();
+                        let opt = ParamOption {
+                            target: SweepTarget::Geom(name.clone()),
+                            value: 1.0,
+                            unit: String::new(),
+                            label: name.clone(),
+                        };
+                        let (from, to) = default_bounds_for(&opt, units);
+                        w.sweep.axes.insert(0, SweepAxis { target: opt.target, from, to, n: w.sweep.n.clamp(1, MAX_POINTS) });
                     }
                 }
             });
-        });
+            ui.add_space(4.0);
+        }
+
+        self.sync_form_axes(&mut w.sweep, &options);
+
         ui.horizontal_wrapped(|ui| {
-            ui.label("From");
-            ui.add(egui::TextEdit::singleline(&mut f.from).desired_width(96.0));
-            ui.label("to");
-            ui.add(egui::TextEdit::singleline(&mut f.to).desired_width(96.0));
-            ui.label("in");
-            ui.add(egui::DragValue::new(&mut f.n).range(1..=crate::sweepui::MAX_POINTS));
-            ui.label("points");
+            ui.label("Mode");
+            for mode in SweepMode::ALL {
+                if kit::pill(ui, w.sweep.mode == mode, mode.label()).on_hover_text(mode.hint()).clicked() {
+                    w.sweep.mode = mode;
+                }
+            }
         });
-        let mut form = f.clone();
+        ui.add_space(4.0);
+
+        let mut remove_idx: Option<usize> = None;
+        let n_axes = w.sweep.axes.len();
+        let mode = w.sweep.mode;
+        for (idx, axis) in w.sweep.axes.iter_mut().enumerate() {
+            let selected_label = options
+                .iter()
+                .find(|o| o.target == axis.target)
+                .map(|o| o.label.clone())
+                .unwrap_or_else(|| axis.target.name().to_string());
+            ui.horizontal(|ui| {
+                if n_axes > 1 {
+                    ui.label(kit::muted(ui, format!("#{}", idx + 1)));
+                } else {
+                    ui.label("Parameter");
+                }
+                egui::ComboBox::from_id_salt(("sweep-param", idx)).selected_text(selected_label).show_ui(ui, |ui| {
+                    for opt in &options {
+                        if ui.selectable_label(opt.target == axis.target, &opt.label).clicked() && opt.target != axis.target {
+                            axis.target = opt.target.clone();
+                            let (from, to) = default_bounds_for(opt, units);
+                            axis.from = from;
+                            axis.to = to;
+                        }
+                    }
+                });
+                if n_axes > 1 && ui.small_button("×").on_hover_text("Remove parameter").clicked() {
+                    remove_idx = Some(idx);
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("From");
+                ui.add(egui::TextEdit::singleline(&mut axis.from).desired_width(96.0));
+                ui.label("to");
+                ui.add(egui::TextEdit::singleline(&mut axis.to).desired_width(96.0));
+                if mode == SweepMode::Grid {
+                    ui.label("in");
+                    ui.add(egui::DragValue::new(&mut axis.n).range(1..=MAX_POINTS));
+                    ui.label("points");
+                }
+            });
+            if idx + 1 < n_axes {
+                ui.add_space(2.0);
+            }
+        }
+        if let Some(i) = remove_idx {
+            w.sweep.axes.remove(i);
+        }
+
+        ui.horizontal_wrapped(|ui| {
+            if ui.small_button("+ Add parameter").clicked() {
+                let next_opt = options
+                    .iter()
+                    .find(|o| !w.sweep.axes.iter().any(|a| a.target == o.target))
+                    .or_else(|| options.first());
+                if let Some(opt) = next_opt {
+                    let (from, to) = default_bounds_for(opt, units);
+                    w.sweep.axes.push(SweepAxis {
+                        target: opt.target.clone(),
+                        from,
+                        to,
+                        n: 3,
+                    });
+                }
+            }
+            if w.sweep.mode != SweepMode::Grid {
+                if let Some(a0) = w.sweep.axes.first_mut() {
+                    ui.label("Points");
+                    ui.add(egui::DragValue::new(&mut a0.n).range(1..=MAX_POINTS));
+                }
+            }
+        });
+
+        // Keep legacy fields synced with axis #0.
+        if let Some(a0) = w.sweep.axes.first() {
+            w.sweep.param = a0.target.name().to_string();
+            w.sweep.from = a0.from.clone();
+            w.sweep.to = a0.to.clone();
+            w.sweep.n = a0.n;
+            w.sweep.last_legacy = Some((w.sweep.param.clone(), w.sweep.from.clone(), w.sweep.to.clone(), w.sweep.n));
+        }
+
+        let mut form = w.sweep.clone();
         let plan = self.sweep_plan(&mut form);
         w.sweep = form;
-        let f = &w.sweep;
-        match (&plan, parse_number(&f.from), parse_number(&f.to)) {
-            (_, None, _) | (_, _, None) => {
-                ui.label(RichText::new("Type each end as a number (450e-9) or with a unit (450 nm).").color(theme::activity_text(&ctx)));
-            }
-            (Some(p), _, _) if !p.problems.is_empty() => {
+        match &plan {
+            Some(p) if !p.problems.is_empty() => {
                 for m in &p.problems {
                     ui.label(RichText::new(m).color(theme::danger(&ctx)));
                 }
             }
-            (Some(p), _, _) => {
+            Some(p) => {
                 ui.label(RichText::new(p.words()).strong());
             }
-            _ => {}
+            None => {}
         }
         let can = plan.as_ref().is_some_and(|p| p.problems.is_empty()) && self.sweep.as_ref().is_none_or(|a| a.complete());
+        let run_label = match &plan {
+            Some(p) if p.problems.is_empty() && p.solves > 0 => format!("Run sweep · {}", fmt::plural(p.solves, "solve")),
+            _ => "Run sweep".to_string(),
+        };
         let mut start = false;
         ui.horizontal(|ui| {
-            if ui.add_enabled(can, egui::Button::new("Run sweep")).on_disabled_hover_text("A sweep is still running, or the plan has a problem").clicked() {
+            if ui
+                .add_enabled(can, egui::Button::new(run_label))
+                .on_disabled_hover_text("A sweep is still running, or the plan has a problem")
+                .clicked()
+            {
                 start = true;
             }
             if self.sweep.as_ref().is_some_and(|a| !a.complete()) && kit::danger(ui, "Cancel the sweep").clicked() {
@@ -393,10 +1017,18 @@ impl App {
         ui.add_space(8.0);
         ui.separator();
         ui.label(RichText::new(format!("{} of {} done", a.finished(), a.points.len())).strong());
-        egui::Grid::new("sweep-table").striped(true).num_columns(3).show(ui, |ui| {
+        let n_cols = 3;
+        egui::Grid::new("sweep-table").striped(true).num_columns(n_cols).show(ui, |ui| {
             for p in &a.points {
                 kit::status(ui, p.glyph(), p.word());
-                ui.label(kit::mono(fmt::si(p.value, "m")));
+                let val_text = if a.axes.len() > 1 && !p.label.is_empty() {
+                    p.label.clone()
+                } else if let Some((target, u)) = a.axes.first() {
+                    format_value_for_target(target, u, p.value, units)
+                } else {
+                    fmt::param_value_with(&a.param, p.value, units)
+                };
+                ui.label(kit::mono(val_text));
                 let note = match p.state.as_str() {
                     "running" if !p.stage.is_empty() => p.stage.clone(),
                     "done" => fmt::seconds(p.seconds),
@@ -416,7 +1048,7 @@ impl App {
         }
     }
 
-    /// One chart of a metric against the parameter, a marker for every finished point.
+    /// One chart of a metric against a swept parameter, a marker for every finished point.
     fn sweep_chart(&self, ui: &mut egui::Ui, w: &mut OpenWf) {
         let Some(a) = self.sweep.as_ref() else { return };
         let done: Vec<&Pt> = a.points.iter().filter(|p| p.state == "done").collect();
@@ -435,18 +1067,38 @@ impl App {
         if w.sweep.metric.is_empty() {
             return;
         }
-        ui.horizontal(|ui| {
+        if w.sweep.chart_axis >= a.axes.len().max(1) {
+            w.sweep.chart_axis = 0;
+        }
+        ui.horizontal_wrapped(|ui| {
             ui.label("Metric");
             egui::ComboBox::from_id_salt("sweep-metric").selected_text(fmt::key_label(&w.sweep.metric)).show_ui(ui, |ui| {
                 for k in &keys {
                     ui.selectable_value(&mut w.sweep.metric, k.to_string(), fmt::key_label(k));
                 }
             });
+            if a.axes.len() > 1 {
+                ui.label("against");
+                let cur_name = a.axes.get(w.sweep.chart_axis).map(|(t, _)| t.name()).unwrap_or(a.param.as_str());
+                egui::ComboBox::from_id_salt("sweep-x-axis").selected_text(cur_name).show_ui(ui, |ui| {
+                    for (idx, (t, _)) in a.axes.iter().enumerate() {
+                        ui.selectable_value(&mut w.sweep.chart_axis, idx, t.name());
+                    }
+                });
+            }
         });
-        let pts: Vec<[f64; 2]> = done.iter().filter_map(|p| p.metrics.get(&w.sweep.metric).map(|y| [p.value, *y])).collect();
+        let x_idx = w.sweep.chart_axis;
+        let x_label = a.axes.get(x_idx).map(|(t, _)| t.name().to_string()).unwrap_or_else(|| a.param.clone());
+        let pts: Vec<[f64; 2]> = done
+            .iter()
+            .filter_map(|p| {
+                let x = p.values.get(x_idx).copied().unwrap_or(p.value);
+                p.metrics.get(&w.sweep.metric).map(|y| [x, *y])
+            })
+            .collect();
         let c = theme::accent(ui.ctx());
-        egui_plot::Plot::new(("sweep_plot", &w.id)).height(180.0).x_axis_label(a.param.clone()).allow_scroll(false).show(ui, |p| {
-            if pts.len() > 1 {
+        egui_plot::Plot::new(("sweep_plot", &w.id)).height(180.0).x_axis_label(x_label).allow_scroll(false).show(ui, |p| {
+            if pts.len() > 1 && a.axes.len() <= 1 {
                 p.line(egui_plot::Line::new("sweep", egui_plot::PlotPoints::from(pts.clone())).color(c));
             }
             p.points(egui_plot::Points::new("sweep", egui_plot::PlotPoints::from(pts)).radius(4.0).color(c).shape(egui_plot::MarkerShape::Circle));
@@ -474,6 +1126,8 @@ mod tests {
         assert_eq!(parse_number(" 450 nm "), Some(450e-9));
         assert_eq!(parse_number("1.5um"), Some(1.5e-6));
         assert_eq!(parse_number("2 mm"), Some(2e-3));
+        assert_eq!(parse_number("193 THz"), Some(193e12));
+        assert_eq!(parse_number("5 ms"), Some(5e-3));
         assert_eq!(parse_number("wide"), None);
         assert_eq!(parse_number("inf"), None);
     }
@@ -489,14 +1143,14 @@ mod tests {
     #[test]
     fn a_point_spec_sets_the_swept_parameter_and_nothing_else() {
         let base = json!({ "geometry": { "params": [{ "name": "w", "value": 5.0e-7 }, { "name": "t", "value": 2.2e-7 }] } });
-        let a = Active { wf_id: "w".into(), exp: "e".into(), id: 1, param: "w".into(), base, points: vec![] };
+        let a = Active { wf_id: "w".into(), exp: "e".into(), id: 1, param: "w".into(), axes: vec![], base, points: vec![] };
         let spec: Value = serde_json::from_str(&a.point_spec(4.5e-7)).unwrap();
         assert_eq!(spec["geometry"]["params"][0]["value"], json!(4.5e-7));
         assert_eq!(spec["geometry"]["params"][1]["value"], json!(2.2e-7));
     }
 
     #[test]
-    fn record_of_populates_physics_and_study_from_active_spec() {
+    fn record_of_populates_physics_study_and_mesh_metadata() {
         let base = json!({
             "active": "dfs",
             "physics": [{ "physics": "dfs", "study": { "kind": "electrostatic" } }],
@@ -507,19 +1161,112 @@ mod tests {
             exp: "e1".into(),
             id: 1,
             param: "w".into(),
+            axes: vec![(SweepTarget::Geom("w".into()), "m".into())],
             base,
             points: vec![Pt {
                 value: 2e-6,
+                values: vec![2e-6],
+                label: "w = 2 µm".into(),
+                job_id: Some(7),
                 state: "done".into(),
                 stage: String::new(),
                 seconds: 0.4,
                 metrics: BTreeMap::new(),
                 error: None,
+                mesh_cells: Some(1234),
+                mesh_hash: Some("deadbeef".into()),
                 recorded: false,
             }],
         };
         let (rec, _) = a.record_of(0).expect("finished point produces RunRecord");
         assert_eq!(rec.physics.as_deref(), Some("dfs"));
         assert_eq!(rec.study.as_deref(), Some("electrostatic"));
+        assert_eq!(rec.mesh_cells, Some(1234));
+        assert_eq!(rec.mesh_hash.as_deref(), Some("deadbeef"));
+    }
+
+    #[test]
+    fn multi_axis_grid_zip_lhs_sobol_and_max_points_work() {
+        let mut app = App::with_context(egui::Context::default());
+        app.cmd("set_param", json!({ "name": "w", "value": 5.0e-7 }));
+        app.adopt();
+
+        let opts = app.sweep_param_options();
+        assert!(opts.iter().any(|o| matches!(&o.target, SweepTarget::Geom(n) if n == "w")));
+        assert!(opts.iter().any(|o| matches!(&o.target, SweepTarget::Study { .. })));
+
+        let study_opt = opts.iter().find(|o| matches!(&o.target, SweepTarget::Study { .. })).unwrap().clone();
+        let mut form = Form {
+            shown: true,
+            mode: SweepMode::Grid,
+            axes: vec![
+                SweepAxis { target: SweepTarget::Geom("w".into()), from: "400 nm".into(), to: "600 nm".into(), n: 3 },
+                SweepAxis { target: study_opt.target.clone(), from: "1".into(), to: "2".into(), n: 2 },
+            ],
+            ..Default::default()
+        };
+        let (_, pts, _) = app.sweep_points_and_args(&form).expect("2x3 grid");
+        assert_eq!(pts.len(), 6);
+
+        form.mode = SweepMode::Zip;
+        form.axes[0].n = 4;
+        let (_, pts_zip, _) = app.sweep_points_and_args(&form).expect("zip");
+        assert_eq!(pts_zip.len(), 4);
+
+        form.mode = SweepMode::Lhs;
+        let (_, pts_lhs, _) = app.sweep_points_and_args(&form).expect("lhs");
+        assert_eq!(pts_lhs.len(), 4);
+
+        form.mode = SweepMode::Sobol;
+        let (_, pts_sobol, _) = app.sweep_points_and_args(&form).expect("sobol");
+        assert_eq!(pts_sobol.len(), 4);
+
+        form.mode = SweepMode::Grid;
+        form.axes[0].n = 30;
+        form.axes[1].n = 30;
+        let err = app.sweep_points_and_args(&form).unwrap_err();
+        assert!(err.contains("500"), "expected MAX_POINTS error, got {err}");
+    }
+
+    #[test]
+    fn active_point_spec_for_updates_both_geom_and_study_params() {
+        let base = json!({
+            "active": "ems",
+            "physics": [{ "physics": "ems", "study": { "kind": "modes", "params": { "freq": 193e12, "n_modes": 4 } } }],
+            "geometry": { "params": [{ "name": "w", "value": 5e-7 }] }
+        });
+        let a = Active {
+            wf_id: "w".into(),
+            exp: "e1".into(),
+            id: 1,
+            param: "w".into(),
+            axes: vec![
+                (SweepTarget::Geom("w".into()), "m".into()),
+                (SweepTarget::Study { physics: "ems".into(), study: "modes".into(), param: "freq".into() }, "Hz".into()),
+            ],
+            base,
+            points: vec![Pt {
+                value: 4.5e-7,
+                values: vec![4.5e-7, 200e12],
+                label: "w = 450 nm, freq = 200 THz".into(),
+                job_id: Some(1),
+                state: "done".into(),
+                stage: String::new(),
+                seconds: 0.5,
+                metrics: BTreeMap::new(),
+                error: None,
+                mesh_cells: Some(900),
+                mesh_hash: Some("abc".into()),
+                recorded: false,
+            }],
+        };
+        let (rec, spec_str) = a.record_of(0).unwrap();
+        let spec: Value = serde_json::from_str(&spec_str).unwrap();
+        assert_eq!(spec["geometry"]["params"][0]["value"], json!(4.5e-7));
+        assert_eq!(spec["physics"][0]["study"]["params"]["freq"], json!(200e12));
+        assert_eq!(spec["physics"][0]["study"]["params"]["n_modes"], json!(4));
+        assert_eq!(rec.params.get("freq").copied(), Some(200e12));
+        assert_eq!(rec.mesh_cells, Some(900));
+        assert_eq!(rec.mesh_hash.as_deref(), Some("abc"));
     }
 }

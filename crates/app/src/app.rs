@@ -150,6 +150,12 @@ pub struct App {
     pub validated_cache: std::cell::RefCell<Option<(std::time::Instant, String, nyx_engine::validated::Validated)>>,
     /// the results files being written on engine jobs (job id, path): they do not make the window busy, a failure is shown when they end
     pub exports: HashMap<u64, String>,
+    /// run metadata `(wf_id, exp, rid, target)` for async `results.h5` export byte-size patching (`Y6`)
+    pub export_runs: HashMap<u64, (String, String, String, String)>,
+    /// solved project snapshots per physics code for specific staleness diagnostics (`I4`)
+    pub solved_projects: HashMap<String, nyx_engine::Project>,
+    /// two-way hover & click state synchronized between inspector panels and viewport
+    pub canvas_hover: CanvasHover,
     /// the title of the results file being opened on a job, `Some` from the request until the draft workflow is made
     pub opening: Option<String>,
     pub conv_factor: f64,
@@ -253,6 +259,9 @@ impl App {
             convergence: None,
             validated_cache: std::cell::RefCell::new(None),
             exports: HashMap::new(),
+            export_runs: HashMap::new(),
+            solved_projects: HashMap::new(),
+            canvas_hover: CanvasHover::default(),
             opening: None,
             conv_factor: 0.6,
             conv_tol: 1e-3,
@@ -457,6 +466,56 @@ impl App {
         self.job_kind != Some(JobKind::Open) && (!self.shell.active() || self.busy.is_none())
     }
 
+    /// Unified Compute readiness check used across F5, the Compute button, Run -> Compute, and the Stale band (`E1`, `Z4`).
+    pub(crate) fn can_compute(&self) -> Result<(), String> {
+        let has_modal = self.shell.sheet != crate::shell::Sheet::None
+            || self.shell.confirm_cancel
+            || self.nys.confirm_destructive.is_some()
+            || self.show_queue;
+        if has_modal {
+            return Err("Close the open dialog before computing.".into());
+        }
+        if self.active_load_error().is_some() {
+            return Err("Fix or restore this workflow before computing.".into());
+        }
+        if self.nys.running {
+            return Err("A .nys script is currently running.".into());
+        }
+        if self.busy.is_some() {
+            return Err(if self.job_kind == Some(JobKind::Mesh) {
+                "Mesh is building…".to_string()
+            } else {
+                let running_title = self
+                    .shell
+                    .run
+                    .as_ref()
+                    .and_then(|r| self.shell.open.get(&r.wf_id).map(|ow| ow.title()))
+                    .or_else(|| self.busy.as_ref().map(|(what, _)| what.clone()))
+                    .unwrap_or_else(|| "Another job".into());
+                format!("{running_title} is currently running")
+            });
+        }
+        if self.active().is_none() {
+            return Err("Add a physics to this workflow before computing.".into());
+        }
+        if let Some(err) = self.geom_ui.error() {
+            return Err(format!("Fix geometry or mesh first: {err}"));
+        }
+        if let Some(err) = &self.doc.mesh_error {
+            return Err(format!("Fix geometry or mesh first: {err}"));
+        }
+        if let Some((idx, err)) = self.rule_errors.iter().min_by_key(|(i, _)| *i) {
+            return Err(format!("Fix condition {} first: {err}", idx + 1));
+        }
+        if self.geom_edit.features.is_empty() {
+            return Err("Add geometry features and build the mesh first.".into());
+        }
+        if self.doc.mesh.is_none() {
+            return Err("There is no mesh to solve on yet — build the mesh first.".into());
+        }
+        Ok(())
+    }
+
     /// True (and a message in the status bar) when a solve or a check cannot be submitted now: while a results file is being opened, which
     /// replaces the project the request would have been made for. Behind any other job the request waits in the queue.
     fn refuse_unless_queueable(&mut self) -> bool {
@@ -485,15 +544,38 @@ impl App {
                         return Some("a newer result of this physics replaced it");
                     }
                     if stale {
+                        if let Some(solved) = self.solved_projects.get(id) {
+                            let now = self.engine.project();
+                            if now.geometry != solved.geometry {
+                                return Some("Geometry changed since this solve");
+                            }
+                            if now.mesh != solved.mesh || now.mesh_for(id) != solved.mesh_for(id) {
+                                return Some("Mesh settings changed since this solve");
+                            }
+                            if now.materials != solved.materials
+                                || now.strict_material_range != solved.strict_material_range
+                                || now.spec(id).map(|s| &s.materials) != solved.spec(id).map(|s| &s.materials)
+                            {
+                                return Some("Materials changed since this solve");
+                            }
+                            if now.spec(id).map(|s| (&s.bcs, &s.params)) != solved.spec(id).map(|s| (&s.bcs, &s.params)) {
+                                return Some("Conditions changed since this solve");
+                            }
+                            if now.spec(id).map(|s| (&s.study, s.order)) != solved.spec(id).map(|s| (&s.study, s.order)) {
+                                return Some("Study changed since this solve");
+                            }
+                        }
                         return Some("the model changed since this solve");
                     }
                 }
             }
         }
-        if self.geom_edit != self.engine.project().geometry || self.mesh_edit != self.engine.project().mesh {
-            return Some("Geometry or Mesh edits are not applied yet");
+        match (self.geom_edit != self.engine.project().geometry, self.mesh_edit != self.engine.project().mesh) {
+            (true, true) => Some("Geometry and Mesh edits are not applied yet"),
+            (true, false) => Some("Geometry edits are not applied yet"),
+            (false, true) => Some("Mesh settings edits are not applied yet"),
+            (false, false) => None,
         }
-        None
     }
 
     /// Diagnostics only (productivity plan P0): when `NYX_FRAME_LOG` names a file ending in `.csv`, appends one row per frame: wall time of the
@@ -703,10 +785,44 @@ impl App {
         let finished = crate::spans::span("engine_poll", || self.engine.poll());
         let n_finished = finished.len();
         for (id, outcome) in finished {
-            // a results file written on a job: it never held the window, only a failure is shown
+            // a results file written on a job: it never held the window, only a failure is shown; on success patch true byte size (`Y6`)
             if let Some(path) = self.exports.remove(&id) {
+                let meta = self.export_runs.remove(&id);
                 if let Err(e) = outcome {
                     self.error = Some(format!("Results file {path}: {e}"));
+                } else if let Some((wf_id, exp, rid, target)) = meta {
+                    if let Ok(md) = std::fs::metadata(&target) {
+                        let bytes = md.len();
+                        if let Some(w) = self.shell.open.get_mut(&wf_id) {
+                            if !w.read_only {
+                                if let Some(d) = w.dir.as_mut() {
+                                    let mut arts = d
+                                        .runs(&exp)
+                                        .0
+                                        .into_iter()
+                                        .find(|r| r.id == rid)
+                                        .map(|r| r.artifacts)
+                                        .unwrap_or_default();
+                                    if let Some(a) = arts.iter_mut().find(|a| a.kind == "result" || a.path.ends_with(".h5")) {
+                                        a.bytes = bytes;
+                                    } else {
+                                        arts.push(nyx_engine::facade::store::runs::Artifact {
+                                            kind: "result".into(),
+                                            path: format!("runs/{rid}/results.h5"),
+                                            bytes,
+                                        });
+                                    }
+                                    let patch = nyx_engine::facade::store::runs::RunPatch { artifacts: Some(arts), ..Default::default() };
+                                    if d.patch_run(&exp, &rid, patch).is_ok() {
+                                        if w.exp == exp {
+                                            w.reload_runs();
+                                        }
+                                        self.defer(crate::shell::Deferred::RefreshEntries);
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 continue;
             }
@@ -779,7 +895,7 @@ impl App {
                     self.shell.opening_run = None;
                     self.set_error(e.to_string());
                 }
-                (Some(JobKind::Solve), Ok(summary)) => self.take_solved(&summary),
+                (Some(JobKind::Solve), Ok(summary)) => self.take_solved_with_log(&summary, &job_log),
                 (Some(JobKind::Solve), Err(nyx_engine::facade::physics::Error::Cancelled)) => {
                     self.error = None;
                     self.record_end(nyx_engine::facade::store::runs::RunStatus::Cancelled, None, &job_log);
@@ -812,6 +928,10 @@ impl App {
 
     /// A solve came back: the mesh it used, and one result view per physics it solved.
     pub(crate) fn take_solved(&mut self, summary: &Value) {
+        self.take_solved_with_log(summary, &[]);
+    }
+
+    pub(crate) fn take_solved_with_log(&mut self, summary: &Value, job_log: &[String]) {
         crate::spans::span("take_model", || self.take_model());
         let Some(mesh) = self.doc.mesh.clone() else { return };
         // a job that finished after the project changed again, or after a newer job, can come back with results the engine did not keep (`stored`
@@ -826,9 +946,13 @@ impl App {
         let active = self.active();
         let mut last_secs = 0.0;
         let mut live: Option<Arc<SolveResult>> = None;
+        let proj_snap = self.engine.project().clone();
         for id in &solved {
-            let Some((result, _)) = self.engine.result(id) else { continue };
+            let Some((result, stale)) = self.engine.result(id) else { continue };
             let result = result.clone();
+            if !stale {
+                self.solved_projects.insert(id.clone(), proj_snap.clone());
+            }
             let name = self.physics_name(id);
             last_secs = result.seconds;
             let rv = crate::spans::span("result_view", || ResultView::new(name, Some(id.clone()), result.clone(), &mesh));
@@ -844,7 +968,7 @@ impl App {
             // the run record is written on a later frame (`run_deferred`): file writes, 9 to 17 ms, are not part of showing the result
             self.shell.live_run = None;
             if let Some(rc) = self.shell.run.take() {
-                self.defer(crate::shell::Deferred::Record { rc, result: r });
+                self.defer(crate::shell::Deferred::Record { rc, result: r, job_log: job_log.to_vec() });
             }
         }
         // the result on show is the active physics' one
@@ -980,6 +1104,7 @@ impl App {
         if self.cmd("project_open", json!({ "path": path.to_str().unwrap_or_default() })).is_some() {
             self.convergence = None;
             self.study_params_cache.clear();
+            self.solved_projects.clear();
             self.adopt();
             self.project_path = Some(path.to_path_buf());
             self.rebuild_mesh();
@@ -995,6 +1120,7 @@ impl App {
         if self.cmd("project_open", json!({ "path": e.path.to_str().unwrap_or_default() })).is_some() {
             self.convergence = None;
             self.study_params_cache.clear();
+            self.solved_projects.clear();
             self.adopt();
             self.project_path = None;
             self.rebuild_mesh();
@@ -1139,9 +1265,11 @@ impl App {
         match nyx_script::host::check(&mut eng, name, code, &nyx_script::Limits::default(), &opts) {
             Ok(()) => {
                 self.nys.check_msg = Some(Ok("Static check passed: syntax and nyx commands are valid.".into()));
+                self.nys.error_lines = crate::sheets::parse_error_lines(&self.nys.check_msg, &self.nys.output);
             }
             Err(e) => {
                 self.nys.check_msg = Some(Err(e));
+                self.nys.error_lines = crate::sheets::parse_error_lines(&self.nys.check_msg, &self.nys.output);
             }
         }
     }
@@ -1215,6 +1343,7 @@ impl App {
         match res {
             Err(e) => {
                 self.nys.output = Some(Err(e.clone()));
+                self.nys.error_lines = crate::sheets::parse_error_lines(&self.nys.check_msg, &self.nys.output);
                 self.set_error(e);
             }
             Ok(out) => {
@@ -1225,18 +1354,25 @@ impl App {
                 }
                 self.convergence = None;
                 self.study_params_cache.clear();
+                self.solved_projects.clear();
                 self.adopt();
                 self.forget_validated();
                 if let Some(m) = out.model {
                     self.doc.set_model(m, "script");
                     self.after_mesh_change();
                 } else {
+                    self.doc.clear_mesh();
+                    self.after_mesh_change();
                     self.rebuild_mesh();
                 }
                 let active = self.active();
                 let mut active_res: Option<Arc<SolveResult>> = None;
+                let proj_snap = self.engine.project().clone();
                 if let Some(mesh) = self.doc.mesh.clone() {
                     for (phys, r) in &out.results {
+                        if self.engine.result(phys).is_some_and(|(_, stale)| !stale) {
+                            self.solved_projects.insert(phys.clone(), proj_snap.clone());
+                        }
                         let name = self.physics_name(phys);
                         let rv = ResultView::new(name, Some(phys.clone()), r.clone(), &mesh);
                         if active.as_deref() == Some(phys.as_str()) {
@@ -1268,7 +1404,7 @@ impl App {
                                 params,
                                 started: Instant::now(),
                             };
-                            self.shell.live_run = self.record_ok(rc, &r);
+                            self.shell.live_run = self.record_ok(rc, &r, &[]);
                         }
                     }
                 }
@@ -1278,6 +1414,7 @@ impl App {
                 }
                 lines.push(format!("{} engine commands in {:.2} s", out.calls, out.seconds));
                 self.nys.output = Some(Ok(lines.join("\n")));
+                self.nys.error_lines = crate::sheets::parse_error_lines(&self.nys.check_msg, &self.nys.output);
                 self.status = format!("Script finished: {} engine commands in {:.2} s", out.calls, out.seconds);
             }
         }
@@ -1302,6 +1439,7 @@ impl App {
             Ok(()) => {
                 self.convergence = None;
                 self.study_params_cache.clear();
+                self.solved_projects.clear();
                 self.adopt();
                 self.project_path = None;
                 self.rebuild_mesh();
@@ -1453,7 +1591,17 @@ impl App {
                     }
                 });
             });
-            ui.weak(host.config.display().to_string());
+            ui.horizontal(|ui| {
+                ui.weak(shorten_home_path(&host.config))
+                    .on_hover_text(host.config.display().to_string());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Copy").on_hover_text("Copy config path").clicked() {
+                        let full = host.config.display().to_string();
+                        ui.ctx().copy_text(full.clone());
+                        self.connect_note = Some(format!("Copied {full}"));
+                    }
+                });
+            });
             if let Status::Unreadable { why } = &status {
                 ui.colored_label(crate::theme::danger(ui.ctx()), why);
             }
@@ -1464,7 +1612,17 @@ impl App {
             ui.label(n);
         }
         ui.separator();
-        ui.weak(format!("Server: {}", server.display()));
+        ui.horizontal(|ui| {
+            ui.weak(format!("Server: {}", shorten_home_path(&server)))
+                .on_hover_text(server.display().to_string());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("Copy").on_hover_text("Copy server path").clicked() {
+                    let full = server.display().to_string();
+                    ui.ctx().copy_text(full.clone());
+                    self.connect_note = Some(format!("Copied {full}"));
+                }
+            });
+        });
         ui.horizontal_wrapped(|ui| {
             if ui.button("Copy instructions for an AI").on_hover_text("A text for any AI app that can edit files: it tells the app which file to change and what to add.").clicked() {
                 ui.ctx().copy_text(nyx_connect::agent_instructions(&env, &server));
@@ -1675,6 +1833,57 @@ impl App {
         assign_with_pml(labels, |l| key.get(&l).cloned().unwrap_or_else(|| name_of(l)), true, &layers)
     }
 
+    fn domains_for_feature(&self, feat_id: u64) -> Vec<i32> {
+        use nyx_engine::facade::geom::model::Op;
+        let mut region_names: Vec<String> = Vec::new();
+        for f in &self.geom_edit.features {
+            if f.id as u64 == feat_id {
+                region_names.push(f.name.clone());
+            }
+            if let Op::Overlay { regions, .. } = &f.op {
+                for r in regions {
+                    if r.input as u64 == feat_id {
+                        region_names.push(r.name.clone());
+                    }
+                }
+            }
+        }
+        if region_names.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for (&id, name) in &self.vp.domain_names {
+            let base = name.split('.').next().unwrap_or(name);
+            if region_names.iter().any(|rn| rn == name || rn == base) && !out.contains(&id) {
+                out.push(id);
+            }
+        }
+        out
+    }
+
+    fn feature_for_domain(&self, dom_id: i32) -> Option<u64> {
+        use nyx_engine::facade::geom::model::Op;
+        let dom_name = self
+            .vp
+            .domain_names
+            .get(&dom_id)
+            .map(String::as_str)
+            .or_else(|| self.domain_names.iter().find(|(id, _)| *id == dom_id).map(|(_, n)| n.as_str()))?;
+        let base = dom_name.split('.').next().unwrap_or(dom_name);
+        for f in &self.geom_edit.features {
+            if let Op::Overlay { regions, .. } = &f.op {
+                if let Some(r) = regions.iter().find(|r| r.name == dom_name || r.name == base) {
+                    return Some(r.input as u64);
+                }
+            }
+        }
+        self.geom_edit
+            .features
+            .iter()
+            .find(|f| f.name == dom_name || f.name == base)
+            .map(|f| f.id as u64)
+    }
+
     pub fn viewport_ui(&mut self, ui: &mut egui::Ui) {
         // everything on the canvas uses the colours of the canvas: dark by default, also in a light window (Settings: Canvas)
         let ink = crate::theme::ink(ui.ctx(), self.shell.settings().canvas == "theme");
@@ -1696,6 +1905,85 @@ impl App {
         let preview = if editing_geom && blocked_err.is_none() { self.geom_ui.preview.clone() } else { None };
         let show_results = show_results && preview.is_none() && blocked_err.is_none();
         let view = if blocked_err.is_some() { None } else { preview.or_else(|| self.doc.view.clone()) };
+
+        // Drive transient / mode animation playback regardless of which inspector tab is open (`J4`)
+        if show_results {
+            if let Some(i) = self.current {
+                if let Some(rv) = self.results.get_mut(i) {
+                    let nsol = rv.sols.len();
+                    if rv.playing && nsol > 1 {
+                        let step_ms = 180u64;
+                        let now = Instant::now();
+                        if rv.last_step.is_none_or(|t| now.duration_since(t) >= std::time::Duration::from_millis(step_ms)) {
+                            rv.sol = (rv.sol + 1) % nsol;
+                            rv.values_cache = None;
+                            rv.last_step = Some(now);
+                        }
+                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(step_ms));
+                    }
+                }
+            }
+        }
+
+        self.vp.meshing_active = self.job_kind == Some(JobKind::Mesh);
+        self.vp.preview_stale = editing_geom && blocked_err.is_none();
+        if editing_geom {
+            let gd = self.geom_ui.domain_names_vec();
+            let gb = self.geom_ui.boundary_names_vec();
+            self.vp.domain_names = if gd.is_empty() { self.domain_names.iter().cloned().collect() } else { gd.into_iter().collect() };
+            self.vp.boundary_names = gb.into_iter().collect();
+        } else if let Some(model) = &self.doc.model {
+            self.vp.domain_names = self.domain_names.iter().cloned().collect();
+            self.vp.boundary_names = model.labels().boundaries.iter().map(|b| (b.id, b.name.clone())).collect();
+        } else {
+            self.vp.domain_names = self.domain_names.iter().cloned().collect();
+            self.vp.boundary_names.clear();
+        }
+
+        if self.tab == Tab::Geometry {
+            self.vp.ext_highlight_domains = self
+                .geom_ui
+                .hovered_feature
+                .map(|fid| self.domains_for_feature(fid as u64))
+                .unwrap_or_default();
+            self.vp.ext_highlight_boundaries = self.geom_ui.hovered_boundary.into_iter().collect();
+        } else if self.tab != Tab::Materials {
+            self.vp.ext_highlight_domains.clear();
+            self.vp.ext_highlight_boundaries.clear();
+        }
+
+        let mesh_n_points = self.doc.mesh.as_ref().map(|m| m.n_points()).unwrap_or(0);
+        if show_results {
+            if let Some(i) = self.current {
+                if let Some(rv) = self.results.get(i) {
+                    let sol = rv.sol.min(rv.sols.len().saturating_sub(1));
+                    let slice_vals = if rv.result.dim == 3 && rv.clip_axis.is_some() && mesh_n_points > 0 {
+                        rv.sols
+                            .get(sol)
+                            .and_then(|s| s.fields.get(rv.field))
+                            .filter(|f| f.values.len() >= mesh_n_points)
+                            .map(|f| Arc::new(f.values[..mesh_n_points].iter().map(|&x| x as f32).collect()))
+                    } else {
+                        None
+                    };
+                    self.vp.clip_axis = if rv.result.dim == 3 { rv.clip_axis } else { None };
+                    self.vp.clip_offset = rv.clip_offset;
+                    self.vp.clip_invert = rv.clip_invert;
+                    self.vp.surface_alpha = if rv.result.dim == 3 { rv.surface_alpha } else { 1.0 };
+                    self.vp.slice_mesh = if rv.result.dim == 3 && rv.clip_axis.is_some() { self.doc.mesh.clone() } else { None };
+                    self.vp.slice_values = slice_vals;
+                    self.vp.show_undeformed = rv.show_undeformed;
+                    self.vp.deformation_scale = (rv.warp != 0.0).then_some(rv.warp);
+                }
+            }
+        } else {
+            self.vp.clip_axis = None;
+            self.vp.surface_alpha = 1.0;
+            self.vp.slice_mesh = None;
+            self.vp.slice_values = None;
+            self.vp.show_undeformed = false;
+            self.vp.deformation_scale = None;
+        }
 
         let stale = if show_results { self.current.and_then(|i| self.stale_reason(i)) } else { None };
         let out = match (self.current, view) {
@@ -1732,6 +2020,22 @@ impl App {
             }
             _ => self.vp.show(ui, Content::Empty, false, &ink),
         };
+
+        self.canvas_hover = CanvasHover {
+            hovered_feature: self.geom_ui.hovered_feature.map(u64::from),
+            selected_feature: self.geom_ui.selected_feature.map(u64::from),
+            hovered_domain: self.vp.hover_domain,
+            hovered_boundary: self.vp.hover_boundary,
+            clicked_domain: self.vp.clicked_domain,
+            clicked_boundary: self.geom_ui.clicked_boundary,
+        };
+        if let Some(dom_id) = self.vp.clicked_domain {
+            if let Some(fid) = self.feature_for_domain(dom_id) {
+                let fid32 = fid as u32;
+                self.geom_ui.ext_selected_feature = Some(fid32);
+                self.geom_ui.scroll_to_feature = Some(fid32);
+            }
+        }
         if let Some(err) = blocked_err {
             let ctx = ui.ctx().clone();
             let rect = out.rect.shrink(14.0);
@@ -1840,14 +2144,15 @@ impl App {
         if ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::PointerButton { .. }))) {
             ctx.request_repaint();
         }
-        if self.shell.display_phys.is_none() {
-            if let Some(mon_sz) = ctx.input(|i| i.viewport().monitor_size) {
-                let native = ctx.native_pixels_per_point().unwrap_or(1.0);
-                self.shell.display_phys = Some((
-                    (mon_sz.x * native).round().max(1.0) as u32,
-                    (mon_sz.y * native).round().max(1.0) as u32,
-                    native,
-                ));
+        if let Some(mon_sz) = ctx.input(|i| i.viewport().monitor_size) {
+            let native = ctx.native_pixels_per_point().unwrap_or(1.0);
+            let next_phys = (
+                (mon_sz.x * native).round().max(1.0) as u32,
+                (mon_sz.y * native).round().max(1.0) as u32,
+                native,
+            );
+            if self.shell.display_phys != Some(next_phys) {
+                self.shell.display_phys = Some(next_phys);
                 self.sync_look(ctx);
             }
         }
@@ -1923,19 +2228,24 @@ impl App {
                 self.do_act(ctx, act);
             }
         }
-        if esc && self.busy.is_some() {
-            if self.shell.active() {
-                // Esc never cancels silently in the shell: it asks first, unless a dialog/sheet/queue already owns Esc
-                if !self.show_queue
-                    && self.shell.sheet == crate::shell::Sheet::None
-                    && !self.shell.confirm_cancel
-                    && !self.cancel_requested()
-                    && self.nys.confirm_destructive.is_none()
-                {
-                    self.shell.confirm_cancel = true;
+        if esc {
+            let modal_owns_esc = self.show_queue
+                || self.shell.sheet != crate::shell::Sheet::None
+                || self.shell.confirm_cancel
+                || self.nys.confirm_destructive.is_some();
+            if self.picking.is_some() && !modal_owns_esc {
+                self.picking = None;
+                self.picked.clear();
+                self.suggestions.clear();
+            } else if self.busy.is_some() {
+                if self.shell.active() {
+                    // Esc never cancels silently in the shell: it asks first, unless a dialog/sheet/queue already owns Esc
+                    if !modal_owns_esc && !self.cancel_requested() {
+                        self.shell.confirm_cancel = true;
+                    }
+                } else if !self.cancel_requested() {
+                    self.cancel_job();
                 }
-            } else if !self.cancel_requested() {
-                self.cancel_job();
             }
         }
     }
@@ -1943,6 +2253,7 @@ impl App {
     pub(crate) fn draw_ui(&mut self, ui: &mut egui::Ui) {
         let t_ui = Instant::now();
         self.track_surface_and_pointer(ui.ctx(), true);
+        self.sync_look(ui.ctx());
         self.handle_zoom_shortcuts(ui.ctx());
         ui.ctx().layer_painter(egui::LayerId::background()).rect_filled(
             ui.ctx().content_rect(),
@@ -2000,6 +2311,35 @@ impl App {
             self.frame_csv(t_ui.elapsed().as_secs_f64() * 1e3, t_vp.elapsed().as_secs_f64() * 1e3);
         }
     }
+}
+
+/// Shortens `path` by substituting `$HOME` / `%USERPROFILE%` with `~` and truncating long middle segments.
+pub(crate) fn shorten_home_path(path: &std::path::Path) -> String {
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
+        .map(PathBuf::from);
+    let mut s = if let Some(h) = home {
+        if let Ok(rel) = path.strip_prefix(&h) {
+            if rel.as_os_str().is_empty() {
+                "~".to_string()
+            } else {
+                format!("~{}{}", std::path::MAIN_SEPARATOR, rel.display())
+            }
+        } else {
+            path.display().to_string()
+        }
+    } else {
+        path.display().to_string()
+    };
+    const MAX_CHARS: usize = 46;
+    let count = s.chars().count();
+    if count > MAX_CHARS {
+        let head: String = s.chars().take(12).collect();
+        let tail: String = s.chars().skip(count.saturating_sub(MAX_CHARS - 13)).collect();
+        s = format!("{head}…{tail}");
+    }
+    s
 }
 
 impl eframe::App for App {
@@ -2295,10 +2635,10 @@ mod tests {
         assert_eq!(a.stale_reason(i), None);
         // an edit of the Geometry tab that was not applied: the engine does not know it yet, the window does
         nyx_engine::geometry::set_param(&mut a.geom_edit, "w", &json!(6.0e-7)).unwrap();
-        assert_eq!(a.stale_reason(i), Some("Geometry or Mesh edits are not applied yet"));
+        assert_eq!(a.stale_reason(i), Some("Geometry edits are not applied yet"));
         // applied: now the engine says so
         assert!(a.push_edits(), "{:?}", a.error);
-        assert_eq!(a.stale_reason(i), Some("the model changed since this solve"));
+        assert_eq!(a.stale_reason(i), Some("Geometry changed since this solve"));
         // the band is drawn on a headless context without a panic, with the button to solve again
         let ctx = a.ctx.clone();
         frame(&ctx, |ui| {
@@ -2314,7 +2654,7 @@ mod tests {
         let j = b.current.expect("a result on show");
         assert_eq!(b.stale_reason(j), None);
         b.cmd("set_study", json!({ "physics": "ems", "kind": "modes", "params": { "freq": 190.0e12, "n_modes": 2, "n_target": 2.75 } }));
-        assert_eq!(b.stale_reason(j), Some("the model changed since this solve"));
+        assert_eq!(b.stale_reason(j), Some("Study changed since this solve"));
     }
 
     /// A sweep started from a workflow (UX plan U5): the points are jobs of the engine's queue that the chip and the popover show, each finished
@@ -3041,12 +3381,22 @@ mod tests {
             gui_click_at(a, rect.center());
             return;
         }
-        let popup_pos = gui_find_text(&texts, "air")
-            .or_else(|| gui_find_text(&texts, "numbers"))
+        if gui_find_text(&texts, "Search materials…").is_some() {
+            let mut raw = egui::RawInput::default();
+            raw.events.push(egui::Event::Text(item.to_string()));
+            texts = gui_frame(a, raw);
+            if let Some(rect) = texts.iter().rev().find(|(t, _)| t == item).map(|(_, r)| *r) {
+                gui_click_at(a, rect.center());
+                return;
+            }
+        }
+        let popup_pos = gui_find_text(&texts, "Diamond")
+            .or_else(|| gui_find_text(&texts, "Fused silica"))
+            .or_else(|| gui_find_text(&texts, "air"))
             .or_else(|| gui_find_text(&texts, "aluminium"))
             .unwrap_or_else(|| panic!("open material ComboBox popup not found while looking for '{item}'; texts={texts:?}"))
             .center();
-        for _ in 0..8 {
+        for _ in 0..16 {
             let mut raw = egui::RawInput::default();
             raw.events.push(egui::Event::PointerMoved(popup_pos));
             gui_frame_sized_scroll(a, raw, E2E_SCREEN, -200.0);
@@ -3173,8 +3523,7 @@ mod tests {
 
         // Click "Blank experiment", select ems and 2D, type "soi300_blank_gui" into the title field, click "Create workflow"
         gui_click_text(&mut a, "Blank experiment");
-        gui_click_text(&mut a, "Electromagnetic waves");
-        gui_click_text(&mut a, "Electromagnetic waves");
+        gui_click_text(&mut a, "EM waves");
         gui_click_text(&mut a, "2D section");
         let modal_inputs: Vec<egui::Rect> = gui_focusable_rects(&a)
             .into_iter()
@@ -3249,7 +3598,36 @@ mod tests {
         assert_eq!(y_params_ready - y_params_pending, 0.0, "Parameters shifted vertically during feedback transition");
         assert_eq!(y_features_ready - y_features_pending, 0.0, "Features shifted vertically during feedback transition");
 
-        // Set element size h (m) to "220 nm"
+        // Add 2nd parameter and set w = 500 nm (5e-7) and h_si = 300 nm (3e-7) while Parameters is visible
+        gui_click_text(&mut a, "+ parameter");
+        assert_eq!(a.geom_edit.params.len(), 2);
+        let texts = gui_frame(&mut a, egui::RawInput::default());
+        let params_hdr = gui_find_text(&texts, "Parameters").unwrap();
+        let add_param = gui_find_text(&texts, "+ parameter").unwrap();
+        let mut pboxes: Vec<egui::Rect> = gui_focusable_rects(&a)
+            .into_iter()
+            .map(|(_, _, r)| r)
+            .filter(|r| r.center().y > params_hdr.max.y && r.center().y < add_param.min.y && r.max.x < 700.0)
+            .collect();
+        pboxes.sort_by_key(|a| (a.center().y as i32 / 14, a.min.x as i32));
+        assert_eq!(pboxes.len(), 4, "expected 4 parameter boxes (2 rows x 2 cols): {pboxes:?}");
+        gui_type_in_rect(&mut a, pboxes[0], "w");
+        gui_type_in_rect(&mut a, pboxes[1], "500 nm");
+        gui_type_in_rect(&mut a, pboxes[2], "h_si");
+        gui_type_in_rect(&mut a, pboxes[3], "300 nm");
+        assert_eq!(a.geom_edit.params[0].name, "w");
+        assert_eq!(a.geom_edit.params[0].value, nyx_engine::facade::geom::expr::Expr::Num(5e-7));
+        assert_eq!(a.geom_edit.params[1].name, "h_si");
+        assert_eq!(a.geom_edit.params[1].value, nyx_engine::facade::geom::expr::Expr::Num(3e-7));
+
+        // Scroll down to Mesh section and set element size h (m) to "220 nm"
+        for _ in 0..8 {
+            let t = gui_frame(&mut a, egui::RawInput::default());
+            if gui_find_text(&t, "adaptive mesh").is_some() && gui_find_text(&t, "element size h (m)").is_some() {
+                break;
+            }
+            gui_scroll_inspector(&mut a, -220.0);
+        }
         let texts = gui_frame(&mut a, egui::RawInput::default());
         let h_label = gui_find_text(&texts, "element size h (m)").expect("element size h (m) label");
         let h_box = gui_focusable_rects(&a)
@@ -3275,38 +3653,26 @@ mod tests {
         gui_type_in_rect(&mut a, sf_box, "0.85");
         assert_eq!(a.mesh_edit.adapt_scale, Some(0.85));
 
-        // Add 2nd parameter and set w = 500 nm (5e-7) and h_si = 300 nm (3e-7)
-        gui_click_text(&mut a, "+ parameter");
-        assert_eq!(a.geom_edit.params.len(), 2);
-        let texts = gui_frame(&mut a, egui::RawInput::default());
-        let params_hdr = gui_find_text(&texts, "Parameters").unwrap();
-        let add_param = gui_find_text(&texts, "+ parameter").unwrap();
-        let mut pboxes: Vec<egui::Rect> = gui_focusable_rects(&a)
-            .into_iter()
-            .map(|(_, _, r)| r)
-            .filter(|r| r.center().y > params_hdr.max.y && r.center().y < add_param.min.y && r.max.x < 700.0)
-            .collect();
-        pboxes.sort_by_key(|a| (a.center().y as i32 / 14, a.min.x as i32));
-        assert_eq!(pboxes.len(), 4, "expected 4 parameter boxes (2 rows x 2 cols): {pboxes:?}");
-        gui_type_in_rect(&mut a, pboxes[0], "w");
-        gui_type_in_rect(&mut a, pboxes[1], "500 nm");
-        gui_type_in_rect(&mut a, pboxes[2], "h_si");
-        gui_type_in_rect(&mut a, pboxes[3], "300 nm");
-        assert_eq!(a.geom_edit.params[0].name, "w");
-        assert_eq!(a.geom_edit.params[0].value, nyx_engine::facade::geom::expr::Expr::Num(5e-7));
-        assert_eq!(a.geom_edit.params[1].name, "h_si");
-        assert_eq!(a.geom_edit.params[1].value, nyx_engine::facade::geom::expr::Expr::Num(3e-7));
-
-        // Scroll the Geometry inspector down so the Features section is in the centre of the viewport
-        gui_scroll_inspector(&mut a, -420.0);
+        // Scroll the Geometry inspector so the Features section and both "✕" buttons are visible
+        for _ in 0..8 {
+            let t = gui_frame(&mut a, egui::RawInput::default());
+            if let Some(fh) = gui_find_text(&t, "Features") {
+                let rms = t.iter().filter(|(s, r)| s == "✕" && r.max.x < 700.0 && r.center().y > fh.max.y).count();
+                if rms >= 2 {
+                    break;
+                }
+            }
+            gui_scroll_inspector(&mut a, 220.0);
+        }
 
         // Remove the default 'regions' overlay and 'plate_box' rectangle via GUI clicks
-        // (clicking the bottom-most "remove" button first removes 'regions', then 'plate_box')
+        // (clicking the bottom-most "✕" button in the feature list first removes 'regions', then 'plate_box')
         for _ in 0..2 {
             let texts = gui_frame(&mut a, egui::RawInput::default());
+            let features_hdr = gui_find_text(&texts, "Features").expect("Features heading");
             let rm_rect = texts
                 .iter()
-                .filter(|(t, _)| t == "remove")
+                .filter(|(t, r)| t == "✕" && r.max.x < 700.0 && r.center().y > features_hdr.max.y)
                 .map(|(_, r)| *r)
                 .max_by(|a, b| a.center().y.partial_cmp(&b.center().y).unwrap())
                 .expect("remove feature button");
@@ -3321,16 +3687,55 @@ mod tests {
             ("r_si", ["-w/2", "0"], ["w/2", "h_si"]),
         ];
         for (fname, min_xz, max_xz) in rect_specs {
+            for _ in 0..8 {
+                let t = gui_frame(&mut a, egui::RawInput::default());
+                if let Some(btn) = t.iter().find(|(s, r)| s == "+ add feature" && r.max.x < 700.0).map(|(_, r)| *r) {
+                    if btn.min.y >= 245.0 && btn.max.y <= E2E_SCREEN.y - 24.0 {
+                        break;
+                    }
+                    gui_scroll_inspector(&mut a, if btn.min.y < 245.0 { 220.0 } else { -220.0 });
+                } else {
+                    gui_scroll_inspector(&mut a, -220.0);
+                }
+            }
             gui_click_text(&mut a, "+ add feature");
             gui_click_text(&mut a, "Rect");
 
+            for _ in 0..8 {
+                let t = gui_frame(&mut a, egui::RawInput::default());
+                let name_y = t.iter().filter(|(s, r)| s == "name" && r.max.x < 700.0).map(|(_, r)| r.min.y).max_by(|x, y| x.partial_cmp(y).unwrap());
+                let max_y = t.iter().filter(|(s, _)| s == "max (x, z)").map(|(_, r)| r.max.y).max_by(|x, y| x.partial_cmp(y).unwrap());
+                match (name_y, max_y) {
+                    (Some(ny), Some(my)) if ny >= 245.0 && my <= E2E_SCREEN.y - 24.0 => break,
+                    (Some(ny), _) if ny < 245.0 => {
+                        gui_scroll_inspector(&mut a, 220.0);
+                    }
+                    _ => {
+                        gui_scroll_inspector(&mut a, -220.0);
+                    }
+                }
+            }
+
             let texts = gui_frame(&mut a, egui::RawInput::default());
-            let active_chk = texts
+            let name_lbl = texts
                 .iter()
-                .filter(|(t, _)| t == "active")
+                .filter(|(t, r)| t == "name" && r.max.x < 700.0)
                 .map(|(_, r)| *r)
                 .max_by(|a, b| a.center().y.partial_cmp(&b.center().y).unwrap())
-                .expect("active checkbox in Rect feature");
+                .expect("name label in Rect feature");
+            let fboxes: Vec<egui::Rect> = gui_focusable_rects(&a)
+                .into_iter()
+                .map(|(_, _, r)| r)
+                .filter(|r| r.max.x < 700.0 && r.min.y >= 245.0 && r.max.y <= E2E_SCREEN.y - 8.0)
+                .collect();
+            let name_box = fboxes
+                .iter()
+                .copied()
+                .find(|r| (r.center().y - name_lbl.center().y).abs() < 12.0 && r.min.x >= name_lbl.max.x - 4.0)
+                .expect("feat_name box");
+            gui_type_in_rect(&mut a, name_box, fname);
+
+            let texts = gui_frame(&mut a, egui::RawInput::default());
             let min_lbl = texts
                 .iter()
                 .filter(|(t, _)| t == "min (x, z)")
@@ -3343,13 +3748,11 @@ mod tests {
                 .map(|(_, r)| *r)
                 .max_by(|a, b| a.center().y.partial_cmp(&b.center().y).unwrap())
                 .expect("max (x, z) label");
-
-            let fboxes: Vec<egui::Rect> = gui_focusable_rects(&a).into_iter().map(|(_, _, r)| r).filter(|r| r.max.x < 700.0).collect();
-            let name_box = fboxes
-                .iter()
-                .copied()
-                .find(|r| (r.center().y - active_chk.center().y).abs() < 12.0 && r.max.x <= active_chk.min.x + 8.0)
-                .expect("feat_name box");
+            let fboxes: Vec<egui::Rect> = gui_focusable_rects(&a)
+                .into_iter()
+                .map(|(_, _, r)| r)
+                .filter(|r| r.max.x < 700.0 && r.min.y >= 245.0 && r.max.y <= E2E_SCREEN.y - 8.0)
+                .collect();
             let mut min_boxes: Vec<egui::Rect> = fboxes
                 .iter()
                 .copied()
@@ -3365,19 +3768,34 @@ mod tests {
             assert_eq!(min_boxes.len(), 2, "expected 2 min (x, z) boxes for {fname}");
             assert_eq!(max_boxes.len(), 2, "expected 2 max (x, z) boxes for {fname}");
 
-            gui_type_in_rect(&mut a, name_box, fname);
             gui_type_in_rect(&mut a, min_boxes[0], min_xz[0]);
             gui_type_in_rect(&mut a, min_boxes[1], min_xz[1]);
             gui_type_in_rect(&mut a, max_boxes[0], max_xz[0]);
             gui_type_in_rect(&mut a, max_boxes[1], max_xz[1]);
 
             // Collapse this Rect feature header so the inspector stays compact for the next feature
-            let hdr_needle = format!("{fname}  ·  Rect");
-            gui_click_text(&mut a, &hdr_needle);
+            let texts = gui_frame(&mut a, egui::RawInput::default());
+            let hdr_rect = texts
+                .iter()
+                .filter(|(t, r)| t == fname && r.max.x < 700.0)
+                .map(|(_, r)| *r)
+                .next()
+                .unwrap_or_else(|| panic!("feature header '{fname}' not found"));
+            gui_click_at(&mut a, hdr_rect.center());
         }
 
         // Add Overlay feature and name the 3 regions BOX, Clad, Si
-        gui_scroll_inspector(&mut a, -500.0);
+        for _ in 0..8 {
+            let t = gui_frame(&mut a, egui::RawInput::default());
+            if let Some(btn) = t.iter().find(|(s, r)| s == "+ add feature" && r.max.x < 700.0).map(|(_, r)| *r) {
+                if btn.min.y >= 245.0 && btn.max.y <= E2E_SCREEN.y - 24.0 {
+                    break;
+                }
+                gui_scroll_inspector(&mut a, if btn.min.y < 245.0 { 220.0 } else { -220.0 });
+            } else {
+                gui_scroll_inspector(&mut a, -220.0);
+            }
+        }
         gui_click_text(&mut a, "+ add feature");
         let mut texts = gui_frame(&mut a, egui::RawInput::default());
         if !texts.iter().any(|(t, _)| t == "Overlay") {
@@ -3424,6 +3842,13 @@ mod tests {
         gui_type_in_rect(&mut a, rboxes[2], "Si");
 
         // Click "Build mesh"
+        for _ in 0..8 {
+            let t = gui_frame(&mut a, egui::RawInput::default());
+            if gui_find_text(&t, "Build mesh").is_some() {
+                break;
+            }
+            gui_scroll_inspector(&mut a, -220.0);
+        }
         gui_click_text(&mut a, "Build mesh");
         wait_idle(&mut a, 60);
         assert!(a.error.is_none(), "mesh build error: {:?}", a.error);
@@ -3463,7 +3888,7 @@ mod tests {
 
         // Set wavelength 1550 nm (freq ≈ 193.414e12), n_target = 2.85, n_modes = 4, P2
         let texts = gui_frame(&mut a, egui::RawInput::default());
-        let lam_lbl = gui_find_text(&texts, "wavelength λ₀ (vacuum) [m]").expect("wavelength helper label");
+        let lam_lbl = gui_find_text(&texts, "λ₀ [m]").expect("wavelength helper label");
         let lam_box = gui_focusable_rects(&a)
             .into_iter()
             .map(|(_, _, r)| r)

@@ -151,19 +151,58 @@ impl App {
     /// The engine's queue as it is now.
     pub fn activity(&self) -> Activity {
         let mut a = Activity::of(&self.engine.queue_list(None, None), self.engine.jobs().paused());
-        if let Some(rc) = &self.shell.run {
-            let wf_title = self
-                .shell
+        let lookup_title = |wf_id: &str| {
+            self.shell
                 .open
-                .get(&rc.wf_id)
+                .get(wf_id)
                 .map(|w| w.title())
-                .or_else(|| self.shell.entries.iter().find(|e| e.wf.id == rc.wf_id).map(|e| e.wf.title.clone()));
+                .or_else(|| self.shell.entries.iter().find(|e| e.wf.id == wf_id).map(|e| e.wf.title.clone()))
+        };
+        if let Some(rc) = &self.shell.run {
+            let wf_title = lookup_title(&rc.wf_id);
             let job_id = self.job.as_ref().map(|j| j.0);
             let single_row = a.rows.len() == 1;
             for r in &mut a.rows {
                 if job_id.is_some_and(|id| r.id == id) || (single_row && r.running) {
                     r.wf_id = Some(rc.wf_id.clone());
                     r.wf_title = wf_title.clone();
+                }
+            }
+        }
+        if let Some(sw) = &self.sweep {
+            if !sw.complete() {
+                let done = sw.finished();
+                let total = sw.points.len();
+                let progress = format!("Sweep {done}/{total}");
+                let wf_title = lookup_title(&sw.wf_id);
+                let sweep_prefix = format!("Sweep {} point ", sw.id);
+                let mut matched_any = false;
+                for r in &mut a.rows {
+                    let is_sw = sw.points.iter().any(|p| p.job_id == Some(r.id)) || r.label.starts_with(&sweep_prefix);
+                    if is_sw {
+                        matched_any = true;
+                        r.wf_id = Some(sw.wf_id.clone());
+                        r.wf_title = wf_title.clone();
+                        r.label = format!("{progress} · {}", r.label);
+                    }
+                }
+                if !matched_any {
+                    a.rows.insert(
+                        0,
+                        Row {
+                            id: sw.id,
+                            label: progress,
+                            running: true,
+                            stage: String::new(),
+                            seconds: 0.0,
+                            position: 0,
+                            priority: 3,
+                            owner: "gui".into(),
+                            cancel_requested: false,
+                            wf_id: Some(sw.wf_id.clone()),
+                            wf_title,
+                        },
+                    );
                 }
             }
         }
@@ -205,9 +244,10 @@ impl App {
         let activity = self.activity();
         let mut act: Vec<(Action, u64)> = vec![];
         let mut jump_to: Option<String> = None;
+        let tabbar_bottom_y = ctx.data(|d| d.get_temp::<f32>(egui::Id::unique("tabbar_bottom_y")).unwrap_or(78.0));
         let area = egui::Area::new(egui::Id::unique("queue-popover"))
             .order(egui::Order::Foreground)
-            .anchor(Align2::RIGHT_TOP, Vec2::new(-12.0, 52.0))
+            .anchor(Align2::RIGHT_TOP, Vec2::new(-12.0, tabbar_bottom_y + 4.0))
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style()).fill(theme::card(ctx)).stroke(Stroke::new(1.0, theme::edge(ctx))).inner_margin(egui::Margin::same(14)).show(ui, |ui| {
                     ui.set_width(440.0);
@@ -282,9 +322,11 @@ impl App {
                     });
                 });
             });
-        // a click outside the popover (and not on the chip, which toggles it) or Esc closes it
+        // a click outside the popover (and not on the top bar / chip, where p.y <= tabbar_bottom_y) or Esc closes it
         let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
-        let outside = ctx.input(|i| i.pointer.any_pressed()) && !area.response.contains_pointer() && ctx.input(|i| i.pointer.interact_pos()).is_some_and(|p| p.y > 50.0);
+        let outside = ctx.input(|i| i.pointer.any_pressed())
+            && !area.response.contains_pointer()
+            && ctx.input(|i| i.pointer.interact_pos()).is_some_and(|p| p.y > tabbar_bottom_y);
         for (what, id) in act {
             match what {
                 Action::Cancel => {
@@ -339,7 +381,7 @@ impl App {
             });
         });
         if again {
-            self.compute();
+            self.shell_compute();
         }
     }
 
@@ -471,5 +513,58 @@ mod tests {
         a.rows[0].wf_id = Some("wf1".into());
         a.rows[0].wf_title = Some("Waveguide".into());
         assert_eq!(a.chip_text(), "Waveguide · Solving EM waves");
+    }
+
+    #[test]
+    fn activity_includes_incomplete_sweep_with_progress_and_title() {
+        let mut app = App::with_context(egui::Context::default());
+        let mut wf = crate::shell::OpenWf::new("wf_sw".into());
+        wf.draft_title = "Ring resonator".into();
+        app.shell.open.insert("wf_sw".into(), wf);
+        app.sweep = Some(crate::sweepui::Active {
+            wf_id: "wf_sw".into(),
+            exp: "e1".into(),
+            id: 42,
+            param: "w".into(),
+            axes: vec![],
+            base: serde_json::Value::Null,
+            points: vec![
+                crate::sweepui::Pt {
+                    value: 1e-6,
+                    values: vec![1e-6],
+                    label: "w = 1 um".into(),
+                    job_id: Some(100),
+                    state: "done".into(),
+                    stage: String::new(),
+                    seconds: 0.2,
+                    metrics: Default::default(),
+                    error: None,
+                    mesh_cells: None,
+                    mesh_hash: None,
+                    recorded: true,
+                },
+                crate::sweepui::Pt {
+                    value: 2e-6,
+                    values: vec![2e-6],
+                    label: "w = 2 um".into(),
+                    job_id: Some(101),
+                    state: "queued".into(),
+                    stage: String::new(),
+                    seconds: 0.0,
+                    metrics: Default::default(),
+                    error: None,
+                    mesh_cells: None,
+                    mesh_hash: None,
+                    recorded: false,
+                },
+            ],
+        });
+        let act = app.activity();
+        assert!(!act.is_idle());
+        assert_eq!(act.rows[0].wf_id.as_deref(), Some("wf_sw"));
+        assert_eq!(act.rows[0].wf_title.as_deref(), Some("Ring resonator"));
+        assert!(act.rows[0].label.contains("Sweep 1/2"), "got {}", act.rows[0].label);
+        assert!(act.chip_text().contains("Ring resonator"));
+        assert!(act.chip_text().contains("Sweep 1/2"));
     }
 }

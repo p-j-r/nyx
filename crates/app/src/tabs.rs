@@ -6,15 +6,19 @@
 
 use crate::app::App;
 use crate::colormap::Colormap;
-use crate::forms;
-use crate::theme;
+use crate::fmt::{self, DisplayUnits};
+use crate::forms::{self, FormOptions};
+use crate::kit;
+use crate::regions::{self, Style};
 use crate::state::*;
+use crate::theme;
 use eframe::egui::{self, Color32, DragValue, RichText, Ui};
 use nyx_engine::facade::geom::model::{FeatureList, Model};
-use nyx_engine::facade::physics::{Applies, MaterialAssign, ProblemSpec, PropKind};
+use nyx_engine::facade::physics::{Applies, MaterialAssign, ProblemSpec, PropDesc, PropKind};
 use nyx_engine::SweepLayer;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 // ------------------------------------------------------------------ helpers
 
@@ -233,7 +237,7 @@ fn plate(lx: f64, lz: f64) -> FeatureList {
 }
 
 /// Layers along y (the propagation axis) of a swept cross-section.
-fn sweep_editor(ui: &mut Ui, sweep: &mut Option<Vec<SweepLayer>>) {
+fn sweep_editor(ui: &mut Ui, sweep: &mut Option<Vec<SweepLayer>>, units: DisplayUnits) {
     let mut on = sweep.is_some();
     if ui.checkbox(&mut on, "Sweep along y into 3D layers").changed() {
         *sweep = if on { Some(vec![SweepLayer { thickness: 0.1, n: 2, domain_offset: 0, fill: None, regions: None }]) } else { None };
@@ -245,6 +249,9 @@ fn sweep_editor(ui: &mut Ui, sweep: &mut Option<Vec<SweepLayer>>) {
                 ui.label(format!("layer {}", i + 1));
                 ui.label("thickness");
                 num_id(ui, ("sweep_layer", i), &mut l.thickness);
+                if l.thickness > 0.0 && l.thickness.is_finite() {
+                    ui.weak(fmt::length_with(l.thickness, units.length));
+                }
                 ui.label("elements");
                 ui.add(DragValue::new(&mut l.n).range(1..=200));
                 ui.label("domain +");
@@ -264,6 +271,356 @@ fn sweep_editor(ui: &mut Ui, sweep: &mut Option<Vec<SweepLayer>>) {
         }
         ui.weak("The ends of the swept model are the boundaries ymin (at y = 0) and ymax.");
     }
+}
+
+/// Draws a 12×12 region swatch matching `regions::paint` (with diagonal hatch for Hatched/Pml styles).
+fn paint_region_swatch(ui: &mut Ui, style: Style, mode: crate::tokens::Mode) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+    let fill = regions::fill(style, mode);
+    let p = ui.painter();
+    p.rect_filled(rect, 2.5, fill);
+    if matches!(style, Style::Hatched(_) | Style::Pml(_)) {
+        let hatch_col = theme::with_alpha(theme::text(ui.ctx()), 140);
+        p.line_segment([rect.left_bottom(), rect.right_top()], egui::Stroke::new(1.0, hatch_col));
+        p.line_segment(
+            [rect.left_center(), rect.center_top()],
+            egui::Stroke::new(1.0, hatch_col),
+        );
+        p.line_segment(
+            [rect.center_bottom(), rect.right_center()],
+            egui::Stroke::new(1.0, hatch_col),
+        );
+    }
+    p.rect_stroke(rect, 2.5, egui::Stroke::new(1.0, theme::edge(ui.ctx())), egui::StrokeKind::Inside);
+}
+
+/// Counts native mesh cells per domain label ID from `MeshedModel`.
+fn native_cells_by_domain(model: &nyx_engine::MeshedModel) -> BTreeMap<i32, usize> {
+    let mut counts: BTreeMap<i32, usize> = BTreeMap::new();
+    match model.mesh().as_ref() {
+        nyx_engine::facade::physics::Mesh::D2(cm) => {
+            for &lab in &cm.label {
+                *counts.entry(lab).or_insert(0) += 1;
+            }
+        }
+        nyx_engine::facade::physics::Mesh::D3(cm) => {
+            for &lab in &cm.label {
+                *counts.entry(lab).or_insert(0) += 1;
+            }
+        }
+    }
+    counts
+}
+
+/// Friendly display name for a material stem (e.g. `"silica"` -> `"Fused silica"`, `"nbn_sc"` -> `"NbN (SC)"`).
+fn friendly_material_name(stem: &str) -> String {
+    match stem {
+        "silica" => "Fused silica".into(),
+        "silica_4k" => "Fused silica (4 K)".into(),
+        "silica_thermal_box" => "Silica thermal BOX".into(),
+        "silicon" => "Silicon".into(),
+        "silicon_4k" => "Silicon (4 K)".into(),
+        "silicon_mcskimin" => "Silicon (McSkimin)".into(),
+        "silicon_palik" => "Silicon (Palik)".into(),
+        "silicon_salzberg" => "Silicon (Salzberg)".into(),
+        "silicon_nitride" => "Silicon nitride".into(),
+        "silicon_nitride_pecvd" => "Silicon nitride (PECVD)".into(),
+        "silicon_nitride_philipp" => "Silicon nitride (Philipp)".into(),
+        "aluminum_nitride" => "Aluminum nitride".into(),
+        "aluminum_nitride_piezomumps" => "AlN (PiezoMUMPs)".into(),
+        "scaln_30" => "Sc₀.₃Al₀.₇N".into(),
+        "lithium_niobate" => "Lithium niobate".into(),
+        "lithium_niobate_4k" => "Lithium niobate (4 K)".into(),
+        "lithium_niobate_mgo" => "MgO:Lithium niobate".into(),
+        "gallium_arsenide" => "Gallium arsenide".into(),
+        "gallium_arsenide_papatryfonos" => "GaAs (Papatryfonos)".into(),
+        "quartz_alpha" => "α-Quartz".into(),
+        "polysilicon_polymumps" => "Polysilicon (PolyMUMPs)".into(),
+        "nbn" => "NbN".into(),
+        "nbn_sc" => "NbN (superconducting)".into(),
+        "niobium" => "Niobium".into(),
+        "niobium_sc" => "Niobium (superconducting)".into(),
+        "niobium_titanium_nitride_sc" => "NbTiN (superconducting)".into(),
+        "titanium_nitride_sc" => "TiN (superconducting)".into(),
+        "tantalum_alpha_sc" => "α-Tantalum (superconducting)".into(),
+        "beta_tin_sc" => "β-Tin (superconducting)".into(),
+        "aluminium_sc_emft" => "Aluminium (SC EMFT)".into(),
+        "granular_aluminium" => "Granular aluminium".into(),
+        "granular_aluminium_sc" => "Granular Al (superconducting)".into(),
+        _ => {
+            let clean = stem.replace('_', " ");
+            let mut chars = clean.chars();
+            match chars.next() {
+                Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
+                None => stem.to_string(),
+            }
+        }
+    }
+}
+
+const MAT_GROUPS: [&str; 7] = [
+    "Dielectrics",
+    "Metals",
+    "Semiconductors",
+    "Piezo",
+    "Superconductors",
+    "Thermal & Fluids",
+    "Custom",
+];
+
+fn classify_material_group(entry: &Value) -> &'static str {
+    if entry["in_project"] == true {
+        return "Custom";
+    }
+    let kind = entry["kind"].as_str().unwrap_or("");
+    if entry["superconducting"] == true || kind == "superconductor" {
+        return "Superconductors";
+    }
+    if entry["piezoelectric"] == true {
+        return "Piezo";
+    }
+    if kind == "metal" {
+        return "Metals";
+    }
+    if kind == "semiconductor" {
+        return "Semiconductors";
+    }
+    if kind == "fluid" || kind == "gas" {
+        return "Thermal & Fluids";
+    }
+    if entry["dielectric"] == true || entry["optical"] == true || matches!(kind, "amorphous" | "crystalline" | "dielectric") {
+        return "Dielectrics";
+    }
+    if entry["thermal"] == true {
+        return "Thermal & Fluids";
+    }
+    if entry["electrical"] == true {
+        return "Metals";
+    }
+    "Custom"
+}
+
+fn material_flag_preview(entry: &Value) -> String {
+    let mut tags = Vec::new();
+    if entry["optical"] == true {
+        tags.push("optical");
+    }
+    if entry["dielectric"] == true {
+        tags.push("dielectric");
+    } else if entry["electrical"] == true {
+        tags.push("electrical");
+    }
+    if entry["elastic"].as_bool() == Some(true) || entry["elastic"].is_object() {
+        tags.push("elastic");
+    }
+    if entry["thermal"] == true {
+        tags.push("thermal");
+    }
+    if entry["superconducting"] == true {
+        tags.push("SC");
+    }
+    if entry["piezoelectric"] == true {
+        tags.push("piezo");
+    }
+    if entry["nonlinear"] == true {
+        tags.push("nonlinear");
+    }
+    tags.join(" · ")
+}
+
+fn bc_compatibility_reason(physics: &str, study_kind: &str, dim: usize, bc_kind: &str) -> Option<&'static str> {
+    match physics {
+        "dfs" => match bc_kind {
+            "open" if dim != 3 => Some("Requires 3D"),
+            "open" if study_kind != "electrostatic" => Some("Electrostatics only"),
+            "potential" if !matches!(study_kind, "electrostatic" | "conduction") => Some("Electrostatics / conduction only"),
+            "ground" if !matches!(study_kind, "electrostatic" | "conduction" | "magnetostatic") => Some("Not used in heat studies"),
+            "surface_charge" | "terminal" if study_kind != "electrostatic" => Some("Electrostatics only"),
+            "voltage" | "current_density" if study_kind != "conduction" => Some("Conduction only"),
+            "far_field" | "infinite_element" if !matches!(study_kind, "electrostatic" | "heat_stationary" | "magnetostatic") => Some("Static only"),
+            "temperature" | "flux" | "convection" | "radiation" if !matches!(study_kind, "heat_stationary" | "heat_transient") => Some("Heat transfer only"),
+            "london_sheet" | "current_terminal" | "flux_loop" if study_kind != "magnetostatic" => Some("Magnetostatics only"),
+            _ => None,
+        },
+        "sms" => match bc_kind {
+            "load" | "infinite_element" | "surface_charge" if study_kind != "static" => Some("Static only"),
+            "low_reflecting" | "periodic" if !matches!(study_kind, "eigenfrequency" | "modes" | "driven") => Some("Dynamic / Floquet only"),
+            "pml" if study_kind == "static" => Some("Requires dynamic study"),
+            "terminal" if study_kind != "driven" => Some("Driven study only"),
+            _ => None,
+        },
+        "ems" => match bc_kind {
+            "periodic" if !matches!(study_kind, "cavity" | "bloch" | "driven" | "nonlinear_driven" | "dgtd" | "fdtd") => Some("Cavity / Bloch / driven only"),
+            "lumped_jj" if dim != 3 => Some("Requires 3D"),
+            "lumped_jj" if !matches!(study_kind, "cavity" | "driven" | "dgtd") => Some("Cavity / driven / DGTD only"),
+            "lumped_port" if dim != 3 => Some("Requires 3D"),
+            "lumped_port" if !matches!(study_kind, "cavity" | "driven" | "nonlinear_driven" | "dgtd") => Some("Cavity / driven / DGTD only"),
+            "waveport" if dim != 3 => Some("Requires 3D"),
+            "waveport" if !matches!(study_kind, "driven" | "eme" | "nonlinear_driven" | "dgtd" | "fdtd") => Some("Driven / EME / TD only"),
+            "diffraction_port" if dim != 3 => Some("Requires 3D"),
+            "diffraction_port" if !matches!(study_kind, "driven" | "dgtd" | "fdtd") => Some("Driven / TD only"),
+            "plane_wave" | "gaussian_beam" | "astigmatic_gaussian_beam" | "thin_lens_beam" | "dipole"
+                if !matches!(study_kind, "driven" | "dgtd" | "fdtd") =>
+            {
+                Some("Driven / TD only")
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn pml_hidden_fields(params: &Value, dim: usize) -> Vec<&'static str> {
+    let coord = params.get("coord").and_then(Value::as_str).unwrap_or("auto");
+    let has_cyl_sph = params.get("r_in").and_then(Value::as_f64).is_some_and(|v| v > 0.0)
+        || params.get("r_thickness").and_then(Value::as_f64).is_some_and(|v| v > 0.0)
+        || params.get("axial").and_then(Value::as_str).is_some_and(|s| s != "off");
+    let eff_coord = if coord == "auto" {
+        if has_cyl_sph { "cylindrical" } else { "cartesian" }
+    } else {
+        coord
+    };
+    let mut hidden = Vec::new();
+    match eff_coord {
+        "cartesian" => {
+            hidden.extend(["center", "axis", "r_in", "r_thickness", "radial_on", "axial", "z_in", "z_thickness", "thickness"]);
+        }
+        "cylindrical" => {
+            hidden.extend(["x", "y", "z", "bounds_lo", "bounds_hi", "thickness"]);
+        }
+        "spherical" => {
+            hidden.extend(["x", "y", "z", "bounds_lo", "bounds_hi", "axis", "r_thickness", "radial_on", "axial", "z_in", "z_thickness"]);
+        }
+        _ => {}
+    }
+    if dim == 2 && !hidden.contains(&"y") {
+        hidden.push("y");
+    }
+    let profile = params.get("profile").and_then(Value::as_str).unwrap_or("kappa_polynomial");
+    if profile == "kappa_polynomial" {
+        hidden.push("curvature");
+    } else if profile == "rational" {
+        hidden.push("kappa_max");
+    }
+    let auto_scale = params.get("auto_scale").and_then(Value::as_bool).unwrap_or(false);
+    if !auto_scale {
+        hidden.push("target_reflection");
+    }
+    hidden
+}
+
+fn human_coupling_role(role: &str) -> &str {
+    match role {
+        "temperature" => "temperature field",
+        "heat_source" => "heat source",
+        "potential" => "electric potential",
+        "electric_field" => "electric field",
+        "magnetic_field" => "magnetic field",
+        "optical_field" => "optical electric field",
+        "strain" => "mechanical strain",
+        _ => role,
+    }
+}
+
+fn study_display_name(physics: &str, s: &nyx_engine::facade::physics::StudyDesc) -> String {
+    match (physics, s.kind.as_str()) {
+        ("dfs", "magnetostatic") => "Magnetostatics".into(),
+        ("sms", "driven") => "Piezoelectric sweep (Y/Z/S)".into(),
+        _ => fmt::human_study_name(physics, &s.kind),
+    }
+}
+
+fn is_prop_needed_for_study(physics: &str, study_kind: &str, p: &PropDesc) -> bool {
+    if p.needed_by.is_empty() || p.needed_by.iter().any(|s| s == study_kind) {
+        return true;
+    }
+    physics == "sms"
+        && matches!(p.name.as_str(), "rho" | "eta")
+        && matches!(study_kind, "eigenfrequency" | "axisymmetric_eigenfrequency" | "modes" | "driven")
+}
+
+fn convergence_summary_card(ui: &mut Ui, passed: bool, worst_relative: f64, detail: &str) {
+    let ctx = ui.ctx().clone();
+    let (state, title, col) = if passed {
+        (kit::State::Checked, "Convergence check: Passed", theme::success(&ctx))
+    } else {
+        (kit::State::Waiting, "Convergence check: Not converged", theme::activity_text(&ctx))
+    };
+    kit::card(ui, if passed { theme::raised(&ctx) } else { theme::warm(&ctx) }, col, 8, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            kit::glyph(ui, state);
+            ui.label(RichText::new(title).strong().color(col));
+            ui.weak(format!("worst relative {:.2e}", worst_relative));
+        });
+        if !detail.is_empty() {
+            ui.weak(detail);
+        }
+    });
+}
+
+fn format_clean_tick(v: f64) -> String {
+    if !v.is_finite() {
+        return String::new();
+    }
+    if v.abs() < 1e-12 {
+        return "0".into();
+    }
+    if v.abs() >= 1e6 || v.abs() < 1e-3 {
+        format!("{v:.3e}")
+    } else {
+        let s = format!("{v:.4}");
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+fn is_internal_json_scalar(name: &str, v: &nyx_engine::facade::physics::Scalar) -> bool {
+    let low = name.to_ascii_lowercase().replace('_', " ");
+    if matches!(
+        low.as_str(),
+        "tls metadata"
+            | "capacitance matrix"
+            | "inductance matrix"
+            | "circuit rom"
+            | "driven port matrix"
+            | "electrostatic amr indicators"
+            | "field frame"
+    ) {
+        return true;
+    }
+    matches!(v, nyx_engine::facade::physics::Scalar::Text(t) if {
+        let tr = t.trim_start();
+        tr.starts_with('{') || tr.starts_with('[')
+    })
+}
+
+fn format_result_scalar(name: &str, x: f64, units: DisplayUnits) -> String {
+    let low = name.to_ascii_lowercase();
+    if (low.contains("share") || low.contains("fraction")) && (0.0..=1.0).contains(&x) {
+        return fmt::share_pct(x);
+    }
+    if let Some(open) = name.rfind('(') {
+        if let Some(close) = name[open + 1..].find(')') {
+            let unit = name[open + 1..open + 1 + close].trim();
+            if unit == "Hz" {
+                return fmt::freq_with(x, units.frequency);
+            }
+            if unit == "m" {
+                return fmt::length_with(x, units.length);
+            }
+            if !unit.is_empty() && !unit.contains(';') {
+                return fmt::si(x, unit);
+            }
+        }
+    }
+    fmt::metric_value_with(name, x, units)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum FreqInputMode {
+    Wavelength,
+    #[default]
+    Frequency,
+    PhotonEnergy,
 }
 
 /// The key a material is stored under for a region: the name, or `name*` when the geometry cut absorbing pieces `name.pml_*` out of it, so
@@ -327,48 +684,136 @@ impl App {
         }
     }
 
+    fn display_units(&self) -> DisplayUnits {
+        let s = self.shell.settings();
+        DisplayUnits::from_settings(&s.length_unit, &s.frequency_unit)
+    }
+
+    /// All evaluated (id, name) region domains in the current geometry, falling back to `self.domain_names`.
+    fn all_domain_entries(&self) -> Vec<(i32, String)> {
+        let from_geom: Vec<(i32, String)> = nyx_engine::facade::geomdrive::evaluate(&self.geom_edit)
+            .ok()
+            .and_then(|ev| ev.label_map().ok())
+            .map(|lm| {
+                lm.domains
+                    .into_iter()
+                    .filter(|d| matches!(d.kind, nyx_engine::facade::geom::model::RegionKind::Material | nyx_engine::facade::geom::model::RegionKind::Pml))
+                    .map(|d| (d.id, d.name))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !from_geom.is_empty() {
+            from_geom
+        } else {
+            self.domain_names.clone()
+        }
+    }
+
     // ------------------------------------------------------------------ geometry
 
     fn tab_geometry(&mut self, ui: &mut Ui) {
         self.tab_heading(ui, "Geometry");
-        ui.weak("Axes: x lateral, y the direction of propagation, z the surface normal (right-handed). A 2D cross-section is drawn in x-z with y pointing into the page; crystal orientations, constraint and load components and the names of result fields use x, y, z.");
+        let units = self.display_units();
+        let active_phys = self.active();
+        let is_dfs = active_phys.as_deref() == Some("dfs");
         let mut g = self.geom_edit.clone();
         let mut m = self.mesh_edit.clone();
+
+        // ---- Shape section
         ui.horizontal(|ui| {
-            ui.label("Start from");
-            if ui.button("plate (2D)").clicked() {
-                g = plate(1.0, 0.5);
-                m.h = 0.05;
-                m.sweep = None;
-            }
-            if ui.button("block (plate swept along y)").clicked() {
-                g = plate(1.0, 0.5);
-                m.h = 0.1;
-                m.sweep = Some(vec![SweepLayer { thickness: 1.0, n: 8, domain_offset: 0, fill: None, regions: None }]);
-            }
+            ui.label(RichText::new("Shape").strong());
+            ui.menu_button("ⓘ", |ui| {
+                ui.set_max_width(320.0);
+                ui.add(
+                    egui::Label::new(
+                        "Axes: x lateral, y the direction of propagation, z the surface normal (right-handed). A 2D cross-section is drawn in x-z with y pointing into the page; crystal orientations, constraint and load components and the names of result fields use x, y, z.",
+                    )
+                    .wrap(),
+                );
+            })
+            .response
+            .on_hover_text("Coordinate axes & conventions");
         });
+
+        let replace_confirm_id = egui::Id::unique("geom_replace_confirm");
+        if g.features.is_empty() {
+            ui.horizontal(|ui| {
+                ui.label("Start from");
+                if ui.button("plate (2D)").clicked() {
+                    g = plate(1.0, 0.5);
+                    m.h = 0.05;
+                    m.sweep = None;
+                }
+                if ui.button("block (plate swept along y)").clicked() {
+                    g = plate(1.0, 0.5);
+                    m.h = 0.1;
+                    m.sweep = Some(vec![SweepLayer { thickness: 1.0, n: 8, domain_offset: 0, fill: None, regions: None }]);
+                }
+            });
+        } else {
+            let mut confirming = ui.ctx().data(|d| d.get_temp::<bool>(replace_confirm_id).unwrap_or(false));
+            ui.horizontal_wrapped(|ui| {
+                if !confirming {
+                    if ui.small_button("Replace geometry…").clicked() {
+                        confirming = true;
+                    }
+                } else {
+                    ui.label("Replace with:");
+                    if ui.small_button("plate (2D)").clicked() {
+                        g = plate(1.0, 0.5);
+                        m.h = 0.05;
+                        m.sweep = None;
+                        confirming = false;
+                    }
+                    if ui.small_button("block (3D swept)").clicked() {
+                        g = plate(1.0, 0.5);
+                        m.h = 0.1;
+                        m.sweep = Some(vec![SweepLayer { thickness: 1.0, n: 8, domain_offset: 0, fill: None, regions: None }]);
+                        confirming = false;
+                    }
+                    if ui.small_button("Cancel").clicked() {
+                        confirming = false;
+                    }
+                }
+            });
+            ui.ctx().data_mut(|d| d.insert_temp(replace_confirm_id, confirming));
+        }
+
+        crate::geomui::show(ui, &mut self.geom_ui, &mut g);
+
+        // ---- Mesh section
+        ui.add_space(6.0);
+        ui.separator();
+        ui.heading("Mesh");
         ui.horizontal(|ui| {
             ui.label("element size h (m)");
             num_id(ui, "mesh_h", &mut m.h);
+            if m.h > 0.0 && m.h.is_finite() {
+                ui.weak(fmt::length_with(m.h, units.length));
+            }
         });
-        let mesh_hint = if g.dim == 2 && m.sweep.as_ref().is_some_and(|s| !s.is_empty()) {
-            "3D swept model (x-z cross-section along y); the size rules of the model refine it"
-        } else if g.dim == 2 {
-            "2D model, x-z cross-section; the size rules of the model refine it"
-        } else {
+        let mesh_hint = if g.dim == 3 {
             "3D model; the size rules of the model refine it"
+        } else if m.sweep.as_ref().is_some_and(|s| !s.is_empty()) {
+            "3D swept model (x-z cross-section along y); the size rules of the model refine it"
+        } else {
+            "2D model, x-z cross-section; the size rules of the model refine it"
         };
         ui.add(egui::Label::new(RichText::new(mesh_hint).weak()).wrap());
-        ui.checkbox(&mut m.physics_sizing, "size the mesh from the physics")
-            .on_hover_text("Elements are made fine enough for the wavelength of the study in each material (points per wavelength by element order). Applies to EM waves and solid-mechanics eigenfrequencies; the sizes of the model still apply.");
-        if m.physics_sizing {
-            let mut ppw = m.points_per_wavelength.unwrap_or(0.0);
-            ui.horizontal(|ui| {
-                ui.label("points per wavelength (0 = by element order)");
-                if num_id(ui, "ppw", &mut ppw).changed() {
-                    m.points_per_wavelength = (ppw > 0.0).then_some(ppw);
-                }
-            });
+        if is_dfs {
+            ui.weak("Diffusion physics has no wavelength — mesh sizing is geometry-based.");
+        } else {
+            ui.checkbox(&mut m.physics_sizing, "size the mesh from the physics")
+                .on_hover_text("Elements are made fine enough for the wavelength of the study in each material (points per wavelength by element order). Applies to EM waves and solid-mechanics eigenfrequencies; the sizes of the model still apply.");
+            if m.physics_sizing {
+                let mut ppw = m.points_per_wavelength.unwrap_or(0.0);
+                ui.horizontal(|ui| {
+                    ui.label("points per wavelength (0 = by element order)");
+                    if num_id(ui, "ppw", &mut ppw).changed() {
+                        m.points_per_wavelength = (ppw > 0.0).then_some(ppw);
+                    }
+                });
+            }
         }
         let mut adaptive = m.adapt_scale.is_some();
         ui.horizontal(|ui| {
@@ -406,9 +851,9 @@ impl App {
                 }
             }
         });
-        sweep_editor(ui, &mut m.sweep);
-        ui.add_space(4.0);
-        crate::geomui::show(ui, &mut self.geom_ui, &mut g);
+        if g.dim == 2 {
+            sweep_editor(ui, &mut m.sweep, units);
+        }
         ui.add_space(6.0);
         let changed = g != self.geom_edit || m != self.mesh_edit;
         self.geom_edit = g;
@@ -424,31 +869,125 @@ impl App {
         self.feedback_lines(ui);
         ui.add_space(4.0);
         let dirty = self.geometry_dirty || self.geom_edit != self.engine.project().geometry || self.mesh_edit != self.engine.project().mesh;
+        let is_meshing = self.job_kind == Some(crate::app::JobKind::Mesh);
+        self.vp.meshing_active = is_meshing;
         ui.horizontal(|ui| {
-            let b = ui.add_enabled(self.busy.is_none(), egui::Button::new(RichText::new("Build mesh").strong().color(if dirty { crate::theme::on_accent(ui.ctx()) } else { crate::theme::text(ui.ctx()) })).fill(if dirty { crate::theme::accent(ui.ctx()) } else { crate::theme::raised(ui.ctx()) }));
+            let b = ui.add_enabled(
+                self.busy.is_none(),
+                egui::Button::new(RichText::new("Build mesh").strong().color(if dirty { crate::theme::on_accent(ui.ctx()) } else { crate::theme::text(ui.ctx()) }))
+                    .fill(if dirty { crate::theme::accent(ui.ctx()) } else { crate::theme::raised(ui.ctx()) }),
+            );
             if b.clicked() {
                 self.rebuild_mesh();
             }
-            if dirty {
+            if is_meshing {
+                ui.spinner();
+                ui.label(RichText::new("Meshing…").color(theme::activity_text(ui.ctx())));
+            } else if dirty {
                 ui.weak("(geometry or mesh settings changed)");
             }
         });
 
         ui.add_space(8.0);
-        ui.separator();
-        ui.heading("Mesh");
         if let Some(v) = self.doc.view.clone() {
-            ui.label(format!("{}D, {} points, {} cells, {} boundary facets/segments", v.dim, v.points.len(), v.n_cells, if v.dim == 2 { v.segs.len() } else { v.tris.len() }));
+            ui.label(format!(
+                "{}D · {} points · {} cells · {} boundary facets",
+                v.dim,
+                v.points.len(),
+                v.n_cells,
+                if v.dim == 2 { v.segs.len() } else { v.tris.len() }
+            ));
             if let Some(model) = self.doc.model.clone() {
-                let regions: Vec<String> = model.regions().iter().map(|(i, n)| format!("{n} ({i})")).collect();
-                ui.label(format!("regions: {}", regions.join(", ")));
-            }
-            ui.label(format!("boundaries {:?}", v.boundary_labels));
-            ui.label(format!("element types: {}", v.types.join(", ")));
-            if let Some(r) = self.doc.model.as_ref().and_then(|m| m.report().cloned()) {
-                if let Some(a) = r.adaptation {
-                    ui.weak(format!("adaptation: {} iterations, {} to {} cells, worst element quality {:.2}", a.iterations, a.cells_start, a.cells_end, a.q_min));
+                let native_cells = model.mesh().n_cells();
+                let simplex_cells = self.doc.mesh.as_ref().map(|mm| mm.n_cells()).unwrap_or(v.n_cells);
+                if native_cells != simplex_cells {
+                    ui.weak(format!(
+                        "{native_cells} native exchange cells ({simplex_cells} split simplices for visualization/solving)"
+                    ));
                 }
+                if let Some(r) = model.report() {
+                    if !r.element_counts.is_empty() {
+                        let breakdown: Vec<String> = r.element_counts.iter().map(|(k, c)| format!("{k}: {c}")).collect();
+                        ui.weak(format!("elements: {}", breakdown.join(", ")));
+                    }
+                    if let Some(a) = &r.adaptation {
+                        ui.weak(format!(
+                            "adaptation: {} iterations, {} to {} cells, worst element quality {:.2}",
+                            a.iterations, a.cells_start, a.cells_end, a.q_min
+                        ));
+                    }
+                }
+                let paint = self.region_paint(&v);
+                let canvas_mode = theme::canvas_mode(ui.ctx(), self.shell.settings().canvas == "theme");
+                let native_counts = native_cells_by_domain(model.as_ref());
+                let all_regs = model.regions();
+                let mut pml_by_parent: BTreeMap<String, Vec<(i32, String, usize)>> = BTreeMap::new();
+                let mut parents: Vec<(i32, String, usize)> = Vec::new();
+                let mut parent_names: BTreeSet<String> = BTreeSet::new();
+                for (id, name) in &all_regs {
+                    if !name.contains('.') && !paint.pml.contains_key(id) {
+                        parent_names.insert(name.clone());
+                    }
+                }
+                for (id, name) in &all_regs {
+                    let cells = native_counts.get(id).copied().unwrap_or(0);
+                    if let Some((base, _)) = name.split_once('.') {
+                        if parent_names.contains(base) || paint.pml.contains_key(id) {
+                            pml_by_parent.entry(base.to_string()).or_default().push((*id, name.clone(), cells));
+                            continue;
+                        }
+                    }
+                    if paint.pml.contains_key(id) {
+                        let base = name.split('.').next().unwrap_or(name).to_string();
+                        pml_by_parent.entry(base).or_default().push((*id, name.clone(), cells));
+                    } else {
+                        parents.push((*id, name.clone(), cells));
+                    }
+                }
+                // Include any PML groups whose parent was not listed as a material region
+                for (base, children) in &pml_by_parent {
+                    if !parents.iter().any(|(_, n, _)| n == base) {
+                        if let Some((first_id, _, _)) = children.first() {
+                            parents.push((*first_id, base.clone(), 0));
+                        }
+                    }
+                }
+                if !parents.is_empty() {
+                    ui.add_space(4.0);
+                    egui::Grid::new("mesh_stats_regions").num_columns(3).striped(true).spacing([10.0, 3.0]).show(ui, |ui| {
+                        for (id, name, cells) in &parents {
+                            paint_region_swatch(ui, paint.style(*id), canvas_mode);
+                            let pmls = pml_by_parent.get(name);
+                            let n_pml = pmls.map_or(0, Vec::len);
+                            let name_lbl = if n_pml > 0 {
+                                format!("{name} + {n_pml} PML region{}", if n_pml == 1 { "" } else { "s" })
+                            } else {
+                                name.clone()
+                            };
+                            let lbl_resp = ui.label(&name_lbl);
+                            if let Some(sub) = pmls {
+                                let detail: Vec<String> = sub.iter().map(|(_, sn, sc)| format!("{sn}: {sc} cells")).collect();
+                                lbl_resp.on_hover_text(detail.join("\n"));
+                            }
+                            let pml_cells: usize = pmls.map_or(0, |v| v.iter().map(|(_, _, c)| *c).sum());
+                            let cell_text = if n_pml > 0 {
+                                format!("{cells} (+{pml_cells} PML)")
+                            } else {
+                                format!("{cells}")
+                            };
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.monospace(cell_text);
+                            });
+                            ui.end_row();
+                        }
+                    });
+                }
+            }
+            if v.boundary_labels.len() <= 16 {
+                let blist: Vec<String> = v.boundary_labels.iter().map(i32::to_string).collect();
+                ui.weak(format!("boundaries: {}", blist.join(", ")));
+            } else {
+                ui.weak(format!("boundaries: {} labels", v.boundary_labels.len()));
             }
             ui.horizontal(|ui| {
                 ui.checkbox(&mut self.show_edges, "edges");
@@ -456,14 +995,6 @@ impl App {
             });
         } else {
             ui.weak("no mesh yet");
-        }
-        ui.add_space(8.0);
-        ui.separator();
-        ui.heading("Examples");
-        for (i, e) in crate::examples::list().iter().enumerate() {
-            if ui.link(&e.title).clicked() {
-                self.load_example(i);
-            }
         }
     }
 
@@ -529,7 +1060,8 @@ impl App {
         let Some(spec0) = self.engine.project().spec(&active).cloned() else { return };
         let mut spec = spec0.clone();
         self.tab_heading(ui, "Materials");
-        ui.label(format!("What each region of the model is made of, for {pname}. A material is a file of the library (units written in it, optical models evaluated at the wavelength of the study) or numbers typed here."));
+        ui.label(format!("What each region of the model is made of, for {pname}."));
+        let all_domains = self.all_domain_entries();
         let regions = self.material_regions();
         if regions.is_empty() {
             ui.weak("Build the mesh to list the regions.");
@@ -537,96 +1069,338 @@ impl App {
             self.material_import_panel(ui);
             return;
         }
-        let lib_names: Vec<String> = self.engine.library().map(|l| l.names()).unwrap_or_default();
-        if lib_names.is_empty() {
-            ui.colored_label(crate::theme::activity_text(ui.ctx()), "No material files were found (set NYX_MATERIALS, or keep a `materials` folder next to the program).");
+
+        // Build parent domain IDs and PML sub-regions grouped under parent base name
+        let mut parent_id_of: BTreeMap<String, i32> = BTreeMap::new();
+        let mut pml_children: BTreeMap<String, Vec<(i32, String)>> = BTreeMap::new();
+        for (id, name) in &all_domains {
+            if let Some((base, _)) = name.split_once('.') {
+                pml_children.entry(base.to_string()).or_default().push((*id, name.clone()));
+            } else {
+                parent_id_of.entry(name.clone()).or_insert(*id);
+            }
         }
-        let mut apply_all: Option<String> = None;
-        ui.horizontal(|ui| {
-            ui.label("All regions:");
-            egui::ComboBox::from_id_salt("mat_all").height(320.0).selected_text("apply material...").show_ui(ui, |ui| {
-                for n in &lib_names {
-                    if ui.selectable_label(false, n).clicked() {
-                        apply_all = Some(n.clone());
+
+        // Top warning banner when active physics has unassigned regions (B4)
+        let total = regions.len();
+        let assigned = regions
+            .iter()
+            .filter(|(base, key)| spec.materials.contains_key(key) || spec.materials.contains_key(base))
+            .count();
+        if assigned < total {
+            let sub_lbl = fmt::physics_sub_label(&active, &spec.study.kind);
+            let donor = self
+                .engine
+                .project()
+                .physics
+                .iter()
+                .find(|s| s.physics != active && !s.materials.is_empty())
+                .map(|s| (fmt::physics_sub_label(&s.physics, &s.study.kind), s.materials.clone()));
+            kit::card(ui, theme::warm(ui.ctx()), theme::activity_text(ui.ctx()), 10, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    kit::glyph(ui, kit::State::Waiting);
+                    ui.label(
+                        RichText::new(format!(
+                            "{sub_lbl} needs materials for {total} region(s) ({assigned} of {total} assigned)"
+                        ))
+                        .color(theme::activity_text(ui.ctx())),
+                    );
+                });
+                if let Some((donor_lbl, donor_mats)) = donor {
+                    if ui.small_button(format!("Use the same as {donor_lbl}")).clicked() {
+                        for (base, key) in &regions {
+                            if let Some(m) = donor_mats.get(key).or_else(|| donor_mats.get(base)) {
+                                spec.materials.insert(key.clone(), m.clone());
+                            }
+                        }
                     }
                 }
             });
+            ui.add_space(4.0);
+        }
+
+        // Build searchable grouped catalog from engine.list_materials()
+        let raw_list = self.engine.list_materials().ok().and_then(|v| v.as_array().cloned()).unwrap_or_default();
+        struct MatEntry {
+            name: String,
+            display_name: String,
+            group: &'static str,
+            preview: String,
+            description: String,
+        }
+        let mut entries: Vec<MatEntry> = raw_list
+            .iter()
+            .filter_map(|m| {
+                let name = m["name"].as_str()?.to_string();
+                let display_name = friendly_material_name(&name);
+                let group = classify_material_group(m);
+                let preview = material_flag_preview(m);
+                let description = m["description"].as_str().unwrap_or("").to_string();
+                Some(MatEntry { name, display_name, group, preview, description })
+            })
+            .collect();
+        if entries.is_empty() {
+            let lib_names: Vec<String> = self.engine.library().map(|l| l.names()).unwrap_or_default();
+            for name in lib_names {
+                entries.push(MatEntry {
+                    display_name: friendly_material_name(&name),
+                    name,
+                    group: "Custom",
+                    preview: String::new(),
+                    description: String::new(),
+                });
+            }
+        }
+        if entries.is_empty() {
+            ui.colored_label(theme::activity_text(ui.ctx()), "No material files were found (set NYX_MATERIALS, or keep a `materials` folder next to the program).");
+        }
+
+        let recent_id = egui::Id::unique("recent_materials");
+        let mut recent: Vec<String> = ui.ctx().data(|d| d.get_temp::<Vec<String>>(recent_id).unwrap_or_default());
+        let recent_snap = recent.clone();
+        let record_recent = |recent: &mut Vec<String>, name: &str| {
+            recent.retain(|x| x != name);
+            recent.insert(0, name.to_string());
+            recent.truncate(5);
+        };
+
+        let render_picker = |ui: &mut Ui, id_salt: &str, selected_text: &str, allow_custom: bool, is_custom: bool| -> Option<Option<String>> {
+            let mut picked: Option<Option<String>> = None;
+            let search_id = ui.make_persistent_id(("mat_search", id_salt));
+            let open_id = ui.make_persistent_id(("mat_open", id_salt));
+            let was_open = ui.ctx().data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
+            let mut now_open = false;
+            let mut query = ui.ctx().data(|d| d.get_temp::<String>(search_id).unwrap_or_default());
+            egui::ComboBox::from_id_salt(id_salt).height(340.0).width(240.0).selected_text(selected_text).show_ui(ui, |ui| {
+                now_open = true;
+                if !was_open {
+                    query.clear();
+                }
+                let sr = ui.add(egui::TextEdit::singleline(&mut query).hint_text("Search materials…").desired_width(220.0));
+                if !was_open {
+                    sr.request_focus();
+                }
+                if allow_custom && ui.selectable_label(is_custom, "Custom values…").clicked() {
+                    picked = Some(None);
+                }
+                ui.separator();
+                let q = query.trim().to_ascii_lowercase();
+                egui::ScrollArea::vertical().id_salt(("mat_scroll", id_salt)).max_height(260.0).show(ui, |ui| {
+                    if q.is_empty() && !recent_snap.is_empty() {
+                        ui.label(RichText::new("Recent").small().color(theme::muted(ui.ctx())));
+                        for rname in &recent_snap {
+                            if let Some(ent) = entries.iter().find(|e| &e.name == rname) {
+                                ui.horizontal(|ui| {
+                                    if ui.selectable_label(false, &ent.display_name).on_hover_text(&ent.description).clicked() {
+                                        picked = Some(Some(ent.name.clone()));
+                                    }
+                                    if ui.add(egui::Label::new(RichText::new(&ent.name).small().color(theme::muted(ui.ctx()))).sense(egui::Sense::click())).clicked() {
+                                        picked = Some(Some(ent.name.clone()));
+                                    }
+                                });
+                            }
+                        }
+                        ui.separator();
+                    }
+                    let mut any = false;
+                    for grp in MAT_GROUPS {
+                        let matching: Vec<&MatEntry> = entries
+                            .iter()
+                            .filter(|e| e.group == grp)
+                            .filter(|e| {
+                                q.is_empty()
+                                    || e.name.to_ascii_lowercase().contains(&q)
+                                    || e.display_name.to_ascii_lowercase().contains(&q)
+                                    || e.preview.to_ascii_lowercase().contains(&q)
+                                    || e.description.to_ascii_lowercase().contains(&q)
+                            })
+                            .collect();
+                        if matching.is_empty() {
+                            continue;
+                        }
+                        any = true;
+                        ui.label(RichText::new(grp).small().strong().color(theme::muted(ui.ctx())));
+                        for ent in matching {
+                            let row_r = ui.horizontal(|ui| {
+                                let b = ui.selectable_label(false, &ent.display_name);
+                                let stem_r = ui.add(
+                                    egui::Label::new(RichText::new(&ent.name).small().color(theme::muted(ui.ctx())))
+                                        .sense(egui::Sense::click()),
+                                );
+                                if b.clicked() || stem_r.clicked() {
+                                    picked = Some(Some(ent.name.clone()));
+                                }
+                                if !ent.preview.is_empty() {
+                                    ui.label(RichText::new(&ent.preview).small().color(theme::muted(ui.ctx())));
+                                }
+                            });
+                            if !ent.description.is_empty() {
+                                row_r.response.on_hover_text(&ent.description);
+                            }
+                        }
+                    }
+                    if !any {
+                        ui.weak("No matching materials");
+                    }
+                });
+            });
+            if !now_open && was_open {
+                query.clear();
+            }
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(open_id, now_open);
+                d.insert_temp(search_id, query);
+            });
+            picked
+        };
+
+        let mut apply_all: Option<String> = None;
+        ui.horizontal(|ui| {
+            ui.label("All regions:");
+            if let Some(Some(n)) = render_picker(ui, "mat_all", "apply material...", false, false) {
+                apply_all = Some(n);
+            }
         });
         if let Some(n) = apply_all {
+            record_recent(&mut recent, &n);
             for (_, key) in &regions {
                 spec.materials.insert(key.clone(), MaterialAssign::Named(n.clone()));
             }
         }
+
+        // Compute paint & canvas mode so region swatches match the viewport
+        let paint = self.doc.view.as_ref().map(|v| self.region_paint(v)).unwrap_or_else(|| {
+            let labels: Vec<i32> = all_domains.iter().map(|(id, _)| *id).collect();
+            let mut pml = BTreeMap::new();
+            for (id, name) in &all_domains {
+                if name.contains('.') {
+                    pml.insert(*id, 3.0);
+                }
+            }
+            regions::assign_with_pml(
+                &labels,
+                |l| all_domains.iter().find(|(id, _)| *id == l).map_or_else(|| l.to_string(), |(_, n)| n.clone()),
+                true,
+                &pml,
+            )
+        });
+        let canvas_mode = theme::canvas_mode(ui.ctx(), self.shell.settings().canvas == "theme");
+        let mut hovered_domains: Vec<i32> = Vec::new();
+        let units = self.display_units();
+
         for (base, key) in &regions {
-            ui.group(|ui| {
-                let cur = spec.materials.get(key).or_else(|| spec.materials.get(base)).cloned();
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(if key == base { base.clone() } else { format!("{base}  (and its absorbing layers)") }).strong());
+            let dom_id = parent_id_of.get(base).copied().or_else(|| all_domains.iter().find(|(_, n)| n == base).map(|(id, _)| *id)).unwrap_or(1);
+            let cur = spec.materials.get(key).or_else(|| spec.materials.get(base)).cloned();
+            let expand_id = ui.make_persistent_id(("mat_expand", &active, key));
+            let mut expanded = ui.ctx().data(|d| d.get_temp::<bool>(expand_id).unwrap_or(false));
+            let is_props = matches!(cur, Some(MaterialAssign::Props(_)) | Some(MaterialAssign::PropsTensor(_)));
+
+            let card_resp = kit::plain_card_r(ui, |ui| {
+                // Compact 1-row header
+                let row = ui.horizontal_wrapped(|ui| {
+                    paint_region_swatch(ui, paint.style(dom_id), canvas_mode);
+                    kit::readonly_chip(ui, &format!("#{dom_id}"));
+                    ui.label(RichText::new(base).strong());
                     let shown = match &cur {
                         Some(MaterialAssign::Named(n)) => n.clone(),
                         Some(MaterialAssign::Oriented { material, .. }) => format!("{material} (rotated)"),
-                        Some(MaterialAssign::Props(_)) | Some(MaterialAssign::PropsTensor(_)) => "numbers".into(),
+                        Some(MaterialAssign::Props(_)) | Some(MaterialAssign::PropsTensor(_)) => "Custom values".into(),
                         None => "none".into(),
                     };
-                    egui::ComboBox::from_id_salt(format!("mat_{key}")).height(320.0).selected_text(shown).show_ui(ui, |ui| {
-                        if ui.selectable_label(matches!(cur, Some(MaterialAssign::Props(_))), "numbers").clicked() && !matches!(cur, Some(MaterialAssign::Props(_))) {
-                            let map: BTreeMap<String, f64> = props.iter().filter(|p| p.kind != PropKind::Matrix3x6).map(|p| (p.name.clone(), p.default.unwrap_or_else(|| crate::examples::typical(&p.name)))).collect();
-                            spec.materials.insert(key.clone(), MaterialAssign::Props(map));
-                        }
-                        ui.separator();
-                        for n in &lib_names {
-                            if ui.selectable_label(false, n).clicked() {
-                                spec.materials.insert(key.clone(), MaterialAssign::Named(n.clone()));
+                    if let Some(pick) = render_picker(ui, &format!("mat_{key}"), &shown, true, matches!(cur, Some(MaterialAssign::Props(_)))) {
+                        match pick {
+                            Some(n) => {
+                                record_recent(&mut recent, &n);
+                                spec.materials.insert(key.clone(), MaterialAssign::Named(n));
+                            }
+                            None => {
+                                if !matches!(cur, Some(MaterialAssign::Props(_))) {
+                                    let map: BTreeMap<String, f64> = props
+                                        .iter()
+                                        .filter(|p| p.kind != PropKind::Matrix3x6)
+                                        .map(|p| (p.name.clone(), p.default.unwrap_or_else(|| crate::examples::typical(&p.name))))
+                                        .collect();
+                                    spec.materials.insert(key.clone(), MaterialAssign::Props(map));
+                                    expanded = true;
+                                }
                             }
                         }
-                    });
-                });
-                match spec.materials.get(key).cloned().or_else(|| spec.materials.get(base).cloned()) {
-                    Some(MaterialAssign::Named(n)) => {
-                        let mut rotated = false;
-                        ui.horizontal(|ui| {
-                            if ui.checkbox(&mut rotated, "crystal axes rotated in the wafer").changed() && rotated {
-                                spec.materials.insert(key.clone(), MaterialAssign::Oriented { material: n.clone(), euler_deg: [0.0; 3] });
-                            }
-                        });
-                        self.material_summary(ui, &n);
                     }
-                    Some(MaterialAssign::Oriented { material, mut euler_deg }) => {
-                        let mut keep = true;
-                        ui.horizontal(|ui| {
-                            ui.checkbox(&mut keep, "crystal axes rotated in the wafer");
-                        });
-                        let mut edited = false;
-                        ui.horizontal(|ui| {
-                            ui.label("Bunge angles (degrees)");
-                            for (i, a) in euler_deg.iter_mut().enumerate() {
-                                edited |= num_id(ui, ("bunge_angle", key, i), a).changed();
+                    if let Some(MaterialAssign::Named(n) | MaterialAssign::Oriented { material: n, .. }) = &cur {
+                        if let Some(ent) = entries.iter().find(|e| &e.name == n) {
+                            if !ent.preview.is_empty() {
+                                ui.weak(&ent.preview);
                             }
-                        });
-                        if !keep {
-                            spec.materials.insert(key.clone(), MaterialAssign::Named(material.clone()));
-                        } else if edited {
-                            spec.materials.insert(key.clone(), MaterialAssign::Oriented { material: material.clone(), euler_deg });
                         }
-                        self.material_summary(ui, &material);
+                    }
+                    if !is_props && cur.is_some() && ui.small_button(if expanded { "▾" } else { "▸" }).on_hover_text("Details, orientation & evaluator").clicked() {
+                        expanded = !expanded;
+                    }
+                });
+                if row.response.hovered() {
+                    hovered_domains.push(dom_id);
+                }
+
+                // Expanded details or custom properties editor
+                match spec.materials.get(key).cloned().or_else(|| spec.materials.get(base).cloned()) {
+                    Some(MaterialAssign::Named(n)) if expanded => {
+                        self.material_summary(ui, &n, &mut spec, key, None);
+                    }
+                    Some(MaterialAssign::Oriented { material, euler_deg }) => {
+                        if expanded {
+                            self.material_summary(ui, &material, &mut spec, key, Some(euler_deg));
+                        } else {
+                            ui.weak(format!("Bunge angles: [{:.1}°, {:.1}°, {:.1}°]", euler_deg[0], euler_deg[1], euler_deg[2]));
+                        }
                     }
                     Some(MaterialAssign::Props(mut map)) => {
                         let mut edited = false;
+                        let needed: Vec<&PropDesc> = props
+                            .iter()
+                            .filter(|p| p.kind != PropKind::Matrix3x6 && is_prop_needed_for_study(&active, &spec.study.kind, p))
+                            .collect();
+                        let other: Vec<&PropDesc> = props
+                            .iter()
+                            .filter(|p| p.kind != PropKind::Matrix3x6 && !is_prop_needed_for_study(&active, &spec.study.kind, p))
+                            .collect();
                         egui::Grid::new(format!("props_{key}")).num_columns(3).show(ui, |ui| {
-                            for p in &props {
-                                if p.kind == PropKind::Matrix3x6 {
-                                    continue;
-                                }
+                            for p in needed {
                                 let mut v = map.get(&p.name).copied().unwrap_or_else(|| p.default.unwrap_or_else(|| crate::examples::typical(&p.name)));
                                 ui.label(&p.label);
                                 if num_id(ui, ("mat_prop", key, &p.name), &mut v).changed() {
                                     map.insert(p.name.clone(), v);
                                     edited = true;
                                 }
-                                ui.weak(&p.unit);
+                                let unit_txt = if p.unit == "m" && v != 0.0 {
+                                    fmt::length_with(v, units.length)
+                                } else if p.unit == "Hz" && v > 0.0 {
+                                    fmt::freq_with(v, units.frequency)
+                                } else {
+                                    p.unit.clone()
+                                };
+                                ui.weak(unit_txt);
                                 ui.end_row();
                             }
                         });
+                        if !other.is_empty() {
+                            egui::CollapsingHeader::new("Other properties (not used by this study)")
+                                .id_salt(("props_other", key))
+                                .default_open(false)
+                                .show(ui, |ui| {
+                                    egui::Grid::new(format!("props_other_{key}")).num_columns(3).show(ui, |ui| {
+                                        for p in other {
+                                            let mut v = map.get(&p.name).copied().unwrap_or_else(|| p.default.unwrap_or_else(|| crate::examples::typical(&p.name)));
+                                            ui.label(&p.label);
+                                            if num_id(ui, ("mat_prop_other", key, &p.name), &mut v).changed() {
+                                                map.insert(p.name.clone(), v);
+                                                edited = true;
+                                            }
+                                            ui.weak(&p.unit);
+                                            ui.end_row();
+                                        }
+                                    });
+                                });
+                        }
                         if edited {
                             spec.materials.insert(key.clone(), MaterialAssign::Props(map));
                         }
@@ -643,22 +1417,48 @@ impl App {
                         }
                     }
                     None => {
-                        ui.weak("No material: choose one (a problem needs a material for every region it solves in).");
+                        ui.weak("No material assigned.");
+                    }
+                    _ => {}
+                }
+
+                // Indented PML child rows under their parent (C3)
+                if let Some(pmls) = pml_children.get(base) {
+                    for (pml_id, pml_name) in pmls {
+                        let child_r = ui.horizontal(|ui| {
+                            ui.add_space(16.0);
+                            paint_region_swatch(ui, paint.style(*pml_id), canvas_mode);
+                            kit::readonly_chip(ui, &format!("#{pml_id}"));
+                            ui.label(pml_name);
+                            ui.weak("same as parent");
+                        });
+                        if child_r.response.hovered() {
+                            hovered_domains.push(*pml_id);
+                        }
                     }
                 }
             });
+            if card_resp.hovered() && !hovered_domains.contains(&dom_id) {
+                hovered_domains.push(dom_id);
+            }
+            ui.ctx().data_mut(|d| d.insert_temp(expand_id, expanded));
         }
+
+        ui.ctx().data_mut(|d| d.insert_temp(recent_id, recent));
+        self.vp.ext_highlight_domains = hovered_domains;
+
         if spec != spec0 {
             self.set_problem(&active, &spec);
         }
         ui.add_space(6.0);
-        ui.weak("Library values are typical room-temperature numbers with their sources written in the files; check them for your application. Anisotropic crystal data replaces the scalar value it covers in that region.");
+        ui.weak("Library values are typical room-temperature numbers with their sources written in the files; check them for your application.");
         ui.add_space(6.0);
         self.material_import_panel(ui);
     }
 
-    /// What a library material gives, in one line, live (T, f, d) evaluation, and its source file text on request.
-    fn material_summary(&mut self, ui: &mut Ui, name: &str) {
+    /// Expanded details for a library material: full description, crystal orientation (when anisotropic),
+    /// live (T, f, d) evaluation, and source TOML file.
+    fn material_summary(&mut self, ui: &mut Ui, name: &str, spec: &mut ProblemSpec, key: &str, oriented: Option<[f64; 3]>) {
         match self.engine.describe_material(name) {
             Ok(d) => {
                 if let Some(desc) = d["description"].as_str().filter(|s| !s.is_empty()) {
@@ -703,19 +1503,52 @@ impl App {
                 if d["interfaces"] == true {
                     parts.push("TLS interfaces".into());
                 }
-                ui.weak(parts.join("  ·  "));
+                if !parts.is_empty() {
+                    ui.weak(parts.join("  ·  "));
+                }
+
+                // Show crystal axes rotation control only when material is anisotropic (or already rotated)
+                let is_aniso = d["point_group"].as_str().is_some_and(|pg| pg != "isotropic")
+                    || d["elastic"]["class"].as_str().is_some_and(|c| c != "isotropic");
+                if is_aniso || oriented.is_some() {
+                    match oriented {
+                        None => {
+                            let mut rotated = false;
+                            if ui.checkbox(&mut rotated, "crystal axes rotated in the wafer").changed() && rotated {
+                                spec.materials.insert(key.to_string(), MaterialAssign::Oriented { material: name.to_string(), euler_deg: [0.0; 3] });
+                            }
+                        }
+                        Some(mut euler_deg) => {
+                            let mut keep = true;
+                            ui.checkbox(&mut keep, "crystal axes rotated in the wafer");
+                            let mut edited = false;
+                            ui.horizontal(|ui| {
+                                ui.label("Bunge angles (degrees)");
+                                for (i, a) in euler_deg.iter_mut().enumerate() {
+                                    edited |= num_id(ui, ("bunge_angle", key, i), a).changed();
+                                }
+                            });
+                            if !keep {
+                                spec.materials.insert(key.to_string(), MaterialAssign::Named(name.to_string()));
+                            } else if edited {
+                                spec.materials.insert(key.to_string(), MaterialAssign::Oriented { material: name.to_string(), euler_deg });
+                            }
+                        }
+                    }
+                }
+
                 egui::CollapsingHeader::new("Live (T, f, d) evaluator")
-                    .id_salt(format!("eval_{name}"))
+                    .id_salt(format!("eval_{key}_{name}"))
                     .default_open(false)
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label("T (K):");
-                            num(ui, &mut self.mat_fetch.eval_temp_k);
+                            num_id(ui, ("eval_t", key), &mut self.mat_fetch.eval_temp_k);
                             ui.label("f (GHz):");
-                            num(ui, &mut self.mat_fetch.eval_freq_ghz);
+                            num_id(ui, ("eval_f", key), &mut self.mat_fetch.eval_freq_ghz);
                             if d["superconducting"] == true {
                                 ui.label("d (nm):");
-                                num(ui, &mut self.mat_fetch.eval_thickness_nm);
+                                num_id(ui, ("eval_d", key), &mut self.mat_fetch.eval_thickness_nm);
                             }
                         });
                         let t_k = self.mat_fetch.eval_temp_k.max(0.001);
@@ -742,13 +1575,13 @@ impl App {
                         }
                     });
                 if let Some(t) = d["toml"].as_str() {
-                    egui::CollapsingHeader::new("material file").id_salt(format!("toml_{name}")).default_open(false).show(ui, |ui| {
+                    egui::CollapsingHeader::new("material file").id_salt(format!("toml_{key}_{name}")).default_open(false).show(ui, |ui| {
                         ui.add(egui::TextEdit::multiline(&mut t.to_string().as_str()).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY));
                     });
                 }
             }
             Err(e) => {
-                ui.colored_label(crate::theme::danger(ui.ctx()), e.to_string());
+                ui.colored_label(theme::danger(ui.ctx()), e.to_string());
             }
         }
     }
@@ -994,12 +1827,23 @@ impl App {
         });
     }
 
+    fn spec_has_piezo_material(&self, spec: &ProblemSpec) -> bool {
+        spec.materials.values().any(|assign| match assign {
+            MaterialAssign::Named(n) | MaterialAssign::Oriented { material: n, .. } => {
+                self.engine.describe_material(n).is_ok_and(|d| d["piezoelectric"] == true)
+            }
+            MaterialAssign::PropsTensor(m) => m.contains_key("piezo_e"),
+            MaterialAssign::Props(m) => m.contains_key("piezo_e"),
+        })
+    }
+
     // ------------------------------------------------------------------ physics
 
     fn tab_physics(&mut self, ui: &mut Ui) {
         let ids: Vec<String> = self.engine.registry().ids().iter().map(|s| s.to_string()).collect();
         let in_project: Vec<String> = self.engine.project().physics.iter().map(|s| s.physics.clone()).collect();
         self.tab_heading(ui, "Physics");
+        let units = self.display_units();
         // in the window of the shell the physics are one dropdown of the toolbar (ADR 124); the classic window keeps the pills here
         let in_shell = self.shell.active();
         ui.horizontal_wrapped(|ui| {
@@ -1033,9 +1877,9 @@ impl App {
         };
         let Some(physics) = self.engine.registry().get(&active) else { return };
         let (kinds, opts) = (physics.bc_kinds(), physics.params());
-        let (exports, imports) = (physics.exports(), physics.imports());
         let Some(spec0) = self.engine.project().spec(&active).cloned() else { return };
         let mut spec = spec0.clone();
+        let (exports, imports) = (physics.study_exports(&spec.study.kind), physics.study_imports(&spec.study.kind));
         ui.add_space(4.0);
         if !in_shell {
             ui.horizontal(|ui| {
@@ -1045,25 +1889,184 @@ impl App {
                 }
             });
         }
-        // what physics exchange is said only when there is another physics to exchange with
+        // Plain-language coupling notes using study_exports / study_imports (B10)
         if in_project.len() > 1 && !imports.is_empty() {
-            let from: Vec<String> = imports.iter().map(|i| format!("{} ({})", i.role, i.field)).collect();
-            ui.weak(format!("Takes from other physics of the project: {}.", from.join(", ")));
+            let from: Vec<String> = imports.iter().map(|i| human_coupling_role(&i.role).to_string()).collect();
+            ui.weak(format!("Uses from other physics: {}.", from.join(", ")));
         }
         if in_project.len() > 1 && !exports.is_empty() {
-            ui.weak(format!("Offers to others: {}.", exports.iter().map(|e| e.role.clone()).collect::<Vec<_>>().join(", ")));
+            let to: Vec<String> = exports.iter().map(|e| human_coupling_role(&e.role).to_string()).collect();
+            ui.weak(format!("Provides to other physics: {}.", to.join(", ")));
         }
         if !opts.is_empty() {
             ui.separator();
             ui.label(RichText::new("Options").strong());
-            forms::param_form(ui, &format!("opt_{active}"), &opts, &mut spec.params);
+            let region_names: Vec<String> = self.material_regions().into_iter().map(|(b, _)| b).collect();
+            let mut hidden: Vec<&str> = Vec::new();
+            let mut hints: Vec<(&str, &str)> = Vec::new();
+            if active == "sms" {
+                let thermal = spec.params.get("thermal").and_then(Value::as_str).unwrap_or("off");
+                if thermal == "off" {
+                    hidden.extend(["temperature", "t_ref"]);
+                } else if thermal == "imported" {
+                    hidden.push("temperature");
+                }
+                let has_piezo = self.spec_has_piezo_material(&spec);
+                let piezo = spec.params.get("piezoelectric").and_then(Value::as_str).unwrap_or("auto");
+                if piezo == "auto" {
+                    hints.push((
+                        "piezoelectric",
+                        if has_piezo { "auto → on (piezo material present)" } else { "auto → off (no piezo material)" },
+                    ));
+                }
+                let piezo_active = piezo == "on" || (piezo == "auto" && has_piezo);
+                if !piezo_active {
+                    hidden.push("u_domains");
+                }
+                let plane = spec.params.get("plane").and_then(Value::as_str).unwrap_or("strain");
+                if self.doc.dim() == 3 || plane == "strain" {
+                    hidden.push("thickness");
+                }
+            }
+            let form_opts = FormOptions {
+                units,
+                available_regions: &region_names,
+                hidden: &hidden,
+                hints: &hints,
+                ..Default::default()
+            };
+            forms::param_form_grouped(ui, &format!("opt_{active}"), &opts, &mut spec.params, &form_opts);
         }
         ui.separator();
         ui.label(RichText::new("Boundary and domain conditions").strong());
-        ui.weak("`on` is a selector over the geometry (`outer & plane(x = 0)`), a boundary or region name. 'Pick on mesh' writes the selector for you.");
-        let mut remove = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.weak("Assign each condition to a boundary or region name, or click Pick on mesh.");
+            ui.menu_button("?", |ui| {
+                ui.set_max_width(320.0);
+                ui.label(RichText::new("Selector grammar").strong());
+                ui.weak("• Named boundaries or regions: plate, core.top, air|core");
+                ui.weak("• Geometric regions: outer, inner, plane(x = 0), extreme(+z), box([x0,z0], [x1,z1])");
+                ui.weak("• Combine with & (and), | (or), ! (not), or id(N) for boundary #N");
+                ui.weak("• Swept 3D ends: ymin and ymax");
+            })
+            .response
+            .on_hover_text("Selector syntax help");
+        });
+
+        let dim = self.doc.dim();
+        let region_names: Vec<String> = self.material_regions().into_iter().map(|(b, _)| b).collect();
+        let mut remove_range: Option<std::ops::Range<usize>> = None;
         let mut pick: Option<Option<usize>> = None;
-        for i in 0..spec.bcs.len() {
+
+        // Helper closure-like block for drawing a single condition card at index `i`
+        let mut idx = 0usize;
+        while idx < spec.bcs.len() {
+            // Group contiguous PML conditions when 2 or more sit together (B7)
+            if spec.bcs[idx].kind == "pml" {
+                let start = idx;
+                let mut end = idx + 1;
+                while end < spec.bcs.len() && spec.bcs[end].kind == "pml" {
+                    end += 1;
+                }
+                if end - start >= 2 {
+                    let count = end - start;
+                    let strengths: Vec<f64> = spec.bcs[start..end]
+                        .iter()
+                        .map(|bc| bc.params.get("strength").and_then(Value::as_f64).unwrap_or(3.0))
+                        .collect();
+                    let orders: Vec<f64> = spec.bcs[start..end]
+                        .iter()
+                        .map(|bc| bc.params.get("order").and_then(Value::as_f64).unwrap_or(2.0))
+                        .collect();
+                    let all_auto = spec.bcs[start..end].iter().all(|bc| bc.params.get("auto_scale") == Some(&json!(true)));
+                    let s0 = strengths[0];
+                    let o0 = orders[0];
+                    let same_s = strengths.iter().all(|&s| (s - s0).abs() < 1e-9);
+                    let same_o = orders.iter().all(|&o| (o - o0).abs() < 1e-9);
+                    let summary = if all_auto {
+                        format!("PML on {count} faces · auto-scaled")
+                    } else {
+                        let s_txt = if same_s { format!("strength {}", format_clean_tick(s0)) } else { "mixed strength".into() };
+                        let o_txt = if same_o { format!("order {}", format_clean_tick(o0)) } else { "mixed order".into() };
+                        format!("PML on {count} faces · {s_txt} · {o_txt}")
+                    };
+
+                    ui.group(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(summary).strong());
+                            if ui.small_button("Remove all").clicked() {
+                                remove_range = Some(start..end);
+                            }
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            for j in start..end {
+                                kit::readonly_chip(ui, &spec.bcs[j].on);
+                            }
+                        });
+                        if let Some(pml_desc) = kinds.iter().find(|k| k.kind == "pml") {
+                            let mut shared = spec.bcs[start].params.clone();
+                            let before = shared.clone();
+                            let hidden = pml_hidden_fields(&shared, dim);
+                            let form_opts = FormOptions {
+                                units,
+                                available_regions: &region_names,
+                                hidden: &hidden,
+                                ..Default::default()
+                            };
+                            ui.label(RichText::new("Edit all").small().color(theme::muted(ui.ctx())));
+                            forms::param_form_grouped(ui, &format!("pml_group_{active}_{start}"), &pml_desc.params, &mut shared, &form_opts);
+                            if shared != before {
+                                if let (Some(new_obj), Some(old_obj)) = (shared.as_object(), before.as_object()) {
+                                    for (k, v) in new_obj {
+                                        if old_obj.get(k) != Some(v) {
+                                            for j in start..end {
+                                                if !spec.bcs[j].params.is_object() {
+                                                    spec.bcs[j].params = Value::Object(serde_json::Map::new());
+                                                }
+                                                spec.bcs[j].params.as_object_mut().expect("object").insert(k.clone(), v.clone());
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        egui::CollapsingHeader::new(format!("Per-face overrides ({count})"))
+                            .id_salt(("pml_overrides", &active, start))
+                            .default_open(false)
+                            .show(ui, |ui| {
+                                for j in start..end {
+                                    let kind = kinds.iter().find(|k| k.kind == spec.bcs[j].kind).cloned();
+                                    ui.group(|ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label(RichText::new(format!("{}", j + 1)).strong());
+                                            ui.label(&spec.bcs[j].on);
+                                            if ui.small_button("✕").on_hover_text("remove this PML face").clicked() {
+                                                remove_range = Some(j..j + 1);
+                                            }
+                                        });
+                                        if let Some(e) = self.rule_errors.get(&j) {
+                                            ui.colored_label(theme::danger(ui.ctx()), e);
+                                        }
+                                        if let Some(k) = &kind {
+                                            let hidden = pml_hidden_fields(&spec.bcs[j].params, dim);
+                                            let form_opts = FormOptions {
+                                                units,
+                                                available_regions: &region_names,
+                                                hidden: &hidden,
+                                                ..Default::default()
+                                            };
+                                            forms::param_form_grouped(ui, &format!("bc_{active}_{j}"), &k.params, &mut spec.bcs[j].params, &form_opts);
+                                        }
+                                    });
+                                }
+                            });
+                    });
+                    idx = end;
+                    continue;
+                }
+            }
+
+            let i = idx;
             let kind = kinds.iter().find(|k| k.kind == spec.bcs[i].kind).cloned();
             ui.group(|ui| {
                 ui.horizontal(|ui| {
@@ -1071,7 +2074,11 @@ impl App {
                     let shown = kind.as_ref().map(|k| k.name.clone()).unwrap_or_else(|| spec.bcs[i].kind.clone());
                     egui::ComboBox::from_id_salt(format!("bc_kind_{active}_{i}")).selected_text(shown).show_ui(ui, |ui| {
                         for k in &kinds {
-                            if ui.selectable_label(spec.bcs[i].kind == k.kind, &k.name).clicked() && spec.bcs[i].kind != k.kind {
+                            let reason = bc_compatibility_reason(&active, &spec.study.kind, dim, &k.kind);
+                            let r = ui.add_enabled(reason.is_none(), egui::Button::selectable(spec.bcs[i].kind == k.kind, &k.name));
+                            if let Some(why) = reason {
+                                r.on_disabled_hover_text(why);
+                            } else if r.clicked() && spec.bcs[i].kind != k.kind {
                                 spec.bcs[i].kind = k.kind.clone();
                                 spec.bcs[i].params = Value::Null;
                                 forms::fill_required(&k.params, &mut spec.bcs[i].params);
@@ -1079,7 +2086,7 @@ impl App {
                         }
                     });
                     if ui.small_button("✕").on_hover_text("remove this condition").clicked() {
-                        remove = Some(i);
+                        remove_range = Some(i..i + 1);
                     }
                 });
                 if let Some(k) = &kind {
@@ -1087,9 +2094,21 @@ impl App {
                         ui.weak(&k.doc);
                     }
                 }
+                let last_valid_id = ui.make_persistent_id(("bc_last_valid_on", &active, i));
+                if !self.rule_errors.contains_key(&i) && !spec.bcs[i].on.trim().is_empty() {
+                    ui.ctx().data_mut(|d| d.insert_temp(last_valid_id, spec.bcs[i].on.clone()));
+                }
                 ui.horizontal(|ui| {
                     ui.label("on");
-                    ui.add(egui::TextEdit::singleline(&mut spec.bcs[i].on).desired_width(220.0).hint_text("selector, boundary or region name"));
+                    let on_resp = ui.add(
+                        egui::TextEdit::singleline(&mut spec.bcs[i].on)
+                            .id(ui.make_persistent_id(("bc_on", &active, i)))
+                            .desired_width(220.0)
+                            .hint_text("selector, boundary or region name"),
+                    );
+                    if on_resp.triple_clicked() {
+                        select_all_text(ui.ctx(), on_resp.id, &spec.bcs[i].on);
+                    }
                     let is_boundary = kind.as_ref().is_none_or(|k| k.applies == Applies::Boundary);
                     if is_boundary && self.doc.mesh.is_some() {
                         let on = self.picking == Some(i);
@@ -1100,7 +2119,17 @@ impl App {
                 });
                 match self.rule_errors.get(&i) {
                     Some(e) => {
-                        ui.colored_label(crate::theme::danger(ui.ctx()), e);
+                        ui.colored_label(theme::danger(ui.ctx()), e);
+                        if let Some(prev_valid) = ui.ctx().data(|d| d.get_temp::<String>(last_valid_id)) {
+                            if prev_valid != spec.bcs[i].on {
+                                ui.horizontal(|ui| {
+                                    ui.weak(format!("Last valid: {prev_valid}"));
+                                    if ui.small_button("Revert").clicked() {
+                                        spec.bcs[i].on = prev_valid;
+                                    }
+                                });
+                            }
+                        }
                     }
                     None => {
                         if let Some(l) = self.bc_labels.get(i).filter(|l| !l.is_empty()) {
@@ -1109,31 +2138,104 @@ impl App {
                     }
                 }
                 if let Some(k) = &kind {
-                    forms::param_form(ui, &format!("bc_{active}_{i}"), &k.params, &mut spec.bcs[i].params);
+                    let hidden = if k.kind == "pml" {
+                        pml_hidden_fields(&spec.bcs[i].params, dim)
+                    } else {
+                        vec![]
+                    };
+                    let form_opts = FormOptions {
+                        units,
+                        available_regions: &region_names,
+                        hidden: &hidden,
+                        ..Default::default()
+                    };
+                    forms::param_form_grouped(ui, &format!("bc_{active}_{i}"), &k.params, &mut spec.bcs[i].params, &form_opts);
                 }
-                if self.picking == Some(i) && !self.suggestions.is_empty() {
-                    ui.weak("These selectors pick exactly what you clicked; choose one:");
-                    for s in self.suggestions.clone() {
-                        if ui.small_button(&s).clicked() {
-                            spec.bcs[i].on = s;
-                        }
+                if self.picking == Some(i) {
+                    if !self.picked.is_empty() {
+                        let plist: Vec<String> = self.picked.iter().map(|l| format!("#{l}")).collect();
+                        ui.weak(format!("Picked: {}", plist.join(", ")));
+                    } else {
+                        ui.weak("Click boundaries in the viewport to select them.");
                     }
-                } else if self.picking == Some(i) && !self.picked.is_empty() {
-                    ui.weak("No selector picks exactly this set of boundaries; type one, or click fewer.");
+                    if !self.suggestions.is_empty() {
+                        ui.weak("Matching selectors (active highlighted):");
+                        ui.horizontal_wrapped(|ui| {
+                            for s in self.suggestions.clone() {
+                                let is_cur = spec.bcs[i].on.trim() == s.trim();
+                                if kit::pill(ui, is_cur, &s).clicked() {
+                                    spec.bcs[i].on = s;
+                                }
+                            }
+                        });
+                    } else if !self.picked.is_empty() {
+                        // Union fallback when no single atomic selector matches the multi-picked set
+                        let fallback = if let Some(model) = &self.doc.model {
+                            let parts: Vec<String> = self
+                                .picked
+                                .iter()
+                                .map(|&lbl| model.suggest(&[lbl]).into_iter().next().unwrap_or_else(|| format!("id({lbl})")))
+                                .collect();
+                            parts.join(" | ")
+                        } else {
+                            self.picked.iter().map(|l| format!("id({l})")).collect::<Vec<_>>().join(" | ")
+                        };
+                        ui.horizontal_wrapped(|ui| {
+                            ui.weak("No single selector matches; use combined:");
+                            if ui.small_button(&fallback).clicked() {
+                                spec.bcs[i].on = fallback;
+                            }
+                        });
+                    }
                 }
             });
+            idx += 1;
         }
-        if let Some(i) = remove {
-            spec.bcs.remove(i);
-            if self.picking == Some(i) {
+        if let Some(range) = remove_range {
+            let pick_in_range = self.picking.is_some_and(|p| range.contains(&p));
+            spec.bcs.drain(range);
+            if pick_in_range {
                 self.picking = None;
             }
         }
         if let Some(p) = pick {
             self.picking = p;
-            self.picked.clear();
-            self.suggestions.clear();
+            if let Some(i) = p {
+                self.show_results = false;
+                self.show_numbers = true;
+                self.picked = self.bc_labels.get(i).cloned().unwrap_or_default();
+                self.picked.sort();
+                self.picked.dedup();
+                self.suggestions = self.doc.model.as_ref().map(|m| m.suggest(&self.picked)).unwrap_or_default();
+            } else {
+                self.picked.clear();
+                self.suggestions.clear();
+            }
         }
+
+        // Default outer walls info row for EM waves when no outer boundary condition is assigned (P2)
+        if active == "ems" {
+            let has_outer_bc = spec.bcs.iter().any(|bc| {
+                matches!(
+                    bc.kind.as_str(),
+                    "pec" | "pmc" | "pml" | "periodic" | "surface_impedance" | "waveport" | "diffraction_port"
+                )
+            });
+            if !has_outer_bc {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.weak("Outer walls default to PEC (perfect electric conductor).");
+                    if ui.small_button("Add PMC on outer").clicked() {
+                        spec.bcs.push(nyx_engine::facade::physics::BcSpec {
+                            on: "outer".into(),
+                            kind: "pmc".into(),
+                            params: Value::Null,
+                        });
+                    }
+                });
+            }
+        }
+
         let has_geom_pml = self
             .geom_edit
             .features
@@ -1144,10 +2246,19 @@ impl App {
             .any(|k| matches!(k.kind.as_str(), "pml" | "infinite_element"));
         let mut add_from_geom = false;
         if !kinds.is_empty() {
+            ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 egui::ComboBox::from_id_salt(format!("bc_add_{active}")).selected_text("+ add condition").show_ui(ui, |ui| {
                     for k in &kinds {
-                        if ui.selectable_label(false, &k.name).clicked() {
+                        let reason = bc_compatibility_reason(&active, &spec.study.kind, dim, &k.kind);
+                        let label = match reason {
+                            Some(why) => format!("{} ({why})", k.name),
+                            None => k.name.clone(),
+                        };
+                        let resp = ui.add_enabled(reason.is_none(), egui::Button::selectable(false, label));
+                        if let Some(why) = reason {
+                            resp.on_disabled_hover_text(why);
+                        } else if resp.clicked() {
                             let mut params = Value::Null;
                             forms::fill_required(&k.params, &mut params);
                             spec.bcs.push(nyx_engine::facade::physics::BcSpec { on: String::new(), kind: k.kind.clone(), params });
@@ -1207,21 +2318,73 @@ impl App {
         };
         let Some(physics) = self.engine.registry().get(&active) else { return };
         let studies = physics.studies();
-        let pname = physics.name();
         let Some(spec0) = self.engine.project().spec(&active).cloned() else { return };
         let mut spec: ProblemSpec = spec0.clone();
-        ui.heading(format!("Study: {pname}"));
+        let units = self.display_units();
         let dim = self.doc.dim();
-        ui.horizontal_wrapped(|ui| {
-            for s in &studies {
-                if ui.selectable_label(spec.study.kind == s.kind, &s.name).on_hover_text(&s.doc).clicked() && spec.study.kind != s.kind {
-                    self.study_params_cache.insert((active.clone(), spec.study.kind.clone()), spec.study.params.clone());
-                    spec.study.kind = s.kind.clone();
-                    spec.study.params = self.study_params_cache.remove(&(active.clone(), s.kind.clone())).unwrap_or(Value::Null);
-                    forms::fill_study_defaults(&s.kind, &s.params, &mut spec.study.params);
-                }
-            }
+
+        // Concise heading using human_study_name (B3)
+        let study_title = fmt::human_study_name(&active, &spec.study.kind);
+        self.tab_heading(ui, &study_title);
+        if self.shell.active() {
+            ui.heading(&study_title);
+        }
+
+        // Clean study-mode dropdown replacing wrapped pills, disabling incompatible dimensions (B8, H1, J6, O5)
+        let current_label = studies
+            .iter()
+            .find(|s| s.kind == spec.study.kind)
+            .map(|s| study_display_name(&active, s))
+            .unwrap_or_else(|| study_title.clone());
+        let mut next_study: Option<String> = None;
+        ui.horizontal(|ui| {
+            ui.label("Study mode");
+            egui::ComboBox::from_id_salt(("study_mode_sel", &active))
+                .selected_text(&current_label)
+                .width(240.0)
+                .show_ui(ui, |ui| {
+                    for s in &studies {
+                        let runs_here = match s.dims {
+                            nyx_engine::facade::physics::Dims::Two => dim == 2,
+                            nyx_engine::facade::physics::Dims::Three => dim == 3,
+                            nyx_engine::facade::physics::Dims::Both => true,
+                        };
+                        let disp = study_display_name(&active, s);
+                        let item_txt = if runs_here {
+                            disp
+                        } else {
+                            let need = match s.dims {
+                                nyx_engine::facade::physics::Dims::Three => "Needs 3D mesh",
+                                nyx_engine::facade::physics::Dims::Two => "Needs 2D section",
+                                nyx_engine::facade::physics::Dims::Both => "",
+                            };
+                            format!("{disp} ({need})")
+                        };
+                        let resp = ui.add_enabled(
+                            runs_here,
+                            egui::Button::selectable(spec.study.kind == s.kind, item_txt),
+                        );
+                        if !runs_here {
+                            resp.on_disabled_hover_text(match s.dims {
+                                nyx_engine::facade::physics::Dims::Three => "This study requires a 3D mesh.",
+                                nyx_engine::facade::physics::Dims::Two => "This study requires a 2D cross-section.",
+                                nyx_engine::facade::physics::Dims::Both => "",
+                            });
+                        } else if resp.clicked() && spec.study.kind != s.kind {
+                            next_study = Some(s.kind.clone());
+                        }
+                    }
+                });
         });
+        if let Some(nk) = next_study {
+            if let Some(ns) = studies.iter().find(|s| s.kind == nk) {
+                self.study_params_cache.insert((active.clone(), spec.study.kind.clone()), spec.study.params.clone());
+                spec.study.kind = ns.kind.clone();
+                spec.study.params = self.study_params_cache.remove(&(active.clone(), ns.kind.clone())).unwrap_or(Value::Null);
+                forms::fill_study_defaults(&ns.kind, &ns.params, &mut spec.study.params);
+            }
+        }
+
         if let Some(s) = studies.iter().find(|s| s.kind == spec.study.kind) {
             if s.kind == "driven"
                 && spec.study.params.get("f_min").is_none()
@@ -1230,40 +2393,237 @@ impl App {
             {
                 forms::fill_study_defaults(&s.kind, &s.params, &mut spec.study.params);
             }
-            ui.add(egui::Label::new(RichText::new(&s.doc).weak()).wrap());
+            // Concise description + "More ⓘ" popover when verbose (> 180 chars) (W3)
+            if s.doc.chars().count() > 180 {
+                let first_sent = s
+                    .doc
+                    .split_once(". ")
+                    .map(|(a, _)| format!("{a}."))
+                    .unwrap_or_else(|| fmt::ellipsize(&s.doc, 160));
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(egui::Label::new(RichText::new(first_sent).weak()).wrap());
+                    ui.menu_button("More ⓘ", |ui| {
+                        ui.set_max_width(340.0);
+                        ui.add(egui::Label::new(&s.doc).wrap());
+                    });
+                });
+            } else if !s.doc.is_empty() {
+                ui.add(egui::Label::new(RichText::new(&s.doc).weak()).wrap());
+            }
+
             let runs_here = match s.dims {
                 nyx_engine::facade::physics::Dims::Two => dim == 2,
                 nyx_engine::facade::physics::Dims::Three => dim == 3,
                 nyx_engine::facade::physics::Dims::Both => true,
             };
             if !runs_here {
-                ui.colored_label(crate::theme::activity_text(ui.ctx()), format!("This study runs on a {}D mesh; the model on show is {}D.", if dim == 2 { 3 } else { 2 }, dim));
+                ui.colored_label(
+                    theme::activity_text(ui.ctx()),
+                    format!("This study runs on a {}D mesh; the model on show is {}D.", if dim == 2 { 3 } else { 2 }, dim),
+                );
             }
-            forms::param_form(ui, &format!("study_{active}_{}", s.kind), &s.params, &mut spec.study.params);
-            if let Some(fd) = s.params.iter().find(|d| d.name == "freq" && d.unit == "Hz") {
-                let freq = spec
-                    .study
-                    .params
-                    .get("freq")
-                    .and_then(Value::as_f64)
-                    .unwrap_or_else(|| forms::default_value(fd).as_f64().unwrap_or(193.414e12));
-                if freq > 0.0 && freq.is_finite() {
-                    let lam0 = 299_792_458.0 / freq;
-                    let mut lam = lam0;
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("wavelength λ₀ (vacuum) [m]")
-                            .on_hover_text("Free-space wavelength c₀ / freq (e.g. type 1550 nm); updates Frequency [Hz] above.");
-                        if num_id(ui, ("study_lambda0", &active, &s.kind), &mut lam).changed() && (lam - lam0).abs() > 0.0 && lam > 0.0 && lam.is_finite() {
-                            if !spec.study.params.is_object() {
-                                spec.study.params = Value::Object(serde_json::Map::new());
-                            }
-                            spec.study.params["freq"] = json!(299_792_458.0 / lam);
-                        }
-                        ui.weak(crate::fmt::si(lam, "m"));
+
+            // Axisymmetric x < 0 warning (W3)
+            if dim == 2 && matches!(s.kind.as_str(), "axisymmetric_eigenfrequency" | "axisymmetric_modes") {
+                let min_x = self
+                    .geom_ui
+                    .preview
+                    .as_ref()
+                    .map(|p| p.bbox.0[0] as f64)
+                    .or_else(|| self.doc.view.as_ref().map(|v| v.bbox.0[0] as f64))
+                    .or_else(|| nyx_engine::facade::geomdrive::evaluate(&self.geom_edit).ok().map(|ev| ev.bounds().lo[0]));
+                if min_x.is_some_and(|x| x < -1e-9) {
+                    kit::card(ui, theme::warm(ui.ctx()), theme::activity_text(ui.ctx()), 8, |ui| {
+                        ui.label(
+                            RichText::new("Geometry extends into x < 0 — axisymmetric studies require r ≥ 0.")
+                                .color(theme::activity_text(ui.ctx())),
+                        );
+                        ui.weak("Use r-z half plane (shift or trim geometry so x ≥ 0).");
                     });
                 }
             }
+
+            // Prerequisite checklist for Solid "Piezoelectric sweep (Y/Z/S)" (O5)
+            if active == "sms" && s.kind == "driven" {
+                let has_piezo = self.spec_has_piezo_material(&spec);
+                let has_terminal = spec.bcs.iter().any(|bc| {
+                    bc.kind == "terminal"
+                        || (bc.kind == "conductor" && bc.params.get("role").and_then(Value::as_str) == Some("terminal"))
+                });
+                kit::card(ui, theme::raised(ui.ctx()), theme::line(ui.ctx()), 8, |ui| {
+                    ui.label(RichText::new("Prerequisites").small().strong());
+                    ui.horizontal(|ui| {
+                        kit::glyph(ui, if has_piezo { kit::State::Done } else { kit::State::Waiting });
+                        ui.label("Piezoelectric material assigned");
+                    });
+                    ui.horizontal(|ui| {
+                        kit::glyph(ui, if has_terminal { kit::State::Done } else { kit::State::Waiting });
+                        ui.label("Electrical terminal boundary condition(s)");
+                    });
+                });
+                ui.add_space(4.0);
+            }
+
+            // Unified Wavelength | Frequency | Photon energy switcher for freq / f_search (B5, E2, O4)
+            let mut hidden_study_params: Vec<&str> = Vec::new();
+            let freq_param = s
+                .params
+                .iter()
+                .find(|d| matches!(d.name.as_str(), "freq" | "f_search") && d.unit == "Hz");
+            let is_optical_ems = active == "ems"
+                && matches!(
+                    s.kind.as_str(),
+                    "modes" | "axisymmetric_modes" | "bloch" | "eme" | "nonlinear_modes" | "nonlinear_driven"
+                );
+            if let Some(fd) = freq_param {
+                hidden_study_params.push(fd.name.as_str());
+                const C0: f64 = 299_792_458.0;
+                const H_EV_S: f64 = 4.135_667_696e-15;
+                let mode_id = ui.make_persistent_id(("freq_input_mode", &active, &s.kind));
+                let default_mode = if is_optical_ems { FreqInputMode::Wavelength } else { FreqInputMode::Frequency };
+                let mut fmode = ui.ctx().data(|d| d.get_temp::<FreqInputMode>(mode_id).unwrap_or(default_mode));
+                let default_f = forms::default_value(fd).as_f64().unwrap_or(193.414e12);
+                let cur_f = spec.study.params.get(&fd.name).and_then(Value::as_f64).unwrap_or(default_f);
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(&fd.label).strong());
+                    for (m, lbl) in [
+                        (FreqInputMode::Wavelength, "Wavelength"),
+                        (FreqInputMode::Frequency, "Frequency"),
+                        (FreqInputMode::PhotonEnergy, "Photon energy"),
+                    ] {
+                        if kit::pill(ui, fmode == m, lbl).clicked() {
+                            fmode = m;
+                        }
+                    }
+                });
+                ui.ctx().data_mut(|d| d.insert_temp(mode_id, fmode));
+
+                ui.horizontal_wrapped(|ui| {
+                    let ensure_obj = |p: &mut Value| {
+                        if !p.is_object() {
+                            *p = Value::Object(serde_json::Map::new());
+                        }
+                    };
+                    match fmode {
+                        FreqInputMode::Frequency => {
+                            ui.label("f [Hz]");
+                            let mut f_val = cur_f;
+                            if num_id(ui, ("study_f_hz", &active, &s.kind, &fd.name), &mut f_val).changed()
+                                && f_val >= 0.0
+                                && f_val.is_finite()
+                            {
+                                ensure_obj(&mut spec.study.params);
+                                spec.study.params[&fd.name] = json!(f_val);
+                            }
+                        }
+                        FreqInputMode::Wavelength => {
+                            ui.label("λ₀ [m]");
+                            let lam0 = if cur_f > 0.0 && cur_f.is_finite() { C0 / cur_f } else { C0 / 193.414e12 };
+                            let mut lam = lam0;
+                            if num_id(ui, ("study_lambda0", &active, &s.kind, &fd.name), &mut lam).changed()
+                                && lam > 0.0
+                                && lam.is_finite()
+                            {
+                                ensure_obj(&mut spec.study.params);
+                                spec.study.params[&fd.name] = json!(C0 / lam);
+                            }
+                        }
+                        FreqInputMode::PhotonEnergy => {
+                            ui.label("E [eV]");
+                            let e0 = if cur_f > 0.0 && cur_f.is_finite() { cur_f * H_EV_S } else { 0.8 };
+                            let mut ev = e0;
+                            if num_id(ui, ("study_ev", &active, &s.kind, &fd.name), &mut ev).changed()
+                                && ev > 0.0
+                                && ev.is_finite()
+                            {
+                                ensure_obj(&mut spec.study.params);
+                                spec.study.params[&fd.name] = json!(ev / H_EV_S);
+                            }
+                        }
+                    }
+                });
+                if cur_f > 0.0 && cur_f.is_finite() {
+                    let lam_s = fmt::length_with(C0 / cur_f, units.length);
+                    let freq_s = fmt::freq_with(cur_f, units.frequency);
+                    let ev_s = fmt::si(cur_f * H_EV_S, "eV");
+                    ui.weak(format!("f = {freq_s}  ·  λ₀ = {lam_s}  ·  hν = {ev_s}"));
+                } else if fd.name == "f_search" && cur_f == 0.0 {
+                    ui.weak("0 Hz finds the lowest modes");
+                }
+                if is_optical_ems && cur_f > 0.0 && cur_f < 1e9 {
+                    ui.label(
+                        RichText::new("Frequency is below 1 GHz — optical modes are typically 100–500 THz (e.g. 193.4 THz or 1550 nm).")
+                            .small()
+                            .color(theme::activity_text(ui.ctx())),
+                    );
+                }
+            }
+
+            // Basic / Advanced grouping & sanity warnings for study params (B2, L5, O4, O5)
+            let region_names: Vec<String> = self.material_regions().into_iter().map(|(b, _)| b).collect();
+            let sanity_warn = |name: &str, v: f64| -> Option<String> {
+                if is_optical_ems && matches!(name, "freq" | "f_search" | "f0") && v > 0.0 && v < 1e9 {
+                    Some("Below 1 GHz — check units for optical range (typically THz / nm).".into())
+                } else {
+                    None
+                }
+            };
+
+            let (adv_fields, adv_title, adv_summary): (&[&str], &str, Option<String>) =
+                if active == "dfs" && s.kind == "electrostatic" {
+                    let passes = spec.study.params.get("adapt_passes").and_then(Value::as_i64).unwrap_or(1);
+                    let tol = spec.study.params.get("adapt_rel_tol").and_then(Value::as_f64).unwrap_or(1e-3);
+                    let sum = if passes <= 1 {
+                        format!("Adaptive off (1 pass), tol {tol:.0e}")
+                    } else {
+                        format!("Adaptive, {passes} passes, tol {tol:.0e}")
+                    };
+                    (
+                        &[
+                            "richardson",
+                            "adapt_passes",
+                            "adapt_rel_tol",
+                            "adapt_min_converged_passes",
+                            "adapt_growth",
+                            "adapt_mode",
+                            "adapt_estimator",
+                            "flux_bounds",
+                        ],
+                        "Advanced: adaptivity",
+                        Some(sum),
+                    )
+                } else if matches!(active.as_str(), "sms" | "ems") && s.kind == "driven" {
+                    let prom_tol = spec.study.params.get("prom_tol").and_then(Value::as_f64).unwrap_or(1e-3);
+                    let max_hdm = spec.study.params.get("max_hdm_solves").and_then(Value::as_i64).unwrap_or(16);
+                    let solver = spec.study.params.get("solver").and_then(Value::as_str).unwrap_or("auto");
+                    let sum = if prom_tol <= 0.0 {
+                        format!("PROM off (full HDM), {solver} solver")
+                    } else {
+                        format!("PROM tol {prom_tol:.0e}, max {max_hdm} HDM, {solver} solver")
+                    };
+                    (
+                        &["prom_tol", "max_hdm_solves", "strict_prom_tol", "seed_freqs_hz", "solver", "blr_tol"],
+                        "Advanced: model order reduction",
+                        Some(sum),
+                    )
+                } else {
+                    (&[], "Advanced", None)
+                };
+
+            let form_opts = FormOptions {
+                units,
+                available_regions: &region_names,
+                advanced: adv_fields,
+                advanced_title: adv_title,
+                advanced_summary: adv_summary,
+                hidden: &hidden_study_params,
+                hints: &[],
+                sanity_warn: Some(&sanity_warn),
+            };
+            forms::param_form_grouped(ui, &format!("study_{active}_{}", s.kind), &s.params, &mut spec.study.params, &form_opts);
         }
+
         let incompat = incompatible_bcs(&active, &spec.study.kind, &spec.bcs);
         if !incompat.is_empty() {
             ui.add_space(4.0);
@@ -1293,7 +2653,7 @@ impl App {
             }
             spec.order = o;
         });
-        ui.weak("Options of the physics (plane stress or strain, solver, ...) are in the Physics tab.");
+        ui.weak("Options of the physics (plane stress or strain, solver, ...) are in the Conditions tab.");
         ui.add_space(4.0);
         ui.separator();
         ui.label(RichText::new("Mesh convergence").strong());
@@ -1380,15 +2740,8 @@ impl App {
             } else {
                 format!("{} to {} cells", c["cells"]["coarse"], c["cells"]["refined"])
             };
-            ui.colored_label(
-                if ok { crate::theme::success(ui.ctx()) } else { crate::theme::activity_text(ui.ctx()) },
-                format!(
-                    "{} (worst relative {:.2e}; {cells_desc}, {:.1} s)",
-                    if ok { "converged" } else { "NOT converged" },
-                    c["worst_relative"].as_f64().unwrap_or(f64::NAN),
-                    c["seconds"].as_f64().unwrap_or(0.0)
-                ),
-            );
+            let detail = format!("{cells_desc} · {:.1} s", c["seconds"].as_f64().unwrap_or(0.0));
+            convergence_summary_card(ui, ok, c["worst_relative"].as_f64().unwrap_or(f64::NAN), &detail);
             if let Some(gci) = c.get("gci").filter(|v| v.is_object()) {
                 let obs = gci["observed_order"].as_f64().map_or("--".into(), |p| format!("{p:.2}"));
                 let g21 = gci["gci_21"].as_f64().unwrap_or(f64::NAN);
@@ -1399,7 +2752,7 @@ impl App {
             for w in c["warnings"].as_array().into_iter().flatten() {
                 let code = w["code"].as_str().unwrap_or("warning");
                 let msg = w["message"].as_str().unwrap_or("");
-                ui.colored_label(crate::theme::activity_text(ui.ctx()), format!("[{code}] {msg}"));
+                ui.colored_label(theme::activity_text(ui.ctx()), format!("[{code}] {msg}"));
             }
             let has_med = c["grids"].as_u64().unwrap_or(2) >= 3;
             egui::Grid::new("conv_rows").num_columns(if has_med { 6 } else { 4 }).striped(true).show(ui, |ui| {
@@ -1411,7 +2764,7 @@ impl App {
                     }
                     ui.monospace(format!("{:.6e}", r["refined"].as_f64().unwrap_or(f64::NAN)));
                     let pass = r["converged"] == true;
-                    ui.colored_label(if pass { crate::theme::success(ui.ctx()) } else { crate::theme::activity_text(ui.ctx()) }, format!("{:.1e}", r["relative"].as_f64().unwrap_or(f64::NAN)));
+                    ui.colored_label(if pass { theme::success(ui.ctx()) } else { theme::activity_text(ui.ctx()) }, format!("{:.1e}", r["relative"].as_f64().unwrap_or(f64::NAN)));
                     if has_med {
                         ui.monospace(format!("{:.1e}", r["gci_21"].as_f64().unwrap_or(f64::NAN)));
                     }
@@ -1419,15 +2772,7 @@ impl App {
                 }
             });
         } else if let Some(check) = v_info.check {
-            ui.colored_label(
-                if check.passed { crate::theme::success(ui.ctx()) } else { crate::theme::activity_text(ui.ctx()) },
-                format!(
-                    "{} (worst relative {:.2e}; {})",
-                    if check.passed { "converged" } else { "NOT converged" },
-                    check.worst_relative,
-                    check.observable(),
-                ),
-            );
+            convergence_summary_card(ui, check.passed, check.worst_relative, &check.observable());
             if let (Some(reff), Some(g21)) = (check.r_eff, check.gci_21) {
                 let obs = check.observed_order.map_or("--".into(), |p| format!("{p:.2}"));
                 let reg = check.gci_regime.as_deref().unwrap_or("--");
@@ -1442,16 +2787,8 @@ impl App {
                 })
             }) {
                 if let Some(ref c) = rec.convergence {
-                    ui.colored_label(
-                        if c.passed { crate::theme::success(ui.ctx()) } else { crate::theme::activity_text(ui.ctx()) },
-                        format!(
-                            "Recorded on {}: {} (worst relative {:.2e}; {})",
-                            rec.id,
-                            if c.passed { "converged" } else { "NOT converged" },
-                            c.worst_relative,
-                            c.observable,
-                        ),
-                    );
+                    let detail = format!("Recorded on {} · {}", rec.id, c.observable);
+                    convergence_summary_card(ui, c.passed, c.worst_relative, &detail);
                 }
             }
         }
@@ -1466,7 +2803,7 @@ impl App {
         }
         ui.add_space(8.0);
         let ok = self.can_queue_compute() && self.doc.mesh.is_some();
-        if ui.add_enabled(ok, egui::Button::new(RichText::new("  Compute  ").strong().color(crate::theme::on_accent(ui.ctx()))).fill(crate::theme::accent(ui.ctx()))).clicked() {
+        if ui.add_enabled(ok, egui::Button::new(RichText::new("  Compute  ").strong().color(theme::on_accent(ui.ctx()))).fill(theme::accent(ui.ctx()))).clicked() {
             self.compute();
         }
     }
@@ -1474,6 +2811,7 @@ impl App {
     // ------------------------------------------------------------------ results
 
     fn tab_results(&mut self, ui: &mut Ui) {
+        let units = self.display_units();
         let Some(mut cur) = self.current else {
             let mut action: Option<(String, String, String, bool)> = None;
             if let crate::shell::Page::Workflow(wid) = self.shell.page.clone() {
@@ -1488,7 +2826,7 @@ impl App {
                     if let Some(r) = run {
                         self.tab_heading(ui, "Results");
                         let tag = match (&r.physics, &r.study) {
-                            (Some(p), Some(s)) => format!(" · {p} / {s}"),
+                            (Some(p), Some(s)) => format!(" · {}", fmt::human_study_name(p, s)),
                             (Some(p), None) => format!(" · {p}"),
                             _ => String::new(),
                         };
@@ -1496,20 +2834,19 @@ impl App {
                         ui.weak(format!("{} · {:.2} s · {:?}", r.t, r.sec, r.status));
                         if !r.metrics.is_empty() {
                             ui.add_space(6.0);
-                            egui::Grid::new("recorded_run_metrics").num_columns(2).spacing([14.0, 4.0]).show(ui, |ui| {
+                            egui::Grid::new("recorded_run_metrics").num_columns(2).spacing([14.0, 4.0]).striped(true).show(ui, |ui| {
                                 for (k, v) in &r.metrics {
-                                    ui.label(crate::fmt::key_label(k));
-                                    ui.monospace(crate::fmt::metric_value(k, *v));
+                                    ui.label(fmt::key_label(k));
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        ui.monospace(fmt::metric_value_with(k, *v, units));
+                                    });
                                     ui.end_row();
                                 }
                             });
                         }
                         if let Some(ref c) = r.convergence {
                             ui.add_space(4.0);
-                            ui.colored_label(
-                                if c.passed { crate::theme::success(ui.ctx()) } else { crate::theme::activity_text(ui.ctx()) },
-                                format!("Convergence: {} (worst relative {:.2e})", if c.passed { "Pass" } else { "Fail" }, c.worst_relative),
-                            );
+                            convergence_summary_card(ui, c.passed, c.worst_relative, &c.observable);
                         }
                         let has_h5 = w.dir.as_ref().is_some_and(|d| {
                             let exp_dir = d.root.join(&w.exp);
@@ -1522,13 +2859,13 @@ impl App {
                         });
                         ui.add_space(8.0);
                         if has_h5 {
-                            if crate::kit::primary(ui, "Load stored fields").clicked() {
+                            if kit::primary(ui, "Load stored fields").clicked() {
                                 action = Some((wid.clone(), w.exp.clone(), r.id.clone(), true));
                             }
                         } else {
                             ui.weak("Recorded scalars only — no results.h5 saved for this run; press Compute to generate fields.");
                         }
-                        if crate::kit::ghost(ui, "View all runs").clicked() {
+                        if kit::ghost(ui, "View all runs").clicked() {
                             action = Some((wid.clone(), w.exp.clone(), r.id.clone(), false));
                         }
                         if let Some((wid, exp, rid, load_h5)) = action {
@@ -1550,10 +2887,17 @@ impl App {
         crate::spans::span("validated_line", || self.validated_line(ui));
         if self.results.len() > 1 {
             let stale: Vec<bool> = (0..self.results.len()).map(|i| self.stale_reason(i).is_some()).collect();
-            let label = |i: usize, name: &str| if stale[i] { format!("{name} (stale)") } else { name.to_string() };
-            egui::ComboBox::from_id_salt("result_sel").selected_text(label(cur, &self.results[cur].name)).show_ui(ui, |ui| {
+            let label = |i: usize, rv: &ResultView| {
+                let title = rv
+                    .physics
+                    .as_deref()
+                    .map(|p| fmt::human_study_name(p, &rv.result.study))
+                    .unwrap_or_else(|| rv.name.clone());
+                if stale[i] { format!("{title} (stale)") } else { title }
+            };
+            egui::ComboBox::from_id_salt("result_sel").selected_text(label(cur, &self.results[cur])).show_ui(ui, |ui| {
                 for (i, r) in self.results.iter().enumerate() {
-                    ui.selectable_value(&mut cur, i, label(i, &r.name));
+                    ui.selectable_value(&mut cur, i, label(i, r));
                 }
             });
             if cur != self.current.unwrap() {
@@ -1561,26 +2905,53 @@ impl App {
                 self.show_results = true;
             }
         } else {
-            ui.label(self.results[cur].name.clone());
+            let rv = &self.results[cur];
+            let title = rv
+                .physics
+                .as_deref()
+                .map(|p| fmt::human_study_name(p, &rv.result.study))
+                .unwrap_or_else(|| rv.name.clone());
+            ui.label(RichText::new(title).strong());
         }
         let mut cmap = self.colormap;
         let mut fit = false;
+        let mut zoom_bbox: Option<([f32; 3], [f32; 3])> = None;
+        type SyncVpClip = Option<(Option<u8>, f32, bool, f32, Option<Arc<Vec<f32>>>)>;
+        let mut sync_vp_clip: SyncVpClip = None;
+        let sync_vp_deform: Option<(bool, Option<f32>)>;
+        let mesh_n_points = self.doc.mesh.as_ref().map(|m| m.n_points()).unwrap_or(0);
         {
             let rv = &mut self.results[cur];
             let nsol = rv.sols.len();
             if nsol > 1 {
+                if rv.playing {
+                    let step_ms = 180u64;
+                    let now = std::time::Instant::now();
+                    if rv.last_step.is_none_or(|t| now.duration_since(t) >= std::time::Duration::from_millis(step_ms)) {
+                        rv.sol = (rv.sol + 1) % nsol;
+                        rv.values_cache = None;
+                        rv.last_step = Some(now);
+                    }
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(step_ms));
+                }
                 ui.horizontal(|ui| {
+                    let play_lbl = if rv.playing { "⏸ Pause" } else { "▶ Play" };
+                    if ui.small_button(play_lbl).clicked() {
+                        rv.playing = !rv.playing;
+                        rv.last_step = Some(std::time::Instant::now());
+                    }
                     if ui.small_button("<").clicked() && rv.sol > 0 {
+                        rv.playing = false;
                         rv.sol -= 1;
                     }
                     let mut s = rv.sol;
-                    ui.spacing_mut().slider_width = (ui.available_width() - 230.0).clamp(60.0, 260.0);
-                    // the rail takes the colour of an unpressed widget, which is the panel's own: give it the text colour, faded, so it can be seen
+                    ui.spacing_mut().slider_width = (ui.available_width() - 280.0).clamp(50.0, 220.0);
                     let rail = ui.visuals().text_color().gamma_multiply(0.35);
                     ui.visuals_mut().widgets.inactive.bg_fill = rail;
                     ui.add(egui::Slider::new(&mut s, 0..=nsol - 1).show_value(false));
                     rv.sol = s;
                     if ui.small_button(">").clicked() && rv.sol + 1 < nsol {
+                        rv.playing = false;
                         rv.sol += 1;
                     }
                     ui.label(rv.sols[rv.sol].label.clone());
@@ -1634,11 +3005,12 @@ impl App {
                 let r = rv.range();
                 rv.manual_range = Some(r);
             }
+
+            // Static deformation controls with 1× true scale & undeformed outline (M3)
             if rv.sols.iter().any(|s| s.disp.is_some()) {
                 ui.label("deformation scale");
-                ui.horizontal(|ui| {
-                    // the label is above so that the slider has the width of the panel less its box and two buttons; its rail is made visible as for the modes
-                    ui.spacing_mut().slider_width = (ui.available_width() - 200.0).clamp(60.0, 200.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().slider_width = (ui.available_width() - 220.0).clamp(60.0, 180.0);
                     let rail = ui.visuals().text_color().gamma_multiply(0.35);
                     ui.visuals_mut().widgets.inactive.bg_fill = rail;
                     let max = (rv.auto_warp * 10.0).max(1.0);
@@ -1646,33 +3018,279 @@ impl App {
                     if ui.small_button("auto").clicked() {
                         rv.warp = rv.auto_warp;
                     }
+                    if ui.small_button("1×").on_hover_text("True 1:1 physical deformation scale").clicked() {
+                        rv.warp = 1.0;
+                    }
                     if ui.small_button("0").clicked() {
                         rv.warp = 0.0;
                     }
                 });
+                ui.checkbox(&mut rv.show_undeformed, "Show undeformed outline");
+                sync_vp_deform = Some((rv.show_undeformed, (rv.warp != 0.0).then_some(rv.warp)));
+            } else {
+                sync_vp_deform = Some((false, None));
             }
-            ui.checkbox(&mut self.show_edges, "mesh edges");
-            if ui.button("Fit view").clicked() {
-                fit = true;
+
+            // 3D visualization controls: Clip plane & surface transparency (L2)
+            if rv.result.dim == 3 {
+                ui.add_space(2.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Clip plane");
+                    for (ax, lbl) in [(None, "Off"), (Some(0u8), "X"), (Some(1u8), "Y"), (Some(2u8), "Z")] {
+                        if ui.selectable_label(rv.clip_axis == ax, lbl).clicked() {
+                            rv.clip_axis = ax;
+                        }
+                    }
+                });
+                if rv.clip_axis.is_some() {
+                    ui.horizontal(|ui| {
+                        ui.label("offset");
+                        ui.add(egui::Slider::new(&mut rv.clip_offset, 0.0..=1.0).fixed_decimals(2));
+                        ui.checkbox(&mut rv.clip_invert, "invert");
+                    });
+                }
+                ui.horizontal(|ui| {
+                    ui.label("surface opacity");
+                    ui.add(egui::Slider::new(&mut rv.surface_alpha, 0.1..=1.0).fixed_decimals(2));
+                });
+                let slice_vals = if rv.clip_axis.is_some() && mesh_n_points > 0 {
+                    rv.sols
+                        .get(sol)
+                        .and_then(|s| s.fields.get(rv.field))
+                        .filter(|f| f.values.len() >= mesh_n_points)
+                        .map(|f| Arc::new(f.values[..mesh_n_points].iter().map(|&x| x as f32).collect()))
+                } else {
+                    None
+                };
+                sync_vp_clip = Some((rv.clip_axis, rv.clip_offset, rv.clip_invert, rv.surface_alpha, slice_vals));
             }
+
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.show_edges, "mesh edges");
+                if ui.button("Fit view").clicked() {
+                    fit = true;
+                }
+                if ui.button("Zoom to field").on_hover_text("Focus viewport on the active field region (≥ 5% of peak)").clicked() {
+                    let vals = rv.field_values();
+                    let (mut vmin, mut vmax) = (f32::INFINITY, f32::NEG_INFINITY);
+                    for &v in vals.iter() {
+                        if v.is_finite() {
+                            vmin = vmin.min(v);
+                            vmax = vmax.max(v);
+                        }
+                    }
+                    let peak = (vmax - vmin).abs().max(1e-30);
+                    let thresh = 0.05 * peak;
+                    let (mut lo, mut hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+                    let mut count = 0usize;
+                    for (p, &v) in rv.display.points.iter().zip(vals.iter()) {
+                        if v.is_finite() && (v - vmin).abs() >= thresh {
+                            for k in 0..3 {
+                                lo[k] = lo[k].min(p[k]);
+                                hi[k] = hi[k].max(p[k]);
+                            }
+                            count += 1;
+                        }
+                    }
+                    if count > 0 {
+                        for k in 0..3 {
+                            let span = (hi[k] - lo[k]).max(1e-9);
+                            let pad = 0.15 * span;
+                            lo[k] -= pad;
+                            hi[k] += pad;
+                        }
+                        zoom_bbox = Some((lo, hi));
+                    }
+                }
+            });
         }
-        if fit {
+        if let Some((ax, off, inv, alpha, svals)) = sync_vp_clip {
+            self.vp.clip_axis = ax;
+            self.vp.clip_offset = off;
+            self.vp.clip_invert = inv;
+            self.vp.surface_alpha = alpha;
+            self.vp.slice_mesh = if ax.is_some() { self.doc.mesh.clone() } else { None };
+            self.vp.slice_values = svals;
+        }
+        if let Some((show_und, def_scale)) = sync_vp_deform {
+            self.vp.show_undeformed = show_und;
+            self.vp.deformation_scale = def_scale;
+        }
+        if let Some(bb) = zoom_bbox {
+            self.vp.fit_bbox = Some(bb);
+            self.vp.fit_token += 1;
+        } else if fit {
+            self.vp.fit_bbox = None;
             self.vp.fit_token += 1;
         }
         self.colormap = cmap;
         ui.separator();
         ui.label(RichText::new("Summary").strong());
         let rv = &self.results[cur];
-        egui::Grid::new("scalars").num_columns(2).striped(true).show(ui, |ui| {
-            for (n, v) in &rv.result.scalars {
-                ui.label(n);
-                match v {
-                    nyx_engine::facade::physics::Scalar::Num(x) => ui.monospace(format!("{x:.6e}")),
-                    nyx_engine::facade::physics::Scalar::Text(t) => ui.monospace(t.clone()),
+
+        // Transient heat undershoot hint (J4)
+        if rv.result.study == "heat_transient" && rv.sols.len() > 1 {
+            let min_t = |s: &ViewSolution| -> Option<f64> {
+                s.fields
+                    .iter()
+                    .find(|f| f.name == "T")
+                    .and_then(|f| f.values.iter().copied().filter(|x| x.is_finite()).reduce(f64::min))
+            };
+            if let Some(t0_min) = min_t(&rv.sols[0]) {
+                if let Some(later_min) = rv.sols[1..].iter().filter_map(min_t).reduce(f64::min) {
+                    if later_min < t0_min - 0.5 {
+                        ui.label(
+                            RichText::new(format!(
+                                "Note: T_min ({later_min:.2} K) dips below initial T ({t0_min:.2} K) — finer time steps (larger n_out) or mesh refinement reduce discrete undershoot."
+                            ))
+                            .small()
+                            .color(theme::activity_text(ui.ctx())),
+                        );
+                    }
+                }
+            }
+        }
+
+        // Partition scalars into: mode summaries (L3), polarisation shares (L3), raw JSON metadata (I2), and main summary grid (I2, J2)
+        let mut raw_meta: Vec<(&str, &nyx_engine::facade::physics::Scalar)> = Vec::new();
+        let mut pol_shares: Vec<(&str, f64)> = Vec::new();
+        let mut mode_fre: BTreeMap<usize, f64> = BTreeMap::new();
+        let mut mode_q: BTreeMap<usize, f64> = BTreeMap::new();
+        let mut mode_f_only: BTreeMap<usize, f64> = BTreeMap::new();
+        let mut consumed_mode_keys: BTreeSet<usize> = BTreeSet::new();
+
+        for (idx, (n, v)) in rv.result.scalars.iter().enumerate() {
+            if is_internal_json_scalar(n, v) {
+                raw_meta.push((n.as_str(), v));
+                continue;
+            }
+            let low = n.to_ascii_lowercase();
+            if (low.contains("share") || low.contains("fraction")) && matches!(v, nyx_engine::facade::physics::Scalar::Num(_)) {
+                if let nyx_engine::facade::physics::Scalar::Num(x) = v {
+                    pol_shares.push((n.as_str(), *x));
+                    continue;
+                }
+            }
+            if let Some(rest) = n.strip_prefix("f re ").and_then(|r| r.strip_suffix(" (Hz)")) {
+                if let Ok(m) = rest.trim().parse::<usize>() {
+                    if let nyx_engine::facade::physics::Scalar::Num(x) = v {
+                        mode_fre.insert(m, *x);
+                        consumed_mode_keys.insert(idx);
+                        continue;
+                    }
+                }
+            }
+            if let Some(rest) = n.strip_prefix("f im ").and_then(|r| r.strip_suffix(" (Hz)")) {
+                if rest.trim().parse::<usize>().is_ok() {
+                    consumed_mode_keys.insert(idx);
+                    continue;
+                }
+            }
+            if let Some(rest) = n.strip_prefix('Q') {
+                if let Ok(m) = rest.trim().parse::<usize>() {
+                    if let nyx_engine::facade::physics::Scalar::Num(x) = v {
+                        mode_q.insert(m, *x);
+                        consumed_mode_keys.insert(idx);
+                        continue;
+                    }
+                }
+            }
+            if let Some(rest) = n.strip_prefix('f').and_then(|r| r.strip_suffix(" (Hz)")) {
+                if let Ok(m) = rest.trim().parse::<usize>() {
+                    if let nyx_engine::facade::physics::Scalar::Num(x) = v {
+                        mode_f_only.insert(m, *x);
+                    }
+                    consumed_mode_keys.insert(idx);
+                }
+            }
+        }
+
+        let mut mode_indices: BTreeSet<usize> = mode_fre.keys().copied().chain(mode_f_only.keys().copied()).collect();
+        if mode_indices.is_empty() && !mode_q.is_empty() {
+            mode_indices.extend(mode_q.keys().copied());
+        }
+
+        egui::Grid::new("scalars").num_columns(2).striped(true).spacing([14.0, 3.0]).show(ui, |ui| {
+            for m in &mode_indices {
+                let f_val = mode_fre.get(m).or_else(|| mode_f_only.get(m)).copied();
+                let q_val = mode_q.get(m).copied();
+                let val_str = match (f_val, q_val) {
+                    (Some(f), Some(q)) => {
+                        let f_s = fmt::freq_with(f, units.frequency);
+                        let q_s = if !q.is_finite() || q.abs() > 1e12 {
+                            "∞".to_string()
+                        } else if q.abs() >= 1e5 {
+                            format!("{q:.2e}")
+                        } else {
+                            format!("{q:.0}")
+                        };
+                        format!("f = {f_s} (Q {q_s})")
+                    }
+                    (Some(f), None) => format!("f = {}", fmt::freq_with(f, units.frequency)),
+                    (None, Some(q)) => format!("Q = {q:.3e}"),
+                    (None, None) => String::new(),
                 };
+                if !val_str.is_empty() {
+                    ui.label(format!("Mode {m}"));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.monospace(val_str);
+                    });
+                    ui.end_row();
+                }
+            }
+
+            for (idx, (n, v)) in rv.result.scalars.iter().enumerate() {
+                if consumed_mode_keys.contains(&idx) || is_internal_json_scalar(n, v) {
+                    continue;
+                }
+                let low = n.to_ascii_lowercase();
+                if (low.contains("share") || low.contains("fraction")) && matches!(v, nyx_engine::facade::physics::Scalar::Num(_)) {
+                    continue;
+                }
+                ui.label(n);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    match v {
+                        nyx_engine::facade::physics::Scalar::Num(x) => ui.monospace(format_result_scalar(n, *x, units)),
+                        nyx_engine::facade::physics::Scalar::Text(t) => ui.monospace(t.clone()),
+                    };
+                });
                 ui.end_row();
             }
         });
+
+        if !pol_shares.is_empty() {
+            egui::CollapsingHeader::new(format!("Polarisation shares ({})", pol_shares.len()))
+                .id_salt("pol_shares_group")
+                .default_open(false)
+                .show(ui, |ui| {
+                    egui::Grid::new("pol_shares_grid").num_columns(2).striped(true).spacing([14.0, 3.0]).show(ui, |ui| {
+                        for (n, x) in &pol_shares {
+                            ui.label(*n);
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.monospace(fmt::share_pct(*x));
+                            });
+                            ui.end_row();
+                        }
+                    });
+                });
+        }
+
+        if !raw_meta.is_empty() {
+            egui::CollapsingHeader::new(format!("Details / raw metadata ({})", raw_meta.len()))
+                .id_salt("raw_metadata_group")
+                .default_open(false)
+                .show(ui, |ui| {
+                    for (n, v) in &raw_meta {
+                        ui.label(RichText::new(*n).small().strong());
+                        let txt = match v {
+                            nyx_engine::facade::physics::Scalar::Num(x) => format!("{x:.6e}"),
+                            nyx_engine::facade::physics::Scalar::Text(t) => t.clone(),
+                        };
+                        ui.add(egui::Label::new(RichText::new(txt).monospace().small()).wrap());
+                    }
+                });
+        }
+
         ui.weak(format!("{} unknowns, solved in {:.2} s", rv.result.dofs, rv.result.seconds));
         if let Some(diag) = &rv.result.diagnostics {
             ui.horizontal_wrapped(|ui| {
@@ -2031,8 +3649,13 @@ impl App {
         self.stale_band(ui);
         let rv = &self.results[cur];
         let nsol = rv.sols.len();
+        let plot_title = rv
+            .physics
+            .as_deref()
+            .map(|p| fmt::human_study_name(p, &rv.result.study))
+            .unwrap_or_else(|| rv.name.clone());
         ui.horizontal(|ui| {
-            ui.label(RichText::new(rv.name.clone()).strong());
+            ui.label(RichText::new(plot_title).strong());
             ui.weak(if nsol > 1 { format!("{nsol} solutions · click the plot to show one") } else { "1 solution".to_string() });
         });
         if nsol < 2 {
@@ -2044,7 +3667,24 @@ impl App {
         let is_modes = rv.sols[0].neff.is_some();
         // eigenfrequencies: solids and the 3D electromagnetic eigenmodes (frequency, no effective index)
         let is_eigen_plot = (rv.physics.as_deref() == Some("sms") || (rv.physics.as_deref() == Some("ems") && rv.sols[0].neff.is_none())) && rv.sols[0].value.is_some();
-        let xlabel = if is_eigen_plot || is_modes { "mode number" } else if rv.sols[0].value.is_some() { "time (s)" } else { "solution" };
+        let is_time_plot = !is_eigen_plot && !is_modes && rv.sols[0].value.is_some();
+        let t_top = if is_time_plot { xs.iter().fold(0.0f64, |m, x| m.max(x.abs())) } else { 1.0 };
+        let (tscale, tunit) = if t_top > 0.0 && t_top < 1e-6 {
+            (1e-9, "ns")
+        } else if t_top > 0.0 && t_top < 1e-3 {
+            (1e-6, "µs")
+        } else if t_top > 0.0 && t_top < 1.0 {
+            (1e-3, "ms")
+        } else {
+            (1.0, "s")
+        };
+        let xlabel = if is_eigen_plot || is_modes {
+            "mode number".to_string()
+        } else if is_time_plot {
+            format!("time ({tunit})")
+        } else {
+            "solution".to_string()
+        };
         let mut max_pts = vec![];
         let mut min_pts = vec![];
         for (i, s) in rv.sols.iter().enumerate() {
@@ -2073,12 +3713,14 @@ impl App {
             .height(ui.available_height().max(90.0))
             .x_axis_label(xlabel)
             .y_axis_label(ylabel)
-            .y_axis_formatter(move |m, _| if is_eigen { format!("{}", m.value / fscale) } else { format!("{}", m.value) })
+            .y_axis_formatter(move |m, _| if is_eigen { format_clean_tick(m.value / fscale) } else { format_clean_tick(m.value) })
             .legend(egui_plot::Legend::default());
         if is_eigen || is_modes {
             plot = plot
                 .x_grid_spacer(integer_mode_marks)
                 .x_axis_formatter(format_integer_mode_tick);
+        } else if is_time_plot {
+            plot = plot.x_axis_formatter(move |m, _| format_clean_tick(m.value / tscale));
         }
         let out = plot.show(ui, |p| {
             if is_eigen {
@@ -2286,5 +3928,38 @@ mod tests {
         });
         assert!(changed, "typing '220 nm' into focused num_id should mark changed");
         assert!((v - 2.2e-7).abs() < 1e-18, "v={v}");
+    }
+
+    #[test]
+    fn tabs_helpers_cover_materials_bcs_pml_and_scalars() {
+        assert_eq!(friendly_material_name("silica"), "Fused silica");
+        assert_eq!(classify_material_group(&json!({ "name": "gold", "kind": "metal" })), "Metals");
+        assert_eq!(classify_material_group(&json!({ "name": "nbn_sc", "superconducting": true })), "Superconductors");
+        assert_eq!(classify_material_group(&json!({ "name": "aln", "piezoelectric": true })), "Piezo");
+        assert_eq!(classify_material_group(&json!({ "name": "air", "kind": "fluid" })), "Thermal & Fluids");
+        assert_eq!(classify_material_group(&json!({ "name": "my_mat", "in_project": true })), "Custom");
+
+        assert_eq!(bc_compatibility_reason("dfs", "electrostatic", 2, "open"), Some("Requires 3D"));
+        assert_eq!(bc_compatibility_reason("sms", "eigenfrequency", 3, "load"), Some("Static only"));
+        assert_eq!(bc_compatibility_reason("sms", "static", 3, "pml"), Some("Requires dynamic study"));
+        assert_eq!(bc_compatibility_reason("ems", "modes", 2, "pec"), None);
+
+        let hidden_cart = pml_hidden_fields(&json!({ "coord": "cartesian", "profile": "kappa_polynomial", "auto_scale": false }), 2);
+        assert!(hidden_cart.contains(&"r_in"));
+        assert!(hidden_cart.contains(&"y"));
+        assert!(hidden_cart.contains(&"curvature"));
+        assert!(hidden_cart.contains(&"target_reflection"));
+
+        let rho_prop = PropDesc::new("rho", "Density", "kg/m^3", PropKind::Scalar, &["eigenfrequency"], None);
+        assert!(is_prop_needed_for_study("sms", "modes", &rho_prop));
+        assert!(is_prop_needed_for_study("sms", "driven", &rho_prop));
+        assert!(!is_prop_needed_for_study("sms", "static", &rho_prop));
+
+        assert_eq!(format_clean_tick(6.200000000000001), "6.2");
+        assert!(is_internal_json_scalar("tls metadata", &nyx_engine::facade::physics::Scalar::Text("{}".into())));
+        assert!(is_internal_json_scalar("field frame", &nyx_engine::facade::physics::Scalar::Text("{}".into())));
+        let units = DisplayUnits::from_settings("nm", "GHz");
+        assert_eq!(format_result_scalar("f1 (Hz)", 6.2459e9, units), "6.246 GHz");
+        assert_eq!(format_result_scalar("radial share 1", 0.945, units), "94.5 %");
     }
 }
