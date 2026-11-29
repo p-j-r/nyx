@@ -7,6 +7,7 @@ description = "How nyx split apart its original monolith into 15 strictly layere
 note_number = "07"
 crates = "nyx-engine · nyx-script · nyx-mcp · geom"
 reading_time = "7 min"
+math = false
 +++
 
 Early versions of `nyx` did not look like a general multiphysics workbench. The project started around stimulated Brillouin scattering in photonic waveguides, with chip recipes baked straight into `femcore` alongside meshing, sparse linear algebra, HDF5 export, and an experimental AI MCP workspace sitting in a separate Cargo graph (`ROUGH_SPOTS.md`).
