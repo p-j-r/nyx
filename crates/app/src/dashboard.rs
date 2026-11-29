@@ -4,38 +4,237 @@
 //! The rules (three days, the card cap, "done", nothing deleted) are `nyx_engine::facade::store::Workspace::sections`.
 
 use crate::app::App;
+use crate::fmt;
 use crate::kit;
 use crate::shell::Sheet;
 use crate::theme;
 use eframe::egui::{self, RichText, Sense, Vec2};
+use nyx_engine::facade::store::search::Term;
 use nyx_engine::facade::store::util::{ago, now_secs};
-use nyx_engine::facade::store::{Card, Entry, Status, WorkflowDir};
+use nyx_engine::facade::store::{Card, Entry, Status, Workflow, WorkflowDir};
+use std::collections::{BTreeMap, BTreeSet};
 
+pub const PHYSICS_TAXONOMY: [&str; 6] = [
+    "EM waves",
+    "Solid mechanics",
+    "Electrostatics",
+    "Heat transfer",
+    "Magnetostatics",
+    "Electrical conduction",
+];
+
+#[allow(dead_code)]
 pub fn physics_label(p: &str) -> &'static str {
-    match p {
-        "Electrostatics" => "Electrostatics",
-        "Heat" => "Heat transfer",
-        "Solid" => "Solid mechanics",
-        "Emw" | "ems" => "EM waves",
-        "dfs" => "Diffusion",
-        "sms" => "Solid mechanics",
-        _ => "Other",
-    }
+    fmt::physics_sub_label(p, "")
 }
 
 /// Human-readable physics category for an experiment card, differentiating `dfs` sub-physics by study kind.
 pub fn card_physics_label(card: &Card) -> &'static str {
-    if card.physics == "dfs" {
-        match card.study.as_str() {
-            "electrostatic" => "Electrostatics",
-            "heat_stationary" | "heat_transient" => "Heat transfer",
-            "magnetostatic" => "Magnetostatics",
-            "conduction" => "Electrical conduction",
-            _ => "Diffusion",
-        }
-    } else {
-        physics_label(&card.physics)
+    fmt::physics_sub_label(&card.physics, &card.study)
+}
+
+fn keyword_physics_category(kw: &str) -> Option<&'static str> {
+    match kw.trim().to_ascii_lowercase().as_str() {
+        "ems" | "emw" => Some("EM waves"),
+        "sms" | "solid" => Some("Solid mechanics"),
+        "electrostatic" | "electrostatics" => Some("Electrostatics"),
+        "heat_stationary" | "heat_transient" | "heat" => Some("Heat transfer"),
+        "magnetostatic" | "magnetostatics" => Some("Magnetostatics"),
+        "conduction" => Some("Electrical conduction"),
+        _ => None,
     }
+}
+
+/// All physics categories present on an experiment card (active physics + multi-physics keywords).
+pub fn card_physics_categories(card: &Card) -> Vec<&'static str> {
+    let mut cats = vec![];
+    let primary = card_physics_label(card);
+    if primary != "Other" {
+        cats.push(primary);
+    }
+    for kw in &card.keywords {
+        if let Some(c) = keyword_physics_category(kw) {
+            if !cats.contains(&c) {
+                cats.push(c);
+            }
+        }
+    }
+    cats
+}
+
+/// Extracts the named material from a `card.materials` entry (`"<region>: <material>"`),
+/// stripping `" at ... deg"` orientation suffixes and excluding `"inline properties"`.
+pub fn extract_material_name(entry: &str) -> Option<&str> {
+    let raw = match entry.split_once(':') {
+        Some((_, rhs)) => rhs.trim(),
+        None => entry.trim(),
+    };
+    let mat = match raw.strip_suffix(" deg") {
+        Some(without_deg) => match without_deg.rsplit_once(" at ") {
+            Some((base, _)) => base.trim(),
+            None => raw,
+        },
+        None => raw,
+    };
+    if mat.is_empty() || mat.eq_ignore_ascii_case("inline properties") {
+        None
+    } else {
+        Some(mat)
+    }
+}
+
+fn collect_physics_counts(entries: &[Entry]) -> Vec<(String, usize)> {
+    let mut counts: BTreeMap<&'static str, usize> = BTreeMap::new();
+    for e in entries {
+        let mut seen: BTreeSet<&'static str> = BTreeSet::new();
+        for x in &e.wf.experiments {
+            for cat in card_physics_categories(&x.card) {
+                seen.insert(cat);
+            }
+        }
+        for cat in seen {
+            *counts.entry(cat).or_insert(0) += 1;
+        }
+    }
+    let mut out: Vec<(String, usize)> = PHYSICS_TAXONOMY
+        .iter()
+        .map(|&cat| (cat.to_string(), counts.get(cat).copied().unwrap_or(0)))
+        .collect();
+    if let Some(&n) = counts.get("Diffusion") {
+        if n > 0 {
+            out.push(("Diffusion".to_string(), n));
+        }
+    }
+    out
+}
+
+fn collect_material_counts(entries: &[Entry]) -> Vec<(String, usize)> {
+    // Key by lowercase to merge casing variants while preserving the first seen display name.
+    let mut by_key: BTreeMap<String, (String, usize)> = BTreeMap::new();
+    for e in entries {
+        let mut seen_in_wf: BTreeMap<String, String> = BTreeMap::new();
+        for x in &e.wf.experiments {
+            for raw in &x.card.materials {
+                if let Some(name) = extract_material_name(raw) {
+                    let key = name.to_ascii_lowercase();
+                    seen_in_wf.entry(key).or_insert_with(|| name.to_string());
+                }
+            }
+        }
+        for (key, name) in seen_in_wf {
+            let entry = by_key.entry(key).or_insert_with(|| (name, 0));
+            entry.1 += 1;
+        }
+    }
+    let mut out: Vec<(String, usize)> = by_key.into_values().collect();
+    out.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()).then_with(|| a.0.cmp(&b.0)));
+    out
+}
+
+fn workflow_summary(e: &Entry) -> String {
+    let raw = e.wf.summary();
+    if !raw.trim().is_empty() {
+        return raw;
+    }
+    if let Some(last) = e.wf.experiments.last() {
+        let phys = card_physics_label(&last.card);
+        if last.card.dim > 0 && phys != "Other" {
+            return format!("{}D · {phys}", last.card.dim);
+        }
+        if phys != "Other" {
+            return phys.to_string();
+        }
+        return "Draft setup — no physics configured yet".to_string();
+    }
+    "No experiments yet".to_string()
+}
+
+fn card_run_state(e: &Entry) -> kit::State {
+    match e.wf.experiments.last() {
+        Some(x) if x.runs.ok > 0 && x.runs.failed == 0 => kit::State::Done,
+        Some(x) if x.runs.failed > 0 && x.runs.ok == 0 => kit::State::Failed,
+        _ => kit::State::Idle,
+    }
+}
+
+fn starts_with_ignore_case(hay: &str, needle: &str) -> Option<usize> {
+    if needle.is_empty() {
+        return None;
+    }
+    let mut hc = hay.char_indices();
+    let mut end_byte = 0;
+    for n_ch in needle.chars() {
+        let (idx, h_ch) = hc.next()?;
+        if h_ch.to_lowercase().ne(n_ch.to_lowercase()) {
+            return None;
+        }
+        end_byte = idx + h_ch.len_utf8();
+    }
+    Some(end_byte)
+}
+
+fn highlighted_layout_job(
+    ctx: &egui::Context,
+    text: &str,
+    needles: &[String],
+    font_id: egui::FontId,
+    base_color: egui::Color32,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let normal_fmt = egui::TextFormat {
+        font_id: font_id.clone(),
+        color: base_color,
+        ..Default::default()
+    };
+    let hit_fmt = egui::TextFormat {
+        font_id,
+        color: theme::accent(ctx),
+        background: theme::tint(ctx),
+        ..Default::default()
+    };
+    if needles.is_empty() || text.is_empty() {
+        job.append(text, 0.0, normal_fmt);
+        return job;
+    }
+    let mut i = 0usize;
+    let mut plain_start = 0usize;
+    while i < text.len() {
+        let rest = &text[i..];
+        let matched_len = needles
+            .iter()
+            .filter_map(|n| starts_with_ignore_case(rest, n))
+            .max();
+        if let Some(mlen) = matched_len {
+            if i > plain_start {
+                job.append(&text[plain_start..i], 0.0, normal_fmt.clone());
+            }
+            job.append(&text[i..i + mlen], 0.0, hit_fmt.clone());
+            i += mlen;
+            plain_start = i;
+        } else {
+            let step = rest.chars().next().map(char::len_utf8).unwrap_or(1);
+            i += step;
+        }
+    }
+    if plain_start < text.len() {
+        job.append(&text[plain_start..], 0.0, normal_fmt);
+    }
+    job
+}
+
+fn query_highlight_needles(q: &nyx_engine::facade::store::search::Query) -> Vec<String> {
+    let mut needles: Vec<String> = q
+        .terms
+        .iter()
+        .map(|t| match t {
+            Term::Word(w) => w.clone(),
+            Term::Number(_, raw) => raw.clone(),
+        })
+        .filter(|s| !s.is_empty())
+        .collect();
+    needles.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    needles.dedup();
+    needles
 }
 
 impl App {
@@ -68,9 +267,32 @@ impl App {
 
     fn entry_matches_filters(&self, e: &Entry) -> bool {
         let s = &self.shell;
-        (s.dash_physics.is_empty() || e.wf.experiments.iter().any(|x| card_physics_label(&x.card) == s.dash_physics))
-            && (s.dash_status.is_empty() || format!("{:?}", e.wf.status).eq_ignore_ascii_case(&s.dash_status))
-            && (s.dash_material.is_empty() || e.wf.experiments.iter().any(|x| x.card.keywords.iter().any(|k| k.eq_ignore_ascii_case(&s.dash_material))))
+        let phys_ok = s.dash_physics.is_empty()
+            || e.wf.experiments.iter().any(|x| card_physics_categories(&x.card).contains(&s.dash_physics.as_str()));
+        let status_ok = s.dash_status.is_empty()
+            || format!("{:?}", e.wf.status).eq_ignore_ascii_case(&s.dash_status);
+        let mat_ok = s.dash_material.is_empty()
+            || e.wf.experiments.iter().any(|x| {
+                x.card
+                    .materials
+                    .iter()
+                    .filter_map(|m| extract_material_name(m))
+                    .any(|m| m.eq_ignore_ascii_case(&s.dash_material))
+                    || x.card.keywords.iter().any(|k| k.eq_ignore_ascii_case(&s.dash_material))
+            });
+        phys_ok && status_ok && mat_ok
+    }
+
+    fn has_active_filters(&self) -> bool {
+        !self.shell.dash_physics.is_empty()
+            || !self.shell.dash_material.is_empty()
+            || !self.shell.dash_status.is_empty()
+    }
+
+    fn clear_filters(&mut self) {
+        self.shell.dash_physics.clear();
+        self.shell.dash_material.clear();
+        self.shell.dash_status.clear();
     }
 
     pub fn dashboard_ui(&mut self, ui: &mut egui::Ui) {
@@ -124,45 +346,98 @@ impl App {
 
     fn dashboard_search(&mut self, ui: &mut egui::Ui) {
         let entries = self.shell.entries.clone();
-        let mut physics: Vec<&str> = entries.iter().flat_map(|e| e.wf.experiments.iter().map(|x| card_physics_label(&x.card))).collect();
-        physics.sort();
-        physics.dedup();
-        let mut materials: Vec<String> = entries.iter().flat_map(|e| e.wf.experiments.iter().flat_map(|x| x.card.keywords.iter().filter(|k| matches!(k.as_str(), "Si" | "SiO2" | "Al2O3" | "Si3N4" | "air")).cloned())).collect();
-        materials.sort();
-        materials.dedup();
-        ui.horizontal(|ui| {
-            let w = (ui.available_width() - 330.0).max(200.0);
-            ui.add_sized([w, 34.0], egui::TextEdit::singleline(&mut self.shell.dash_q).hint_text("Find a workflow, e.g. \u{201c}plasmon scattering 300 nm sapphire frame\u{201d}").margin(egui::Margin::symmetric(12, 8)));
-            filter_menu(ui, "Physics", &mut self.shell.dash_physics, &physics.iter().map(|s| s.to_string()).collect::<Vec<_>>());
-            filter_menu(ui, "Material", &mut self.shell.dash_material, &materials);
-            filter_menu(ui, "Status", &mut self.shell.dash_status, &["Active".to_string(), "Done".to_string()]);
-        });
+        let physics = collect_physics_counts(&entries);
+        let materials = collect_material_counts(&entries);
+        let avail = ui.available_width();
+        let has_q = !self.shell.dash_q.is_empty();
+        let clear_w = if has_q { 36.0 } else { 0.0 };
+        let hint = "Find a workflow, e.g. \u{201c}plasmon scattering 300 nm sapphire frame\u{201d}";
+
+        if avail < 720.0 {
+            ui.horizontal(|ui| {
+                let w = (ui.available_width() - clear_w).max(160.0);
+                ui.add_sized(
+                    [w, 34.0],
+                    egui::TextEdit::singleline(&mut self.shell.dash_q)
+                        .hint_text(hint)
+                        .margin(egui::Margin::symmetric(12, 8)),
+                );
+                if has_q && ui.add(egui::Button::new("×").min_size(Vec2::new(30.0, 34.0))).on_hover_text("Clear search").clicked() {
+                    self.shell.dash_q.clear();
+                }
+            });
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                filter_menu_counted(ui, "Physics", &mut self.shell.dash_physics, &physics);
+                filter_menu_counted(ui, "Material", &mut self.shell.dash_material, &materials);
+                filter_menu(ui, "Status", &mut self.shell.dash_status, &["Active".to_string(), "Done".to_string()]);
+                if self.has_active_filters() && ui.small_button("Clear filters").clicked() {
+                    self.clear_filters();
+                }
+            });
+        } else {
+            ui.horizontal(|ui| {
+                let w = (avail - 350.0 - clear_w).max(200.0);
+                ui.add_sized(
+                    [w, 34.0],
+                    egui::TextEdit::singleline(&mut self.shell.dash_q)
+                        .hint_text(hint)
+                        .margin(egui::Margin::symmetric(12, 8)),
+                );
+                if has_q && ui.add(egui::Button::new("×").min_size(Vec2::new(30.0, 34.0))).on_hover_text("Clear search").clicked() {
+                    self.shell.dash_q.clear();
+                }
+                filter_menu_counted(ui, "Physics", &mut self.shell.dash_physics, &physics);
+                filter_menu_counted(ui, "Material", &mut self.shell.dash_material, &materials);
+                filter_menu(ui, "Status", &mut self.shell.dash_status, &["Active".to_string(), "Done".to_string()]);
+                if self.has_active_filters() && ui.small_button("Clear").on_hover_text("Clear active filters").clicked() {
+                    self.clear_filters();
+                }
+            });
+        }
     }
 
     fn dashboard_results(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
         let q = nyx_engine::facade::store::search::Query::parse(&self.shell.dash_q);
+        let needles = query_highlight_needles(&q);
         let entries = self.shell.entries.clone();
         let hits = nyx_engine::facade::store::search::search(&q, &entries);
         ui.label(kit::muted(ui, format!("Understood as: {}", q.understood().join(" · "))));
         ui.add_space(6.0);
-        let mut open = None;
+        let mut open_wf: Option<String> = None;
+        let mut open_run: Option<(String, String, String)> = None;
         let mut shown = 0;
+        let title_font = egui::FontId::proportional(16.0);
+        let body_font = egui::TextStyle::Body.resolve(ui.style());
         for h in &hits {
             let e = &entries[h.index];
             if !self.entry_matches_filters(e) {
                 continue;
             }
             shown += 1;
+            let summary = workflow_summary(e);
+            let reasons_text = format!("matches {}", h.reasons.join(" · "));
             let r = kit::plain_card_r(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(&e.wf.title).strong().size(16.0));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(kit::muted(ui, format!("{} · {}", if e.wf.status == Status::Done { "done" } else { "active" }, ago(e.wf.touched_secs(), now_secs())))));
+                    let title_job = highlighted_layout_job(&ctx, &e.wf.title, &needles, title_font.clone(), theme::text(&ctx));
+                    ui.label(title_job);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(kit::muted(ui, format!("{} · {}", if e.wf.status == Status::Done { "done" } else { "active" }, ago(e.wf.touched_secs(), now_secs()))))
+                    });
                 });
-                ui.label(kit::muted(ui, format!("matches {}", h.reasons.join(" · "))));
+                let summary_job = highlighted_layout_job(&ctx, &summary, &needles, body_font.clone(), theme::muted(&ctx));
+                ui.label(summary_job);
+                let reasons_job = highlighted_layout_job(&ctx, &reasons_text, &needles, body_font.clone(), theme::muted(&ctx));
+                ui.label(reasons_job);
             });
-            if ui.interact(r.rect, ui.scope_id().with(("hit", &e.wf.id)), Sense::click()).clicked() {
-                open = Some(e.wf.id.clone());
+            let resp = ui.interact(r.rect, ui.scope_id().with(("hit", &e.wf.id)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            if resp.hovered() {
+                ui.painter().rect_stroke(r.rect, 12.0, egui::Stroke::new(1.5, theme::accent(&ctx)), egui::StrokeKind::Inside);
+            }
+            if resp.clicked() {
+                open_wf = Some(e.wf.id.clone());
             }
             ui.add_space(4.0);
         }
@@ -174,22 +449,59 @@ impl App {
             ui.add_space(8.0);
             kit::label_caps(ui, "Runs", "");
             for r in runs {
-                ui.horizontal(|ui| {
-                    ui.label(kit::mono(&r.run));
-                    ui.label(r.what);
-                    ui.label(kit::muted(ui, &entries[r.index].wf.title));
+                let wf_id = entries[r.index].wf.id.clone();
+                let wf_title = entries[r.index].wf.title.clone();
+                let row = kit::plain_card_r(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(kit::mono(&r.run));
+                        let what_job = highlighted_layout_job(&ctx, &r.what, &needles, body_font.clone(), theme::text(&ctx));
+                        ui.label(what_job);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(kit::muted(ui, format!("{wf_title} · {}", r.experiment)));
+                        });
+                    });
                 });
+                let resp = ui
+                    .interact(row.rect, ui.scope_id().with(("run_hit", &wf_id, &r.experiment, &r.run)), Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Open this workflow, experiment and run");
+                if resp.hovered() {
+                    ui.painter().rect_stroke(row.rect, 12.0, egui::Stroke::new(1.5, theme::accent(&ctx)), egui::StrokeKind::Inside);
+                }
+                if resp.clicked() {
+                    open_run = Some((wf_id, r.experiment, r.run));
+                }
+                ui.add_space(2.0);
             }
         }
-        if let Some(id) = open {
+        if let Some((wf_id, exp_id, run_id)) = open_run {
+            self.open_tab(&wf_id, true);
+            if self.shell.open.get(&wf_id).is_some_and(|w| w.exp != exp_id) {
+                self.load_experiment(&wf_id, &exp_id);
+            }
+            if let Some(w) = self.shell.open.get_mut(&wf_id) {
+                w.focus = Some(run_id.clone());
+                w.sub = crate::shell::Sub::Runs;
+                if w.runs.iter().any(|run| run.id == run_id && run.status != nyx_engine::facade::store::runs::RunStatus::Ok) {
+                    w.show_failed = true;
+                }
+            }
+        } else if let Some(id) = open_wf {
             self.open_tab(&id, true);
         }
     }
 
     fn dashboard_sections(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        let total_all = self.shell.entries.len();
         let entries: Vec<Entry> = self.shell.entries.iter().filter(|e| self.entry_matches_filters(e)).cloned().collect();
-        let running_ids: Vec<String> = self.shell.run.iter().map(|r| r.wf_id.clone()).collect();
+        let mut running_ids: Vec<String> = self.shell.run.iter().map(|r| r.wf_id.clone()).collect();
+        if let Some(sw) = &self.sweep {
+            if !sw.complete() && !running_ids.contains(&sw.wf_id) {
+                running_ids.push(sw.wf_id.clone());
+            }
+        }
         let Some(ws) = &self.shell.ws else { return };
         let sec = ws.sections(&entries, &running_ids, now_secs());
         let mut open: Option<String> = None;
@@ -198,11 +510,20 @@ impl App {
         if entries.is_empty() {
             kit::plain_card(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(RichText::new("No workflows yet").strong().size(17.0));
-                ui.label(kit::muted(ui, "Start one from a template, or open a .nyx file somebody shared."));
-                ui.add_space(6.0);
-                if kit::primary(ui, "New workflow").clicked() {
-                    self.shell.sheet = Sheet::New;
+                if total_all > 0 && self.has_active_filters() {
+                    ui.label(RichText::new("No workflows match the active filters").strong().size(17.0));
+                    ui.label(kit::muted(ui, "Clear or relax the Physics, Material or Status filter to see your workflows."));
+                    ui.add_space(6.0);
+                    if kit::primary(ui, "Clear filters").clicked() {
+                        self.clear_filters();
+                    }
+                } else {
+                    ui.label(RichText::new("No workflows yet").strong().size(17.0));
+                    ui.label(kit::muted(ui, "Start one from a template, or open a .nyx file somebody shared."));
+                    ui.add_space(6.0);
+                    if kit::primary(ui, "New workflow").clicked() {
+                        self.shell.sheet = Sheet::New;
+                    }
                 }
             });
             return;
@@ -217,20 +538,27 @@ impl App {
             for &i in &sec.running {
                 let e = &entries[i];
                 let mut cancel = false;
+                let mut cancel_sweep = false;
+                let is_sweep_only = self.job.is_none()
+                    && self.sweep.as_ref().is_some_and(|sw| !sw.complete() && sw.wf_id == e.wf.id);
                 let cancelling = self.job.as_ref().is_some_and(|j| j.1.is_cancelled());
                 kit::card(ui, theme::warm(&ctx), theme::activity(&ctx), 16, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(&e.wf.title).strong().size(18.0));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if cancelling {
+                            if is_sweep_only {
+                                if kit::danger(ui, "Cancel sweep").clicked() {
+                                    cancel_sweep = true;
+                                }
+                            } else if cancelling {
                                 ui.add_enabled_ui(false, |ui| kit::danger(ui, "Cancelling…"));
                             } else if kit::danger(ui, "Cancel").clicked() {
                                 cancel = true;
                             }
                         });
                     });
-                    ui.label(kit::muted(ui, e.wf.summary()));
+                    ui.label(kit::muted(ui, workflow_summary(e)));
                     if let Some(j) = &self.job {
                         let st = j.1.status();
                         ui.add_space(6.0);
@@ -244,9 +572,25 @@ impl App {
                         ui.label(RichText::new(stage_text).strong());
                         kit::bar(ui, st.fraction.map(|f| f as f32), 360.0);
                         ui.label(kit::mono(format!("{}  elapsed {:.0}:{:02.0}", st.fraction.map(|f| format!("{:.0} %", 100.0 * f)).unwrap_or_else(|| "no percentage reported yet".into()), (st.total_seconds / 60.0).floor(), st.total_seconds % 60.0)));
+                    } else if let Some(sw) = self.sweep.as_ref().filter(|sw| !sw.complete() && sw.wf_id == e.wf.id) {
+                        let done = sw.finished();
+                        let total = sw.points.len().max(1);
+                        let frac = done as f32 / total as f32;
+                        let stage = sw.points.iter().find(|p| p.state == "running").map(|p| p.stage.as_str()).unwrap_or("");
+                        ui.add_space(6.0);
+                        let msg = if stage.is_empty() {
+                            format!("Sweep {} · {done}/{total}", sw.param)
+                        } else {
+                            format!("Sweep {} · {done}/{total} · {stage}", sw.param)
+                        };
+                        ui.label(RichText::new(msg).strong());
+                        kit::bar(ui, Some(frac), 360.0);
+                        ui.label(kit::mono(format!("{:.0} %", frac * 100.0)));
                     }
                 });
-                if cancel {
+                if cancel_sweep {
+                    self.cancel_sweep();
+                } else if cancel {
                     self.shell.confirm_cancel = true;
                 }
                 ui.add_space(6.0);
@@ -254,8 +598,38 @@ impl App {
             ui.add_space(10.0);
         }
 
-        ui.horizontal(|ui| {
-            kit::label_caps(ui, "Pinned and recent", &format!("{} of {} shown", sec.recent.len() + sec.running.len(), self.shell.settings().dashboard_cap.min(entries.len())));
+        let shown_count = sec.recent.len() + sec.running.len();
+        let filtered = self.has_active_filters();
+        let cap = self.shell.settings().dashboard_cap;
+        ui.horizontal_wrapped(|ui| {
+            kit::label_caps(ui, "Pinned and recent", "");
+            let note = if filtered {
+                format!("{shown_count} of {} matching shown", entries.len())
+            } else {
+                format!("{shown_count} of {} shown", entries.len())
+            };
+            let tip = if !sec.earlier.is_empty() {
+                format!("Showing up to {cap} pinned and recently touched workflows; click to show {} in Earlier", sec.earlier.len())
+            } else if filtered {
+                "Showing all matching workflows; click Clear filters to see all".to_string()
+            } else {
+                "All workflows are shown here".to_string()
+            };
+            let note_resp = ui
+                .add(egui::Label::new(kit::muted(ui, note)).sense(Sense::click()))
+                .on_hover_text(tip);
+            if !sec.earlier.is_empty() {
+                note_resp.clone().on_hover_cursor(egui::CursorIcon::PointingHand);
+                if note_resp.clicked() {
+                    self.shell.earlier_open = true;
+                }
+            }
+            if filtered && ui.small_button("Clear filters").clicked() {
+                self.clear_filters();
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                status_legend(ui);
+            });
         });
         ui.add_space(6.0);
         if sec.recent.is_empty() {
@@ -270,23 +644,14 @@ impl App {
                 for &i in row {
                     let e = &entries[i];
                     let spark = self.shell.spark.get(&e.wf.id).cloned().unwrap_or_default();
-                    let resp = workflow_card(ui, e, &spark, w);
-                    if resp.clicked() {
+                    let (resp, card_action) = workflow_card(ui, e, &spark, w);
+                    if let Some(act) = card_action {
+                        menu = Some((e.wf.id.clone(), act));
+                    } else if resp.clicked() {
                         open = Some(e.wf.id.clone());
                     }
                     resp.context_menu(|ui| {
-                        if ui.button(if e.wf.pinned { "Unpin" } else { "Pin to the dashboard" }).clicked() {
-                            menu = Some((e.wf.id.clone(), "pin"));
-                            ui.close();
-                        }
-                        if ui.button("Mark done (moves to Earlier)").clicked() {
-                            menu = Some((e.wf.id.clone(), "done"));
-                            ui.close();
-                        }
-                        if ui.button("Open folder").clicked() {
-                            menu = Some((e.wf.id.clone(), "folder"));
-                            ui.close();
-                        }
+                        workflow_menu_items(ui, &e.wf, &mut menu);
                     });
                 }
             });
@@ -323,7 +688,7 @@ impl App {
                     let done = e.wf.status == Status::Done;
                     let mut cells: Vec<egui::Response> = vec![];
                     cells.push(cell(ui, w_name, egui::Label::new(RichText::new(&e.wf.title).strong()).truncate().sense(Sense::click())));
-                    cells.push(cell(ui, w_setup, egui::Label::new(kit::muted(ui, e.wf.summary())).truncate().sense(Sense::click())));
+                    cells.push(cell(ui, w_setup, egui::Label::new(kit::muted(ui, workflow_summary(e))).truncate().sense(Sense::click())));
                     let state = ui.allocate_ui_with_layout(Vec2::new(w_state, 22.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.set_min_width(w_state);
                         kit::glyph(ui, if done { kit::State::Done } else { kit::State::Idle });
@@ -337,18 +702,7 @@ impl App {
                             open = Some(e.wf.id.clone());
                         }
                         c.context_menu(|ui| {
-                            if ui.button("Pin to the dashboard").clicked() {
-                                menu = Some((e.wf.id.clone(), "pin"));
-                                ui.close();
-                            }
-                            if ui.button("Mark active again").clicked() {
-                                menu = Some((e.wf.id.clone(), "active"));
-                                ui.close();
-                            }
-                            if ui.button("Open folder").clicked() {
-                                menu = Some((e.wf.id.clone(), "folder"));
-                                ui.close();
-                            }
+                            workflow_menu_items(ui, &e.wf, &mut menu);
                         });
                     }
                 }
@@ -375,6 +729,38 @@ impl App {
     }
 }
 
+fn status_legend(ui: &mut egui::Ui) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        for (state, text) in [
+            (kit::State::Done, "last ok"),
+            (kit::State::Idle, "draft/unrun"),
+            (kit::State::Running, "running"),
+            (kit::State::Failed, "failed"),
+        ] {
+            kit::glyph(ui, state);
+            ui.label(kit::muted(ui, text).size(12.0));
+            ui.add_space(4.0);
+        }
+    });
+}
+
+fn workflow_menu_items(ui: &mut egui::Ui, wf: &Workflow, menu: &mut Option<(String, &'static str)>) {
+    let done = wf.status == Status::Done;
+    if ui.button(if wf.pinned { "Unpin" } else { "Pin to the dashboard" }).clicked() {
+        *menu = Some((wf.id.clone(), "pin"));
+        ui.close();
+    }
+    if ui.button(if done { "Mark active again" } else { "Mark done (moves to Earlier)" }).clicked() {
+        *menu = Some((wf.id.clone(), if done { "active" } else { "done" }));
+        ui.close();
+    }
+    if ui.button("Open folder").clicked() {
+        *menu = Some((wf.id.clone(), "folder"));
+        ui.close();
+    }
+}
+
 fn filter_menu(ui: &mut egui::Ui, label: &str, value: &mut String, options: &[String]) {
     let text = if value.is_empty() { label.to_string() } else { format!("{label}: {value}") };
     ui.menu_button(text, |ui| {
@@ -391,24 +777,67 @@ fn filter_menu(ui: &mut egui::Ui, label: &str, value: &mut String, options: &[St
     });
 }
 
-fn workflow_card(ui: &mut egui::Ui, e: &Entry, spark: &[f64], width: f32) -> egui::Response {
+fn filter_menu_counted(ui: &mut egui::Ui, label: &str, value: &mut String, options: &[(String, usize)]) {
+    let text = if value.is_empty() { label.to_string() } else { format!("{label}: {value}") };
+    ui.menu_button(text, |ui| {
+        if ui.selectable_label(value.is_empty(), "Any").clicked() {
+            value.clear();
+            ui.close();
+        }
+        for (o, count) in options {
+            let item_label = format!("{o} ({count})");
+            if ui.selectable_label(value.eq_ignore_ascii_case(o), item_label).clicked() {
+                *value = o.clone();
+                ui.close();
+            }
+        }
+    });
+}
+
+fn workflow_card(ui: &mut egui::Ui, e: &Entry, spark: &[f64], width: f32) -> (egui::Response, Option<&'static str>) {
     let ctx = ui.ctx().clone();
     let colors = [theme::accent(ui.ctx()), theme::series(0), theme::series(1), theme::series(2)];
     let color = colors[e.wf.id.bytes().last().unwrap_or(0) as usize % colors.len()];
-    let ok_last = e.wf.experiments.last().is_some_and(|x| x.runs.ok > 0 && x.runs.failed == 0);
+    let state = card_run_state(e);
+    let summary = workflow_summary(e);
+    let mut header_bottom = 0.0f32;
     let r = egui::Frame::new().fill(theme::card(&ctx)).stroke(egui::Stroke::new(1.0, theme::line(&ctx))).corner_radius(12).inner_margin(egui::Margin::same(14)).show(ui, |ui| ui.vertical(|ui| {
         ui.set_width(width - 30.0);
         ui.set_min_height(150.0);
-        ui.horizontal(|ui| {
-            kit::glyph(ui, if ok_last { kit::State::Done } else { kit::State::Idle });
-            ui.add(egui::Label::new(RichText::new(&e.wf.title).strong().size(16.0)).truncate());
+        let hdr = ui.horizontal(|ui| {
+            kit::glyph(ui, state);
+            let reserve = if e.wf.pinned { 82.0 } else { 30.0 };
+            let title_w = (ui.available_width() - reserve).max(60.0);
+            ui.allocate_ui(Vec2::new(title_w, 22.0), |ui| {
+                ui.add(egui::Label::new(RichText::new(&e.wf.title).strong().size(16.0)).truncate());
+            });
             if e.wf.pinned {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(RichText::new("pinned").size(12.0).color(theme::accent(&ctx))));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add_space(28.0);
+                    ui.label(RichText::new("pinned").size(12.0).color(theme::accent(&ctx)));
+                });
             }
         });
-        ui.add(egui::Label::new(kit::muted(ui, e.wf.summary())).truncate());
+        header_bottom = hdr.response.rect.bottom();
+        ui.add(egui::Label::new(kit::muted(ui, summary)).truncate());
         ui.add_space(8.0);
-        kit::sparkline(ui, spark, color, Vec2::new(width - 30.0, 34.0));
+        if spark.len() >= 2 {
+            kit::sparkline(ui, spark, color, Vec2::new(width - 30.0, 34.0));
+        } else {
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(width - 30.0, 34.0), Sense::hover());
+            let (hint, hint_col) = if e.wf.run_count() == 0 {
+                ("No runs yet", theme::muted(&ctx))
+            } else if state == kit::State::Failed {
+                ("Last run failed", theme::danger(&ctx))
+            } else {
+                ("1 run recorded", theme::muted(&ctx))
+            };
+            ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.label(RichText::new(hint).size(12.0).color(hint_col));
+                });
+            });
+        }
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             let n = e.wf.experiments.len();
@@ -416,11 +845,33 @@ fn workflow_card(ui: &mut egui::Ui, e: &Entry, spark: &[f64], width: f32) -> egu
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(kit::muted(ui, ago(e.wf.touched_secs(), now_secs()))));
         });
     }));
-    let resp = ui.interact(r.response.rect, ui.scope_id().with(("card", &e.wf.id)), Sense::click());
-    if resp.hovered() {
-        ui.painter().rect_stroke(r.response.rect, 12.0, egui::Stroke::new(1.5, theme::accent(&ctx)), egui::StrokeKind::Inside);
+    let card_rect = r.response.rect;
+    let resp = ui.interact(card_rect, ui.scope_id().with(("card", &e.wf.id)), Sense::click());
+    let mut action = None;
+    let dots_rect = egui::Rect::from_min_size(
+        egui::pos2(card_rect.right() - 36.0, card_rect.top() + 10.0),
+        Vec2::new(24.0, (header_bottom - (card_rect.top() + 10.0)).max(22.0)),
+    );
+    let mut dots_menu: Option<(String, &'static str)> = None;
+    let dots_resp = ui
+        .scope_builder(egui::UiBuilder::new().max_rect(dots_rect), |ui| {
+            ui.push_id(("card_dots", &e.wf.id), |ui| {
+                ui.menu_button("⋯", |ui| {
+                    workflow_menu_items(ui, &e.wf, &mut dots_menu);
+                })
+                .response
+                .on_hover_text("Workflow actions")
+            })
+            .inner
+        })
+        .inner;
+    if let Some((_, what)) = dots_menu {
+        action = Some(what);
     }
-    resp
+    if resp.hovered() && !dots_resp.hovered() {
+        ui.painter().rect_stroke(card_rect, 12.0, egui::Stroke::new(1.5, theme::accent(&ctx)), egui::StrokeKind::Inside);
+    }
+    (resp, action)
 }
 
 #[cfg(test)]
@@ -438,5 +889,131 @@ mod tests {
         assert_eq!(card_physics_label(&card("dfs", "other")), "Diffusion");
         assert_eq!(card_physics_label(&card("ems", "modes")), "EM waves");
         assert_eq!(card_physics_label(&card("sms", "eigenfrequency")), "Solid mechanics");
+    }
+
+    #[test]
+    fn material_parsing_and_counts_handle_regions_angles_and_inline() {
+        assert_eq!(extract_material_name("core: SiO2"), Some("SiO2"));
+        assert_eq!(extract_material_name("clad: silica at [0.0, 45.0, 0.0] deg"), Some("silica"));
+        assert_eq!(extract_material_name("sub: inline properties"), None);
+        assert_eq!(extract_material_name("air"), Some("air"));
+
+        let mk_entry = |id: &str, materials: &[&str]| {
+            let mut wf = Workflow::new(id, "gui");
+            wf.id = id.into();
+            wf.experiments.push(nyx_engine::facade::store::Experiment {
+                id: "e1".into(),
+                title: "e1".into(),
+                parent: None,
+                links: vec![],
+                spec_hash: String::new(),
+                card: Card {
+                    physics: "ems".into(),
+                    study: "modes".into(),
+                    materials: materials.iter().map(|s| s.to_string()).collect(),
+                    ..Default::default()
+                },
+                runs: Default::default(),
+                model: None,
+            });
+            Entry { dir: std::path::PathBuf::new(), wf }
+        };
+        let entries = vec![
+            mk_entry("w1", &["core: silica", "sub: silica at [0, 90, 0] deg"]),
+            mk_entry("w2", &["core: Silica", "clad: inline properties"]),
+            mk_entry("w3", &["core: Si", "clad: SiO2"]),
+        ];
+        let counts = collect_material_counts(&entries);
+        assert_eq!(counts, vec![("Si".into(), 1), ("silica".into(), 2), ("SiO2".into(), 1)]);
+    }
+
+    #[test]
+    fn physics_taxonomy_and_multiphysics_keywords_count_correctly() {
+        let mut wf = Workflow::new("Coupled", "gui");
+        wf.experiments.push(nyx_engine::facade::store::Experiment {
+            id: "e1".into(),
+            title: "e1".into(),
+            parent: None,
+            links: vec![],
+            spec_hash: String::new(),
+            card: Card {
+                physics: "ems".into(),
+                study: "modes".into(),
+                keywords: vec!["ems".into(), "sms".into(), "heat_stationary".into()],
+                ..Default::default()
+            },
+            runs: Default::default(),
+            model: None,
+        });
+        let e = Entry { dir: std::path::PathBuf::new(), wf };
+        let cats = card_physics_categories(&e.wf.experiments[0].card);
+        assert!(cats.contains(&"EM waves"));
+        assert!(cats.contains(&"Solid mechanics"));
+        assert!(cats.contains(&"Heat transfer"));
+        let counts = collect_physics_counts(&[e]);
+        assert_eq!(
+            counts,
+            vec![
+                ("EM waves".into(), 1),
+                ("Solid mechanics".into(), 1),
+                ("Electrostatics".into(), 0),
+                ("Heat transfer".into(), 1),
+                ("Magnetostatics".into(), 0),
+                ("Electrical conduction".into(), 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn filters_match_case_insensitively_across_materials_and_keywords() {
+        let mut app = App::with_context(egui::Context::default());
+        let mut wf = Workflow::new("Test", "gui");
+        wf.experiments.push(nyx_engine::facade::store::Experiment {
+            id: "e1".into(),
+            title: "e1".into(),
+            parent: None,
+            links: vec![],
+            spec_hash: String::new(),
+            card: Card {
+                physics: "ems".into(),
+                study: "modes".into(),
+                materials: vec!["core: LiNbO3 at [0, 0, 90] deg".into()],
+                keywords: vec!["ems".into(), "dfs".into(), "electrostatic".into(), "al2o3".into()],
+                ..Default::default()
+            },
+            runs: Default::default(),
+            model: None,
+        });
+        let entry = Entry { dir: std::path::PathBuf::new(), wf };
+        app.shell.dash_physics = "Electrostatics".into();
+        app.shell.dash_material = "linbo3".into();
+        assert!(app.entry_matches_filters(&entry));
+        app.shell.dash_material = "AL2O3".into();
+        assert!(app.entry_matches_filters(&entry));
+        app.shell.dash_material = "gold".into();
+        assert!(!app.entry_matches_filters(&entry));
+    }
+
+    #[test]
+    fn summary_fallback_and_highlight_spans_are_safe() {
+        let mut wf = Workflow::new("Blank", "gui");
+        wf.experiments.push(nyx_engine::facade::store::Experiment {
+            id: "e1".into(),
+            title: "e1".into(),
+            parent: None,
+            links: vec![],
+            spec_hash: String::new(),
+            card: Card { physics: "sms".into(), study: "static".into(), dim: 3, ..Default::default() },
+            runs: nyx_engine::facade::store::Digest { count: 1, ok: 0, failed: 1, ..Default::default() },
+            model: None,
+        });
+        let e = Entry { dir: std::path::PathBuf::new(), wf };
+        assert_eq!(workflow_summary(&e), "3D · Solid mechanics");
+        assert_eq!(card_run_state(&e), kit::State::Failed);
+
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let job = highlighted_layout_job(&ctx, "µm Sapphire 300 nm frame", &["300 nm".into(), "sapphire".into()], egui::FontId::proportional(14.0), theme::text(&ctx));
+        assert!(job.sections.len() >= 4);
     }
 }

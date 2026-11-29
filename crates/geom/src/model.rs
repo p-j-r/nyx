@@ -88,8 +88,11 @@ pub enum PmlRole {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Axis {
+    #[serde(alias = "x")]
     X,
+    #[serde(alias = "y")]
     Y,
+    #[serde(alias = "z")]
     Z,
 }
 
@@ -265,6 +268,7 @@ pub enum Op {
     /// 3D: cylinder from `base` along +axis (this build: axis z only); roles `side bottom top`
     Cylinder {
         base: [Expr; 3],
+        #[serde(default = "z_axis")]
         axis: Axis,
         r: Expr,
         h: Expr,
@@ -1177,5 +1181,38 @@ impl SteppedAirbridge {
     /// Returns a `RegionDef` marking the landing pad pillars as `RegionKind::Hole` (PEC cutout).
     pub fn hole_region(&self, name: &str) -> RegionDef {
         RegionDef { name: name.to_string(), input: self.pads, kind: RegionKind::Hole, pinned_id: None }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn axis_deserializes_lowercase_aliases_and_serializes_uppercase() {
+        for (input, expected, canonical) in [
+            ("\"x\"", Axis::X, "\"X\""),
+            ("\"y\"", Axis::Y, "\"Y\""),
+            ("\"z\"", Axis::Z, "\"Z\""),
+            ("\"X\"", Axis::X, "\"X\""),
+            ("\"Y\"", Axis::Y, "\"Y\""),
+            ("\"Z\"", Axis::Z, "\"Z\""),
+        ] {
+            let parsed: Axis = serde_json::from_str(input).unwrap();
+            assert_eq!(parsed, expected);
+            assert_eq!(serde_json::to_string(&parsed).unwrap(), canonical);
+        }
+    }
+
+    #[test]
+    fn cylinder_defaults_axis_to_z_and_accepts_lowercase_alias() {
+        let omitted: Op = serde_json::from_str(r#"{"Cylinder":{"base":[0.0,0.0,0.0],"r":1.0,"h":2.0}}"#).unwrap();
+        assert!(matches!(omitted, Op::Cylinder { axis: Axis::Z, .. }));
+
+        let lower: Op =
+            serde_json::from_str(r#"{"Cylinder":{"base":[0.0,0.0,0.0],"axis":"x","r":1.0,"h":2.0}}"#).unwrap();
+        assert!(matches!(lower, Op::Cylinder { axis: Axis::X, .. }));
+        let reserialized = serde_json::to_value(&lower).unwrap();
+        assert_eq!(reserialized["Cylinder"]["axis"], serde_json::json!("X"));
     }
 }

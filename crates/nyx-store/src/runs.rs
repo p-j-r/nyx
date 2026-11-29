@@ -176,6 +176,10 @@ pub struct RunRecord {
     /// study kind(s) solved by this run (optional: older runs load without it)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub study: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh_cells: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -188,6 +192,8 @@ pub struct RunPatch {
     pub note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub convergence: Option<Convergence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifacts: Option<Vec<Artifact>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -219,24 +225,31 @@ pub fn read(path: &Path) -> (Vec<RunRecord>, usize) {
     parse(&text)
 }
 
+fn apply_patch(r: &mut RunRecord, patch: RunPatch) {
+    if let Some(s) = patch.star {
+        r.star = s;
+    }
+    if let Some(t) = patch.tags {
+        r.tags = t;
+    }
+    if let Some(n) = patch.note {
+        r.note = n;
+    }
+    if let Some(c) = patch.convergence {
+        r.convergence = Some(c);
+    }
+    if let Some(a) = patch.artifacts {
+        r.artifacts = a;
+    }
+}
+
 pub fn parse(text: &str) -> (Vec<RunRecord>, usize) {
     let mut runs: Vec<RunRecord> = vec![];
     let mut bad = 0;
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
         if let Ok(p) = serde_json::from_str::<PatchLine>(line) {
             if let Some(r) = runs.iter_mut().find(|r| r.id == p.id) {
-                if let Some(s) = p.patch.star {
-                    r.star = s;
-                }
-                if let Some(t) = p.patch.tags {
-                    r.tags = t;
-                }
-                if let Some(n) = p.patch.note {
-                    r.note = n;
-                }
-                if let Some(c) = p.patch.convergence {
-                    r.convergence = Some(c);
-                }
+                apply_patch(r, p.patch);
             }
         } else if let Ok(r) = serde_json::from_str::<RunRecord>(line) {
             runs.push(r);
@@ -287,25 +300,38 @@ pub fn next_id(runs: &[RunRecord]) -> String {
 
 // ------------------------------------------------------------------------------------------------------ the filter language
 
-/// A number with an optional unit suffix, in SI: `450 nm`, `1.55um`, `193 THz`, `2e-7`.
+/// A number with an optional unit suffix, in SI: `450 nm`, `1.55um`, `193 THz`, `2e-7`, `1,5 mm`, `1.5e2 nm`.
 pub fn parse_quantity(s: &str) -> Option<f64> {
     let s = s.trim();
-    let split = s.char_indices().find(|(i, c)| c.is_alphabetic() && !(matches!(c, 'e' | 'E') && s[i + 1..].starts_with(|n: char| n.is_ascii_digit() || n == '-' || n == '+'))).map(|(i, _)| i).unwrap_or(s.len());
+    let split = s
+        .char_indices()
+        .find(|(i, c)| {
+            c.is_alphabetic()
+                && !(matches!(c, 'e' | 'E')
+                    && s[i + 1..].starts_with(|n: char| n.is_ascii_digit() || n == '-' || n == '+'))
+        })
+        .map(|(i, _)| i)
+        .unwrap_or(s.len());
     let (n, unit) = s.split_at(split);
-    let v: f64 = n.trim().parse().ok()?;
+    let normalized = n.trim().replace(',', ".");
+    let v: f64 = normalized.parse().ok()?;
     let (mul, div) = match unit.trim() {
-        "" | "m" | "Hz" | "s" => (1.0, 1.0),
+        "" | "m" | "Hz" | "s" | "Pa" => (1.0, 1.0),
+        "cm" => (1.0, 1e2),
         "mm" => (1.0, 1e3),
-        "um" | "µm" | "μm" => (1.0, 1e6),
+        "um" | "\u{00B5}m" | "\u{03BC}m" => (1.0, 1e6),
         "nm" => (1.0, 1e9),
         "pm" => (1.0, 1e12),
-        "kHz" => (1e3, 1.0),
-        "MHz" => (1e6, 1.0),
-        "GHz" => (1e9, 1.0),
+        "fm" => (1.0, 1e15),
+        "kHz" | "kPa" => (1e3, 1.0),
+        "MHz" | "MPa" => (1e6, 1.0),
+        "GHz" | "GPa" => (1e9, 1.0),
         "THz" => (1e12, 1.0),
         "ms" => (1.0, 1e3),
-        "us" | "µs" => (1.0, 1e6),
+        "us" | "\u{00B5}s" | "\u{03BC}s" => (1.0, 1e6),
         "ns" => (1.0, 1e9),
+        "ps" => (1.0, 1e12),
+        "fs" => (1.0, 1e15),
         _ => return None,
     };
     Some(v * mul / div)
@@ -345,7 +371,7 @@ impl Filter {
         let value = |i: &mut usize| -> Result<f64, String> {
             let t = toks.get(*i).ok_or("a value is missing at the end")?;
             *i += 1;
-            if t.parse::<f64>().is_err() {
+            if t.replace(',', ".").parse::<f64>().is_err() {
                 return parse_quantity(t).ok_or_else(|| format!("'{t}' is not a number"));
             }
             // a plain number: a unit may follow as the next word
@@ -354,7 +380,7 @@ impl Filter {
                     *i += 1;
                     parse_quantity(&format!("{t} {u}")).ok_or_else(|| format!("'{t} {u}' is not a quantity"))
                 }
-                None => t.parse::<f64>().map_err(|_| format!("'{t}' is not a number")),
+                None => t.replace(',', ".").parse::<f64>().map_err(|_| format!("'{t}' is not a number")),
             }
         };
         while i < toks.len() {
@@ -483,6 +509,21 @@ mod tests {
         assert_eq!(parse_quantity("2e-7"), Some(2e-7));
         assert_eq!(parse_quantity("1.5e3Hz"), Some(1500.0));
         assert_eq!(parse_quantity("193 THz"), Some(193e12));
+        assert_eq!(parse_quantity("2.5 cm"), Some(2.5e-2));
+        assert_eq!(parse_quantity("10 fm"), Some(10e-15));
+        assert_eq!(parse_quantity("5 ps"), Some(5e-12));
+        assert_eq!(parse_quantity("120 fs"), Some(120e-15));
+        assert_eq!(parse_quantity("100 Pa"), Some(100.0));
+        assert_eq!(parse_quantity("25 kPa"), Some(25e3));
+        assert_eq!(parse_quantity("3.2 MPa"), Some(3.2e6));
+        assert_eq!(parse_quantity("169 GPa"), Some(169e9));
+        assert_eq!(parse_quantity("1.5 \u{00B5}m"), Some(1.5e-6));
+        assert_eq!(parse_quantity("1.5 \u{03BC}m"), Some(1.5e-6));
+        assert_eq!(parse_quantity("4 \u{00B5}s"), Some(4e-6));
+        assert_eq!(parse_quantity("4 \u{03BC}s"), Some(4e-6));
+        assert_eq!(parse_quantity("1,5 mm"), Some(1.5e-3));
+        assert_eq!(parse_quantity("1.5e2 nm"), Some(150e-9));
+        assert_eq!(parse_quantity("1,5e2 nm"), Some(150e-9));
         assert_eq!(parse_quantity("3 bananas"), None);
     }
 
@@ -589,5 +630,36 @@ mod tests {
         let (parsed, bad) = parse(&line);
         assert_eq!(bad, 0);
         assert_eq!(parsed[0], rec);
+    }
+
+    #[test]
+    fn patch_artifacts_and_mesh_provenance_round_trip() {
+        let dir = std::env::temp_dir().join(format!("nyx-store-artifacts-{}", crate::util::short_id()));
+        let path = dir.join("runs.jsonl");
+        let mut rec = run("r0001_art", 5e-7, 2.4);
+        rec.artifacts = vec![Artifact { kind: "log".into(), path: "r0001_art/log.txt".into(), bytes: 42 }];
+        rec.mesh_hash = Some("b3:deadbeef".into());
+        rec.mesh_cells = Some(12345);
+        append(&path, &rec).unwrap();
+
+        let new_artifacts = vec![
+            Artifact { kind: "log".into(), path: "r0001_art/log.txt".into(), bytes: 42 },
+            Artifact { kind: "fields".into(), path: "r0001_art/results.h5".into(), bytes: 4096 },
+        ];
+        append_patch(&path, "r0001_art", RunPatch { artifacts: Some(new_artifacts.clone()), ..Default::default() }).unwrap();
+        append_patch(&path, "r0001_art", RunPatch { note: Some("with fields".into()), ..Default::default() }).unwrap();
+
+        let (runs, bad) = read(&path);
+        assert_eq!(bad, 0);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].artifacts, new_artifacts);
+        assert_eq!(runs[0].note, "with fields");
+        assert_eq!(runs[0].mesh_hash.as_deref(), Some("b3:deadbeef"));
+        assert_eq!(runs[0].mesh_cells, Some(12345));
+
+        let plain_json = serde_json::to_string(&run("r0002_plain", 5e-7, 2.4)).unwrap();
+        assert!(!plain_json.contains("mesh_hash") && !plain_json.contains("mesh_cells"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -275,8 +275,18 @@ fn call_line(cmd: &str, args: &Value) -> String {
 
 fn render(p: &Project, form: &str, cmds: &[Cmd]) -> String {
     let title: String = p.title.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let dim = p.geometry.dim;
+    let n_features = p.geometry.features.len();
+    let n_params = p.geometry.params.len();
+    let physics = if p.physics.is_empty() {
+        "no physics".to_string()
+    } else {
+        p.physics.iter().map(|s| s.physics.as_str()).collect::<Vec<_>>().join("+")
+    };
     let mut s = format!(
-        "# {title} -- exported from nyx (project_script, ADR 94; form: {form}).\n# It rebuilds the project command by command and does not solve: add nyx.solve_run() where you want one.\n# Over MCP run it with script_run allow_destructive true (it starts with project_new, which discards the open project).\n# Each model parameter reads `params`: script_run params={{\"w\": 3e-7}} gives that variant with nothing edited (under `nyx run` params is empty and the values are the ones below).\n"
+        "# {title} — {dim}D model ({n_features} features, {n_params} params, {physics})\n\
+         # Rebuilds this model command by command (does not solve; add nyx.solve_run() to solve).\n\
+         # form: {form}\n"
     );
     if form == "project_json" {
         s.push_str("# This model could not be written command by command, so it is one project_load of the whole project (exact, not readable).\n");

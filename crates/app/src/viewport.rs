@@ -4,14 +4,15 @@
 
 use crate::colormap::Colormap;
 use crate::regions::{self, Paint, Style};
-use crate::theme::{with_alpha, Ink};
-use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Role, Sense, Shape, Stroke, Ui, Vec2, WidgetInfo};
-use crate::scene::{Colors, Scene, SceneData};
+use crate::scene::{Colors, DepthMask, Scene, SceneData};
+use crate::theme::{rgb, with_alpha, Ink};
+use crate::tokens;
 use eframe::egui::epaint::{Mesh, Vertex, WHITE_UV};
-use nyx_engine::facade::Display;
-use nyx_engine::facade::ViewMesh;
+use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Role, Sense, Shape, Stroke, Ui, Vec2, WidgetInfo};
+use nyx_engine::facade::{Display, SimplexMesh, ViewMesh};
 use rayon::prelude::*;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 #[derive(Clone, Debug)]
 pub struct Camera {
@@ -78,17 +79,21 @@ impl Camera {
         [self.center[0] + (s.x - c.x - self.pan.x) / k, self.center[1] - (s.y - c.y - self.pan.y) / k]
     }
 
-    pub(crate) fn view_normal_z(&self, a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> f32 {
+    pub(crate) fn signed_view_normal_z(&self, a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> f32 {
         let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
         let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
         let n = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]];
         let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-30);
         let (sy, cy) = self.yaw.sin_cos();
         let (sp, cp) = self.pitch.sin_cos();
-        // |cos| between the face normal and the view direction: the gradient of
+        // cos between the face normal and the view direction: the gradient of
         // depth = yr cp - z sp with yr = sy x + cy y
         let dv = [sy * cp, cy * cp, -sp];
-        ((n[0] * dv[0] + n[1] * dv[1] + n[2] * dv[2]) / len).abs()
+        (n[0] * dv[0] + n[1] * dv[1] + n[2] * dv[2]) / len
+    }
+
+    pub(crate) fn view_normal_z(&self, a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> f32 {
+        self.signed_view_normal_z(a, b, c).abs()
     }
 }
 
@@ -132,6 +137,8 @@ pub struct Viewport {
     /// bumps when the content changes enough to refit the camera
     pub fit_token: u64,
     last_fit: u64,
+    /// optional bounding box consumed on the next camera fit ("Zoom to field")
+    pub fit_bbox: Option<([f32; 3], [f32; 3])>,
     /// what was computed for the last frame (see `scene.rs`)
     scene: Scene,
     /// places of the boundary numbers (world position per label), valid for `anchors_key`
@@ -151,6 +158,47 @@ pub struct Viewport {
     /// the edges of the isolated slot that no other triangle of the slot shares, valid for `outline_key`
     outline: Vec<[u32; 2]>,
     outline_key: u64,
+    /// 3D clip plane axis (`0=X, 1=Y, 2=Z`), normalized offset (`0.0..=1.0`), and inversion flag
+    pub clip_axis: Option<u8>,
+    pub clip_offset: f32,
+    pub clip_invert: bool,
+    /// 3D surface opacity (`0.0..=1.0`, default `1.0`)
+    pub surface_alpha: f32,
+    /// optional interior volume mesh & nodal values for cross-section slicing on the clip plane
+    pub slice_mesh: Option<Arc<SimplexMesh>>,
+    pub slice_values: Option<Arc<Vec<f32>>>,
+    /// deformation exaggeration scale badge & undeformed wireframe toggle
+    pub deformation_scale: Option<f32>,
+    pub show_undeformed: bool,
+    /// human-readable boundary & domain names for hover probes
+    pub boundary_names: HashMap<i32, String>,
+    pub domain_names: HashMap<i32, String>,
+    /// two-way panel/canvas hover & selection tracking
+    pub hover_domain: Option<i32>,
+    pub clicked_domain: Option<i32>,
+    pub hover_boundary: Option<i32>,
+    pub ext_highlight_domains: Vec<i32>,
+    pub ext_highlight_boundaries: Vec<i32>,
+    /// live preview & meshing status indicators
+    pub preview_stale: bool,
+    pub meshing_active: bool,
+    /// accumulated pointer drag distance for distinguishing click from orbit
+    drag_dist: f32,
+    /// 3D pick-through cycling state
+    pick_cycle_pos: Option<Pos2>,
+    pick_cycle_idx: usize,
+    /// cached clipped + sliced geometry for 3D clip planes
+    clip_cache_key: u64,
+    clip_tris: Vec<[u32; 3]>,
+    clip_orig_tri: Vec<Option<usize>>,
+    clip_slice_domain: Vec<Option<i32>>,
+    clip_pts: Vec<[f32; 3]>,
+    clip_tri_colors: Vec<Color32>,
+    clip_vert_colors: Vec<Color32>,
+    clip_vert_vals: Vec<f32>,
+    /// cached undeformed 3D feature edges
+    undeformed_edges: Vec<[u32; 2]>,
+    undeformed_edges_key: u64,
 }
 
 impl Default for Viewport {
@@ -159,6 +207,7 @@ impl Default for Viewport {
             cam: Camera::default(),
             fit_token: 1,
             last_fit: 0,
+            fit_bbox: None,
             scene: Scene::default(),
             anchors: vec![],
             anchors_key: 0,
@@ -171,6 +220,36 @@ impl Default for Viewport {
             region_anchors_key: 0,
             outline: vec![],
             outline_key: 0,
+            clip_axis: None,
+            clip_offset: 1.0,
+            clip_invert: false,
+            surface_alpha: 1.0,
+            slice_mesh: None,
+            slice_values: None,
+            deformation_scale: None,
+            show_undeformed: false,
+            boundary_names: HashMap::new(),
+            domain_names: HashMap::new(),
+            hover_domain: None,
+            clicked_domain: None,
+            hover_boundary: None,
+            ext_highlight_domains: vec![],
+            ext_highlight_boundaries: vec![],
+            preview_stale: false,
+            meshing_active: false,
+            drag_dist: 0.0,
+            pick_cycle_pos: None,
+            pick_cycle_idx: 0,
+            clip_cache_key: 0,
+            clip_tris: vec![],
+            clip_orig_tri: vec![],
+            clip_slice_domain: vec![],
+            clip_pts: vec![],
+            clip_tri_colors: vec![],
+            clip_vert_colors: vec![],
+            clip_vert_vals: vec![],
+            undeformed_edges: vec![],
+            undeformed_edges_key: 0,
         }
     }
 }
@@ -240,38 +319,75 @@ fn edge_limit(is3d: bool) -> usize {
 }
 
 impl Viewport {
+    fn clip_plane_params(&self, bbox: ([f32; 3], [f32; 3]), is3d: bool) -> Option<(usize, f32, bool, f32)> {
+        if !is3d {
+            return None;
+        }
+        let ax = self.clip_axis? as usize;
+        if ax >= 3 {
+            return None;
+        }
+        let offset = self.clip_offset.clamp(0.0, 1.0);
+        if (!self.clip_invert && offset >= 0.9999) || (self.clip_invert && offset <= 0.0001) {
+            return None;
+        }
+        let span = (bbox.1[ax] - bbox.0[ax]).max(1e-30);
+        let cut = bbox.0[ax] + span * offset;
+        Some((ax, cut, self.clip_invert, span))
+    }
+
     pub fn show(&mut self, ui: &mut Ui, content: Content<'_>, picking: bool, ink: &Ink) -> ViewOutput {
         let size = ui.available_size().max(Vec2::splat(50.0));
         let (resp, painter) = ui.allocate_painter(size, Sense::click_and_drag());
         let rect = resp.rect;
         painter.rect_filled(rect, 0.0, ink.bg);
         let mut out = ViewOutput { picked: None, probe: None, rect };
+        self.hover_domain = None;
+        self.hover_boundary = None;
+        self.clicked_domain = None;
+        if !picking {
+            self.pick_cycle_pos = None;
+            self.pick_cycle_idx = 0;
+        }
         let (bbox, is3d, has_content) = match &content {
             Content::Mesh { view, .. } | Content::Field { view, .. } => (view.bbox, view.dim == 3, true),
             Content::Empty => (([0.0; 3], [1.0; 3]), false, false),
         };
         if !has_content {
-            painter.text(rect.center(), Align2::CENTER_CENTER, "Build a geometry or open a file (File > Open, or drop it here)", FontId::proportional(15.0), ink.muted);
+            let msg = if self.meshing_active { "Meshing…" } else { "Build a geometry or open a file (File > Open, or drop it here)" };
+            let col = if self.meshing_active { ink.text } else { ink.muted };
+            painter.text(rect.center(), Align2::CENTER_CENTER, msg, FontId::proportional(15.0), col);
             return out;
         }
         if self.last_fit != self.fit_token || self.cam.is3d != is3d {
-            // room on the right for the colour bar (fields) or the legend of the regions (2D meshes)
+            let target_bbox = self.fit_bbox.take().unwrap_or(bbox);
+            // room on the right for the colour bar (fields) or the legend of the regions (meshes)
             let margin = match &content {
                 Content::Field { .. } => 110.0,
-                Content::Mesh { paint, .. } if !is3d && !paint.rows.is_empty() => 240.0,
+                Content::Mesh { paint, .. } if !paint.rows.is_empty() => 240.0,
                 _ => 0.0,
             };
-            self.cam.fit(bbox, rect.size(), is3d, margin);
+            self.cam.fit(target_bbox, rect.size(), is3d, margin);
             self.last_fit = self.fit_token;
         }
         let center = rect.center();
 
-        // ---- interaction
-        if resp.dragged_by(egui::PointerButton::Primary) && is3d && !picking {
+        // ---- interaction (3D orbit stays active in picking mode; drag > 4 px = orbit, <= 4 px = click)
+        if ui.input(|i| i.pointer.primary_pressed()) {
+            self.drag_dist = 0.0;
+        }
+        if resp.dragged_by(egui::PointerButton::Primary) {
             let d = resp.drag_delta();
-            self.cam.yaw -= d.x * 0.01;
-            self.cam.pitch = (self.cam.pitch + d.y * 0.01).clamp(-1.55, 1.55);
-        } else if resp.dragged_by(egui::PointerButton::Primary) || resp.dragged_by(egui::PointerButton::Middle) || resp.dragged_by(egui::PointerButton::Secondary) {
+            self.drag_dist += d.length();
+            if is3d {
+                if !picking || self.drag_dist > 4.0 {
+                    self.cam.yaw -= d.x * 0.01;
+                    self.cam.pitch = (self.cam.pitch + d.y * 0.01).clamp(-1.55, 1.55);
+                }
+            } else {
+                self.cam.pan += d;
+            }
+        } else if resp.dragged_by(egui::PointerButton::Middle) || resp.dragged_by(egui::PointerButton::Secondary) {
             self.cam.pan += resp.drag_delta();
         }
         if resp.hovered() {
@@ -286,12 +402,20 @@ impl Viewport {
             }
         }
         if resp.double_clicked() {
+            self.fit_bbox = None;
             self.fit_token += 1;
         }
         let cam = self.cam.clone();
         let hover = resp.hover_pos();
+        let is_click = resp.clicked() && self.drag_dist <= 4.0;
         let log = std::env::var_os("NYX_FRAME_LOG").is_some();
         let t_frame = std::time::Instant::now();
+        let accent_col = rgb(tokens::ACCENT.get(ink.mode));
+        let clip = self.clip_plane_params(bbox, is3d);
+        let alpha = self.surface_alpha.clamp(0.05, 1.0);
+
+        // Pre-probe hover target from previous frame's screen cache so highlight changes take effect immediately.
+        let mut deform_badge_scale: Option<f32> = None;
 
         match content {
             Content::Empty => {}
@@ -309,7 +433,6 @@ impl Viewport {
                 let iso = self.isolate;
                 let mut key = view_key;
                 key = mix(key, is3d as u64);
-                // the colours of the canvas, the colour plan and the isolated row are part of what the scene colours were made from
                 key = mix(mix(mix(key, ink.mode as u64 + 11), paint.hash), iso.map_or(0, |s| s as u64 + 1));
                 let mut cs = 0u64;
                 for (l, c) in bc_colors {
@@ -319,40 +442,97 @@ impl Viewport {
                 for l in selected {
                     key = mix(key, *l as u64 + 1000);
                 }
-                let times = self.scene.update(
-                    key,
-                    || {
-                        let colors: Vec<Color32> = view
+                for l in &self.ext_highlight_boundaries {
+                    key = mix(key, *l as u64 + 2000);
+                }
+                for l in &self.ext_highlight_domains {
+                    key = mix(key, *l as u64 + 3000);
+                }
+                if let Some((ax, cut, inv, _)) = clip {
+                    key = mix(mix(key, ax as u64 + 17), mix(cut.to_bits() as u64, inv as u64 + 3));
+                    if let Some(sm) = &self.slice_mesh {
+                        key = mix(key, Arc::as_ptr(sm) as usize as u64);
+                    }
+                }
+
+                if let Some((ax, cut, invert, span)) = clip {
+                    let ckey = mix(key, 0xC11F);
+                    if self.clip_cache_key != ckey {
+                        let base_colors: Vec<Color32> = view
                             .tri_label
                             .par_iter()
-                            .map(|&lab| {
-                                // opaque fills: a blended fill fails the colour-blind and normal-vision floors (plan section 4)
-                                if is3d {
-                                    match bc_colors.get(&lab) {
-                                        Some(c) => *c,
-                                        None => regions::fill(paint.style(lab), ink.mode),
-                                    }
-                                } else {
-                                    let c = regions::fill(paint.style(lab), ink.mode);
-                                    // a row is isolated: the other regions fade towards the canvas
-                                    if iso.is_some() && paint.slot(lab) != iso { dim(c, ink.bg) } else { c }
-                                }
-                            })
+                            .map(|&lab| mesh_tri_color(lab, is3d, bc_colors, selected, &self.ext_highlight_boundaries, &self.ext_highlight_domains, iso, paint, ink, accent_col))
                             .collect();
-                        SceneData { pos: view.points.clone(), colors: Colors::PerTri(colors) }
-                    },
-                    &view.tris,
-                    &cam,
-                    center,
-                );
+                        self.rebuild_clip_mesh(&view.points, &view.tris, &base_colors, ax, cut, invert, span, self.slice_mesh.clone(), Some((paint, iso, ink)));
+                        self.clip_cache_key = ckey;
+                    }
+                    let pts = self.clip_pts.clone();
+                    let cols = self.clip_tri_colors.clone();
+                    let tris_slice = &self.clip_tris;
+                    let times = self.scene.update_opts(key, || SceneData { pos: pts, colors: Colors::PerTri(cols) }, tris_slice, &cam, center, alpha, false);
+                    let _ = times;
+                } else {
+                    let times = self.scene.update_opts(
+                        key,
+                        || {
+                            let colors: Vec<Color32> = view
+                                .tri_label
+                                .par_iter()
+                                .map(|&lab| mesh_tri_color(lab, is3d, bc_colors, selected, &self.ext_highlight_boundaries, &self.ext_highlight_domains, iso, paint, ink, accent_col))
+                                .collect();
+                            SceneData { pos: view.points.clone(), colors: Colors::PerTri(colors) }
+                        },
+                        &view.tris,
+                        &cam,
+                        center,
+                        alpha,
+                        true,
+                    );
+                    if log {
+                        eprintln!("VIEWPORT mesh: {} tris, passes (ms) data {:?} rotation {:?} camera {:?}, total {:.2} ms", view.tris.len(), times.data.map(|x| (x * 10.0).round() / 10.0), times.rotation.map(|x| (x * 10.0).round() / 10.0), times.camera.map(|x| (x * 10.0).round() / 10.0), t_frame.elapsed().as_secs_f64() * 1e3);
+                    }
+                }
+                let active_tris: &[[u32; 3]] = if clip.is_some() { &self.clip_tris } else { &view.tris };
                 painter.add(Shape::mesh(self.scene.mesh()));
                 let screen = self.scene.screen();
-                // the hatch of slots 9 to 16 and of the absorbing layers (2D): thin diagonal lines over the solid fill, the one cue that does not depend on colour
+                let depth = self.scene.depth();
+                let zmask = if is3d && (show_edges || show_numbers || !selected.is_empty() || !self.ext_highlight_boundaries.is_empty()) {
+                    Some(DepthMask::build(screen, depth, active_tris, self.scene.order(), rect))
+                } else {
+                    None
+                };
+
+                // Hover & pick evaluation
+                if let Some(h) = hover {
+                    if is3d {
+                        if let Some((t_idx, _, _)) = self.scene.pick(active_tris, h) {
+                            if clip.is_some() {
+                                if let Some(orig) = self.clip_orig_tri.get(t_idx).copied().flatten() {
+                                    self.hover_boundary = Some(view.tri_label[orig]);
+                                } else if let Some(dom) = self.clip_slice_domain.get(t_idx).copied().flatten() {
+                                    self.hover_domain = Some(dom);
+                                }
+                            } else {
+                                self.hover_boundary = Some(view.tri_label[t_idx]);
+                            }
+                        }
+                    } else {
+                        self.hover_boundary = pick_boundary_2d(screen, view, h);
+                        if let Some((t_idx, _, _)) = self.scene.pick(active_tris, h) {
+                            self.hover_domain = Some(view.tri_label[t_idx]);
+                        }
+                    }
+                }
+                if is_click && !picking {
+                    self.clicked_domain = self.hover_domain;
+                }
+
+                // the hatch of slots 9 to 16 and of the absorbing layers (2D): thin diagonal lines over the solid fill
                 let hatched = |lab: i32| matches!(paint.style(lab), Style::Hatched(_) | Style::Pml(_)) && iso.is_none_or(|s| paint.slot(lab) == Some(s));
                 let has_hatch = !is3d && view.tri_label.iter().any(|&l| hatched(l));
                 if show_edges || has_hatch {
                     let limit = edge_limit(is3d);
-                    let vis = self.scene.visible_tris(&view.tris, rect.min, rect.max, limit + 1);
+                    let vis = self.scene.visible_tris(active_tris, rect.min, rect.max, limit + 1);
                     if vis.len() <= limit {
                         if has_hatch {
                             let stroke = Stroke::new(1.0, with_alpha(ink.text, 200));
@@ -362,18 +542,57 @@ impl Viewport {
                             }
                         }
                         if show_edges {
-                            let stroke = Stroke::new(0.5, with_alpha(ink.text, if is3d { 45 } else { 70 }));
+                            let edge_alpha = if is3d { (45.0 * alpha).round() as u8 } else { 70 };
+                            let stroke = Stroke::new(0.5, with_alpha(ink.text, edge_alpha));
+                            let dspan = zmask.as_ref().map_or(1.0, |m| m.depth_span());
                             for &t in &vis {
-                                let tri = view.tris[t];
-                                for (a, b) in [(0, 1), (1, 2), (2, 0)] {
-                                    painter.line_segment([screen[tri[a] as usize], screen[tri[b] as usize]], stroke);
+                                if clip.is_some() && self.clip_orig_tri.get(t).copied().flatten().is_none() {
+                                    continue;
+                                }
+                                let tri = active_tris[t];
+                                if let Some(zm) = &zmask {
+                                    let (da, db, dc) = (depth[tri[0] as usize], depth[tri[1] as usize], depth[tri[2] as usize]);
+                                    let (sa, sb, sc) = (screen[tri[0] as usize], screen[tri[1] as usize], screen[tri[2] as usize]);
+                                    let tri_dz = (da - db).abs().max((db - dc).abs()).max((dc - da).abs());
+                                    let ext = (sa.x.max(sb.x).max(sc.x) - sa.x.min(sb.x).min(sc.x)).max(sa.y.max(sb.y).max(sc.y) - sa.y.min(sb.y).min(sc.y)).max(2.0);
+                                    let bias = 2.5 * (tri_dz / ext) + 2e-4 * dspan;
+                                    for (a, b) in [(0, 1), (1, 2), (2, 0)] {
+                                        let (va, vb) = (tri[a] as usize, tri[b] as usize);
+                                        if zm.is_edge_visible(screen[va], depth[va], screen[vb], depth[vb], bias) {
+                                            painter.line_segment([screen[va], screen[vb]], stroke);
+                                        }
+                                    }
+                                } else {
+                                    for (a, b) in [(0, 1), (1, 2), (2, 0)] {
+                                        painter.line_segment([screen[tri[a] as usize], screen[tri[b] as usize]], stroke);
+                                    }
                                 }
                             }
                         }
                     }
                 }
+                if is3d && clip.is_none() {
+                    // Distinct outline around selected / hovered / externally highlighted 3D boundaries
+                    let mut hl_labs: Vec<(i32, Stroke)> = vec![];
+                    for &l in selected {
+                        hl_labs.push((l, Stroke::new(2.2, accent_col)));
+                    }
+                    for &l in &self.ext_highlight_boundaries {
+                        if !selected.contains(&l) {
+                            hl_labs.push((l, Stroke::new(1.8, ink.line)));
+                        }
+                    }
+                    if let Some(hb) = self.hover_boundary {
+                        if !selected.contains(&hb) && !self.ext_highlight_boundaries.contains(&hb) {
+                            hl_labs.push((hb, Stroke::new(1.8, ink.line)));
+                        }
+                    }
+                    if !hl_labs.is_empty() {
+                        draw_boundary_outline_3d(&painter, view, screen, depth, zmask.as_ref(), &hl_labs);
+                    }
+                }
                 if !is3d {
-                    // the isolated row keeps an outline in the text colour, never the accent: dark slot 6 is almost the brand pink (plan section 4)
+                    // the isolated row keeps an outline in the text colour, never the accent
                     if let Some(s) = iso {
                         let okey = mix(mix(view_key, 0x07), s as u64 + paint.hash);
                         if self.outline_key != okey {
@@ -387,15 +606,16 @@ impl Viewport {
                     for (seg, &lab) in view.segs.iter().zip(&view.seg_label) {
                         let (a, b) = (screen[seg[0] as usize], screen[seg[1] as usize]);
                         let sel = selected.contains(&lab);
-                        let width = if sel { 4.0 } else if bc_colors.contains_key(&lab) { 3.0 } else { 1.6 };
-                        let col = bc_colors.get(&lab).copied().unwrap_or(ink.muted);
+                        let hl = self.hover_boundary == Some(lab) || self.ext_highlight_boundaries.contains(&lab);
+                        let width = if sel { 4.0 } else if hl { 3.5 } else if bc_colors.contains_key(&lab) { 3.0 } else { 1.6 };
+                        let col = if sel { accent_col } else if hl { ink.line } else { bc_colors.get(&lab).copied().unwrap_or(ink.muted) };
                         // a casing in the canvas colour keeps a condition's line apart from a region fill of the same hue
-                        if sel || bc_colors.contains_key(&lab) {
+                        if sel || hl || bc_colors.contains_key(&lab) {
                             painter.line_segment([a, b], Stroke::new(width + 2.0, ink.bg));
                         }
                         painter.line_segment([a, b], Stroke::new(width, col));
                     }
-                    // region number chips: with the legend row these are the second cue that is mandatory for the dark set (plan section 3)
+                    // region number chips
                     let rkey = mix(view_key, 0x5e61);
                     if self.region_anchors_key != rkey {
                         self.region_anchors = region_anchors(view);
@@ -408,42 +628,162 @@ impl Viewport {
                         }
                     }
                 }
-                if show_numbers {
-                    let akey = mix(key, 77);
+                let show_3d_numbers = !is3d
+                    || (show_numbers
+                        && (picking
+                            || !selected.is_empty()
+                            || self.hover_boundary.is_some()
+                            || self.hover_domain.is_some()
+                            || !self.ext_highlight_boundaries.is_empty()
+                            || !self.ext_highlight_domains.is_empty()
+                            || cam.zoom > 1.8));
+                if show_numbers && show_3d_numbers {
+                    let akey = mix(view_key, 77);
                     if self.anchors_key != akey {
                         self.anchors = label_anchors(view);
                         self.anchors_key = akey;
                     }
-                    for (lab, p) in &self.anchors {
-                        let (s, _) = cam.project(*p, center);
-                        let col = bc_colors.get(lab).copied().unwrap_or(ink.text);
-                        text_halo(&painter, s, &lab.to_string(), col, ink.bg, 13.0);
+                    if is3d {
+                        // Prioritize selected / hovered / BC labels before general labels during de-overlap
+                        let mut ordered: Vec<(i32, [f32; 3], u8)> = self
+                            .anchors
+                            .iter()
+                            .map(|&(lab, p)| {
+                                let prio = if selected.contains(&lab) || self.hover_boundary == Some(lab) || self.ext_highlight_boundaries.contains(&lab) {
+                                    0
+                                } else if bc_colors.contains_key(&lab) {
+                                    1
+                                } else {
+                                    2
+                                };
+                                (lab, p, prio)
+                            })
+                            .collect();
+                        ordered.sort_by_key(|x| (x.2, x.0));
+                        let mut placed: Vec<Pos2> = vec![];
+                        let dspan = zmask.as_ref().map_or(1.0, |m| m.depth_span());
+                        for (lab, p, _) in ordered {
+                            if !point_kept_by_clip(p, clip) {
+                                continue;
+                            }
+                            let (s, d) = cam.project(p, center);
+                            if !rect.shrink(12.0).contains(s) {
+                                continue;
+                            }
+                            if let Some(zm) = &zmask {
+                                if !zm.is_point_visible(s, d, 0.015 * dspan) {
+                                    continue;
+                                }
+                            }
+                            if placed.iter().any(|q| (s - *q).length_sq() < 26.0 * 26.0) {
+                                continue;
+                            }
+                            placed.push(s);
+                            let col = bc_colors.get(&lab).copied().unwrap_or(ink.text);
+                            text_halo(&painter, s, &lab.to_string(), col, ink.bg, 13.0);
+                        }
+                    } else {
+                        for (lab, p) in &self.anchors {
+                            let (s, _) = cam.project(*p, center);
+                            if rect.expand(8.0).contains(s) {
+                                let col = bc_colors.get(lab).copied().unwrap_or(ink.text);
+                                text_halo(&painter, s, &lab.to_string(), col, ink.bg, 13.0);
+                            }
+                        }
                     }
                 }
-                if !is3d && !paint.rows.is_empty() {
+                if picking && is_click {
+                    if let Some(p) = resp.interact_pointer_pos() {
+                        if is3d {
+                            let hits = self.scene.pick_all(active_tris, p);
+                            let mut labels: Vec<i32> = Vec::new();
+                            for (t_idx, _, _) in hits {
+                                let lab = if clip.is_some() {
+                                    self.clip_orig_tri.get(t_idx).copied().flatten().map(|o| view.tri_label[o])
+                                } else {
+                                    Some(view.tri_label[t_idx])
+                                };
+                                if let Some(l) = lab {
+                                    if !labels.contains(&l) {
+                                        labels.push(l);
+                                    }
+                                }
+                            }
+                            if !labels.is_empty() {
+                                if self.pick_cycle_pos.is_some_and(|prev| (p - prev).length() <= 4.0) {
+                                    self.pick_cycle_idx = (self.pick_cycle_idx + 1) % labels.len();
+                                } else {
+                                    self.pick_cycle_pos = Some(p);
+                                    self.pick_cycle_idx = 0;
+                                }
+                                out.picked = Some(labels[self.pick_cycle_idx]);
+                            }
+                        } else {
+                            out.picked = pick_boundary_2d(screen, view, p);
+                        }
+                    }
+                }
+                if !paint.rows.is_empty() {
                     self.legend(ui, &resp, rect, paint, ink);
                 }
-                if picking && resp.clicked() {
-                    if let Some(p) = resp.interact_pointer_pos() {
-                        out.picked = pick_boundary(&self.scene, view, p);
-                    }
-                }
                 if let Some(h) = hover {
-                    if picking {
-                        if let Some(l) = pick_boundary(&self.scene, view, h) {
-                            out.probe = Some(format!("boundary {l}"));
+                    if let Some(l) = self.hover_boundary {
+                        let bname = self.boundary_names.get(&l).map(|s| s.as_str()).filter(|s| !s.is_empty());
+                        out.probe = Some(match bname {
+                            Some(n) => format!("{n} (boundary {l})"),
+                            None => format!("boundary {l}"),
+                        });
+                    } else if let Some(d) = self.hover_domain {
+                        let dname = self.domain_names.get(&d).map(|s| s.as_str()).filter(|s| !s.is_empty());
+                        let prefix = match dname {
+                            Some(n) => format!("{n} (region {d})"),
+                            None => format!("region {d}"),
+                        };
+                        if view.dim == 2 {
+                            let w = cam.unproject_2d(h, center);
+                            out.probe = Some(format!("{prefix}  ({}, {})", format_coord(w[0]), format_coord(w[1])));
+                        } else {
+                            out.probe = Some(prefix);
                         }
                     } else if !view.tris.is_empty() && view.dim == 2 {
                         let w = cam.unproject_2d(h, center);
-                        out.probe = Some(format!("x = {:.4e}, z = {:.4e}", w[0], w[1]));
+                        out.probe = Some(format!("({}, {})", format_coord(w[0]), format_coord(w[1])));
                     }
-                }
-                if log {
-                    eprintln!("VIEWPORT mesh: {} tris, passes (ms) data {:?} rotation {:?} camera {:?}, total {:.2} ms", view.tris.len(), times.data.map(|x| (x * 10.0).round() / 10.0), times.rotation.map(|x| (x * 10.0).round() / 10.0), times.camera.map(|x| (x * 10.0).round() / 10.0), t_frame.elapsed().as_secs_f64() * 1e3);
                 }
             }
             Content::Field { display, view, values, range, cmap, unit, title, warp, show_edges } => {
                 let (lo, hi) = range;
+                if let Some((_, s)) = warp {
+                    if s > 0.0 {
+                        deform_badge_scale = Some(self.deformation_scale.unwrap_or(s));
+                    }
+                }
+                // Undeformed outline drawn underneath deformed field when requested
+                if self.show_undeformed && warp.is_some() {
+                    let u_stroke = Stroke::new(1.0, with_alpha(ink.muted, 110));
+                    if !is3d {
+                        for seg in &view.segs {
+                            let a = cam.project(view.points[seg[0] as usize], center).0;
+                            let b = cam.project(view.points[seg[1] as usize], center).0;
+                            painter.line_segment([a, b], u_stroke);
+                        }
+                    } else {
+                        let ukey = mix(0x0D3F, view as *const ViewMesh as usize as u64);
+                        if self.undeformed_edges_key != ukey {
+                            self.undeformed_edges = undeformed_edges_3d(view);
+                            self.undeformed_edges_key = ukey;
+                        }
+                        for e in &self.undeformed_edges {
+                            let (pa, pb) = (view.points[e[0] as usize], view.points[e[1] as usize]);
+                            if point_kept_by_clip(pa, clip) && point_kept_by_clip(pb, clip) {
+                                let a = cam.project(pa, center).0;
+                                let b = cam.project(pb, center).0;
+                                painter.line_segment([a, b], u_stroke);
+                            }
+                        }
+                    }
+                }
+
                 let mut key = mix(mix(0x2, display as *const Display as usize as u64), (display.tris.len() * 31 + display.points.len()) as u64);
                 key = mix(key, sample_hash(values));
                 key = mix(key, values.as_ptr() as usize as u64);
@@ -452,25 +792,60 @@ impl Viewport {
                 if let Some((d, s)) = warp {
                     key = mix(mix(key, sample_hash(d)), s.to_bits() as u64);
                 }
-                let times = self.scene.update(
-                    key,
-                    || {
+                if let Some((ax, cut, inv, _)) = clip {
+                    key = mix(mix(key, ax as u64 + 17), mix(cut.to_bits() as u64, inv as u64 + 3));
+                    if let Some(sm) = &self.slice_mesh {
+                        key = mix(key, Arc::as_ptr(sm) as usize as u64);
+                    }
+                    if let Some(sv) = &self.slice_values {
+                        key = mix(key, sample_hash(sv));
+                    }
+                }
+
+                if let Some((ax, cut, invert, span_clip)) = clip {
+                    let ckey = mix(key, 0xF1E1);
+                    if self.clip_cache_key != ckey {
                         let pos: Vec<[f32; 3]> = match warp {
                             Some((d, s)) => display.points.par_iter().enumerate().map(|(i, p)| [p[0] + s * d[3 * i], p[1] + s * d[3 * i + 1], p[2] + s * d[3 * i + 2]]).collect(),
                             None => display.points.clone(),
                         };
                         let span = if hi > lo { hi - lo } else { 1.0 };
                         let colors: Vec<Color32> = values.par_iter().map(|&v| cmap.sample((v - lo) / span)).collect();
-                        SceneData { pos, colors: Colors::PerVertex(colors) }
-                    },
-                    &display.tris,
-                    &cam,
-                    center,
-                );
+                        self.rebuild_clip_field(&pos, &display.tris, values, &colors, ax, cut, invert, span_clip, lo, span, cmap);
+                        self.clip_cache_key = ckey;
+                    }
+                    let pts = self.clip_pts.clone();
+                    let cols = self.clip_vert_colors.clone();
+                    let tris_slice = &self.clip_tris;
+                    let times = self.scene.update_opts(key, || SceneData { pos: pts, colors: Colors::PerVertex(cols) }, tris_slice, &cam, center, alpha, false);
+                    let _ = times;
+                } else {
+                    let times = self.scene.update_opts(
+                        key,
+                        || {
+                            let pos: Vec<[f32; 3]> = match warp {
+                                Some((d, s)) => display.points.par_iter().enumerate().map(|(i, p)| [p[0] + s * d[3 * i], p[1] + s * d[3 * i + 1], p[2] + s * d[3 * i + 2]]).collect(),
+                                None => display.points.clone(),
+                            };
+                            let span = if hi > lo { hi - lo } else { 1.0 };
+                            let colors: Vec<Color32> = values.par_iter().map(|&v| cmap.sample((v - lo) / span)).collect();
+                            SceneData { pos, colors: Colors::PerVertex(colors) }
+                        },
+                        &display.tris,
+                        &cam,
+                        center,
+                        alpha,
+                        true,
+                    );
+                    if log {
+                        eprintln!("VIEWPORT field: {} tris, passes (ms) data {:?} rotation {:?} camera {:?}, total {:.2} ms", display.tris.len(), times.data.map(|x| (x * 10.0).round() / 10.0), times.rotation.map(|x| (x * 10.0).round() / 10.0), times.camera.map(|x| (x * 10.0).round() / 10.0), t_frame.elapsed().as_secs_f64() * 1e3);
+                    }
+                }
+                let active_tris: &[[u32; 3]] = if clip.is_some() { &self.clip_tris } else { &display.tris };
                 painter.add(Shape::mesh(self.scene.mesh()));
+                let screen = self.scene.screen();
+                let depth = self.scene.depth();
                 if show_edges {
-                    // coarse element edges (the original mesh), drawn on the deformed positions of its vertices when
-                    // they are part of the display (always true for vertex dofs)
                     let vkey = mix(0x3, display as *const Display as usize as u64);
                     if self.vmap_key != vkey || self.vmap.len() != view.points.len() {
                         let mut m = vec![u32::MAX; view.points.len()];
@@ -483,10 +858,13 @@ impl Viewport {
                         self.vmap_key = vkey;
                     }
                     let limit = edge_limit(is3d);
-                    let screen = self.scene.screen();
                     let stroke = Stroke::new(0.6, Color32::from_black_alpha(110));
+                    let zmask = if is3d { Some(DepthMask::build(screen, depth, active_tris, self.scene.order(), rect)) } else { None };
+                    let dspan = zmask.as_ref().map_or(1.0, |m| m.depth_span());
+                    let scene_pos = self.scene.pos();
                     let mut drawn = 0usize;
                     for tri in &view.tris {
+                        let mut idx = [0usize; 3];
                         let mut s = [Pos2::ZERO; 3];
                         let mut ok = true;
                         for c in 0..3 {
@@ -495,42 +873,111 @@ impl Viewport {
                                     ok = false;
                                     break;
                                 }
-                                i => s[c] = screen[i as usize],
+                                i => {
+                                    idx[c] = i as usize;
+                                    s[c] = screen[idx[c]];
+                                }
                             }
                         }
                         if !ok || s.iter().all(|p| !rect.contains(*p)) {
+                            continue;
+                        }
+                        if clip.is_some() && !idx.iter().all(|&i| point_kept_by_clip(scene_pos[i], clip)) {
                             continue;
                         }
                         drawn += 1;
                         if drawn > limit {
                             break;
                         }
-                        for (a, b) in [(0, 1), (1, 2), (2, 0)] {
-                            painter.line_segment([s[a], s[b]], stroke);
+                        if let Some(zm) = &zmask {
+                            let (da, db, dc) = (depth[idx[0]], depth[idx[1]], depth[idx[2]]);
+                            let tri_dz = (da - db).abs().max((db - dc).abs()).max((dc - da).abs());
+                            let ext = (s[0].x.max(s[1].x).max(s[2].x) - s[0].x.min(s[1].x).min(s[2].x)).max(s[0].y.max(s[1].y).max(s[2].y) - s[0].y.min(s[1].y).min(s[2].y)).max(2.0);
+                            let bias = 2.5 * (tri_dz / ext) + 2e-4 * dspan;
+                            for (a, b) in [(0, 1), (1, 2), (2, 0)] {
+                                if zm.is_edge_visible(s[a], depth[idx[a]], s[b], depth[idx[b]], bias) {
+                                    painter.line_segment([s[a], s[b]], stroke);
+                                }
+                            }
+                        } else {
+                            for (a, b) in [(0, 1), (1, 2), (2, 0)] {
+                                painter.line_segment([s[a], s[b]], stroke);
+                            }
                         }
                     }
                 }
                 draw_colorbar(&painter, rect, range, cmap, unit, title, ink);
                 if let Some(h) = hover {
-                    // value under the cursor
-                    if let Some((t, l, _)) = self.scene.pick(&display.tris, h) {
-                        let tri = display.tris[t];
-                        let v = l[0] * values[tri[0] as usize] + l[1] * values[tri[1] as usize] + l[2] * values[tri[2] as usize];
-                        out.probe = Some(format!("{title} = {v:.5e} {unit}"));
+                    if let Some((t_idx, l, _)) = self.scene.pick(active_tris, h) {
+                        let tri = active_tris[t_idx];
+                        let val_slice: &[f32] = if clip.is_some() { &self.clip_vert_vals } else { values };
+                        let v = l[0] * val_slice[tri[0] as usize] + l[1] * val_slice[tri[1] as usize] + l[2] * val_slice[tri[2] as usize];
+                        let scene_pos = self.scene.pos();
+                        let wp = [
+                            l[0] * scene_pos[tri[0] as usize][0] + l[1] * scene_pos[tri[1] as usize][0] + l[2] * scene_pos[tri[2] as usize][0],
+                            l[0] * scene_pos[tri[0] as usize][1] + l[1] * scene_pos[tri[1] as usize][1] + l[2] * scene_pos[tri[2] as usize][1],
+                            l[0] * scene_pos[tri[0] as usize][2] + l[1] * scene_pos[tri[1] as usize][2] + l[2] * scene_pos[tri[2] as usize][2],
+                        ];
+                        let orig = if clip.is_some() { self.clip_orig_tri.get(t_idx).copied().flatten() } else { Some(t_idx) };
+                        let region_suffix = if let Some(ot) = orig {
+                            if let Some(&lab) = display.tri_label.get(ot) {
+                                if is3d {
+                                    self.hover_boundary = Some(lab);
+                                    self.boundary_names.get(&lab).filter(|s| !s.is_empty()).map(|s| format!(" · {s}"))
+                                } else {
+                                    self.hover_domain = Some(lab);
+                                    self.domain_names.get(&lab).filter(|s| !s.is_empty()).map(|s| format!(" · {s}"))
+                                }
+                            } else {
+                                None
+                            }
+                        } else if let Some(dom) = self.clip_slice_domain.get(t_idx).copied().flatten() {
+                            self.hover_domain = Some(dom);
+                            self.domain_names.get(&dom).filter(|s| !s.is_empty()).map(|s| format!(" · {s}"))
+                        } else {
+                            None
+                        };
+                        let val_str = format_probe_val(v, unit);
+                        let coords = if is3d {
+                            format!("({}, {}, {})", format_coord(wp[0]), format_coord(wp[1]), format_coord(wp[2]))
+                        } else {
+                            format!("({}, {})", format_coord(wp[0]), format_coord(wp[1]))
+                        };
+                        let suffix = region_suffix.unwrap_or_default();
+                        out.probe = Some(format!("{title} = {val_str}  {coords}{suffix}"));
                     }
                 }
-                if log {
-                    eprintln!("VIEWPORT field: {} tris, passes (ms) data {:?} rotation {:?} camera {:?}, total {:.2} ms", display.tris.len(), times.data.map(|x| (x * 10.0).round() / 10.0), times.rotation.map(|x| (x * 10.0).round() / 10.0), times.camera.map(|x| (x * 10.0).round() / 10.0), t_frame.elapsed().as_secs_f64() * 1e3);
+                if is_click {
+                    self.clicked_domain = self.hover_domain;
                 }
             }
         }
         if is3d {
             draw_triad(&painter, rect, &self.cam, ink);
+        } else {
+            draw_axes_2d(&painter, rect, ink);
         }
+        draw_scale_bar(&painter, rect, &self.cam, ink);
+
+        // Top canvas banners (picking, preview stale, deformation exaggeration)
+        let mut banner_y = 12.0;
+        if picking {
+            draw_banner(&painter, rect, banner_y, "Click a boundary in the model · Esc to cancel", accent_col, ink);
+            banner_y += 28.0;
+        }
+        if self.preview_stale {
+            draw_banner(&painter, rect, banner_y, "Preview (not meshed) · Build mesh", rgb(tokens::ACTIVITY.get(ink.mode)), ink);
+            banner_y += 28.0;
+        }
+        if let Some(scale) = deform_badge_scale {
+            let _ = banner_y;
+            draw_banner(&painter, rect, banner_y, &format!("Deformation ×{} (exaggerated)", format_scale(scale)), accent_col, ink);
+        }
+
         if let Some(text) = &out.probe {
             if let Some(h) = hover {
                 let galley = painter.layout_no_wrap(text.clone(), FontId::monospace(12.0), ink.text);
-                let r = Rect::from_min_size(h + Vec2::new(14.0, 14.0), galley.size() + Vec2::new(10.0, 6.0));
+                let r = clamp_tooltip_rect(h, galley.size() + Vec2::new(10.0, 6.0), rect);
                 painter.rect_filled(r, 4.0, with_alpha(ink.chip, 235));
                 painter.rect_stroke(r, 4.0, Stroke::new(1.0, with_alpha(ink.text, 90)), egui::StrokeKind::Inside);
                 painter.galley(r.min + Vec2::new(5.0, 3.0), galley, ink.text);
@@ -538,6 +985,278 @@ impl Viewport {
         }
         painter.text(rect.left_bottom() + Vec2::new(8.0, -6.0), Align2::LEFT_BOTTOM, if is3d { "drag: rotate   right/middle drag: pan   wheel: zoom   double-click: reset" } else { "drag: pan   wheel: zoom   double-click: reset" }, FontId::proportional(11.0), ink.muted);
         out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rebuild_clip_mesh(
+        &mut self,
+        pts: &[[f32; 3]],
+        tris: &[[u32; 3]],
+        tri_colors: &[Color32],
+        ax: usize,
+        cut: f32,
+        invert: bool,
+        span: f32,
+        slice_mesh: Option<Arc<SimplexMesh>>,
+        slice_paint: Option<(&Paint, Option<usize>, &Ink)>,
+    ) {
+        let mut out_pts = pts.to_vec();
+        let mut out_tris = Vec::with_capacity(tris.len());
+        let mut out_colors = Vec::with_capacity(tris.len());
+        let mut out_orig = Vec::with_capacity(tris.len());
+        let mut out_dom = Vec::with_capacity(tris.len());
+        let eps = 1e-6 * span;
+        let sd = |p: &[f32; 3]| if invert { cut - p[ax] } else { p[ax] - cut };
+        let lerp_p = |a: [f32; 3], b: [f32; 3], t: f32| [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1]), a[2] + t * (b[2] - a[2])];
+
+        for (t_idx, &tri) in tris.iter().enumerate() {
+            let ds = [sd(&pts[tri[0] as usize]), sd(&pts[tri[1] as usize]), sd(&pts[tri[2] as usize])];
+            let inside = [ds[0] <= eps, ds[1] <= eps, ds[2] <= eps];
+            let n_in = inside.iter().filter(|&&b| b).count();
+            let col = tri_colors[t_idx];
+            match n_in {
+                0 => {}
+                3 => {
+                    out_tris.push(tri);
+                    out_colors.push(col);
+                    out_orig.push(Some(t_idx));
+                    out_dom.push(None);
+                }
+                1 => {
+                    let i0 = inside.iter().position(|&b| b).unwrap();
+                    let i1 = (i0 + 1) % 3;
+                    let i2 = (i0 + 2) % 3;
+                    let (v0, v1, v2) = (tri[i0], tri[i1], tri[i2]);
+                    let t01 = ds[i0] / (ds[i0] - ds[i1]);
+                    let t02 = ds[i0] / (ds[i0] - ds[i2]);
+                    let a = out_pts.len() as u32;
+                    out_pts.push(lerp_p(pts[v0 as usize], pts[v1 as usize], t01));
+                    let b = out_pts.len() as u32;
+                    out_pts.push(lerp_p(pts[v0 as usize], pts[v2 as usize], t02));
+                    out_tris.push([v0, a, b]);
+                    out_colors.push(col);
+                    out_orig.push(Some(t_idx));
+                    out_dom.push(None);
+                }
+                2 => {
+                    let o0 = inside.iter().position(|&b| !b).unwrap();
+                    let i1 = (o0 + 1) % 3;
+                    let i2 = (o0 + 2) % 3;
+                    let (vo, v1, v2) = (tri[o0], tri[i1], tri[i2]);
+                    let t1o = ds[i1] / (ds[i1] - ds[o0]);
+                    let t2o = ds[i2] / (ds[i2] - ds[o0]);
+                    let a = out_pts.len() as u32;
+                    out_pts.push(lerp_p(pts[v1 as usize], pts[vo as usize], t1o));
+                    let b = out_pts.len() as u32;
+                    out_pts.push(lerp_p(pts[v2 as usize], pts[vo as usize], t2o));
+                    out_tris.push([v1, v2, b]);
+                    out_tris.push([v1, b, a]);
+                    out_colors.extend([col, col]);
+                    out_orig.extend([Some(t_idx), Some(t_idx)]);
+                    out_dom.extend([None, None]);
+                }
+                _ => {}
+            }
+        }
+
+        if let (Some(sm), Some((paint, iso, ink))) = (slice_mesh, slice_paint) {
+            if sm.dim == 3 {
+                let np = sm.n_points();
+                let sm_pts: Vec<[f32; 3]> = (0..np).map(|i| [sm.points[3 * i] as f32, sm.points[3 * i + 1] as f32, sm.points[3 * i + 2] as f32]).collect();
+                let sm_ds: Vec<f32> = sm_pts.iter().map(|p| p[ax] - cut).collect();
+                for c in 0..sm.n_cells() {
+                    let vs = [sm.cells[4 * c] as usize, sm.cells[4 * c + 1] as usize, sm.cells[4 * c + 2] as usize, sm.cells[4 * c + 3] as usize];
+                    let mut neg = [0usize; 4];
+                    let mut pos = [0usize; 4];
+                    let (mut nn, mut np_cnt) = (0, 0);
+                    for &v in &vs {
+                        if sm_ds[v] < 0.0 {
+                            neg[nn] = v;
+                            nn += 1;
+                        } else {
+                            pos[np_cnt] = v;
+                            np_cnt += 1;
+                        }
+                    }
+                    if nn == 0 || np_cnt == 0 {
+                        continue;
+                    }
+                    let lab = sm.cell_labels[c];
+                    let base = regions::fill(paint.style(lab), ink.mode);
+                    let col = if iso.is_some() && paint.slot(lab) != iso { dim(base, ink.bg) } else { base };
+                    let mut edge_pt = |u: usize, v: usize| -> u32 {
+                        let t = sm_ds[u] / (sm_ds[u] - sm_ds[v]);
+                        let idx = out_pts.len() as u32;
+                        out_pts.push(lerp_p(sm_pts[u], sm_pts[v], t));
+                        idx
+                    };
+                    if nn == 1 || np_cnt == 1 {
+                        let (a, b0, b1, b2) = if nn == 1 { (neg[0], pos[0], pos[1], pos[2]) } else { (pos[0], neg[0], neg[1], neg[2]) };
+                        let (p0, p1, p2) = (edge_pt(a, b0), edge_pt(a, b1), edge_pt(a, b2));
+                        out_tris.push([p0, p1, p2]);
+                        out_colors.push(col);
+                        out_orig.push(None);
+                        out_dom.push(Some(lab));
+                    } else {
+                        let (p0, p1, p2, p3) = (edge_pt(neg[0], pos[0]), edge_pt(neg[1], pos[0]), edge_pt(neg[1], pos[1]), edge_pt(neg[0], pos[1]));
+                        out_tris.push([p0, p1, p2]);
+                        out_tris.push([p0, p2, p3]);
+                        out_colors.extend([col, col]);
+                        out_orig.extend([None, None]);
+                        out_dom.extend([Some(lab), Some(lab)]);
+                    }
+                }
+            }
+        }
+
+        self.clip_pts = out_pts;
+        self.clip_tris = out_tris;
+        self.clip_tri_colors = out_colors;
+        self.clip_orig_tri = out_orig;
+        self.clip_slice_domain = out_dom;
+        self.clip_vert_colors.clear();
+        self.clip_vert_vals.clear();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rebuild_clip_field(
+        &mut self,
+        pts: &[[f32; 3]],
+        tris: &[[u32; 3]],
+        values: &[f32],
+        vert_colors: &[Color32],
+        ax: usize,
+        cut: f32,
+        invert: bool,
+        span_clip: f32,
+        lo: f32,
+        span: f32,
+        cmap: Colormap,
+    ) {
+        let mut out_pts = pts.to_vec();
+        let mut out_vals = values.to_vec();
+        let mut out_colors = vert_colors.to_vec();
+        let mut out_tris = Vec::with_capacity(tris.len());
+        let mut out_orig = Vec::with_capacity(tris.len());
+        let mut out_dom = Vec::with_capacity(tris.len());
+        let eps = 1e-6 * span_clip;
+        let sd = |p: &[f32; 3]| if invert { cut - p[ax] } else { p[ax] - cut };
+        let lerp_p = |a: [f32; 3], b: [f32; 3], t: f32| [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1]), a[2] + t * (b[2] - a[2])];
+
+        for (t_idx, &tri) in tris.iter().enumerate() {
+            let ds = [sd(&pts[tri[0] as usize]), sd(&pts[tri[1] as usize]), sd(&pts[tri[2] as usize])];
+            let inside = [ds[0] <= eps, ds[1] <= eps, ds[2] <= eps];
+            let n_in = inside.iter().filter(|&&b| b).count();
+            match n_in {
+                0 => {}
+                3 => {
+                    out_tris.push(tri);
+                    out_orig.push(Some(t_idx));
+                    out_dom.push(None);
+                }
+                1 => {
+                    let i0 = inside.iter().position(|&b| b).unwrap();
+                    let i1 = (i0 + 1) % 3;
+                    let i2 = (i0 + 2) % 3;
+                    let (v0, v1, v2) = (tri[i0] as usize, tri[i1] as usize, tri[i2] as usize);
+                    let t01 = ds[i0] / (ds[i0] - ds[i1]);
+                    let t02 = ds[i0] / (ds[i0] - ds[i2]);
+                    let a = out_pts.len() as u32;
+                    out_pts.push(lerp_p(pts[v0], pts[v1], t01));
+                    let va = values[v0] + t01 * (values[v1] - values[v0]);
+                    out_vals.push(va);
+                    out_colors.push(cmap.sample((va - lo) / span));
+                    let b = out_pts.len() as u32;
+                    out_pts.push(lerp_p(pts[v0], pts[v2], t02));
+                    let vb = values[v0] + t02 * (values[v2] - values[v0]);
+                    out_vals.push(vb);
+                    out_colors.push(cmap.sample((vb - lo) / span));
+                    out_tris.push([tri[i0], a, b]);
+                    out_orig.push(Some(t_idx));
+                    out_dom.push(None);
+                }
+                2 => {
+                    let o0 = inside.iter().position(|&b| !b).unwrap();
+                    let i1 = (o0 + 1) % 3;
+                    let i2 = (o0 + 2) % 3;
+                    let (vo, v1, v2) = (tri[o0] as usize, tri[i1] as usize, tri[i2] as usize);
+                    let t1o = ds[i1] / (ds[i1] - ds[o0]);
+                    let t2o = ds[i2] / (ds[i2] - ds[o0]);
+                    let a = out_pts.len() as u32;
+                    out_pts.push(lerp_p(pts[v1], pts[vo], t1o));
+                    let va = values[v1] + t1o * (values[vo] - values[v1]);
+                    out_vals.push(va);
+                    out_colors.push(cmap.sample((va - lo) / span));
+                    let b = out_pts.len() as u32;
+                    out_pts.push(lerp_p(pts[v2], pts[vo], t2o));
+                    let vb = values[v2] + t2o * (values[vo] - values[v2]);
+                    out_vals.push(vb);
+                    out_colors.push(cmap.sample((vb - lo) / span));
+                    out_tris.push([tri[i1], tri[i2], b]);
+                    out_tris.push([tri[i1], b, a]);
+                    out_orig.extend([Some(t_idx), Some(t_idx)]);
+                    out_dom.extend([None, None]);
+                }
+                _ => {}
+            }
+        }
+
+        if let (Some(sm), Some(sv)) = (&self.slice_mesh, &self.slice_values) {
+            let np = sm.n_points();
+            if sm.dim == 3 && sv.len() >= np {
+                let sm_pts: Vec<[f32; 3]> = (0..np).map(|i| [sm.points[3 * i] as f32, sm.points[3 * i + 1] as f32, sm.points[3 * i + 2] as f32]).collect();
+                let sm_ds: Vec<f32> = sm_pts.iter().map(|p| p[ax] - cut).collect();
+                for c in 0..sm.n_cells() {
+                    let vs = [sm.cells[4 * c] as usize, sm.cells[4 * c + 1] as usize, sm.cells[4 * c + 2] as usize, sm.cells[4 * c + 3] as usize];
+                    let mut neg = [0usize; 4];
+                    let mut pos = [0usize; 4];
+                    let (mut nn, mut np_cnt) = (0, 0);
+                    for &v in &vs {
+                        if sm_ds[v] < 0.0 {
+                            neg[nn] = v;
+                            nn += 1;
+                        } else {
+                            pos[np_cnt] = v;
+                            np_cnt += 1;
+                        }
+                    }
+                    if nn == 0 || np_cnt == 0 {
+                        continue;
+                    }
+                    let lab = sm.cell_labels[c];
+                    let mut edge_pt = |u: usize, v: usize| -> u32 {
+                        let t = sm_ds[u] / (sm_ds[u] - sm_ds[v]);
+                        let idx = out_pts.len() as u32;
+                        out_pts.push(lerp_p(sm_pts[u], sm_pts[v], t));
+                        let val = sv[u] + t * (sv[v] - sv[u]);
+                        out_vals.push(val);
+                        out_colors.push(cmap.sample((val - lo) / span));
+                        idx
+                    };
+                    if nn == 1 || np_cnt == 1 {
+                        let (a, b0, b1, b2) = if nn == 1 { (neg[0], pos[0], pos[1], pos[2]) } else { (pos[0], neg[0], neg[1], neg[2]) };
+                        let (p0, p1, p2) = (edge_pt(a, b0), edge_pt(a, b1), edge_pt(a, b2));
+                        out_tris.push([p0, p1, p2]);
+                        out_orig.push(None);
+                        out_dom.push(Some(lab));
+                    } else {
+                        let (p0, p1, p2, p3) = (edge_pt(neg[0], pos[0]), edge_pt(neg[1], pos[0]), edge_pt(neg[1], pos[1]), edge_pt(neg[0], pos[1]));
+                        out_tris.push([p0, p1, p2]);
+                        out_tris.push([p0, p2, p3]);
+                        out_orig.extend([None, None]);
+                        out_dom.extend([Some(lab), Some(lab)]);
+                    }
+                }
+            }
+        }
+
+        self.clip_pts = out_pts;
+        self.clip_tris = out_tris;
+        self.clip_vert_vals = out_vals;
+        self.clip_vert_colors = out_colors;
+        self.clip_orig_tri = out_orig;
+        self.clip_slice_domain = out_dom;
+        self.clip_tri_colors.clear();
     }
 
     /// One row of the legend in `r`: swatch (hatch included), material, the region numbers; a click isolates the row (or brings everything back).
@@ -761,23 +1480,204 @@ fn nearest_to_mean(acc: HashMap<i32, Vec<[f32; 3]>>) -> Vec<(i32, [f32; 3])> {
     out
 }
 
+fn point_kept_by_clip(p: [f32; 3], clip: Option<(usize, f32, bool, f32)>) -> bool {
+    let Some((ax, cut, invert, span)) = clip else {
+        return true;
+    };
+    let d = if invert { cut - p[ax] } else { p[ax] - cut };
+    d <= 1e-6 * span
+}
+
+fn blend_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let m = |u: u8, v: u8| (f32::from(u) * (1.0 - t) + f32::from(v) * t).round() as u8;
+    rgb([m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b())])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mesh_tri_color(
+    lab: i32,
+    is3d: bool,
+    bc_colors: &HashMap<i32, Color32>,
+    selected: &[i32],
+    ext_hl_bnd: &[i32],
+    ext_hl_dom: &[i32],
+    iso: Option<usize>,
+    paint: &Paint,
+    ink: &Ink,
+    accent: Color32,
+) -> Color32 {
+    if is3d {
+        let base = match bc_colors.get(&lab) {
+            Some(c) => *c,
+            None => {
+                let c = regions::fill(paint.style(lab), ink.mode);
+                if iso.is_some() && paint.slot(lab) != iso { dim(c, ink.bg) } else { c }
+            }
+        };
+        if selected.contains(&lab) {
+            blend_color(base, accent, 0.55)
+        } else if ext_hl_bnd.contains(&lab) {
+            blend_color(base, ink.text, 0.25)
+        } else {
+            base
+        }
+    } else {
+        let c = regions::fill(paint.style(lab), ink.mode);
+        let c = if iso.is_some() && paint.slot(lab) != iso { dim(c, ink.bg) } else { c };
+        if ext_hl_dom.contains(&lab) {
+            blend_color(c, ink.text, 0.18)
+        } else {
+            c
+        }
+    }
+}
+
+fn draw_boundary_outline_3d(
+    painter: &egui::Painter,
+    view: &ViewMesh,
+    screen: &[Pos2],
+    depth: &[f32],
+    zmask: Option<&DepthMask>,
+    labels: &[(i32, Stroke)],
+) {
+    let dspan = zmask.map_or(1.0, |m| m.depth_span());
+    for &(lab, stroke) in labels {
+        let mut counts: HashMap<(u32, u32), u8> = HashMap::new();
+        for (tri, &tl) in view.tris.iter().zip(&view.tri_label) {
+            if tl != lab {
+                continue;
+            }
+            for (a, b) in [(0, 1), (1, 2), (2, 0)] {
+                let (u, v) = (tri[a].min(tri[b]), tri[a].max(tri[b]));
+                let e = counts.entry((u, v)).or_insert(0);
+                *e = e.saturating_add(1);
+            }
+        }
+        for ((u, v), cnt) in counts {
+            if cnt == 1 {
+                let (ua, va) = (u as usize, v as usize);
+                if let Some(zm) = zmask {
+                    if !zm.is_edge_visible(screen[ua], depth[ua], screen[va], depth[va], 0.015 * dspan) {
+                        continue;
+                    }
+                }
+                painter.line_segment([screen[ua], screen[va]], stroke);
+            }
+        }
+    }
+}
+
+fn undeformed_edges_3d(view: &ViewMesh) -> Vec<[u32; 2]> {
+    let mut edge_labs: HashMap<(u32, u32), (i32, u8)> = HashMap::new();
+    for (tri, &lab) in view.tris.iter().zip(&view.tri_label) {
+        for (a, b) in [(0, 1), (1, 2), (2, 0)] {
+            let (u, v) = (tri[a].min(tri[b]), tri[a].max(tri[b]));
+            edge_labs
+                .entry((u, v))
+                .and_modify(|(prev_lab, diff)| {
+                    if *prev_lab != lab {
+                        *diff = 2;
+                    } else if *diff == 0 {
+                        *diff = 1;
+                    }
+                })
+                .or_insert((lab, 0));
+        }
+    }
+    let mut out: Vec<[u32; 2]> = edge_labs.into_iter().filter(|(_, (_, kind))| *kind == 0 || *kind == 2).map(|((u, v), _)| [u, v]).collect();
+    if out.is_empty() && view.tris.len() <= 2000 {
+        for tri in &view.tris {
+            for (a, b) in [(0, 1), (1, 2), (2, 0)] {
+                out.push([tri[a].min(tri[b]), tri[a].max(tri[b])]);
+            }
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+fn pick_boundary_2d(screen: &[Pos2], view: &ViewMesh, p: Pos2) -> Option<i32> {
+    let mut best: Option<(f32, i32)> = None;
+    for (seg, &lab) in view.segs.iter().zip(&view.seg_label) {
+        let d = dist_to_segment(p, screen[seg[0] as usize], screen[seg[1] as usize]);
+        if d < 12.0 && best.is_none_or(|(bd, _)| d < bd) {
+            best = Some((d, lab));
+        }
+    }
+    best.map(|b| b.1)
+}
+
 /// Boundary number under the screen position `p`: the nearest segment within 12 pixels (2D) or the front-most surface
 /// triangle (3D), using the screen positions of the last drawn frame.
+#[allow(dead_code)]
 fn pick_boundary(scene: &Scene, view: &ViewMesh, p: Pos2) -> Option<i32> {
     let screen = scene.screen();
     if view.dim == 2 {
-        let mut best: Option<(f32, i32)> = None;
-        for (seg, &lab) in view.segs.iter().zip(&view.seg_label) {
-            let d = dist_to_segment(p, screen[seg[0] as usize], screen[seg[1] as usize]);
-            if d < 12.0 && best.is_none_or(|(bd, _)| d < bd) {
-                best = Some((d, lab));
-            }
-        }
-        best.map(|b| b.1)
+        pick_boundary_2d(screen, view, p)
     } else {
         scene.pick(&view.tris, p).map(|(t, _, _)| view.tri_label[t])
     }
 }
+
+fn format_probe_val(v: f32, unit: &str) -> String {
+    if unit.is_empty() {
+        format_value(v)
+    } else {
+        crate::fmt::si(v as f64, unit).trim().to_string()
+    }
+}
+
+fn format_coord(v: f32) -> String {
+    if v.abs() < 1e-12 {
+        "0".into()
+    } else if v.abs() >= 1e-3 && v.abs() < 1e4 {
+        format!("{v:.3}")
+    } else {
+        format!("{v:.3e}")
+    }
+}
+
+fn format_scale(s: f32) -> String {
+    if (s - s.round()).abs() < 1e-3 && s.abs() < 1e5 {
+        format!("{s:.0}")
+    } else if s.abs() >= 1000.0 || s.abs() < 0.01 {
+        format!("{s:.2e}")
+    } else {
+        let t = format!("{s:.2}");
+        t.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+fn clamp_tooltip_rect(h: Pos2, size: Vec2, rect: Rect) -> Rect {
+    let mut pos = h + Vec2::new(14.0, 14.0);
+    if pos.x + size.x > rect.right() - 4.0 {
+        pos.x = h.x - 14.0 - size.x;
+    }
+    if pos.y + size.y > rect.bottom() - 4.0 {
+        pos.y = h.y - 14.0 - size.y;
+    }
+    let min_x = rect.left() + 4.0;
+    let max_x = (rect.right() - size.x - 4.0).max(min_x);
+    let min_y = rect.top() + 4.0;
+    let max_y = (rect.bottom() - size.y - 4.0).max(min_y);
+    pos.x = pos.x.clamp(min_x, max_x);
+    pos.y = pos.y.clamp(min_y, max_y);
+    Rect::from_min_size(pos, size)
+}
+
+fn draw_banner(painter: &egui::Painter, rect: Rect, y_offset: f32, text: &str, border: Color32, ink: &Ink) {
+    let galley = painter.layout_no_wrap(text.to_string(), FontId::proportional(12.5), ink.text);
+    let sz = galley.size() + Vec2::new(18.0, 8.0);
+    let x = (rect.center().x - sz.x * 0.5).clamp(rect.left() + 8.0, (rect.right() - sz.x - 8.0).max(rect.left() + 8.0));
+    let y = (rect.top() + y_offset).min((rect.bottom() - sz.y - 8.0).max(rect.top() + 4.0));
+    let r = Rect::from_min_size(Pos2::new(x, y), sz);
+    painter.rect_filled(r, 12.0, with_alpha(ink.chip, 240));
+    painter.rect_stroke(r, 12.0, Stroke::new(1.2, border), egui::StrokeKind::Inside);
+    painter.galley(r.min + Vec2::new(9.0, 4.0), galley, ink.text);
+}
+
 fn draw_colorbar(painter: &egui::Painter, rect: Rect, range: (f32, f32), cmap: Colormap, unit: &str, title: &str, ink: &Ink) {
     let w = 16.0;
     let bar = Rect::from_min_max(Pos2::new(rect.right() - 90.0, rect.top() + 40.0), Pos2::new(rect.right() - 90.0 + w, rect.bottom() - 60.0));
@@ -808,7 +1708,8 @@ fn draw_colorbar(painter: &egui::Painter, rect: Rect, range: (f32, f32), cmap: C
         let _ = i;
         painter.text(Pos2::new(bar.right() + 6.0, y), Align2::LEFT_CENTER, format_value(v), font.clone(), txt);
     }
-    painter.text(Pos2::new(bar.left(), bar.top() - 18.0), Align2::LEFT_BOTTOM, format!("{title} [{unit}]"), FontId::proportional(12.0), ink.text);
+    let header = if unit.is_empty() { title.to_string() } else { format!("{title} [{unit}]") };
+    painter.text(Pos2::new(bar.left(), bar.top() - 18.0), Align2::LEFT_BOTTOM, header, FontId::proportional(12.0), ink.text);
 }
 
 pub fn format_value(v: f32) -> String {
@@ -818,6 +1719,33 @@ pub fn format_value(v: f32) -> String {
         format!("{v:.3e}")
     } else {
         format!("{v:.4}")
+    }
+}
+
+fn draw_arrow(painter: &egui::Painter, from: Pos2, to: Pos2, stroke: Stroke, head_len: f32) {
+    painter.line_segment([from, to], stroke);
+    let d = to - from;
+    let len = d.length();
+    if len <= 4.0 {
+        return;
+    }
+    let dir = d / len;
+    let perp = Vec2::new(-dir.y, dir.x);
+    let hl = head_len.min(len * 0.45);
+    let base = to - dir * hl;
+    let wing = perp * (hl * 0.45);
+    painter.line_segment([to, base + wing], stroke);
+    painter.line_segment([to, base - wing], stroke);
+}
+
+fn draw_axes_2d(painter: &egui::Painter, rect: Rect, ink: &Ink) {
+    let o = rect.left_bottom() + Vec2::new(22.0, -34.0);
+    for (dir, idx, name) in [(Vec2::new(28.0, 0.0), 0, "x"), (Vec2::new(0.0, -28.0), 2, "z")] {
+        let base_col = crate::theme::axis_colour(idx);
+        let col = if ink.mode == crate::tokens::Mode::Light { shade(base_col, 0.4) } else { base_col };
+        let tip = o + dir;
+        draw_arrow(painter, o, tip, Stroke::new(1.8, col), 6.0);
+        painter.text(tip + dir.normalized() * 8.0, Align2::CENTER_CENTER, name, FontId::proportional(12.0), col);
     }
 }
 
@@ -833,9 +1761,45 @@ fn draw_triad(painter: &egui::Painter, rect: Rect, cam: &Camera, ink: &Ink) {
         let col = if ink.mode == crate::tokens::Mode::Light { shade(col, 0.4) } else { col };
         let (p, _) = c2.project(axis, Pos2::ZERO);
         let tip = o + p.to_vec2();
-        painter.line_segment([o, tip], Stroke::new(2.0, col));
-        painter.text(tip + (p.to_vec2().normalized() * 8.0), Align2::CENTER_CENTER, name, FontId::proportional(12.0), col);
+        draw_arrow(painter, o, tip, Stroke::new(2.0, col), 6.0);
+        if p.to_vec2().length() > 1e-3 {
+            painter.text(tip + (p.to_vec2().normalized() * 8.0), Align2::CENTER_CENTER, name, FontId::proportional(12.0), col);
+        }
     }
+}
+
+fn draw_scale_bar(painter: &egui::Painter, rect: Rect, cam: &Camera, ink: &Ink) {
+    let px_per_m = cam.base_scale * cam.zoom;
+    if !(px_per_m.is_finite() && px_per_m > 0.0) || rect.width() < 220.0 {
+        return;
+    }
+    let target_world = 90.0 / px_per_m;
+    let exp = target_world.log10().floor();
+    let base = 10f32.powf(exp);
+    let mut best_len = base;
+    let mut best_err = f32::INFINITY;
+    for mult in [1.0f32, 2.0, 5.0, 10.0] {
+        let px = mult * base * px_per_m;
+        if (36.0..=150.0).contains(&px) {
+            let err = (px - 90.0).abs();
+            if err < best_err {
+                best_err = err;
+                best_len = mult * base;
+            }
+        }
+    }
+    let bar_px = (best_len * px_per_m).clamp(36.0, 150.0);
+    let label = crate::fmt::si(best_len as f64, "m").trim().to_string();
+    let x0 = rect.left() + 96.0;
+    let y = rect.bottom() - 28.0;
+    if x0 + bar_px > rect.right() - 20.0 {
+        return;
+    }
+    let stroke = Stroke::new(1.5, ink.text);
+    painter.line_segment([Pos2::new(x0, y), Pos2::new(x0 + bar_px, y)], stroke);
+    painter.line_segment([Pos2::new(x0, y - 4.0), Pos2::new(x0, y + 4.0)], stroke);
+    painter.line_segment([Pos2::new(x0 + bar_px, y - 4.0), Pos2::new(x0 + bar_px, y + 4.0)], stroke);
+    text_halo(painter, Pos2::new(x0 + bar_px * 0.5, y - 10.0), &label, ink.text, ink.bg, 11.0);
 }
 
 #[cfg(test)]
@@ -998,5 +1962,54 @@ mod region_tests {
                 assert_eq!(regions::fill(regions::style_of(n, true), mode).a(), 255);
             }
         }
+    }
+
+    #[test]
+    fn probe_and_tooltip_formatting_and_clamping() {
+        assert_eq!(format_probe_val(1.5, ""), "1.5000");
+        assert_eq!(format_probe_val(2.5e6, "Pa"), "2.5 MPa");
+        assert_eq!(format_coord(0.5224), "0.522");
+        assert_eq!(format_coord(-0.3771), "-0.377");
+        assert_eq!(format_scale(10.0), "10");
+        assert_eq!(format_scale(2.5), "2.5");
+        let bounds = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(400.0, 300.0));
+        let r = clamp_tooltip_rect(Pos2::new(395.0, 295.0), Vec2::new(120.0, 24.0), bounds);
+        assert!(r.right() <= bounds.right() && r.bottom() <= bounds.bottom());
+        assert!(r.left() >= bounds.left() && r.top() >= bounds.top());
+    }
+
+    #[test]
+    fn clip_and_interior_slice_generates_cut_cavity_tris() {
+        let b = femcore::meshing::geomdrive::block(1.0, 1.0, 1.0, 0.5, 2).unwrap();
+        let view = ViewMesh::from_simplex(&b.mesh);
+        let mut vp = Viewport { clip_axis: Some(0), clip_offset: 0.5, ..Default::default() };
+        let paint = regions::assign(&view.boundary_labels, |l| l.to_string(), false);
+        let ink = crate::theme::ink_of(Mode::Dark);
+        let colors: Vec<Color32> = view.tri_label.iter().map(|&l| regions::fill(paint.style(l), ink.mode)).collect();
+        vp.rebuild_clip_mesh(&view.points, &view.tris, &colors, 0, 0.5, false, 1.0, Some(Arc::new(b.mesh.clone())), Some((&paint, None, &ink)));
+        assert!(!vp.clip_tris.is_empty());
+        assert!(vp.clip_tris.iter().flatten().all(|&vi| vp.clip_pts[vi as usize][0] <= 0.5 + 1e-4));
+        assert!(vp.clip_orig_tri.iter().any(|o| o.is_none()), "interior slice triangles emitted");
+        assert!(vp.clip_slice_domain.iter().any(|d| d.is_some()), "interior slice domain recorded");
+    }
+
+    #[test]
+    fn scene_pick_all_orders_front_to_back_for_cycling() {
+        let b = femcore::meshing::geomdrive::block(1.0, 1.0, 1.0, 0.5, 2).unwrap();
+        let v3 = ViewMesh::from_simplex(&b.mesh);
+        let mut cam = Camera::default();
+        cam.fit(v3.bbox, Vec2::new(800.0, 600.0), true, 0.0);
+        cam.pitch = std::f32::consts::FRAC_PI_2;
+        cam.yaw = 0.0;
+        let c = Pos2::new(400.0, 300.0);
+        let mut sc = Scene::default();
+        let ink = crate::theme::ink_of(Mode::Dark);
+        sc.update(1, || SceneData { pos: v3.points.clone(), colors: Colors::PerTri(vec![ink.text; v3.tris.len()]) }, &v3.tris, &cam, c);
+        let mid = cam.project([0.5, 0.5, 1.0], c).0;
+        let hits = sc.pick_all(&v3.tris, mid);
+        assert!(hits.len() >= 2, "expected front and back hits, got {}", hits.len());
+        assert!(hits.windows(2).all(|w| w[0].2 <= w[1].2));
+        assert_eq!(v3.tri_label[hits[0].0], b.zmax[0]);
+        assert_eq!(v3.tri_label[hits.last().unwrap().0], b.zmin[0]);
     }
 }

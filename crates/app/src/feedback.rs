@@ -163,33 +163,34 @@ impl App {
         let problem = self.feedback.problem.clone();
         let geom_err = self.geom_ui.error().map(str::to_string);
         let size = self.feedback.size.clone();
-        ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 40.0), egui::Layout::top_down(egui::Align::Min), |ui| {
-            ui.set_min_height(40.0);
+        ui.vertical(|ui| {
+            ui.set_width(ui.available_width());
+            let wrapped = |ui: &mut Ui, text: RichText| ui.add(egui::Label::new(text).wrap());
             if let Some(p) = problem {
-                kit::status(ui, State::Failed, format!("Problem: {p}"));
+                status_failed(ui, format!("Problem: {p}"));
                 return;
             }
             if let Some(e) = geom_err {
-                kit::status(ui, State::Failed, format!("Geometry: {e}"));
+                status_failed(ui, format!("Geometry: {e}"));
                 return;
             }
             let muted = |ui: &Ui, t: String| kit::muted(ui, t).size(12.5);
             match size {
                 SizeView::None | SizeView::Pending => {
-                    ui.label(muted(ui, "Counting cells…".into()));
+                    wrapped(ui, muted(ui, "Counting cells…".into()));
                 }
                 SizeView::Refused(why) => {
-                    ui.label(muted(ui, format!("No size preview: {why}")));
+                    wrapped(ui, muted(ui, format!("No size preview: {why}")));
                 }
                 SizeView::Slow(s) => {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(muted(ui, format!("The trial mesh took {}: the preview waits for you.", crate::fmt::seconds(s))));
+                        wrapped(ui, muted(ui, format!("The trial mesh took {}: the preview waits for you.", crate::fmt::seconds(s))));
                         ask = ui.small_button("Estimate size").clicked();
                     });
                 }
                 SizeView::Ready(p) => {
-                    ui.label(RichText::new(size_line(&p)).size(12.5));
-                    ui.label(muted(ui, cost_line(&p)));
+                    wrapped(ui, RichText::new(size_line(&p)).size(12.5));
+                    wrapped(ui, muted(ui, cost_line(&p)));
                 }
             }
         });
@@ -198,6 +199,15 @@ impl App {
             self.start_size_preview();
         }
     }
+}
+
+fn status_failed(ui: &mut Ui, label: String) {
+    let color = crate::theme::danger(ui.ctx());
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        kit::glyph(ui, State::Failed);
+        ui.add(egui::Label::new(RichText::new(label).color(color)).wrap());
+    });
 }
 
 /// "About 2,442 cells, 2D".

@@ -140,6 +140,8 @@ fn store_run_record_exemplar_is_stable_and_old_lines_still_read() {
         material_hashes: Some([("silicon".to_string(), "b3:1111".to_string())].into()),
         physics: None,
         study: None,
+        mesh_hash: None,
+        mesh_cells: None,
     };
     check_exemplar("store_run.v1.json", &serde_json::to_value(&r).unwrap(), false);
     // a line written before `version`, `tags`, `star`, `note` and `artifacts` existed still reads (they are `#[serde(default)]`)

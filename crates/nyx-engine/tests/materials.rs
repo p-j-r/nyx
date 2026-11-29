@@ -85,6 +85,11 @@ fn library_list_and_describe_expose_comparative_descriptions() {
     let rows = list.as_array().unwrap();
     let si = rows.iter().find(|r| r["name"] == "silicon").expect("silicon in list");
     assert!(si["description"].as_str().is_some_and(|s| !s.is_empty()), "{si}");
+    let si_desc = e.call("describe_material", &json!({ "name": "silicon" })).unwrap();
+    assert_eq!(si["thermal"], si_desc["thermal"], "{si}");
+    assert_eq!(si["electrical"], si_desc["electrical"], "{si}");
+    assert!(si["thermal"].is_boolean(), "{si}");
+    assert!(si["electrical"].is_boolean(), "{si}");
     let salz = e.call("describe_material", &json!({ "name": "silicon_salzberg" })).unwrap();
     assert!(salz["description"].as_str().is_some_and(|s| s.contains("Salzberg")), "{salz}");
 }

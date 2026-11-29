@@ -173,6 +173,12 @@ fn points_that_share_a_mesh_build_it_once() {
     assert_eq!(t["complete"], json!(true), "{t}");
     assert_eq!(mesher.calls.load(Ordering::SeqCst), 2, "two meshes: the shared one and the narrow wire's");
     assert_eq!(t["points"][0]["numbers"], t["points"][1]["numbers"]);
+    let h0 = t["points"][0]["mesh_hash"].as_str().expect("mesh_hash on point 0");
+    let h1 = t["points"][1]["mesh_hash"].as_str().expect("mesh_hash on point 1");
+    let h2 = t["points"][2]["mesh_hash"].as_str().expect("mesh_hash on point 2");
+    assert!(h0.starts_with("b3:"), "{h0}");
+    assert_eq!(h0, h1, "shared mesh points must report identical mesh_hash");
+    assert_ne!(h0, h2, "different geometry must report distinct mesh_hash");
 }
 
 #[test]

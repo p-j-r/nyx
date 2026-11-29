@@ -15,6 +15,42 @@ fn store_err(e: String) -> Error {
     Error::invalid(e)
 }
 
+fn human_physics_study(active: &str, study: &str) -> String {
+    if active.is_empty() {
+        return "No physics".into();
+    }
+    match (active, study) {
+        ("dfs", "electrostatic") => "Electrostatics".into(),
+        ("dfs", "heat_stationary") => "Heat transfer (stationary)".into(),
+        ("dfs", "heat_transient") => "Heat transfer (transient)".into(),
+        ("dfs", "magnetostatic") => "Magnetostatics".into(),
+        ("dfs", "conduction") => "Electrical conduction".into(),
+        ("dfs", "" | "none") => "Diffusion".into(),
+        ("dfs", other) => format!("Diffusion ({other})"),
+        ("ems", "modes") => "EM waves (modes)".into(),
+        ("ems", "axisymmetric_modes") => "EM waves (axisymmetric modes)".into(),
+        ("ems", "cavity") => "EM waves (cavity)".into(),
+        ("ems", "bloch") => "EM waves (Bloch modes)".into(),
+        ("ems", "driven") => "EM waves (driven)".into(),
+        ("ems", "eme") => "EM waves (EME)".into(),
+        ("ems", "nonlinear_driven") => "EM waves (nonlinear driven)".into(),
+        ("ems", "nonlinear_modes") => "EM waves (nonlinear modes)".into(),
+        ("ems", "dgtd") => "EM waves (DGTD)".into(),
+        ("ems", "fdtd") => "EM waves (FDTD)".into(),
+        ("ems", "" | "none") => "EM waves".into(),
+        ("ems", other) => format!("EM waves ({other})"),
+        ("sms", "static") => "Solid mechanics (static)".into(),
+        ("sms", "eigenfrequency") => "Solid mechanics (eigenfrequency)".into(),
+        ("sms", "axisymmetric_eigenfrequency") => "Solid mechanics (axisymmetric)".into(),
+        ("sms", "modes") => "Solid mechanics (waveguide modes)".into(),
+        ("sms", "driven") => "Solid mechanics (driven)".into(),
+        ("sms", "" | "none") => "Solid mechanics".into(),
+        ("sms", other) => format!("Solid mechanics ({other})"),
+        (other, "" | "none") => other.to_string(),
+        (other, st) => format!("{other} ({st})"),
+    }
+}
+
 /// The search card of a project (`nyx_store::CardFn`): what the dashboard shows and search finds, generated, never typed.
 pub fn card_of(v: &serde_json::Value) -> Card {
     let Ok(p) = serde_json::from_value::<Project>(v.clone()) else {
@@ -71,19 +107,14 @@ pub fn card_of(v: &serde_json::Value) -> Card {
     }
     keywords.sort();
     keywords.dedup();
-    let wl = wavelength_m.map(|w| format!(", {:.0} nm", w * 1e9)).unwrap_or_default();
     let dim_text = if swept { "3D (swept)".to_string() } else { format!("{effective_dim}D") };
-    let summary = format!(
-        "{}, {} feature{}, {} region{}, {} {}{}",
-        dim_text,
-        p.geometry.features.len(),
-        if p.geometry.features.len() == 1 { "" } else { "s" },
-        regions.len(),
-        if regions.len() == 1 { "" } else { "s" },
-        if active.is_empty() { "no physics" } else { &active },
-        study,
-        wl
-    );
+    let physics_text = human_physics_study(&active, &study);
+    let region_text = format!("{} region{}", regions.len(), if regions.len() == 1 { "" } else { "s" });
+    let mut parts = vec![dim_text, physics_text, region_text];
+    if let Some(w) = wavelength_m {
+        parts.push(format!("{:.0} nm", w * 1e9));
+    }
+    let summary = parts.join(" · ");
     Card {
         physics: active,
         study,
@@ -100,19 +131,43 @@ pub fn card_of(v: &serde_json::Value) -> Card {
     }
 }
 
-/// The numbers of one result that go in the run table: the first solution's value and eigenvalue, the counts, and every numeric scalar the
-/// physics reported (name made into `snake_case`). Formatted text scalars are never parsed.
+/// The numbers of one result that go in the run table: indexed values and eigenvalues for every solution (`value_1`, `eigenvalue_re_1`,
+/// `neff_re_1`, ...) alongside mode-1 backwards-compatible keys (`eigenvalue_re`, `eigenvalue_im`, `neff_re`, `neff_im`), the counts, and
+/// every numeric scalar the physics reported (name made into `snake_case`). Formatted text scalars are never parsed.
 pub fn metrics_of(res: &SolveResult) -> BTreeMap<String, f64> {
     let mut m = BTreeMap::new();
-    if let Some(s) = res.solutions.first() {
+    let is_ems_modes = res.physics == "ems" && res.study == "modes";
+    for (idx, s) in res.solutions.iter().enumerate() {
+        let j = idx + 1;
         if let Some(v) = s.value {
-            m.insert("value_1".into(), v);
+            if v.is_finite() {
+                m.insert(format!("value_{j}"), v);
+            }
         }
         if let Some([re, im]) = s.eigenvalue {
-            m.insert("eigenvalue_re".into(), re);
-            m.insert("eigenvalue_im".into(), im);
-            if res.physics == "ems" && res.study == "modes" {
-                m.insert("neff_re".into(), re);
+            if re.is_finite() {
+                m.insert(format!("eigenvalue_re_{j}"), re);
+                if idx == 0 {
+                    m.insert("eigenvalue_re".into(), re);
+                }
+                if is_ems_modes {
+                    m.insert(format!("neff_re_{j}"), re);
+                    if idx == 0 {
+                        m.insert("neff_re".into(), re);
+                    }
+                }
+            }
+            if im.is_finite() {
+                m.insert(format!("eigenvalue_im_{j}"), im);
+                if idx == 0 {
+                    m.insert("eigenvalue_im".into(), im);
+                }
+                if is_ems_modes {
+                    m.insert(format!("neff_im_{j}"), im);
+                    if idx == 0 {
+                        m.insert("neff_im".into(), im);
+                    }
+                }
             }
         }
     }
@@ -276,6 +331,8 @@ impl StoreLink {
             material_hashes: (!material_hashes.is_empty()).then_some(material_hashes),
             physics: active_physics.map(str::to_string),
             study: active_physics.and_then(|code| project.spec(code)).map(|s| s.study.kind.clone()),
+            mesh_hash: mesh.map(crate::vvuq_report::canonical_mesh_blake3),
+            mesh_cells: mesh.map(|m| m.n_cells() as u64),
             ..Default::default()
         };
         for p in project.geometry.params.iter().filter_map(|p| match p.value {
@@ -400,7 +457,7 @@ mod tests {
         let plain_val: serde_json::Value = serde_json::from_str(&base.to_json()).unwrap();
         let plain = card_of(&plain_val);
         assert_eq!(plain.dim, 2);
-        assert!(plain.summary.starts_with("2D, "), "{}", plain.summary);
+        assert!(plain.summary.starts_with("2D · "), "{}", plain.summary);
         assert!(!plain.keywords.contains(&"swept".to_string()));
 
         let mut empty_sweep = base.clone();
@@ -408,7 +465,7 @@ mod tests {
         let empty_val: serde_json::Value = serde_json::from_str(&empty_sweep.to_json()).unwrap();
         let empty_card = card_of(&empty_val);
         assert_eq!(empty_card.dim, 2);
-        assert!(empty_card.summary.starts_with("2D, "), "{}", empty_card.summary);
+        assert!(empty_card.summary.starts_with("2D · "), "{}", empty_card.summary);
 
         let mut swept = base;
         swept.mesh.sweep =
@@ -416,7 +473,7 @@ mod tests {
         let swept_val: serde_json::Value = serde_json::from_str(&swept.to_json()).unwrap();
         let card = card_of(&swept_val);
         assert_eq!(card.dim, 3);
-        assert!(card.summary.starts_with("3D (swept), "), "{}", card.summary);
+        assert!(card.summary.starts_with("3D (swept) · "), "{}", card.summary);
         assert!(card.keywords.contains(&"3d".to_string()));
         assert!(card.keywords.contains(&"swept".to_string()));
 
@@ -424,8 +481,81 @@ mod tests {
         let native_val = serde_json::to_value(&native_3d).unwrap_or_else(|_| json!({}));
         let native_card = card_of(&native_val);
         assert_eq!(native_card.dim, 3);
-        assert!(native_card.summary.starts_with("3D, "), "{}", native_card.summary);
+        assert!(native_card.summary.starts_with("3D · "), "{}", native_card.summary);
         assert!(!native_card.summary.contains("swept"));
+    }
+
+    #[test]
+    fn card_of_formats_humanized_physics_and_study_summaries() {
+        let mut p_dfs = Project::new("Cap", 2);
+        p_dfs.geometry.features.push(geom::model::Feature {
+            id: 1,
+            name: "regions".into(),
+            origin: geom::model::Origin::Code,
+            suppressed: false,
+            tags: vec![],
+            op: geom::model::Op::Overlay {
+                regions: vec![
+                    geom::model::RegionDef {
+                        name: "a".into(),
+                        input: 1,
+                        kind: geom::model::RegionKind::Material,
+                        pinned_id: None,
+                    },
+                    geom::model::RegionDef {
+                        name: "b".into(),
+                        input: 2,
+                        kind: geom::model::RegionKind::Material,
+                        pinned_id: None,
+                    },
+                ],
+                naming: geom::model::NameScheme::Region,
+                pins: vec![],
+            },
+        });
+        p_dfs.physics.push(nyx_physics::ProblemSpec {
+            format: 1,
+            physics: "dfs".into(),
+            study: nyx_physics::StudySpec { kind: "electrostatic".into(), params: Default::default() },
+            order: 2,
+            materials: Default::default(),
+            bcs: vec![],
+            params: Default::default(),
+        });
+        let dfs_card = card_of(&serde_json::to_value(&p_dfs).unwrap());
+        assert_eq!(dfs_card.summary, "2D · Electrostatics · 2 regions");
+
+        let mut p_ems = Project::new("Cavity", 2);
+        p_ems.mesh.sweep =
+            Some(vec![SweepLayer { thickness: 1e-6, n: 2, domain_offset: 0, fill: None, regions: None }]);
+        p_ems.geometry.features.push(geom::model::Feature {
+            id: 1,
+            name: "regions".into(),
+            origin: geom::model::Origin::Code,
+            suppressed: false,
+            tags: vec![],
+            op: geom::model::Op::Overlay {
+                regions: vec![geom::model::RegionDef {
+                    name: "core".into(),
+                    input: 1,
+                    kind: geom::model::RegionKind::Material,
+                    pinned_id: None,
+                }],
+                naming: geom::model::NameScheme::Region,
+                pins: vec![],
+            },
+        });
+        p_ems.physics.push(nyx_physics::ProblemSpec {
+            format: 1,
+            physics: "ems".into(),
+            study: nyx_physics::StudySpec { kind: "cavity".into(), params: Default::default() },
+            order: 2,
+            materials: Default::default(),
+            bcs: vec![],
+            params: Default::default(),
+        });
+        let ems_card = card_of(&serde_json::to_value(&p_ems).unwrap());
+        assert_eq!(ems_card.summary, "3D (swept) · EM waves (cavity) · 1 region");
     }
 
     #[test]
@@ -473,6 +603,8 @@ mod tests {
         assert!(r_full.artifacts.iter().any(|a| a.kind == "script" && a.path.ends_with(".nys")));
         assert_eq!(r_full.physics.as_deref(), Some("dfs"));
         assert_eq!(r_full.study.as_deref(), Some("electrostatic"));
+        assert_eq!(r_full.mesh_hash.as_deref(), Some(crate::vvuq_report::canonical_mesh_blake3(&mesh).as_str()));
+        assert_eq!(r_full.mesh_cells, Some(mesh.n_cells() as u64));
         if cfg!(feature = "hdf5") {
             assert!(r_full.artifacts.iter().any(|a| a.path.ends_with("/results.xdmf")));
             assert!(r_full.artifacts.iter().any(|a| a.path.ends_with("/results.h5")));
@@ -504,15 +636,36 @@ mod tests {
             dim: 2,
             dofs: 100,
             seconds: 0.2,
-            solutions: vec![nyx_physics::Solution {
-                label: "mode 1".into(),
-                eigenvalue: Some([2.44, 1e-6]),
-                ..Default::default()
-            }],
+            solutions: vec![
+                nyx_physics::Solution {
+                    label: "mode 1".into(),
+                    value: Some(10.0),
+                    eigenvalue: Some([2.44, 1e-6]),
+                    ..Default::default()
+                },
+                nyx_physics::Solution {
+                    label: "mode 2".into(),
+                    value: Some(8.5),
+                    eigenvalue: Some([2.12, 3e-5]),
+                    ..Default::default()
+                },
+            ],
             ..Default::default()
         };
         let m = super::metrics_of(&res);
         assert_eq!(m.get("eigenvalue_re").copied(), Some(2.44));
+        assert_eq!(m.get("eigenvalue_im").copied(), Some(1e-6));
         assert_eq!(m.get("neff_re").copied(), Some(2.44));
+        assert_eq!(m.get("neff_im").copied(), Some(1e-6));
+        assert_eq!(m.get("eigenvalue_re_1").copied(), Some(2.44));
+        assert_eq!(m.get("eigenvalue_re_2").copied(), Some(2.12));
+        assert_eq!(m.get("eigenvalue_im_1").copied(), Some(1e-6));
+        assert_eq!(m.get("eigenvalue_im_2").copied(), Some(3e-5));
+        assert_eq!(m.get("neff_re_1").copied(), Some(2.44));
+        assert_eq!(m.get("neff_re_2").copied(), Some(2.12));
+        assert_eq!(m.get("neff_im_1").copied(), Some(1e-6));
+        assert_eq!(m.get("neff_im_2").copied(), Some(3e-5));
+        assert_eq!(m.get("value_1").copied(), Some(10.0));
+        assert_eq!(m.get("value_2").copied(), Some(8.5));
     }
 }
