@@ -7,6 +7,7 @@ description = "How nyx evaluates parametric shapes in painter order, resolves ov
 kicker = "TUTORIAL 01 · GEOMETRY & DOMAINS"
 tabs = "Geometry"
 commands = "set_param · add_rect · add_circle · add_overlay · geometry_names"
+math = false
 +++
 
 Every `nyx` model uses the **wafer frame** and SI units (metres): `x` runs laterally across the chip, `z` points normal to the wafer surface, and `y` is the longitudinal propagation axis. A geometry is an ordered list of features that refer only to earlier features, combined at the end by a **Regions (overlay)** rule where later shapes overwrite earlier ones (painter's order).

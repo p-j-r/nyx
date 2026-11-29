@@ -7,6 +7,7 @@ description = "Assign curated or remote materials with wafer-frame crystal rotat
 kicker = "TUTORIAL 04 · MATERIALS, PHYSICS & MATRICES"
 tabs = "Materials · Physics · Study"
 commands = "add_physics · set_material · add_condition · set_study · check_project"
+math = false
 +++
 
 Once domains and boundaries exist on a mesh, setting up a problem connects three tabs: **Materials** (per-region permittivity, elasticity, or thermal properties), **Physics** (governing PDE and boundary conditions), and **Study** (static, eigenmode, driven frequency sweep, or transient time stepping, plus polynomial element order).

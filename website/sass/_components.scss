@@ -586,8 +586,13 @@
   padding: 1.25rem;
 }
 
-.tab-panel[hidden] {
+.tab-panel[hidden]:not([hidden="until-found"]) {
   display: none;
+}
+
+.tab-panel[hidden="until-found"] {
+  padding: 0;
+  border: 0;
 }
 
 // Expandable detail blocks
