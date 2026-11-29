@@ -65,8 +65,12 @@ jobs:
               - 'docs/api/**'
               - 'docs/architecture/contracts/**'
               - 'docs/ux/tokens.json'
+              - 'tools/vvuq_ci.*'
               - 'tools/vvuq_telemetry.py'
+              - '.github/workflows/release.yml'
               - '.github/workflows/vvuq-ci.yml'
+              - 'docs/architecture/ADR_INDEX.md'
+              - 'docs/architecture/CODE_TO_ADR.md'
 
       - name: Install pinned Rust toolchain (1.99.1)
         if: github.event_name != 'pull_request' || steps.changes.outputs.rust == 'true'
@@ -98,12 +102,20 @@ jobs:
         run: cargo fmt --check -p geom -p nyx-physics -p nyx-dfs -p nyx-sms -p nyx-ems -p nyx-analysis -p nyx-engine
 
       - name: Clippy (--release, warnings denied)
-        if: github.event_name != 'pull_request' || steps.changes.outputs.app == 'true'
+        if: github.event_name != 'pull_request'
         run: cargo clippy --release --workspace --all-targets --no-deps -- -D warnings
 
-      - name: Clippy (--release, path-filtered --exclude nyx on PR)
-        if: github.event_name == 'pull_request' && steps.changes.outputs.rust == 'true' && steps.changes.outputs.app != 'true'
-        run: cargo clippy --release --workspace --exclude nyx --all-targets --no-deps -- -D warnings
+      - name: Clippy ([profile.dev], full workspace incl. nyx on PR, warnings denied)
+        if: github.event_name == 'pull_request' && steps.changes.outputs.rust == 'true'
+        run: cargo clippy --workspace --all-targets --no-deps -- -D warnings
+
+      - name: Fast [profile.dev] solver canary (dfs/sms/ems closed forms)
+        if: github.event_name == 'pull_request' && steps.changes.outputs.rust == 'true'
+        shell: bash
+        run: |
+          cargo test -p nyx-dfs --test vvuq_closed_forms
+          cargo test -p nyx-sms --test vvuq_closed_forms
+          cargo test -p nyx-ems --test closed_forms
 
       - name: Build nyx-script worker, nyx-worker & nyx-connect fake_mcp binaries
         if: github.event_name != 'pull_request' || steps.changes.outputs.rust == 'true'
@@ -311,6 +323,9 @@ jobs:
           MIRIFLAGS: "-Zmiri-disable-isolation"
         run: |
           cargo +nightly miri test -p geom --lib
+          cargo +nightly miri test -p nyx-storage --lib
+          cargo +nightly miri test -p nyx-install --lib
+          cargo +nightly miri test -p nyx-install --test contracts
           cargo +nightly miri test -p nyx-store --lib -- --skip size_ratio_and_count_caps_hold_and_corruption_is_detected
 
       - name: Run Miri under Tree Borrows + Strict Provenance (non-rayon crates)
@@ -318,6 +333,9 @@ jobs:
           MIRIFLAGS: "-Zmiri-tree-borrows -Zmiri-strict-provenance -Zmiri-disable-isolation"
         run: |
           cargo +nightly miri test -p geom --lib
+          cargo +nightly miri test -p nyx-storage --lib
+          cargo +nightly miri test -p nyx-install --lib
+          cargo +nightly miri test -p nyx-install --test contracts
           cargo +nightly miri test -p nyx-store --lib -- --skip size_ratio_and_count_caps_hold_and_corruption_is_detected
 
       - name: Run Miri under Tree Borrows (rayon targets, NYX_THREADS=2)

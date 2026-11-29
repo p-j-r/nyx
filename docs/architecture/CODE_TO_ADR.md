@@ -183,7 +183,6 @@ Every source, test, example, data and doc file of the repository maps to the ADR
 | `crates/femcore/tests/rt_equilibration.rs` | 120, 4 | $\mathrm{RT}_0/\mathrm{RT}_1$ exact polynomial recovery, sheet half-star equilibration, and Prager–Synge Loewner bound tests |
 | `crates/femcore/tests/sheet3d_curved_arcs.rs` | 121, 82, 102, 132 | curved `sheet3d` arc projection, 216-point collapsed quadrature, periodic twin sync, and concentric annular capacitance tests |
 | `crates/femcore/tests/periodic_mesh3d.rs` | 110, 40 | 3D parent->child periodic vertex, edge, and `Ned3` triangle congruence across lattice & Rivara refinement |
-| `crates/femcore/tests/golden_frames*` | 10, 1 | |
 | `crates/femcore/tests/frame*.rs` | 1 | |
 | `crates/femcore/tests/ring_frame.rs` | 1 | |
 | `crates/femcore/tests/linalg/fr16.rs` | 117, 33 | supernodal `LBL^H`/`Sym LBL^T` direct solver benchmarks/tests and $P_2$ Nédélec `AmsP2` FGMRES/JD tests |
@@ -214,6 +213,7 @@ Every source, test, example, data and doc file of the repository maps to the ADR
 | `crates/app/tests/colour_literals.rs` | 88 | the ratchet: colour literals in the window code only go down |
 | `crates/app/src/{feedback,spans}.rs` | 92, 130 | the problem and size lines of an edit (`Feedback::is_busy`), the polarization thread, and the timing spans of the frame log |
 | `crates/app/src/{shell,wfview,sheets,dashboard}.rs` | 14, 23, 124, 130 | the workflow view: the one bar, the five tabs with the viewport always on, high-DPI scaling/persistence (`NYX_SCALE`, `scale_mode`), WSL workspace hint, responsive cards, non-overlapping toolbars |
+| `crates/app/src/app_tests/*.rs` | 23, 130 | extracted end-to-end GUI application tests |
 | `crates/app/src/*` | 23, 130, 133 | window startup/WSLg backend selection, repaint bursts, opaque clear, pointer/zoom handling, mode plot integer ticks, Study validation/AMR controls, Results error-budget/diagnostic/tier UI, shell `--script` driver |
 | `crates/app/*` | 23, 130 | |
 | `crates/nyx-mcp/tests/{contracts,stdio}.rs` | 94, 97, 19, 15 | the `mcp_tools.v3` snapshot (four tools), the handshake, and the gate of S7: the P0 workflows in script mode against the per-command baseline |
@@ -224,8 +224,7 @@ Every source, test, example, data and doc file of the repository maps to the ADR
 | `.github/*` | 19, 100 | repository ownership (`CODEOWNERS`), issue forms (`ISSUE_TEMPLATE/*`), and PR checklist (`pull_request_template.md`) |
 | `tools/vvuq_ci.*` | 131, 20, 133 | local Linux/WSL and Windows PowerShell VVUQ 3-tier CI playbook runners |
 | `tools/vvuq_telemetry.py` | 133, 20 | best-of-N quiet-runner wall-time, peak RSS (`ru_maxrss`/`K32GetProcessMemoryInfo`), and ASME V&V 20 telemetry ledger |
-| `tools/*` | 20 | baseline and helper scripts |
-| `.cargo/*` | 26, 27, 107 | shared target directory (no `HDF5_DIR` C dependency) |
+| `tools/*` | 20 | VVUQ CI, telemetry, and developer helper scripts |
 | `crates/nyx-physics/src/decode.rs` | 41, 25, 109, 113, 133 | typed parameters, inline tensor decoding (`PropValue`), name resolution, and active-study `audit_active_materials` shared by every physics |
 | `crates/nyx-physics/src/testkit.rs` | 41, 10, 110 | the golden-file harness |
 | `crates/nyx-physics/src/frame.rs` | 56, 25 | the frame a result states for the analyses of its vector fields (axes, handedness, absorbing domains) |

@@ -191,6 +191,9 @@ run_tier3() {
         run_step "Miri (${mode} borrows, non-rayon crates)" env MIRIFLAGS="$mflags" bash -c '
           set -euo pipefail
           cargo +nightly miri test -p geom --lib
+          cargo +nightly miri test -p nyx-storage --lib
+          cargo +nightly miri test -p nyx-install --lib
+          cargo +nightly miri test -p nyx-install --test contracts
           cargo +nightly miri test -p nyx-store --lib -- --skip size_ratio_and_count_caps_hold_and_corruption_is_detected
         '
       done

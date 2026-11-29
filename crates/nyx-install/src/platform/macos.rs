@@ -387,18 +387,48 @@ impl PlatformBackend for MacosBackend {
                 let macos_dir = app.join("Contents/MacOS");
                 if let Ok(rd) = std::fs::read_dir(&macos_dir) {
                     for e in rd.filter_map(Result::ok) {
-                        let _ = Command::new("codesign")
+                        let p = e.path();
+                        match Command::new("codesign")
                             .args(["--force", "--sign", "-"])
-                            .arg(e.path())
-                            .output();
+                            .arg(&p)
+                            .output()
+                        {
+                            Ok(out) if out.status.success() => {}
+                            Ok(out) => {
+                                let err = String::from_utf8_lossy(&out.stderr);
+                                warnings.push(format!(
+                                    "ad-hoc codesign failed for {} ({}): {}",
+                                    p.display(),
+                                    out.status,
+                                    err.trim()
+                                ));
+                            }
+                            Err(err) => warnings.push(format!(
+                                "ad-hoc codesign failed to spawn for {}: {err}",
+                                p.display()
+                            )),
+                        }
                     }
                 }
-                let status = Command::new("codesign")
+                match Command::new("codesign")
                     .args(["--force", "--sign", "-"])
                     .arg(app)
-                    .output();
-                if status.is_err() {
-                    warnings.push(format!("ad-hoc codesign failed for {}", app.display()));
+                    .output()
+                {
+                    Ok(out) if out.status.success() => {}
+                    Ok(out) => {
+                        let err = String::from_utf8_lossy(&out.stderr);
+                        warnings.push(format!(
+                            "ad-hoc codesign failed for {} ({}): {}",
+                            app.display(),
+                            out.status,
+                            err.trim()
+                        ));
+                    }
+                    Err(err) => warnings.push(format!(
+                        "ad-hoc codesign failed to spawn for {}: {err}",
+                        app.display()
+                    )),
                 }
             }
         }

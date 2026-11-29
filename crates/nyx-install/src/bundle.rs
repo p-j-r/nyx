@@ -833,7 +833,7 @@ fn extract_nyxpack<R: Read + Seek>(
             }
             raw_written += n as u64;
             total_written += n as u64;
-            if raw_written > entry.uncompressed_size.max(MAX_SINGLE_FILE_BYTES)
+            if raw_written > entry.uncompressed_size.min(MAX_SINGLE_FILE_BYTES)
                 || total_written > MAX_TOTAL_PAYLOAD_BYTES
             {
                 bail!("decompression limit exceeded for {}", entry.rel_path);
@@ -1336,5 +1336,69 @@ pub fn target_triple_guess() -> &'static str {
         "x86_64-apple-darwin"
     } else {
         "unknown"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_nyxpack_rejects_expansion_past_declared_uncompressed_size() {
+        let dir = std::env::temp_dir().join(format!("nyx_bundle_bomb_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let stage = dir.join("stage");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Compress a 256-byte buffer while declaring uncompressed_size = 64 in the TOC.
+        let raw = vec![b'A'; 256];
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&raw).unwrap();
+        let compressed = enc.finish().unwrap();
+
+        let entry = BundleEntry {
+            rel_path: "bin/test.bin".to_string(),
+            base: FileBase::Bin,
+            role: FileRole::Binary,
+            uncompressed_size: 64,
+            compressed_size: compressed.len() as u64,
+            data_offset: 0,
+            blake3: format!("b3:{}", blake3::hash(&raw).to_hex()),
+            mode: 0o644,
+        };
+        let toc = BundleToc {
+            format: 1,
+            nyx_version: "0.1.0".to_string(),
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            os: TargetOs::Linux,
+            entries: vec![entry],
+        };
+        let toc_bytes = serde_json::to_vec(&toc).unwrap();
+        let mut archive = Vec::new();
+        archive.extend_from_slice(PACK_MAGIC);
+        archive.extend_from_slice(&(toc_bytes.len() as u32).to_le_bytes());
+        archive.extend_from_slice(&toc_bytes);
+        archive.extend_from_slice(&compressed);
+
+        let pack_path = dir.join("bomb.nyxpack");
+        std::fs::write(&pack_path, &archive).unwrap();
+
+        let mut reader = BufReader::new(File::open(&pack_path).unwrap());
+        let err = extract_nyxpack(
+            &mut reader,
+            0,
+            None,
+            &IntegrityVerifier,
+            &stage,
+            &mut |_, _, _| {},
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("decompression limit exceeded"),
+            "unexpected error: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

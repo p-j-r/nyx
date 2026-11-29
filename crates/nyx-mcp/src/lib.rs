@@ -461,7 +461,7 @@ impl Server {
                 ));
             }
             let s_dir = self.dir.join("sessions").join(name);
-            let s_root = if self.root == self.dir { s_dir.clone() } else { self.root.clone() };
+            let s_root = if self.root == self.dir { s_dir.clone() } else { self.root.join("sessions").join(name) };
             let s_queue = s_dir.clone();
             let sess = McpSession::new(name, s_dir, s_root, s_queue, &self.base_session_id, now);
             self.sessions.insert(name.to_string(), sess);
@@ -478,6 +478,15 @@ impl Server {
         sess
     }
 
+    fn reset_session_after_panic(&mut self, name: &str) {
+        if let Some(sess) = self.sessions.get_mut(name) {
+            sess.kernel = None;
+            let _ = std::fs::create_dir_all(&sess.root);
+            let _ = sess.engine.set_path_root(Some(&sess.root));
+            sess.engine.set_script(None);
+        }
+    }
+
     pub fn push_backlog(&mut self, m: Incoming) {
         if self.backlog.len() >= CHANNEL_CAP {
             if let Some(err) = overload_reply(&m) {
@@ -491,6 +500,11 @@ impl Server {
     /// Takes in what the reader thread has for the server and answers what needs no kernel at once (`ping`, `tools/list`); the rest waits its turn
     /// in `backlog`. `waiting` is the id of the call that waits, if one does.
     pub fn pump(&mut self, waiting: Option<&str>) -> Pumped {
+        self.pump_for(waiting, None)
+    }
+
+    /// Like [`Server::pump`], scoped so `script_run` / `script_wait` for another session does not set `newer`.
+    pub fn pump_for(&mut self, waiting: Option<&str>, waiting_session: Option<&str>) -> Pumped {
         let mut out = Pumped::default();
         loop {
             let m = match self.rx.try_recv() {
@@ -524,7 +538,20 @@ impl Server {
                 }
                 "tools/call" => {
                     let tool = v.get("params").and_then(|p| p.get("name")).and_then(Value::as_str).unwrap_or("");
-                    out.newer |= matches!(tool, "script_run" | "script_wait");
+                    if matches!(tool, "script_run" | "script_wait") {
+                        let same_session = match waiting_session {
+                            None => true,
+                            Some(ws) => {
+                                let inc = v
+                                    .get("params")
+                                    .and_then(|p| p.get("arguments"))
+                                    .and_then(|a| session_name(a).ok())
+                                    .unwrap_or_else(|| "default".to_string());
+                                inc == ws
+                            }
+                        };
+                        out.newer |= same_session;
+                    }
                     self.push_backlog(m);
                 }
                 _ => self.push_backlog(m),
@@ -649,7 +676,7 @@ impl Server {
                     printed.append(&mut p.printed);
                     let now = Instant::now();
                     let current = self.current.clone();
-                    let got = self.pump(current.as_deref());
+                    let got = self.pump_for(current.as_deref(), Some(sname));
                     if got.cancelled {
                         self.suppress = true;
                     }
@@ -847,10 +874,13 @@ impl Server {
         if !args.is_object() {
             return Err((-32602, "arguments is an object".to_string()));
         }
-        if matches!(name.as_str(), "script_run" | "script_wait" | "script_check") {
-            if let Ok(sname) = session_name(&args) {
-                self.ensure_session(&sname)?;
-            }
+        let target_session = if matches!(name.as_str(), "script_run" | "script_wait" | "script_check") {
+            session_name(&args).ok()
+        } else {
+            None
+        };
+        if let Some(sname) = target_session.as_deref() {
+            self.ensure_session(sname)?;
         }
         let out = catch_unwind(AssertUnwindSafe(|| match name.as_str() {
             "script_run" => Some(self.script_run(&args)),
@@ -864,7 +894,18 @@ impl Server {
         }));
         let Some((value, is_error)) = (match out {
             Ok(x) => x,
-            Err(_) => Some((json!({ "status": "error", "message": "nyx hit an internal fault on this call; the session is still usable", "nyx": self.header_for("default") }), true)),
+            Err(_) => {
+                let sname = target_session.as_deref().unwrap_or("default");
+                self.reset_session_after_panic(sname);
+                Some((
+                    json!({
+                        "status": "error",
+                        "message": "nyx hit an internal fault on this call; the session was reset and is usable again",
+                        "nyx": self.header_for(sname),
+                    }),
+                    true,
+                ))
+            }
         }) else {
             return Err((-32602, format!("unknown tool '{name}'")));
         };
@@ -1070,6 +1111,55 @@ mod tests {
         assert_eq!(server.sessions.len(), 1);
         assert!(server.sessions.contains_key("default"));
         server.ensure_session("overflow").unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dirless_named_sessions_have_isolated_roots_and_scoped_newer() {
+        let dir = std::env::temp_dir().join(format!("nyx_mcp_iso_sess_{}", std::process::id()));
+        let root = dir.join("user_docs");
+        let _ = std::fs::remove_dir_all(&dir);
+        let (tx, rx) = mpsc::channel();
+        let mut server = Server::new(dir.join("app_dir"), root.clone(), dir.join("queue"), MAX_WAIT_S, rx);
+
+        assert_ne!(dir.join("app_dir"), root);
+        let alpha_root = server.ensure_session("alpha").unwrap().root.clone();
+        let beta_root = server.ensure_session("beta").unwrap().root.clone();
+        assert_eq!(alpha_root, root.join("sessions").join("alpha"));
+        assert_eq!(beta_root, root.join("sessions").join("beta"));
+        assert_ne!(alpha_root, beta_root);
+
+        tx.send(Incoming::Msg(json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tools/call",
+            "params": { "name": "script_run", "arguments": { "session": "beta", "source": "1 + 1" } }
+        })))
+        .unwrap();
+        let pumped = server.pump_for(Some("1"), Some("alpha"));
+        assert!(!pumped.newer, "session beta call must not preempt session alpha wait");
+        assert_eq!(server.backlog.len(), 1);
+
+        tx.send(Incoming::Msg(json!({
+            "jsonrpc": "2.0",
+            "id": 100,
+            "method": "tools/call",
+            "params": { "name": "script_wait", "arguments": { "session": "alpha" } }
+        })))
+        .unwrap();
+        let pumped_same = server.pump_for(Some("1"), Some("alpha"));
+        assert!(pumped_same.newer, "same-session wait must still set newer");
+
+        server.reset_session_after_panic("alpha");
+        let alpha = server.sessions.get("alpha").unwrap();
+        assert!(alpha.kernel.is_none());
+        let expected_root = std::fs::canonicalize(&alpha.root).unwrap();
+        let actual_root = alpha
+            .engine
+            .path_root()
+            .and_then(|p| std::fs::canonicalize(p).ok());
+        assert_eq!(actual_root.as_deref(), Some(expected_root.as_path()));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
