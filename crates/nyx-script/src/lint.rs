@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use nyx_engine::commands::CommandDesc;
 use nyx_engine::Engine;
 use ruff_python_ast::visitor::{self, Visitor};
-use ruff_python_ast::{Arguments, Expr};
+use ruff_python_ast::{Arguments, Expr, Stmt};
 use ruff_text_size::Ranged;
 use serde_json::Value;
 
@@ -94,6 +94,7 @@ struct Linter<'a> {
     src: &'a str,
     catalog: &'a HashMap<&'a str, &'a CommandDesc>,
     cmd_names: &'a [&'a str],
+    in_try_body: usize,
     problems: Vec<String>,
 }
 
@@ -105,6 +106,9 @@ impl Linter<'_> {
     }
 
     fn check_enum(&mut self, cmd: &str, param: &str, param_schema: &Value, val: &str, offset: usize) {
+        if self.in_try_body > 0 {
+            return;
+        }
         let Some(choices) = string_enum(param_schema) else {
             return;
         };
@@ -194,6 +198,27 @@ impl Linter<'_> {
 }
 
 impl<'a> Visitor<'a> for Linter<'_> {
+    fn visit_stmt(&mut self, stmt: &'a Stmt) {
+        if let Stmt::Try(t) = stmt {
+            self.in_try_body += 1;
+            for s in &t.body {
+                self.visit_stmt(s);
+            }
+            self.in_try_body -= 1;
+            for h in &t.handlers {
+                self.visit_except_handler(h);
+            }
+            for s in &t.orelse {
+                self.visit_stmt(s);
+            }
+            for s in &t.finalbody {
+                self.visit_stmt(s);
+            }
+            return;
+        }
+        visitor::walk_stmt(self, stmt);
+    }
+
     fn visit_expr(&mut self, e: &'a Expr) {
         if let Expr::Call(c) = e {
             let offset = c.range().start().to_usize();
@@ -230,7 +255,7 @@ pub fn check(name: &str, src: &str, engine: &Engine) -> Result<(), String> {
     let catalog = engine.catalog();
     let by_name: HashMap<&str, &CommandDesc> = catalog.iter().map(|c| (c.name.as_str(), c)).collect();
     let cmd_names: Vec<&str> = catalog.iter().map(|c| c.name.as_str()).collect();
-    let mut linter = Linter { name, src, catalog: &by_name, cmd_names: &cmd_names, problems: Vec::new() };
+    let mut linter = Linter { name, src, catalog: &by_name, cmd_names: &cmd_names, in_try_body: 0, problems: Vec::new() };
     for stmt in &parsed.syntax().body {
         linter.visit_stmt(stmt);
     }

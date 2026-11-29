@@ -512,7 +512,7 @@ impl Kernel {
         // a branch on a value of the point in a function given as a formula (S6): refused before anything runs, with the line. It reads this
         // script only: a function defined by an earlier script and given as a formula here is not seen
         trace::guard(name, src)?;
-        lint::check(name, src, engine)?;
+        lint::check(name, src, engine).map_err(|e| format!("the script failed the static check:\n{e}"))?;
         if let Some(w) = self.waiting() {
             return Err(format!("a script is still running, waiting for {w}: continue it with script_wait, or abandon it with script_wait cancel"));
         }
@@ -590,7 +590,7 @@ impl Kernel {
     pub fn check(&mut self, engine: &mut Engine, name: &str, src: &str) -> Result<(), String> {
         let src = src.strip_prefix('\u{feff}').unwrap_or(src);
         trace::guard(name, src)?;
-        lint::check(name, src, engine)?;
+        lint::check(name, src, engine).map_err(|e| format!("the script failed the static check:\n{e}"))?;
         let rt = self.rt.clone();
         let mut s = self.open_session(engine)?;
         let mut on_print = printer!(self);
