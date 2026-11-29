@@ -352,7 +352,15 @@ pub(crate) fn quadratic_modes_complex_checked(
     nev: usize,
 ) -> Result<QuadraticModesChecked, String> {
     let n = kf.nrows();
-    // A = [[0, I], [-K, -C]], B = [[I, 0], [0, M]]
+    // Scale the companion pencil by characteristic angular frequency `s` (`lambda = s * mu`) and max mass magnitude `m_scale`
+    // so both blocks remain well-conditioned across kHz–GHz systems:
+    //   A = [[0, I], [-K/(s^2*m_scale), -C/(s*m_scale)]],  B = [[I, 0], [0, M/m_scale]].
+    let s = omega_s.abs().max(1.0);
+    let m_scale = mf.values().iter().map(|z| z.norm()).fold(0.0_f64, f64::max).max(1e-300);
+    let inv_k = 1.0 / (s * s * m_scale);
+    let inv_c = 1.0 / (s * m_scale);
+    let inv_m = 1.0 / m_scale;
+
     let mut a = CCoo::new(2 * n, 2 * n);
     let mut b = CCoo::new(2 * n, 2 * n);
     for i in 0..n {
@@ -361,23 +369,24 @@ pub(crate) fn quadratic_modes_complex_checked(
     }
     for r in 0..n {
         for p in kf.indptr()[r]..kf.indptr()[r + 1] {
-            a.push(n + r, kf.indices()[p] as usize, -kf.values()[p]);
+            a.push(n + r, kf.indices()[p] as usize, -kf.values()[p] * inv_k);
         }
         for p in cc.indptr()[r]..cc.indptr()[r + 1] {
-            a.push(n + r, n + cc.indices()[p] as usize, -cc.values()[p]);
+            a.push(n + r, n + cc.indices()[p] as usize, -cc.values()[p] * inv_c);
         }
         for p in mf.indptr()[r]..mf.indptr()[r + 1] {
-            b.push(n + r, n + mf.indices()[p] as usize, mf.values()[p]);
+            b.push(n + r, n + mf.indices()[p] as usize, mf.values()[p] * inv_m);
         }
     }
     let (ac, bc) = (a.to_csr(), b.to_csr());
-    // lambda = i omega; the shift sits on the positive imaginary axis
-    let pairs = eigs_complex(&ac, &bc, c(0.0, omega_s), nev, 1e-9, 600)?;
+    // lambda = i omega = s * mu; shift sits on the scaled positive imaginary axis
+    let pairs = eigs_complex(&ac, &bc, c(0.0, omega_s / s), nev, 1e-9, 600)?;
     let mut omegas = vec![];
     let mut vecs = vec![];
     let mut residuals = vec![];
     let vec_norm2 = |v: &[C]| -> f64 { v.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt() };
-    for (i, &l) in pairs.values.iter().enumerate() {
+    for (i, &mu) in pairs.values.iter().enumerate() {
+        let l = mu * s;
         let u_raw = &pairs.vectors[i][..n];
         let u_norm = vec_norm2(u_raw);
         let r_i = if u_norm > 0.0 {

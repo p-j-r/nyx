@@ -893,5 +893,47 @@ mod tests {
         let meta = decode_mode_scalar_meta(&r);
         assert_eq!(meta.len(), 1);
         assert_eq!(mode_scalar_of(&r, &meta, "custom_tag_alpha"), Some(("freq_split".into(), "Hz".into(), 1)));
+
+        // R11a formatting: space-separated mode scalars and parenthesized units stay intact,
+        // while `mode_index: None` keeps global scalars ending in digits out of per-mode rows.
+        nyx_physics::push_mode_scalar(
+            &mut r.scalars,
+            &mut r.mode_scalars,
+            0,
+            "layer fraction",
+            "",
+            "layer fraction 1".into(),
+            Scalar::Num(0.42),
+        );
+        nyx_physics::push_mode_scalar(
+            &mut r.scalars,
+            &mut r.mode_scalars,
+            0,
+            "f re",
+            "Hz",
+            "f re 1 (Hz)".into(),
+            Scalar::Num(3.7e8),
+        );
+        nyx_physics::push_mode_scalar(
+            &mut r.scalars,
+            &mut r.mode_scalars,
+            0,
+            "Q",
+            "",
+            "Q1".into(),
+            Scalar::Num(1200.0),
+        );
+        r.scalars.push(("global_tag_2".into(), Scalar::Num(9.0)));
+        r.mode_scalars.push(ModeScalarMeta {
+            name: "global_tag_2".into(),
+            base: "global_tag_2".into(),
+            unit: String::new(),
+            mode_index: None,
+        });
+        let rows = matching::numbers_of(&r, 0, 0);
+        assert!(rows.iter().any(|(k, _)| k == "scalar layer fraction 1"), "{rows:?}");
+        assert!(rows.iter().any(|(k, _)| k == "scalar f re 1 (Hz)"), "{rows:?}");
+        assert!(rows.iter().any(|(k, _)| k == "scalar Q1"), "{rows:?}");
+        assert!(rows.iter().all(|(k, _)| !k.contains("global_tag")));
     }
 }

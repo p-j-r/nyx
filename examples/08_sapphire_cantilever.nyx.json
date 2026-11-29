@@ -87,7 +87,7 @@
       "study": {
         "kind": "eigenfrequency",
         "params": {
-          "f_search": 0.0,
+          "f_search": 200000.0,
           "n_modes": 6
         }
       }

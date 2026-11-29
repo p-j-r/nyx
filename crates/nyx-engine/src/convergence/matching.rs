@@ -293,7 +293,13 @@ pub fn decode_mode_scalar_meta(r: &SolveResult) -> Vec<ModeScalarMeta> {
 /// Resolves `(base_name, unit, zero_based_mode_index)` using optional structured [`ModeScalarMeta`] (`R11a`) first, then legacy string parsing.
 pub fn mode_scalar_of(r: &SolveResult, meta: &[ModeScalarMeta], name: &str) -> Option<(String, String, usize)> {
     if let Some(m) = meta.iter().find(|m| m.name == name) {
-        return m.mode_index.filter(|&idx| idx < r.solutions.len()).map(|idx| (m.base.clone(), m.unit.clone(), idx));
+        let idx = m.mode_index.filter(|&idx| idx < r.solutions.len())?;
+        if let Some((head, unit, parsed_idx)) = mode_scalar(name, r.solutions.len()) {
+            if parsed_idx == idx {
+                return Some((head, unit, idx));
+            }
+        }
+        return Some((m.base.clone(), m.unit.clone(), idx));
     }
     mode_scalar(name, r.solutions.len())
 }
