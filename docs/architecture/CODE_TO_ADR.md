@@ -116,16 +116,15 @@ Every source, test, example, data and doc file of the repository maps to the ADR
 | `crates/femcore/src/meshing/curve3.rs` | 82, 110, 131, 132 | curved edges: mid-edge geometry nodes, 20-coeff Bernstein Jacobian certification (non-QP) vs interior `q8` (QP), periodic mid-edge sync |
 | `crates/femcore/src/meshing/geomdrive3.rs` | 40, 2, 50, 52, 82, 83, 110, 132 | adapter: a 3D geom model as `Domain3` (classify, facet_project, curved crease projection R33, LabelMap, `PeriodicAxis3`), `mesh_geom_3d` |
 | `crates/femcore/src/meshing/pml3.rs` | 5, 7 | |
-| `crates/femcore/src/meshing/pml_geom3.rs` | 52, 5, 131 | structured absorbing layers for a meshed 3D geom model: the physical window, `build_pml`, geom labels, the tetrahedral cut |
+| `crates/femcore/src/meshing/{pml_common,pml_geom,pml_geom3}.rs` | 52, 5, 131 | structured absorbing layers for a meshed 2D/3D geom model: shared `key_bits`/ray-invariance guard, physical window, `build_pml`, geom labels, tetrahedral cut |
 | `crates/femcore/src/meshing/adapt3d.rs` | 51, 40 | adaptive meshing of a 3D geom model: the exact faces as the oracle of `adapt3`, interface facets, vertex sizes |
 | `crates/femcore/src/meshing/request.rs` | 54, 82, 83, 114, 116, 120, 131 | the serialisable mesh request and report (`curved`, `gap_cells`, `z_coarsen`, `max_cells`, `dz_min`, `max_z_slabs`, `z_growth_ratio`, `max_steiner_multiplier`, `strict_mesh`, `singular_edges`, `quarter_point_xi`, `corner_grading`), their JSON Schemas |
-| `crates/femcore/src/meshing/pml_geom.rs` | 5, 7, 52, 131 | structured PML for a meshed geom model, an adapter over `pml_box` (was `meshing_pml.rs`, then `meshing/pml.rs`) |
 | `crates/femcore/src/meshing/pml_box.rs` | 7, 5, 128 | structured PML generator (was `meshers/adapt/pml.rs`) |
 | `crates/femcore/src/meshing/{pml_cyl,pml_sphere}.rs` | 128, 52, 82 | structured 2D/3D cylindrical (`Quad`, barrel/endcap `Prism`, rim `Hex`) and spherical (`Quad` at $r=0$, concentric `Prism`) mesh sweepers with lockstep curved shells |
 | `crates/femcore/src/meshing/physics_size.rs` | 17 | |
 | `crates/femcore/src/meshing/sizing.rs` | 17, 25 | the neutral Sizing a physics reports to the mesher (re-exported by nyx-physics) |
 | `crates/femcore/src/meshing/validate/*` | 7 | |
-| `crates/femcore/src/meshing/sheet3d.rs` | 102, 114, 116, 120, 121, 126, 131, 132 | conformal 3D sheet-stack mesher (`Op::Sheet`, `<sheet>:edge`, PSLG guard, `gap_cells` medial-axis seeding, `z_coarsen` `max_cells` enforcement, thin slabs, curved/QP enrichment, periodic Dompierre sync) |
+| `crates/femcore/src/meshing/sheet3d/*.rs` | 102, 114, 116, 120, 121, 126, 131, 132 | conformal 3D sheet-stack mesher (`mod`, `bvh`, `z_grading`, `sizing`, `post_enrich`): `Op::Sheet`, `<sheet>:edge`, PSLG guard, `gap_cells` medial-axis seeding, `z_coarsen` `max_cells` enforcement, thin slabs, curved/QP enrichment, periodic Dompierre sync |
 | `crates/femcore/src/meshing/sheet3d_amr.rs` | 120, 102, 114 | `OverlayOracle2` 2D-overlay and `full_3d` sheet-preserving adaptive mesh refinement helpers |
 | `crates/femcore/src/meshing/sheet3d_curve.rs` | 121, 82, 102, 132 | exact 2D `Curve::Circle` / `Curve::Ellipse` mid-edge node projection and periodic twin sync on extruded `sheet3d` meshes |
 | `crates/femcore/src/meshing/singularity.rs` | 120, 115, 82, 132 | Barsoum quarter-point P2 rim shifting (with curved-rim clamping, periodic twin sync) and Morrison–Lewis radical corner grading |

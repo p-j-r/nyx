@@ -661,7 +661,7 @@ pub(crate) fn collect_exponential_ie_faces(
         inactive.contains(&dom) || skip_domains.contains(&dom)
     };
     if d == 2 {
-        let mut adj: HashMap<(u32, u32), (u32, usize, [u32; 2])> = HashMap::new();
+        let mut adj: BTreeMap<(u32, u32), (u32, usize, [u32; 2])> = BTreeMap::new();
         for ci in 0..mixed.n_cells() {
             if skip_cell(ci) {
                 continue;
@@ -688,8 +688,8 @@ pub(crate) fn collect_exponential_ie_faces(
             }
         }
     } else {
-        let mut tri_adj: HashMap<[u32; 3], (u32, usize, [u32; 3])> = HashMap::new();
-        let mut quad_adj: HashMap<[u32; 4], (u32, usize, [u32; 4])> = HashMap::new();
+        let mut tri_adj: BTreeMap<[u32; 3], (u32, usize, [u32; 3])> = BTreeMap::new();
+        let mut quad_adj: BTreeMap<[u32; 4], (u32, usize, [u32; 4])> = BTreeMap::new();
         for ci in 0..mixed.n_cells() {
             if skip_cell(ci) {
                 continue;

@@ -9,10 +9,11 @@
 //!   normals into `N_R` concentric shells of [`CellType::Prism`] (zero pyramids, zero corner sub-domains),
 //!   with lockstep `CurvedPrism` mid-edge projection across shells `k = 0..=N_R`.
 
-use crate::adapt::work::{facet_key, FacetKey, SimplexMesh};
-use crate::mesh::cells::{canonical_quad_face, CellMesh, CellType};
+use crate::adapt::work::SimplexMesh;
+use crate::mesh::cells::{CellMesh, CellType};
+use crate::meshing::pml_common::{canonical_quad_face, facet_key, FacetKey};
 use crate::meshing::pml_cyl::{graded_offsets, relax_against_phys_tets};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 fn orient_cell<const D: usize>(t: CellType, v: &mut [u32], pts: &[[f64; D]]) {
     let mut probe = CellMesh::<D>::new();
@@ -139,7 +140,7 @@ pub fn build_pml_semicircle_2d(phys: &SimplexMesh<2>, spec: &SpherePmlSpec2d) ->
         }
     }
 
-    let mut phys_facet_label: HashMap<FacetKey, i32> = HashMap::new();
+    let mut phys_facet_label: BTreeMap<FacetKey, i32> = BTreeMap::new();
     for f in 0..phys.n_facets() {
         phys_facet_label.insert(facet_key(phys.facet(f)), phys.facet_label[f]);
     }
@@ -240,7 +241,7 @@ pub fn build_pml_semicircle_2d(phys: &SimplexMesh<2>, spec: &SpherePmlSpec2d) ->
         ta.total_cmp(&tb).then_with(|| a.cmp(&b))
     });
 
-    let mut shell_vid: HashMap<(u32, usize), u32> = HashMap::with_capacity(arc_verts.len() * (spec.layers + 1));
+    let mut shell_vid: BTreeMap<(u32, usize), u32> = BTreeMap::new();
     let mut pole_verts: Vec<(u32, bool)> = Vec::new(); // (v, is_north)
     for &v in &arc_verts {
         shell_vid.insert((v, 0), v);
@@ -269,7 +270,7 @@ pub fn build_pml_semicircle_2d(phys: &SimplexMesh<2>, spec: &SpherePmlSpec2d) ->
         }
     }
 
-    let mut boundary_label_map: HashMap<FacetKey, i32> = phys_facet_label;
+    let mut boundary_label_map: BTreeMap<FacetKey, i32> = phys_facet_label;
     for &(vp, is_north) in &pole_verts {
         let sym_opt = if is_north { north_sym_label } else { south_sym_label };
         if let Some(sym_lab) = sym_opt {
@@ -471,7 +472,7 @@ pub fn build_pml_sphere_3d_with_edges(
     let c0 = spec.center;
     let tol_abs = (spec.tol * spec.r_in).max(1e-11);
 
-    let mut phys_facet_label: HashMap<FacetKey, i32> = HashMap::new();
+    let mut phys_facet_label: BTreeMap<FacetKey, i32> = BTreeMap::new();
     for f in 0..phys.n_facets() {
         phys_facet_label.insert(facet_key(phys.facet(f)), phys.facet_label[f]);
     }
@@ -545,7 +546,7 @@ pub fn build_pml_sphere_3d_with_edges(
     out.facet_label.clear();
 
     let surf_verts: Vec<u32> = surf_verts_set.into_iter().collect();
-    let mut shell_vid: HashMap<(u32, usize), u32> = HashMap::with_capacity(surf_verts.len() * (spec.layers + 1));
+    let mut shell_vid: BTreeMap<(u32, usize), u32> = BTreeMap::new();
     for &v in &surf_verts {
         shell_vid.insert((v, 0), v);
     }
@@ -561,7 +562,7 @@ pub fn build_pml_sphere_3d_with_edges(
         }
     }
 
-    let mut outer_face_label: HashMap<FacetKey, i32> = HashMap::with_capacity(stris.len());
+    let mut outer_face_label: BTreeMap<FacetKey, i32> = BTreeMap::new();
     for st in &stris {
         let label = spec.label(st.mat);
         for k in 0..spec.layers {

@@ -251,19 +251,29 @@ impl Expr {
         }
         ev(&self.root, [x, y, z])
     }
+
+    /// Evaluates the expression at `(x, y, z)`, rejecting `NaN` or `±Inf` results.
+    pub fn eval_checked(&self, x: f64, y: f64, z: f64) -> Result<f64, String> {
+        let v = self.eval(x, y, z);
+        if v.is_finite() {
+            Ok(v)
+        } else {
+            Err(format!("expression '{}' evaluated to non-finite value ({v}) at ({x}, {y}, {z})", self.source))
+        }
+    }
 }
 
 /// Evaluates `text` at dof coordinates (flat, `dim` per point) in the wafer axes: `x`, `y`, `z`. On a 2D cross-section the mesh is the x-z
 /// plane, so the second mesh axis is `z` and `y` is 0.
 pub fn eval_at(text: &str, coords: &[f64], dim: usize) -> Result<Vec<f64>, String> {
     let e = Expr::parse(text)?;
-    Ok(coords
+    coords
         .chunks(dim)
         .map(|p| {
             let w = crate::section::wafer_point(p, dim);
-            e.eval(w[0], w[1], w[2])
+            e.eval_checked(w[0], w[1], w[2])
         })
-        .collect())
+        .collect()
 }
 
 #[cfg(test)]
@@ -283,5 +293,7 @@ mod tests {
         for bad in ["__import__('os')", "x.real", "foo(1)", "1 +", "(1", "x y", ""] {
             assert!(Expr::parse(bad).is_err(), "{bad}");
         }
+        assert!(eval_at("1/x", &[0.0, 0.0], 2).is_err());
+        assert!(eval_at("sqrt(x)", &[-1.0, 0.0], 2).is_err());
     }
 }

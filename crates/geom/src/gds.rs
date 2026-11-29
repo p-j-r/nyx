@@ -4,6 +4,7 @@
 //! polygon merger (`arrange` + `poly_batch`), island splitter, and `TEXT` pin matcher.
 
 use crate::arrange::arrange;
+use crate::bvh::{AabbBvh2, Bbox2};
 use crate::complex::Complex;
 use crate::error::{GeomError, GeomResult};
 use crate::math::*;
@@ -1046,23 +1047,67 @@ fn is_simple_ring(ring: &[V2], tol: f64) -> bool {
     if n < 3 {
         return false;
     }
-    for i in 0..n {
-        for j in i + 1..n {
-            if dist2(ring[i], ring[j]) <= tol {
-                return false;
+    if n <= 32 {
+        for i in 0..n {
+            for j in i + 1..n {
+                if dist2(ring[i], ring[j]) <= tol {
+                    return false;
+                }
             }
         }
+        for i in 0..n {
+            let (a, b) = (ring[i], ring[(i + 1) % n]);
+            for j in i + 2..n {
+                if i == 0 && j + 1 == n {
+                    continue;
+                }
+                let (c, d) = (ring[j], ring[(j + 1) % n]);
+                if seg_properly_crosses(a, b, c, d, tol) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
-    for i in 0..n {
+
+    let pt_boxes: Vec<Bbox2> = ring.iter().map(|&p| Bbox2 { lo: p, hi: p }).collect();
+    let pt_bvh = AabbBvh2::build(pt_boxes);
+    let mut dup = false;
+    for (i, &pi) in ring.iter().enumerate() {
+        pt_bvh.query_point(pi, tol, |j_u32| {
+            let j = j_u32 as usize;
+            if j > i && dist2(pi, ring[j]) <= tol {
+                dup = true;
+            }
+        });
+        if dup {
+            return false;
+        }
+    }
+
+    let seg_boxes: Vec<Bbox2> = (0..n)
+        .map(|i| {
+            let a = ring[i];
+            let b = ring[(i + 1) % n];
+            Bbox2 { lo: [a[0].min(b[0]), a[1].min(b[1])], hi: [a[0].max(b[0]), a[1].max(b[1])] }
+        })
+        .collect();
+    let seg_bvh = AabbBvh2::build(seg_boxes.clone());
+    let mut crosses = false;
+    for (i, seg_bb) in seg_boxes.iter().enumerate() {
         let (a, b) = (ring[i], ring[(i + 1) % n]);
-        for j in i + 2..n {
-            if i == 0 && j + 1 == n {
-                continue;
+        seg_bvh.query_box(seg_bb, tol, |j_u32| {
+            let j = j_u32 as usize;
+            if j <= i + 1 || (i == 0 && j + 1 == n) {
+                return;
             }
             let (c, d) = (ring[j], ring[(j + 1) % n]);
             if seg_properly_crosses(a, b, c, d, tol) {
-                return false;
+                crosses = true;
             }
+        });
+        if crosses {
+            return false;
         }
     }
     true
@@ -2085,25 +2130,43 @@ fn decompose_raw_polygon(raw: &[V2], max_vertices: usize) -> GeomResult<Vec<Isla
 fn snap_layer_pieces(pieces: Vec<IslandRings>, diag: f64) -> Vec<IslandRings> {
     let band = crate::arrange::GRAZE_K * 1e-9 * diag;
     let snap_r = 2.0 * band;
+    let cell_w = snap_r.max(1e-30);
+    let grid_cell = |p: V2| -> (i64, i64) {
+        ((p[0] / cell_w).floor().clamp(-4.0e15, 4.0e15) as i64, (p[1] / cell_w).floor().clamp(-4.0e15, 4.0e15) as i64)
+    };
     let mut canon: Vec<V2> = Vec::new();
-    let intern_pt = |p: V2, canon: &mut Vec<V2>| -> V2 {
-        for &q in canon.iter() {
-            if dist2(p, q) <= snap_r {
-                return q;
+    let mut canon_grid: BTreeMap<(i64, i64), Vec<usize>> = BTreeMap::new();
+    let mut intern_pt = |p: V2| -> V2 {
+        let (cx, cy) = grid_cell(p);
+        let mut best_idx: Option<usize> = None;
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                if let Some(bucket) = canon_grid.get(&(cx + dx, cy + dy)) {
+                    for &idx in bucket {
+                        if best_idx.is_none_or(|b| idx < b) && dist2(p, canon[idx]) <= snap_r {
+                            best_idx = Some(idx);
+                        }
+                    }
+                }
             }
         }
+        if let Some(idx) = best_idx {
+            return canon[idx];
+        }
+        let idx = canon.len();
         canon.push(p);
+        canon_grid.entry((cx, cy)).or_default().push(idx);
         p
     };
 
-    let snap_ring_verts = |ring: &[V2], canon: &mut Vec<V2>| -> Vec<V2> {
-        let snapped: Vec<V2> = ring.iter().map(|&p| intern_pt(p, canon)).collect();
+    let mut snap_ring_verts = |ring: &[V2]| -> Vec<V2> {
+        let snapped: Vec<V2> = ring.iter().map(|&p| intern_pt(p)).collect();
         clean_ring(&snapped, snap_r)
     };
 
     let mut snapped_pieces: Vec<IslandRings> = Vec::new();
     for (outer, holes) in pieces {
-        let o = snap_ring_verts(&outer, &mut canon);
+        let o = snap_ring_verts(&outer);
         if o.len() < 3 {
             continue;
         }
@@ -2113,7 +2176,7 @@ fn snap_layer_pieces(pieces: Vec<IslandRings>, diag: f64) -> Vec<IslandRings> {
         }
         let mut hs = Vec::new();
         for h in holes {
-            let hc = snap_ring_verts(&h, &mut canon);
+            let hc = snap_ring_verts(&h);
             if hc.len() < 3 {
                 continue;
             }
@@ -2126,9 +2189,12 @@ fn snap_layer_pieces(pieces: Vec<IslandRings>, diag: f64) -> Vec<IslandRings> {
     }
 
     // Insert canonical vertices lying within `snap_r` of any open segment so T-junctions coincide.
-    let split_ring_tjunctions = |ring: &[V2], canon: &[V2]| -> Vec<V2> {
+    let canon_boxes: Vec<Bbox2> = canon.iter().map(|&v| Bbox2 { lo: v, hi: v }).collect();
+    let canon_bvh = AabbBvh2::build(canon_boxes);
+    let split_ring_tjunctions = |ring: &[V2]| -> Vec<V2> {
         let mut out = Vec::with_capacity(ring.len());
         let n = ring.len();
+        let mut mids: Vec<(f64, V2)> = Vec::new();
         for i in 0..n {
             let a = ring[i];
             let b = ring[(i + 1) % n];
@@ -2138,10 +2204,12 @@ fn snap_layer_pieces(pieces: Vec<IslandRings>, diag: f64) -> Vec<IslandRings> {
             if l2 <= snap_r * snap_r {
                 continue;
             }
-            let mut mids: Vec<(f64, V2)> = Vec::new();
-            for &v in canon {
+            let seg_bb = Bbox2 { lo: [a[0].min(b[0]), a[1].min(b[1])], hi: [a[0].max(b[0]), a[1].max(b[1])] };
+            mids.clear();
+            canon_bvh.query_box(&seg_bb, snap_r, |vid| {
+                let v = canon[vid as usize];
                 if dist2(v, a) <= snap_r || dist2(v, b) <= snap_r {
-                    continue;
+                    return;
                 }
                 if point_seg_dist(v, a, b) <= snap_r {
                     let t = dot2(sub2(v, a), ab) / l2;
@@ -2149,9 +2217,9 @@ fn snap_layer_pieces(pieces: Vec<IslandRings>, diag: f64) -> Vec<IslandRings> {
                         mids.push((t, v));
                     }
                 }
-            }
+            });
             mids.sort_by(|x, y| x.0.total_cmp(&y.0));
-            for (_, v) in mids {
+            for &(_, v) in &mids {
                 if out.last().is_none_or(|&prev| dist2(prev, v) > snap_r) && dist2(v, b) > snap_r {
                     out.push(v);
                 }
@@ -2163,12 +2231,12 @@ fn snap_layer_pieces(pieces: Vec<IslandRings>, diag: f64) -> Vec<IslandRings> {
     snapped_pieces
         .into_iter()
         .filter_map(|(o, hs)| {
-            let o2 = split_ring_tjunctions(&o, &canon);
+            let o2 = split_ring_tjunctions(&o);
             if o2.len() < 3 {
                 return None;
             }
             let hs2: Vec<Vec<V2>> =
-                hs.into_iter().map(|h| split_ring_tjunctions(&h, &canon)).filter(|h| h.len() >= 3).collect();
+                hs.into_iter().map(|h| split_ring_tjunctions(&h)).filter(|h| h.len() >= 3).collect();
             Some((o2, hs2))
         })
         .collect()

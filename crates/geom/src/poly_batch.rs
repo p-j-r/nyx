@@ -12,6 +12,12 @@ use crate::error::{GeomError, GeomResult};
 use crate::math::*;
 use crate::prim::{polygon_area, DGeom, DSeg};
 
+/// Clamps floating grid coordinates before `i64` truncation so extreme inputs never wrap.
+#[inline]
+fn grid_cell_2d(p: V2, inv_w: f64) -> (i64, i64) {
+    ((p[0] * inv_w).floor().clamp(-4.0e15, 4.0e15) as i64, (p[1] * inv_w).floor().clamp(-4.0e15, 4.0e15) as i64)
+}
+
 /// Unsigned shoelace area of a closed 2D polygon ring.
 pub fn shoelace_area(ring: &[V2]) -> f64 {
     polygon_area(ring).abs()
@@ -173,7 +179,8 @@ pub fn simplify_rings_with_pins(
     let all_rings: Vec<&[V2]> =
         clean_outers.iter().map(Vec::as_slice).chain(clean_holes.iter().map(Vec::as_slice)).collect();
 
-    let cell_of = |p: V2| -> (i64, i64) { ((p[0] / pin_tol).floor() as i64, (p[1] / pin_tol).floor() as i64) };
+    let inv_pin = 1.0 / pin_tol;
+    let cell_of = |p: V2| -> (i64, i64) { grid_cell_2d(p, inv_pin) };
     let mut pin_grid: std::collections::HashMap<(i64, i64), Vec<(usize, V2)>> = std::collections::HashMap::new();
     for &q in external_pins {
         pin_grid.entry(cell_of(q)).or_default().push((usize::MAX, q));
@@ -631,16 +638,46 @@ fn segment_open_chain(chain: &[V2], arc_tol: f64, line_tol: f64, out: &mut Vec<D
         return;
     }
 
-    // Compound smooth chain: greedily extract maximal valid arcs (>= 4 vertices) and simplify remaining linear runs.
+    // Compound smooth chain: exponentially gallop + binary search maximal valid arcs (>= 4 vertices)
+    // and simplify remaining linear runs.
     let mut s = 0usize;
     let mut line_start = 0usize;
     while s + 1 < m {
         let mut best_arc: Option<(usize, (V2, f64, f64, f64))> = None;
         if s + 3 < m {
-            for e in ((s + 3)..m).rev() {
-                if let Some(arc) = fit_open_arc_1dof(&chain[s..=e], arc_tol) {
-                    best_arc = Some((e, arc));
+            let mut step = 3usize;
+            let mut hi_fail: Option<usize> = None;
+            while s + step < m {
+                let cand = s + step;
+                if let Some(arc) = fit_open_arc_1dof(&chain[s..=cand], arc_tol) {
+                    best_arc = Some((cand, arc));
+                    step = step.saturating_mul(2).saturating_add(1);
+                } else if best_arc.is_some() {
+                    hi_fail = Some(cand);
                     break;
+                } else if step > 15 {
+                    break;
+                } else {
+                    step = step.saturating_mul(2).saturating_add(1);
+                }
+            }
+            if best_arc.is_some() && hi_fail.is_none() && m - 1 > best_arc.unwrap().0 {
+                let tail = m - 1;
+                if let Some(arc) = fit_open_arc_1dof(&chain[s..=tail], arc_tol) {
+                    best_arc = Some((tail, arc));
+                } else {
+                    hi_fail = Some(tail);
+                }
+            }
+            if let (Some((mut lo, _)), Some(mut hi)) = (best_arc, hi_fail) {
+                while lo + 1 < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    if let Some(arc) = fit_open_arc_1dof(&chain[s..=mid], arc_tol) {
+                        best_arc = Some((mid, arc));
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
                 }
             }
         }
@@ -787,7 +824,8 @@ pub fn fit_rings_with_pins(
     let all_rings: Vec<&[V2]> =
         clean_outers.iter().map(Vec::as_slice).chain(clean_holes.iter().map(Vec::as_slice)).collect();
 
-    let cell_of = |p: V2| -> (i64, i64) { ((p[0] / pin_tol).floor() as i64, (p[1] / pin_tol).floor() as i64) };
+    let inv_pin = 1.0 / pin_tol;
+    let cell_of = |p: V2| -> (i64, i64) { grid_cell_2d(p, inv_pin) };
     let mut pin_grid: std::collections::HashMap<(i64, i64), Vec<(usize, V2)>> = std::collections::HashMap::new();
     for &q in external_pins {
         pin_grid.entry(cell_of(q)).or_default().push((usize::MAX, q));
@@ -868,5 +906,67 @@ mod tests {
         // Only the big hole (16e-12 >= 4e-12) survives
         assert_eq!(holes.len(), 1);
         assert!((shoelace_area(&holes[0]) - 16e-12).abs() < 1e-24);
+    }
+
+    #[test]
+    fn compound_spline_and_arc_200v_fits_accurately_and_extreme_grid_quantizes() {
+        // Extreme coordinates must saturate without i64 cast UB/panic or bucket aliasing.
+        assert_eq!(grid_cell_2d([1e30, -1e30], 1e6), (4_000_000_000_000_000, -4_000_000_000_000_000));
+        assert_eq!(grid_cell_2d([f64::NAN, 0.0], 1.0), (0, 0));
+
+        // 200-vertex compound contour: smooth sinusoidal spline section + circular arc + straight closure.
+        let mut pts = Vec::with_capacity(200);
+        // 100 vertices along a curved spline-like bump y = 0.2e-6 * sin(pi * t), x in [0, 10e-6]
+        for i in 0..100 {
+            let t = i as f64 / 99.0;
+            let x = 10e-6 * t;
+            let y = 0.2e-6 * (std::f64::consts::PI * t).sin();
+            pts.push([x, y]);
+        }
+        // 100 vertices along a semicircle centered at (5e-6, 0) curving through y = +5e-6 back to (0, 0)
+        // Wait: connect (10e-6, 0) up around center (5e-6, 0) radius 5e-6 back to (0, 0)
+        for i in 1..100 {
+            let theta = std::f64::consts::PI * (i as f64) / 100.0;
+            let x = 5e-6 + 5e-6 * theta.cos();
+            let y = 5e-6 * theta.sin();
+            pts.push([x, y]);
+        }
+        assert!(pts.len() >= 199);
+
+        let (outers, holes) = fit_rings_with_pins(&[pts], &[], &[], 5e-9, 0.0, 5e-9).unwrap();
+        assert!(holes.is_empty());
+        assert_eq!(outers.len(), 1);
+        assert!(
+            outers[0].iter().any(|seg| matches!(seg.geom, DGeom::Arc { .. })),
+            "expected semicircular section to be compressed into DGeom::Arc, got {:?}",
+            outers[0]
+        );
+        assert!(
+            outers[0].len() < 40,
+            "expected compound 200-vertex chain to compress to <40 segments, got {}",
+            outers[0].len()
+        );
+
+        // Also directly exercise segment_open_chain on a smooth C1-tangent 200-vertex line+arc chain
+        // (no sharp corner between linear lead-in and 90-degree circular fillet).
+        let mut tangent_chain = Vec::with_capacity(200);
+        for i in 0..100 {
+            tangent_chain.push([5e-6 * (i as f64) / 100.0, 0.0]);
+        }
+        for i in 0..100 {
+            let theta = -std::f64::consts::FRAC_PI_2 + std::f64::consts::FRAC_PI_2 * (i as f64) / 99.0;
+            tangent_chain.push([5e-6 + 5e-6 * theta.cos(), 5e-6 + 5e-6 * theta.sin()]);
+        }
+        let mut open_geoms = Vec::new();
+        segment_open_chain(&tangent_chain, 5e-9, 5e-9, &mut open_geoms);
+        assert!(
+            open_geoms.iter().any(|g| matches!(g, DGeom::Arc { .. })),
+            "expected tangent line+arc open chain to recover DGeom::Arc, got {open_geoms:?}"
+        );
+        assert!(
+            open_geoms.len() <= 4,
+            "expected 200-vertex tangent line+arc chain to collapse cleanly into <= 4 primitives, got {:?}",
+            open_geoms
+        );
     }
 }

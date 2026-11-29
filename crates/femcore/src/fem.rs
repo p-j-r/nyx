@@ -579,8 +579,8 @@ pub const TET_FACES: [[usize; 3]; 4] = [[1, 2, 3], [0, 2, 3], [0, 1, 3], [0, 1, 
 /// Builds a map from each sorted triangle face `[v0, v1, v2]` in a 3D tetrahedral mesh to one adjacent
 /// cell index `ci` (lowest cell index) and its 3 local vertex indices `[la, lb, lc]` in `0..4` ordered
 /// so that `[v[la], v[lb], v[lc]] == [v0, v1, v2]`.
-pub fn build_face_to_cell_3d(mesh: &SimplexMesh) -> std::collections::HashMap<[u32; 3], (usize, [usize; 3])> {
-    let mut map = std::collections::HashMap::with_capacity(mesh.n_cells() * 2);
+pub fn build_face_to_cell_3d(mesh: &SimplexMesh) -> std::collections::BTreeMap<[u32; 3], (usize, [usize; 3])> {
+    let mut map = std::collections::BTreeMap::new();
     if mesh.dim != 3 {
         return map;
     }
@@ -598,9 +598,8 @@ pub fn build_face_to_cell_3d(mesh: &SimplexMesh) -> std::collections::HashMap<[u
 /// Builds a map from each sorted triangle face `[v0, v1, v2]` in a 3D tetrahedral mesh to all adjacent
 /// cells `(ci, [la, lb, lc])` in ascending cell index order, where `[la, lb, lc]` are the local vertex
 /// indices in `0..4` ordered so that `[v[la], v[lb], v[lc]] == [v0, v1, v2]`.
-pub fn build_face_to_cells_3d(mesh: &SimplexMesh) -> std::collections::HashMap<[u32; 3], Vec<(usize, [usize; 3])>> {
-    let mut map: std::collections::HashMap<[u32; 3], Vec<(usize, [usize; 3])>> =
-        std::collections::HashMap::with_capacity(mesh.n_cells() * 2);
+pub fn build_face_to_cells_3d(mesh: &SimplexMesh) -> std::collections::BTreeMap<[u32; 3], Vec<(usize, [usize; 3])>> {
+    let mut map: std::collections::BTreeMap<[u32; 3], Vec<(usize, [usize; 3])>> = std::collections::BTreeMap::new();
     if mesh.dim != 3 {
         return map;
     }

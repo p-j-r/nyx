@@ -36,7 +36,8 @@ use super::entropy::{self, Model};
 use crate::mesh::cells::{CellMesh, CellType};
 
 const MAGIC: &[u8; 4] = b"FMSH";
-const VERSION: u8 = 2;
+const VERSION_V2: u8 = 2;
+const VERSION_V3: u8 = 3;
 
 fn put_varint(out: &mut Vec<u8>, mut v: u64) {
     while v >= 0x80 {
@@ -376,11 +377,13 @@ pub fn encode<const D: usize>(m: &CellMesh<D>) -> Vec<u8> {
     encode_steps(m, &[])
 }
 
-/// Encode a mesh with result steps. Panics if a field's length does not match its location.
+/// Encode a mesh with result steps. Uses v2 for straight meshes and v3 when `edge_nodes`,
+/// `qp_edges`, or `quad_face_nodes` are present. Panics if a field's length does not match its location.
 pub fn encode_steps<const D: usize>(m: &CellMesh<D>, steps: &[Step]) -> Vec<u8> {
+    let has_curved_meta = !m.edge_nodes.is_empty() || !m.qp_edges.is_empty() || !m.quad_face_nodes.is_empty();
     let mut o = Vec::new();
     o.extend_from_slice(MAGIC);
-    o.push(VERSION);
+    o.push(if has_curved_meta { VERSION_V3 } else { VERSION_V2 });
     o.push(D as u8);
     put_varint(&mut o, m.n_points() as u64);
     put_varint(&mut o, m.n_cells() as u64);
@@ -396,6 +399,43 @@ pub fn encode_steps<const D: usize>(m: &CellMesh<D>, steps: &[Step]) -> Vec<u8> 
     put_runs(&mut o, (0..m.n_facets()).map(|f| m.facet(f).len() as i64));
     put_conn(&mut o, &m.facet_conn, &m.facet_offsets);
     put_runs(&mut o, m.facet_label.iter().map(|&l| l as i64));
+    if has_curved_meta {
+        put_varint(&mut o, m.edge_nodes.len() as u64);
+        if !m.edge_nodes.is_empty() {
+            let mut en_conn = Vec::with_capacity(m.edge_nodes.len() * 2);
+            for &(pr, _) in &m.edge_nodes {
+                en_conn.extend_from_slice(&pr);
+            }
+            let en_off = offsets_of(&vec![2; m.edge_nodes.len()]);
+            put_conn(&mut o, &en_conn, &en_off);
+            for a in 0..D {
+                let col: Vec<f64> = m.edge_nodes.iter().map(|&(_, p)| p[a]).collect();
+                put_f64s(&mut o, &col);
+            }
+        }
+        put_varint(&mut o, m.qp_edges.len() as u64);
+        if !m.qp_edges.is_empty() {
+            let mut qp_conn = Vec::with_capacity(m.qp_edges.len() * 2);
+            for &pr in &m.qp_edges {
+                qp_conn.extend_from_slice(&pr);
+            }
+            let qp_off = offsets_of(&vec![2; m.qp_edges.len()]);
+            put_conn(&mut o, &qp_conn, &qp_off);
+        }
+        put_varint(&mut o, m.quad_face_nodes.len() as u64);
+        if !m.quad_face_nodes.is_empty() {
+            let mut qf_conn = Vec::with_capacity(m.quad_face_nodes.len() * 4);
+            for &(q, _) in &m.quad_face_nodes {
+                qf_conn.extend_from_slice(&q);
+            }
+            let qf_off = offsets_of(&vec![4; m.quad_face_nodes.len()]);
+            put_conn(&mut o, &qf_conn, &qf_off);
+            for a in 0..D {
+                let col: Vec<f64> = m.quad_face_nodes.iter().map(|&(_, p)| p[a]).collect();
+                put_f64s(&mut o, &col);
+            }
+        }
+    }
     for s in steps {
         o.extend_from_slice(&s.value.to_bits().to_le_bytes());
         put_varint(&mut o, s.fields.len() as u64);
@@ -433,7 +473,8 @@ pub fn decode_dataset<const D: usize>(bytes: &[u8]) -> Result<Dataset<D>, String
     if r.bytes(4)? != MAGIC {
         return Err("bad magic".into());
     }
-    if r.byte()? != VERSION {
+    let version = r.byte()?;
+    if version != VERSION_V2 && version != VERSION_V3 {
         return Err("unsupported version".into());
     }
     if r.byte()? as usize != D {
@@ -455,6 +496,47 @@ pub fn decode_dataset<const D: usize>(bytes: &[u8]) -> Result<Dataset<D>, String
     m.facet_conn = get_conn(&mut r, &fsizes, np)?;
     m.facet_offsets = offsets_of(&fsizes);
     m.facet_label = get_runs(&mut r, nf)?.into_iter().map(|v| v as i32).collect();
+    if version == VERSION_V3 {
+        let n_en = r.varint()? as usize;
+        if n_en > 0 {
+            let en_conn = get_conn(&mut r, &vec![2; n_en], np)?;
+            let en_axes: Vec<Vec<f64>> = (0..D).map(|_| get_f64s(&mut r, n_en)).collect::<Result<_, _>>()?;
+            m.edge_nodes = (0..n_en)
+                .map(|i| {
+                    let a = en_conn[2 * i];
+                    let b = en_conn[2 * i + 1];
+                    ([a.min(b), a.max(b)], std::array::from_fn(|k| en_axes[k][i]))
+                })
+                .collect();
+        }
+        let n_qp = r.varint()? as usize;
+        if n_qp > 0 {
+            let qp_conn = get_conn(&mut r, &vec![2; n_qp], np)?;
+            m.qp_edges = (0..n_qp)
+                .map(|i| {
+                    let a = qp_conn[2 * i];
+                    let b = qp_conn[2 * i + 1];
+                    [a.min(b), a.max(b)]
+                })
+                .collect();
+        }
+        let n_qf = r.varint()? as usize;
+        if n_qf > 0 {
+            let qf_conn = get_conn(&mut r, &vec![4; n_qf], np)?;
+            let qf_axes: Vec<Vec<f64>> = (0..D).map(|_| get_f64s(&mut r, n_qf)).collect::<Result<_, _>>()?;
+            m.quad_face_nodes = (0..n_qf)
+                .map(|i| {
+                    let q = crate::mesh::cells::canonical_quad_face([
+                        qf_conn[4 * i],
+                        qf_conn[4 * i + 1],
+                        qf_conn[4 * i + 2],
+                        qf_conn[4 * i + 3],
+                    ]);
+                    (q, std::array::from_fn(|k| qf_axes[k][i]))
+                })
+                .collect();
+        }
+    }
     let mut steps = Vec::new();
     for _ in 0..ns {
         let value = f64::from_bits(u64::from_le_bytes(r.bytes(8)?.try_into().unwrap()));
@@ -662,5 +744,32 @@ mod tests {
         let d = decode_dataset::<2>(&enc).unwrap();
         assert!(u.iter().zip(&d.steps[0].fields[0].data).all(|(a, b)| a.to_bits() == b.to_bits()));
         assert!(enc.len() < encode(&m).len() + u.len() * 8);
+    }
+
+    #[test]
+    fn fmsh_v3_roundtrips_curved_edge_qp_and_quad_face_nodes_losslessly() {
+        let mut m = CellMesh::<3>::new();
+        m.points = vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0],
+            [0.0, 1.0, 1.0],
+        ];
+        m.push_cell(CellType::Hex, &[0, 1, 2, 3, 4, 5, 6, 7], 1);
+        m.set_edge_nodes([([0, 1], [0.5, -0.05, 0.0]), ([2, 3], [0.25, 1.02, 0.0])]);
+        m.qp_edges = vec![[0, 1]];
+        m.set_quad_face_nodes([([0, 1, 2, 3], [0.5, 0.5, -0.02])]);
+
+        let bytes = encode(&m);
+        assert_eq!(bytes[4], 3, "curved/QP CellMesh must write .fmsh v3");
+        let back = decode::<3>(&bytes).unwrap();
+        same(&m, &back);
+        assert_eq!(back.edge_nodes, m.edge_nodes);
+        assert_eq!(back.qp_edges, m.qp_edges);
+        assert_eq!(back.quad_face_nodes, m.quad_face_nodes);
     }
 }

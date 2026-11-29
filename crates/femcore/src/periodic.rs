@@ -76,32 +76,60 @@ pub fn match_vertices(mesh: &SimplexMesh, p: &Periodic) -> Result<Match, String>
         grid.entry(key(mesh.point(v as usize))).or_default().push(v);
     }
     let mut map = HashMap::new();
+    let mut used_dest = BTreeSet::new();
+    let mut offsets: Vec<Vec<i64>> = vec![vec![]];
+    for _ in 0..d {
+        offsets = offsets
+            .into_iter()
+            .flat_map(|o| {
+                (-1..=1).map(move |dk| {
+                    let mut n = o.clone();
+                    n.push(dk);
+                    n
+                })
+            })
+            .collect();
+    }
     for &s in &sv {
         let target: Vec<f64> = (0..d).map(|k| mesh.point(s as usize)[k] + shift[k]).collect();
         let kt = key(&target);
-        let mut found = None;
-        // neighbouring grid cells in every direction
-        let mut offsets: Vec<Vec<i64>> = vec![vec![]];
-        for _ in 0..d {
-            offsets = offsets.into_iter().flat_map(|o| (-1..=1).map(move |dk| { let mut n = o.clone(); n.push(dk); n })).collect();
-        }
-        for off in offsets {
-            let kk: Vec<i64> = kt.iter().zip(&off).map(|(a, b)| a + b).collect();
+        let mut candidates: Vec<(f64, u32)> = Vec::new();
+        for off in &offsets {
+            let kk: Vec<i64> = kt.iter().zip(off).map(|(a, b)| a + b).collect();
             if let Some(l) = grid.get(&kk) {
                 for &t in l {
                     let pt = mesh.point(t as usize);
                     if (0..d).all(|k| (pt[k] - target[k]).abs() <= tol) {
-                        found = Some(t);
+                        let d2 = (0..d).map(|k| (pt[k] - target[k]).powi(2)).sum::<f64>();
+                        candidates.push((d2, t));
                     }
                 }
             }
         }
-        match found {
-            Some(t) => {
-                map.insert(s, t);
-            }
-            None => return Err(format!("no vertex on the destination boundary matches source vertex {s} shifted by the translation: the meshes of the periodic boundaries must be identical")),
+        if candidates.is_empty() {
+            return Err(format!(
+                "no vertex on the destination boundary matches source vertex {s} shifted by the translation: the meshes of the periodic boundaries must be identical"
+            ));
         }
+        candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        candidates.dedup_by_key(|c| c.1);
+        if candidates.len() > 1 {
+            return Err(format!(
+                "ambiguous periodic vertex match for source vertex {s}: {} destination vertices lie within tolerance {:.3e}",
+                candidates.len(),
+                tol
+            ));
+        }
+        let t = candidates[0].1;
+        if !used_dest.insert(t) {
+            return Err(format!(
+                "non-bijective periodic vertex mapping: multiple source vertices map to destination vertex {t}"
+            ));
+        }
+        map.insert(s, t);
+    }
+    if map.len() != sv.len() || used_dest.len() != dv.len() {
+        return Err("periodic vertex matching failed bijectivity check across boundaries".into());
     }
     Ok(Match { map, src_facets, shift })
 }
@@ -660,5 +688,45 @@ mod tests {
         // Short circuit: x1 = x0, x0 = 0 V, x1 = 1 V
         let err_fix = Reduction::try_build_real_with_values(2, &[(1, 0, 1.0)], &[(0, 0.0), (1, 1.0)]).unwrap_err();
         assert!(err_fix.contains("conflicting Dirichlet"), "{err_fix}");
+    }
+
+    #[test]
+    fn match_vertices_rejects_non_bijective_mapping() {
+        // Case 1: Ambiguous match (two destination vertices within tol = 1e-6 * extent).
+        let pts_amb = vec![
+            0.0, 0.0, 0.0, 1e-8, 0.0, 1.0,
+            1.0, 0.0, 1.0, 1e-8, 1.0, 1.0,
+        ];
+        let mesh_amb = SimplexMesh::new(
+            2,
+            pts_amb,
+            vec![0, 2, 3],
+            vec![1],
+            vec![0, 1, 1, 2, 3, 4, 4, 5],
+            vec![10, 10, 20, 20],
+        );
+        let p = Periodic { source: vec![10], dest: vec![20], phase: 0.0 };
+        let Err(err_amb) = match_vertices(&mesh_amb, &p) else {
+            panic!("expected ambiguous periodic match to fail");
+        };
+        assert!(err_amb.contains("ambiguous"), "unexpected error: {err_amb}");
+
+        // Case 2: Non-bijective collision (two source vertices both uniquely pick dest vertex 3).
+        let pts_col = vec![
+            0.0, 0.0, 0.0, 8e-7, 0.0, 1.0,
+            1.0, 4e-7, 1.0, 0.5, 1.0, 0.5 + 4e-7,
+        ];
+        let mesh_col = SimplexMesh::new(
+            2,
+            pts_col,
+            vec![0, 2, 3],
+            vec![1],
+            vec![0, 1, 1, 2, 3, 4, 4, 5],
+            vec![10, 10, 20, 20],
+        );
+        let Err(err_col) = match_vertices(&mesh_col, &p) else {
+            panic!("expected non-bijective periodic match to fail");
+        };
+        assert!(err_col.contains("non-bijective"), "unexpected error: {err_col}");
     }
 }

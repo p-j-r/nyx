@@ -287,7 +287,7 @@ impl Verts {
         (self.p.len() - 1) as u32
     }
     fn cell_with(p: V2, width: f64) -> (i64, i64) {
-        ((p[0] / width).floor() as i64, (p[1] / width).floor() as i64)
+        ((p[0] / width).floor().clamp(-4.0e15, 4.0e15) as i64, (p[1] / width).floor().clamp(-4.0e15, 4.0e15) as i64)
     }
     /// Clusters raw vertices by union-find over `d <= tol`, rejects clusters whose diameter exceeds
     /// `band` (`64 * tol`) and near-miss vertex/centroid pairs, snaps every cluster to its deterministic
@@ -318,7 +318,7 @@ impl Verts {
             }
         }
         // Reject raw points in distinct clusters that fall within the undecidable band `(tol, band]`.
-        let mut comp_map: HashMap<u32, Vec<usize>> = HashMap::new();
+        let mut comp_map: std::collections::BTreeMap<u32, Vec<usize>> = std::collections::BTreeMap::new();
         for i in 0..n {
             comp_map.entry(dsu.find(i as u32)).or_default().push(i);
         }

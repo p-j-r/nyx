@@ -18,18 +18,24 @@ pub struct DisplayMesh {
     pub seg_edge: Vec<u32>,
 }
 
-fn area2(p: &[V3], a: u32, b: u32, c: u32) -> f64 {
-    let (a, b, c) = (p[a as usize], p[b as usize], p[c as usize]);
+fn area2_pts(a: V3, b: V3, c: V3) -> f64 {
     (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
 }
 
-fn in_tri(p: &[V3], t: [u32; 3], q: u32) -> bool {
-    let pq = p[q as usize];
-    if t.iter().any(|&v| p[v as usize][0] == pq[0] && p[v as usize][1] == pq[1]) {
+fn in_tri_pts(t0: V3, t1: V3, t2: V3, pq: V3) -> bool {
+    if (t0[0] == pq[0] && t0[1] == pq[1]) || (t1[0] == pq[0] && t1[1] == pq[1]) || (t2[0] == pq[0] && t2[1] == pq[1]) {
         return false;
     }
-    let (a, b, c) = (area2(p, t[0], t[1], q), area2(p, t[1], t[2], q), area2(p, t[2], t[0], q));
+    let (a, b, c) = (area2_pts(t0, t1, pq), area2_pts(t1, t2, pq), area2_pts(t2, t0, pq));
     a >= 0.0 && b >= 0.0 && c >= 0.0
+}
+
+fn area2(p: &[V3], a: u32, b: u32, c: u32) -> f64 {
+    area2_pts(p[a as usize], p[b as usize], p[c as usize])
+}
+
+fn in_tri(p: &[V3], t: [u32; 3], q: u32) -> bool {
+    in_tri_pts(p[t[0] as usize], p[t[1] as usize], p[t[2] as usize], p[q as usize])
 }
 
 /// Triangulates a counter-clockwise outer loop with clockwise holes (indices into `p`).
@@ -55,19 +61,12 @@ pub(crate) fn triangulate(p: &[V3], outer: Vec<u32>, mut holes: Vec<Vec<u32>>) -
         let Some(mut ip) = best else { continue };
         // a reflex vertex inside the triangle (M, hit, P) would block the bridge: take the one closest to the ray
         let hit = [bx, mp[1], 0.0];
-        let mut pts = p.to_vec();
-        let (hi, pi) = (pts.len() as u32, poly[ip]);
-        pts.push(hit);
-        let tri = [h[m], hi, pi];
+        let pi = poly[ip];
+        let (t1, t2) =
+            if area2_pts(mp, hit, p[pi as usize]) >= 0.0 { (hit, p[pi as usize]) } else { (p[pi as usize], hit) };
         let mut bestc = f64::NEG_INFINITY;
         for (j, &v) in poly.iter().enumerate() {
-            if v != pi
-                && in_tri(
-                    &pts,
-                    if area2(&pts, tri[0], tri[1], tri[2]) >= 0.0 { tri } else { [tri[0], tri[2], tri[1]] },
-                    v,
-                )
-            {
+            if v != pi && in_tri_pts(mp, t1, t2, p[v as usize]) {
                 let d = sub3(p[v as usize], mp);
                 let c = d[0] / (d[0].hypot(d[1]).max(1e-300));
                 if c > bestc {
@@ -204,6 +203,7 @@ impl Evaluated {
         let empty = Complex::default();
         let ov = cx.stack.as_ref().map_or(&empty, |s| &s.overlay);
         let flat = if cx.stack.is_some() { ov.tessellate2d(max_dev, big) } else { DisplayMesh::default() };
+        let mut planar_cache: Vec<Option<DisplayMesh>> = vec![None; cx.planar.len()];
         let mut m = DisplayMesh::default();
         for (fi, f) in cx.faces.iter().enumerate() {
             let fi = fi as u32;
@@ -225,8 +225,8 @@ impl Evaluated {
                     }
                 }
                 FaceGeom::Planar { plane, cell } => {
-                    let pd = &cx.planar[plane as usize];
-                    let flat = pd.cx.tessellate2d(max_dev, big);
+                    let pi = plane as usize;
+                    let flat = planar_cache[pi].get_or_insert_with(|| cx.planar[pi].cx.tessellate2d(max_dev, big));
                     let base = m.points.len() as u32;
                     m.points.extend(flat.points.iter().map(|p| cx.plane_lift(plane, [p[0], p[1]])));
                     for (t, &c) in flat.tris.iter().zip(&flat.tri_face) {

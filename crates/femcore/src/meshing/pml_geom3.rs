@@ -8,19 +8,20 @@
 //! and cell IDs (`0..n_physical`), `z`-stratified wafer material continuation, radial/lateral `Op::Sheet`
 //! `Quad` extrusion, interior dielectric interfaces, and lockstep curved concentric shells.
 
-use crate::adapt::work::{facet_key, simplex_to_adapt, FacetKey};
-use crate::mesh::cells::{canonical_quad_face, CellMesh};
+use crate::adapt::work::simplex_to_adapt;
+use crate::mesh::cells::CellMesh;
 use crate::mesh::{Mesh, SimplexMesh};
 use crate::meshing::adapt3d::FaceTable;
 use crate::meshing::geomdrive::MeshedGeom;
 use crate::meshing::pml_box::{build_pml_with_sheets, propagate_cartesian_edge_nodes, PmlSpec};
+use crate::meshing::pml_common::{canonical_quad_face, facet_key, validate_pml_ray_invariance, FacetKey};
 use crate::meshing::pml_cyl::{
     build_pml_cylinder_3d_with_edges_and_sheets, CylPmlSpec3d, CylRegionRole,
 };
 use crate::meshing::pml_geom::{compute_min_pml_scaled_jacobian, PmlReport};
 use crate::meshing::pml_sphere::{build_pml_sphere_3d_with_edges, SpherePmlSpec3d};
 use geom::model::{PmlCoordKind, PmlGrowMode, PmlRole, RegionKind};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// What [`structured_pml_3d_native`] returns.
 #[derive(Clone)]
@@ -76,7 +77,7 @@ pub fn structured_pml_3d_native(g: MeshedGeom) -> Result<Native3, String> {
 pub fn structured_pml_3d_native_with_curved(g: MeshedGeom, curved: bool) -> Result<Native3, String> {
     let curved = curved || g.mesh.has_curved();
     let ev = g.eval.clone();
-    ev.validate_pml_ray_invariance().map_err(|e| e.to_string())?;
+    validate_pml_ray_invariance(&ev)?;
     let pieces = ev.pml_regions();
     if pieces.is_empty() {
         let n = g.mesh.n_cells();
@@ -93,11 +94,11 @@ pub fn structured_pml_3d_native_with_curved(g: MeshedGeom, curved: bool) -> Resu
         }
         v
     };
-    let pml_domains: HashSet<i32> = pieces
+    let pml_domains: BTreeSet<i32> = pieces
         .iter()
         .map(|p| domain_of_region[p.region as usize])
         .collect();
-    let mut parent_of_pml: HashMap<i32, i32> = HashMap::new();
+    let mut parent_of_pml: BTreeMap<i32, i32> = BTreeMap::new();
     for p in pieces {
         if let Some(par) = p.parent {
             parent_of_pml.insert(domain_of_region[p.region as usize], domain_of_region[par as usize]);
@@ -126,7 +127,7 @@ pub fn structured_pml_3d_native_with_curved(g: MeshedGeom, curved: bool) -> Resu
     if is_spherical {
         let p0 = &pieces[0];
         let n_layers = (p0.layers.round() as usize).max(1);
-        let mut piece_of_mat: HashMap<i32, i32> = HashMap::new();
+        let mut piece_of_mat: BTreeMap<i32, i32> = BTreeMap::new();
         for p in pieces {
             if let Some(par) = p.parent {
                 piece_of_mat.insert(domain_of_region[par as usize], domain_of_region[p.region as usize]);
@@ -224,7 +225,7 @@ pub fn structured_pml_3d_native_with_curved(g: MeshedGeom, curved: bool) -> Resu
         let mut z_min_thickness = 0.0f64;
         let mut z_max_layers = 0usize;
         let mut z_max_thickness = 0.0f64;
-        let mut piece_of_role: HashMap<(CylRegionRole, i32), i32> = HashMap::new();
+        let mut piece_of_role: BTreeMap<(CylRegionRole, i32), i32> = BTreeMap::new();
 
         for p in pieces {
             let n = (p.layers.round() as usize).max(1);
@@ -402,7 +403,7 @@ pub fn structured_pml_3d_native_with_curved(g: MeshedGeom, curved: bool) -> Resu
     spec.label_stride = stride;
     spec.outer_label = None;
 
-    let mut piece_of: HashMap<([i8; 3], i32), i32> = HashMap::new();
+    let mut piece_of: BTreeMap<([i8; 3], i32), i32> = BTreeMap::new();
     for p in pieces {
         if let Some(parent) = p.parent {
             piece_of.insert(
@@ -570,18 +571,18 @@ fn populate_3d_facets(
     ev: &geom::eval::Evaluated,
     g: &MeshedGeom,
     table: &FaceTable,
-    outer_faces: &HashMap<i32, Vec<u32>>,
-    parent_of_pml: &HashMap<i32, i32>,
+    outer_faces: &BTreeMap<i32, Vec<u32>>,
+    parent_of_pml: &BTreeMap<i32, i32>,
     mode: PmlGrowMode,
     cm: &mut CellMesh<3>,
     n_phys_points: usize,
-    phys_facet_label: &HashMap<FacetKey, i32>,
+    phys_facet_label: &BTreeMap<FacetKey, i32>,
     interior_sheets: &[([u32; 3], i32)],
     extruded_sheets: &[([u32; 4], i32)],
     keep_existing_exterior: bool,
 ) -> Result<(), String> {
     let face_cells = cm.face_cells();
-    let mut emitted_keys: HashSet<FacetKey> = HashSet::new();
+    let mut emitted_keys: BTreeSet<FacetKey> = BTreeSet::new();
 
     if keep_existing_exterior && cm.n_facets() > 0 {
         for f in 0..cm.n_facets() {
@@ -737,13 +738,13 @@ fn collect_outer_geom_faces(
     ev: &geom::eval::Evaluated,
     g: &MeshedGeom,
     domain_of_region: &[i32],
-) -> HashMap<i32, Vec<u32>> {
+) -> BTreeMap<i32, Vec<u32>> {
     let mut nothing = vec![true; ev.regions().len()];
     for d in &g.labels.domains {
         nothing[d.region as usize] = matches!(d.kind, RegionKind::Hole | RegionKind::Void);
     }
     let cx = ev.complex();
-    let mut m: HashMap<i32, Vec<u32>> = HashMap::new();
+    let mut m: BTreeMap<i32, Vec<u32>> = BTreeMap::new();
     for i in 0..cx.facet_count() as u32 {
         let (l, r) = cx.facet_sides(i);
         let outside = |x: Option<u32>| x.is_none_or(|x| nothing[x as usize]);
@@ -764,14 +765,14 @@ fn collect_interior_sheet_tris(
     phys: &SimplexMesh,
 ) -> Vec<([u32; 3], i32)> {
     let cx = ev.complex();
-    let sheet_labels: HashSet<i32> = cx
+    let sheet_labels: BTreeSet<i32> = cx
         .faces
         .iter()
         .enumerate()
         .filter(|(_, f)| f.is_sheet())
         .filter_map(|(fi, _)| g.labels.label_of_edge(fi as u32))
         .collect();
-    let mut phys_face_doms: HashMap<[u32; 3], Vec<i32>> = HashMap::new();
+    let mut phys_face_doms: BTreeMap<[u32; 3], Vec<i32>> = BTreeMap::new();
     for c in 0..phys.n_cells() {
         let v = phys.cell(c);
         let dom = phys.cell_labels[c];
@@ -808,7 +809,7 @@ fn nearest_outer_label_3d(
     ev: &geom::eval::Evaluated,
     g: &MeshedGeom,
     table: &FaceTable,
-    outer_faces: &HashMap<i32, Vec<u32>>,
+    outer_faces: &BTreeMap<i32, Vec<u32>>,
     domain: i32,
     p: [f64; 3],
     want_normal: Option<[f64; 3]>,
@@ -844,17 +845,17 @@ fn nearest_outer_label_3d(
 
 type PhysPart3d = (
     SimplexMesh,
-    HashMap<FacetKey, i32>,
+    BTreeMap<FacetKey, i32>,
     Vec<([u32; 2], [f64; 3])>,
     Vec<[u32; 2]>,
 );
 
 /// The mesh without the cells of `drop`, vertices renumbered in order (`unchanged` when `drop` removes 0 cells),
 /// surviving facet labels by face key, surviving `edge_nodes`, and surviving `qp_edges`.
-fn physical_part(m: &SimplexMesh, drop: &HashSet<i32>) -> PhysPart3d {
+fn physical_part(m: &SimplexMesh, drop: &BTreeSet<i32>) -> PhysPart3d {
     let keep: Vec<usize> = (0..m.n_cells()).filter(|&c| !drop.contains(&m.cell_labels[c])).collect();
     if keep.len() == m.n_cells() {
-        let mut by_key = HashMap::with_capacity(m.n_facets());
+        let mut by_key = BTreeMap::new();
         for f in 0..m.n_facets() {
             let v = m.facet(f);
             by_key.insert(facet_key(&[v[0], v[1], v[2]]), m.facet_labels[f]);
@@ -879,8 +880,8 @@ fn physical_part(m: &SimplexMesh, drop: &HashSet<i32>) -> PhysPart3d {
     }
     let mut cells = vec![];
     let mut cell_labels = vec![];
-    let mut faces: HashSet<[u32; 3]> = HashSet::new();
-    let mut edges: HashSet<(u32, u32)> = HashSet::new();
+    let mut faces: BTreeSet<[u32; 3]> = BTreeSet::new();
+    let mut edges: BTreeSet<(u32, u32)> = BTreeSet::new();
     for &c in &keep {
         let v: Vec<u32> = m.cell(c).iter().map(|&x| new_id[x as usize]).collect();
         for i in 0..4 {
@@ -898,7 +899,7 @@ fn physical_part(m: &SimplexMesh, drop: &HashSet<i32>) -> PhysPart3d {
     }
     let mut facets = vec![];
     let mut facet_labels = vec![];
-    let mut by_key = HashMap::new();
+    let mut by_key = BTreeMap::new();
     for f in 0..m.n_facets() {
         let v = m.facet(f);
         let t = [new_id[v[0] as usize], new_id[v[1] as usize], new_id[v[2] as usize]];

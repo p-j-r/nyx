@@ -211,25 +211,7 @@ pub struct IbcJjAssembly3D {
     pub warnings: Vec<String>,
 }
 
-pub use femcore::fem::build_face_to_cell_3d;
-
-/// Maps each sorted 3D triangle `[v0, v1, v2]` to all adjacent tetrahedra `(ci, lf)` (1 for exterior faces,
-/// 2 for interior sheet faces), with `lf` ordered so `mesh.cell(ci)[lf[k]] == tri[k]` for `k = 0..3`.
-pub fn build_face_to_cells_3d(mesh: &Discretisation) -> HashMap<[u32; 3], Vec<(usize, [usize; 3])>> {
-    let mut map: HashMap<[u32; 3], Vec<(usize, [usize; 3])>> = HashMap::with_capacity(mesh.n_cells() * 2);
-    for ci in 0..mesh.n_cells() {
-        let v = mesh.cell(ci);
-        for f in FACES {
-            let key = sorted3(v[f[0]], v[f[1]], v[f[2]]);
-            let mut lf = [0usize; 3];
-            for (k, &tv) in key.iter().enumerate() {
-                lf[k] = v.iter().position(|&cv| cv == tv).expect("face vertex belongs to cell");
-            }
-            map.entry(key).or_default().push((ci, lf));
-        }
-    }
-    map
-}
+pub use femcore::fem::{build_face_to_cell_3d, build_face_to_cells_3d};
 
 /// Precomputed quadrature-point surface-current basis on perturbative `surface_impedance` triangles (FR-30).
 /// Each quadrature point evaluates `K_tilde = n_hat x [mu_r^-1 curl E]` (jump across both sides on interior
@@ -567,7 +549,7 @@ fn curved_edge_length(mesh: &Discretisation, curved_edges: &HashMap<(u32, u32), 
 /// `orient_into_cell` is true) using `CurvedTet::dx_dlam` on curved elements.
 fn curved_tri_area_and_normal(
     mesh: &Discretisation,
-    face_to_cells: &HashMap<[u32; 3], Vec<(usize, [usize; 3])>>,
+    face_to_cells: &BTreeMap<[u32; 3], Vec<(usize, [usize; 3])>>,
     tri_sorted: [u32; 3],
     orient_into_cell: bool,
 ) -> Option<(f64, [f64; 3])> {
@@ -632,7 +614,7 @@ fn eval_triangle_tangential_basis(
     mesh: &Discretisation,
     ned: &Ned3,
     geo: &femcore::fem::Geometry,
-    face_to_cell: &HashMap<[u32; 3], (usize, [usize; 3])>,
+    face_to_cell: &BTreeMap<[u32; 3], (usize, [usize; 3])>,
     tri_sorted: [u32; 3],
 ) -> Result<(f64, [f64; 3], Vec<usize>, Vec<f64>, Vec<Vec<[f64; 3]>>), String> {
     let &(ci, lf) = face_to_cell

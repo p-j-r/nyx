@@ -735,9 +735,7 @@ pub fn smooth_pass(w: &mut Work3, field: &dyn MetricField<3>, geom: &dyn Geometr
                         nb.push(e[0]);
                     }
                 }
-                if has_sheets {
-                    nb.sort_unstable();
-                }
+                nb.sort_unstable();
             }
             VClass3::Surface(p) => {
                 for &t in star {

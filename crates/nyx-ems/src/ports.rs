@@ -157,7 +157,7 @@ pub fn eval_triangle_tangential_basis_ordered(
     mesh: &Discretisation,
     ned: &Ned3,
     geo: &femcore::fem::Geometry,
-    face_to_cell: &HashMap<[u32; 3], (usize, [usize; 3])>,
+    face_to_cell: &std::collections::BTreeMap<[u32; 3], (usize, [usize; 3])>,
     tri_sorted: [u32; 3],
 ) -> Result<(usize, f64, [f64; 3], Vec<usize>, Vec<f64>, Vec<Vec<[f64; 3]>>), String> {
     let &(ci, _) = face_to_cell
