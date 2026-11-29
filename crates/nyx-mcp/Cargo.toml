@@ -17,5 +17,8 @@ nyx-engine = { path = "../nyx-engine" }
 nyx-script = { path = "../nyx-script" }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 
+[features]
+gpu = ["nyx-engine/gpu"]
+
 [dev-dependencies]
 bolero = "0.13"

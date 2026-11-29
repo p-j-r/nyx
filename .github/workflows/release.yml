@@ -99,7 +99,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --release -p nyx -p nyx-engine -p nyx-mcp -p nyx-script -p nyx-connect -p nyx-install
+          cargo build --release -p nyx -p nyx-engine -p nyx-mcp -p nyx-script --features nyx-engine/gpu
+          cargo build --release -p nyx-connect -p nyx-install
           cargo build --release -p nyx-install --features gui --bin nyx-setup
 
       - name: Build release binaries (macOS x86_64 cross-compile)
@@ -109,7 +110,8 @@ jobs:
           set -euo pipefail
           # Build host packager first so `nyx-pack` executes natively on ARM64 runners.
           cargo build --release -p nyx-install --bin nyx-pack
-          cargo build --release --target "${{ matrix.target }}" -p nyx -p nyx-engine -p nyx-mcp -p nyx-script -p nyx-connect -p nyx-install
+          cargo build --release --target "${{ matrix.target }}" -p nyx -p nyx-engine -p nyx-mcp -p nyx-script --features nyx-engine/gpu
+          cargo build --release --target "${{ matrix.target }}" -p nyx-connect -p nyx-install
           cargo build --release --target "${{ matrix.target }}" -p nyx-install --features gui --bin nyx-setup
 
       - name: Package distribution bundles with nyx-pack (Windows & Linux)
@@ -283,6 +285,8 @@ jobs:
           generate_release_notes: true
           body: |
             Cross-platform binary release of `nyx` (Windows x86_64, Linux x86_64, macOS arm64 & x86_64).
+
+            Prebuilt binaries include built-in `wgpu`/WGSL GPU compute acceleration (Vulkan / DirectX 12 / Metal) with automatic CPU fallback, pure-Rust HDF5 storage, and macOS portable `.zip` archives alongside `.dmg`.
 
             ### Verification
             - Verify download checksums against `SHA256SUMS.txt` (`sha256sum -c SHA256SUMS.txt`).
