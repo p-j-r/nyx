@@ -680,6 +680,77 @@ pub fn mode_fields_complex_cells(
     (fields, cells)
 }
 
+fn solve_modes_with_pml_expansion<F>(
+    asm: &ModeAssemblyC,
+    target: C,
+    n_modes: usize,
+    has_pml: bool,
+    mut compute_metrics: F,
+) -> Result<(ModesC, Vec<WaveguideModeMetrics>), String>
+where
+    F: FnMut(&ModesC) -> Result<Vec<WaveguideModeMetrics>, String>,
+{
+    let max_dof = asm.a.nrows().saturating_sub(1).max(1);
+    let min_ask = n_modes.min(max_dof);
+    let cap = (n_modes * 4).max(n_modes + 16).min(max_dof).max(min_ask);
+    let mut n_ask = if has_pml { (n_modes + 4).min(cap).max(min_ask) } else { min_ask };
+    let mut modes = solve_mode_pairs_complex(asm, target, n_ask)?;
+    let mut mode_metrics = compute_metrics(&modes)?;
+    if has_pml && !modes.neff.is_empty() {
+        let mut keep: Vec<usize> =
+            (0..modes.neff.len()).filter(|&i| mode_metrics[i].layer_fraction < 0.25).take(n_modes).collect();
+        while keep.len() < n_modes && n_ask < cap && modes.neff.len() >= n_ask {
+            let next_ask = (n_ask * 2).min(cap);
+            if next_ask <= n_ask {
+                break;
+            }
+            n_ask = next_ask;
+            modes = solve_mode_pairs_complex(asm, target, n_ask)?;
+            mode_metrics = compute_metrics(&modes)?;
+            keep = (0..modes.neff.len()).filter(|&i| mode_metrics[i].layer_fraction < 0.25).take(n_modes).collect();
+        }
+        if !keep.is_empty() {
+            modes.neff = keep.iter().map(|&i| modes.neff[i]).collect();
+            modes.et = keep.iter().map(|&i| modes.et[i].clone()).collect();
+            modes.phi = keep.iter().map(|&i| modes.phi[i].clone()).collect();
+            if !modes.et_left.is_empty() {
+                modes.et_left = keep.iter().map(|&i| modes.et_left[i].clone()).collect();
+            }
+            if !modes.phi_left.is_empty() {
+                modes.phi_left = keep.iter().map(|&i| modes.phi_left[i].clone()).collect();
+            }
+            if !modes.biorth_norms.is_empty() {
+                modes.biorth_norms = keep.iter().map(|&i| modes.biorth_norms[i]).collect();
+            }
+            modes.residuals = keep.iter().map(|&i| modes.residuals[i]).collect();
+            mode_metrics = keep
+                .into_iter()
+                .map(|i| {
+                    std::mem::replace(
+                        &mut mode_metrics[i],
+                        WaveguideModeMetrics {
+                            vg: 0.0,
+                            comp_shares: [0.0; 3],
+                            domain_shares: Vec::new(),
+                            layer_fraction: 1.0,
+                        },
+                    )
+                })
+                .collect();
+        } else {
+            modes.neff.truncate(n_modes);
+            modes.et.truncate(n_modes);
+            modes.phi.truncate(n_modes);
+            modes.et_left.truncate(n_modes);
+            modes.phi_left.truncate(n_modes);
+            modes.biorth_norms.truncate(n_modes);
+            modes.residuals.truncate(n_modes);
+            mode_metrics.truncate(n_modes);
+        }
+    }
+    Ok((modes, mode_metrics))
+}
+
 /// The modes of a `Modes` study in the complex solver: absorbing layers, lossy or complex materials, a crystal tilted against the guide.
 pub fn solve_waveguide_complex(mesh: &Discretisation, problem: &Problem) -> Result<SolveResult, String> {
     if mesh.has_curved() {
@@ -733,51 +804,12 @@ pub fn solve_waveguide_complex(mesh: &Discretisation, problem: &Problem) -> Resu
             problem.symmetry,
         )?
     };
-    let n_ask = if has_pml && n_modes <= 4 && asm.a.nrows() <= 4_000 {
-        (n_modes + 4).min(asm.a.nrows().saturating_sub(1)).max(n_modes)
-    } else {
-        n_modes
-    };
-    let mut modes = solve_mode_pairs_complex(&asm, target, n_ask)?;
+    let (modes, mode_metrics) = solve_modes_with_pml_expansion(&asm, target, n_modes, has_pml, |m| {
+        compute_waveguide_2d_metrics(mesh, problem, freq, &m.neff, &m.et, &m.phi)
+    })?;
     let mut solutions = vec![];
     let mut scalars = vec![];
-    let mut mode_metrics = compute_waveguide_2d_metrics(mesh, problem, freq, &modes.neff, &modes.et, &modes.phi)?;
-    if has_pml && !modes.neff.is_empty() {
-        let mut keep: Vec<usize> =
-            (0..modes.neff.len()).filter(|&i| mode_metrics[i].layer_fraction < 0.25).take(n_modes).collect();
-        if keep.is_empty() && n_ask < n_modes + 4 && asm.a.nrows() > n_modes + 1 {
-            let n_retry = (n_modes + 4).min(asm.a.nrows().saturating_sub(1)).max(n_modes);
-            modes = solve_mode_pairs_complex(&asm, target, n_retry)?;
-            mode_metrics = compute_waveguide_2d_metrics(mesh, problem, freq, &modes.neff, &modes.et, &modes.phi)?;
-            keep = (0..modes.neff.len()).filter(|&i| mode_metrics[i].layer_fraction < 0.25).take(n_modes).collect();
-        }
-        if !keep.is_empty() {
-            modes.neff = keep.iter().map(|&i| modes.neff[i]).collect();
-            modes.et = keep.iter().map(|&i| modes.et[i].clone()).collect();
-            modes.phi = keep.iter().map(|&i| modes.phi[i].clone()).collect();
-            modes.residuals = keep.iter().map(|&i| modes.residuals[i]).collect();
-            mode_metrics = keep
-                .into_iter()
-                .map(|i| {
-                    std::mem::replace(
-                        &mut mode_metrics[i],
-                        WaveguideModeMetrics {
-                            vg: 0.0,
-                            comp_shares: [0.0; 3],
-                            domain_shares: Vec::new(),
-                            layer_fraction: 1.0,
-                        },
-                    )
-                })
-                .collect();
-        } else {
-            modes.neff.truncate(n_modes);
-            modes.et.truncate(n_modes);
-            modes.phi.truncate(n_modes);
-            modes.residuals.truncate(n_modes);
-            mode_metrics.truncate(n_modes);
-        }
-    }
+    let mut mode_scalars = vec![];
     let q_opt_modes = if problem.has_loss() {
         Some(crate::heat_source::compute_2d_waveguide_heat_source_simplex(
             mesh,
@@ -804,12 +836,28 @@ pub fn solve_waveguide_complex(mesh: &Discretisation, problem: &Problem) -> Resu
             eigenvalue: Some([z.re, z.im]),
             ..Default::default()
         });
-        scalars.push((format!("neff {}", j + 1), Scalar::Text(txt)));
+        nyx_physics::push_mode_scalar(
+            &mut scalars,
+            &mut mode_scalars,
+            j,
+            "neff",
+            "",
+            format!("neff {}", j + 1),
+            Scalar::Text(txt),
+        );
         let q = if z.im.abs() > 0.0 && z.re > 0.0 { z.re / (2.0 * z.im.abs()) } else { f64::INFINITY };
         if q.is_finite() {
-            scalars.push((format!("Q {} = Re/(2|Im|) of neff", j + 1), Scalar::Num(q)));
+            nyx_physics::push_mode_scalar(
+                &mut scalars,
+                &mut mode_scalars,
+                j,
+                "Q",
+                "",
+                format!("Q {} = Re/(2|Im|) of neff", j + 1),
+                Scalar::Num(q),
+            );
         }
-        mode_metrics[j].push_scalars(j + 1, &mut scalars);
+        mode_metrics[j].push_scalars(j + 1, &mut scalars, &mut mode_scalars);
     }
     let mut log = vec!["complex mode analysis (PML or complex materials)".to_string()];
     if !modes.converged {
@@ -826,6 +874,7 @@ pub fn solve_waveguide_complex(mesh: &Discretisation, problem: &Problem) -> Resu
         dim: 2,
         solutions,
         scalars,
+        mode_scalars,
         log,
         seconds: t0.elapsed().as_secs_f64(),
         dofs: mesh.n_dofs(problem.order),
@@ -844,18 +893,80 @@ pub(crate) struct WaveguideModeMetrics {
 }
 
 impl WaveguideModeMetrics {
-    pub fn push_scalars(&self, mode_num: usize, scalars: &mut Vec<(String, Scalar)>) {
-        scalars.push((format!("v_g {mode_num} (m/s)"), Scalar::Num(self.vg)));
+    pub fn push_scalars(
+        &self,
+        mode_num: usize,
+        scalars: &mut Vec<(String, Scalar)>,
+        mode_scalars: &mut Vec<nyx_physics::ModeScalarMeta>,
+    ) {
+        let mode_index = mode_num.saturating_sub(1);
+        nyx_physics::push_mode_scalar(
+            scalars,
+            mode_scalars,
+            mode_index,
+            "v_g",
+            "m/s",
+            format!("v_g {mode_num} (m/s)"),
+            Scalar::Num(self.vg),
+        );
         if self.vg.abs() > 1e-9 * C0 {
-            scalars.push((format!("n_g {mode_num}"), Scalar::Num(C0 / self.vg)));
+            nyx_physics::push_mode_scalar(
+                scalars,
+                mode_scalars,
+                mode_index,
+                "n_g",
+                "",
+                format!("n_g {mode_num}"),
+                Scalar::Num(C0 / self.vg),
+            );
         }
-        scalars.push((format!("Ex share {mode_num}"), Scalar::Num(self.comp_shares[0])));
-        scalars.push((format!("Ey share {mode_num}"), Scalar::Num(self.comp_shares[1])));
-        scalars.push((format!("Ez share {mode_num}"), Scalar::Num(self.comp_shares[2])));
+        nyx_physics::push_mode_scalar(
+            scalars,
+            mode_scalars,
+            mode_index,
+            "Ex share",
+            "",
+            format!("Ex share {mode_num}"),
+            Scalar::Num(self.comp_shares[0]),
+        );
+        nyx_physics::push_mode_scalar(
+            scalars,
+            mode_scalars,
+            mode_index,
+            "Ey share",
+            "",
+            format!("Ey share {mode_num}"),
+            Scalar::Num(self.comp_shares[1]),
+        );
+        nyx_physics::push_mode_scalar(
+            scalars,
+            mode_scalars,
+            mode_index,
+            "Ez share",
+            "",
+            format!("Ez share {mode_num}"),
+            Scalar::Num(self.comp_shares[2]),
+        );
         for &(label, share) in &self.domain_shares {
-            scalars.push((format!("share in domain {label} {mode_num}"), Scalar::Num(share)));
+            nyx_physics::push_mode_scalar(
+                scalars,
+                mode_scalars,
+                mode_index,
+                "share in domain",
+                "",
+                format!("share in domain {label} {mode_num}"),
+                Scalar::Num(share),
+            );
         }
-        scalars.push((format!("layer fraction {mode_num}"), Scalar::Num(self.layer_fraction)));
+        nyx_physics::push_mode_scalar(
+            scalars,
+            mode_scalars,
+            mode_index,
+            "layer fraction",
+            "",
+            format!("layer fraction {mode_num}"),
+            Scalar::Num(self.layer_fraction),
+        );
     }
 }
 
@@ -1396,61 +1507,10 @@ pub fn solve_waveguide_complex_mixed(
     let (asm, ned, phi_map) = assemble_modes_complex_mixed(mixed, problem, freq)?;
     let target = if evanescent { c(0.0, n_target) } else { c(n_target, 0.0) };
     let has_pml = problem.materials.has_pml();
-    let n_ask = if has_pml && n_modes <= 4 && asm.a.nrows() <= 4_000 {
-        (n_modes + 4).min(asm.a.nrows().saturating_sub(1)).max(n_modes)
-    } else {
-        n_modes
-    };
-    let mut modes = solve_mode_pairs_complex(&asm, target, n_ask)?;
-
+    let (modes, mode_metrics) = solve_modes_with_pml_expansion(&asm, target, n_modes, has_pml, |m| {
+        compute_waveguide_2d_metrics_mixed(mixed, &ned, &phi_map, problem, freq, &m.neff, &m.et, &m.phi)
+    })?;
     let (simplex, proj) = MixedToSimplexProjector::from_mesh(mesh, mixed).map_err(|e| e.to_string())?;
-    let mut mode_metrics =
-        compute_waveguide_2d_metrics_mixed(mixed, &ned, &phi_map, problem, freq, &modes.neff, &modes.et, &modes.phi)?;
-    if has_pml && !modes.neff.is_empty() {
-        let mut keep: Vec<usize> =
-            (0..modes.neff.len()).filter(|&i| mode_metrics[i].layer_fraction < 0.25).take(n_modes).collect();
-        if keep.is_empty() && n_ask < n_modes + 4 && asm.a.nrows() > n_modes + 1 {
-            let n_retry = (n_modes + 4).min(asm.a.nrows().saturating_sub(1)).max(n_modes);
-            modes = solve_mode_pairs_complex(&asm, target, n_retry)?;
-            mode_metrics = compute_waveguide_2d_metrics_mixed(
-                mixed,
-                &ned,
-                &phi_map,
-                problem,
-                freq,
-                &modes.neff,
-                &modes.et,
-                &modes.phi,
-            )?;
-            keep = (0..modes.neff.len()).filter(|&i| mode_metrics[i].layer_fraction < 0.25).take(n_modes).collect();
-        }
-        if !keep.is_empty() {
-            modes.neff = keep.iter().map(|&i| modes.neff[i]).collect();
-            modes.et = keep.iter().map(|&i| modes.et[i].clone()).collect();
-            modes.phi = keep.iter().map(|&i| modes.phi[i].clone()).collect();
-            modes.residuals = keep.iter().map(|&i| modes.residuals[i]).collect();
-            mode_metrics = keep
-                .into_iter()
-                .map(|i| {
-                    std::mem::replace(
-                        &mut mode_metrics[i],
-                        WaveguideModeMetrics {
-                            vg: 0.0,
-                            comp_shares: [0.0; 3],
-                            domain_shares: Vec::new(),
-                            layer_fraction: 1.0,
-                        },
-                    )
-                })
-                .collect();
-        } else {
-            modes.neff.truncate(n_modes);
-            modes.et.truncate(n_modes);
-            modes.phi.truncate(n_modes);
-            modes.residuals.truncate(n_modes);
-            mode_metrics.truncate(n_modes);
-        }
-    }
 
     let q_opt_modes = if problem.has_loss() {
         let mats_q = MixedCellMaterials::from_problem(mixed, problem)?;
@@ -1472,6 +1532,7 @@ pub fn solve_waveguide_complex_mixed(
     };
     let mut solutions = Vec::with_capacity(modes.neff.len());
     let mut scalars = Vec::new();
+    let mut mode_scalars = Vec::new();
     for j in 0..modes.neff.len() {
         let z = modes.neff[j];
         let txt = format!("{:.6} {:+.3e}i", z.re, z.im);
@@ -1487,12 +1548,28 @@ pub fn solve_waveguide_complex_mixed(
             eigenvalue: Some([z.re, z.im]),
             ..Default::default()
         });
-        scalars.push((format!("neff {}", j + 1), Scalar::Text(txt)));
+        nyx_physics::push_mode_scalar(
+            &mut scalars,
+            &mut mode_scalars,
+            j,
+            "neff",
+            "",
+            format!("neff {}", j + 1),
+            Scalar::Text(txt),
+        );
         let q = if z.im.abs() > 0.0 && z.re > 0.0 { z.re / (2.0 * z.im.abs()) } else { f64::INFINITY };
         if q.is_finite() {
-            scalars.push((format!("Q {} = Re/(2|Im|) of neff", j + 1), Scalar::Num(q)));
+            nyx_physics::push_mode_scalar(
+                &mut scalars,
+                &mut mode_scalars,
+                j,
+                "Q",
+                "",
+                format!("Q {} = Re/(2|Im|) of neff", j + 1),
+                Scalar::Num(q),
+            );
         }
-        mode_metrics[j].push_scalars(j + 1, &mut scalars);
+        mode_metrics[j].push_scalars(j + 1, &mut scalars, &mut mode_scalars);
     }
 
     let mut log = vec!["complex mixed mode analysis (Tri+Quad, PML or complex materials)".to_string()];
@@ -1510,6 +1587,7 @@ pub fn solve_waveguide_complex_mixed(
         dim: 2,
         solutions,
         scalars,
+        mode_scalars,
         log,
         seconds: t0.elapsed().as_secs_f64(),
         dofs: asm.n_tot,
@@ -1572,7 +1650,7 @@ pub fn assemble_modes_complex_mixed(
     for ci in 0..nc {
         let iso = IsoparametricCell::from_mesh(mesh, ci);
         let is_pml = pml_table.is_pml(ci);
-        let deg = if iso.curved || is_pml { 6 } else { 4 };
+        let deg = crate::mixed_ops::mixed_cell_quad_degree(mesh, ci, iso.curved, is_pml);
         let rule = quad_rule_mixed(iso.cell_type, deg);
         let nloc_e = nedelec_nloc(iso.cell_type, order);
         let pd = phi_map.cell_dofs(ci);
@@ -1851,7 +1929,7 @@ pub(crate) fn compute_waveguide_2d_metrics_mixed(
 
     for ci in 0..mesh.n_cells() {
         let iso = IsoparametricCell::from_mesh(mesh, ci);
-        let deg = if iso.curved { 6 } else { 4 };
+        let deg = crate::mixed_ops::mixed_cell_quad_degree(mesh, ci, iso.curved, false);
         let rule = quad_rule_mixed(iso.cell_type, deg);
         let cdofs = ned.cell_dofs(ci);
         let pd = phi_map.cell_dofs(ci);
@@ -2031,4 +2109,81 @@ pub fn biorthogonal_poynting_overlap(
         }
     }
     total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use femcore::meshing::pml_box::{build_pml, PmlSpec};
+    use femcore::props::{PmlCoord, PmlDir, PmlProfile};
+    use nyx_physics::{discretise, discretise_mixed};
+
+    #[test]
+    fn iterative_pml_core_mode_expansion_returns_requested_core_modes() {
+        let rect = femcore::testkit::rect(16.0e-3, 8.0e-3, 4, 3);
+        let rect_work = femcore::adapt::work::SimplexMesh::<2> {
+            points: (0..rect.n_points())
+                .map(|i| {
+                    let p = rect.point(i);
+                    [p[0], p[1]]
+                })
+                .collect(),
+            cells: rect.cells.clone(),
+            cell_label: rect.cell_labels.clone(),
+            facets: rect.facets.clone(),
+            facet_label: rect.facet_labels.clone(),
+        };
+        let mut spec = PmlSpec::<2>::uniform(0.0, 0);
+        spec.thickness = [[0.0, 4.0e-3], [0.0, 4.0e-3]];
+        spec.layers = [[0, 2], [0, 2]];
+        spec.outer_label = Some(20);
+        let built = build_pml(&rect_work, &spec).unwrap();
+        let ex = Mesh::D2(built.mesh);
+        let sm = discretise(&ex).unwrap();
+        let md = discretise_mixed(&ex).unwrap();
+
+        let make_prob = |domains: &[i32]| -> Problem {
+            let mut prob = Problem::new(Study::Modes { freq: 15.0e9, n_target: 1.5, evanescent: false, n_modes: 2 }, 1);
+            prob.materials.set(1, "eps_r", 4.0);
+            prob.materials.default.insert("eps_r".into(), 1.0);
+            prob.materials.default.insert("mu_r".into(), 1.0);
+            let dir_of = |c: i8| match c {
+                -1 => PmlDir::Minus,
+                1 => PmlDir::Plus,
+                _ => PmlDir::Off,
+            };
+            for &dom in domains {
+                if let Some((code, _)) = spec.decode(dom) {
+                    prob.materials.pml.insert(
+                        dom,
+                        Pml {
+                            x: dir_of(code[0]),
+                            y: dir_of(code[1]),
+                            z: PmlDir::Off,
+                            coord: PmlCoord::Cartesian,
+                            profile: PmlProfile::Rational { curvature: 0.85 },
+                            order: 2.0,
+                            strength: 3.5,
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+            prob
+        };
+
+        let res_s = solve_waveguide_complex(&sm, &make_prob(&sm.domain_labels())).unwrap();
+        assert_eq!(res_s.solutions.len(), 2, "simplex iterative PML expansion should return 2 core modes");
+        for m in 0..2 {
+            let lf = res_s.scalar(&format!("layer fraction {}", m + 1)).unwrap_or(1.0);
+            assert!(lf < 0.25, "simplex mode {} has excessive PML fraction {lf}", m + 1);
+        }
+
+        let res_m = solve_waveguide_complex_mixed(&ex, &md, &make_prob(&md.domain_labels())).unwrap();
+        assert_eq!(res_m.solutions.len(), 2, "mixed iterative PML expansion should return 2 core modes");
+        for m in 0..2 {
+            let lf = res_m.scalar(&format!("layer fraction {}", m + 1)).unwrap_or(1.0);
+            assert!(lf < 0.25, "mixed mode {} has excessive PML fraction {lf}", m + 1);
+        }
+    }
 }

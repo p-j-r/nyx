@@ -4,10 +4,103 @@
 use crate::common;
 
 use common::*;
+use femcore::linalg::basis::Basis;
 use femcore::linalg::csr::{laplacian_1d, laplacian_2d, mass_1d};
-use femcore::linalg::direct::{Definiteness, ShiftedSolver, Used};
-use femcore::linalg::problem::{EigenProblem, KrylovSchurShiftInvert, ShiftInvertEigenSolver, Symmetry};
+use femcore::linalg::direct::{Definiteness, FactorStats, ShiftInvertOperator, ShiftedFactorization, ShiftedSolver, ThreadPolicy, Used};
+use femcore::linalg::eps::{EpsOptions, EpsReason, Kind, Which, krylov_schur};
+use femcore::linalg::faer_glue::FaerScalar;
+use femcore::linalg::linop::LinearOperator;
+use femcore::linalg::problem::Symmetry;
+use femcore::linalg::vecops::norm2;
 use femcore::linalg::{C64, Csr, Scalar};
+
+struct ShiftInvertHarness<'p, T: FaerScalar> {
+    a: &'p Csr<T>,
+    b: Option<&'p Csr<T>>,
+    symmetry: Symmetry,
+    solver: ShiftedFactorization<T>,
+    opts: EpsOptions,
+    theta_convergence: bool,
+}
+
+struct TestEigenPairs<T: Scalar> {
+    values: Vec<C64>,
+    residuals: Vec<f64>,
+    converged: bool,
+    ncv: usize,
+    restarts: usize,
+    factor_stats: FactorStats,
+    #[allow(dead_code)]
+    vectors: Basis<T>,
+}
+
+impl<'p, T: FaerScalar> ShiftInvertHarness<'p, T> {
+    fn new(a: &'p Csr<T>, b: Option<&'p Csr<T>>, symmetry: Symmetry, definiteness: Definiteness) -> Result<Self, String> {
+        if symmetry == Symmetry::General && !T::IS_COMPLEX {
+            return Err("General symmetry needs a complex scalar".into());
+        }
+        let solver = ShiftedFactorization::new(a, b, definiteness).map_err(|e| format!("{e}"))?;
+        let kind = match symmetry {
+            Symmetry::Hermitian => Kind::Hermitian,
+            Symmetry::General => Kind::General,
+        };
+        let opts = EpsOptions {
+            which: Which::LargestMagnitude,
+            ..match kind {
+                Kind::Hermitian => EpsOptions::hermitian(1),
+                Kind::General => EpsOptions::general(1),
+            }
+        };
+        Ok(Self { a, b, symmetry, solver, opts, theta_convergence: false })
+    }
+
+    fn set_thread_policy(&mut self, policy: ThreadPolicy) {
+        self.solver.threads = policy;
+    }
+
+    fn factor_stats(&self) -> FactorStats {
+        self.solver.stats()
+    }
+
+    fn solve_near(&mut self, sigma: T, nev: usize) -> Result<TestEigenPairs<T>, String> {
+        if self.symmetry == Symmetry::Hermitian && sigma.im() != 0.0 {
+            return Err("a Hermitian problem needs a real shift".into());
+        }
+        self.solver.set_shift(sigma).map_err(|e| format!("{e}"))?;
+        let s0 = sigma.to_c64();
+        let op = ShiftInvertOperator::new(&self.solver, self.b);
+        let weight: Option<&dyn LinearOperator<T>> = match (self.symmetry, self.b) {
+            (Symmetry::Hermitian, Some(b)) => Some(b),
+            _ => None,
+        };
+        let original_shift = self.opts.original_shift.or(if self.theta_convergence { None } else { Some(s0) });
+        let opts = EpsOptions { nev, original_shift, ..self.opts.clone() };
+        let res = krylov_schur(&op, weight, None, &opts).map_err(|e| format!("{e}"))?;
+        let n = self.a.nrows();
+        let values: Vec<C64> = res.values.iter().map(|&th| s0 + C64::ONE / th).collect();
+        let mut residuals = Vec::with_capacity(values.len());
+        let (mut ax, mut bx) = (vec![T::ZERO; n], vec![T::ZERO; n]);
+        for (i, &lam) in values.iter().enumerate() {
+            let x = res.vectors.col(i);
+            self.a.spmv(x, &mut ax);
+            match self.b {
+                Some(b) => b.spmv(x, &mut bx),
+                None => bx.copy_from_slice(x),
+            }
+            let r2: f64 = ax.iter().zip(&bx).map(|(p, q)| (p.to_c64() - lam * q.to_c64()).norm_sqr()).sum();
+            residuals.push(r2.sqrt() / (lam.norm() * norm2(x)));
+        }
+        Ok(TestEigenPairs {
+            values,
+            vectors: res.vectors,
+            residuals,
+            converged: res.reason == EpsReason::Converged,
+            ncv: res.ncv,
+            restarts: res.iterations,
+            factor_stats: self.solver.stats(),
+        })
+    }
+}
 
 fn fe_spectrum(n: usize) -> Vec<f64> {
     (1..=n)
@@ -28,9 +121,10 @@ fn nearest(exact: &[f64], sigma: f64, k: usize) -> Vec<f64> {
 #[test]
 fn interior_shift_real_generalised_uses_lu() {
     let n = 400;
-    let p = EigenProblem { a: laplacian_1d(n), b: Some(mass_1d(n, 1.0)), symmetry: Symmetry::Hermitian };
+    let a = laplacian_1d(n);
+    let b = mass_1d(n, 1.0);
     let exact = fe_spectrum(n);
-    let mut s = KrylovSchurShiftInvert::new(&p, Definiteness::General).unwrap();
+    let mut s = ShiftInvertHarness::new(&a, Some(&b), Symmetry::Hermitian, Definiteness::General).unwrap();
     s.opts.tol = 1e-12;
     let sigma = 1.7;
     let r = s.solve_near(sigma, 5).unwrap();
@@ -49,9 +143,10 @@ fn interior_shift_real_generalised_uses_lu() {
 #[test]
 fn shift_below_spectrum_uses_cholesky_and_reuses_the_symbolic_analysis() {
     let n = 300;
-    let p = EigenProblem { a: laplacian_1d(n), b: Some(mass_1d(n, 1.0)), symmetry: Symmetry::Hermitian };
+    let a = laplacian_1d(n);
+    let b = mass_1d(n, 1.0);
     let exact = fe_spectrum(n);
-    let mut s = KrylovSchurShiftInvert::new(&p, Definiteness::PositiveDefinite).unwrap();
+    let mut s = ShiftInvertHarness::new(&a, Some(&b), Symmetry::Hermitian, Definiteness::PositiveDefinite).unwrap();
     s.opts.tol = 1e-12;
     for (sigma, k) in [(0.0, 4usize), (-0.5, 3), (-2.0, 3)] {
         let r = s.solve_near(sigma, k).unwrap();
@@ -70,11 +165,10 @@ fn shift_below_spectrum_uses_cholesky_and_reuses_the_symbolic_analysis() {
 #[test]
 fn cholesky_falls_back_to_lu_when_the_shift_enters_the_spectrum() {
     let n = 200;
-    let p = EigenProblem { a: laplacian_1d(n), b: None, symmetry: Symmetry::Hermitian };
+    let a = laplacian_1d(n);
     let exact = laplacian_1d_eigenvalues(n);
-    let mut s = KrylovSchurShiftInvert::new(&p, Definiteness::PositiveDefinite).unwrap();
+    let mut s = ShiftInvertHarness::new(&a, None, Symmetry::Hermitian, Definiteness::PositiveDefinite).unwrap();
     s.opts.tol = 1e-12;
-    // Inside the spectrum, so A − σ is indefinite. (σ = 1 would be exactly λ₆₇ of this matrix.)
     let r = s.solve_near(1.013, 3).unwrap();
     assert!(r.converged);
     let mut got: Vec<f64> = r.values.iter().map(|v| v.re).collect();
@@ -90,13 +184,11 @@ fn cholesky_falls_back_to_lu_when_the_shift_enters_the_spectrum() {
 
 #[test]
 fn complex_symmetric_general_problem_with_complex_shift() {
-    // (L + iγ M) x = λ x with M = I: λ = λ_k(L) + iγ. Shift off the real axis.
     let n = 300;
     let gamma = 0.4;
     let a = Csr::axpby(C64::ONE, &laplacian_1d(n).to_complex(), C64::new(0.0, gamma), &Csr::identity(n));
-    let p = EigenProblem { a, b: None, symmetry: Symmetry::General };
     let exact = laplacian_1d_eigenvalues(n);
-    let mut s = KrylovSchurShiftInvert::new(&p, Definiteness::General).unwrap();
+    let mut s = ShiftInvertHarness::new(&a, None, Symmetry::General, Definiteness::General).unwrap();
     s.opts.tol = 1e-11;
     let sigma = C64::new(1.0, 0.1);
     let r = s.solve_near(sigma, 4).unwrap();
@@ -111,7 +203,6 @@ fn complex_symmetric_general_problem_with_complex_shift() {
 
 #[test]
 fn complex_hermitian_generalised() {
-    // Gauge-transformed Laplacian with the (real) mass matrix as B: spectrum as in the real case.
     let n = 200;
     let ph = C64::new(0.6f64.cos(), 0.6f64.sin());
     let mut t = Vec::new();
@@ -125,12 +216,9 @@ fn complex_hermitian_generalised() {
         }
     }
     let a = Csr::from_triplets(n, n, &t).unwrap();
-    // The gauge phase must act on the mass matrix too to keep the exact FE spectrum: use a
-    // diagonal-free mass (identity-scaled) instead, i.e. B = 2·I, giving λ = λ_k(L)/2.
     let b = Csr::axpby(C64::new(2.0, 0.0), &Csr::identity(n), C64::ZERO, &Csr::identity(n));
-    let p = EigenProblem { a, b: Some(b), symmetry: Symmetry::Hermitian };
     let exact: Vec<f64> = laplacian_1d_eigenvalues(n).iter().map(|e| e / 2.0).collect();
-    let mut s = KrylovSchurShiftInvert::new(&p, Definiteness::General).unwrap();
+    let mut s = ShiftInvertHarness::new(&a, Some(&b), Symmetry::Hermitian, Definiteness::General).unwrap();
     s.opts.tol = 1e-12;
     let r = s.solve_near(C64::new(0.513, 0.0), 4).unwrap();
     assert!(r.converged);
@@ -147,9 +235,9 @@ fn complex_hermitian_generalised() {
 #[test]
 fn block_size_two_finds_degenerate_pair_near_the_shift() {
     let (nx, ny) = (20, 20);
-    let p = EigenProblem { a: laplacian_2d(nx, ny), b: None, symmetry: Symmetry::Hermitian };
+    let a = laplacian_2d(nx, ny);
     let exact = laplacian_2d_eigenvalues(nx, ny);
-    let mut s = KrylovSchurShiftInvert::new(&p, Definiteness::General).unwrap();
+    let mut s = ShiftInvertHarness::new(&a, None, Symmetry::Hermitian, Definiteness::General).unwrap();
     s.opts.tol = 1e-11;
     s.opts.block_size = 2;
     let sigma = 3.0;
@@ -166,7 +254,6 @@ fn block_size_two_finds_degenerate_pair_near_the_shift() {
 
 #[test]
 fn solver_solves_shifted_systems_exactly() {
-    use femcore::linalg::direct::ShiftedFactorization;
     use femcore::linalg::rng::random_vector;
     let n = 120;
     let (a, b) = (laplacian_1d(n).to_complex(), mass_1d(n, 1.0).to_complex());
@@ -176,7 +263,6 @@ fn solver_solves_shifted_systems_exactly() {
         let x = random_vector::<C64>(n * 3, 5);
         let mut y = x.clone();
         f.solve_block_in_place(&mut y, 3).unwrap();
-        // (A − σB) y = x
         let k = Csr::axpby(C64::ONE, &a, -sigma, &b);
         for c in 0..3 {
             let mut ky = vec![C64::ZERO; n];
@@ -191,11 +277,10 @@ fn solver_solves_shifted_systems_exactly() {
 
 #[test]
 fn original_problem_convergence_gives_tight_relative_residuals_for_small_eigenvalues() {
-    // Shift below a spectrum whose eigenvalues are tiny (~1e-5): SLEPc's test ‖r‖/|θ| < tol only
-    // guarantees ‖Ax−λBx‖/|λ| < tol/|λ|; testing the original problem gives the requested tol.
     let n = 1000;
-    let p = EigenProblem { a: laplacian_1d(n), b: Some(mass_1d(n, 1.0)), symmetry: Symmetry::Hermitian };
-    let mut s = KrylovSchurShiftInvert::new(&p, Definiteness::PositiveDefinite).unwrap();
+    let a = laplacian_1d(n);
+    let b = mass_1d(n, 1.0);
+    let mut s = ShiftInvertHarness::new(&a, Some(&b), Symmetry::Hermitian, Definiteness::PositiveDefinite).unwrap();
     s.opts.tol = 1e-8;
     s.opts.ncv = Some(14);
     let tight = s.solve_near(-1e-3, 4).unwrap();
@@ -212,12 +297,13 @@ fn original_problem_convergence_gives_tight_relative_residuals_for_small_eigenva
 
 #[test]
 fn thread_policy_changes_speed_not_results() {
-    use femcore::linalg::direct::{ThreadPolicy, Threads};
+    use femcore::linalg::direct::Threads;
     let n = 3000;
-    let p = EigenProblem { a: laplacian_1d(n), b: Some(mass_1d(n, 1.0)), symmetry: Symmetry::Hermitian };
-    let mut s = KrylovSchurShiftInvert::new(&p, Definiteness::PositiveDefinite).unwrap();
+    let a = laplacian_1d(n);
+    let b = mass_1d(n, 1.0);
+    let mut s = ShiftInvertHarness::new(&a, Some(&b), Symmetry::Hermitian, Definiteness::PositiveDefinite).unwrap();
     s.opts.tol = 1e-12;
-    s.opts.block_size = 3; // several right-hand sides per solve exercise the multi-RHS path
+    s.opts.block_size = 3;
     let mut results = Vec::new();
     for solve in [Threads::Sequential, Threads::Global, Threads::Fixed(2)] {
         s.set_thread_policy(ThreadPolicy { factor: Threads::Global, solve });
@@ -232,15 +318,13 @@ fn thread_policy_changes_speed_not_results() {
     }
 }
 
-/// The port list's E1 acceptance test is "24 modes to 1e-9 with a basis of about 60"; nyx's own
-/// matrices are not available here, so the same shape of problem with exact spectra stands in:
-/// 24 eigenvalues of a generalised real problem and of a complex-symmetric one, ncv = 60.
 #[test]
 fn twenty_four_modes_with_a_basis_of_sixty() {
     let n = 3000;
     let exact = fe_spectrum(n);
-    let p = EigenProblem { a: laplacian_1d(n), b: Some(mass_1d(n, 1.0)), symmetry: Symmetry::Hermitian };
-    let mut s = KrylovSchurShiftInvert::new(&p, Definiteness::PositiveDefinite).unwrap();
+    let a = laplacian_1d(n);
+    let b = mass_1d(n, 1.0);
+    let mut s = ShiftInvertHarness::new(&a, Some(&b), Symmetry::Hermitian, Definiteness::PositiveDefinite).unwrap();
     s.opts.tol = 1e-11;
     s.opts.ncv = Some(60);
     let sigma = -1e-5;
@@ -257,12 +341,10 @@ fn twenty_four_modes_with_a_basis_of_sixty() {
         r.residuals.iter().take(24).cloned().fold(0.0, f64::max)
     );
 
-    // Complex symmetric: A = L + iγI, 24 modes around a complex shift. Exact: λ_k(L) + iγ.
     let (n, gamma) = (3000usize, 0.2);
     let a = Csr::axpby(C64::ONE, &laplacian_1d(n).to_complex(), C64::new(0.0, gamma), &Csr::identity(n));
-    let p = EigenProblem { a, b: None, symmetry: Symmetry::General };
     let exact = laplacian_1d_eigenvalues(n);
-    let mut s = KrylovSchurShiftInvert::new(&p, Definiteness::General).unwrap();
+    let mut s = ShiftInvertHarness::new(&a, None, Symmetry::General, Definiteness::General).unwrap();
     s.opts.tol = 1e-11;
     s.opts.ncv = Some(60);
     let sigma = C64::new(0.0, gamma - 1e-4);

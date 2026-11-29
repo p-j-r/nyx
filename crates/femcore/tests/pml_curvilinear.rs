@@ -572,3 +572,58 @@ fn mesh_report_warns_under_5_layers_disables_structured_pml_relax_and_is_determi
     assert_eq!(a.4, b.4);
     let _ = PI;
 }
+
+#[test]
+fn ray_invariance_guard_rejects_spherical_on_layered_wafer_and_cylindrical_on_piercing_waveguide() {
+    use femcore::meshing::pml_common::validate_pml_ray_invariance;
+    use geom::eval::Tier;
+
+    // 1. 3D Spherical PML on a horizontally layered wafer (d_R eps != 0) -> rejected, recommends Cylindrical / Cartesian
+    let mut m = Model::new_3d();
+    let sub = m.box_("sub", (-2.0, -2.0, -2.0), (2.0, 2.0, 0.0));
+    let air = m.box_("air", (-2.0, -2.0, 0.0), (2.0, 2.0, 2.0));
+    m.overlay(&[("sub", sub), ("air", air)]);
+    m.absorbing_layer("pml", PmlCoordKind::Spherical, 0.5, 6.0);
+    let ev = m.eval(Tier::Complex).unwrap();
+    let err = validate_pml_ray_invariance(&ev).expect_err("Spherical PML on layered wafer must fail");
+    assert!(
+        err.contains("Spherical PML") && err.contains("Cylindrical") && err.contains("Cartesian"),
+        "unexpected error: {err}"
+    );
+
+    // 2. 2D Axisymmetric Spherical PML with horizontal substrate interface crossing semicircle -> rejected
+    let mut m = Model::new_2d();
+    let air = m.circle("air", (0.0, 0.0), 2.0);
+    let sub_rect = m.rect("sub_r", (-3.0, -3.0), (3.0, -0.4));
+    let sub = m.intersect("sub", &[air, sub_rect]);
+    m.overlay(&[("air", air), ("sub", sub)]);
+    m.cut("axis", (1.0, 0.0, 0.0), 0.0, Keep::Above);
+    m.absorbing_layer_auto("pml");
+    let ev = m.eval(Tier::Complex).unwrap();
+    let err = validate_pml_ray_invariance(&ev).expect_err("2D-axi Spherical PML across horizontal layer must fail");
+    assert!(err.contains("Spherical PML") && err.contains("Cylindrical"), "unexpected error: {err}");
+
+    // 3. 3D Cylindrical PML with an extruded waveguide piercing the barrel wall r = R_in (d_r eps != 0) -> rejected
+    let mut m = Model::new_3d();
+    let sub = m.cylinder("sub", (0.0, 0.0, -1.0), 2.0, 1.0);
+    let air = m.cylinder("air", (0.0, 0.0, 0.0), 2.0, 1.0);
+    let wg_box = m.box_("wg_box", (-0.25, -3.0, 0.0), (0.25, 3.0, 0.22));
+    let wg = m.intersect("wg", &[air, wg_box]);
+    m.overlay(&[("sub", sub), ("air", air), ("wg", wg)]);
+    m.absorbing_layer_auto("pml");
+    let ev = m.eval(Tier::Complex).unwrap();
+    let err = validate_pml_ray_invariance(&ev).expect_err("Cylindrical PML with piercing waveguide must fail");
+    assert!(err.contains("Cylindrical PML") && err.contains("Cartesian"), "unexpected error: {err}");
+
+    // 4. 3D Cylindrical PML with a conductive Op::Sheet CPW trace piercing the barrel wall -> rejected
+    let mut m = Model::new_3d();
+    let sub = m.cylinder("sub", (0.0, 0.0, -1.0), 2.0, 1.0);
+    let air = m.cylinder("air", (0.0, 0.0, 0.0), 2.0, 1.0);
+    let trace_p = m.rect("trace_p", (-0.1, -2.5), (0.1, 2.5));
+    m.sheet("cpw_trace", trace_p, 0.0);
+    m.overlay(&[("sub", sub), ("air", air)]);
+    m.absorbing_layer_auto("pml");
+    let ev = m.eval(Tier::Complex).unwrap();
+    let err = validate_pml_ray_invariance(&ev).expect_err("Cylindrical PML with piercing Sheet must fail");
+    assert!(err.contains("Cylindrical PML") && err.contains("Sheet 'cpw_trace'"), "unexpected error: {err}");
+}

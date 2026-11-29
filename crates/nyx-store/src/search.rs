@@ -193,8 +193,7 @@ pub fn search(q: &Query, entries: &[Entry]) -> Vec<Hit> {
     }
     hits.sort_by(|a, b| {
         b.score
-            .partial_cmp(&a.score)
-            .unwrap()
+            .total_cmp(&a.score)
             .then_with(|| entries[b.index].wf.touched.cmp(&entries[a.index].wf.touched))
             .then_with(|| entries[b.index].wf.id.cmp(&entries[a.index].wf.id))
     });

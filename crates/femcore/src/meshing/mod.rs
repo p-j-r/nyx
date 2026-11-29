@@ -23,6 +23,7 @@ pub mod pml_geom;
 pub mod pml_geom3;
 pub mod pml3;
 pub mod pml_box;
+pub mod pml_common;
 pub mod pml_cyl;
 pub mod pml_sphere;
 pub mod refine3d;

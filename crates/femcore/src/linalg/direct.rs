@@ -2713,9 +2713,10 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
                 }
             }
             BackendPolicy::Auto => {
-                // If COLAMD LU was already analysed for an earlier shift (e.g. unsymmetric or
-                // previous fallback), keep reusing it so `symbolic_count` stays 1.
-                if self.sym_lu.is_some() {
+                // Reuse an earlier COLAMD LU symbolic analysis when the matrix/shift remains
+                // unsymmetric, but allow symmetric/Hermitian matrices to recover LBL^H/LBL^T
+                // rather than staying permanently locked into COLAMD LU.
+                if self.sym_lu.is_some() && !is_herm && !is_cplx_sym {
                     self.do_colamd_lu(sigma, &vals)
                 } else {
                     let herm_ok = is_herm && self.try_herm_lblt(sigma, &vals)?;
@@ -3793,5 +3794,57 @@ mod tests {
         let mut y_test = random_vector::<C64>(5, 99);
         f_auto.solve_block_in_place(&mut y_test, 1).unwrap();
         assert!(y_test.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn auto_backend_recovers_lblt_after_unsymmetric_matrix_without_colamd_lock_in() {
+        let a_unsym = Csr::from_triplets(
+            4,
+            4,
+            &[
+                (0, 0, C64::new(4.0, 0.1)),
+                (0, 1, C64::new(-1.0, 0.2)),
+                (1, 0, C64::new(-0.2, -0.3)),
+                (1, 1, C64::new(4.0, 0.1)),
+                (1, 2, C64::new(-1.0, 0.0)),
+                (2, 1, C64::new(-1.0, 0.0)),
+                (2, 2, C64::new(4.0, 0.1)),
+                (2, 3, C64::new(-1.0, 0.0)),
+                (3, 2, C64::new(-1.0, 0.0)),
+                (3, 3, C64::new(4.0, 0.1)),
+            ],
+        )
+        .unwrap();
+        let a_sym = Csr::from_triplets(
+            4,
+            4,
+            &[
+                (0, 0, C64::new(4.0, 0.1)),
+                (0, 1, C64::new(-1.0, 0.2)),
+                (1, 0, C64::new(-1.0, 0.2)),
+                (1, 1, C64::new(4.0, 0.1)),
+                (1, 2, C64::new(-1.0, 0.0)),
+                (2, 1, C64::new(-1.0, 0.0)),
+                (2, 2, C64::new(4.0, 0.1)),
+                (2, 3, C64::new(-1.0, 0.0)),
+                (3, 2, C64::new(-1.0, 0.0)),
+                (3, 3, C64::new(4.0, 0.1)),
+            ],
+        )
+        .unwrap();
+        let mut fac = ShiftedFactorization::new(&a_unsym, None, Definiteness::General).unwrap();
+        fac.set_shift(C64::ZERO).unwrap();
+        assert_eq!(fac.stats().backend, FactorBackend::LuColamd);
+        fac.set_shift(C64::new(0.25, 0.0)).unwrap();
+        assert_eq!(fac.stats().backend, FactorBackend::LuColamd);
+        assert_eq!(fac.stats().symbolic_count, 1, "consecutive unsymmetric shifts must reuse COLAMD symbolic");
+
+        fac.replace_matrices(&a_sym, None).unwrap();
+        fac.set_shift(C64::ZERO).unwrap();
+        assert!(
+            matches!(fac.stats().backend, FactorBackend::LbltAmd | FactorBackend::LbltNd),
+            "expected symmetric matrix to recover LBLT after unsymmetric solve, got {:?}",
+            fac.stats().backend
+        );
     }
 }

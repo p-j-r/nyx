@@ -5,7 +5,18 @@
 //! Maxwell / Floquet-Bloch / driven / sheet / port assemblers, and `Ams` (`P1`) / `AmsP2` (`P2`)
 //! auxiliary-space iterative curl-curl solvers.
 
-use crate::cavity::{assemble_complex, CURVED_QUAD_DEGREE};
+use crate::cavity::{assemble_complex, assemble_complex_6, CURVED_QUAD_DEGREE};
+
+#[inline]
+pub(crate) fn mixed_cell_quad_degree(mesh: &MixedDiscretisation, ci: usize, curved: bool, is_pml: bool) -> usize {
+    if mesh.cell_is_qp(ci) {
+        8
+    } else if curved || is_pml {
+        CURVED_QUAD_DEGREE
+    } else {
+        4
+    }
+}
 use crate::ibc::{
     ibc_parallel_params, jj_inv_l_tot, sheet2d_tangent_frame_3d, sorted3, AssembledJjPort, IbcJjAssembly3D,
     PerturbativeIbcTri, SheetCellKind, ETA0, MU0,
@@ -649,7 +660,7 @@ pub fn assemble_maxwell_mixed(
             for ci in range {
                 let iso = IsoparametricCell::from_mesh(mesh, ci);
                 let is_pml = pml.is_some_and(|p| p.is_pml(ci));
-                let deg = if iso.curved || is_pml { CURVED_QUAD_DEGREE } else { 4 };
+                let deg = mixed_cell_quad_degree(mesh, ci, iso.curved, is_pml);
                 let rule = quad_rule_mixed(iso.cell_type, deg);
                 let nb = nedelec_nloc(iso.cell_type, ned.order);
                 ke.clear();
@@ -669,6 +680,66 @@ pub fn assemble_maxwell_mixed(
         })
     };
     (run(0), run(1))
+}
+
+/// Single-pass assembly of `(K, M, K_pml, M_pml, M_phys, M_pml_unstretched)` on a 3D `MixedDiscretisation`.
+pub(crate) fn assemble_maxwell_mixed_split(
+    mesh: &MixedDiscretisation,
+    ned: &NedMixed,
+    eps_0: &[C3],
+    mu_inv_0: &[C3],
+    eps_phys_re: &[[[f64; 3]; 3]],
+    pml: &EmPmlTable,
+) -> (CCsr, CCsr, CCsr, CCsr, CCsr, CCsr) {
+    let nc = mesh.n_cells();
+    let n = ned.n_dofs;
+    let zero_c3 = [[c(0.0, 0.0); 3]; 3];
+    assemble_complex_6(nc, n, |range, coos| {
+        let mut scratch = NedEvalScratch::new();
+        let mut w = Vec::new();
+        let mut cu = Vec::new();
+        let mut ke_k = Vec::new();
+        let mut ke_m = Vec::new();
+        let mut ke_u = Vec::new();
+        for ci in range {
+            let iso = IsoparametricCell::from_mesh(mesh, ci);
+            let is_pml = pml.is_pml(ci);
+            let deg = mixed_cell_quad_degree(mesh, ci, iso.curved, is_pml);
+            let rule = quad_rule_mixed(iso.cell_type, deg);
+            let nb = nedelec_nloc(iso.cell_type, ned.order);
+            let mut er_c = zero_c3;
+            for a in 0..3 {
+                for b in 0..3 {
+                    er_c[a][b] = c(eps_phys_re[ci][a][b], 0.0);
+                }
+            }
+            ke_k.clear();
+            ke_k.resize(nb * nb, c(0.0, 0.0));
+            ke_m.clear();
+            ke_m.resize(nb * nb, c(0.0, 0.0));
+            ke_u.clear();
+            ke_u.resize(nb * nb, c(0.0, 0.0));
+            for (xi, &w_ref) in rule.pts.iter().zip(&rule.w) {
+                let jac = eval_cell_basis_3d(mesh, ned, ci, &iso, xi, &mut scratch, &mut w, &mut cu);
+                let wq = w_ref * jac.det.abs();
+                let (ep, mui) =
+                    if is_pml { pml.eval_3d(ci, eps_0[ci], mu_inv_0[ci], jac.x) } else { (eps_0[ci], mu_inv_0[ci]) };
+                add_maxwell_point_c3(0, nb, &mut ke_k, &w, &cu, wq, &ep, &mui);
+                add_maxwell_point_c3(1, nb, &mut ke_m, &w, &cu, wq, &ep, &mui);
+                add_maxwell_point_c3(1, nb, &mut ke_u, &w, &cu, wq, &er_c, &zero_c3);
+            }
+            let cdofs = ned.cell_dofs(ci);
+            coos[0].push_block(cdofs, cdofs, &ke_k);
+            coos[1].push_block(cdofs, cdofs, &ke_m);
+            if is_pml {
+                coos[2].push_block(cdofs, cdofs, &ke_k);
+                coos[3].push_block(cdofs, cdofs, &ke_m);
+                coos[5].push_block(cdofs, cdofs, &ke_u);
+            } else {
+                coos[4].push_block(cdofs, cdofs, &ke_u);
+            }
+        }
+    })
 }
 
 #[inline]
@@ -745,7 +816,7 @@ pub fn assemble_bloch_matrices_mixed(
             for ci in range {
                 let iso = IsoparametricCell::from_mesh(mesh, ci);
                 let is_pml = pml.is_some_and(|p| p.is_pml(ci));
-                let deg = if iso.curved || is_pml { CURVED_QUAD_DEGREE } else { 4 };
+                let deg = mixed_cell_quad_degree(mesh, ci, iso.curved, is_pml);
                 let rule = quad_rule_mixed(iso.cell_type, deg);
                 let nb = nedelec_nloc(iso.cell_type, ned.order);
                 ke.clear();
@@ -1037,7 +1108,7 @@ pub fn eval_facet_tangential_basis_3d_mixed(
     }
 
     let iso = IsoparametricCell::from_mesh(mesh, ci);
-    let deg = if iso.curved { CURVED_QUAD_DEGREE } else { 4 };
+    let deg = mixed_cell_quad_degree(mesh, ci, iso.curved, false);
     let frule = facet_rule_mixed(ft, deg);
 
     let bnd_dofs = ned.facet_dofs(mesh, f);
@@ -1121,7 +1192,8 @@ fn facet_tri_decomposition(fv: &[u32]) -> Vec<[u32; 3]> {
     }
 }
 
-/// Validates that every `lumped_jj` and `lumped_port` sheet on a 3D `MixedDiscretisation` contacts two conductors.
+/// Validates that every `lumped_jj` and `lumped_port` sheet on a 3D `MixedDiscretisation` contacts two conductors
+/// and is neither completely shorted by PEC nor bridged by explicit PEC edges across its terminals.
 pub fn validate_port_contacts_3d_mixed(mesh: &MixedDiscretisation, problem: &Problem) -> Result<(), String> {
     if problem.lumped_jj.is_empty() && problem.lumped_ports.is_empty() {
         return Ok(());
@@ -1134,65 +1206,214 @@ pub fn validate_port_contacts_3d_mixed(mesh: &MixedDiscretisation, problem: &Pro
     let wp_labels: Vec<i32> = problem.waveports.iter().flat_map(|b| b.labels.iter().copied()).collect();
     let (sym_pec, sym_pmc) = symmetry_facet_flags_mixed(mesh, problem.symmetry)?;
 
+    let mut seen_pec_faces = BTreeSet::new();
     let mut cond_verts = BTreeSet::new();
+    let mut all_pec_edges: BTreeSet<(u32, u32)> = BTreeSet::new();
+    let mut explicit_pec_adj: HashMap<u32, Vec<u32>> = HashMap::new();
+
     for f in 0..mesh.n_facets() {
         let l = mesh.facet_labels[f];
-        let is_cond = problem.pec.contains(&l)
-            || ibc_labels.contains(&l)
-            || sym_pec[f]
-            || (mesh.exterior_facets[f]
-                && !periodic_labels.contains(&l)
-                && !problem.pmc.contains(&l)
-                && !sym_pmc[f]
-                && !jj_labels.contains(&l)
-                && !lp_labels.contains(&l)
-                && !wp_labels.contains(&l));
-        if is_cond {
-            for &v in mesh.facet(f) {
+        let fv = mesh.facet(f);
+        let key = MixedFaceKey::from_slice(fv);
+        let is_explicit_pec = problem.pec.contains(&l);
+        let is_ibc = ibc_labels.contains(&l);
+        let is_ext_pec = mesh.exterior_facets[f]
+            && !periodic_labels.contains(&l)
+            && (sym_pec[f]
+                || (!problem.pmc.contains(&l)
+                    && !sym_pmc[f]
+                    && !is_ibc
+                    && !jj_labels.contains(&l)
+                    && !lp_labels.contains(&l)
+                    && !wp_labels.contains(&l)));
+
+        if is_explicit_pec {
+            seen_pec_faces.insert(key);
+        }
+        if is_explicit_pec || is_ibc || is_ext_pec {
+            for &v in fv {
                 cond_verts.insert(v);
+            }
+        }
+        let le: &[(usize, usize)] = match mesh.facet_type(f) {
+            FacetType::Edge2 => &[(0, 1)],
+            FacetType::Tri3 => &TRI_EDGES,
+            FacetType::Quad4 => &QUAD_EDGES,
+        };
+        if is_explicit_pec || is_ext_pec {
+            for &(i, j) in le {
+                all_pec_edges.insert((fv[i].min(fv[j]), fv[i].max(fv[j])));
+            }
+        }
+        if is_explicit_pec {
+            for &(i, j) in le {
+                let (a, b) = (fv[i], fv[j]);
+                explicit_pec_adj.entry(a).or_default().push(b);
+                explicit_pec_adj.entry(b).or_default().push(a);
             }
         }
     }
 
-    let check_one = |kind: &str, name: &str, labels: &[i32], dir: [f64; 3]| -> Result<(), String> {
-        let mut port_verts = BTreeSet::new();
-        for f in 0..mesh.n_facets() {
-            if labels.contains(&mesh.facet_labels[f]) {
-                for &v in mesh.facet(f) {
-                    port_verts.insert(v);
+    let check_component = |kind: &str, name: &str, facets: &[usize], dir: [f64; 3]| -> Result<(), String> {
+        let mut n_acc = [0.0; 3];
+        let mut n_ref: Option<[f64; 3]> = None;
+        let mut verts = BTreeSet::new();
+        let mut has_free_edge = false;
+        for &f in facets {
+            let fv = mesh.facet(f);
+            for &v in fv {
+                verts.insert(v);
+            }
+            for tri in facet_tri_decomposition(fv) {
+                let (p0, p1, p2) =
+                    (mesh.point3(tri[0] as usize), mesh.point3(tri[1] as usize), mesh.point3(tri[2] as usize));
+                let mut nr = cross3(sub3(p1, p0), sub3(p2, p0));
+                if let Some(r) = n_ref {
+                    if dot3(nr, r) < 0.0 {
+                        nr = [-nr[0], -nr[1], -nr[2]];
+                    }
+                } else if norm3(nr) > 0.0 {
+                    n_ref = Some(nr);
+                }
+                n_acc[0] += nr[0];
+                n_acc[1] += nr[1];
+                n_acc[2] += nr[2];
+            }
+            let le: &[(usize, usize)] = match mesh.facet_type(f) {
+                FacetType::Tri3 => &TRI_EDGES,
+                FacetType::Quad4 => &QUAD_EDGES,
+                FacetType::Edge2 => &[(0, 1)],
+            };
+            for &(i, j) in le {
+                let (a, b) = (fv[i], fv[j]);
+                if !all_pec_edges.contains(&(a.min(b), a.max(b))) {
+                    has_free_edge = true;
                 }
             }
         }
-        if port_verts.is_empty() {
-            return Err(format!("{kind} '{name}' selects no facets on the 3D mesh"));
+        if !has_free_edge {
+            return Err(format!("{kind} '{name}' is shorted: all tangential edges of the sheet lie on PEC boundaries"));
         }
+        let nl = norm3(n_acc);
+        if nl <= 0.0 {
+            return Err(format!("{kind} '{name}' facets have zero normal"));
+        }
+        let n_hat = [n_acc[0] / nl, n_acc[1] / nl, n_acc[2] / nl];
+        let dn = dot3(dir, n_hat);
+        let d_proj = [dir[0] - dn * n_hat[0], dir[1] - dn * n_hat[1], dir[2] - dn * n_hat[2]];
+        let dl = norm3(d_proj);
+        if dl <= 1e-12 {
+            return Err(format!(
+                "{kind} '{name}': direction {:?} is normal to the sheet plane (normal {:?})",
+                dir, n_hat
+            ));
+        }
+        let d_hat = [d_proj[0] / dl, d_proj[1] / dl, d_proj[2] / dl];
+
         let (mut u_min, mut u_max) = (f64::INFINITY, f64::NEG_INFINITY);
-        for &v in &port_verts {
-            let u = dot3(mesh.point3(v as usize), dir);
+        for &v in &verts {
+            let u = dot3(mesh.point3(v as usize), d_hat);
             u_min = u_min.min(u);
             u_max = u_max.max(u);
         }
-        let span = (u_max - u_min).max(1e-30);
-        let touches_lo = port_verts
-            .iter()
-            .any(|v| cond_verts.contains(v) && dot3(mesh.point3(*v as usize), dir) <= u_min + 0.25 * span);
-        let touches_hi = port_verts
-            .iter()
-            .any(|v| cond_verts.contains(v) && dot3(mesh.point3(*v as usize), dir) >= u_max - 0.25 * span);
-        if !(touches_lo && touches_hi) {
+        let len = u_max - u_min;
+        if !(len > 1e-15 && len.is_finite()) {
+            return Err(format!("{kind} '{name}' has degenerate zero length along direction {:?}", dir));
+        }
+
+        let mut end_minus = BTreeSet::new();
+        let mut end_plus = BTreeSet::new();
+        for &v in &verts {
+            let u = dot3(mesh.point3(v as usize), d_hat);
+            if u <= u_min + 0.15 * len {
+                end_minus.insert(v);
+            }
+            if u >= u_max - 0.15 * len {
+                end_plus.insert(v);
+            }
+        }
+
+        let minus_ok = end_minus.iter().any(|v| cond_verts.contains(v));
+        let plus_ok = end_plus.iter().any(|v| cond_verts.contains(v));
+        if !minus_ok || !plus_ok {
+            let which = if !minus_ok && !plus_ok {
+                "neither -d nor +d terminal end touches"
+            } else if !minus_ok {
+                "its -d terminal end does not touch"
+            } else {
+                "its +d terminal end does not touch"
+            };
             return Err(format!(
-                "{kind} '{name}' must contact conductor boundaries on both ends along direction {:?}",
-                dir
+                "{kind} '{name}' is disconnected: {which} any conductor (pec, surface_impedance, or exterior PEC wall)"
             ));
+        }
+
+        // Check whether explicit PEC edges restricted to the port's own vertices directly bridge -d to +d.
+        let mut visited: BTreeSet<u32> = BTreeSet::new();
+        let mut queue: VecDeque<u32> = VecDeque::new();
+        for &v in &end_minus {
+            if explicit_pec_adj.contains_key(&v) && visited.insert(v) {
+                queue.push_back(v);
+            }
+        }
+        while let Some(curr) = queue.pop_front() {
+            if end_plus.contains(&curr) {
+                return Err(format!(
+                    "{kind} '{name}' is shorted inside a single PEC sheet: explicit PEC edges directly connect its -d and +d ends"
+                ));
+            }
+            if let Some(nbrs) = explicit_pec_adj.get(&curr) {
+                for &nb in nbrs {
+                    if verts.contains(&nb) && visited.insert(nb) {
+                        queue.push_back(nb);
+                    }
+                }
+            }
         }
         Ok(())
     };
 
+    let collect_facets = |kind: &str, name: &str, labels: &[i32]| -> Result<Vec<usize>, String> {
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+        for f in 0..mesh.n_facets() {
+            if !labels.contains(&mesh.facet_labels[f]) {
+                continue;
+            }
+            let key = MixedFaceKey::from_slice(mesh.facet(f));
+            if seen_pec_faces.contains(&key) || !seen.insert(key) {
+                continue;
+            }
+            out.push(f);
+        }
+        if out.is_empty() {
+            return Err(format!(
+                "{kind} '{name}' has no active non-PEC boundary facets (shorted by PEC or empty selection)"
+            ));
+        }
+        Ok(out)
+    };
+
     for jj in &problem.lumped_jj {
-        check_one("lumped_jj", &jj.name, &jj.labels, jj.direction)?;
+        let port_facets = collect_facets("lumped_jj", &jj.name, &jj.labels)?;
+        check_component("lumped_jj", &jj.name, &port_facets, jj.direction)?;
     }
     for lp in &problem.lumped_ports {
-        check_one("lumped_port", &lp.name, &lp.labels, lp.direction)?;
+        let port_facets = collect_facets("lumped_port", &lp.name, &lp.labels)?;
+        if lp.mode == "cpw_even" {
+            let comps = partition_facet_components(mesh, &port_facets);
+            if comps.len() != 2 {
+                return Err(format!(
+                    "lumped_port '{}' with mode='cpw_even' requires exactly 2 disjoint lateral slot components, found {}",
+                    lp.name,
+                    comps.len()
+                ));
+            }
+            check_component("lumped_port", &lp.name, &comps[0], lp.direction)?;
+            check_component("lumped_port", &lp.name, &comps[1], lp.direction)?;
+        } else {
+            check_component("lumped_port", &lp.name, &port_facets, lp.direction)?;
+        }
     }
     Ok(())
 }
@@ -1555,7 +1776,7 @@ pub fn assemble_sheet2d_3d_mixed(
                 eval_facet_tangential_basis_3d_mixed(mesh, ned, &face_to_cell, f)?;
             let (u_hat, v_hat, _) = sheet2d_tangent_frame_3d(n_out);
             let iso = IsoparametricCell::from_mesh(mesh, ci);
-            let deg = if iso.curved { CURVED_QUAD_DEGREE } else { 4 };
+            let deg = mixed_cell_quad_degree(mesh, ci, iso.curved, false);
             let frule = facet_rule_mixed(ft, deg);
 
             let nb_f = bnd_dofs.len();
@@ -1663,7 +1884,7 @@ pub fn assemble_lumped_ports_3d_mixed(
             return Err(format!("lumped_port '{}' selects no facets", bc.name));
         }
 
-        let (n_hat, d_hat, w_hat, u_min, u_max, length_m, width_m) =
+        let (n_hat, d_hat, w_hat, u_min, u_max, length_m, mut width_m) =
             sheet_geometry_mixed(mesh, &face_to_cell, ned, &p_facets, bc.direction, "lumped_port", &bc.name)?;
 
         let mut b_full = vec![0.0; n];
@@ -1690,9 +1911,13 @@ pub fn assemble_lumped_ports_3d_mixed(
             } else {
                 (comps[1].clone(), comps[0].clone())
             };
-            for (sign, slot_fcs) in [(0.5_f64, &left_fcs), (-0.5_f64, &right_fcs)] {
-                let (_, _, _, _, _, _, slot_w) =
-                    sheet_geometry_mixed(mesh, &face_to_cell, ned, slot_fcs, bc.direction, "lumped_port", &bc.name)?;
+            let (_, _, _, _, _, _, width_l) =
+                sheet_geometry_mixed(mesh, &face_to_cell, ned, &left_fcs, bc.direction, "lumped_port", &bc.name)?;
+            let (_, _, _, _, _, _, width_r) =
+                sheet_geometry_mixed(mesh, &face_to_cell, ned, &right_fcs, bc.direction, "lumped_port", &bc.name)?;
+            width_m = 0.5 * (width_l + width_r);
+            // Balanced even-mode functional: b_even = 0.5 * (b_R - b_L) (matches simplex `ports.rs`)
+            for (sign, slot_fcs, slot_w) in [(-0.5_f64, &left_fcs, width_l), (0.5_f64, &right_fcs, width_r)] {
                 let scale = sign / slot_w.max(1e-30);
                 for &f in slot_fcs {
                     let (_, _, _, bnd_dofs, _, weights, psi_q) =
@@ -1769,6 +1994,7 @@ pub fn assemble_waveports_3d_mixed(
     // Collect conductor edges in 3D so the 2D waveport boundary mesh inherits exact PEC/PMC/IBC 1D edges.
     let mut pec_edges_3d = BTreeSet::new();
     let mut pmc_edges_3d = BTreeSet::new();
+    let mut ibc_edges_3d: Vec<BTreeSet<(u32, u32)>> = vec![BTreeSet::new(); problem.surface_impedance.len()];
     for f in 0..mesh.n_facets() {
         let l = mesh.facet_labels[f];
         let fv = mesh.facet(f);
@@ -1794,6 +2020,13 @@ pub fn assemble_waveports_3d_mixed(
                 pec_edges_3d.insert(key);
             } else if is_pmc {
                 pmc_edges_3d.insert(key);
+            }
+        }
+        for (ibc_idx, ibc) in problem.surface_impedance.iter().enumerate() {
+            if ibc.labels.contains(&l) {
+                for &(i, j) in le {
+                    ibc_edges_3d[ibc_idx].insert((fv[i].min(fv[j]), fv[i].max(fv[j])));
+                }
             }
         }
     }
@@ -1831,13 +2064,27 @@ pub fn assemble_waveports_3d_mixed(
             }
         }
 
-        // Compute port plane frame `(u_hat, v_hat, n_out)`
-        let (_, _, n_out, _, _, _, _) = eval_facet_tangential_basis_3d_mixed(mesh, ned, &face_to_cell, p_facets[0])?;
-        let ref_ax = if n_out[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
-        let u_raw = cross3(ref_ax, n_out);
-        let un = norm3(u_raw).max(1e-30);
-        let u_hat = [u_raw[0] / un, u_raw[1] / un, u_raw[2] / un];
-        let v_hat = cross3(n_out, u_hat);
+        // Evaluate 3D tangential basis on all port facets and verify coplanarity across the port plane.
+        let mut facet_evals = Vec::with_capacity(p_facets.len());
+        let mut n_acc = [0.0; 3];
+        for &f in &p_facets {
+            let ev = eval_facet_tangential_basis_3d_mixed(mesh, ned, &face_to_cell, f)?;
+            n_acc[0] += ev.1 * ev.2[0];
+            n_acc[1] += ev.1 * ev.2[1];
+            n_acc[2] += ev.1 * ev.2[2];
+            facet_evals.push(ev);
+        }
+        let nn = norm3(n_acc);
+        if nn <= 0.0 {
+            return Err(format!("waveport '{}' facets have zero normal", bc.name));
+        }
+        let n_out = [n_acc[0] / nn, n_acc[1] / nn, n_acc[2] / nn];
+        for ev in &facet_evals {
+            if dot3(n_out, ev.2) < 0.95 {
+                return Err(format!("waveport '{}' facets are not coplanar", bc.name));
+            }
+        }
+        let (u_hat, v_hat) = crate::ports::canonical_plane_axes(n_out);
 
         // Build 2D SimplexMesh on the port plane from triangulated facets (`Tri3` -> 1 tri, `Quad4` -> 2 tris).
         let mut v3_to_v2: BTreeMap<u32, u32> = BTreeMap::new();
@@ -1859,6 +2106,7 @@ pub fn assemble_waveports_3d_mixed(
         let mut cell_labels2 = Vec::new();
         let mut eps2 = Vec::new();
         let mut mur2 = Vec::new();
+        let mut facet_tri_ranges: Vec<(usize, usize)> = Vec::with_capacity(p_facets.len());
         let mut edge_count2: BTreeMap<(u32, u32), (usize, u32, u32)> = BTreeMap::new();
 
         for &f in &p_facets {
@@ -1886,6 +2134,7 @@ pub fn assemble_waveports_3d_mixed(
                 entry.0 += 1;
             }
 
+            let tri_start = cell_labels2.len();
             for tri3 in facet_tri_decomposition(fv) {
                 let (i0, mut i1, mut i2) = (v3_to_v2[&tri3[0]], v3_to_v2[&tri3[1]], v3_to_v2[&tri3[2]]);
                 let (p0, p1, p2) = (
@@ -1901,6 +2150,7 @@ pub fn assemble_waveports_3d_mixed(
                 eps2.push(ec);
                 mur2.push(mr);
             }
+            facet_tri_ranges.push((tri_start, cell_labels2.len()));
         }
 
         let mut facets2 = Vec::new();
@@ -1910,12 +2160,35 @@ pub fn assemble_waveports_3d_mixed(
             if pec_edges_3d.contains(&k3) {
                 facets2.extend_from_slice(&[a2, b2]);
                 facet_labels2.push(1); // PEC
-            } else if pmc_edges_3d.contains(&k3) || cnt == 1 {
+            } else if pmc_edges_3d.contains(&k3) {
                 facets2.extend_from_slice(&[a2, b2]);
-                facet_labels2.push(if pmc_edges_3d.contains(&k3) { 2 } else { 1 });
+                facet_labels2.push(2); // PMC
+            } else {
+                let mut matched_ibc = false;
+                for (ibc_idx, set) in ibc_edges_3d.iter().enumerate() {
+                    if set.contains(&k3) {
+                        facets2.extend_from_slice(&[a2, b2]);
+                        facet_labels2.push(3 + ibc_idx as i32);
+                        matched_ibc = true;
+                        break;
+                    }
+                }
+                if !matched_ibc && cnt == 1 {
+                    facets2.extend_from_slice(&[a2, b2]);
+                    facet_labels2.push(1);
+                }
             }
         }
         let mesh2 = SimplexMesh::new(2, pts2, cells2, cell_labels2, facets2, facet_labels2);
+        let mut ibc_2d = Vec::new();
+        for (ibc_idx, ibc) in problem.surface_impedance.iter().enumerate() {
+            let lbl = 3 + ibc_idx as i32;
+            if mesh2.facet_labels.contains(&lbl) {
+                let mut b2 = ibc.clone();
+                b2.labels = vec![lbl];
+                ibc_2d.push(b2);
+            }
+        }
         let geo2 = geometry(&mesh2);
         let cd2 = cell_data(&mesh2, order);
 
@@ -1932,7 +2205,7 @@ pub fn assemble_waveports_3d_mixed(
         };
 
         let solve_2d_sorted = |fa: f64| -> Result<Vec<(f64, Vec<f64>, f64)>, String> {
-            let asm2 = assemble_modes_with_bcs(&mesh2, fa, &eps2, &mur2, order, &[1], &[], &[2])?;
+            let asm2 = assemble_modes_with_bcs(&mesh2, fa, &eps2, &mur2, order, &[1], &ibc_2d, &[2])?;
             let k_actual = k_ask.min(asm2.free.len().saturating_sub(2)).max(1);
             let m2 = solve_mode_pairs(&asm2, n_search, false, k_actual)?;
             if m2.neff.is_empty() {
@@ -2066,19 +2339,19 @@ pub fn assemble_waveports_3d_mixed(
             });
         }
 
-        // Assemble 3D `W_p` and `b_p` directly over the 3D `Tri3` / `Quad4` port facets!
+        // Assemble 3D `W_p` and `b_p` directly over the 3D `Tri3` / `Quad4` port facets using O(1) facet->tri lookup!
         let mut w_coo = Coo::new(n, n);
         let mut b_full = vec![0.0; n];
-        for &f in &p_facets {
-            let (ci, _, _, bnd_dofs, pts_x, weights, psi_q) =
-                eval_facet_tangential_basis_3d_mixed(mesh, ned, &face_to_cell, f)?;
-            let inv_mur = 1.0 / mats.mur_phys[ci];
+        for (fi, ev) in facet_evals.iter().enumerate() {
+            let (ci, _, _, bnd_dofs, pts_x, weights, psi_q) = ev;
+            let inv_mur = 1.0 / mats.mur_phys[*ci];
             let nb_f = bnd_dofs.len();
             let mut w_loc = vec![0.0; nb_f * nb_f];
-            for (q, (&xq, &wq)) in pts_x.iter().zip(&weights).enumerate() {
+            let (tri_start, tri_end) = facet_tri_ranges[fi];
+            for (q, (&xq, &wq)) in pts_x.iter().zip(weights).enumerate() {
                 let d = sub3(xq, p_origin);
                 let uv = [dot3(d, u_hat), dot3(d, v_hat)];
-                let e2 = eval_2d_port_mode_at(&mesh2, &geo2, &cd2, order, &et_mid, uv);
+                let e2 = eval_2d_port_mode_at(&mesh2, &geo2, &cd2, order, &et_mid, uv, tri_start..tri_end);
                 let e3 = [
                     e2[0] * u_hat[0] + e2[1] * v_hat[0],
                     e2[0] * u_hat[1] + e2[1] * v_hat[1],
@@ -2091,7 +2364,7 @@ pub fn assemble_waveports_3d_mixed(
                     }
                 }
             }
-            w_coo.push_block(&bnd_dofs, &bnd_dofs, &w_loc);
+            w_coo.push_block(bnd_dofs, bnd_dofs, &w_loc);
         }
 
         let w_full = w_coo.to_csr();
@@ -2124,22 +2397,23 @@ fn eval_2d_port_mode_at(
     order: usize,
     et: &[f64],
     uv: [f64; 2],
+    candidate_range: std::ops::Range<usize>,
 ) -> [f64; 2] {
     let nloc2 = if order == 1 { 3 } else { 8 };
     let mut w2 = vec![[0.0; 2]; nloc2];
     let mut curl2 = vec![0.0; nloc2];
-    let mut best_tc = 0usize;
+    let mut best_tc = candidate_range.start;
     let mut best_min_lam = f64::NEG_INFINITY;
     let mut best_lam = [1.0 / 3.0; 3];
 
-    for tc in 0..mesh2.n_cells() {
+    let mut test_cell = |tc: usize| -> bool {
         let cv = mesh2.cell(tc);
         let p0 = mesh2.point(cv[0] as usize);
         let p1 = mesh2.point(cv[1] as usize);
         let p2 = mesh2.point(cv[2] as usize);
         let det = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0]);
         if det.abs() <= 1e-30 {
-            continue;
+            return false;
         }
         let inv = 1.0 / det;
         let l1 = ((uv[0] - p0[0]) * (p2[1] - p0[1]) - (uv[1] - p0[1]) * (p2[0] - p0[0])) * inv;
@@ -2150,7 +2424,20 @@ fn eval_2d_port_mode_at(
             best_min_lam = min_l;
             best_tc = tc;
             best_lam = [l0, l1, l2];
-            if min_l >= -1e-10 {
+        }
+        min_l >= -1e-10
+    };
+
+    let mut found = false;
+    for tc in candidate_range {
+        if test_cell(tc) {
+            found = true;
+            break;
+        }
+    }
+    if !found {
+        for tc in 0..mesh2.n_cells() {
+            if test_cell(tc) {
                 break;
             }
         }

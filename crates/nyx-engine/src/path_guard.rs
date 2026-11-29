@@ -76,13 +76,49 @@ pub(crate) fn check_path(root: Option<&Path>, command: &str, key: &str, requeste
     }
 }
 
-/// Rewrites the path arguments of one command call, or refuses it.
+/// Rewrites the path arguments of one command call (including nested `edits`, `post_analyses`, `series`, and `sampling.parameters` objects),
+/// or refuses it.
 pub(crate) fn confine_args(root: &Path, command: &str, args: &mut Map<String, Value>) -> Result<(), Error> {
-    for key in PATH_ARGS {
-        if let Some(Value::String(s)) = args.get(*key) {
-            let p = check_path(Some(root), command, key, s)?;
-            args.insert((*key).to_string(), Value::String(p.to_string_lossy().into_owned()));
+    confine_map_paths(root, command, args)?;
+    for nested_key in ["edits", "post_analyses", "series"] {
+        if let Some(v) = args.get_mut(nested_key) {
+            confine_nested_paths(root, command, v)?;
         }
+    }
+    if let Some(Value::Object(sampling)) = args.get_mut("sampling") {
+        if let Some(params) = sampling.get_mut("parameters") {
+            confine_nested_paths(root, command, params)?;
+        }
+    }
+    Ok(())
+}
+
+fn confine_map_paths(root: &Path, command: &str, map: &mut Map<String, Value>) -> Result<(), Error> {
+    for key in PATH_ARGS {
+        if let Some(Value::String(s)) = map.get(*key) {
+            let p = check_path(Some(root), command, key, s)?;
+            map.insert((*key).to_string(), Value::String(p.to_string_lossy().into_owned()));
+        }
+    }
+    Ok(())
+}
+
+fn confine_nested_paths(root: &Path, command: &str, val: &mut Value) -> Result<(), Error> {
+    match val {
+        Value::Array(items) => {
+            for item in items {
+                confine_nested_paths(root, command, item)?;
+            }
+        }
+        Value::Object(map) => {
+            confine_map_paths(root, command, map)?;
+            for sub in ["args", "edits"] {
+                if let Some(v) = map.get_mut(sub) {
+                    confine_nested_paths(root, command, v)?;
+                }
+            }
+        }
+        _ => {}
     }
     Ok(())
 }

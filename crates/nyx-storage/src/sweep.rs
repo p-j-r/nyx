@@ -5,7 +5,7 @@
 use crate::reader::{attr_i64, attr_str};
 use crate::ReadBudgetConfig;
 use anyhow::{anyhow, bail, Context, Result};
-use hdf5_pure::{make_f64_type, AttrValue, Dataset, File, FileBuilder, MaxExtent};
+use hdf5_pure::{make_f64_type, make_u8_type, AttrValue, Dataset, File, FileBuilder, MaxExtent};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -120,6 +120,11 @@ impl SweepCheckpoint {
             configure_col(&mut fb, &format!("eig_re_{m}"));
             configure_col(&mut fb, &format!("eig_im_{m}"));
         }
+        fb.create_dataset("skipped_jsonl")
+            .with_dtype(make_u8_type())
+            .with_shape(&[0])
+            .with_maxshape(&[MaxExtent::Unlimited])
+            .with_chunks(&[Self::DEFAULT_CHUNK_POINTS.max(4096)]);
 
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -163,6 +168,11 @@ impl SweepCheckpoint {
         self.n_modes
     }
 
+    /// Whether `Shuffle + LZF` chunk compression was configured on this checkpoint.
+    pub fn use_lzf(&self) -> bool {
+        self.use_lzf
+    }
+
     /// Appends a single solved sweep point in place via `File::open_rw`.
     pub fn append_point(&self, point: &SweepPoint) -> Result<()> {
         self.append_points(std::slice::from_ref(point))
@@ -194,43 +204,25 @@ impl SweepCheckpoint {
         let cur_len = session.dataset(&self.param_names[0])?.shape()?.first().copied().unwrap_or(0);
         let new_len = cur_len.checked_add(points.len() as u64).ok_or_else(|| anyhow!("sweep point count overflow"))?;
 
-        if !self.use_lzf {
-            // Immediate crash-atomic Extensible-Array append on each unfiltered column,
-            // followed by staged `@n_points` attribute update + commit.
-            for (p_idx, pname) in self.param_names.iter().enumerate() {
-                let vals: Vec<f64> = points.iter().map(|pt| pt.params[p_idx]).collect();
-                let mut ds = session.dataset(pname)?;
-                ds.append(&vals)?;
-            }
-            for m in 0..self.n_modes {
-                let re_vals: Vec<f64> = points.iter().map(|pt| pt.eig_re[m]).collect();
-                let im_vals: Vec<f64> = points.iter().map(|pt| pt.eig_im[m]).collect();
-                session.dataset(&format!("eig_re_{m}"))?.append(&re_vals)?;
-                session.dataset(&format!("eig_im_{m}"))?.append(&im_vals)?;
-            }
-            session.root().set_attr("n_points", AttrValue::I64(new_len as i64))?;
-            session.commit()?;
-        } else {
-            for (p_idx, pname) in self.param_names.iter().enumerate() {
-                let vals: Vec<f64> = points.iter().map(|pt| pt.params[p_idx]).collect();
-                let mut ds = session.dataset(pname)?;
-                ds.append_staged(|b| {
-                    b.append_f64(&vals);
-                })?;
-            }
-            for m in 0..self.n_modes {
-                let re_vals: Vec<f64> = points.iter().map(|pt| pt.eig_re[m]).collect();
-                let im_vals: Vec<f64> = points.iter().map(|pt| pt.eig_im[m]).collect();
-                session.dataset(&format!("eig_re_{m}"))?.append_staged(|b| {
-                    b.append_f64(&re_vals);
-                })?;
-                session.dataset(&format!("eig_im_{m}"))?.append_staged(|b| {
-                    b.append_f64(&im_vals);
-                })?;
-            }
-            session.root().set_attr("n_points", AttrValue::I64(new_len as i64))?;
-            session.commit()?;
+        for (p_idx, pname) in self.param_names.iter().enumerate() {
+            let vals: Vec<f64> = points.iter().map(|pt| pt.params[p_idx]).collect();
+            let mut ds = session.dataset(pname)?;
+            ds.append_staged(|b| {
+                b.append_f64(&vals);
+            })?;
         }
+        for m in 0..self.n_modes {
+            let re_vals: Vec<f64> = points.iter().map(|pt| pt.eig_re[m]).collect();
+            let im_vals: Vec<f64> = points.iter().map(|pt| pt.eig_im[m]).collect();
+            session.dataset(&format!("eig_re_{m}"))?.append_staged(|b| {
+                b.append_f64(&re_vals);
+            })?;
+            session.dataset(&format!("eig_im_{m}"))?.append_staged(|b| {
+                b.append_f64(&im_vals);
+            })?;
+        }
+        session.root().set_attr("n_points", AttrValue::I64(new_len as i64))?;
+        session.commit()?;
         drop(session);
         Ok(())
     }
@@ -309,7 +301,7 @@ impl SweepCheckpoint {
         self.record_skipped_batch(std::slice::from_ref(skipped))
     }
 
-    /// Appends one or more skipped sweep points atomically via `File::open_rw` + `commit()`.
+    /// Appends one or more skipped sweep points atomically via `File::open_rw` + `append_staged` + `commit()`.
     pub fn record_skipped_batch(&self, items: &[SkippedSweepPoint]) -> Result<()> {
         if items.is_empty() {
             return Ok(());
@@ -319,11 +311,32 @@ impl SweepCheckpoint {
                 bail!("skipped point {} has {} params, expected {}", i, item.params.len(), self.param_names.len());
             }
         }
+
+        let session = File::open_rw(&self.path)?;
+        if let Ok(mut ds) = session.dataset("skipped_jsonl") {
+            let mut ndjson = Vec::with_capacity(items.len() * 64);
+            for item in items {
+                serde_json::to_writer(&mut ndjson, item)?;
+                ndjson.push(b'\n');
+            }
+            let cur_skipped = attr_i64(&session.root().attrs()?, "n_skipped").unwrap_or(0).max(0) as u64;
+            let new_skipped =
+                cur_skipped.checked_add(items.len() as u64).ok_or_else(|| anyhow!("skipped count overflow"))?;
+            ds.append_staged(|b| {
+                b.append_raw(&ndjson);
+            })?;
+            session.root().set_attr("n_skipped", AttrValue::I64(new_skipped as i64))?;
+            session.commit()?;
+            drop(session);
+            return Ok(());
+        }
+        drop(session);
+
+        // Fallback for legacy sweep checkpoints created without `skipped_jsonl`.
         let mut existing = self.read_skipped()?;
         existing.extend(items.iter().cloned());
         let encoded = serde_json::to_string(&existing)?;
         let n_skipped = existing.len() as i64;
-
         let session = File::open_rw(&self.path)?;
         session.root().set_attr("n_skipped", AttrValue::I64(n_skipped))?;
         session.root().set_attr("skipped_json", AttrValue::VarLenString(encoded))?;
@@ -335,6 +348,21 @@ impl SweepCheckpoint {
     /// Reads all recorded skipped sweep points (empty vector on checkpoints with no skipped entries).
     pub fn read_skipped(&self) -> Result<Vec<SkippedSweepPoint>> {
         let file = File::open_streaming(&self.path)?;
+        if let Ok(ds) = file.dataset("skipped_jsonl") {
+            let bytes = ds.read_u8()?;
+            if bytes.is_empty() {
+                return Ok(Vec::new());
+            }
+            let text = std::str::from_utf8(&bytes).context("invalid UTF-8 in skipped_jsonl")?;
+            let mut out = Vec::new();
+            for line in text.lines() {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    out.push(serde_json::from_str::<SkippedSweepPoint>(trimmed)?);
+                }
+            }
+            return Ok(out);
+        }
         let attrs = file.root().attrs()?;
         let Ok(raw) = attr_str(&attrs, "skipped_json") else {
             return Ok(Vec::new());
@@ -350,38 +378,62 @@ mod tests {
 
     #[test]
     fn sweep_checkpoint_streams_points_and_skipped_invalid_geometry_cleanly() {
-        let dir = std::env::temp_dir().join(format!("nyx-storage-sweep-uq-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("qmc_ckpt.h5");
+        for (tag, use_lzf) in [("lzf", true), ("raw", false)] {
+            let dir = std::env::temp_dir().join(format!("nyx-storage-sweep-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("qmc_ckpt.h5");
 
-        let ckpt = SweepCheckpoint::create(&path, &["gap_um", "eps_r"], 0).unwrap();
-        assert_eq!(ckpt.n_points().unwrap(), 0);
-        assert_eq!(ckpt.n_skipped().unwrap(), 0);
+            let ckpt = SweepCheckpoint::create_with_options(&path, &["gap_um", "eps_r"], 1, use_lzf).unwrap();
+            assert_eq!(ckpt.n_points().unwrap(), 0);
+            assert_eq!(ckpt.n_skipped().unwrap(), 0);
 
-        ckpt.append_point(&SweepPoint { params: vec![5.0, 11.45], eig_re: vec![], eig_im: vec![] }).unwrap();
-        ckpt.record_skipped(&SkippedSweepPoint {
-            index: 1,
-            label: "qmc-0001".into(),
-            params: vec![0.0, 11.45],
-            reason: "gap_um <= 0 invalid geometry".into(),
-        })
-        .unwrap();
-        ckpt.append_point(&SweepPoint { params: vec![7.5, 11.70], eig_re: vec![], eig_im: vec![] }).unwrap();
+            ckpt.append_point(&SweepPoint { params: vec![5.0, 11.45], eig_re: vec![1.2], eig_im: vec![0.01] })
+                .unwrap();
+            ckpt.record_skipped(&SkippedSweepPoint {
+                index: 1,
+                label: "qmc-0001".into(),
+                params: vec![0.0, 11.45],
+                reason: "gap_um <= 0 invalid geometry".into(),
+            })
+            .unwrap();
+            ckpt.record_skipped_batch(&[
+                SkippedSweepPoint {
+                    index: 2,
+                    label: "qmc-0002".into(),
+                    params: vec![-1.0, 11.45],
+                    reason: "negative gap".into(),
+                },
+                SkippedSweepPoint {
+                    index: 3,
+                    label: "qmc-0003".into(),
+                    params: vec![1.0, 0.0],
+                    reason: "eps_r <= 0".into(),
+                },
+            ])
+            .unwrap();
+            ckpt.append_points(&[
+                SweepPoint { params: vec![7.5, 11.70], eig_re: vec![2.3], eig_im: vec![0.02] },
+                SweepPoint { params: vec![9.0, 11.90], eig_re: vec![3.4], eig_im: vec![0.03] },
+            ])
+            .unwrap();
 
-        let reopened = SweepCheckpoint::open(&path).unwrap();
-        assert_eq!(reopened.n_points().unwrap(), 2);
-        assert_eq!(reopened.n_skipped().unwrap(), 1);
-        let pts = reopened.read_points().unwrap();
-        assert_eq!(pts.len(), 2);
-        assert_eq!(pts[0].params, vec![5.0, 11.45]);
-        assert_eq!(pts[1].params, vec![7.5, 11.70]);
-        let skipped = reopened.read_skipped().unwrap();
-        assert_eq!(skipped.len(), 1);
-        assert_eq!(skipped[0].index, 1);
-        assert_eq!(skipped[0].label, "qmc-0001");
-        assert!(skipped[0].reason.contains("invalid geometry"));
+            let reopened = SweepCheckpoint::open(&path).unwrap();
+            assert_eq!(reopened.n_points().unwrap(), 3);
+            assert_eq!(reopened.n_skipped().unwrap(), 3);
+            let pts = reopened.read_points().unwrap();
+            assert_eq!(pts.len(), 3);
+            assert_eq!(pts[0].params, vec![5.0, 11.45]);
+            assert_eq!(pts[1].params, vec![7.5, 11.70]);
+            assert_eq!(pts[2].params, vec![9.0, 11.90]);
+            let skipped = reopened.read_skipped().unwrap();
+            assert_eq!(skipped.len(), 3);
+            assert_eq!(skipped[0].label, "qmc-0001");
+            assert_eq!(skipped[1].label, "qmc-0002");
+            assert_eq!(skipped[2].label, "qmc-0003");
+            assert!(skipped[0].reason.contains("invalid geometry"));
 
-        let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

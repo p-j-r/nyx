@@ -119,6 +119,8 @@ run_tier2() {
     cargo test --release -p femcore --features portable-kernels --test portable_kernels
   run_step "femcore linalg_contract (--features portable-kernels)" \
     cargo test --release -p femcore --features portable-kernels --test linalg_contract
+  run_step "femcore extra-solvers feature tests" \
+    cargo test --release -p femcore --features extra-solvers --lib --test linalg
 }
 
 run_tier3() {
@@ -189,6 +191,9 @@ run_tier3() {
         run_step "Miri (${mode} borrows, non-rayon crates)" env MIRIFLAGS="$mflags" bash -c '
           set -euo pipefail
           cargo +nightly miri test -p geom --lib
+          cargo +nightly miri test -p nyx-storage --lib
+          cargo +nightly miri test -p nyx-install --lib
+          cargo +nightly miri test -p nyx-install --test contracts
           cargo +nightly miri test -p nyx-store --lib -- --skip size_ratio_and_count_caps_hold_and_corruption_is_detected
         '
       done
@@ -217,7 +222,13 @@ run_tier3() {
         cargo kani -p femcore --harness verify_raw_cols_rejects_overflow
       '
       run_step "Kani K2 (nyx-storage)" cargo kani -p nyx-storage --harness verify_read_budget_no_overflow
-      run_step "Kani K3 (geom)" cargo kani -p geom --harness verify_gds_ibm_and_framing
+      run_step "Kani K3 (geom)" bash -c '
+        set -euo pipefail
+        cargo kani -p geom --harness verify_decode_ibm_f64_total
+        cargo kani -p geom --harness verify_decode_ibm_f32_total
+        cargo kani -p geom --harness verify_encode_ibm_f64_edge_cases
+        cargo kani -p geom --harness verify_gds_ibm_and_framing
+      '
     else
       echo "ERROR: cargo-kani required for Tier 3 Kani checks" >&2
       exit 1
@@ -226,16 +237,21 @@ run_tier3() {
     if command -v cargo-bolero >/dev/null 2>&1; then
       run_step "Bolero time-boxed libFuzzer + ASan campaigns (900s/target)" bash -c '
         set -euo pipefail
-        for target in fuzz_gds fuzz_nyx_storage fuzz_script_trace fuzz_path_and_archive fuzz_mcp_framing; do
-          hit=$(find crates -maxdepth 3 -name "${target}.rs" | head -n 1 || true)
-          if [ -n "$hit" ]; then
-            pkg=$(printf "%s" "$hit" | cut -d/ -f2)
-            cargo +nightly bolero test -p "$pkg" --engine libfuzzer --sanitizer address --time 900 "$target"
-          fi
-        done
+        cargo +nightly bolero test -p geom --test fuzz_gds --engine libfuzzer --sanitizer address --time 900 fuzz_gds_raw_bytes_no_panic
+        cargo +nightly bolero test -p geom --test fuzz_gds --engine libfuzzer --sanitizer address --time 900 fuzz_gds_structured_paths_rec_box_and_library_no_panic
+        cargo +nightly bolero test -p nyx-storage --test fuzz_nyx_storage --engine libfuzzer --sanitizer address --time 900 fuzz_nyx_storage_arbitrary_bytes_no_panic
+        cargo +nightly bolero test -p nyx-storage --test fuzz_nyx_storage --engine libfuzzer --sanitizer address --time 900 fuzz_nyx_storage_mutated_hdf5_images_and_budgets_no_panic
+        cargo +nightly bolero test -p nyx-script --test fuzz_script_trace --engine libfuzzer --sanitizer address --time 900 fuzz_trace_guard_and_formula_parse_no_panic
+        cargo +nightly bolero test -p nyx-script --test fuzz_script_trace --engine libfuzzer --sanitizer address --time 900 fuzz_kernel_timeout_and_bounded_printer_no_panic
+        cargo +nightly bolero test -p nyx-engine --test fuzz_path_and_archive --engine libfuzzer --sanitizer address --time 900 fuzz_path_guard_and_material_validation_no_panic
+        cargo +nightly bolero test -p nyx-engine --test fuzz_path_and_archive --engine libfuzzer --sanitizer address --time 900 fuzz_archive_raw_and_crafted_zips_no_panic
+        cargo +nightly bolero test -p nyx-mcp --test fuzz_mcp_framing --engine libfuzzer --sanitizer address --time 900 fuzz_read_bounded_line_arbitrary_bytes_and_chunking
+        cargo +nightly bolero test -p nyx-mcp --test fuzz_mcp_framing --engine libfuzzer --sanitizer address --time 900 fuzz_pump_reader_json_rpc_and_overload_invariants
+        cargo +nightly bolero test -p nyx-mcp --test fuzz_mcp_framing --engine libfuzzer --sanitizer address --time 900 fuzz_session_name_backlog_and_session_cap_no_panic
       '
     else
-      echo "NOTE: cargo-bolero not installed; skipping time-boxed libFuzzer campaign"
+      echo "ERROR: cargo-bolero required for Linux Tier 3 fuzzing checks" >&2
+      exit 1
     fi
   else
     echo "NOTE: Nightly Miri, Kani (K1-K3), and Bolero LibFuzzer+ASan run on Linux."

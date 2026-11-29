@@ -486,7 +486,6 @@ pub enum SparseDrivenSolver {
     },
     Blr {
         solver: Option<Box<ShiftedBlrLu<C>>>,
-        a_cur: CCsr,
         tol: f64,
     },
 }
@@ -499,7 +498,7 @@ impl SparseDrivenSolver {
     /// Creates a driven sparse solver, routing to general `LU` when `is_non_symmetric` is `true` (`FR-34`).
     pub fn new_with_symmetry(requested: &str, blr_tol: f64, is_non_symmetric: bool) -> Self {
         if requested == "blr" {
-            Self::Blr { solver: None, a_cur: CCsr::zeros(0, 0), tol: blr_tol }
+            Self::Blr { solver: None, tol: blr_tol }
         } else {
             Self::Direct {
                 solver: None,
@@ -523,13 +522,11 @@ impl SparseDrivenSolver {
                     Ok(())
                 }
             },
-            Self::Blr { solver, a_cur, tol } => match solver.as_mut() {
+            Self::Blr { solver, tol } => match solver.as_mut() {
                 Some(s) => {
-                    *a_cur = CCsr::zeros(0, 0);
                     s.replace_matrices(a_mat, None).map_err(|e| format!("BLR matrix update failed: {e}"))?;
                     crate::par::on_factor_pool(|| s.set_shift(c(0.0, 0.0)))
                         .map_err(|e| format!("BLR numeric factorisation failed: {e}"))?;
-                    *a_cur = a_mat.clone();
                     Ok(())
                 }
                 None => {
@@ -539,7 +536,6 @@ impl SparseDrivenSolver {
                     crate::par::on_factor_pool(|| blr.set_shift(c(0.0, 0.0)))
                         .map_err(|e| format!("BLR numeric factorisation failed: {e}"))?;
                     *solver = Some(Box::new(blr));
-                    *a_cur = a_mat.clone();
                     Ok(())
                 }
             },
@@ -552,12 +548,13 @@ impl SparseDrivenSolver {
                 let s = solver.as_ref().ok_or("Direct solver has not been factorized yet")?;
                 Ok(s.solve_many(rhs_cols))
             }
-            Self::Blr { solver, a_cur, tol } => {
+            Self::Blr { solver, tol } => {
                 let s = solver.as_ref().ok_or("BLR solver has not been factorized yet")?;
                 if *tol <= 0.0 {
                     return Ok(s.solve_many(rhs_cols));
                 }
                 let n = s.dim();
+                let a_cur = s.matrix_a();
                 let mut out = Vec::with_capacity(rhs_cols.len());
                 for b in rhs_cols {
                     let mut x = vec![c(0.0, 0.0); n];
@@ -721,6 +718,7 @@ pub struct ImageProm<'a, O: PromOperator> {
     pub u_b: Vec<Vec<C>>,
     pub b_norm2: Vec<f64>,
     pub u_aq: Vec<Vec<Vec<C>>>,
+    max_hdm_residual: f64,
     terms_hat_t: Vec<CCsr>,
     b_drive_hat: Vec<Vec<C>>,
     b_recv_hat: Vec<Vec<C>>,
@@ -773,6 +771,7 @@ impl<'a, O: PromOperator> ImageProm<'a, O> {
             u_b,
             b_norm2,
             u_aq: vec![Vec::new(); m_terms],
+            max_hdm_residual: 0.0,
             terms_hat_t,
             b_drive_hat,
             b_recv_hat,
@@ -782,6 +781,12 @@ impl<'a, O: PromOperator> ImageProm<'a, O> {
     #[inline]
     pub fn dim(&self) -> usize {
         self.q_cols.len()
+    }
+
+    /// Maximum relative algebraic backward residual measured across full-order HDM anchor solves.
+    #[inline]
+    pub fn max_hdm_residual(&self) -> f64 {
+        self.max_hdm_residual
     }
 
     /// Returns projected port vectors `b_r_recv[q_basis][port]` used for port recovery ($\mathbf{b}_p^T \hat{\mathbf{x}}_q$).
@@ -936,6 +941,8 @@ impl<'a, O: PromOperator> ImageProm<'a, O> {
 
         // 1. Value solve: A(omega_a) Y = RHS(omega_a)
         let y0_cols = solver.update_and_solve(omega_a, &a_mat, &rhs_0)?;
+        let bw = backward_residual_many(&a_mat, &rhs_0, &y0_cols);
+        self.max_hdm_residual = self.max_hdm_residual.max(bw);
 
         // 2. First derivative solve on the SAME factorization:
         //    A(omega_a) Y' = RHS'(omega_a) - A'(omega_a) Y
@@ -1065,6 +1072,7 @@ pub struct PromSweepSummary {
     pub rom_dim: usize,
     pub anchor_freqs_hz: Vec<f64>,
     pub max_residual: f64,
+    pub max_hdm_residual: f64,
     pub prom_residuals: Vec<f64>,
     pub rom_sweep_seconds: f64,
 }
@@ -1099,6 +1107,7 @@ where
     let mut rom_dim = 0usize;
     let mut anchor_freqs_hz = Vec::new();
     let mut max_residual = 0.0_f64;
+    let mut max_hdm_residual = 0.0_f64;
     let mut prom_residuals = vec![0.0_f64; freqs_hz.len()];
     let mut rom_sweep_seconds = 0.0_f64;
 
@@ -1213,6 +1222,7 @@ where
         }
 
         max_residual = max_residual.max(band_worst_res);
+        max_hdm_residual = max_hdm_residual.max(prom.max_hdm_residual());
         rom_dim += prom.dim();
         prom_residuals[band.clone()].copy_from_slice(&band_res);
         on_band(band, b_omegas, &prom, &xr_band)?;
@@ -1224,7 +1234,15 @@ where
         ));
     }
 
-    Ok(PromSweepSummary { hdm_solves, rom_dim, anchor_freqs_hz, max_residual, prom_residuals, rom_sweep_seconds })
+    Ok(PromSweepSummary {
+        hdm_solves,
+        rom_dim,
+        anchor_freqs_hz,
+        max_residual,
+        max_hdm_residual,
+        prom_residuals,
+        rom_sweep_seconds,
+    })
 }
 
 #[cfg(test)]

@@ -752,6 +752,18 @@ fn validate_inputs(mesh: &SimplexMesh, opt: &MaxwellOptions) -> Result<(), Strin
 
 /// The indicators `eta_T^2` of `field` on `mesh`.
 pub fn maxwell_indicators(mesh: &SimplexMesh, field: &dyn CurlField, opt: &MaxwellOptions) -> Result<Indicators, String> {
+    maxwell_indicators_with_sheets(mesh, field, opt, &|_| false)
+}
+
+/// Like [`maxwell_indicators`], but also skips jump terms across interior facets whose label satisfies `skip_face`
+/// (e.g., internal PEC, surface-impedance, 2D-sheet, lumped-port, or Josephson-junction interfaces where `[n x H]`
+/// and `[D . n]` are physically discontinuous).
+pub fn maxwell_indicators_with_sheets(
+    mesh: &SimplexMesh,
+    field: &dyn CurlField,
+    opt: &MaxwellOptions,
+    skip_face: &(dyn Fn(i32) -> bool + Sync),
+) -> Result<Indicators, String> {
     validate_inputs(mesh, opt)?;
     let nc = mesh.n_cells();
     if nc == 0 {
@@ -885,13 +897,13 @@ pub fn maxwell_indicators(mesh: &SimplexMesh, field: &dyn CurlField, opt: &Maxwe
     }
     let mut keys: Vec<[u32; 3]> = faces.keys().copied().collect();
     keys.sort_unstable();
-    // boundary facet labels by face
-    let mut facet_label: HashMap<[u32; 3], i32> = HashMap::with_capacity(mesh.n_facets());
+    // boundary/sheet facet labels by face (multiple coincident sheet/boundary labels allowed per face)
+    let mut facet_labels_by_face: HashMap<[u32; 3], Vec<i32>> = HashMap::with_capacity(mesh.n_facets());
     for f in 0..mesh.n_facets() {
         let v = mesh.facet(f);
         let mut k = [v[0], v[1], v[2]];
         k.sort_unstable();
-        facet_label.insert(k, mesh.facet_labels[f]);
+        facet_labels_by_face.entry(k).or_default().push(mesh.facet_labels[f]);
     }
 
     // jump terms: (cell, tangential part, normal part)
@@ -903,11 +915,14 @@ pub fn maxwell_indicators(mesh: &SimplexMesh, field: &dyn CurlField, opt: &Maxwe
                 if !live(cs[0].0) || !live(cs[1].0) {
                     return out;
                 }
+                if facet_labels_by_face.get(k).is_some_and(|ls| ls.iter().any(|&l| skip_face(l))) {
+                    return out;
+                }
             } else if cs.len() == 1 {
                 if !live(cs[0].0) {
                     return out;
                 }
-                let natural = facet_label.get(k).is_some_and(|&l| (opt.natural)(l));
+                let natural = facet_labels_by_face.get(k).is_some_and(|ls| ls.iter().any(|&l| (opt.natural)(l)));
                 if !natural {
                     return out;
                 }
@@ -1543,5 +1558,48 @@ mod tests {
         let far = (0..m.n_points()).filter(|&v| m.points[3 * v] > 0.99).map(h_at).fold(f64::INFINITY, f64::min);
         assert!(near < far, "{near} {far}");
         assert!(indicator_metrics(&m, &eta2[1..], &opt, None).is_err());
+    }
+
+    #[test]
+    fn interior_sheet_faces_are_skipped_without_zeroing_other_jumps() {
+        // Two 1x1x1 cubes stacked along z (cell z < 1 vs z > 1) separated by interior facet label 77.
+        let m = crate::adapt::work::simplex_from_adapt(&box_tet([[0.0, 1.0], [0.0, 1.0], [0.0, 2.0]], [1, 1, 2]));
+        let pts = m.points.clone();
+        let mut facets = m.facets.clone();
+        let mut facet_labels = m.facet_labels.clone();
+        for c in 0..m.n_cells() {
+            let v = m.cell(c);
+            for face in &TET_FACES {
+                let tri = [v[face[0]], v[face[1]], v[face[2]]];
+                if tri.iter().all(|&vi| (pts[3 * vi as usize + 2] - 1.0).abs() < 1e-12) {
+                    facets.extend_from_slice(&tri);
+                    facet_labels.push(77);
+                }
+            }
+        }
+        let mesh = SimplexMesh::new(3, pts, m.cells.clone(), m.cell_labels.clone(), facets, facet_labels);
+        struct ZJump(&'static [i32]);
+        impl CurlField for ZJump {
+            fn sample(&self, cell: usize, _lam: [f64; 4]) -> ([C; 3], [C; 3]) {
+                let s = if self.0[cell] > 0 { 1.0 } else { -1.0 };
+                ([C::new(0.0, 0.0), C::new(0.0, 0.0), C::new(s, 0.0)], [C::new(s, 0.0), C::new(0.0, 0.0), C::new(0.0, 0.0)])
+            }
+        }
+        // Without sheet skipping, interior z=1 plane has big tangential H and normal D jumps; with skip_face(77), jumps vanish.
+        let _ = &ZJump;
+        let tags: Vec<i32> = (0..mesh.n_cells())
+            .map(|c| {
+                let zc: f64 = mesh.cell(c).iter().map(|&v| 0.25 * mesh.points[3 * v as usize + 2]).sum();
+                if zc < 1.0 { -1 } else { 1 }
+            })
+            .collect();
+        let tags_static: &'static [i32] = Box::leak(tags.into_boxed_slice());
+        let eps = vec![1.0; mesh.n_cells()];
+        let mu = vec![1.0; mesh.n_cells()];
+        let opt = MaxwellOptions { k0_sq: 0.0, eps_r: &eps, mu_r: &mu, skip: &|_| false, natural: &|_| false };
+        let ind_all = maxwell_indicators(&mesh, &ZJump(tags_static), &opt).unwrap();
+        let ind_skip = maxwell_indicators_with_sheets(&mesh, &ZJump(tags_static), &opt, &|l| l == 77).unwrap();
+        assert!(ind_all.parts[2] > 0.0 && ind_all.parts[3] > 0.0);
+        assert!(ind_skip.parts[2] == 0.0 && ind_skip.parts[3] == 0.0);
     }
 }

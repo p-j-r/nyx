@@ -3800,7 +3800,6 @@ dependencies = [
  "nyx-sms",
  "nyx-storage",
  "nyx-store",
- "quick-xml",
  "rayon",
  "serde",
  "serde_json",

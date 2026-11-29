@@ -104,7 +104,14 @@ impl Physics for Stand {
                 jump.push(k);
             }
         }
-        let cf = |name: &str, re: Vec<f64>| CellField { name: name.into(), unit: "a.u.".into(), nloc, re, im: vec![] };
+        let cf = |name: &str, re: Vec<f64>| CellField {
+            name: name.into(),
+            unit: "a.u.".into(),
+            nloc,
+            re,
+            im: vec![],
+            sample_order: None,
+        };
         let mut scalars = vec![
             ("cells".to_string(), Scalar::Num(sm.n_cells() as f64)),
             ("air cells".to_string(), Scalar::Num(sm.cell_labels.iter().filter(|l| air.contains(l)).count() as f64)),

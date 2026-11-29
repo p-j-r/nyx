@@ -769,7 +769,13 @@ fn write_synthetic_packed_h5(path: &Path, n_modes: usize, n_cells: usize, nloc: 
     g.create_dataset("log").with_u8_data(b"[]").with_shape(&[2]);
     g.create_dataset("eigenvalues").with_f64_data(&vec![1.0; n_modes * 2]).with_shape(&[n_modes as u64, 2]);
 
-    let meta = vec![nyx_storage::PackedComponentMeta { name: "Ex".into(), unit: "V/m".into(), nloc, has_im: false }];
+    let meta = vec![nyx_storage::PackedComponentMeta {
+        name: "Ex".into(),
+        unit: "V/m".into(),
+        nloc,
+        has_im: false,
+        sample_order: None,
+    }];
     let meta_bytes = serde_json::to_vec(&meta).unwrap();
     g.create_dataset("cell_fields_meta").with_u8_data(&meta_bytes).with_shape(&[meta_bytes.len() as u64]);
 
@@ -1127,4 +1133,78 @@ fn diagnostics_error_budget_and_provenance_round_trip_through_h5_open_results_an
     let _ = std::fs::remove_file(h5_path.with_extension("xdmf"));
     let _ = std::fs::remove_file(&pop_path);
     let _ = std::fs::remove_file(&legacy);
+}
+
+#[test]
+fn p1_cavity_sample_order_and_mode_scalars_round_trip_v4_h5() {
+    let raw = std::fs::read_to_string(example("14_box_cavity")).unwrap();
+    let mut doc: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    doc["mesh"]["h"] = json!(0.01);
+    doc["physics"][0]["order"] = json!(1);
+    doc["physics"][0]["study"]["params"]["n_modes"] = json!(1);
+    let p1_proj = tmp("14_box_cavity_p1.nyx.json");
+    std::fs::write(&p1_proj, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+
+    let mut e = Engine::new();
+    e.call("project_open", &json!({ "path": p1_proj.to_str().unwrap() })).unwrap();
+    e.call("solve_run", &json!({})).unwrap();
+    let (res, _) = e.result("ems").unwrap();
+    assert_eq!(res.order, 1, "P1 cavity solve must truthfully report SolveResult.order == 1");
+    assert_eq!(res.field_sample_order(), 2, "P1 cavity fields are P2-sampled");
+    assert!(!res.solutions.is_empty());
+    for sol in &res.solutions {
+        assert!(!sol.fields.is_empty());
+        assert!(!sol.cell_fields.is_empty());
+        assert!(sol.fields.iter().all(|f| f.sample_order == Some(2)));
+        assert!(sol.cell_fields.iter().all(|cf| cf.sample_order == Some(2)));
+    }
+    assert!(!res.mode_scalars.is_empty());
+    assert!(
+        res.mode_scalars.iter().any(|m| m.base == "f" && m.mode_index == Some(0)),
+        "expected mode 0 frequency in mode_scalars: {:?}",
+        res.mode_scalars
+    );
+
+    let mesh = e.model().unwrap().solver_mesh();
+    let flat = res.solutions[0].flat_fields();
+    for cf in &res.solutions[0].cell_fields {
+        let ord = cf.effective_order(res.order);
+        assert_eq!(ord, 2);
+        assert_eq!(cf.nloc, mesh.nloc(2));
+        assert_eq!(cf.re.len(), mesh.n_cells() * cf.nloc);
+        if cf.name.starts_with('E') {
+            let plot = flat.iter().find(|(n, _, _)| n == &format!("Re {}", cf.name)).unwrap();
+            let avg = femcore::fields::node_average(&mesh, &cf.re, 1, ord);
+            let scale = plot.2.iter().fold(0.0f64, |m, x| m.max(x.abs())).max(1e-300);
+            let worst = avg.iter().zip(&plot.2).fold(0.0f64, |m, (a, b)| m.max((a - b).abs()));
+            assert!(worst <= 1e-9 * scale, "{} worst diff {worst:e}", cf.name);
+        }
+    }
+
+    let h5_path = tmp("p1-cavity-v22.h5");
+    nyx_engine::h5io::write_results(&h5_path, e.project(), &mesh, &[("ems".to_string(), res.as_ref())]).unwrap();
+
+    let stored = nyx_engine::h5io::read_results(&h5_path).unwrap();
+    let (_, rt) = &stored.results[0];
+    assert_eq!(rt.order, 1);
+    assert_eq!(rt.field_sample_order(), 2);
+    assert_eq!(rt.mode_scalars, res.mode_scalars);
+    assert_eq!(rt.solutions.len(), res.solutions.len());
+    for (orig_s, rt_s) in res.solutions.iter().zip(&rt.solutions) {
+        assert_eq!(orig_s.fields.len(), rt_s.fields.len());
+        for (of, rf) in orig_s.fields.iter().zip(&rt_s.fields) {
+            assert_eq!(rf.sample_order, Some(2));
+            assert_f64_bits_eq(&format!("p1_cavity/field/{}", of.name), &of.values, &rf.values).unwrap();
+        }
+        assert_eq!(orig_s.cell_fields.len(), rt_s.cell_fields.len());
+        for (ocf, rcf) in orig_s.cell_fields.iter().zip(&rt_s.cell_fields) {
+            assert_eq!(rcf.sample_order, Some(2));
+            assert_f64_bits_eq(&format!("p1_cavity/cell_re/{}", ocf.name), &ocf.re, &rcf.re).unwrap();
+            assert_f64_bits_eq(&format!("p1_cavity/cell_im/{}", ocf.name), &ocf.im, &rcf.im).unwrap();
+        }
+    }
+
+    let _ = std::fs::remove_file(&p1_proj);
+    let _ = std::fs::remove_file(&h5_path);
+    let _ = std::fs::remove_file(h5_path.with_extension("xdmf"));
 }

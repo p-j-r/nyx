@@ -8,15 +8,14 @@
 //! dense eigendecomposition / Cholesky, computes `C = K^T P^-1 K`, and optionally performs 1->4 panel subdivision with
 //! log-space SPD Richardson extrapolation (`richardson = true`).
 
-use crate::common::{components, minmax, norm_of};
 use crate::diag::DfsDiag;
-use crate::electro::{electrostatics_fields, EPS0};
+use crate::electro::EPS0;
 use crate::problem::{BcKind, Problem};
-use femcore::fem::{boundary_dofs, check_boundary_labels};
+use femcore::fem::check_boundary_labels;
 use femcore::linalg::driver::dense_eigh;
 use femcore::material;
 use nyx_physics::{
-    cell_fields_of, CapacitanceMatrixData, Discretisation, Scalar, Solution, SolveResult, SpatialErrorEstimate, TlsMeta,
+    CapacitanceMatrixData, Discretisation, Scalar, Solution, SolveResult, SpatialErrorEstimate, TlsMeta,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::PI;
@@ -876,7 +875,12 @@ fn extract_3d_panels_and_stack(
         }
     }
 
-    let (eps_bot, grounded_backplane, t_sub_eff) = if below_doms.len() >= 2 {
+    let (eps_bot, grounded_backplane, t_sub_eff) = if below_doms.len() > 2 {
+        return Err(format!(
+            "planar_bem supports at most 2 dielectric regions below z = {z_sheet:.3e} m (substrate + bottom half-space), found {}",
+            below_doms.len()
+        ));
+    } else if below_doms.len() == 2 {
         let d_bot = below_doms[1].0;
         let e_bot = dom_eps.get(&d_bot).copied().unwrap_or(1.0);
         (e_bot, bot_grounded, t_sub)
@@ -1290,8 +1294,13 @@ fn assemble_and_solve_bem_complex_loss(
     Ok((c_re, c_im))
 }
 
-fn detect_stack_layer_loss(mesh: &Discretisation, spec: &Problem, stack: &LayeredStack, omega: f64) -> ([f64; 3], f64) {
-    let dom_loss = |d: i32| -> (f64, f64) {
+fn detect_stack_layer_loss(
+    mesh: &Discretisation,
+    spec: &Problem,
+    stack: &LayeredStack,
+    omega: f64,
+) -> ([f64; 3], f64, bool) {
+    let dom_loss = |d: i32| -> (f64, f64, bool) {
         let er = spec.materials.get(d, "eps_r").or_else(|| spec.materials.default.get("eps_r").copied()).unwrap_or(1.0);
         let td = spec
             .materials
@@ -1315,16 +1324,16 @@ fn detect_stack_layer_loss(mesh: &Discretisation, spec: &Problem, stack: &Layere
         } else {
             0.0
         };
-        (c_loss, td_eff)
+        (c_loss, td_eff, sig.abs() > 0.0)
     };
     let omega_eff = if omega > 0.0 { omega } else { 1.0 };
     if mesh.dim != 3 {
         if let Some(d0) = mesh.domain_labels().into_iter().next() {
-            let (cl, td) = dom_loss(d0);
+            let (cl, td, has_sig) = dom_loss(d0);
             let eim = cl / (omega_eff * EPS0);
-            return ([eim, eim, eim], td);
+            return ([eim, eim, eim], td, has_sig);
         }
-        return ([0.0; 3], 0.0);
+        return ([0.0; 3], 0.0, false);
     }
     let mut dom_z: BTreeMap<i32, (f64, usize)> = BTreeMap::new();
     for c in 0..mesh.n_cells() {
@@ -1339,8 +1348,11 @@ fn detect_stack_layer_loss(mesh: &Discretisation, spec: &Problem, stack: &Layere
     // Match domains to top / sub / bot by z-ordering and permittivity
     sorted_doms.sort_by(|a, b| b.1.total_cmp(&a.1)); // highest z first
     let mut max_td = 0.0_f64;
+    let mut any_sig = false;
     for &(d, _) in &sorted_doms {
-        max_td = max_td.max(dom_loss(d).1);
+        let (_, td, has_sig) = dom_loss(d);
+        max_td = max_td.max(td);
+        any_sig |= has_sig;
     }
     let top_d = sorted_doms.first().map(|x| x.0);
     let sub_d = if sorted_doms.len() >= 2 { Some(sorted_doms[1].0) } else { top_d };
@@ -1352,7 +1364,7 @@ fn detect_stack_layer_loss(mesh: &Discretisation, spec: &Problem, stack: &Layere
         top_d
     };
     let eim_of = |d_opt: Option<i32>| -> f64 { d_opt.map_or(0.0, |d| dom_loss(d).0 / (omega_eff * EPS0)) };
-    ([eim_of(top_d), eim_of(sub_d), eim_of(bot_d)], max_td)
+    ([eim_of(top_d), eim_of(sub_d), eim_of(bot_d)], max_td, any_sig)
 }
 
 /// Solves a multi-terminal planar sheet capacitance problem with an explicit [`LayeredStack`].
@@ -1436,10 +1448,9 @@ pub fn solve_planar_bem_with_stack(
     };
 
     let omega = if spec.freq > 0.0 && spec.freq.is_finite() { 2.0 * PI * spec.freq } else { 0.0 };
-    let ([eim_top, eim_sub, eim_bot], max_td_eff) = detect_stack_layer_loss(mesh, spec, &stack, omega);
-    let has_loss = eim_top.abs() + eim_sub.abs() + eim_bot.abs() > 0.0;
+    let ([eim_top, eim_sub, eim_bot], max_td_eff, has_ohmic_sigma) = detect_stack_layer_loss(mesh, spec, &stack, omega);
+    let has_loss = (eim_top.abs() + eim_sub.abs() + eim_bot.abs() > 0.0) && (omega > 0.0 || has_ohmic_sigma);
     let (conductance_matrix_s, q_dielectric_matrix) = if has_loss {
-        let omega_eff = if omega > 0.0 { omega } else { 1.0 };
         let active_panels = fine_panels_opt.as_deref().unwrap_or(&panels);
         let (c_re_loss, c_im_loss) =
             assemble_and_solve_bem_complex_loss(active_panels, n_term, &stack, eim_top, eim_sub, eim_bot)?;
@@ -1453,9 +1464,17 @@ pub fn solve_planar_bem_with_stack(
             }
         }
         let mut g_mat = vec![vec![0.0; n_term]; n_term];
+        // At DC (freq == 0), dielectric polarization loss vanishes (omega == 0); only Ohmic sigma > 0 gives DC G.
+        let g_scale_omega = if omega > 0.0 {
+            omega
+        } else if has_ohmic_sigma {
+            1.0
+        } else {
+            0.0
+        };
         for i in 0..n_term {
             for j in 0..n_term {
-                g_mat[i][j] = omega_eff * c_im_loss[i][j];
+                g_mat[i][j] = g_scale_omega * c_im_loss[i][j];
             }
         }
         let q_mat = if omega > 0.0 {
@@ -1495,25 +1514,12 @@ pub fn solve_planar_bem_with_stack(
     let ec_matrix_hz = invert_spd_ec_matrix(&maxwell_matrix_f)?;
     let tls = build_tls_meta(mesh, spec);
 
-    let n_dofs = mesh.n_dofs(order);
-    let term_dofs: Vec<Vec<usize>> = terminals.iter().map(|(_, labs)| boundary_dofs(mesh, labs, order)).collect();
-
     let mut solutions = Vec::with_capacity(n_term);
     let mut scalars = Vec::new();
     for j in 0..n_term {
-        let mut v_vec = vec![0.0; n_dofs];
-        for &d in &term_dofs[j] {
-            v_vec[d] = 1.0;
-        }
-        let (fields, cell_fields) = electrostatics_fields(mesh, order, &v_vec);
         if j == 0 {
-            let en = norm_of(&components(&fields[1].values, mesh.dim));
             let w = 0.5 * maxwell_matrix_f[0][0];
-            let (vmin, vmax) = minmax(&v_vec);
             scalars.push(("stored energy W_e (J; per metre in 2D)".to_string(), Scalar::Num(w)));
-            scalars.push(("max |E| (V/m)".into(), Scalar::Num(minmax(&en).1)));
-            scalars.push(("V min (V)".into(), Scalar::Num(vmin)));
-            scalars.push(("V max (V)".into(), Scalar::Num(vmax)));
             if n_term == 1 {
                 scalars.push((
                     "capacitance C = 2 W_e / dV^2 (F; per metre in 2D)".into(),
@@ -1523,8 +1529,8 @@ pub fn solve_planar_bem_with_stack(
         }
         solutions.push(Solution {
             label: format!("terminal {}", terminals[j].0),
-            fields,
-            cell_fields: cell_fields_of(&cell_fields),
+            fields: Vec::new(),
+            cell_fields: Vec::new(),
             value: Some(maxwell_matrix_f[j][j]),
             ..Default::default()
         });
@@ -1571,6 +1577,7 @@ pub fn solve_planar_bem_with_stack(
         dim: mesh.dim as u8,
         solutions,
         scalars,
+        mode_scalars: Vec::new(),
         log,
         seconds: t0.elapsed().as_secs_f64(),
         dofs: n_panels,
@@ -1583,4 +1590,34 @@ pub fn solve_planar_bem_with_stack(
 /// from the 3D `sheet3d` or 2D mesh.
 pub fn solve_planar_bem(mesh: &Discretisation, spec: &Problem) -> Result<SolveResult, String> {
     solve_planar_bem_with_stack(mesh, spec, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::problem::Bc;
+    use crate::Study;
+
+    #[test]
+    fn planar_bem_dc_dielectric_loss_without_sigma_has_no_dc_conductance_or_dummy_efields() {
+        let m = femcore::testkit::rect(100e-6, 100e-6, 2, 2);
+        let mut p = Problem::new(Study::Electrostatic, 1).with_formulation("planar_bem");
+        p.freq = 0.0;
+        p.materials.set(1, "eps_r", 11.45);
+        p.materials.set(1, "tan_delta", 1.0e-3);
+        p.bcs = vec![Bc { labels: vec![1, 2, 3, 4], kind: BcKind::Terminal("pad".into()) }];
+        let stack = LayeredStack {
+            eps_top: 1.0,
+            eps_sub: 11.45,
+            eps_bot: 1.0,
+            t_sub: f64::INFINITY,
+            grounded_backplane: false,
+        };
+        let res = solve_planar_bem_with_stack(&m, &p, Some(stack)).unwrap();
+        let cap = CapacitanceMatrixData::of(&res).unwrap();
+        assert!(cap.conductance_matrix_s.is_none());
+        assert!(res.scalar("max |E| (V/m)").is_none());
+        assert!(res.solutions[0].fields.is_empty());
+        assert!(res.solutions[0].cell_fields.is_empty());
+    }
 }

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-nyx-Commercial
+// SPDX-License-Identifier: BSD-2-Clause
 // Copyright (C) 2026 p-j-r
 //! Integration tests for the pure-Rust binary GDSII parser, IBM float codec, hierarchy
 //! flattener (`SREF`/`AREF` with reflection, magnification, and rotation), `PATH` expansion,

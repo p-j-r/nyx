@@ -391,6 +391,7 @@ def main() -> int:
             rc_all = 0
             last_output = ""
 
+            trial_vv20_ok = True
             for t in range(args.trials):
                 res = _run_once(run_cmd, env)
                 trial_walls.append(round(res["wall_s"], 6))
@@ -401,8 +402,28 @@ def main() -> int:
                 if res["returncode"] != 0 and rc_all == 0:
                     rc_all = res["returncode"]
                 last_output = res["output"]
+                parsed = _parse_vv20_output(last_output)
                 if t == 0:
-                    suite_targets = _parse_vv20_output(last_output)
+                    suite_targets = parsed
+                elif len(parsed) != len(suite_targets):
+                    trial_vv20_ok = False
+                    print(
+                        f"[telemetry] {suite['name']} trial {t + 1}: VV20 target count drifted "
+                        f"({len(parsed)} vs {len(suite_targets)})",
+                        file=sys.stderr,
+                    )
+                for p_tgt in parsed:
+                    if not p_tgt["passed"]:
+                        trial_vv20_ok = False
+                if t > 0 and parsed:
+                    by_id = {x["id"]: x for x in suite_targets}
+                    for p_tgt in parsed:
+                        prev = by_id.get(p_tgt["id"])
+                        if prev is not None and not p_tgt["passed"]:
+                            prev["passed"] = False
+
+            if not trial_vv20_ok:
+                any_failed = True
 
             if rc_all != 0:
                 any_failed = True
@@ -411,7 +432,7 @@ def main() -> int:
             best_s = min(trial_walls)
             med_s = statistics.median(trial_walls)
             rss_mb = round(peak_rss / (1024.0 * 1024.0), 2) if peak_rss is not None else None
-            status = "passed" if rc_all == 0 else "failed"
+            status = "passed" if (rc_all == 0 and trial_vv20_ok) else "failed"
             print(
                 f"[telemetry] {suite['name']:30s} status={status:6s} "
                 f"best={best_s:.3f}s median={med_s:.3f}s peak_rss={rss_mb if rss_mb is not None else 'n/a'} MiB "
@@ -442,6 +463,20 @@ def main() -> int:
             )
 
     max_rel = max((t["rel_e"] for t in all_targets), default=None)
+    has_validation = any(s["name"].startswith("validation_") for s in selected)
+    if args.dry_run:
+        all_passed: bool | None = None
+    elif has_validation and not all_targets:
+        all_passed = False
+        any_failed = True
+        print(
+            "[telemetry] ERROR: validation_* suites ran but parsed 0 [VV20]/[VV20-EP] targets.",
+            file=sys.stderr,
+        )
+    else:
+        all_passed = all(t["passed"] for t in all_targets)
+        if not all_passed:
+            any_failed = True
     ledger = {
         "format": "vvuq_telemetry.v1",
         "generated_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -451,7 +486,7 @@ def main() -> int:
         "suites": suite_entries,
         "accuracy_summary": {
             "target_count": len(all_targets),
-            "all_passed": all(t["passed"] for t in all_targets) if all_targets else True,
+            "all_passed": all_passed,
             "max_rel_error": max_rel,
             "targets": all_targets,
         },

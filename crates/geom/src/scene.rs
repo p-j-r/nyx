@@ -248,7 +248,7 @@ pub struct Stats {
 #[derive(Default)]
 pub struct Cache {
     pub(crate) prims: HashMap<u64, Arc<Prim>>,
-    pub(crate) pairs: HashMap<(u64, u64), Arc<crate::arrange::PairRes>>,
+    pub(crate) pairs: HashMap<(u64, u64, u64), Arc<crate::arrange::PairRes>>,
     pub stats: Stats,
 }
 

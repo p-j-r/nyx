@@ -447,11 +447,17 @@ fn outer_pbox(
     let (Some(a), Some(e)) = (aleatoric, epistemic) else {
         return None;
     };
-    let delta_lo = (nominal - e.low).max(0.0);
-    let delta_hi = (e.up - nominal).max(0.0);
+    let shift_lo = e.low - nominal;
+    let shift_hi = e.up - nominal;
     Some(PBoxEnvelope {
-        bracket_95: [a.ci_95[0] - delta_lo, a.ci_95[1] + delta_hi],
-        bracket_68: [a.ci_68[0] - delta_lo, a.ci_68[1] + delta_hi],
+        bracket_95: [
+            (a.ci_95[0] + shift_lo).min(a.ci_95[0]).min(e.low),
+            (a.ci_95[1] + shift_hi).max(a.ci_95[1]).max(e.up),
+        ],
+        bracket_68: [
+            (a.ci_68[0] + shift_lo).min(a.ci_68[0]).min(e.low),
+            (a.ci_68[1] + shift_hi).max(a.ci_68[1]).max(e.up),
+        ],
     })
 }
 
@@ -464,13 +470,13 @@ fn propagate_domain<E>(
     seed: u64,
     n_samples: usize,
     eval_fn: E,
-) -> Result<(Vec<Option<AleatoricEstimate>>, usize), Error>
+) -> Result<(Vec<Option<AleatoricEstimate>>, usize, usize), Error>
 where
     E: Fn(&[f64]) -> Result<Vec<f64>, Error> + Sync,
 {
     let n_q = defs.len();
     if vars.is_empty() || n_q == 0 {
-        return Ok((vec![None; n_q], 0));
+        return Ok((vec![None; n_q], 0, 0));
     }
     let n_v = vars.len();
 
@@ -539,11 +545,14 @@ where
     };
 
     let mut mc_cols = vec![Vec::with_capacity(n_samples); n_q];
+    let mut dropped_nonfinite = 0usize;
     for row_res in mc_rows {
         let row = row_res?;
         for qi in 0..n_q {
             if row[qi].is_finite() {
                 mc_cols[qi].push(row[qi]);
+            } else {
+                dropped_nonfinite += 1;
             }
         }
     }
@@ -605,7 +614,7 @@ where
         }));
     }
 
-    Ok((estimates, clamped_count))
+    Ok((estimates, clamped_count, dropped_nonfinite))
 }
 
 /// Applies capacitance delta `delta_c_f` to a nonlinear `CircuitRom` port cleanly across `c_port_f` and `m_r`.
@@ -718,13 +727,18 @@ fn eval_rom_with_vars(ctx: &RomEvalCtx<'_>, vals: &[f64]) -> Result<RomEvalValue
         extra_tan_delta_bulk = vals[idx] - nom_td;
     }
 
+    let mut drawn_ej_sum: Vec<Option<f64>> = vec![None; rom.ports.len()];
+    let mut squid_state: Vec<Option<(f64, f64, f64)>> = vec![None; rom.ports.len()];
+
     for (vi, b) in vars_meta.iter().enumerate() {
         let val = vals[vi];
         match b {
             RomVarBinding::LjPort(p_idx) => {
                 let p = &mut rom.ports[*p_idx];
                 p.l_j_h = Some(val);
-                p.e_j_hz = Some(scale / val);
+                let ej_sum = scale / val;
+                p.e_j_hz = Some(ej_sum);
+                drawn_ej_sum[*p_idx] = Some(ej_sum);
                 clear_port_override(&mut eval_params, &p.name, "lj_override");
                 clear_port_override(&mut eval_params, &p.name, "ej_hz_override");
             }
@@ -732,6 +746,7 @@ fn eval_rom_with_vars(ctx: &RomEvalCtx<'_>, vals: &[f64]) -> Result<RomEvalValue
                 let p = &mut rom.ports[*p_idx];
                 p.e_j_hz = Some(val);
                 p.l_j_h = Some(scale / val);
+                drawn_ej_sum[*p_idx] = Some(val);
                 clear_port_override(&mut eval_params, &p.name, "lj_override");
                 clear_port_override(&mut eval_params, &p.name, "ej_hz_override");
             }
@@ -744,18 +759,16 @@ fn eval_rom_with_vars(ctx: &RomEvalCtx<'_>, vals: &[f64]) -> Result<RomEvalValue
             RomVarBinding::SquidAsymmetry { p_idx, ej_sum_hz, flux_phi0 } => {
                 let p = &mut rom.ports[*p_idx];
                 p.squid_asymmetry = Some(val);
-                let ej_eff = squid_effective_ej(*ej_sum_hz, *flux_phi0, val);
-                p.e_j_hz = (ej_eff > 0.0).then_some(ej_eff);
-                p.l_j_h = (ej_eff > 0.0).then(|| scale / ej_eff);
+                let st = squid_state[*p_idx].get_or_insert((*ej_sum_hz, *flux_phi0, val));
+                st.2 = val;
                 clear_port_override(&mut eval_params, &p.name, "squid_asymmetry");
                 clear_port_override(&mut eval_params, &p.name, "squid_flux_phi0");
                 clear_port_override(&mut eval_params, &p.name, "ej_hz_override");
             }
             RomVarBinding::SquidFlux { p_idx, ej_sum_hz, asymmetry } => {
                 let p = &mut rom.ports[*p_idx];
-                let ej_eff = squid_effective_ej(*ej_sum_hz, val, *asymmetry);
-                p.e_j_hz = (ej_eff > 0.0).then_some(ej_eff);
-                p.l_j_h = (ej_eff > 0.0).then(|| scale / ej_eff);
+                let st = squid_state[*p_idx].get_or_insert((*ej_sum_hz, val, *asymmetry));
+                st.1 = val;
                 p.phi_ext_rad = 2.0 * PI * val;
                 clear_port_override(&mut eval_params, &p.name, "squid_flux_phi0");
                 clear_port_override(&mut eval_params, &p.name, "flux_phi0");
@@ -776,6 +789,16 @@ fn eval_rom_with_vars(ctx: &RomEvalCtx<'_>, vals: &[f64]) -> Result<RomEvalValue
                 rom.ports[*p_idx].z0_ohm = Some(val);
             }
             RomVarBinding::TanDeltaBulk => {}
+        }
+    }
+
+    for (p_idx, st_opt) in squid_state.into_iter().enumerate() {
+        if let Some((base_ej_sum, flux_phi0, asymmetry)) = st_opt {
+            let ej_sum = drawn_ej_sum[p_idx].unwrap_or(base_ej_sum);
+            let ej_eff = squid_effective_ej(ej_sum, flux_phi0, asymmetry);
+            let p = &mut rom.ports[p_idx];
+            p.e_j_hz = (ej_eff > 0.0).then_some(ej_eff);
+            p.l_j_h = (ej_eff > 0.0).then(|| scale / ej_eff);
         }
     }
 
@@ -1245,12 +1268,15 @@ fn run_rom_uq(
     };
     let nom_eval = eval_rom_with_vars(&rom_ctx, &nom_vals_vec)?;
 
-    let (aleatoric_vec, clamped_cnt) =
+    let (aleatoric_vec, clamped_cnt, dropped_cnt) =
         propagate_domain(&vars, &nom_eval.defs, &nom_eval.vals, state.seed ^ 0xA1E4_0001, state.n_samples, |x| {
             eval_rom_with_vars(&rom_ctx, x).map(|r| r.vals)
         })?;
     if clamped_cnt > 0 {
         state.diagnostics.push(format!("rom: clamped {clamped_cnt} normal MC draw(s) at physical domain bounds"));
+    }
+    if dropped_cnt > 0 {
+        state.diagnostics.push(format!("rom: dropped {dropped_cnt} non-finite MC sample value(s)"));
     }
 
     let cap_map = params.as_object().cloned().unwrap_or_default();
@@ -1502,9 +1528,19 @@ fn compute_coupling_epistemic_g(
         let nzpf = (ej / (32.0 * ec)).powf(0.25);
         2.0 * crate::epr::E_CHARGE * beta * nzpf * v_rms / crate::epr::PLANCK_H
     };
-    let g_a = eval_g(cs_hi, ec_lo);
-    let g_b = eval_g(cs_lo, ec_hi);
-    Some(EpistemicInterval::from_bounds(g_a, g_b, g_nom, "prager_synge", true))
+    let mut g_lo = f64::INFINITY;
+    let mut g_hi = f64::NEG_INFINITY;
+    for t in [0.0, 0.25, 0.5, 0.75, 1.0] {
+        let cs = cs_lo + t * (cs_hi - cs_lo);
+        let ec = ec_hi + t * (ec_lo - ec_hi);
+        let v = eval_g(cs, ec);
+        if v.is_finite() {
+            g_lo = g_lo.min(v);
+            g_hi = g_hi.max(v);
+        }
+    }
+    (g_lo.is_finite() && g_hi.is_finite())
+        .then(|| EpistemicInterval::from_bounds(g_lo, g_hi, g_nom, "prager_synge", true))
 }
 
 fn compute_coupling_epistemic_chi(
@@ -1524,20 +1560,39 @@ fn compute_coupling_epistemic_chi(
     let c_eff = c_obj.get("C_eff_F").and_then(Value::as_f64)?;
     let v_rms = r.get("V_rms_V").and_then(Value::as_f64)?;
     let f_r = r.get("f_r_Hz").and_then(Value::as_f64)?;
-    let eval_chi = |cs: f64, ec: f64| -> f64 {
+    let eval_chi = |cs: f64, ec: f64| -> Option<(f64, f64, f64)> {
         let beta = c_eff / cs.max(1e-30);
         let nzpf = (ej / (32.0 * ec)).powf(0.25);
         let g = 2.0 * crate::epr::E_CHARGE * beta * nzpf * v_rms / crate::epr::PLANCK_H;
         let f01 = (8.0 * ej * ec).sqrt() - ec;
         let delta = f01 - f_r;
-        -(g * g) / delta * (ec / (delta - ec))
+        let straddle = delta - ec;
+        let v = -(g * g) / delta * (ec / straddle);
+        v.is_finite().then_some((v, delta, straddle))
     };
-    let c_a = eval_chi(cs_hi, ec_lo);
-    let c_b = eval_chi(cs_lo, ec_hi);
-    if !(c_a.is_finite() && c_b.is_finite()) {
-        return None;
+    let mut c_lo = f64::INFINITY;
+    let mut c_hi = f64::NEG_INFINITY;
+    let mut delta_sign = 0.0_f64;
+    let mut straddle_sign = 0.0_f64;
+    for t in [0.0, 0.25, 0.5, 0.75, 1.0] {
+        let cs = cs_lo + t * (cs_hi - cs_lo);
+        let ec = ec_hi + t * (ec_lo - ec_hi);
+        let (v, delta, straddle) = eval_chi(cs, ec)?;
+        if delta.abs() <= 1.0 || straddle.abs() <= 1.0 {
+            return None;
+        }
+        if delta_sign == 0.0 {
+            delta_sign = delta.signum();
+            straddle_sign = straddle.signum();
+        } else if delta.signum() != delta_sign || straddle.signum() != straddle_sign {
+            // Interval crosses a dispersive pole; endpoint brackets would invert sign/blow up.
+            return None;
+        }
+        c_lo = c_lo.min(v);
+        c_hi = c_hi.max(v);
     }
-    Some(EpistemicInterval::from_bounds(c_a, c_b, chi_nom, "prager_synge", true))
+    (c_lo.is_finite() && c_hi.is_finite())
+        .then(|| EpistemicInterval::from_bounds(c_lo, c_hi, chi_nom, "prager_synge", true))
 }
 
 fn run_capacitance_uq(
@@ -1656,7 +1711,7 @@ fn run_capacitance_uq(
     let nom_vals_vec = vars.iter().map(|v| v.spec.nominal).collect::<Vec<_>>();
     let nom_eval = eval_cap_with_vars(&cap, gram_opt.as_ref(), &cap_params, &bindings, &nom_vals_vec, true)?;
 
-    let (aleatoric_vec, clamped_cnt) =
+    let (aleatoric_vec, clamped_cnt, dropped_cnt) =
         propagate_domain(&vars, &nom_eval.defs, &nom_eval.vals, state.seed ^ 0xCA9A_0002, state.n_samples, |x| {
             eval_cap_with_vars(&cap, gram_opt.as_ref(), &cap_params, &bindings, x, false).map(|r| r.vals)
         })?;
@@ -1664,6 +1719,9 @@ fn run_capacitance_uq(
         state
             .diagnostics
             .push(format!("capacitance: clamped {clamped_cnt} normal MC draw(s) at physical domain bounds"));
+    }
+    if dropped_cnt > 0 {
+        state.diagnostics.push(format!("capacitance: dropped {dropped_cnt} non-finite MC sample value(s)"));
     }
 
     state.push_with_eb(&nom_eval.defs, &nom_eval.vals, &aleatoric_vec, result, Some(&nom_eval.epistemic_bounds));
@@ -1843,13 +1901,17 @@ fn push_tls_mode_uq(
     let nom_x = vars.iter().map(|v| v.spec.nominal).collect::<Vec<_>>();
     let nom_vals = eval_tls_with_vars(prepared, p_nom, freq_hz_opt, &bindings, &nom_x);
 
-    let (aleatoric_vec, clamped_cnt) = propagate_domain(&vars, &defs, &nom_vals, mode_seed, state.n_samples, |x| {
-        Ok(eval_tls_with_vars(prepared, p_nom, freq_hz_opt, &bindings, x))
-    })?;
+    let (aleatoric_vec, clamped_cnt, dropped_cnt) =
+        propagate_domain(&vars, &defs, &nom_vals, mode_seed, state.n_samples, |x| {
+            Ok(eval_tls_with_vars(prepared, p_nom, freq_hz_opt, &bindings, x))
+        })?;
     if clamped_cnt > 0 {
         state
             .diagnostics
             .push(format!("tls({prefix}): clamped {clamped_cnt} normal MC draw(s) at physical domain bounds"));
+    }
+    if dropped_cnt > 0 {
+        state.diagnostics.push(format!("tls({prefix}): dropped {dropped_cnt} non-finite MC sample value(s)"));
     }
 
     state.push_with_eb(&defs, &nom_vals, &aleatoric_vec, eb_result, None);

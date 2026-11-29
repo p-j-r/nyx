@@ -69,6 +69,9 @@ impl<T: Scalar> Dense<T> {
     pub fn as_slice(&self) -> &[T] {
         &self.data
     }
+    pub fn as_mut_slice(&mut self) -> &mut [T] {
+        &mut self.data
+    }
     pub fn col(&self, j: usize) -> &[T] {
         &self.data[j * self.rows..(j + 1) * self.rows]
     }

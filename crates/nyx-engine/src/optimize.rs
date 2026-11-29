@@ -1098,6 +1098,7 @@ impl Engine {
                         nloc,
                         re: expanded,
                         im: Vec::new(),
+                        sample_order: None,
                     };
                     if solved.solutions.is_empty() {
                         solved.solutions.push(nyx_physics::Solution {

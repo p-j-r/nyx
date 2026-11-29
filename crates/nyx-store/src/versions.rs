@@ -52,8 +52,12 @@ impl Change {
         let p = self.path.as_str();
         let mut parts = p.split('.');
         match (parts.next(), parts.next(), parts.next()) {
-            (Some("geometry"), _, _) | (Some("active"), _, _) | (Some("specs"), _, Some("materials")) => Section::Concept,
-            (Some("colormap"), _, _) => Section::Analysis,
+            (Some("geometry"), _, _)
+            | (Some("active"), _, _)
+            | (Some("materials"), _, _)
+            | (Some("specs"), _, Some("materials"))
+            | (Some("physics"), _, Some("materials")) => Section::Concept,
+            (Some("colormap"), _, _) | (Some("analysis"), _, _) | (Some("display"), _, _) => Section::Analysis,
             _ => Section::Build,
         }
     }
@@ -197,5 +201,33 @@ mod tests {
         assert!(summarize(&d).ends_with("and 2 more"));
         assert!(render(&d).contains("ANALYSIS\n  no changes"));
         assert!(diff(&a, &a).is_empty());
+    }
+
+    #[test]
+    fn current_project_keys_map_to_expected_sections() {
+        let cur_a = json!({
+            "geometry": {"w": 1.0},
+            "materials": {"silicon": {"eps_r": 11.7}},
+            "mesh": {"h": 0.2},
+            "physics": [{"physics": "ems", "study": {"kind": "modes"}}],
+            "analysis": {"plot": "ez"},
+            "display": {"scale": "log"}
+        });
+        let cur_b = json!({
+            "geometry": {"w": 2.0},
+            "materials": {"silicon": {"eps_r": 11.9}},
+            "mesh": {"h": 0.1},
+            "physics": [{"physics": "ems", "study": {"kind": "cavity"}}],
+            "analysis": {"plot": "ex"},
+            "display": {"scale": "linear"}
+        });
+        let d = diff(&cur_a, &cur_b);
+        let by_path: BTreeMap<&str, Section> = d.iter().map(|c| (c.path.as_str(), c.section())).collect();
+        assert_eq!(by_path["geometry.w"], Section::Concept);
+        assert_eq!(by_path["materials.silicon.eps_r"], Section::Concept);
+        assert_eq!(by_path["mesh.h"], Section::Build);
+        assert_eq!(by_path["physics.0.study.kind"], Section::Build);
+        assert_eq!(by_path["analysis.plot"], Section::Analysis);
+        assert_eq!(by_path["display.scale"], Section::Analysis);
     }
 }

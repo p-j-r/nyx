@@ -231,21 +231,38 @@ pub struct ExportOptions<'a> {
     pub exclude: &'a [String],
 }
 
-/// Writes the `.nyx` of `w` to `out`. The same workflow and options always give the same bytes.
+/// Writes the `.nyx` of `w` to `out` by streaming file payloads in 64 KiB chunks. The same workflow and options always give the same bytes.
 pub fn export<W: Write + Seek>(w: &WorkflowDir, opt: &ExportOptions, out: W) -> Result<(), String> {
-    let mut contents: Vec<(String, Vec<u8>)> = vec![];
+    enum Payload {
+        Bytes(Vec<u8>),
+        File(PathBuf),
+    }
+    struct Staged {
+        name: String,
+        payload: Payload,
+        size: u64,
+        hash: String,
+    }
+
+    let mut staged: Vec<Staged> = vec![];
     for (name, path) in plan(w, opt.level, opt.only)? {
         if opt.exclude.contains(&name) {
             continue;
         }
-        let mut data = std::fs::read(&path).map_err(|e| io_err(&path, e))?;
         if opt.strip_paths && name.ends_with(".nyx.json") {
+            let mut data = std::fs::read(&path).map_err(|e| io_err(&path, e))?;
             let (x, n) = strip_paths(&String::from_utf8_lossy(&data))?;
             if n > 0 {
                 data = x.into_bytes();
             }
+            let size = data.len() as u64;
+            let hash = hash_bytes(&data);
+            staged.push(Staged { name, payload: Payload::Bytes(data), size, hash });
+        } else {
+            let f = std::fs::File::open(&path).map_err(|e| io_err(&path, e))?;
+            let (size, hash) = hash_reader(std::io::BufReader::new(f)).map_err(|e| io_err(&path, e))?;
+            staged.push(Staged { name, payload: Payload::File(path), size, hash });
         }
-        contents.push((name, data));
     }
     // the manifest of the workflow: only the chosen experiments, scripts off, no pin
     let mut wf = w.wf.clone();
@@ -255,18 +272,39 @@ pub fn export<W: Write + Seek>(w: &WorkflowDir, opt: &ExportOptions, out: W) -> 
     wf.pinned = false;
     wf.scripts_approved = false;
     wf.share = opt.level;
-    contents.push(("workflow.json".into(), serde_json::to_string_pretty(&wf).map_err(|e| e.to_string())?.into_bytes()));
-    contents.sort_by(|a, b| a.0.cmp(&b.0));
-    let files = contents.iter().map(|(p, d)| FileEntry { path: p.clone(), size: d.len() as u64, hash: hash_bytes(d) }).collect();
+    let wf_bytes = serde_json::to_string_pretty(&wf).map_err(|e| e.to_string())?.into_bytes();
+    staged.push(Staged {
+        name: "workflow.json".into(),
+        size: wf_bytes.len() as u64,
+        hash: hash_bytes(&wf_bytes),
+        payload: Payload::Bytes(wf_bytes),
+    });
+    staged.sort_by(|a, b| a.name.cmp(&b.name));
+    let files = staged
+        .iter()
+        .map(|s| FileEntry { path: s.name.clone(), size: s.size, hash: s.hash.clone() })
+        .collect();
     let am = ArchiveManifest { format: FORMAT, kind: "nyx-archive".into(), level: opt.level, nyx_version: env!("CARGO_PKG_VERSION").into(), files };
-    contents.push((MANIFEST.into(), serde_json::to_string_pretty(&am).map_err(|e| e.to_string())?.into_bytes()));
-    contents.sort_by(|a, b| a.0.cmp(&b.0));
+    let manifest_bytes = serde_json::to_string_pretty(&am).map_err(|e| e.to_string())?.into_bytes();
+    staged.push(Staged {
+        name: MANIFEST.into(),
+        size: manifest_bytes.len() as u64,
+        hash: hash_bytes(&manifest_bytes),
+        payload: Payload::Bytes(manifest_bytes),
+    });
+    staged.sort_by(|a, b| a.name.cmp(&b.name));
 
     let mut z = zip::ZipWriter::new(out);
     let o = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated).compression_level(Some(6)).last_modified_time(zip::DateTime::default()).unix_permissions(0o644);
-    for (name, data) in contents {
-        z.start_file(name, o).map_err(|e| e.to_string())?;
-        z.write_all(&data).map_err(|e| e.to_string())?;
+    for item in staged {
+        z.start_file(item.name, o).map_err(|e| e.to_string())?;
+        match item.payload {
+            Payload::Bytes(data) => z.write_all(&data).map_err(|e| e.to_string())?,
+            Payload::File(path) => {
+                let f = std::fs::File::open(&path).map_err(|e| io_err(&path, e))?;
+                std::io::copy(&mut std::io::BufReader::new(f), &mut z).map_err(|e| e.to_string())?;
+            }
+        }
     }
     z.finish().map_err(|e| e.to_string())?;
     Ok(())
@@ -279,9 +317,32 @@ pub fn export_bytes(w: &WorkflowDir, opt: &ExportOptions) -> Result<Vec<u8>, Str
 }
 
 pub fn export_file(w: &WorkflowDir, opt: &ExportOptions, path: &Path) -> Result<u64, String> {
-    let bytes = export_bytes(w, opt)?;
-    write_atomic(path, &bytes).map_err(|e| io_err(path, e))?;
-    Ok(bytes.len() as u64)
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| io_err(path, e))?;
+    }
+    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("nyx");
+    let tmp = path.with_file_name(format!("{name}.tmp.{}.{}", std::process::id(), short_id()));
+    let res = (|| -> Result<u64, String> {
+        let f = std::fs::File::create(&tmp).map_err(|e| io_err(&tmp, e))?;
+        let mut bw = std::io::BufWriter::new(f);
+        export(w, opt, &mut bw)?;
+        let f = bw.into_inner().map_err(|e| io_err(&tmp, e.into_error()))?;
+        f.sync_all().map_err(|e| io_err(&tmp, e))?;
+        Ok(std::fs::metadata(&tmp).map_err(|e| io_err(&tmp, e))?.len())
+    })();
+    match res {
+        Ok(len) => {
+            std::fs::rename(&tmp, path).map_err(|e| {
+                let _ = std::fs::remove_file(&tmp);
+                io_err(path, e)
+            })?;
+            Ok(len)
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------- inspect and import
@@ -406,25 +467,35 @@ pub fn inspect(path: &Path, lim: &Limits) -> Inspection {
     }
     for fe in &manifest.files {
         match z.by_name(&fe.path) {
-            Ok(mut f) => match read_capped(&mut f, lim.max_file) {
-                Ok(b) if b.len() as u64 == fe.size && hash_bytes(&b) == fe.hash => {
-                    if fe.path == "workflow.json" {
-                        if let Ok(wf) = serde_json::from_slice::<Workflow>(&b) {
-                            ins.title = wf.title.clone();
-                            ins.tags = wf.tags.clone();
-                            ins.experiments = wf.experiments.len();
-                            ins.runs = wf.run_count();
-                            ins.summary = wf.summary();
-                            if wf.nyx > FORMAT {
-                                ins.problems.push(format!("made with a newer nyx (format {})", wf.nyx));
+            Ok(mut f) if fe.path == "workflow.json" || fe.path == "history.jsonl" => {
+                match read_capped(&mut f, lim.max_file.min(16 << 20)) {
+                    Ok(b) if b.len() as u64 == fe.size && hash_bytes(&b) == fe.hash => {
+                        if fe.path == "workflow.json" {
+                            if let Ok(wf) = serde_json::from_slice::<Workflow>(&b) {
+                                ins.title = wf.title.clone();
+                                ins.tags = wf.tags.clone();
+                                ins.experiments = wf.experiments.len();
+                                ins.runs = wf.run_count();
+                                ins.summary = wf.summary();
+                                if wf.nyx > FORMAT {
+                                    ins.problems.push(format!("made with a newer nyx (format {})", wf.nyx));
+                                }
+                            } else {
+                                ins.problems.push("workflow.json is not a nyx workflow".into());
                             }
-                        } else {
-                            ins.problems.push("workflow.json is not a nyx workflow".into());
+                        }
+                        if fe.path == "history.jsonl" {
+                            ins.versions = b.split(|c| *c == b'\n').filter(|l| !l.is_empty()).count();
                         }
                     }
-                    if fe.path == "history.jsonl" {
-                        ins.versions = b.split(|c| *c == b'\n').filter(|l| !l.is_empty()).count();
+                    _ => {
+                        intact = false;
+                        ins.problems.push(format!("'{}' does not match its checksum", fe.path));
                     }
+                }
+            }
+            Ok(f) => match hash_reader(f.take(lim.max_file.saturating_add(1))) {
+                Ok((len, h)) if len <= lim.max_file && len == fe.size && h == fe.hash => {
                     if is_script(&fe.path) {
                         ins.scripts.push(fe.path.clone());
                     }

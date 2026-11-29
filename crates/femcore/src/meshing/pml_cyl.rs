@@ -10,10 +10,11 @@
 //!   corner annuli of [`CellType::Hex`] (zero pyramids), interior `Op::Sheet` edges touching `r = R_in` into
 //!   conductive `Quad` sheet facets, and lockstep cylindrical `edge_nodes` + barrel `quad_face_nodes`.
 
-use crate::adapt::work::{facet_key, FacetKey, SimplexMesh};
+use crate::adapt::work::SimplexMesh;
 use crate::fem::{quad_rule_collapsed, CurvedTet};
-use crate::mesh::cells::{canonical_quad_face, CellMesh, CellType};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use crate::mesh::cells::{CellMesh, CellType};
+use crate::meshing::pml_common::{canonical_quad_face, facet_key, FacetKey};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Geometric layer offsets `0.0 ..= thickness` (`layers + 1` entries) with width growth ratio `grading`.
 pub fn graded_offsets(thickness: f64, layers: usize, grading: f64) -> Vec<f64> {
@@ -148,7 +149,7 @@ pub fn build_pml_annulus_2d(phys: &SimplexMesh<2>, spec: &CylPmlSpec2d) -> Resul
     let rad_of = |p: [f64; 2]| (p[0] - c0[0]).hypot(p[1] - c0[1]);
 
     // Map physical boundary facet keys to their physical boundary labels.
-    let mut phys_facet_label: HashMap<FacetKey, i32> = HashMap::new();
+    let mut phys_facet_label: BTreeMap<FacetKey, i32> = BTreeMap::new();
     for f in 0..phys.n_facets() {
         phys_facet_label.insert(facet_key(phys.facet(f)), phys.facet_label[f]);
     }
@@ -220,7 +221,7 @@ pub fn build_pml_annulus_2d(phys: &SimplexMesh<2>, spec: &CylPmlSpec2d) -> Resul
         ta.total_cmp(&tb).then_with(|| a.cmp(&b))
     });
 
-    let mut shell_vid: HashMap<(u32, usize), u32> = HashMap::with_capacity(rim_verts.len() * (spec.layers + 1));
+    let mut shell_vid: BTreeMap<(u32, usize), u32> = BTreeMap::new();
     for &v in &rim_verts {
         shell_vid.insert((v, 0), v);
     }
@@ -237,7 +238,7 @@ pub fn build_pml_annulus_2d(phys: &SimplexMesh<2>, spec: &CylPmlSpec2d) -> Resul
         }
     }
 
-    let mut outer_edge_label: HashMap<FacetKey, i32> = HashMap::with_capacity(bedges.len());
+    let mut outer_edge_label: BTreeMap<FacetKey, i32> = BTreeMap::new();
     let mut edge_nodes: Vec<([u32; 2], [f64; 2])> = Vec::new();
     let mut quad_face_nodes: Vec<([u32; 4], [f64; 2])> = Vec::new();
 
@@ -525,7 +526,7 @@ pub fn build_pml_cylinder_3d_with_edges_and_sheets(
     let char_len = spec.r_in.max(z_max - z_min);
     let tol_abs = (spec.tol * char_len).max(1e-11);
 
-    let mut phys_facet_label: HashMap<FacetKey, i32> = HashMap::new();
+    let mut phys_facet_label: BTreeMap<FacetKey, i32> = BTreeMap::new();
     for f in 0..phys.n_facets() {
         phys_facet_label.insert(facet_key(phys.facet(f)), phys.facet_label[f]);
     }
@@ -627,7 +628,7 @@ pub fn build_pml_cylinder_3d_with_edges_and_sheets(
     out.facet_label.clear();
 
     // Shifted vertex cache keyed by `(base_v, kr, kz_signed)` (`kz_signed < 0` for CapMin, `> 0` for CapMax).
-    let mut shifted_cache: HashMap<(u32, usize, isize), u32> = HashMap::new();
+    let mut shifted_cache: BTreeMap<(u32, usize, isize), u32> = BTreeMap::new();
     let shifted_pos = |base_v: u32, kr: usize, kz: isize| -> [f64; 3] {
         let p0 = phys.points[base_v as usize];
         if kr == 0 && kz == 0 {
@@ -724,7 +725,7 @@ pub fn build_pml_cylinder_3d_with_edges_and_sheets(
         }
     }
 
-    let mut outer_face_label: HashMap<FacetKey, i32> = HashMap::new();
+    let mut outer_face_label: BTreeMap<FacetKey, i32> = BTreeMap::new();
 
     // 1. Barrel triangles -> `N_r` layers of `Prism` (preserving `z`-stratified materials).
     // Also record barrel edges `(u.min(v), u.max(v)) -> (u, v, mat, bnd_label)` to drive rim `Hex` rings!
@@ -763,8 +764,8 @@ pub fn build_pml_cylinder_3d_with_edges_and_sheets(
 
     // 2. Bottom & Top EndCap triangles -> `N_z` layers of `Prism`.
     // Also collect cap rim edges touching `Barrel` to build CornerAnnulus `Hex`es!
-    let mut cap_min_edge_label: HashMap<(u32, u32), Option<i32>> = HashMap::new();
-    let mut cap_max_edge_label: HashMap<(u32, u32), Option<i32>> = HashMap::new();
+    let mut cap_min_edge_label: BTreeMap<(u32, u32), Option<i32>> = BTreeMap::new();
+    let mut cap_max_edge_label: BTreeMap<(u32, u32), Option<i32>> = BTreeMap::new();
     for bt in &btris {
         match bt.kind {
             PatchKind::CapMin => {
@@ -967,7 +968,7 @@ pub fn build_pml_cylinder_3d_with_edges_and_sheets(
     let mut extruded_sheets: Vec<([u32; 4], i32)> = Vec::new();
     if spec.radial_active() && !interior_sheets.is_empty() {
         // Collect all interior Quad faces of `out` (`count == 2`) for topology verification.
-        let mut quad_counts: HashMap<[u32; 4], u32> = HashMap::new();
+        let mut quad_counts: BTreeMap<[u32; 4], u32> = BTreeMap::new();
         for c in phys.n_cells()..out.n_cells() {
             let vs = out.cell(c);
             for f in out.types[c].faces() {
@@ -1207,7 +1208,7 @@ pub(crate) fn relax_against_phys_tets(
     }
     cand.sort_by_key(|x| x.0);
     cand.dedup_by_key(|x| x.0);
-    let idx_map: HashMap<[u32; 2], usize> = cand.iter().enumerate().map(|(i, &(e, _))| (e, i)).collect();
+    let idx_map: BTreeMap<[u32; 2], usize> = cand.iter().enumerate().map(|(i, &(e, _))| (e, i)).collect();
     let mut level = vec![0u8; cand.len()];
 
     let touched_tets: Vec<(usize, [Option<usize>; 6])> = phys_tets

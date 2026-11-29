@@ -9,34 +9,25 @@
 //! element matrices, covariance matrices, integral operators and in the inverses of banded operators.
 //!
 //! # What is here
-//! * [`LowRank`]: `A ≈ U Vᴴ`; [`aca_partial`] builds it from a few rows and columns of the block (it never
-//!   forms the block: `O(r(m+n))` entry evaluations), [`aca_full`] from an explicit dense block (pivot =
+//! * [`LowRank`]: `A ≈ U Vᴴ`; `aca_full` builds it from an explicit dense block (pivot =
 //!   largest remaining entry; the robust choice when the block exists anyway). Stopping rule: the newest
-//!   rank-1 term is below `tol` times the running estimate of `‖A‖_F` (partial pivoting additionally requires
-//!   two consecutive small terms, because a single small term can be a pivot-row accident).
-//! * [`Hodlr`]: balanced binary tree over the index range; diagonal blocks dense at the leaves, every
-//!   off-diagonal block `A₁₂`, `A₂₁` of every node compressed. Built from an entry function
-//!   ([`Hodlr::from_entries`]), a dense matrix or a sparse one. Fast `matvec` (it is a [`LinearOperator`]).
-//! * [`HodlrLu`] (from [`Hodlr::factor`]): the recursive *Woodbury* direct solver of Ambikasaran & Darve (2013;
-//!   Kressner–Massei–Robol 2019 for the same idea in matrix-function form). With `A = D + U_c V_cᴴ`,
-//!   `D = diag(A₁₁, A₂₂)`, `U_c = diag(P₁, P₂)`, `V_c = [0 Q₁; Q₂ 0]` (so `A₁₂ = P₁Q₂ᴴ`, `A₂₁ = P₂Q₁ᴴ`),
-//!   `A⁻¹ = D⁻¹ − D⁻¹U_c (I + V_cᴴD⁻¹U_c)⁻¹ V_cᴴD⁻¹`; `D⁻¹` is the same solver one level down, applied to the
-//!   `r` columns of `U_c` once at factorisation time. No pivoting: it is intended for (block) diagonally
-//!   dominant, SPD or otherwise well-conditioned-leaf matrices, and as a *preconditioner* when loose tolerances are used
-//!   ([`HodlrLu`] is a [`Preconditioner`]).
+//!   rank-1 term is below `tol` times the running estimate of `‖A‖_F`.
+//! * Under `extra-solvers`: `aca_partial`, `Hodlr` (balanced binary tree over the index range), and
+//!   `HodlrLu` (recursive Woodbury solver of Ambikasaran & Darve 2013).
 //!
 //! # What is not here
-//! The sparse use case itself — a multifrontal factorisation with low-rank fronts (MUMPS-BLR, STRUMPACK) —
-//! needs access to the elimination tree and the frontal matrices, which neither `faer`'s LU nor
-//! [`crate::linalg::sparse_lu`] exposes. [`Hodlr::from_csr`] with a dense Schur complement (see the tests) shows
-//! the compression that such a solver would exploit; wiring it into a supernodal sparse factorisation
-//! is left open (`docs/STATUS.md`). HSS (nested bases, `O(n)`) and H² formats are not implemented: HODLR is the
-//! simplest member of the family and its cost is only a log factor worse.
+//! Block low-rank multifrontal sparse LU lives in [`crate::linalg::blr`]. [`crate::linalg::direct`] handles
+//! exact sparse direct factorisations without exposing frontal HODLR compression. HSS (nested bases, `O(n)`)
+//! and H² formats are not implemented: HODLR is the simplest member of the family.
 
+#[cfg(feature = "extra-solvers")]
 use crate::linalg::csr::Csr;
+#[cfg(feature = "extra-solvers")]
 use crate::linalg::linop::{LinearOperator, Preconditioner};
 use crate::linalg::scalar::Scalar;
-use crate::linalg::vecops::{axpy, dotc, norm2};
+#[cfg(feature = "extra-solvers")]
+use crate::linalg::vecops::norm2;
+use crate::linalg::vecops::{axpy, dotc};
 
 /// `A ≈ U Vᴴ` with `U: m × r`, `V: n × r` (column-major).
 #[derive(Debug, Clone)]
@@ -100,6 +91,7 @@ impl<T: Scalar> LowRank<T> {
 /// Adaptive cross approximation with **partial pivoting** (Bebendorf): the block `A[0..m, 0..n]` is given
 /// only through `entry(i, j)`. Returns the factors with relative Frobenius accuracy about `tol` (heuristic, as
 /// for every ACA), at most `max_rank` terms.
+#[cfg(feature = "extra-solvers")]
 pub fn aca_partial<T: Scalar>(
     m: usize,
     n: usize,
@@ -247,6 +239,10 @@ pub fn aca_full<T: Scalar>(a: &mut [T], m: usize, n: usize, tol: f64, max_rank: 
 }
 
 // ---------------------------------------------------------------------------------------------------------
+
+#[cfg(feature = "extra-solvers")]
+mod hodlr_impl {
+    use super::*;
 
 /// Dense LU with partial pivoting (the leaves and the small Woodbury systems).
 #[derive(Debug, Clone)]
@@ -619,3 +615,7 @@ impl<T: Scalar> Preconditioner<T> for HodlrLu<T> {
         self.solve_in_place(z);
     }
 }
+}
+
+#[cfg(feature = "extra-solvers")]
+pub use hodlr_impl::{Hodlr, HodlrLu, HodlrOptions};

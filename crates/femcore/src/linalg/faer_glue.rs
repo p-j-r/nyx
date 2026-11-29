@@ -327,6 +327,37 @@ pub(crate) fn dense_lu<T: FaerScalar>(a: &mut [T], n: usize) -> Option<Vec<usize
     Some(perm)
 }
 
+/// Solves `A X = B` for column-major `n × n` `a` and `n × nrhs` `b` (overwritten in place with `X`)
+/// using [`dense_lu`] and triangular back-substitution; returns `false` if `a` is singular or non-finite.
+pub(crate) fn dense_lu_solve<T: FaerScalar>(a: &[T], n: usize, b: &mut [T], nrhs: usize) -> bool {
+    assert!(a.len() >= n * n && b.len() >= n * nrhs);
+    if n == 0 || nrhs == 0 {
+        return true;
+    }
+    if !a[..n * n].iter().all(|v| v.is_finite()) || !b[..n * nrhs].iter().all(|v| v.is_finite()) {
+        return false;
+    }
+    let mut lu = a[..n * n].to_vec();
+    let Some(perm) = dense_lu(&mut lu, n) else {
+        return false;
+    };
+    let mut row_tmp = vec![T::ZERO; n];
+    for c in 0..nrhs {
+        let col = &mut b[c * n..(c + 1) * n];
+        for i in 0..n {
+            row_tmp[i] = col[perm[i]];
+        }
+        col.copy_from_slice(&row_tmp);
+    }
+    let par = dense_par(n * nrhs);
+    let lu_ref = faer::MatRef::from_column_major_slice(T::faer_slice(&lu), n, n);
+    let mut b_mut = MatMut::from_column_major_slice_mut(T::faer_slice_mut(&mut b[..n * nrhs]), n, nrhs);
+    faer::linalg::triangular_solve::solve_unit_lower_triangular_in_place(lu_ref, b_mut.as_mut(), par);
+    faer::linalg::triangular_solve::solve_upper_triangular_in_place(lu_ref, b_mut, par);
+    clear_upper_vector_state();
+    b[..n * nrhs].iter().all(|v| v.is_finite())
+}
+
 /// `B ← L⁻¹ B` with the unit lower triangle of the packed `n × n` matrix `lu`; `B` is `n × k` column-major.
 pub(crate) fn solve_unit_lower<T: FaerScalar>(lu: &[T], n: usize, b: &mut [T], k: usize) {
     if n == 0 || k == 0 {
@@ -391,5 +422,43 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn dense_lu_solve_handles_row_pivoting_and_multiple_rhs() {
+        let n = 3;
+        // Column-major matrix requiring row swaps: [[0, 2, 1], [1, -1, 3], [4, 1, -2]]
+        let a = vec![
+            C64::new(0.0, 0.0),
+            C64::new(1.0, 0.0),
+            C64::new(4.0, 0.0),
+            C64::new(2.0, 0.0),
+            C64::new(-1.0, 0.0),
+            C64::new(1.0, 0.0),
+            C64::new(1.0, 0.5),
+            C64::new(3.0, -0.2),
+            C64::new(-2.0, 0.1),
+        ];
+        let x_true = [
+            C64::new(1.5, -0.2),
+            C64::new(-0.7, 0.4),
+            C64::new(2.1, 0.9),
+            C64::new(-1.0, 0.3),
+            C64::new(0.5, -1.2),
+            C64::new(3.0, 0.1),
+        ];
+        let mut b = vec![C64::ZERO; n * 2];
+        for c in 0..2 {
+            for i in 0..n {
+                b[c * n + i] = (0..n).fold(C64::ZERO, |s, j| s + a[j * n + i] * x_true[c * n + j]);
+            }
+        }
+        assert!(dense_lu_solve(&a, n, &mut b, 2));
+        for (got, want) in b.iter().zip(&x_true) {
+            assert!((got - want).norm() < 1e-12, "got {got} vs {want}");
+        }
+        let singular = vec![C64::ZERO; n * n];
+        let mut rhs = vec![C64::ONE; n];
+        assert!(!dense_lu_solve(&singular, n, &mut rhs, 1));
     }
 }

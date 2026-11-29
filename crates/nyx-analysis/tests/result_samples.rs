@@ -20,6 +20,7 @@ fn result_on(
         nloc: 3,
         re: vec![v[0]; nc * 3],
         im: vec![v[1]; nc * 3],
+        sample_order: None,
     };
     let mut scalars = vec![];
     if let Some(f) = frame {

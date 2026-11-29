@@ -11,10 +11,20 @@ rows=$(sed -n '/<!-- map:begin -->/,/<!-- map:end -->/p' "$map" | grep '^| `' | 
 
 # patterns (brace-expanded once) and every ADR number named in the table
 patterns=()
+pat_hits=()
 adrs=""
 while IFS=$'\t' read -r glob nums; do
   [ -z "$glob" ] && continue
-  for g in $(eval "echo $glob"); do patterns+=("$g"); done
+  case "$glob" in
+    *"**"*|*"*/*"*)
+      echo "CODE_TO_ADR disallows overly broad '/' glob: $glob"
+      fail=1
+      ;;
+  esac
+  for g in $(eval "echo $glob"); do
+    patterns+=("$g")
+    pat_hits+=(0)
+  done
   adrs="$adrs,$nums"
 done <<< "$rows"
 
@@ -33,17 +43,31 @@ fi
 
 missing=0
 total=0
+n_pats=${#patterns[@]}
 while IFS= read -r f; do
   [ -z "$f" ] && continue
   total=$((total+1))
   hit=0
-  for g in "${patterns[@]}"; do
+  for ((i=0; i<n_pats; i++)); do
+    g=${patterns[$i]}
     # shellcheck disable=SC2053
-    if [[ $f == $g ]]; then hit=1; break; fi
+    if [[ $f == $g ]]; then
+      hit=1
+      pat_hits[$i]=$((pat_hits[$i]+1))
+    fi
   done
   if [ $hit = 0 ]; then echo "no row for: $f"; missing=$((missing+1)); fi
 done <<< "$files"
 
+dead=0
+for ((i=0; i<n_pats; i++)); do
+  if [ "${pat_hits[$i]}" = 0 ]; then
+    echo "dead row (matches 0 tracked files): ${patterns[$i]}"
+    dead=$((dead+1))
+  fi
+done
+
 [ $missing -gt 0 ] && fail=1
-echo "$total files checked, $missing without a row, ${#patterns[@]} patterns"
+[ $dead -gt 0 ] && fail=1
+echo "$total files checked, $missing without a row, $dead dead pattern(s), ${#patterns[@]} patterns"
 exit $fail

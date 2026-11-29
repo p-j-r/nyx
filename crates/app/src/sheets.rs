@@ -305,10 +305,6 @@ impl App {
                     self.save_nys_file();
                     ui.close();
                 }
-                if ui.button("External .py on CSV...").on_hover_text("Run an external Python script on the exported project JSON and result CSV").clicked() {
-                    self.run_python_script();
-                    ui.close();
-                }
             });
         });
         if let Some(p) = &self.nys.path {

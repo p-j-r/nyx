@@ -105,3 +105,64 @@ fn a_command_cannot_write_outside_the_root() {
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&outside);
 }
+
+#[test]
+fn sweep_point_commands_and_nested_args_are_confined() {
+    let root = temp_root("sweep");
+    let outside = temp_root("sweep-outside");
+    let outside_mat = outside.join("secret.toml");
+    std::fs::write(&outside_mat, "eps_r = 2.0\n").unwrap();
+
+    let mut e = Engine::new();
+    e.call("project_new", &json!({ "dim": 2, "title": "sweep-guard" })).unwrap();
+    e.set_path_root(Some(&root)).unwrap();
+
+    // Even inside sweep points, import_gds and import_material are blocked, and nested path args outside root fail.
+    assert!(e
+        .call(
+            "sweep_run",
+            &json!({
+                "points": [{ "label": "p0", "edits": [{ "cmd": "import_material", "args": { "path": outside_mat.to_str().unwrap() } }] }]
+            }),
+        )
+        .is_err());
+    assert!(e
+        .call(
+            "sweep_run",
+            &json!({
+                "points": [{ "label": "p0", "edits": [{ "cmd": "import_gds", "args": { "path": "../outside.gds", "layers": { "g": [1, 0] } } }] }]
+            }),
+        )
+        .is_err());
+
+    // Nested checkpoint_path / path inside series or sampling must not bypass path_root.
+    assert!(e
+        .call(
+            "sweep_run",
+            &json!({
+                "series": [{ "edits": [{ "cmd": "set_param", "args": { "name": "x", "value": 1.0, "path": outside_mat.to_str().unwrap() } }] }]
+            }),
+        )
+        .is_err());
+
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&outside);
+}
+
+#[test]
+fn post_analysis_commands_take_no_path_args() {
+    let e = Engine::new();
+    let catalog = e.catalog();
+    for cmd_name in nyx_engine::queue::POST_ANALYSIS_CMDS {
+        if let Some(desc) = catalog.iter().find(|c| c.name == *cmd_name) {
+            if let Some(props) = desc.schema.get("properties").and_then(|p| p.as_object()) {
+                for key in props.keys() {
+                    assert!(
+                        !PATH_ARGS.contains(&key.as_str()),
+                        "POST_ANALYSIS_CMDS entry '{cmd_name}' takes guarded path arg '{key}'"
+                    );
+                }
+            }
+        }
+    }
+}

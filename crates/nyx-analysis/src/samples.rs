@@ -14,10 +14,58 @@
 
 use crate::modes::{AnalysisOptions, ModeInput};
 use crate::polarization::{Cx, Sample, TimeConvention};
-use femcore::fem::{geometry, quad_rule, shape};
+use femcore::fem::{geometry, quad_rule, shape, CurvedTet};
 use femcore::fields::local_bary;
 use femcore::optical::fine_rule;
-use nyx_physics::{discretise, CellField, Error, FieldFrame, Mesh, Solution, SolveResult};
+use nyx_physics::{discretise, CellField, Discretisation, Error, FieldFrame, Mesh, Solution, SolveResult};
+
+/// Returns the [`CurvedTet`] geometry of cell `c` when any edge of cell `c` carries a curved mid-edge node.
+pub(crate) fn tet_curved_ct(disc: &Discretisation, c: usize) -> Option<CurvedTet> {
+    disc.cell_is_curved(c).then(|| CurvedTet::new(disc.cell_geometry_nodes(c)))
+}
+
+/// Returns the 6-node 2D quadratic triangle control points `[v0, v1, v2, m01, m02, m12]` if cell `c` has any curved edge.
+pub(crate) fn curved_tri_nodes(disc: &Discretisation, c: usize) -> Option<[[f64; 2]; 6]> {
+    if disc.dim != 2 || !disc.has_curved() {
+        return None;
+    }
+    let ids = disc.cell_edge_ids(c);
+    let e_mids = [disc.edge_node(ids[0] as usize), disc.edge_node(ids[1] as usize), disc.edge_node(ids[2] as usize)];
+    if e_mids.iter().all(Option::is_none) {
+        return None;
+    }
+    let v = disc.cell(c);
+    let p2 = |i: usize| -> [f64; 2] {
+        let vi = v[i] as usize;
+        [disc.points[vi * 2], disc.points[vi * 2 + 1]]
+    };
+    let (v0, v1, v2) = (p2(0), p2(1), p2(2));
+    let mid = |opt: Option<[f64; 3]>, a: [f64; 2], b: [f64; 2]| -> [f64; 2] {
+        opt.map_or([0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])], |m| [m[0], m[1]])
+    };
+    Some([v0, v1, v2, mid(e_mids[0], v0, v1), mid(e_mids[1], v0, v2), mid(e_mids[2], v1, v2)])
+}
+
+/// Evaluates `0.5 * |det J_2d(lam)|` for a 6-node quadratic triangle (so reference quadrature weights sum to curved area).
+pub(crate) fn curved_tri_area_at(p: &[[f64; 2]; 6], lam: &[f64; 3]) -> f64 {
+    let mut d = [[0.0; 2]; 3];
+    for a in 0..3 {
+        let s = 4.0 * lam[a] - 1.0;
+        d[a][0] += s * p[a][0];
+        d[a][1] += s * p[a][1];
+    }
+    for (e, &(i, j)) in [(0usize, 1usize), (0, 2), (1, 2)].iter().enumerate() {
+        for k in 0..2 {
+            d[i][k] += 4.0 * lam[j] * p[3 + e][k];
+            d[j][k] += 4.0 * lam[i] * p[3 + e][k];
+        }
+    }
+    let j11 = d[1][0] - d[0][0];
+    let j21 = d[1][1] - d[0][1];
+    let j12 = d[2][0] - d[0][0];
+    let j22 = d[2][1] - d[0][1];
+    0.5 * (j11 * j22 - j12 * j21).abs()
+}
 
 /// The modes of a result, ready for `analyze_modes`, and the options that go with them.
 pub struct PolarizationInput {
@@ -106,12 +154,19 @@ pub fn polarization_input(mesh: &Mesh, result: &SolveResult) -> Result<Polarizat
             debug_assert_eq!(shapes[0].len(), local_bary(3, order).len());
             for c in (0..ncell).filter(|&c| !skipped[c]) {
                 let base = c * nloc;
-                for (n, w) in shapes.iter().zip(&quad.w) {
+                let ct_opt = tet_curved_ct(&disc, c);
+                for (q, (n, w)) in shapes.iter().zip(&quad.w).enumerate() {
+                    let vol = if let Some(ct) = &ct_opt {
+                        let p = &quad.lam[q];
+                        ct.jacobian(&[p[0], p[1], p[2], p[3]]).1.abs() / 6.0
+                    } else {
+                        geo.vol[c]
+                    };
                     samples.push(Sample {
                         lat: at(lat, base, n),
                         nor: at(nor, base, n),
                         prop: at(prop, base, n),
-                        w: w * geo.vol[c],
+                        w: w * vol,
                     });
                 }
             }
@@ -121,19 +176,30 @@ pub fn polarization_input(mesh: &Mesh, result: &SolveResult) -> Result<Polarizat
             debug_assert_eq!(shapes[0].len(), local_bary(2, order).len());
             for c in (0..ncell).filter(|&c| !skipped[c]) {
                 let base = c * nloc;
-                for (n, w) in shapes.iter().zip(&wts) {
+                let p6_opt = curved_tri_nodes(&disc, c);
+                for (q, (n, w)) in shapes.iter().zip(&wts).enumerate() {
+                    let area = if let Some(p6) = &p6_opt {
+                        let l = pts[q];
+                        curved_tri_area_at(p6, &[l[0], l[1], l[2]])
+                    } else {
+                        geo.vol[c]
+                    };
                     samples.push(Sample {
                         lat: at(lat, base, n),
                         nor: at(nor, base, n),
                         prop: at(prop, base, n),
-                        w: w * geo.vol[c],
+                        w: w * area,
                     });
                 }
             }
         }
         modes.push(ModeInput { label: format!("mode {}", j + 1), neff: eigenvalue_of(sol, cavity)?, samples });
     }
-    let mut options = AnalysisOptions::default();
+    const AXES: [char; 3] = ['x', 'y', 'z'];
+    let mut options = AnalysisOptions {
+        frame_axes: [AXES[frame.lateral], AXES[frame.normal], AXES[frame.propagation]],
+        ..Default::default()
+    };
     if frame.left_handed {
         options.class.time = TimeConvention::MinusI;
     }
@@ -156,5 +222,55 @@ fn eigenvalue_of(sol: &Solution, cavity: bool) -> Result<(f64, f64), Error> {
     } else {
         let [re, im] = sol.eigenvalue.ok_or_else(|| Error::invalid("a mode has no effective index"))?;
         Ok((re, im))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use femcore::mesh::SimplexMesh;
+    use nyx_physics::{FieldFrame, Scalar};
+
+    #[test]
+    fn curved_tet_samples_use_curved_jacobian_weight() {
+        let mut sm = SimplexMesh::new(
+            3,
+            vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+            vec![0, 1, 2, 3],
+            vec![1],
+            vec![0, 1, 2],
+            vec![1],
+        );
+        // Bow edge (1, 2) outward into +x,+y,+z to inflate curved tet volume above straight 1/6.
+        sm.set_edge_nodes(&[([1, 2], [0.7, 0.7, 0.2])]);
+        let mesh = Mesh::from_solver_mesh(&sm).unwrap();
+        let frame = FieldFrame { lateral: 0, normal: 2, propagation: 1, left_handed: false, outside: vec![] };
+        let res = SolveResult {
+            physics: "ems".into(),
+            study: "modes".into(),
+            dim: 3,
+            order: 1,
+            solutions: vec![Solution {
+                label: "m1".into(),
+                eigenvalue: Some([1.5, 0.0]),
+                cell_fields: ["Ex", "Ey", "Ez"]
+                    .into_iter()
+                    .map(|n| CellField {
+                        name: n.into(),
+                        unit: "V/m".into(),
+                        nloc: 4,
+                        re: vec![1.0; 4],
+                        im: vec![],
+                        sample_order: Some(1),
+                    })
+                    .collect(),
+                ..Default::default()
+            }],
+            scalars: vec![("field frame".into(), Scalar::Text(frame.to_text()))],
+            ..Default::default()
+        };
+        let pin = polarization_input(&mesh, &res).unwrap();
+        let w_sum: f64 = pin.modes[0].samples.iter().map(|s| s.w).sum();
+        assert!(w_sum > (1.0 / 6.0) + 0.01, "expected curved volume > 1/6, got {w_sum}");
     }
 }

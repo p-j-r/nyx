@@ -14,6 +14,9 @@ pub struct Field {
     pub components: Vec<String>,
     /// `n_dofs` values for a scalar, `n_dofs * components.len()` for a vector, interleaved by dof
     pub values: Vec<f64>,
+    /// Sampling polynomial order when different from `SolveResult.order` (e.g. P2 plots on a P1 solve; additive `v2.2`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_order: Option<u8>,
 }
 
 /// A field before it is averaged over the cells at a node, one value per cell node (`nloc` per cell).
@@ -25,6 +28,20 @@ pub struct CellField {
     pub re: Vec<f64>,
     /// empty for a real field
     pub im: Vec<f64>,
+    /// Sampling polynomial order when different from `SolveResult.order` (e.g. P2 cell fields on a P1 solve; additive `v2.2`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_order: Option<u8>,
+}
+
+/// Structured per-mode scalar metadata (`R11a`, additive `solve_result` `2.2`) pairing scalar keys to zero-based mode indices.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModeScalarMeta {
+    pub name: String,
+    pub base: String,
+    #[serde(default)]
+    pub unit: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode_index: Option<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -148,6 +165,9 @@ pub struct SolveResult {
     /// decomposed numerical error budget (additive `solve_result` `2.1`)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_budget: Option<NumericalErrorBudget>,
+    /// structured per-mode scalar metadata (`R11a`, additive `solve_result` `2.2`)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mode_scalars: Vec<ModeScalarMeta>,
 }
 
 impl SolveResult {
@@ -158,12 +178,61 @@ impl SolveResult {
             Scalar::Text(_) => None,
         })
     }
+
+    /// Polynomial sampling order (`1` or `2`) used by the stored nodal/cell fields, falling back to `self.order`.
+    pub fn field_sample_order(&self) -> usize {
+        for s in &self.solutions {
+            for f in &s.fields {
+                if let Some(o) = f.sample_order {
+                    return (o.clamp(1, 2)) as usize;
+                }
+            }
+            for cf in &s.cell_fields {
+                if let Some(o) = cf.sample_order {
+                    return (o.clamp(1, 2)) as usize;
+                }
+            }
+        }
+        (self.order.max(1) as usize).min(2)
+    }
+}
+
+/// Appends a per-mode scalar alongside structured [`ModeScalarMeta`] (`R11a`) for zero-based `mode_index`.
+pub fn push_mode_scalar(
+    scalars: &mut Vec<(String, Scalar)>,
+    meta: &mut Vec<ModeScalarMeta>,
+    mode_index: usize,
+    base: &str,
+    unit: &str,
+    name: String,
+    value: Scalar,
+) {
+    meta.push(ModeScalarMeta {
+        name: name.clone(),
+        base: base.to_string(),
+        unit: unit.to_string(),
+        mode_index: Some(mode_index),
+    });
+    scalars.push((name, value));
+}
+
+impl CellField {
+    /// Effective sampling order (`1` or `2`) for this cell field, falling back to `fallback` when `sample_order` is `None`.
+    pub fn effective_order(&self, fallback: u8) -> usize {
+        self.sample_order.unwrap_or(fallback).clamp(1, 2) as usize
+    }
 }
 
 impl Field {
     /// A scalar field, one value per dof.
     pub fn scalar(name: impl Into<String>, unit: impl Into<String>, values: Vec<f64>) -> Field {
-        Field { name: name.into(), unit: unit.into(), components: vec![], values }
+        Field { name: name.into(), unit: unit.into(), components: vec![], values, sample_order: None }
+    }
+
+    /// Annotates this field with an explicit sampling polynomial order when it differs from `SolveResult::order`.
+    pub fn with_sample_order(mut self, order: u8) -> Field {
+        self.sample_order = Some(order);
+        self
     }
 
     /// A vector field from one array per component (`comps[j][dof]`), stored interleaved by dof.
@@ -181,6 +250,7 @@ impl Field {
             unit: unit.into(),
             components: names.iter().map(|s| s.to_string()).collect(),
             values,
+            sample_order: None,
         }
     }
 
@@ -215,6 +285,11 @@ impl Solution {
 
 /// The per-cell fields of a kernel (`femcore::fields::CellFields`) as plain serialisable data.
 pub fn cell_fields_of(cf: &femcore::fields::CellFields) -> Vec<CellField> {
+    cell_fields_of_with_order(cf, None)
+}
+
+/// Converts [`femcore::fields::CellFields`] to serializable [`CellField`]s with optional `sample_order` override.
+pub fn cell_fields_of_with_order(cf: &femcore::fields::CellFields, sample_order: Option<u8>) -> Vec<CellField> {
     cf.fields
         .iter()
         .map(|f| CellField {
@@ -223,6 +298,7 @@ pub fn cell_fields_of(cf: &femcore::fields::CellFields) -> Vec<CellField> {
             nloc: cf.nloc,
             re: f.re.clone(),
             im: f.im.clone(),
+            sample_order,
         })
         .collect()
 }
@@ -661,7 +737,7 @@ impl MixedToSimplexProjector {
         } else {
             self.project_cell_nodal_values(mixed, space, im_mixed, mixed_cell_offsets, target_order)
         };
-        CellField { name: name.into(), unit: unit.into(), nloc, re, im }
+        CellField { name: name.into(), unit: unit.into(), nloc, re, im, sample_order: None }
     }
 
     /// Evaluates `eval_fn(parent_mc, &xi_ref)` directly at every local node of every sub-simplex `sc`

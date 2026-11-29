@@ -758,7 +758,7 @@ pub fn eval_cell_basis_3d(
     for &v in mesh.cell(ci) {
         scratch.vkeys.push(ned.key_of(v));
     }
-    let jac = iso.eval_into(xi, &mut scratch.shape_n, &mut scratch.shape_dn);
+    let jac = iso.eval_safe_into(xi, &mut scratch.shape_n, &mut scratch.shape_dn);
     eval_ref_basis_3d(
         iso.cell_type,
         ned.order,
@@ -792,7 +792,7 @@ pub fn eval_cell_basis_2d(
     for &v in mesh.cell(ci) {
         scratch.vkeys.push(ned.key_of(v));
     }
-    let jac = iso.eval_into(xi, &mut scratch.shape_n, &mut scratch.shape_dn);
+    let jac = iso.eval_safe_into(xi, &mut scratch.shape_n, &mut scratch.shape_dn);
     eval_ref_basis_2d(
         iso.cell_type,
         ned.order,

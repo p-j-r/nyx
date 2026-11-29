@@ -76,6 +76,11 @@ fn params_reach_the_script_and_a_default_stands_in_for_a_missing_one() {
     assert_eq!(o.value, json!(14.0));
     // a script that reads params type-checks
     k.check(&mut e, "c.nys", "params['w'] + 1").unwrap();
+    // pre-command runtime faults must not be swallowed
+    let err_zero = k.check(&mut e, "c.nys", "1 / 0").unwrap_err();
+    assert!(err_zero.contains("ZeroDivisionError"), "{err_zero}");
+    let err_val = k.check(&mut e, "c.nys", "int('abc')").unwrap_err();
+    assert!(err_val.contains("ValueError"), "{err_val}");
 }
 
 #[test]

@@ -4,36 +4,46 @@
 //!   definite systems, [`CgKind::Symmetric`] = **COCG** (conjugate gradients with the bilinear
 //!   form `xᵀy`, no conjugation) for complex *symmetric* systems such as PML problems. PETSc's
 //!   `KSPCG` with `-ksp_cg_type symmetric` is the same algorithm.
-//! * [`Minres`]: Hermitian *indefinite* systems with an SPD preconditioner; [`Bicgstab`]: short-recurrence
-//!   solver for general (also complex) systems, right-preconditioned.
-//! * [`Cocr`]: conjugate residuals for complex *symmetric* systems (smoother than COCG); [`Idrs`]: IDR(s).
-//! * [`Qmr`]: quasi-minimal residual (smooth BiCG, two products per iteration, or one for complex
-//!   symmetric systems); [`GcroDr`]: GMRES with Krylov-subspace recycling for sequences of systems.
 //! * [`Gmres`]: restarted GMRES(m) with left or right preconditioning and the flexible variant
 //!   (FGMRES, needed when the preconditioner changes from step to step, e.g. inner iterations or
 //!   AMG with different cycles).
+//! * Under `extra-solvers`: `Minres` (Hermitian indefinite), `Bicgstab` (general non-Hermitian),
+//!   `Cocr` (complex symmetric smoother than COCG), `Idrs` (IDR(s)), `Qmr` (quasi-minimal residual),
+//!   and `GcroDr` (GMRES with Krylov-subspace recycling).
 //!
 //! Defaults, norms and the convergence test follow PETSc 3.19 (`rtol 1e-5`, `atol 1e-50`,
 //! `dtol 1e4`, `max_it 10000`; CG monitors the preconditioned residual norm; GMRES restarts
 //! every 30 iterations with left preconditioning and classical Gram–Schmidt), so iteration
 //! counts can be compared with PETSc one to one (`harness/`).
 
+#[cfg(feature = "extra-solvers")]
 mod bicgstab;
 mod cg;
+#[cfg(feature = "extra-solvers")]
 mod cocr;
+#[cfg(feature = "extra-solvers")]
 mod gcrodr;
 mod gmres;
+#[cfg(feature = "extra-solvers")]
 mod idrs;
+#[cfg(feature = "extra-solvers")]
 mod minres;
+#[cfg(feature = "extra-solvers")]
 mod qmr;
 
+#[cfg(feature = "extra-solvers")]
 pub use bicgstab::{Bicgstab, BicgstabOptions};
 pub use cg::{Cg, CgKind, CgNorm, CgOptions};
+#[cfg(feature = "extra-solvers")]
 pub use cocr::{Cocr, CocrOptions};
+#[cfg(feature = "extra-solvers")]
 pub use gcrodr::{GcroDr, GcroDrOptions, GcroDrStats};
 pub use gmres::{Gmres, GmresOptions, Orthogonalization, PcSide};
+#[cfg(feature = "extra-solvers")]
 pub use idrs::{Idrs, IdrsOptions};
+#[cfg(feature = "extra-solvers")]
 pub use minres::{Minres, MinresOptions};
+#[cfg(feature = "extra-solvers")]
 pub use qmr::{Qmr, QmrOptions};
 
 use crate::linalg::scalar::Scalar;

@@ -78,7 +78,7 @@ impl Physics for Tst {
             seconds: 0.01,
             solutions: vec![Solution {
                 label: "only".into(),
-                fields: vec![Field { name: "T".into(), unit: "K".into(), components: vec![], values: t }],
+                fields: vec![Field::scalar("T", "K", t)],
                 value: Some(1.0),
                 ..Default::default()
             }],

@@ -21,14 +21,24 @@
 //! to complex and the eigenvectors are returned as complex vectors. Exploiting conjugate symmetry
 //! of real problems (half the nodes) is not done.
 
+#[cfg(feature = "extra-solvers")]
 use crate::linalg::basis::Basis;
+#[cfg(feature = "extra-solvers")]
 use crate::linalg::csr::Csr;
+#[cfg(feature = "extra-solvers")]
 use crate::linalg::dense::{Dense, DenseError};
+#[cfg(feature = "extra-solvers")]
 use crate::linalg::direct::{Definiteness, ShiftedFactorization, ShiftedSolver, SolverError, Threads};
+#[cfg(feature = "extra-solvers")]
 use crate::linalg::faer_glue::{FaerScalar, generalized_eig_c64, thin_svd_c64};
+#[cfg(feature = "extra-solvers")]
 use crate::linalg::rng::SplitMix64;
-use crate::linalg::scalar::{C64, Scalar};
+use crate::linalg::scalar::C64;
+#[cfg(feature = "extra-solvers")]
+use crate::linalg::scalar::Scalar;
+#[cfg(feature = "extra-solvers")]
 use crate::linalg::vecops::norm2;
+#[cfg(feature = "extra-solvers")]
 use std::time::Instant;
 
 /// The region `{ z : ((Re z − c_re)/a)² + ((Im z − c_im)/b)² ≤ 1 }`.
@@ -68,6 +78,7 @@ impl Ellipse {
     }
 }
 
+#[cfg(feature = "extra-solvers")]
 #[derive(Debug, Clone)]
 pub struct ContourOptions {
     pub region: Ellipse,
@@ -89,6 +100,7 @@ pub struct ContourOptions {
     pub workers: usize,
 }
 
+#[cfg(feature = "extra-solvers")]
 impl ContourOptions {
     pub fn new(region: Ellipse) -> Self {
         Self {
@@ -104,6 +116,7 @@ impl ContourOptions {
     }
 }
 
+#[cfg(feature = "extra-solvers")]
 #[derive(Debug, Clone, PartialEq)]
 pub enum ContourError {
     Solver(SolverError),
@@ -111,6 +124,7 @@ pub enum ContourError {
     InvalidArgument(&'static str),
 }
 
+#[cfg(feature = "extra-solvers")]
 impl std::fmt::Display for ContourError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -124,19 +138,23 @@ impl std::fmt::Display for ContourError {
     }
 }
 
+#[cfg(feature = "extra-solvers")]
 impl std::error::Error for ContourError {}
 
+#[cfg(feature = "extra-solvers")]
 impl From<SolverError> for ContourError {
     fn from(e: SolverError) -> Self {
         ContourError::Solver(e)
     }
 }
+#[cfg(feature = "extra-solvers")]
 impl From<DenseError> for ContourError {
     fn from(e: DenseError) -> Self {
         ContourError::Dense(e)
     }
 }
 
+#[cfg(feature = "extra-solvers")]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ContourTimings {
     pub factor: f64,
@@ -147,6 +165,7 @@ pub struct ContourTimings {
     pub total: f64,
 }
 
+#[cfg(feature = "extra-solvers")]
 #[derive(Debug)]
 pub struct ContourResult {
     /// Accepted eigenvalues inside the region (unordered across the region; sorted by real part,
@@ -177,9 +196,11 @@ pub struct ContourResult {
 }
 
 /// Solution of one node: the stacked `(zB − A)⁻¹ B V`, factor time, solve time.
+#[cfg(feature = "extra-solvers")]
 type NodeSolve = Result<(Vec<C64>, f64, f64), SolverError>;
 
 /// All eigenvalues of `A x = λ B x` (`B = None`: identity) inside `opts.region`.
+#[cfg(feature = "extra-solvers")]
 pub fn contour_eigs<T: FaerScalar>(
     a: &Csr<T>,
     b: Option<&Csr<T>>,

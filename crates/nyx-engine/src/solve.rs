@@ -338,7 +338,7 @@ pub(crate) fn solve_coupled_models(
     }
     let t_name = t0_field.name.clone();
     let t_unit = t0_field.unit.clone();
-    let heat_order = heat_init.order as usize;
+    let heat_order = heat_init.field_sample_order();
 
     let captured_err: RefCell<Option<Error>> = RefCell::new(None);
     let converged_pair: RefCell<Option<(SolveResult, SolveResult, usize, f64)>> = RefCell::new(None);
@@ -412,7 +412,7 @@ pub(crate) fn solve_coupled_models(
         };
 
         let (q_name, q_order, mut q_imp) = match exported(registry, &source_spec.physics, &src_res, "heat_source") {
-            Some(qf) => (qf.name.clone(), src_res.order as usize, qf.values.clone()),
+            Some(qf) => (qf.name.clone(), src_res.field_sample_order(), qf.values.clone()),
             None => ("Q_opt".to_string(), 1usize, vec![0.0; src_model.solver_mesh().n_points()]),
         };
         if (cfg.source_scale - 1.0).abs() > 0.0 {
@@ -869,7 +869,7 @@ pub(crate) fn build_solve_ctx<'a>(
             discretisation: Some(sm.solver_mesh()),
             domain_names: sm.domain_name_map(),
             boundary_names: sm.boundary_name_map(),
-            order: result.order as usize,
+            order: result.field_sample_order(),
             components: field.components.len().max(1),
             values,
             cell_fields: result.solutions.last().map(|s| s.cell_fields.clone()).unwrap_or_default(),

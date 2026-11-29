@@ -27,7 +27,56 @@ use crate::linalg::par;
 use crate::linalg::rng::random_vector;
 use crate::linalg::scalar::Scalar;
 use crate::linalg::vecops::{self, CHUNK};
-use std::cell::RefCell;
+use std::ops::{Deref, DerefMut};
+use std::sync::Mutex;
+
+/// Thread-safe reusable scratch pool with RAII checkout (no lock held during solver compute).
+pub(crate) struct ScratchPool<S> {
+    pool: Mutex<Vec<S>>,
+    make: Box<dyn Fn() -> S + Send + Sync>,
+}
+
+pub(crate) struct ScratchLease<'a, S> {
+    pool: &'a ScratchPool<S>,
+    val: Option<S>,
+}
+
+impl<S> ScratchPool<S> {
+    pub(crate) fn new(make: impl Fn() -> S + Send + Sync + 'static) -> Self {
+        let initial = make();
+        Self { pool: Mutex::new(vec![initial]), make: Box::new(make) }
+    }
+
+    pub(crate) fn borrow(&self) -> ScratchLease<'_, S> {
+        let existing = self.pool.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        let val = existing.unwrap_or_else(|| (self.make)());
+        ScratchLease { pool: self, val: Some(val) }
+    }
+}
+
+impl<S> Deref for ScratchLease<'_, S> {
+    type Target = S;
+
+    #[inline]
+    fn deref(&self) -> &S {
+        self.val.as_ref().expect("scratch lease must contain a value")
+    }
+}
+
+impl<S> DerefMut for ScratchLease<'_, S> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut S {
+        self.val.as_mut().expect("scratch lease must contain a value")
+    }
+}
+
+impl<S> Drop for ScratchLease<'_, S> {
+    fn drop(&mut self) {
+        if let Some(val) = self.val.take() {
+            self.pool.pool.lock().unwrap_or_else(|e| e.into_inner()).push(val);
+        }
+    }
+}
 
 /// Multigrid level smoother selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -99,7 +148,7 @@ pub struct AmgStats {
 pub struct Amg<T: FaerScalar> {
     levels: Vec<Level<T>>,
     coarse: ShiftedFactorization<T>,
-    scratch: RefCell<Vec<Scratch<T>>>,
+    scratch: ScratchPool<Vec<Scratch<T>>>,
     opts: AmgOptions,
 }
 
@@ -113,14 +162,13 @@ impl<T: FaerScalar> Amg<T> {
         let last = &raw_levels[raw_levels.len() - 1].a;
         let mut coarse = ShiftedFactorization::new(last, None, Definiteness::General)?;
         coarse.set_shift(T::ZERO)?;
-        let scratch = raw_levels
-            .iter()
-            .map(|l| {
-                let n = l.a.nrows();
-                Scratch { rhs: vec![T::ZERO; n], x: vec![T::ZERO; n], res: vec![T::ZERO; n], tmp: vec![T::ZERO; n] }
-            })
-            .collect();
-        Ok(Self { levels: raw_levels, coarse, scratch: RefCell::new(scratch), opts })
+        let dims: Vec<usize> = raw_levels.iter().map(|l| l.a.nrows()).collect();
+        let scratch = ScratchPool::new(move || {
+            dims.iter()
+                .map(|&n| Scratch { rhs: vec![T::ZERO; n], x: vec![T::ZERO; n], res: vec![T::ZERO; n], tmp: vec![T::ZERO; n] })
+                .collect()
+        });
+        Ok(Self { levels: raw_levels, coarse, scratch, opts })
     }
 
     pub fn stats(&self) -> AmgStats {
@@ -195,7 +243,7 @@ impl<T: FaerScalar> Amg<T> {
 impl<T: FaerScalar> Preconditioner<T> for Amg<T> {
     /// One V-cycle from a zero initial guess: `z ≈ A⁻¹ r`.
     fn apply(&self, r: &[T], z: &mut [T]) {
-        let mut sc = self.scratch.borrow_mut();
+        let mut sc = self.scratch.borrow();
         sc[0].rhs.copy_from_slice(r);
         self.cycle(0, &mut sc);
         z.copy_from_slice(&sc[0].x);
@@ -568,8 +616,8 @@ struct ScratchF32 {
 pub struct AmgF32 {
     levels: Vec<LevelF32>,
     coarse: ShiftedFactorization<f64>,
-    coarse_buf: RefCell<Vec<f64>>,
-    scratch: RefCell<Vec<ScratchF32>>,
+    coarse_buf: ScratchPool<Vec<f64>>,
+    scratch: ScratchPool<Vec<ScratchF32>>,
     opts: AmgOptions,
 }
 
@@ -602,19 +650,19 @@ impl AmgF32 {
             })
             .collect();
 
-        let scratch = levels
-            .iter()
-            .map(|l| {
-                let n = l.a.nrows;
-                ScratchF32 { rhs: vec![0.0; n], x: vec![0.0; n], res: vec![0.0; n], tmp: vec![0.0; n] }
-            })
-            .collect();
+        let dims: Vec<usize> = levels.iter().map(|l| l.a.nrows).collect();
+        let scratch = ScratchPool::new(move || {
+            dims.iter()
+                .map(|&n| ScratchF32 { rhs: vec![0.0; n], x: vec![0.0; n], res: vec![0.0; n], tmp: vec![0.0; n] })
+                .collect()
+        });
+        let coarse_buf = ScratchPool::new(move || vec![0.0; n_coarse]);
 
         Ok(Self {
             levels,
             coarse,
-            coarse_buf: RefCell::new(vec![0.0; n_coarse]),
-            scratch: RefCell::new(scratch),
+            coarse_buf,
+            scratch,
             opts,
         })
     }
@@ -650,7 +698,7 @@ impl AmgF32 {
     }
 
     pub(crate) fn solve_coarse_f32(&self, rhs: &[f32], x: &mut [f32]) {
-        let mut buf = self.coarse_buf.borrow_mut();
+        let mut buf = self.coarse_buf.borrow();
         for (dst, &src) in buf.iter_mut().zip(rhs) {
             *dst = src as f64;
         }
@@ -662,7 +710,7 @@ impl AmgF32 {
 
     /// Runs one `f32` V-cycle directly on `f32` slices.
     pub fn apply_f32(&self, r: &[f32], z: &mut [f32]) {
-        let mut sc = self.scratch.borrow_mut();
+        let mut sc = self.scratch.borrow();
         sc[0].rhs.copy_from_slice(r);
         self.cycle_f32(0, &mut sc);
         z.copy_from_slice(&sc[0].x);
@@ -758,7 +806,7 @@ pub(crate) fn f32_safe_scale(r: &[f64]) -> (f64, f64) {
 impl Preconditioner<f64> for AmgF32 {
     fn apply(&self, r: &[f64], z: &mut [f64]) {
         let (to_s, from_s) = f32_safe_scale(r);
-        let mut sc = self.scratch.borrow_mut();
+        let mut sc = self.scratch.borrow();
         for (dst, &src) in sc[0].rhs.iter_mut().zip(r) {
             *dst = (src * to_s) as f32;
         }

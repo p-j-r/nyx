@@ -17,6 +17,7 @@
 //!   optional substrate-trenching (`trench_depth_m >= 0`) corner contributions.
 
 use crate::epr::EPS0;
+use crate::samples::{curved_tri_area_at, curved_tri_nodes, tet_curved_ct};
 use crate::Analysis;
 use femcore::fem::{facet_rule, geometry, quad_rule, shape};
 use femcore::linalg::scalar::{Scalar, C64};
@@ -423,12 +424,19 @@ fn prepare_tls_2d(
 
     let mut u_elec_j = 0.0;
     for (ci, &eps_ci) in cell_eps.iter().enumerate().take(nc) {
+        let p6_opt = curved_tri_nodes(disc, ci);
         let mut cell_e2 = 0.0;
         for (q, sh) in shapes.iter().enumerate() {
             let e = ef.eval_with_shapes(ci, sh);
-            cell_e2 += quad.w[q] * norm_sq3(&e);
+            let area = if let Some(p6) = &p6_opt {
+                let l = &quad.lam[q];
+                curved_tri_area_at(p6, &[l[0], l[1], l[2]])
+            } else {
+                geo.vol[ci]
+            };
+            cell_e2 += quad.w[q] * area * norm_sq3(&e);
         }
-        u_elec_j += c_e * EPS0 * eps_ci * geo.vol[ci] * cell_e2;
+        u_elec_j += c_e * EPS0 * eps_ci * cell_e2;
     }
     if u_elec_j <= 0.0 {
         return Err(Error::invalid("electric field has zero stored energy"));
@@ -931,6 +939,7 @@ pub(crate) fn detect_sheet_perimeter_3d(disc: &Discretisation, meta: &TlsMeta, c
 
     let mut sa_tris: Vec<[u32; 3]> = Vec::new();
     let mut has_vertical_sa_trench = false;
+    let mut vertical_sa_trench_edges: BTreeSet<(u32, u32)> = BTreeSet::new();
 
     // Compute substrate slab bounding box (`eps > 1.5`) so outer finite-die chip sidewalls and backside
     // facets are cleanly distinguished from circuit-plane SA facets and local shallow interior SA trenches (FR-25):
@@ -988,6 +997,9 @@ pub(crate) fn detect_sheet_perimeter_3d(disc: &Discretisation, meta: &TlsMeta, c
                 let dz_facet = z_max_tri - z_min_tri;
                 if !has_sub_cells || (dz_facet < 0.25 * sub_z_span && z_min_tri > sub_lo[2] + 0.5 * sub_z_span) {
                     has_vertical_sa_trench = true;
+                    for (a, b) in [(key[0], key[1]), (key[1], key[2]), (key[0], key[2])] {
+                        vertical_sa_trench_edges.insert((a.min(b), a.max(b)));
+                    }
                 } else {
                     continue;
                 }
@@ -1016,7 +1028,11 @@ pub(crate) fn detect_sheet_perimeter_3d(disc: &Discretisation, meta: &TlsMeta, c
     let mut total_perim_len = 0.0;
     for (&(a, b), &cnt) in &sheet_edge_count {
         let e = (a, b);
-        if cnt == 1 && !ext_edges.contains(&e) && !cavity_cond_edges.contains(&e) {
+        if cnt == 1
+            && !ext_edges.contains(&e)
+            && !cavity_cond_edges.contains(&e)
+            && !vertical_sa_trench_edges.contains(&e)
+        {
             let pa = pt3(disc, a);
             let pb = pt3(disc, b);
             let ab = sub3(pb, pa);
@@ -1142,7 +1158,7 @@ pub(crate) fn subdivided_tet_quad(n_sub: usize) -> Vec<([f64; 4], f64)> {
 }
 
 fn result_is_order_1(ef: &EFieldAccessor<'_>, result: &SolveResult) -> bool {
-    ef.order == 1 || result.order == 1 || result.log.iter().any(|l| l.starts_with("Nedelec order 1,"))
+    ef.order == 1 || result.order == 1
 }
 
 #[derive(Clone, Debug)]
@@ -1341,12 +1357,19 @@ fn integrate_tls_3d(
     let mut u_elec_j = 0.0;
     let mut cell_energy = vec![0.0; nc];
     for ci in 0..nc {
-        let mut e2_sum = 0.0;
+        let ct_opt = tet_curved_ct(disc, ci);
+        let mut e2_vol = 0.0;
         for (q, sh) in shapes3.iter().enumerate() {
             let e = ef.eval_with_shapes(ci, sh);
-            e2_sum += quad3.w[q] * norm_sq3(&e);
+            let vol = if let Some(ct) = &ct_opt {
+                let p = &quad3.lam[q];
+                ct.jacobian(&[p[0], p[1], p[2], p[3]]).1.abs() / 6.0
+            } else {
+                geo.vol[ci]
+            };
+            e2_vol += quad3.w[q] * vol * norm_sq3(&e);
         }
-        let ue = c_e * EPS0 * cell_eps[ci] * geo.vol[ci] * e2_sum;
+        let ue = c_e * EPS0 * cell_eps[ci] * e2_vol;
         cell_energy[ci] = ue;
         u_elec_j += ue;
     }
@@ -1506,16 +1529,24 @@ fn integrate_tls_3d(
                 if d_max <= r0_val {
                     u_tube_val += cell_energy[ci];
                 } else {
-                    let scale = c_e * EPS0 * cell_eps[ci] * geo.vol[ci];
+                    let ct_opt = tet_curved_ct(disc, ci);
+                    let base_scale = c_e * EPS0 * cell_eps[ci];
                     for (q, &(l4, w_ref)) in sub_tet.iter().enumerate() {
-                        let x = [
-                            l4[0] * pts[0][0] + l4[1] * pts[1][0] + l4[2] * pts[2][0] + l4[3] * pts[3][0],
-                            l4[0] * pts[0][1] + l4[1] * pts[1][1] + l4[2] * pts[2][1] + l4[3] * pts[3][1],
-                            l4[0] * pts[0][2] + l4[1] * pts[1][2] + l4[2] * pts[2][2] + l4[3] * pts[3][2],
-                        ];
+                        let (x, vol) = if let Some(ct) = &ct_opt {
+                            (ct.position(&l4), ct.jacobian(&l4).1.abs() / 6.0)
+                        } else {
+                            (
+                                [
+                                    l4[0] * pts[0][0] + l4[1] * pts[1][0] + l4[2] * pts[2][0] + l4[3] * pts[3][0],
+                                    l4[0] * pts[0][1] + l4[1] * pts[1][1] + l4[2] * pts[2][1] + l4[3] * pts[3][1],
+                                    l4[0] * pts[0][2] + l4[1] * pts[1][2] + l4[2] * pts[2][2] + l4[3] * pts[3][2],
+                                ],
+                                geo.vol[ci],
+                            )
+                        };
                         if perim.bvh.min_dist_sq(x) <= r0_sq {
                             let e = ef.eval_with_shapes(ci, &sub_tet_shapes[q]);
-                            u_tube_val += scale * w_ref * norm_sq3(&e);
+                            u_tube_val += base_scale * vol * w_ref * norm_sq3(&e);
                         }
                     }
                 }
@@ -1562,6 +1593,49 @@ fn integrate_tls_3d(
     Ok((nominal, plateau_pair))
 }
 
+fn build_r0_plateau_check(
+    nominal: &PreparedTls3d,
+    plateau_pair: Option<(PreparedTls3d, PreparedTls3d)>,
+    p: &TlsParams,
+) -> Option<R0PlateauCheck> {
+    if !p.check_r0_plateau {
+        return None;
+    }
+    let d_film = nominal.d_film_default;
+    let r0 = nominal.r0;
+    let (p_ma_int, p_ms_int, p_sa_int, p_ma_e, p_ms_e, p_sa_e, lt_nom) = nominal.eval_core(p, d_film);
+    let p_total = p_ma_int + p_ms_int + p_sa_int + p_ma_e + p_ms_e + p_sa_e;
+    let q_tls = if lt_nom > 0.0 { 1.0 / lt_nom } else { f64::INFINITY };
+    if let Some((prep_lo, prep_hi)) = plateau_pair {
+        let (ma_i_lo, ms_i_lo, sa_i_lo, ma_e_lo, ms_e_lo, sa_e_lo, lt_lo) = prep_lo.eval_core(p, d_film);
+        let p_lo = ma_i_lo + ms_i_lo + sa_i_lo + ma_e_lo + ms_e_lo + sa_e_lo;
+        let q_lo = if lt_lo > 0.0 { 1.0 / lt_lo } else { f64::INFINITY };
+        let (ma_i_hi, ms_i_hi, sa_i_hi, ma_e_hi, ms_e_hi, sa_e_hi, lt_hi) = prep_hi.eval_core(p, d_film);
+        let p_hi = ma_i_hi + ms_i_hi + sa_i_hi + ma_e_hi + ms_e_hi + sa_e_hi;
+        let q_hi = if lt_hi > 0.0 { 1.0 / lt_hi } else { f64::INFINITY };
+        let p_min = p_lo.min(p_total).min(p_hi);
+        let p_max = p_lo.max(p_total).max(p_hi);
+        let max_rel_spread = (p_max - p_min) / p_total.max(1e-30);
+        Some(R0PlateauCheck {
+            applicable: true,
+            r0_values_m: vec![prep_lo.r0, r0, prep_hi.r0],
+            p_total_values: vec![p_lo, p_total, p_hi],
+            q_tls_values: vec![q_lo, q_tls, q_hi],
+            max_rel_spread,
+            is_plateau_stable: max_rel_spread <= 0.05,
+        })
+    } else {
+        Some(R0PlateauCheck {
+            applicable: false,
+            r0_values_m: vec![r0],
+            p_total_values: vec![p_total],
+            q_tls_values: vec![q_tls],
+            max_rel_spread: 0.0,
+            is_plateau_stable: true,
+        })
+    }
+}
+
 fn run_tls_3d(
     disc: &Discretisation,
     ef: &EFieldAccessor<'_>,
@@ -1571,48 +1645,7 @@ fn run_tls_3d(
     is_p1_field: bool,
 ) -> Result<TlsReport, Error> {
     let (nominal, plateau_pair) = integrate_tls_3d(disc, ef, meta, p, c_e, is_p1_field, p.check_r0_plateau)?;
-    let d_film = nominal.d_film_default;
-    let r0 = nominal.r0;
-    let (p_ma_int, p_ms_int, p_sa_int, p_ma_e, p_ms_e, p_sa_e, _) = nominal.eval_core(p, d_film);
-    let p_total = p_ma_int + p_ms_int + p_sa_int + p_ma_e + p_ms_e + p_sa_e;
-
-    let r0_plateau_check = if p.check_r0_plateau {
-        if let Some((prep_lo, prep_hi)) = plateau_pair {
-            let (ma_i_lo, ms_i_lo, sa_i_lo, ma_e_lo, ms_e_lo, sa_e_lo, lt_lo) = prep_lo.eval_core(p, d_film);
-            let p_lo = ma_i_lo + ms_i_lo + sa_i_lo + ma_e_lo + ms_e_lo + sa_e_lo;
-            let q_lo = if lt_lo > 0.0 { 1.0 / lt_lo } else { f64::INFINITY };
-            let (ma_i_hi, ms_i_hi, sa_i_hi, ma_e_hi, ms_e_hi, sa_e_hi, lt_hi) = prep_hi.eval_core(p, d_film);
-            let p_hi = ma_i_hi + ms_i_hi + sa_i_hi + ma_e_hi + ms_e_hi + sa_e_hi;
-            let q_hi = if lt_hi > 0.0 { 1.0 / lt_hi } else { f64::INFINITY };
-            let (_, _, _, _, _, _, lt_nom) = nominal.eval_core(p, d_film);
-            let q_tls = if lt_nom > 0.0 { 1.0 / lt_nom } else { f64::INFINITY };
-            let p_min = p_lo.min(p_total).min(p_hi);
-            let p_max = p_lo.max(p_total).max(p_hi);
-            let max_rel_spread = (p_max - p_min) / p_total.max(1e-30);
-            Some(R0PlateauCheck {
-                applicable: true,
-                r0_values_m: vec![prep_lo.r0, r0, prep_hi.r0],
-                p_total_values: vec![p_lo, p_total, p_hi],
-                q_tls_values: vec![q_lo, q_tls, q_hi],
-                max_rel_spread,
-                is_plateau_stable: max_rel_spread <= 0.05,
-            })
-        } else {
-            let (_, _, _, _, _, _, lt_nom) = nominal.eval_core(p, d_film);
-            let q_tls = if lt_nom > 0.0 { 1.0 / lt_nom } else { f64::INFINITY };
-            Some(R0PlateauCheck {
-                applicable: false,
-                r0_values_m: vec![r0],
-                p_total_values: vec![p_total],
-                q_tls_values: vec![q_tls],
-                max_rel_spread: 0.0,
-                is_plateau_stable: true,
-            })
-        }
-    } else {
-        None
-    };
-
+    let r0_plateau_check = build_r0_plateau_check(&nominal, plateau_pair, p);
     Ok(nominal.eval(p, None, r0_plateau_check))
 }
 
@@ -1664,11 +1697,19 @@ fn synthesize_linear_combination_solution(
 
     let ez_name = first_ef.ez.name.clone();
     let unit = first_ef.ex.unit.clone();
-    let mut cell_fields = vec![CellField { name: "Ex".into(), unit: unit.clone(), nloc, re: ex_re, im: Vec::new() }];
+    let mut cell_fields =
+        vec![CellField { name: "Ex".into(), unit: unit.clone(), nloc, re: ex_re, im: Vec::new(), sample_order: None }];
     if let Some(ey) = ey_re {
-        cell_fields.push(CellField { name: "Ey".into(), unit: unit.clone(), nloc, re: ey, im: Vec::new() });
+        cell_fields.push(CellField {
+            name: "Ey".into(),
+            unit: unit.clone(),
+            nloc,
+            re: ey,
+            im: Vec::new(),
+            sample_order: None,
+        });
     }
-    cell_fields.push(CellField { name: ez_name, unit, nloc, re: ez_re, im: Vec::new() });
+    cell_fields.push(CellField { name: ez_name, unit, nloc, re: ez_re, im: Vec::new(), sample_order: None });
 
     Ok(Solution { cell_fields, ..Default::default() })
 }
@@ -1682,6 +1723,7 @@ pub(crate) struct PreparedQuasiMode {
     pub(crate) terminal_voltages_v: Vec<f64>,
     pub(crate) prepared: PreparedTls,
     pub(crate) params: TlsParams,
+    pub(crate) r0_plateau_check: Option<R0PlateauCheck>,
 }
 
 pub(crate) fn prepare_quasi_electrostatic_tls(
@@ -1690,6 +1732,17 @@ pub(crate) fn prepare_quasi_electrostatic_tls(
     modal_voltages: &[Vec<f64>],
     modal_freqs_hz: &[f64],
     params: &Value,
+) -> Result<Vec<PreparedQuasiMode>, Error> {
+    prepare_quasi_electrostatic_tls_inner(electro_mesh, electro_result, modal_voltages, modal_freqs_hz, params, false)
+}
+
+fn prepare_quasi_electrostatic_tls_inner(
+    electro_mesh: &Mesh,
+    electro_result: &SolveResult,
+    modal_voltages: &[Vec<f64>],
+    modal_freqs_hz: &[f64],
+    params: &Value,
+    compute_plateau: bool,
 ) -> Result<Vec<PreparedQuasiMode>, Error> {
     if modal_voltages.is_empty() {
         return Err(Error::invalid("modal_voltages must contain at least one mode voltage vector"));
@@ -1727,9 +1780,22 @@ pub(crate) fn prepare_quasi_electrostatic_tls(
         let mut p_mode = p.clone();
         p_mode.solution = m_idx;
         let is_p1_field = result_is_order_1(&ef, electro_result);
-        let prepared = match disc.dim {
-            2 => PreparedTls::Dim2(prepare_tls_2d(&disc, &ef, &meta, 0.5)?),
-            3 => PreparedTls::Dim3(integrate_tls_3d(&disc, &ef, &meta, &p_mode, 0.5, is_p1_field, false)?.0),
+        let (prepared, r0_plateau_check) = match disc.dim {
+            2 => (PreparedTls::Dim2(prepare_tls_2d(&disc, &ef, &meta, 0.5)?), None),
+            3 => {
+                let (nominal, plateau_pair) = integrate_tls_3d(
+                    &disc,
+                    &ef,
+                    &meta,
+                    &p_mode,
+                    0.5,
+                    is_p1_field,
+                    compute_plateau && p_mode.check_r0_plateau,
+                )?;
+                let plateau =
+                    if compute_plateau { build_r0_plateau_check(&nominal, plateau_pair, &p_mode) } else { None };
+                (PreparedTls::Dim3(nominal), plateau)
+            }
             d => {
                 return Err(Error::invalid(format!(
                     "tls_participation_quasi_electrostatic supports 2D and 3D meshes, not {d}D"
@@ -1742,6 +1808,7 @@ pub(crate) fn prepare_quasi_electrostatic_tls(
             terminal_voltages_v: v_m.clone(),
             prepared,
             params: p_mode,
+            r0_plateau_check,
         });
     }
     Ok(out)
@@ -1784,25 +1851,19 @@ pub fn tls_participation_quasi_electrostatic(
     modal_freqs_hz: &[f64],
     params: &Value,
 ) -> Result<Vec<QuasiElectrostaticTlsMode>, Error> {
-    let prepared =
-        prepare_quasi_electrostatic_tls(electro_mesh, electro_result, modal_voltages, modal_freqs_hz, params)?;
+    let prepared = prepare_quasi_electrostatic_tls_inner(
+        electro_mesh,
+        electro_result,
+        modal_voltages,
+        modal_freqs_hz,
+        params,
+        true,
+    )?;
     let mut out = Vec::with_capacity(prepared.len());
     for item in prepared {
         let mut rep = match &item.prepared {
             PreparedTls::Dim2(d2) => d2.eval(&item.params),
-            PreparedTls::Dim3(_) => {
-                let disc = discretise(electro_mesh)?;
-                let synth_sol = synthesize_linear_combination_solution(
-                    &electro_result.solutions,
-                    &item.terminal_voltages_v,
-                    disc.dim,
-                    disc.n_cells(),
-                )?;
-                let ef = EFieldAccessor::new(&synth_sol, disc.dim, disc.n_cells())?;
-                let meta = TlsMeta::of(electro_result).unwrap_or_default();
-                let is_p1_field = result_is_order_1(&ef, electro_result);
-                run_tls_3d(&disc, &ef, &meta, &item.params, 0.5, is_p1_field)?
-            }
+            PreparedTls::Dim3(d3) => d3.eval(&item.params, None, item.r0_plateau_check),
         };
         let t1_tls_s = if item.freq_hz > 0.0 && rep.loss_tan_total > 0.0 && rep.q_tls.is_finite() {
             rep.q_tls / (2.0 * PI * item.freq_hz)
@@ -2013,6 +2074,7 @@ mod tests {
                         nloc,
                         re: vec![ex_val; nc * nloc],
                         im: Vec::new(),
+                        sample_order: None,
                     },
                     CellField {
                         name: "Ey".into(),
@@ -2020,6 +2082,7 @@ mod tests {
                         nloc,
                         re: vec![ey_val; nc * nloc],
                         im: Vec::new(),
+                        sample_order: None,
                     },
                     CellField {
                         name: "Ez".into(),
@@ -2027,6 +2090,7 @@ mod tests {
                         nloc,
                         re: vec![ez_val; nc * nloc],
                         im: Vec::new(),
+                        sample_order: None,
                     },
                 ],
                 ..Default::default()
@@ -2127,8 +2191,22 @@ mod tests {
         };
         let sol2 = Solution {
             cell_fields: vec![
-                CellField { name: "Ex".into(), unit: "V/m".into(), nloc: 3, re: vec![1.0e4; nc2 * 3], im: Vec::new() },
-                CellField { name: "Ez".into(), unit: "V/m".into(), nloc: 3, re: vec![2.0e4; nc2 * 3], im: Vec::new() },
+                CellField {
+                    name: "Ex".into(),
+                    unit: "V/m".into(),
+                    nloc: 3,
+                    re: vec![1.0e4; nc2 * 3],
+                    im: Vec::new(),
+                    sample_order: None,
+                },
+                CellField {
+                    name: "Ez".into(),
+                    unit: "V/m".into(),
+                    nloc: 3,
+                    re: vec![2.0e4; nc2 * 3],
+                    im: Vec::new(),
+                    sample_order: None,
+                },
             ],
             ..Default::default()
         };
@@ -2150,5 +2228,40 @@ mod tests {
         assert_eq!(j2["i_edge"], json!(0.0));
         assert!(j2["h_edge_mean_m"].as_f64().unwrap() > 0.0);
         assert!(j2["convergence_check"]["h_edge_mean_m"].as_f64().unwrap() > 0.0);
+    }
+
+    #[test]
+    fn fr25_per_edge_filtering_retains_unresolved_thin_edges_alongside_cavity() {
+        // Hybrid chip: one 3D cavity conductor tri (`lab = 20`) whose shared edge is resolved,
+        // paired with a zero-thickness sheet tri (`lab = 10`) on an interior interface whose other
+        // perimeter edges remain unresolved. Per-edge filtering must suppress only the resolved edge
+        // while keeping the unresolved sheet perimeter active (`!has_resolved_3d_step`).
+        let pts = vec![
+            -2.0, -2.0, -2.0, 2.0, -2.0, -2.0, 0.0, 2.0, -2.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0,
+            0.0,
+        ];
+        // Two tets on z=0 plane sharing [4,5,6] (one above, one below) so [4,5,6] is an interior tri.
+        let sm = femcore::mesh::SimplexMesh::new(
+            3,
+            pts,
+            vec![4, 5, 6, 3, 4, 5, 6, 0, 0, 1, 2, 4, 1, 2, 3, 5],
+            vec![2, 1, 1, 2],
+            vec![4, 5, 6, 3, 4, 5],
+            vec![10, 20],
+        );
+        let mesh = Mesh::from_solver_mesh(&sm).unwrap();
+        let disc = mesh.discretise().unwrap();
+        let meta = TlsMeta {
+            domain_eps_r: [(1, 11.45), (2, 1.0)].into_iter().collect(),
+            sheet_labels: vec![10],
+            conductor_labels: vec![10, 20],
+            ..Default::default()
+        };
+        let cell_eps = vec![1.0, 11.45, 11.45, 1.0];
+        let perim = detect_sheet_perimeter_3d(&disc, &meta, &cell_eps);
+        // Edge (4, 5) is shared with cavity_cond tri [3, 4, 5] (`lab = 20`) -> excluded per-edge;
+        // Edges (5, 6) and (4, 6) stay in `perim.bvh`!
+        assert!(!perim.has_resolved_3d_step);
+        assert_eq!(perim.bvh.len(), 2, "expected only the 2 unresolved edges to remain in perimeter BVH");
     }
 }

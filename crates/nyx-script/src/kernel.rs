@@ -500,7 +500,7 @@ impl Kernel {
     }
 
     fn take_printed(&self) -> Vec<String> {
-        let mut o = self.out.lock().unwrap();
+        let mut o = self.out.lock().unwrap_or_else(|p| p.into_inner());
         let lines = o.lines().map(str::to_string).collect();
         o.clear();
         lines
@@ -519,7 +519,7 @@ impl Kernel {
         self.active_script_name = name.to_string();
         self.calls = 0;
         self.allow_destructive = allow_destructive;
-        self.out.lock().unwrap().clear();
+        self.out.lock().unwrap_or_else(|p| p.into_inner()).clear();
         self.root_before = Some(engine.path_root().map(std::path::Path::to_path_buf));
         engine.set_path_root(Some(&self.opts.root))?;
         // the runs the script makes keep its text and hash (S4)
@@ -564,7 +564,7 @@ impl Kernel {
         }
         self.session_suspensions = 0;
         self.restore_engine(engine);
-        self.out.lock().unwrap().clear();
+        self.out.lock().unwrap_or_else(|p| p.into_inner()).clear();
         Ok(())
     }
 
@@ -581,7 +581,7 @@ impl Kernel {
         self.session_suspensions = 0;
         self.calls = 0;
         self.futs.clear();
-        self.out.lock().unwrap().clear();
+        self.out.lock().unwrap_or_else(|p| p.into_inner()).clear();
         Ok(())
     }
 
@@ -598,12 +598,11 @@ impl Kernel {
         // never answers
         let r = rt.block_on(s.feed(src, params_input(&json!({})), vec![], false, &mut on_print));
         let _ = rt.block_on(s.finish());
-        self.out.lock().unwrap().clear();
+        self.out.lock().unwrap_or_else(|p| p.into_inner()).clear();
         match r {
             Ok(_) => Ok(()),
-            // the part of the script before its first command ran, with no `params` (it may read one): what that raises is not a fault of
-            // the script, only what the static check and the parser find is
-            Err(PoolError::Runtime(exc)) if exc.exc_type() != ExcType::SyntaxError => Ok(()),
+            // pre-command evaluation runs with empty `params = {}`; allow missing `params[...]` lookup (`KeyError`) while still failing real runtime errors
+            Err(PoolError::Runtime(exc)) if exc.exc_type() == ExcType::KeyError => Ok(()),
             Err(e) => Err(explain(e, &self.limits, name)),
         }
     }

@@ -115,26 +115,55 @@ pub fn slug(s: &str) -> String {
     if out.is_empty() { "workflow".into() } else { out }
 }
 
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// `b3:` and 32 hex digits of the BLAKE3 hash of a stream, read in fixed 64 KiB chunks.
+pub fn hash_reader<R: std::io::Read>(mut reader: R) -> std::io::Result<(u64, String)> {
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    Ok((total, format!("b3:{}", &hasher.finalize().to_hex()[..32])))
+}
+
 /// `b3:` and 32 hex digits of the BLAKE3 hash of `bytes`.
 pub fn hash_bytes(bytes: &[u8]) -> String {
     format!("b3:{}", &blake3::hash(bytes).to_hex()[..32])
 }
 
 pub fn hash_file(path: &Path) -> std::io::Result<String> {
-    Ok(hash_bytes(&std::fs::read(path)?))
+    let f = std::fs::File::open(path)?;
+    Ok(hash_reader(std::io::BufReader::new(f))?.1)
 }
 
-/// Writes `data` to a temporary file next to `path` and renames it over `path`, so a crash never leaves half a file.
+/// Writes `data` to a unique temporary file next to `path`, syncs it to disk, and renames it over `path`, so a crash never leaves half a file.
 pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    static WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
+    use std::io::Write;
     if let Some(dir) = path.parent() {
         if !dir.as_os_str().is_empty() {
             std::fs::create_dir_all(dir)?;
         }
     }
-    let seq = WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("tmp{}-{seq}", std::process::id()));
-    std::fs::write(&tmp, data)?;
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("tmp");
+    let tmp = path.with_file_name(format!("{name}.tmp.{}.{seq}", std::process::id()));
+    let res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
     for attempt in 0..=50 {
         match std::fs::rename(&tmp, path) {
             Ok(()) => return Ok(()),

@@ -14,51 +14,17 @@ use crate::linalg::linop::LinearOperator;
 use crate::linalg::scalar::{C64, Scalar};
 use crate::linalg::vecops::{axpy, dotc, norm2};
 
-/// Solves `A X = B` for dense complex matrices by LU with partial pivoting.
+/// Solves `A X = B` for dense complex matrices using `faer` partial-pivoted LU.
 fn solve_dense(a: &Dense<C64>, b: &Dense<C64>) -> Option<Dense<C64>> {
     let n = a.rows();
-    let mut m = a.clone();
+    assert_eq!(a.cols(), n);
+    assert_eq!(b.rows(), n);
     let mut x = b.clone();
-    let scale = m.frobenius().max(f64::MIN_POSITIVE);
-    for k in 0..n {
-        let p = (k..n).max_by(|&i, &j| m[(i, k)].norm().total_cmp(&m[(j, k)].norm()))?;
-        if m[(p, k)].norm() <= 1e-300 * scale {
-            return None;
-        }
-        if p != k {
-            for c in 0..n {
-                let t = m[(k, c)];
-                m[(k, c)] = m[(p, c)];
-                m[(p, c)] = t;
-            }
-            for c in 0..x.cols() {
-                let t = x[(k, c)];
-                x[(k, c)] = x[(p, c)];
-                x[(p, c)] = t;
-            }
-        }
-        for i in k + 1..n {
-            let f = m[(i, k)] / m[(k, k)];
-            for c in k..n {
-                let v = m[(k, c)];
-                m[(i, c)] -= f * v;
-            }
-            for c in 0..x.cols() {
-                let v = x[(k, c)];
-                x[(i, c)] -= f * v;
-            }
-        }
+    if crate::linalg::faer_glue::dense_lu_solve(a.as_slice(), n, x.as_mut_slice(), b.cols()) {
+        Some(x)
+    } else {
+        None
     }
-    for c in 0..x.cols() {
-        for i in (0..n).rev() {
-            let mut s = x[(i, c)];
-            for j in i + 1..n {
-                s -= m[(i, j)] * x[(j, c)];
-            }
-            x[(i, c)] = s / m[(i, i)];
-        }
-    }
-    Some(x)
 }
 
 fn norm1(a: &Dense<C64>) -> f64 {

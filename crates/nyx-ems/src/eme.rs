@@ -5275,6 +5275,7 @@ pub fn eme_fields(_mesh: &Mesh, asm: &EmeAssembly, cascade: &EmeCascade) -> Resu
         dim: 3,
         solutions: vec![sol],
         scalars,
+        mode_scalars: Vec::new(),
         log,
         seconds: t0.elapsed().as_secs_f64(),
         dofs: asm.slice_modes_total_dofs(),

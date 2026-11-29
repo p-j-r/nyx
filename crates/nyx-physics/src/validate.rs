@@ -407,12 +407,16 @@ pub fn check_result_finite(result: &crate::result::SolveResult) -> Result<(), Er
         }
     }
     for (name, scalar) in &result.scalars {
-        if let crate::result::Scalar::Num(v) = scalar {
-            if v.is_nan() {
+        match scalar {
+            crate::result::Scalar::Num(v) if v.is_nan() => {
                 return Err(Error::NonFinite(format!(
                     "the solution is not finite: scalar '{name}' is NaN; check materials, boundary conditions and the mesh"
                 )));
             }
+            crate::result::Scalar::Text(text) => {
+                crate::cqed::validate_cqed_scalar(name, text)?;
+            }
+            crate::result::Scalar::Num(_) => {}
         }
     }
     Ok(())
@@ -442,12 +446,14 @@ mod tests {
                     nloc: 1,
                     re: vec![0.1, 0.2, 0.3],
                     im: vec![0.0, -0.1, 0.0],
+                    sample_order: None,
                 }],
             }],
             scalars: vec![("f1".into(), Scalar::Num(1.5e9)), ("note".into(), Scalar::Text("ok".into()))],
             log: vec![],
             diagnostics: None,
             error_budget: None,
+            mode_scalars: Vec::new(),
         }
     }
 
@@ -488,6 +494,18 @@ mod tests {
 
         let mut r = base_result();
         r.scalars.push(("Q1".into(), Scalar::Num(f64::NAN)));
+        assert!(check_result_finite(&r).is_err());
+
+        let mut r = base_result();
+        let bad_cap = crate::cqed::CapacitanceMatrixData {
+            terminals: vec!["a".into()],
+            maxwell_matrix_f: vec![vec![f64::NAN]],
+            mutual_matrix_f: vec![vec![1.0]],
+            ec_matrix_hz: vec![vec![1.0]],
+            ..Default::default()
+        };
+        assert!(bad_cap.try_scalar().is_err());
+        r.scalars.push(bad_cap.scalar());
         assert!(check_result_finite(&r).is_err());
     }
 }

@@ -534,7 +534,7 @@ fn prepare_mode<'a>(
     mode_periodic_phase: f64,
 ) -> Result<EvalMode<'a>, Error> {
     let sol = &result.solutions[k];
-    let order = if result.order == 2 { 2 } else { 1 };
+    let order = result.field_sample_order();
     let nloc = mesh.nloc(order);
     let nc = mesh.n_cells();
 
@@ -887,6 +887,25 @@ fn prepare_mode<'a>(
 }
 
 impl EvalMode<'_> {
+    #[inline]
+    fn eval_cell_curved(
+        &self,
+        cell: usize,
+        geom: &[[f64; 3]; 10],
+        shift: [f64; 3],
+        bloch_rot: C,
+        curved: bool,
+        out: &mut [f64; 10],
+    ) {
+        self.eval_cell(cell, geom, shift, bloch_rot, out);
+        if curved && self.nloc == 4 {
+            const EDGES: [(usize, usize); 6] = [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)];
+            for (k, (a, b)) in EDGES.into_iter().enumerate() {
+                out[4 + k] = 0.5 * (out[a] + out[b]);
+            }
+        }
+    }
+
     #[inline]
     fn eval_cell(&self, cell: usize, geom: &[[f64; 3]; 10], shift: [f64; 3], bloch_rot: C, out: &mut [f64; 10]) {
         let nloc = self.nloc;
@@ -1382,7 +1401,7 @@ fn render_slice_3d(
                         if !draw_face {
                             continue;
                         }
-                        let sub_tris: &[[usize; 3]] = if result.order == 2 {
+                        let sub_tris: &[[usize; 3]] = if result.field_sample_order() == 2 || mesh.has_curved() {
                             &[
                                 [fv[0], mids[0], mids[1]],
                                 [mids[0], fv[1], mids[2]],
@@ -1425,6 +1444,7 @@ fn render_slice_3d(
 
     // Extract sliced 2D field triangles per mode in parallel
     type ModeSlice = (Vec<ColouredTri>, [f64; 4]);
+    let curved = mesh.has_curved();
     let mut mode_slices: Vec<ModeSlice> = Vec::with_capacity(modes.len());
     for (_, em) in modes {
         let bloch_rots: Vec<C> = (0..repeat)
@@ -1433,7 +1453,7 @@ fn render_slice_3d(
                 C::new(ph.cos(), ph.sin())
             })
             .collect();
-        let subtets: &[[usize; 4]] = if em.order == 2 { &P2_SUBTETS } else { &P1_SUBTETS };
+        let subtets: &[[usize; 4]] = if em.order == 2 || curved { &P2_SUBTETS } else { &P1_SUBTETS };
         let tri_chunks = femcore::par::map_chunks(&cell_ids, 256, |chunk| {
             let mut tris: Vec<ColouredTri> = Vec::new();
             let mut bb = [f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY];
@@ -1447,7 +1467,7 @@ fn render_slice_3d(
                 for (m, &brot) in bloch_rots.iter().enumerate() {
                     let sh = scale3(shift, m as f64);
                     // Fast reject on the 4 vertices (or 10 nodes if curved)
-                    let n_check = if mesh.has_curved() { em.nloc } else { 4 };
+                    let n_check = if curved { 10 } else { 4 };
                     let (mut c_dmin, mut c_dmax) = (f64::INFINITY, f64::NEG_INFINITY);
                     for a in 0..n_check {
                         let pa = add3(g0[a], sh);
@@ -1460,12 +1480,13 @@ fn render_slice_3d(
                     if c_dmin > eps * 4.0 || c_dmax < -eps * 4.0 {
                         continue;
                     }
-                    for a in n_check..em.nloc {
+                    let n_fill = if em.order == 2 || curved { 10 } else { em.nloc };
+                    for a in n_check..n_fill {
                         let pa = add3(g0[a], sh);
                         p_sh[a] = pa;
                         d10[a] = sf.dist(pa);
                     }
-                    em.eval_cell(c, g0, sh, brot, &mut vals);
+                    em.eval_cell_curved(c, g0, sh, brot, curved, &mut vals);
                     for st in subtets {
                         let tet = [
                             PV { p: p_sh[st[0]], v: vals[st[0]] },
@@ -1757,7 +1778,9 @@ fn extract_isosurface_tris(
             C::new(ph.cos(), ph.sin())
         })
         .collect();
-    let subtets: &[[usize; 4]] = if em.order == 2 { &P2_SUBTETS } else { &P1_SUBTETS };
+    let curved = mesh.has_curved();
+    let subtets: &[[usize; 4]] = if em.order == 2 || curved { &P2_SUBTETS } else { &P1_SUBTETS };
+    let n_nodes_eval = if em.order == 2 || curved { 10 } else { em.nloc };
     let cell_ids: Vec<usize> = (0..nc).collect();
 
     let raw_chunks = femcore::par::map_chunks(&cell_ids, 256, |chunk| {
@@ -1776,7 +1799,7 @@ fn extract_isosurface_tris(
                 if !planes.is_empty() {
                     let mut outside = false;
                     for pl in planes {
-                        if (0..4).all(|vi| pl.signed_inside(add3(g0[vi], sh)) < 0.0) && !mesh.has_curved() {
+                        if (0..4).all(|vi| pl.signed_inside(add3(g0[vi], sh)) < 0.0) && !curved {
                             outside = true;
                             break;
                         }
@@ -1785,16 +1808,16 @@ fn extract_isosurface_tris(
                         continue;
                     }
                 }
-                em.eval_cell(c, g0, sh, brot, &mut vals);
+                em.eval_cell_curved(c, g0, sh, brot, curved, &mut vals);
                 let (mut vmin_c, mut vmax_c) = (f64::INFINITY, f64::NEG_INFINITY);
-                for &v in &vals[..em.nloc] {
+                for &v in &vals[..n_nodes_eval] {
                     vmin_c = vmin_c.min(v);
                     vmax_c = vmax_c.max(v);
                 }
                 if !levels.iter().any(|&lv| lv >= vmin_c - val_eps && lv <= vmax_c + val_eps) {
                     continue;
                 }
-                for a in 0..em.nloc {
+                for a in 0..n_nodes_eval {
                     p_sh[a] = add3(g0[a], sh);
                 }
                 for (si, &lv) in levels.iter().enumerate() {
@@ -1933,7 +1956,7 @@ fn render_cutaway_3d(
         // 1. Clipped exterior sharp/region feature edges
         for fe in &topo.ext_feature_edges {
             let g0 = &topo.geom10[fe.cell as usize];
-            let parts: &[(usize, usize)] = if result.order == 2 && mesh.has_curved() {
+            let parts: &[(usize, usize)] = if mesh.has_curved() {
                 &[(fe.la as usize, fe.lm as usize), (fe.lm as usize, fe.lb as usize)]
             } else {
                 &[(fe.la as usize, fe.lb as usize)]
@@ -1968,7 +1991,7 @@ fn render_cutaway_3d(
                             if !keep_face {
                                 continue;
                             }
-                            let sub_tris: &[[usize; 3]] = if result.order == 2 {
+                            let sub_tris: &[[usize; 3]] = if result.field_sample_order() == 2 || mesh.has_curved() {
                                 &[
                                     [fv[0], mids[0], mids[1]],
                                     [mids[0], fv[1], mids[2]],
@@ -2046,6 +2069,7 @@ fn render_cutaway_3d(
     let mut cv = Canvas::new(width, height);
     cv.bold(left, 30.0, &format!("{}: {} (3D cutaway)", result.physics, result.study), 18.0, INK, Anchor::Start);
 
+    let curved = mesh.has_curved();
     let cell_ids: Vec<usize> = (0..nc).collect();
     for (idx, (k, em)) in modes.iter().enumerate() {
         let bloch_rots: Vec<C> = (0..repeat)
@@ -2054,7 +2078,7 @@ fn render_cutaway_3d(
                 C::new(ph.cos(), ph.sin())
             })
             .collect();
-        let subtets: &[[usize; 4]] = if em.order == 2 { &P2_SUBTETS } else { &P1_SUBTETS };
+        let subtets: &[[usize; 4]] = if em.order == 2 || curved { &P2_SUBTETS } else { &P1_SUBTETS };
         let collect_mesh_edges = o.show_edges == EdgeMode::Mesh;
 
         let chunks = femcore::par::map_chunks(&cell_ids, 256, |chunk| {
@@ -2072,7 +2096,7 @@ fn render_cutaway_3d(
                 for (m, &brot) in bloch_rots.iter().enumerate() {
                     let sh = scale3(shift, m as f64);
                     // Classify cell against `planes`
-                    let n_chk = if mesh.has_curved() { em.nloc } else { 4 };
+                    let n_chk = if curved { 10 } else { 4 };
                     for a in 0..n_chk {
                         p_sh[a] = add3(g0[a], sh);
                     }
@@ -2098,10 +2122,11 @@ fn render_cutaway_3d(
                     if outside || (!has_ext && !straddles) {
                         continue;
                     }
-                    for a in n_chk..em.nloc {
+                    let n_fill = if em.order == 2 || curved { 10 } else { em.nloc };
+                    for a in n_chk..n_fill {
                         p_sh[a] = add3(g0[a], sh);
                     }
-                    em.eval_cell(c, g0, sh, brot, &mut vals);
+                    em.eval_cell_curved(c, g0, sh, brot, curved, &mut vals);
 
                     let mut emit_tri = |tri: [PV; 3]| {
                         let p2 = [
@@ -2130,7 +2155,7 @@ fn render_cutaway_3d(
                             if topo.face_neighbor[c * 4 + f] != u32::MAX {
                                 continue;
                             }
-                            let sub_tris: &[[usize; 3]] = if em.order == 2 {
+                            let sub_tris: &[[usize; 3]] = if em.order == 2 || curved {
                                 &[
                                     [fv[0], mids[0], mids[1]],
                                     [mids[0], fv[1], mids[2]],
@@ -2289,12 +2314,17 @@ fn render_isosurface_3d(
             let stroke: Rgba = [148, 163, 184, 130];
             for fe in &topo.ext_feature_edges {
                 let g0 = &topo.geom10[fe.cell as usize];
+                let parts: &[(usize, usize)] = if mesh.has_curved() {
+                    &[(fe.la as usize, fe.lm as usize), (fe.lm as usize, fe.lb as usize)]
+                } else {
+                    &[(fe.la as usize, fe.lb as usize)]
+                };
                 for m in 0..repeat {
                     let sh = scale3(shift, m as f64);
-                    if let Some((pa, pb)) =
-                        clip_seg3d(add3(g0[fe.la as usize], sh), add3(g0[fe.lb as usize], sh), &planes)
-                    {
-                        segs.push((proj.map_px(pa, iw_f, ih_f), proj.map_px(pb, iw_f, ih_f), stroke, 1.1));
+                    for &(ia, ib) in parts {
+                        if let Some((pa, pb)) = clip_seg3d(add3(g0[ia], sh), add3(g0[ib], sh), &planes) {
+                            segs.push((proj.map_px(pa, iw_f, ih_f), proj.map_px(pb, iw_f, ih_f), stroke, 1.1));
+                        }
                     }
                 }
             }
@@ -2506,8 +2536,8 @@ fn render_mesh_3d(
                         if topo.face_neighbor[c * 4 + f] != u32::MAX {
                             continue;
                         }
-                        // Use 4 sub-tris only when curved, else the 1 parent tet face so mesh edges show true tet edges!
-                        let sub_tris: &[[usize; 3]] = if curved && result.order == 2 {
+                        // Use 4 sub-tris when curved, else the 1 parent tet face so mesh edges show true tet edges.
+                        let sub_tris: &[[usize; 3]] = if curved {
                             &[
                                 [fv[0], mids[0], mids[1]],
                                 [mids[0], fv[1], mids[2]],
@@ -2537,29 +2567,32 @@ fn render_mesh_3d(
                 }
 
                 if straddles {
+                    let subtets: &[[usize; 4]] = if curved { &P2_SUBTETS } else { &P1_SUBTETS };
                     for (pi, pl) in planes.iter().enumerate() {
-                        let tet = [
-                            PV { p: p_sh[0], v: 0.0 },
-                            PV { p: p_sh[1], v: 0.0 },
-                            PV { p: p_sh[2], v: 0.0 },
-                            PV { p: p_sh[3], v: 0.0 },
-                        ];
-                        let dt = [
-                            pl.signed_inside(tet[0].p),
-                            pl.signed_inside(tet[1].p),
-                            pl.signed_inside(tet[2].p),
-                            pl.signed_inside(tet[3].p),
-                        ];
-                        cut_buf.clear();
-                        slice_subtet(tet, dt, cut_eps, pl.out_normal, &mut cut_buf);
-                        for ct_tri in &cut_buf {
-                            if planes.len() == 1 {
-                                emit_face(*ct_tri);
-                            } else {
-                                clip_buf.clear();
-                                clip_poly_against_planes(*ct_tri, &planes, Some(pi), &mut clip_buf);
-                                for clipped in &clip_buf {
-                                    emit_face(*clipped);
+                        for st in subtets {
+                            let tet = [
+                                PV { p: p_sh[st[0]], v: 0.0 },
+                                PV { p: p_sh[st[1]], v: 0.0 },
+                                PV { p: p_sh[st[2]], v: 0.0 },
+                                PV { p: p_sh[st[3]], v: 0.0 },
+                            ];
+                            let dt = [
+                                pl.signed_inside(tet[0].p),
+                                pl.signed_inside(tet[1].p),
+                                pl.signed_inside(tet[2].p),
+                                pl.signed_inside(tet[3].p),
+                            ];
+                            cut_buf.clear();
+                            slice_subtet(tet, dt, cut_eps, pl.out_normal, &mut cut_buf);
+                            for ct_tri in &cut_buf {
+                                if planes.len() == 1 {
+                                    emit_face(*ct_tri);
+                                } else {
+                                    clip_buf.clear();
+                                    clip_poly_against_planes(*ct_tri, &planes, Some(pi), &mut clip_buf);
+                                    for clipped in &clip_buf {
+                                        emit_face(*clipped);
+                                    }
                                 }
                             }
                         }

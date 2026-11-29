@@ -169,7 +169,7 @@ fn sapphire_cantilever() -> B {
     let mut b = B::new("Sapphire cantilever, anisotropic crystal (solid mechanics, 3D eigenfrequencies)", 2, 0.05e-3);
     b.plate(0.2e-3, 0.1e-3);
     b.mesh(json!({ "sweep": [{ "thickness": 1.0e-3, "n": 20 }] }));
-    b.physics("sms", "eigenfrequency", json!({ "n_modes": 6, "f_search": 0.0 }), 2);
+    b.physics("sms", "eigenfrequency", json!({ "n_modes": 6, "f_search": 2.0e5 }), 2);
     b.material("sms", "plate", json!({ "material": "sapphire", "euler_deg": [0.0, 90.0, 0.0] }));
     b.bc("sms", "ymin", "fixed", FIXED());
     b
@@ -499,6 +499,9 @@ fn cavity_3d_spherical_pml() -> B {
 #[test]
 #[ignore = "writes examples/ at the repository root"]
 fn write_the_examples() {
+    if std::env::var("NYX_WRITE_EXAMPLES").as_deref() != Ok("1") {
+        return;
+    }
     capacitor().save("01_capacitor");
     cantilever().save("02_cantilever");
     heated_plate().save("03_heated_plate");

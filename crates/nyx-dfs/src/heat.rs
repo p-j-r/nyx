@@ -24,7 +24,7 @@ use femcore::fem_mixed::{
 use femcore::fields::{gradients_at_nodes, node_average, CellFields};
 use femcore::linalg::csr::RCsr as Csr;
 use femcore::linalg::direct::Definiteness;
-use femcore::linalg::driver::{backward_residual_many, dense_gen_eigh as gen_eigh, DirectSolver};
+use femcore::linalg::driver::{backward_residual, backward_residual_many, dense_gen_eigh as gen_eigh, DirectSolver};
 use femcore::linalg::snes::{newton, LineSearch, NewtonOptions};
 use femcore::material::M3;
 use femcore::mesh::mixed::MixedDiscretisation;
@@ -1377,8 +1377,20 @@ fn assemble_heat_forcing_and_dirichlet_at<const D: usize, S: SourceField<D>>(
     let extra = q.iter().any(|&x| x != 0.0).then_some(q.as_slice());
     let mut f = assemble_source_field::<D, S>(mesh, order, source, t, extra)?;
     for bc in &spec.bcs {
-        if matches!(bc.kind, BcKind::Flux(_) | BcKind::Convection { .. }) {
-            let l = assemble_boundary_load_field::<D, S>(mesh, &bc.labels, order, source, t)?;
+        let l_opt = match &bc.kind {
+            BcKind::Flux(q0) => Some(if source.is_uniform() {
+                assemble_boundary_load(mesh, &bc.labels, *q0, order)
+            } else {
+                assemble_boundary_load_field::<D, S>(mesh, &bc.labels, order, source, t)?
+            }),
+            BcKind::Convection { h, text } => Some(if source.is_uniform() {
+                assemble_boundary_load(mesh, &bc.labels, *h * *text, order)
+            } else {
+                assemble_boundary_load_field::<D, S>(mesh, &bc.labels, order, source, t)?
+            }),
+            _ => None,
+        };
+        if let Some(l) = l_opt {
             f.iter_mut().zip(&l).for_each(|(a, b)| *a += b);
         }
     }
@@ -1505,7 +1517,7 @@ pub(crate) fn solve_heat_states_with_source_checked<const D: usize, S: SourceFie
                     }
                 }
                 let (lam, vecs) = gen_eigh(&kff.to_dense(), &mff.to_dense(), free.len())?;
-                for (k_i, (vk, &lk)) in vecs.iter().zip(&lam).enumerate().take(16) {
+                for (k_i, (vk, &lk)) in vecs.iter().zip(&lam).enumerate() {
                     let kv = kff.matvec(vk);
                     let mv = mff.matvec(vk);
                     let kv_n = kv.iter().map(|x| x * x).sum::<f64>().sqrt();
@@ -1639,11 +1651,29 @@ pub(crate) fn solve_heat_states_with_source_checked<const D: usize, S: SourceFie
                             true,
                         ) {
                             Ok((u, _, _)) => free.iter().map(|&i| u[i]).collect(),
-                            Err(_) if spec.solver == LinearSolver::Auto => DirectSolver::new(&kff, true)?.solve(&rhs0),
+                            Err(_) if spec.solver == LinearSolver::Auto => {
+                                let s0 = DirectSolver::new(&kff, true)?;
+                                let (u, chk) = s0.solve_checked(&kff, &rhs0);
+                                if !chk.algebraic_residual.is_finite() || chk.algebraic_residual > 1e-3 {
+                                    return Err(format!(
+                                        "steady heat direct fallback backward residual too large: {:.3e}",
+                                        chk.algebraic_residual
+                                    ));
+                                }
+                                u
+                            }
                             Err(e) => return Err(e),
                         }
                     } else {
-                        DirectSolver::new(&kff, true)?.solve(&rhs0)
+                        let s0 = DirectSolver::new(&kff, true)?;
+                        let (u, chk) = s0.solve_checked(&kff, &rhs0);
+                        if !chk.algebraic_residual.is_finite() || chk.algebraic_residual > 1e-3 {
+                            return Err(format!(
+                                "steady heat direct solve backward residual too large: {:.3e}",
+                                chk.algebraic_residual
+                            ));
+                        }
+                        u
                     };
                     let coords = mesh.dof_coordinates(order);
                     let mut y0 =
@@ -1818,6 +1848,7 @@ pub(crate) fn solve_heat_states_with_source_checked<const D: usize, S: SourceFie
                         let dt_h = dt * 0.5;
                         let a1_h_full = amg_sys.as_ref().map(|_| m.scaled(1.0 / dt_h).add_scaled(&sys.k, 1.0));
                         let a2_h_full = amg_sys.as_ref().map(|_| m.scaled(1.5 / dt_h).add_scaled(&sys.k, 1.0));
+                        let a2h_ff_opt = a2_h_full.as_ref().map(|af| af.submatrix(&free, &free));
                         let (s1_h, s2_h) = if amg_sys.is_some() {
                             (None, None)
                         } else {
@@ -1825,6 +1856,7 @@ pub(crate) fn solve_heat_states_with_source_checked<const D: usize, S: SourceFie
                             let a2h = mff.scaled(1.5 / dt_h).add_scaled(&kff, 1.0);
                             (Some(DirectSolver::new(&a1h, true)?), Some(DirectSolver::new(&a2h, true)?))
                         };
+                        let mut s2_h_fb: Option<DirectSolver<f64>> = None;
                         let mut ud_p_h = if dirichlet_labels.is_empty() {
                             vec![]
                         } else {
@@ -1847,7 +1879,16 @@ pub(crate) fn solve_heat_states_with_source_checked<const D: usize, S: SourceFie
                             .map(|(a, &i)| mt0[a] / dt_h + f1h[i] - kx1h[a] - mxd1h[a])
                             .collect();
                         let mut tc_h = if let Some(a) = &amg_sys {
-                            amg_solve_free_checked(a, a1_h_full.as_ref(), n, &free, &rhs1h, amg_tol, 800)?.0
+                            let (sol, _its, rel) =
+                                amg_solve_free_checked(a, a1_h_full.as_ref(), n, &free, &rhs1h, amg_tol, 800)?;
+                            let a1h_ff = a1_h_full.as_ref().unwrap().submatrix(&free, &free);
+                            let bw_rel = backward_residual(&a1h_ff, &rhs1h, &sol);
+                            let max_rel = rel.max(bw_rel);
+                            if max_rel.is_finite() && max_rel <= 1e-7 {
+                                sol
+                            } else {
+                                DirectSolver::new(&a1h_ff, true)?.solve(&rhs1h)
+                            }
                         } else {
                             s1_h.as_ref().unwrap().solve(&rhs1h)
                         };
@@ -1873,7 +1914,19 @@ pub(crate) fn solve_heat_states_with_source_checked<const D: usize, S: SourceFie
                                 .map(|(a, &i)| (2.0 * mtc[a] - 0.5 * mtp[a]) / dt_h + fs[i] - kxs[a] - mxs[a])
                                 .collect();
                             let t_new = if let Some(a) = &amg_sys {
-                                amg_solve_free_checked(a, a2_h_full.as_ref(), n, &free, &rhs_s, amg_tol, 800)?.0
+                                let (sol, _its, rel) =
+                                    amg_solve_free_checked(a, a2_h_full.as_ref(), n, &free, &rhs_s, amg_tol, 800)?;
+                                let a2h_ff = a2h_ff_opt.as_ref().unwrap();
+                                let bw_rel = backward_residual(a2h_ff, &rhs_s, &sol);
+                                let max_rel = rel.max(bw_rel);
+                                if max_rel.is_finite() && max_rel <= 1e-7 {
+                                    sol
+                                } else {
+                                    if s2_h_fb.is_none() {
+                                        s2_h_fb = Some(DirectSolver::new(a2h_ff, true)?);
+                                    }
+                                    s2_h_fb.as_ref().unwrap().solve(&rhs_s)
+                                }
                             } else {
                                 s2_h.as_ref().unwrap().solve(&rhs_s)
                             };
@@ -1961,6 +2014,7 @@ pub fn solve_heat_bdf2_with_source<const D: usize, S: SourceField<D>>(
         dim: mesh.dim as u8,
         solutions,
         scalars: vec![("T min (K)".into(), Scalar::Num(lo)), ("T max (K)".into(), Scalar::Num(hi))],
+        mode_scalars: Vec::new(),
         log: st.log,
         seconds: t0.elapsed().as_secs_f64(),
         dofs: sys.k.nrows(),
@@ -2001,6 +2055,7 @@ pub fn solve_heat(mesh: &Discretisation, spec: &Problem) -> Result<SolveResult, 
         dim: mesh.dim as u8,
         solutions,
         scalars: vec![("T min (K)".into(), Scalar::Num(lo)), ("T max (K)".into(), Scalar::Num(hi))],
+        mode_scalars: Vec::new(),
         log: st.log,
         seconds: t0.elapsed().as_secs_f64(),
         dofs: sys.k.nrows(),
@@ -2209,7 +2264,8 @@ pub fn solve_heat_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult, Stri
     let mut diag = DfsDiag::new("direct_chol");
     let (times, temps_mixed) = match &spec.study {
         Study::HeatStationary => {
-            let (t_sol, note, d0) = solve_spd_mixed_checked(spec.solver, &k, &f, &fixed, &vals)?;
+            let coords = dof_map.dof_coordinates(&mixed);
+            let (t_sol, note, d0) = solve_spd_mixed_checked(spec.solver, mixed.dim, &coords, &k, &f, &fixed, &vals)?;
             diag = d0;
             log.extend(note);
             (vec![], vec![t_sol])
@@ -2248,7 +2304,7 @@ pub fn solve_heat_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult, Stri
             if free.len() <= dense_limit {
                 diag.solver_kind = "dense_eigh".into();
                 let (lam, vecs) = gen_eigh(&kff.to_dense(), &mff.to_dense(), free.len())?;
-                for (k_i, (vk, &lk)) in vecs.iter().zip(&lam).enumerate().take(16) {
+                for (k_i, (vk, &lk)) in vecs.iter().zip(&lam).enumerate() {
                     let kv = kff.matvec(vk);
                     let mv = mff.matvec(vk);
                     let kv_n = kv.iter().map(|x| x * x).sum::<f64>().sqrt();
@@ -2365,6 +2421,7 @@ pub fn solve_heat_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult, Stri
         dim: mixed.dim as u8,
         solutions,
         scalars: vec![("T min (K)".into(), Scalar::Num(lo)), ("T max (K)".into(), Scalar::Num(hi))],
+        mode_scalars: Vec::new(),
         log,
         seconds: t0.elapsed().as_secs_f64(),
         dofs: n,
@@ -3064,6 +3121,7 @@ fn solve_nonlinear_heat_mixed_impl(
         dim: dim as u8,
         solutions,
         scalars: vec![("T min (K)".into(), Scalar::Num(lo)), ("T max (K)".into(), Scalar::Num(hi))],
+        mode_scalars: Vec::new(),
         log,
         seconds: t0.elapsed().as_secs_f64(),
         dofs: n,

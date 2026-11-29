@@ -25,9 +25,10 @@
 //! The result is a [`CellMesh`]; [`CellMesh::split_to_simplices`] gives the simplex fallback for
 //! solvers that cannot take quads, prisms or hexahedra yet. Physical vertices keep their ids.
 
-use crate::mesh::cells::{canonical_quad_face, CellMesh, CellType};
-use crate::adapt::work::{FacetKey, SimplexMesh, bbox_of, facet_key};
-use std::collections::{BTreeSet, HashMap};
+use crate::adapt::work::{bbox_of, SimplexMesh};
+use crate::mesh::cells::{CellMesh, CellType};
+use crate::meshing::pml_common::{canonical_quad_face, facet_key, key_bits, FacetKey};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Layer specification. Axis `a`, side `s` (0 = minimum, 1 = maximum face of the box); a side
 /// with zero thickness or zero layers gets no PML.
@@ -166,15 +167,10 @@ pub struct PmlMesh<const D: usize> {
     pub spec: PmlSpec<D>,
 }
 
-fn key_bits<const D: usize>(p: &[f64; D]) -> [u64; D] {
-    // +0.0 and -0.0 must hash alike
-    std::array::from_fn(|a| (p[a] + 0.0).to_bits())
-}
-
 struct Builder<'a, const D: usize> {
     phys: &'a SimplexMesh<D>,
     out: CellMesh<D>,
-    lookup: HashMap<[u64; D], u32>,
+    lookup: BTreeMap<[u64; D], u32>,
     /// layer offsets measured outward, indexed `[axis][side]`
     offsets: Vec<[Vec<f64>; 2]>,
     bbox: [[f64; 2]; D],
@@ -313,7 +309,7 @@ pub fn build_pml<const D: usize>(phys: &SimplexMesh<D>, spec: &PmlSpec<D>) -> Re
     }
 
     let offsets: Vec<[Vec<f64>; 2]> = (0..D).map(|a| [spec.layer_offsets(a, 0), spec.layer_offsets(a, 1)]).collect();
-    let mut b = Builder { phys, out: CellMesh::new(), lookup: HashMap::new(), offsets, bbox };
+    let mut b = Builder { phys, out: CellMesh::new(), lookup: BTreeMap::new(), offsets, bbox };
     b.out = CellMesh::from_simplex(phys);
     b.out.facet_offsets = vec![0];
     b.out.facet_conn.clear();
@@ -384,7 +380,7 @@ pub fn build_pml<const D: usize>(phys: &SimplexMesh<D>, spec: &PmlSpec<D>) -> Re
         }
     }
 
-    let mut regions: HashMap<usize, PmlRegion<D>> = HashMap::new();
+    let mut regions: BTreeMap<usize, PmlRegion<D>> = BTreeMap::new();
     let mut note = |code: [i8; D], bbox_pts: &[[f64; D]], material: i32, label: i32| {
         let r = regions.entry(PmlSpec::<D>::region_index(&code)).or_insert_with(|| PmlRegion {
             code,
@@ -531,7 +527,7 @@ pub fn build_pml<const D: usize>(phys: &SimplexMesh<D>, spec: &PmlSpec<D>) -> Re
     let mut out = b.out;
     let n_phys_cells = phys.n_cells();
     let faces = out.boundary_faces_ordered();
-    let mut phys_facets: HashMap<FacetKey, i32> = HashMap::new();
+    let mut phys_facets: BTreeMap<FacetKey, i32> = BTreeMap::new();
     for f in 0..phys.n_facets() {
         phys_facets.insert(facet_key(phys.facet(f)), phys.facet_label[f]);
     }
@@ -564,7 +560,7 @@ pub fn build_pml<const D: usize>(phys: &SimplexMesh<D>, spec: &PmlSpec<D>) -> Re
 
 /// Extruded conductive `Op::Sheet` `Quad4` facets `(quad_verts, sheet_label)`.
 pub type ExtrudedSheetQuads = Vec<([u32; 4], i32)>;
-type CornerSheetTouches = HashMap<(u32, i32), ([f64; 3], BTreeSet<(usize, usize)>)>;
+type CornerSheetTouches = BTreeMap<(u32, i32), ([f64; 3], BTreeSet<(usize, usize)>)>;
 
 /// Builds a 3D structured Cartesian PML via [`build_pml`] AND extrudes interior 2D conductive `Op::Sheet`
 /// edges touching active lateral faces (and vertical corner edge bars) into interior `Quad` sheet facets
@@ -589,7 +585,7 @@ pub fn build_pml_with_sheets(
         [spec.layer_offsets(2, 0), spec.layer_offsets(2, 1)],
     ];
 
-    let mut pt_lookup: HashMap<[u64; 3], u32> = HashMap::with_capacity(built.mesh.n_points());
+    let mut pt_lookup: BTreeMap<[u64; 3], u32> = BTreeMap::new();
     for (i, p) in built.mesh.points.iter().enumerate() {
         pt_lookup.insert(key_bits(p), i as u32);
     }
@@ -605,7 +601,7 @@ pub fn build_pml_with_sheets(
     };
 
     // Count all PML Quad faces (`count == 2` means shared interior PML face).
-    let mut pml_quad_counts: HashMap<[u32; 4], u32> = HashMap::new();
+    let mut pml_quad_counts: BTreeMap<[u32; 4], u32> = BTreeMap::new();
     for c in built.n_physical_cells..built.mesh.n_cells() {
         let vs = built.mesh.cell(c);
         for f in built.mesh.types[c].faces() {
@@ -634,7 +630,7 @@ pub fn build_pml_with_sheets(
     let mut extruded_sheets: Vec<([u32; 4], i32)> = Vec::new();
     let mut seen_quads: BTreeSet<([u32; 4], i32)> = BTreeSet::new();
     // Track vertices touching active walls `(v, sheet_lab, normal)` -> set of `(a, s)` walls so 2-axis corners get `Hex` sheet quads too!
-    let mut corner_sheet_touches: CornerSheetTouches = HashMap::new();
+    let mut corner_sheet_touches: CornerSheetTouches = BTreeMap::new();
 
     for &(tri, sheet_lab) in interior_sheets {
         let (p0, p1, p2) = (
@@ -757,7 +753,7 @@ pub fn propagate_cartesian_edge_nodes(
     let on_plane = |p: &[f64; 3], a: usize, s: usize| (p[a] - bbox[a][s]).abs() <= tol;
     let offsets: Vec<[Vec<f64>; 2]> =
         (0..3).map(|a| [spec.layer_offsets(a, 0), spec.layer_offsets(a, 1)]).collect();
-    let mut pt_lookup: HashMap<[u64; 3], u32> = HashMap::with_capacity(built.mesh.n_points());
+    let mut pt_lookup: BTreeMap<[u64; 3], u32> = BTreeMap::new();
     for (vi, p) in built.mesh.points.iter().enumerate() {
         pt_lookup.insert(key_bits(p), vi as u32);
     }
@@ -992,7 +988,7 @@ mod tests {
         assert_eq!(codes, vec![[0, -1], [1, -1], [1, 0]]);
         assert!((p.mesh.total_measure() - 1.4 * 1.3).abs() < 1e-12);
         // physical sides without PML keep their boundary and labels
-        let phys_labels: std::collections::HashSet<i32> = p.mesh.facet_label.iter().cloned().collect();
+        let phys_labels: BTreeSet<i32> = p.mesh.facet_label.iter().cloned().collect();
         assert!(phys_labels.contains(&crate::mesh::fixtures::side_label(0, false)));
         assert!(phys_labels.contains(&crate::mesh::fixtures::side_label(1, true)));
         assert!(phys_labels.contains(&7));

@@ -52,6 +52,29 @@ fn golden_lists() -> Vec<(String, String)> {
 }
 
 #[test]
+fn geom_contains_no_agpl_spdx_headers() {
+    let forbidden = concat!("AGPL", "-");
+    for sub in ["src", "tests"] {
+        let dir = root().join(sub);
+        if !dir.exists() {
+            continue;
+        }
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.extension().is_some_and(|ext| ext == "rs") {
+                let text = std::fs::read_to_string(&p).unwrap();
+                assert!(
+                    !text.contains(forbidden),
+                    "{} contains {} license header; geom must remain BSD-2-Clause only",
+                    p.display(),
+                    forbidden
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn golden_feature_lists_round_trip_key_for_key() {
     let lists = golden_lists();
     assert!(lists.len() >= 20, "found {} golden feature lists", lists.len());

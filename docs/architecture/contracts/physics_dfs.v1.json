@@ -1682,6 +1682,9 @@
         },
         "type": "array"
       },
+      "format": {
+        "const": 1
+      },
       "materials": {
         "additionalProperties": {
           "oneOf": [

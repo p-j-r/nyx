@@ -21,10 +21,8 @@ rayon = "1"
 geom = { path = "../geom" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
-# results files (ADR 62, 102); pure-Rust HDF5 (hdf5-pure + zlib-rs), requiring no external HDF5_DIR or DLL
+# results files (ADR 62, 102); pure-Rust HDF5 via nyx-storage (`hdf5-pure` + `zlib-rs`)
 nyx-storage = { path = "../nyx-storage", optional = true }
-hdf5-pure = { workspace = true, optional = true }
-quick-xml = { version = "0.41", optional = true }
 
 [features]
 # the physics compiled into a build (plan: physics are compiled in, run-time plug-ins are out of scope)
@@ -33,7 +31,7 @@ dfs = ["dep:nyx-dfs"]
 sms = ["dep:nyx-sms"]
 ems = ["dep:nyx-ems"]
 # results in HDF5 files (export_results, results_file_info, results.h5 in every recorded run); on by default since phase 8 (ADR 63, 102), pure Rust (hdf5-pure + zlib-rs) requiring no external HDF5_DIR or DLL; `--no-default-features --features dfs,sms,ems` builds without
-hdf5 = ["dep:nyx-storage", "dep:hdf5-pure", "dep:quick-xml"]
+hdf5 = ["dep:nyx-storage"]
 # zero-C stub for `H5Mode::Parallel` (`hdf5-pure` has no MPI-IO driver; `mode_available(H5Mode::Parallel)` returns false without C/MPI)
 phdf5 = ["hdf5"]
 # opt-in wgpu GPU compute acceleration for linear-algebra and time-domain EM studies (ADR 146)
@@ -41,6 +39,7 @@ gpu = ["femcore/gpu", "nyx-ems?/gpu"]
 
 [dev-dependencies]
 bolero = "0.13"
+hdf5-pure = { workspace = true }
 zip = { workspace = true }
 
 [build-dependencies]

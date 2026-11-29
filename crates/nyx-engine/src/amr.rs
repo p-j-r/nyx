@@ -498,7 +498,9 @@ pub(crate) fn solve_ems_cavity_with_amr(
     progress: &Arc<Progress>,
     done: &[(String, SolveResult)],
 ) -> Result<(Arc<MeshedModel>, SolveResult), Error> {
-    use femcore::adapt::maxwell::{indicator_metrics, maxwell_indicators, EquidistributeOptions, MaxwellOptions};
+    use femcore::adapt::maxwell::{
+        indicator_metrics, maxwell_indicators_with_sheets, EquidistributeOptions, MaxwellOptions,
+    };
     use femcore::meshing::adapt3d::{adapt_to_metrics3, geometry_floor3};
     use std::collections::HashSet;
     use std::f64::consts::PI;
@@ -563,10 +565,28 @@ pub(crate) fn solve_ems_cavity_with_amr(
             }
         }
         let mut natural_labels: HashSet<i32> = problem.pmc.iter().copied().collect();
-        if let Ok((_, sym_pmc)) = nyx_ems::symmetry_facet_flags(&sm_cur, problem.symmetry) {
+        let mut skip_face_labels: HashSet<i32> = problem.pec.iter().copied().collect();
+        for s in &problem.surface_impedance {
+            skip_face_labels.extend(s.labels.iter().copied());
+        }
+        for s in &problem.sheet_2d {
+            skip_face_labels.extend(s.labels.iter().copied());
+        }
+        for lp in &problem.lumped_ports {
+            skip_face_labels.extend(lp.labels.iter().copied());
+        }
+        for jj in &problem.lumped_jj {
+            skip_face_labels.extend(jj.labels.iter().copied());
+        }
+        if let Ok((sym_pec, sym_pmc)) = nyx_ems::symmetry_facet_flags(&sm_cur, problem.symmetry) {
             for (f, &is_pmc) in sym_pmc.iter().enumerate() {
                 if is_pmc {
                     natural_labels.insert(sm_cur.facet_labels[f]);
+                }
+            }
+            for (f, &is_pec) in sym_pec.iter().enumerate() {
+                if is_pec {
+                    skip_face_labels.insert(sm_cur.facet_labels[f]);
                 }
             }
         }
@@ -586,9 +606,10 @@ pub(crate) fn solve_ems_cavity_with_amr(
             };
             let skip_fn = |dom: i32| pml_doms.contains(&dom);
             let nat_fn = |lab: i32| natural_labels.contains(&lab);
+            let skip_face_fn = |lab: i32| skip_face_labels.contains(&lab);
             let opt =
                 MaxwellOptions { k0_sq: k0 * k0, eps_r: &eps_r, mu_r: &asm.mur_phys, skip: &skip_fn, natural: &nat_fn };
-            if let Ok(ind) = maxwell_indicators(&sm_cur, &mode, &opt) {
+            if let Ok(ind) = maxwell_indicators_with_sheets(&sm_cur, &mode, &opt, &skip_face_fn) {
                 if m_pos == 0 {
                     primary_total = ind.total;
                 }

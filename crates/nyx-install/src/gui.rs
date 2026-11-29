@@ -175,6 +175,18 @@ pub fn run_wizard(
         .map_err(|e| anyhow::anyhow!("GUI startup failed: {e}"))
 }
 
+/// Maps the GUI location text box back to `TxOptions::prefix`, preserving `None`
+/// when the user kept the scope's default path so `User` installs are not
+/// downgraded into `InstallScope::Custom`.
+fn resolve_gui_prefix(custom_prefix: &str, default_root: &Path) -> Option<PathBuf> {
+    let trimmed = custom_prefix.trim();
+    if trimmed.is_empty() || Path::new(trimmed) == default_root {
+        None
+    } else {
+        Some(PathBuf::from(trimmed))
+    }
+}
+
 impl WizardApp {
     fn sync_default_prefix_for_scope(&mut self) {
         let backend = native_backend();
@@ -210,7 +222,8 @@ impl WizardApp {
         };
         let mut opts = TxOptions::default_user();
         opts.scope = self.scope;
-        opts.prefix = Some(PathBuf::from(self.custom_prefix.trim()));
+        let default_root = native_backend().default_install_root(self.scope, &HostPaths::detect());
+        opts.prefix = resolve_gui_prefix(&self.custom_prefix, &default_root);
         opts.add_path = self.add_path;
         opts.desktop = self.desktop;
         opts.desktop_shortcut = self.desktop_shortcut;
@@ -687,5 +700,28 @@ impl eframe::App for WizardApp {
                     }
                 });
             });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_gui_prefix_keeps_default_user_scope_intact() {
+        let default_user = PathBuf::from("/home/alice/.local/share/nyx");
+        let mut opts = TxOptions::default_user();
+        opts.scope = InstallScope::User;
+        opts.prefix = resolve_gui_prefix("/home/alice/.local/share/nyx", &default_user);
+        assert_eq!(opts.prefix, None);
+        assert_eq!(opts.effective_scope(), InstallScope::User);
+
+        opts.prefix = resolve_gui_prefix("   ", &default_user);
+        assert_eq!(opts.prefix, None);
+        assert_eq!(opts.effective_scope(), InstallScope::User);
+
+        opts.prefix = resolve_gui_prefix("/opt/custom/nyx", &default_user);
+        assert_eq!(opts.prefix, Some(PathBuf::from("/opt/custom/nyx")));
+        assert_eq!(opts.effective_scope(), InstallScope::Custom);
     }
 }

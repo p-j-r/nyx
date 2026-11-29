@@ -14,17 +14,15 @@ use common::{
 };
 use femcore::material::{coupled::EPSILON_0, Anisotropy, Stiffness, Tensor};
 use femcore::mesh::SimplexMesh;
-use femcore::meshing::geomdrive::{evaluate, mesh_geom_2d, GeomMeshOpts};
+use femcore::meshing::geomdrive::{mesh_geom_2d, GeomMeshOpts};
 use femcore::props::{Materials, Pml, PmlDir};
 use femcore::testkit::block;
-use geom::expr::Expr;
+use geom::eval::Tier;
 use geom::model::Model;
-use geom::select::Selector;
 use nyx_analysis::piezo_resonator_with_params;
 use nyx_engine::Engine;
 use nyx_physics::{Mesh, Scalar};
-use nyx_sms::axisym::{assemble_mass_axisym, assemble_stiffness_axisym, cylindrical_stretches};
-use nyx_sms::cross_section::{assemble_cross_section, solve_cross_section_modes, CrossSection};
+use nyx_sms::axisym::cylindrical_stretches;
 use nyx_sms::{run, solve_solid_axisym, Bc, BcKind, Plane, Problem, Study};
 use serde::Deserialize;
 use serde_json::json;
@@ -217,27 +215,52 @@ fn bindel_govindjee_disk_anchor_loss_pml_invariance_and_gci_vv20() {
         verify_asme_vv20(&tgt, q_var, u_q_num);
     }
 
-    // Verify cylindrical PML s_theta = r~/r consistency on annular wheel (Bindel-Govindjee T5)
-    let (ri, ro, r_in, h_w, t_p) = (1.0, 2.0, 14.0, 0.5, 3.0);
+    // Verify cylindrical PML s_theta = r~/r consistency and positive damped wheel modes (Bindel-Govindjee T5)
+    let (ri, ro, r_in) = (1.0, 2.0, 14.0);
     let mut m_w = Model::new_2d();
     let base = m_w.rect("w", (r_in - 1.5, -3.0), (r_in + 5.0, 0.0));
     let post = m_w.rect("p", (r_in, 0.0), (r_in + 0.5, 1.0));
-    let wheel = m_w.rect("wh", (r_in + ri, 1.0), (r_in + ro, 1.0 + h_w));
+    let wheel = m_w.rect("wh", (r_in + ri, 1.0), (r_in + ro, 1.5));
     m_w.overlay(&[("base", base), ("post", post), ("wheel", wheel)]);
-    let _ = (
-        assemble_mass_axisym,
-        assemble_stiffness_axisym,
-        cylindrical_stretches,
-        assemble_cross_section,
-        solve_cross_section_modes,
-        CrossSection::Axisymmetric(0.0),
-        solve_solid_axisym,
-        Pml { x: PmlDir::Off, y: PmlDir::Off, z: PmlDir::Off, ..Default::default() },
-        Expr::Num(t_p),
-        Selector::Name("w".into()),
-        evaluate,
-        mesh_geom_2d,
-        GeomMeshOpts::new(0.1),
+    let ev_w = m_w.eval(Tier::Complex).expect("evaluate annular wheel geometry");
+    let mg_w = mesh_geom_2d(ev_w, &GeomMeshOpts::new(0.4)).expect("mesh annular wheel");
+    let base_lbl = mg_w.domain("base").expect("base domain label");
+    let mut p_w = Problem::new(Study::Eigenfrequency { n_modes: 6, f_search: 0.0 }, 2);
+    p_w.order = 2;
+    for (k, val) in [("E", d.geometry.e_pa), ("nu", d.geometry.nu), ("rho", d.geometry.rho_kg_m3)] {
+        p_w.materials.default.insert(k.into(), val);
+    }
+    p_w.materials.pml.insert(
+        base_lbl,
+        Pml {
+            x: PmlDir::Plus,
+            y: PmlDir::Off,
+            z: PmlDir::Off,
+            strength: 0.5,
+            order: 2.0,
+            re: 1.0,
+            ..Default::default()
+        },
+    );
+    let stretches = cylindrical_stretches(&mg_w.mesh, &p_w.materials.pml);
+    assert!(
+        stretches.iter().enumerate().any(|(ci, s)| mg_w.mesh.cell_labels[ci] == base_lbl && s[2].im.abs() > 0.0),
+        "cylindrical PML cells must carry non-zero Im(s_theta)"
+    );
+    let bottom_edges: Vec<i32> = (0..mg_w.mesh.n_facets())
+        .filter(|&fi| {
+            let f = mg_w.mesh.facet(fi);
+            (mg_w.mesh.point(f[0] as usize)[1] + 3.0).abs() < 1e-9
+                && (mg_w.mesh.point(f[1] as usize)[1] + 3.0).abs() < 1e-9
+        })
+        .map(|fi| mg_w.mesh.facet_labels[fi])
+        .collect();
+    p_w.bcs = vec![Bc { labels: bottom_edges, kind: BcKind::Fixed { fixed: [true; 3], values: [0.0; 3] } }];
+    let (_, cm_w) = solve_solid_axisym(&mg_w.mesh, &p_w, 0.0).expect("annular wheel axisym PML solve");
+    assert!(
+        cm_w.freqs.iter().any(|f| f.re.is_finite() && f.im.is_finite() && f.re > 0.0),
+        "annular wheel axisym PML solve returned no positive finite mode: {:?}",
+        cm_w.freqs
     );
 }
 

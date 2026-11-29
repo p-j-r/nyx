@@ -371,7 +371,8 @@ impl<T: Scalar> Csr<T> {
         let ys = par::RawCols::new(y, n, 1);
         let parts = par::chunk_map(n.div_ceil(CHUNK), par::worth_parallel(self.nnz()), |c| {
             let (s, e) = (c * CHUNK, ((c + 1) * CHUNK).min(n));
-            let yc = ys.chunk_mut(0, s, e);
+            // SAFETY: Each chunk `c` owns disjoint output rows `s..e`.
+            let yc = unsafe { ys.chunk_mut(0, s, e) };
             self.rows_into(s, x, yc);
             T::k_dotc(&x[s..e], yc)
         });
@@ -397,6 +398,7 @@ impl<T: Scalar> LinearOperator<T> for Csr<T> {
 // ---------------------------------------------------------------------------------------
 
 /// 1-D Laplacian `tridiag(-1, 2, -1)` of order `n`.
+#[doc(hidden)]
 pub fn laplacian_1d(n: usize) -> Csr<f64> {
     let mut t = Vec::with_capacity(3 * n);
     for i in 0..n {
@@ -412,6 +414,7 @@ pub fn laplacian_1d(n: usize) -> Csr<f64> {
 }
 
 /// 2-D 5-point Laplacian on an `nx × ny` grid (Dirichlet, natural ordering `i + nx·j`).
+#[doc(hidden)]
 pub fn laplacian_2d(nx: usize, ny: usize) -> Csr<f64> {
     let n = nx * ny;
     let mut t = Vec::with_capacity(5 * n);
@@ -437,6 +440,7 @@ pub fn laplacian_2d(nx: usize, ny: usize) -> Csr<f64> {
 }
 
 /// 3-D 7-point Laplacian on an `n³` grid.
+#[doc(hidden)]
 pub fn laplacian_3d(n: usize) -> Csr<f64> {
     let idx = |i: usize, j: usize, k: usize| i + n * (j + n * k);
     let mut t = Vec::with_capacity(7 * n * n * n);
@@ -471,6 +475,7 @@ pub fn laplacian_3d(n: usize) -> Csr<f64> {
 
 /// Lumped-style SPD "mass" matrix `diag(2/3·h)` blended with off-diagonals `h/6` (1-D linear
 /// finite-element mass matrix scaled by `h`), for generalised-problem tests.
+#[doc(hidden)]
 pub fn mass_1d(n: usize, h: f64) -> Csr<f64> {
     let mut t = Vec::with_capacity(3 * n);
     for i in 0..n {

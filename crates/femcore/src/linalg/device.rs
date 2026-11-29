@@ -243,7 +243,8 @@ impl<T: Scalar> Vector for CpuVec<T> {
         let yc = par::RawCols::new(&mut self.0, n, 1);
         par::chunk_map(nch, par::worth_parallel(n * k), |ch| {
             let (s, e) = (ch * BCHUNK, ((ch + 1) * BCHUNK).min(n));
-            let dst = yc.chunk_mut(0, s, e);
+            // SAFETY: Chunk `ch` exclusively owns row range `s..e` of column `0`.
+            let dst = unsafe { yc.chunk_mut(0, s, e) };
             let len = dst.len();
             let mut j = 0usize;
             while j + 4 <= k {

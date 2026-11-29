@@ -361,31 +361,43 @@ impl Engine {
     /// (`solve_run` with one physics runs without the fields of the others), see ADR 84.
     pub fn problem_key(&self, physics: &str) -> Option<String> {
         self.project.spec(physics)?;
-        Some(self.key_of(physics, &self.mesh_key(), &mut BTreeMap::new(), &mut vec![]))
+        Some(self.key_of_project(&self.project, physics, &self.mesh_key(), &mut BTreeMap::new(), &mut vec![]))
     }
 
     /// The problem key of every physics of the project, with the mesh key computed once.
     pub fn problem_keys(&self) -> BTreeMap<String, String> {
+        self.problem_keys_for(&self.project)
+    }
+
+    /// Computes problem keys for an arbitrary project snapshot (used when per-solve overrides mutate a clone).
+    pub(crate) fn problem_keys_for(&self, project: &Project) -> BTreeMap<String, String> {
         let mesh = self.mesh_key();
         let mut memo = BTreeMap::new();
-        for s in &self.project.physics {
-            self.key_of(&s.physics, &mesh, &mut memo, &mut vec![]);
+        for s in &project.physics {
+            self.key_of_project(project, &s.physics, &mesh, &mut memo, &mut vec![]);
         }
         memo
     }
 
-    fn key_of(&self, id: &str, mesh: &str, memo: &mut BTreeMap<String, String>, stack: &mut Vec<String>) -> String {
+    fn key_of_project(
+        &self,
+        project: &Project,
+        id: &str,
+        mesh: &str,
+        memo: &mut BTreeMap<String, String>,
+        stack: &mut Vec<String>,
+    ) -> String {
         if let Some(k) = memo.get(id) {
             return k.clone();
         }
-        let (Some(spec), Some(me)) = (self.project.spec(id), self.registry.get(id)) else { return String::new() };
+        let (Some(spec), Some(me)) = (project.spec(id), self.registry.get(id)) else { return String::new() };
         if stack.iter().any(|s| s == id) {
             return String::new(); // a cycle: solving refuses it, the key only has to terminate
         }
         stack.push(id.to_string());
         let mut from = std::collections::BTreeSet::new();
         for imp in me.imports() {
-            for other in &self.project.physics {
+            for other in &project.physics {
                 if other.physics != id
                     && self
                         .registry
@@ -397,22 +409,22 @@ impl Engine {
             }
         }
         let imports: BTreeMap<String, String> =
-            from.into_iter().map(|o| (o.clone(), self.key_of(&o, mesh, memo, stack))).collect();
+            from.into_iter().map(|o| (o.clone(), self.key_of_project(project, &o, mesh, memo, stack))).collect();
         stack.pop();
         let mut obj = serde_json::Map::new();
         obj.insert("physics".into(), json!(id));
         obj.insert("problem".into(), json!(spec));
-        obj.insert("materials".into(), json!(self.project.materials));
+        obj.insert("materials".into(), json!(project.materials));
         obj.insert("library".into(), json!(self.base_library_hash));
         obj.insert("mesh".into(), json!(mesh));
         // a physics meshed on its own depends on its own settings too (only present then, so other keys are unchanged)
-        if self.project.has_own_mesh(id) {
-            obj.insert("own_mesh".into(), json!(self.project.mesh_for(id)));
+        if project.has_own_mesh(id) {
+            obj.insert("own_mesh".into(), json!(project.mesh_for(id)));
         }
-        if self.project.strict_material_range {
+        if project.strict_material_range {
             obj.insert("strict_material_range".into(), json!(true));
         }
-        if let Some(cl) = &self.project.coupled_loop {
+        if let Some(cl) = &project.coupled_loop {
             obj.insert("coupled_loop".into(), json!(cl));
         }
         obj.insert("imports".into(), json!(imports));
@@ -541,12 +553,12 @@ impl Engine {
         crate::queue::validate_post_analyses(&opts.post_analyses)?;
         let wait_timeout =
             crate::estimate::resolve_memory_wait_timeout(opts.memory_wait_timeout_s, self.memory_wait_timeout)?;
-        let (key, keys) = (s.mesh_key(), s.problem_keys());
         let (registry, mesher, mut project, sizing) =
             (s.registry.clone(), s.mesher.clone(), s.project.clone(), s.sizing());
         if let Some(strict) = opts.strict_material_range {
             project.strict_material_range = strict;
         }
+        let (key, keys) = (s.mesh_key(), s.problem_keys_for(&project));
         let base_library = s.base_library().clone();
         let library = s.library()?;
         // a point of a sweep has its own geometry and mesh settings: it never takes the mesh this engine holds;
@@ -609,6 +621,7 @@ impl Engine {
                     save_fields,
                     post_analyses: post_analyses.clone(),
                     retain_amr_data,
+                    path_root: self.path_root.clone(),
                 }),
                 (Some(why), _) if explicit => return Err(Error::invalid(format!("`isolate` is not possible: {why}"))),
                 _ => None,
@@ -860,6 +873,7 @@ impl Engine {
             save_fields: opts.save_fields,
             post_analyses: opts.post_analyses.clone(),
             retain_amr_data: opts.retain_amr_data || self.project.mesh.retain_amr_data,
+            path_root: self.path_root.clone(),
         };
         let item = crate::shared_queue::NewItem {
             owner: self.owner.clone(),
@@ -1713,5 +1727,25 @@ impl SharedSolve {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn problem_keys_for_reflects_strict_material_range_override() {
+        let mut e = Engine::new();
+        e.call("project_new", &json!({ "title": "strict-key", "dim": 2, "h": 0.2 })).unwrap();
+        e.call("add_rect", &json!({ "name": "box", "min": [0.0, 0.0], "max": [1.0, 1.0] })).unwrap();
+        e.call("add_physics", &json!({ "physics": "dfs", "study": "heat_stationary", "order": 1 })).unwrap();
+        let mut p_false = e.project().clone();
+        p_false.strict_material_range = false;
+        let mut p_true = p_false.clone();
+        p_true.strict_material_range = true;
+        let k_false = e.problem_keys_for(&p_false);
+        let k_true = e.problem_keys_for(&p_true);
+        assert_ne!(k_false.get("dfs"), k_true.get("dfs"));
     }
 }

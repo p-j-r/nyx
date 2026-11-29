@@ -78,15 +78,18 @@ mod win_mem {
         ) -> i32;
     }
 
-    pub fn memory_usage_mb() -> (f64, f64) {
+    pub fn memory_usage_mb() -> Option<(f64, f64)> {
         unsafe {
             let mut pmc = core::mem::zeroed::<ProcessMemoryCounters>();
             pmc.cb = core::mem::size_of::<ProcessMemoryCounters>() as u32;
             let ok = K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb);
             if ok != 0 {
-                (pmc.working_set_size as f64 / (1024.0 * 1024.0), pmc.peak_working_set_size as f64 / (1024.0 * 1024.0))
+                Some((
+                    pmc.working_set_size as f64 / (1024.0 * 1024.0),
+                    pmc.peak_working_set_size as f64 / (1024.0 * 1024.0),
+                ))
             } else {
-                (0.0, 0.0)
+                None
             }
         }
     }
@@ -94,27 +97,66 @@ mod win_mem {
 
 #[cfg(target_os = "linux")]
 mod win_mem {
-    pub fn memory_usage_mb() -> (f64, f64) {
-        let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
-            return (0.0, 0.0);
-        };
-        let parse_kib = |key: &str| -> f64 {
+    pub fn memory_usage_mb() -> Option<(f64, f64)> {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        let parse_kib = |key: &str| -> Option<f64> {
             status
                 .lines()
                 .find_map(|l| l.strip_prefix(key))
                 .and_then(|rest| rest.split_whitespace().next())
                 .and_then(|n| n.parse::<f64>().ok())
-                .unwrap_or(0.0)
-                / 1024.0
+                .map(|kib| kib / 1024.0)
         };
-        (parse_kib("VmRSS:"), parse_kib("VmHWM:"))
+        let rss = parse_kib("VmRSS:")?;
+        let hwm = parse_kib("VmHWM:").unwrap_or(rss);
+        Some((rss, hwm))
     }
 }
 
-#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+#[cfg(target_os = "macos")]
 mod win_mem {
-    pub fn memory_usage_mb() -> (f64, f64) {
-        (0.0, 0.0)
+    #[repr(C)]
+    struct MachTaskBasicInfo {
+        virtual_size: u64,
+        resident_size: u64,
+        resident_size_max: u64,
+        user_time: [u32; 2],
+        system_time: [u32; 2],
+        policy: i32,
+        suspend_count: i32,
+    }
+
+    extern "C" {
+        fn mach_task_self() -> u32;
+        fn task_info(target_task: u32, flavor: i32, task_info_out: *mut i32, task_info_out_cnt: *mut u32) -> i32;
+    }
+
+    pub fn memory_usage_mb() -> Option<(f64, f64)> {
+        const MACH_TASK_BASIC_INFO: i32 = 20;
+        unsafe {
+            let mut info = core::mem::zeroed::<MachTaskBasicInfo>();
+            let mut count = (core::mem::size_of::<MachTaskBasicInfo>() / core::mem::size_of::<i32>()) as u32;
+            let kr = task_info(
+                mach_task_self(),
+                MACH_TASK_BASIC_INFO,
+                (&mut info as *mut MachTaskBasicInfo).cast::<i32>(),
+                &mut count,
+            );
+            if kr == 0 && info.resident_size > 0 {
+                let rss = info.resident_size as f64 / (1024.0 * 1024.0);
+                let max_rss = info.resident_size_max.max(info.resident_size) as f64 / (1024.0 * 1024.0);
+                Some((rss, max_rss))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+mod win_mem {
+    pub fn memory_usage_mb() -> Option<(f64, f64)> {
+        None
     }
 }
 
@@ -451,6 +493,9 @@ fn gate2_ec01_real_nyx2_benches_read_parity_0_ulp() -> Result<()> {
     let mut total_modes_checked = ems_headers.len() + sms_headers.len();
 
     // 2. Optional external developer benchmarks (`NYX_EXTERNAL_BENCH_DIR`), cross-checked vs `h5py` if present.
+    if external_bench_dir().is_none() && std::env::var_os("NYX_REQUIRE_EXTERNAL_BENCH").is_some() {
+        bail!("NYX_REQUIRE_EXTERNAL_BENCH=1 requires NYX_EXTERNAL_BENCH_DIR to point to an existing benchmark directory");
+    }
     if let Some(bench_dir) = external_bench_dir() {
         let bench_files = [
             ("sos_300nm_modes.h5", "main-3c3d3858/sos_300nm_modes.h5", vec!["ems"]),
@@ -613,6 +658,7 @@ fn gate3_ec02_ec06_ec07_ec08_bm5_roundtrip_compression_filters_ieee_sweep() -> R
         points: (0..2048).map(|i| (i as f64) * 1e-8 - 5e-6).collect(),
         edge_node_pairs: vec![[0, 1], [1, 2], [2, 0]],
         edge_node_points: vec![[0.1e-6, 0.2e-6, 0.0], [0.3e-6, 0.4e-6, 0.0], [-0.1e-6, 0.0, 0.0]],
+        qp_edge_pairs: Vec::new(),
     };
     let headers_2d: Vec<ModeHeader> = (0..n_modes_2d)
         .map(|k| ModeHeader {
@@ -623,9 +669,9 @@ fn gate3_ec02_ec06_ec07_ec08_bm5_roundtrip_compression_filters_ieee_sweep() -> R
         })
         .collect();
     let comps_2d = vec![
-        PackedComponentMeta { name: "Ex".into(), unit: "V/m".into(), nloc: nloc_2d, has_im: true },
-        PackedComponentMeta { name: "Ez".into(), unit: "V/m".into(), nloc: nloc_2d, has_im: true },
-        PackedComponentMeta { name: "Ey".into(), unit: "V/m".into(), nloc: nloc_2d, has_im: true },
+        PackedComponentMeta { name: "Ex".into(), unit: "V/m".into(), nloc: nloc_2d, has_im: true, sample_order: None },
+        PackedComponentMeta { name: "Ez".into(), unit: "V/m".into(), nloc: nloc_2d, has_im: true, sample_order: None },
+        PackedComponentMeta { name: "Ey".into(), unit: "V/m".into(), nloc: nloc_2d, has_im: true, sample_order: None },
     ];
     let mode_len_2d = n_comp_2d * n_cells_2d * nloc_2d * 2;
     let mut packed_2d = Vec::with_capacity(n_modes_2d * mode_len_2d);
@@ -700,6 +746,7 @@ fn gate3_ec02_ec06_ec07_ec08_bm5_roundtrip_compression_filters_ieee_sweep() -> R
         points: (0..10500).map(|i| (i as f64) * 1e-8).collect(),
         edge_node_pairs: Vec::new(),
         edge_node_points: Vec::new(),
+        qp_edge_pairs: Vec::new(),
     };
     let headers_3d: Vec<ModeHeader> = (0..n_modes_3d)
         .map(|k| ModeHeader {
@@ -710,9 +757,9 @@ fn gate3_ec02_ec06_ec07_ec08_bm5_roundtrip_compression_filters_ieee_sweep() -> R
         })
         .collect();
     let comps_3d = vec![
-        PackedComponentMeta { name: "Ex".into(), unit: "V/m".into(), nloc: nloc_3d, has_im: true },
-        PackedComponentMeta { name: "Ey".into(), unit: "V/m".into(), nloc: nloc_3d, has_im: true },
-        PackedComponentMeta { name: "Ez".into(), unit: "V/m".into(), nloc: nloc_3d, has_im: true },
+        PackedComponentMeta { name: "Ex".into(), unit: "V/m".into(), nloc: nloc_3d, has_im: true, sample_order: None },
+        PackedComponentMeta { name: "Ey".into(), unit: "V/m".into(), nloc: nloc_3d, has_im: true, sample_order: None },
+        PackedComponentMeta { name: "Ez".into(), unit: "V/m".into(), nloc: nloc_3d, has_im: true, sample_order: None },
     ];
     let mode_len_3d = n_comp_3d * n_cells_3d * nloc_3d * 2;
     let mut packed_3d = Vec::with_capacity(n_modes_3d * mode_len_3d);
@@ -1058,11 +1105,20 @@ fn gate4_child_rss_probe() -> Result<()> {
     let mode_idx: usize = std::env::var("NYX_GATE4_CHILD_MODE").unwrap_or_else(|_| "3".to_string()).parse()?;
     let expected_len: usize = 3 * 125_000 * 10 * 2; // 7,500,000 f64s = 60.00 MB
 
-    let (rss_before, _) = win_mem::memory_usage_mb();
+    let allow_unmeasured = std::env::var_os("NYX_ALLOW_UNMEASURED_RSS").is_some();
+    let (rss_before, _) = match win_mem::memory_usage_mb() {
+        Some(v) => v,
+        None if allow_unmeasured => (0.0, 0.0),
+        None => bail!("unable to measure process RSS on this platform (set NYX_ALLOW_UNMEASURED_RSS=1 to waive)"),
+    };
     let reader = NyxReader::open(Path::new(&file_path), ReadBudgetConfig::default())?;
     let slice = reader.read_mode_cell_fields("ems", mode_idx)?;
     std::hint::black_box(&slice);
-    let (rss_after, peak_rss) = win_mem::memory_usage_mb();
+    let (rss_after, peak_rss) = match win_mem::memory_usage_mb() {
+        Some(v) => v,
+        None if allow_unmeasured => (0.0, 0.0),
+        None => bail!("unable to measure process RSS on this platform (set NYX_ALLOW_UNMEASURED_RSS=1 to waive)"),
+    };
     let delta_mb = (rss_after - rss_before).max(0.0);
 
     if slice.len() != expected_len {
@@ -1113,6 +1169,7 @@ fn gate4_ec09_bounded_memory_600mb_3d_tet10_single_mode_slice() -> Result<()> {
         points: vec![0.0f64; 48],
         edge_node_pairs: Vec::new(),
         edge_node_points: Vec::new(),
+        qp_edge_pairs: Vec::new(),
     };
     let headers: Vec<ModeHeader> = (0..n_modes)
         .map(|k| ModeHeader {
@@ -1123,9 +1180,9 @@ fn gate4_ec09_bounded_memory_600mb_3d_tet10_single_mode_slice() -> Result<()> {
         })
         .collect();
     let comps = vec![
-        PackedComponentMeta { name: "Ex".into(), unit: "V/m".into(), nloc, has_im: true },
-        PackedComponentMeta { name: "Ey".into(), unit: "V/m".into(), nloc, has_im: true },
-        PackedComponentMeta { name: "Ez".into(), unit: "V/m".into(), nloc, has_im: true },
+        PackedComponentMeta { name: "Ex".into(), unit: "V/m".into(), nloc, has_im: true, sample_order: None },
+        PackedComponentMeta { name: "Ey".into(), unit: "V/m".into(), nloc, has_im: true, sample_order: None },
+        PackedComponentMeta { name: "Ez".into(), unit: "V/m".into(), nloc, has_im: true, sample_order: None },
     ];
 
     let mut all_data = Vec::with_capacity(n_modes * mode_len);

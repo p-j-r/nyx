@@ -583,7 +583,7 @@ pub fn compute_3d_heat_source_mixed_ext(
             continue;
         }
         let iso = IsoparametricCell::from_mesh(mixed, mc);
-        let deg = if iso.curved { CURVED_QUAD_DEGREE } else { 4 };
+        let deg = crate::mixed_ops::mixed_cell_quad_degree(mixed, mc, iso.curved, false);
         let rule = quad_rule_mixed(iso.cell_type, deg);
         let nb = nedelec_nloc(iso.cell_type, ned.order);
         let cdofs = ned.cell_dofs(mc);

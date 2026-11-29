@@ -785,6 +785,10 @@ impl<T: FaerScalar> ShiftedBlrLu<T> {
         &self.opts
     }
 
+    pub fn matrix_a(&self) -> &Csr<T> {
+        &self.a
+    }
+
     /// Solves multiple right-hand-side columns against the current BLR factorisation.
     pub fn solve_many(&self, bs: &[Vec<T>]) -> Vec<Vec<T>> {
         let f = self.factors.as_ref().expect("set_shift must be called before solving");

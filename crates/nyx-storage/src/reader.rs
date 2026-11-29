@@ -2,7 +2,11 @@
 // Copyright (C) 2026 p-j-r
 //! Bounded-memory streaming HDF5 reader (`File::open_streaming`), mode slicer, and untrusted fuzz walker.
 
-use crate::{assert_f64_bits_eq, MeshData, ModeHeader, PackedComponentMeta, ReadBudgetConfig};
+use crate::{
+    assert_f64_bits_eq, CellFieldRecord, FieldRecord, MeshData, ModeHeader, PackedComponentMeta, PhysicsResultRecord,
+    PhysicsSummaryRecord, ProvenanceRecord, ReadBudgetConfig, ResultsFileRecord, ResultsSummaryRecord, ScalarRecord,
+    SolutionRecord,
+};
 use anyhow::{anyhow, bail, Result};
 use hdf5_pure::{AttrValue, Dataset, File, Group};
 use serde::{Deserialize, Serialize};
@@ -267,8 +271,14 @@ impl NyxReader {
 
     /// Reads raw dataset bytes only after checking datatype size and dataspace dimensions against [`ReadBudgetConfig`].
     pub fn read_raw_checked(&self, ds: &Dataset) -> Result<Vec<u8>> {
+        let mut total_bytes = 0u64;
+        self.read_raw_checked_with_budget(ds, &mut total_bytes, "raw_dataset")
+    }
+
+    /// Reads raw dataset bytes while charging `total_bytes` against [`ReadBudgetConfig`].
+    pub fn read_raw_checked_with_budget(&self, ds: &Dataset, total_bytes: &mut u64, context: &str) -> Result<Vec<u8>> {
         let elem_bytes = u64::from(ds.datatype()?.type_size()).max(1);
-        self.check_dataset_budget(ds, elem_bytes)?;
+        self.check_dataset_budget_tracked(ds, elem_bytes, total_bytes, context)?;
         Ok(ds.read_raw()?)
     }
 
@@ -413,6 +423,17 @@ impl NyxReader {
             );
         }
 
+        let mut qp_edge_pairs = Vec::new();
+        if let Ok(ds_qp) = self.file.dataset("mesh/qp_edge_pairs") {
+            self.check_dataset_budget_tracked(&ds_qp, 4, total_bytes, "mesh/qp_edge_pairs")?;
+            let raw_qp = ds_qp.read_u32()?;
+            let (chunks, rem) = raw_qp.as_chunks::<2>();
+            if !rem.is_empty() {
+                bail!("mesh/qp_edge_pairs length {} is not a multiple of 2", raw_qp.len());
+            }
+            qp_edge_pairs.extend_from_slice(chunks);
+        }
+
         let space_dimension = attr_i64(&mattrs, "space_dimension").unwrap_or(points_shape[1] as i64);
         let element_family = attr_str(&mattrs, "element_family").unwrap_or_else(|_| "Lagrange".to_string());
         let element_degree = attr_i64(&mattrs, "element_degree").unwrap_or_else(|_| {
@@ -447,16 +468,27 @@ impl NyxReader {
             points,
             edge_node_pairs,
             edge_node_points,
+            qp_edge_pairs,
         })
     }
 
     /// Reads `/results/<physics>/cell_fields_meta` component descriptors if present.
     pub fn read_packed_components_meta(&self, physics: &str) -> Result<Option<Vec<PackedComponentMeta>>> {
+        let mut total_bytes = 0u64;
+        self.read_packed_components_meta_with_budget(physics, &mut total_bytes)
+    }
+
+    /// Reads `/results/<physics>/cell_fields_meta` while charging cumulative bytes against `total_bytes`.
+    pub fn read_packed_components_meta_with_budget(
+        &self,
+        physics: &str,
+        total_bytes: &mut u64,
+    ) -> Result<Option<Vec<PackedComponentMeta>>> {
         let meta_path = format!("results/{physics}/cell_fields_meta");
         let Ok(ds) = self.file.dataset(&meta_path) else {
             return Ok(None);
         };
-        self.check_dataset_budget(&ds, 1)?;
+        self.check_dataset_budget_tracked(&ds, 1, total_bytes, &meta_path)?;
         let bytes = ds.read_u8()?;
         let parsed: Vec<PackedComponentMeta> = serde_json::from_slice(&bytes)?;
         Ok(Some(parsed))
@@ -959,15 +991,35 @@ fn packed_1d_slice_range(
     Ok((mode_elems, mode_bytes, start))
 }
 
+fn attr_approx_bytes(attrs: &HashMap<String, AttrValue>) -> u64 {
+    attrs
+        .iter()
+        .map(|(k, v)| {
+            let v_bytes = if let Some(s) = v.as_str() {
+                s.len() as u64
+            } else if let Some(a) = v.as_strings() {
+                a.iter().map(|s| s.len() as u64 + 8).sum()
+            } else if let Some(a) = v.to_i64s() {
+                (a.len() as u64).saturating_mul(8)
+            } else {
+                16
+            };
+            (k.len() as u64).saturating_add(v_bytes)
+        })
+        .sum()
+}
+
 fn walk_group_checked(reader: &NyxReader, grp: &Group, depth: usize, total_bytes: &mut u64) -> Result<usize> {
     if depth > reader.budget.max_group_depth {
         bail!("group recursion depth {} exceeds configured limit {}", depth, reader.budget.max_group_depth);
     }
     let mut local_bytes = 0usize;
-    let _ = grp.attrs()?;
+    let gattrs = grp.attrs()?;
+    reader.account_bytes(total_bytes, attr_approx_bytes(&gattrs), "group_attrs")?;
     for ds_name in grp.datasets()? {
         let ds = grp.dataset(&ds_name)?;
-        let _ = ds.attrs()?;
+        let dattrs = ds.attrs()?;
+        reader.account_bytes(total_bytes, attr_approx_bytes(&dattrs), &ds_name)?;
         let elem_bytes = u64::from(ds.datatype()?.type_size()).max(1);
         reader.check_dataset_budget_tracked(&ds, elem_bytes, total_bytes, &ds_name)?;
         let raw = ds.read_raw()?;
@@ -987,6 +1039,524 @@ pub fn fuzz_walk_untrusted(bytes: &[u8], budget: ReadBudgetConfig) -> Result<usi
     let root = reader.file().root();
     let mut total_bytes = 0u64;
     walk_group_checked(&reader, &root, 0, &mut total_bytes)
+}
+
+fn opt_attr_str(attrs: &HashMap<String, AttrValue>, name: &str) -> Option<String> {
+    attr_str(attrs, name).ok()
+}
+
+fn opt_attr_i64(attrs: &HashMap<String, AttrValue>, name: &str) -> usize {
+    attr_i64(attrs, name).unwrap_or(0).max(0) as usize
+}
+
+fn opt_attr_bool(attrs: &HashMap<String, AttrValue>, name: &str) -> Option<bool> {
+    let v = attrs.get(name)?;
+    if let Some(i) = v.as_i64().or_else(|| v.as_u64().map(|u| u as i64)) {
+        return Some(i != 0);
+    }
+    if let Some(s) = v.as_str() {
+        return match s.trim().to_ascii_lowercase().as_str() {
+            "false" | "0" | "no" => Some(false),
+            "true" | "1" | "yes" => Some(true),
+            _ => None,
+        };
+    }
+    None
+}
+
+fn attr_nonneg_usize(attrs: &HashMap<String, AttrValue>, name: &str) -> Result<usize> {
+    let Some(v) = attrs.get(name) else {
+        return Ok(0);
+    };
+    if let Some(i) = v.as_i64() {
+        if i < 0 {
+            bail!("HDF5 {name}: negative integer {i}");
+        }
+        return usize::try_from(i).map_err(|_| anyhow!("HDF5 {name}: value {i} overflows usize"));
+    }
+    if let Some(u) = v.as_u64() {
+        return usize::try_from(u).map_err(|_| anyhow!("HDF5 {name}: value {u} overflows usize"));
+    }
+    Ok(0)
+}
+
+fn check_v4_budget(ds: &Dataset, elem_bytes: u64, budget: &ReadBudgetConfig, name: &str) -> Result<Vec<u64>> {
+    let shape = ds.shape().map_err(|x| anyhow!("HDF5 {name}: {x}"))?;
+    let elems = shape
+        .iter()
+        .try_fold(1u64, |acc, &d| acc.checked_mul(d))
+        .ok_or_else(|| anyhow!("HDF5 {name}: dataset shape overflow ({shape:?})"))?;
+    let bytes = elems.checked_mul(elem_bytes).ok_or_else(|| anyhow!("HDF5 {name}: dataset byte size overflow ({shape:?})"))?;
+    if bytes > budget.max_dataset_bytes {
+        bail!("HDF5 {name}: dataset size {bytes} B exceeds read budget {} B", budget.max_dataset_bytes);
+    }
+    if bytes > budget.max_total_result_bytes {
+        bail!("HDF5 {name}: dataset size {bytes} B exceeds read budget {} B", budget.max_total_result_bytes);
+    }
+    Ok(shape)
+}
+
+fn check_v4_packed_budget(ds: &Dataset, elem_bytes: u64, budget: &ReadBudgetConfig, name: &str) -> Result<Vec<u64>> {
+    let shape = ds.shape().map_err(|x| anyhow!("HDF5 {name}: {x}"))?;
+    if shape.is_empty() {
+        bail!("HDF5 {name}: empty dataset shape");
+    }
+    let slice_bytes = shape[1..]
+        .iter()
+        .try_fold(elem_bytes, |acc, &d| acc.checked_mul(d))
+        .ok_or_else(|| anyhow!("HDF5 {name}: per-mode slice byte size overflow ({shape:?})"))?;
+    if slice_bytes > budget.max_dataset_bytes {
+        bail!("HDF5 {name}: per-mode slice size {slice_bytes} B exceeds read budget {} B", budget.max_dataset_bytes);
+    }
+    let total_bytes = shape
+        .iter()
+        .try_fold(elem_bytes, |acc, &d| acc.checked_mul(d))
+        .ok_or_else(|| anyhow!("HDF5 {name}: dataset byte size overflow ({shape:?})"))?;
+    if total_bytes > budget.max_total_result_bytes {
+        bail!("HDF5 {name}: total dataset size {total_bytes} B exceeds read budget {} B", budget.max_total_result_bytes);
+    }
+    Ok(shape)
+}
+
+fn add_v4_total_bytes(total: &mut u64, bytes: u64, budget: &ReadBudgetConfig, name: &str) -> Result<()> {
+    *total = total.checked_add(bytes).ok_or_else(|| anyhow!("HDF5 {name}: cumulative read byte count overflow"))?;
+    if *total > budget.max_total_result_bytes {
+        bail!("HDF5 {name}: cumulative result size {} B exceeds read budget {} B", *total, budget.max_total_result_bytes);
+    }
+    Ok(())
+}
+
+fn read_v4_text(g: &Group, name: &str, budget: &ReadBudgetConfig, total: &mut u64) -> Result<String> {
+    let ds = g.dataset(name).map_err(|x| anyhow!("HDF5 {name}: {x}"))?;
+    check_v4_budget(&ds, 1, budget, name)?;
+    let bytes = ds.read_u8().map_err(|x| anyhow!("HDF5 {name}: {x}"))?;
+    add_v4_total_bytes(total, bytes.len() as u64, budget, name)?;
+    String::from_utf8(bytes).map_err(|x| anyhow!("HDF5 {name}: {x}"))
+}
+
+fn read_v4_optional_bytes(g: &Group, name: &str, budget: &ReadBudgetConfig, total: &mut u64) -> Result<Option<Vec<u8>>> {
+    let Ok(ds) = g.dataset(name) else {
+        return Ok(None);
+    };
+    check_v4_budget(&ds, 1, budget, name)?;
+    let bytes = ds.read_u8().map_err(|x| anyhow!("HDF5 {name}: {x}"))?;
+    add_v4_total_bytes(total, bytes.len() as u64, budget, name)?;
+    Ok(Some(bytes))
+}
+
+fn check_nyx_v3_or_v4_header(file: &File) -> Result<()> {
+    let root_attrs = file.root().attrs().map_err(|x| anyhow!("HDF5 root attributes: {x}"))?;
+    if opt_attr_str(&root_attrs, "format").as_deref() != Some("nyx-results") {
+        bail!("this HDF5 file was not written by nyx (no format attribute)");
+    }
+    if !matches!(opt_attr_i64(&root_attrs, "version"), 3 | 4) {
+        bail!("this results file has another version than this nyx reads (3 and 4)");
+    }
+    Ok(())
+}
+
+fn project_dim_from_json(project_json: &str) -> usize {
+    serde_json::from_str::<serde_json::Value>(project_json)
+        .ok()
+        .and_then(|v| v.get("geometry")?.get("dim")?.as_u64())
+        .filter(|&d| d == 2 || d == 3)
+        .unwrap_or(3) as usize
+}
+
+fn parse_scalar_records(text: &str) -> Vec<(String, ScalarRecord)> {
+    let mut out = Vec::new();
+    if let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(text) {
+        for it in items {
+            if let (Some(n), Some(v)) = (it.get(0).and_then(|x| x.as_str()), it.get(1)) {
+                out.push((
+                    n.to_string(),
+                    match v.as_f64() {
+                        Some(x) => ScalarRecord::Num(x),
+                        None => ScalarRecord::Text(v.as_str().unwrap_or("").to_string()),
+                    },
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// Reads the lightweight metadata summary of a `nyx-results` v3/v4 file without loading mesh or field arrays.
+pub fn read_results_v4_summary(path: &Path, budget: ReadBudgetConfig) -> Result<ResultsSummaryRecord> {
+    let mut total_bytes = 0u64;
+    let file = File::open_streaming(path).map_err(|x| anyhow!("HDF5 open file: {x}"))?;
+    check_nyx_v3_or_v4_header(&file)?;
+    let root_grp = file.root();
+    let root_attrs = root_grp.attrs().map_err(|x| anyhow!("HDF5 root attributes: {x}"))?;
+    let fields_saved = opt_attr_bool(&root_attrs, "fields_saved").unwrap_or(true);
+    let project = read_v4_text(&root_grp, "project", &budget, &mut total_bytes)?;
+
+    let (dim, points, cells) = if fields_saved {
+        let m = file.group("mesh").map_err(|x| anyhow!("HDF5 mesh group: {x}"))?;
+        let pts_shape = m.dataset("points")?.shape()?;
+        let cells_shape = m.dataset("cells")?.shape()?;
+        let dim = pts_shape.get(1).copied().ok_or_else(|| anyhow!("bad points shape"))? as usize;
+        let points = pts_shape.first().copied().unwrap_or(0) as usize;
+        let cells = cells_shape.first().copied().unwrap_or(0) as usize;
+        (dim, points, cells)
+    } else {
+        let d = match opt_attr_i64(&root_attrs, "mesh_dim") {
+            2 | 3 => opt_attr_i64(&root_attrs, "mesh_dim"),
+            _ => project_dim_from_json(&project),
+        };
+        (d, opt_attr_i64(&root_attrs, "mesh_points"), opt_attr_i64(&root_attrs, "mesh_cells"))
+    };
+
+    let res_root = file.group("results").map_err(|x| anyhow!("HDF5 results group: {x}"))?;
+    let mut codes = res_root.groups().map_err(|x| anyhow!("HDF5 results: {x}"))?;
+    codes.sort();
+    let mut results = Vec::with_capacity(codes.len());
+    for name in codes {
+        let g = res_root.group(&name).map_err(|x| anyhow!("HDF5 physics group: {x}"))?;
+        let g_attrs = g.attrs().map_err(|x| anyhow!("HDF5 physics attributes: {x}"))?;
+        let scalars = parse_scalar_records(&read_v4_text(&g, "scalars", &budget, &mut total_bytes)?);
+        let diagnostics_json = read_v4_optional_bytes(&g, "diagnostics_json", &budget, &mut total_bytes)?;
+        let error_budget_json = read_v4_optional_bytes(&g, "error_budget_json", &budget, &mut total_bytes)?;
+        let n_solutions = attr_nonneg_usize(&g_attrs, "n_solutions")?;
+        if n_solutions > budget.max_solutions {
+            bail!("HDF5 {name}: n_solutions {n_solutions} exceeds read budget {}", budget.max_solutions);
+        }
+        let summary = PhysicsSummaryRecord {
+            physics: opt_attr_str(&g_attrs, "physics").unwrap_or_else(|| name.clone()),
+            study: opt_attr_str(&g_attrs, "study").unwrap_or_default(),
+            order: opt_attr_i64(&g_attrs, "order") as u8,
+            dim: opt_attr_i64(&g_attrs, "dim") as u8,
+            dofs: opt_attr_i64(&g_attrs, "dofs"),
+            seconds: attr_f64(&g_attrs, "seconds").unwrap_or(0.0),
+            solutions: n_solutions,
+            scalars,
+            diagnostics_json,
+            error_budget_json,
+        };
+        results.push((name, summary));
+    }
+    let materials_json = if let Ok(pg) = file.group("provenance") {
+        read_v4_optional_bytes(&pg, "materials_json", &budget, &mut total_bytes)?
+    } else {
+        None
+    };
+    Ok(ResultsSummaryRecord { project, dim, points, cells, results, materials_json })
+}
+
+/// Reads a `nyx-results` v3/v4 file back in streaming mode with [`ReadBudgetConfig`] bounds.
+pub fn read_results_v4(path: &Path, budget: ReadBudgetConfig) -> Result<ResultsFileRecord> {
+    let file_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let file = File::open_streaming(path).map_err(|x| anyhow!("HDF5 open file: {x}"))?;
+    check_nyx_v3_or_v4_header(&file)?;
+    let root_grp = file.root();
+    let root_attrs = root_grp.attrs().map_err(|x| anyhow!("HDF5 root attributes: {x}"))?;
+    let fields_saved = opt_attr_bool(&root_attrs, "fields_saved").unwrap_or(true);
+    let mut total_read_bytes = 0u64;
+    let project_json = read_v4_text(&root_grp, "project", &budget, &mut total_read_bytes)?;
+
+    let (mesh, mesh_dim, mesh_points_count, mesh_cells_count) = if fields_saved {
+        let m = file.group("mesh").map_err(|x| anyhow!("HDF5 mesh group: {x}"))?;
+        let pts = m.dataset("points").map_err(|x| anyhow!("HDF5 points: {x}"))?;
+        let pts_shape = check_v4_budget(&pts, 8, &budget, "points")?;
+        let dim = pts_shape.get(1).copied().ok_or_else(|| anyhow!("bad points shape"))? as usize;
+
+        let ds_cells = m.dataset("cells").map_err(|x| anyhow!("HDF5 cells: {x}"))?;
+        let c_shape = check_v4_budget(&ds_cells, 4, &budget, "cells")?;
+        let ds_cl = m.dataset("cell_labels").map_err(|x| anyhow!("HDF5 cell labels: {x}"))?;
+        check_v4_budget(&ds_cl, 4, &budget, "cell labels")?;
+        let ds_facets = m.dataset("facets").map_err(|x| anyhow!("HDF5 facets: {x}"))?;
+        let f_shape = check_v4_budget(&ds_facets, 4, &budget, "facets")?;
+        let ds_fl = m.dataset("facet_labels").map_err(|x| anyhow!("HDF5 facet labels: {x}"))?;
+        check_v4_budget(&ds_fl, 4, &budget, "facet labels")?;
+
+        let points = pts.read_f64().map_err(|x| anyhow!("HDF5 points: {x}"))?;
+        add_v4_total_bytes(&mut total_read_bytes, (points.len() as u64) * 8, &budget, "points")?;
+        let cells = ds_cells.read_u32().map_err(|x| anyhow!("HDF5 cells: {x}"))?;
+        add_v4_total_bytes(&mut total_read_bytes, (cells.len() as u64) * 4, &budget, "cells")?;
+        let cell_labels = ds_cl.read_i32().map_err(|x| anyhow!("HDF5 cell labels: {x}"))?;
+        add_v4_total_bytes(&mut total_read_bytes, (cell_labels.len() as u64) * 4, &budget, "cell labels")?;
+        let facets = ds_facets.read_u32().map_err(|x| anyhow!("HDF5 facets: {x}"))?;
+        add_v4_total_bytes(&mut total_read_bytes, (facets.len() as u64) * 4, &budget, "facets")?;
+        let facet_labels = ds_fl.read_i32().map_err(|x| anyhow!("HDF5 facet labels: {x}"))?;
+        add_v4_total_bytes(&mut total_read_bytes, (facet_labels.len() as u64) * 4, &budget, "facet labels")?;
+
+        let mut edge_node_pairs = Vec::new();
+        let mut edge_node_points = Vec::new();
+        if let (Ok(p), Ok(q)) = (m.dataset("edge_node_pairs"), m.dataset("edge_node_points")) {
+            check_v4_budget(&p, 4, &budget, "edge node pairs")?;
+            check_v4_budget(&q, 8, &budget, "edge node points")?;
+            let pairs = p.read_u32().map_err(|x| anyhow!("HDF5 edge node pairs: {x}"))?;
+            add_v4_total_bytes(&mut total_read_bytes, (pairs.len() as u64) * 4, &budget, "edge node pairs")?;
+            let pos = q.read_f64().map_err(|x| anyhow!("HDF5 edge node points: {x}"))?;
+            add_v4_total_bytes(&mut total_read_bytes, (pos.len() as u64) * 8, &budget, "edge node points")?;
+            edge_node_pairs = pairs.as_chunks::<2>().0.to_vec();
+            edge_node_points = pos.as_chunks::<3>().0.to_vec();
+        }
+        let mut qp_edge_pairs = Vec::new();
+        if let Ok(qp_ds) = m.dataset("qp_edge_pairs") {
+            check_v4_budget(&qp_ds, 4, &budget, "qp edge pairs")?;
+            let qp_raw = qp_ds.read_u32().map_err(|x| anyhow!("HDF5 qp edge pairs: {x}"))?;
+            add_v4_total_bytes(&mut total_read_bytes, (qp_raw.len() as u64) * 4, &budget, "qp edge pairs")?;
+            qp_edge_pairs = qp_raw.as_chunks::<2>().0.to_vec();
+        }
+        let points_shape = shape_2d(&pts_shape, "points")?;
+        let cells_shape = shape_2d(&c_shape, "cells")?;
+        let facets_shape = shape_2d(&f_shape, "facets")?;
+        let n_pts = points_shape[0];
+        let n_c = cells_shape[0];
+        let mesh = MeshData {
+            cell_topology: if dim == 2 { "Triangle".into() } else { "Tetrahedron".into() },
+            element_family: "Lagrange".into(),
+            element_degree: 1,
+            space_dimension: dim as i64,
+            cell_labels,
+            cells_shape,
+            cells,
+            facet_labels,
+            facets_shape,
+            facets,
+            points_shape,
+            points,
+            edge_node_pairs,
+            edge_node_points,
+            qp_edge_pairs,
+        };
+        (mesh, dim, n_pts, n_c)
+    } else {
+        let d = match opt_attr_i64(&root_attrs, "mesh_dim") {
+            2 | 3 => opt_attr_i64(&root_attrs, "mesh_dim"),
+            _ => project_dim_from_json(&project_json),
+        };
+        let n_pts = opt_attr_i64(&root_attrs, "mesh_points");
+        let n_c = opt_attr_i64(&root_attrs, "mesh_cells");
+        let mesh = MeshData {
+            cell_topology: if d == 2 { "Triangle".into() } else { "Tetrahedron".into() },
+            element_family: "Lagrange".into(),
+            element_degree: 1,
+            space_dimension: d as i64,
+            cell_labels: Vec::new(),
+            cells_shape: [0, d + 1],
+            cells: Vec::new(),
+            facet_labels: Vec::new(),
+            facets_shape: [0, d],
+            facets: Vec::new(),
+            points_shape: [0, d],
+            points: Vec::new(),
+            edge_node_pairs: Vec::new(),
+            edge_node_points: Vec::new(),
+            qp_edge_pairs: Vec::new(),
+        };
+        (mesh, d, n_pts, n_c)
+    };
+
+    let root = file.group("results").map_err(|x| anyhow!("HDF5 results group: {x}"))?;
+    let mut codes = root.groups().map_err(|x| anyhow!("HDF5 results: {x}"))?;
+    codes.sort();
+    let mut results = Vec::with_capacity(codes.len());
+    for name in codes {
+        let g = root.group(&name).map_err(|x| anyhow!("HDF5 physics group: {x}"))?;
+        let g_attrs = g.attrs().map_err(|x| anyhow!("HDF5 physics attributes: {x}"))?;
+        let g_fields_saved = opt_attr_bool(&g_attrs, "fields_saved").unwrap_or(fields_saved);
+        let n_solutions = attr_nonneg_usize(&g_attrs, "n_solutions")?;
+        if n_solutions > budget.max_solutions {
+            bail!("HDF5 {name}: n_solutions {n_solutions} exceeds read budget {}", budget.max_solutions);
+        }
+        let sol_cap = n_solutions.min((file_size / 64) as usize).min(4096);
+        let scalars = parse_scalar_records(&read_v4_text(&g, "scalars", &budget, &mut total_read_bytes)?);
+        let log: Vec<String> =
+            serde_json::from_str(&read_v4_text(&g, "log", &budget, &mut total_read_bytes)?).unwrap_or_default();
+        let diagnostics_json = read_v4_optional_bytes(&g, "diagnostics_json", &budget, &mut total_read_bytes)?;
+        let error_budget_json = read_v4_optional_bytes(&g, "error_budget_json", &budget, &mut total_read_bytes)?;
+        let mode_scalars_json = read_v4_optional_bytes(&g, "mode_scalars_json", &budget, &mut total_read_bytes)?;
+        let mut r = PhysicsResultRecord {
+            physics: opt_attr_str(&g_attrs, "physics").unwrap_or_else(|| name.clone()),
+            study: opt_attr_str(&g_attrs, "study").unwrap_or_default(),
+            order: opt_attr_i64(&g_attrs, "order") as u8,
+            dim: opt_attr_i64(&g_attrs, "dim") as u8,
+            dofs: opt_attr_i64(&g_attrs, "dofs"),
+            seconds: attr_f64(&g_attrs, "seconds").unwrap_or(0.0),
+            scalars,
+            log,
+            diagnostics_json,
+            error_budget_json,
+            mode_scalars_json,
+            field_sample_order: None,
+            dof_points: Vec::new(),
+            dof_cells: Vec::new(),
+            cell_nloc: 0,
+            solutions: Vec::with_capacity(sol_cap),
+        };
+
+        let packed_cf = if g_fields_saved {
+            if let Ok(ds_packed) = g.dataset("cell_fields_packed") {
+                let p_shape = check_v4_packed_budget(&ds_packed, 8, &budget, "cell_fields_packed")?;
+                if p_shape.len() != 5 || (p_shape[4] != 1 && p_shape[4] != 2) || p_shape[0] as usize != n_solutions {
+                    bail!("HDF5 cell_fields_packed: bad shape {p_shape:?} for {n_solutions} solutions");
+                }
+                let packed_total = p_shape
+                    .iter()
+                    .try_fold(8u64, |acc, &d| acc.checked_mul(d))
+                    .ok_or_else(|| anyhow!("HDF5 cell_fields_packed: byte size overflow"))?;
+                add_v4_total_bytes(&mut total_read_bytes, packed_total, &budget, "cell_fields_packed")?;
+                let ri = p_shape[4] as usize;
+                let meta_json = read_v4_text(&g, "cell_fields_meta", &budget, &mut total_read_bytes)?;
+                let meta: Vec<PackedComponentMeta> =
+                    serde_json::from_str(&meta_json).map_err(|x| anyhow!("HDF5 cell_fields_meta: {x}"))?;
+                if meta.len() != p_shape[1] as usize {
+                    bail!("HDF5 cell_fields_meta: {} components, packed shape has {}", meta.len(), p_shape[1]);
+                }
+                if ri == 1 && meta.iter().any(|m| m.has_im) {
+                    bail!("HDF5 cell_fields_packed: shape has R=1 (real-only) but metadata marks has_im=true");
+                }
+                let field_len = (p_shape[2] as usize)
+                    .checked_mul(p_shape[3] as usize)
+                    .ok_or_else(|| anyhow!("HDF5 cell_fields_packed: field length overflow"))?;
+                Some((ds_packed, meta, field_len, ri))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        for k in 0..n_solutions {
+            let sg = g.group(&format!("solution_{k}")).map_err(|x| anyhow!("HDF5 solution: {x}"))?;
+            let sg_attrs = sg.attrs().map_err(|x| anyhow!("HDF5 solution attributes: {x}"))?;
+            let mut s = SolutionRecord {
+                label: opt_attr_str(&sg_attrs, "label").unwrap_or_default(),
+                value: attr_f64(&sg_attrs, "value").ok(),
+                eigenvalue: None,
+                fields: Vec::new(),
+                cell_fields: Vec::new(),
+            };
+            if let (Ok(re), Ok(im)) = (attr_f64(&sg_attrs, "eig_re"), attr_f64(&sg_attrs, "eig_im")) {
+                s.eigenvalue = Some([re, im]);
+            }
+            add_v4_total_bytes(
+                &mut total_read_bytes,
+                (std::mem::size_of::<SolutionRecord>() + s.label.len()) as u64,
+                &budget,
+                "solution metadata",
+            )?;
+
+            if g_fields_saved {
+                let fg = sg.group("fields").map_err(|x| anyhow!("HDF5 fields: {x}"))?;
+                let mut names = fg.datasets().map_err(|x| anyhow!("HDF5 fields: {x}"))?;
+                names.sort();
+                for n in names {
+                    let ds = fg.dataset(&n).map_err(|x| anyhow!("HDF5 {n}: {x}"))?;
+                    check_v4_budget(&ds, 8, &budget, &n)?;
+                    let ds_attrs = ds.attrs().map_err(|x| anyhow!("HDF5 {n}: {x}"))?;
+                    let values = ds.read_f64().map_err(|x| anyhow!("HDF5 {n}: {x}"))?;
+                    add_v4_total_bytes(&mut total_read_bytes, (values.len() as u64) * 8, &budget, &n)?;
+                    let sample_order = ds_attrs.get("sample_order").and_then(|v| v.as_i64()).filter(|&o| o > 0).map(|o| o as u8);
+                    s.fields.push(FieldRecord {
+                        name: opt_attr_str(&ds_attrs, "name").unwrap_or_else(|| n.clone()),
+                        unit: opt_attr_str(&ds_attrs, "unit").unwrap_or_default(),
+                        components: opt_attr_str(&ds_attrs, "components")
+                            .and_then(|t| serde_json::from_str(&t).ok())
+                            .unwrap_or_default(),
+                        values,
+                        sample_order,
+                    });
+                }
+
+                if let Some((ref ds_packed, ref meta, field_len, ri)) = packed_cf {
+                    let row = ds_packed.read_f64_rows(k as u64, 1).map_err(|x| anyhow!("HDF5 cell_fields_packed: {x}"))?;
+                    for (c_idx, cm) in meta.iter().enumerate() {
+                        let (re, im) = if ri == 1 {
+                            let comp = &row[c_idx * field_len..(c_idx + 1) * field_len];
+                            (comp.to_vec(), Vec::new())
+                        } else {
+                            let comp = &row[c_idx * field_len * 2..(c_idx + 1) * field_len * 2];
+                            let mut re = Vec::with_capacity(field_len);
+                            let mut im = if cm.has_im { Vec::with_capacity(field_len) } else { Vec::new() };
+                            if cm.has_im {
+                                for &[re_v, im_v] in comp.as_chunks::<2>().0 {
+                                    re.push(re_v);
+                                    im.push(im_v);
+                                }
+                            } else {
+                                for &[re_v, _] in comp.as_chunks::<2>().0 {
+                                    re.push(re_v);
+                                }
+                            }
+                            (re, im)
+                        };
+                        s.cell_fields.push(CellFieldRecord {
+                            name: cm.name.clone(),
+                            unit: cm.unit.clone(),
+                            nloc: cm.nloc,
+                            re,
+                            im,
+                            sample_order: cm.sample_order,
+                        });
+                    }
+                } else if let Ok(cg) = sg.group("cell_fields") {
+                    let mut names = cg.groups().map_err(|x| anyhow!("HDF5 cell fields: {x}"))?;
+                    names.sort();
+                    for n in names {
+                        let fgp = cg.group(&n).map_err(|x| anyhow!("HDF5 {n}: {x}"))?;
+                        let fgp_attrs = fgp.attrs().map_err(|x| anyhow!("HDF5 {n}: {x}"))?;
+                        let ds_re = fgp.dataset("re").map_err(|x| anyhow!("HDF5 re: {x}"))?;
+                        check_v4_budget(&ds_re, 8, &budget, "re")?;
+                        let re = ds_re.read_f64().map_err(|x| anyhow!("HDF5 re: {x}"))?;
+                        add_v4_total_bytes(&mut total_read_bytes, (re.len() as u64) * 8, &budget, "re")?;
+                        let im = match fgp.dataset("im") {
+                            Ok(ds_im) => {
+                                check_v4_budget(&ds_im, 8, &budget, "im")?;
+                                let im_v = ds_im.read_f64().map_err(|x| anyhow!("HDF5 im: {x}"))?;
+                                add_v4_total_bytes(&mut total_read_bytes, (im_v.len() as u64) * 8, &budget, "im")?;
+                                im_v
+                            }
+                            Err(_) => Vec::new(),
+                        };
+                        let sample_order = fgp_attrs.get("sample_order").and_then(|v| v.as_i64()).filter(|&o| o > 0).map(|o| o as u8);
+                        s.cell_fields.push(CellFieldRecord {
+                            name: opt_attr_str(&fgp_attrs, "name").unwrap_or_else(|| n.clone()),
+                            unit: opt_attr_str(&fgp_attrs, "unit").unwrap_or_default(),
+                            nloc: opt_attr_i64(&fgp_attrs, "nloc"),
+                            re,
+                            im,
+                            sample_order,
+                        });
+                    }
+                }
+            }
+            r.solutions.push(s);
+        }
+        results.push((name, r));
+    }
+
+    let (validated_json, materials_json) = if let Ok(pg) = file.group("provenance") {
+        let v = read_v4_optional_bytes(&pg, "validated_json", &budget, &mut total_read_bytes)?.unwrap_or_default();
+        let m = read_v4_optional_bytes(&pg, "materials_json", &budget, &mut total_read_bytes)?.unwrap_or_default();
+        (v, m)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let provenance = ProvenanceRecord {
+        writer: opt_attr_str(&root_attrs, "writer").unwrap_or_default(),
+        processes: attr_i64(&root_attrs, "processes").unwrap_or(1),
+        nyx_version: opt_attr_str(&root_attrs, "nyx_version").unwrap_or_default(),
+        git_commit: opt_attr_str(&root_attrs, "git_commit").unwrap_or_default(),
+        rustc_version: opt_attr_str(&root_attrs, "rustc_version").unwrap_or_default(),
+        nyx_threads: attr_i64(&root_attrs, "nyx_threads").unwrap_or(0),
+        nyx_factor_threads: attr_i64(&root_attrs, "nyx_factor_threads").unwrap_or(0),
+        validated_json,
+        materials_json,
+    };
+
+    Ok(ResultsFileRecord {
+        project_json,
+        mesh,
+        mesh_dim,
+        mesh_points_count,
+        mesh_cells_count,
+        fields_saved,
+        provenance,
+        results,
+    })
 }
 
 #[cfg(test)]

@@ -97,6 +97,7 @@ fn solve_result_v2_exemplar_is_stable() {
                 unit: "a.u.".into(),
                 components: vec!["x".into(), "z".into()],
                 values: vec![0.0, 1.0, 0.5, 0.25],
+                sample_order: None,
             }],
             value: Some(1.0),
             eigenvalue: Some([2.4, -1e-6]),
@@ -106,6 +107,7 @@ fn solve_result_v2_exemplar_is_stable() {
                 nloc: 3,
                 re: vec![1.0, 2.0, 3.0],
                 im: vec![],
+                sample_order: None,
             }],
         }],
         scalars: vec![("neff 1".into(), Scalar::Num(2.4)), ("polarization 1".into(), Scalar::Text("TE".into()))],
@@ -137,6 +139,7 @@ fn solve_result_v2_exemplar_is_stable() {
             combined_num_uncertainty_rel: Some(1e-4),
             alg_below_disc_ratio: Some(1e-8),
         }),
+        mode_scalars: Vec::new(),
     };
     check_exemplar("solve_result.v2.json", &serde_json::to_value(&r).unwrap());
     let back: SolveResult = serde_json::from_value(serde_json::to_value(&r).unwrap()).unwrap();
@@ -286,4 +289,37 @@ fn canonical_json_sorts_keys_at_every_depth() {
     assert_eq!(deep, vec!["x", "y"]);
     assert_eq!(c, v, "equal as values whatever the order");
     let _: Value = c;
+}
+
+#[test]
+fn solve_result_v2_2_sample_order_and_mode_scalars_round_trip() {
+    let mut r =
+        SolveResult { physics: "ems".into(), study: "cavity".into(), order: 1, dim: 3, dofs: 24, ..Default::default() };
+    let f = Field::scalar("|E|", "V/m", vec![1.0, 2.0]).with_sample_order(2);
+    let cf = CellField {
+        name: "Ex".into(),
+        unit: "V/m".into(),
+        nloc: 10,
+        re: vec![0.5; 10],
+        im: vec![],
+        sample_order: Some(2),
+    };
+    let mut scalars = Vec::new();
+    let mut mode_scalars = Vec::new();
+    push_mode_scalar(&mut scalars, &mut mode_scalars, 0, "f", "Hz", "f1 (Hz)".into(), Scalar::Num(5.0e9));
+    r.solutions.push(Solution {
+        label: "mode 1".into(),
+        fields: vec![f],
+        value: Some(5.0e9),
+        eigenvalue: None,
+        cell_fields: vec![cf],
+    });
+    r.scalars = scalars;
+    r.mode_scalars = mode_scalars;
+    assert_eq!(r.field_sample_order(), 2);
+
+    let json_val = serde_json::to_value(&r).unwrap();
+    let back: SolveResult = serde_json::from_value(json_val).unwrap();
+    assert_eq!(back, r);
+    assert_eq!(back.field_sample_order(), 2);
 }

@@ -120,6 +120,7 @@ fn result_from(mesh: &Mesh, freq: f64, prefix: &str, f: impl Fn([f64; 3]) -> (CV
             nloc: 10,
             re: re[q].clone(),
             im: im[q].clone(),
+            sample_order: None,
         })
         .collect();
     SolveResult {

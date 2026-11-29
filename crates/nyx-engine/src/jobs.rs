@@ -709,11 +709,14 @@ impl JobRunner {
     /// start (behind a running one), and for a finished one. A caller that would block with no timeout asks first.
     pub fn blocked(&self, id: JobId) -> Option<&'static str> {
         let s = self.slot(id)?;
-        let g = s.inner.lock().expect("job slot");
-        if g.state != JobState::Queued {
+        let (is_queued, held) = {
+            let g = s.inner.lock().expect("job slot");
+            (g.state == JobState::Queued, g.held)
+        };
+        if !is_queued {
             return None;
         }
-        if g.held {
+        if held {
             Some("it is held (release it with queue_release, or wait with a timeout_s)")
         } else if self.paused() {
             Some("the queue is paused (resume it with queue_resume, or wait with a timeout_s)")

@@ -116,3 +116,11 @@ Related: ADR numbers refer to `adr/`, contract names to `contracts/`.
 * **R35** the lattice mesher has no chord limit unless `max_dev` or a face size is set (ADR 83); the congruence of refined periodic faces is not solved (a face size that reaches a periodic face is refused). `set_mesh` rejected `max_dev`, `structured_pml` and `points_per_wavelength` before ADR 83.
 
 Resolved earlier, by the phase named in the plan and recorded in `docs/RESTRUCTURE_STATUS.md` and the ADRs of that phase: R02, R03, R26 (phase 3, ADR 33), R10, R11, R12, R19 (the explicit `Ctx` for the physics; the thread-local progress sink remains inside femcore and is installed per job by the engine), R27 (phase 4, ADR 25, 41 to 47), R07, R15, R16, R17, R21, R25 (phases 4 and 7, ADR 26, 28, 57, 59), R22 (gate G2: tolerances in `nyx-ems/tests/golden`, no reference platform), R24 (phase 0). Not re-audited line by line in phase 9.
+
+## Resolved in remediation Phases 0–3
+
+* **R6b** `nyx-sms` axisymmetric low-reflecting boundary (`lrb::damping_matrix` and `piezo` axisymmetric `lrb_labels`) now includes the radial $r$ weight and is accepted cleanly.
+* **R11a** `SolveResult.mode_scalars: Vec<ModeScalarMeta>` (`solve_result` `v2.2`) encodes structured `(name, mode_index)` associations populated by modal solvers, and `convergence::matching` consumes `ModeScalarMeta` instead of relying purely on trailing digits.
+* **R11b** `convergence::refined` proportionally scales `Op::Size` / layer thickness / `max_cells` / `max_z_slabs` alongside global `h` and `adapt_scale` (with predictive RAM admission per refinement level).
+* **R28** `nyx-analysis` polarization classification, tables, and `ModeAnalysis.frame_axes` dynamically derive lateral/normal/propagation axis labels from `FieldFrame::of(result)` instead of hardcoding `x/z/y`.
+* **R34** `nyx-analysis` post-processing integrals (`samples`, `tls`, `capacitance`) integrate over curved `CurvedTet` / curved-triangle Jacobians rather than straight-simplex measures when curved edge nodes are present.

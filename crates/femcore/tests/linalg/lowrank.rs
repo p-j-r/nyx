@@ -5,11 +5,11 @@ use crate::common;
 
 use common::*;
 use femcore::linalg::csr::{laplacian_1d, laplacian_2d};
+use femcore::linalg::direct::{Definiteness, ShiftedFactorization, ShiftedSolver};
 use femcore::linalg::ksp::{Gmres, GmresOptions, Tolerances};
 use femcore::linalg::linop::Identity;
 use femcore::linalg::lowrank::{Hodlr, HodlrOptions, aca_full, aca_partial};
 use femcore::linalg::rng::random_vector;
-use femcore::linalg::sparse_lu::{LuOptions, SparseLu};
 use femcore::linalg::{C64, Csr, Scalar};
 
 fn rel_err<T: Scalar>(a: &[T], b: &[T]) -> f64 {
@@ -170,7 +170,8 @@ fn schur_complement_on_a_separator_is_hodlr_compressible() {
     }
     let nint = interior.len();
     let a_ii = Csr::from_triplets(nint, nint, &t_ii).unwrap();
-    let lu = SparseLu::factor(&a_ii, &LuOptions::default()).unwrap();
+    let mut lu = ShiftedFactorization::new(&a_ii, None, Definiteness::General).unwrap();
+    lu.set_shift(0.0).unwrap();
     let ns = sep.len();
     let mut s = vec![0.0f64; ns * ns]; // column-major Schur complement
     for (jj, &pj) in sep.iter().enumerate() {
@@ -178,7 +179,7 @@ fn schur_complement_on_a_separator_is_hodlr_compressible() {
         for &(i, v) in &a_is[jj] {
             col[i] = v;
         }
-        lu.solve_in_place(&mut col); // A_ii⁻¹ A_is e_j
+        lu.solve_block_in_place(&mut col, 1).unwrap(); // A_ii⁻¹ A_is e_j
         // S[:, j] = A_ss[:, j] − A_si A_ii⁻¹ A_is e_j
         for (ii, &pi) in sep.iter().enumerate() {
             let mut v = a.row(pi).0.iter().zip(a.row(pi).1).find(|(c, _)| **c as usize == pj).map_or(0.0, |(_, v)| *v);

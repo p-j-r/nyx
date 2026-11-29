@@ -10,7 +10,6 @@ use femcore::linalg::direct::{Definiteness, ShiftedFactorization, ShiftedSolver}
 use femcore::linalg::ksp::{Gmres, GmresOptions, PcSide, Tolerances};
 use femcore::linalg::linop::Identity;
 use femcore::linalg::rng::random_vector;
-use femcore::linalg::sparse_lu::{LuOptions, SparseLu};
 use femcore::linalg::{C64, Csr, Scalar};
 
 fn rel_residual<T: Scalar>(a: &Csr<T>, x: &[T], b: &[T]) -> f64 {
@@ -83,10 +82,11 @@ fn exact_mode_is_a_direct_solver_for_real_complex_and_nonsymmetric_matrices() {
     let mut xc = bc.clone();
     lu.solve_in_place(&mut xc);
     assert!(rel_residual(&h, &xc, &bc) < 1e-11, "{}", rel_residual(&h, &xc, &bc));
-    // agrees with the other sparse LU
-    let reference = SparseLu::factor(&h, &LuOptions::default()).unwrap();
+    // agrees with the sparse direct solver
+    let mut reference = ShiftedFactorization::new(&h, None, Definiteness::General).unwrap();
+    reference.set_shift(C64::ZERO).unwrap();
     let mut xr = bc.clone();
-    reference.solve_in_place(&mut xr);
+    reference.solve_block_in_place(&mut xr, 1).unwrap();
     let err = xc.iter().zip(&xr).map(|(p, q)| (*p - *q).norm_sqr()).sum::<f64>().sqrt() / norm(&xr);
     assert!(err < 1e-9, "{err}");
 }

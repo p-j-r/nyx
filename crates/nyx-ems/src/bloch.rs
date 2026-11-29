@@ -28,9 +28,7 @@ use femcore::linalg::csr::{c, CCsr, C};
 use femcore::linalg::driver::eigs_quadratic_complex;
 use femcore::mesh::mixed::MixedDiscretisation;
 use femcore::props::{PmlCoord, PmlDir};
-use nyx_physics::{
-    cell_fields_of, Discretisation, Field, Mesh, MixedToSimplexProjector, Scalar, Solution, SolveResult,
-};
+use nyx_physics::{Discretisation, Field, Mesh, MixedToSimplexProjector, Scalar, Solution, SolveResult};
 use std::f64::consts::PI;
 use std::time::Instant;
 
@@ -416,6 +414,8 @@ pub fn bloch_fields_cells(
 
     let mut solutions = Vec::with_capacity(solved.modes.len());
     let mut scalars = Vec::new();
+    let mut mode_scalars = Vec::new();
+    let so = (asm.order != 2).then_some(2);
 
     for (j, &(n_b, vec_idx)) in solved.modes.iter().enumerate() {
         let x = asm.red.expand(&solved.vectors[vec_idx]);
@@ -481,7 +481,7 @@ pub fn bloch_fields_cells(
         let s = 1.0 / mag.iter().cloned().fold(0.0, f64::max).max(1e-300);
         let avg = |vals: Vec<f64>| node_average(mesh, &vals.iter().map(|v| v * s).collect::<Vec<f64>>(), 1, 2);
 
-        let fields = vec![
+        let mut fields = vec![
             Field::scalar("|E|", "a.u.", avg(mag)),
             Field::scalar("|Exz|", "a.u.", avg(mag_xz)),
             Field::scalar("|Ey|", "a.u.", avg(mag_y)),
@@ -489,6 +489,11 @@ pub fn bloch_fields_cells(
             Field::scalar("Re Ey", "a.u.", avg(e_phys.iter().map(|v| (v[1] * rot).re).collect())),
             Field::scalar("Re Ez", "a.u.", avg(e_phys.iter().map(|v| (v[2] * rot).re).collect())),
         ];
+        if let Some(o) = so {
+            for f in &mut fields {
+                f.sample_order = Some(o);
+            }
+        }
 
         let e_scale = rot * s;
         let mut cells = CellFields::new(mesh, 2);
@@ -541,34 +546,154 @@ pub fn bloch_fields_cells(
         solutions.push(Solution {
             label,
             fields,
-            cell_fields: cell_fields_of(&cells),
+            cell_fields: nyx_physics::cell_fields_of_with_order(&cells, so),
             value: Some(n_b.re),
             eigenvalue: Some([n_b.re, n_b.im]),
         });
 
-        scalars.push((format!("n_B re {mode_num}"), Scalar::Num(n_b.re)));
-        scalars.push((format!("n_B im {mode_num}"), Scalar::Num(n_b.im)));
+        nyx_physics::push_mode_scalar(
+            &mut scalars,
+            &mut mode_scalars,
+            j,
+            "n_B re",
+            "",
+            format!("n_B re {mode_num}"),
+            Scalar::Num(n_b.re),
+        );
+        nyx_physics::push_mode_scalar(
+            &mut scalars,
+            &mut mode_scalars,
+            j,
+            "n_B im",
+            "",
+            format!("n_B im {mode_num}"),
+            Scalar::Num(n_b.im),
+        );
         if lossy {
-            scalars.push((format!("n_B {mode_num}"), Scalar::Text(format!("{:.8} {:+.4e}i", n_b.re, n_b.im))));
+            nyx_physics::push_mode_scalar(
+                &mut scalars,
+                &mut mode_scalars,
+                j,
+                "n_B",
+                "",
+                format!("n_B {mode_num}"),
+                Scalar::Text(format!("{:.8} {:+.4e}i", n_b.re, n_b.im)),
+            );
         } else {
-            scalars.push((format!("n_B {mode_num}"), Scalar::Num(n_b.re)));
+            nyx_physics::push_mode_scalar(
+                &mut scalars,
+                &mut mode_scalars,
+                j,
+                "n_B",
+                "",
+                format!("n_B {mode_num}"),
+                Scalar::Num(n_b.re),
+            );
         }
         let alpha_db_cm = ALPHA_DB_PER_CM_FROM_NEG_IM_KY * (-k_y.im);
-        scalars.push((format!("alpha {mode_num} (dB/cm)"), Scalar::Num(alpha_db_cm)));
-        scalars.push((format!("k_y re {mode_num} (rad/m)"), Scalar::Num(k_y.re)));
-        scalars.push((format!("k_y im {mode_num} (rad/m)"), Scalar::Num(k_y.im)));
-        scalars.push((format!("phase {mode_num} (rad)"), Scalar::Num(k_y.re * asm.period_y)));
-        scalars.push((format!("v_g {mode_num} (m/s)"), Scalar::Num(m_metrics.vg)));
+        nyx_physics::push_mode_scalar(
+            &mut scalars,
+            &mut mode_scalars,
+            j,
+            "alpha",
+            "dB/cm",
+            format!("alpha {mode_num} (dB/cm)"),
+            Scalar::Num(alpha_db_cm),
+        );
+        nyx_physics::push_mode_scalar(
+            &mut scalars,
+            &mut mode_scalars,
+            j,
+            "k_y re",
+            "rad/m",
+            format!("k_y re {mode_num} (rad/m)"),
+            Scalar::Num(k_y.re),
+        );
+        nyx_physics::push_mode_scalar(
+            &mut scalars,
+            &mut mode_scalars,
+            j,
+            "k_y im",
+            "rad/m",
+            format!("k_y im {mode_num} (rad/m)"),
+            Scalar::Num(k_y.im),
+        );
+        nyx_physics::push_mode_scalar(
+            &mut scalars,
+            &mut mode_scalars,
+            j,
+            "phase",
+            "rad",
+            format!("phase {mode_num} (rad)"),
+            Scalar::Num(k_y.re * asm.period_y),
+        );
+        nyx_physics::push_mode_scalar(
+            &mut scalars,
+            &mut mode_scalars,
+            j,
+            "v_g",
+            "m/s",
+            format!("v_g {mode_num} (m/s)"),
+            Scalar::Num(m_metrics.vg),
+        );
         if m_metrics.vg.abs() > 1e-9 * C0 {
-            scalars.push((format!("n_g {mode_num}"), Scalar::Num(C0 / m_metrics.vg)));
+            nyx_physics::push_mode_scalar(
+                &mut scalars,
+                &mut mode_scalars,
+                j,
+                "n_g",
+                "",
+                format!("n_g {mode_num}"),
+                Scalar::Num(C0 / m_metrics.vg),
+            );
         }
-        scalars.push((format!("Ex share {mode_num}"), Scalar::Num(m_metrics.comp_shares[0])));
-        scalars.push((format!("Ey share {mode_num}"), Scalar::Num(m_metrics.comp_shares[1])));
-        scalars.push((format!("Ez share {mode_num}"), Scalar::Num(m_metrics.comp_shares[2])));
+        nyx_physics::push_mode_scalar(
+            &mut scalars,
+            &mut mode_scalars,
+            j,
+            "Ex share",
+            "",
+            format!("Ex share {mode_num}"),
+            Scalar::Num(m_metrics.comp_shares[0]),
+        );
+        nyx_physics::push_mode_scalar(
+            &mut scalars,
+            &mut mode_scalars,
+            j,
+            "Ey share",
+            "",
+            format!("Ey share {mode_num}"),
+            Scalar::Num(m_metrics.comp_shares[1]),
+        );
+        nyx_physics::push_mode_scalar(
+            &mut scalars,
+            &mut mode_scalars,
+            j,
+            "Ez share",
+            "",
+            format!("Ez share {mode_num}"),
+            Scalar::Num(m_metrics.comp_shares[2]),
+        );
         for &(dom_label, share) in &m_metrics.domain_shares {
-            scalars.push((format!("share in domain {dom_label} {mode_num}"), Scalar::Num(share)));
+            nyx_physics::push_mode_scalar(
+                &mut scalars,
+                &mut mode_scalars,
+                j,
+                "share in domain",
+                "",
+                format!("share in domain {dom_label} {mode_num}"),
+                Scalar::Num(share),
+            );
         }
-        scalars.push((format!("layer fraction {mode_num}"), Scalar::Num(m_metrics.layer_fraction)));
+        nyx_physics::push_mode_scalar(
+            &mut scalars,
+            &mut mode_scalars,
+            j,
+            "layer fraction",
+            "",
+            format!("layer fraction {mode_num}"),
+            Scalar::Num(m_metrics.layer_fraction),
+        );
     }
 
     scalars.push(
@@ -607,10 +732,11 @@ pub fn bloch_fields_cells(
     Ok(SolveResult {
         physics: "ems".into(),
         study: "bloch".into(),
-        order: 2,
+        order: asm.order as u8,
         dim: 3,
         solutions,
         scalars,
+        mode_scalars,
         log,
         dofs: asm.n,
         seconds: 0.0,
@@ -838,6 +964,8 @@ pub fn bloch_fields_cells_mixed(
 
     let mut solutions = Vec::with_capacity(solved.modes.len());
     let mut scalars = Vec::new();
+    let mut mode_scalars = Vec::new();
+    let so = (asm.order != 2).then_some(2);
 
     for (j, &(n_b, vec_idx)) in solved.modes.iter().enumerate() {
         let x = asm.red.expand(&solved.vectors[vec_idx]);
@@ -882,7 +1010,7 @@ pub fn bloch_fields_cells_mixed(
         let s = 1.0 / mag.iter().cloned().fold(0.0, f64::max).max(1e-300);
         let avg = |vals: Vec<f64>| node_average(&simplex, &vals.iter().map(|v| v * s).collect::<Vec<f64>>(), 1, 2);
 
-        let fields = vec![
+        let mut fields = vec![
             Field::scalar("|E|", "a.u.", avg(mag)),
             Field::scalar("|Exz|", "a.u.", avg(mag_xz)),
             Field::scalar("|Ey|", "a.u.", avg(mag_y)),
@@ -890,6 +1018,11 @@ pub fn bloch_fields_cells_mixed(
             Field::scalar("Re Ey", "a.u.", avg(e_phys.iter().map(|v| (v[1] * rot).re).collect())),
             Field::scalar("Re Ez", "a.u.", avg(e_phys.iter().map(|v| (v[2] * rot).re).collect())),
         ];
+        if let Some(o) = so {
+            for f in &mut fields {
+                f.sample_order = Some(o);
+            }
+        }
 
         let e_scale = rot * s;
         let mut cells = CellFields::new(&simplex, 2);
@@ -943,34 +1076,154 @@ pub fn bloch_fields_cells_mixed(
         solutions.push(Solution {
             label,
             fields,
-            cell_fields: cell_fields_of(&cells),
+            cell_fields: nyx_physics::cell_fields_of_with_order(&cells, so),
             value: Some(n_b.re),
             eigenvalue: Some([n_b.re, n_b.im]),
         });
 
-        scalars.push((format!("n_B re {mode_num}"), Scalar::Num(n_b.re)));
-        scalars.push((format!("n_B im {mode_num}"), Scalar::Num(n_b.im)));
+        nyx_physics::push_mode_scalar(
+            &mut scalars,
+            &mut mode_scalars,
+            j,
+            "n_B re",
+            "",
+            format!("n_B re {mode_num}"),
+            Scalar::Num(n_b.re),
+        );
+        nyx_physics::push_mode_scalar(
+            &mut scalars,
+            &mut mode_scalars,
+            j,
+            "n_B im",
+            "",
+            format!("n_B im {mode_num}"),
+            Scalar::Num(n_b.im),
+        );
         if lossy {
-            scalars.push((format!("n_B {mode_num}"), Scalar::Text(format!("{:.8} {:+.4e}i", n_b.re, n_b.im))));
+            nyx_physics::push_mode_scalar(
+                &mut scalars,
+                &mut mode_scalars,
+                j,
+                "n_B",
+                "",
+                format!("n_B {mode_num}"),
+                Scalar::Text(format!("{:.8} {:+.4e}i", n_b.re, n_b.im)),
+            );
         } else {
-            scalars.push((format!("n_B {mode_num}"), Scalar::Num(n_b.re)));
+            nyx_physics::push_mode_scalar(
+                &mut scalars,
+                &mut mode_scalars,
+                j,
+                "n_B",
+                "",
+                format!("n_B {mode_num}"),
+                Scalar::Num(n_b.re),
+            );
         }
         let alpha_db_cm = ALPHA_DB_PER_CM_FROM_NEG_IM_KY * (-k_y.im);
-        scalars.push((format!("alpha {mode_num} (dB/cm)"), Scalar::Num(alpha_db_cm)));
-        scalars.push((format!("k_y re {mode_num} (rad/m)"), Scalar::Num(k_y.re)));
-        scalars.push((format!("k_y im {mode_num} (rad/m)"), Scalar::Num(k_y.im)));
-        scalars.push((format!("phase {mode_num} (rad)"), Scalar::Num(k_y.re * asm.period_y)));
-        scalars.push((format!("v_g {mode_num} (m/s)"), Scalar::Num(m_metrics.vg)));
+        nyx_physics::push_mode_scalar(
+            &mut scalars,
+            &mut mode_scalars,
+            j,
+            "alpha",
+            "dB/cm",
+            format!("alpha {mode_num} (dB/cm)"),
+            Scalar::Num(alpha_db_cm),
+        );
+        nyx_physics::push_mode_scalar(
+            &mut scalars,
+            &mut mode_scalars,
+            j,
+            "k_y re",
+            "rad/m",
+            format!("k_y re {mode_num} (rad/m)"),
+            Scalar::Num(k_y.re),
+        );
+        nyx_physics::push_mode_scalar(
+            &mut scalars,
+            &mut mode_scalars,
+            j,
+            "k_y im",
+            "rad/m",
+            format!("k_y im {mode_num} (rad/m)"),
+            Scalar::Num(k_y.im),
+        );
+        nyx_physics::push_mode_scalar(
+            &mut scalars,
+            &mut mode_scalars,
+            j,
+            "phase",
+            "rad",
+            format!("phase {mode_num} (rad)"),
+            Scalar::Num(k_y.re * asm.period_y),
+        );
+        nyx_physics::push_mode_scalar(
+            &mut scalars,
+            &mut mode_scalars,
+            j,
+            "v_g",
+            "m/s",
+            format!("v_g {mode_num} (m/s)"),
+            Scalar::Num(m_metrics.vg),
+        );
         if m_metrics.vg.abs() > 1e-9 * C0 {
-            scalars.push((format!("n_g {mode_num}"), Scalar::Num(C0 / m_metrics.vg)));
+            nyx_physics::push_mode_scalar(
+                &mut scalars,
+                &mut mode_scalars,
+                j,
+                "n_g",
+                "",
+                format!("n_g {mode_num}"),
+                Scalar::Num(C0 / m_metrics.vg),
+            );
         }
-        scalars.push((format!("Ex share {mode_num}"), Scalar::Num(m_metrics.comp_shares[0])));
-        scalars.push((format!("Ey share {mode_num}"), Scalar::Num(m_metrics.comp_shares[1])));
-        scalars.push((format!("Ez share {mode_num}"), Scalar::Num(m_metrics.comp_shares[2])));
+        nyx_physics::push_mode_scalar(
+            &mut scalars,
+            &mut mode_scalars,
+            j,
+            "Ex share",
+            "",
+            format!("Ex share {mode_num}"),
+            Scalar::Num(m_metrics.comp_shares[0]),
+        );
+        nyx_physics::push_mode_scalar(
+            &mut scalars,
+            &mut mode_scalars,
+            j,
+            "Ey share",
+            "",
+            format!("Ey share {mode_num}"),
+            Scalar::Num(m_metrics.comp_shares[1]),
+        );
+        nyx_physics::push_mode_scalar(
+            &mut scalars,
+            &mut mode_scalars,
+            j,
+            "Ez share",
+            "",
+            format!("Ez share {mode_num}"),
+            Scalar::Num(m_metrics.comp_shares[2]),
+        );
         for &(dom_label, share) in &m_metrics.domain_shares {
-            scalars.push((format!("share in domain {dom_label} {mode_num}"), Scalar::Num(share)));
+            nyx_physics::push_mode_scalar(
+                &mut scalars,
+                &mut mode_scalars,
+                j,
+                "share in domain",
+                "",
+                format!("share in domain {dom_label} {mode_num}"),
+                Scalar::Num(share),
+            );
         }
-        scalars.push((format!("layer fraction {mode_num}"), Scalar::Num(m_metrics.layer_fraction)));
+        nyx_physics::push_mode_scalar(
+            &mut scalars,
+            &mut mode_scalars,
+            j,
+            "layer fraction",
+            "",
+            format!("layer fraction {mode_num}"),
+            Scalar::Num(m_metrics.layer_fraction),
+        );
     }
 
     scalars.push(
@@ -1009,10 +1262,11 @@ pub fn bloch_fields_cells_mixed(
     Ok(SolveResult {
         physics: "ems".into(),
         study: "bloch".into(),
-        order: 2,
+        order: asm.order as u8,
         dim: 3,
         solutions,
         scalars,
+        mode_scalars,
         log,
         dofs: asm.n,
         seconds: 0.0,

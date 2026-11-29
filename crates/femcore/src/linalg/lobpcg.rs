@@ -13,7 +13,7 @@
 //!   which avoids the ill-conditioned Gram matrices of the textbook variant.
 //!
 //! `which` selects the lowest or the highest eigenvalues. For interior eigenvalues use Jacobi–Davidson
-//! ([`crate::linalg::jd`]) or the contour solver ([`crate::linalg::contour`]).
+//! ([`crate::linalg::jd`]) or the contour solver (`contour::contour_eigs` under `extra-solvers`).
 
 use crate::linalg::csr::Csr;
 use crate::linalg::dense::{Dense, DenseError, hermitian_eig};

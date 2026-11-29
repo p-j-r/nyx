@@ -204,7 +204,10 @@ fn recover_phi_real(k_pp: &RCsr, k_pu: &RCsr, u_vecs: &[Vec<f64>]) -> Result<Vec
         let pu = k_pu.matvec(u);
         let rhs: Vec<f64> = pu.iter().map(|&v| -v).collect();
         let rhs_hat = scale_vec(&rhs, &d_p);
-        let p_hat = solver.solve(&rhs_hat);
+        let (p_hat, chk) = solver.solve_checked(&k_pp_hat, &rhs_hat);
+        if !chk.algebraic_residual.is_finite() || chk.algebraic_residual > 1e-3 {
+            return Err(format!("electrical Schur solve backward residual too large: {:.3e}", chk.algebraic_residual));
+        }
         out.push(scale_vec(&p_hat, &d_p));
     }
     Ok(out)
@@ -223,7 +226,10 @@ pub(crate) fn recover_phi_complex(k_pp: &CCsr, k_pu: &CCsr, u_vecs: &[Vec<C64>])
         let pu = k_pu.matvec(u);
         let rhs: Vec<C64> = pu.iter().map(|&v| -v).collect();
         let rhs_hat = scale_vec(&rhs, &d_p);
-        let p_hat = solver.solve(&rhs_hat);
+        let (p_hat, chk) = solver.solve_checked(&k_pp_hat, &rhs_hat);
+        if !chk.algebraic_residual.is_finite() || chk.algebraic_residual > 1e-3 {
+            return Err(format!("electrical Schur solve backward residual too large: {:.3e}", chk.algebraic_residual));
+        }
         out.push(scale_vec(&p_hat, &d_p));
     }
     Ok(out)
@@ -416,7 +422,7 @@ pub(crate) fn solve_piezo_complex_schur(input: &PiezoComplexEigenInput<'_>) -> R
     let k_uu = crate::piezo_asm::sub_csr(k_red, 0, n_u, 0, n_u);
     let k_up = crate::piezo_asm::sub_csr(k_red, 0, n_u, n_u, n_tot);
 
-    let mut candidates: Vec<(C64, Vec<C64>, f64)> = Vec::with_capacity(res.values.len());
+    let mut raw_modes: Vec<(C64, Vec<C64>)> = Vec::with_capacity(res.values.len());
     for (i, &th) in res.values.iter().enumerate() {
         if th.norm() == 0.0 || th.norm() < th_cut {
             continue;
@@ -430,9 +436,14 @@ pub(crate) fn solve_piezo_complex_schur(input: &PiezoComplexEigenInput<'_>) -> R
         if un <= 1e-300 {
             continue;
         }
-        let mut u: Vec<C64> = u_raw.iter().map(|&z| z / un).collect();
-        let p_vec = recover_phi_complex(k_pp, k_pu, &[u.clone()])?.pop().unwrap_or_default();
+        let u: Vec<C64> = u_raw.iter().map(|&z| z / un).collect();
+        raw_modes.push((s, u));
+    }
+    let u_batch: Vec<Vec<C64>> = raw_modes.iter().map(|(_, u)| u.clone()).collect();
+    let p_batch = recover_phi_complex(k_pp, k_pu, &u_batch)?;
 
+    let mut candidates: Vec<(C64, Vec<C64>, f64)> = Vec::with_capacity(raw_modes.len());
+    for ((s, mut u), p_vec) in raw_modes.into_iter().zip(p_batch) {
         k_uu.spmv(&u, &mut r0);
         if k_up.ncols() > 0 {
             let mut ku_p = vec![C64::ZERO; n_u];
@@ -1838,6 +1849,7 @@ fn build_eigen_result(
     let n_mech = asm.constraints.n_mech;
     let mut solutions = Vec::with_capacity(solved.freqs.len());
     let mut scalars = Vec::new();
+    let mut mode_scalars = Vec::new();
     let mut unstable_count = 0usize;
     let report_complex = asm.has_pml || asm.has_damping || (asm.is_complex && !asm.is_hermitian);
 
@@ -1867,7 +1879,15 @@ fn build_eigen_result(
 
         let (label, val_f) = if !report_complex {
             let f_val = raw_f.re;
-            scalars.push((format!("f{} (Hz)", j + 1), Scalar::Num(f_val)));
+            nyx_physics::push_mode_scalar(
+                &mut scalars,
+                &mut mode_scalars,
+                j,
+                "f",
+                "Hz",
+                format!("f{} (Hz)", j + 1),
+                Scalar::Num(f_val),
+            );
             (format!("mode {}: {:.6} Hz", j + 1, f_val), f_val)
         } else if asm.has_pml {
             let scale2 = scale * scale;
@@ -1888,6 +1908,7 @@ fn build_eigen_result(
                 asm.has_pml,
                 asm.has_interior,
                 &mut scalars,
+                &mut mode_scalars,
                 &mut unstable_count,
             )
         } else {
@@ -1907,17 +1928,65 @@ fn build_eigen_result(
             } else {
                 format!("mode {}: {:.6e} {:+.3e}i Hz (Q = {:.3e})", j + 1, raw_f.re, raw_f.im, q)
             };
-            scalars.push((format!("f{} (Hz)", j + 1), Scalar::Text(format!("{:.8e} {:+.4e}i", raw_f.re, raw_f.im))));
+            nyx_physics::push_mode_scalar(
+                &mut scalars,
+                &mut mode_scalars,
+                j,
+                "f",
+                "Hz",
+                format!("f{} (Hz)", j + 1),
+                Scalar::Text(format!("{:.8e} {:+.4e}i", raw_f.re, raw_f.im)),
+            );
             if q.is_finite() {
-                scalars.push((format!("Q{}", j + 1), Scalar::Num(q)));
+                nyx_physics::push_mode_scalar(
+                    &mut scalars,
+                    &mut mode_scalars,
+                    j,
+                    "Q",
+                    "",
+                    format!("Q{}", j + 1),
+                    Scalar::Num(q),
+                );
             }
-            scalars.push((format!("f re {} (Hz)", j + 1), Scalar::Num(raw_f.re)));
-            scalars.push((format!("f im {} (Hz)", j + 1), Scalar::Num(raw_f.im)));
+            nyx_physics::push_mode_scalar(
+                &mut scalars,
+                &mut mode_scalars,
+                j,
+                "f re",
+                "Hz",
+                format!("f re {} (Hz)", j + 1),
+                Scalar::Num(raw_f.re),
+            );
+            nyx_physics::push_mode_scalar(
+                &mut scalars,
+                &mut mode_scalars,
+                j,
+                "f im",
+                "Hz",
+                format!("f im {} (Hz)", j + 1),
+                Scalar::Num(raw_f.im),
+            );
             (lbl, raw_f.re)
         };
 
-        scalars.push((format!("mechanical energy share {}", j + 1), Scalar::Num(mech_share)));
-        scalars.push((format!("electrical energy share {}", j + 1), Scalar::Num(elec_share)));
+        nyx_physics::push_mode_scalar(
+            &mut scalars,
+            &mut mode_scalars,
+            j,
+            "mechanical energy share",
+            "",
+            format!("mechanical energy share {}", j + 1),
+            Scalar::Num(mech_share),
+        );
+        nyx_physics::push_mode_scalar(
+            &mut scalars,
+            &mut mode_scalars,
+            j,
+            "electrical energy share",
+            "",
+            format!("electrical energy share {}", j + 1),
+            Scalar::Num(elec_share),
+        );
 
         solutions.push(Solution { label, fields, cell_fields, value: Some(val_f), ..Default::default() });
     }
@@ -1972,6 +2041,7 @@ fn build_eigen_result(
         dim: d as u8,
         solutions,
         scalars,
+        mode_scalars,
         log,
         seconds: t0.elapsed().as_secs_f64(),
         dofs: asm.constraints.n_tot,

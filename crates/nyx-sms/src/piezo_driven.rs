@@ -476,7 +476,7 @@ fn run_piezo_driven_core(asm: &PiezoDrivenAssembly) -> Result<SweepCoreResult, S
         rom_sweep_seconds += summary.rom_sweep_seconds;
         diag.solver_kind = format!("prom_{backend_name}");
         diag.per_mode_residuals = summary.prom_residuals;
-        diag.max_algebraic_residual = diag.max_algebraic_residual.max(max_residual).max(max_conv_res);
+        diag.max_algebraic_residual = diag.max_algebraic_residual.max(summary.max_hdm_residual).max(max_conv_res);
         diag.model_truncation_rel = Some(max_residual);
     } else {
         let mut solver = SparseDrivenSolver::new(&asm.solver, asm.blr_tol);
@@ -708,6 +708,7 @@ fn finish_driven_result(
         seconds: t0.elapsed().as_secs_f64(),
         diagnostics: Some(diagnostics),
         error_budget: Some(error_budget),
+        mode_scalars: Vec::new(),
     }
 }
 

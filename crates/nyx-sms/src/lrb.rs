@@ -352,7 +352,15 @@ pub(crate) fn quadratic_modes_complex_checked(
     nev: usize,
 ) -> Result<QuadraticModesChecked, String> {
     let n = kf.nrows();
-    // A = [[0, I], [-K, -C]], B = [[I, 0], [0, M]]
+    // Scale the companion pencil by characteristic angular frequency `s` (`lambda = s * mu`) and max mass magnitude `m_scale`
+    // so both blocks remain well-conditioned across kHz–GHz systems:
+    //   A = [[0, I], [-K/(s^2*m_scale), -C/(s*m_scale)]],  B = [[I, 0], [0, M/m_scale]].
+    let s = omega_s.abs().max(1.0);
+    let m_scale = mf.values().iter().map(|z| z.norm()).fold(0.0_f64, f64::max).max(1e-300);
+    let inv_k = 1.0 / (s * s * m_scale);
+    let inv_c = 1.0 / (s * m_scale);
+    let inv_m = 1.0 / m_scale;
+
     let mut a = CCoo::new(2 * n, 2 * n);
     let mut b = CCoo::new(2 * n, 2 * n);
     for i in 0..n {
@@ -361,23 +369,24 @@ pub(crate) fn quadratic_modes_complex_checked(
     }
     for r in 0..n {
         for p in kf.indptr()[r]..kf.indptr()[r + 1] {
-            a.push(n + r, kf.indices()[p] as usize, -kf.values()[p]);
+            a.push(n + r, kf.indices()[p] as usize, -kf.values()[p] * inv_k);
         }
         for p in cc.indptr()[r]..cc.indptr()[r + 1] {
-            a.push(n + r, n + cc.indices()[p] as usize, -cc.values()[p]);
+            a.push(n + r, n + cc.indices()[p] as usize, -cc.values()[p] * inv_c);
         }
         for p in mf.indptr()[r]..mf.indptr()[r + 1] {
-            b.push(n + r, n + mf.indices()[p] as usize, mf.values()[p]);
+            b.push(n + r, n + mf.indices()[p] as usize, mf.values()[p] * inv_m);
         }
     }
     let (ac, bc) = (a.to_csr(), b.to_csr());
-    // lambda = i omega; the shift sits on the positive imaginary axis
-    let pairs = eigs_complex(&ac, &bc, c(0.0, omega_s), nev, 1e-9, 600)?;
+    // lambda = i omega = s * mu; shift sits on the scaled positive imaginary axis
+    let pairs = eigs_complex(&ac, &bc, c(0.0, omega_s / s), nev, 1e-10, 600)?;
     let mut omegas = vec![];
     let mut vecs = vec![];
     let mut residuals = vec![];
     let vec_norm2 = |v: &[C]| -> f64 { v.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt() };
-    for (i, &l) in pairs.values.iter().enumerate() {
+    for (i, &mu) in pairs.values.iter().enumerate() {
+        let l = mu * s;
         let u_raw = &pairs.vectors[i][..n];
         let u_norm = vec_norm2(u_raw);
         let r_i = if u_norm > 0.0 {
@@ -454,7 +463,7 @@ pub(crate) fn solve_lrb_mixed(
 ) -> Result<SolveResult, String> {
     if f_search <= 0.0 {
         return Err(
-            "low-reflecting boundaries need a search frequency (the problem is quadratic in the frequency)".into()
+            "low-reflecting boundaries and viscoelastic damping need a positive search frequency (the problem is quadratic in the frequency)".into()
         );
     }
     if !spec.periodic.is_empty() {
@@ -488,6 +497,7 @@ pub(crate) fn solve_lrb_mixed(
     order_idx.sort_by(|&a, &b| solved.omegas[a].re.partial_cmp(&solved.omegas[b].re).unwrap());
     let mut solutions = Vec::new();
     let mut scalars = Vec::new();
+    let mut mode_scalars = Vec::new();
     let mut unstable_count = 0usize;
     for (j, &i) in order_idx.iter().enumerate() {
         let f = solved.omegas[i] / (2.0 * std::f64::consts::PI);
@@ -507,9 +517,25 @@ pub(crate) fn solve_lrb_mixed(
             format!("mode {}: {:.6e} {:+.3e}i Hz (Q = {:.3e})", j + 1, f.re, f.im, q)
         };
         solutions.push(Solution { label, fields, cell_fields, value: Some(f.re), ..Default::default() });
-        scalars.push((format!("f{} (Hz)", j + 1), Scalar::Text(format!("{:.8e} {:+.4e}i", f.re, f.im))));
+        nyx_physics::push_mode_scalar(
+            &mut scalars,
+            &mut mode_scalars,
+            j,
+            "f",
+            "Hz",
+            format!("f{} (Hz)", j + 1),
+            Scalar::Text(format!("{:.8e} {:+.4e}i", f.re, f.im)),
+        );
         if q.is_finite() {
-            scalars.push((format!("Q{}", j + 1), Scalar::Num(q)));
+            nyx_physics::push_mode_scalar(
+                &mut scalars,
+                &mut mode_scalars,
+                j,
+                "Q",
+                "",
+                format!("Q{}", j + 1),
+                Scalar::Num(q),
+            );
         }
     }
     let mut log = vec![format!(
@@ -530,6 +556,7 @@ pub(crate) fn solve_lrb_mixed(
         dim: d as u8,
         solutions,
         scalars,
+        mode_scalars,
         log,
         seconds: t0.elapsed().as_secs_f64(),
         dofs: n,
@@ -578,7 +605,7 @@ pub fn assemble_lrb(
     crate::problem::check_simplex_straight(mesh)?;
     if f_search <= 0.0 {
         return Err(
-            "low-reflecting boundaries need a search frequency (the problem is quadratic in the frequency)".into()
+            "low-reflecting boundaries and viscoelastic damping need a positive search frequency (the problem is quadratic in the frequency)".into()
         );
     }
     if !spec.periodic.is_empty() {
@@ -636,6 +663,7 @@ pub fn lrb_fields(mesh: &Discretisation, asm: &LrbAssembly, solved: &LrbSolve) -
     order_idx.sort_by(|&a, &b| omegas[a].re.partial_cmp(&omegas[b].re).unwrap());
     let mut solutions = vec![];
     let mut scalars = vec![];
+    let mut mode_scalars = vec![];
     let mut unstable_count = 0usize;
     for (j, &i) in order_idx.iter().enumerate() {
         let f = omegas[i] / (2.0 * std::f64::consts::PI);
@@ -661,9 +689,25 @@ pub fn lrb_fields(mesh: &Discretisation, asm: &LrbAssembly, solved: &LrbSolve) -
             value: Some(f.re),
             ..Default::default()
         });
-        scalars.push((format!("f{} (Hz)", j + 1), Scalar::Text(format!("{:.8e} {:+.4e}i", f.re, f.im))));
+        nyx_physics::push_mode_scalar(
+            &mut scalars,
+            &mut mode_scalars,
+            j,
+            "f",
+            "Hz",
+            format!("f{} (Hz)", j + 1),
+            Scalar::Text(format!("{:.8e} {:+.4e}i", f.re, f.im)),
+        );
         if q.is_finite() {
-            scalars.push((format!("Q{}", j + 1), Scalar::Num(q)));
+            nyx_physics::push_mode_scalar(
+                &mut scalars,
+                &mut mode_scalars,
+                j,
+                "Q",
+                "",
+                format!("Q{}", j + 1),
+                Scalar::Num(q),
+            );
         }
     }
     let mut log = vec![format!(
@@ -683,6 +727,7 @@ pub fn lrb_fields(mesh: &Discretisation, asm: &LrbAssembly, solved: &LrbSolve) -
         dim: d as u8,
         solutions,
         scalars,
+        mode_scalars,
         log,
         dofs: n,
         diagnostics: Some(diagnostics),

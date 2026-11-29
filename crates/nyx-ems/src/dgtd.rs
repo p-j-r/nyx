@@ -4996,6 +4996,7 @@ pub fn dgtd_fields(mesh: &Mesh, asm: &DgtdAssembly, sol: &DgtdSolve) -> Result<S
         seconds: sol.solve_time_s,
         solutions,
         scalars,
+        mode_scalars: Vec::new(),
         log: vec![],
         diagnostics,
         error_budget: None,

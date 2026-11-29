@@ -645,6 +645,7 @@ pub fn cross_section_fields(
     let modes = &solved.modes;
     let mut solutions = vec![];
     let mut scalars = vec![];
+    let mut mode_scalars = vec![];
     let mut unstable_count = 0usize;
 
     let any_pml = asm.pml_cells.iter().any(|&p| p);
@@ -788,8 +789,24 @@ pub fn cross_section_fields(
                 value: Some(freq),
                 eigenvalue: Some([fz.re, fz.im]),
             });
-            scalars.push((format!("f{} (Hz)", j + 1), Scalar::Text(format!("{:.8e} {:+.4e}i", fz.re, fz.im))));
-            scalars.push((format!("Q{}", j + 1), Scalar::Num(q)));
+            nyx_physics::push_mode_scalar(
+                &mut scalars,
+                &mut mode_scalars,
+                j,
+                "f",
+                "Hz",
+                format!("f{} (Hz)", j + 1),
+                Scalar::Text(format!("{:.8e} {:+.4e}i", fz.re, fz.im)),
+            );
+            nyx_physics::push_mode_scalar(
+                &mut scalars,
+                &mut mode_scalars,
+                j,
+                "Q",
+                "",
+                format!("Q{}", j + 1),
+                Scalar::Num(q),
+            );
         } else {
             solutions.push(Solution {
                 label: format!("mode {}: {:.6} Hz", j + 1, freq),
@@ -798,25 +815,81 @@ pub fn cross_section_fields(
                 value: Some(freq),
                 eigenvalue: Some([fz.re, fz.im]),
             });
-            scalars.push((format!("f{} (Hz)", j + 1), Scalar::Num(freq)));
+            nyx_physics::push_mode_scalar(
+                &mut scalars,
+                &mut mode_scalars,
+                j,
+                "f",
+                "Hz",
+                format!("f{} (Hz)", j + 1),
+                Scalar::Num(freq),
+            );
         }
-        scalars.push((format!("layer fraction {}", j + 1), Scalar::Num(layer_fraction)));
-        scalars.push((format!("f re {} (Hz)", j + 1), Scalar::Num(fz.re)));
-        scalars.push((format!("f im {} (Hz)", j + 1), Scalar::Num(fz.im)));
+        nyx_physics::push_mode_scalar(
+            &mut scalars,
+            &mut mode_scalars,
+            j,
+            "layer fraction",
+            "",
+            format!("layer fraction {}", j + 1),
+            Scalar::Num(layer_fraction),
+        );
+        nyx_physics::push_mode_scalar(
+            &mut scalars,
+            &mut mode_scalars,
+            j,
+            "f re",
+            "Hz",
+            format!("f re {} (Hz)", j + 1),
+            Scalar::Num(fz.re),
+        );
+        nyx_physics::push_mode_scalar(
+            &mut scalars,
+            &mut mode_scalars,
+            j,
+            "f im",
+            "Hz",
+            format!("f im {} (Hz)", j + 1),
+            Scalar::Num(fz.im),
+        );
         if has_interior && any_pml {
             let two_pi = 2.0 * std::f64::consts::PI;
             let p_pml = (two_pi * fz.re) * (two_pi * fz.im) * phys_mass_norm;
-            scalars.push((format!("P_pml {} (W)", j + 1), Scalar::Num(p_pml)));
+            nyx_physics::push_mode_scalar(
+                &mut scalars,
+                &mut mode_scalars,
+                j,
+                "P_pml",
+                "W",
+                format!("P_pml {} (W)", j + 1),
+                Scalar::Num(p_pml),
+            );
         }
         let total: f64 = energy[j].iter().map(|e| e[0] + e[1] + e[2]).sum();
         let share = |x: f64| if total > 0.0 { x / total } else { 0.0 };
         for (k, name) in share_names.iter().enumerate() {
             let part: f64 = energy[j].iter().map(|e| e[k]).sum();
-            scalars.push((format!("{name} share {}", j + 1), Scalar::Num(share(part))));
+            nyx_physics::push_mode_scalar(
+                &mut scalars,
+                &mut mode_scalars,
+                j,
+                &format!("{name} share"),
+                "",
+                format!("{name} share {}", j + 1),
+                Scalar::Num(share(part)),
+            );
         }
         for (d, label) in domains.iter().enumerate() {
             let e = energy[j][d];
-            scalars.push((format!("share in domain {label} {}", j + 1), Scalar::Num(share(e[0] + e[1] + e[2]))));
+            nyx_physics::push_mode_scalar(
+                &mut scalars,
+                &mut mode_scalars,
+                j,
+                "share in domain",
+                "",
+                format!("share in domain {label} {}", j + 1),
+                Scalar::Num(share(e[0] + e[1] + e[2])),
+            );
         }
     }
     if solutions.is_empty() {
@@ -836,6 +909,7 @@ pub fn cross_section_fields(
         dim: 2,
         solutions,
         scalars,
+        mode_scalars,
         log,
         dofs: asm.n,
         diagnostics: Some(diagnostics),
@@ -855,6 +929,7 @@ fn cross_section_fields_mixed(
     let modes = &solved.modes;
     let mut solutions = Vec::new();
     let mut scalars = Vec::new();
+    let mut mode_scalars = Vec::new();
     let mut unstable_count = 0usize;
 
     let any_pml = asm.pml_cells.iter().any(|&p| p);
@@ -1047,8 +1122,24 @@ fn cross_section_fields_mixed(
                 value: Some(freq),
                 eigenvalue: Some([fz.re, fz.im]),
             });
-            scalars.push((format!("f{} (Hz)", j + 1), Scalar::Text(format!("{:.8e} {:+.4e}i", fz.re, fz.im))));
-            scalars.push((format!("Q{}", j + 1), Scalar::Num(q)));
+            nyx_physics::push_mode_scalar(
+                &mut scalars,
+                &mut mode_scalars,
+                j,
+                "f",
+                "Hz",
+                format!("f{} (Hz)", j + 1),
+                Scalar::Text(format!("{:.8e} {:+.4e}i", fz.re, fz.im)),
+            );
+            nyx_physics::push_mode_scalar(
+                &mut scalars,
+                &mut mode_scalars,
+                j,
+                "Q",
+                "",
+                format!("Q{}", j + 1),
+                Scalar::Num(q),
+            );
         } else {
             solutions.push(Solution {
                 label: format!("mode {}: {:.6} Hz", j + 1, freq),
@@ -1057,25 +1148,81 @@ fn cross_section_fields_mixed(
                 value: Some(freq),
                 eigenvalue: Some([fz.re, fz.im]),
             });
-            scalars.push((format!("f{} (Hz)", j + 1), Scalar::Num(freq)));
+            nyx_physics::push_mode_scalar(
+                &mut scalars,
+                &mut mode_scalars,
+                j,
+                "f",
+                "Hz",
+                format!("f{} (Hz)", j + 1),
+                Scalar::Num(freq),
+            );
         }
-        scalars.push((format!("layer fraction {}", j + 1), Scalar::Num(layer_fraction)));
-        scalars.push((format!("f re {} (Hz)", j + 1), Scalar::Num(fz.re)));
-        scalars.push((format!("f im {} (Hz)", j + 1), Scalar::Num(fz.im)));
+        nyx_physics::push_mode_scalar(
+            &mut scalars,
+            &mut mode_scalars,
+            j,
+            "layer fraction",
+            "",
+            format!("layer fraction {}", j + 1),
+            Scalar::Num(layer_fraction),
+        );
+        nyx_physics::push_mode_scalar(
+            &mut scalars,
+            &mut mode_scalars,
+            j,
+            "f re",
+            "Hz",
+            format!("f re {} (Hz)", j + 1),
+            Scalar::Num(fz.re),
+        );
+        nyx_physics::push_mode_scalar(
+            &mut scalars,
+            &mut mode_scalars,
+            j,
+            "f im",
+            "Hz",
+            format!("f im {} (Hz)", j + 1),
+            Scalar::Num(fz.im),
+        );
         if has_interior && any_pml {
             let two_pi = 2.0 * std::f64::consts::PI;
             let p_pml = (two_pi * fz.re) * (two_pi * fz.im) * phys_mass_norm;
-            scalars.push((format!("P_pml {} (W)", j + 1), Scalar::Num(p_pml)));
+            nyx_physics::push_mode_scalar(
+                &mut scalars,
+                &mut mode_scalars,
+                j,
+                "P_pml",
+                "W",
+                format!("P_pml {} (W)", j + 1),
+                Scalar::Num(p_pml),
+            );
         }
         let total: f64 = energy[j].iter().map(|e| e[0] + e[1] + e[2]).sum();
         let share = |x: f64| if total > 0.0 { x / total } else { 0.0 };
         for (k, name) in share_names.iter().enumerate() {
             let part: f64 = energy[j].iter().map(|e| e[k]).sum();
-            scalars.push((format!("{name} share {}", j + 1), Scalar::Num(share(part))));
+            nyx_physics::push_mode_scalar(
+                &mut scalars,
+                &mut mode_scalars,
+                j,
+                &format!("{name} share"),
+                "",
+                format!("{name} share {}", j + 1),
+                Scalar::Num(share(part)),
+            );
         }
         for (d, label) in domains.iter().enumerate() {
             let e = energy[j][d];
-            scalars.push((format!("share in domain {label} {}", j + 1), Scalar::Num(share(e[0] + e[1] + e[2]))));
+            nyx_physics::push_mode_scalar(
+                &mut scalars,
+                &mut mode_scalars,
+                j,
+                "share in domain",
+                "",
+                format!("share in domain {label} {}", j + 1),
+                Scalar::Num(share(e[0] + e[1] + e[2])),
+            );
         }
     }
     if solutions.is_empty() {
@@ -1095,6 +1242,7 @@ fn cross_section_fields_mixed(
         dim: 2,
         solutions,
         scalars,
+        mode_scalars,
         log,
         dofs: asm.n,
         diagnostics: Some(diagnostics),
@@ -1709,8 +1857,32 @@ fn solve_axisymmetric_piezo(mesh: &Discretisation, spec: &Problem, m: f64) -> Re
     let (axis_mech_pairs, axis_rel_u, axis_phi_fixed, axis_dofs) =
         crate::axisym::axis_constraints_piezo(mesh, order, m)?;
 
-    let (k_full, m_uu, c_uu_full) =
-        crate::axisym::assemble_axisym_piezo_simplex(mesh, &mats, order, m, resolved.as_ref())?;
+    let lrb_labels: Vec<i32> = spec
+        .bcs
+        .iter()
+        .filter(|b| matches!(b.kind, BcKind::LowReflecting))
+        .flat_map(|b| b.labels.iter().copied())
+        .collect();
+    if !lrb_labels.is_empty() && f_search <= 0.0 {
+        return Err(
+            "low-reflecting boundaries need a search frequency (the problem is quadratic in the frequency)".into()
+        );
+    }
+
+    let (k_full, m_uu, c_eta) = crate::axisym::assemble_axisym_piezo_simplex(mesh, &mats, order, m, resolved.as_ref())?;
+    let c_lrb = if lrb_labels.is_empty() {
+        None
+    } else {
+        let c6_raw: Vec<M6> = mats.iter().map(|mat| mat.c6).collect();
+        let rho_raw: Vec<f64> = mats.iter().map(|mat| mat.rho).collect();
+        Some(to_complex(&crate::lrb::damping_matrix_axisym(mesh, &c6_raw, &rho_raw, &lrb_labels, order, 3)))
+    };
+    let c_uu_full = match (c_eta, c_lrb) {
+        (Some(ce), Some(cl)) => Some(femcore::linalg::csr::Csr::axpby(c(1.0, 0.0), &ce, c(1.0, 0.0), &cl)),
+        (Some(ce), None) => Some(ce),
+        (None, Some(cl)) => Some(cl),
+        (None, None) => None,
+    };
     let pml_cells: Vec<bool> =
         (0..mesh.n_cells()).map(|ci| resolved.as_ref().is_some_and(|r| r.contains(mesh.cell_labels[ci]))).collect();
     let has_pml = pml_cells.iter().any(|&p| p);
@@ -1735,7 +1907,7 @@ fn solve_axisymmetric_piezo(mesh: &Discretisation, spec: &Problem, m: f64) -> Re
         axis_dofs,
         rel_u: axis_rel_u,
         rel_p_local: Vec::new(),
-        lrb_labels: &[],
+        lrb_labels: &lrb_labels,
         pml_cells,
         diagnostics,
         has_pml,
@@ -1788,8 +1960,42 @@ fn solve_axisymmetric_piezo_mixed(
     let (axis_mech_pairs, axis_rel_u, axis_phi_fixed, axis_dofs) =
         crate::axisym::axis_constraints_piezo_mixed(mixed, &dof_map, m)?;
 
-    let (k_full, m_uu, c_uu_full) =
+    let lrb_labels: Vec<i32> = spec
+        .bcs
+        .iter()
+        .filter(|b| matches!(b.kind, BcKind::LowReflecting))
+        .flat_map(|b| b.labels.iter().copied())
+        .collect();
+    if !lrb_labels.is_empty() && f_search <= 0.0 {
+        return Err(
+            "low-reflecting boundaries need a search frequency (the problem is quadratic in the frequency)".into()
+        );
+    }
+
+    let (k_full, m_uu, c_eta) =
         crate::axisym::assemble_axisym_piezo_mixed(mixed, &dof_map, &mats, m, resolved.as_ref())?;
+    let c_lrb = if lrb_labels.is_empty() {
+        None
+    } else {
+        let c6_raw: Vec<M6> = mats.iter().map(|mat| mat.c6).collect();
+        let rho_raw: Vec<f64> = mats.iter().map(|mat| mat.rho).collect();
+        Some(to_complex(&crate::lrb::damping_matrix_mixed_weighted(
+            mixed,
+            &dof_map,
+            &c6_raw,
+            &rho_raw,
+            &lrb_labels,
+            3,
+            1.0,
+            true,
+        )))
+    };
+    let c_uu_full = match (c_eta, c_lrb) {
+        (Some(ce), Some(cl)) => Some(femcore::linalg::csr::Csr::axpby(c(1.0, 0.0), &ce, c(1.0, 0.0), &cl)),
+        (Some(ce), None) => Some(ce),
+        (None, Some(cl)) => Some(cl),
+        (None, None) => None,
+    };
     let pml_cells: Vec<bool> =
         (0..mixed.n_cells()).map(|ci| resolved.as_ref().is_some_and(|r| r.contains(mixed.cell_labels[ci]))).collect();
     let has_pml = pml_cells.iter().any(|&p| p);
@@ -1817,7 +2023,7 @@ fn solve_axisymmetric_piezo_mixed(
         axis_dofs,
         rel_u: axis_rel_u,
         rel_p_local: Vec::new(),
-        lrb_labels: &[],
+        lrb_labels: &lrb_labels,
         pml_cells,
         diagnostics,
         has_pml,

@@ -111,7 +111,14 @@ pub fn physics_schema(p: &dyn Physics) -> Value {
                 "minItems": 3,
                 "maxItems": 3
             }),
-            _ => json!({ "type": "number", "description": desc }),
+            PropKind::Dispersive => json!({
+                "description": desc,
+                "oneOf": [
+                    { "type": "number" },
+                    { "type": "object" }
+                ]
+            }),
+            PropKind::Scalar => json!({ "type": "number", "description": desc }),
         };
         props.insert(d.name.clone(), prop_schema);
     }
@@ -120,6 +127,7 @@ pub fn physics_schema(p: &dyn Physics) -> Value {
         "title": format!("nyx problem for {} ({})", p.name(), p.id()),
         "type": "object",
         "properties": {
+            "format": { "const": crate::spec::FORMAT },
             "physics": { "const": p.id() },
             "order": { "type": "integer", "minimum": 1, "maximum": 9 },
             "study": { "oneOf": studies },
