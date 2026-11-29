@@ -18,14 +18,17 @@
 //! and an isometric QR image-space basis $\mathbf{U} \in \mathbb{R}^{n_{\text{red}}\times s}$ for microsecond
 //! full-space residual certification across all sweep frequencies.
 
-use crate::cavity::{assemble_maxwell_with_pml, basis3_keyed, gradient_full, safe_curved_jacobian, Ned3};
+use crate::cavity::{
+    assemble_maxwell_with_pml, assemble_maxwell_with_pml_split, basis3_keyed, gradient_full, safe_curved_jacobian, Ned3,
+};
 use crate::excitation::{assemble_scattered_rhs, excitation_volume_powers, ExcitationSpec, PreparedExcitation};
 use crate::floquet_port::{assemble_floquet_ports_3d, AssembledFloquetPort};
 use crate::ibc::{assemble_ibc_and_jj_3d, reduce_real_csr, reduce_real_vec, AssembledJjPort, SheetCellKind, MU0};
 use crate::mixed_ops::{
-    assemble_ibc_and_jj_3d_mixed, assemble_lumped_ports_3d_mixed, assemble_maxwell_mixed, assemble_waveports_3d_mixed,
-    axes_of_3d_periodic_mixed, iso_mu_inv_c3, match_vertices_mixed, simplex_cell_materials_3d,
-    symmetry_facet_flags_mixed, validate_port_contacts_3d_mixed, vertex_keys_mixed, EmPmlTable, MixedCellMaterials,
+    assemble_ibc_and_jj_3d_mixed, assemble_lumped_ports_3d_mixed, assemble_maxwell_mixed, assemble_maxwell_mixed_split,
+    assemble_waveports_3d_mixed, axes_of_3d_periodic_mixed, iso_mu_inv_c3, match_vertices_mixed,
+    simplex_cell_materials_3d, symmetry_facet_flags_mixed, validate_port_contacts_3d_mixed, vertex_keys_mixed,
+    EmPmlTable, MixedCellMaterials,
 };
 use crate::modes::C0;
 use crate::ports::{
@@ -228,6 +231,7 @@ pub enum DrivenAmsTopology {
     P2(AmsP2Topology),
 }
 
+#[allow(clippy::too_many_arguments)]
 fn equilibrate_driven_system(
     nred: usize,
     f0: f64,
@@ -236,7 +240,37 @@ fn equilibrate_driven_system(
     m_tot_red: &CCsr,
     lumped_ports: &[AssembledLumpedPort],
     waveports: &[AssembledWavePort],
+    skip_ruiz: bool,
 ) -> (Vec<f64>, Vec<CCsr>, Vec<DrivenPortEntry>) {
+    if skip_ruiz {
+        let d_ruiz = vec![1.0; nred];
+        let mut terms_hat = Vec::with_capacity(3 + waveports.len());
+        terms_hat.push(k_tot_red.clone());
+        terms_hat.push(c_tot_red.clone());
+        terms_hat.push(m_tot_red.clone());
+        for wp in waveports {
+            terms_hat.push(wp.w_red.to_complex());
+        }
+        let mut ports = Vec::with_capacity(lumped_ports.len() + waveports.len());
+        for lp in lumped_ports {
+            ports.push(DrivenPortEntry {
+                name: lp.bc.name.clone(),
+                kind: DrivenPortKind::Lumped { z0: lp.bc.z0 },
+                b_hat: lp.b_red.clone(),
+                c_hat: None,
+            });
+        }
+        for (wave_index, wp) in waveports.iter().enumerate() {
+            ports.push(DrivenPortEntry {
+                name: wp.bc.name.clone(),
+                kind: DrivenPortKind::Wave { wave_index },
+                b_hat: wp.b_red.clone(),
+                c_hat: None,
+            });
+        }
+        return (d_ruiz, terms_hat, ports);
+    }
+
     let omega_mid = 2.0 * PI * f0;
     let k0_mid = (omega_mid / C0).max(1.0);
     let k0_mid2 = k0_mid * k0_mid;
@@ -548,7 +582,14 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
     let vkey = vertex_keys(mesh, &matches);
     let ned = Ned3::new(mesh, order, vkey);
     let n = ned.n_dofs();
-    let (k, m) = assemble_maxwell_with_pml(mesh, &ned, &eps, &mu_inv, has_pml.then_some(&pml_table));
+    let (k, m, pre_pml) = if has_pml {
+        let (k, m, kp, mp, m_ph, m_pm_u) =
+            assemble_maxwell_with_pml_split(mesh, &ned, &eps, &mu_inv, &eps_phys_re, &pml_table);
+        (k, m, Some((kp, mp, m_ph, m_pm_u)))
+    } else {
+        let (k, m) = assemble_maxwell_with_pml(mesh, &ned, &eps, &mu_inv, None);
+        (k, m, None)
+    };
 
     let has_sheets = !problem.pec.is_empty()
         || !problem.surface_impedance.is_empty()
@@ -731,9 +772,17 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
         CCsr::zeros(nred, nred)
     };
 
-    // Compute iterative symmetric Ruiz diagonal equilibration at midband omega_mid
-    let (d_ruiz, mut terms_hat, mut ports) =
-        equilibrate_driven_system(nred, f0, &k_tot_red, &c_tot_red, &m_tot_red, &lumped_ports, &waveports);
+    // Compute iterative symmetric Ruiz diagonal equilibration at midband omega_mid (skipped for `ams_fgmres`)
+    let (d_ruiz, mut terms_hat, mut ports) = equilibrate_driven_system(
+        nred,
+        f0,
+        &k_tot_red,
+        &c_tot_red,
+        &m_tot_red,
+        &lumped_ports,
+        &waveports,
+        solver == "ams_fgmres",
+    );
     let floquet_terms = append_floquet_terms(&red, n, &d_ruiz, &floquet_ports, f_max, &mut terms_hat, &mut ports);
     let symmetry_factor =
         2f64.powi(problem.symmetry.x_is_pec().is_some() as i32 + problem.symmetry.z_is_pec().is_some() as i32);
@@ -880,36 +929,7 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
         None
     };
 
-    let (k_pml_red, m_pml_red, m_phys_red, m_pml_phys_red) = if has_pml {
-        let zero_c3 = [[c(0.0, 0.0); 3]; 3];
-        let mut eps_pml_only = Vec::with_capacity(mesh.n_cells());
-        let mut mui_pml_only = Vec::with_capacity(mesh.n_cells());
-        let mut eps_phys_only = Vec::with_capacity(mesh.n_cells());
-        let mut eps_pml_unstr = Vec::with_capacity(mesh.n_cells());
-        let mut mui_zero = Vec::with_capacity(mesh.n_cells());
-        for ci in 0..mesh.n_cells() {
-            let mut er_c = zero_c3;
-            for a in 0..3 {
-                for b in 0..3 {
-                    er_c[a][b] = c(eps_phys_re[ci][a][b], 0.0);
-                }
-            }
-            mui_zero.push(zero_c3);
-            if pml_cells[ci] {
-                eps_pml_only.push(eps[ci]);
-                mui_pml_only.push(mu_inv[ci]);
-                eps_phys_only.push(zero_c3);
-                eps_pml_unstr.push(er_c);
-            } else {
-                eps_pml_only.push(zero_c3);
-                mui_pml_only.push(zero_c3);
-                eps_phys_only.push(er_c);
-                eps_pml_unstr.push(zero_c3);
-            }
-        }
-        let (kp, mp) = assemble_maxwell_with_pml(mesh, &ned, &eps_pml_only, &mui_pml_only, Some(&pml_table));
-        let (_, m_ph) = assemble_maxwell_with_pml(mesh, &ned, &eps_phys_only, &mui_zero, None);
-        let (_, m_pm_u) = assemble_maxwell_with_pml(mesh, &ned, &eps_pml_unstr, &mui_zero, None);
+    let (k_pml_red, m_pml_red, m_phys_red, m_pml_phys_red) = if let Some((kp, mp, m_ph, m_pm_u)) = pre_pml {
         (
             femcore::periodic::congruence(&pmat, &kp),
             femcore::periodic::congruence(&pmat, &mp),
@@ -975,7 +995,7 @@ enum DrivenLinearSolver {
     Sparse(Box<SparseDrivenSolver>),
     /// Auxiliary-space Maxwell (`Ams<C>` / `AmsP2<C>`) preconditioned deterministic FGMRES (`ams_fgmres`)
     /// on the unscaled complex curl-curl operator (`order == 1` and `order == 2`).
-    AmsFgmres { solver: Box<AmsFgmresSolver<C>>, d_ruiz: Vec<f64>, symbolic_count: usize },
+    AmsFgmres { solver: Box<AmsFgmresSolver<C>>, d_ruiz: Vec<f64>, unit_ruiz: bool, symbolic_count: usize },
 }
 
 fn unscale_sym_c(mat: &CCsr, d_ruiz: &[f64]) -> CCsr {
@@ -1005,19 +1025,45 @@ impl DrivenLinearSolver {
                 };
                 let k0 = omega / C0;
                 let coeffs = asm.term_coeffs(omega);
-                let mut k_eff = unscale_sym_c(&asm.terms_hat[0], &asm.d_ruiz);
-                for (m_idx, &(alpha, _, _)) in coeffs.iter().enumerate().skip(3) {
-                    if asm.terms_hat[m_idx].nnz() > 0 && (alpha.re != 0.0 || alpha.im != 0.0) {
-                        let w_unscaled = unscale_sym_c(&asm.terms_hat[m_idx], &asm.d_ruiz);
-                        k_eff = k_eff.add_scaled(&w_unscaled, alpha);
+                let unit_ruiz = asm.d_ruiz.iter().all(|&d| d == 1.0);
+                let has_extra_terms = coeffs.iter().enumerate().skip(3).any(|(m_idx, &(alpha, _, _))| {
+                    asm.terms_hat[m_idx].nnz() > 0 && (alpha.re != 0.0 || alpha.im != 0.0)
+                });
+                let k_owned;
+                let c_owned;
+                let m_owned;
+                let (k_eff_ref, c_unscaled_ref, m_unscaled_ref): (&CCsr, Option<&CCsr>, &CCsr) = if unit_ruiz {
+                    let k_ref = if has_extra_terms {
+                        let mut k_acc = asm.terms_hat[0].clone();
+                        for (m_idx, &(alpha, _, _)) in coeffs.iter().enumerate().skip(3) {
+                            if asm.terms_hat[m_idx].nnz() > 0 && (alpha.re != 0.0 || alpha.im != 0.0) {
+                                k_acc = k_acc.add_scaled(&asm.terms_hat[m_idx], alpha);
+                            }
+                        }
+                        k_owned = k_acc;
+                        &k_owned
+                    } else {
+                        &asm.terms_hat[0]
+                    };
+                    let c_ref = (asm.terms_hat[1].nnz() > 0).then_some(&asm.terms_hat[1]);
+                    (k_ref, c_ref, &asm.terms_hat[2])
+                } else {
+                    let mut k_acc = unscale_sym_c(&asm.terms_hat[0], &asm.d_ruiz);
+                    for (m_idx, &(alpha, _, _)) in coeffs.iter().enumerate().skip(3) {
+                        if asm.terms_hat[m_idx].nnz() > 0 && (alpha.re != 0.0 || alpha.im != 0.0) {
+                            let w_unscaled = unscale_sym_c(&asm.terms_hat[m_idx], &asm.d_ruiz);
+                            k_acc = k_acc.add_scaled(&w_unscaled, alpha);
+                        }
                     }
-                }
-                let c_unscaled = (asm.terms_hat[1].nnz() > 0).then(|| unscale_sym_c(&asm.terms_hat[1], &asm.d_ruiz));
-                let m_unscaled = unscale_sym_c(&asm.terms_hat[2], &asm.d_ruiz);
+                    k_owned = k_acc;
+                    c_owned = (asm.terms_hat[1].nnz() > 0).then(|| unscale_sym_c(&asm.terms_hat[1], &asm.d_ruiz));
+                    m_owned = unscale_sym_c(&asm.terms_hat[2], &asm.d_ruiz);
+                    (&k_owned, c_owned.as_ref(), &m_owned)
+                };
 
                 match slot.as_mut() {
                     Some(Self::AmsFgmres { solver, .. }) => {
-                        let (a_sys, a_pc) = assemble_shifted_curl_curl(&k_eff, c_unscaled.as_ref(), &m_unscaled, k0);
+                        let (a_sys, a_pc) = assemble_shifted_curl_curl(k_eff_ref, c_unscaled_ref, m_unscaled_ref, k0);
                         solver
                             .update_matrix(&a_sys, Some(&a_pc))
                             .map_err(|e| format!("AMS+FGMRES preconditioner update failed: {e}"))?;
@@ -1039,18 +1085,18 @@ impl DrivenLinearSolver {
                         opts.ams_p2.coarse_ams.smoother_sweeps = 2;
                         let ams_solver = match ams_topo {
                             DrivenAmsTopology::P1 { g_red, edge_vecs } => AmsFgmresSolver::new_shifted_complex_p1(
-                                &k_eff,
-                                c_unscaled.as_ref(),
-                                &m_unscaled,
+                                k_eff_ref,
+                                c_unscaled_ref,
+                                m_unscaled_ref,
                                 k0,
                                 g_red,
                                 edge_vecs,
                                 opts,
                             ),
                             DrivenAmsTopology::P2(topo) => AmsFgmresSolver::new_shifted_complex_p2(
-                                &k_eff,
-                                c_unscaled.as_ref(),
-                                &m_unscaled,
+                                k_eff_ref,
+                                c_unscaled_ref,
+                                m_unscaled_ref,
                                 k0,
                                 topo,
                                 opts,
@@ -1060,6 +1106,7 @@ impl DrivenLinearSolver {
                         *slot = Some(Self::AmsFgmres {
                             solver: Box::new(ams_solver),
                             d_ruiz: asm.d_ruiz.clone(),
+                            unit_ruiz,
                             symbolic_count: 1,
                         });
                         Ok(())
@@ -1103,7 +1150,17 @@ impl DrivenLinearSolver {
     fn solve_many(&self, rhs_cols: &[Vec<C>]) -> Result<Vec<Vec<C>>, String> {
         match self {
             Self::Sparse(sp) => sp.solve_many(rhs_cols),
-            Self::AmsFgmres { solver, d_ruiz, .. } => {
+            Self::AmsFgmres { solver, d_ruiz, unit_ruiz, .. } => {
+                if *unit_ruiz {
+                    let (xs, st) = solver.solve_many(rhs_cols);
+                    if !st.all_converged {
+                        return Err(format!(
+                            "driven solver 'ams_fgmres' failed to converge after {} total iterations (max relative residual {:.3e})",
+                            st.total_iterations, st.max_relative_residual
+                        ));
+                    }
+                    return Ok(xs);
+                }
                 let rhs_unscaled: Vec<Vec<C>> =
                     rhs_cols.iter().map(|b_hat| b_hat.iter().zip(d_ruiz).map(|(&bi, &di)| bi / di).collect()).collect();
                 let (xs_unscaled, st) = solver.solve_many(&rhs_unscaled);
@@ -1132,20 +1189,34 @@ impl DrivenLinearSolver {
                 let (xs, chk) = sp.solve_many_checked(a_mat, rhs_cols)?;
                 Ok((xs, chk, None))
             }
-            Self::AmsFgmres { solver, d_ruiz, .. } => {
-                let rhs_unscaled: Vec<Vec<C>> =
-                    rhs_cols.iter().map(|b_hat| b_hat.iter().zip(d_ruiz).map(|(&bi, &di)| bi / di).collect()).collect();
-                let (xs_unscaled, st) = solver.solve_many(&rhs_unscaled);
-                if !st.all_converged {
-                    return Err(format!(
-                        "driven solver 'ams_fgmres' failed to converge after {} total iterations (max relative residual {:.3e})",
-                        st.total_iterations, st.max_relative_residual
-                    ));
-                }
-                let out: Vec<Vec<C>> = xs_unscaled
-                    .into_iter()
-                    .map(|x_unscaled| x_unscaled.into_iter().zip(d_ruiz).map(|(xi, &di)| xi / di).collect())
-                    .collect();
+            Self::AmsFgmres { solver, d_ruiz, unit_ruiz, .. } => {
+                let (out, st) = if *unit_ruiz {
+                    let (xs, st) = solver.solve_many(rhs_cols);
+                    if !st.all_converged {
+                        return Err(format!(
+                            "driven solver 'ams_fgmres' failed to converge after {} total iterations (max relative residual {:.3e})",
+                            st.total_iterations, st.max_relative_residual
+                        ));
+                    }
+                    (xs, st)
+                } else {
+                    let rhs_unscaled: Vec<Vec<C>> = rhs_cols
+                        .iter()
+                        .map(|b_hat| b_hat.iter().zip(d_ruiz).map(|(&bi, &di)| bi / di).collect())
+                        .collect();
+                    let (xs_unscaled, st) = solver.solve_many(&rhs_unscaled);
+                    if !st.all_converged {
+                        return Err(format!(
+                            "driven solver 'ams_fgmres' failed to converge after {} total iterations (max relative residual {:.3e})",
+                            st.total_iterations, st.max_relative_residual
+                        ));
+                    }
+                    let out: Vec<Vec<C>> = xs_unscaled
+                        .into_iter()
+                        .map(|x_unscaled| x_unscaled.into_iter().zip(d_ruiz).map(|(xi, &di)| xi / di).collect())
+                        .collect();
+                    (out, st)
+                };
                 let alg = backward_residual_many(a_mat, rhs_cols, &out);
                 let chk = DirectSolveCheck {
                     algebraic_residual: alg.max(st.max_relative_residual),
@@ -2425,7 +2496,14 @@ pub fn assemble_emw_driven_mixed(
     let vkey = vertex_keys_mixed(mesh, &matches);
     let ned = NedMixed::with_vkey(mesh, order, vkey);
     let n = ned.n_dofs;
-    let (k, m) = assemble_maxwell_mixed(mesh, &ned, &mats.eps_0, &mats.mu_inv_0, has_pml.then_some(&pml_table));
+    let (k, m, pre_pml) = if has_pml {
+        let (k, m, kp, mp, m_ph, m_pm_u) =
+            assemble_maxwell_mixed_split(mesh, &ned, &mats.eps_0, &mats.mu_inv_0, &mats.eps_phys_re, &pml_table);
+        (k, m, Some((kp, mp, m_ph, m_pm_u)))
+    } else {
+        let (k, m) = assemble_maxwell_mixed(mesh, &ned, &mats.eps_0, &mats.mu_inv_0, None);
+        (k, m, None)
+    };
 
     let has_sheets = !problem.pec.is_empty()
         || !problem.surface_impedance.is_empty()
@@ -2586,36 +2664,7 @@ pub fn assemble_emw_driven_mixed(
         CCsr::zeros(nred, nred)
     };
 
-    let (k_pml_red, m_pml_red, m_phys_red, m_pml_phys_red) = if has_pml {
-        let zero_c3 = [[c(0.0, 0.0); 3]; 3];
-        let mut eps_pml_only = Vec::with_capacity(mesh.n_cells());
-        let mut mui_pml_only = Vec::with_capacity(mesh.n_cells());
-        let mut eps_phys_only = Vec::with_capacity(mesh.n_cells());
-        let mut eps_pml_unstr = Vec::with_capacity(mesh.n_cells());
-        let mut mui_zero = Vec::with_capacity(mesh.n_cells());
-        for ci in 0..mesh.n_cells() {
-            let mut er_c = zero_c3;
-            for a in 0..3 {
-                for b in 0..3 {
-                    er_c[a][b] = c(mats.eps_phys_re[ci][a][b], 0.0);
-                }
-            }
-            mui_zero.push(zero_c3);
-            if pml_cells[ci] {
-                eps_pml_only.push(mats.eps_0[ci]);
-                mui_pml_only.push(mats.mu_inv_0[ci]);
-                eps_phys_only.push(zero_c3);
-                eps_pml_unstr.push(er_c);
-            } else {
-                eps_pml_only.push(zero_c3);
-                mui_pml_only.push(zero_c3);
-                eps_phys_only.push(er_c);
-                eps_pml_unstr.push(zero_c3);
-            }
-        }
-        let (kp, mp) = assemble_maxwell_mixed(mesh, &ned, &eps_pml_only, &mui_pml_only, Some(&pml_table));
-        let (_, m_ph) = assemble_maxwell_mixed(mesh, &ned, &eps_phys_only, &mui_zero, None);
-        let (_, m_pm_u) = assemble_maxwell_mixed(mesh, &ned, &eps_pml_unstr, &mui_zero, None);
+    let (k_pml_red, m_pml_red, m_phys_red, m_pml_phys_red) = if let Some((kp, mp, m_ph, m_pm_u)) = pre_pml {
         (
             femcore::periodic::congruence(&pmat, &kp),
             femcore::periodic::congruence(&pmat, &mp),
@@ -2626,8 +2675,16 @@ pub fn assemble_emw_driven_mixed(
         (CCsr::zeros(0, 0), CCsr::zeros(0, 0), RCsr::zeros(0, 0), RCsr::zeros(0, 0))
     };
 
-    let (d_ruiz, terms_hat, ports) =
-        equilibrate_driven_system(nred, f0, &k_tot_red, &c_tot_red, &m_tot_red, &lumped_ports, &waveports);
+    let (d_ruiz, terms_hat, ports) = equilibrate_driven_system(
+        nred,
+        f0,
+        &k_tot_red,
+        &c_tot_red,
+        &m_tot_red,
+        &lumped_ports,
+        &waveports,
+        solver == "ams_fgmres",
+    );
 
     let ams_data = if solver == "ams_fgmres" && problem.periodic.is_empty() {
         if !fixed_verts.iter().any(|&v| v) && nv > 0 {

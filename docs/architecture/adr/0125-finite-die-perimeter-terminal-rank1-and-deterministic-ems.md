@@ -20,9 +20,10 @@ Post-SQuADDS benchmark testing exposed three numerical and topological defects o
   * `capacitance::extract_terminal_basis_edge_intensities` adds an explicit physical clamping guard whenever a cylindrical `R_0` tube cannot fit cleanly inside the mesh, preventing non-SPD over-subtraction in `apply_3d_metal_thickness_correction`.
 * **Per-terminal multi-component `rank1` port basis (`FR-26`, `nyx-ems::{ibc,ports}`):**
   * `SheetPortGeometry` (`ibc.rs`) and `DrivenPortGeom` (`ports.rs`) run a global multi-source Dijkstra distance field from all `T_-` vertices across the port sheet to all `T_+` vertices, group reached `T_+` vertices by PEC-island connected component, extract one minimum-hop shortest path per distinct `T_+` component, and average the unit-voltage path vectors ($\mathbf{g}_{\text{port}} = \frac{1}{K}\sum_{c=1}^K \mathbf{g}^{(c)}$). Single-island `T_+` geometries ($K = 1$) produce bit-identical results; split co-planar grounds ($K \ge 2$) enforce equal voltage across every ground bank.
-* **Thread-count-invariant `ems` assembly and `faer` / supernodal kernels (`FR-29`, `nyx-ems::{cavity,bloch,modes,modes_complex,axisym}`, `femcore::linalg::{faer_glue,lblt,sparse_lu}`):**
+* **Thread-count-invariant `ems` assembly and `faer` / supernodal kernels (`FR-29`, `nyx-ems::{cavity,bloch,modes,modes_complex,axisym,mixed_ops}`, `femcore::linalg::{faer_glue,lblt,direct}`):**
   * All `ems` 2D/3D assemblers partition elements into fixed `FIXED_CELL_CHUNK = 2048` ranges independent of `femcore::par::threads()` and merge partial CSR matrices through a deterministic pairwise binary reduction tree (`reduce_tree_ccsr`).
-  * `lblt.rs` and `sparse_lu.rs` execute supernodal `Par::Seq` factorizations with deterministic sibling postorder merges, and `faer_glue.rs` runs dense factorizations/EVDs sequentially up to `SMALL_DENSE_SEQ_N = 1024`, eliminating `NYX_THREADS = 1` vs `8` eigenvalue and S-parameter drift (`< 10^{-14}`).
+  * `lblt.rs` and `direct.rs` execute supernodal `Par::Seq` factorizations with deterministic sibling postorder merges, and `faer_glue.rs` runs dense factorizations/EVDs sequentially up to `SMALL_DENSE_SEQ_N = 1024`, eliminating `NYX_THREADS = 1` vs `8` eigenvalue and S-parameter drift (`< 10^{-14}`).
+  * `mixed_ops.rs` shares `canonical_plane_axes` waveport frames, full `validate_port_contacts_3d_mixed` contact/short checks, single-pass `assemble_maxwell_mixed_split` PML assembly, and safe quarter-point Jacobian/quadrature parity with the simplex path.
 
 ## Consequences
 
@@ -30,4 +31,4 @@ Post-SQuADDS benchmark testing exposed three numerical and topological defects o
 
 ## Code
 
-`crates/nyx-analysis/src/{tls,capacitance}.rs`, `crates/nyx-analysis/tests/squadds_smoke.rs`, `crates/nyx-ems/src/{ibc,ports,cavity,bloch,modes,modes_complex,axisym}.rs`, `crates/femcore/src/linalg/{faer_glue,lblt,sparse_lu}.rs`, `crates/nyx-engine/tests/squadds_engine_smoke.rs`.
+`crates/nyx-analysis/src/{tls,capacitance}.rs`, `crates/nyx-analysis/tests/squadds_smoke.rs`, `crates/nyx-ems/src/{ibc,ports,cavity,bloch,modes,modes_complex,axisym,mixed_ops}.rs`, `crates/femcore/src/linalg/{faer_glue,lblt,direct}.rs`, `crates/nyx-engine/tests/squadds_engine_smoke.rs`.

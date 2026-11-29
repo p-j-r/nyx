@@ -310,6 +310,41 @@ where
     reduce_tree_ccsr(parts)
 }
 
+/// Runs a single cell-chunked parallel pass that populates 6 CSR matrices deterministically.
+pub(crate) fn assemble_complex_6<F>(nc: usize, n: usize, f: F) -> (CCsr, CCsr, CCsr, CCsr, CCsr, CCsr)
+where
+    F: Fn(std::ops::Range<usize>, &mut [CCoo; 6]) + Sync,
+{
+    if nc == 0 {
+        return (
+            CCsr::zeros(n, n),
+            CCsr::zeros(n, n),
+            CCsr::zeros(n, n),
+            CCsr::zeros(n, n),
+            CCsr::zeros(n, n),
+            CCsr::zeros(n, n),
+        );
+    }
+    let n_chunks = nc.div_ceil(FIXED_CELL_CHUNK);
+    let parts: Vec<[CCsr; 6]> = femcore::par::chunk_map(n_chunks, n_chunks > 1 && femcore::par::threads() > 1, |k| {
+        let range = (k * FIXED_CELL_CHUNK)..((k + 1) * FIXED_CELL_CHUNK).min(nc);
+        let mut coos = std::array::from_fn(|_| CCoo::new(n, n));
+        f(range, &mut coos);
+        coos.map(|c| c.to_csr())
+    });
+    let mut cols: [Vec<CCsr>; 6] = std::array::from_fn(|_| Vec::with_capacity(parts.len()));
+    for [c0, c1, c2, c3, c4, c5] in parts {
+        cols[0].push(c0);
+        cols[1].push(c1);
+        cols[2].push(c2);
+        cols[3].push(c3);
+        cols[4].push(c4);
+        cols[5].push(c5);
+    }
+    let [m0, m1, m2, m3, m4, m5] = cols.map(reduce_tree_ccsr);
+    (m0, m1, m2, m3, m4, m5)
+}
+
 /// Degree of the quadrature rule on cells with a curved edge (ADR 82): the integrand is rational in the barycentric coordinates there.
 pub const CURVED_QUAD_DEGREE: usize = 6;
 
@@ -358,6 +393,124 @@ pub fn assemble_maxwell_with_pml(
 ) -> (CCsr, CCsr) {
     let (k, m, _) = assemble_maxwell_with_source(mesh, ned, eps, mu_inv, pml, &femcore::vvuq::UniformSource);
     (k, m)
+}
+
+/// Single-pass assembly of `(K, M, K_pml, M_pml, M_phys, M_pml_unstretched)` on a 3D tetrahedral mesh.
+///
+/// Evaluates basis functions and curved/PML Jacobians once per cell quadrature point instead of running
+/// multiple full-mesh passes in `driven`.
+pub(crate) fn assemble_maxwell_with_pml_split(
+    mesh: &Discretisation,
+    ned: &Ned3,
+    eps: &[C3],
+    mu_inv: &[C3],
+    eps_phys_re: &[[[f64; 3]; 3]],
+    pml: &EmPmlTable,
+) -> (CCsr, CCsr, CCsr, CCsr, CCsr, CCsr) {
+    let geo = geometry(mesh);
+    let quad = quad_rule(3, 4);
+    let curved_cell: Vec<bool> = (0..mesh.n_cells()).map(|ci| mesh.cell_is_curved(ci)).collect();
+    let cquad = quad_rule_collapsed(if mesh.has_qp() { 8 } else { CURVED_QUAD_DEGREE });
+    let cshape2: Vec<(Vec<f64>, Vec<f64>)> = cquad.lam.iter().map(|l| shape(&[l[0], l[1], l[2], l[3]], 2)).collect();
+    let nb = ned.nb();
+    let n = ned.n_dofs();
+    let nc = mesh.n_cells();
+    let zero_c3 = [[c(0.0, 0.0); 3]; 3];
+
+    assemble_complex_6(nc, n, |range, coos| {
+        let (mut w, mut cu) = (Vec::new(), Vec::new());
+        let mut ke_k = vec![c(0.0, 0.0); nb * nb];
+        let mut ke_m = vec![c(0.0, 0.0); nb * nb];
+        let mut ke_u = vec![c(0.0, 0.0); nb * nb];
+        let mut gs = [[0.0; 3]; 4];
+        for ci in range {
+            let gid = ned.key_pairs(mesh, ci);
+            for b in 0..4 {
+                for k in 0..3 {
+                    gs[b][k] = geo.g[ci * 12 + b * 3 + k];
+                }
+            }
+            let is_pml = pml.is_pml(ci);
+            let mut er_c = zero_c3;
+            for a in 0..3 {
+                for b in 0..3 {
+                    er_c[a][b] = c(eps_phys_re[ci][a][b], 0.0);
+                }
+            }
+            ke_k.fill(c(0.0, 0.0));
+            ke_m.fill(c(0.0, 0.0));
+            ke_u.fill(c(0.0, 0.0));
+
+            if curved_cell[ci] {
+                let nodes10 = mesh.cell_geometry_nodes(ci);
+                let ct = CurvedTet::new(nodes10);
+                for q in 0..cquad.w.len() {
+                    let lam = [cquad.lam[q][0], cquad.lam[q][1], cquad.lam[q][2], cquad.lam[q][3]];
+                    let (gq, det) = ct.jacobian(&lam);
+                    basis3_keyed(ned.order, &lam, &gq, &gid, &mut w, &mut cu);
+                    let wq = cquad.w[q] * det.abs() / 6.0;
+                    if is_pml {
+                        let nv10 = &cshape2[q].0;
+                        let mut xq = [0.0; 3];
+                        for a in 0..10 {
+                            for k in 0..3 {
+                                xq[k] += nv10[a] * nodes10[a][k];
+                            }
+                        }
+                        let (ep, mui) = pml.eval_3d(ci, eps[ci], mu_inv[ci], xq);
+                        add_point(0, nb, &mut ke_k, &w, &cu, wq, &ep, &mui);
+                        add_point(1, nb, &mut ke_m, &w, &cu, wq, &ep, &mui);
+                    } else {
+                        add_point(0, nb, &mut ke_k, &w, &cu, wq, &eps[ci], &mu_inv[ci]);
+                        add_point(1, nb, &mut ke_m, &w, &cu, wq, &eps[ci], &mu_inv[ci]);
+                    }
+                    add_point(1, nb, &mut ke_u, &w, &cu, wq, &er_c, &zero_c3);
+                }
+            } else if is_pml {
+                let vs = mesh.cell(ci);
+                let pts = [
+                    mesh.point(vs[0] as usize),
+                    mesh.point(vs[1] as usize),
+                    mesh.point(vs[2] as usize),
+                    mesh.point(vs[3] as usize),
+                ];
+                for q in 0..cquad.w.len() {
+                    let lam = [cquad.lam[q][0], cquad.lam[q][1], cquad.lam[q][2], cquad.lam[q][3]];
+                    basis3_keyed(ned.order, &lam, &gs, &gid, &mut w, &mut cu);
+                    let wq = cquad.w[q] * geo.vol[ci];
+                    let mut xq = [0.0; 3];
+                    for b in 0..4 {
+                        for k in 0..3 {
+                            xq[k] += lam[b] * pts[b][k];
+                        }
+                    }
+                    let (ep, mui) = pml.eval_3d(ci, eps[ci], mu_inv[ci], xq);
+                    add_point(0, nb, &mut ke_k, &w, &cu, wq, &ep, &mui);
+                    add_point(1, nb, &mut ke_m, &w, &cu, wq, &ep, &mui);
+                    add_point(1, nb, &mut ke_u, &w, &cu, wq, &er_c, &zero_c3);
+                }
+            } else {
+                for q in 0..quad.w.len() {
+                    let lam = [quad.lam[q][0], quad.lam[q][1], quad.lam[q][2], quad.lam[q][3]];
+                    basis3_keyed(ned.order, &lam, &gs, &gid, &mut w, &mut cu);
+                    let wq = quad.w[q] * geo.vol[ci];
+                    add_point(0, nb, &mut ke_k, &w, &cu, wq, &eps[ci], &mu_inv[ci]);
+                    add_point(1, nb, &mut ke_m, &w, &cu, wq, &eps[ci], &mu_inv[ci]);
+                    add_point(1, nb, &mut ke_u, &w, &cu, wq, &er_c, &zero_c3);
+                }
+            }
+            let cdofs = &ned.cell_dofs[ci];
+            coos[0].push_block(cdofs, cdofs, &ke_k);
+            coos[1].push_block(cdofs, cdofs, &ke_m);
+            if is_pml {
+                coos[2].push_block(cdofs, cdofs, &ke_k);
+                coos[3].push_block(cdofs, cdofs, &ke_m);
+                coos[5].push_block(cdofs, cdofs, &ke_u);
+            } else {
+                coos[4].push_block(cdofs, cdofs, &ke_u);
+            }
+        }
+    })
 }
 
 /// Zero-overhead monomorphized 3D Maxwell assembly supporting custom volumetric `SourceField<3>` forcing.
@@ -3632,7 +3785,7 @@ pub(crate) fn compute_3d_mode_metrics_mixed(
 
     for ci in 0..mesh.n_cells() {
         let iso = &isos[ci];
-        let deg = if iso.curved { CURVED_QUAD_DEGREE } else { 4 };
+        let deg = crate::mixed_ops::mixed_cell_quad_degree(mesh, ci, iso.curved, false);
         let rule = quad_rule_mixed(iso.cell_type, deg);
         let nb = nedelec_nloc(iso.cell_type, ned.order);
         let cdofs = ned.cell_dofs(ci);

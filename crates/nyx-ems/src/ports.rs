@@ -717,7 +717,7 @@ pub fn assemble_lumped_ports_3d(
 /// Builds a canonical in-plane orthonormal frame `(u_hat, v_hat)` for a plane with unit normal `n_out`.
 /// The frame depends only on the plane orientation (via `n_canon` with first dominant coordinate positive),
 /// so parallel opposite port planes (e.g. `y = 0` and `y = L`) share identical `(u_hat, v_hat)` axes.
-fn canonical_plane_axes(n_out: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+pub(crate) fn canonical_plane_axes(n_out: [f64; 3]) -> ([f64; 3], [f64; 3]) {
     let mut sign = 1.0;
     for k in 0..3 {
         if n_out[k].abs() > 1e-6 {

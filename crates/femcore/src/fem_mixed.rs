@@ -961,6 +961,47 @@ impl IsoparametricCell {
         }
     }
 
+    /// Evaluates physical position and Jacobian safely on curved cells: on Barsoum quarter-point
+    /// (`xi_QP = 0.25`) singular rim vertices/edges where `det(J) == 0`, pulls `xi` slightly toward
+    /// the reference cell centroid so Piola/gradient mappings remain finite.
+    pub fn eval_safe_into(
+        &self,
+        xi: &[f64],
+        scratch_n: &mut Vec<f64>,
+        scratch_dn: &mut Vec<[f64; 3]>,
+    ) -> JacobianEval {
+        let jac = self.eval_into(xi, scratch_n, scratch_dn);
+        if !self.curved
+            || (jac.det.is_finite()
+                && jac.det.abs() > 1e-30
+                && jac.j_inv_t.iter().flatten().all(|v| v.is_finite()))
+        {
+            return jac;
+        }
+        const EPS: f64 = 1e-3;
+        let corners = cell_corner_ref_coords(self.cell_type);
+        let nc = corners.len() as f64;
+        let mut centroid = [0.0; 3];
+        for c in corners {
+            for k in 0..3 {
+                centroid[k] += c[k] / nc;
+            }
+        }
+        let mut xi_in = [0.0; 3];
+        for (k, &xk) in xi.iter().enumerate().take(3) {
+            xi_in[k] = (1.0 - EPS) * xk + EPS * centroid[k];
+        }
+        let jac_in = self.eval_into(&xi_in[..xi.len()], scratch_n, scratch_dn);
+        if jac_in.det.is_finite()
+            && jac_in.det.abs() > 1e-30
+            && jac_in.j_inv_t.iter().flatten().all(|v| v.is_finite())
+        {
+            jac_in
+        } else {
+            jac
+        }
+    }
+
     /// Evaluates physical position, Jacobian, determinant, and `J_K^{-T}` at reference point `xi`.
     pub fn eval(&self, xi: &[f64]) -> JacobianEval {
         let mut n = Vec::new();

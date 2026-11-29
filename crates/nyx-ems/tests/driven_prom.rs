@@ -1316,3 +1316,227 @@ fn mixed_cpw_even_lumped_port_matches_simplex_polarity_and_width() {
         }
     }
 }
+
+#[test]
+fn mixed_port_validation_and_waveport_symmetry_parity() {
+    use femcore::mesh::mixed::MixedDiscretisation;
+    use nyx_ems::mixed_ops::{assemble_waveports_3d_mixed, validate_port_contacts_3d_mixed};
+    use nyx_ems::{solve_driven, solve_driven_mixed, LumpedPortBc, Problem, Study, WavePortBc};
+
+    // 1a. Reject completely PEC-shorted lumped port on MixedDiscretisation (`has_free_edge == false`)
+    let mut m_short = Model::new_3d();
+    let si_s = m_short.box_("si_box", (-500e-6, -500e-6, -200e-6), (500e-6, 500e-6, 0.0));
+    let air_s = m_short.box_("air_box", (-500e-6, -500e-6, 0.0), (500e-6, 500e-6, 200e-6));
+    let outer = m_short.rect("outer", (-300e-6, -300e-6), (300e-6, 300e-6));
+    let inner = m_short.rect("inner", (-60e-6, -60e-6), (60e-6, 60e-6));
+    let frame = m_short.difference("frame", outer, &[inner]);
+    m_short.sheet("pec_frame", frame, 0.0);
+    m_short.sheet("shorted_port", inner, 0.0);
+    m_short.overlay(&[("si", si_s), ("air", air_s)]);
+    let g_short = mesh_model(&m_short.list, &MeshPlan::simple(180e-6)).unwrap();
+    let md_short = MixedDiscretisation::from_simplex_mesh(&g_short.mesh).unwrap();
+    let mut p_short = Problem::new(
+        Study::Driven {
+            f_min: 5e9,
+            f_max: 6e9,
+            n_points: 2,
+            freqs_hz: None,
+            prom_tol: None,
+            max_hdm_solves: 2,
+            strict_prom_tol: false,
+            seed_freqs_hz: Vec::new(),
+            solver: "auto".into(),
+            blr_tol: 1e-4,
+        },
+        1,
+    );
+    p_short.pec = g_short.boundary("pec_frame");
+    p_short.lumped_ports = vec![LumpedPortBc {
+        name: "short_p".into(),
+        labels: g_short.boundary("shorted_port"),
+        z0: 50.0,
+        direction: [0.0, 1.0, 0.0],
+        complex_damping: false,
+        mode: "single".into(),
+    }];
+    let err_short = validate_port_contacts_3d_mixed(&md_short, &p_short).unwrap_err();
+    assert!(err_short.contains("shorted"), "unexpected error for shorted mixed port: {err_short}");
+
+    // 1b. Reject explicit-PEC-bridged (-d to +d) lumped port on MixedDiscretisation
+    let blk = femcore::testkit::block(1.0e-3, 1.0e-3, 1.0e-3, 2, 2, 2);
+    let md_blk = MixedDiscretisation::from_simplex_mesh(&blk).unwrap();
+    let mut p_bridge = Problem::new(p_short.study.clone(), 1);
+    p_bridge.pec = vec![2, 3, 4]; // y0 bridges z0 (-d) to z1 (+d) along x=0 edge
+    p_bridge.lumped_ports = vec![LumpedPortBc {
+        name: "bridged".into(),
+        labels: vec![1], // x0
+        z0: 50.0,
+        direction: [0.0, 0.0, 1.0],
+        complex_damping: false,
+        mode: "single".into(),
+    }];
+    let err_bridge = validate_port_contacts_3d_mixed(&md_blk, &p_bridge).unwrap_err();
+    assert!(
+        err_bridge.contains("explicit PEC edges directly connect"),
+        "expected explicit PEC bridge error, got: {err_bridge}"
+    );
+
+    // 2. Mixed waveport canonical_plane_axes S21 == S12 parity & non-coplanar rejection
+    let wg_mesh = femcore::testkit::block(22.86e-3, 12.0e-3, 10.16e-3, 4, 3, 2);
+    let wg_mixed = MixedDiscretisation::from_simplex_mesh(&wg_mesh).unwrap();
+    let wg_ex = Mesh::from_solver_mesh(&wg_mesh).unwrap();
+    let mut p_wp = Problem::new(
+        Study::Driven {
+            f_min: 10.0e9,
+            f_max: 10.0e9,
+            n_points: 1,
+            freqs_hz: None,
+            prom_tol: None,
+            max_hdm_solves: 2,
+            strict_prom_tol: false,
+            seed_freqs_hz: Vec::new(),
+            solver: "auto".into(),
+            blr_tol: 1e-4,
+        },
+        1,
+    );
+    p_wp.materials.default.insert("eps_r".into(), 1.0);
+    p_wp.waveports = vec![
+        WavePortBc { labels: vec![2], name: "wp_in".into(), mode: 1, n_eff_guess: None, z0_ohm: None },
+        WavePortBc { labels: vec![5], name: "wp_out".into(), mode: 1, n_eff_guess: None, z0_ohm: None },
+    ];
+    let res_s = solve_driven(&wg_mesh, &p_wp).unwrap();
+    let res_m = solve_driven_mixed(&wg_ex, &wg_mixed, &p_wp).unwrap();
+    let ds = DrivenPortData::of(&res_s).unwrap();
+    let dm = DrivenPortData::of(&res_m).unwrap();
+    for p in 0..2 {
+        for q in 0..2 {
+            let s0 = c(ds.s_matrix[0][p][q][0], ds.s_matrix[0][p][q][1]);
+            let s1 = c(dm.s_matrix[0][p][q][0], dm.s_matrix[0][p][q][1]);
+            assert!((s0 - s1).norm() < 1e-10, "mixed waveport S[{p}][{q}] mismatch: {s0:?} vs {s1:?}");
+        }
+    }
+    let s21 = c(dm.s_matrix[0][1][0][0], dm.s_matrix[0][1][0][1]);
+    let s12 = c(dm.s_matrix[0][0][1][0], dm.s_matrix[0][0][1][1]);
+    assert!(s21.norm() > 0.98 && (s21 - s12).norm() < 1e-10, "mixed waveport S21={s21:?}, S12={s12:?}");
+
+    // Non-coplanar waveport labels `[2, 3]` must be rejected on mixed just like simplex
+    p_wp.waveports =
+        vec![WavePortBc { labels: vec![2, 3], name: "bent".into(), mode: 1, n_eff_guess: None, z0_ohm: None }];
+    let ned_wg = femcore::edge_mixed::NedMixed::new(&wg_mixed, 1);
+    let err_copl = assemble_waveports_3d_mixed(&wg_mixed, &ned_wg, &p_wp, 10e9, 10e9).unwrap_err();
+    assert!(err_copl.contains("coplanar"), "expected coplanar error, got: {err_copl}");
+}
+
+#[test]
+fn driven_pml_split_and_ams_fgmres_zero_ruiz_match_direct() {
+    use femcore::meshing::pml_box::{build_pml, PmlSpec};
+    use femcore::props::{Pml, PmlCoord, PmlDir, PmlProfile};
+    use nyx_ems::{solve_driven, solve_driven_mixed, LumpedPortBc, Problem, Study};
+    use nyx_physics::{discretise, discretise_mixed};
+
+    let phys_tet = femcore::testkit::block(12.0e-3, 18.0e-3, 6.0e-3, 2, 3, 2);
+    let phys_work = femcore::adapt::work::SimplexMesh::<3> {
+        points: (0..phys_tet.n_points())
+            .map(|i| {
+                let p = phys_tet.point(i);
+                [p[0], p[1], p[2]]
+            })
+            .collect(),
+        cells: phys_tet.cells.clone(),
+        cell_label: phys_tet.cell_labels.clone(),
+        facets: phys_tet.facets.clone(),
+        facet_label: phys_tet.facet_labels.clone(),
+    };
+    let mut pml_spec = PmlSpec::<3>::uniform(0.0, 0);
+    pml_spec.thickness = [[0.0, 0.0], [0.0, 0.0], [0.0, 4.0e-3]];
+    pml_spec.layers = [[0, 0], [0, 0], [0, 2]];
+    pml_spec.outer_label = Some(20);
+    let pml_built = build_pml(&phys_work, &pml_spec).unwrap();
+    let exchange = Mesh::D3(pml_built.mesh);
+    let sm = discretise(&exchange).unwrap();
+    let md = discretise_mixed(&exchange).unwrap();
+
+    let make_prob = |solver: &str, domains: &[i32]| -> Problem {
+        let mut p = Problem::new(
+            Study::Driven {
+                f_min: 0.0,
+                f_max: 0.0,
+                n_points: 0,
+                freqs_hz: Some(vec![16.0e9, 17.0e9]),
+                prom_tol: None,
+                max_hdm_solves: 2,
+                strict_prom_tol: false,
+                seed_freqs_hz: Vec::new(),
+                solver: solver.into(),
+                blr_tol: 1e-4,
+            },
+            1,
+        );
+        p.materials.default.insert("eps_r".into(), 1.0);
+        p.materials.default.insert("mu_r".into(), 1.0);
+        for &dom in domains {
+            if let Some((code, _)) = pml_spec.decode(dom) {
+                if code[2] == 1 {
+                    p.materials.pml.insert(
+                        dom,
+                        Pml {
+                            x: PmlDir::Off,
+                            y: PmlDir::Off,
+                            z: PmlDir::Plus,
+                            coord: PmlCoord::Cartesian,
+                            profile: PmlProfile::KappaPolynomial { kappa_max: 2.0 },
+                            order: 2.0,
+                            strength: 3.5,
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+        }
+        p.lumped_ports = vec![
+            LumpedPortBc {
+                name: "p1".into(),
+                labels: vec![2], // y0 on physical block
+                z0: 50.0,
+                direction: [0.0, 0.0, 1.0],
+                complex_damping: false,
+                mode: "single".into(),
+            },
+            LumpedPortBc {
+                name: "p2".into(),
+                labels: vec![5], // y1 on physical block
+                z0: 50.0,
+                direction: [0.0, 0.0, 1.0],
+                complex_damping: false,
+                mode: "single".into(),
+            },
+        ];
+        p
+    };
+
+    let d_s_dir = DrivenPortData::of(&solve_driven(&sm, &make_prob("direct", &sm.domain_labels())).unwrap()).unwrap();
+    let res_s_ams = solve_driven(&sm, &make_prob("ams_fgmres", &sm.domain_labels())).unwrap();
+    let d_s_ams = DrivenPortData::of(&res_s_ams).unwrap();
+    assert_eq!(res_s_ams.scalar("symbolic_count"), Some(1.0));
+
+    let d_m_dir =
+        DrivenPortData::of(&solve_driven_mixed(&exchange, &md, &make_prob("direct", &md.domain_labels())).unwrap())
+            .unwrap();
+    let res_m_ams = solve_driven_mixed(&exchange, &md, &make_prob("ams_fgmres", &md.domain_labels())).unwrap();
+    let d_m_ams = DrivenPortData::of(&res_m_ams).unwrap();
+    assert_eq!(res_m_ams.scalar("symbolic_count"), Some(1.0));
+
+    for k in 0..d_s_dir.freqs_hz.len() {
+        for p in 0..2 {
+            for q in 0..2 {
+                let s0 = c(d_s_dir.s_matrix[k][p][q][0], d_s_dir.s_matrix[k][p][q][1]);
+                let s1 = c(d_s_ams.s_matrix[k][p][q][0], d_s_ams.s_matrix[k][p][q][1]);
+                let m0 = c(d_m_dir.s_matrix[k][p][q][0], d_m_dir.s_matrix[k][p][q][1]);
+                let m1 = c(d_m_ams.s_matrix[k][p][q][0], d_m_ams.s_matrix[k][p][q][1]);
+                assert!((s0 - s1).norm() < 1e-4, "simplex ams_fgmres PML S[{p}][{q}] diff: {s0:?} vs {s1:?}");
+                assert!((m0 - m1).norm() < 1e-4, "mixed ams_fgmres PML S[{p}][{q}] diff: {m0:?} vs {m1:?}");
+            }
+        }
+    }
+}
