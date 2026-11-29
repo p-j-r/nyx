@@ -9,7 +9,7 @@ hero_lead = "Multiphysics simulations for photonic, phononic, superconducting, M
 bibtex = """@software{robin_nyx_2026,
   author  = {Robin, Paul Joseph},
   title   = {{nyx}: Finite-Element Simulation for Photonics, Phononics, Piezoelectrics, and Superconducting Quantum Circuits},
-  version = {0.1.0},
+  version = {0.2.0},
   year    = {2026},
   url     = {https://github.com/p-j-r/nyx}
 }"""

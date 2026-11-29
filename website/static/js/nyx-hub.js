@@ -548,7 +548,7 @@
         }
       });
     } catch (_) {
-      // Static v0.1.0 download URLs stay active if offline or rate-limited
+      // Static v0.2.0 download URLs stay active if offline or rate-limited
     }
   }
 

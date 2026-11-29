@@ -1792,7 +1792,7 @@ checksum = "b97b65636e5b9ef369943878ac74335ba1c55c1cb6adbf1e2c293c624248d693"
 
 [[package]]
 name = "femcore"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytemuck",
  "faer",
@@ -2161,7 +2161,7 @@ dependencies = [
 
 [[package]]
 name = "geom"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bolero",
  "proptest",
@@ -3715,7 +3715,7 @@ dependencies = [
 
 [[package]]
 name = "nyx"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "eframe",
  "egui_plot",
@@ -3736,7 +3736,7 @@ dependencies = [
 
 [[package]]
 name = "nyx-analysis"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ab_glyph",
  "base64",
@@ -3752,14 +3752,14 @@ dependencies = [
 
 [[package]]
 name = "nyx-connect"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "nyx-dfs"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "femcore",
  "geom",
@@ -3769,7 +3769,7 @@ dependencies = [
 
 [[package]]
 name = "nyx-ems"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "bytemuck",
@@ -3786,7 +3786,7 @@ dependencies = [
 
 [[package]]
 name = "nyx-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "bolero",
@@ -3808,7 +3808,7 @@ dependencies = [
 
 [[package]]
 name = "nyx-install"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -3826,7 +3826,7 @@ dependencies = [
 
 [[package]]
 name = "nyx-mcp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bolero",
  "nyx-engine",
@@ -3836,7 +3836,7 @@ dependencies = [
 
 [[package]]
 name = "nyx-physics"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "femcore",
  "proptest",
@@ -3846,7 +3846,7 @@ dependencies = [
 
 [[package]]
 name = "nyx-script"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bolero",
  "femcore",
@@ -3864,7 +3864,7 @@ dependencies = [
 
 [[package]]
 name = "nyx-sms"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "femcore",
  "geom",
@@ -3874,7 +3874,7 @@ dependencies = [
 
 [[package]]
 name = "nyx-storage"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "bolero",
@@ -3887,7 +3887,7 @@ dependencies = [
 
 [[package]]
 name = "nyx-store"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "serde",

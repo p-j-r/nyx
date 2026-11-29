@@ -273,9 +273,9 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: public-release/*
-          # Tag pushes have no workflow inputs, so the release is a draft to review and publish by hand;
+          # Tag pushes publish automatically once all 4 platform builds and SLSA attestations succeed;
           # a tag with a suffix (v0.2.0-rc1) is marked as a prerelease.
-          draft: true
+          draft: false
           prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: true
           body: |
