@@ -111,11 +111,10 @@ pub fn run_wizard(
         .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
 
     let scope = parsed.tx.scope;
-    let default_root = parsed
-        .tx
-        .prefix
-        .clone()
-        .unwrap_or_else(|| backend.default_install_root(scope, &paths));
+    let default_root = match parsed.tx.prefix.clone() {
+        Some(p) => p,
+        None => backend.default_install_root(scope, &paths)?,
+    };
     let layout = backend.resolve_layout(&default_root, scope, &paths);
     let mcp_preview_exe = layout.bin_dir.join(exe_filename("nyx-mcp", backend.os()));
 
@@ -191,10 +190,9 @@ impl WizardApp {
     fn sync_default_prefix_for_scope(&mut self) {
         let backend = native_backend();
         let paths = HostPaths::detect();
-        self.custom_prefix = backend
-            .default_install_root(self.scope, &paths)
-            .display()
-            .to_string();
+        if let Ok(root) = backend.default_install_root(self.scope, &paths) {
+            self.custom_prefix = root.display().to_string();
+        }
     }
 
     fn start_worker(&mut self, ctx: &egui::Context) {
@@ -222,8 +220,14 @@ impl WizardApp {
         };
         let mut opts = TxOptions::default_user();
         opts.scope = self.scope;
-        let default_root = native_backend().default_install_root(self.scope, &HostPaths::detect());
-        opts.prefix = resolve_gui_prefix(&self.custom_prefix, &default_root);
+        let default_root = native_backend().default_install_root(self.scope, &HostPaths::detect()).ok();
+        opts.prefix = match default_root {
+            Some(ref root) => resolve_gui_prefix(&self.custom_prefix, root),
+            None => {
+                let trimmed = self.custom_prefix.trim();
+                (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+            }
+        };
         opts.add_path = self.add_path;
         opts.desktop = self.desktop;
         opts.desktop_shortcut = self.desktop_shortcut;

@@ -8,7 +8,6 @@ use crate::meshing::MeshedModel;
 use nyx_analysis::figure::{mode_figure_on, Camera3d, ClipBox, Cmap, EdgeMode, FigureOptions, Kind, PlaneSpec};
 use nyx_physics::{Error, LabelResolver, Scalar, SolveResult};
 use serde_json::{json, Value};
-use std::path::Path;
 
 fn numbers(a: &Value, k: &str) -> Result<Option<Vec<f64>>, Error> {
     match a.get(k) {
@@ -331,11 +330,13 @@ impl Engine {
             .get("physics")
             .and_then(Value::as_str)
             .ok_or_else(|| Error::invalid("`physics` is required and must be text"))?;
-        let path = args
+        let raw_path = args
             .get("path")
             .and_then(Value::as_str)
             .ok_or_else(|| Error::invalid("`path` is required and must be text"))?;
-        let ext = Path::new(path).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).unwrap_or_default();
+        let target = crate::path_guard::check_path(&self.path_roots, "figure", "path", raw_path)?;
+        let path = target.to_string_lossy().into_owned();
+        let ext = target.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).unwrap_or_default();
         if ext != "svg" && ext != "png" {
             return Err(Error::invalid(format!("the file of a figure ends in .svg or .png, not '{path}'")));
         }
@@ -463,16 +464,9 @@ impl Engine {
                 (fig.canvas.height * scale).ceil(),
             )
         };
-        // written under another name and renamed, so a figure that is half written is never under its own name
-        let target = Path::new(path);
-        let mut tmp = target.as_os_str().to_owned();
-        tmp.push(".partial");
-        let tmp = std::path::PathBuf::from(tmp);
-        std::fs::write(&tmp, &bytes).map_err(|e| Error::invalid(format!("{path}: {e}")))?;
-        std::fs::rename(&tmp, target).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            Error::invalid(format!("{path}: {e}"))
-        })?;
+        // written under a randomized exclusive temp file and renamed, so a half-written figure is never under its own name
+        crate::path_guard::write_atomic_exclusive(&target, &bytes)
+            .map_err(|e| Error::invalid(format!("{path}: {e}")))?;
         let modes: Vec<Value> = fig
             .modes
             .iter()

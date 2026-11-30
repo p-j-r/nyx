@@ -202,3 +202,5 @@ The file name carries the major version (`.v1.`). A breaking change adds `.v2.` 
 | physics_dfs | `physics_dfs.v1.json` | 1.9 | 2026-11-29 | additive: `physics_schema` accepts optional top-level `format` (`const: 1`) matching `ProblemSpec::format` |
 | physics_sms | `physics_sms.v1.json` | 1.10 | 2026-11-29 | additive: `physics_schema` accepts optional top-level `format` (`const: 1`) matching `ProblemSpec::format` |
 | physics_ems | `physics_ems.v1.json` | 1.14 | 2026-11-29 | additive: `physics_schema` accepts optional top-level `format` (`const: 1`) matching `ProblemSpec::format` and `PropKind::Dispersive` scalar/object schema |
+| script_api | `script_api.v1.json` | 1.6 | 2026-11-29 | security (SEC-29): `is_destructive` adds `open_results` (refused unless `allow_destructive` / confirmed) |
+| engine_commands | `engine_commands.v1.json` | 1.38 | 2026-11-30 | additive (PR #21 sync): `set_mesh` gains optional `sweep_axis` (`"X"`, `"Y"`, `"Z"`, default `"Y"`) and regenerated `docs/api/{README,set_mesh}.md` |

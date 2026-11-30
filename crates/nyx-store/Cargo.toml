@@ -12,4 +12,5 @@ description = "Workspace, workflow, experiment and run storage for nyx: manifest
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 blake3 = "1"
+getrandom = "0.4"
 zip = { workspace = true }

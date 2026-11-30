@@ -186,6 +186,10 @@ pub struct ConvergenceJob {
     pub(crate) worker: Option<PathBuf>,
     /// whether isolated execution in worker processes is enabled by default (`Engine::isolate_default`)
     pub(crate) isolate_default: bool,
+    /// whether isolation is locked (`Engine::isolate_locked`): refuses `isolate: false` / `force: true` and forbids fallback
+    pub(crate) isolate_locked: bool,
+    /// sandbox path roots propagated from the parent `Engine`
+    pub(crate) path_roots: Vec<PathBuf>,
     /// whether this engine uses built-in registry/mesher so workers can reconstruct it
     pub(crate) isolable: bool,
     /// machine RAM probe used for admission checks (`estimate::admit`)
@@ -435,6 +439,8 @@ impl ConvergenceJob {
         let mut e = Engine::with(self.registry.clone(), self.mesher.clone());
         e.set_base_library_arc(self.library.clone());
         e.set_project(p);
+        e.path_roots = self.path_roots.clone();
+        e.isolate_locked = self.isolate_locked;
         e
     }
 
@@ -512,7 +518,15 @@ impl ConvergenceJob {
             crate::estimate::admit(&est, self.limits.force, &self.memory_probe, progress, self.memory_wait_timeout)?;
         }
 
-        let want_remote = self.limits.isolate.unwrap_or(self.isolate_default);
+        if self.isolate_locked {
+            if self.limits.isolate == Some(false) {
+                return Err(Error::invalid("worker isolation is locked: `isolate: false` is refused"));
+            }
+            if self.limits.force {
+                return Err(Error::invalid("worker isolation is locked: `force: true` is refused"));
+            }
+        }
+        let want_remote = self.isolate_locked || self.limits.isolate.unwrap_or(self.isolate_default);
         if want_remote {
             let why_not = if self.worker.is_none() {
                 Some("this engine has no worker program (`Engine::set_worker`: nyx and nyx-mcp use themselves)")
@@ -524,7 +538,7 @@ impl ConvergenceJob {
                 None
             };
             if let Some(why) = why_not {
-                if self.limits.isolate == Some(true) {
+                if self.isolate_locked || self.limits.isolate == Some(true) {
                     return Err(Error::invalid(format!("`isolate` is not possible: {why}")));
                 }
             } else if let Some(worker) = &self.worker {
@@ -541,7 +555,7 @@ impl ConvergenceJob {
                         save_fields,
                         post_analyses: Vec::new(),
                         retain_amr_data: false,
-                        path_root: scratch.path_root.clone(),
+                        path_roots: scratch.path_roots.clone(),
                     };
                     let done = crate::worker::run_remote(&spec, progress)?;
                     if let Some(err) = done.failed {
@@ -671,7 +685,9 @@ impl Engine {
             history: self.history.clone(),
             limits: Limits::default(),
             worker: self.worker.clone(),
-            isolate_default: self.isolate_default,
+            isolate_default: self.isolate_default || self.isolate_locked,
+            isolate_locked: self.isolate_locked,
+            path_roots: self.path_roots.clone(),
             isolable: self.isolable,
             memory_probe: self.memory_probe.clone(),
             memory_wait_timeout: self.memory_wait_timeout,

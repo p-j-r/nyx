@@ -23,8 +23,8 @@ for w in params.get("widths", [4e-7, 5e-7, 6e-7]):
 
 * Variables and functions stay from one `script_run` to the next. A script saved with `save_as` is run again with `path` and other `params`: nothing is resent.
 * No tool blocks for ever: a solve that outlasts `wait_s` leaves the script paused and `script_run` answers `running`; `script_wait` continues it.
-* `project_new`, `project_load`, `project_open`, `store_open` and `remove_*` need `allow_destructive: true`.
-* The files a script's commands may name must lie in `--root` (default: `--dir` when given, else your Documents folder). Saved scripts are `<dir>/scripts/<name>.nys`.
+* `project_new`, `project_load`, `project_open`, `store_open`, `open_results` and `remove_*` need `allow_destructive: true`.
+* The files a script's commands may name must lie in `--root` (default: `--dir`, plus the default workspace for the default session when neither `--dir` nor `--root` is given; never raw `~/Documents`). Saved scripts are `<dir>/scripts/<name>.nys`.
 * The same API is `nyx api stubs` (the type stub an editor reads) and `nyx run FILE.nys` runs a script from the command line.
 
 ## Build and test

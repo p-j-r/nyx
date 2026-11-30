@@ -71,6 +71,67 @@ pub trait Domain3: Sync {
     }
 }
 
+/// Default cap on untrimmed lattice tetrahedra before cutting (`60_000_000`).
+pub const DEFAULT_MAX_LATTICE_TETS: u128 = 60_000_000;
+
+/// Computes padded lattice dimensions `n`, adjusted spacings `hh`, and `n_corners` using overflow-safe
+/// `u128` arithmetic so giant / sub-nanometer element requests cannot wrap 64-bit multiplication past `max_tets`.
+pub fn checked_lattice_dims(
+    extents: [f64; 3],
+    h_axis: [f64; 3],
+    min_cells: [f64; 3],
+    max_tets: u128,
+) -> Result<([usize; 3], [f64; 3], usize), String> {
+    let mut n_u128 = [0u128; 3];
+    let mut n = [0usize; 3];
+    let mut hh = [0.0f64; 3];
+    for k in 0..3 {
+        let ext = extents[k];
+        if ext.is_nan() || ext <= 0.0 || !ext.is_finite() {
+            return Err("the model has no extent in some direction".into());
+        }
+        if !(h_axis[k] > 0.0 && h_axis[k].is_finite()) {
+            return Err("the element size must be positive".into());
+        }
+        let cells_f = (ext / h_axis[k]).round().max(min_cells[k]);
+        let max_axis_cells = (max_tets as f64).min((u32::MAX / 2) as f64);
+        if !cells_f.is_finite() || cells_f > max_axis_cells {
+            return Err(format!(
+                "lattice cell count along axis {k} exceeds limit ({} million tetrahedra maximum)",
+                max_tets.div_ceil(1_000_000)
+            ));
+        }
+        let cells_u128 = cells_f as u128;
+        let pad_u128 = cells_u128 + 2; // one padding cell on each side keeps the lattice boundary outside the solid
+        n_u128[k] = pad_u128;
+        n[k] = usize::try_from(pad_u128).map_err(|_| "lattice dimension exceeds usize".to_string())?;
+        hh[k] = ext / (cells_u128 as f64);
+    }
+    let total_cells = n_u128[0]
+        .checked_mul(n_u128[1])
+        .and_then(|v| v.checked_mul(n_u128[2]));
+    let est_tets = total_cells.and_then(|v| v.checked_mul(12));
+    if est_tets.is_none_or(|t| t > max_tets) {
+        let approx_m = est_tets.map_or(u128::MAX / 1_000_000, |t| t / 1_000_000);
+        return Err(format!(
+            "that would be about {approx_m} million tetrahedra; choose a larger element size (limit {} million)",
+            max_tets / 1_000_000
+        ));
+    }
+    let n_corners_u128 = (n_u128[0] + 1)
+        .checked_mul(n_u128[1] + 1)
+        .and_then(|v| v.checked_mul(n_u128[2] + 1))
+        .ok_or_else(|| "lattice corner count overflows u128".to_string())?;
+    let total_verts_u128 = total_cells
+        .and_then(|tc| tc.checked_add(n_corners_u128))
+        .ok_or_else(|| "lattice vertex count overflows u128".to_string())?;
+    let _ = u32::try_from(total_verts_u128)
+        .map_err(|_| "lattice vertex count exceeds 32-bit index range".to_string())?;
+    let n_corners = usize::try_from(n_corners_u128)
+        .map_err(|_| "lattice corner count exceeds usize".to_string())?;
+    Ok((n, hh, n_corners))
+}
+
 /// Settings of the 3D mesher.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Spec3d {
@@ -82,11 +143,18 @@ pub struct Spec3d {
     /// a region thinner than this many elements along an axis gets a finer lattice along that axis (at most 4 times finer than `h`), so
     /// that it holds at least this many layers; 0 turns it off
     pub min_layers: f64,
+    /// Optional explicit cap on final / refined tetrahedra (defaults to `60_000_000 / 12` during refinement when `None`).
+    pub max_cells: Option<usize>,
 }
 
 impl Spec3d {
     pub fn new(h: f64) -> Self {
-        Spec3d { h, alpha: 0.3, min_layers: 2.0 }
+        Spec3d { h, alpha: 0.3, min_layers: 2.0, max_cells: None }
+    }
+
+    pub fn with_max_cells(mut self, max_cells: usize) -> Self {
+        self.max_cells = Some(max_cells);
+        self
     }
 }
 
@@ -442,27 +510,15 @@ pub fn mesh_3d(dom: &dyn Domain3, spec: &Spec3d) -> Result<(CellMesh<3>, Report3
             }
         }
     }
-    let mut n = [0usize; 3];
-    let mut hh = [0.0; 3];
-    for k in 0..3 {
-        let ext = hi[k] - lo[k];
-        if ext.is_nan() || ext <= 0.0 || !ext.is_finite() {
-            return Err("the model has no extent in some direction".into());
-        }
-        let min_cells = if per_axis[k].is_some() { 2.0 } else { 1.0 };
-        let cells = (ext / h_axis[k]).round().max(min_cells) as usize;
-        hh[k] = ext / cells as f64;
-        n[k] = cells + 2; // one padding cell on each side keeps the lattice boundary outside the solid
-    }
-    let total_cells = n[0] * n[1] * n[2];
-    if total_cells * 12 > 60_000_000 {
-        return Err(format!("that would be about {} million tetrahedra; choose a larger element size (limit 60 million)", total_cells * 12 / 1_000_000));
-    }
+    let max_lattice_tets = DEFAULT_MAX_LATTICE_TETS.max(spec.max_cells.unwrap_or(0) as u128);
+    let extents = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
+    let min_cells = [0, 1, 2].map(|k| if per_axis[k].is_some() { 2.0 } else { 1.0 });
+    let (n, hh, n_corners) = checked_lattice_dims(extents, h_axis, min_cells, max_lattice_tets)?;
     let lat = Lattice {
         n,
         origin: [lo[0] - hh[0], lo[1] - hh[1], lo[2] - hh[2]],
         h: hh,
-        n_corners: (n[0] + 1) * (n[1] + 1) * (n[2] + 1),
+        n_corners,
         per_axis,
     };
     let has_periodic = per_axis.iter().any(|x| x.is_some());
@@ -1225,7 +1281,13 @@ pub fn mesh_3d(dom: &dyn Domain3, spec: &Spec3d) -> Result<(CellMesh<3>, Report3
             _ => mid,
         }
     };
-    let (mesh, rr) = super::refine3d::refine_to_size_periodic(&mesh, &size, &project, 1.3, 60_000_000 / 12, &periodic_axes)?;
+    let refine_cap = spec.max_cells.unwrap_or(60_000_000 / 12);
+    let (mesh, rr) = super::refine3d::refine_to_size_periodic(&mesh, &size, &project, 1.3, refine_cap, &periodic_axes)?;
+    if let Some(mc) = spec.max_cells {
+        if mesh.n_cells() > mc {
+            return Err(format!("3D mesh exceeds max_cells limit: cells={} > max_cells={mc}", mesh.n_cells()));
+        }
+    }
     report.cells = rr.cells_after;
     report.refined = rr.bisections;
     lap("  mesh3d: local refinement");
@@ -1427,4 +1489,28 @@ fn clip_piece(
         _ => unreachable!(),
     }
     out.extend(tmp);
+}
+
+#[cfg(test)]
+mod sec22_tests {
+    use super::*;
+
+    #[test]
+    fn sec22_lattice_dims_rejects_64bit_wrap_and_60m_cap() {
+        assert_eq!(DEFAULT_MAX_LATTICE_TETS, 60_000_000);
+        // Valid coarse lattice
+        let (n, _hh, _nc) = checked_lattice_dims([1.0, 1.0, 1.0], [0.25, 0.25, 0.25], [1.0; 3], DEFAULT_MAX_LATTICE_TETS).unwrap();
+        assert_eq!(n, [6, 6, 6]);
+
+        // Over 60M tet cap: 200^3 * 12 = 96M > 60M
+        let err_cap = checked_lattice_dims([1.0, 1.0, 1.0], [0.005, 0.005, 0.005], [1.0; 3], DEFAULT_MAX_LATTICE_TETS).unwrap_err();
+        assert!(err_cap.contains("60 million"), "got: {err_cap}");
+
+        // Huge axis ratio that would wrap u64 multiplication `(2^22)^3 = 2^66` or float->usize saturation
+        let err_wrap = checked_lattice_dims([1.0, 1.0, 1.0], [1e-12, 1e-12, 1e-12], [1.0; 3], DEFAULT_MAX_LATTICE_TETS).unwrap_err();
+        assert!(err_wrap.contains("exceed") || err_wrap.contains("million"), "got: {err_wrap}");
+
+        let err_mul = checked_lattice_dims([1000.0, 1000.0, 1000.0], [1e-4, 1e-4, 1e-4], [1.0; 3], DEFAULT_MAX_LATTICE_TETS).unwrap_err();
+        assert!(err_mul.contains("million") || err_mul.contains("overflow"), "got: {err_mul}");
+    }
 }

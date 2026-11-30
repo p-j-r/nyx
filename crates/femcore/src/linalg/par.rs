@@ -84,8 +84,8 @@ pub fn worth_parallel(elems: usize) -> bool {
 /// processed concurrently; each chunk only touches its own rows `s..e` of every column, so the
 /// ranges handed out never overlap.
 /// Pointer to `ncols` contiguous columns of length `n` inside `&'a mut [T]`, shared across
-/// threads when each worker claims disjoint tiles.
-pub struct RawCols<'a, T> {
+/// threads when each worker claims disjoint `(c, start..end)` tiles.
+pub(crate) struct RawCols<'a, T> {
     ptr: *mut T,
     n: usize,
     ncols: usize,
@@ -93,12 +93,12 @@ pub struct RawCols<'a, T> {
 }
 
 // SAFETY: `RawCols` carries `'a` provenance from `&'a mut [T]`; sharing between threads is sound
-// when concurrent callers claim disjoint `(c, start..end)` tiles.
+// when concurrent callers claim disjoint `(c, start..end)` tiles via `unsafe fn chunk_mut`.
 unsafe impl<T: Send> Send for RawCols<'_, T> {}
 unsafe impl<T: Send> Sync for RawCols<'_, T> {}
 
 impl<'a, T> RawCols<'a, T> {
-    pub fn new(data: &'a mut [T], n: usize, ncols: usize) -> Self {
+    pub(crate) fn new(data: &'a mut [T], n: usize, ncols: usize) -> Self {
         let total = n.checked_mul(ncols).expect("RawCols size overflow");
         assert!(data.len() >= total, "RawCols buffer too short: {} < {total}", data.len());
         Self { ptr: data.as_mut_ptr(), n, ncols, _marker: std::marker::PhantomData }
@@ -107,11 +107,14 @@ impl<'a, T> RawCols<'a, T> {
     /// Mutable tile `start..end` of column `c` with release bounds checks.
     ///
     /// # Safety
-    /// Callers MUST ensure that no two live mutable slices handed out by `chunk_mut` on the same
-    /// `RawCols` overlap in `(c, start..end)`.
+    ///
+    /// Returns `&'a mut [T]` without exclusively borrowing `self`. Callers must ensure every
+    /// requested `(c, start..end)` tile (covering elements `c * n + start .. c * n + end`) is
+    /// strictly disjoint from all other live borrows (on this thread or any concurrent worker)
+    /// for as long as the returned slice is used.
     #[allow(clippy::mut_from_ref)]
     #[inline]
-    pub unsafe fn chunk_mut(&self, c: usize, start: usize, end: usize) -> &'a mut [T] {
+    pub(crate) unsafe fn chunk_mut(&self, c: usize, start: usize, end: usize) -> &'a mut [T] {
         assert!(
             c < self.ncols && start <= end && end <= self.n,
             "RawCols::chunk_mut out of bounds: c={c}/{} range={start}..{end}/{}",
@@ -120,6 +123,7 @@ impl<'a, T> RawCols<'a, T> {
         );
         // SAFETY: `c < self.ncols`, `start <= end <= self.n`, and `self.n * self.ncols <= data.len()`
         // (verified with checked multiplication in `new`), so the slice lies inside the allocation.
+        // Disjointness from all other live borrows is guaranteed by the caller's `# Safety` contract.
         unsafe { std::slice::from_raw_parts_mut(self.ptr.add(c * self.n + start), end - start) }
     }
 }
@@ -132,11 +136,10 @@ mod tests {
     fn raw_cols_disjoint_tiles_work() {
         let mut buf = vec![0usize; 12];
         let cols = RawCols::new(&mut buf, 4, 3);
-        // SAFETY: `(0, 0..2)` and `(2, 1..4)` are disjoint tiles.
-        unsafe {
-            cols.chunk_mut(0, 0, 2).copy_from_slice(&[1, 2]);
-            cols.chunk_mut(2, 1, 4).copy_from_slice(&[7, 8, 9]);
-        }
+        // SAFETY: Columns `0` and `2` are disjoint, and each borrow ends immediately after `copy_from_slice`.
+        unsafe { cols.chunk_mut(0, 0, 2) }.copy_from_slice(&[1, 2]);
+        // SAFETY: Column `2` does not overlap column `0` above, and the borrow ends at the semicolon.
+        unsafe { cols.chunk_mut(2, 1, 4) }.copy_from_slice(&[7, 8, 9]);
         assert_eq!(&buf[0..4], &[1, 2, 0, 0]);
         assert_eq!(&buf[8..12], &[0, 7, 8, 9]);
     }
@@ -160,7 +163,7 @@ mod tests {
     fn raw_cols_rejects_oob_col() {
         let mut buf = [0u8; 8];
         let cols = RawCols::new(&mut buf, 4, 2);
-        // SAFETY: Intentional bounds-check panic test with OOB column index `2 >= 2`.
+        // SAFETY: Only called once; bounds assertion inside `chunk_mut` panics before forming a slice.
         let _ = unsafe { cols.chunk_mut(2, 0, 1) };
     }
 
@@ -179,7 +182,7 @@ mod tests {
             let e = (s + chunk).min(n);
             let mut sum = 0usize;
             for c in 0..ncols {
-                // SAFETY: Each `ci` owns disjoint rows `s..e`, processed sequentially across `c`.
+                // SAFETY: Worker `ci` owns a disjoint row range `s..e` and iterates `c` sequentially.
                 let tile = unsafe { cols.chunk_mut(c, s, e) };
                 for (offset, slot) in tile.iter_mut().enumerate() {
                     let v = (c + 1) * 100 + s + offset;
@@ -203,7 +206,7 @@ mod tests {
     fn raw_cols_rejects_oob_rows() {
         let mut buf = [0u8; 8];
         let cols = RawCols::new(&mut buf, 4, 2);
-        // SAFETY: Intentional bounds-check panic test with OOB row range `2..5` for `n = 4`.
+        // SAFETY: Only called once; bounds assertion inside `chunk_mut` panics before forming a slice.
         let _ = unsafe { cols.chunk_mut(0, 2, 5) };
     }
 }
@@ -236,12 +239,12 @@ mod kani_proofs {
         // Disjoint tiles: either different columns or non-overlapping row ranges.
         kani::assume(c1 != c2 || e1 <= s2 || e2 <= s1);
 
-        // SAFETY: `kani::assume` above guarantees `(c1, s1..e1)` and `(c2, s2..e2)` are disjoint.
+        // SAFETY: `(c1, s1..e1)` is the sole live borrow here and is assumed disjoint from `(c2, s2..e2)`.
         let slice1 = unsafe { cols.chunk_mut(c1, s1, e1) };
         for v in slice1.iter_mut() {
             *v = 1;
         }
-        // SAFETY: Disjoint from `slice1`, which is also no longer live.
+        // SAFETY: `slice1` is no longer live and `(c2, s2..e2)` is assumed disjoint from `(c1, s1..e1)`.
         let slice2 = unsafe { cols.chunk_mut(c2, s2, e2) };
         for v in slice2.iter_mut() {
             *v = 2;

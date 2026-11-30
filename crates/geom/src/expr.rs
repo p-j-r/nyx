@@ -49,6 +49,8 @@ impl Expr {
     }
 }
 
+const MAX_EXPR_DEPTH: usize = 128;
+
 #[derive(Clone, Debug)]
 enum Node {
     Num(f64),
@@ -56,6 +58,36 @@ enum Node {
     Neg(Box<Node>),
     Bin(u8, Box<Node>, Box<Node>),
     Call(Func, Vec<Node>),
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        let mut stack: Vec<Node> = Vec::new();
+        let take = |n: &mut Node, st: &mut Vec<Node>| {
+            let owned = std::mem::replace(n, Node::Num(0.0));
+            st.push(owned);
+        };
+        match self {
+            Node::Num(_) | Node::Var(_) => return,
+            Node::Neg(a) => take(a, &mut stack),
+            Node::Bin(_, a, b) => {
+                take(a, &mut stack);
+                take(b, &mut stack);
+            }
+            Node::Call(_, args) => stack.extend(std::mem::take(args)),
+        }
+        while let Some(mut cur) = stack.pop() {
+            match &mut cur {
+                Node::Num(_) | Node::Var(_) => {}
+                Node::Neg(a) => take(a, &mut stack),
+                Node::Bin(_, a, b) => {
+                    take(a, &mut stack);
+                    take(b, &mut stack);
+                }
+                Node::Call(_, args) => stack.extend(std::mem::take(args)),
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -80,9 +112,19 @@ enum Func {
 struct P<'a> {
     s: &'a [u8],
     i: usize,
+    depth: usize,
 }
 
 impl P<'_> {
+    fn enter<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, String>) -> Result<T, String> {
+        if self.depth >= MAX_EXPR_DEPTH {
+            return Err(format!("expression nesting exceeds maximum depth of {MAX_EXPR_DEPTH}"));
+        }
+        self.depth += 1;
+        let r = f(self);
+        self.depth -= 1;
+        r
+    }
     fn ws(&mut self) {
         while self.i < self.s.len() && self.s[self.i].is_ascii_whitespace() {
             self.i += 1;
@@ -122,11 +164,11 @@ impl P<'_> {
         match self.peek() {
             Some(b'-') => {
                 self.i += 1;
-                Ok(Node::Neg(Box::new(self.unary()?)))
+                self.enter(|p| Ok(Node::Neg(Box::new(p.unary()?))))
             }
             Some(b'+') => {
                 self.i += 1;
-                self.unary()
+                self.enter(|p| p.unary())
             }
             _ => self.power(),
         }
@@ -136,12 +178,12 @@ impl P<'_> {
         match self.peek() {
             Some(b'^') => {
                 self.i += 1;
-                let e = self.unary()?;
+                let e = self.enter(|p| p.unary())?;
                 Ok(Node::Bin(b'^', Box::new(base), Box::new(e)))
             }
             Some(b'*') if self.s.get(self.i + 1) == Some(&b'*') => {
                 self.i += 2;
-                let e = self.unary()?;
+                let e = self.enter(|p| p.unary())?;
                 Ok(Node::Bin(b'^', Box::new(base), Box::new(e)))
             }
             _ => Ok(base),
@@ -151,7 +193,7 @@ impl P<'_> {
         let c = self.peek().ok_or("unexpected end of expression")?;
         if c == b'(' {
             self.i += 1;
-            let e = self.expr()?;
+            let e = self.enter(|p| p.expr())?;
             if self.peek() != Some(b')') {
                 return Err("missing ')'".into());
             }
@@ -191,7 +233,7 @@ impl P<'_> {
                 let mut args = vec![];
                 if self.peek() != Some(b')') {
                     loop {
-                        args.push(self.expr()?);
+                        args.push(self.enter(|p| p.expr())?);
                         match self.peek() {
                             Some(b',') => self.i += 1,
                             Some(b')') => break,
@@ -237,22 +279,26 @@ fn parse(text: &str) -> Result<Node, String> {
     if text.trim().is_empty() {
         return Err("empty expression".into());
     }
-    let mut p = P { s: text.as_bytes(), i: 0 };
+    let mut p = P { s: text.as_bytes(), i: 0, depth: 0 };
     let root = p.expr()?;
     p.ws();
     if p.i != p.s.len() {
-        return Err(format!("unexpected '{}' at position {}", p.s[p.i] as char, p.i + 1));
+        let ch = std::str::from_utf8(&p.s[p.i..]).ok().and_then(|t| t.chars().next()).unwrap_or(p.s[p.i] as char);
+        return Err(format!("unexpected '{}' at position {}", ch, p.i + 1));
     }
     Ok(root)
 }
 
-fn ev(n: &Node, env: &dyn Fn(&str) -> Option<f64>) -> Result<f64, String> {
+fn ev(n: &Node, env: &dyn Fn(&str) -> Option<f64>, depth: usize) -> Result<f64, String> {
+    if depth > MAX_EXPR_DEPTH {
+        return Err(format!("expression evaluation exceeds maximum depth of {MAX_EXPR_DEPTH}"));
+    }
     Ok(match n {
         Node::Num(c) => *c,
         Node::Var(v) => env(v).ok_or_else(|| format!("unknown name '{v}'"))?,
-        Node::Neg(a) => -ev(a, env)?,
+        Node::Neg(a) => -ev(a, env, depth + 1)?,
         Node::Bin(op, a, b) => {
-            let (l, r) = (ev(a, env)?, ev(b, env)?);
+            let (l, r) = (ev(a, env, depth + 1)?, ev(b, env, depth + 1)?);
             match op {
                 b'+' => l + r,
                 b'-' => l - r,
@@ -262,7 +308,7 @@ fn ev(n: &Node, env: &dyn Fn(&str) -> Option<f64>) -> Result<f64, String> {
             }
         }
         Node::Call(f, a) => {
-            let x = ev(&a[0], env)?;
+            let x = ev(&a[0], env, depth + 1)?;
             match f {
                 Func::Sin => x.sin(),
                 Func::Cos => x.cos(),
@@ -277,8 +323,8 @@ fn ev(n: &Node, env: &dyn Fn(&str) -> Option<f64>) -> Result<f64, String> {
                 Func::Cosh => x.cosh(),
                 Func::Atan => x.atan(),
                 Func::Step => (x >= 0.0) as u8 as f64,
-                Func::Min => x.min(ev(&a[1], env)?),
-                Func::Max => x.max(ev(&a[1], env)?),
+                Func::Min => x.min(ev(&a[1], env, depth + 1)?),
+                Func::Max => x.max(ev(&a[1], env, depth + 1)?),
             }
         }
     })
@@ -286,7 +332,7 @@ fn ev(n: &Node, env: &dyn Fn(&str) -> Option<f64>) -> Result<f64, String> {
 
 /// Evaluates `text` with names resolved by `env`; the result must be finite.
 pub fn eval_text(text: &str, env: &dyn Fn(&str) -> Option<f64>) -> Result<f64, String> {
-    let v = ev(&parse(text).map_err(|e| format!("in expression '{text}': {e}"))?, env)
+    let v = ev(&parse(text).map_err(|e| format!("in expression '{text}': {e}"))?, env, 0)
         .map_err(|e| format!("in expression '{text}': {e}"))?;
     if v.is_finite() {
         Ok(v)
@@ -342,5 +388,34 @@ mod tests {
             assert!(f(bad).is_err(), "{bad}");
         }
         assert!(env.eval(&Expr::Num(f64::NAN), "radius of core").unwrap_err().0.contains("radius of core"));
+    }
+
+    #[test]
+    fn enforces_recursion_limit_128_on_parse_and_eval() {
+        let env = Env { vars: vec![("x".into(), 1.0)] };
+
+        // Nesting at exact limit (128): parens, negations, calls, and right-assoc power all succeed.
+        let ok_parens = format!("{}x{}", "(".repeat(128), ")".repeat(128));
+        assert_eq!(env.eval(&Expr::Text(ok_parens), "ok_parens").unwrap(), 1.0);
+
+        let ok_calls = format!("{}0{}", "cos(".repeat(128), ")".repeat(128));
+        assert!(env.eval(&Expr::Text(ok_calls), "ok_calls").is_ok());
+
+        // Depth 129 rejected by parser (parens, unary, right-assoc power, and function calls).
+        let bad_parens = format!("{}x{}", "(".repeat(129), ")".repeat(129));
+        assert!(env.eval(&Expr::Text(bad_parens), "bad_parens").is_err());
+
+        let bad_neg = format!("{}x", "-".repeat(129));
+        assert!(env.eval(&Expr::Text(bad_neg), "bad_neg").is_err());
+
+        let bad_pow = format!("{}2", "2^".repeat(129));
+        assert!(env.eval(&Expr::Text(bad_pow), "bad_pow").is_err());
+
+        let bad_calls = format!("{}0{}", "sin(".repeat(129), ")".repeat(129));
+        assert!(env.eval(&Expr::Text(bad_calls), "bad_calls").is_err());
+
+        // Long flat binary chain (depth 1 in parser, depth > 128 in AST evaluation) is stopped by eval limit and drops cleanly.
+        let deep_chain = std::iter::repeat_n("1", 1000).collect::<Vec<_>>().join("+");
+        assert!(env.eval(&Expr::Text(deep_chain), "deep_chain").unwrap_err().0.contains("depth"));
     }
 }

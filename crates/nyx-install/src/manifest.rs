@@ -214,8 +214,11 @@ pub fn utc_now_iso() -> String {
     iso_utc(secs)
 }
 
-/// Generates a short deterministic-friendly install ID (hex timestamp + pid + sequence).
+/// Generates a CSPRNG install ID (16 lowercase hex chars).
 pub fn new_install_id() -> String {
+    if let Ok(hex) = crate::safety::csprng_hex(8) {
+        return hex;
+    }
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)

@@ -264,6 +264,9 @@ fn confirm_tty(prompt: &str) -> bool {
 }
 
 pub fn entry() -> i32 {
+    let backend = native_backend();
+    backend.harden_process();
+
     let raw_args: Vec<String> = std::env::args()
         .skip(1)
         .filter(|a| !a.starts_with("-psn_"))
@@ -311,8 +314,6 @@ pub fn entry() -> i32 {
         return 0;
     }
 
-    let backend = native_backend();
-    backend.harden_process();
     let paths = HostPaths::detect();
     let current_exe = std::env::current_exe().unwrap_or_default();
 
@@ -394,9 +395,17 @@ pub fn entry() -> i32 {
                 return 2;
             };
             if !parsed.yes && !parsed.tx.dry_run {
-                let target_preview = parsed.tx.prefix.clone().unwrap_or_else(|| {
-                    backend.default_install_root(parsed.tx.effective_scope(), &paths)
-                });
+                let target_preview = match parsed.tx.prefix.clone() {
+                    Some(p) => p,
+                    None => match backend.default_install_root(parsed.tx.effective_scope(), &paths)
+                    {
+                        Ok(p) => p,
+                        Err(e) => {
+                            eprintln!("{prog_name}: error: {e}");
+                            return exit_code_of(&e);
+                        }
+                    },
+                };
                 if !confirm_tty(&format!("Install nyx into {}?", target_preview.display())) {
                     eprintln!("{prog_name}: aborted (pass --yes for non-interactive install)");
                     return 2;

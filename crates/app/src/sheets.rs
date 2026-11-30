@@ -39,6 +39,7 @@ pub struct ScriptSheet {
     pub output: Option<Result<String, String>>,
     pub running: bool,
     pub confirm_destructive: Option<Vec<String>>,
+    pub confirmed_destructive: bool,
     pub expanded: bool,
     pub error_lines: Vec<(usize, String)>,
     pub pending_fill: Option<String>,
@@ -70,6 +71,7 @@ impl ScriptSheet {
         self.error_lines = s.error_lines;
         self.pending_fill = s.pending_fill;
         self.confirm_destructive = None;
+        self.confirmed_destructive = false;
     }
 }
 
@@ -497,12 +499,13 @@ impl App {
             self.status = format!("Busy ({what}): wait for it to finish{}", if self.job.as_ref().is_some_and(|j| j.2) { " or cancel it" } else { "" });
             return;
         }
+        self.nys.confirmed_destructive = false;
         let cmds = nyx_script::kernel::destructive_commands(&self.nys.code);
         if !cmds.is_empty() {
             self.nys.confirm_destructive = Some(cmds);
             return;
         }
-        self.run_nys_script();
+        self.run_nys_script_with(false);
     }
 
     /// Ensures the current workflow is persisted and names its current version `"Before script"` before a destructive script runs.
@@ -550,22 +553,26 @@ impl App {
                 let code = self.nys.code.clone();
                 let path = self.nys.path.clone();
                 self.nys.confirm_destructive = None;
+                self.nys.confirmed_destructive = true;
                 self.new_draft("Scripted workflow", Start::Blank { physics: "ems".into(), three_d: false });
                 self.nys.code = code;
                 self.nys.path = path;
                 self.nys.open = true;
-                self.run_nys_script();
+                self.run_nys_script_with(true);
             }
             Some(ConfirmAct::Replace) => {
                 self.nys.confirm_destructive = None;
+                self.nys.confirmed_destructive = true;
                 self.snapshot_before_script();
-                self.run_nys_script();
+                self.run_nys_script_with(true);
             }
             Some(ConfirmAct::Cancel) => {
                 self.nys.confirm_destructive = None;
+                self.nys.confirmed_destructive = false;
             }
             None if esc_closed => {
                 self.nys.confirm_destructive = None;
+                self.nys.confirmed_destructive = false;
             }
             None => {}
         }
@@ -2410,11 +2417,46 @@ mod tests {
         a.busy = None;
         a.job = None;
         a.job_kind = None;
+        a.nys.confirmed_destructive = true;
         a.request_run_nys_script();
+        assert!(!a.nys.confirmed_destructive);
         assert_eq!(a.nys.confirm_destructive.as_deref(), Some(&["project_new".to_string()][..]));
         assert!(!a.nys.running);
         let mut out = ctx.run_ui(Default::default(), |ui| a.nys_confirm_dialog(ui.ctx()));
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn unconfirmed_gui_script_refuses_dynamic_destructive_alias() {
+        if nyx_script::find_worker().is_none() {
+            return;
+        }
+        let ctx = egui::Context::default();
+        let mut a = App::with_context(ctx.clone());
+        a.busy = None;
+        a.job = None;
+        a.job_kind = None;
+        a.nys.open = true;
+        for dyn_src in [
+            "cmd = 'project_' + 'new'\nnyx.call(cmd, dim=2)",
+            "fn_alias = nyx.project_new\nfn_alias(dim=2)",
+        ] {
+            a.nys.code = dyn_src.into();
+            a.nys.output = None;
+            a.request_run_nys_script();
+            assert!(a.nys.confirm_destructive.is_none());
+            assert!(!a.nys.confirmed_destructive);
+            let t0 = std::time::Instant::now();
+            while a.nys.running {
+                a.poll();
+                let mut out = ctx.run_ui(Default::default(), |ui| a.sheets_ui(ui.ctx()));
+                out.textures_delta.clear();
+                assert!(t0.elapsed() < std::time::Duration::from_secs(30));
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let err = a.nys.output.as_ref().expect("output present").as_ref().expect_err("dynamic destructive alias must be refused");
+            assert!(err.contains("allow_destructive"), "{dyn_src}: unexpected error: {err}");
+        }
     }
 
     #[test]

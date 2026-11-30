@@ -166,3 +166,145 @@ fn post_analysis_commands_take_no_path_args() {
         }
     }
 }
+
+#[test]
+fn hostile_filenames_ads_reserved_stems_dangling_links_and_sidecar_escapes_are_refused() {
+    use nyx_engine::path_guard::confine;
+
+    let base = temp_root("sec07");
+    let root = base.join("root");
+    let root_b = base.join("root_b");
+    let outside = base.join("outside");
+    std::fs::create_dir_all(root.join("saved")).unwrap();
+    std::fs::create_dir_all(&root_b).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+
+    let mut e = Engine::new();
+    e.call("project_new", &json!({ "dim": 2, "title": "sec07" })).unwrap();
+    e.set_path_root(Some(&root)).unwrap();
+
+    // Windows reserved stems, NTFS ADS colons, control chars, trailing dots/spaces
+    for bad in [
+        "con.json",
+        "CON",
+        "sub/prn.txt",
+        "aux",
+        "nul.h5",
+        "com1.json",
+        "lpt9.svg",
+        "file.h5:stream",
+        "sub/data.h5:hidden",
+        "bad\x07name.json",
+        "trailing.",
+        "trailing ",
+    ] {
+        assert!(confine(&root, bad).is_err(), "confine must reject {bad:?}");
+        assert!(e.call("project_save", &json!({ "path": bad })).is_err(), "project_save must reject {bad:?}");
+    }
+
+    // Dangling leaf symlink / junction inside root must be refused
+    #[cfg(unix)]
+    {
+        let dangling_leaf = root.join("dangling.json");
+        std::os::unix::fs::symlink(outside.join("never_existed.json"), &dangling_leaf).unwrap();
+        assert!(confine(&root, "dangling.json").is_err(), "dangling leaf symlink must be refused");
+        assert!(e.call("project_save", &json!({ "path": "dangling.json" })).is_err());
+
+        let dangling_dir = root.join("dangling_dir");
+        std::os::unix::fs::symlink(outside.join("missing_dir"), &dangling_dir).unwrap();
+        assert!(confine(&root, "dangling_dir/child.json").is_err());
+    }
+    #[cfg(windows)]
+    {
+        let doomed = base.join("doomed_target");
+        std::fs::create_dir_all(&doomed).unwrap();
+        let dangling_junc = root.join("dangling_junc");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&dangling_junc)
+            .arg(&doomed)
+            .output()
+            .unwrap();
+        assert!(status.status.success(), "mklink /J failed: {}", String::from_utf8_lossy(&status.stderr));
+        std::fs::remove_dir(&doomed).unwrap();
+        assert!(confine(&root, "dangling_junc").is_err(), "dangling leaf junction must be refused");
+        assert!(confine(&root, "dangling_junc/child.json").is_err());
+        assert!(e.call("project_save", &json!({ "path": "dangling_junc/child.json" })).is_err());
+    }
+
+    // Sidecar escape refusal: import_material `<folder>/<name>.toml` symlinked outside root
+    let rii = "REFERENCES: \"Synthetic\"\nDATA:\n  - type: formula 1\n    wavelength_range: 1.0 2.0\n    coefficients: 0 10.6684293 0.301516485 0.0030434748 1.13475115\n";
+    let mat_sidecar = root.join("saved").join("evil_mat.toml");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(outside.join("pwned.toml"), &mat_sidecar).unwrap();
+    #[cfg(windows)]
+    {
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&mat_sidecar)
+            .arg(&outside)
+            .output()
+            .unwrap();
+        assert!(status.status.success());
+    }
+    assert!(
+        e.call("import_material", &json!({ "name": "evil_mat", "format": "rii", "content": rii, "folder": "saved" }),)
+            .is_err(),
+        "import_material must refuse sidecar link escaping root"
+    );
+    assert!(!outside.join("pwned.toml").exists());
+
+    // SEC-24: `extends` injection must be refused before TOML rendering
+    assert!(
+        e.call(
+            "import_material",
+            &json!({ "name": "good_mat", "format": "rii", "content": rii, "extends": "silicon\"\n[optical]\nn = 99" }),
+        )
+        .is_err(),
+        "import_material must reject TOML-injecting extends"
+    );
+
+    // Sidecar escape refusal: export_results `.xdmf` sidecar symlinked outside root
+    #[cfg(feature = "hdf5")]
+    {
+        let example = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/01_capacitor.nyx.json");
+        let mut solve_e = Engine::new();
+        solve_e.call("project_open", &json!({ "path": example.to_string_lossy() })).unwrap();
+        solve_e.call("solve_run", &json!({ "isolate": false })).unwrap();
+        solve_e.set_path_root(Some(&root)).unwrap();
+        let xdmf_sidecar = root.join("escaped.xdmf");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.join("pwned.xdmf"), &xdmf_sidecar).unwrap();
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&xdmf_sidecar)
+                .arg(&outside)
+                .output()
+                .unwrap();
+            assert!(status.status.success());
+        }
+        assert!(
+            solve_e.call("export_results", &json!({ "path": "escaped.h5" })).is_err(),
+            "export_results must refuse when .xdmf sidecar is a link"
+        );
+        assert!(!root.join("escaped.h5").exists(), "results.h5 must not be written when .xdmf sidecar is refused");
+        assert!(!outside.join("pwned.xdmf").exists());
+    }
+
+    // Multiple roots via set_path_roots: allows inside either root, rejects outside both
+    e.set_path_roots(vec![root.clone(), root_b.clone()]).unwrap();
+    assert_eq!(e.path_roots().len(), 2);
+    assert!(e.path_root().is_some());
+    e.call("project_save", &json!({ "path": "in_first.nyx.json" })).unwrap();
+    assert!(root.join("in_first.nyx.json").is_file());
+    let in_b = root_b.join("in_second.nyx.json");
+    e.call("project_save", &json!({ "path": in_b.to_str().unwrap() })).unwrap();
+    assert!(in_b.is_file());
+    let out_file = outside.join("nope.nyx.json");
+    assert!(e.call("project_save", &json!({ "path": out_file.to_str().unwrap() })).is_err());
+    assert!(!out_file.exists());
+
+    let _ = std::fs::remove_dir_all(&base);
+}

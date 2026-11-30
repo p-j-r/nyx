@@ -943,6 +943,51 @@ pub(crate) fn mesh_chains_with_seeds(
     Ok((mesh, report))
 }
 
+/// Default cap on extruded tetrahedra before buffer allocation (`60_000_000`),
+/// overridable via `NYX_MAX_EXTRUSION_TETS`.
+pub const MAX_EXTRUSION_TETS: usize = 60_000_000;
+
+/// Resolves the effective extrusion tetrahedron cap (honoring `NYX_MAX_EXTRUSION_TETS`, defaulting to [`MAX_EXTRUSION_TETS`]).
+pub fn effective_max_extrusion_tets() -> usize {
+    std::env::var("NYX_MAX_EXTRUSION_TETS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(MAX_EXTRUSION_TETS)
+}
+
+/// Validates extrusion tetrahedron and vertex counts using overflow-safe `u128` arithmetic before allocating buffers.
+pub fn checked_extrusion_counts(
+    n_tris_2d: usize,
+    n_pts_2d: usize,
+    n_slabs: usize,
+    max_tets: usize,
+) -> Result<usize, String> {
+    if max_tets < 1 {
+        return Err("max_extrusion_tets must be at least 1".into());
+    }
+    let total_tets = (n_tris_2d as u128)
+        .checked_mul(n_slabs as u128)
+        .and_then(|v| v.checked_mul(3))
+        .ok_or_else(|| "extrusion tet count overflows u128".to_string())?;
+    if total_tets > max_tets as u128 {
+        return Err(format!(
+            "extrusion would generate {total_tets} tetrahedra ({n_tris_2d} 2D triangles x {n_slabs} slabs x 3), exceeding MAX_EXTRUSION_TETS={max_tets}"
+        ));
+    }
+    let total_verts = (n_slabs as u128)
+        .checked_add(1)
+        .and_then(|v| v.checked_mul(n_pts_2d as u128))
+        .ok_or_else(|| "extrusion vertex count overflows u128".to_string())?;
+    let _ = u32::try_from(total_verts)
+        .map_err(|_| "extrusion vertex count exceeds 32-bit index range".to_string())?;
+    let _point_f64s = total_verts
+        .checked_mul(3)
+        .and_then(|v| usize::try_from(v).ok())
+        .ok_or_else(|| "extrusion point buffer size overflows usize".to_string())?;
+    usize::try_from(total_tets).map_err(|_| "extrusion tet count exceeds usize".to_string())
+}
+
 /// A sweep [`Layer`] paired with an optional domain-label remap `(source_domain -> target_domain)` for that layer.
 pub type RemappedLayer = (Layer, std::collections::BTreeMap<i32, i32>);
 
@@ -965,22 +1010,22 @@ pub fn extrude_y_with_remap(
     extrude_axis_with_remap(m2, layers, y0, geom::model::Axis::Y)
 }
 
-/// Sweeps a 2D cross-section mesh along `axis` through `layers`, starting at `t0`, with an optional per-layer domain map
+/// Sweeps a 2D cross-section mesh along `axis` through `layers`, starting at `sweep_start`, with an optional per-layer domain map
 /// `(source_domain -> target_domain)` applied when `l.fill` is `None`.
 ///
-/// Maps 2D section coordinates `(u, v)` and sweep coordinate `t` into 3D via `geom::scene::axis_perm(axis.index())`.
+/// Maps 2D section coordinates `(u, v)` and sweep-axis coordinate `sweep_coord` into 3D via `geom::scene::axis_perm(axis.index())`.
 pub fn extrude_axis_with_remap(
     m2: &SimplexMesh,
     layers: &[RemappedLayer],
-    t0: f64,
+    sweep_start: f64,
     axis: geom::model::Axis,
 ) -> Result<SimplexMesh, String> {
     let perm = geom::scene::axis_perm(axis.index());
-    extrude_with(m2, layers, t0, |p, t| {
+    extrude_with(m2, layers, sweep_start, |p, sweep_coord| {
         let mut q = [0.0; 3];
         q[perm[0]] = p[0];
         q[perm[1]] = p[1];
-        q[perm[2]] = t;
+        q[perm[2]] = sweep_coord;
         q
     })
 }
@@ -998,8 +1043,17 @@ fn extrude_with(
         return Err("every layer needs a positive thickness and at least one element layer".into());
     }
     let n2 = m2.n_points();
-    let mut z = vec![z0];
-    let mut layer_of_slab = vec![];
+    let max_tets = effective_max_extrusion_tets();
+    let total_slabs_u128 = layers
+        .iter()
+        .try_fold(0u128, |acc, (l, _)| acc.checked_add(l.n as u128))
+        .ok_or_else(|| "extrusion slab count overflows u128".to_string())?;
+    let total_slabs = usize::try_from(total_slabs_u128)
+        .map_err(|_| "extrusion slab count exceeds usize".to_string())?;
+    let _ = checked_extrusion_counts(m2.n_cells(), n2, total_slabs, max_tets)?;
+    let mut z = Vec::with_capacity(total_slabs + 1);
+    z.push(z0);
+    let mut layer_of_slab = Vec::with_capacity(total_slabs);
     for (li, (l, _)) in layers.iter().enumerate() {
         for _ in 0..l.n {
             z.push(z.last().unwrap() + l.thickness / l.n as f64);
@@ -1115,32 +1169,46 @@ pub fn sweep_model_3d_axis(
     let axis_idx = axis.index();
     let perm = geom::scene::axis_perm(axis_idx);
     let (au, av, asw) = (perm[0], perm[1], perm[2]);
-    let place = |u: f64, v: f64, t: f64| -> [f64; 3] {
+    let place = |u: f64, v: f64, sweep_coord: f64| -> [f64; 3] {
         let mut p = [0.0; 3];
         p[au] = u;
         p[av] = v;
-        p[asw] = t;
+        p[asw] = sweep_coord;
         p
     };
 
     let dom = GeomDomain3::new_with(ev, labels, h_global, sizes)?.with_max_dev(max_dev);
     let nr = ev.regions().len();
-    let t0 = (0..nr)
+    let sweep_start = (0..nr)
         .filter(|&r| dom.is_meshed(r as u32))
         .map(|r| ev.regions()[r].bbox.lo[asw])
         .fold(f64::INFINITY, f64::min);
-    let t0 = if t0.is_finite() { t0 } else { ev.bounds().lo[asw] };
+    let sweep_start = if sweep_start.is_finite() { sweep_start } else { ev.bounds().lo[asw] };
 
-    let mut t_planes = vec![t0];
-    let mut layer_of_slab = Vec::new();
-    let mut sample_ts = Vec::new();
+    let max_tets = effective_max_extrusion_tets();
+    let total_slabs_u128 = layers
+        .iter()
+        .try_fold(0u128, |acc, (l, _)| acc.checked_add(l.n as u128))
+        .ok_or_else(|| "sweep slab count overflows u128".to_string())?;
+    let total_slabs = usize::try_from(total_slabs_u128)
+        .map_err(|_| "sweep slab count exceeds usize".to_string())?;
+    if total_slabs_u128 > max_tets as u128 {
+        return Err(format!(
+            "sweep slab count {total_slabs_u128} exceeds MAX_EXTRUSION_TETS={max_tets}"
+        ));
+    }
+
+    let mut sweep_planes = Vec::with_capacity(total_slabs + 1);
+    sweep_planes.push(sweep_start);
+    let mut layer_of_slab = Vec::with_capacity(total_slabs);
+    let mut sample_coords = Vec::new();
     for (li, (l, _)) in layers.iter().enumerate() {
-        let ts = *t_planes.last().unwrap();
-        sample_ts.push(ts + 0.5 * l.thickness);
+        let layer_start = *sweep_planes.last().unwrap();
+        sample_coords.push(layer_start + 0.5 * l.thickness);
         for _ in 0..l.n {
-            let tn = *t_planes.last().unwrap() + l.thickness / l.n as f64;
-            sample_ts.push(0.5 * (*t_planes.last().unwrap() + tn));
-            t_planes.push(tn);
+            let next_plane = *sweep_planes.last().unwrap() + l.thickness / l.n as f64;
+            sample_coords.push(0.5 * (*sweep_planes.last().unwrap() + next_plane));
+            sweep_planes.push(next_plane);
             layer_of_slab.push(li);
         }
     }
@@ -1148,13 +1216,13 @@ pub fn sweep_model_3d_axis(
         if dom.is_meshed(r as u32) {
             let b = ev.regions()[r].bbox;
             if b.hi[asw] > b.lo[asw] {
-                sample_ts.push(0.5 * (b.lo[asw] + b.hi[asw]));
+                sample_coords.push(0.5 * (b.lo[asw] + b.hi[asw]));
             }
         }
     }
     let tol = ev.tol().max(1e-12);
-    sample_ts.sort_by(|a, b| a.total_cmp(b));
-    sample_ts.dedup_by(|a, b| (*a - *b).abs() <= tol);
+    sample_coords.sort_by(|a, b| a.total_cmp(b));
+    sample_coords.dedup_by(|a, b| (*a - *b).abs() <= tol);
 
     let md = max_dev.unwrap_or(h_global / 50.0);
     let has_any_fill = layers.iter().any(|(l, _)| l.fill.is_some());
@@ -1276,9 +1344,9 @@ pub fn sweep_model_3d_axis(
             let cu = 0.5 * (us[iu] + us[iu + 1]);
             for iv in 0..nv {
                 let cv = 0.5 * (vs[iv] + vs[iv + 1]);
-                let s: Vec<Option<u32>> = sample_ts.iter().map(|&tm| dom.region_at(place(cu, cv, tm))).collect();
+                let s: Vec<Option<u32>> = sample_coords.iter().map(|&sample_coord| dom.region_at(place(cu, cv, sample_coord))).collect();
                 let mut act = s.iter().any(|r| r.is_some());
-                if !act && has_any_fill && sample_ts.iter().any(|&tm| ev.classify(place(cu, cv, tm)).is_some()) {
+                if !act && has_any_fill && sample_coords.iter().any(|&sample_coord| ev.classify(place(cu, cv, sample_coord)).is_some()) {
                     act = true;
                 }
                 let mut h = h_global;
@@ -1286,8 +1354,8 @@ pub fn sweep_model_3d_axis(
                     h = h.min(dom.region_sizes()[r as usize]);
                 }
                 if dom.asks_size_at() {
-                    for &tm in &sample_ts {
-                        if let Some(sh) = dom.size_at(place(cu, cv, tm)) {
+                    for &sample_coord in &sample_coords {
+                        if let Some(sh) = dom.size_at(place(cu, cv, sample_coord)) {
                             h = h.min(sh);
                         }
                     }
@@ -1403,20 +1471,21 @@ pub fn sweep_model_3d_axis(
     let m2 = sort_nodes(&m2_raw);
     let n2 = m2.n_points();
     let ntri2 = m2.n_cells();
-    let nslab = t_planes.len() - 1;
+    let nslab = sweep_planes.len() - 1;
+    let _ = checked_extrusion_counts(ntri2, n2, nslab, max_tets)?;
     let region_of_dom: HashMap<i32, u32> = labels.domains.iter().map(|d| (d.id, d.region)).collect();
 
     // Determine active prisms (ti, k) -> (dom_id, eff_region_id)
     let mut prism_info: Vec<Option<(i32, u32)>> = vec![None; nslab * ntri2];
     let mut used_v = vec![u32::MAX; (nslab + 1) * n2];
     for k in 0..nslab {
-        let tm = 0.5 * (t_planes[k] + t_planes[k + 1]);
+        let slab_mid = 0.5 * (sweep_planes[k] + sweep_planes[k + 1]);
         let (l, remap) = &layers[layer_of_slab[k]];
         for ti in 0..ntri2 {
             let tv = m2.cell(ti);
             let cu = (m2.points[2 * tv[0] as usize] + m2.points[2 * tv[1] as usize] + m2.points[2 * tv[2] as usize]) / 3.0;
             let cv = (m2.points[2 * tv[0] as usize + 1] + m2.points[2 * tv[1] as usize + 1] + m2.points[2 * tv[2] as usize + 1]) / 3.0;
-            let p_mid = place(cu, cv, tm);
+            let p_mid = place(cu, cv, slab_mid);
             let r_raw = dom.region_at(p_mid);
             let info = if let Some(fdom) = l.fill {
                 if r_raw.is_some() || ev.classify(p_mid).is_some() {
@@ -1445,13 +1514,13 @@ pub fn sweep_model_3d_axis(
 
     let mut points = Vec::new();
     let mut n_pts3 = 0u32;
-    for (k, &tk) in t_planes.iter().enumerate() {
+    for (k, &plane_coord) in sweep_planes.iter().enumerate() {
         for v2 in 0..n2 {
             let slot = &mut used_v[k * n2 + v2];
             if *slot == 0 {
                 *slot = n_pts3;
                 n_pts3 += 1;
-                points.extend_from_slice(&place(m2.points[2 * v2], m2.points[2 * v2 + 1], tk));
+                points.extend_from_slice(&place(m2.points[2 * v2], m2.points[2 * v2 + 1], plane_coord));
             }
         }
     }
@@ -1718,11 +1787,11 @@ mod tests {
             (Layer { thickness: 0.25, n: 1, domain_offset: 0, fill: Some(99) }, std::collections::BTreeMap::new()),
         ];
 
-        let t0 = -0.5;
+        let sweep_start = -0.5;
         let expected_bounds = [
-            ([t0, 1.0, -2.0], [t0 + 1.5, 3.0, 1.0]), // X: perm = [1, 2, 0] -> (t, u, v)
-            ([1.0, t0, -2.0], [3.0, t0 + 1.5, 1.0]), // Y: perm = [0, 2, 1] -> (u, t, v)
-            ([1.0, -2.0, t0], [3.0, 1.0, t0 + 1.5]), // Z: perm = [0, 1, 2] -> (u, v, t)
+            ([sweep_start, 1.0, -2.0], [sweep_start + 1.5, 3.0, 1.0]), // X: perm = [1, 2, 0] -> (s, u, v)
+            ([1.0, sweep_start, -2.0], [3.0, sweep_start + 1.5, 1.0]), // Y: perm = [0, 2, 1] -> (u, s, v)
+            ([1.0, -2.0, sweep_start], [3.0, 1.0, sweep_start + 1.5]), // Z: perm = [0, 1, 2] -> (u, v, s)
         ];
 
         for (axis, (exp_lo, exp_hi)) in [
@@ -1733,14 +1802,14 @@ mod tests {
         .into_iter()
         .zip(expected_bounds)
         {
-            let m3 = extrude_axis_with_remap(&m2, &layers, t0, axis).unwrap();
+            let m3 = extrude_axis_with_remap(&m2, &layers, sweep_start, axis).unwrap();
             m3.check().unwrap();
             assert_bbox(&m3, exp_lo, exp_hi);
             assert_eq!(m3.domain_labels(), vec![7, 11, 99]);
         }
 
-        let my_alias = extrude_y_with_remap(&m2, &layers, t0).unwrap();
-        let my_axis = extrude_axis_with_remap(&m2, &layers, t0, geom::model::Axis::Y).unwrap();
+        let my_alias = extrude_y_with_remap(&m2, &layers, sweep_start).unwrap();
+        let my_axis = extrude_axis_with_remap(&m2, &layers, sweep_start, geom::model::Axis::Y).unwrap();
         assert_eq!(my_alias.points, my_axis.points);
         assert_eq!(my_alias.cells, my_axis.cells);
         assert_eq!(my_alias.cell_labels, my_axis.cell_labels);
@@ -1935,5 +2004,18 @@ mod tests {
         m_x.check().unwrap();
         assert_bbox(&m_x, [-0.4, -0.3, -0.2], [0.4, 0.3, 0.2]);
         assert_eq!(m_x.domain_labels(), vec![labels.domain("air").unwrap(), labels.domain("core").unwrap()]);
+    }
+
+    #[test]
+    fn sec22_extrusion_budget_rejects_overflow_and_cap() {
+        assert_eq!(MAX_EXTRUSION_TETS, 60_000_000);
+        assert_eq!(checked_extrusion_counts(100, 60, 10, MAX_EXTRUSION_TETS).unwrap(), 3000);
+
+        let err_cap = checked_extrusion_counts(2_000_000, 1_000_000, 11, MAX_EXTRUSION_TETS).unwrap_err();
+        assert!(err_cap.contains("MAX_EXTRUSION_TETS"), "got: {err_cap}");
+
+        // 64-bit wrapping values like usize::MAX / 2 must be caught via u128/checked_mul before allocating.
+        let err_wrap = checked_extrusion_counts(usize::MAX / 2, 10, 4, MAX_EXTRUSION_TETS).unwrap_err();
+        assert!(err_wrap.contains("overflow") || err_wrap.contains("exceed"), "got: {err_wrap}");
     }
 }

@@ -339,13 +339,14 @@ impl Engine {
         self.meta.get(&id)?.shared_id.as_ref()?.lock().expect("shared id").clone()
     }
 
-    /// Runs `f` on the item named by `shared_id` in the arguments; false when there is no such item.
+    /// Runs `f` on the item named by `shared_id` in the arguments; refuses invalid `shared_id` values.
     fn shared_op(
         &self,
         args: &Value,
         f: impl Fn(&crate::shared_queue::SharedQueue, &str) -> bool,
     ) -> Result<bool, Error> {
         let sid = shared_id(args).unwrap_or_default();
+        crate::shared_queue::validate_id(&sid).map_err(|why| Error::invalid(format!("`shared_id`: {why}")))?;
         let q =
             self.shared().ok_or_else(|| Error::invalid("this engine has no workspace, so there is no shared queue"))?;
         Ok(f(&q, &sid))
@@ -456,7 +457,8 @@ impl Engine {
         };
         match name {
             "queue_submit" => {
-                let opts = QueueOpts {
+                self.check_isolation_args(args)?;
+                let mut opts = QueueOpts {
                     priority: priority_of(args)?,
                     supersede: args.get("supersede").and_then(Value::as_bool).unwrap_or(false),
                     hold: args.get("hold").and_then(Value::as_bool).unwrap_or(false),
@@ -470,6 +472,10 @@ impl Engine {
                     retain_amr_data: retain_amr_data_of(args)?,
                     strict_material_range: strict_material_range_of(args)?,
                 };
+                if self.isolate_locked {
+                    opts.isolate = Some(true);
+                    opts.force = false;
+                }
                 let physics = args.get("physics").and_then(Value::as_str);
                 let job = match args.get("kind").and_then(Value::as_str).unwrap_or("solve") {
                     "solve" => {
@@ -513,6 +519,7 @@ impl Engine {
             }
             "queue_get" if shared_id(args).is_some() => {
                 let sid = shared_id(args).unwrap_or_default();
+                crate::shared_queue::validate_id(&sid).map_err(|why| Error::invalid(format!("`shared_id`: {why}")))?;
                 let q = self
                     .shared()
                     .ok_or_else(|| Error::invalid("this engine has no workspace, so there is no shared queue"))?;

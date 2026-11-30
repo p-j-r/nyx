@@ -3,5 +3,6 @@
 //! Binary entrypoint for the `nyx-mcp` stdio server.
 
 fn main() {
+    let _ = nyx_engine::init_thread_pool();
     nyx_mcp::cli_main();
 }

@@ -4,8 +4,8 @@
 
 use bolero::TypeGenerator;
 use nyx_mcp::{
-    overload_reply, pump_reader, read_bounded_line, session_name, BoundedLine, Incoming, Server, CHANNEL_CAP,
-    MAX_LINE_BYTES, MAX_SESSIONS, MAX_WAIT_S,
+    append_bounded_printed, overload_reply, pump_reader, read_bounded_line, session_name, BoundedLine, Incoming,
+    Server, CHANNEL_CAP, MAX_BATCH_LEN, MAX_LINE_BYTES, MAX_SESSIONS, MAX_WAIT_S, MCP_OUTPUT_BYTES,
 };
 use serde_json::{json, Value};
 use std::io::{BufReader, Cursor};
@@ -176,7 +176,24 @@ fn fuzz_session_name_backlog_and_session_cap_no_panic() {
     assert!(overload_reply(&Incoming::Bad("bad".into())).is_some());
     assert!(overload_reply(&Incoming::TooLarge(MAX_LINE_BYTES + 1)).is_some());
 
-    for hostile in ["", ".", "..", "../x", "a/b", "a\\b", "bad name", &"a".repeat(81)] {
+    for hostile in [
+        "",
+        ".",
+        "..",
+        ".hidden",
+        "../x",
+        "a/b",
+        "a\\b",
+        "bad name",
+        "con",
+        "CON",
+        "prn",
+        "aux",
+        "nul",
+        "com1",
+        "lpt9",
+        &"a".repeat(81),
+    ] {
         assert!(session_name(&json!({ "session": hostile })).is_err(), "must reject {hostile:?}");
     }
     assert_eq!(session_name(&json!({})).unwrap(), "default");
@@ -195,6 +212,82 @@ fn fuzz_session_name_backlog_and_session_cap_no_panic() {
     assert_eq!(server.sessions.len(), 1);
     assert!(server.sessions.contains_key("default"));
     server.ensure_session("recovered").expect("slot freed after reap");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn reserved_stems_batch_cap_and_multi_slice_output_truncation() {
+    let dir = test_dir("sec30_38");
+    let (_tx, rx) = mpsc::channel();
+    let mut server = Server::with_idle_ttl(
+        dir.clone(),
+        dir.clone(),
+        dir.clone(),
+        MAX_WAIT_S,
+        rx,
+        Duration::from_secs(60),
+    );
+
+    // Reserved Windows names and leading dot rejected for both scripts and sessions.
+    for bad in ["con", "CON", "con.nys", "prn", "aux", "nul", "com1", "lpt9", ".hidden", ".nys"] {
+        let resp = server
+            .handle(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "script_run", "arguments": { "path": bad } }
+            }))
+            .unwrap();
+        assert_eq!(resp["result"]["isError"], json!(true), "script path {bad:?}: {resp}");
+
+        let resp = server
+            .handle(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": "script_run", "arguments": { "session": bad, "source": "1" } }
+            }))
+            .unwrap();
+        assert_eq!(resp["result"]["isError"], json!(true), "session {bad:?}: {resp}");
+    }
+
+    // Batch requests: empty or > MAX_BATCH_LEN rejected with -32600; exactly MAX_BATCH_LEN accepted.
+    let empty_reply = server.handle_incoming(Incoming::Msg(Value::Array(vec![]))).unwrap();
+    assert_eq!(empty_reply["error"]["code"], json!(-32600));
+    assert!(empty_reply["error"]["message"].as_str().unwrap().contains("1..=32"));
+
+    let too_many: Vec<Value> = (0..=MAX_BATCH_LEN)
+        .map(|i| json!({ "jsonrpc": "2.0", "id": i, "method": "ping" }))
+        .collect();
+    let too_many_reply = server.handle_incoming(Incoming::Msg(Value::Array(too_many))).unwrap();
+    assert_eq!(too_many_reply["error"]["code"], json!(-32600));
+    assert!(too_many_reply["error"]["message"].as_str().unwrap().contains("1..=32"));
+
+    let exact_max: Vec<Value> = (0..MAX_BATCH_LEN)
+        .map(|i| json!({ "jsonrpc": "2.0", "id": i, "method": "ping" }))
+        .collect();
+    let exact_reply = server.handle_incoming(Incoming::Msg(Value::Array(exact_max))).unwrap();
+    assert_eq!(exact_reply.as_array().unwrap().len(), MAX_BATCH_LEN);
+
+    // Multi-slice printed output cap: cumulative bytes across slices stop at MCP_OUTPUT_BYTES with a single note.
+    let mut dst = Vec::new();
+    let mut used = 0usize;
+    let mut truncated = false;
+    let slice1: Vec<String> = (0..40).map(|_| "A".repeat(1000)).collect();
+    let slice2: Vec<String> = (0..40).map(|_| "B".repeat(1000)).collect();
+    let slice3: Vec<String> = (0..10).map(|_| "C".repeat(1000)).collect();
+    append_bounded_printed(&mut dst, &mut used, &mut truncated, slice1, MCP_OUTPUT_BYTES);
+    assert!(!truncated);
+    append_bounded_printed(&mut dst, &mut used, &mut truncated, slice2, MCP_OUTPUT_BYTES);
+    assert!(truncated);
+    append_bounded_printed(&mut dst, &mut used, &mut truncated, slice3, MCP_OUTPUT_BYTES);
+
+    let notes: Vec<&String> = dst.iter().filter(|l| l.contains("truncated")).collect();
+    assert_eq!(notes.len(), 1, "expected exactly one truncation note: {notes:?}");
+    assert!(dst.iter().all(|l| !l.contains('C')), "slices after truncation must not append");
+    let content_bytes: usize = dst.iter().filter(|l| !l.contains("truncated")).map(|l| l.len()).sum();
+    assert!(content_bytes <= MCP_OUTPUT_BYTES, "content bytes {content_bytes} > {MCP_OUTPUT_BYTES}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

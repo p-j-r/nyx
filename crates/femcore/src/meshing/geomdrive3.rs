@@ -442,6 +442,21 @@ pub fn mesh_geom_3d_report(ev: Evaluated, opts: &GeomMeshOpts) -> Result<(Meshed
     mesh_geom_3d_with(ev, opts, &Sizes3::default())
 }
 
+/// Default overridable cell cap for `Mesher::Simple` / `geomdrive3` (`10_000_000`).
+pub const DEFAULT_SIMPLE_MAX_CELLS: usize = 10_000_000;
+
+/// Resolves the effective cell limit for simple meshing, honoring explicit `opts.max_cells` first,
+/// then optional `NYX_MAX_MESH_CELLS`, falling back to [`DEFAULT_SIMPLE_MAX_CELLS`].
+pub fn effective_simple_max_cells(explicit: Option<usize>) -> usize {
+    explicit.unwrap_or_else(|| {
+        std::env::var("NYX_MAX_MESH_CELLS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n >= 1)
+            .unwrap_or(DEFAULT_SIMPLE_MAX_CELLS)
+    })
+}
+
 /// Like `mesh_geom_3d_report`, with the extra requests of `sizes` (ADR 50, 52).
 pub fn mesh_geom_3d_with(ev: Evaluated, opts: &GeomMeshOpts, sizes: &Sizes3) -> Result<(MeshedGeom, Report3d, CellMesh<3>), String> {
     if ev.list.dim != 3 {
@@ -450,12 +465,24 @@ pub fn mesh_geom_3d_with(ev: Evaluated, opts: &GeomMeshOpts, sizes: &Sizes3) -> 
     if !(opts.h > 0.0 && opts.h.is_finite()) {
         return Err("the element size must be positive".into());
     }
+    if let Some(mc) = opts.max_cells {
+        if mc < 1 {
+            return Err("max_cells must be at least 1".into());
+        }
+    }
+    let eff_max_cells = effective_simple_max_cells(opts.max_cells);
     let labels = ev.label_map().map_err(|e| e.to_string())?;
     let (cells, report) = {
         let dom = GeomDomain3::new_with(&ev, &labels, opts.h, sizes)?.with_max_dev(opts.max_dev);
         dom.check_periodic_faces()?;
         let h_lattice = if sizes.region_h.iter().any(|h| h.is_finite() && *h > 0.0) { dom.coarsest_meshed_size().min(opts.h) } else { opts.h };
-        let (mut cells, mut report) = mesh_3d(&dom, &Spec3d::new(h_lattice))?;
+        let (mut cells, mut report) = mesh_3d(&dom, &Spec3d::new(h_lattice).with_max_cells(eff_max_cells))?;
+        if cells.n_cells() > eff_max_cells {
+            return Err(format!(
+                "3D mesh exceeds max_cells limit: cells={} > max_cells={eff_max_cells}; increase h or raise max_cells",
+                cells.n_cells()
+            ));
+        }
         // curved (quadratic) geometry for the cells on a curved surface (ADR 82), after the last change of the connectivity
         if opts.curved {
             report.curve = Some(curve_boundary_edges(&mut cells, &dom));
@@ -490,4 +517,26 @@ pub fn sphere_cavity_with(r: f64, opts: &GeomMeshOpts) -> Result<MeshedGeom, Str
     let ball = m.sphere("cavity", (0.0, 0.0, 0.0), r);
     m.overlay_full(&[("host", host, RegionKind::Hole, None), ("cavity", ball, RegionKind::Material, None)], &[]);
     mesh_geom_3d(crate::meshing::geomdrive::evaluate(&m.list)?, opts)
+}
+
+#[cfg(test)]
+mod sec22_tests {
+    use super::*;
+    use crate::meshing::MeshPlan;
+
+    #[test]
+    fn sec22_simple_default_max_cells_and_override() {
+        assert_eq!(DEFAULT_SIMPLE_MAX_CELLS, 10_000_000);
+        assert_eq!(MeshPlan::simple(0.1).opts.max_cells, Some(10_000_000));
+
+        // Direct small override rejects a coarser sphere cavity cleanly
+        let mut opts = GeomMeshOpts::new(0.25);
+        opts.max_cells = Some(1);
+        let err = sphere_cavity_with(0.5, &opts).err().expect("tiny max_cells override must reject mesh");
+        assert!(err.contains("max_cells") || err.contains("cells"), "got: {err}");
+
+        // Overriding default cap upward works cleanly when mesh fits under override
+        opts.max_cells = Some(25_000_000);
+        assert!(sphere_cavity_with(0.5, &opts).is_ok());
+    }
 }

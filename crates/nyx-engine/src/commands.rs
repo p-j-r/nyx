@@ -677,8 +677,8 @@ impl Engine {
     /// Runs the command `name` with JSON arguments and returns its JSON reply.
     pub fn call(&mut self, name: &str, args: &Value) -> R {
         let mut a = args_obj(args)?.clone();
-        if let Some(root) = &self.path_root {
-            crate::path_guard::confine_args(root, name, &mut a)?;
+        if !self.path_roots.is_empty() {
+            crate::path_guard::confine_args(&self.path_roots, name, &mut a)?;
         }
         let args = &Value::Object(a.clone());
         if let Some(kind) = geom_kind(name) {
@@ -865,13 +865,14 @@ impl Engine {
                 }
             }
             "solve_run" => {
+                self.check_isolation_args(args)?;
                 let targets = match args.get("physics") {
                     None | Some(Value::Null) => None,
                     Some(Value::String(s)) => Some(vec![s.clone()]),
                     Some(Value::Array(a)) => Some(a.iter().filter_map(|x| x.as_str().map(String::from)).collect()),
                     Some(_) => return Err(Error::invalid("`physics` is a code or a list of codes")),
                 };
-                let opts = QueueOpts {
+                let mut opts = QueueOpts {
                     isolate: args.get("isolate").and_then(Value::as_bool),
                     force: opt_bool(args, "force", false),
                     shared: args.get("shared").and_then(Value::as_bool),
@@ -882,6 +883,10 @@ impl Engine {
                     strict_material_range: crate::queue::strict_material_range_of(args)?,
                     ..Default::default()
                 };
+                if self.isolate_locked {
+                    opts.isolate = Some(true);
+                    opts.force = false;
+                }
                 let id = self.start_solve_with(targets, &opts)?;
                 if opt_bool(args, "wait", true) {
                     self.wait(id)
@@ -1024,13 +1029,18 @@ impl Engine {
             }
             "bcs_surface_impedance" => self.bcs_surface_impedance_cmd(args),
             "convergence_check" => {
+                self.check_isolation_args(args)?;
                 let (physics, factor, tolerance) = (
                     get_str(args, "physics")?,
                     args.get("factor").and_then(Value::as_f64).unwrap_or(0.6),
                     args.get("tolerance").and_then(Value::as_f64),
                 );
                 let matching = crate::convergence::Matching::from_args(args)?;
-                let limits = crate::convergence::Limits::from_args(args)?;
+                let mut limits = crate::convergence::Limits::from_args(args)?;
+                if self.isolate_locked {
+                    limits.isolate = Some(true);
+                    limits.force = false;
+                }
                 if opt_bool(args, "dry_run", false) {
                     // what the check would cost: both meshes are built, nothing is solved
                     return self.convergence_job().with_limits(limits).plan(physics, factor);

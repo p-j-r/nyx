@@ -7,6 +7,13 @@ use crate::{cell_order_text, link_name, MeshData, ModeHeader};
 use anyhow::{bail, Result};
 use std::path::{Path, PathBuf};
 
+fn reject_xdmf_delimiters(label: &str, value: &str) -> Result<()> {
+    if let Some(bad) = value.chars().find(|c| matches!(c, ':' | '\n' | '\r')) {
+        bail!("invalid character {:?} in XDMF {} {:?}", bad, label, value);
+    }
+    Ok(())
+}
+
 /// Sanitizes a `nyx` field dataset name like `"00_|E|"` or `"03_Re Ex"` into its legacy `/viz` link name (`"_E_"`, `"Re_Ex"`).
 pub fn viz_link_name(field_dataset_name: &str) -> String {
     let raw = match field_dataset_name.find('_') {
@@ -34,13 +41,21 @@ fn xml_escape(s: &str) -> String {
 /// eliminating the need for `/viz` hard links (`SCHEMA_AND_XDMF_SPEC.md`).
 ///
 /// Each entry in `field_datasets` is `(dataset_key, display_name, num_components)` where `num_components` is `1` (Scalar) or `3` (Vector).
+///
+/// Rejects `':'`, `'\n'`, and `'\r'` inside `h5_filename`, `physics`, and `ds_key` (`SEC-41`).
 pub fn generate_direct_xdmf(
     h5_filename: &str,
     mesh: &MeshData,
     physics: &str,
     headers: &[ModeHeader],
     field_datasets: &[(String, String, usize)],
-) -> String {
+) -> Result<String> {
+    reject_xdmf_delimiters("h5_filename", h5_filename)?;
+    reject_xdmf_delimiters("physics", physics)?;
+    for (ds_key, _, _) in field_datasets {
+        reject_xdmf_delimiters("ds_key", ds_key)?;
+    }
+
     let n_cells = mesh.cells_shape[0];
     let n_verts = mesh.cells_shape[1];
     let n_pts = mesh.points_shape[0];
@@ -52,7 +67,6 @@ pub fn generate_direct_xdmf(
 
     let mut xml = String::with_capacity(8192);
     xml.push_str("<?xml version=\"1.0\"?>\n");
-    xml.push_str("<!DOCTYPE Xdmf SYSTEM \"Xdmf.dtd\" []>\n");
     xml.push_str("<Xdmf Version=\"3.0\">\n");
     xml.push_str("  <Domain>\n");
 
@@ -128,7 +142,7 @@ pub fn generate_direct_xdmf(
 
     xml.push_str("  </Domain>\n");
     xml.push_str("</Xdmf>\n");
-    xml
+    Ok(xml)
 }
 
 /// Atomically writes a direct-path ParaView `.xdmf` companion file to `xdmf_path`.
@@ -140,7 +154,7 @@ pub fn write_direct_xdmf(
     headers: &[ModeHeader],
     field_datasets: &[(String, String, usize)],
 ) -> Result<()> {
-    let xml = generate_direct_xdmf(h5_filename, mesh, physics, headers, field_datasets);
+    let xml = generate_direct_xdmf(h5_filename, mesh, physics, headers, field_datasets)?;
     atomic_write_bytes(xdmf_path, xml.as_bytes())
 }
 
@@ -207,6 +221,9 @@ fn results_topology(dim: usize, order: usize) -> &'static str {
 }
 
 /// Generates an XDMF 3.0 companion XML string for `nyx-results` v4 files.
+///
+/// Omits external DTD declarations and rejects `':'`, `'\n'`, and `'\r'` inside `h5_filename`,
+/// physics codes, and field dataset names (`SEC-41`).
 pub fn generate_results_xdmf(
     h5_filename: &str,
     has_curved: bool,
@@ -215,11 +232,20 @@ pub fn generate_results_xdmf(
     mesh_dim: usize,
     physics: &[XdmfPhysicsGrid],
     target: XdmfTarget,
-) -> String {
+) -> Result<String> {
+    reject_xdmf_delimiters("h5_filename", h5_filename)?;
+    for p in physics {
+        reject_xdmf_delimiters("physics", &p.code)?;
+        for s in &p.solutions {
+            for f in &s.fields {
+                reject_xdmf_delimiters("field_name", &f.name)?;
+            }
+        }
+    }
+
     let h5_esc = xml_escape_attr(h5_filename);
     let mut xml = String::with_capacity(8192);
     xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
-    xml.push_str("<!DOCTYPE Xdmf SYSTEM \"Xdmf.dtd\" []>\n");
     xml.push_str("<Xdmf Version=\"3.0\">\n");
     xml.push_str(&format!("  <!--{}-->\n", NYX_XDMF_NOTE));
     xml.push_str("  <Domain>\n");
@@ -251,6 +277,8 @@ pub fn generate_results_xdmf(
                 cell_order_text(mesh_dim, 1),
             ),
         };
+        reject_xdmf_delimiters("cells_path", &cells_path)?;
+        reject_xdmf_delimiters("pts_path", &pts_path)?;
         let geom_type = if p.dim == 2 { "XY" } else { "XYZ" };
         let times_ok = p.solutions.len() > 1
             && p.study.contains("transient")
@@ -308,6 +336,7 @@ pub fn generate_results_xdmf(
                 }
                 let dims = if m == 0 { n_pts.to_string() } else { format!("{n_pts} {m}") };
                 let src = format!("{base}/solution_{k}/fields/{i:02}_{}", link_name(&f.name));
+                reject_xdmf_delimiters("ds_key", &src)?;
                 xml.push_str(&format!(
                     "{pad}    <DataItem Dimensions=\"{dims}\" NumberType=\"Float\" Precision=\"8\" Format=\"HDF\">{h5_esc}:{}</DataItem>\n",
                     xml_escape_attr(&src)
@@ -322,7 +351,7 @@ pub fn generate_results_xdmf(
     }
     xml.push_str("  </Domain>\n");
     xml.push_str("</Xdmf>\n");
-    xml
+    Ok(xml)
 }
 
 /// Atomically writes an XDMF 3.0 companion index next to `h5_path` (`<stem>.xdmf`).
@@ -339,8 +368,90 @@ pub fn write_results_xdmf(
         bail!("cannot write XDMF index for a results file with no saved mesh/fields");
     }
     let h5_filename = h5_path.file_name().and_then(|n| n.to_str()).ok_or_else(|| anyhow::anyhow!("bad file name"))?;
-    let xml = generate_results_xdmf(h5_filename, has_curved, mesh_n_points, mesh_n_cells, mesh_dim, physics, target);
+    let xml = generate_results_xdmf(h5_filename, has_curved, mesh_n_points, mesh_n_cells, mesh_dim, physics, target)?;
     let out = h5_path.with_extension("xdmf");
     atomic_write_bytes(&out, xml.as_bytes())?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_mesh() -> MeshData {
+        MeshData {
+            cell_topology: "Triangle".into(),
+            element_family: "Lagrange".into(),
+            element_degree: 1,
+            space_dimension: 2,
+            cell_labels: vec![1],
+            cells_shape: [1, 3],
+            cells: vec![0, 1, 2],
+            facet_labels: vec![1],
+            facets_shape: [1, 2],
+            facets: vec![0, 1],
+            points_shape: [3, 2],
+            points: vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
+            edge_node_pairs: Vec::new(),
+            edge_node_points: Vec::new(),
+            qp_edge_pairs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn direct_xdmf_omits_dtd_and_validates_delimiters() {
+        let mesh = dummy_mesh();
+        let headers = vec![ModeHeader { mode_index: 0, eig_re: 2.5, eig_im: 0.0, label: "m0".into() }];
+        let fields = vec![("00_|E|".to_string(), "|E|".to_string(), 1usize)];
+
+        let ok = generate_direct_xdmf("out.h5", &mesh, "ems", &headers, &fields).unwrap();
+        assert!(ok.starts_with("<?xml version=\"1.0\"?>\n<Xdmf Version=\"3.0\">\n"));
+        assert!(!ok.contains("<!DOCTYPE"));
+        assert!(!ok.contains("Xdmf.dtd"));
+
+        for bad_h5 in ["a:b.h5", "a\nb.h5", "a\rb.h5"] {
+            assert!(generate_direct_xdmf(bad_h5, &mesh, "ems", &headers, &fields).is_err());
+        }
+        for bad_key in ["00:E", "00\nE", "00\rE"] {
+            let bad_fields = vec![(bad_key.to_string(), "E".to_string(), 1usize)];
+            assert!(generate_direct_xdmf("out.h5", &mesh, "ems", &headers, &bad_fields).is_err());
+        }
+        assert!(generate_direct_xdmf("out.h5", &mesh, "ems:bad", &headers, &fields).is_err());
+    }
+
+    #[test]
+    fn results_xdmf_omits_dtd_and_validates_delimiters() {
+        let grid = XdmfPhysicsGrid {
+            code: "ems".into(),
+            study: "modes".into(),
+            dim: 2,
+            order: 1,
+            n_cells: 1,
+            n_dofs: 3,
+            cell_nloc: 3,
+            solutions: vec![XdmfSolutionGrid {
+                value: Some(2.5),
+                fields: vec![XdmfFieldRef { name: "|E|".into(), components: vec![] }],
+            }],
+        };
+
+        let ok = generate_results_xdmf("out.h5", false, 3, 1, 2, std::slice::from_ref(&grid), XdmfTarget::NyxOnly).unwrap();
+        assert!(ok.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Xdmf Version=\"3.0\">\n"));
+        assert!(!ok.contains("<!DOCTYPE"));
+        assert!(!ok.contains("Xdmf.dtd"));
+
+        for bad_h5 in ["a:b.h5", "a\nb.h5", "a\rb.h5"] {
+            assert!(generate_results_xdmf(bad_h5, false, 3, 1, 2, std::slice::from_ref(&grid), XdmfTarget::NyxOnly).is_err());
+        }
+        for bad_code in ["ems:bad", "ems\nbad", "ems\rbad"] {
+            let mut g = grid.clone();
+            g.code = bad_code.into();
+            assert!(generate_results_xdmf("out.h5", false, 3, 1, 2, &[g], XdmfTarget::NyxOnly).is_err());
+        }
+        for bad_field in ["E:bad", "E\nbad", "E\rbad"] {
+            let mut g = grid.clone();
+            g.solutions[0].fields[0].name = bad_field.into();
+            assert!(generate_results_xdmf("out.h5", false, 3, 1, 2, &[g], XdmfTarget::NyxOnly).is_err());
+        }
+    }
 }

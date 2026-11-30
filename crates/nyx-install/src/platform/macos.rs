@@ -16,24 +16,22 @@ use crate::manifest::{
 };
 use crate::report::DoctorCheck;
 use crate::safety::file_blake3_hex;
-#[cfg(unix)]
-use anyhow::bail;
-use anyhow::Result;
+use anyhow::{bail, Result};
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]
 use std::process::Command;
 
 const MARKER_ID: &str = "nyx installer";
 
-pub fn default_root(scope: InstallScope, paths: &HostPaths) -> PathBuf {
+pub fn default_root(scope: InstallScope, paths: &HostPaths) -> Result<PathBuf> {
     match scope {
-        InstallScope::System => PathBuf::from("/Applications/Nyx.app"),
-        InstallScope::User | InstallScope::Custom => paths
-            .home
-            .clone()
-            .unwrap_or_else(|| PathBuf::from("/tmp"))
-            .join("Applications")
-            .join("Nyx.app"),
+        InstallScope::System => Ok(PathBuf::from("/Applications/Nyx.app")),
+        InstallScope::User | InstallScope::Custom => {
+            let Some(h) = &paths.home else {
+                bail!("HOME not set");
+            };
+            Ok(h.join("Applications").join("Nyx.app"))
+        }
     }
 }
 
@@ -180,7 +178,7 @@ impl PlatformBackend for MacosBackend {
         TargetOs::Macos
     }
 
-    fn default_install_root(&self, scope: InstallScope, paths: &HostPaths) -> PathBuf {
+    fn default_install_root(&self, scope: InstallScope, paths: &HostPaths) -> Result<PathBuf> {
         default_root(scope, paths)
     }
 
@@ -388,7 +386,7 @@ impl PlatformBackend for MacosBackend {
                 if let Ok(rd) = std::fs::read_dir(&macos_dir) {
                     for e in rd.filter_map(Result::ok) {
                         let p = e.path();
-                        match Command::new("codesign")
+                        match Command::new("/usr/bin/codesign")
                             .args(["--force", "--sign", "-"])
                             .arg(&p)
                             .output()
@@ -410,7 +408,7 @@ impl PlatformBackend for MacosBackend {
                         }
                     }
                 }
-                match Command::new("codesign")
+                match Command::new("/usr/bin/codesign")
                     .args(["--force", "--sign", "-"])
                     .arg(app)
                     .output()
@@ -481,7 +479,7 @@ impl PlatformBackend for MacosBackend {
             });
             #[cfg(target_os = "macos")]
             {
-                let ver = Command::new("codesign")
+                let ver = Command::new("/usr/bin/codesign")
                     .args(["--verify", "--deep", "--strict"])
                     .arg(app)
                     .output();

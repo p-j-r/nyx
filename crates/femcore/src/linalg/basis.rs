@@ -117,13 +117,15 @@ impl<T: Scalar> Basis<T> {
             // columns, so concurrent blocks never alias.
             let mut src = vec![T::ZERO; len * nrows_q];
             for j in 0..nrows_q {
-                // SAFETY: Block `blk` exclusively owns rows `s..e`, and column `first + j` is read before writes.
+                // SAFETY: Each worker `blk` owns a disjoint row range `s..e`, loops sequentially
+                // over `j`, and releases the borrow immediately after `copy_from_slice`.
                 src[j * len..(j + 1) * len].copy_from_slice(unsafe { cols.chunk_mut(first + j, s, e) });
             }
             let mut out = vec![T::ZERO; len * ncols_q];
             T::k_tile_mult(&src, len, nrows_q, q, ldq, ncols_q, &mut out);
             for c in 0..ncols_q {
-                // SAFETY: Block `blk` exclusively owns rows `s..e`, written one column at a time.
+                // SAFETY: Worker `blk` owns rows `s..e` exclusively, all reads from `s..e` have
+                // finished above, and `c` runs sequentially.
                 unsafe { cols.chunk_mut(first + c, s, e) }.copy_from_slice(&out[c * len..(c + 1) * len]);
             }
         };
@@ -207,7 +209,7 @@ impl<T: Scalar> BasisView<'_, T> {
         par::chunk_map(nch, par::worth_parallel(n * (k + b)), |c| {
             let (s, e) = (c * BCHUNK, ((c + 1) * BCHUNK).min(n));
             for cc in 0..b {
-                // SAFETY: Chunk `c` exclusively owns row range `s..e` across columns `0..b`.
+                // SAFETY: Chunk `c` owns disjoint row range `s..e` and iterates `cc` sequentially.
                 let dst = unsafe { wc.chunk_mut(cc, s, e) };
                 T::k_sub_cols(self.data, n, s, &h[cc * k..(cc + 1) * k], dst);
             }
@@ -238,7 +240,7 @@ impl<T: Scalar> BasisView<'_, T> {
             let (s, e) = (c * BCHUNK, ((c + 1) * BCHUNK).min(n));
             let mut part = vec![T::ZERO; slot];
             for cc in 0..b {
-                // SAFETY: Chunk `c` exclusively owns row range `s..e` across columns `0..b`.
+                // SAFETY: Chunk `c` owns disjoint row range `s..e` and iterates `cc` sequentially.
                 let dst = unsafe { wc.chunk_mut(cc, s, e) };
                 T::k_sub_cols(self.data, n, s, &h[cc * k..(cc + 1) * k], dst);
                 T::k_dots_cols(self.data, n, s, dst, &mut part[cc * k..(cc + 1) * k]);
@@ -266,7 +268,7 @@ impl<T: Scalar> BasisView<'_, T> {
         let yc = RawCols::new(y, n, 1);
         par::chunk_map(nch, par::worth_parallel(n * k), |ch| {
             let (s, e) = (ch * BCHUNK, ((ch + 1) * BCHUNK).min(n));
-            // SAFETY: Chunk `ch` exclusively owns row range `s..e` of column `0`.
+            // SAFETY: Chunk `ch` owns disjoint row range `s..e` of the single column `0`.
             T::k_add_cols(self.data, n, s, &c[..k], unsafe { yc.chunk_mut(0, s, e) });
         });
     }

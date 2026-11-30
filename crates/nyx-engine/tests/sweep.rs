@@ -268,3 +268,154 @@ fn the_sweep_commands_are_in_the_catalog_and_a_table_without_a_sweep_lists_them(
     e.call("sweep_table", &json!({ "sweep": r["sweep"], "wait_s": 300.0 })).unwrap();
     assert!(e.call("sweep_table", &json!({ "sweep": 99 })).is_err());
 }
+
+#[test]
+fn sweep_rejects_nested_import_material_and_import_gds_and_respects_isolate_locked() {
+    let (mut e, _) = open("15_soi_wire");
+    let rii = "REFERENCES: \"Synthetic\"\nDATA:\n  - type: formula 1\n    wavelength_range: 1.0 2.0\n    coefficients: 0 10.6684293 0.301516485 0.0030434748 1.13475115\n";
+
+    // SEC-01: nested filesystem-touching Edit commands must be rejected in points, series, and sampling
+    for payload in [
+        json!({
+            "points": [{
+                "edits": [{
+                    "cmd": "import_material",
+                    "args": { "name": "evil", "format": "rii", "content": rii, "folder": "/tmp" }
+                }]
+            }]
+        }),
+        json!({
+            "points": [{
+                "edits": [{
+                    "cmd": "import_gds",
+                    "args": { "path": "/etc/passwd", "layers": { "gnd": [1, 0] } }
+                }]
+            }]
+        }),
+        json!({
+            "series": {
+                "cmd": "import_material",
+                "args": { "name": "evil", "format": "rii", "content": rii },
+                "field": "folder",
+                "values": ["/tmp"]
+            }
+        }),
+        json!({
+            "series": {
+                "cmd": "import_gds",
+                "args": { "layers": { "gnd": [1, 0] } },
+                "field": "path",
+                "values": ["a.gds"]
+            }
+        }),
+        json!({
+            "sampling": {
+                "method": "lhs",
+                "n_samples": 1,
+                "parameters": [{
+                    "cmd": "import_material",
+                    "args": { "name": "evil", "format": "rii", "content": rii },
+                    "field": "folder",
+                    "min": 0.0,
+                    "max": 1.0
+                }]
+            }
+        }),
+        json!({
+            "sampling": {
+                "method": "lhs",
+                "n_samples": 1,
+                "parameters": [{
+                    "cmd": "import_gds",
+                    "args": { "layers": { "gnd": [1, 0] } },
+                    "field": "path",
+                    "min": 0.0,
+                    "max": 1.0
+                }]
+            }
+        }),
+    ] {
+        assert!(e.call("sweep_run", &payload).is_err(), "sweep_run must reject {payload}");
+    }
+    assert!(e.jobs().list().is_empty());
+
+    // SEC-08: lock_worker_isolation rejects isolate:false, shared:false, and force:true across solve_run, queue_submit, sweep_run, convergence_check
+    let mut locked = Engine::new();
+    locked.call("project_open", &json!({ "path": example("01_capacitor") })).unwrap();
+    locked.set_worker(PathBuf::from(env!("CARGO_BIN_EXE_nyx-worker")), false);
+    locked.lock_worker_isolation();
+
+    for (cmd, bad_args) in [
+        ("solve_run", json!({ "isolate": false })),
+        ("solve_run", json!({ "shared": false })),
+        ("solve_run", json!({ "force": true })),
+        ("queue_submit", json!({ "isolate": false })),
+        ("queue_submit", json!({ "shared": false })),
+        ("queue_submit", json!({ "force": true })),
+        ("sweep_run", json!({ "points": [{ "edits": [] }], "isolate": false })),
+        ("sweep_run", json!({ "points": [{ "edits": [] }], "shared": false })),
+        ("sweep_run", json!({ "points": [{ "edits": [] }], "force": true })),
+        ("convergence_check", json!({ "physics": "dfs", "isolate": false })),
+        ("convergence_check", json!({ "physics": "dfs", "force": true })),
+    ] {
+        let err = locked.call(cmd, &bad_args).unwrap_err();
+        assert!(matches!(err, Error::Invalid(_)), "{cmd} {bad_args} -> {err:?}");
+    }
+
+    // With isolate omitted while locked, solve_run still executes in an isolated worker
+    let reply = locked.call("solve_run", &json!({})).unwrap();
+    assert!(reply["worker"].is_object(), "expected isolated worker execution when locked: {reply}");
+}
+
+#[test]
+fn qmc_sampling_checks_admission_and_respects_adr86_and_isolate_locked() {
+    use nyx_engine::estimate::Row;
+
+    // ADR 86: a first-time QMC run with no history runs even under a tiny machine probe
+    let mut first = Engine::new();
+    first.call("project_open", &json!({ "path": example("01_capacitor") })).unwrap();
+    first.set_memory_probe(Arc::new(|| Some((16_000_000_000, 16_000_000_000))));
+    let qmc_payload = json!({
+        "sampling": {
+            "method": "sobol",
+            "n_samples": 1,
+            "parameters": [{ "cmd": "set_param", "args": { "name": "d" }, "field": "value", "min": 0.9e-3, "max": 1.1e-3 }]
+        }
+    });
+    let r0 = first.call("sweep_run", &qmc_payload).unwrap();
+    let job0 = r0["points"][0]["job"].as_u64().unwrap();
+    let done0 = first.wait(job0).expect("first-time run should pass ADR 86");
+    assert_eq!(done0["solved"], 1, "{done0}");
+    assert_eq!(done0["rows"][0]["state"], "done", "{done0}");
+
+    // Calibrated history exceeding 4 GB machine is refused by admit() inside QMC
+    let mut e = Engine::new();
+    e.call("project_open", &json!({ "path": example("01_capacitor") })).unwrap();
+    e.call("mesh_build", &json!({})).unwrap();
+    let cells = e.model().unwrap().mesh().n_cells() as u64;
+    let dim = e.model().unwrap().mesh().dim() as u8;
+    let chain = e.project().default_targets().join(",");
+    for (c, gb) in [(cells / 2, 10.0), (cells * 2, 20.0)] {
+        e.history().add(Row {
+            chain: chain.clone(),
+            dim,
+            cells: c.max(1),
+            dofs: c * 3,
+            peak_working_set: (gb * 1e9) as u64,
+            peak_commit: (gb * 1.2e9) as u64,
+            seconds: 10.0,
+        });
+    }
+    e.set_memory_probe(Arc::new(|| Some((4_000_000_000, 4_000_000_000))));
+    let r1 = e.call("sweep_run", &qmc_payload).unwrap();
+    let job1 = r1["points"][0]["job"].as_u64().unwrap();
+    let err1 = e.wait(job1).unwrap_err().to_string();
+    assert!(err1.contains("force: true") || err1.contains("memory"), "expected admission refusal, got: {err1}");
+
+    // With isolate_locked, force: true on QMC sampling is rejected upfront
+    e.lock_worker_isolation();
+    let mut forced = qmc_payload.clone();
+    forced["force"] = json!(true);
+    let err = e.call("sweep_run", &forced).unwrap_err();
+    assert!(matches!(err, Error::Invalid(_)), "unexpected error: {err:?}");
+}

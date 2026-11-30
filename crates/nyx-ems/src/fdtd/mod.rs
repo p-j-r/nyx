@@ -29,8 +29,8 @@ pub use ade_pml::{
     AdeAndAmpereCoeffs, CpmlState, DispersiveDomainSpec, FdtdBcFace, FdtdBoundaries, SusceptibilityPole,
 };
 pub use grid::{
-    Align64, AlignedSlab, AutoGridSpec, FdtdDim, GridOverrideBox, GridSpec, LayerRefinementSpec, Pol2d, YeeFields,
-    YeeGrid,
+    checked_fdtd_grid_dims, effective_max_fdtd_cells, Align64, AlignedSlab, AutoGridSpec, FdtdDim, GridOverrideBox,
+    GridSpec, LayerRefinementSpec, Pol2d, YeeFields, YeeGrid, MAX_FDTD_CELLS,
 };
 pub use modes_bridge::{rh_uv_axes, solve_yee_plane_mode, ModePatchSample, YeeModeProfile};
 pub use sources_monitors::{

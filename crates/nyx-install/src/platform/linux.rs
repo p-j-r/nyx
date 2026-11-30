@@ -14,24 +14,25 @@ use crate::manifest::{
     TargetOs,
 };
 use crate::report::DoctorCheck;
-#[cfg(unix)]
-use anyhow::bail;
-use anyhow::Result;
+use anyhow::{bail, Result};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 pub const MARK_PNG: &[u8] = include_bytes!("../../../../docs/brand/nyx-mark.png");
 const MARKER_ID: &str = "nyx installer";
 
-pub fn default_root(scope: InstallScope, paths: &HostPaths) -> PathBuf {
+pub fn default_root(scope: InstallScope, paths: &HostPaths) -> Result<PathBuf> {
     match scope {
-        InstallScope::System => PathBuf::from("/usr/local/lib/nyx"),
-        InstallScope::User | InstallScope::Custom => paths
-            .xdg_data_home
-            .clone()
-            .or_else(|| paths.home.as_ref().map(|h| h.join(".local/share")))
-            .unwrap_or_else(|| PathBuf::from("/tmp/nyx"))
-            .join("nyx"),
+        InstallScope::System => Ok(PathBuf::from("/usr/local/lib/nyx")),
+        InstallScope::User | InstallScope::Custom => {
+            if let Some(xdg) = &paths.xdg_data_home {
+                Ok(xdg.join("nyx"))
+            } else if let Some(h) = &paths.home {
+                Ok(h.join(".local/share/nyx"))
+            } else {
+                bail!("HOME / XDG_DATA_HOME not set")
+            }
+        }
     }
 }
 
@@ -77,15 +78,19 @@ pub fn render_mime_xml() -> &'static str {
      </mime-info>\n"
 }
 
-fn xdg_data_root(opts: &PlatformOpts, paths: &HostPaths, install_root: &Path) -> PathBuf {
+fn xdg_data_root(opts: &PlatformOpts, paths: &HostPaths, install_root: &Path) -> Result<PathBuf> {
     match opts.scope {
-        InstallScope::System => PathBuf::from("/usr/local/share"),
-        InstallScope::User => paths
-            .xdg_data_home
-            .clone()
-            .or_else(|| paths.home.as_ref().map(|h| h.join(".local/share")))
-            .unwrap_or_else(|| PathBuf::from("/tmp")),
-        InstallScope::Custom => install_root.join("share"),
+        InstallScope::System => Ok(PathBuf::from("/usr/local/share")),
+        InstallScope::User => {
+            if let Some(xdg) = &paths.xdg_data_home {
+                Ok(xdg.clone())
+            } else if let Some(h) = &paths.home {
+                Ok(h.join(".local/share"))
+            } else {
+                bail!("HOME / XDG_DATA_HOME not set")
+            }
+        }
+        InstallScope::Custom => Ok(install_root.join("share")),
     }
 }
 
@@ -96,7 +101,7 @@ pub fn write_xdg_desktop(
 ) -> Result<(Vec<DesktopEntry>, Vec<String>)> {
     let mut entries = Vec::new();
     let warnings = Vec::new();
-    let xdg_root = xdg_data_root(opts, paths, Path::new(&manifest.install_root));
+    let xdg_root = xdg_data_root(opts, paths, Path::new(&manifest.install_root))?;
     // Auto-skip on headless Linux unless `--desktop` was passed or a desktop session / applications folder exists.
     if opts.scope == InstallScope::User
         && !opts.desktop_explicit
@@ -155,7 +160,7 @@ pub fn write_xdg_mime(
     opts: &PlatformOpts,
     paths: &HostPaths,
 ) -> Result<(Vec<FileAssociation>, Vec<String>)> {
-    let xdg_root = xdg_data_root(opts, paths, Path::new(&manifest.install_root));
+    let xdg_root = xdg_data_root(opts, paths, Path::new(&manifest.install_root))?;
     if opts.scope == InstallScope::User
         && !opts.desktop_explicit
         && paths.display.is_none()
@@ -180,13 +185,53 @@ pub fn write_xdg_mime(
     ))
 }
 
+#[cfg(unix)]
+fn find_trusted_system_tool(name: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    for dir in ["/usr/bin", "/bin", "/usr/sbin", "/sbin"] {
+        let cand = Path::new(dir).join(name);
+        let Ok(meta) = std::fs::metadata(&cand) else {
+            continue;
+        };
+        let Ok(dir_meta) = std::fs::metadata(dir) else {
+            continue;
+        };
+        if !meta.is_file() || !dir_meta.is_dir() {
+            continue;
+        }
+        if dir_meta.uid() != 0 || (dir_meta.permissions().mode() & 0o022) != 0 {
+            continue;
+        }
+        if meta.uid() != 0 || (meta.permissions().mode() & 0o022) != 0 {
+            continue;
+        }
+        return Some(cand);
+    }
+    None
+}
+
+#[cfg(not(unix))]
+fn find_trusted_system_tool(_name: &str) -> Option<PathBuf> {
+    None
+}
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn sanitized_system_command(tool_path: &Path) -> Command {
+    let mut cmd = Command::new(tool_path);
+    cmd.env_remove("LD_LIBRARY_PATH").env_remove("LD_PRELOAD");
+    cmd
+}
+
 fn best_effort_refresh(xdg_root: &Path) {
     for (tool, arg) in [
         ("update-desktop-database", xdg_root.join("applications")),
         ("update-mime-database", xdg_root.join("mime")),
         ("gtk-update-icon-cache", xdg_root.join("icons/hicolor")),
     ] {
-        let mut cmd = Command::new(tool);
+        let Some(tool_path) = find_trusted_system_tool(tool) else {
+            continue;
+        };
+        let mut cmd = sanitized_system_command(&tool_path);
         if tool == "gtk-update-icon-cache" {
             cmd.args(["-q", "-f", "-t"]);
         }
@@ -262,7 +307,7 @@ impl PlatformBackend for LinuxBackend {
         TargetOs::Linux
     }
 
-    fn default_install_root(&self, scope: InstallScope, paths: &HostPaths) -> PathBuf {
+    fn default_install_root(&self, scope: InstallScope, paths: &HostPaths) -> Result<PathBuf> {
         default_root(scope, paths)
     }
 
@@ -537,8 +582,79 @@ impl PlatformBackend for LinuxBackend {
     }
 }
 
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn parse_ldconfig_output(stdout: &str, names: &[&str]) -> bool {
+    for line in stdout.lines() {
+        if !line.contains(" => ") {
+            continue;
+        }
+        let Some(soname) = line.split_whitespace().next() else {
+            continue;
+        };
+        if names.contains(&soname) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn probe_via_ldconfig(names: &[&str]) -> Option<bool> {
+    let ldconfig = find_trusted_system_tool("ldconfig")?;
+    let mut cmd = sanitized_system_command(&ldconfig);
+    cmd.arg("-p")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    Some(parse_ldconfig_output(&text, names))
+}
+
+#[cfg(target_os = "linux")]
+fn has_trusted_system_lib(names: &[&str]) -> bool {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    for dir in [
+        "/lib",
+        "/lib64",
+        "/usr/lib",
+        "/usr/lib64",
+        "/usr/lib/x86_64-linux-gnu",
+        "/usr/lib/aarch64-linux-gnu",
+    ] {
+        let Ok(dir_meta) = std::fs::metadata(dir) else {
+            continue;
+        };
+        if !dir_meta.is_dir() || dir_meta.uid() != 0 || (dir_meta.permissions().mode() & 0o022) != 0 {
+            continue;
+        }
+        for name in names {
+            let cand = Path::new(dir).join(name);
+            let Ok(meta) = std::fs::metadata(&cand) else {
+                continue;
+            };
+            if meta.is_file() && meta.uid() == 0 && (meta.permissions().mode() & 0o022) == 0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[cfg(target_os = "linux")]
 fn dlopen_probe(names: &[&str]) -> bool {
+    // SAFETY: `geteuid`/`getuid` take no pointers and return process credential IDs.
+    let elevated = unsafe { libc::geteuid() == 0 || libc::getuid() != libc::geteuid() };
+    if let Some(found) = probe_via_ldconfig(names) {
+        return found;
+    }
+    if elevated {
+        // Never call `dlopen` inside an elevated process where startup-cached `LD_*` could hijack resolution.
+        return has_trusted_system_lib(names);
+    }
     use std::ffi::CString;
     for name in names {
         let Ok(c) = CString::new(*name) else { continue };
@@ -553,4 +669,32 @@ fn dlopen_probe(names: &[&str]) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn sanitized_system_command_removes_ld_preload_and_ld_library_path() {
+        let cmd = sanitized_system_command(Path::new("/sbin/ldconfig"));
+        let removed: Vec<&OsStr> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| v.is_none().then_some(k))
+            .collect();
+        assert!(removed.contains(&OsStr::new("LD_LIBRARY_PATH")));
+        assert!(removed.contains(&OsStr::new("LD_PRELOAD")));
+    }
+
+    #[test]
+    fn parse_ldconfig_output_matches_exact_sonames_only() {
+        let sample = "\
+\t1234 libs found in cache `/etc/ld.so.cache'\n\
+\tlibGL.so.10 (libc6,x86-64) => /usr/lib/libGL.so.10\n\
+\tlibwayland-client.so.0 (libc6,x86-64) => /usr/lib/x86_64-linux-gnu/libwayland-client.so.0\n";
+        assert!(!parse_ldconfig_output(sample, &["libGL.so.1"]));
+        assert!(parse_ldconfig_output(sample, &["libGL.so.1", "libwayland-client.so.0"]));
+        assert!(!parse_ldconfig_output("libGL.so.1 no arrow here", &["libGL.so.1"]));
+    }
 }

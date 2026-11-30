@@ -307,3 +307,37 @@ fn material_fetch_blocks_ssrf_exfiltration_script_network_and_windows_reserved_n
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn nyx_materials_env_and_default_dirs_work_in_cargo_tree_while_rejecting_symlink_saves() {
+    let root = nyx_engine::path_guard::create_private_temp_dir("nyx-mat-integ").unwrap();
+    let custom = root.join("env_mats");
+    std::fs::create_dir_all(&custom).unwrap();
+    std::fs::write(
+        custom.join("env_test_mat.toml"),
+        "format = 2\nname = \"env_test_mat\"\ndescription = \"Loaded via NYX_MATERIALS\"\n[optical]\nmodel = \"constant\"\nn = 1.50\n",
+    )
+    .unwrap();
+    let (lib, notes) = nyx_engine::materials::load_library(std::slice::from_ref(&custom));
+    assert!(lib.get("env_test_mat").is_some(), "notes: {notes:?}");
+
+    // End-to-end check that import_material refuses writing into a symlink/junction folder.
+    let outside = root.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    let linked = root.join("linked_mats");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, &linked).unwrap();
+    #[cfg(windows)]
+    {
+        let st =
+            std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&linked).arg(&outside).output().unwrap();
+        assert!(st.status.success(), "mklink failed: {}", String::from_utf8_lossy(&st.stdout));
+    }
+    let mut e = Engine::new();
+    let rii = "REFERENCES: \"Synthetic test\"\nDATA:\n  - type: formula 1\n    wavelength_range: 1.0 2.0\n    coefficients: 0 10.6684293 0.301516485 0.0030434748 1.13475115\n";
+    let err = e.import_material("si_link_test", "rii", rii, None, None, false, Some(&linked)).unwrap_err().to_string();
+    assert!(err.contains("symbolic link") || err.contains("link"), "{err}");
+    assert!(!outside.join("si_link_test.toml").exists());
+
+    let _ = std::fs::remove_dir_all(&root);
+}

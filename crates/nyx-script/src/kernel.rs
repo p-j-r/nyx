@@ -20,7 +20,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use monty_pool::{on_print_sync, Checkout, Pool, PoolConfig, PoolError, ReplConfig, ResumeValue, TurnEvent};
+use crate::local_pool::{on_print_sync, Checkout, Pool, PoolConfig, PoolError, ReplConfig, ResumeValue, TurnEvent};
 use monty_types::{
     CallArgs, DateTimeSource, ExcType, MontyException, MontyObject, MontyUuid, NameLookupResult, NamedValues, OsPolicy, ProcessTime, RandomSeed, RandomStart,
     ResourceLimits, SleepMode,
@@ -28,7 +28,7 @@ use monty_types::{
 use nyx_engine::Engine;
 use serde_json::{json, Value};
 
-use crate::convert::{args_json, from_object, to_object};
+use crate::convert::{args_json, from_object_with_limits, try_to_object, ConvertLimits};
 use crate::{find_worker, lint, stubs, trace, Limits, Options, Outcome};
 
 /// The commands that wait for a job. Each is served by starting the job and polling it, and each has an `nyx.aio` twin.
@@ -52,7 +52,7 @@ pub fn parse_timeout_secs(t: f64, field: &str) -> Result<Duration, String> {
 
 /// Commands that discard the project or a part of it.
 pub fn is_destructive(name: &str) -> bool {
-    matches!(name, "project_new" | "project_load" | "project_open" | "store_open") || name.starts_with("remove_")
+    matches!(name, "project_new" | "project_load" | "project_open" | "store_open" | "open_results") || name.starts_with("remove_")
 }
 
 /// Scans `src` for calls to destructive commands (`nyx.<cmd>(...)` or `nyx.call("<cmd>", ...)`).
@@ -224,10 +224,10 @@ fn nyx_module(engine: &Engine) -> NamedValues {
     inputs
 }
 
-fn params_input(params: &Value) -> NamedValues {
+fn params_input(params: &Value) -> Result<NamedValues, String> {
     let mut i = NamedValues::new();
-    i.push("params", to_object(params));
-    i
+    i.push("params", try_to_object(params, ConvertLimits::default())?);
+    Ok(i)
 }
 
 /// Filters internal prelude frames and rewrites `<python-input-*>` filenames to the active script name.
@@ -271,8 +271,8 @@ fn refuse(kind: ExcType, text: impl Into<String>) -> ResumeValue {
 }
 
 fn reply(name: &str, r: Result<Value, String>) -> ResumeValue {
-    match r {
-        Ok(v) => ResumeValue::Return(to_object(&v)),
+    match r.and_then(|v| try_to_object(&v, ConvertLimits::default())) {
+        Ok(obj) => ResumeValue::Return(obj),
         Err(e) => refuse(ExcType::RuntimeError, format!("{name}: {e}")),
     }
 }
@@ -389,7 +389,6 @@ fn poll_once(engine: &mut Engine, p: &Poll) -> Polled {
 
 /// A Monty session that outlives a script.
 pub struct Kernel {
-    rt: Arc<tokio::runtime::Runtime>,
     pool: Pool,
     repl: ReplConfig,
     active_script_name: String,
@@ -404,8 +403,10 @@ pub struct Kernel {
     calls: u64,
     session_suspensions: u64,
     allow_destructive: bool,
-    /// the engine's path root before the run that is still going, to put back
-    root_before: Option<Option<PathBuf>>,
+    /// extra folders alongside `opts.root` that script path arguments may name
+    extra_roots: Vec<PathBuf>,
+    /// the engine's path roots before the run that is still going, to put back
+    roots_before: Option<Vec<PathBuf>>,
 }
 
 /// Appends as much of `text` as fits within `cap` bytes of `out`, snapping down to a UTF-8 character boundary.
@@ -441,7 +442,6 @@ impl Kernel {
         let worker = opts.worker.clone().or_else(find_worker).ok_or_else(|| {
             "the script worker program `nyx-script-worker` was not found next to this program (build it with `cargo build --release -p nyx-script`, or name it in NYX_SCRIPT_WORKER)".to_string()
         })?;
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| format!("no async runtime: {e}"))?;
         let mut cfg = PoolConfig::subprocess(worker);
         cfg.min_processes = 0;
         // the kernel's session and the throw-away one of `check`
@@ -449,10 +449,9 @@ impl Kernel {
         cfg.max_checkouts_per_worker = Some(1);
         // a hang the sandbox's own limits cannot see (the time between two commands, counted without the engine's answers)
         cfg.request_timeout = Some(feed_timeout.saturating_add(Duration::from_secs(10)));
-        let pool = rt.block_on(Pool::new(cfg)).map_err(|e| explain(e, &limits, &repl.script_name))?;
+        let pool = Pool::new(cfg).map_err(|e| explain(e, &limits, &repl.script_name))?;
         let active_script_name = repl.script_name.clone();
         Ok(Kernel {
-            rt: Arc::new(rt),
             pool,
             repl,
             active_script_name,
@@ -466,7 +465,8 @@ impl Kernel {
             calls: 0,
             session_suspensions: 0,
             allow_destructive: true,
-            root_before: None,
+            extra_roots: Vec::new(),
+            roots_before: None,
         })
     }
 
@@ -475,6 +475,11 @@ impl Kernel {
     pub fn set_script_name(&mut self, name: &str) {
         self.repl.script_name = name.to_string();
         self.active_script_name = name.to_string();
+    }
+
+    /// Adds extra allowed path roots alongside `Options::root` for script path confinement.
+    pub fn set_extra_roots(&mut self, extra: Vec<PathBuf>) {
+        self.extra_roots = extra;
     }
 
     /// What the script that has not finished is waiting for.
@@ -520,8 +525,16 @@ impl Kernel {
         self.calls = 0;
         self.allow_destructive = allow_destructive;
         self.out.lock().unwrap_or_else(|p| p.into_inner()).clear();
-        self.root_before = Some(engine.path_root().map(std::path::Path::to_path_buf));
-        engine.set_path_root(Some(&self.opts.root))?;
+        let before = engine.path_roots().to_vec();
+        let mut roots = Vec::with_capacity(1 + self.extra_roots.len());
+        roots.push(self.opts.root.clone());
+        for extra in &self.extra_roots {
+            if !roots.contains(extra) {
+                roots.push(extra.clone());
+            }
+        }
+        engine.set_path_roots(roots)?;
+        self.roots_before = Some(before);
         // the runs the script makes keep its text and hash (S4)
         engine.set_script(Some((name.to_string(), src.to_string())));
         let deadline = wait.map(|w| Instant::now() + w);
@@ -559,8 +572,7 @@ impl Kernel {
         }
         self.cancel_futures(engine);
         if let Some(s) = self.session.take() {
-            let rt = self.rt.clone();
-            let _ = rt.block_on(s.terminate());
+            let _ = s.terminate();
         }
         self.session_suspensions = 0;
         self.restore_engine(engine);
@@ -574,8 +586,7 @@ impl Kernel {
             return Err(format!("a script is still running, waiting for {w}: continue it with script_wait, or abandon it with script_wait cancel"));
         }
         if let Some(s) = self.session.take() {
-            let rt = self.rt.clone();
-            let _ = rt.block_on(s.terminate());
+            let _ = s.terminate();
         }
         self.dump = None;
         self.session_suspensions = 0;
@@ -591,13 +602,12 @@ impl Kernel {
         let src = src.strip_prefix('\u{feff}').unwrap_or(src);
         trace::guard(name, src)?;
         lint::check(name, src, engine).map_err(|e| format!("the script failed the static check:\n{e}"))?;
-        let rt = self.rt.clone();
         let mut s = self.open_session(engine)?;
         let mut on_print = printer!(self);
         // the check happens before the first instruction; a script that passes it is stopped at its first engine command, which `check`
         // never answers
-        let r = rt.block_on(s.feed(src, params_input(&json!({})), vec![], false, &mut on_print));
-        let _ = rt.block_on(s.finish());
+        let r = s.feed(src, params_input(&json!({}))?, vec![], false, &mut on_print);
+        let _ = s.finish();
         self.out.lock().unwrap_or_else(|p| p.into_inner()).clear();
         match r {
             Ok(_) => Ok(()),
@@ -613,21 +623,20 @@ impl Kernel {
     /// given as a formula, S6). The prelude makes no engine command, is not type-checked (the stub declares its names) and is a feed of its own,
     /// so the script's tracebacks keep the script's line numbers.
     fn open_session(&mut self, engine: &Engine) -> Result<Checkout, String> {
-        let rt = self.rt.clone();
-        let mut c = rt.block_on(self.pool.checkout(&self.repl)).map_err(|e| explain(e, &self.limits, &self.active_script_name))?;
+        let mut c = self.pool.checkout(&self.repl).map_err(|e| explain(e, &self.limits, &self.active_script_name))?;
         let mut on_print = printer!(self);
         if let Some(d) = &self.dump {
-            rt.block_on(c.restore(d.clone(), vec![], &mut on_print)).map_err(|e| explain(e, &self.limits, &self.active_script_name))?;
+            c.restore(d.clone(), vec![], &mut on_print).map_err(|e| explain(e, &self.limits, &self.active_script_name))?;
             if self.session.is_none() {
                 self.session_suspensions = 0;
             }
             return Ok(c);
         }
-        match rt.block_on(c.feed(trace::prelude(engine), nyx_module(engine), vec![], true, &mut on_print)).map_err(|e| explain(e, &self.limits, &self.active_script_name))? {
+        match c.feed(trace::prelude(engine), nyx_module(engine), vec![], true, &mut on_print).map_err(|e| explain(e, &self.limits, &self.active_script_name))? {
             TurnEvent::Complete(_) => {}
             _ => return Err("internal error: the script prelude paused".to_string()),
         }
-        self.dump = rt.block_on(c.dump()).ok();
+        self.dump = c.dump().ok();
         if self.session.is_none() {
             self.session_suspensions = 0;
         }
@@ -635,12 +644,11 @@ impl Kernel {
     }
 
     fn start(&mut self, engine: &mut Engine, _name: &str, src: &str, params: &Value, deadline: Option<Instant>) -> Result<Step, String> {
-        let rt = self.rt.clone();
         self.calls = 0;
         let session_cap = session_suspension_cap(&self.limits) as u64;
         if self.session.is_some() && self.session_suspensions.saturating_add(self.limits.calls as u64) >= session_cap {
             if let Some(old) = self.session.take() {
-                let _ = rt.block_on(old.terminate());
+                let _ = old.terminate();
             }
             self.session_suspensions = 0;
         }
@@ -649,7 +657,7 @@ impl Kernel {
             None => self.open_session(engine)?,
         };
         let mut on_print = printer!(self);
-        let first = rt.block_on(s.feed(src, params_input(params), vec![], false, &mut on_print));
+        let first = s.feed(src, params_input(params)?, vec![], false, &mut on_print);
         let r = match first {
             Ok(ev) => self.advance(&mut s, engine, Next::Event(ev), deadline),
             Err(e) => Err(self.pool_fail(e)),
@@ -659,11 +667,10 @@ impl Kernel {
 
     /// Puts the session back (a script that finished also updates the dump), or drops it when the worker is gone.
     fn settle_session(&mut self, mut s: Checkout, r: Result<Step, Fail>) -> Result<Step, String> {
-        let rt = self.rt.clone();
         match r {
             Ok(step) => {
                 if matches!(step, Step::Done(_)) {
-                    if let Ok(d) = rt.block_on(s.dump()) {
+                    if let Ok(d) = s.dump() {
                         self.dump = Some(d);
                     }
                 }
@@ -675,7 +682,7 @@ impl Kernel {
                 Err(m)
             }
             Err(Fail::Fatal(m)) => {
-                let _ = rt.block_on(s.terminate());
+                let _ = s.terminate();
                 self.paused = None;
                 self.session_suspensions = 0;
                 let back = if self.dump.is_some() { "; the variables of the scripts that finished are back in a new worker" } else { "" };
@@ -695,8 +702,8 @@ impl Kernel {
 
     fn restore_engine(&mut self, engine: &mut Engine) {
         engine.set_script(None);
-        if let Some(before) = self.root_before.take() {
-            let _ = engine.set_path_root(before.as_deref());
+        if let Some(before) = self.roots_before.take() {
+            let _ = engine.set_path_roots(before);
         }
     }
 
@@ -748,13 +755,17 @@ impl Kernel {
 
     /// Answers pauses until the script completes, fails, or has to wait past `deadline`.
     fn advance(&mut self, s: &mut Checkout, engine: &mut Engine, start: Next, deadline: Option<Instant>) -> Result<Step, Fail> {
-        let rt = self.rt.clone();
         let mut on_print = printer!(self);
         let mut next = start;
         loop {
             next = match next {
                 Next::Event(TurnEvent::Complete(v)) => {
-                    let value = from_object(v.as_ref()).map_err(Fail::Soft)?;
+                    const RETURN_LIMITS: ConvertLimits = ConvertLimits {
+                        max_depth: 128,
+                        max_nodes: 100_000,
+                        max_bytes: 2 << 20,
+                    };
+                    let value = from_object_with_limits(v.as_ref(), RETURN_LIMITS).map_err(Fail::Soft)?;
                     return Ok(Step::Done(Outcome { value, printed: self.take_printed(), calls: self.calls }));
                 }
                 Next::Event(TurnEvent::FunctionCall { function_name, args, call_id, .. }) => {
@@ -764,8 +775,8 @@ impl Kernel {
                         return Err(Fail::Fatal(format!("call limit {} exceeded for this turn", self.limits.calls)));
                     }
                     match self.act(engine, &function_name, call_id, &args) {
-                        Act::Value(r) => Next::Event(rt.block_on(s.resume(reply(&function_name, r), &mut on_print)).map_err(|e| self.pool_fail(e))?),
-                        Act::Future => Next::Event(rt.block_on(s.resume(ResumeValue::Future, &mut on_print)).map_err(|e| self.pool_fail(e))?),
+                        Act::Value(r) => Next::Event(s.resume(reply(&function_name, r), &mut on_print).map_err(|e| self.pool_fail(e))?),
+                        Act::Future => Next::Event(s.resume(ResumeValue::Future, &mut on_print).map_err(|e| self.pool_fail(e))?),
                         Act::Poll(p) => Next::PollCall(p),
                     }
                 }
@@ -776,7 +787,7 @@ impl Kernel {
                 // a name nothing defines: Python's own NameError with the line
                 Next::Event(TurnEvent::NameLookup { .. }) => {
                     self.session_suspensions += 1;
-                    Next::Event(rt.block_on(s.resume_name_lookup(NameLookupResult::Undefined, &mut on_print)).map_err(|e| self.pool_fail(e))?)
+                    Next::Event(s.resume_name_lookup(NameLookupResult::Undefined, &mut on_print).map_err(|e| self.pool_fail(e))?)
                 }
                 // files, imports of modules that are not built in, the clock: refused. The sandbox raises PermissionError (with the path) or
                 // ModuleNotFoundError itself; the clock gets a sentence that says why.
@@ -788,17 +799,17 @@ impl Kernel {
                     } else {
                         ResumeValue::NotHandled
                     };
-                    Next::Event(rt.block_on(s.resume(r, &mut on_print)).map_err(|e| self.pool_fail(e))?)
+                    Next::Event(s.resume(r, &mut on_print).map_err(|e| self.pool_fail(e))?)
                 }
                 Next::PollCall(p) => match self.poll_until(engine, &p, deadline) {
-                    Some(r) => Next::Event(rt.block_on(s.resume(reply(&p.cmd, r), &mut on_print)).map_err(|e| self.pool_fail(e))?),
+                    Some(r) => Next::Event(s.resume(reply(&p.cmd, r), &mut on_print).map_err(|e| self.pool_fail(e))?),
                     None => {
                         self.paused = Some(Paused::Call(p));
                         return Ok(Step::Running(self.progress()));
                     }
                 },
                 Next::Settle(ids) => match self.settle(engine, &ids, deadline) {
-                    Some(results) => Next::Event(rt.block_on(s.resume_futures(results, &mut on_print)).map_err(|e| self.pool_fail(e))?),
+                    Some(results) => Next::Event(s.resume_futures(results, &mut on_print).map_err(|e| self.pool_fail(e))?),
                     None => {
                         self.paused = Some(Paused::Futures(ids));
                         return Ok(Step::Running(self.progress()));
@@ -860,7 +871,6 @@ impl Kernel {
 
     /// Polls one job until it has finished, its own timeout passed, or `deadline` (`None` when it was not finished by then).
     fn poll_until(&mut self, engine: &mut Engine, p: &Poll, deadline: Option<Instant>) -> Option<Result<Value, String>> {
-        let rt = self.rt.clone();
         loop {
             if let Polled::Done(r) = poll_once(engine, p) {
                 return Some(r);
@@ -870,14 +880,13 @@ impl Kernel {
             }
             let sleep_dur = deadline.map_or(POLL, |d| POLL.min(d.saturating_duration_since(Instant::now())));
             if !sleep_dur.is_zero() {
-                rt.block_on(async { tokio::time::sleep(sleep_dur).await });
+                std::thread::sleep(sleep_dur);
             }
         }
     }
 
     /// Answers the futures that can be answered; waits until at least one can, or `deadline` (`None`).
     fn settle(&mut self, engine: &mut Engine, ids: &[u32], deadline: Option<Instant>) -> Option<Vec<(u32, ResumeValue)>> {
-        let rt = self.rt.clone();
         loop {
             let mut out: Vec<(u32, ResumeValue)> = vec![];
             for id in ids {
@@ -908,7 +917,7 @@ impl Kernel {
             }
             let sleep_dur = deadline.map_or(POLL, |d| POLL.min(d.saturating_duration_since(Instant::now())));
             if !sleep_dur.is_zero() {
-                rt.block_on(async { tokio::time::sleep(sleep_dur).await });
+                std::thread::sleep(sleep_dur);
             }
         }
     }
@@ -916,10 +925,9 @@ impl Kernel {
 
 impl Drop for Kernel {
     fn drop(&mut self) {
-        let rt = self.rt.clone();
         if let Some(s) = self.session.take() {
-            let _ = rt.block_on(s.finish());
+            let _ = s.finish();
         }
-        rt.block_on(self.pool.close());
+        self.pool.close();
     }
 }

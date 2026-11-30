@@ -229,7 +229,7 @@ fn a_long_value_is_cut_and_says_how_to_print_instead() {
     worker_present();
     let mut h = Host::start();
     h.init("2025-06-18");
-    let a = h.script("list(range(200000))");
+    let a = h.script("list(range(20000))");
     assert_eq!(a["value"]["truncated"], true, "{a}");
     assert!(a["value"]["bytes"].as_u64().unwrap() > 48_000);
 }

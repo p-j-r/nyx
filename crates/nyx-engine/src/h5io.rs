@@ -427,11 +427,54 @@ pub fn read_results_with_budget(path: &Path, budget: ReadBudgetConfig) -> Result
     })
 }
 
+fn validate_xdmf_ref_part(label: &str, value: &str) -> Result<(), String> {
+    if value.is_empty() {
+        return Err(format!("xdmf: {label} cannot be empty"));
+    }
+    if value.bytes().any(|b| matches!(b, b':' | b'\n' | b'\r' | 0)) {
+        return Err(format!("xdmf: {label} contains forbidden character (':', newline, or NUL)"));
+    }
+    Ok(())
+}
+
 pub fn write_xdmf(
     h5_path: &Path,
     mesh: &SimplexMesh,
     results: &[(String, &SolveResult)],
 ) -> Result<std::path::PathBuf, String> {
+    write_xdmf_confined(h5_path, mesh, results, &[])
+}
+
+/// Like [`write_xdmf`], validating the derived `.xdmf` sidecar against `path_roots` when non-empty and delegating to `nyx-storage`.
+pub(crate) fn write_xdmf_confined(
+    h5_path: &Path,
+    mesh: &SimplexMesh,
+    results: &[(String, &SolveResult)],
+    path_roots: &[std::path::PathBuf],
+) -> Result<std::path::PathBuf, String> {
+    let out_raw = h5_path.with_extension("xdmf");
+    let out = if !path_roots.is_empty() {
+        let out_str = out_raw.to_str().ok_or_else(|| "derived XDMF path is not valid UTF-8".to_string())?;
+        crate::path_guard::check_path(path_roots, "write_xdmf", "path", out_str).map_err(|e| e.to_string())?
+    } else {
+        if let Ok(meta) = std::fs::symlink_metadata(&out_raw) {
+            if crate::path_guard::is_reparse_or_symlink(&meta) {
+                return Err(format!("{}: refusing to write XDMF through a symbolic link", out_raw.display()));
+            }
+        }
+        out_raw
+    };
+    let h5name = h5_path.file_name().and_then(|n| n.to_str()).ok_or("bad file name")?.to_string();
+    validate_xdmf_ref_part("h5_filename", &h5name)?;
+    for (code, r) in results {
+        validate_xdmf_ref_part("physics", code)?;
+        for s in &r.solutions {
+            for f in &s.fields {
+                validate_xdmf_ref_part("field", &f.name)?;
+            }
+        }
+    }
+    let checked_h5 = out.with_file_name(&h5name);
     let grids: Vec<XdmfPhysicsGrid> = results
         .iter()
         .map(|(code, r)| {
@@ -461,7 +504,7 @@ pub fn write_xdmf(
         })
         .collect();
     nyx_storage::write_results_xdmf(
-        h5_path,
+        &checked_h5,
         mesh.has_curved(),
         mesh.n_points(),
         mesh.n_cells(),

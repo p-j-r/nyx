@@ -13,6 +13,7 @@ use crate::math::*;
 use crate::prim::{polygon_area, DGeom, DSeg};
 
 /// Clamps floating grid coordinates before `i64` truncation so extreme inputs never wrap.
+#[cfg(test)]
 #[inline]
 fn grid_cell_2d(p: V2, inv_w: f64) -> (i64, i64) {
     ((p[0] * inv_w).floor().clamp(-4.0e15, 4.0e15) as i64, (p[1] * inv_w).floor().clamp(-4.0e15, 4.0e15) as i64)
@@ -130,6 +131,105 @@ pub fn simplify_closed_ring(ring: &[V2], pinned: &[bool], tol: f64) -> Vec<V2> {
 /// Simplified outer polygon rings and surviving hole rings.
 pub type RingBatch = (Vec<Vec<V2>>, Vec<Vec<V2>>);
 
+const MAX_GRID_CELL_COORD: f64 = 1e12;
+
+fn clamp_grid_coord(coord: f64, pin_tol: f64) -> i64 {
+    let scaled = (coord / pin_tol).floor();
+    if scaled.is_nan() {
+        0
+    } else if scaled.is_infinite() {
+        if scaled.is_sign_negative() {
+            -MAX_GRID_CELL_COORD as i64
+        } else {
+            MAX_GRID_CELL_COORD as i64
+        }
+    } else {
+        scaled.clamp(-MAX_GRID_CELL_COORD, MAX_GRID_CELL_COORD) as i64
+    }
+}
+
+fn grid_cell_of(p: V2, pin_tol: f64) -> (i64, i64) {
+    (clamp_grid_coord(p[0], pin_tol), clamp_grid_coord(p[1], pin_tol))
+}
+
+struct PinGrid {
+    pin_tol: f64,
+    cells: std::collections::HashMap<(i64, i64), Vec<(usize, V2)>>,
+}
+
+impl PinGrid {
+    fn build(all_rings: &[&[V2]], external_pins: &[V2], pin_tol: f64) -> Self {
+        let mut cells: std::collections::HashMap<(i64, i64), Vec<(usize, V2)>> = std::collections::HashMap::new();
+        for &q in external_pins {
+            cells.entry(grid_cell_of(q, pin_tol)).or_default().push((usize::MAX, q));
+        }
+        for (ring_idx, ring) in all_rings.iter().enumerate() {
+            for &q in *ring {
+                cells.entry(grid_cell_of(q, pin_tol)).or_default().push((ring_idx, q));
+            }
+        }
+        Self { pin_tol, cells }
+    }
+
+    fn is_pinned(&self, ring_idx: usize, p: V2) -> bool {
+        let (cx, cy) = grid_cell_of(p, self.pin_tol);
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                if let Some(bucket) = self.cells.get(&(cx + dx, cy + dy)) {
+                    if bucket.iter().any(|&(other_idx, q)| other_idx != ring_idx && dist2(p, q) <= self.pin_tol) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
+fn prepare_clean_rings(
+    polygons: &[Vec<V2>],
+    holes: &[Vec<V2>],
+    clean_eps: f64,
+    min_hole_area: f64,
+) -> GeomResult<RingBatch> {
+    let mut clean_outers: Vec<Vec<V2>> = Vec::with_capacity(polygons.len());
+    for (i, r) in polygons.iter().enumerate() {
+        if r.iter().any(|p| !p[0].is_finite() || !p[1].is_finite()) {
+            return Err(GeomError(format!("outer polygon ring {i} contains non-finite coordinates")));
+        }
+        let c = clean_ring(r, clean_eps);
+        if c.len() < 3 {
+            return Err(GeomError(format!("outer polygon ring {i} has fewer than 3 distinct points")));
+        }
+        let area = shoelace_area(&c);
+        if !area.is_finite() || area <= 1e-30 {
+            return Err(GeomError(format!("outer polygon ring {i} has zero area")));
+        }
+        clean_outers.push(c);
+    }
+
+    let mut clean_holes: Vec<Vec<V2>> = Vec::new();
+    for (i, r) in holes.iter().enumerate() {
+        if r.iter().any(|p| !p[0].is_finite() || !p[1].is_finite()) {
+            return Err(GeomError(format!("hole ring {i} contains non-finite coordinates")));
+        }
+        let c = clean_ring(r, clean_eps);
+        if c.len() < 3 {
+            if min_hole_area > 0.0 {
+                continue;
+            }
+            return Err(GeomError(format!("hole ring {i} has fewer than 3 distinct points")));
+        }
+        let area = shoelace_area(&c);
+        if !area.is_finite() || area <= 1e-30 || (min_hole_area > 0.0 && area < min_hole_area) {
+            continue;
+        }
+        clean_holes.push(c);
+    }
+
+    Ok((clean_outers, clean_holes))
+}
+
 /// Simplifies outer polygon rings and hole rings while pinning vertices shared across distinct
 /// rings (or matching `external_pins`) within `simplify_tol.max(1e-12)`, and drops any hole ring
 /// whose unsigned shoelace area is `< min_hole_area`.
@@ -147,67 +247,16 @@ pub fn simplify_rings_with_pins(
         return Err(GeomError(format!("min_hole_area ({min_hole_area}) must be non-negative and finite")));
     }
     let clean_eps = (simplify_tol * 1e-3).clamp(1e-15, 1e-11);
-    let mut clean_outers: Vec<Vec<V2>> = Vec::with_capacity(polygons.len());
-    for (i, r) in polygons.iter().enumerate() {
-        let c = clean_ring(r, clean_eps);
-        if c.len() < 3 {
-            return Err(GeomError(format!("outer polygon ring {i} has fewer than 3 distinct points")));
-        }
-        if shoelace_area(&c) <= 1e-30 {
-            return Err(GeomError(format!("outer polygon ring {i} has zero area")));
-        }
-        clean_outers.push(c);
-    }
-
-    let mut clean_holes: Vec<Vec<V2>> = Vec::new();
-    for (i, r) in holes.iter().enumerate() {
-        let c = clean_ring(r, clean_eps);
-        if c.len() < 3 {
-            if min_hole_area > 0.0 {
-                continue;
-            }
-            return Err(GeomError(format!("hole ring {i} has fewer than 3 distinct points")));
-        }
-        let area = shoelace_area(&c);
-        if (min_hole_area > 0.0 && area < min_hole_area) || area <= 1e-30 {
-            continue;
-        }
-        clean_holes.push(c);
-    }
+    let (clean_outers, clean_holes) = prepare_clean_rings(polygons, holes, clean_eps, min_hole_area)?;
 
     let pin_tol = simplify_tol.max(1e-12);
     let all_rings: Vec<&[V2]> =
         clean_outers.iter().map(Vec::as_slice).chain(clean_holes.iter().map(Vec::as_slice)).collect();
-
-    let inv_pin = 1.0 / pin_tol;
-    let cell_of = |p: V2| -> (i64, i64) { grid_cell_2d(p, inv_pin) };
-    let mut pin_grid: std::collections::HashMap<(i64, i64), Vec<(usize, V2)>> = std::collections::HashMap::new();
-    for &q in external_pins {
-        pin_grid.entry(cell_of(q)).or_default().push((usize::MAX, q));
-    }
-    for (ring_idx, ring) in all_rings.iter().enumerate() {
-        for &q in *ring {
-            pin_grid.entry(cell_of(q)).or_default().push((ring_idx, q));
-        }
-    }
-
-    let is_pinned = |ring_idx: usize, p: V2| -> bool {
-        let (cx, cy) = cell_of(p);
-        for dx in -1..=1 {
-            for dy in -1..=1 {
-                if let Some(bucket) = pin_grid.get(&(cx + dx, cy + dy)) {
-                    if bucket.iter().any(|&(other_idx, q)| other_idx != ring_idx && dist2(p, q) <= pin_tol) {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
-    };
+    let pin_grid = PinGrid::build(&all_rings, external_pins, pin_tol);
 
     let mut out_polys = Vec::with_capacity(clean_outers.len());
     for (ri, r) in clean_outers.iter().enumerate() {
-        let pinned: Vec<bool> = r.iter().map(|&p| is_pinned(ri, p)).collect();
+        let pinned: Vec<bool> = r.iter().map(|&p| pin_grid.is_pinned(ri, p)).collect();
         let simp = simplify_closed_ring(r, &pinned, simplify_tol);
         if simp.len() < 3 || shoelace_area(&simp) <= 1e-30 {
             return Err(GeomError(format!(
@@ -221,7 +270,7 @@ pub fn simplify_rings_with_pins(
     let mut out_holes = Vec::with_capacity(clean_holes.len());
     for (hi, r) in clean_holes.iter().enumerate() {
         let ri = n_out + hi;
-        let pinned: Vec<bool> = r.iter().map(|&p| is_pinned(ri, p)).collect();
+        let pinned: Vec<bool> = r.iter().map(|&p| pin_grid.is_pinned(ri, p)).collect();
         let simp = simplify_closed_ring(r, &pinned, simplify_tol);
         let area = shoelace_area(&simp);
         if simp.len() >= 3 && area > 1e-30 && (min_hole_area == 0.0 || area >= min_hole_area) {
@@ -792,68 +841,17 @@ pub fn fit_rings_with_pins(
         return Err(GeomError(format!("arc_tol ({arc_tol}) must be non-negative and finite")));
     }
     let clean_eps = (simplify_tol.max(arc_tol) * 1e-3).clamp(1e-15, 1e-11);
-    let mut clean_outers: Vec<Vec<V2>> = Vec::with_capacity(polygons.len());
-    for (i, r) in polygons.iter().enumerate() {
-        let c = clean_ring(r, clean_eps);
-        if c.len() < 3 {
-            return Err(GeomError(format!("outer polygon ring {i} has fewer than 3 distinct points")));
-        }
-        if shoelace_area(&c) <= 1e-30 {
-            return Err(GeomError(format!("outer polygon ring {i} has zero area")));
-        }
-        clean_outers.push(c);
-    }
-
-    let mut clean_holes: Vec<Vec<V2>> = Vec::new();
-    for (i, r) in holes.iter().enumerate() {
-        let c = clean_ring(r, clean_eps);
-        if c.len() < 3 {
-            if min_hole_area > 0.0 {
-                continue;
-            }
-            return Err(GeomError(format!("hole ring {i} has fewer than 3 distinct points")));
-        }
-        let area = shoelace_area(&c);
-        if (min_hole_area > 0.0 && area < min_hole_area) || area <= 1e-30 {
-            continue;
-        }
-        clean_holes.push(c);
-    }
+    let (clean_outers, clean_holes) = prepare_clean_rings(polygons, holes, clean_eps, min_hole_area)?;
 
     let pin_tol = simplify_tol.max(arc_tol).max(1e-12);
     let all_rings: Vec<&[V2]> =
         clean_outers.iter().map(Vec::as_slice).chain(clean_holes.iter().map(Vec::as_slice)).collect();
-
-    let inv_pin = 1.0 / pin_tol;
-    let cell_of = |p: V2| -> (i64, i64) { grid_cell_2d(p, inv_pin) };
-    let mut pin_grid: std::collections::HashMap<(i64, i64), Vec<(usize, V2)>> = std::collections::HashMap::new();
-    for &q in external_pins {
-        pin_grid.entry(cell_of(q)).or_default().push((usize::MAX, q));
-    }
-    for (ring_idx, ring) in all_rings.iter().enumerate() {
-        for &q in *ring {
-            pin_grid.entry(cell_of(q)).or_default().push((ring_idx, q));
-        }
-    }
-
-    let is_pinned = |ring_idx: usize, p: V2| -> bool {
-        let (cx, cy) = cell_of(p);
-        for dx in -1..=1 {
-            for dy in -1..=1 {
-                if let Some(bucket) = pin_grid.get(&(cx + dx, cy + dy)) {
-                    if bucket.iter().any(|&(other_idx, q)| other_idx != ring_idx && dist2(p, q) <= pin_tol) {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
-    };
+    let pin_grid = PinGrid::build(&all_rings, external_pins, pin_tol);
 
     let line_tol = if simplify_tol > 0.0 { simplify_tol } else { arc_tol };
     let mut out_contours = Vec::with_capacity(clean_outers.len());
     for (ri, r) in clean_outers.iter().enumerate() {
-        let pinned: Vec<bool> = r.iter().map(|&p| is_pinned(ri, p)).collect();
+        let pinned: Vec<bool> = r.iter().map(|&p| pin_grid.is_pinned(ri, p)).collect();
         let segs = fit_contour_arcs_with_line_tol(r, &pinned, arc_tol, line_tol);
         if segs.is_empty() {
             return Err(GeomError(format!("outer polygon ring {ri} collapsed under arc_tol = {arc_tol:.3e}")));
@@ -865,7 +863,7 @@ pub fn fit_rings_with_pins(
     let mut out_holes = Vec::with_capacity(clean_holes.len());
     for (hi, r) in clean_holes.iter().enumerate() {
         let ri = n_out + hi;
-        let pinned: Vec<bool> = r.iter().map(|&p| is_pinned(ri, p)).collect();
+        let pinned: Vec<bool> = r.iter().map(|&p| pin_grid.is_pinned(ri, p)).collect();
         let segs = fit_contour_arcs_with_line_tol(r, &pinned, arc_tol, line_tol);
         if !segs.is_empty() {
             out_holes.push(segs);
@@ -968,5 +966,27 @@ mod tests {
             "expected 200-vertex tangent line+arc chain to collapse cleanly into <= 4 primitives, got {:?}",
             open_geoms
         );
+    }
+
+    #[test]
+    fn grid_coord_clamps_extreme_inf_and_nan_without_overflow() {
+        assert_eq!(clamp_grid_coord(1e20, 1e-12), 1_000_000_000_000);
+        assert_eq!(clamp_grid_coord(-1e20, 1e-12), -1_000_000_000_000);
+        assert_eq!(clamp_grid_coord(f64::INFINITY, 1e-6), 1_000_000_000_000);
+        assert_eq!(clamp_grid_coord(f64::NEG_INFINITY, 1e-6), -1_000_000_000_000);
+        assert_eq!(clamp_grid_coord(f64::NAN, 1e-6), 0);
+
+        // Extreme coordinates (1e20) and non-finite external pins must not panic on cell neighbor +/- 1 lookup.
+        let tri = vec![[0.0, 0.0], [10.0, 0.0], [0.0, 10.0]];
+        let huge_tri = vec![[0.0, 0.0], [1e20, 0.0], [0.0, 1e20]];
+        let pins = vec![[1e20, -1e20], [f64::INFINITY, f64::NAN], [f64::NEG_INFINITY, 0.0]];
+        let (out_polys, _) = simplify_rings_with_pins(&[tri.clone(), huge_tri], &[], &pins, 1e-6, 0.0).unwrap();
+        assert_eq!(out_polys.len(), 2);
+
+        // Non-finite polygon coordinates are rejected cleanly without overflow/panic.
+        let inf_poly = vec![[f64::INFINITY, 0.0], [1.0, 0.0], [0.0, 1.0]];
+        assert!(simplify_rings_with_pins(&[inf_poly], &[], &[], 1e-6, 0.0).is_err());
+        let nan_poly = vec![[f64::NAN, 0.0], [1.0, 0.0], [0.0, 1.0]];
+        assert!(fit_rings_with_pins(&[nan_poly], &[], &[], 1e-6, 1e-6, 0.0).is_err());
     }
 }

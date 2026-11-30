@@ -150,7 +150,7 @@ pub struct LayoutPaths {
 
 pub trait PlatformBackend {
     fn os(&self) -> TargetOs;
-    fn default_install_root(&self, scope: InstallScope, paths: &HostPaths) -> PathBuf;
+    fn default_install_root(&self, scope: InstallScope, paths: &HostPaths) -> Result<PathBuf>;
     fn resolve_layout(&self, root: &Path, scope: InstallScope, paths: &HostPaths) -> LayoutPaths;
     fn check_elevation(&self, scope: InstallScope, allow_root_user: bool) -> Result<()>;
     fn harden_process(&self) {}
@@ -307,14 +307,16 @@ pub fn create_symlink_atomic(
     if let Some(p) = link_path.parent() {
         std::fs::create_dir_all(p)?;
     }
-    let tmp = link_path.with_extension(format!("nyx-lnk-{}", std::process::id()));
-    let _ = std::fs::remove_file(&tmp);
+    let rand_hex = crate::safety::csprng_hex(8)?;
+    let tmp = link_path.with_extension(format!("nyx-lnk-{rand_hex}"));
     #[cfg(unix)]
     std::os::unix::fs::symlink(target, &tmp)?;
     #[cfg(windows)]
     {
+        use std::io::Write;
         // On Windows in cross-OS tests we avoid requiring SeCreateSymbolicLinkPrivilege when not needed.
-        std::fs::write(&tmp, format!("symlink -> {}", target.display()))?;
+        let mut f = crate::safety::open_exclusive_file(&tmp, 0o644)?;
+        write!(f, "symlink -> {}", target.display())?;
     }
     if let Err(e) = std::fs::rename(&tmp, link_path) {
         let _ = std::fs::remove_file(&tmp);
@@ -514,7 +516,7 @@ impl PlatformBackend for FakePlatformBackend {
         self.target_os
     }
 
-    fn default_install_root(&self, scope: InstallScope, paths: &HostPaths) -> PathBuf {
+    fn default_install_root(&self, scope: InstallScope, paths: &HostPaths) -> Result<PathBuf> {
         match self.target_os {
             TargetOs::Windows => windows::default_root(scope, paths),
             TargetOs::Linux => linux::default_root(scope, paths),

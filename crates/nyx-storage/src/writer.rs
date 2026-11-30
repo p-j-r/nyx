@@ -4,7 +4,7 @@
 //! incremental mode-by-mode streaming (`File::open_rw` + `append_staged`), and legacy `nyx-results` v3.
 
 use crate::reader::{attr_i64, attr_str, NyxV3Summary};
-use crate::sweep::{atomic_rename, staging_path_for};
+use crate::sweep::write_file_builder_atomic;
 use crate::xdmf::viz_link_name;
 use crate::{
     cell_order_text, link_name, FieldStorageLayout, MeshData, ModeHeader, PackedComponentMeta, PhysicsResultRecord,
@@ -116,7 +116,7 @@ fn put_f64_2d(grp: &mut GroupBuilder, name: &str, data: &[f64], shape: [usize; 2
 
 /// Writes a complete `nyx-results` file with packed 5D `cell_fields_packed [M, C, N_c, N_v, 2]`,
 /// `eigenvalues [M, 2]`, `cell_fields_meta` JSON, and optional curved mesh edges,
-/// atomically replacing `target_path` via `<target>.tmp` -> `std::fs::rename`.
+/// atomically replacing `target_path` via a randomized exclusive sibling staging file -> `std::fs::rename`.
 #[allow(clippy::too_many_arguments)]
 pub fn write_nyx_packed(
     target_path: &Path,
@@ -211,14 +211,7 @@ pub fn write_nyx_packed(
     res.add_group(pg.finish());
     fb.add_group(res.finish());
 
-    if let Some(parent) = target_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
-    let tmp_path = staging_path_for(target_path)?;
-    fb.write(&tmp_path)?;
-    atomic_rename(&tmp_path, target_path)?;
+    write_file_builder_atomic(fb, target_path)?;
     Ok(())
 }
 
@@ -297,14 +290,7 @@ pub fn init_nyx_packed_streaming(
     res.add_group(pg.finish());
     fb.add_group(res.finish());
 
-    if let Some(parent) = target_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
-    let tmp_path = staging_path_for(target_path)?;
-    fb.write(&tmp_path)?;
-    atomic_rename(&tmp_path, target_path)?;
+    write_file_builder_atomic(fb, target_path)?;
     Ok(())
 }
 
@@ -369,7 +355,7 @@ pub fn append_solved_mode_in_place(
 }
 
 /// Writes a legacy `nyx-results` v3 file from [`NyxV3Summary`] (`Layout L1` per-solution `Deflate-3`)
-/// atomically via `<target>.tmp` -> `std::fs::rename`.
+/// atomically via a randomized exclusive sibling staging file -> `std::fs::rename`.
 pub fn write_nyx_v3(summary: &NyxV3Summary, target_path: &Path) -> Result<()> {
     let mut fb = FileBuilder::new();
     fb.set_attr("format", AttrValue::VarLenString(summary.format.clone()));
@@ -479,14 +465,7 @@ pub fn write_nyx_v3(summary: &NyxV3Summary, target_path: &Path) -> Result<()> {
     viz_grp.add_group(vphys_grp.finish());
     fb.add_group(viz_grp.finish());
 
-    if let Some(parent) = target_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
-    let tmp_path = staging_path_for(target_path)?;
-    fb.write(&tmp_path)?;
-    atomic_rename(&tmp_path, target_path)?;
+    write_file_builder_atomic(fb, target_path)?;
     Ok(())
 }
 
@@ -904,19 +883,6 @@ pub fn write_results_v4(path: &Path, record: &ResultsFileRecord, layout: FieldSt
     }
     fb.add_group(root.finish());
 
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
-    let tmp_path = staging_path_for(path)?;
-    if let Err(err) = fb.write(&tmp_path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err.into());
-    }
-    if let Err(err) = atomic_rename(&tmp_path, path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err);
-    }
+    write_file_builder_atomic(fb, path)?;
     Ok(())
 }

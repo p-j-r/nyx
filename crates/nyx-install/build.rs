@@ -6,7 +6,12 @@
 fn main() {
     #[cfg(windows)]
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
-        let _ = embed_resource::compile("assets/nyx-setup.rc", embed_resource::NONE)
-            .manifest_optional();
+        println!("cargo:rerun-if-changed=build.rs");
+        println!("cargo:rerun-if-changed=assets/nyx-setup.rc");
+        println!("cargo:rerun-if-changed=assets/nyx-setup.manifest");
+        println!("cargo:rerun-if-changed=../app/assets/nyx.ico");
+        embed_resource::compile("assets/nyx-setup.rc", embed_resource::NONE)
+            .manifest_required()
+            .expect("failed to compile and embed mandatory Windows asInvoker UAC manifest (assets/nyx-setup.rc)");
     }
 }
