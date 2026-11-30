@@ -55,6 +55,7 @@ Every source, test, example, data and doc file of the repository maps to the ADR
 | `docs/history/chip_report.md` | 22 | |
 | `docs/history/photonic_use_cases.md` | 21, 22 | |
 | `docs/SQUADDS_BENCHMARK_REPORT.md` | 102, 103, 104, 105, 106, 114, 115, 116, 117, 118, 119, 120, 121 | SQuADDS cQED statistical parity, AF-1..AF-6 ablation, and cryogenic hardware validation report |
+| `docs/OMC_BUG_FEATURE_REQUESTS.md` | 19, 20, 54, 99, 135 | Post-OMC benchmark bug-fix and feature specification (BUG-OMC-1..3, FR-OMC-1..4) covering split-wall periodic matching, cavity optical_freq_hz override, mesher3d thin acute slots, z-sweep axis, 1D band figures, Bloch path study, and tabular export |
 | `docs/history/SQUADDS_BUG_FEATURE_REQUESTS.md` | 11, 102, 103, 104, 105, 106, 114, 115, 116, 117, 118, 120, 121, 125, 126, 127 | Post-SQuADDS benchmark bug-fix and solver/meshing feature requests (FR-25..FR-33) covering Core Bugs 1-5 and Limitations L1-L4 |
 | `docs/brand/*` | 23 | |
 | `docs/ports/README.md` | 5, 7, 8 | |

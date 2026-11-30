@@ -660,7 +660,7 @@ function mountKeypad(spec){
    - Cross: 3x3 array of square Si drumheads connected by thin 100 nm bridges (5.4-6.8 GHz phononic gap, no TE photonic gap)
    - Snowflake: Hexagonal lattice of triangular Si drumheads around 6-arm snowflake cuts (7.8-10.0 GHz phononic + 185-232 THz photonic gaps)
    - W1 OMC: Linear-defect waveguide removing one snowflake row and shifting halves inward (W=200 nm), co-localising X-point light & Gamma-point sound
-   Parts: bench board, Si drumhead prisms, thin connector bridges, optical E_y intensity lobes, mechanical breathing arrows, see-through callouts. */
+   Parts: bench board, Si drumhead prisms, thin connector bridges, in-plane TE optical |E| intensity lobes, mechanical |u| breathing arrows, see-through callouts. */
 
 const OMC_BW = 118, OMC_BD = 136, OMC_BH = 3.2, OMC_SLAB_Z0 = OMC_BH + 2.5, OMC_SLAB_H = 12;
 const OMC_BENCH = boardTop(0, 0, OMC_BW, OMC_BD, OMC_BH, 6);
@@ -776,7 +776,7 @@ function buildOverlayPhysics(st, m, k){
   const zMid = OMC_SLAB_Z0 + OMC_SLAB_H * 0.55;
   const phaseT = st.t * 4.2;
   if (st.arch === 'w1'){
-    // Optical X-point E_y standing lobes along waveguide y axis
+    // Optical X-point TE |E| standing lobes along waveguide axis
     for (let i = -2; i <= 2; i++){
       const ly = cy0 + i * 16;
       const amp = Math.cos(phaseT + i * Math.PI);
@@ -907,14 +907,14 @@ ui = mountFigure({
     ];
     return [
       { label:'Optical X (O-mode)', value:'206.9 THz' },
-      { label:'Coupling |g₀|/2π', value:'222–277 kHz', small:true },
+      { label:'Coupling |g₀|/2π', value:'230–288 kHz', small:true },
     ];
   },
   readout: st => st.arch === 'cross'
-    ? 'Square cross crystal: opens a large 5.44–6.84 GHz phononic gap, but leaky slab resonances span the optical band.'
+    ? 'Square cross crystal in (x, y) slab: opens a large 5.44–6.84 GHz phononic gap, while leaky slab resonances span the optical band.'
     : st.arch === 'snowflake'
-    ? 'Hexagonal snowflake crystal: triangular drumheads + 75 nm slots open simultaneous phononic and photonic gaps.'
-    : 'W1 defect waveguide: guides X-point optical and Gamma-point breathing modes into co-localised optomechanical interaction.',
+    ? 'Hexagonal snowflake crystal in (x, y) slab: triangular drumheads + 75 nm slots open simultaneous phononic and photonic gaps.'
+    : 'W1 defect waveguide: guides X-point optical (|E|) and Gamma-point breathing (|u|) modes into co-localised interaction.',
   buttons:[
     { label:'Architecture', choices: st => ARCHS.map(([k, lbl]) => ({ label: lbl, current: st.arch === k, onClick: s => { s.arch = k; } })) },
     { label:'Excite mode', onClick: (st, u) => {
