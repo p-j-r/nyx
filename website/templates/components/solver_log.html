@@ -8,7 +8,7 @@
             data-copy-text="{% if cmd %}{{ cmd }}{% else %}{{ body | trim }}{% endif %}">Copy</button>
   </div>
   {% if cmd %}
-  <div class="solver-log-cmd">
+  <div class="solver-log-cmd" tabindex="0">
     <code>$ {{ cmd }}</code>
   </div>
   {% endif %}
