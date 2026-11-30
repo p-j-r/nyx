@@ -14,6 +14,7 @@
 //!   each on a kernel of its own
 //! * `stubs`: the `nyx` module's type stub generated from `Engine::catalog()`: the static check and the file an editor reads
 //! * `convert`: JSON to and from script values
+//! * `highlight`: semantic `.nys` syntax highlighting and inline diagnostics over `ruff_python_parser` tokens and AST
 //! * `trace`: a script function given as a formula is called once with a symbolic point and becomes formula text (N3, ADR 90); the prelude the
 //!   worker is fed, its stub, and the static guard against a branch on a value of the point
 //!
@@ -23,6 +24,7 @@
 use std::path::PathBuf;
 
 pub mod convert;
+pub mod highlight;
 pub mod host;
 pub mod kernel;
 pub mod lint;

@@ -28,6 +28,24 @@ pub fn generate_tokens_scss(repo: &Path, out_site: &Path) -> Result<usize, Strin
         roles.insert(key.replace('_', "-"), (light.to_string(), dark.to_string()));
     }
 
+    let syntax_obj = root
+        .get("syntax")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "tokens.json missing 'syntax' object".to_string())?;
+
+    let mut syntax: BTreeMap<String, (String, String)> = BTreeMap::new();
+    for (key, val) in syntax_obj {
+        let light = val
+            .get("light")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("syntax '{key}' missing 'light' hex"))?;
+        let dark = val
+            .get("dark")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("syntax '{key}' missing 'dark' hex"))?;
+        syntax.insert(key.replace('_', "-"), (light.to_string(), dark.to_string()));
+    }
+
     let dark_regions = extract_palette(&root, "regions_on_dark_canvas")?;
     let light_regions = extract_palette(&root, "regions_on_light_canvas")?;
 
@@ -41,6 +59,10 @@ pub fn generate_tokens_scss(repo: &Path, out_site: &Path) -> Result<usize, Strin
         scss.push_str(&format!("  --color-{name}: {light};\n"));
     }
     scss.push_str("  --color-brand-shadow: #531F55;\n\n");
+    for (name, (light, _)) in &syntax {
+        scss.push_str(&format!("  --syntax-{name}: {light};\n"));
+    }
+    scss.push('\n');
     for (i, hex) in light_regions.iter().enumerate() {
         scss.push_str(&format!("  --region-{i}: {hex};\n"));
     }
@@ -59,7 +81,7 @@ pub fn generate_tokens_scss(repo: &Path, out_site: &Path) -> Result<usize, Strin
 
     // Explicit dark theme
     scss.push_str("[data-theme=\"dark\"] {\n");
-    write_dark_vars(&mut scss, &roles, &dark_regions);
+    write_dark_vars(&mut scss, &roles, &syntax, &dark_regions);
     scss.push_str("}\n\n");
 
     // System dark preference fallback when no explicit light override is set
@@ -69,6 +91,9 @@ pub fn generate_tokens_scss(repo: &Path, out_site: &Path) -> Result<usize, Strin
         scss.push_str(&format!("    --color-{name}: {dark};\n"));
     }
     scss.push_str("    --color-brand-shadow: #33202F;\n");
+    for (name, (_, dark)) in &syntax {
+        scss.push_str(&format!("    --syntax-{name}: {dark};\n"));
+    }
     for (i, hex) in dark_regions.iter().enumerate() {
         scss.push_str(&format!("    --region-{i}: {hex};\n"));
     }
@@ -88,12 +113,16 @@ pub fn generate_tokens_scss(repo: &Path, out_site: &Path) -> Result<usize, Strin
 fn write_dark_vars(
     scss: &mut String,
     roles: &BTreeMap<String, (String, String)>,
+    syntax: &BTreeMap<String, (String, String)>,
     dark_regions: &[String],
 ) {
     for (name, (_, dark)) in roles {
         scss.push_str(&format!("  --color-{name}: {dark};\n"));
     }
     scss.push_str("  --color-brand-shadow: #33202F;\n");
+    for (name, (_, dark)) in syntax {
+        scss.push_str(&format!("  --syntax-{name}: {dark};\n"));
+    }
     for (i, hex) in dark_regions.iter().enumerate() {
         scss.push_str(&format!("  --region-{i}: {hex};\n"));
     }

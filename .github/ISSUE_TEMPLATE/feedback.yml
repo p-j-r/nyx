@@ -1,0 +1,67 @@
+name: Product Feedback
+description: Share a workflow pulse, usability friction point, or improvement idea across the desktop app, scripts, solvers, or website
+title: "[feedback]: "
+labels: ["feedback"]
+body:
+  - type: dropdown
+    id: mood
+    attributes:
+      label: Overall Workflow Pulse (Mood)
+      description: How did your recent session with nyx feel overall?
+      options:
+        - Smooth
+        - Small friction
+        - Confusing
+        - Slow
+        - Bug
+        - Idea
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: areas
+    attributes:
+      label: Workflow Areas
+      description: Which parts of nyx were you using?
+      options:
+        - label: Geometry
+        - label: Materials
+        - label: Meshing
+        - label: Physics & Solver
+        - label: Script editor
+        - label: Results & Plots
+        - label: Install / AI MCP
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: One-line summary or quick note
+      description: Short takeaway (or paste the formatted feedback Markdown packet from https://nyxart.org/feedback/).
+      placeholder: e.g., Waveguide mode sweep converged cleanly, or unit error diagnostic in .nys script editor was hard to spot.
+    validations:
+      required: true
+
+  - type: textarea
+    id: friction
+    attributes:
+      label: What were you trying to accomplish, and where did you hesitate, retry, or expect something different?
+      description: Describe your goal and any friction points, unexpected defaults, or missing cues.
+      placeholder: |
+        Goal:
+        - ...
+
+        Where I hesitated or expected something different:
+        - ...
+    validations:
+      required: false
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Optional Context Snapshot
+      description: Non-confidential session context (nyx version, OS/arch, active tab, solver/mesh summary) — auto-populated when opened from the desktop app via Help → Send Feedback.
+      render: text
+      placeholder: |
+        nyx v0.3.0 · OS / arch · active tab / physics · script lines
+    validations:
+      required: false

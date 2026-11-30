@@ -37,6 +37,7 @@ mod sweepui;
 mod tabs;
 mod theme;
 mod tokens;
+mod update;
 mod viewport;
 mod wfview;
 
@@ -202,6 +203,7 @@ fn main() -> eframe::Result {
             if let Some(s) = &script {
                 a.script = s.split(';').map(|c| c.trim().to_string()).filter(|c| !c.is_empty()).collect();
             }
+            a.maybe_start_auto_update_check(script.is_some());
             Ok(Box::new(a))
         }),
     );

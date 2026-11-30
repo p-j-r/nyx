@@ -117,6 +117,45 @@ pub const ROLES: [(&str, Pair); 20] = [
     ("region_grey", REGION_GREY),
 ];
 
+/// syntax: control keywords and decorators
+pub const SYNTAX_KEYWORD: Pair = pair("#820C4F", "#E288B8");
+/// syntax: `nyx` namespace, engine commands, prelude builtins, types and class definitions
+pub const SYNTAX_NYX_API: Pair = pair("#5E35B1", "#C5A3F7");
+/// syntax: function definitions, calls and Python builtins
+pub const SYNTAX_FUNCTION: Pair = pair("#1D569E", "#7CC8E8");
+/// syntax: function parameters and keyword argument names
+pub const SYNTAX_PARAMETER: Pair = pair("#8A4510", "#E8C798");
+/// syntax: attribute and field accesses
+pub const SYNTAX_PROPERTY: Pair = pair("#0E666B", "#72D0C8");
+/// syntax: `True`/`False`/`None` singletons and `ALL_CAPS` constants
+pub const SYNTAX_CONSTANT: Pair = pair("#9C254D", "#F094A8");
+/// syntax: local variables and plain identifiers
+pub const SYNTAX_VARIABLE: Pair = pair("#1D1224", "#ECE7EF");
+/// syntax: string literals and docstrings
+pub const SYNTAX_STRING: Pair = pair("#1F6B43", "#8BD5A9");
+/// syntax: numeric literals
+pub const SYNTAX_NUMBER: Pair = pair("#6B4300", "#F2B35E");
+/// syntax: operators and punctuation
+pub const SYNTAX_OPERATOR: Pair = pair("#4A3F52", "#B8B0C2");
+/// syntax: comments
+pub const SYNTAX_COMMENT: Pair = pair("#5C5062", "#9B93A8");
+
+/// Every syntax role by its name in `tokens.json`.
+#[cfg(test)]
+pub const SYNTAX_ROLES: [(&str, Pair); 11] = [
+    ("keyword", SYNTAX_KEYWORD),
+    ("nyx_api", SYNTAX_NYX_API),
+    ("function", SYNTAX_FUNCTION),
+    ("parameter", SYNTAX_PARAMETER),
+    ("property", SYNTAX_PROPERTY),
+    ("constant", SYNTAX_CONSTANT),
+    ("variable", SYNTAX_VARIABLE),
+    ("string", SYNTAX_STRING),
+    ("number", SYNTAX_NUMBER),
+    ("operator", SYNTAX_OPERATOR),
+    ("comment", SYNTAX_COMMENT),
+];
+
 /// Eight region colours for the dark canvas (the default canvas, also in a light window). Any two can touch: checked with all pairs.
 pub const REGIONS_ON_DARK_CANVAS: [Rgb; 8] =
     [hex("#2B60C2"), hex("#109EC6"), hex("#C83220"), hex("#A68729"), hex("#9D71F3"), hex("#C67294"), hex("#2A7D40"), hex("#9D399B")];
@@ -308,6 +347,26 @@ mod tests {
     }
 
     #[test]
+    fn every_syntax_token_has_aa_contrast() {
+        let mut bad = vec![];
+        for (name, p) in SYNTAX_ROLES {
+            let c_light = contrast(p.get(Mode::Light), CARD.get(Mode::Light));
+            if c_light < 4.5 {
+                bad.push(format!("Light: syntax.{name} on card is {c_light:.2}:1, needs 4.5"));
+            }
+            let c_dark_card = contrast(p.get(Mode::Dark), CARD.get(Mode::Dark));
+            if c_dark_card < 4.5 {
+                bad.push(format!("Dark: syntax.{name} on card is {c_dark_card:.2}:1, needs 4.5"));
+            }
+            let c_dark_canvas = contrast(p.get(Mode::Dark), CANVAS.get(Mode::Dark));
+            if c_dark_canvas < 4.5 {
+                bad.push(format!("Dark: syntax.{name} on canvas is {c_dark_canvas:.2}:1, needs 4.5"));
+            }
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    #[test]
     fn the_constants_equal_tokens_json() {
         let doc: serde_json::Value = serde_json::from_str(include_str!("../../../docs/ux/tokens.json")).expect("tokens.json is JSON");
         let roles = doc["roles"].as_object().expect("roles");
@@ -317,6 +376,13 @@ mod tests {
             let j = &roles[name];
             assert_eq!(j["light"].as_str().map(str::to_uppercase), Some(h(p.light)), "{name} light");
             assert_eq!(j["dark"].as_str().map(str::to_uppercase), Some(h(p.dark)), "{name} dark");
+        }
+        let syntax = doc["syntax"].as_object().expect("syntax");
+        assert_eq!(syntax.len(), SYNTAX_ROLES.len(), "a syntax role was added or removed on one side only");
+        for (name, p) in SYNTAX_ROLES {
+            let j = &syntax[name];
+            assert_eq!(j["light"].as_str().map(str::to_uppercase), Some(h(p.light)), "syntax.{name} light");
+            assert_eq!(j["dark"].as_str().map(str::to_uppercase), Some(h(p.dark)), "syntax.{name} dark");
         }
         for (key, p) in [("regions_on_dark_canvas", &REGIONS_ON_DARK_CANVAS), ("regions_on_light_canvas", &REGIONS_ON_LIGHT_CANVAS)] {
             let list: Vec<String> = doc["data"][key].as_array().expect(key).iter().map(|v| v.as_str().unwrap().to_uppercase()).collect();

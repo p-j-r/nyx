@@ -11,6 +11,7 @@
 //! * [`connect_hook`] — AI host MCP integration (`nyx-connect` install, upgrade, surgical uninstall, and JSON-RPC probe)
 //! * [`platform`] — trait-abstracted Windows, Linux, and macOS desktop/PATH/shortcut/file-association drivers plus in-memory hermetic fake backend
 //! * [`tx`] — 7-phase atomic transaction engine with append-only LIFO rollback journal
+//! * [`update`] — SHA-256 verified self-updater over pinned OS `curl` (GitHub Releases)
 //! * [`notices`] — offline `cargo metadata` SPDX collector generating `THIRD_PARTY_NOTICES.txt`
 //! * [`cli`] — hand-parsed CLI and TTY fallback shared by `nyx-setup` and `nyx-uninstall`
 //! * [`tokens`], [`gui`] — optional (`feature = "gui"`) lightweight `eframe`/`glow` wizard following ADR 88 colour tokens
@@ -25,6 +26,7 @@ pub mod process;
 pub mod report;
 pub mod safety;
 pub mod tx;
+pub mod update;
 
 #[cfg(feature = "gui")]
 pub mod tokens;
