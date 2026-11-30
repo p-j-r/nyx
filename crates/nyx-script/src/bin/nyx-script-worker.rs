@@ -205,6 +205,7 @@ mod containment {
         const F_GETFL: u32 = 3;
 
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        #[allow(dead_code)] // Only one arch variant is constructed per Linux target; both are tested.
         pub(crate) enum LinuxArch {
             X86_64,
             Aarch64,
