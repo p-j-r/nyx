@@ -109,9 +109,6 @@ try {
             Invoke-Checked "Full workspace --release test suite (includes nyx-storage gates, examples & validation)" {
                 cargo test --release --workspace
             }
-            Invoke-Checked "Differential portable-kernels (default features)" {
-                cargo test --release -p femcore --test portable_kernels
-            }
             Invoke-Checked "Differential portable-kernels (--features portable-kernels)" {
                 cargo test --release -p femcore --features portable-kernels --test portable_kernels
             }

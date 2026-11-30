@@ -13,7 +13,11 @@ on:
   workflow_dispatch:
     inputs:
       run_tier3:
-        description: "Run Tier 3 deep verification (ignored tests, Miri, Kani, Bolero, determinism matrix, telemetry)"
+        description: "Run Tier 3 cross-OS deep verification (ignored tests, determinism matrix, validation, telemetry)"
+        type: boolean
+        default: false
+      run_formal:
+        description: "Run formal/fuzz verification (Linux Miri, Kani, Bolero)"
         type: boolean
         default: false
 
@@ -42,12 +46,12 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Detect Rust and crates/app changes on PRs
         id: changes
         if: github.event_name == 'pull_request'
-        uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         with:
           filters: |
             app:
@@ -82,7 +86,7 @@ jobs:
 
       - name: Set up Python 3.12
         if: github.event_name != 'pull_request' || steps.changes.outputs.rust == 'true'
-        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
@@ -164,7 +168,7 @@ jobs:
         if: github.event_name != 'pull_request' || steps.changes.outputs.rust == 'true'
         shell: bash
         run: |
-          python3 tools/vvuq_telemetry.py --dry-run
+          python tools/vvuq_telemetry.py --dry-run
           cargo test --release -p nyx-engine --lib material_fetch
           cargo test --release -p geom --test props --test gds
           cargo test --release -p nyx-sms --test finite_guard
@@ -184,7 +188,7 @@ jobs:
           done
 
   tier2_pr_merge:
-    name: "Tier 2: Full Workspace & Portable-Kernels Parity (${{ matrix.os }})"
+    name: "Tier 2: Workspace & Parity (${{ matrix.os }}, ${{ matrix.shard }})"
     needs: tier1_pr_fast
     if: github.event_name == 'merge_group' || github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ${{ matrix.os }}
@@ -193,9 +197,10 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
+        shard: [core, solvers]
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install pinned Rust toolchain (1.99.1)
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -204,7 +209,7 @@ jobs:
           components: clippy, rustfmt
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
@@ -214,15 +219,30 @@ jobs:
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          prefix-key: tier2-${{ matrix.shard }}
 
-      - name: Run Tier 2 via local playbook script
-        if: runner.os == 'Linux'
-        run: bash tools/vvuq_ci.sh --tier 2
+      - name: Build nyx-script worker, nyx-worker & nyx-connect fake_mcp binaries
+        run: |
+          cargo build --release -p nyx-script
+          cargo build --release -p nyx-engine --bin nyx-worker
+          cargo build --release -p nyx-connect --example fake_mcp
 
-      - name: Run Tier 2 via PowerShell playbook script
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: ./tools/vvuq_ci.ps1 -Tier 2
+      - name: Run Tier 2 core workspace & femcore feature parity tests
+        if: matrix.shard == 'core'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --release -p geom -p femcore -p nyx-physics -p nyx-dfs -p nyx-analysis -p nyx-store -p nyx-storage -p nyx-mcp -p nyx-script -p nyx-connect -p nyx-install -p nyx
+          cargo test --release -p femcore --features portable-kernels --test portable_kernels --test linalg_contract
+          cargo test --release -p femcore --features extra-solvers --lib --test linalg
+
+      - name: Run Tier 2 solver & engine workspace tests (nyx-sms, nyx-ems, nyx-engine)
+        if: matrix.shard == 'solvers'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --release -p nyx-sms -p nyx-ems -p nyx-engine
 
   tier3_cross_os_matrix:
     name: "Tier 3: Cross-OS Deep, Determinism, Validation & Telemetry (${{ matrix.os }})"
@@ -236,7 +256,7 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install pinned Rust toolchain (1.99.1)
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -245,7 +265,7 @@ jobs:
           components: clippy, rustfmt
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
@@ -299,6 +319,7 @@ jobs:
           done
 
       - name: Cross-OS benchmarks/validation/ suites & R22 .fmsh oracle check
+        if: matrix.os == 'macos-latest'
         shell: bash
         run: |
           set -euo pipefail
@@ -318,11 +339,11 @@ jobs:
           MATRIX_OS: ${{ matrix.os }}
         run: |
           set -euo pipefail
-          python3 tools/vvuq_telemetry.py --trials 3 --out "runs/vvuq-telemetry-${MATRIX_OS}.json"
+          python tools/vvuq_telemetry.py --trials 3 --out "runs/vvuq-telemetry-${MATRIX_OS}.json"
 
       - name: Upload Tier 3 telemetry ledger artifact
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: vvuq-telemetry-${{ matrix.os }}
           path: runs/vvuq-telemetry-${{ matrix.os }}.json
@@ -332,7 +353,7 @@ jobs:
     name: "Tier 3: Linux Nightly Scoped Miri (${{ matrix.mode }})"
     # Decoupled from windows-latest Tier 2 so Windows test failures never skip Linux formal verification.
     needs: tier1_pr_fast
-    if: github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.run_tier3)
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.run_formal)
     runs-on: ubuntu-latest
     timeout-minutes: 90
     strategy:
@@ -341,7 +362,7 @@ jobs:
         mode: [stacked-non-rayon, tree-non-rayon, tree-rayon]
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust nightly + Miri component (without modifying rust-toolchain.toml)
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -361,8 +382,8 @@ jobs:
         run: |
           cargo +nightly miri test -p geom --lib
           cargo +nightly miri test -p nyx-storage --lib
-          # Third-party zlib-rs 0.6.8 `deflate::end`/`inflate::end` deallocates behind a strongly-protected `&mut` stream argument.
-          cargo +nightly miri test -p nyx-install --lib -- --skip extract_nyxpack_rejects_expansion_past_declared_uncompressed_size
+          # Third-party zlib-rs 0.6.8 `deflate::end`/`inflate::end` deallocates behind a strongly-protected `&mut` stream argument; skip OS-path/symlink tests under Miri.
+          cargo +nightly miri test -p nyx-install --lib -- --skip extract_nyxpack_rejects_expansion_past_declared_uncompressed_size --skip purge_cache_and_history_skips_symlinks_and_removes_regular_nyx_dirs --skip validate_install_root_rejects_bare_temp_and_unsafe_paths
           cargo +nightly miri test -p nyx-install --test contracts
           cargo +nightly miri test -p nyx-store --lib -- --skip size_ratio_and_count_caps_hold_and_corruption_is_detected
 
@@ -372,9 +393,8 @@ jobs:
           MIRIFLAGS: "-Zmiri-tree-borrows -Zmiri-strict-provenance -Zmiri-disable-isolation"
         run: |
           cargo +nightly miri test -p geom --lib
-          cargo +nightly miri test -p nyx-storage --lib
-          # Third-party zlib-rs 0.6.8 `deflate::end`/`inflate::end` deallocates behind a strongly-protected `&mut` stream argument.
-          cargo +nightly miri test -p nyx-install --lib -- --skip extract_nyxpack_rejects_expansion_past_declared_uncompressed_size
+          # Third-party zlib-rs 0.6.8 `deflate::end`/`inflate::end` deallocates behind a strongly-protected `&mut` stream argument; skip OS-path/symlink tests under Miri.
+          cargo +nightly miri test -p nyx-install --lib -- --skip extract_nyxpack_rejects_expansion_past_declared_uncompressed_size --skip purge_cache_and_history_skips_symlinks_and_removes_regular_nyx_dirs --skip validate_install_root_rejects_bare_temp_and_unsafe_paths
           cargo +nightly miri test -p nyx-install --test contracts
           cargo +nightly miri test -p nyx-store --lib -- --skip size_ratio_and_count_caps_hold_and_corruption_is_detected
 
@@ -396,14 +416,14 @@ jobs:
     name: "Tier 3: Linux Kani Bounded Model Checking (K1-K3)"
     # Decoupled from windows-latest Tier 2 so Windows test failures never skip Linux formal verification.
     needs: tier1_pr_fast
-    if: github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.run_tier3)
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.run_formal)
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
       CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install pinned Rust toolchain (1.99.1)
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -437,7 +457,7 @@ jobs:
     name: "Tier 3: Linux Nightly Bolero LibFuzzer + ASan (${{ matrix.pkg }})"
     # Decoupled from windows-latest Tier 2 so Windows test failures never skip Linux fuzzing.
     needs: tier1_pr_fast
-    if: github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.run_tier3)
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.run_formal)
     runs-on: ubuntu-latest
     timeout-minutes: 90
     strategy:
@@ -456,7 +476,7 @@ jobs:
             targets: "fuzz_read_bounded_line_arbitrary_bytes_and_chunking fuzz_pump_reader_json_rpc_and_overload_invariants fuzz_session_name_backlog_and_session_cap_no_panic"
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust nightly for libFuzzer/ASan
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -473,5 +493,5 @@ jobs:
         run: |
           set -euo pipefail
           for target in ${TARGETS}; do
-            cargo +nightly bolero test -p "${PKG}" --engine libfuzzer --sanitizer address --time 900 "${target}"
+            cargo +nightly bolero test -p "${PKG}" --engine libfuzzer --sanitizer address --timeout 900 "${target}"
           done

@@ -1950,7 +1950,7 @@ mod tests {
             "started_ms": now_ms(),
         });
         write_atomic(&lock, expired_legacy.to_string().as_bytes(), q.file_mode()).unwrap();
-        set_past_mtime(&lock, LEASE_DEAD + Duration::from_secs(5));
+        set_past_mtime(&lock, lease_dead() + Duration::from_secs(5));
         assert!(
             !q.runner_alive(),
             "expired version==0 lease must not assume local liveness even when pid matches current process"
@@ -1995,10 +1995,10 @@ mod tests {
         );
 
         // At 35s old: past 30s remote TTL -> DEAD even though pid is current process's alive PID!
-        set_past_mtime(&lock, REMOTE_LEASE_DEAD + Duration::from_secs(5));
+        set_past_mtime(&lock, remote_lease_dead() + Duration::from_secs(5));
         assert!(!q.runner_alive(), "remote lease past 30s must be stale regardless of local pid");
         assert!(
-            probe_mds_stale(&q.root, &lock, "remote-tok-1", 7, REMOTE_LEASE_DEAD).unwrap(),
+            probe_mds_stale(&q.root, &lock, "remote-tok-1", 7, remote_lease_dead()).unwrap(),
             "MDS probe must confirm staleness when seq matches"
         );
         // No leftover .lock-probe files
@@ -2034,7 +2034,7 @@ mod tests {
             seq: 3,
         };
         write_atomic(&lock, &serde_json::to_vec(&victim).unwrap(), q.file_mode()).unwrap();
-        set_past_mtime(&lock, Duration::from_secs(40));
+        set_past_mtime(&lock, remote_lease_dead() + Duration::from_secs(10));
 
         // 1) Active .reclaim.<victim_token> (< 30s) blocks competing reclaimer
         let reclaim_path = q.root.join(reclaim_lock_filename(&victim.token));
