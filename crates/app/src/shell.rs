@@ -54,6 +54,8 @@ pub enum Sheet {
     Open,
     /// the version, the licences of the fonts and the tagline
     About,
+    /// opt-in two-tier feedback collector
+    Feedback,
 }
 
 pub struct OpenWf {
@@ -700,6 +702,7 @@ impl App {
         self.project_path = None;
         self.rebuild_mesh();
         self.tab = crate::state::Tab::Geometry;
+        self.last_signal_tab = self.tab;
     }
 
     /// Stores the live project in its workflow when it changed (called about once a second, and before anything that replaces it).
@@ -903,7 +906,13 @@ impl App {
 
     pub fn show_workflow(&mut self, id: &str) {
         self.flush();
+        if self.shell.page != Page::Workflow(id.to_string()) {
+            self.session_signals.record_tab_switch();
+        }
         self.shell.page = Page::Workflow(id.to_string());
+        if let Some(w) = self.shell.open.get(id) {
+            self.last_signal_tab = w.tab;
+        }
         self.sync_nys_on_page_change(Some(id));
         let eid = self.shell.open.get(id).map(|w| w.exp.clone()).unwrap_or_default();
         if self.shell.loaded.as_ref() != Some(&(id.to_string(), eid.clone())) {
@@ -1049,7 +1058,9 @@ impl App {
                 let cur_tab = self.tab;
                 self.adopt_project();
                 self.tab = cur_tab;
+                self.last_signal_tab = cur_tab;
                 self.rules_dirty = true;
+                self.session_signals.record_undo();
                 self.shell.undo_toast = Some(("Undid last edit".into(), Instant::now()));
                 self.status = "Undid last edit.".into();
             }
@@ -1821,6 +1832,9 @@ impl App {
                 Page::Workflow(id) => self.show_workflow(&id),
                 p => {
                     self.flush();
+                    if self.shell.page != p {
+                        self.session_signals.record_tab_switch();
+                    }
                     self.shell.page = p;
                     self.sync_nys_on_page_change(None);
                 }
@@ -1857,8 +1871,17 @@ impl App {
             let gap = ui.spacing().item_spacing.x;
             let font_btn = egui::TextStyle::Button.resolve(ui.style());
             let settings_w = ui.painter().layout_no_wrap("Settings".into(), font_btn.clone(), theme::text(&ctx)).size().x + 28.0;
+            let feedback_w = ui.painter().layout_no_wrap("Feedback".into(), font_btn.clone(), theme::text(&ctx)).size().x + 24.0;
+            let update_pill = self.updater.visible_pill().cloned();
+            let update_reserve = if let Some(rel) = &update_pill {
+                let lbl = format!("v{} available", rel.version);
+                let pw = ui.painter().layout_no_wrap(lbl, font_btn.clone(), theme::accent(&ctx)).size().x + 24.0;
+                pw + 26.0 + gap
+            } else {
+                0.0
+            };
             let avail_after_dash = ui.available_width();
-            let search_full = avail_after_dash >= 620.0;
+            let search_full = avail_after_dash >= 720.0;
             let search_w = if search_full { 250.0 } else { 150.0 };
             let search_label = if search_full { "Search or run anything        Ctrl K" } else { "Search  Ctrl K" };
             let busy_reserve = if busy_w > 0.0 { busy_w + gap } else { 0.0 };
@@ -1866,7 +1889,7 @@ impl App {
             let active = ids.iter().position(|i| self.shell.page == Page::Workflow(i.clone()));
             let max_menu_label = if ids.is_empty() { "▾".to_string() } else { format!("+{} ▾", ids.len()) };
             let menu_reserve = ui.painter().layout_no_wrap(max_menu_label, font_btn, theme::text(&ctx)).size().x + 24.0;
-            let controls_reserve = 34.0 + gap + menu_reserve + gap + busy_reserve + search_w + gap + settings_w + 16.0;
+            let controls_reserve = 34.0 + gap + menu_reserve + gap + busy_reserve + update_reserve + search_w + gap + feedback_w + gap + settings_w + 16.0;
             let max_tabs_w = (avail_after_dash - controls_reserve).max(0.0);
             // the workflow tabs that fit (ADR 124): the titles shorten before a tab is dropped, and a tab that does not fit whole is not drawn (the ▾ menu lists them all);
             // nothing scrolls, so no tab is ever half out of view
@@ -1995,6 +2018,9 @@ impl App {
             }).response.on_hover_text(if from > 0 || to < ids.len() { format!("All open tabs ({} of {} are shown)", to - from, ids.len()) } else { "All open tabs".to_string() });
             if go_dash {
                 self.flush();
+                if self.shell.page != Page::Dashboard {
+                    self.session_signals.record_tab_switch();
+                }
                 self.shell.page = Page::Dashboard;
                 self.sync_nys_on_page_change(None);
                 self.refresh_entries();
@@ -2016,9 +2042,54 @@ impl App {
                         let prev = self.shell.page.clone();
                         self.shell.prev_page = Some(prev.clone());
                         ctx.data_mut(|d| d.insert_temp(egui::Id::unique("nyx_last_non_settings_page"), prev));
+                        self.session_signals.record_tab_switch();
                     }
                     self.shell.page = Page::Settings;
                     self.sync_nys_on_page_change(None);
+                }
+                if ui
+                    .add(egui::Button::new(RichText::new("Feedback").color(theme::muted(&ctx))).min_size(Vec2::new(0.0, 32.0)))
+                    .on_hover_text("Send quick pulse or detailed feedback (nothing is sent automatically)")
+                    .clicked()
+                {
+                    self.user_feedback.status_msg = None;
+                    self.shell.sheet = Sheet::Feedback;
+                }
+                if let Some(rel) = update_pill {
+                    let dismiss = ui
+                        .add(
+                            egui::Button::new(RichText::new("×").color(theme::muted(&ctx)))
+                                .frame(false)
+                                .min_size(Vec2::new(20.0, 28.0)),
+                        )
+                        .on_hover_text("Dismiss update notice for this session");
+                    if dismiss.clicked() {
+                        self.updater.dismissed = true;
+                    }
+                    let pill = ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(format!("v{} available", rel.version))
+                                    .color(theme::accent(&ctx))
+                                    .size(12.5),
+                            )
+                            .fill(theme::tint(&ctx))
+                            .stroke(egui::Stroke::new(1.0, theme::accent(&ctx)))
+                            .corner_radius(egui::CornerRadius::same(12))
+                            .min_size(Vec2::new(0.0, 28.0)),
+                        )
+                        .on_hover_text("Open Settings to install update or view release notes");
+                    if pill.clicked() {
+                        self.flush();
+                        if self.shell.page != Page::Settings {
+                            let prev = self.shell.page.clone();
+                            self.shell.prev_page = Some(prev.clone());
+                            ctx.data_mut(|d| d.insert_temp(egui::Id::unique("nyx_last_non_settings_page"), prev));
+                            self.session_signals.record_tab_switch();
+                        }
+                        self.shell.page = Page::Settings;
+                        self.sync_nys_on_page_change(None);
+                    }
                 }
                 let search = ui.add(egui::Button::new(RichText::new(search_label).color(theme::muted(&ctx))).min_size(Vec2::new(search_w, 32.0)));
                 if search.clicked() {

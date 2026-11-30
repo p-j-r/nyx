@@ -131,6 +131,8 @@ pub struct App {
     /// the File > New dialog while it is open
     pub new_dialog: Option<NewDialog>,
     pub nys: crate::sheets::ScriptSheet,
+    /// cached engine command names for live `.nys` syntax highlighting
+    pub nys_commands: Arc<std::collections::HashSet<String>>,
     pub script: VecDeque<String>,
     pub settle: u32,
     /// a script with `wait off` carries on while a job runs (to shoot a running job and the queue); by default it waits for the job
@@ -170,6 +172,14 @@ pub struct App {
     pub ctx: egui::Context,
     /// the problem and the size of the edits in the Geometry tab, and what a trial mesh said (`feedback.rs`)
     pub feedback: crate::feedback::Feedback,
+    /// quiet, opt-out update checker against GitHub Releases (`update.rs`)
+    pub updater: crate::update::UpdateChecker,
+    /// in-RAM anonymous session friction counters (never written to disk or sent automatically)
+    pub session_signals: crate::feedback::SessionSignals,
+    /// state of the two-tier opt-in Feedback modal (`feedback.rs`)
+    pub user_feedback: crate::feedback::FeedbackForm,
+    /// last observed inspector tab so user-initiated tab switches can be counted cleanly
+    pub(crate) last_signal_tab: Tab,
     /// work that follows a solve, one piece per frame (`shell::Deferred`)
     pub deferred: VecDeque<crate::shell::Deferred>,
     /// form state of the Materials tab's on-demand download / import panel
@@ -206,8 +216,10 @@ impl App {
         crate::theme::apply(&ctx);
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let (tx, rx) = channel();
+        let engine = Engine::new();
+        let nys_commands = Arc::new(nyx_script::highlight::command_names(&engine));
         let mut app = App {
-            engine: Engine::new(),
+            engine,
             doc: Doc::default(),
             tab: Tab::Geometry,
             vp: Viewport::default(),
@@ -235,6 +247,10 @@ impl App {
             geom_edit: FeatureList::new(2),
             mesh_edit: MeshSettings::default(),
             feedback: Default::default(),
+            updater: Default::default(),
+            session_signals: Default::default(),
+            user_feedback: Default::default(),
+            last_signal_tab: Tab::Geometry,
             deferred: VecDeque::new(),
             geom_ui: Default::default(),
             rule_errors: HashMap::new(),
@@ -245,6 +261,7 @@ impl App {
             bottom_open: true,
             new_dialog: None,
             nys: Default::default(),
+            nys_commands,
             script: VecDeque::new(),
             settle: 6,
             script_free: false,
@@ -294,6 +311,22 @@ impl App {
         app
     }
 
+    /// Starts the quiet once-daily background update check unless disabled by settings, mode, or env.
+    pub fn maybe_start_auto_update_check(&mut self, headless_or_script: bool) {
+        let s = self.shell.settings();
+        self.updater.start_auto_check(
+            s.check_updates,
+            s.last_update_check_secs,
+            headless_or_script,
+            self.ctx.clone(),
+        );
+    }
+
+    /// Triggers an explicit user-requested update check against GitHub Releases.
+    pub fn check_for_updates_now(&mut self) {
+        self.updater.start_check(self.ctx.clone());
+    }
+
     // ------------------------------------------------------------- the engine
 
     /// Runs an engine command and reports its error in the status bar. `None` after an error.
@@ -335,11 +368,13 @@ impl App {
         // project); each command checks its own argument again when it runs
         if self.geom_edit != self.engine.project().geometry {
             if let Err(e) = self.geom_edit.validate() {
+                self.session_signals.record_validation_error();
                 self.set_error(format!("geometry: {e}"));
                 return false;
             }
         }
         if self.mesh_edit != self.engine.project().mesh && !(self.mesh_edit.h > 0.0 && self.mesh_edit.h.is_finite()) {
+            self.session_signals.record_validation_error();
             self.set_error("mesh: the element size must be a positive finite number");
             return false;
         }
@@ -403,6 +438,7 @@ impl App {
     /// Cancels a job that waits in the queue (it never runs).
     pub fn cancel_waiting(&mut self, id: u64) {
         if self.engine.jobs().cancel(id) {
+            self.session_signals.record_cancel();
             self.waiting.retain(|w| w.id != id);
             self.status = "A queued job was cancelled before it started".into();
         }
@@ -617,8 +653,13 @@ impl App {
     }
 
     pub fn cancel_job(&mut self) {
-        if let Some((id, _, true)) = &self.job {
-            self.engine.jobs().cancel(*id);
+        if let Some((id, p, true)) = &self.job {
+            let was_cancelled = p.is_cancelled();
+            let id = *id;
+            self.engine.jobs().cancel(id);
+            if !was_cancelled {
+                self.session_signals.record_cancel();
+            }
             self.status = "Cancel requested: the job stops at its next check (a factorisation in progress has to finish first)".into();
         }
     }
@@ -643,6 +684,7 @@ impl App {
         if !self.push_edits() {
             let msg = self.error.clone().unwrap_or_else(|| "Invalid geometry or mesh settings".into());
             self.doc.set_mesh_error(msg);
+            self.session_signals.record_mesh_error();
             self.results.clear();
             self.current = None;
             self.show_results = false;
@@ -653,6 +695,7 @@ impl App {
             Err(e) => {
                 let msg = format!("Geometry: {e}");
                 self.doc.set_mesh_error(msg.clone());
+                self.session_signals.record_mesh_error();
                 self.results.clear();
                 self.current = None;
                 self.show_results = false;
@@ -732,6 +775,7 @@ impl App {
         }
         self.sync_rules();
         if let Some(((i, e), _)) = self.rule_errors.iter().map(|(k, v)| ((*k, v.clone()), ())).min_by_key(|((k, _), _)| *k) {
+            self.session_signals.record_validation_error();
             self.set_error(format!("Condition {}: {e}", i + 1));
             return;
         }
@@ -739,6 +783,7 @@ impl App {
             return;
         }
         let Some(active) = self.active() else {
+            self.session_signals.record_validation_error();
             self.set_error("The project has no physics: add one in the Physics tab.");
             return;
         };
@@ -750,13 +795,22 @@ impl App {
                 let label = format!("Solving {}", self.physics_name(&active));
                 self.started(id, JobKind::Solve, label, true);
             }
-            Err(e) => self.set_error(e.to_string()),
+            Err(e) => {
+                self.session_signals.record_solve_error();
+                self.set_error(e.to_string());
+            }
         }
     }
 
     pub(crate) fn poll(&mut self) {
         self.poll_sweep();
         self.poll_material_fetch();
+        if let Some(checked_at) = self.updater.poll() {
+            if let Some(ws) = &mut self.shell.ws {
+                ws.settings.last_update_check_secs = Some(checked_at);
+                let _ = ws.save_settings();
+            }
+        }
         while let Ok((generation, msg)) = self.rx.try_recv() {
             match msg {
                 Msg::NysDone(res) => self.take_nys_done(res),
@@ -844,6 +898,7 @@ impl App {
                 (Some(JobKind::Mesh), Err(e)) => {
                     let msg = format!("Geometry: {e}");
                     self.doc.set_mesh_error(msg.clone());
+                    self.session_signals.record_mesh_error();
                     self.results.clear();
                     self.current = None;
                     self.show_results = false;
@@ -884,6 +939,7 @@ impl App {
                     self.status = format!("Solve cancelled after {took:.1} s; the previous results are unchanged");
                 }
                 (Some(JobKind::Solve), Err(e)) => {
+                    self.session_signals.record_solve_error();
                     self.record_end(nyx_engine::facade::store::runs::RunStatus::Failed, Some(e.to_string()), &job_log);
                     self.set_error(e.to_string())
                 }
@@ -960,6 +1016,7 @@ impl App {
         let name = self.current.map(|i| self.results[i].name.clone()).unwrap_or_default();
         self.status = format!("{name}: solved in {last_secs:.2} s");
         self.tab = Tab::Results;
+        self.last_signal_tab = Tab::Results;
     }
 
     /// Starts the work that was asked for while a job was running, once nothing is running.
@@ -991,6 +1048,7 @@ impl App {
                 w.sub = crate::shell::Sub::Main;
             }
             self.tab = Tab::Results;
+            self.last_signal_tab = Tab::Results;
         }
     }
 
@@ -1008,6 +1066,7 @@ impl App {
     /// report a selector that selects nothing), and reads the names of the regions.
     pub fn sync_rules(&mut self) {
         self.rules_dirty = false;
+        let prev_err_count = self.rule_errors.len();
         self.rule_errors.clear();
         self.bc_labels.clear();
         let Some(model) = self.doc.model.clone() else { return };
@@ -1025,6 +1084,9 @@ impl App {
                     self.rule_errors.insert(i, e.to_string());
                 }
             }
+        }
+        if self.rule_errors.len() > prev_err_count {
+            self.session_signals.record_validation_error();
         }
     }
 
@@ -1245,6 +1307,7 @@ impl App {
                 self.nys.error_lines = crate::sheets::parse_error_lines(&self.nys.check_msg, &self.nys.output);
             }
             Err(e) => {
+                self.session_signals.record_script_check_error();
                 self.nys.check_msg = Some(Err(e));
                 self.nys.error_lines = crate::sheets::parse_error_lines(&self.nys.check_msg, &self.nys.output);
             }
@@ -1328,6 +1391,7 @@ impl App {
         self.nys.running = false;
         match res {
             Err(e) => {
+                self.session_signals.record_script_run_error();
                 self.nys.output = Some(Err(e.clone()));
                 self.nys.error_lines = crate::sheets::parse_error_lines(&self.nys.check_msg, &self.nys.output);
                 self.set_error(e);
@@ -1501,6 +1565,16 @@ impl App {
                 ui.label("F5 computes the active physics.");
                 ui.label("Pick boundaries on the mesh: Physics tab > a condition > 'Pick on mesh'.");
                 ui.label("The numerics are Rust (femcore); no Python is needed.");
+                ui.separator();
+                if ui.button("Send feedback...").clicked() {
+                    ui.close();
+                    self.user_feedback.status_msg = None;
+                    self.shell.sheet = crate::shell::Sheet::Feedback;
+                }
+                if ui.button("About nyx...").clicked() {
+                    ui.close();
+                    self.shell.sheet = crate::shell::Sheet::About;
+                }
             });
         });
     }
@@ -2242,10 +2316,22 @@ impl App {
         if self.shell.active() {
             egui::Panel::top("shell_menubar").show(ui, |ui| self.bar_ui(ui));
             crate::spans::span("shell_ui", || self.shell_ui(ui));
-            self.frame_csv(t_ui.elapsed().as_secs_f64() * 1e3, f64::NAN);
+            let cur_tab = match &self.shell.page {
+                crate::shell::Page::Workflow(id) => self.shell.open.get(id).map(|w| w.tab).unwrap_or(self.tab),
+                _ => self.last_signal_tab,
+            };
+            if cur_tab != self.last_signal_tab {
+                self.last_signal_tab = cur_tab;
+                self.session_signals.record_tab_switch();
+            }
+            let ui_ms = t_ui.elapsed().as_secs_f64() * 1e3;
+            if ui_ms > 33.0 {
+                self.session_signals.record_slow_frame();
+            }
+            self.frame_csv(ui_ms, f64::NAN);
             return;
         }
-        if self.nys.open || self.shell.sheet == crate::shell::Sheet::Open {
+        if self.nys.open || self.shell.sheet != crate::shell::Sheet::None {
             self.sheets_ui(ui.ctx());
         }
         if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::N)) {
@@ -2271,11 +2357,19 @@ impl App {
         self.new_dialog_ui(ui.ctx());
         let t_vp = Instant::now();
         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| self.viewport_ui(ui));
+        if self.tab != self.last_signal_tab {
+            self.last_signal_tab = self.tab;
+            self.session_signals.record_tab_switch();
+        }
+        let ui_ms = t_ui.elapsed().as_secs_f64() * 1e3;
+        if ui_ms > 33.0 {
+            self.session_signals.record_slow_frame();
+        }
         if std::env::var_os("NYX_FRAME_LOG").is_some() {
             // diagnostics: time (s, wrapping every 1000) of the frame, our own layout and drawing code, whole viewport, state
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64() % 1000.0).unwrap_or(0.0);
-            eprintln!("FRAME t={now:.3} ui_ms={:.2} viewport_ms={:.2} busy={} show_results={}", t_ui.elapsed().as_secs_f64() * 1e3, t_vp.elapsed().as_secs_f64() * 1e3, self.busy.is_some(), self.show_results);
-            self.frame_csv(t_ui.elapsed().as_secs_f64() * 1e3, t_vp.elapsed().as_secs_f64() * 1e3);
+            eprintln!("FRAME t={now:.3} ui_ms={ui_ms:.2} viewport_ms={:.2} busy={} show_results={}", t_vp.elapsed().as_secs_f64() * 1e3, self.busy.is_some(), self.show_results);
+            self.frame_csv(ui_ms, t_vp.elapsed().as_secs_f64() * 1e3);
         }
     }
 }

@@ -91,30 +91,53 @@ pub fn danger(ctx: &egui::Context) -> Color32 {
 
 /// Syntax highlighting: Python / `.nys` keywords (`def`, `for`, `if`, `import`, ...).
 pub fn syntax_keyword(ctx: &egui::Context) -> Color32 {
-    role(ctx, tokens::ACCENT)
+    role(ctx, tokens::SYNTAX_KEYWORD)
 }
 
 /// Syntax highlighting: string literals.
 pub fn syntax_string(ctx: &egui::Context) -> Color32 {
-    role(ctx, tokens::SUCCESS)
+    role(ctx, tokens::SYNTAX_STRING)
 }
 
 /// Syntax highlighting: `# ...` comments.
 pub fn syntax_comment(ctx: &egui::Context) -> Color32 {
-    role(ctx, tokens::MUTED)
+    role(ctx, tokens::SYNTAX_COMMENT)
 }
 
 /// Syntax highlighting: numeric literals.
 pub fn syntax_number(ctx: &egui::Context) -> Color32 {
-    role(ctx, tokens::ACTIVITY_TEXT)
+    role(ctx, tokens::SYNTAX_NUMBER)
 }
 
 /// Syntax highlighting: function and `nyx.*` method calls.
 pub fn syntax_call(ctx: &egui::Context) -> Color32 {
-    match mode(ctx) {
-        Mode::Light => rgb(tokens::regions(Mode::Dark)[0]),
-        Mode::Dark => rgb(tokens::regions(Mode::Light)[0]),
-    }
+    role(ctx, tokens::SYNTAX_FUNCTION)
+}
+
+/// Full semantic `TextFormat` for a `.nys` token class from `nyx_script::highlight`.
+pub fn syntax_format(ctx: &egui::Context, class: nyx_script::highlight::TokenClass, font: FontId) -> egui::TextFormat {
+    use nyx_script::highlight::TokenClass as T;
+    let (color, italics, underline) = match class {
+        T::Keyword | T::Decorator => (syntax_keyword(ctx), false, Stroke::NONE),
+        T::Singleton | T::Constant => (role(ctx, tokens::SYNTAX_CONSTANT), false, Stroke::NONE),
+        T::NyxNamespace | T::NyxCommand | T::NyxBuiltin | T::ClassDef => (role(ctx, tokens::SYNTAX_NYX_API), false, Stroke::NONE),
+        T::BuiltinType => (role(ctx, tokens::SYNTAX_NYX_API), true, Stroke::NONE),
+        T::FunctionDef | T::FunctionCall | T::BuiltinFunction => (syntax_call(ctx), false, Stroke::NONE),
+        T::Parameter => (role(ctx, tokens::SYNTAX_PARAMETER), false, Stroke::NONE),
+        T::KeywordArg => (role(ctx, tokens::SYNTAX_PARAMETER), true, Stroke::NONE),
+        T::Property => (role(ctx, tokens::SYNTAX_PROPERTY), false, Stroke::NONE),
+        T::Variable => (role(ctx, tokens::SYNTAX_VARIABLE), false, Stroke::NONE),
+        T::String => (syntax_string(ctx), false, Stroke::NONE),
+        T::Docstring => (syntax_string(ctx), true, Stroke::NONE),
+        T::Number => (syntax_number(ctx), false, Stroke::NONE),
+        T::Operator | T::Punctuation => (role(ctx, tokens::SYNTAX_OPERATOR), false, Stroke::NONE),
+        T::Comment => (syntax_comment(ctx), true, Stroke::NONE),
+        T::Error => {
+            let err = danger(ctx);
+            (err, false, Stroke::new(1.0, err))
+        }
+    };
+    egui::TextFormat { font_id: font, color, italics, underline, ..Default::default() }
 }
 
 /// Syntax highlighting: subtle background highlight for lines with static-check or runtime errors.
@@ -505,6 +528,38 @@ mod tests {
             assert_ne!(st, cl);
             assert_ne!(nm, cm);
             assert!(err.a() > 0 && err.a() < 255);
+        }
+    }
+
+    #[test]
+    fn syntax_format_covers_all_token_classes_in_both_modes() {
+        use nyx_script::highlight::TokenClass as T;
+        let all = [
+            T::Keyword, T::Singleton, T::NyxNamespace, T::NyxCommand, T::NyxBuiltin,
+            T::BuiltinFunction, T::BuiltinType, T::FunctionDef, T::FunctionCall, T::ClassDef,
+            T::Decorator, T::Parameter, T::KeywordArg, T::Property, T::Constant,
+            T::Variable, T::String, T::Docstring, T::Number, T::Operator,
+            T::Punctuation, T::Comment, T::Error,
+        ];
+        let ctx = egui::Context::default();
+        let font = FontId::monospace(13.0);
+        apply_mode(&ctx, false);
+        let light: Vec<_> = all.iter().map(|&c| syntax_format(&ctx, c, font.clone())).collect();
+        apply_mode(&ctx, true);
+        let dark: Vec<_> = all.iter().map(|&c| syntax_format(&ctx, c, font.clone())).collect();
+        for (i, &cls) in all.iter().enumerate() {
+            assert_ne!(light[i].color, dark[i].color, "{cls:?} should differ between light and dark");
+            let want_italic = matches!(cls, T::Comment | T::Docstring | T::KeywordArg | T::BuiltinType);
+            assert_eq!(light[i].italics, want_italic, "{cls:?} light italics");
+            assert_eq!(dark[i].italics, want_italic, "{cls:?} dark italics");
+            if cls == T::Error {
+                assert_ne!(light[i].underline, Stroke::NONE);
+                assert_ne!(dark[i].underline, Stroke::NONE);
+                assert_eq!(dark[i].color, danger(&ctx));
+            } else {
+                assert_eq!(light[i].underline, Stroke::NONE);
+                assert_eq!(dark[i].underline, Stroke::NONE);
+            }
         }
     }
 }

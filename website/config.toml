@@ -20,7 +20,7 @@ include_description = true
 include_content = true
 
 [extra]
-version = "v0.2.0"
+version = "v0.3.0"
 repo_url = "https://github.com/p-j-r/nyx"
 licence = "AGPL-3.0-only OR LicenseRef-nyx-Commercial"
 catalog_hash = "b3:f4c059caae7ee3100bbf472db2c560bd"
@@ -28,6 +28,10 @@ command_count = 118
 material_count = 42
 crate_count = 15
 rust_version = "1.99.1"
+# Optional Yakforms / Framaforms URL for the `/feedback/` page (see `docs/FEEDBACK_FORM.md`).
+# Paste your published Yakforms URL (e.g. "https://yakforms.org/form/nyx-feedback") to enable
+# the "Copy feedback & open Yakforms" CTA and lazy-loaded iframe embed on `/feedback/`.
+feedback_form_url = ""
 
 nav = [
   { name = "Overview", url = "/" },
@@ -37,4 +41,5 @@ nav = [
   { name = "Engineering Notes", url = "/notes/" },
   { name = "API", url = "/api/" },
   { name = "Install", url = "/install/" },
+  { name = "Feedback", url = "/feedback/" },
 ]

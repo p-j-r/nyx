@@ -18,6 +18,10 @@ fn default_scale_mode() -> String {
     "auto".into()
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -59,6 +63,12 @@ pub struct Settings {
     /// remembered width of the right-hand inspector pane, when resized by the user
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inspector_width: Option<f32>,
+    /// check GitHub Releases once daily for a newer nyx version
+    #[serde(default = "default_true")]
+    pub check_updates: bool,
+    /// unix timestamp (seconds) of the last completed update check
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_update_check_secs: Option<u64>,
 }
 
 impl Default for Settings {
@@ -85,6 +95,8 @@ impl Default for Settings {
             zoom: 1.0,
             scale_mode: default_scale_mode(),
             inspector_width: None,
+            check_updates: true,
+            last_update_check_secs: None,
         }
     }
 }
@@ -268,15 +280,19 @@ mod tests {
         ws.settings.scale_mode = "150%".into();
         ws.settings.open_tabs = vec![a.wf.id.clone()];
         ws.settings.inspector_width = Some(340.0);
+        ws.settings.check_updates = false;
+        ws.settings.last_update_check_secs = Some(1_760_000_000);
         ws.save_settings().unwrap();
         assert_eq!(Workspace::open(&root).unwrap().settings, ws.settings);
-        // an older workspace.json without scale_mode or inspector_width still loads with defaults
+        // an older workspace.json without scale_mode, inspector_width or update fields still loads with defaults
         let legacy = serde_json::json!({ "zoom": 1.25, "theme": "dark" });
         std::fs::write(root.join("workspace.json"), legacy.to_string()).unwrap();
         let reopened = Workspace::open(&root).unwrap();
         assert_eq!(reopened.settings.zoom, 1.25);
         assert_eq!(reopened.settings.scale_mode, "auto");
         assert_eq!(reopened.settings.inspector_width, None);
+        assert!(reopened.settings.check_updates);
+        assert_eq!(reopened.settings.last_update_check_secs, None);
         assert_eq!(reopened.settings.theme, "dark");
         std::fs::write(root.join("workspace.json"), "{ broken").unwrap();
         assert_eq!(Workspace::open(&root).unwrap().settings, Settings::default(), "a damaged settings file does not stop nyx");

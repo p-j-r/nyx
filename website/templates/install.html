@@ -20,11 +20,11 @@
     <div class="section-head">
       <div>
         <div class="kicker"><span class="kicker-rule" aria-hidden="true"></span><span>01 · PREBUILT INSTALLERS &amp; ARCHIVES</span></div>
-        <h2 id="prebuilt-installers-heading">Download Prebuilt Release ({{ config.extra.version | default(value="v0.2.0") }})</h2>
+        <h2 id="prebuilt-installers-heading">Download Prebuilt Release ({{ config.extra.version | default(value="v0.3.0") }})</h2>
       </div>
       <div style="display: flex; flex-wrap: wrap; gap: 0.5rem;">
-        <a class="btn" data-release-page href="{{ config.extra.repo_url | default(value='https://github.com/p-j-r/nyx') }}/releases" rel="noopener">All Releases (<span data-release-tag>{{ config.extra.version | default(value="v0.2.0") }}</span>) →</a>
-        <a class="btn" data-release-asset="SHA256SUMS.txt" href="https://github.com/p-j-r/nyx/releases/download/v0.2.0/SHA256SUMS.txt" rel="noopener">SHA256SUMS.txt</a>
+        <a class="btn" data-release-page href="{{ config.extra.repo_url | default(value='https://github.com/p-j-r/nyx') }}/releases" rel="noopener">All Releases (<span data-release-tag>{{ config.extra.version | default(value="v0.3.0") }}</span>) →</a>
+        <a class="btn" data-release-asset="SHA256SUMS.txt" href="https://github.com/p-j-r/nyx/releases/download/v0.3.0/SHA256SUMS.txt" rel="noopener">SHA256SUMS.txt</a>
       </div>
     </div>
 
@@ -58,27 +58,27 @@
         <div style="display: flex; flex-wrap: wrap; gap: 0.65rem; margin-bottom: 1rem;">
           <a class="btn btn-primary"
              data-release-asset="nyx-setup-.*-x86_64-pc-windows-msvc\.exe$"
-             href="https://github.com/p-j-r/nyx/releases/download/v0.2.0/nyx-setup-0.2.0-x86_64-pc-windows-msvc.exe"
+             href="https://github.com/p-j-r/nyx/releases/download/v0.3.0/nyx-setup-0.3.0-x86_64-pc-windows-msvc.exe"
              rel="noopener">↓ Download Installer GUI (.exe · <span data-asset-size>92.7 MB</span>)</a>
           <a class="btn"
              data-release-asset="nyx-.*-x86_64-pc-windows-msvc\.zip$"
-             href="https://github.com/p-j-r/nyx/releases/download/v0.2.0/nyx-0.2.0-x86_64-pc-windows-msvc.zip"
+             href="https://github.com/p-j-r/nyx/releases/download/v0.3.0/nyx-0.3.0-x86_64-pc-windows-msvc.zip"
              rel="noopener">↓ Portable Archive (.zip · <span data-asset-size>85.1 MB</span>)</a>
         </div>
         <p><strong>If Windows SmartScreen blocks the installer GUI:</strong></p>
         <ol style="margin-top: 0.25rem; margin-bottom: 0.9rem; padding-left: 1.35rem;">
-          <li>Double-click <code>nyx-setup-0.2.0-x86_64-pc-windows-msvc.exe</code>.</li>
+          <li>Double-click <code>nyx-setup-0.3.0-x86_64-pc-windows-msvc.exe</code>.</li>
           <li>On the <strong>"Windows protected your PC"</strong> dialog, click <strong>More info</strong>.</li>
           <li>Click <strong>Run anyway</strong> to launch the installer GUI.</li>
-          <li><em>(Optional)</em> Verify GitHub build provenance first in PowerShell: <code>gh attestation verify nyx-setup-0.2.0-x86_64-pc-windows-msvc.exe --repo p-j-r/nyx</code> (or check <code>Get-FileHash</code> against <code>SHA256SUMS.txt</code>).</li>
+          <li><em>(Optional)</em> Verify GitHub build provenance first in PowerShell: <code>gh attestation verify nyx-setup-0.3.0-x86_64-pc-windows-msvc.exe --repo p-j-r/nyx</code> (or check <code>Get-FileHash</code> against <code>SHA256SUMS.txt</code>).</li>
         </ol>
         <p>Or extract the portable <code>.zip</code> without admin rights, or run an unattended PowerShell install:</p>
         <div class="solver-log">
           <div class="solver-log-head">
             <span class="solver-log-title">POWERSHELL · UNATTENDED INSTALL &amp; VERIFY</span>
-            <button type="button" class="btn-copy" data-copy-btn data-copy-text=".\nyx-setup-0.2.0-x86_64-pc-windows-msvc.exe install --user --yes">Copy</button>
+            <button type="button" class="btn-copy" data-copy-btn data-copy-text=".\nyx-setup-0.3.0-x86_64-pc-windows-msvc.exe install --user --yes">Copy</button>
           </div>
-          <pre class="solver-log-pre"><code>.\nyx-setup-0.2.0-x86_64-pc-windows-msvc.exe install --user --yes
+          <pre class="solver-log-pre"><code>.\nyx-setup-0.3.0-x86_64-pc-windows-msvc.exe install --user --yes
 nyx-setup doctor
 nyx --batch examples\15_soi_wire.nyx.json</code></pre>
         </div>
@@ -88,25 +88,25 @@ nyx --batch examples\15_soi_wire.nyx.json</code></pre>
         <div style="display: flex; flex-wrap: wrap; gap: 0.65rem; margin-bottom: 1rem;">
           <a class="btn btn-primary"
              data-release-asset="nyx-setup-.*-x86_64-unknown-linux-gnu$"
-             href="https://github.com/p-j-r/nyx/releases/download/v0.2.0/nyx-setup-0.2.0-x86_64-unknown-linux-gnu"
+             href="https://github.com/p-j-r/nyx/releases/download/v0.3.0/nyx-setup-0.3.0-x86_64-unknown-linux-gnu"
              rel="noopener">↓ Download Self-Extracting Installer (<span data-asset-size>110.8 MB</span>)</a>
           <a class="btn"
              data-release-asset="nyx-.*-x86_64-unknown-linux-gnu\.zip$"
-             href="https://github.com/p-j-r/nyx/releases/download/v0.2.0/nyx-0.2.0-x86_64-unknown-linux-gnu.zip"
+             href="https://github.com/p-j-r/nyx/releases/download/v0.3.0/nyx-0.3.0-x86_64-unknown-linux-gnu.zip"
              rel="noopener">↓ Portable Archive (.zip · <span data-asset-size>97.3 MB</span>)</a>
         </div>
         <p><strong>If your desktop refuses to launch the downloaded installer:</strong></p>
         <ol style="margin-top: 0.25rem; margin-bottom: 0.9rem; padding-left: 1.35rem;">
-          <li>Browsers save binaries without execute permission. Open <strong>Properties → Permissions</strong> in your file manager and enable <strong>Allow executing file as program</strong>, or run <code>chmod +x nyx-setup-0.2.0-x86_64-unknown-linux-gnu</code> before launching it.</li>
-          <li><em>(Optional)</em> Verify provenance first: <code>gh attestation verify nyx-setup-0.2.0-x86_64-unknown-linux-gnu --repo p-j-r/nyx</code> or <code>sha256sum -c SHA256SUMS.txt</code>.</li>
+          <li>Browsers save binaries without execute permission. Open <strong>Properties → Permissions</strong> in your file manager and enable <strong>Allow executing file as program</strong>, or run <code>chmod +x nyx-setup-0.3.0-x86_64-unknown-linux-gnu</code> before launching it.</li>
+          <li><em>(Optional)</em> Verify provenance first: <code>gh attestation verify nyx-setup-0.3.0-x86_64-unknown-linux-gnu --repo p-j-r/nyx</code> or <code>sha256sum -c SHA256SUMS.txt</code>.</li>
         </ol>
         <div class="solver-log">
           <div class="solver-log-head">
             <span class="solver-log-title">SHELL · INSTALLER QUICKSTART</span>
-            <button type="button" class="btn-copy" data-copy-btn data-copy-text="chmod +x nyx-setup-0.2.0-x86_64-unknown-linux-gnu && ./nyx-setup-0.2.0-x86_64-unknown-linux-gnu install --user --yes">Copy</button>
+            <button type="button" class="btn-copy" data-copy-btn data-copy-text="chmod +x nyx-setup-0.3.0-x86_64-unknown-linux-gnu && ./nyx-setup-0.3.0-x86_64-unknown-linux-gnu install --user --yes">Copy</button>
           </div>
-          <pre class="solver-log-pre"><code>chmod +x nyx-setup-0.2.0-x86_64-unknown-linux-gnu
-./nyx-setup-0.2.0-x86_64-unknown-linux-gnu install --user --yes
+          <pre class="solver-log-pre"><code>chmod +x nyx-setup-0.3.0-x86_64-unknown-linux-gnu
+./nyx-setup-0.3.0-x86_64-unknown-linux-gnu install --user --yes
 nyx-setup doctor
 nyx --batch examples/15_soi_wire.nyx.json</code></pre>
         </div>
@@ -116,42 +116,62 @@ nyx --batch examples/15_soi_wire.nyx.json</code></pre>
         <div style="display: flex; flex-wrap: wrap; gap: 0.65rem; margin-bottom: 0.75rem;">
           <a class="btn btn-primary"
              data-release-asset="nyx-.*-aarch64-apple-darwin\.dmg$"
-             href="https://github.com/p-j-r/nyx/releases/download/v0.2.0/nyx-0.2.0-aarch64-apple-darwin.dmg"
+             href="https://github.com/p-j-r/nyx/releases/download/v0.3.0/nyx-0.3.0-aarch64-apple-darwin.dmg"
              rel="noopener">↓ Apple Silicon .dmg (arm64 · <span data-asset-size>92.0 MB</span>)</a>
           <a class="btn"
              data-release-asset="nyx-.*-aarch64-apple-darwin\.zip$"
-             href="https://github.com/p-j-r/nyx/releases/download/v0.2.0/nyx-0.2.0-aarch64-apple-darwin.zip"
+             href="https://github.com/p-j-r/nyx/releases/download/v0.3.0/nyx-0.3.0-aarch64-apple-darwin.zip"
              rel="noopener">↓ Apple Silicon .zip (<span data-asset-size>83.1 MB</span>)</a>
           <a class="btn"
              data-release-asset="nyx-.*-x86_64-apple-darwin\.dmg$"
-             href="https://github.com/p-j-r/nyx/releases/download/v0.2.0/nyx-0.2.0-x86_64-apple-darwin.dmg"
+             href="https://github.com/p-j-r/nyx/releases/download/v0.3.0/nyx-0.3.0-x86_64-apple-darwin.dmg"
              rel="noopener">↓ Intel .dmg (x86_64 · <span data-asset-size>104.8 MB</span>)</a>
           <a class="btn"
              data-release-asset="nyx-.*-x86_64-apple-darwin\.zip$"
-             href="https://github.com/p-j-r/nyx/releases/download/v0.2.0/nyx-0.2.0-x86_64-apple-darwin.zip"
+             href="https://github.com/p-j-r/nyx/releases/download/v0.3.0/nyx-0.3.0-x86_64-apple-darwin.zip"
              rel="noopener">↓ Intel .zip (<span data-asset-size>89.5 MB</span>)</a>
         </div>
         <p><strong>GUI install &amp; what to do when macOS Gatekeeper blocks launch:</strong></p>
         <ol style="margin-top: 0.25rem; margin-bottom: 0.9rem; padding-left: 1.35rem;">
           <li>Open the <code>.dmg</code> and drag <code>Nyx.app</code> into <strong>Applications</strong>, then open <code>Set Up CLI &amp; AI Hosts.app</code> if you want the CLI tools on <code>PATH</code> and AI host registration.</li>
           <li>Because the bundles are ad-hoc signed rather than Apple-notarised, macOS Gatekeeper may block first launch (<em>"Apple could not verify Nyx"</em>). Open <strong>System Settings → Privacy &amp; Security</strong>, scroll down to <strong>Security</strong>, click <strong>Open Anyway</strong> next to <code>Nyx.app</code>, and confirm — or remove the quarantine attribute via <code>xattr -dr com.apple.quarantine /Applications/Nyx.app</code>.</li>
-          <li><em>(Optional)</em> Verify GitHub build provenance first: <code>gh attestation verify nyx-0.2.0-aarch64-apple-darwin.dmg --repo p-j-r/nyx</code>.</li>
+          <li><em>(Optional)</em> Verify GitHub build provenance first: <code>gh attestation verify nyx-0.3.0-aarch64-apple-darwin.dmg --repo p-j-r/nyx</code>.</li>
         </ol>
         <div class="solver-log">
           <div class="solver-log-head">
             <span class="solver-log-title">MACOS · TERMINAL INSTALL &amp; VERIFY</span>
-            <button type="button" class="btn-copy" data-copy-btn data-copy-text='hdiutil attach nyx-0.2.0-aarch64-apple-darwin.dmg && cp -R "/Volumes/nyx 0.2.0/Nyx.app" /Applications/ && xattr -dr com.apple.quarantine /Applications/Nyx.app && "/Volumes/nyx 0.2.0/Set Up CLI & AI Hosts.app/Contents/MacOS/nyx-setup" install --user --yes --from-app /Applications/Nyx.app && hdiutil detach "/Volumes/nyx 0.2.0"'>Copy</button>
+            <button type="button" class="btn-copy" data-copy-btn data-copy-text='hdiutil attach nyx-0.3.0-aarch64-apple-darwin.dmg && cp -R "/Volumes/nyx 0.3.0/Nyx.app" /Applications/ && xattr -dr com.apple.quarantine /Applications/Nyx.app && "/Volumes/nyx 0.3.0/Set Up CLI & AI Hosts.app/Contents/MacOS/nyx-setup" install --user --yes --from-app /Applications/Nyx.app && hdiutil detach "/Volumes/nyx 0.3.0"'>Copy</button>
           </div>
           <pre class="solver-log-pre"><code># Mount .dmg (use x86_64-apple-darwin.dmg on Intel Macs), install Nyx.app, and wire CLI
-hdiutil attach nyx-0.2.0-aarch64-apple-darwin.dmg
-cp -R "/Volumes/nyx 0.2.0/Nyx.app" /Applications/
+hdiutil attach nyx-0.3.0-aarch64-apple-darwin.dmg
+cp -R "/Volumes/nyx 0.3.0/Nyx.app" /Applications/
 xattr -dr com.apple.quarantine /Applications/Nyx.app
-"/Volumes/nyx 0.2.0/Set Up CLI &amp; AI Hosts.app/Contents/MacOS/nyx-setup" install --user --yes --from-app /Applications/Nyx.app
-hdiutil detach "/Volumes/nyx 0.2.0"
+"/Volumes/nyx 0.3.0/Set Up CLI &amp; AI Hosts.app/Contents/MacOS/nyx-setup" install --user --yes --from-app /Applications/Nyx.app
+hdiutil detach "/Volumes/nyx 0.3.0"
 nyx-setup doctor</code></pre>
         </div>
       </div>
     </div>
+
+    <aside class="callout callout--theorem" aria-labelledby="in-place-update-heading" style="margin: 1.25rem 0 0;">
+      <div class="callout-title">
+        <span aria-hidden="true">↻</span>
+        <span id="in-place-update-heading">Verified In-Place Upgrades Starting from v0.3.0 (<code>nyx-setup update</code>)</span>
+      </div>
+      <div class="callout-body">
+        <p style="margin-bottom: 0.5rem;">
+          Once <code>nyx-setup</code> ({{ config.extra.version | default(value="v0.3.0") }} or newer) is installed, you can check for newer GitHub Releases and perform SHA-256 verified in-place upgrades directly from the terminal without re-downloading the installer manually — or share feedback any time via <a href="{{ get_url(path='/feedback/') }}">Product Feedback</a>:
+        </p>
+        <div class="solver-log" style="margin: 0.5rem 0 0;">
+          <div class="solver-log-head">
+            <span class="solver-log-title">NYX-SETUP · VERIFIED IN-PLACE UPGRADE (SHA256SUMS.txt)</span>
+            <button type="button" class="btn-copy" data-copy-btn data-copy-text="nyx-setup check-update && nyx-setup update --yes">Copy</button>
+          </div>
+          <pre class="solver-log-pre"><code>nyx-setup check-update          # query latest release &amp; compare installed version
+nyx-setup update --yes          # download, verify SHA256SUMS.txt, and upgrade in place</code></pre>
+        </div>
+      </div>
+    </aside>
   </section>
 
   <section class="section-band" aria-labelledby="source-build-heading">
