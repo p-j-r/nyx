@@ -9,7 +9,7 @@ hero_lead = "Multiphysics simulations for photonic, phononic, superconducting, M
 bibtex = """@software{robin_nyx_2026,
   author  = {Robin, Paul Joseph},
   title   = {{nyx}: Finite-Element Simulation for Photonics, Phononics, Piezoelectrics, and Superconducting Quantum Circuits},
-  version = {0.3.0},
+  version = {0.3.1},
   year    = {2026},
   url     = {https://github.com/p-j-r/nyx}
 }"""
@@ -101,7 +101,7 @@ solver_log = [
 
 ## One engine, four front-ends
 
-Every action in `nyx` calls the same versioned catalog of **118 JSON-Schema commands** (`nyx api list`), keeping results identical across four ways to run:
+Every action in `nyx` calls the same versioned catalog of **119 JSON-Schema commands** (`nyx api list`), keeping results identical across four ways to run:
 
 1. **The desktop window** (`nyx`, built on `eframe`/`egui` with `wgpu` rendering and live field probing).
 2. **Typed Monty scripts** (`*.nys`, Python syntax executed in an isolated `nyx-script-worker` sandbox).

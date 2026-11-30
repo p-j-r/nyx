@@ -20,11 +20,11 @@ include_description = true
 include_content = true
 
 [extra]
-version = "v0.3.0"
+version = "v0.3.1"
 repo_url = "https://github.com/p-j-r/nyx"
 licence = "AGPL-3.0-only OR LicenseRef-nyx-Commercial"
-catalog_hash = "b3:a8b691974525e2b6bdfad5a8f085c0f3"
-command_count = 118
+catalog_hash = "b3:61b740a153b2e5eee6b81519b2b2ae1c"
+command_count = 119
 material_count = 42
 crate_count = 15
 rust_version = "1.99.1"

@@ -21,6 +21,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
+#[derive(Clone)]
 pub(crate) struct Stored {
     pub result: Arc<SolveResult>,
     /// the problem key of its physics when the solve was started
@@ -78,6 +79,8 @@ pub struct Engine {
     pub(crate) project: Project,
     pub(crate) model: Option<(String, Arc<MeshedModel>)>,
     pub(crate) results: BTreeMap<String, Stored>,
+    /// named stashed solve snapshots (`stash_result`) for multi-order / intermodal / backward Brillouin analyses
+    pub(crate) saved_results: BTreeMap<String, (Stored, Option<nyx_physics::ProblemSpec>)>,
     pub(crate) jobs: JobRunner,
     pub(crate) pending: BTreeMap<JobId, Pending>,
     /// what each job was asked for (kind, targets, the project it was made for), for the queue commands
@@ -177,6 +180,7 @@ impl Engine {
             project: Project::new("Untitled", 2),
             model: None,
             results: BTreeMap::new(),
+            saved_results: BTreeMap::new(),
             jobs: JobRunner::new(),
             pending: BTreeMap::new(),
             meta: BTreeMap::new(),
@@ -512,6 +516,7 @@ impl Engine {
         self.generation += 1;
         self.model = None;
         self.results.clear();
+        self.saved_results.clear();
         self.checks.clear();
         self.link = None;
         self.last_results_h5 = None;
@@ -532,6 +537,32 @@ impl Engine {
     /// The mesh the latest result of `physics` was solved on.
     pub fn result_model(&self, physics: &str) -> Option<&Arc<MeshedModel>> {
         Some(&self.results.get(physics)?.model)
+    }
+
+    /// Saves a named snapshot of the latest solved result (and its problem spec) of `physics`
+    /// so later `analyse("optomechanics", ...)` calls can reference it via `optical_slot`, `stokes_slot`,
+    /// or `mechanical_slot` after overwriting `physics` with another azimuthal order, wavevector, or backward mode.
+    pub fn stash_result(&mut self, physics: &str, name: &str) -> Result<Value, Error> {
+        let slot = name.trim();
+        if slot.is_empty()
+            || slot.len() > 64
+            || !slot.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            return Err(Error::invalid("stash_result 'name' must be 1..64 ASCII alphanumeric, '_', or '-' characters"));
+        }
+        let stored = self
+            .results
+            .get(physics)
+            .ok_or_else(|| Error::invalid(format!("there is no result for '{physics}' yet; solve first")))?;
+        let spec = self.project.spec(physics).cloned();
+        let out = json!({
+            "name": slot,
+            "physics": physics,
+            "study": stored.result.study,
+            "solutions": stored.result.solutions.len(),
+        });
+        self.saved_results.insert(slot.to_string(), (stored.clone(), spec));
+        Ok(out)
     }
 
     // ----------------------------------------------------------------------------------------------------------------- jobs

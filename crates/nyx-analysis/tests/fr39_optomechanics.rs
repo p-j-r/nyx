@@ -386,10 +386,10 @@ fn optomechanics_cross_mesh_vs_exact_closed_form_integrals() {
         rep.g_mb_hz
     );
 
-    // 5. Total g_0 and SBS gain G_B:
+    // 5. Total g_0 and SBS gain G_B (exact Boyd/Agrawal/Wolff/Wiederhecker prefactor 4):
     let g_0_rad_s_exact = (g_om_pe_exact + g_om_mb_exact) * x_zpf_exact;
     let gb_exact =
-        (16.0 * q_mech * g_0_rad_s_exact * g_0_rad_s_exact * ly) / (HBAR * omega_opt * omega_mech * v_g * v_g);
+        (4.0 * q_mech * g_0_rad_s_exact * g_0_rad_s_exact * ly) / (HBAR * omega_opt * omega_mech * v_g * v_g);
     assert!(
         (rep.g_0_rad_s - g_0_rad_s_exact).abs() / g_0_rad_s_exact.abs() < 1e-12,
         "g_0 ({:.6e}) vs exact ({g_0_rad_s_exact:.6e})",

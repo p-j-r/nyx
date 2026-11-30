@@ -5,8 +5,8 @@
 
 use crate::engine::Engine;
 use nyx_analysis::{
-    optomechanics_with_meshes, tls_participation_quasi_electrostatic, uq_cqed_with_companion_and_params, Analysis,
-    BeamOverlapAnalysis, CapacitanceMatrixAnalysis, EprAnalysis, FarFieldAnalysis, HamiltonianAnalysis,
+    optomechanics_with_stokes_meshes, tls_participation_quasi_electrostatic, uq_cqed_with_companion_and_params,
+    Analysis, BeamOverlapAnalysis, CapacitanceMatrixAnalysis, EprAnalysis, FarFieldAnalysis, HamiltonianAnalysis,
     InductanceMatrixAnalysis, ModeAnalysis, NetworkAnalysis, OptomechanicsAnalysis, OptomechanicsDomainMat,
     OptomechanicsOptions, PiezoResonatorAnalysis, PolarizationAnalysis, TlsParticipationAnalysis, UqCqedAnalysis,
 };
@@ -379,6 +379,12 @@ impl Engine {
                 all.iter().map(|a| a.id()).collect::<Vec<_>>().join(", ")
             ))
         })?;
+        if analysis == "optomechanics"
+            && params.get("mechanical_result").is_none_or(Value::is_null)
+            && params.get("optical_result").is_none_or(Value::is_null)
+        {
+            return self.run_optomechanics_analysis(physics, params);
+        }
         let (model, result) = self.analysis_inputs(physics)?;
         if analysis == "tls_participation"
             && (params
@@ -418,12 +424,6 @@ impl Engine {
                 o.insert("validated".into(), validated);
             }
             return Ok(v);
-        }
-        if analysis == "optomechanics"
-            && params.get("mechanical_result").is_none_or(Value::is_null)
-            && params.get("optical_result").is_none_or(Value::is_null)
-        {
-            return self.run_optomechanics_analysis(physics, &model, &result, params);
         }
         if !a.applies_to(&result) {
             return Err(Error::invalid(format!(
@@ -524,14 +524,39 @@ impl Engine {
         Ok(v)
     }
 
-    fn run_optomechanics_analysis(
-        &self,
-        physics: &str,
-        model: &std::sync::Arc<crate::meshing::MeshedModel>,
-        result: &std::sync::Arc<nyx_physics::SolveResult>,
-        params: &Value,
-    ) -> Result<Value, Error> {
-        let (opt_phys, opt_model, opt_result, mech_phys, mech_model, mech_result) = if result.physics == "sms" {
+    fn run_optomechanics_analysis(&self, physics: &str, params: &Value) -> Result<Value, Error> {
+        type StashedSlot = (
+            String,
+            std::sync::Arc<crate::meshing::MeshedModel>,
+            std::sync::Arc<nyx_physics::SolveResult>,
+            Option<nyx_physics::ProblemSpec>,
+        );
+        let lookup_slot = |slot_key: &str| -> Result<Option<StashedSlot>, Error> {
+            let Some(v) = params.get(slot_key).filter(|v| !v.is_null()) else {
+                return Ok(None);
+            };
+            let name = v
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| Error::invalid(format!("parameter '{slot_key}' must be a non-empty slot name")))?;
+            let (stored, spec) = self.saved_results.get(name).ok_or_else(|| {
+                Error::invalid(format!("there is no stashed result named '{name}' (call stash_result first)"))
+            })?;
+            Ok(Some((stored.result.physics.clone(), stored.model.clone(), stored.result.clone(), spec.clone())))
+        };
+
+        let opt_slot = lookup_slot("optical_slot")?;
+        let stokes_slot = lookup_slot("stokes_slot")?;
+        let mech_slot = lookup_slot("mechanical_slot")?;
+
+        let primary_is_sms = opt_slot.is_none()
+            && mech_slot.is_none()
+            && self.results.get(physics).is_some_and(|s| s.result.physics == "sms");
+
+        let (opt_phys, opt_model, opt_result, opt_spec_saved) = if let Some(s) = opt_slot {
+            s
+        } else if primary_is_sms {
             let op = params
                 .get("optical_physics")
                 .and_then(Value::as_str)
@@ -539,7 +564,17 @@ impl Engine {
                 .filter(|s| !s.is_empty())
                 .unwrap_or("ems");
             let (om, or) = self.analysis_inputs(op)?;
-            (op.to_string(), om, or, physics.to_string(), model.clone(), result.clone())
+            (op.to_string(), om, or, None)
+        } else {
+            let (om, or) = self.analysis_inputs(physics)?;
+            (physics.to_string(), om, or, None)
+        };
+
+        let (mech_phys, mech_model, mech_result, mech_spec_saved) = if let Some(s) = mech_slot {
+            s
+        } else if primary_is_sms {
+            let (mm, mr) = self.analysis_inputs(physics)?;
+            (physics.to_string(), mm, mr, None)
         } else {
             let mp = params
                 .get("mechanical_physics")
@@ -548,7 +583,7 @@ impl Engine {
                 .filter(|s| !s.is_empty())
                 .unwrap_or("sms");
             let (mm, mr) = self.analysis_inputs(mp)?;
-            (physics.to_string(), model.clone(), result.clone(), mp.to_string(), mm, mr)
+            (mp.to_string(), mm, mr, None)
         };
 
         let mut opts = OptomechanicsOptions::from_params(params)?;
@@ -564,6 +599,14 @@ impl Engine {
         for b in &mech_model.labels().boundaries {
             opts.mech_boundary_names.entry(b.id).or_insert_with(|| b.name.clone());
         }
+        if let Some((_, ref sm, _, _)) = stokes_slot {
+            for d in &sm.labels().domains {
+                opts.stokes_domain_names.entry(d.id).or_insert_with(|| d.name.clone());
+            }
+            for b in &sm.labels().boundaries {
+                opts.stokes_boundary_names.entry(b.id).or_insert_with(|| b.name.clone());
+            }
+        }
 
         let explicit_mat_keys: std::collections::BTreeSet<String> = params
             .get("domain_materials")
@@ -572,7 +615,13 @@ impl Engine {
             .unwrap_or_default();
 
         let lib = self.library().ok();
-        if let Some(opt_spec) = self.project.spec(&opt_phys) {
+        let opt_spec_ref = opt_spec_saved.as_ref().or_else(|| self.project.spec(&opt_phys));
+        if let Some(opt_spec) = opt_spec_ref {
+            if opts.optical_azimuthal_order.is_none() && opt_result.scalar("azimuthal_order").is_none() {
+                if let Some(m) = opt_spec.study.params.get("azimuthal_order").and_then(Value::as_i64) {
+                    opts.optical_azimuthal_order = Some(m);
+                }
+            }
             if opts.optical_freq_hz.is_none() {
                 let solved_freq = matches!(opt_result.study.as_str(), "cavity" | "axisymmetric_modes" | "driven")
                     .then(|| {
@@ -634,7 +683,54 @@ impl Engine {
             }
         }
 
-        if let Some(mech_spec) = self.project.spec(&mech_phys) {
+        if let Some((_, _, ref sr, ref stokes_spec_saved)) = stokes_slot {
+            let stokes_spec_ref = stokes_spec_saved.as_ref().or_else(|| self.project.spec(&sr.physics));
+            if let Some(stokes_spec) = stokes_spec_ref {
+                if opts.stokes_azimuthal_order.is_none() && sr.scalar("azimuthal_order").is_none() {
+                    if let Some(m) = stokes_spec.study.params.get("azimuthal_order").and_then(Value::as_i64) {
+                        opts.stokes_azimuthal_order = Some(m);
+                    }
+                }
+                if opts.stokes_freq_hz.is_none() {
+                    let st_idx = opts.stokes_mode_index.unwrap_or(0);
+                    let solved_freq = matches!(sr.study.as_str(), "cavity" | "axisymmetric_modes" | "driven")
+                        .then(|| {
+                            sr.solutions.get(st_idx).and_then(|sol| {
+                                sol.value
+                                    .filter(|f| *f > 0.0 && f.is_finite())
+                                    .or_else(|| sol.eigenvalue.map(|e| e[0]).filter(|f| *f > 0.0 && f.is_finite()))
+                            })
+                        })
+                        .flatten();
+                    if let Some(f) = solved_freq.or_else(|| {
+                        stokes_spec
+                            .study
+                            .params
+                            .get("freq")
+                            .or_else(|| stokes_spec.study.params.get("f_search"))
+                            .or_else(|| stokes_spec.params.get("freq"))
+                            .or_else(|| stokes_spec.params.get("f_search"))
+                            .and_then(Value::as_f64)
+                            .filter(|f| *f > 0.0 && f.is_finite())
+                    }) {
+                        opts.stokes_freq_hz = Some(f);
+                    }
+                }
+            }
+        }
+
+        let mech_spec_ref = mech_spec_saved.as_ref().or_else(|| self.project.spec(&mech_phys));
+        if let Some(mech_spec) = mech_spec_ref {
+            if opts.acoustic_wavevector.is_none() && mech_result.scalar("wavevector").is_none() {
+                if let Some(q) = mech_spec.study.params.get("wavevector").and_then(Value::as_f64) {
+                    opts.acoustic_wavevector = Some(q);
+                }
+            }
+            if opts.mechanical_azimuthal_order.is_none() && mech_result.scalar("azimuthal_order").is_none() {
+                if let Some(m) = mech_spec.study.params.get("azimuthal_order").and_then(Value::as_i64) {
+                    opts.mechanical_azimuthal_order = Some(m);
+                }
+            }
             let mut ctx = Ctx::new(mech_model.as_ref());
             ctx.library = lib.clone();
             let props = self.registry.get(&mech_phys).map(|p| p.properties()).unwrap_or_default();
@@ -664,7 +760,15 @@ impl Engine {
             }
         }
 
-        let rep = optomechanics_with_meshes(opt_model.mesh(), &opt_result, mech_model.mesh(), &mech_result, &opts)?;
+        let stokes_pair = stokes_slot.as_ref().map(|(_, sm, sr, _)| (sm.mesh().as_ref(), sr.as_ref()));
+        let rep = optomechanics_with_stokes_meshes(
+            opt_model.mesh(),
+            &opt_result,
+            stokes_pair,
+            mech_model.mesh(),
+            &mech_result,
+            &opts,
+        )?;
         let mut v = rep.to_json();
         let combined_stale = self.is_stale(&opt_phys) || self.is_stale(&mech_phys);
         let validated = if opt_phys != mech_phys {

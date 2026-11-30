@@ -2,7 +2,7 @@
 
 Generated from `Engine::catalog()` by `nyx_engine::apiref` and checked by `crates/nyx-engine/tests/api_docs.rs`: **do not edit**. After a deliberate change of a command, rewrite with `NYX_WRITE_API=1 cargo test --release -p nyx-engine --test api_docs` (and the interface version, `engine_commands` in `docs/architecture/contracts/VERSIONS.md`, changes with it).
 
-Catalog hash: `b3:a8b691974525e2b6bdfad5a8f085c0f3` · 118 commands. `nyx api list` and `nyx api show <command>` print the same text.
+Catalog hash: `b3:61b740a153b2e5eee6b81519b2b2ae1c` · 119 commands. `nyx api list` and `nyx api show <command>` print the same text.
 
 | Command | Access | What it does |
 |---|---|---|
@@ -114,6 +114,7 @@ Catalog hash: `b3:a8b691974525e2b6bdfad5a8f085c0f3` · 118 commands. `nyx api li
 | [`set_problem`](set_problem.md) | edit | Replace the problem of a physics |
 | [`set_study`](set_study.md) | edit | Set the study of a physics |
 | [`solve_run`](solve_run.md) | expensive | Solve |
+| [`stash_result`](stash_result.md) | edit | Stash a solved result under a name |
 | [`store_open`](store_open.md) | edit | Open a workflow |
 | [`store_runs`](store_runs.md) | read | Run table |
 | [`store_save`](store_save.md) | expensive | Save into a workspace |
