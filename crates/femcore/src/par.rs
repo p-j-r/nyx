@@ -161,7 +161,8 @@ pub fn effective_threads() -> usize {
     );
 
     #[cfg(target_os = "linux")]
-    {
+    let cap = {
+        let mut cap = cap;
         if let Some(aff) = linux_sched_affinity_count() {
             cap = cap.min(aff);
         }
@@ -172,7 +173,8 @@ pub fn effective_threads() -> usize {
         if let Some(n) = v1 {
             cap = cap.min(n);
         }
-    }
+        cap
+    };
 
     cap.max(1)
 }

@@ -10,7 +10,9 @@ use crate::manifest::{
     TargetOs,
 };
 use crate::report::DoctorCheck;
-use anyhow::{bail, Context, Result};
+#[cfg(windows)]
+use anyhow::Context;
+use anyhow::{bail, Result};
 use std::path::{Component, Path, PathBuf};
 
 pub const ARP_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\nyx";
