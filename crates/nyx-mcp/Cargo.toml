@@ -15,6 +15,8 @@ path = "src/main.rs"
 [dependencies]
 nyx-engine = { path = "../nyx-engine" }
 nyx-script = { path = "../nyx-script" }
+ruff_python_ast = "=0.0.21"
+ruff_python_parser = "=0.0.21"
 serde_json = { version = "1", features = ["float_roundtrip"] }
 
 [features]

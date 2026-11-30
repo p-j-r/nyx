@@ -111,3 +111,88 @@ fn offline_spdx_notice_generator_covers_lockfile_and_expression_operators() {
     assert!(txt.contains("blake3 "));
     assert!(txt.contains("serde "));
 }
+
+#[cfg(feature = "gui")]
+#[test]
+fn gui_installer_feature_covers_gui_third_party_notices_without_c_sys_or_wgpu() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+
+    let gui_out = Command::new(&cargo)
+        .current_dir(&manifest_dir)
+        .args([
+            "tree",
+            "--offline",
+            "-e",
+            "normal",
+            "-p",
+            "nyx-install",
+            "--features",
+            "gui",
+        ])
+        .output()
+        .expect("run cargo tree --features gui");
+    assert!(
+        gui_out.status.success(),
+        "cargo tree --features gui failed: {}",
+        String::from_utf8_lossy(&gui_out.stderr)
+    );
+    let gui_tree = String::from_utf8_lossy(&gui_out.stdout);
+    assert!(
+        gui_tree.contains("eframe v") && gui_tree.contains("rfd v"),
+        "expected eframe and rfd in gui dependency tree:\n{gui_tree}"
+    );
+    let has_c_sys = gui_tree
+        .lines()
+        .any(|line| line.contains("-sys v") && !line.contains("windows-sys v"));
+    assert!(
+        !has_c_sys,
+        "forbidden runtime dep '-sys v' in gui build:\n{gui_tree}"
+    );
+    assert!(
+        !gui_tree.contains("wgpu v"),
+        "forbidden runtime dep 'wgpu v' in gui installer build:\n{gui_tree}"
+    );
+
+    let repo_root = manifest_dir.join("../..").canonicalize().unwrap();
+    let triple = target_triple_guess();
+    let crates = notices::collect_third_party_licenses(&repo_root, Some(triple))
+        .expect("collect third-party licenses for gui build");
+    let txt = notices::generate_third_party_notices(&repo_root, Some(triple))
+        .expect("generate THIRD_PARTY_NOTICES.txt for gui build");
+
+    for gui_crate in [
+        "eframe",
+        "egui",
+        "epaint",
+        "epaint_default_fonts",
+        "glow",
+        "rfd",
+        "winit",
+    ] {
+        let entry = crates
+            .iter()
+            .find(|c| c.name == gui_crate)
+            .unwrap_or_else(|| panic!("missing GUI crate '{gui_crate}' in collected licenses"));
+        notices::validate_spdx_expression(&entry.license).unwrap_or_else(|e| {
+            panic!("invalid SPDX license '{}' for '{gui_crate}': {e}", entry.license)
+        });
+        assert!(
+            txt.contains(&format!("- {gui_crate} ")),
+            "missing '{gui_crate}' entry in generated THIRD_PARTY_NOTICES.txt"
+        );
+    }
+
+    let font_entry = crates
+        .iter()
+        .find(|c| c.name == "epaint_default_fonts")
+        .expect("epaint_default_fonts entry");
+    assert!(
+        font_entry.license.contains("OFL-1.1") && font_entry.license.contains("Ubuntu-font-1.0"),
+        "unexpected font notice license: {}",
+        font_entry.license
+    );
+    assert!(txt.contains("AGPL-3.0-only OR LicenseRef-nyx-Commercial"));
+    assert!(txt.contains(notices::CORRESPONDING_SOURCE_URL));
+    assert!(txt.contains("NOTICE"));
+}

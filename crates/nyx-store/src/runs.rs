@@ -8,7 +8,7 @@
 
 use crate::model::{Digest, Range};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::path::Path;
 
@@ -204,9 +204,11 @@ struct PatchLine {
 
 fn append_line(path: &Path, line: &str) -> Result<(), String> {
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| crate::util::io_err(dir, e))?;
+        if !dir.as_os_str().is_empty() {
+            crate::util::create_private_dir_all(dir).map_err(|e| crate::util::io_err(dir, e))?;
+        }
     }
-    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path).map_err(|e| crate::util::io_err(path, e))?;
+    let mut f = crate::util::open_private_append(path).map_err(|e| crate::util::io_err(path, e))?;
     // one write call, newline included: concurrent appenders cannot interleave inside a line
     f.write_all(format!("{line}\n").as_bytes()).map_err(|e| crate::util::io_err(path, e))
 }
@@ -245,16 +247,16 @@ fn apply_patch(r: &mut RunRecord, patch: RunPatch) {
 
 pub fn parse(text: &str) -> (Vec<RunRecord>, usize) {
     let mut runs: Vec<RunRecord> = vec![];
-    let mut by_id: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut idx_by_id: HashMap<String, usize> = HashMap::new();
     let mut bad = 0;
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
         if let Ok(p) = serde_json::from_str::<PatchLine>(line) {
-            if let Some(&idx) = by_id.get(&p.id) {
+            if let Some(&idx) = idx_by_id.get(&p.id) {
                 apply_patch(&mut runs[idx], p.patch);
             }
         } else if let Ok(r) = serde_json::from_str::<RunRecord>(line) {
             let idx = runs.len();
-            by_id.entry(r.id.clone()).or_insert(idx);
+            idx_by_id.entry(r.id.clone()).or_insert(idx);
             runs.push(r);
         } else {
             bad += 1;
@@ -689,5 +691,46 @@ mod tests {
         assert!(!plain_json.contains("mesh_hash") && !plain_json.contains("mesh_cells"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_large_trace_with_patches_is_linear_and_preserves_order() {
+        use std::fmt::Write;
+        let n = 10_000usize;
+        let mut buf = String::with_capacity(n * 256);
+        for i in 0..n {
+            let mut r = run(&format!("r{i:05}"), 5e-7, 2.4);
+            r.note = format!("init-{i}");
+            writeln!(buf, "{}", serde_json::to_string(&r).unwrap()).unwrap();
+        }
+        // Append duplicate id to ensure patch continues targeting the first entry like linear .find()
+        let mut dup = run("r00000", 5e-7, 2.4);
+        dup.note = "duplicate-first-kept".into();
+        writeln!(buf, "{}", serde_json::to_string(&dup).unwrap()).unwrap();
+
+        // Worst-case reverse-order patches for the tail entries and an unmapped orphan patch + bad line
+        for i in (n - 2000..n).rev() {
+            let p = PatchLine {
+                id: format!("r{i:05}"),
+                patch: RunPatch { note: Some(format!("patched-{i}")), ..Default::default() },
+            };
+            writeln!(buf, "{}", serde_json::to_string(&p).unwrap()).unwrap();
+        }
+        let first_patch = PatchLine {
+            id: "r00000".into(),
+            patch: RunPatch { note: Some("patched-first".into()), ..Default::default() },
+        };
+        writeln!(buf, "{}", serde_json::to_string(&first_patch).unwrap()).unwrap();
+        writeln!(buf, "not-valid-json").unwrap();
+
+        let (parsed, bad) = parse(&buf);
+        assert_eq!(bad, 1);
+        assert_eq!(parsed.len(), n + 1);
+        assert_eq!(parsed[0].id, "r00000");
+        assert_eq!(parsed[0].note, "patched-first");
+        assert_eq!(parsed[n].id, "r00000");
+        assert_eq!(parsed[n].note, "duplicate-first-kept");
+        assert_eq!(parsed[n - 1].id, format!("r{:05}", n - 1));
+        assert_eq!(parsed[n - 1].note, format!("patched-{}", n - 1));
     }
 }

@@ -21,10 +21,22 @@ use crate::{Limits, Options, Outcome};
 /// Runs a script. Its value is its last expression. The engine's path guard is on for the run and restored after it. A person runs their own
 /// file, so the commands that discard the project are allowed.
 pub fn run(engine: &mut Engine, name: &str, src: &str, limits: &Limits, opts: &Options) -> Result<Outcome, String> {
+    run_with_destructive(engine, name, src, limits, opts, true)
+}
+
+/// Runs a script with explicit control over whether project-discarding commands (`kernel::is_destructive`) are allowed.
+pub fn run_with_destructive(
+    engine: &mut Engine,
+    name: &str,
+    src: &str,
+    limits: &Limits,
+    opts: &Options,
+    allow_destructive: bool,
+) -> Result<Outcome, String> {
     let src = src.strip_prefix('\u{feff}').unwrap_or(src);
     let mut kernel = Kernel::new(engine, limits.clone(), opts.clone())?;
     kernel.set_script_name(name);
-    match kernel.run(engine, name, src, None, None, true)? {
+    match kernel.run(engine, name, src, None, None, allow_destructive)? {
         Step::Done(o) => Ok(o),
         Step::Running(_) => Err("internal error: a script with no time limit is still waiting".to_string()),
     }

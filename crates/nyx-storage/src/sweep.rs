@@ -2,51 +2,239 @@
 // Copyright (C) 2026 p-j-r
 //! Incremental in-place parameter-sweep HDF5 checkpointing and atomic Windows NTFS file replacement.
 
-use crate::reader::{attr_i64, attr_str};
+use crate::reader::{account_budget_bytes, attr_i64, attr_str, check_shape_budget};
 use crate::ReadBudgetConfig;
 use anyhow::{anyhow, bail, Context, Result};
 use hdf5_pure::{make_f64_type, make_u8_type, AttrValue, Dataset, File, FileBuilder, MaxExtent};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Computes the sibling `.tmp` staging path in the same directory as `target_path`
-/// (e.g. `foo.h5` -> `foo.h5.tmp`, `foo.xdmf` -> `foo.xdmf.tmp`).
+/// Maximum tracked eigenmodes accepted in a sweep checkpoint (`SEC-23`).
+pub const MAX_SWEEP_MODES: usize = 4096;
+/// Maximum parameter columns accepted in a sweep checkpoint (`SEC-23`).
+pub const MAX_SWEEP_PARAMS: usize = 256;
+/// Maximum byte length of `@param_names_json` in a sweep checkpoint (`SEC-23`, 4 MiB).
+pub const MAX_SWEEP_PARAM_NAMES_JSON_BYTES: usize = 4 * 1024 * 1024;
+
+static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn next_staging_nonce() -> (u64, u128) {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut h1 = RandomState::new().build_hasher();
+    h1.write_u32(pid);
+    h1.write_u64(seq);
+    h1.write_u128(nanos);
+    let hi = u128::from(h1.finish());
+    let mut h2 = RandomState::new().build_hasher();
+    h2.write_u128(hi);
+    h2.write_u64(seq.wrapping_add(1));
+    let lo = u128::from(h2.finish());
+    (seq, (hi << 64) | lo)
+}
+
+#[cfg(unix)]
+fn is_shared_group_context(path: &Path) -> bool {
+    if std::env::var("NYX_SHARED_GROUP").ok().as_deref() == Some("1") {
+        return true;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let mut cur = if path.as_os_str().is_empty() { Path::new(".") } else { path };
+    loop {
+        match std::fs::metadata(cur) {
+            Ok(meta) if meta.is_dir() => return (meta.permissions().mode() & 0o2000) != 0,
+            Ok(_) | Err(_) => match cur.parent() {
+                Some(p) if !p.as_os_str().is_empty() => cur = p,
+                Some(_) => {
+                    return std::fs::metadata(".")
+                        .map(|m| m.is_dir() && (m.permissions().mode() & 0o2000) != 0)
+                        .unwrap_or(false);
+                }
+                None => return false,
+            },
+        }
+    }
+}
+
+#[cfg(unix)]
+fn dir_mode_for(path: &Path) -> u32 {
+    if is_shared_group_context(path) { 0o2770 } else { 0o700 }
+}
+
+#[cfg(unix)]
+fn file_mode_for(path: &Path) -> u32 {
+    if is_shared_group_context(path) { 0o660 } else { 0o600 }
+}
+
+pub(crate) fn create_private_dir_all(dir: &Path) -> std::io::Result<()> {
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)
+    }
+    #[cfg(unix)]
+    {
+        if dir.as_os_str().is_empty() || dir.is_dir() {
+            return Ok(());
+        }
+        if let Some(parent) = dir.parent() {
+            if !parent.as_os_str().is_empty() {
+                create_private_dir_all(parent)?;
+            }
+        }
+        let mode = dir_mode_for(dir);
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        match std::fs::DirBuilder::new().mode(mode).create(dir) {
+            Ok(()) => {
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode))?;
+                Ok(())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir() => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+fn open_exclusive_private_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::OpenOptionsExt;
+        let m = file_mode_for(path);
+        opts.mode(m);
+        m
+    };
+    let file = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = file.set_permissions(std::fs::Permissions::from_mode(mode)) {
+            drop(file);
+            let _ = std::fs::remove_file(path);
+            return Err(e);
+        }
+    }
+    Ok(file)
+}
+
+/// Removes a temporary staging file on drop unless disarmed after a successful atomic rename.
+pub(crate) struct StagingFileGuard(Option<PathBuf>);
+
+impl StagingFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        self.0.as_deref().unwrap_or_else(|| Path::new(""))
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for StagingFileGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+/// Computes a randomized sibling `.tmp.<pid>.<seq>.<nonce>` staging path in the same directory as `target_path`.
 pub(crate) fn staging_path_for(target_path: &Path) -> Result<PathBuf> {
     let fname = target_path
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| anyhow!("target path {:?} has no valid UTF-8 filename", target_path))?;
-    Ok(target_path.with_file_name(format!("{fname}.tmp")))
+    let (seq, nonce) = next_staging_nonce();
+    let pid = std::process::id();
+    let candidate = format!("{fname}.tmp.{pid}.{seq}.{nonce:032x}");
+    if candidate.len() <= 240 {
+        Ok(target_path.with_file_name(candidate))
+    } else {
+        Ok(target_path.with_file_name(format!(".nyx.tmp.{pid}.{seq}.{nonce:032x}")))
+    }
+}
+
+pub(crate) fn open_exclusive_staging(target_path: &Path) -> Result<(StagingFileGuard, std::fs::File)> {
+    if let Some(parent) = target_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            create_private_dir_all(parent).with_context(|| format!("failed to create directory {:?}", parent))?;
+        }
+    }
+    for _ in 0..64 {
+        let tmp_path = staging_path_for(target_path)?;
+        match open_exclusive_private_file(&tmp_path) {
+            Ok(file) => return Ok((StagingFileGuard::new(tmp_path), file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(e).with_context(|| format!("failed to create staging file {:?}", tmp_path));
+            }
+        }
+    }
+    bail!("failed to allocate unique staging file for {:?}", target_path)
 }
 
 /// Atomically renames `staging_path` onto `target_path` (`MoveFileExW` semantics on Windows NTFS).
 pub fn atomic_rename(staging_path: &Path, target_path: &Path) -> Result<()> {
     if let Some(parent) = target_path.parent() {
         if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).with_context(|| format!("failed to create directory {:?}", parent))?;
+            create_private_dir_all(parent).with_context(|| format!("failed to create directory {:?}", parent))?;
         }
     }
-    std::fs::rename(staging_path, target_path)
-        .with_context(|| format!("atomic rename {:?} -> {:?} failed", staging_path, target_path))
+    for attempt in 0..=20 {
+        match std::fs::rename(staging_path, target_path) {
+            Ok(()) => return Ok(()),
+            Err(e)
+                if attempt < 20
+                    && (e.kind() == std::io::ErrorKind::PermissionDenied
+                        || matches!(e.raw_os_error(), Some(5 | 32))) =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(e) => {
+                return Err(e).with_context(|| format!("atomic rename {:?} -> {:?} failed", staging_path, target_path));
+            }
+        }
+    }
+    bail!("atomic rename {:?} -> {:?} failed", staging_path, target_path)
 }
 
-/// Writes `bytes` to a sibling `.tmp` file, flushes OS buffers, closes the handle,
-/// and atomically renames into `target_path` so concurrent readers never see a torn file.
+/// Writes `bytes` to an exclusive randomized sibling staging file (`0o600` on Unix), flushes OS buffers,
+/// closes the handle, and atomically renames into `target_path` so concurrent readers never see a torn file.
 pub fn atomic_write_bytes(target_path: &Path, bytes: &[u8]) -> Result<()> {
-    if let Some(parent) = target_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).with_context(|| format!("failed to create directory {:?}", parent))?;
-        }
-    }
-    let tmp_path = staging_path_for(target_path)?;
+    let (mut guard, file) = open_exclusive_staging(target_path)?;
     {
-        let mut f = std::fs::File::create(&tmp_path)
-            .with_context(|| format!("failed to create staging file {:?}", tmp_path))?;
-        f.write_all(bytes).with_context(|| format!("failed to write staging file {:?}", tmp_path))?;
-        f.sync_all().with_context(|| format!("failed to sync staging file {:?}", tmp_path))?;
+        let mut f = file;
+        f.write_all(bytes).with_context(|| format!("failed to write staging file {:?}", guard.path()))?;
+        f.sync_all().with_context(|| format!("failed to sync staging file {:?}", guard.path()))?;
     }
-    atomic_rename(&tmp_path, target_path)
+    atomic_rename(guard.path(), target_path)?;
+    guard.disarm();
+    Ok(())
+}
+
+/// Serializes `fb` into an exclusive randomized sibling staging file, syncs, and atomically renames onto `target_path`.
+pub(crate) fn write_file_builder_atomic(fb: FileBuilder, target_path: &Path) -> Result<()> {
+    let (mut guard, file) = open_exclusive_staging(target_path)?;
+    {
+        let mut f = file;
+        fb.finish_to(&mut f).with_context(|| format!("failed to write staged HDF5 file {:?}", guard.path()))?;
+        f.sync_all().with_context(|| format!("failed to sync staged HDF5 file {:?}", guard.path()))?;
+    }
+    atomic_rename(guard.path(), target_path)?;
+    guard.disarm();
+    Ok(())
 }
 
 /// One parameter-sweep evaluation point (`params` + complex mode eigenvalues).
@@ -90,8 +278,21 @@ impl SweepCheckpoint {
         if param_names.is_empty() {
             bail!("SweepCheckpoint requires at least one parameter column name");
         }
+        if param_names.len() > MAX_SWEEP_PARAMS {
+            bail!("SweepCheckpoint param count {} exceeds MAX_SWEEP_PARAMS ({})", param_names.len(), MAX_SWEEP_PARAMS);
+        }
+        if n_modes > MAX_SWEEP_MODES {
+            bail!("SweepCheckpoint mode count {} exceeds MAX_SWEEP_MODES ({})", n_modes, MAX_SWEEP_MODES);
+        }
         let owned_names: Vec<String> = param_names.iter().map(|&s| s.to_string()).collect();
         let params_json = serde_json::to_string(&owned_names)?;
+        if params_json.len() > MAX_SWEEP_PARAM_NAMES_JSON_BYTES {
+            bail!(
+                "SweepCheckpoint param_names_json ({} B) exceeds MAX_SWEEP_PARAM_NAMES_JSON_BYTES ({})",
+                params_json.len(),
+                MAX_SWEEP_PARAM_NAMES_JSON_BYTES
+            );
+        }
 
         let mut fb = FileBuilder::new();
         fb.set_attr("format", AttrValue::VarLenString("nyx-sweep".into()));
@@ -126,19 +327,12 @@ impl SweepCheckpoint {
             .with_maxshape(&[MaxExtent::Unlimited])
             .with_chunks(&[Self::DEFAULT_CHUNK_POINTS.max(4096)]);
 
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
-        }
-        let tmp_path = staging_path_for(path)?;
-        fb.write(&tmp_path)?;
-        atomic_rename(&tmp_path, path)?;
+        write_file_builder_atomic(fb, path)?;
 
         Ok(Self { path: path.to_path_buf(), param_names: owned_names, n_modes, use_lzf })
     }
 
-    /// Opens an existing `.h5` sweep checkpoint file and reads its column schema.
+    /// Opens an existing `.h5` sweep checkpoint file and reads its column schema under [`SEC-23`] bounds.
     pub fn open(path: &Path) -> Result<Self> {
         let file = File::open_streaming(path)?;
         let attrs = file.root().attrs()?;
@@ -147,8 +341,29 @@ impl SweepCheckpoint {
             bail!("unexpected sweep checkpoint format {:?}", format);
         }
         let params_json = attr_str(&attrs, "param_names_json")?;
+        if params_json.len() > MAX_SWEEP_PARAM_NAMES_JSON_BYTES {
+            bail!(
+                "sweep checkpoint param_names_json ({} B) exceeds limit {} B",
+                params_json.len(),
+                MAX_SWEEP_PARAM_NAMES_JSON_BYTES
+            );
+        }
         let param_names: Vec<String> = serde_json::from_str(&params_json)?;
-        let n_modes = attr_i64(&attrs, "n_modes")?.max(0) as usize;
+        if param_names.is_empty() || param_names.len() > MAX_SWEEP_PARAMS {
+            bail!(
+                "sweep checkpoint param count {} out of bounds (1..={})",
+                param_names.len(),
+                MAX_SWEEP_PARAMS
+            );
+        }
+        let raw_modes = attr_i64(&attrs, "n_modes")?;
+        if raw_modes < 0 {
+            bail!("negative n_modes {} in sweep checkpoint", raw_modes);
+        }
+        let n_modes = usize::try_from(raw_modes).map_err(|_| anyhow!("n_modes {} overflows usize", raw_modes))?;
+        if n_modes > MAX_SWEEP_MODES {
+            bail!("sweep checkpoint mode count {} exceeds limit {}", n_modes, MAX_SWEEP_MODES);
+        }
         let use_lzf = attr_i64(&attrs, "use_lzf").unwrap_or(0) != 0;
         Ok(Self { path: path.to_path_buf(), param_names, n_modes, use_lzf })
     }
@@ -234,18 +449,43 @@ impl SweepCheckpoint {
 
     /// Reads all stored sweep points back under an explicit [`ReadBudgetConfig`].
     pub fn read_points_with_budget(&self, budget: ReadBudgetConfig) -> Result<Vec<SweepPoint>> {
+        if self.param_names.len() > MAX_SWEEP_PARAMS {
+            bail!(
+                "sweep checkpoint param count {} exceeds MAX_SWEEP_PARAMS ({})",
+                self.param_names.len(),
+                MAX_SWEEP_PARAMS
+            );
+        }
+        if self.n_modes > MAX_SWEEP_MODES {
+            bail!("sweep checkpoint mode count {} exceeds MAX_SWEEP_MODES ({})", self.n_modes, MAX_SWEEP_MODES);
+        }
         let file = File::open_streaming(&self.path)?;
-        let read_col = |name: &str| -> Result<Vec<f64>> {
+        let mut total_bytes = 0u64;
+        let mut read_col = |name: &str| -> Result<Vec<f64>> {
             let ds: Dataset = file.dataset(name)?;
-            let shape = ds.shape()?;
-            let elems = shape
-                .iter()
-                .try_fold(1u64, |acc, &d| acc.checked_mul(d))
-                .ok_or_else(|| anyhow!("shape overflow on sweep column '{}'", name))?;
-            let bytes = elems.checked_mul(8).ok_or_else(|| anyhow!("byte size overflow"))?;
-            if bytes > budget.max_dataset_bytes {
-                bail!("sweep column '{}' ({} B) exceeds read budget {} B", name, bytes, budget.max_dataset_bytes);
+            let elem_bytes = ds.element_size()?.max(1);
+            if let Some(chunk_dims) = ds.chunk_shape()? {
+                let chunk_elems = chunk_dims
+                    .iter()
+                    .try_fold(1u64, |acc, &d| acc.checked_mul(d))
+                    .ok_or_else(|| anyhow!("chunk shape overflow on sweep column '{}'", name))?;
+                let chunk_bytes = chunk_elems
+                    .checked_mul(elem_bytes)
+                    .ok_or_else(|| anyhow!("chunk byte size overflow on sweep column '{}'", name))?;
+                if chunk_bytes > budget.max_dataset_bytes {
+                    bail!(
+                        "sweep column '{}' chunk size ({} B) exceeds read budget {} B",
+                        name,
+                        chunk_bytes,
+                        budget.max_dataset_bytes
+                    );
+                }
             }
+            let shape = ds.shape()?;
+            let elems = check_shape_budget(&shape, elem_bytes.max(8), budget.max_dataset_bytes)
+                .with_context(|| format!("sweep column '{}'", name))?;
+            let bytes = elems.checked_mul(8).ok_or_else(|| anyhow!("byte size overflow"))?;
+            account_budget_bytes(&mut total_bytes, bytes, budget.max_total_result_bytes, name)?;
             Ok(ds.read_f64()?)
         };
 
@@ -435,5 +675,161 @@ mod tests {
 
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn staging_path_is_randomized_and_atomic_write_ignores_preplanted_static_tmp() {
+        let dir = std::env::temp_dir().join(format!("nyx-storage-staging-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        create_private_dir_all(&dir).unwrap();
+
+        let target = dir.join("result.xdmf");
+        let p1 = staging_path_for(&target).unwrap();
+        let p2 = staging_path_for(&target).unwrap();
+        assert_ne!(p1, p2);
+        let name1 = p1.file_name().unwrap().to_string_lossy();
+        assert!(
+            name1.contains(&format!("result.xdmf.tmp.{}.", std::process::id())),
+            "unexpected staging name: {name1}"
+        );
+        assert!(!name1.ends_with(".tmp"));
+
+        // Pre-plant legacy static `<fname>.tmp` and verify atomic_write_bytes never touches it
+        let static_tmp = dir.join("result.xdmf.tmp");
+        std::fs::write(&static_tmp, b"preplanted").unwrap();
+        atomic_write_bytes(&target, b"<Xdmf/>").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"<Xdmf/>");
+        assert_eq!(std::fs::read(&static_tmp).unwrap(), b"preplanted");
+
+        // StagingFileGuard cleans up on drop when not disarmed
+        let dropped_stage = {
+            let (guard, f) = open_exclusive_staging(&target).unwrap();
+            let p = guard.path().to_path_buf();
+            assert!(p.exists());
+            drop(f);
+            drop(guard);
+            p
+        };
+        assert!(!dropped_stage.exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o7777, 0o700);
+            let victim = dir.join("victim.txt");
+            std::fs::write(&victim, b"untouched").unwrap();
+            let link_tmp = dir.join("ckpt.h5.tmp");
+            std::os::unix::fs::symlink(&victim, &link_tmp).unwrap();
+            let h5 = dir.join("ckpt.h5");
+            SweepCheckpoint::create(&h5, &["w"], 1).unwrap();
+            assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
+            assert_eq!(std::fs::metadata(&target).unwrap().permissions().mode() & 0o7777, 0o600);
+            assert_eq!(std::fs::metadata(&h5).unwrap().permissions().mode() & 0o7777, 0o600);
+
+            let shared = dir.join("shared_setgid");
+            std::fs::create_dir(&shared).unwrap();
+            std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o2770)).unwrap();
+            let shared_xdmf = shared.join("sub/out.xdmf");
+            atomic_write_bytes(&shared_xdmf, b"<Xdmf/>").unwrap();
+            assert_eq!(std::fs::metadata(shared.join("sub")).unwrap().permissions().mode() & 0o7777, 0o2770);
+            assert_eq!(std::fs::metadata(&shared_xdmf).unwrap().permissions().mode() & 0o7777, 0o660);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sweep_checkpoint_open_enforces_mode_param_and_json_limits() {
+        let dir = std::env::temp_dir().join(format!("nyx-storage-sweep-bounds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Excessive n_modes (> 4096)
+        let bad_modes = dir.join("bad_modes.h5");
+        let mut fb = FileBuilder::new();
+        fb.set_attr("format", AttrValue::VarLenString("nyx-sweep".into()));
+        fb.set_attr("param_names_json", AttrValue::VarLenString("[\"w\"]".into()));
+        fb.set_attr("n_modes", AttrValue::I64((MAX_SWEEP_MODES + 1) as i64));
+        write_file_builder_atomic(fb, &bad_modes).unwrap();
+        let err_m = SweepCheckpoint::open(&bad_modes).unwrap_err().to_string();
+        assert!(err_m.contains("mode count"), "{err_m}");
+
+        // Excessive param_names (> 256)
+        let bad_params = dir.join("bad_params.h5");
+        let many: Vec<String> = (0..=MAX_SWEEP_PARAMS).map(|i| format!("p{i}")).collect();
+        let mut fb = FileBuilder::new();
+        fb.set_attr("format", AttrValue::VarLenString("nyx-sweep".into()));
+        fb.set_attr("param_names_json", AttrValue::VarLenString(serde_json::to_string(&many).unwrap()));
+        fb.set_attr("n_modes", AttrValue::I64(1));
+        write_file_builder_atomic(fb, &bad_params).unwrap();
+        let err_p = SweepCheckpoint::open(&bad_params).unwrap_err().to_string();
+        assert!(err_p.contains("param count"), "{err_p}");
+
+        // Oversized param_names_json (> 4 MiB)
+        let bad_json = dir.join("bad_json.h5");
+        let huge = format!("[\"{}\"]", "a".repeat(MAX_SWEEP_PARAM_NAMES_JSON_BYTES + 16));
+        let mut fb = FileBuilder::new();
+        fb.set_attr("format", AttrValue::VarLenString("nyx-sweep".into()));
+        fb.set_attr("param_names_json", AttrValue::VarLenString(huge));
+        fb.set_attr("n_modes", AttrValue::I64(1));
+        write_file_builder_atomic(fb, &bad_json).unwrap();
+        let err_j = SweepCheckpoint::open(&bad_json).unwrap_err().to_string();
+        assert!(err_j.contains("param_names_json"), "{err_j}");
+
+        // create_with_options rejects out-of-bounds params / modes as well
+        let too_many_refs: Vec<&str> = many.iter().map(|s| s.as_str()).collect();
+        assert!(SweepCheckpoint::create(&dir.join("never.h5"), &too_many_refs, 0).is_err());
+        assert!(SweepCheckpoint::create(&dir.join("never2.h5"), &["w"], MAX_SWEEP_MODES + 1).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_points_with_budget_enforces_chunk_and_cumulative_bytes() {
+        let dir = std::env::temp_dir().join(format!("nyx-storage-sweep-budget-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Cumulative column bytes exceed max_total_result_bytes even when each single column fits max_dataset_bytes.
+        let path = dir.join("cum.h5");
+        let ckpt = SweepCheckpoint::create(&path, &["w", "h"], 2).unwrap();
+        for i in 0..8 {
+            ckpt.append_point(&SweepPoint {
+                params: vec![i as f64, i as f64 * 2.0],
+                eig_re: vec![1.0, 2.0],
+                eig_im: vec![0.0, 0.0],
+            })
+            .unwrap();
+        }
+        // 6 columns * 8 floats * 8 B = 384 B; each column = 64 B.
+        let tight_total = ReadBudgetConfig {
+            max_dataset_bytes: 256,
+            max_total_result_bytes: 200,
+            ..ReadBudgetConfig::default()
+        };
+        let err_cum = ckpt.read_points_with_budget(tight_total).unwrap_err().to_string();
+        assert!(err_cum.contains("cumulative result size"), "{err_cum}");
+
+        // 2. Chunk byte size > budget.max_dataset_bytes even when logical shape is small.
+        let chunk_path = dir.join("big_chunk.h5");
+        let mut fb = FileBuilder::new();
+        fb.set_attr("format", AttrValue::VarLenString("nyx-sweep".into()));
+        fb.set_attr("param_names_json", AttrValue::VarLenString("[\"w\"]".into()));
+        fb.set_attr("n_modes", AttrValue::I64(0));
+        fb.create_dataset("w")
+            .with_f64_data(&[1.0, 2.0])
+            .with_maxshape(&[MaxExtent::Unlimited])
+            .with_chunks(&[64]); // 64 * 8 = 512 B chunk, while dataset itself is only 2 * 8 = 16 B
+        write_file_builder_atomic(fb, &chunk_path).unwrap();
+        let reopened = SweepCheckpoint::open(&chunk_path).unwrap();
+        let tight_chunk = ReadBudgetConfig {
+            max_dataset_bytes: 256,
+            max_total_result_bytes: 1024,
+            ..ReadBudgetConfig::default()
+        };
+        let err_chunk = reopened.read_points_with_budget(tight_chunk).unwrap_err().to_string();
+        assert!(err_chunk.contains("chunk size"), "{err_chunk}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -107,9 +107,12 @@ pub struct Resolved {
 
 // ------------------------------------------------------------------------------------------------ text form
 
+const MAX_SELECTOR_DEPTH: usize = 128;
+
 struct Parser<'a> {
     s: &'a str,
     i: usize,
+    depth: usize,
 }
 
 fn bad<T>(msg: impl Into<String>) -> Result<T, GeomError> {
@@ -176,6 +179,15 @@ fn axis_of(s: &str) -> GeomResult<Axis> {
 }
 
 impl Parser<'_> {
+    fn enter<T>(&mut self, f: impl FnOnce(&mut Self) -> GeomResult<T>) -> GeomResult<T> {
+        if self.depth >= MAX_SELECTOR_DEPTH {
+            return bad(format!("selector nesting exceeds maximum depth of {MAX_SELECTOR_DEPTH}"));
+        }
+        self.depth += 1;
+        let r = f(self);
+        self.depth -= 1;
+        r
+    }
     fn ws(&mut self) {
         while self.s[self.i..].starts_with(char::is_whitespace) {
             self.i += self.s[self.i..].chars().next().map_or(1, char::len_utf8);
@@ -204,16 +216,18 @@ impl Parser<'_> {
         match self.peek() {
             Some('!') => {
                 self.i += 1;
-                Ok(Selector::Not(Box::new(self.unary()?)))
+                self.enter(|p| Ok(Selector::Not(Box::new(p.unary()?))))
             }
             Some('(') => {
                 self.i += 1;
-                let s = self.sel()?;
-                if self.peek() != Some(')') {
-                    return bad("missing ')' in selector");
-                }
-                self.i += 1;
-                Ok(s)
+                self.enter(|p| {
+                    let s = p.sel()?;
+                    if p.peek() != Some(')') {
+                        return bad("missing ')' in selector");
+                    }
+                    p.i += 1;
+                    Ok(s)
+                })
             }
             Some(_) => self.atom(),
             None => bad("a selector is missing after an operator"),
@@ -291,7 +305,7 @@ impl Parser<'_> {
             }
             "boundary" | "adjacent" => {
                 need(1, 1)?;
-                let inner = parse(&args[0])?;
+                let inner = parse_with_depth(&args[0], self.depth + 1)?;
                 if word == "boundary" {
                     Selector::Boundary(Box::new(inner))
                 } else {
@@ -398,13 +412,21 @@ impl Parser<'_> {
     }
 }
 
-fn parse(s: &str) -> GeomResult<Selector> {
-    let mut p = Parser { s, i: 0 };
+fn parse_with_depth(s: &str, depth: usize) -> GeomResult<Selector> {
+    if depth > MAX_SELECTOR_DEPTH {
+        return bad(format!("selector nesting exceeds maximum depth of {MAX_SELECTOR_DEPTH}"));
+    }
+    let mut p = Parser { s, i: 0, depth };
     let r = p.sel()?;
     if p.peek().is_some() {
-        return bad(format!("unexpected '{}' in selector at position {}", &s[p.i..p.i + 1], p.i + 1));
+        let ch = s[p.i..].chars().next().unwrap_or('?');
+        return bad(format!("unexpected '{ch}' in selector at position {}", p.i + 1));
     }
     Ok(r)
+}
+
+fn parse(s: &str) -> GeomResult<Selector> {
+    parse_with_depth(s, 0)
 }
 
 fn pe(e: &Expr) -> String {
@@ -519,6 +541,7 @@ struct Ctx<'a> {
     ev: &'a Evaluated,
     warnings: Vec<String>,
     depth: usize,
+    eval_depth: usize,
     no_id: bool,
 }
 
@@ -568,14 +591,19 @@ impl Ctx<'_> {
     }
 
     fn is_polymorphic_box(s: &Selector) -> bool {
-        match s {
-            Selector::InBox(..) => true,
-            Selector::Not(a) => Self::is_polymorphic_box(a),
-            Selector::Union(a, b) | Selector::Inter(a, b) | Selector::Diff(a, b) => {
-                Self::is_polymorphic_box(a) && Self::is_polymorphic_box(b)
+        let mut stack = vec![s];
+        while let Some(cur) = stack.pop() {
+            match cur {
+                Selector::InBox(..) => {}
+                Selector::Not(a) => stack.push(a),
+                Selector::Union(a, b) | Selector::Inter(a, b) | Selector::Diff(a, b) => {
+                    stack.push(a);
+                    stack.push(b);
+                }
+                _ => return false,
             }
-            _ => false,
         }
+        true
     }
 
     fn region_id(&self, name: &str) -> Option<u32> {
@@ -625,6 +653,16 @@ impl Ctx<'_> {
     }
 
     fn go(&mut self, s: &Selector, universe: Option<&EntitySet>) -> GeomResult<EntitySet> {
+        if self.eval_depth > MAX_SELECTOR_DEPTH {
+            return bad(format!("selector evaluation exceeds maximum depth of {MAX_SELECTOR_DEPTH}"));
+        }
+        self.eval_depth += 1;
+        let res = self.go_inner(s, universe);
+        self.eval_depth -= 1;
+        res
+    }
+
+    fn go_inner(&mut self, s: &Selector, universe: Option<&EntitySet>) -> GeomResult<EntitySet> {
         let cx = self.ev.complex();
         let facets = self.facets();
         Ok(match s {
@@ -995,7 +1033,7 @@ impl Evaluated {
     }
 
     pub(crate) fn resolve_inner(&self, sel: &Selector, no_id: bool) -> GeomResult<Resolved> {
-        let mut c = Ctx { ev: self, warnings: vec![], depth: 0, no_id };
+        let mut c = Ctx { ev: self, warnings: vec![], depth: 0, eval_depth: 0, no_id };
         let set = c.go(sel, None)?;
         let mut warnings = c.warnings;
         if set.ids.is_empty() && warnings.is_empty() {

@@ -827,7 +827,8 @@ with h5py.File(p3d, "r") as f:
     let field_list: Vec<(String, String, usize)> =
         orig_v3.solutions[0].fields.iter().map(|(k, (name, _, _, _))| (k.clone(), name.clone(), 1usize)).collect();
     write_direct_xdmf(&xdmf_out, "reexport_v3_2d.h5", &v3_mesh, "ems", &v3_headers, &field_list)?;
-    let xdmf_str = generate_direct_xdmf("reexport_v3_2d.h5", &v3_mesh, "ems", &v3_headers, &field_list);
+    let xdmf_str = generate_direct_xdmf("reexport_v3_2d.h5", &v3_mesh, "ems", &v3_headers, &field_list)?;
+    assert!(!xdmf_str.contains("<!DOCTYPE"));
     assert!(xdmf_str.contains("<Xdmf Version=\"3.0\">"));
     assert!(xdmf_str.contains("reexport_v3_2d.h5:/results/ems/solution_0/fields/00_|E|"));
 

@@ -260,6 +260,11 @@ pub fn check() -> Result<(), String> {
     }
 }
 
+/// Returns `true` when a progress handle is active on this thread and cancellation was requested.
+pub fn is_cancelled() -> bool {
+    current().is_some_and(|p| p.is_cancelled())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

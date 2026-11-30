@@ -456,7 +456,11 @@ fn extrude_overlay_2d_inner(
             let xy_ext = (bhi[0] - blo[0]).max(bhi[1] - blo[1]).max(1e-300);
             let tol2 = 1e-6 * xy_ext;
             let cell2 = (4.0 * tol2).max(1e-12);
-            let gkey = |p: V2| -> (i64, i64) { ((p[0] / cell2).floor() as i64, (p[1] / cell2).floor() as i64) };
+            let clamp_coord = |v: f64| -> i64 {
+                let q = (v / cell2).floor();
+                if q.is_finite() { q.clamp(-1e12, 1e12) as i64 } else { 0 }
+            };
+            let gkey = |p: V2| -> (i64, i64) { (clamp_coord(p[0]), clamp_coord(p[1])) };
             let mut direct_parent: Vec<Option<u32>> = vec![None; n2];
             for pp in pairs {
                 if pp.a.kind != geom::select::EntityKind::Faces
@@ -544,18 +548,17 @@ fn extrude_overlay_2d_inner(
     };
 
     if !plan.opts.z_coarsen {
-        if let Some(max_cells) = eff_max_cells {
-            let mut projected_tets = 0usize;
-            for &layer_opt in &slab_layer {
-                if let Some(k) = layer_opt {
-                    projected_tets = projected_tets.saturating_add(3usize.saturating_mul(active_tris_per_layer[k]));
-                }
+        let max_cells = eff_max_cells.unwrap_or_else(crate::meshing::mesher::effective_max_extrusion_tets);
+        let mut projected_tets: u128 = 0;
+        for &layer_opt in &slab_layer {
+            if let Some(k) = layer_opt {
+                projected_tets = projected_tets.saturating_add(3u128.saturating_mul(active_tris_per_layer[k] as u128));
             }
-            if projected_tets > max_cells {
-                return Err(format!(
-                    "3D sheet mesh exceeds max_cells limit: n_tri2={ntri2}, n_slabs={n_active_slabs}, projected_tets={projected_tets} > max_cells={max_cells}; increase h / dz_min / z_growth_ratio, lower max_z_slabs, enable z_coarsen, or raise max_cells"
-                ));
-            }
+        }
+        if projected_tets > max_cells as u128 {
+            return Err(format!(
+                "3D sheet mesh exceeds max_cells limit: n_tri2={ntri2}, n_slabs={n_active_slabs}, projected_tets={projected_tets} > max_cells={max_cells}; increase h / dz_min / z_growth_ratio, lower max_z_slabs, enable z_coarsen, or raise max_cells"
+            ));
         }
         // Default exact prismatic Dompierre path (bit-identical to baseline when AF-2/5/6 flags are off)
         let mut used_v = vec![u32::MAX; nz * n2];
@@ -850,16 +853,17 @@ fn extrude_overlay_2d_inner(
         lvl
     };
 
-    if let Some(max_cells) = eff_max_cells {
-        let mut min_uncoarsened_tets = 0usize;
+    {
+        let max_cells = eff_max_cells.unwrap_or_else(crate::meshing::mesher::effective_max_extrusion_tets);
+        let mut min_uncoarsened_tets: u128 = 0;
         for (s, &layer_opt) in slab_layer.iter().enumerate() {
             if let Some(k) = layer_opt {
                 if level_of_zp[s] == 0 && level_of_zp[s + 1] == 0 {
-                    min_uncoarsened_tets = min_uncoarsened_tets.saturating_add(3usize.saturating_mul(active_tris_per_layer[k]));
+                    min_uncoarsened_tets = min_uncoarsened_tets.saturating_add(3u128.saturating_mul(active_tris_per_layer[k] as u128));
                 }
             }
         }
-        if min_uncoarsened_tets > max_cells {
+        if min_uncoarsened_tets > max_cells as u128 {
             return Err(format!(
                 "3D sheet mesh exceeds max_cells limit: n_tri2={ntri2}, n_slabs={n_active_slabs}, projected_tets={min_uncoarsened_tets} > max_cells={max_cells}; increase h / dz_min / z_growth_ratio, lower max_z_slabs, or raise max_cells"
             ));
@@ -1044,8 +1048,9 @@ fn extrude_overlay_2d_inner(
         }
     }
 
-    if let Some(max_cells) = eff_max_cells {
-        let mut projected_tets = 0usize;
+    {
+        let max_cells = eff_max_cells.unwrap_or_else(crate::meshing::mesher::effective_max_extrusion_tets);
+        let mut projected_tets: u128 = 0;
         for (s, &layer_opt) in slab_layer.iter().enumerate() {
             let Some(k) = layer_opt else { continue };
             let l = &st.layers[k];
@@ -1066,7 +1071,7 @@ fn extrude_overlay_2d_inner(
                 }
             }
         }
-        if projected_tets > max_cells {
+        if projected_tets > max_cells as u128 {
             return Err(format!(
                 "3D sheet mesh exceeds max_cells limit: n_tri2={ntri2}, n_slabs={n_active_slabs}, projected_tets={projected_tets} > max_cells={max_cells}; increase h / dz_min / z_growth_ratio, lower max_z_slabs, or raise max_cells"
             ));

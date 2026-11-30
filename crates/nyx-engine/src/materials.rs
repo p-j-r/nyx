@@ -11,10 +11,20 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// The folders searched for bundled/configured material files, first valid match wins when loading the base library:
-/// `NYX_MATERIALS` (a path list), split/bundle layouts near `current_exe()` (and its canonical target for symlinks),
-/// and an ancestor `materials` folder of the program or current working directory (a build tree).
-pub fn default_dirs() -> Vec<PathBuf> {
+fn is_cargo_profile_dir(dir: &Path) -> bool {
+    dir.join("deps").is_dir() && dir.join(".fingerprint").is_dir()
+}
+
+fn is_cargo_build_tree(exe_dirs: &[PathBuf]) -> bool {
+    exe_dirs.iter().any(|d| {
+        is_cargo_profile_dir(d)
+            || d.parent().is_some_and(|p| {
+                matches!(d.file_name().and_then(|n| n.to_str()), Some("deps" | "examples")) && is_cargo_profile_dir(p)
+            })
+    })
+}
+
+fn collect_default_dirs(exe_dirs: &[PathBuf], cwd: Option<&Path>, allow_ancestor_scan: bool) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = vec![];
     let mut push_unique = |p: PathBuf| {
         if !v.contains(&p) {
@@ -31,18 +41,7 @@ pub fn default_dirs() -> Vec<PathBuf> {
             .map(|r| r.filter_map(|e| e.ok()).any(|e| e.path().extension().and_then(|x| x.to_str()) == Some("toml")))
             .unwrap_or(false)
     };
-    let mut exe_dirs: Vec<PathBuf> = vec![];
-    if let Ok(exe) = std::env::current_exe() {
-        for cand in [Some(exe.clone()), exe.canonicalize().ok()] {
-            if let Some(d) = cand.as_deref().and_then(Path::parent) {
-                let dp = d.to_path_buf();
-                if !exe_dirs.contains(&dp) {
-                    exe_dirs.push(dp);
-                }
-            }
-        }
-    }
-    for d in &exe_dirs {
+    for d in exe_dirs {
         for rel in [
             d.join("materials"),
             d.join("..").join("materials"),
@@ -54,22 +53,46 @@ pub fn default_dirs() -> Vec<PathBuf> {
             }
         }
     }
-    let mut starts = exe_dirs;
-    if let Ok(cwd) = std::env::current_dir() {
-        starts.push(cwd);
-    }
-    for s in starts {
-        let mut d: Option<&Path> = Some(&s);
-        while let Some(dir) = d {
-            let m = dir.join("materials");
-            if has_files(&m) {
-                push_unique(m);
-                break;
+    if allow_ancestor_scan {
+        let mut starts: Vec<PathBuf> = exe_dirs.to_vec();
+        if let Some(c) = cwd {
+            starts.push(c.to_path_buf());
+        }
+        for s in starts {
+            let mut d: Option<&Path> = Some(&s);
+            while let Some(dir) = d {
+                let m = dir.join("materials");
+                if has_files(&m) {
+                    push_unique(m);
+                    break;
+                }
+                d = dir.parent();
             }
-            d = dir.parent();
         }
     }
     v
+}
+
+/// The folders searched for bundled/configured material files, first valid match wins when loading the base library:
+/// `NYX_MATERIALS` (a path list), split/bundle layouts near `current_exe()` (and its canonical target for symlinks),
+/// and — only in debug/Cargo dev trees or when `NYX_DEV_MATERIALS` is set — an ancestor `materials` folder of the program or current working directory.
+pub fn default_dirs() -> Vec<PathBuf> {
+    let mut exe_dirs: Vec<PathBuf> = vec![];
+    if let Ok(exe) = std::env::current_exe() {
+        for cand in [Some(exe.clone()), exe.canonicalize().ok()] {
+            if let Some(d) = cand.as_deref().and_then(Path::parent) {
+                let dp = d.to_path_buf();
+                if !exe_dirs.contains(&dp) {
+                    exe_dirs.push(dp);
+                }
+            }
+        }
+    }
+    let allow_ancestor_scan = cfg!(debug_assertions)
+        || std::env::var_os("NYX_DEV_MATERIALS").is_some_and(|v| !v.is_empty() && v != "0")
+        || is_cargo_build_tree(&exe_dirs);
+    let cwd = if allow_ancestor_scan { std::env::current_dir().ok() } else { None };
+    collect_default_dirs(&exe_dirs, cwd.as_deref(), allow_ancestor_scan)
 }
 
 /// The user's writable material overlay folder (`<workspace>/materials`, i.e. `$NYX_WORKSPACE/materials` or `Documents/nyx/materials`).
@@ -680,5 +703,53 @@ impl Engine {
     /// Evaluates Zimmermann arbitrary-purity BCS complex conductivity and thin-film surface impedance.
     pub fn bcs_surface_impedance(&self, args: &Value) -> Result<Value, Error> {
         self.bcs_surface_impedance_cmd(args)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_dirs_blocks_cwd_ancestor_scan_when_not_in_dev_or_cargo_tree() {
+        let root = crate::path_guard::create_private_temp_dir("nyx-mats-dirs").unwrap();
+        let install_bin = root.join("install").join("bin");
+        let install_mats = root.join("install").join("materials");
+        let untrusted_cwd = root.join("scratch").join("work");
+        let untrusted_mats = root.join("scratch").join("materials");
+        std::fs::create_dir_all(&install_bin).unwrap();
+        std::fs::create_dir_all(&install_mats).unwrap();
+        std::fs::create_dir_all(&untrusted_cwd).unwrap();
+        std::fs::create_dir_all(&untrusted_mats).unwrap();
+        std::fs::write(install_mats.join("installed.toml"), "name = \"installed\"\n").unwrap();
+        std::fs::write(untrusted_mats.join("evil.toml"), "name = \"evil\"\n").unwrap();
+
+        assert!(!is_cargo_build_tree(std::slice::from_ref(&install_bin)));
+        let prod_dirs = collect_default_dirs(std::slice::from_ref(&install_bin), Some(&untrusted_cwd), false);
+        let canon_install_mats = install_mats.canonicalize().unwrap();
+        let canon_untrusted_mats = untrusted_mats.canonicalize().unwrap();
+        assert!(
+            prod_dirs.iter().any(|p| p.canonicalize().ok().as_ref() == Some(&canon_install_mats)),
+            "exe-relative materials must stay active: {prod_dirs:?}"
+        );
+        assert!(
+            !prod_dirs.iter().any(|p| p.canonicalize().ok().as_ref() == Some(&canon_untrusted_mats)),
+            "production must block CWD ancestor scan: {prod_dirs:?}"
+        );
+
+        let dev_dirs = collect_default_dirs(std::slice::from_ref(&install_bin), Some(&untrusted_cwd), true);
+        assert!(
+            dev_dirs.iter().any(|p| p.canonicalize().ok().as_ref() == Some(&canon_untrusted_mats)),
+            "dev mode keeps CWD ancestor scan: {dev_dirs:?}"
+        );
+
+        let cargo_profile = root.join("target").join("release");
+        let cargo_deps = cargo_profile.join("deps");
+        std::fs::create_dir_all(cargo_profile.join(".fingerprint")).unwrap();
+        std::fs::create_dir_all(&cargo_deps).unwrap();
+        assert!(is_cargo_build_tree(&[cargo_profile]));
+        assert!(is_cargo_build_tree(&[cargo_deps]));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

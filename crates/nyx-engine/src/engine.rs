@@ -121,8 +121,12 @@ pub struct Engine {
     pub(crate) memory_wait_timeout: Option<f64>,
     /// what the mesh-convergence checks of this session found, by the problem key they were made for (`validated.rs`)
     pub(crate) checks: BTreeMap<String, crate::validated::Check>,
-    /// when set, every file or folder argument of a command must lie inside this folder (`path_guard.rs`); a script host turns it on
-    pub(crate) path_root: Option<PathBuf>,
+    /// when non-empty, every file or folder argument of a command must lie inside one of these folders (`path_guard.rs`)
+    pub(crate) path_roots: Vec<PathBuf>,
+    /// when true, every solve/sweep/convergence must run isolated in a worker process (`isolate: false`, `shared: false`, `force: true` are refused)
+    pub(crate) isolate_locked: bool,
+    /// when true, remote material network access is refused even without `path_root`
+    pub(crate) offline: bool,
     /// the script (name, text) driving this engine, when one does: the runs it makes keep the text and its hash (`store_link.rs`)
     pub(crate) script: Option<(String, String)>,
     /// most recently saved, opened, or run-recorded `results.h5` path paired with the project stamp it came from
@@ -198,7 +202,9 @@ impl Engine {
             memory_probe: Arc::new(crate::process::system_memory),
             memory_wait_timeout: None,
             checks: BTreeMap::new(),
-            path_root: None,
+            path_roots: Vec::new(),
+            isolate_locked: false,
+            offline: false,
             script: None,
             last_results_h5: None,
         }
@@ -214,16 +220,41 @@ impl Engine {
     /// leaves it (by `..`, an absolute path or a link) makes the command fail before it runs. `None` turns the guard off. A front-end that
     /// runs a script turns it on for the run; the window and the MCP server do not use it.
     pub fn set_path_root(&mut self, root: Option<&std::path::Path>) -> Result<(), String> {
-        self.path_root = match root {
-            Some(r) => Some(crate::path_guard::absolute_root(r)?),
-            None => None,
+        self.path_roots = match root {
+            Some(r) => vec![crate::path_guard::absolute_root(r)?],
+            None => Vec::new(),
         };
         Ok(())
     }
 
-    /// The folder the path guard keeps commands in, when it is on.
+    /// Confines command path arguments to lie inside at least one folder in `roots` (validated via `absolute_root`); an empty list turns the guard off.
+    pub fn set_path_roots(&mut self, roots: Vec<PathBuf>) -> Result<(), String> {
+        let mut abs = Vec::with_capacity(roots.len());
+        for r in &roots {
+            abs.push(crate::path_guard::absolute_root(r)?);
+        }
+        self.path_roots = abs;
+        Ok(())
+    }
+
+    /// The folders the path guard keeps commands in.
+    pub fn path_roots(&self) -> &[PathBuf] {
+        &self.path_roots
+    }
+
+    /// Primary folder kept for commands when path guard is active.
     pub fn path_root(&self) -> Option<&std::path::Path> {
-        self.path_root.as_deref()
+        self.path_roots.first().map(PathBuf::as_path)
+    }
+
+    /// Enables or disables programmatic offline mode for this engine instance (refuses remote material HTTP downloads).
+    pub fn set_offline(&mut self, offline: bool) {
+        self.offline = offline;
+    }
+
+    /// Returns whether this engine instance or the process environment is in offline mode.
+    pub fn is_offline(&self) -> bool {
+        self.offline || crate::material_fetch::is_offline()
     }
 
     /// Keeps what solves cost in `path` (JSON lines, appended to) and learns from what it holds: the memory and time estimates of later solves
@@ -259,7 +290,35 @@ impl Engine {
     /// does. The solves of an engine with another registry or mesher than the compiled-in ones cannot be isolated.
     pub fn set_worker(&mut self, worker: PathBuf, by_default: bool) {
         self.worker = Some(worker);
-        self.isolate_default = by_default;
+        self.isolate_default = by_default || self.isolate_locked;
+    }
+
+    /// Locks worker-process isolation on for sandboxed/untrusted sessions: forces isolated worker execution
+    /// and rejects commands requesting `isolate: false`, `shared: false`, or `force: true`.
+    pub fn lock_worker_isolation(&mut self) {
+        self.isolate_locked = true;
+        if self.worker.is_none() {
+            self.set_self_as_worker(true);
+        } else {
+            self.isolate_default = true;
+        }
+    }
+
+    /// Rejects `isolate: false`, `shared: false`, and `force: true` in command arguments when `isolate_locked` is enabled.
+    pub(crate) fn check_isolation_args(&self, args: &Value) -> Result<(), Error> {
+        if !self.isolate_locked {
+            return Ok(());
+        }
+        if args.get("isolate").and_then(Value::as_bool) == Some(false) {
+            return Err(Error::invalid("worker isolation is locked: `isolate: false` is refused"));
+        }
+        if args.get("shared").and_then(Value::as_bool) == Some(false) {
+            return Err(Error::invalid("worker isolation is locked: `shared: false` is refused"));
+        }
+        if args.get("force").and_then(Value::as_bool) == Some(true) {
+            return Err(Error::invalid("worker isolation is locked: `force: true` is refused"));
+        }
+        Ok(())
     }
 
     /// Names the folder whose `queue` this engine shares with every other program that names it (the window, the MCP server, `nyx queue`), and
@@ -529,6 +588,17 @@ impl Engine {
         opts: &QueueOpts,
         purpose: Purpose,
     ) -> Result<JobId, Error> {
+        if self.isolate_locked {
+            if opts.isolate == Some(false) {
+                return Err(Error::invalid("worker isolation is locked: `isolate: false` is refused"));
+            }
+            if opts.shared == Some(false) {
+                return Err(Error::invalid("worker isolation is locked: `shared: false` is refused"));
+            }
+            if opts.force {
+                return Err(Error::invalid("worker isolation is locked: `force: true` is refused"));
+            }
+        }
         let lane_key = |t: &[String]| match purpose {
             Purpose::Current => format!("solve {}", t.join(",")),
             Purpose::Point { sweep, index } => format!("sweep {sweep} point {index}"),
@@ -598,8 +668,8 @@ impl Engine {
         // in a worker process (P4)? the library the worker is given is the one this job would have used
         // asked for in the request, it must be possible or the request fails with the reason; only by the engine's default, a solve that cannot
         // be isolated (no worker, another registry or mesher, no HDF5) runs in this process as before
-        let explicit = opts.isolate == Some(true) || explicit_shared;
-        let remote = if shared_q.is_some() || opts.isolate.unwrap_or(self.isolate_default) {
+        let explicit = self.isolate_locked || opts.isolate == Some(true) || explicit_shared;
+        let remote = if self.isolate_locked || shared_q.is_some() || opts.isolate.unwrap_or(self.isolate_default) {
             let why_not = if self.worker.is_none() {
                 Some("this engine has no worker program (`Engine::set_worker`: nyx and nyx-mcp use themselves)")
             } else if !self.isolable {
@@ -621,7 +691,7 @@ impl Engine {
                     save_fields,
                     post_analyses: post_analyses.clone(),
                     retain_amr_data,
-                    path_root: self.path_root.clone(),
+                    path_roots: self.path_roots.clone(),
                 }),
                 (Some(why), _) if explicit => return Err(Error::invalid(format!("`isolate` is not possible: {why}"))),
                 _ => None,
@@ -837,6 +907,17 @@ impl Engine {
     /// `open_results` reads, once the item is `done`. A queue worker is started when none runs. Needs a worker program and a build with HDF5.
     #[cfg(feature = "hdf5")]
     pub fn queue_detached(&mut self, targets: Option<Vec<String>>, opts: &QueueOpts) -> Result<Value, Error> {
+        if self.isolate_locked {
+            if opts.isolate == Some(false) {
+                return Err(Error::invalid("worker isolation is locked: `isolate: false` is refused"));
+            }
+            if opts.shared == Some(false) {
+                return Err(Error::invalid("worker isolation is locked: `shared: false` is refused"));
+            }
+            if opts.force {
+                return Err(Error::invalid("worker isolation is locked: `force: true` is refused"));
+            }
+        }
         let q = self
             .shared()
             .ok_or_else(|| Error::invalid("`detached` needs a workspace folder (the shared queue lives in it)"))?;
@@ -873,7 +954,7 @@ impl Engine {
             save_fields: opts.save_fields,
             post_analyses: opts.post_analyses.clone(),
             retain_amr_data: opts.retain_amr_data || self.project.mesh.retain_amr_data,
-            path_root: self.path_root.clone(),
+            path_roots: self.path_roots.clone(),
         };
         let item = crate::shared_queue::NewItem {
             owner: self.owner.clone(),
@@ -946,8 +1027,21 @@ impl Engine {
         tolerance: Option<f64>,
         matching: &crate::convergence::Matching,
         opts: &QueueOpts,
-        limits: crate::convergence::Limits,
+        mut limits: crate::convergence::Limits,
     ) -> Result<JobId, Error> {
+        if self.isolate_locked {
+            if opts.isolate == Some(false) || limits.isolate == Some(false) {
+                return Err(Error::invalid("worker isolation is locked: `isolate: false` is refused"));
+            }
+            if opts.shared == Some(false) {
+                return Err(Error::invalid("worker isolation is locked: `shared: false` is refused"));
+            }
+            if opts.force || limits.force {
+                return Err(Error::invalid("worker isolation is locked: `force: true` is refused"));
+            }
+            limits.isolate = Some(true);
+            limits.force = false;
+        }
         if !(factor.is_finite() && factor > 0.0 && factor != 1.0) {
             return Err(Error::invalid(
                 "`factor` is the ratio of the comparison element size to the present one: positive and not 1 (0.6 refines, 1.5 coarsens)",
@@ -978,8 +1072,13 @@ impl Engine {
     /// Starts reading a results file, meshing its project again and checking the mesh against the stored one, on a job. The engine is not touched
     /// until the job is applied; then the file's project replaces the project and its results become the latest results.
     pub fn start_open_results(&mut self, path: &str) -> Result<JobId, Error> {
-        let (registry, mesher, library, path) =
-            (self.registry.clone(), self.mesher.clone(), self.base_library().clone(), path.to_string());
+        let confined = crate::path_guard::check_path(&self.path_roots, "open_results", "path", path)?;
+        let (registry, mesher, library, path) = (
+            self.registry.clone(),
+            self.mesher.clone(),
+            self.base_library().clone(),
+            confined.to_string_lossy().into_owned(),
+        );
         let submit = self.submission("open results", Lane::Heavy, &QueueOpts::default(), "open results");
         let id = self.jobs.submit(submit, move |progress| {
             crate::results_file::read_and_mesh(&registry, &mesher, &library, &path, &progress)
@@ -993,8 +1092,17 @@ impl Engine {
     /// Starts writing the results the engine holds now (the project, the mesh and the latest result of every physics) into an HDF5 file on a job.
     /// What is written is the snapshot of this moment, whatever the engine does next. The file appears under its name only when it is complete.
     pub fn start_export_results(&mut self, path: &str, parallel: bool) -> Result<JobId, Error> {
+        let confined = crate::path_guard::check_path(&self.path_roots, "export_results", "path", path)?;
+        if !self.path_roots.is_empty() {
+            let xdmf_cand = confined.with_extension("xdmf");
+            let xdmf_str = xdmf_cand
+                .to_str()
+                .ok_or_else(|| Error::invalid("export_results: derived XDMF path is not valid UTF-8"))?;
+            crate::path_guard::check_path(&self.path_roots, "export_results", "path", xdmf_str)?;
+        }
         let snapshot = self.results_snapshot()?;
-        let path = path.to_string();
+        let path = confined.to_string_lossy().into_owned();
+        let path_roots = self.path_roots.clone();
         // writing a file is the light lane: it runs beside a solve and never waits for one
         let submit = self.submission("write results", Lane::Light, &QueueOpts::default(), "write results");
         let id = self.jobs.submit(submit, move |progress| {
@@ -1002,7 +1110,8 @@ impl Engine {
                 return Err(Error::Cancelled);
             }
             let _stage = femcore::progress::stage("writing the results file");
-            crate::results_file::write_snapshot(&snapshot, &path, parallel, true).map(JobOutput::Exported)
+            crate::results_file::write_snapshot_confined(&snapshot, &path, parallel, true, &path_roots)
+                .map(JobOutput::Exported)
         });
         self.pending.insert(id, Pending::Export);
         self.note_job(id, "export", vec![]);

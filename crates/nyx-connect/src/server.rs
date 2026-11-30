@@ -39,6 +39,47 @@ pub fn is_cargo_build_tree(exe: &Path) -> bool {
     exe.parent().is_some_and(|d| d.join("deps").is_dir() && d.join(".fingerprint").is_dir())
 }
 
+const MAX_STDOUT_LINE_BYTES: usize = 64 * 1024;
+const MAX_STDOUT_LINES: usize = 256;
+const STRIPPED_LOADER_ENV_VARS: &[&str] = &[
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "DYLD_INSERT_LIBRARIES",
+    "DYLD_LIBRARY_PATH",
+    "SSLKEYLOGFILE",
+];
+
+#[cfg(unix)]
+fn current_euid() -> u32 {
+    extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: geteuid takes no arguments and returns the calling process's effective UID.
+    unsafe { geteuid() }
+}
+
+#[cfg(unix)]
+fn validated_unix_exe(p: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let euid = current_euid();
+    let lmeta = std::fs::symlink_metadata(p).ok()?;
+    if lmeta.uid() != euid && lmeta.uid() != 0 {
+        return None;
+    }
+    if !lmeta.file_type().is_symlink() && (!lmeta.is_file() || (lmeta.mode() & 0o022) != 0) {
+        return None;
+    }
+    let resolved = p.canonicalize().ok().map(plain_path)?;
+    let rmeta = std::fs::symlink_metadata(&resolved).ok()?;
+    if rmeta.file_type().is_symlink() || !rmeta.is_file() || (rmeta.mode() & 0o022) != 0 {
+        return None;
+    }
+    if rmeta.uid() != euid && rmeta.uid() != 0 {
+        return None;
+    }
+    Some(resolved)
+}
+
 /// [`find_server`] with its two inputs given: the value of `NYX_MCP` and the path of the running program. The first existing file wins:
 /// 1. the override (if it is set and wrong, nothing is found; there is no fallback);
 /// 2. the folder of `running`: this is the whole lookup of a shipped program (the caller then offers "Locate nyx-mcp...");
@@ -46,9 +87,17 @@ pub fn is_cargo_build_tree(exe: &Path) -> bool {
 ///    each of the five folders made of the program's own folder and its four parents, and for each of them its `target/release`.
 pub fn find_server_with(override_path: Option<OsString>, running: Option<&Path>) -> Option<PathBuf> {
     if let Some(p) = override_path.filter(|v| !v.is_empty()).map(PathBuf::from) {
-        return p.is_file().then(|| p.canonicalize().map(plain_path).unwrap_or(p));
+        #[cfg(unix)]
+        {
+            return validated_unix_exe(&p);
+        }
+        #[cfg(not(unix))]
+        {
+            return p.is_file().then(|| p.canonicalize().map(plain_path).unwrap_or(p));
+        }
     }
     let mut dirs: Vec<PathBuf> = vec![];
+    let mut in_build_tree = false;
     let mut push_dir = |d: PathBuf| {
         if !dirs.contains(&d) {
             dirs.push(d);
@@ -62,6 +111,7 @@ pub fn find_server_with(override_path: Option<OsString>, running: Option<&Path>)
                 push_dir(own.to_path_buf());
             }
             if is_cargo_build_tree(p) {
+                in_build_tree = true;
                 for a in p.ancestors().skip(1).take(5) {
                     push_dir(a.to_path_buf());
                     push_dir(a.join("target").join("release"));
@@ -69,7 +119,14 @@ pub fn find_server_with(override_path: Option<OsString>, running: Option<&Path>)
             }
         }
     }
-    dirs.into_iter().map(|d| d.join(exe_name())).find(|p| p.is_file()).and_then(|p| p.canonicalize().ok()).map(plain_path)
+    let _ = in_build_tree;
+    dirs.into_iter().map(|d| d.join(exe_name())).find_map(|p| {
+        #[cfg(unix)]
+        if !in_build_tree {
+            return validated_unix_exe(&p);
+        }
+        p.is_file().then(|| p.canonicalize().ok().map(plain_path)).flatten()
+    })
 }
 
 /// Where `nyx-mcp` should be, found or not: the path in `NYX_MCP` as given, else what [`find_server`] finds, else next to the running
@@ -137,17 +194,68 @@ pub fn test_server_within(exe: &Path, per_answer: Duration) -> Result<ServerInfo
     test_server_with(Command::new(exe), per_answer)
 }
 
+fn read_bounded_stdout_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> std::io::Result<Option<Result<String, String>>> {
+    let mut buf = Vec::new();
+    loop {
+        let avail = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if avail.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            if buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
+            return Ok(Some(String::from_utf8(buf).map_err(|e| format!("invalid UTF-8 from the server: {e}"))));
+        }
+        if let Some(nl) = avail.iter().position(|&b| b == b'\n') {
+            if buf.len().saturating_add(nl) > max_bytes {
+                reader.consume(nl + 1);
+                return Ok(Some(Err(format!("server stdout line exceeded {max_bytes} bytes"))));
+            }
+            buf.extend_from_slice(&avail[..nl]);
+            reader.consume(nl + 1);
+            if buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
+            return Ok(Some(String::from_utf8(buf).map_err(|e| format!("invalid UTF-8 from the server: {e}"))));
+        }
+        if buf.len().saturating_add(avail.len()) > max_bytes {
+            let n = avail.len();
+            reader.consume(n);
+            return Ok(Some(Err(format!("server stdout line exceeded {max_bytes} bytes"))));
+        }
+        buf.extend_from_slice(avail);
+        let n = avail.len();
+        reader.consume(n);
+    }
+}
+
 /// [`test_server_within`] for a command the caller prepared (arguments, environment). Its standard streams are replaced.
 pub fn test_server_with(mut command: Command, per_answer: Duration) -> Result<ServerInfo, String> {
+    for var in STRIPPED_LOADER_ENV_VARS {
+        command.env_remove(var);
+    }
     let what = command.get_program().to_string_lossy().into_owned();
     let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| format!("cannot start {what}: {e}"))?;
     let mut tx = child.stdin.take().ok_or("no stdin")?;
     let rx = child.stdout.take().ok_or("no stdout")?;
-    // read on a thread so a hung server cannot hang the caller
-    let (send, recv) = std::sync::mpsc::channel::<String>();
+    // read on a thread so a hung server cannot hang the caller, bounded in line length and line count
+    let (send, recv) = std::sync::mpsc::sync_channel::<Result<String, String>>(MAX_STDOUT_LINES + 1);
     std::thread::spawn(move || {
-        for line in BufReader::new(rx).lines().map_while(Result::ok) {
-            if send.send(line).is_err() {
+        let mut reader = BufReader::new(rx);
+        let mut lines = 0usize;
+        while let Ok(Some(item)) = read_bounded_stdout_line(&mut reader, MAX_STDOUT_LINE_BYTES) {
+            lines += 1;
+            if lines > MAX_STDOUT_LINES {
+                let _ = send.send(Err(format!("server emitted more than {MAX_STDOUT_LINES} stdout lines")));
+                break;
+            }
+            let is_err = item.is_err();
+            if send.send(item).is_err() || is_err {
                 break;
             }
         }
@@ -158,7 +266,11 @@ pub fn test_server_with(mut command: Command, per_answer: Duration) -> Result<Se
         let deadline = Instant::now() + per_answer;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
-            let line = recv.recv_timeout(left).map_err(|_| format!("no answer to {method} within {} s", per_answer.as_secs_f64()))?;
+            let line = match recv.recv_timeout(left) {
+                Ok(Ok(line)) => line,
+                Ok(Err(e)) => return Err(e),
+                Err(_) => return Err(format!("no answer to {method} within {} s", per_answer.as_secs_f64())),
+            };
             let v: Value = serde_json::from_str(&line).map_err(|e| format!("not JSON from the server: {e}"))?;
             if v["id"] == json!(id) {
                 return v.get("result").cloned().ok_or_else(|| format!("{method} failed: {}", v["error"]));

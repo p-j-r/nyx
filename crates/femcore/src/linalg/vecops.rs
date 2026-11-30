@@ -118,13 +118,13 @@ pub fn cg_update<T: Scalar>(
         (par::RawCols::new(x, n, 1), par::RawCols::new(r, n, 1), par::RawCols::new(z, n, usize::from(diag.is_some())));
     let parts = par::chunk_map(n.div_ceil(CHUNK), par::worth_parallel(n), |c| {
         let (s, e) = (c * CHUNK, ((c + 1) * CHUNK).min(n));
-        // SAFETY: `xs` and `rs` are distinct buffers and chunk `c` owns disjoint range `s..e`.
+        // SAFETY: Chunk `c` owns disjoint row range `s..e` of distinct buffers `x` and `r`.
         let (xc, rc) = unsafe { (xs.chunk_mut(0, s, e), rs.chunk_mut(0, s, e)) };
         T::k_axpy(alpha, &p[s..e], xc);
         T::k_axpy(-alpha, &w[s..e], rc);
         match diag {
             Some(d) => {
-                // SAFETY: `zs` is a distinct buffer and chunk `c` owns disjoint range `s..e`.
+                // SAFETY: Chunk `c` owns disjoint row range `s..e` of `z` (`diag.is_some()` ensures `ncols == 1`).
                 let zc = unsafe { zs.chunk_mut(0, s, e) };
                 for ((zi, di), ri) in zc.iter_mut().zip(&d[s..e]).zip(rc.iter()) {
                     *zi = *di * *ri;

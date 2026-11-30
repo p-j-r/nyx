@@ -237,6 +237,111 @@ fn query_highlight_needles(q: &nyx_engine::facade::store::search::Query) -> Vec<
     needles
 }
 
+fn reveal_launcher_path() -> Result<std::path::PathBuf, String> {
+    #[cfg(windows)]
+    {
+        let sys_root = std::env::var_os("SystemRoot")
+            .or_else(|| std::env::var_os("WINDIR"))
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_absolute() && p.is_dir())
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+        let explorer = sys_root.join("explorer.exe");
+        if explorer.is_file() {
+            Ok(explorer)
+        } else {
+            Err(format!("pinned explorer binary not found at {}", explorer.display()))
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let open = std::path::PathBuf::from("/usr/bin/open");
+        if open.is_file() {
+            Ok(open)
+        } else {
+            Err("pinned launcher /usr/bin/open not found".into())
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let euid = nyx_engine::path_guard::current_euid();
+        let is_safe = |p: &std::path::Path| -> bool {
+            let Some(parent) = p.parent() else { return false };
+            let Ok(dmeta) = std::fs::metadata(parent) else { return false };
+            if !dmeta.is_dir() || (dmeta.mode() & 0o002) != 0 || (dmeta.uid() != 0 && dmeta.uid() != euid) {
+                return false;
+            }
+            let Ok(lmeta) = std::fs::symlink_metadata(p) else { return false };
+            if lmeta.uid() != 0 && lmeta.uid() != euid {
+                return false;
+            }
+            let Ok(meta) = std::fs::metadata(p) else { return false };
+            meta.is_file() && (meta.mode() & 0o002) == 0 && (meta.uid() == 0 || meta.uid() == euid)
+        };
+        let pinned = std::path::PathBuf::from("/usr/bin/xdg-open");
+        if is_safe(&pinned) {
+            return Ok(pinned);
+        }
+        if euid != 0 {
+            if let Some(path_var) = std::env::var_os("PATH") {
+                for dir in std::env::split_paths(&path_var) {
+                    if dir.as_os_str().is_empty() || !dir.is_absolute() {
+                        continue;
+                    }
+                    let cand = dir.join("xdg-open");
+                    if is_safe(&cand) {
+                        return Ok(cand);
+                    }
+                }
+            }
+        }
+        Err("could not locate a verified xdg-open launcher".into())
+    }
+}
+
+fn prepare_reveal_target(path: &std::path::Path) -> Result<(std::path::PathBuf, std::path::PathBuf), String> {
+    if path.as_os_str().is_empty() {
+        return Err("empty folder path".into());
+    }
+    let raw = path.to_string_lossy();
+    if raw.starts_with('-') || raw.bytes().any(|b| b < 0x20 || b == 0x7f) || raw.contains("://") {
+        return Err(format!("refusing unsafe path {}", path.display()));
+    }
+    if let Some(colon) = raw.find(':') {
+        let is_win_drive = cfg!(windows) && colon == 1 && raw.as_bytes()[0].is_ascii_alphabetic();
+        if !is_win_drive {
+            return Err(format!("refusing URI or non-filesystem path {}", path.display()));
+        }
+    }
+    let canon = std::fs::canonicalize(path).map_err(|e| format!("cannot resolve {}: {e}", path.display()))?;
+    if !canon.is_dir() {
+        return Err(format!("{} is not a folder", canon.display()));
+    }
+    #[cfg(windows)]
+    let target = {
+        let s = canon.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            std::path::PathBuf::from(format!(r"\\{rest}"))
+        } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+            std::path::PathBuf::from(rest)
+        } else {
+            canon.clone()
+        }
+    };
+    #[cfg(not(windows))]
+    let target = canon;
+
+    if !target.is_absolute() || !target.is_dir() {
+        return Err(format!("{} is not an absolute folder", target.display()));
+    }
+    let ts = target.to_string_lossy();
+    if ts.starts_with('-') || ts.bytes().any(|b| b < 0x20 || b == 0x7f) || ts.contains("://") {
+        return Err(format!("refusing unsafe resolved path {}", target.display()));
+    }
+    let launcher = reveal_launcher_path()?;
+    Ok((launcher, target))
+}
+
 impl App {
     /// Changes a workflow's pin or status on disk (open tabs are updated too).
     pub(crate) fn edit_workflow(&mut self, id: &str, f: impl FnOnce(&mut WorkflowDir) -> Result<(), String>) {
@@ -254,12 +359,13 @@ impl App {
     }
 
     pub fn reveal(&mut self, path: &std::path::Path) {
-        #[cfg(windows)]
-        let r = std::process::Command::new("explorer").arg(path).spawn();
-        #[cfg(target_os = "macos")]
-        let r = std::process::Command::new("open").arg(path).spawn();
-        #[cfg(all(unix, not(target_os = "macos")))]
-        let r = std::process::Command::new("xdg-open").arg(path).spawn();
+        let r = prepare_reveal_target(path).and_then(|(launcher, target)| {
+            std::process::Command::new(&launcher)
+                .arg(&target)
+                .spawn()
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        });
         if let Err(e) = r {
             self.set_error(format!("Could not open {}: {e}", path.display()));
         }
@@ -1015,5 +1121,29 @@ mod tests {
         theme::apply(&ctx);
         let job = highlighted_layout_job(&ctx, "µm Sapphire 300 nm frame", &["300 nm".into(), "sapphire".into()], egui::FontId::proportional(14.0), theme::text(&ctx));
         assert!(job.sections.len() >= 4);
+    }
+
+    #[test]
+    fn reveal_refuses_non_dirs_missing_leading_dash_and_schemes() {
+        let dir = nyx_engine::path_guard::create_private_temp_dir("nyx-reveal-test").unwrap();
+        let file = dir.join("not_a_dir.txt");
+        std::fs::write(&file, b"hi").unwrap();
+
+        assert!(prepare_reveal_target(&file).is_err(), "regular file must be refused");
+        assert!(prepare_reveal_target(&dir.join("missing")).is_err(), "missing path must be refused");
+        assert!(prepare_reveal_target(std::path::Path::new("-rf")).is_err(), "leading '-' must be refused");
+        assert!(prepare_reveal_target(std::path::Path::new("file:///tmp")).is_err(), "URI scheme must be refused");
+        assert!(prepare_reveal_target(std::path::Path::new("https://example.com")).is_err(), "https URI must be refused");
+
+        let mut app = App::with_context(egui::Context::default());
+        app.reveal(&file);
+        assert!(app.error.is_some(), "App::reveal on non-dir must surface error without spawning");
+
+        let (launcher, target) = prepare_reveal_target(&dir).expect("valid directory should resolve");
+        assert!(launcher.is_absolute());
+        assert!(target.is_absolute() && target.is_dir());
+        assert!(!target.to_string_lossy().starts_with('-'));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -12,8 +12,13 @@ use crate::env::Env;
 use crate::hosts::{hosts, Host};
 use crate::ENTRY;
 use serde_json::{Map, Value};
+use std::collections::hash_map::RandomState;
 use std::fs;
+use std::hash::{BuildHasher, Hasher};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Status {
@@ -82,8 +87,20 @@ fn same_path(a: &str, b: &Path) -> bool {
     }
 }
 
-/// `Ok(None)`: no file or an empty file. `Err`: present but not plain JSON, or not an object.
+/// `Ok(None)`: no file or an empty file. `Err`: present but not plain JSON, not an object, or a symlink.
 fn read_config(path: &Path) -> Result<Option<Value>, String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) {
+                return Err(format!("{} is a symlink; refusing to read or change it", path.display()));
+            }
+            if !meta.is_file() {
+                return Err(format!("{} is not a regular file; not changed", path.display()));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    }
     let text = match fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -158,27 +175,248 @@ fn backup_path(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
-fn existing_backup(path: &Path) -> Option<PathBuf> {
-    Some(backup_path(path)).filter(|b| b.is_file())
+fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
 }
 
-/// Copies the old file to `<name>.nyx-backup` unless that copy exists, then replaces it by writing a temp file next to it and renaming.
-/// Returns the backup, if there is one.
+fn existing_backup(path: &Path) -> Option<PathBuf> {
+    let b = backup_path(path);
+    match fs::symlink_metadata(&b) {
+        Ok(meta) if !is_symlink_or_reparse(&meta) && meta.is_file() => Some(b),
+        _ => None,
+    }
+}
+
+fn open_exclusive_temp(path: &Path) -> Result<(PathBuf, fs::File), String> {
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let base = path.file_name().unwrap_or_default().to_string_lossy();
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let mut h = RandomState::new().build_hasher();
+        h.write_u32(pid);
+        h.write_u64(seq);
+        h.write_u128(nanos);
+        let tok = h.finish();
+        let tmp = path.with_file_name(format!(".{base}.nyx-tmp.{pid}.{seq}.{tok:016x}"));
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&tmp) {
+            Ok(file) => return Ok((tmp, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("cannot create temporary file {}: {e}", tmp.display())),
+        }
+    }
+    Err(format!("cannot allocate unique temporary file for {}", path.display()))
+}
+
+fn write_exclusive_backup(path: &Path, backup: &Path, #[cfg(unix)] expected_dev_ino: (u64, u64)) -> Result<(), String> {
+    let mut src = fs::File::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let smeta = src.metadata().map_err(|e| format!("cannot inspect {}: {e}", path.display()))?;
+        if (smeta.dev(), smeta.ino()) != expected_dev_ino {
+            return Err(format!("{} changed while backing up; refusing", path.display()));
+        }
+    }
+    let mut orig_bytes = Vec::new();
+    src.read_to_end(&mut orig_bytes).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    drop(src);
+
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut dst = opts.open(backup).map_err(|e| format!("cannot back up {} to {}: {e}", path.display(), backup.display()))?;
+    let res = (|| -> std::io::Result<()> {
+        dst.write_all(&orig_bytes)?;
+        dst.flush()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            dst.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(())
+    })();
+    drop(dst);
+    if let Err(e) = res {
+        let _ = fs::remove_file(backup);
+        return Err(format!("cannot back up {}: {e}", path.display()));
+    }
+    Ok(())
+}
+
+/// Copies the old file to `<name>.nyx-backup` unless that copy exists, then replaces it by writing an exclusive temp file next to it and renaming.
+/// Rejects symlinks on `path` and `backup`, and clamps permissions on Unix to at most `0o600`. Returns the backup, if there is one.
 fn write_with_backup(path: &Path, cfg: &Value) -> Result<Option<PathBuf>, String> {
     let dir = path.parent().ok_or("config path has no folder")?;
     fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+
     let backup = backup_path(path);
-    if path.is_file() && !backup.exists() {
-        fs::copy(path, &backup).map_err(|e| format!("cannot back up {}: {e}", path.display()))?;
+    let backup_exists = match fs::symlink_metadata(&backup) {
+        Ok(bmeta) => {
+            if is_symlink_or_reparse(&bmeta) {
+                return Err(format!("refusing symlink backup {}", backup.display()));
+            }
+            if !bmeta.is_file() {
+                return Err(format!("{} is not a regular file", backup.display()));
+            }
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(format!("cannot inspect {}: {e}", backup.display())),
+    };
+
+    #[cfg(unix)]
+    let (path_exists, target_mode, dev_ino) = {
+        use std::os::unix::fs::MetadataExt;
+        match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if is_symlink_or_reparse(&meta) {
+                    return Err(format!("refusing symlink {}", path.display()));
+                }
+                if !meta.is_file() {
+                    return Err(format!("{} is not a regular file", path.display()));
+                }
+                (true, meta.mode() & 0o600, (meta.dev(), meta.ino()))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (false, 0o600, (0, 0)),
+            Err(e) => return Err(format!("cannot inspect {}: {e}", path.display())),
+        }
+    };
+    #[cfg(not(unix))]
+    let path_exists = match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) {
+                return Err(format!("refusing symlink {}", path.display()));
+            }
+            if !meta.is_file() {
+                return Err(format!("{} is not a regular file", path.display()));
+            }
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(format!("cannot inspect {}: {e}", path.display())),
+    };
+
+    if path_exists && !backup_exists {
+        write_exclusive_backup(
+            path,
+            &backup,
+            #[cfg(unix)]
+            dev_ino,
+        )?;
     }
-    let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
-    tmp_name.push(".nyx-tmp");
-    let tmp = path.with_file_name(tmp_name);
+
     let text = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())? + "\n";
-    fs::write(&tmp, text).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    let (tmp, mut tmp_file) = open_exclusive_temp(path)?;
+    let write_res = (|| -> std::io::Result<()> {
+        tmp_file.write_all(text.as_bytes())?;
+        tmp_file.flush()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            tmp_file.set_permissions(fs::Permissions::from_mode(target_mode))?;
+        }
+        Ok(())
+    })();
+    drop(tmp_file);
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("cannot write {}: {e}", tmp.display()));
+    }
     fs::rename(&tmp, path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         format!("cannot replace {}: {e}", path.display())
     })?;
     Ok(existing_backup(path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn write_with_backup_creates_no_fixed_nyx_tmp_file() {
+        let dir = std::env::temp_dir().join(format!("nyx_connect_cfg_unit_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("mcp.json");
+        fs::write(&cfg, r#"{"mcpServers":{}}"#).unwrap();
+
+        let backup = write_with_backup(&cfg, &json!({"mcpServers": {"nyx": {"command": "x"}}})).unwrap();
+        assert_eq!(backup, Some(dir.join("mcp.json.nyx-backup")));
+        assert!(!dir.join("mcp.json.nyx-tmp").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_with_backup_rejects_symlinks_and_clamps_unix_modes() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = std::env::temp_dir().join(format!("nyx_connect_cfg_unix_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Reject symlinked config path (both live and dangling)
+        let target = dir.join("target.json");
+        fs::write(&target, r#"{"keep":"orig"}"#).unwrap();
+        let link_cfg = dir.join("link_cfg.json");
+        symlink(&target, &link_cfg).unwrap();
+        assert!(write_with_backup(&link_cfg, &json!({"a": 1})).is_err());
+        assert_eq!(fs::read_to_string(&target).unwrap(), r#"{"keep":"orig"}"#);
+
+        // Reject symlinked backup path (including dangling symlink)
+        let reg_cfg = dir.join("reg.json");
+        fs::write(&reg_cfg, r#"{"a": 1}"#).unwrap();
+        let dangling_target = dir.join("must_not_exist.json");
+        symlink(&dangling_target, dir.join("reg.json.nyx-backup")).unwrap();
+        assert!(write_with_backup(&reg_cfg, &json!({"a": 2})).is_err());
+        assert!(!dangling_target.exists());
+
+        // Clamp 0o644 -> 0o600 on config and backup
+        let cfg_644 = dir.join("cfg644.json");
+        fs::write(&cfg_644, r#"{"v":1}"#).unwrap();
+        fs::set_permissions(&cfg_644, fs::Permissions::from_mode(0o644)).unwrap();
+        let bak_644 = write_with_backup(&cfg_644, &json!({"v": 2})).unwrap().unwrap();
+        assert_eq!(fs::metadata(&cfg_644).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::metadata(&bak_644).unwrap().permissions().mode() & 0o777, 0o600);
+
+        // Preserve 0o400 on config while setting 0o600 on backup
+        let cfg_400 = dir.join("cfg400.json");
+        fs::write(&cfg_400, r#"{"v":1}"#).unwrap();
+        fs::set_permissions(&cfg_400, fs::Permissions::from_mode(0o400)).unwrap();
+        let bak_400 = write_with_backup(&cfg_400, &json!({"v": 2})).unwrap().unwrap();
+        assert_eq!(fs::metadata(&cfg_400).unwrap().permissions().mode() & 0o777, 0o400);
+        assert_eq!(fs::metadata(&bak_400).unwrap().permissions().mode() & 0o777, 0o600);
+
+        // New config gets 0o600
+        let cfg_new = dir.join("cfg_new.json");
+        assert!(write_with_backup(&cfg_new, &json!({"v": 3})).unwrap().is_none());
+        assert_eq!(fs::metadata(&cfg_new).unwrap().permissions().mode() & 0o777, 0o600);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

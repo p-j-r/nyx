@@ -10,17 +10,19 @@ use crate::manifest::{
     FileAssociation, FileBase, FileRole, InstallLayout, InstallManifest, InstallScope,
     ManifestFile, ManifestSymlink, PathEdit, TargetOs, MANIFEST_FORMAT, MANIFEST_SCHEMA,
 };
-use crate::platform::windows::{is_inside_dir, prepare_self_delete_sync_reaper};
+use crate::platform::windows::{is_inside_dir, prepare_self_delete_sync_reaper_for_scope};
 use crate::platform::{HostPaths, LayoutPaths, PlatformBackend, PlatformOpts};
 use crate::process::{purge_cache_and_history, ProcessInspector};
 use crate::report::{DoctorCheck, HostOutcome, InstallReport};
 use crate::safety::{
-    file_blake3_hex, safe_remove_manifest_files, validate_install_root, validate_rel_path,
+    create_dir_exclusive, create_private_temp_file, file_blake3_hex, is_symlink_or_reparse,
+    open_exclusive_file, safe_remove_manifest_files, validate_install_root,
+    validate_or_create_secure_dir, validate_rel_path, verify_dir_no_symlinks_and_aligned,
 };
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 
@@ -165,13 +167,9 @@ struct Journal {
 impl Journal {
     fn open(path: &Path) -> Result<Self> {
         if let Some(p) = path.parent() {
-            std::fs::create_dir_all(p)?;
+            validate_or_create_secure_dir(p)?;
         }
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(path)?;
+        let file = open_exclusive_file(path, 0o600)?;
         Ok(Self {
             path: path.to_path_buf(),
             file,
@@ -202,32 +200,37 @@ struct AdvisoryLock {
 
 impl AdvisoryLock {
     fn acquire(lock_dir: &Path) -> Result<Self> {
-        std::fs::create_dir_all(lock_dir)?;
+        validate_or_create_secure_dir(lock_dir)?;
         let path = lock_dir.join(".nyx-install.lock");
-        if path.is_file() {
-            if let Ok(txt) = std::fs::read_to_string(&path) {
-                if let Some(pid) = txt
-                    .lines()
-                    .next()
-                    .and_then(|l| l.trim().parse::<u32>().ok())
-                {
-                    if pid != std::process::id() && pid_is_alive(pid) {
-                        bail!(ExitError::new(
-                            4,
-                            format!(
-                                "another nyx installer process (pid {pid}) holds {}",
-                                path.display()
-                            )
-                        ));
+        if let Ok(meta) = std::fs::symlink_metadata(&path) {
+            if is_symlink_or_reparse(&meta) {
+                bail!(
+                    "refusing symlink or reparse point at lock file '{}'",
+                    path.display()
+                );
+            }
+            if meta.file_type().is_file() {
+                if let Ok(txt) = std::fs::read_to_string(&path) {
+                    if let Some(pid) = txt
+                        .lines()
+                        .next()
+                        .and_then(|l| l.trim().parse::<u32>().ok())
+                    {
+                        if pid != std::process::id() && pid_is_alive(pid) {
+                            bail!(ExitError::new(
+                                4,
+                                format!(
+                                    "another nyx installer process (pid {pid}) holds {}",
+                                    path.display()
+                                )
+                            ));
+                        }
                     }
                 }
             }
             let _ = std::fs::remove_file(&path);
         }
-        let mut f = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&path)?;
+        let mut f = open_exclusive_file(&path, 0o600)?;
         let _ = writeln!(f, "{}\n{}", std::process::id(), utc_now_iso());
         Ok(Self { path })
     }
@@ -245,11 +248,17 @@ fn pid_is_alive(pid: u32) -> bool {
     }
     #[cfg(unix)]
     {
+        let Ok(pid_t) = crate::process::checked_pid_t(pid) else {
+            return false;
+        };
         // SAFETY: `pid` is validated in `2..=i32::MAX` above; signal `0` probes process existence without sending a signal.
-        unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+        unsafe { libc::kill(pid_t, 0) == 0 }
     }
     #[cfg(windows)]
     {
+        if crate::process::validate_pid_range(pid).is_err() {
+            return false;
+        }
         use std::ffi::c_void;
         #[link(name = "kernel32")]
         extern "system" {
@@ -335,7 +344,12 @@ fn replay_rollback_ops(
                 }
             }
             JournalOp::TempDir { path } => {
-                let _ = std::fs::remove_dir_all(path);
+                let p = Path::new(path);
+                if std::fs::symlink_metadata(p)
+                    .is_ok_and(|m| !is_symlink_or_reparse(&m) && m.is_dir())
+                {
+                    let _ = std::fs::remove_dir_all(p);
+                }
             }
         }
     }
@@ -354,24 +368,39 @@ fn recover_stale_journals(
     for e in rd.filter_map(Result::ok) {
         let p = e.path();
         let name = e.file_name().to_string_lossy().into_owned();
-        if name.starts_with(".nyx-install-") && name.ends_with(".journal.jsonl") && p.is_file() {
-            if let Ok(f) = File::open(&p) {
-                let mut ops = Vec::new();
-                for line in BufReader::new(f).lines().map_while(Result::ok) {
-                    if let Ok(op) = serde_json::from_str::<JournalOp>(&line) {
-                        ops.push(op);
-                    }
-                }
-                if !ops.is_empty() {
-                    replay_rollback_ops(&ops, backend, plat_opts, paths);
-                    notes.push(format!(
-                        "recovered and rolled back incomplete previous transaction from {}",
-                        p.display()
-                    ));
+        if !name.starts_with(".nyx-install-") || !name.ends_with(".journal.jsonl") {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let euid = unsafe { libc::geteuid() };
+            if meta.uid() != euid && meta.uid() != 0 {
+                continue;
+            }
+        }
+        if let Ok(f) = File::open(&p) {
+            let mut ops = Vec::new();
+            for line in BufReader::new(f).lines().map_while(Result::ok) {
+                if let Ok(op) = serde_json::from_str::<JournalOp>(&line) {
+                    ops.push(op);
                 }
             }
-            let _ = std::fs::remove_file(&p);
+            if !ops.is_empty() {
+                replay_rollback_ops(&ops, backend, plat_opts, paths);
+                notes.push(format!(
+                    "recovered and rolled back incomplete previous transaction from {}",
+                    p.display()
+                ));
+            }
         }
+        let _ = std::fs::remove_file(&p);
     }
     notes
 }
@@ -560,7 +589,9 @@ pub fn locate_manifest(
             }
         }
     }
-    candidates.push(backend.default_install_root(scope, paths));
+    if let Ok(def) = backend.default_install_root(scope, paths) {
+        candidates.push(def);
+    }
 
     for root in candidates {
         let lp = backend.resolve_layout(&root, scope, paths);
@@ -594,9 +625,15 @@ fn sweep_old_renamed_files(dir: &Path) {
     for e in rd.filter_map(Result::ok) {
         let p = e.path();
         let name = e.file_name().to_string_lossy().into_owned();
-        if p.is_file() && name.contains(".nyx-old-") {
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if is_symlink_or_reparse(&meta) {
+            continue;
+        }
+        if meta.file_type().is_file() && name.contains(".nyx-old-") {
             let _ = std::fs::remove_file(p);
-        } else if p.is_dir() && !name.starts_with('.') {
+        } else if meta.is_dir() && !name.starts_with('.') {
             sweep_old_renamed_files(&p);
         }
     }
@@ -616,10 +653,8 @@ pub fn run_install_or_upgrade(
     let effective_scope = opts.effective_scope();
     backend.check_elevation(effective_scope, opts.allow_root_user)?;
 
-    let install_root = opts
-        .prefix
-        .clone()
-        .map(|p| {
+    let install_root = match opts.prefix.clone() {
+        Some(p) => {
             if backend.os() == TargetOs::Macos
                 && p.extension().and_then(|e| e.to_str()) != Some("app")
             {
@@ -627,8 +662,9 @@ pub fn run_install_or_upgrade(
             } else {
                 p
             }
-        })
-        .unwrap_or_else(|| backend.default_install_root(effective_scope, paths));
+        }
+        None => backend.default_install_root(effective_scope, paths)?,
+    };
 
     validate_install_root(
         &install_root,
@@ -697,6 +733,7 @@ pub fn run_install_or_upgrade(
         return Ok(report);
     }
 
+    validate_or_create_secure_dir(&journal_parent)?;
     let _lock = AdvisoryLock::acquire(&journal_parent)?;
     report.warnings.extend(recover_stale_journals(
         &journal_parent,
@@ -704,7 +741,9 @@ pub fn run_install_or_upgrade(
         &plat_opts,
         paths,
     ));
-    if layout.install_root.is_dir() {
+    if std::fs::symlink_metadata(&layout.install_root)
+        .is_ok_and(|m| !is_symlink_or_reparse(&m) && m.is_dir())
+    {
         sweep_old_renamed_files(&layout.install_root);
     }
 
@@ -742,11 +781,11 @@ pub fn run_install_or_upgrade(
         emit_progress(on_progress, 3, 0.25, "Staging and verifying files");
         let stage_dir = journal_parent.join(format!(".nyx-stage-{install_id}"));
         let backup_dir = journal_parent.join(format!(".nyx-backup-{install_id}"));
-        std::fs::create_dir_all(&stage_dir)?;
+        create_dir_exclusive(&stage_dir, 0o700)?;
         journal.record(JournalOp::TempDir {
             path: stage_dir.display().to_string(),
         })?;
-        std::fs::create_dir_all(&backup_dir)?;
+        create_dir_exclusive(&backup_dir, 0o700)?;
         journal.record(JournalOp::TempDir {
             path: backup_dir.display().to_string(),
         })?;
@@ -769,6 +808,8 @@ pub fn run_install_or_upgrade(
 
         // Phase 4: Atomic Swap / Promote
         emit_progress(on_progress, 4, 0.60, "Installing verified files");
+        std::fs::create_dir_all(&layout.install_root)?;
+        verify_dir_no_symlinks_and_aligned(&layout.install_root, &layout.install_root)?;
         let mut manifest_files = Vec::with_capacity(toc.entries.len());
         let mut new_targets = BTreeSet::new();
         let mut bin_names = Vec::new();
@@ -781,43 +822,87 @@ pub fn run_install_or_upgrade(
                 FileBase::Share => stage_dir.join("share"),
             };
             let staged_file = src_sub.join(&entry.rel_path);
+            let staged_parent = staged_file.parent().unwrap_or(&stage_dir);
+            verify_dir_no_symlinks_and_aligned(&stage_dir, staged_parent)?;
+            let staged_meta = std::fs::symlink_metadata(&staged_file)
+                .with_context(|| format!("inspecting staged file '{}'", staged_file.display()))?;
+            if is_symlink_or_reparse(&staged_meta) || !staged_meta.file_type().is_file() {
+                bail!(
+                    "refusing symlink or non-regular staged file '{}'",
+                    staged_file.display()
+                );
+            }
             let dst = dest_path_for(&layout, entry.base, &entry.rel_path);
             new_targets.insert(dst.clone());
             if matches!(entry.role, FileRole::Binary | FileRole::Uninstaller) {
                 bin_names.push(entry.rel_path.clone());
             }
-            if let Some(p) = dst.parent() {
-                std::fs::create_dir_all(p)?;
-            }
+            let dst_parent = dst.parent().unwrap_or(&layout.install_root);
+            std::fs::create_dir_all(dst_parent)?;
+            verify_dir_no_symlinks_and_aligned(&layout.install_root, dst_parent)?;
 
-            if dst.exists() {
-                let bak = backup_dir.join(format!(
-                    "{idx:04}_{}",
-                    entry.rel_path.replace(['/', '\\'], "_")
-                ));
-                if std::fs::rename(&dst, &bak).is_ok() {
-                    journal.record(JournalOp::ReplacedFile {
-                        dest: dst.display().to_string(),
-                        backup: bak.display().to_string(),
-                    })?;
-                } else {
-                    // Windows locked file fallback: rename aside before placing new file.
-                    let aside = dst.with_extension(format!("nyx-old-{install_id}"));
-                    std::fs::rename(&dst, &aside)
-                        .with_context(|| format!("replacing locked file {}", dst.display()))?;
-                    journal.record(JournalOp::MovedAsideFile {
-                        orig: dst.display().to_string(),
-                        renamed: aside.display().to_string(),
+            match std::fs::symlink_metadata(&dst) {
+                Ok(meta) => {
+                    if is_symlink_or_reparse(&meta) || meta.is_dir() {
+                        bail!(
+                            "refusing symlink, reparse point, or directory at target '{}'",
+                            dst.display()
+                        );
+                    }
+                    let bak = backup_dir.join(format!(
+                        "{idx:04}_{}",
+                        entry.rel_path.replace(['/', '\\'], "_")
+                    ));
+                    if std::fs::symlink_metadata(&bak).is_ok() {
+                        bail!("backup path already exists: {}", bak.display());
+                    }
+                    if std::fs::rename(&dst, &bak).is_ok() {
+                        journal.record(JournalOp::ReplacedFile {
+                            dest: dst.display().to_string(),
+                            backup: bak.display().to_string(),
+                        })?;
+                    } else {
+                        // Windows locked file fallback: rename aside before placing new file.
+                        let aside = dst.with_extension(format!("nyx-old-{install_id}"));
+                        if std::fs::symlink_metadata(&aside).is_ok() {
+                            bail!("rename-aside target already exists: {}", aside.display());
+                        }
+                        std::fs::rename(&dst, &aside)
+                            .with_context(|| format!("replacing locked file {}", dst.display()))?;
+                        journal.record(JournalOp::MovedAsideFile {
+                            orig: dst.display().to_string(),
+                            renamed: aside.display().to_string(),
+                        })?;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    journal.record(JournalOp::CreatedFile {
+                        path: dst.display().to_string(),
                     })?;
                 }
-            } else {
-                journal.record(JournalOp::CreatedFile {
-                    path: dst.display().to_string(),
-                })?;
+                Err(e) => {
+                    return Err(e)
+                        .with_context(|| format!("inspecting destination '{}'", dst.display()));
+                }
             }
 
             if std::fs::rename(&staged_file, &dst).is_err() {
-                std::fs::copy(&staged_file, &dst)?;
+                let (mut tmp_dst_file, tmp_dst_guard) =
+                    create_private_temp_file(dst_parent, ".nyx-part-", ".tmp")?;
+                let mut src_f = File::open(&staged_file)?;
+                std::io::copy(&mut src_f, &mut tmp_dst_file)?;
+                tmp_dst_file.flush()?;
+                drop(tmp_dst_file);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(
+                        tmp_dst_guard.path(),
+                        std::fs::Permissions::from_mode(entry.mode),
+                    );
+                }
+                std::fs::rename(tmp_dst_guard.path(), &dst)?;
+                let _ = tmp_dst_guard.disarm();
                 let _ = std::fs::remove_file(&staged_file);
             }
             #[cfg(unix)]
@@ -844,12 +929,16 @@ pub fn run_install_or_upgrade(
         if let Some(ref prev) = old_manifest {
             for old_f in &prev.files {
                 let old_abs = file_abs_path(prev, old_f);
-                if !new_targets.contains(&old_abs) && old_abs.is_file() {
+                let is_regular = std::fs::symlink_metadata(&old_abs)
+                    .is_ok_and(|m| !is_symlink_or_reparse(&m) && m.file_type().is_file());
+                if !new_targets.contains(&old_abs) && is_regular {
                     let ok_hash = file_blake3_hex(&old_abs).is_ok_and(|h| h == old_f.blake3);
                     if ok_hash || opts.force {
                         let bak = backup_dir
                             .join(format!("old_{}", old_f.rel_path.replace(['/', '\\'], "_")));
-                        if std::fs::rename(&old_abs, &bak).is_ok() {
+                        if std::fs::symlink_metadata(&bak).is_err()
+                            && std::fs::rename(&old_abs, &bak).is_ok()
+                        {
                             journal.record(JournalOp::ReplacedFile {
                                 dest: old_abs.display().to_string(),
                                 backup: bak.display().to_string(),
@@ -996,17 +1085,31 @@ pub fn run_install_or_upgrade(
             "Writing install manifest and verifying installation",
         );
         if let Some(mp) = layout.manifest_path.parent() {
-            std::fs::create_dir_all(mp)?;
+            validate_or_create_secure_dir(mp)?;
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(&layout.manifest_path) {
+            if is_symlink_or_reparse(&meta) || meta.is_dir() {
+                bail!(
+                    "refusing symlink, reparse point, or directory at manifest path '{}'",
+                    layout.manifest_path.display()
+                );
+            }
         }
         let m_tmp = layout
             .manifest_path
             .with_extension(format!("tmp-{install_id}"));
         let m_json = serde_json::to_string_pretty(&manifest)? + "\n";
-        std::fs::write(&m_tmp, m_json.as_bytes())?;
-        if layout.manifest_path.exists() {
+        let m_guard = crate::safety::TempFileGuard::new(m_tmp.clone());
+        {
+            let mut mf = open_exclusive_file(m_guard.path(), 0o644)?;
+            mf.write_all(m_json.as_bytes())?;
+            mf.flush()?;
+        }
+        if std::fs::symlink_metadata(&layout.manifest_path).is_ok() {
             let _ = std::fs::remove_file(&layout.manifest_path);
         }
-        std::fs::rename(&m_tmp, &layout.manifest_path)?;
+        std::fs::rename(m_guard.path(), &layout.manifest_path)?;
+        let _ = m_guard.disarm();
 
         if opts.run_mcp_smoke && mcp_exe.is_file() {
             match connect_hook::smoke_test_mcp(&mcp_exe) {
@@ -1163,6 +1266,9 @@ pub fn run_uninstall(
     let _ = backend.remove_symlinks(&manifest.symlinks, false)?;
 
     // Change CWD away from install_root BEFORE removing files (essential on Windows & clean Unix rmdir).
+    #[cfg(windows)]
+    let _ = std::env::set_current_dir(crate::platform::windows::system32_path());
+    #[cfg(not(windows))]
     let _ = std::env::set_current_dir(&paths.temp_dir);
     let running_uninstaller_inside = backend.os() == TargetOs::Windows
         && current_exe
@@ -1207,7 +1313,12 @@ pub fn run_uninstall(
 
     if let Some(deferred) = summary.deferred_uninstaller {
         emit_progress(on_progress, 6, 0.95, "Scheduling final uninstaller cleanup");
-        prepare_self_delete_sync_reaper(&deferred, &install_root, std::process::id())?;
+        prepare_self_delete_sync_reaper_for_scope(
+            &deferred,
+            &install_root,
+            std::process::id(),
+            manifest.scope == InstallScope::System,
+        )?;
     }
 
     let _ = &layout;
@@ -1230,10 +1341,10 @@ pub fn run_status(
         scope,
         paths,
     ) else {
-        let fallback_root = opts
-            .prefix
-            .clone()
-            .unwrap_or_else(|| backend.default_install_root(scope, paths));
+        let fallback_root = match opts.prefix.clone() {
+            Some(p) => p,
+            None => backend.default_install_root(scope, paths)?,
+        };
         let mut r = InstallReport::new("status", scope, fallback_root.display().to_string(), false);
         r.ok = false;
         r.errors
@@ -1282,16 +1393,13 @@ pub fn run_doctor(
         scope,
         paths,
     );
-    let root_str = found
-        .as_ref()
-        .map(|(_, m)| m.install_root.clone())
-        .unwrap_or_else(|| {
-            opts.prefix
-                .clone()
-                .unwrap_or_else(|| backend.default_install_root(scope, paths))
-                .display()
-                .to_string()
-        });
+    let root_str = match found.as_ref() {
+        Some((_, m)) => m.install_root.clone(),
+        None => match opts.prefix.clone() {
+            Some(p) => p.display().to_string(),
+            None => backend.default_install_root(scope, paths)?.display().to_string(),
+        },
+    };
     let mut report = InstallReport::new("doctor", scope, root_str, false);
     let manifest_ref = found.as_ref().map(|(_, m)| m);
 

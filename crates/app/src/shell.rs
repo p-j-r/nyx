@@ -439,6 +439,19 @@ pub fn compute_startup_window_size(
     }
 }
 
+pub(crate) fn consume_open_request(root: &std::path::Path) -> Option<PathBuf> {
+    let req_path = root.join("open-request.json");
+    let bytes = nyx_engine::path_guard::read_verified_private_file(&req_path, 64 * 1024).ok()?;
+    let text = String::from_utf8(bytes).ok()?;
+    let _ = std::fs::remove_file(&req_path);
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let p = v.get("path").and_then(|s| s.as_str()).filter(|s| !s.is_empty())?;
+    if p.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
+    Some(PathBuf::from(p))
+}
+
 impl App {
     /// Applies a new zoom factor cleanly without letting `sync_look` treat the asynchronous change as a reset.
     pub fn apply_zoom_factor(&mut self, ctx: &egui::Context, z: f32) {
@@ -1702,17 +1715,9 @@ impl App {
             return;
         }
         self.shell.last_open_req_poll = Instant::now();
-        let req_path = root.join("open-request.json");
-        if !req_path.is_file() {
-            return;
-        }
-        let Ok(text) = std::fs::read_to_string(&req_path) else { return };
-        let _ = std::fs::remove_file(&req_path);
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
-            if let Some(p) = v.get("path").and_then(|s| s.as_str()).filter(|s| !s.is_empty()) {
-                self.open_path(PathBuf::from(p));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-            }
+        if let Some(p) = consume_open_request(&root) {
+            self.open_path(p);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
     }
 
@@ -2397,5 +2402,36 @@ mod tests {
         assert!((app.ctx.zoom_factor() - 1.6).abs() < 1e-4);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn consume_open_request_rejects_symlinks_and_reads_regular_request() {
+        let dir = nyx_engine::path_guard::create_private_temp_dir("nyx-shell-openreq").unwrap();
+        let req = dir.join("open-request.json");
+        let outside = dir.join("outside.json");
+        std::fs::write(&outside, br#"{"path":"/tmp/evil.nyx"}"#).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &req).unwrap();
+        #[cfg(windows)]
+        {
+            let target_dir = dir.join("outside_dir");
+            std::fs::create_dir_all(&target_dir).unwrap();
+            let st = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&req)
+                .arg(&target_dir)
+                .output()
+                .unwrap();
+            assert!(st.status.success(), "mklink failed: {}", String::from_utf8_lossy(&st.stdout));
+        }
+        assert!(consume_open_request(&dir).is_none(), "must refuse symlink/junction open-request.json");
+        let _ = std::fs::remove_dir(&req);
+        let _ = std::fs::remove_file(&req);
+
+        nyx_engine::path_guard::write_private_atomic(&req, br#"{"path":"C:/work/demo.nyx"}"#).unwrap();
+        assert_eq!(consume_open_request(&dir), Some(PathBuf::from("C:/work/demo.nyx")));
+        assert!(!req.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

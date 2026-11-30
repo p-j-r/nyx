@@ -27,8 +27,6 @@ on:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
   group: "pages"
@@ -42,25 +40,37 @@ jobs:
   build:
     name: Build static hub (site-prep + Zola)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install pinned Rust toolchain (1.99.1)
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: 1.99.1
 
       - name: Cache Cargo artifacts (website/site-prep)
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: "website/site-prep -> target"
 
-      - name: Install Zola ${{ env.ZOLA_VERSION }}
+      - name: Install Zola ${{ env.ZOLA_VERSION }} (SHA-256 verified, non-root)
+        env:
+          ZOLA_SHA256: "8f5132b3522412d04e395e0b25f6d68613ad272a873e54a2b3ebf664873024a4"
         run: |
-          curl -fsSL "https://github.com/getzola/zola/releases/download/v${ZOLA_VERSION}/zola-v${ZOLA_VERSION}-x86_64-unknown-linux-gnu.tar.gz" \
-            | sudo tar -xz -C /usr/local/bin zola
-          zola --version
+          set -euo pipefail
+          tmp_tar=$(mktemp)
+          trap 'rm -f "$tmp_tar"' EXIT
+          curl -fsSL "https://github.com/getzola/zola/releases/download/v${ZOLA_VERSION}/zola-v${ZOLA_VERSION}-x86_64-unknown-linux-gnu.tar.gz" -o "$tmp_tar"
+          echo "${ZOLA_SHA256}  ${tmp_tar}" | sha256sum -c -
+          mkdir -p "$HOME/.local/bin"
+          tar -xzf "$tmp_tar" -C "$HOME/.local/bin" zola
+          chmod 0755 "$HOME/.local/bin/zola"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/zola" --version
 
       - name: Generate site data and run confidentiality gate
         run: cargo run --manifest-path website/site-prep/Cargo.toml -- --repo . --out website --check
@@ -72,7 +82,7 @@ jobs:
         run: zola --root website build
 
       - name: Set up Node.js for accessibility audit
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
 
@@ -88,7 +98,7 @@ jobs:
 
       - name: Upload GitHub Pages artifact
         if: github.event_name != 'pull_request'
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3
         with:
           path: website/public
 
@@ -97,10 +107,15 @@ jobs:
     if: github.event_name != 'pull_request'
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - name: Deploy to GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4

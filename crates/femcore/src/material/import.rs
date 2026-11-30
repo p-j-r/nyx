@@ -349,10 +349,38 @@ pub fn resolve_url(format: ImportFormat, target: &str) -> Result<String, Materia
     }
 }
 
+const WINDOWS_RESERVED_STEMS: &[&str] = &[
+    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9", "lpt1", "lpt2",
+    "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+];
+
+/// Validates an `extends` base material identifier (1..=64 ASCII `[A-Za-z0-9_-]`, excluding Windows device stems).
+pub fn validate_extends_name(s: &str) -> Result<(), MaterialError> {
+    if s.is_empty()
+        || s.len() > 64
+        || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(err(
+            "extends",
+            "extends must be 1..=64 ASCII characters [A-Za-z0-9_-] (no newlines, quotes, NUL, whitespace or slashes)",
+        ));
+    }
+    if WINDOWS_RESERVED_STEMS.contains(&s.to_ascii_lowercase().as_str()) {
+        return Err(err(
+            "extends",
+            format!("'{s}' is a reserved Windows device name and cannot be used in extends"),
+        ));
+    }
+    Ok(())
+}
+
 /// Converts raw text from an external database format into validated `format = 1` material TOML text.
 pub fn import_to_toml(format: ImportFormat, raw: &str, opts: &ImportOptions<'_>) -> Result<String, MaterialError> {
     if opts.name.trim().is_empty() || opts.name.contains(['/', '\\', '*', ',']) {
         return Err(err("name", "a material name is plain text without slashes, commas or stars"));
+    }
+    if let Some(ext) = opts.extends {
+        validate_extends_name(ext)?;
     }
     let toml_text = match format {
         ImportFormat::RefractiveIndexInfo => import_rii_yaml(raw, opts)?,
@@ -407,19 +435,24 @@ fn strip_html(s: &str) -> String {
 }
 
 fn extract_doi(s: &str) -> Option<String> {
-    let mut rest = s;
-    while let Some(idx) = rest.find("10.") {
-        let cand = &rest[idx..];
-        let end = cand
-            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']' | ',' | ';'))
-            .unwrap_or(cand.len());
-        let token = cand[..end].trim_end_matches('.');
-        if let Some((_, rhs)) = token.split_once('/') {
-            if !rhs.is_empty() && !token.contains("xx.xx") && !token.contains("XXXX") {
-                return Some(token.to_string());
+    for seg in s.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']' | ',' | ';')) {
+        let trimmed = seg.trim_end_matches('.');
+        if !trimmed.contains('/') {
+            continue;
+        }
+        let bad_end = [trimmed.rfind("xx.xx").map(|i| i + 5), trimmed.rfind("XXXX").map(|i| i + 4)]
+            .into_iter()
+            .flatten()
+            .max()
+            .unwrap_or(0);
+        if let Some(rel) = trimmed[bad_end..].find("10.") {
+            let token = &trimmed[bad_end + rel..];
+            if let Some((_, rhs)) = token.split_once('/') {
+                if !rhs.is_empty() {
+                    return Some(token.to_string());
+                }
             }
         }
-        rest = &cand[3..];
     }
     None
 }
@@ -465,21 +498,16 @@ fn render_toml_table(t: &toml::Table) -> Result<String, MaterialError> {
 }
 
 fn build_spec_toml(spec: &MaterialSpec, extends: Option<&str>, notes: Option<&str>) -> Result<String, MaterialError> {
-    let mut raw = spec.to_toml();
+    let mut t: toml::Table = spec.to_toml().parse().map_err(|e: toml::de::Error| err("toml", e.to_string()))?;
     if let Some(ext) = extends {
-        raw = raw.replacen(&format!("name = \"{}\"\n", spec.name), &format!("name = \"{}\"\nextends = \"{ext}\"\n", spec.name), 1);
+        t.insert("extends".into(), ext.to_string().into());
     }
     if let Some(n) = notes.filter(|s| !s.trim().is_empty()) {
         if spec.notes.is_none() {
-            let mut t: toml::Table = raw.parse().map_err(|e: toml::de::Error| err("toml", e.to_string()))?;
             t.insert("notes".into(), n.to_string().into());
-            if let Some(ext) = extends {
-                t.insert("extends".into(), ext.to_string().into());
-            }
-            return render_toml_table(&t);
         }
     }
-    Ok(raw)
+    render_toml_table(&t)
 }
 
 // ------------------------------------------------------------------ 1. refractiveindex.info YAML
@@ -1403,4 +1431,111 @@ fn import_numbat_json(raw: &str, opts: &ImportOptions<'_>) -> Result<String, Mat
     }
 
     render_toml_table(&t)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE_RII: &str = r#"
+REFERENCES: "Test"
+DATA:
+  - type: formula 1
+    wavelength_range: 1.0 2.0
+    coefficients: 0.0 10.6684293 0.301516485
+"#;
+
+    #[test]
+    fn validate_extends_name_accepts_valid_and_rejects_unsafe_inputs() {
+        assert!(validate_extends_name("silicon").is_ok());
+        assert!(validate_extends_name("Si_3N4-thin_film").is_ok());
+        assert!(validate_extends_name(&"a".repeat(64)).is_ok());
+
+        for bad in [
+            "",
+            &"a".repeat(65),
+            "si\"licon",
+            "si\nlicon",
+            "si\rlicon",
+            "si\0licon",
+            "si licon",
+            " silicon",
+            "silicon\t",
+            "[thermal]",
+            "silicon\"\n[thermal]\nconductivity = \"999 W/(m*K)\"",
+            "../silicon",
+            "dir/silicon",
+            "dir\\silicon",
+            "silicon.toml",
+            "con",
+            "CON",
+            "prn",
+            "aux",
+            "nul",
+            "Nul",
+            "com1",
+            "COM9",
+            "lpt1",
+            "LPT9",
+        ] {
+            let err = validate_extends_name(bad).unwrap_err();
+            assert_eq!(err.path, "extends", "unexpected path for {bad:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn import_to_toml_rejects_malicious_or_reserved_extends_without_altering_toml() {
+        for bad_ext in [
+            "\"",
+            "silicon\" + \"",
+            "silicon\n[thermal]",
+            "silicon\"\n[thermal]\nconductivity = \"999 W/(m*K)\"",
+            "[thermal]",
+            "nul",
+            "NUL",
+            "con",
+            "lpt9",
+            "si licon",
+            "si\0licon",
+            "a/b",
+        ] {
+            let opts = ImportOptions {
+                name: "test_mat",
+                description: None,
+                extends: Some(bad_ext),
+                source_url: None,
+            };
+            let res = import_to_toml(ImportFormat::RefractiveIndexInfo, SAMPLE_RII, &opts);
+            assert!(res.is_err(), "expected error for extends={bad_ext:?}, got {res:?}");
+            let e = res.unwrap_err();
+            assert_eq!(e.path, "extends", "expected extends error for {bad_ext:?}, got {e}");
+        }
+    }
+
+    #[test]
+    fn build_spec_toml_escapes_extends_and_notes_via_toml_table() {
+        let spec = MaterialSpec {
+            name: "test_mat".into(),
+            description: Some("Test".into()),
+            ..Default::default()
+        };
+        let injected_ext = "silicon\"\n[thermal]\nconductivity = \"999 W/(m*K)\"";
+        let injected_notes = "note\"\n[electrical]\npermittivity = 42.0";
+        let rendered = build_spec_toml(&spec, Some(injected_ext), Some(injected_notes)).unwrap();
+        let parsed: toml::Table = rendered.parse().expect("rendered TOML must remain valid");
+        assert_eq!(parsed.get("extends").and_then(toml::Value::as_str), Some(injected_ext));
+        assert_eq!(parsed.get("notes").and_then(toml::Value::as_str), Some(injected_notes));
+        assert!(!parsed.contains_key("thermal"), "injected [thermal] table must not exist: {rendered}");
+        assert!(!parsed.contains_key("electrical"), "injected [electrical] table must not exist: {rendered}");
+    }
+
+    #[test]
+    fn extract_doi_is_linear_and_extracts_valid_dois() {
+        assert_eq!(extract_doi("doi:10.1364/OE.25.026896."), Some("10.1364/OE.25.026896".into()));
+        assert_eq!(extract_doi("https://doi.org/10.xx.xx/foo 10.1000/xyz123,"), Some("10.1000/xyz123".into()));
+        let repeated = "10.".repeat(50_000);
+        assert_eq!(extract_doi(&repeated), None);
+        let suffix_slash = format!("{repeated}xx.xx/foo 10.1103/PhysRevB.1");
+        assert_eq!(extract_doi(&suffix_slash), Some("10.1103/PhysRevB.1".into()));
+    }
 }

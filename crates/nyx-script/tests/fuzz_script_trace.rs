@@ -142,3 +142,98 @@ fn regression_trace_guard_rejects_over_500_rounds() {
         .expect_err("trace::guard must reject >500 helper call rounds with explicit Err");
     assert!(err.contains("500"), "unexpected error message: {err}");
 }
+
+#[test]
+fn regression_convert_rejects_deep_nesting_and_shared_dag_without_panic() {
+    use monty_types::unstable::{object_from_graph, MontyGraph, MontyNode};
+    use nyx_script::convert::{from_object, from_object_with_limits, try_to_object, ConvertLimits};
+    use nyx_script::kernel::Kernel;
+    use nyx_script::{Limits, Options};
+    use serde_json::Value;
+    use std::path::PathBuf;
+
+    // 1. Direct ObjectRef -> Value with depth = 5000 nested list
+    let mut deep_graph = MontyGraph::new();
+    let mut cur = deep_graph.push(MontyNode::Int(1));
+    for _ in 0..5000 {
+        cur = deep_graph.push(MontyNode::List(vec![cur]));
+    }
+    let deep_obj = object_from_graph(deep_graph, cur).unwrap();
+    let err = from_object(deep_obj.as_ref()).expect_err("depth 5000 nested list must fail cleanly");
+    assert!(err.contains("depth"), "unexpected error: {err}");
+
+    // 2. Direct ObjectRef -> Value with 40-deep shared DAG x = [x, x]
+    let mut dag_graph = MontyGraph::new();
+    let mut cur = dag_graph.push(MontyNode::Int(1));
+    for _ in 0..40 {
+        cur = dag_graph.push(MontyNode::List(vec![cur, cur]));
+    }
+    let dag_obj = object_from_graph(dag_graph, cur).unwrap();
+    let err = from_object(dag_obj.as_ref()).expect_err("40-deep shared DAG must fail cleanly");
+    assert!(err.contains("node"), "unexpected error: {err}");
+    let err_ret = from_object_with_limits(
+        dag_obj.as_ref(),
+        ConvertLimits {
+            max_depth: 128,
+            max_nodes: 100_000,
+            max_bytes: 2 << 20,
+        },
+    )
+    .expect_err("40-deep shared DAG under return limits must fail cleanly");
+    assert!(err_ret.contains("node"), "unexpected error: {err_ret}");
+
+    // 3. Direct Value -> MontyObject with depth = 5000 nested array (dropped iteratively)
+    let mut deep_val = Value::from(1);
+    for _ in 0..5000 {
+        deep_val = Value::Array(vec![deep_val]);
+    }
+    let err = try_to_object(&deep_val, ConvertLimits::default())
+        .expect_err("depth 5000 JSON Value must fail cleanly");
+    assert!(err.contains("depth"), "unexpected error: {err}");
+    let mut drop_cur = Some(deep_val);
+    while let Some(Value::Array(mut items)) = drop_cur.take() {
+        drop_cur = items.pop();
+    }
+
+    // 4. End-to-end through Kernel worker for depth=5000 nested list and 40-deep [x, x] shared DAG
+    let root = std::env::temp_dir().join(format!("nyx-convert-sec06-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let e = nyx_engine::Engine::new();
+    let mut k = Kernel::new(
+        &e,
+        Limits::default(),
+        Options {
+            root: root.clone(),
+            worker: Some(PathBuf::from(env!("CARGO_BIN_EXE_nyx-script-worker"))),
+        },
+    )
+    .unwrap();
+    let mut e = e;
+
+    let deep_err = k
+        .run(
+            &mut e,
+            "deep5000.nys",
+            "x = 1\nfor _ in range(5000):\n    x = [x]\nx",
+            None,
+            None,
+            true,
+        )
+        .expect_err("depth = 5000 script return must fail cleanly with Err");
+    assert!(!deep_err.is_empty());
+
+    let dag_err = k
+        .run(
+            &mut e,
+            "dag40.nys",
+            "x = 1\nfor _ in range(40):\n    x = [x, x]\nx",
+            None,
+            None,
+            true,
+        )
+        .expect_err("40-deep [x, x] shared DAG script return must fail cleanly with Err");
+    assert!(dag_err.contains("node"), "unexpected error: {dag_err}");
+
+    let _ = std::fs::remove_dir_all(&root);
+}

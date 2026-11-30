@@ -15,6 +15,61 @@ pub const C0: f64 = 299_792_458.0;
 pub const MU0: f64 = 4.0 * std::f64::consts::PI * 1e-7;
 /// Vacuum permittivity (F/m).
 pub const EPS0: f64 = 1.0 / (MU0 * C0 * C0);
+/// Default structural cell limit (`nx * ny * nz`) before FDTD grid allocation (`250_000_000`),
+/// overridable via `GridSpec::max_fdtd_cells` or `NYX_MAX_FDTD_CELLS`.
+pub const MAX_FDTD_CELLS: usize = 250_000_000;
+
+/// Resolves the effective FDTD cell limit, honoring explicit `override_max` first,
+/// then `NYX_MAX_FDTD_CELLS`, falling back to [`MAX_FDTD_CELLS`].
+pub fn effective_max_fdtd_cells(override_max: Option<usize>) -> usize {
+    override_max.unwrap_or_else(|| {
+        std::env::var("NYX_MAX_FDTD_CELLS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n >= 1)
+            .unwrap_or(MAX_FDTD_CELLS)
+    })
+}
+
+/// Validates FDTD grid cell count `nx * ny * nz <= max_cells` and SoA slab dimensions `(nx + 1, ny + 1, nz_pad)`
+/// using overflow-safe `u128` and checked arithmetic before allocating field slabs.
+pub fn checked_fdtd_grid_dims(
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    max_cells: usize,
+) -> Result<(usize, usize, usize, usize), String> {
+    if max_cells < 1 {
+        return Err("max_fdtd_cells must be at least 1".into());
+    }
+    let total_cells = (nx as u128)
+        .checked_mul(ny as u128)
+        .and_then(|v| v.checked_mul(nz as u128))
+        .ok_or_else(|| "FDTD cell count nx * ny * nz overflows u128".to_string())?;
+    if total_cells > max_cells as u128 {
+        return Err(format!(
+            "FDTD grid ({nx} x {ny} x {nz} = {total_cells} cells) exceeds MAX_FDTD_CELLS limit ({max_cells}); coarsen grid spacing or raise max_fdtd_cells"
+        ));
+    }
+    let nz_pad_u128 = ((nz as u128) + 1 + 7) & !7;
+    let stride_y_u128 = nz_pad_u128;
+    let stride_x_u128 = ((ny as u128) + 1)
+        .checked_mul(nz_pad_u128)
+        .ok_or_else(|| "FDTD Yee slab stride_x overflows u128".to_string())?;
+    let slab_len_u128 =
+        ((nx as u128) + 1).checked_mul(stride_x_u128).ok_or_else(|| "FDTD Yee slab_len overflows u128".to_string())?;
+    let _slab_align_u128 = slab_len_u128
+        .checked_add(7)
+        .and_then(|v| v.checked_mul(std::mem::size_of::<f64>() as u128))
+        .ok_or_else(|| "FDTD Yee slab byte size overflows u128".to_string())?;
+
+    let nz_pad = usize::try_from(nz_pad_u128).map_err(|_| "FDTD nz_pad exceeds usize".to_string())?;
+    let stride_y = usize::try_from(stride_y_u128).map_err(|_| "FDTD stride_y exceeds usize".to_string())?;
+    let stride_x = usize::try_from(stride_x_u128).map_err(|_| "FDTD stride_x exceeds usize".to_string())?;
+    let slab_len = usize::try_from(slab_len_u128).map_err(|_| "FDTD slab_len exceeds usize".to_string())?;
+    let _ = slab_len.checked_add(7).ok_or_else(|| "FDTD slab block count overflows usize".to_string())?;
+    Ok((nz_pad, stride_x, stride_y, slab_len))
+}
 
 /// 64-byte cache-line / AVX-512 aligned block of eight `f64` lanes, structured for SIMD vectorization
 /// and direct Phase 4 GPU (`CubeCL`) contiguous buffer mapping.
@@ -194,6 +249,9 @@ pub struct GridSpec {
     /// Extra interior planes `(axis, position_m)` that primal grid vertices should snap to (e.g. port/monitor/TFSF planes).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub snap_planes: Vec<(usize, f64)>,
+    /// Optional explicit override for [`MAX_FDTD_CELLS`] (defaults to [`MAX_FDTD_CELLS`] / `NYX_MAX_FDTD_CELLS` when `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_fdtd_cells: Option<usize>,
 }
 
 impl GridSpec {
@@ -307,13 +365,26 @@ pub struct AxisIndexBox {
 }
 
 impl YeeGrid {
-    /// Builds a `YeeGrid` from explicit primal vertex arrays `(vx, vy, vz)` and `periodic` flags `[px, py, pz]`.
+    /// Builds a `YeeGrid` from explicit primal vertex arrays `(vx, vy, vz)` and `periodic` flags `[px, py, pz]`,
+    /// enforcing the default or `NYX_MAX_FDTD_CELLS` cell cap before allocating axis arrays.
     pub fn from_vertices(
         dim: FdtdDim,
         vx: Vec<f64>,
         vy: Vec<f64>,
         vz: Vec<f64>,
         periodic: [bool; 3],
+    ) -> Result<Self, String> {
+        Self::from_vertices_with_cap(dim, vx, vy, vz, periodic, effective_max_fdtd_cells(None))
+    }
+
+    /// Builds a `YeeGrid` from explicit primal vertex arrays `(vx, vy, vz)` enforcing `max_cells` before allocation.
+    pub fn from_vertices_with_cap(
+        dim: FdtdDim,
+        vx: Vec<f64>,
+        vy: Vec<f64>,
+        vz: Vec<f64>,
+        periodic: [bool; 3],
+        max_cells: usize,
     ) -> Result<Self, String> {
         let check_axis = |name: &str, v: &[f64]| -> Result<(), String> {
             if v.len() < 2 {
@@ -343,6 +414,8 @@ impl YeeGrid {
             return Err(format!("2D YeeGrid in wafer (x, z) plane requires ny == 1 (got ny = {ny})"));
         }
 
+        let (nz_pad, stride_x, stride_y, _slab_len) = checked_fdtd_grid_dims(nx, ny, nz, max_cells)?;
+
         let build_1d = |v: &[f64], is_per: bool| {
             let n = v.len() - 1;
             let dp: Vec<f64> = (0..n).map(|i| v[i + 1] - v[i]).collect();
@@ -367,10 +440,6 @@ impl YeeGrid {
         let (dp_x, inv_dp_x, cx, dd_x, inv_dd_x) = build_1d(&vx, periodic[0]);
         let (dp_y, inv_dp_y, cy, dd_y, inv_dd_y) = build_1d(&vy, periodic[1] || matches!(dim, FdtdDim::TwoD { .. }));
         let (dp_z, inv_dp_z, cz, dd_z, inv_dd_z) = build_1d(&vz, periodic[2]);
-
-        let nz_pad = ((nz + 1) + 7) & !7;
-        let stride_y = nz_pad;
-        let stride_x = (ny + 1) * nz_pad;
 
         Ok(Self {
             dim,
@@ -520,6 +589,7 @@ impl YeeGrid {
         periodic: [bool; 3],
     ) -> Result<Self, String> {
         let is_2d = matches!(dim, FdtdDim::TwoD { .. });
+        let max_cells = effective_max_fdtd_cells(spec.max_fdtd_cells);
         let mut verts: [Vec<f64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
 
         for ax in 0..3 {
@@ -540,9 +610,15 @@ impl YeeGrid {
                 }
             }
             if let Some(udl) = spec.uniform_dl {
-                if udl[ax] > 0.0 {
+                if udl[ax] > 0.0 && udl[ax].is_finite() {
                     let span = hi[ax] - lo[ax];
-                    let n = (span / udl[ax]).ceil().max(2.0) as usize;
+                    let n_f = (span / udl[ax]).ceil().max(2.0);
+                    if !n_f.is_finite() || n_f > (max_cells as f64) {
+                        return Err(format!(
+                            "FDTD uniform grid axis {ax} would exceed MAX_FDTD_CELLS ({max_cells}); increase uniform_dl or raise max_fdtd_cells"
+                        ));
+                    }
+                    let n = n_f as usize;
                     verts[ax] = (0..=n).map(|i| lo[ax] + span * (i as f64) / (n as f64)).collect();
                     continue;
                 }
@@ -550,7 +626,7 @@ impl YeeGrid {
             verts[ax] = generate_graded_1d_axis(ax, lo[ax], hi[ax], spec, &axis_boxes[ax], &auto_snaps[ax])?;
         }
 
-        Self::from_vertices(dim, verts[0].clone(), verts[1].clone(), verts[2].clone(), periodic)
+        Self::from_vertices_with_cap(dim, verts[0].clone(), verts[1].clone(), verts[2].clone(), periodic, max_cells)
     }
 
     /// Flat index into any `(nx + 1, ny + 1, nz_pad)` SoA slab.
@@ -562,13 +638,13 @@ impl YeeGrid {
     /// Total number of `f64` slots per SoA component slab.
     #[inline]
     pub fn slab_len(&self) -> usize {
-        (self.nx + 1) * (self.ny + 1) * self.nz_pad
+        self.nx.saturating_add(1).saturating_mul(self.ny.saturating_add(1)).saturating_mul(self.nz_pad)
     }
 
     /// Total number of Yee primal cells `nx * ny * nz`.
     #[inline]
     pub fn n_cells(&self) -> usize {
-        self.nx * self.ny * self.nz
+        self.nx.saturating_mul(self.ny).saturating_mul(self.nz)
     }
 
     /// Smallest primal cell step across all active axes (m).
@@ -984,4 +1060,34 @@ pub fn sample_staggered(grid: &YeeGrid, slab: &[f64], is_center: [bool; 3], p: [
     let c0 = (1.0 - ty) * c00 + ty * c10;
     let c1 = (1.0 - ty) * c01 + ty * c11;
     (1.0 - tz) * c0 + tz * c1
+}
+
+#[cfg(test)]
+mod sec22_tests {
+    use super::*;
+
+    #[test]
+    fn sec22_fdtd_cell_cap_and_overflow_checks() {
+        assert_eq!(MAX_FDTD_CELLS, 250_000_000);
+        assert!(checked_fdtd_grid_dims(100, 100, 100, MAX_FDTD_CELLS).is_ok());
+
+        // Exceeds 250M default cap cleanly before allocation
+        let err_cap = checked_fdtd_grid_dims(1_000, 1_000, 251, MAX_FDTD_CELLS).unwrap_err();
+        assert!(err_cap.contains("MAX_FDTD_CELLS"), "got: {err_cap}");
+
+        // 64-bit wrapping dimensions (e.g. 2^22^3 = 2^66, or usize::MAX / 2) caught cleanly by u128/checked_mul
+        let err_wrap = checked_fdtd_grid_dims(1usize << 22, 1usize << 22, 1usize << 22, MAX_FDTD_CELLS).unwrap_err();
+        assert!(err_wrap.contains("MAX_FDTD_CELLS") || err_wrap.contains("overflow"), "got: {err_wrap}");
+
+        let err_u128 = checked_fdtd_grid_dims(usize::MAX, usize::MAX, 4, MAX_FDTD_CELLS).unwrap_err();
+        assert!(err_u128.contains("overflow"), "got: {err_u128}");
+
+        // Overridable cap via from_vertices_with_cap
+        let vx = vec![0.0, 1.0, 2.0, 3.0];
+        let vy = vec![0.0, 1.0, 2.0];
+        let vz = vec![0.0, 1.0, 2.0];
+        assert!(YeeGrid::from_vertices_with_cap(FdtdDim::ThreeD, vx.clone(), vy.clone(), vz.clone(), [false; 3], 12)
+            .is_ok());
+        assert!(YeeGrid::from_vertices_with_cap(FdtdDim::ThreeD, vx, vy, vz, [false; 3], 11).is_err());
+    }
 }

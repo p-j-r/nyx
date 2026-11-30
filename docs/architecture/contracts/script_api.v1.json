@@ -17,7 +17,7 @@
   "kernel": {
     "blocked_job": "a job that cannot start (held, queue paused) is an error, not an endless wait",
     "check": "type-checks in a copy of the session; what the part of the script before its first command raises at run time (it has no params) is not an error of the check",
-    "destructive_commands": "project_new, project_load, project_open, store_open and remove_*: RuntimeError unless the run allows them; `nyx run` allows them",
+    "destructive_commands": "project_new, project_load, project_open, store_open, open_results and remove_*: RuntimeError unless the run allows them; `nyx run` allows them",
     "futures": {
       "commands": [
         "solve_run",

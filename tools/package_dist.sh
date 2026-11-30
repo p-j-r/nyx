@@ -8,10 +8,25 @@ cd "$(dirname "$0")/.."
 name="${1:-nyx-main-$(jj --ignore-working-copy log -r 'main' --no-graph -T 'commit_id.short(8)' 2>/dev/null || echo local)}"
 target="${CARGO_TARGET_DIR:-target}"
 
-cargo build --release -p nyx -p nyx-engine -p nyx-mcp -p nyx-script --features nyx-engine/gpu
-cargo build --release -p nyx-connect -p nyx-install
+# Verify supply-chain dependency bans on normal runtime dependencies (SEC-17).
+cargo tree --locked --workspace --target all -e normal --depth 0 >/dev/null
+cargo tree --locked -p nyx -p nyx-engine -p nyx-mcp -p nyx-script --features gpu --target all -e normal --depth 0 >/dev/null
+for banned in aws-lc-sys openssl-sys ring zstd-sys; do
+    hits=$(cargo tree --locked --workspace --target all -e normal -i "$banned" 2>/dev/null || true)
+    gpu_hits=$(cargo tree --locked -p nyx -p nyx-engine -p nyx-mcp -p nyx-script --features gpu --target all -e normal -i "$banned" 2>/dev/null || true)
+    if [ -n "$hits" ] || [ -n "$gpu_hits" ]; then
+        echo "error: forbidden normal dependency '$banned' found in workspace graph:" >&2
+        [ -n "$hits" ] && echo "$hits" >&2
+        [ -n "$gpu_hits" ] && echo "$gpu_hits" >&2
+        exit 1
+    fi
+done
+
+# Split nyx-install and GPU-enabled runtime engine builds to avoid unintended feature unification (SEC-18, ADR 146).
+cargo build --release --locked -p nyx -p nyx-engine -p nyx-mcp -p nyx-script --features gpu
+cargo build --release --locked -p nyx-connect -p nyx-install
 if [ "${NYX_INSTALLER_NO_GUI:-0}" != "1" ]; then
-    cargo build --release -p nyx-install --features gui --bin nyx-setup
+    cargo build --release --locked -p nyx-install --features gui --bin nyx-setup
 fi
 
 exe_ext=""
@@ -26,26 +41,42 @@ rm -rf "$out"
     --self-extract "dist/$name-setup$exe_ext" \
     --zip "dist/$name.zip"
 
-# Portability verification (ADR 107, QFR-7): nyx3 uses pure-Rust `hdf5-pure` + `zlib-rs`,
-# requiring zero external `hdf5.dll` / `libhdf5` runtime dependencies.
-checked_hdf5=0
+# Portability & pure-Rust runtime linkage verification (ADR 107, SEC-17, SEC-18):
+# require zero external HDF5, MPI, libzstd, or OpenSSL dynamic dependencies.
+check_runtime_deps() {
+    local bin="$1"
+    local hit=""
+    if command -v otool >/dev/null 2>&1 && [ "$(uname -s)" = "Darwin" ]; then
+        checked_bins=$((checked_bins + 1))
+        hit="$({ otool -L "$bin" 2>/dev/null || true; } | { grep -iE 'libhdf5|libmpi|libzstd|libssl' || true; })"
+    elif command -v objdump >/dev/null 2>&1 && [[ "$bin" == *.exe ]]; then
+        checked_bins=$((checked_bins + 1))
+        hit="$({ objdump -p "$bin" 2>/dev/null || true; } | { grep -iE 'DLL Name:.*(hdf5|zlib|mpi|zstd|ssl)' || true; })"
+    elif command -v ldd >/dev/null 2>&1; then
+        checked_bins=$((checked_bins + 1))
+        hit="$({ ldd "$bin" 2>/dev/null || true; } | { grep -iE 'libhdf5|libmpi|libzstd|libssl' || true; })"
+    elif command -v objdump >/dev/null 2>&1; then
+        checked_bins=$((checked_bins + 1))
+        hit="$({ objdump -p "$bin" 2>/dev/null || true; } | { grep -iE 'NEEDED.*(libhdf5|libmpi|libzstd|libssl)' || true; })"
+    fi
+    if [ -n "$hit" ]; then
+        echo "error: unexpected dynamic runtime linkage in $bin (violates ADR 107 / SEC-17): $hit" >&2
+        exit 1
+    fi
+}
+
+checked_bins=0
 for exe in nyx nyx-mcp nyx-worker nyx-script-worker nyx-connect nyx-uninstall; do
     bin="$out/bin/$exe$exe_ext"
     [ -f "$bin" ] || continue
-    hit=""
-    if command -v objdump >/dev/null 2>&1; then
-        checked_hdf5=1
-        hit="$({ objdump -p "$bin" 2>/dev/null || true; } | { grep -iE 'DLL Name:.*hdf5|NEEDED.*hdf5' || true; })"
-    elif command -v ldd >/dev/null 2>&1; then
-        checked_hdf5=1
-        hit="$({ ldd "$bin" 2>/dev/null || true; } | { grep -iE 'hdf5\.dll|libhdf5' || true; })"
-    fi
-    if [ -n "$hit" ]; then
-        echo "error: unexpected dynamic HDF5 linkage in $bin (violates ADR 107 pure-Rust hdf5-pure): $hit" >&2
-        exit 1
-    fi
+    check_runtime_deps "$bin"
 done
-if [ "$checked_hdf5" -eq 1 ]; then
-    echo "verified zero dynamic hdf5.dll/libhdf5 dependencies (pure-Rust hdf5-pure + zlib-rs)"
+for exe in nyx-setup nyx-pack; do
+    bin="$target/release/$exe$exe_ext"
+    [ -f "$bin" ] || continue
+    check_runtime_deps "$bin"
+done
+if [ "$checked_bins" -gt 0 ]; then
+    echo "verified zero dynamic hdf5/mpi/zstd/ssl dependencies across $checked_bins binaries (pure-Rust hdf5-pure + zlib-rs)"
 fi
 echo "packaged: $out (+ dist/$name-setup$exe_ext, dist/$name.zip)"

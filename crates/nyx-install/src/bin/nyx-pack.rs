@@ -205,7 +205,7 @@ fn run() -> Result<()> {
         }
     };
 
-    let (spec, tmp_notices) = collect_pack_spec(&PackCollectOpts {
+    let (spec, _tmp_notices) = collect_pack_spec(&PackCollectOpts {
         bin_source_dir: &target_dir,
         repo_root: &repo_root,
         uninstaller_stub: &stub_path,
@@ -239,14 +239,21 @@ fn run() -> Result<()> {
     }
 
     if bundle.is_some() || self_extract.is_some() || out_dir.is_some() {
-        let pack_path = bundle.clone().unwrap_or_else(|| {
-            out_dir
-                .as_ref()
-                .map(|o| o.join(format!("nyx-{version}-{target_triple}.nyxpack")))
-                .unwrap_or_else(|| {
-                    std::env::temp_dir().join(format!("nyx-pack-{}.nyxpack", std::process::id()))
-                })
-        });
+        let mut _temp_pack_guard = None;
+        let pack_path = if let Some(b) = bundle.clone() {
+            b
+        } else if let Some(o) = out_dir.as_ref() {
+            o.join(format!("nyx-{version}-{target_triple}.nyxpack"))
+        } else {
+            let (_file, guard) = nyx_install::safety::create_private_temp_file(
+                &std::env::temp_dir(),
+                "nyx-pack-",
+                ".nyxpack",
+            )?;
+            let p = guard.path().to_path_buf();
+            _temp_pack_guard = Some(guard);
+            p
+        };
         let written = write_nyxpack(&spec, &pack_path)?;
         if bundle.is_some() || out_dir.is_some() {
             write_blake3_sidecar(&pack_path)?;
@@ -268,15 +275,9 @@ fn run() -> Result<()> {
             )?;
             write_blake3_sidecar(&sfx)?;
             println!("self_extract: {}", sfx.display());
-            if bundle.is_none() && out_dir.is_none() {
-                let _ = std::fs::remove_file(&pack_path);
-            }
         }
     }
 
-    if let Some(tmp) = tmp_notices {
-        let _ = std::fs::remove_file(tmp);
-    }
     Ok(())
 }
 

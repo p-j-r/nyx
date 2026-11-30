@@ -298,7 +298,13 @@ fn every_host_has_its_own_id_and_config_file_and_a_hint() {
 fn touch_server(d: &std::path::Path) {
     let name = if cfg!(windows) { "nyx-mcp.exe" } else { "nyx-mcp" };
     fs::create_dir_all(d).unwrap();
-    fs::write(d.join(name), "x").unwrap();
+    let p = d.join(name);
+    fs::write(&p, "x").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    }
 }
 
 fn ends_with(p: &std::path::Path, tail: &str) -> bool {
@@ -455,4 +461,124 @@ fn a_hung_server_a_failing_server_and_a_missing_program_give_plain_errors() {
     assert!(e.contains("tools/list failed") && e.contains("boom"), "{e}");
     let e = test_server(std::path::Path::new("/definitely/not/here/nyx-mcp")).unwrap_err();
     assert!(e.contains("cannot start"), "{e}");
+}
+
+#[test]
+fn test_server_with_caps_stdout_lines_and_strips_loader_env_vars() {
+    let e = probe("oversize_line", Duration::from_secs(5)).unwrap_err();
+    assert!(e.contains("exceeded") && e.contains("65536"), "{e}");
+
+    let e = probe("flood_lines", Duration::from_secs(5)).unwrap_err();
+    assert!(e.contains("256") && e.contains("lines"), "{e}");
+
+    let mut c = Command::new(fake_mcp());
+    c.env("FAKE_MCP", "check_env")
+        .env("LD_PRELOAD", "/tmp/evil.so")
+        .env("LD_LIBRARY_PATH", "/tmp/evil")
+        .env("DYLD_INSERT_LIBRARIES", "/tmp/evil.dylib")
+        .env("DYLD_LIBRARY_PATH", "/tmp/evil")
+        .env("SSLKEYLOGFILE", "/tmp/keys.log");
+    let info = test_server_with(c, Duration::from_secs(5)).unwrap();
+    assert_eq!(info.name, "fake-nyx");
+}
+
+#[cfg(windows)]
+#[test]
+fn connect_rejects_reparse_points_on_config_and_backup() {
+    let sb = Sandbox::new("reparse_reject");
+    let env = sb.env(Os::Windows);
+    let exe = sb.exe();
+    let cfg = host(&hosts(&env), "cursor").config.clone();
+    fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+    let target = sb.0.join("elsewhere");
+    fs::create_dir_all(&target).unwrap();
+
+    // Reparse point at config path is refused
+    let mk = Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&cfg)
+        .arg(&target)
+        .output()
+        .unwrap();
+    assert!(mk.status.success(), "mklink failed: {}", String::from_utf8_lossy(&mk.stdout));
+    assert!(connect(&env, "cursor", &exe).is_err());
+    let _ = fs::remove_dir(&cfg);
+
+    // Reparse point at .nyx-backup path is refused when writing config
+    fs::write(&cfg, r#"{"mcpServers":{}}"#).unwrap();
+    let backup = cfg.with_file_name("mcp.json.nyx-backup");
+    let mk2 = Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&backup)
+        .arg(&target)
+        .output()
+        .unwrap();
+    assert!(mk2.status.success(), "mklink backup failed: {}", String::from_utf8_lossy(&mk2.stdout));
+    assert!(connect(&env, "cursor", &exe).is_err());
+    assert_eq!(fs::read_to_string(&cfg).unwrap(), r#"{"mcpServers":{}}"#);
+    let _ = fs::remove_dir(&backup);
+}
+
+#[cfg(unix)]
+#[test]
+fn connect_rejects_symlinks_and_clamps_permissions_to_0600() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let sb = Sandbox::new("unix_sec16");
+    let env = sb.env(Os::Linux);
+    let exe = sb.exe();
+    let cfg = host(&hosts(&env), "cursor").config.clone();
+    fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+
+    // Symlinked config path is refused without touching target
+    let target = sb.0.join("secret.json");
+    fs::write(&target, r#"{"mcpServers":{"keep":{"command":"x"}}}"#).unwrap();
+    symlink(&target, &cfg).unwrap();
+    assert!(connect(&env, "cursor", &exe).is_err());
+    assert_eq!(fs::read_to_string(&target).unwrap(), r#"{"mcpServers":{"keep":{"command":"x"}}}"#);
+    fs::remove_file(&cfg).unwrap();
+
+    // Symlinked backup path (even dangling) is refused
+    fs::write(&cfg, r#"{"mcpServers":{}}"#).unwrap();
+    fs::set_permissions(&cfg, fs::Permissions::from_mode(0o644)).unwrap();
+    let dangling = sb.0.join("dangling_target.json");
+    let backup = cfg.with_file_name("mcp.json.nyx-backup");
+    symlink(&dangling, &backup).unwrap();
+    assert!(connect(&env, "cursor", &exe).is_err());
+    assert!(!dangling.exists());
+    fs::remove_file(&backup).unwrap();
+
+    // Valid regular config with 0o644 is clamped to 0o600 and backup gets 0o600
+    let done = connect(&env, "cursor", &exe).unwrap();
+    assert!(done.changed);
+    let bak = done.backup.unwrap();
+    assert_eq!(fs::metadata(&cfg).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(fs::metadata(&bak).unwrap().permissions().mode() & 0o777, 0o600);
+    assert!(!cfg.with_file_name("mcp.json.nyx-tmp").exists());
+
+    // 0o400 read-only source mode is preserved (0o400 & 0o600 == 0o400)
+    let claude_cfg = host(&hosts(&env), "claude-code").config.clone();
+    fs::write(&claude_cfg, r#"{"mcpServers":{}}"#).unwrap();
+    fs::set_permissions(&claude_cfg, fs::Permissions::from_mode(0o400)).unwrap();
+    let d2 = connect(&env, "claude-code", &exe).unwrap();
+    assert!(d2.changed);
+    assert_eq!(fs::metadata(&claude_cfg).unwrap().permissions().mode() & 0o777, 0o400);
+    assert_eq!(fs::metadata(d2.backup.unwrap()).unwrap().permissions().mode() & 0o777, 0o600);
+}
+
+#[cfg(unix)]
+#[test]
+fn find_server_with_rejects_writable_executables_outside_build_tree() {
+    use std::os::unix::fs::PermissionsExt;
+    let sb = Sandbox::new("unix_find");
+    let app = sb.0.join("install/bin/nyx");
+    let bin_dir = sb.0.join("install/bin");
+    touch_server(&bin_dir);
+    let candidate = bin_dir.join("nyx-mcp");
+    fs::set_permissions(&candidate, fs::Permissions::from_mode(0o664)).unwrap();
+    assert_eq!(find_server_with(None, Some(&app)), None, "group-writable non-build-tree server must be rejected");
+    assert_eq!(find_server_with(Some(candidate.clone().into_os_string()), Some(&app)), None, "group-writable NYX_MCP override must be rejected");
+
+    fs::set_permissions(&candidate, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(find_server_with(None, Some(&app)).is_some());
+    assert!(find_server_with(Some(candidate.into_os_string()), Some(&app)).is_some());
 }

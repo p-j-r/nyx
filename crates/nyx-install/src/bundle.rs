@@ -5,7 +5,10 @@
 
 use crate::manifest::{FileBase, FileRole, TargetOs};
 use crate::notices;
-use crate::safety::validate_rel_path;
+use crate::safety::{
+    create_private_temp_file, open_exclusive_file, validate_rel_path, write_private_temp_file,
+    TempFileGuard,
+};
 use anyhow::{bail, Context, Result};
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
@@ -267,7 +270,7 @@ pub struct PackCollectOpts<'a> {
 }
 
 /// Collects all files from a build binary directory (`CARGO_TARGET_DIR/release`) + repo assets into a deterministic `PackSpec`.
-pub fn collect_pack_spec(opts: &PackCollectOpts<'_>) -> Result<(PackSpec, Option<PathBuf>)> {
+pub fn collect_pack_spec(opts: &PackCollectOpts<'_>) -> Result<(PackSpec, Option<TempFileGuard>)> {
     let mut items = Vec::new();
 
     for stem in binary_names(opts.include_worker) {
@@ -360,10 +363,14 @@ pub fn collect_pack_spec(opts: &PackCollectOpts<'_>) -> Result<(PackSpec, Option
         Some(t) => t.to_string(),
         None => notices::generate_third_party_notices(opts.repo_root, Some(opts.target_triple))?,
     };
-    let tmp_notice = std::env::temp_dir().join(format!("nyx-notices-{}.txt", std::process::id()));
-    std::fs::write(&tmp_notice, generated_text.as_bytes())?;
+    let tmp_notice = write_private_temp_file(
+        &std::env::temp_dir(),
+        "nyx-notices-",
+        ".txt",
+        generated_text.as_bytes(),
+    )?;
     items.push(StagedItem {
-        source_path: tmp_notice.clone(),
+        source_path: tmp_notice.path().to_path_buf(),
         rel_path: "THIRD_PARTY_NOTICES.txt".to_string(),
         base: FileBase::Resource,
         role: FileRole::License,
@@ -409,15 +416,18 @@ impl FileBase {
 
 /// Writes a streaming `NYXPK001` archive to `out_path` and returns TOC/hash metadata.
 pub fn write_nyxpack(spec: &PackSpec, out_path: &Path) -> Result<WrittenPack> {
-    if let Some(parent) = out_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp_body = out_path.with_extension(format!("body.{}.tmp", std::process::id()));
+    let parent_dir = match out_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => {
+            std::fs::create_dir_all(p)?;
+            p
+        }
+        _ => Path::new("."),
+    };
+    let (body_file, tmp_body) = create_private_temp_file(parent_dir, ".nyx-body-", ".tmp")?;
     let mut entries = Vec::with_capacity(spec.items.len());
     let mut data_offset: u64 = 0;
 
     {
-        let body_file = File::create(&tmp_body)?;
         let mut body_writer = BufWriter::new(body_file);
         for item in &spec.items {
             validate_rel_path(&item.rel_path)?;
@@ -436,7 +446,6 @@ pub fn write_nyxpack(spec: &PackSpec, out_path: &Path) -> Result<WrittenPack> {
                 }
                 raw_size += n as u64;
                 if raw_size > MAX_SINGLE_FILE_BYTES {
-                    let _ = std::fs::remove_file(&tmp_body);
                     bail!("{} exceeds single-file cap", item.rel_path);
                 }
                 hasher.update(&buf[..n]);
@@ -482,7 +491,7 @@ pub fn write_nyxpack(spec: &PackSpec, out_path: &Path) -> Result<WrittenPack> {
     write_hashed(&toc_len.to_le_bytes())?;
     write_hashed(&toc_bytes)?;
 
-    let mut body_reader = BufReader::new(File::open(&tmp_body)?);
+    let mut body_reader = BufReader::new(File::open(tmp_body.path())?);
     let mut buf = [0u8; 64 * 1024];
     loop {
         let n = body_reader.read(&mut buf)?;
@@ -492,7 +501,7 @@ pub fn write_nyxpack(spec: &PackSpec, out_path: &Path) -> Result<WrittenPack> {
         write_hashed(&buf[..n])?;
     }
     drop(body_reader);
-    let _ = std::fs::remove_file(&tmp_body);
+    drop(tmp_body);
     out.flush()?;
 
     let payload_len = 8 + 4 + (toc_bytes.len() as u64) + data_offset;
@@ -515,11 +524,15 @@ pub fn write_self_extracting(
     toc_blake3: [u8; 32],
     payload_blake3: [u8; 32],
 ) -> Result<Trailer> {
-    if let Some(parent) = out_exe.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = out_exe.with_extension(format!("sfx.{}.tmp", std::process::id()));
-    let mut out = BufWriter::new(File::create(&tmp)?);
+    let parent_dir = match out_exe.parent() {
+        Some(p) if !p.as_os_str().is_empty() => {
+            std::fs::create_dir_all(p)?;
+            p
+        }
+        _ => Path::new("."),
+    };
+    let (tmp_file, tmp_guard) = create_private_temp_file(parent_dir, ".nyx-sfx-", ".tmp")?;
+    let mut out = BufWriter::new(tmp_file);
     let stub_len = std::io::copy(&mut BufReader::new(File::open(stub_exe)?), &mut out)?;
     let payload_len = std::io::copy(&mut BufReader::new(File::open(nyxpack_path)?), &mut out)?;
 
@@ -544,7 +557,8 @@ pub fn write_self_extracting(
     if out_exe.exists() {
         let _ = std::fs::remove_file(out_exe);
     }
-    std::fs::rename(&tmp, out_exe)?;
+    std::fs::rename(tmp_guard.path(), out_exe)?;
+    let _ = tmp_guard.disarm();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -822,7 +836,7 @@ fn extract_nyxpack<R: Read + Seek>(
         r.seek(SeekFrom::Start(data_base + entry.data_offset))?;
         let limited = r.by_ref().take(entry.compressed_size);
         let mut decoder = ZlibDecoder::new(limited);
-        let mut out = BufWriter::new(File::create(&dst)?);
+        let mut out = BufWriter::new(open_exclusive_file(&dst, 0o600)?);
         let mut hasher = blake3::Hasher::new();
         let mut buf = [0u8; 64 * 1024];
         let mut raw_written = 0u64;
@@ -993,7 +1007,7 @@ fn extract_zip(
             std::fs::create_dir_all(p)?;
         }
         let mut hasher = blake3::Hasher::new();
-        let mut out = BufWriter::new(File::create(&dst)?);
+        let mut out = BufWriter::new(open_exclusive_file(&dst, 0o600)?);
         let mut buf = [0u8; 64 * 1024];
         let mut raw = 0u64;
         loop {
@@ -1125,7 +1139,10 @@ fn copy_dir_source(
             std::fs::create_dir_all(p)?;
         }
         let bytes = std::fs::read(&src)?;
-        std::fs::write(&dst, &bytes)?;
+        {
+            let mut f = open_exclusive_file(&dst, 0o600)?;
+            f.write_all(&bytes)?;
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1149,7 +1166,10 @@ fn copy_dir_source(
             std::fs::create_dir_all(p)?;
         }
         let bytes = std::fs::read(uninstaller_stub)?;
-        std::fs::write(&dst, &bytes)?;
+        {
+            let mut f = open_exclusive_file(&dst, 0o600)?;
+            f.write_all(&bytes)?;
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1272,7 +1292,10 @@ fn copy_mac_app_source(
             std::fs::create_dir_all(p)?;
         }
         let bytes = std::fs::read(&src)?;
-        std::fs::write(&dst, &bytes)?;
+        {
+            let mut f = open_exclusive_file(&dst, 0o600)?;
+            f.write_all(&bytes)?;
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1295,7 +1318,10 @@ fn copy_mac_app_source(
             std::fs::create_dir_all(p)?;
         }
         let bytes = std::fs::read(uninstaller_stub)?;
-        std::fs::write(&dst, &bytes)?;
+        {
+            let mut f = open_exclusive_file(&dst, 0o600)?;
+            f.write_all(&bytes)?;
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

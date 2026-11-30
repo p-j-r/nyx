@@ -35,11 +35,15 @@ use std::time::Instant;
 
 use bytemuck::{Pod, Zeroable};
 use femcore::linalg::csr::{c, C};
+use femcore::linalg::gpu::{
+    checked_elem_bytes, gpu_timeout, poll_submission_with_timeout, pop_error_scopes, push_error_scopes, GpuError,
+};
 use femcore::material::HBAR;
-use wgpu::util::DeviceExt;
 
 use crate::dgtd::{DgtdAssembly, DgtdFaceKind, DgtdPolarization, DgtdPulse, DgtdSolve, DgtdState, DgtdTimeStepper};
-use crate::fdtd::gpu::{select_td_precision, EmsGpuContext, GpuScalar};
+use crate::fdtd::gpu::{
+    finish_gpu_solver_result, gpu_error_to_run, select_td_precision, EmsGpuContext, GpuRunError, GpuScalar,
+};
 use crate::ibc::{EPS0, MU0};
 
 const WG_SIZE_1D: u32 = 64;
@@ -458,8 +462,11 @@ fn eval_pulse_at(t: __R__) -> __R__ {
 }
 
 @compute @workgroup_size(64)
-fn eval_face_qps(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let q_idx = gid.x;
+fn eval_face_qps(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {
+    let q_idx = gid.y * (num_wg.x * 64u) + gid.x;
     if (q_idx >= u.total_qps) {
         return;
     }
@@ -578,8 +585,11 @@ fn invert_eps_mul(
 }
 
 @compute @workgroup_size(64)
-fn eval_dof_rhs(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let d = gid.x;
+fn eval_dof_rhs(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {
+    let d = gid.y * (num_wg.x * 64u) + gid.x;
     if (d >= u.total_dofs) {
         return;
     }
@@ -776,8 +786,11 @@ fn eval_dof_rhs(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn lserk4_stage(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let d = gid.x;
+fn lserk4_stage(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {
+    let d = gid.y * (num_wg.x * 64u) + gid.x;
     if (d >= u.total_dofs) {
         return;
     }
@@ -790,8 +803,11 @@ fn lserk4_stage(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn rk4_save_init(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let d = gid.x;
+fn rk4_save_init(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {
+    let d = gid.y * (num_wg.x * 64u) + gid.x;
     if (d >= u.total_dofs) {
         return;
     }
@@ -804,8 +820,11 @@ fn rk4_save_init(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn rk4_stage(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let d = gid.x;
+fn rk4_stage(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {
+    let d = gid.y * (num_wg.x * 64u) + gid.x;
     if (d >= u.total_dofs) {
         return;
     }
@@ -825,8 +844,11 @@ fn rk4_stage(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn step_carriers(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let d = gid.x;
+fn step_carriers(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {
+    let d = gid.y * (num_wg.x * 64u) + gid.x;
     if (d >= u.total_dofs || u.has_carriers == 0u) {
         return;
     }
@@ -847,8 +869,11 @@ fn step_carriers(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn accum_dof_dft(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let d = gid.x;
+fn accum_dof_dft(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {
+    let d = gid.y * (num_wg.x * 64u) + gid.x;
     if (d >= u.total_dofs) {
         return;
     }
@@ -865,8 +890,11 @@ fn accum_dof_dft(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn sample_probes(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let pi = gid.x;
+fn sample_probes(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {
+    let pi = gid.y * (num_wg.x * 64u) + gid.x;
     if (pi >= u.n_probes) {
         return;
     }
@@ -890,8 +918,10 @@ fn dgtd_energy_pass1(
     @builtin(global_invocation_id) gid: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
     @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
 ) {
-    let ci = gid.x;
+    let ci = gid.y * (num_wg.x * 64u) + gid.x;
+    let wg = wid.y * num_wg.x + wid.x;
     var val: __R__ = __R__(0.0);
     if (ci < u.n_cells) {
         let cell = cells_meta[ci];
@@ -954,8 +984,8 @@ fn dgtd_energy_pass1(
         workgroupBarrier();
         stride = stride >> 1u;
     }
-    if (lid.x == 0u) {
-        energy_partials[wid.x] = wg_energy[0];
+    if (lid.x == 0u && wg < u.n_energy_wgs) {
+        energy_partials[wg] = wg_energy[0];
     }
 }
 
@@ -1015,57 +1045,18 @@ const LSERK4_C: [f64; 5] = [
     2802321613138.0 / 2924317926251.0,
 ];
 
-fn read_back_slice<T: Pod>(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    src: &wgpu::Buffer,
-    count: usize,
-) -> Result<Vec<T>, String> {
-    if count == 0 {
-        return Ok(Vec::new());
-    }
-    let byte_len = (count * std::mem::size_of::<T>()) as u64;
-    let staging = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("nyx-ems-dgtd-readback"),
-        size: byte_len,
-        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    let mut encoder =
-        device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("nyx-ems-dgtd-readback-enc") });
-    encoder.copy_buffer_to_buffer(src, 0, &staging, 0, byte_len);
-    queue.submit(Some(encoder.finish()));
-
-    let slice = staging.slice(..);
-    let (tx, rx) = std::sync::mpsc::channel();
-    slice.map_async(wgpu::MapMode::Read, move |res| {
-        let _ = tx.send(res);
-    });
-    device
-        .poll(wgpu::PollType::wait_indefinitely())
-        .map_err(|e| format!("wgpu device poll error during DGTD readback: {e}"))?;
-    rx.recv()
-        .map_err(|e| format!("wgpu map_async channel recv error: {e}"))?
-        .map_err(|e| format!("wgpu buffer map_async error: {e}"))?;
-
-    let mapped = slice.get_mapped_range().map_err(|e| format!("wgpu get_mapped_range error: {e}"))?;
-    let out: Vec<T> = bytemuck::cast_slice(&mapped).to_vec();
-    drop(mapped);
-    staging.unmap();
-    Ok(out)
-}
-
 /// Attempts to execute `Study::Dgtd` on a `wgpu` compute adapter.
 ///
 /// Returns:
 /// - `Ok(Ok(DgtdSolve))` when the simulation was executed on the GPU.
 /// - `Ok(Err(fallback_reason))` when the configuration requires CPU features (such as multi-rate
-///   Local Time-Stepping `n_lts_tiers > 1`, dispersive ADE poles, or explicit `precision = "f64"`
-///   on adapters without `SHADER_F64`) or no suitable GPU adapter is present, allowing
-///   [`crate::dgtd::solve_dgtd`] to fall back cleanly to CPU with a `DiagnosticWarning`
-///   (`code: "gpu_fallback_to_cpu"`).
-/// - `Err(fatal)` only on an unrecoverable internal error.
+///   Local Time-Stepping `n_lts_tiers > 1`, dispersive ADE poles, explicit `precision = "f64"`
+///   on adapters without `SHADER_F64`, or GPU limit/runtime failures) or no suitable GPU adapter
+///   is present, allowing [`crate::dgtd::solve_dgtd`] to fall back cleanly to CPU with a
+///   `DiagnosticWarning` (`code: "gpu_fallback_to_cpu"`).
+/// - `Err(fatal)` only on cancellation or an unrecoverable internal error.
 pub fn try_solve_dgtd_gpu(asm: &DgtdAssembly, require_discrete: bool) -> Result<Result<DgtdSolve, String>, String> {
+    femcore::progress::check()?;
     if asm.config.time_stepper == DgtdTimeStepper::Lts && asm.n_lts_tiers > 1 {
         return Ok(Err(
             "DGTD multi-rate Local Time-Stepping (n_lts_tiers > 1) requires hierarchical CPU sub-stepping; falling back to CPU DGTD"
@@ -1083,6 +1074,9 @@ pub fn try_solve_dgtd_gpu(asm: &DgtdAssembly, require_discrete: bool) -> Result<
         Ok(c) => c,
         Err(e) => return Ok(Err(format!("wgpu adapter unavailable ({e}); falling back to CPU DGTD"))),
     };
+    if let Err(err) = ctx.check_health() {
+        return Ok(Err(format!("wgpu compute device unhealthy ({err}); falling back to CPU DGTD")));
+    }
     if require_discrete && !ctx.is_discrete() {
         return Ok(Err(format!(
             "auto backend requires discrete GPU, found {:?} '{}'; falling back to CPU DGTD",
@@ -1097,18 +1091,19 @@ pub fn try_solve_dgtd_gpu(asm: &DgtdAssembly, require_discrete: bool) -> Result<
         Err(reason) => return Ok(Err(reason)),
     };
 
-    if use_f64 {
+    let res = if use_f64 {
         solve_dgtd_on_gpu_typed::<f64>(&ctx, asm, true)
     } else {
         solve_dgtd_on_gpu_typed::<f32>(&ctx, asm, false)
-    }
+    };
+    finish_gpu_solver_result(res)
 }
 
 fn solve_dgtd_on_gpu_typed<R: GpuScalar>(
     ctx: &EmsGpuContext,
     asm: &DgtdAssembly,
     use_f64: bool,
-) -> Result<Result<DgtdSolve, String>, String>
+) -> Result<DgtdSolve, GpuRunError>
 where
     DgtdStepUniforms<R>: Pod,
     GpuCellMeta<R>: Pod,
@@ -1128,6 +1123,48 @@ where
     let dt = asm.dt_0;
     let has_nonlinear = asm.cells.iter().any(|c| c.nonlinear.is_some()) || asm.has_carrier_dynamics;
     let has_carriers = asm.has_carrier_dynamics;
+
+    let steps_f = (asm.config.t_final / dt).ceil();
+    if !steps_f.is_finite() || steps_f < 0.0 || steps_f >= (u32::MAX as f64) {
+        return Err(GpuRunError::Fallback("DGTD time-step count exceeds GPU u32 bounds; falling back to CPU".into()));
+    }
+    let n_steps = (steps_f as usize).max(1);
+    let n_snaps = n_steps
+        .checked_add(1)
+        .ok_or_else(|| GpuRunError::Fallback("DGTD snapshot count overflows usize; falling back to CPU".into()))?;
+    if u32::try_from(nc).is_err()
+        || u32::try_from(ndofs).is_err()
+        || u32::try_from(n_freqs).is_err()
+        || u32::try_from(n_probes).is_err()
+        || u32::try_from(n_snaps).is_err()
+    {
+        return Err(GpuRunError::Fallback("DGTD dimension exceeds GPU u32 limits; falling back to CPU".into()));
+    }
+
+    let scalar_bytes = std::mem::size_of::<R>();
+    let vec4_bytes = 4 * scalar_bytes;
+    let dft_len = n_freqs
+        .checked_mul(ndofs)
+        .ok_or_else(|| {
+            GpuRunError::Fallback("DGTD DFT buffer element count overflows usize; falling back to CPU".into())
+        })?
+        .max(1);
+    let probe_out_len = n_snaps
+        .checked_mul(n_probes)
+        .ok_or_else(|| {
+            GpuRunError::Fallback("DGTD probe buffer element count overflows usize; falling back to CPU".into())
+        })?
+        .max(1);
+
+    let precheck_storage = |label: &str, count: usize, elem_sz: usize| -> Result<(), GpuRunError> {
+        let bytes = checked_elem_bytes(count.max(1), elem_sz).map_err(|e| gpu_error_to_run(e, label))?;
+        ctx.validate_buffer_bytes(label, bytes, wgpu::BufferUsages::STORAGE)?;
+        Ok(())
+    };
+    precheck_storage("dgtd-state-e", ndofs, vec4_bytes)?;
+    precheck_storage("dgtd-dft-e-re", dft_len, vec4_bytes)?;
+    precheck_storage("dgtd-probe-out-e", probe_out_len, vec4_bytes)?;
+    precheck_storage("dgtd-energy-history", n_snaps, scalar_bytes)?;
 
     // 1. Estimate peak electric field scale for f32 nonlinear normalization
     let pulse_amp_abs = match asm.config.pulse {
@@ -1588,33 +1625,37 @@ where
     }
 
     let total_qps = face_qps.len();
-    let n_steps = ((asm.config.t_final / dt).ceil() as usize).max(1);
-    let n_snaps = n_steps + 1;
-    let n_energy_wgs = (nc as u32).div_ceil(WG_SIZE_1D).max(1);
+    if u32::try_from(total_qps).is_err() {
+        return Err(GpuRunError::Fallback(
+            "DGTD face quadrature count exceeds GPU u32 bounds; falling back to CPU".into(),
+        ));
+    }
+    let grid_energy = ctx.checked_workgroup_grid(nc as u64, WG_SIZE_1D)?;
+    let n_energy_wgs = u32::try_from((nc as u64).div_ceil(u64::from(WG_SIZE_1D)).max(1))
+        .map_err(|_| GpuRunError::Fallback("DGTD energy workgroup count overflows u32; falling back to CPU".into()))?;
 
-    // 4. Allocate device buffers
+    // 4. Allocate device buffers (pre-validated against adapter limits & error scopes)
     let device = &ctx.device;
     let queue = &ctx.queue;
-    let scalar_bytes = std::mem::size_of::<R>();
-    let vec4_bytes = 4 * scalar_bytes;
 
-    let make_rw_vec4_buf = |label: &str, init: &[[R; 4]]| -> wgpu::Buffer {
-        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    let make_rw_vec4_buf = |label: &str, init: &[[R; 4]]| -> Result<wgpu::Buffer, GpuRunError> {
+        ctx.checked_create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some(label),
             contents: bytemuck::cast_slice(init),
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
         })
     };
-    let make_zero_vec4_buf = |label: &str, len: usize| -> wgpu::Buffer {
-        device.create_buffer(&wgpu::BufferDescriptor {
+    let make_zero_vec4_buf = |label: &str, len: usize| -> Result<wgpu::Buffer, GpuRunError> {
+        let bytes = checked_elem_bytes(len.max(1), vec4_bytes).map_err(|e| gpu_error_to_run(e, label))?;
+        ctx.checked_create_buffer(&wgpu::BufferDescriptor {
             label: Some(label),
-            size: (len.max(1) * vec4_bytes) as u64,
+            size: bytes,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         })
     };
-    let make_ro_buf = |label: &str, bytes: &[u8]| -> wgpu::Buffer {
-        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    let make_ro_buf = |label: &str, bytes: &[u8]| -> Result<wgpu::Buffer, GpuRunError> {
+        ctx.checked_create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some(label),
             contents: bytes,
             usage: wgpu::BufferUsages::STORAGE,
@@ -1674,22 +1715,22 @@ where
         _pad_u2: 0,
     };
 
-    let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    let uniform_buf = ctx.checked_create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("dgtd-uniforms"),
         contents: bytemuck::bytes_of(&uniforms),
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-    });
+    })?;
 
-    let state_e_buf = make_rw_vec4_buf("dgtd-state-e", &init_e);
-    let state_h_buf = make_rw_vec4_buf("dgtd-state-h", &init_h);
-    let de_out_buf = make_zero_vec4_buf("dgtd-de-out", ndofs);
-    let dh_out_buf = make_zero_vec4_buf("dgtd-dh-out", ndofs);
-    let aux0_e_buf = make_zero_vec4_buf("dgtd-aux0-e", ndofs);
-    let aux0_h_buf = make_zero_vec4_buf("dgtd-aux0-h", ndofs);
-    let aux1_e_buf = make_zero_vec4_buf("dgtd-aux1-e", ndofs);
-    let aux1_h_buf = make_zero_vec4_buf("dgtd-aux1-h", ndofs);
-    let qp_flux_e_buf = make_zero_vec4_buf("dgtd-qp-flux-e", total_qps.max(1));
-    let qp_flux_h_buf = make_zero_vec4_buf("dgtd-qp-flux-h", total_qps.max(1));
+    let state_e_buf = make_rw_vec4_buf("dgtd-state-e", &init_e)?;
+    let state_h_buf = make_rw_vec4_buf("dgtd-state-h", &init_h)?;
+    let de_out_buf = make_zero_vec4_buf("dgtd-de-out", ndofs)?;
+    let dh_out_buf = make_zero_vec4_buf("dgtd-dh-out", ndofs)?;
+    let aux0_e_buf = make_zero_vec4_buf("dgtd-aux0-e", ndofs)?;
+    let aux0_h_buf = make_zero_vec4_buf("dgtd-aux0-h", ndofs)?;
+    let aux1_e_buf = make_zero_vec4_buf("dgtd-aux1-e", ndofs)?;
+    let aux1_h_buf = make_zero_vec4_buf("dgtd-aux1-h", ndofs)?;
+    let qp_flux_e_buf = make_zero_vec4_buf("dgtd-qp-flux-e", total_qps.max(1))?;
+    let qp_flux_h_buf = make_zero_vec4_buf("dgtd-qp-flux-h", total_qps.max(1))?;
 
     let dummy_cell = [GpuCellMeta::<R>::default()];
     let dummy_dof = [GpuDofMeta::<R>::default()];
@@ -1701,53 +1742,62 @@ where
     let dummy_probe = [GpuProbeMeta::default()];
     let dummy_nl_cell = [GpuNlCellMeta::<R>::default()];
 
-    let cells_meta_buf = make_ro_buf("dgtd-cells-meta", &non_empty_typed_bytes(&cells_meta, &dummy_cell));
-    let dofs_meta_buf = make_ro_buf("dgtd-dofs-meta", &non_empty_typed_bytes(&dofs_meta, &dummy_dof));
-    let dmat_xyz_buf = make_ro_buf("dgtd-dmat-xyz", &non_empty_typed_bytes(&dmat_xyz, &dummy_dmat));
-    let dof_lifts_buf = make_ro_buf("dgtd-dof-lifts", &non_empty_typed_bytes(&dof_lifts, &dummy_lift));
-    let face_qps_buf = make_ro_buf("dgtd-face-qps", &non_empty_typed_bytes(&face_qps, &dummy_qp));
-    let trace_pairs_buf = make_ro_buf("dgtd-trace-pairs", &non_empty_typed_bytes(&trace_pairs, &dummy_tp));
-    let cell_masses_buf = make_ro_buf("dgtd-cell-masses", &non_empty_typed_bytes(&cell_masses, &dummy_scalar));
+    let cells_meta_buf = make_ro_buf("dgtd-cells-meta", &non_empty_typed_bytes(&cells_meta, &dummy_cell))?;
+    let dofs_meta_buf = make_ro_buf("dgtd-dofs-meta", &non_empty_typed_bytes(&dofs_meta, &dummy_dof))?;
+    let dmat_xyz_buf = make_ro_buf("dgtd-dmat-xyz", &non_empty_typed_bytes(&dmat_xyz, &dummy_dmat))?;
+    let dof_lifts_buf = make_ro_buf("dgtd-dof-lifts", &non_empty_typed_bytes(&dof_lifts, &dummy_lift))?;
+    let face_qps_buf = make_ro_buf("dgtd-face-qps", &non_empty_typed_bytes(&face_qps, &dummy_qp))?;
+    let trace_pairs_buf = make_ro_buf("dgtd-trace-pairs", &non_empty_typed_bytes(&trace_pairs, &dummy_tp))?;
+    let cell_masses_buf = make_ro_buf("dgtd-cell-masses", &non_empty_typed_bytes(&cell_masses, &dummy_scalar))?;
 
-    let dft_cos_sin_buf = device.create_buffer(&wgpu::BufferDescriptor {
+    let dft_cs_bytes =
+        checked_elem_bytes(n_freqs.max(1) * 2, scalar_bytes).map_err(|e| gpu_error_to_run(e, "dgtd-dft-cos-sin"))?;
+    let dft_cos_sin_buf = ctx.checked_create_buffer(&wgpu::BufferDescriptor {
         label: Some("dgtd-dft-cos-sin"),
-        size: (n_freqs.max(1) * 2 * scalar_bytes) as u64,
+        size: dft_cs_bytes,
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
-    });
-    let dft_len = (n_freqs * ndofs).max(1);
-    let dft_e_re_buf = make_zero_vec4_buf("dgtd-dft-e-re", dft_len);
-    let dft_e_im_buf = make_zero_vec4_buf("dgtd-dft-e-im", dft_len);
-    let dft_h_re_buf = make_zero_vec4_buf("dgtd-dft-h-re", dft_len);
-    let dft_h_im_buf = make_zero_vec4_buf("dgtd-dft-h-im", dft_len);
+    })?;
+    let dft_e_re_buf = make_zero_vec4_buf("dgtd-dft-e-re", dft_len)?;
+    let dft_e_im_buf = make_zero_vec4_buf("dgtd-dft-e-im", dft_len)?;
+    let dft_h_re_buf = make_zero_vec4_buf("dgtd-dft-h-re", dft_len)?;
+    let dft_h_im_buf = make_zero_vec4_buf("dgtd-dft-h-im", dft_len)?;
 
-    let probes_meta_buf = make_ro_buf("dgtd-probes-meta", &non_empty_typed_bytes(&probes_meta, &dummy_probe));
-    let probe_pairs_buf = make_ro_buf("dgtd-probe-pairs", &non_empty_typed_bytes(&probe_pairs, &dummy_tp));
-    let probe_out_len = (n_snaps * n_probes).max(1);
-    let probe_out_e_buf = make_zero_vec4_buf("dgtd-probe-out-e", probe_out_len);
-    let probe_out_h_buf = make_zero_vec4_buf("dgtd-probe-out-h", probe_out_len);
+    let probes_meta_buf = make_ro_buf("dgtd-probes-meta", &non_empty_typed_bytes(&probes_meta, &dummy_probe))?;
+    let probe_pairs_buf = make_ro_buf("dgtd-probe-pairs", &non_empty_typed_bytes(&probe_pairs, &dummy_tp))?;
+    let probe_out_e_buf = make_zero_vec4_buf("dgtd-probe-out-e", probe_out_len)?;
+    let probe_out_h_buf = make_zero_vec4_buf("dgtd-probe-out-h", probe_out_len)?;
 
-    let energy_partials_buf = device.create_buffer(&wgpu::BufferDescriptor {
+    let energy_partials_bytes = checked_elem_bytes((n_energy_wgs as usize).max(1), scalar_bytes)
+        .map_err(|e| gpu_error_to_run(e, "dgtd-energy-partials"))?;
+    let energy_partials_buf = ctx.checked_create_buffer(&wgpu::BufferDescriptor {
         label: Some("dgtd-energy-partials"),
-        size: (n_energy_wgs as usize * scalar_bytes).max(32) as u64,
+        size: energy_partials_bytes.max(32),
         usage: wgpu::BufferUsages::STORAGE,
         mapped_at_creation: false,
-    });
-    let energy_history_buf = device.create_buffer(&wgpu::BufferDescriptor {
+    })?;
+    let energy_history_bytes =
+        checked_elem_bytes(n_snaps.max(1), scalar_bytes).map_err(|e| gpu_error_to_run(e, "dgtd-energy-history"))?;
+    let energy_history_buf = ctx.checked_create_buffer(&wgpu::BufferDescriptor {
         label: Some("dgtd-energy-history"),
-        size: (n_snaps * scalar_bytes).max(32) as u64,
+        size: energy_history_bytes.max(32),
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
         mapped_at_creation: false,
-    });
+    })?;
 
-    let nl_cells_meta_buf = make_ro_buf("dgtd-nl-cells", &non_empty_typed_bytes(&nl_cells_meta, &dummy_nl_cell));
-    let nl_rank4_buf = make_ro_buf("dgtd-nl-rank4", &non_empty_typed_bytes(&nl_rank4_flat, &dummy_scalar));
-    let nl_carrier_buf = device.create_buffer(&wgpu::BufferDescriptor {
+    let nl_cells_meta_buf = make_ro_buf("dgtd-nl-cells", &non_empty_typed_bytes(&nl_cells_meta, &dummy_nl_cell))?;
+    let nl_rank4_buf = make_ro_buf("dgtd-nl-rank4", &non_empty_typed_bytes(&nl_rank4_flat, &dummy_scalar))?;
+    let nl_carrier_bytes = if has_carriers {
+        checked_elem_bytes(ndofs.max(1), scalar_bytes).map_err(|e| gpu_error_to_run(e, "dgtd-nl-carrier"))?
+    } else {
+        32
+    };
+    let nl_carrier_buf = ctx.checked_create_buffer(&wgpu::BufferDescriptor {
         label: Some("dgtd-nl-carrier"),
-        size: (if has_carriers { ndofs.max(1) * scalar_bytes } else { 32 }).max(32) as u64,
+        size: nl_carrier_bytes.max(32),
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
         mapped_at_creation: false,
-    });
+    })?;
 
     // 5. Create bind groups and compute pipelines
     let bgl_entry = |binding: u32, read_only: bool, is_uniform: bool| -> wgpu::BindGroupLayoutEntry {
@@ -1874,17 +1924,17 @@ where
     });
 
     let shader_src = build_dgtd_wgsl(use_f64);
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+    let shader = ctx.checked_create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("nyx-ems-dgtd-wgsl"),
         source: wgpu::ShaderSource::Wgsl(shader_src.into()),
-    });
+    })?;
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("nyx-ems-dgtd-pl"),
         bind_group_layouts: &[Some(&bgl0), Some(&bgl1), Some(&bgl2), Some(&bgl3)],
         immediate_size: 0,
     });
-    let make_pipeline = |entry: &str| -> wgpu::ComputePipeline {
-        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+    let make_pipeline = |entry: &str| -> Result<wgpu::ComputePipeline, GpuRunError> {
+        ctx.checked_create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some(entry),
             layout: Some(&pipeline_layout),
             module: &shader,
@@ -1894,24 +1944,35 @@ where
         })
     };
 
-    let p_eval_face_qps = make_pipeline("eval_face_qps");
-    let p_eval_dof_rhs = make_pipeline("eval_dof_rhs");
-    let p_lserk4_stage = make_pipeline("lserk4_stage");
-    let p_rk4_save_init = make_pipeline("rk4_save_init");
-    let p_rk4_stage = make_pipeline("rk4_stage");
-    let p_step_carriers = make_pipeline("step_carriers");
-    let p_accum_dof_dft = make_pipeline("accum_dof_dft");
-    let p_sample_probes = make_pipeline("sample_probes");
-    let p_energy_pass1 = make_pipeline("dgtd_energy_pass1");
-    let p_energy_pass2 = make_pipeline("dgtd_energy_pass2");
+    let p_eval_face_qps = make_pipeline("eval_face_qps")?;
+    let p_eval_dof_rhs = make_pipeline("eval_dof_rhs")?;
+    let p_lserk4_stage = make_pipeline("lserk4_stage")?;
+    let p_rk4_save_init = make_pipeline("rk4_save_init")?;
+    let p_rk4_stage = make_pipeline("rk4_stage")?;
+    let p_step_carriers = make_pipeline("step_carriers")?;
+    let p_accum_dof_dft = make_pipeline("accum_dof_dft")?;
+    let p_sample_probes = make_pipeline("sample_probes")?;
+    let p_energy_pass1 = make_pipeline("dgtd_energy_pass1")?;
+    let p_energy_pass2 = make_pipeline("dgtd_energy_pass2")?;
 
-    let wg_dofs = (ndofs as u32).div_ceil(WG_SIZE_1D);
-    let wg_qps = (total_qps as u32).div_ceil(WG_SIZE_1D);
-    let wg_probes = (n_probes as u32).div_ceil(WG_SIZE_1D);
+    let grid_dofs = ctx.checked_workgroup_grid(ndofs as u64, WG_SIZE_1D)?;
+    let grid_qps = ctx.checked_workgroup_grid(total_qps as u64, WG_SIZE_1D)?;
+    let grid_probes = ctx.checked_workgroup_grid(n_probes as u64, WG_SIZE_1D)?;
 
     let mut pulse_dft = vec![c(0.0, 0.0); n_freqs];
     let mut dft_cos_sin_host = vec![[R::default(); 2]; n_freqs.max(1)];
     let mut times_s = Vec::with_capacity(n_snaps);
+    let gpu_timeout_dur = gpu_timeout();
+
+    let poll_sub = |sub_idx: wgpu::SubmissionIndex| -> Result<(), GpuRunError> {
+        poll_submission_with_timeout(device, Some(sub_idx), gpu_timeout_dur, || {
+            if femcore::progress::is_cancelled() {
+                return Err(GpuError::Cancelled);
+            }
+            ctx.check_health()
+        })
+        .map_err(|e| gpu_error_to_run(e, "DGTD submission poll"))
+    };
 
     let enqueue_snapshot_and_dft = |t_now: f64,
                                     dt_w: f64,
@@ -1919,7 +1980,12 @@ where
                                     u_state: &mut DgtdStepUniforms<R>,
                                     pulse_dft: &mut [C],
                                     cos_sin_host: &mut [[R; 2]],
-                                    times: &mut Vec<f64>| {
+                                    times: &mut Vec<f64>|
+     -> Result<wgpu::SubmissionIndex, GpuRunError> {
+        if femcore::progress::is_cancelled() {
+            return Err(GpuRunError::Cancelled);
+        }
+        ctx.check_health().map_err(|e| gpu_error_to_run(e, "DGTD snapshot health check"))?;
         times.push(t_now);
         u_state.t_now = R::from_f64(t_now);
         u_state.pulse_now = R::from_f64(asm.config.pulse.eval(t_now));
@@ -1938,6 +2004,7 @@ where
             queue.write_buffer(&dft_cos_sin_buf, 0, bytemuck::cast_slice(cos_sin_host));
         }
 
+        let scopes = push_error_scopes(device);
         let mut enc =
             device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("dgtd-snap-dft-enc") });
         {
@@ -1951,32 +2018,47 @@ where
             pass.set_bind_group(3, &bg3, &[]);
             if n_freqs > 0 {
                 pass.set_pipeline(&p_accum_dof_dft);
-                pass.dispatch_workgroups(wg_dofs, 1, 1);
+                pass.dispatch_workgroups(grid_dofs.0, grid_dofs.1, 1);
             }
             if n_probes > 0 {
                 pass.set_pipeline(&p_sample_probes);
-                pass.dispatch_workgroups(wg_probes, 1, 1);
+                pass.dispatch_workgroups(grid_probes.0, grid_probes.1, 1);
             }
             pass.set_pipeline(&p_energy_pass1);
-            pass.dispatch_workgroups(n_energy_wgs, 1, 1);
+            pass.dispatch_workgroups(grid_energy.0, grid_energy.1, 1);
             pass.set_pipeline(&p_energy_pass2);
             pass.dispatch_workgroups(1, 1, 1);
         }
-        queue.submit(Some(enc.finish()));
+        let sub_idx = queue.submit(Some(enc.finish()));
+        pop_error_scopes(scopes).map_err(|e| {
+            GpuRunError::Fallback(format!("wgpu DGTD snapshot encode/submit error: {e}; falling back to CPU"))
+        })?;
+        Ok(sub_idx)
     };
 
     // Initial snapshot and half-weight trapezoidal DFT at t = 0
-    enqueue_snapshot_and_dft(0.0, 0.5 * dt, 0, &mut uniforms, &mut pulse_dft, &mut dft_cos_sin_host, &mut times_s);
+    let init_sub =
+        enqueue_snapshot_and_dft(0.0, 0.5 * dt, 0, &mut uniforms, &mut pulse_dft, &mut dft_cos_sin_host, &mut times_s)?;
+    poll_sub(init_sub)?;
 
     let mut total_element_updates = 0u64;
     let use_lserk4 = asm.config.time_stepper == DgtdTimeStepper::Lserk4;
     let stage_weights = [dt / 6.0, dt / 3.0, dt / 3.0, dt / 6.0];
     let stage_steps = [0.5 * dt, 0.5 * dt, dt, 0.0];
+    let mut poll_each_stage = false;
 
     for step in 0..n_steps {
+        if femcore::progress::is_cancelled() {
+            return Err(GpuRunError::Cancelled);
+        }
+        ctx.check_health().map_err(|e| gpu_error_to_run(e, "DGTD step health check"))?;
+        let step_t0 = Instant::now();
         let t_s = (step as f64) * dt;
         if use_lserk4 {
             for stage in 0..5 {
+                if femcore::progress::is_cancelled() {
+                    return Err(GpuRunError::Cancelled);
+                }
                 let tau = t_s + LSERK4_C[stage] * dt;
                 uniforms.t_now = R::from_f64(tau);
                 uniforms.pulse_now = R::from_f64(asm.config.pulse.eval(tau));
@@ -1985,6 +2067,7 @@ where
                 uniforms.rk_b = R::from_f64(LSERK4_B[stage]);
                 queue.write_buffer(&uniform_buf, 0, bytemuck::bytes_of(&uniforms));
 
+                let scopes = push_error_scopes(device);
                 let mut enc =
                     device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("dgtd-lserk4-stage") });
                 {
@@ -1998,23 +2081,32 @@ where
                     pass.set_bind_group(3, &bg3, &[]);
                     if total_qps > 0 {
                         pass.set_pipeline(&p_eval_face_qps);
-                        pass.dispatch_workgroups(wg_qps, 1, 1);
+                        pass.dispatch_workgroups(grid_qps.0, grid_qps.1, 1);
                     }
                     pass.set_pipeline(&p_eval_dof_rhs);
-                    pass.dispatch_workgroups(wg_dofs, 1, 1);
+                    pass.dispatch_workgroups(grid_dofs.0, grid_dofs.1, 1);
                     pass.set_pipeline(&p_lserk4_stage);
-                    pass.dispatch_workgroups(wg_dofs, 1, 1);
+                    pass.dispatch_workgroups(grid_dofs.0, grid_dofs.1, 1);
                     if has_carriers && stage == 4 {
                         pass.set_pipeline(&p_step_carriers);
-                        pass.dispatch_workgroups(wg_dofs, 1, 1);
+                        pass.dispatch_workgroups(grid_dofs.0, grid_dofs.1, 1);
                     }
                 }
-                queue.submit(Some(enc.finish()));
+                let sub_idx = queue.submit(Some(enc.finish()));
+                pop_error_scopes(scopes).map_err(|e| {
+                    GpuRunError::Fallback(format!("wgpu DGTD LSERK4 stage error: {e}; falling back to CPU"))
+                })?;
+                if poll_each_stage {
+                    poll_sub(sub_idx)?;
+                }
                 total_element_updates += nc as u64;
             }
         } else {
             let stage_times = [t_s, t_s + 0.5 * dt, t_s + 0.5 * dt, t_s + dt];
             for s in 0..4 {
+                if femcore::progress::is_cancelled() {
+                    return Err(GpuRunError::Cancelled);
+                }
                 let tau = stage_times[s];
                 uniforms.t_now = R::from_f64(tau);
                 uniforms.pulse_now = R::from_f64(asm.config.pulse.eval(tau));
@@ -2023,6 +2115,7 @@ where
                 uniforms.rk_h_next = R::from_f64(stage_steps[s]);
                 queue.write_buffer(&uniform_buf, 0, bytemuck::bytes_of(&uniforms));
 
+                let scopes = push_error_scopes(device);
                 let mut enc =
                     device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("dgtd-rk4-stage") });
                 {
@@ -2036,29 +2129,35 @@ where
                     pass.set_bind_group(3, &bg3, &[]);
                     if s == 0 {
                         pass.set_pipeline(&p_rk4_save_init);
-                        pass.dispatch_workgroups(wg_dofs, 1, 1);
+                        pass.dispatch_workgroups(grid_dofs.0, grid_dofs.1, 1);
                     }
                     if total_qps > 0 {
                         pass.set_pipeline(&p_eval_face_qps);
-                        pass.dispatch_workgroups(wg_qps, 1, 1);
+                        pass.dispatch_workgroups(grid_qps.0, grid_qps.1, 1);
                     }
                     pass.set_pipeline(&p_eval_dof_rhs);
-                    pass.dispatch_workgroups(wg_dofs, 1, 1);
+                    pass.dispatch_workgroups(grid_dofs.0, grid_dofs.1, 1);
                     pass.set_pipeline(&p_rk4_stage);
-                    pass.dispatch_workgroups(wg_dofs, 1, 1);
+                    pass.dispatch_workgroups(grid_dofs.0, grid_dofs.1, 1);
                     if has_carriers && s == 3 {
                         pass.set_pipeline(&p_step_carriers);
-                        pass.dispatch_workgroups(wg_dofs, 1, 1);
+                        pass.dispatch_workgroups(grid_dofs.0, grid_dofs.1, 1);
                     }
                 }
-                queue.submit(Some(enc.finish()));
+                let sub_idx = queue.submit(Some(enc.finish()));
+                pop_error_scopes(scopes).map_err(|e| {
+                    GpuRunError::Fallback(format!("wgpu DGTD RK4 stage error: {e}; falling back to CPU"))
+                })?;
+                if poll_each_stage {
+                    poll_sub(sub_idx)?;
+                }
                 total_element_updates += nc as u64;
             }
         }
 
         let t_next = ((step + 1) as f64) * dt;
         let dt_w = if step + 1 == n_steps { 0.5 * dt } else { dt };
-        enqueue_snapshot_and_dft(
+        let snap_sub = enqueue_snapshot_and_dft(
             t_next,
             dt_w,
             step + 1,
@@ -2066,29 +2165,33 @@ where
             &mut pulse_dft,
             &mut dft_cos_sin_host,
             &mut times_s,
-        );
+        )?;
+        poll_sub(snap_sub)?;
+        if step_t0.elapsed().as_millis() >= 250 {
+            poll_each_stage = true;
+        }
     }
 
     // 6. Read back final state, DFT spectra, probe time series, and normalized energy history
-    let final_e_raw: Vec<[R; 4]> = read_back_slice(device, queue, &state_e_buf, ndofs)?;
-    let final_h_raw: Vec<[R; 4]> = read_back_slice(device, queue, &state_h_buf, ndofs)?;
+    let final_e_raw: Vec<[R; 4]> = ctx.copy_and_read_typed_checked(&state_e_buf, ndofs)?;
+    let final_h_raw: Vec<[R; 4]> = ctx.copy_and_read_typed_checked(&state_h_buf, ndofs)?;
     let mut final_state = DgtdState::zeros(ndofs, 0);
     for d in 0..ndofs {
         final_state.e[d] = [final_e_raw[d][0].to_f64(), final_e_raw[d][1].to_f64(), final_e_raw[d][2].to_f64()];
         final_state.h[d] = [final_h_raw[d][0].to_f64(), final_h_raw[d][1].to_f64(), final_h_raw[d][2].to_f64()];
     }
     if has_carriers {
-        let nc_raw: Vec<R> = read_back_slice(device, queue, &nl_carrier_buf, ndofs)?;
+        let nc_raw: Vec<R> = ctx.copy_and_read_typed_checked(&nl_carrier_buf, ndofs)?;
         final_state.n_carrier = nc_raw.into_iter().map(|v| v.to_f64() * nc_ref).collect();
     }
 
     let mut dft_e = vec![vec![[c(0.0, 0.0); 3]; ndofs]; n_freqs];
     let mut dft_h = vec![vec![[c(0.0, 0.0); 3]; ndofs]; n_freqs];
     if n_freqs > 0 {
-        let e_re_raw: Vec<[R; 4]> = read_back_slice(device, queue, &dft_e_re_buf, n_freqs * ndofs)?;
-        let e_im_raw: Vec<[R; 4]> = read_back_slice(device, queue, &dft_e_im_buf, n_freqs * ndofs)?;
-        let h_re_raw: Vec<[R; 4]> = read_back_slice(device, queue, &dft_h_re_buf, n_freqs * ndofs)?;
-        let h_im_raw: Vec<[R; 4]> = read_back_slice(device, queue, &dft_h_im_buf, n_freqs * ndofs)?;
+        let e_re_raw: Vec<[R; 4]> = ctx.copy_and_read_typed_checked(&dft_e_re_buf, n_freqs * ndofs)?;
+        let e_im_raw: Vec<[R; 4]> = ctx.copy_and_read_typed_checked(&dft_e_im_buf, n_freqs * ndofs)?;
+        let h_re_raw: Vec<[R; 4]> = ctx.copy_and_read_typed_checked(&dft_h_re_buf, n_freqs * ndofs)?;
+        let h_im_raw: Vec<[R; 4]> = ctx.copy_and_read_typed_checked(&dft_h_im_buf, n_freqs * ndofs)?;
         for fi in 0..n_freqs {
             let off = fi * ndofs;
             for d in 0..ndofs {
@@ -2110,15 +2213,15 @@ where
         }
     }
 
-    let energy_raw: Vec<R> = read_back_slice(device, queue, &energy_history_buf, n_snaps)?;
+    let energy_raw: Vec<R> = ctx.copy_and_read_typed_checked(&energy_history_buf, n_snaps)?;
     let energy_scale = EPS0 * mean_measure;
     let energy_j: Vec<f64> = energy_raw.into_iter().map(|v| v.to_f64() * energy_scale).collect();
 
     let mut probe_e = vec![Vec::with_capacity(n_snaps); n_probes];
     let mut probe_h = vec![Vec::with_capacity(n_snaps); n_probes];
     if n_probes > 0 {
-        let pe_raw: Vec<[R; 4]> = read_back_slice(device, queue, &probe_out_e_buf, n_snaps * n_probes)?;
-        let ph_raw: Vec<[R; 4]> = read_back_slice(device, queue, &probe_out_h_buf, n_snaps * n_probes)?;
+        let pe_raw: Vec<[R; 4]> = ctx.copy_and_read_typed_checked(&probe_out_e_buf, n_snaps * n_probes)?;
+        let ph_raw: Vec<[R; 4]> = ctx.copy_and_read_typed_checked(&probe_out_h_buf, n_snaps * n_probes)?;
         for snap in 0..n_snaps {
             for pi in 0..n_probes {
                 let idx = snap * n_probes + pi;
@@ -2276,7 +2379,7 @@ where
     let stages_per_step = if use_lserk4 { 5u64 } else { 4u64 };
     let equivalent_uniform_updates = (n_steps as u64) * (nc as u64) * stages_per_step;
 
-    Ok(Ok(DgtdSolve {
+    Ok(DgtdSolve {
         final_state,
         dft_e,
         dft_h,
@@ -2295,5 +2398,5 @@ where
         backend_used: "gpu",
         gpu_adapter: Some(format!("{}, precision={}", ctx.adapter_description(), if use_f64 { "f64" } else { "f32" })),
         fallback_warning: None,
-    }))
+    })
 }

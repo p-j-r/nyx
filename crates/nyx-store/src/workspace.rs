@@ -117,7 +117,7 @@ pub fn default_root() -> PathBuf {
 impl Workspace {
     /// Opens (and creates) the workspace folder; a missing or unreadable `workspace.json` gives the default settings.
     pub fn open(root: &Path) -> Result<Workspace, String> {
-        std::fs::create_dir_all(root).map_err(|e| io_err(root, e))?;
+        create_private_dir_all(root).map_err(|e| io_err(root, e))?;
         let settings = std::fs::read_to_string(root.join("workspace.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
         Ok(Workspace { root: root.to_path_buf(), settings })
     }
@@ -327,5 +327,33 @@ mod tests {
         let s = ws.sections(&[a, b, c, d], &[], now);
         assert_eq!(s.recent, [1, 0]);
         assert_eq!(s.earlier, [3, 2]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_open_and_save_settings_adapt_private_and_shared_modes() {
+        use std::os::unix::fs::PermissionsExt;
+        let _lock = crate::util::tests::perm_env_lock();
+        let _env = crate::util::tests::EnvVarGuard::set("NYX_SHARED_GROUP", None);
+
+        let base = std::env::temp_dir().join(format!("nyx-store-ws-modes-{}", random_token()));
+        create_private_dir_all(&base).unwrap();
+
+        let personal = base.join("personal");
+        let ws_p = Workspace::open(&personal).unwrap();
+        ws_p.save_settings().unwrap();
+        assert_eq!(std::fs::metadata(&personal).unwrap().permissions().mode() & 0o7777, 0o700);
+        assert_eq!(std::fs::metadata(personal.join("workspace.json")).unwrap().permissions().mode() & 0o7777, 0o600);
+
+        let shared_parent = base.join("shared_parent");
+        std::fs::create_dir(&shared_parent).unwrap();
+        std::fs::set_permissions(&shared_parent, std::fs::Permissions::from_mode(0o2770)).unwrap();
+        let shared = shared_parent.join("ws");
+        let ws_s = Workspace::open(&shared).unwrap();
+        ws_s.save_settings().unwrap();
+        assert_eq!(std::fs::metadata(&shared).unwrap().permissions().mode() & 0o7777, 0o2770);
+        assert_eq!(std::fs::metadata(shared.join("workspace.json")).unwrap().permissions().mode() & 0o7777, 0o660);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

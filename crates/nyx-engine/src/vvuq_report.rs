@@ -869,9 +869,9 @@ impl Engine {
         if self.project.physics.iter().any(|s| self.results.contains_key(&s.physics) && self.is_stale(&s.physics)) {
             return None;
         }
-        if let Some(root) = &self.path_root {
+        if !self.path_roots.is_empty() {
             let s = path.to_str()?;
-            crate::path_guard::confine(root, s).ok()?;
+            crate::path_guard::confine_any(&self.path_roots, s).ok()?;
         }
         Some(path.clone())
     }
@@ -890,9 +890,9 @@ impl Engine {
         let h5_candidate = results_h5.map(Path::to_path_buf).or_else(|| self.linked_results_h5());
         let results_h5_blake3 = match h5_candidate {
             Some(p) if p.is_file() => {
-                if let Some(root) = &self.path_root {
+                if !self.path_roots.is_empty() {
                     let s = p.to_str().ok_or_else(|| Error::invalid("results.h5 path is not valid UTF-8"))?;
-                    crate::path_guard::confine(root, s)
+                    crate::path_guard::confine_any(&self.path_roots, s)
                         .map_err(|why| Error::invalid(format!("vvuq_export: `results_h5`: {why}")))?;
                 }
                 Some(nyx_store::util::hash_file(&p).map_err(|e| Error::invalid(format!("{}: {e}", p.display())))?)
@@ -969,25 +969,39 @@ impl Engine {
         })
     }
 
-    /// Exports an unsigned canonical `vvuq_report.v1.json` file to `path` (confined to [`Engine::path_root`]
-    /// when set), optionally exporting a companion `results.h5` file beside the report first.
+    /// Exports an unsigned canonical `vvuq_report.v1.json` file to `path` (confined to [`Engine::path_roots`]
+    /// when non-empty), optionally exporting a companion `results.h5` file beside the report first.
     pub fn vvuq_export(&mut self, path: &str, export_h5: bool) -> Result<Value, Error> {
-        let out_path = crate::path_guard::check_path(self.path_root.as_deref(), "vvuq_export", "path", path)?;
-        if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent).map_err(|e| Error::invalid(format!("{}: {e}", parent.display())))?;
-        }
+        let out_path = crate::path_guard::check_path(&self.path_roots, "vvuq_export", "path", path)?;
         let mut h5_path = self.linked_results_h5();
         if h5_path.is_none() && export_h5 {
             let companion_raw = out_path.with_file_name("results.h5");
             let companion_str = companion_raw
                 .to_str()
                 .ok_or_else(|| Error::invalid("vvuq_export: companion results.h5 path is not valid UTF-8"))?;
-            let companion =
-                crate::path_guard::check_path(self.path_root.as_deref(), "vvuq_export", "path", companion_str)?;
+            let companion = crate::path_guard::check_path(&self.path_roots, "vvuq_export", "path", companion_str)?;
+            if !self.path_roots.is_empty() {
+                let xdmf_raw = companion.with_extension("xdmf");
+                let xdmf_str = xdmf_raw
+                    .to_str()
+                    .ok_or_else(|| Error::invalid("vvuq_export: companion results.xdmf path is not valid UTF-8"))?;
+                crate::path_guard::check_path(&self.path_roots, "vvuq_export", "path", xdmf_str)?;
+            }
             let snapshot = self.results_snapshot()?;
-            crate::results_file::write_snapshot(&snapshot, &companion.to_string_lossy(), false, true)?;
+            if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent).map_err(|e| Error::invalid(format!("{}: {e}", parent.display())))?;
+            }
+            crate::results_file::write_snapshot_confined(
+                &snapshot,
+                &companion.to_string_lossy(),
+                false,
+                true,
+                &self.path_roots,
+            )?;
             self.last_results_h5 = Some((self.stamp(), companion.clone()));
             h5_path = Some(companion);
+        } else if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(|e| Error::invalid(format!("{}: {e}", parent.display())))?;
         }
 
         let report = self.vvuq_report(h5_path.as_deref())?;

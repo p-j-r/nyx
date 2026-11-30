@@ -89,6 +89,11 @@ pub fn physics_for<'a>(registry: &'a Registry, id: &str) -> Result<&'a dyn nyx_p
     })
 }
 
+/// Initializes the global femcore/Rayon thread pool before any parallel work runs.
+pub fn init_thread_pool() -> usize {
+    femcore::par::threads()
+}
+
 /// What a front-end needs from the layers below without depending on them: it draws on these types and edits the geometry with them, so
 /// the window and the MCP server name only `nyx-engine` (restructure phase 7; the layering table has no other edge for them).
 pub mod facade {

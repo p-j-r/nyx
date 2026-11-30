@@ -25,19 +25,20 @@ use serde_json::json;
 pub type Exit = (i32, String);
 
 fn usage(what: &str) -> Exit {
-    (2, format!("{what}\nusage: nyx check FILE [--json]\n       nyx run FILE [--workspace DIR] [--no-check] [--full] [--json] [--seconds N] [--memory MB] [--calls N]\n       (FILE.nys is a script, any other file a JSON-lines command list; the limits apply to scripts)"))
+    (2, format!("{what}\nusage: nyx check FILE [--json] [--sandbox]\n       nyx run FILE [--workspace DIR] [--sandbox] [--strict-paths] [--no-check] [--full] [--json] [--seconds N] [--memory MB] [--calls N]\n       (FILE.nys is a script, any other file a JSON-lines command list; the limits apply to scripts)"))
 }
 
 struct Opts {
     file: String,
     workspace: Option<String>,
+    sandbox: bool,
     no_check: bool,
     full: bool,
     json: bool,
 }
 
 fn options(args: &[String]) -> Result<Opts, Exit> {
-    let mut o = Opts { file: String::new(), workspace: None, no_check: false, full: false, json: false };
+    let mut o = Opts { file: String::new(), workspace: None, sandbox: false, no_check: false, full: false, json: false };
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -45,6 +46,7 @@ fn options(args: &[String]) -> Result<Opts, Exit> {
                 i += 1;
                 o.workspace = Some(args.get(i).ok_or_else(|| usage("--workspace needs a folder"))?.clone());
             }
+            "--sandbox" | "--strict-paths" => o.sandbox = true,
             "--no-check" => o.no_check = true,
             // limits of a script run; their values are read by `script_limits`
             "--seconds" | "--memory" | "--calls" => {
@@ -155,7 +157,13 @@ pub fn check(args: &[String]) -> Result<(), Exit> {
     if is_script(&o.file) {
         return check_script(&o, &text, args);
     }
-    let engine = Engine::new();
+    let mut engine = Engine::new();
+    if o.sandbox {
+        let root = script_root(&o);
+        if root.exists() {
+            engine.set_path_root(Some(&root)).map_err(|e| (2, format!("sandbox root '{}': {e}", root.display())))?;
+        }
+    }
     let r = engine.check_list(&text);
     if o.json {
         println!("{}", serde_json::to_string_pretty(&r).unwrap_or_default());
@@ -189,6 +197,12 @@ pub fn run(args: &[String]) -> Result<(), Exit> {
     let mut engine = Engine::new();
     engine.set_self_as_worker(false);
     engine.set_memory_wait_timeout(Some(30.0));
+    if o.sandbox {
+        let root = script_root(&o);
+        if root.exists() {
+            engine.set_path_root(Some(&root)).map_err(|e| (2, format!("sandbox root '{}': {e}", root.display())))?;
+        }
+    }
     if !o.no_check {
         let r = engine.check_list(&text);
         if !r.ok() {
@@ -203,6 +217,11 @@ pub fn run(args: &[String]) -> Result<(), Exit> {
     }
     for n in &engine.library_notes {
         eprintln!("library: {n}");
+    }
+    if o.sandbox && engine.path_root().is_none() {
+        let root = script_root(&o);
+        std::fs::create_dir_all(&root).map_err(|e| (1, format!("sandbox root '{}': {e}", root.display())))?;
+        engine.set_path_root(Some(&root)).map_err(|e| (2, format!("sandbox root '{}': {e}", root.display())))?;
     }
     if let Some(w) = &o.workspace {
         engine.set_workspace(std::path::PathBuf::from(w), true);

@@ -1219,7 +1219,15 @@ impl App {
         if let Some(ws) = &self.shell.ws {
             return ws.root.clone();
         }
-        std::env::temp_dir()
+        if let Ok(base) = nyx_engine::path_guard::private_runtime_base() {
+            if let Ok(unsaved) = nyx_engine::path_guard::ensure_private_subpath(&base, &["nyx_runs", "unsaved"], 0o700) {
+                return unsaved;
+            }
+            return base;
+        }
+        let fallback = nyx_engine::shared_queue::default_workspace().join("nyx_runs").join("unsaved");
+        let _ = std::fs::create_dir_all(&fallback);
+        fallback
     }
 
     pub fn check_nys_script(&mut self) {
@@ -1243,10 +1251,17 @@ impl App {
         }
     }
 
+    #[allow(dead_code)]
     pub fn run_nys_script(&mut self) {
+        self.run_nys_script_with(false);
+    }
+
+    pub fn run_nys_script_with(&mut self, confirmed_destructive: bool) {
         if self.nys.running || self.refuse_while_busy() {
+            self.nys.confirmed_destructive = false;
             return;
         }
+        self.nys.confirmed_destructive = false;
         if nyx_script::find_worker().is_none() {
             let msg = "nyx-script-worker was not found next to nyx (build it with `cargo build --release -p nyx-script-worker` or set NYX_SCRIPT_WORKER).".to_string();
             self.nys.output = Some(Err(msg.clone()));
@@ -1278,7 +1293,7 @@ impl App {
             let _ = eng.call("project_load", &json!({ "json": spec }));
             let opts = nyx_script::Options::new(root);
             let mut pols: Vec<(String, Arc<SolveResult>, nyx_engine::analysis::ModeAnalysis)> = vec![];
-            let res = nyx_script::host::run(&mut eng, &name, &code, &nyx_script::Limits::default(), &opts).map(|out| {
+            let res = nyx_script::host::run_with_destructive(&mut eng, &name, &code, &nyx_script::Limits::default(), &opts, confirmed_destructive).map(|out| {
                 let model = eng.model().cloned();
                 let mut results = vec![];
                 for s in &eng.project().physics {

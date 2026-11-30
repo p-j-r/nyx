@@ -546,11 +546,7 @@ fn set_mesh_takes_every_field_it_lists_and_refuses_others() {
         nyx_engine::PmlModeRequest::Inline,
         "a refused set_mesh left the settings as they were"
     );
-    assert_eq!(
-        e.project().mesh.sweep_axis,
-        None,
-        "a refused set_mesh left sweep_axis as it was"
-    );
+    assert_eq!(e.project().mesh.sweep_axis, None, "a refused set_mesh left sweep_axis as it was");
 }
 
 #[test]
