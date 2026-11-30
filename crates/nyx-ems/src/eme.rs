@@ -2714,11 +2714,11 @@ fn finalize_slice_modes(
     let mesh = &us.mesh_2d;
     let order = problem.order;
     let slice_ibc_lossless = problem.surface_impedance.iter().all(|b| b.r_s.abs() <= 1e-15 && b.material.is_empty());
-    let slice_is_hermitian = !has_pml
-        && us.bend_radius_m.is_none()
-        && slice_ibc_lossless
-        && is_slice_hermitian(eps_base_w, mui_phys_wafer, &problem.sheet_2d, freq);
-    let passive_lossless = slice_is_hermitian || (!has_pml && !problem.has_loss() && us.bend_radius_m.is_none());
+    // Ward-Pendry cylindrical bend metric `h_y(x) = 1 + x / R_bend > 0` is a strictly real positive
+    // congruence (`T_bend = J_b^-1 T J_b^-T det(J_b)`), so a lossless non-PML bent slice remains Hermitian.
+    let slice_is_hermitian =
+        !has_pml && slice_ibc_lossless && is_slice_hermitian(eps_base_w, mui_phys_wafer, &problem.sheet_2d, freq);
+    let passive_lossless = slice_is_hermitian || (!has_pml && !problem.has_loss());
 
     // Filter PML-dominated spurious modes when PML is active
     if has_pml && mc.neff.len() > 1 {
@@ -2797,8 +2797,14 @@ fn finalize_slice_modes(
             if (passive_lossless && nf.im.abs() < im_cap) || (nf.im > 0.0 && nf.im < im_cap) {
                 nf.im = 0.0;
             } else if nf.im > 0.0 {
-                // Passive media cannot amplify along +y; flip to the decaying square root `-nf` (`(-nf)^2 == nf^2`)
-                nf = -nf;
+                if passive_lossless || (nf.re > 0.0 && nf.im < 1e-4 * nf.re) {
+                    // Tiny positive imaginary solver noise on a forward (+y) propagating mode must be
+                    // clamped to zero rather than negating Re(neff) into a backward (-y) root.
+                    nf.im = 0.0;
+                } else {
+                    // Passive media cannot amplify along +y; flip to the decaying square root `-nf` (`(-nf)^2 == nf^2`)
+                    nf = -nf;
+                }
             }
         }
         neff_fwd.push(nf);

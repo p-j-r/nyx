@@ -329,12 +329,16 @@ jobs:
           if-no-files-found: warn
 
   tier3_linux_miri:
-    name: "Tier 3: Linux Nightly Scoped Miri (Stacked & Tree Borrows)"
+    name: "Tier 3: Linux Nightly Scoped Miri (${{ matrix.mode }})"
     # Decoupled from windows-latest Tier 2 so Windows test failures never skip Linux formal verification.
     needs: tier1_pr_fast
     if: github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.run_tier3)
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [stacked-non-rayon, tree-non-rayon, tree-rayon]
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -348,29 +352,34 @@ jobs:
       - name: Cache Cargo Miri artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: miri-nightly
+          key: miri-nightly-${{ matrix.mode }}
 
       - name: Run Miri under Stacked Borrows (non-rayon crates)
+        if: matrix.mode == 'stacked-non-rayon'
         env:
           MIRIFLAGS: "-Zmiri-disable-isolation"
         run: |
           cargo +nightly miri test -p geom --lib
           cargo +nightly miri test -p nyx-storage --lib
-          cargo +nightly miri test -p nyx-install --lib
+          # Third-party zlib-rs 0.6.8 `deflate::end`/`inflate::end` deallocates behind a strongly-protected `&mut` stream argument.
+          cargo +nightly miri test -p nyx-install --lib -- --skip extract_nyxpack_rejects_expansion_past_declared_uncompressed_size
           cargo +nightly miri test -p nyx-install --test contracts
           cargo +nightly miri test -p nyx-store --lib -- --skip size_ratio_and_count_caps_hold_and_corruption_is_detected
 
       - name: Run Miri under Tree Borrows + Strict Provenance (non-rayon crates)
+        if: matrix.mode == 'tree-non-rayon'
         env:
           MIRIFLAGS: "-Zmiri-tree-borrows -Zmiri-strict-provenance -Zmiri-disable-isolation"
         run: |
           cargo +nightly miri test -p geom --lib
           cargo +nightly miri test -p nyx-storage --lib
-          cargo +nightly miri test -p nyx-install --lib
+          # Third-party zlib-rs 0.6.8 `deflate::end`/`inflate::end` deallocates behind a strongly-protected `&mut` stream argument.
+          cargo +nightly miri test -p nyx-install --lib -- --skip extract_nyxpack_rejects_expansion_past_declared_uncompressed_size
           cargo +nightly miri test -p nyx-install --test contracts
           cargo +nightly miri test -p nyx-store --lib -- --skip size_ratio_and_count_caps_hold_and_corruption_is_detected
 
       - name: Run Miri under Tree Borrows (rayon targets, NYX_THREADS=2)
+        if: matrix.mode == 'tree-rayon'
         env:
           NYX_THREADS: "2"
           # Third-party crossbeam-epoch 0.9.21 requires Tree Borrows without strict-provenance; rayon global pool threads require -Zmiri-ignore-leaks.
@@ -396,16 +405,23 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
+      - name: Install pinned Rust toolchain (1.99.1)
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: 1.99.1
+
       - name: Install Kani verifier
-        uses: model-checking/kani-github-action@f838096619a707b0f6b2118cf435eaccfa33e51f # v1.1
+        run: |
+          cargo install --locked kani-verifier
+          cargo kani setup
 
       - name: Run Kani K1 (femcore sparse CSR & RawCols)
         run: |
-          cargo kani -p femcore --harness verify_csr_rows_into
-          cargo kani -p femcore --harness verify_triplets_to_csr
-          cargo kani -p femcore --harness verify_csr_sum_all
-          cargo kani -p femcore --harness verify_raw_cols_disjoint_chunks
-          cargo kani -p femcore --harness verify_raw_cols_rejects_overflow
+          cargo kani -Z unstable-options --ignore-global-asm -p femcore --harness verify_csr_rows_into
+          cargo kani -Z unstable-options --ignore-global-asm -p femcore --harness verify_triplets_to_csr
+          cargo kani -Z unstable-options --ignore-global-asm -p femcore --harness verify_csr_sum_all
+          cargo kani -Z unstable-options --ignore-global-asm -p femcore --harness verify_raw_cols_disjoint_chunks
+          cargo kani -Z unstable-options --ignore-global-asm -p femcore --harness verify_raw_cols_rejects_overflow
 
       - name: Run Kani K2 (nyx-storage read budgets & packed slice arithmetic)
         run: cargo kani -p nyx-storage --harness verify_read_budget_no_overflow
@@ -418,12 +434,26 @@ jobs:
           cargo kani -p geom --harness verify_gds_ibm_and_framing
 
   tier3_linux_bolero:
-    name: "Tier 3: Linux Nightly Time-Boxed Bolero LibFuzzer + ASan"
+    name: "Tier 3: Linux Nightly Bolero LibFuzzer + ASan (${{ matrix.pkg }})"
     # Decoupled from windows-latest Tier 2 so Windows test failures never skip Linux fuzzing.
     needs: tier1_pr_fast
     if: github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.run_tier3)
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - pkg: geom
+            targets: "fuzz_gds_raw_bytes_no_panic fuzz_gds_structured_paths_rec_box_and_library_no_panic"
+          - pkg: nyx-storage
+            targets: "fuzz_nyx_storage_arbitrary_bytes_no_panic fuzz_nyx_storage_mutated_hdf5_images_and_budgets_no_panic"
+          - pkg: nyx-script
+            targets: "fuzz_trace_guard_and_formula_parse_no_panic fuzz_kernel_timeout_and_bounded_printer_no_panic"
+          - pkg: nyx-engine
+            targets: "fuzz_path_guard_and_material_validation_no_panic fuzz_archive_raw_and_crafted_zips_no_panic"
+          - pkg: nyx-mcp
+            targets: "fuzz_read_bounded_line_arbitrary_bytes_and_chunking fuzz_pump_reader_json_rpc_and_overload_invariants fuzz_session_name_backlog_and_session_cap_no_panic"
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -437,16 +467,11 @@ jobs:
         run: cargo +nightly install --locked cargo-bolero --version 0.13.0
 
       - name: Run time-boxed (900s/target) Bolero LibFuzzer + ASan campaigns
+        env:
+          PKG: ${{ matrix.pkg }}
+          TARGETS: ${{ matrix.targets }}
         run: |
           set -euo pipefail
-          cargo +nightly bolero test -p geom --test fuzz_gds --engine libfuzzer --sanitizer address --time 900 fuzz_gds_raw_bytes_no_panic
-          cargo +nightly bolero test -p geom --test fuzz_gds --engine libfuzzer --sanitizer address --time 900 fuzz_gds_structured_paths_rec_box_and_library_no_panic
-          cargo +nightly bolero test -p nyx-storage --test fuzz_nyx_storage --engine libfuzzer --sanitizer address --time 900 fuzz_nyx_storage_arbitrary_bytes_no_panic
-          cargo +nightly bolero test -p nyx-storage --test fuzz_nyx_storage --engine libfuzzer --sanitizer address --time 900 fuzz_nyx_storage_mutated_hdf5_images_and_budgets_no_panic
-          cargo +nightly bolero test -p nyx-script --test fuzz_script_trace --engine libfuzzer --sanitizer address --time 900 fuzz_trace_guard_and_formula_parse_no_panic
-          cargo +nightly bolero test -p nyx-script --test fuzz_script_trace --engine libfuzzer --sanitizer address --time 900 fuzz_kernel_timeout_and_bounded_printer_no_panic
-          cargo +nightly bolero test -p nyx-engine --test fuzz_path_and_archive --engine libfuzzer --sanitizer address --time 900 fuzz_path_guard_and_material_validation_no_panic
-          cargo +nightly bolero test -p nyx-engine --test fuzz_path_and_archive --engine libfuzzer --sanitizer address --time 900 fuzz_archive_raw_and_crafted_zips_no_panic
-          cargo +nightly bolero test -p nyx-mcp --test fuzz_mcp_framing --engine libfuzzer --sanitizer address --time 900 fuzz_read_bounded_line_arbitrary_bytes_and_chunking
-          cargo +nightly bolero test -p nyx-mcp --test fuzz_mcp_framing --engine libfuzzer --sanitizer address --time 900 fuzz_pump_reader_json_rpc_and_overload_invariants
-          cargo +nightly bolero test -p nyx-mcp --test fuzz_mcp_framing --engine libfuzzer --sanitizer address --time 900 fuzz_session_name_backlog_and_session_cap_no_panic
+          for target in ${TARGETS}; do
+            cargo +nightly bolero test -p "${PKG}" --engine libfuzzer --sanitizer address --time 900 "${target}"
+          done

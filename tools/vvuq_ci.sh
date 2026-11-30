@@ -192,7 +192,7 @@ run_tier3() {
           set -euo pipefail
           cargo +nightly miri test -p geom --lib
           cargo +nightly miri test -p nyx-storage --lib
-          cargo +nightly miri test -p nyx-install --lib
+          cargo +nightly miri test -p nyx-install --lib -- --skip extract_nyxpack_rejects_expansion_past_declared_uncompressed_size
           cargo +nightly miri test -p nyx-install --test contracts
           cargo +nightly miri test -p nyx-store --lib -- --skip size_ratio_and_count_caps_hold_and_corruption_is_detected
         '
@@ -215,11 +215,11 @@ run_tier3() {
     if command -v cargo-kani >/dev/null 2>&1 || cargo kani --version >/dev/null 2>&1; then
       run_step "Kani K1 (femcore)" bash -c '
         set -euo pipefail
-        cargo kani -p femcore --harness verify_csr_rows_into
-        cargo kani -p femcore --harness verify_triplets_to_csr
-        cargo kani -p femcore --harness verify_csr_sum_all
-        cargo kani -p femcore --harness verify_raw_cols_disjoint_chunks
-        cargo kani -p femcore --harness verify_raw_cols_rejects_overflow
+        cargo kani -Z unstable-options --ignore-global-asm -p femcore --harness verify_csr_rows_into
+        cargo kani -Z unstable-options --ignore-global-asm -p femcore --harness verify_triplets_to_csr
+        cargo kani -Z unstable-options --ignore-global-asm -p femcore --harness verify_csr_sum_all
+        cargo kani -Z unstable-options --ignore-global-asm -p femcore --harness verify_raw_cols_disjoint_chunks
+        cargo kani -Z unstable-options --ignore-global-asm -p femcore --harness verify_raw_cols_rejects_overflow
       '
       run_step "Kani K2 (nyx-storage)" cargo kani -p nyx-storage --harness verify_read_budget_no_overflow
       run_step "Kani K3 (geom)" bash -c '
@@ -237,17 +237,17 @@ run_tier3() {
     if command -v cargo-bolero >/dev/null 2>&1; then
       run_step "Bolero time-boxed libFuzzer + ASan campaigns (900s/target)" bash -c '
         set -euo pipefail
-        cargo +nightly bolero test -p geom --test fuzz_gds --engine libfuzzer --sanitizer address --time 900 fuzz_gds_raw_bytes_no_panic
-        cargo +nightly bolero test -p geom --test fuzz_gds --engine libfuzzer --sanitizer address --time 900 fuzz_gds_structured_paths_rec_box_and_library_no_panic
-        cargo +nightly bolero test -p nyx-storage --test fuzz_nyx_storage --engine libfuzzer --sanitizer address --time 900 fuzz_nyx_storage_arbitrary_bytes_no_panic
-        cargo +nightly bolero test -p nyx-storage --test fuzz_nyx_storage --engine libfuzzer --sanitizer address --time 900 fuzz_nyx_storage_mutated_hdf5_images_and_budgets_no_panic
-        cargo +nightly bolero test -p nyx-script --test fuzz_script_trace --engine libfuzzer --sanitizer address --time 900 fuzz_trace_guard_and_formula_parse_no_panic
-        cargo +nightly bolero test -p nyx-script --test fuzz_script_trace --engine libfuzzer --sanitizer address --time 900 fuzz_kernel_timeout_and_bounded_printer_no_panic
-        cargo +nightly bolero test -p nyx-engine --test fuzz_path_and_archive --engine libfuzzer --sanitizer address --time 900 fuzz_path_guard_and_material_validation_no_panic
-        cargo +nightly bolero test -p nyx-engine --test fuzz_path_and_archive --engine libfuzzer --sanitizer address --time 900 fuzz_archive_raw_and_crafted_zips_no_panic
-        cargo +nightly bolero test -p nyx-mcp --test fuzz_mcp_framing --engine libfuzzer --sanitizer address --time 900 fuzz_read_bounded_line_arbitrary_bytes_and_chunking
-        cargo +nightly bolero test -p nyx-mcp --test fuzz_mcp_framing --engine libfuzzer --sanitizer address --time 900 fuzz_pump_reader_json_rpc_and_overload_invariants
-        cargo +nightly bolero test -p nyx-mcp --test fuzz_mcp_framing --engine libfuzzer --sanitizer address --time 900 fuzz_session_name_backlog_and_session_cap_no_panic
+        cargo +nightly bolero test -p geom --engine libfuzzer --sanitizer address --time 900 fuzz_gds_raw_bytes_no_panic
+        cargo +nightly bolero test -p geom --engine libfuzzer --sanitizer address --time 900 fuzz_gds_structured_paths_rec_box_and_library_no_panic
+        cargo +nightly bolero test -p nyx-storage --engine libfuzzer --sanitizer address --time 900 fuzz_nyx_storage_arbitrary_bytes_no_panic
+        cargo +nightly bolero test -p nyx-storage --engine libfuzzer --sanitizer address --time 900 fuzz_nyx_storage_mutated_hdf5_images_and_budgets_no_panic
+        cargo +nightly bolero test -p nyx-script --engine libfuzzer --sanitizer address --time 900 fuzz_trace_guard_and_formula_parse_no_panic
+        cargo +nightly bolero test -p nyx-script --engine libfuzzer --sanitizer address --time 900 fuzz_kernel_timeout_and_bounded_printer_no_panic
+        cargo +nightly bolero test -p nyx-engine --engine libfuzzer --sanitizer address --time 900 fuzz_path_guard_and_material_validation_no_panic
+        cargo +nightly bolero test -p nyx-engine --engine libfuzzer --sanitizer address --time 900 fuzz_archive_raw_and_crafted_zips_no_panic
+        cargo +nightly bolero test -p nyx-mcp --engine libfuzzer --sanitizer address --time 900 fuzz_read_bounded_line_arbitrary_bytes_and_chunking
+        cargo +nightly bolero test -p nyx-mcp --engine libfuzzer --sanitizer address --time 900 fuzz_pump_reader_json_rpc_and_overload_invariants
+        cargo +nightly bolero test -p nyx-mcp --engine libfuzzer --sanitizer address --time 900 fuzz_session_name_backlog_and_session_cap_no_panic
       '
     else
       echo "ERROR: cargo-bolero required for Linux Tier 3 fuzzing checks" >&2
