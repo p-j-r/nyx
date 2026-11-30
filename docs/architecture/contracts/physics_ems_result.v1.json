@@ -2,7 +2,8 @@
   "axisymmetric_modes": {
     "physics": "ems",
     "scalars": [
-      "f1 (Hz)"
+      "f1 (Hz)",
+      "azimuthal_order"
     ],
     "solutions": [
       {

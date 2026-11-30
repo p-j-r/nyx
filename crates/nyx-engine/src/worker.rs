@@ -520,7 +520,7 @@ pub(crate) fn run_child(
             const PR_SET_PDEATHSIG: i32 = 1;
             const SIGKILL: usize = 9;
             extern "C" {
-                fn prctl(option: i32, arg2: usize, arg3: usize, arg4: usize, arg5: usize) -> i32;
+                fn prctl(option: i32, ...) -> i32;
                 fn getppid() -> i32;
                 fn _exit(status: i32) -> !;
             }
@@ -528,7 +528,7 @@ pub(crate) fn run_child(
             // SAFETY: post-fork `pre_exec` hook uses only async-signal-safe `prctl`, `getppid`, and `_exit`.
             unsafe {
                 cmd.pre_exec(move || {
-                    if prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0) != 0 {
+                    if prctl(PR_SET_PDEATHSIG, SIGKILL, 0usize, 0usize, 0usize) != 0 {
                         return Err(std::io::Error::last_os_error());
                     }
                     if getppid() as u32 != expected_ppid {
