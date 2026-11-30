@@ -2,6 +2,7 @@
 
 {% block title %}{{ page.title }} — {{ config.title }}{% endblock title %}
 {% block description %}{{ page.description | default(value=config.description) }}{% endblock description %}
+{% block katex %}{% if not (page.extra.math is defined and not page.extra.math) %}{% include "partials/katex.html" %}{% endif %}{% endblock katex %}
 
 {% block content %}
 <div class="container">

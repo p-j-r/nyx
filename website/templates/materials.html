@@ -2,6 +2,7 @@
 
 {% block title %}{{ section.title }} — {{ config.title }}{% endblock title %}
 {% block description %}{{ section.description | default(value=config.description) }}{% endblock description %}
+{% block katex %}{% include "partials/katex.html" %}{% endblock katex %}
 
 {% block content %}
 <div class="container">
@@ -84,7 +85,7 @@ fetch_material(source="rii:main/SiO2/Malitson", name="fused_silica_ref", add_to_
     </div>
 
     {% if mats | length > 0 %}
-      <div class="table-wrap">
+      <div class="table-wrap" role="region" aria-label="Bundled baseline materials" tabindex="0">
         <table class="data-table" aria-label="Bundled baseline materials">
           <thead>
             <tr>
