@@ -376,38 +376,38 @@ fn build_squadds_summary(repo: &Path) -> Result<Value, String> {
         "known_limits": [
             {
                 "id": "s1_4_steiner_locking",
-                "area": "S1.4 Volumetric sheet3d Narrow-Gap Locking (Core Bug 4)",
-                "impact": "365.6% self-capacitance error on S1.4 narrow-gap interdigital fingers with volumetric sheet3d due to Ruppert max_steiner_multiplier exhaustion; mitigated by planar_bem (4.04% in 1.03 s)."
+                "area": "S1.4 Volumetric sheet3d Narrow-Gap Locking (Core Bug 4 — fixed in v0.2.0 CI)",
+                "impact": "365.6% self-capacitance error on S1.4 narrow-gap interdigital fingers on the 9480093a baseline due to Ruppert max_steiner_multiplier exhaustion (mitigated by planar_bem at 4.04% in 1.03 s, +86%..+112% C_gg infinite-wafer bias). FR-28 (ADR 0126) flips bug4_sheet3d_narrow_gap_steiner_locking to PASS in v0.2.0 CI; full S1.4 fleet re-sweep pending."
             },
             {
                 "id": "ems_thread_drift",
-                "area": "3D ems Parallel faer Factorisation Drift (Core Bug 5)",
-                "impact": "3.59e-10 to 1.15e-7 relative drift between NYX_THREADS=1 and NYX_THREADS=8 in sparse direct LDL^T/LU, exceeding the strict < 1e-13 ADR 11 gate."
+                "area": "3D ems Parallel faer Factorisation Drift (Core Bug 5 — fixed in v0.2.0 CI)",
+                "impact": "3.59e-10 to 1.15e-7 relative drift between NYX_THREADS=1 and 8 on 9480093a; FR-29 (ADR 0125) fixes ems determinism (< 1e-13) and passes bug5_ems_thread_determinism_drift in v0.2.0 CI."
             },
             {
                 "id": "wm1_w2_bcs_coarse_shift",
-                "area": "WM1 W2 Lossless BCS ibc_tris Shift on Coarse P1 Edges",
-                "impact": "Freeing tangential E_|| on coarse ~135 um P1 CPW edges shifts f_r by -9.6% (9.83% RMSRE vs 1.32% with W1 PEC); wide transmon pads shift by only -0.02%."
+                "area": "WM1 W2 Direct BCS ibc_tris Shift on Coarse P1 Edges (FR-30 in v0.2.0 CI)",
+                "impact": "Freeing tangential E_|| on coarse ~135 um P1 CPW edges shifts f_r by -9.6% (9.83% RMSRE vs 1.32% with W1 PEC) on 9480093a; FR-30 (ADR 0127) adds perturbative BCS IBC (fr25_33_e2e passing), awaiting WM1 fleet re-run."
             },
             {
                 "id": "mode_g2_non_m_matrix",
                 "area": "Mode G2 Dual-Box 1/R Extrapolation",
-                "impact": "Independent meshes at P_1 and P_2 yield a 3.75e-3 positive off-diagonal Maxwell entry on 1/12 ablation designs (AF-3 single-solve far_field has 0/249 violations)."
+                "impact": "Independent meshes at P_1 and P_2 yield a 3.75e-3 positive off-diagonal Maxwell entry on 1/12 ablation designs and 10.3% C_gg overshoot in live C0.2 (AF-3 single-solve far_field has 0/249 violations and 0.27% C_gg error)."
             },
             {
                 "id": "fr11_finite_die_bug1",
-                "area": "FR-11 Finite-Thickness Metal on Finite Die (Core Bug 1)",
-                "impact": "Outer vertical Si|Vac die sidewalls falsely trigger resolved-step detection, blocking zero-thickness perimeter identification on finite dies inside vacuum."
+                "area": "FR-11 Finite-Thickness Metal on Finite Die (Core Bug 1 — fixed in v0.2.0 CI; omitted with quarter_point)",
+                "impact": "On 9480093a outer Si|Vac die sidewalls falsely blocked finite-die FR-11 (fixed by FR-25 in v0.2.0 CI). Note that squadds_bench still skips FR-11 whenever quarter_point is active (electro.rs:606), leaving S1.1-S1.4 qp_graded zero-thickness."
             },
             {
                 "id": "refined_lumped_port_bug2",
-                "area": "Refined rank1 Lumped Port / JJ Sheets (Core Bug 2)",
-                "impact": "Refining rank1 port sheets stalls krylov_schur unless an unrefined port-exclusion box is maintained (capping narrow-gap P1 kappa/g/alpha accuracy)."
+                "area": "Refined rank1 Lumped Port / JJ Sheets (Core Bug 2 — fixed in v0.2.0 CI)",
+                "impact": "9480093a required an unrefined 30 um port-exclusion box (capping S2.2 kappa at 439% vs 42.4% hybrid); FR-26 (ADR 0125) flips bug2_cavity_refined_lumped_port_stalls to PASS in v0.2.0 CI, awaiting S2/WM1 fleet re-run."
             },
             {
                 "id": "z_coarsen_cap_bug3",
-                "area": "sheet3d z_coarsen Exterior Cap Collapse (Core Bug 3)",
-                "impact": "Enabling z_coarsen: true on multi-layer finite-die electrostatic stacks collapses exterior cap boundary IDs."
+                "area": "sheet3d z_coarsen Exterior Cap Collapse (Core Bug 3 — fixed in v0.2.0 CI)",
+                "impact": "9480093a z_coarsen=true collapsed outer cap labels; FR-27 (ADR 0126) restores cap preservation and exact max_cells enforcement (live v0.2.0 bug-check passes with 130,548 -> 70,004 cells, 0.738% delta)."
             }
         ]
     }))

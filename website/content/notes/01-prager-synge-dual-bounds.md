@@ -60,7 +60,7 @@ The catch is subtle: at that collapsed corner, $\det J$ goes to zero. Evaluating
 Tested across the SQuADDS cQED benchmark suite, both approaches pulled their weight in complementary regimes:
 
 - Goal-oriented `amr_ps` with `flux_bounds` bracketed 68 of 69 Ansys Q3D capacitance matrix entries (100% across interdigital capacitors `NCap`, `CapNInterdigitalTee`, and `GenIDC`).
-- Quarter-point P2 meshes with spherical-harmonic far-field boundaries matched Q3D to 1.11% unweighted median self-capacitance error (1.04% Horvitz–Thompson weighted, 1.369 fF MAE) across all 60 `S1.1–S1.3` devices, with bitwise-identical (`0.000e+00`) results between 1 and 8 threads.
+- Quarter-point P2 meshes with spherical-harmonic far-field boundaries matched Q3D to 1.11% unweighted median self-capacitance error (1.04% Horvitz–Thompson weighted, 1.369 fF MAE) across all 60 `S1.1–S1.3` devices, with bitwise-identical (`0.000e+00`) results between 1 and 8 threads (note that `squadds_bench` intentionally omits `FR-11` `200 nm` edge-thickness perturbation whenever `quarter_point` is active, so those `qp_graded` runs evaluate zero-thickness sheets).
 
 {% <solver_log cmd="cargo test --release -p nyx-engine --test validation_cqed_cross_code"> %}
 coax_cylinder_electrostatic (a=10 um, b=30 um, L=100 um, eps_r=11.7):
@@ -69,4 +69,4 @@ coax_cylinder_electrostatic (a=10 um, b=30 um, L=100 um, eps_r=11.7):
   dfs::electro NYX_THREADS=1 vs NYX_THREADS=8 max rel drift: 0.000e+00 (bitwise exact)
 {% </solver_log> %}
 
-The main boundary we ran into was narrow-gap volumetric locking on dense `200–300 nm` GDS fillet chords inside `2–3 µm` gaps (`S1.4` `GenIDC`): standard Ruppert refinement hits its Steiner ceiling near short arc chords, inflating volumetric FEM error. Switching layered chips onto the 3-layer Green-function solver `planar_bem` removes the airbox mesh altogether and solves `S1.4` 76× faster (1.03 s median) at 4.04% self-capacitance median error.
+On the `9480093a` baseline, volumetric FEM ran into narrow-gap locking on dense `200–300 nm` GDS fillet chords inside `2–3 µm` gaps (`S1.4` `GenIDC`, `365.6%` error), where switching onto the 3-layer Green-function solver `planar_bem` removes the airbox mesh and solves `S1.4` 76× faster (`1.03 s` median) at `4.04%` self-capacitance median error (with `+86%..+112%` `ground_to_ground` bias from its infinite-wafer model). In `v0.2.0`, `FR-28` (`ADR 0126`) adds medial-axis gap centerline seeding and cross-gap edge splitting so `bug4_sheet3d_narrow_gap_steiner_locking` now passes in CI (full `S1.4` fleet re-sweep pending). See the [full SQuADDS dataset, plates, and audit](@/benchmarks/_index.md).

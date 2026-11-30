@@ -67,7 +67,7 @@
   <section style="margin-bottom: 2.25rem;" aria-label="SQuADDS benchmark parity scorecard">
     <div class="section-head">
       <div>
-        <div class="kicker"><span class="kicker-rule" aria-hidden="true"></span><span>BASELINE 418-RUN SQUADDS EVALUATION</span></div>
+        <div class="kicker"><span class="kicker-rule" aria-hidden="true"></span><span>9480093a BASELINE (418 RUNS) &amp; LIVE v0.2.0 AUDIT</span></div>
         <h2>Verified Parity Scorecard</h2>
       </div>
       <span class="chip">Seed SHA256("nyx-squadds-v2")</span>
@@ -78,35 +78,35 @@
         <div class="scorecard-label">S1.1–S1.3 Electrostatics</div>
         <div class="scorecard-metric">1.11%</div>
         <div class="status-badge status-badge--pass" style="margin-bottom: 0.45rem;">✓ 60 / 60 ok</div>
-        <p class="scorecard-note">Unweighted self-capacitance median error vs. Ansys Q3D (1.04% Horvitz–Thompson; MAE 1.369 fF; p_obs = 2.00).</p>
+        <p class="scorecard-note">Zero-thickness P2 quarter-point self-capacitance median vs Q3D (1.04% HT; MAE 1.369 fF). S1.4 locked on 9480093a (365.6% vs 4.04% <code>planar_bem</code>; <code>bug4</code> fixed in v0.2.0).</p>
       </article>
 
       <article class="scorecard-tile">
         <div class="scorecard-label">Prager–Synge Brackets</div>
         <div class="scorecard-metric">68 / 69</div>
         <div class="status-badge status-badge--pass" style="margin-bottom: 0.45rem;">✓ 98.6% certified</div>
-        <p class="scorecard-note">Goal-oriented <code>flux_jump_goal</code> AMR + H(div) <code>flux_bounds</code> strictly bracketing Ansys Q3D across S1.1–S1.4.</p>
+        <p class="scorecard-note">Goal-oriented <code>flux_jump_goal</code> AMR + H(div) <code>flux_bounds</code> strictly bracketing Ansys Q3D across S1.1–S1.4 (100% on S1.2–S1.4).</p>
       </article>
 
       <article class="scorecard-tile">
         <div class="scorecard-label">WM1 Readout (W1 PEC)</div>
         <div class="scorecard-metric">1.32%</div>
         <div class="status-badge status-badge--pass" style="margin-bottom: 0.45rem;">✓ 2.3× vs HFSS</div>
-        <p class="scorecard-note">Cryogenic RMSRE across Q1..Q6 on MIT-LL 6-qubit WM1 (0.97%–1.69%), vs. 3.0% published SQuADDS HFSS reference.</p>
+        <p class="scorecard-note">Cryogenic f<sub>r</sub> RMSRE across Q1..Q6 on MIT-LL WM1 (+0.9 µm etch bias), vs 3.0% HFSS; unrefined JJ port boxes still hurt α (27.3%) &amp; g (50.4%) on 9480093a.</p>
       </article>
 
       <article class="scorecard-tile">
         <div class="scorecard-label">Kubo TRK Sum Rule</div>
         <div class="scorecard-metric">1.000000000000</div>
         <div class="status-badge status-badge--pass" style="margin-bottom: 0.45rem;">✓ 12 / 12 ±2.7e-10</div>
-        <p class="scorecard-note">Unified 4-way <code>QubitCavity</code> equivalence (Craig–Bampton M1, QEP M2, 3-port Schur BBQ M3) with med |Δα| ≤ 0.0056%.</p>
+        <p class="scorecard-note">Unified 4-way <code>QubitCavity</code> equivalence (Craig–Bampton M1, QEP M2, 3-port Schur BBQ M3) with med |Δα| ≤ 0.0056% (11/12 f<sub>01</sub> ≤ 0.0001%).</p>
       </article>
 
       <article class="scorecard-tile">
-        <div class="scorecard-label">dfs Thread Determinism</div>
+        <div class="scorecard-label">Thread Determinism</div>
         <div class="scorecard-metric">0.000e0</div>
-        <div class="status-badge status-badge--pass" style="margin-bottom: 0.45rem;">✓ Bitwise exact</div>
-        <p class="scorecard-note"><code>NYX_THREADS=1</code> vs. <code>8</code> AMG determinism (3.08×–3.67× speedup at 8 threads; <code>ems</code> direct LU noted in limits below).</p>
+        <div class="status-badge status-badge--pass" style="margin-bottom: 0.45rem;">✓ dfs + v0.2.0 ems</div>
+        <p class="scorecard-note"><code>dfs</code> AMG is bitwise exact (0.000e0, 3.08×–3.67× speedup at 8 threads). <code>ems</code> direct LU drifted 3.59e-10..1.15e-7 on 9480093a; <code>FR-29</code> (&lt; 1e-13) now passes in v0.2.0 CI.</p>
       </article>
     </div>
   </section>
@@ -114,21 +114,48 @@
   <aside class="callout callout--limit" style="margin-bottom: 2.25rem;">
     <div class="callout-title">
       <span aria-hidden="true">▲</span>
-      <span>Honest Known Limits &amp; Architecture Disclosures</span>
+      <span>Honest Known Limits, Fixed Regressions &amp; Audit Disclosures</span>
     </div>
     <div class="callout-body">
       <ul>
-        <li><strong>Opt-In GPU Kernels Use <code>wgpu</code> / WGSL Shaders Today (ADR 146):</strong> While the default workspace solvers run in pure Rust on CPU with zero GPU dependencies, the optional <code>--features gpu</code> compute kernels (<code>femcore::linalg::gpu</code>, <code>fdtd::gpu</code>, <code>dgtd_gpu</code>) are currently written in <strong>WGSL shaders executed through <code>wgpu</code></strong> (Vulkan / DX12 / Metal) — not yet Rust on the GPU. Long-term, the backend-agnostic <code>Vector</code> / <code>DeviceLinearOperator</code> traits are designed to transition to Rust-native GPU toolchains (such as <code>CubeCL</code> or <code>rust-gpu</code>) once portable f64 support matures.</li>
-        <li><strong>S1.4 / Ref.0 Narrow-Gap Volumetric Locking:</strong> Ruppert 2D refinement near dense 200–300 nm fillet chords in <code>sheet3d</code> exhausts <code>max_steiner_multiplier</code> (365.6% error on S1.4 volumetric FEM); 3-layer <code>planar_bem</code> bypasses this at 4.04% self-capacitance median error in 1.03 s.</li>
-        <li><strong><code>ems::cavity</code> Port-Exclusion Box on P1 Narrow Gaps:</strong> Guarding <code>rank1</code> lumped port/JJ sheets prevents Krylov–Schur stalls (163/163 EM ok) but caps local port capacitance accuracy (kappa HT median 435.8%).</li>
-        <li><strong>3D <code>ems</code> Parallel <code>faer</code> Direct Factorisation Drift:</strong> While <code>dfs</code> AMG is bitwise identical (0.000e0), 3D <code>ems</code> parallel sparse LU/LDL<sup>T</sup> exhibits 3.59e-10 to 1.15e-7 relative drift between <code>NYX_THREADS=1</code> and 8.</li>
-        <li><strong><code>WM1 W2</code> BCS Reactance &amp; <code>MUNINN</code> P1 TLS Concentration:</strong> Coarse ~135 µm P1 CPW edges with lossless BCS <code>ibc_tris</code> shift f_r by −9.6%; P1 Nédélec without edge singularity grading under-concentrates <code>p_interface</code> while preserving exact experimental T<sub>1</sub> ordering (Ancilla 12.82 ms &gt; Qubit 11.22 ms &gt; Env 8.19 ms).</li>
+        <li><strong>Opt-In GPU Kernels Use <code>wgpu</code> / WGSL Shaders Today (ADR 146):</strong> Default CPU execution is 100% pure Rust. Optional <code>--features gpu</code> compute kernels (<code>femcore::linalg::gpu</code>, <code>fdtd::gpu</code>, <code>dgtd_gpu</code>) currently execute WGSL shaders via <code>wgpu</code> rather than Rust-on-GPU (<code>CubeCL</code> / <code>rust-gpu</code>).</li>
+        <li><strong>418-Run SQuADDS Sweep Was on <code>9480093a</code>; Full <code>v0.2.0</code> Fleet Re-Run Pending:</strong> All 5 named Core Bugs (<code>bug1</code>–<code>bug5</code>: finite-die <code>FR-11</code>, refined <code>rank1</code> port stalls, <code>z_coarsen</code> cap collapse, narrow-gap Steiner locking, and <code>ems</code> thread drift) plus <code>FR-30</code> perturbative BCS IBC, <code>FR-32</code> hybrid modal TLS, and <code>FR-33</code> BLR/AMS-FGMRES now <strong>pass</strong> in <code>v0.2.0</code> CI, but fleet-wide Gate <code>G1</code>/<code>G2</code>/<code>G3</code> numbers below still reflect the frozen <code>9480093a</code> run.</li>
+        <li><strong>Quarter-Point <code>FR-11</code> Exclusion &amp; <code>C0.1</code> 2 µm Slot Spread:</strong> Even with Bug 1 fixed, <code>squadds_bench</code> skips <code>FR-11</code> edge thickness whenever <code>quarter_point</code> is enabled (collapsed rim Jacobians), leaving <code>S1.1–S1.4</code> <code>qp_graded</code> zero-thickness (<code>-0.82%</code> signed <code>S1.1</code> bias). In live <code>v0.2.0</code> <code>C0.1</code>, calibrated <code>FR-11</code> hits <code>0.121%</code> max error, while default uncalibrated <code>FR-11</code> (<code>0.559%</code>) and <code>AF-6</code> conformal (<code>0.812%</code>) exceed <code>0.30%</code> at <code>s = 2 µm</code>.</li>
+        <li><strong><code>planar_bem</code> Infinite-Wafer Ground Bias &amp; <code>Mode G2</code> Overshoot:</strong> <code>planar_bem</code> eliminates narrow-gap locking (<code>4.04%</code> on <code>S1.4</code> in <code>1.03 s</code>) by solving an infinite 3-layer substrate, inflating finite-die <code>ground_to_ground</code> by <code>+86%..+112%</code>; two-box <code>Mode G2</code> overshoots <code>C_gg</code> by <code>10.3%</code> vs. <code>0.27%</code> for single-box <code>AF-3 far_field(l=2)</code>.</li>
+        <li><strong>Upstream <code>SQuADDS_DB</code> Defect &amp; Algebraic <code>squadds_0554_ec</code> CI Target:</strong> All <code>1,934/1,934</code> <code>TransmonCross</code> rows in pinned <code>SQuADDS_DB</code> duplicate <code>cross_to_ground</code> into <code>cross_to_cross</code> to 16 digits (excluded from scoring); <code>squadds_0554_ec</code> in CI checks Maxwell matrix-to-E<sub>C</sub> reduction (<code>0.0006%</code>) rather than a 3D FEM field solve.</li>
       </ul>
     </div>
   </aside>
 
   {% if section.content %}
-    <div class="prose" style="margin-bottom: 2rem;">
+    <style>
+      .benchmarks-prose > p,
+      .benchmarks-prose > ul,
+      .benchmarks-prose > ol,
+      .benchmarks-prose > h2,
+      .benchmarks-prose > h3,
+      .benchmarks-prose > blockquote,
+      .benchmarks-prose > .callout,
+      .benchmarks-prose > .solver-log {
+        max-width: min(74ch, 100%);
+      }
+      .benchmarks-prose > .katex-display {
+        max-width: min(74ch, 100%);
+        overflow-x: auto;
+      }
+      .benchmarks-prose > .table-wrap {
+        margin: 1.35rem 0 1.75rem;
+      }
+      .data-table--compact th,
+      .data-table--compact td {
+        padding: 0.55rem 0.62rem;
+        font-size: 0.81rem;
+      }
+      .data-table--compact td.tabular {
+        white-space: nowrap;
+      }
+    </style>
+    <div class="prose benchmarks-prose" style="max-width: 100%; margin-bottom: 2.5rem;">
       {{ section.content | safe }}
     </div>
   {% endif %}
