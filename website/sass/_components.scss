@@ -744,6 +744,10 @@
   }
 }
 
+.data-table--compact td.tabular {
+  white-space: nowrap;
+}
+
 // Product Feedback Page (Tier 1 Pulse + Tier 2 Guided Form + Yakforms Embed)
 .feedback-grid {
   display: grid;

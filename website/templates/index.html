@@ -136,7 +136,7 @@
       <article class="card">
         <div class="card-kicker"><span>CRATE · app</span><span>DESKTOP</span></div>
         <h3 class="card-title">egui / wgpu Window</h3>
-        <p class="card-desc">Interactive 2D/3D viewport, Study/Physics/Materials tabs generated from physics descriptors, Ctrl+K command palette, and live convergence indicators.</p>
+        <p class="card-desc">Interactive 2D/3D viewport, Study/Physics/Materials tabs built from schemas, <code>Ctrl+K</code> command palette, and live convergence tracking.</p>
         <div class="card-meta-row">
           <span class="chip">nyx FILE.nyx.json</span>
           <span class="chip">F5 Compute</span>
@@ -146,7 +146,7 @@
       <article class="card">
         <div class="card-kicker"><span>CRATE · nyx-script</span><span>SANDBOXED</span></div>
         <h3 class="card-title">Monty-Run <code>*.nys</code> Scripts</h3>
-        <p class="card-desc">Python-syntax scripts executed in an isolated worker process with bounded memory allocation and directory confinement via <code>nyx check</code> and <code>nyx run</code>.</p>
+        <p class="card-desc">Python-syntax scripts running inside an isolated worker process with memory caps and directory locks via <code>nyx check</code> and <code>nyx run</code>.</p>
         <div class="card-meta-row">
           <span class="chip">nyx check FILE.nys</span>
           <span class="chip">nyx run FILE.nys</span>
@@ -156,7 +156,7 @@
       <article class="card">
         <div class="card-kicker"><span>CRATE · nyx-mcp</span><span>AI HOSTS</span></div>
         <h3 class="card-title">Four-Tool Stdio MCP Server</h3>
-        <p class="card-desc">Exposes <code>script_run</code>, <code>script_wait</code>, <code>script_check</code>, and <code>api</code> over a persistent session. Wired by <code>nyx-connect</code> into Claude, Cursor, and VS Code.</p>
+        <p class="card-desc">Exposes <code>script_run</code>, <code>script_wait</code>, <code>script_check</code>, and <code>api</code> over stdio. Connect Claude, Cursor, and VS Code in one step with <code>nyx-connect</code>.</p>
         <div class="card-meta-row">
           <span class="chip">nyx-connect connect all</span>
           <span class="chip">JSON Schema</span>
@@ -169,7 +169,7 @@
     <div class="section-head">
       <div>
         <div class="kicker"><span class="kicker-rule" aria-hidden="true"></span><span>02 · PHYSICS KERNELS</span></div>
-        <h2>Strictly isolated PDE solvers on a shared FEM core</h2>
+        <h2>Isolated PDE solvers on one shared FEM core</h2>
       </div>
       <a class="btn btn-mono" href="{{ get_url(path='/notes/') }}">Read Engineering Notes →</a>
     </div>
@@ -178,7 +178,7 @@
       <article class="card">
         <div class="card-kicker"><span>nyx-dfs</span><span>DIFFUSION &amp; ELECTROSTATICS</span></div>
         <h3 class="card-title">Electrostatics, Magnetostatics &amp; Heat</h3>
-        <p class="card-desc">2D/3D electrostatics with Prager–Synge H(div) flux bounds, 3-layer planar BEM, spherical-harmonic far field, stationary and transient (exact/BDF2) heat transfer.</p>
+        <p class="card-desc">2D/3D electrostatics with Prager–Synge $H(\mathrm{div})$ flux bounds, 3-layer planar BEM, spherical-harmonic far field, and steady/transient heat transfer.</p>
         <div class="card-meta-row">
           <span class="chip chip--accent">0.000e0 thread drift</span>
           <span class="chip">P1 / P2 + quarter-point</span>
@@ -188,7 +188,7 @@
       <article class="card">
         <div class="card-kicker"><span>nyx-sms</span><span>SOLID MECHANICS</span></div>
         <h3 class="card-title">Elasticity, Piezoelectrics &amp; Anchor Loss</h3>
-        <p class="card-desc">Static, eigenfrequency, axisymmetric, driven, and 2.5D elastic waveguide modes with full anisotropic stiffness/photoelastic tensors, PML, LRB, and Floquet pairs.</p>
+        <p class="card-desc">Static, eigenfrequency, axisymmetric, driven, and 2.5D elastic modes with full anisotropic tensors, Perfectly Matched Layers, and Floquet pairs.</p>
         <div class="card-meta-row">
           <span class="chip">Euler Z-X-Z</span>
           <span class="chip">PML &amp; Floquet</span>
@@ -198,7 +198,7 @@
       <article class="card">
         <div class="card-kicker"><span>nyx-ems</span><span>ELECTROMAGNETICS &amp; cQED</span></div>
         <h3 class="card-title">Waveguides, Cavities &amp; Driven ROM</h3>
-        <p class="card-desc">Full-vector Nédélec(2)+P2 waveguides with Stokes polarisation analysis, 3D cavities with BCS surface reactance, Craig–Bampton BBQ, EPR, and Loewner/PROM driven sweeps.</p>
+        <p class="card-desc">Vector Nédélec(2)+P2 waveguides with Stokes polarisation, 3D cavities with BCS surface impedance, Craig–Bampton BBQ, EPR, and Loewner/PROM sweeps.</p>
         <div class="card-meta-row">
           <span class="chip">Nédélec deg 1 &amp; 2</span>
           <span class="chip">Block shift-invert</span>

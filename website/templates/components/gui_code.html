@@ -22,7 +22,7 @@
 <span class="solver-log-title">EQUIVALENT SCRIPT (*.NYS)</span>
 <button type="button" class="btn-copy" data-copy-btn data-copy-target="#code-{{ id }}">Copy</button>
 </div>
-{% if cli %}<div class="solver-log-cmd"><code>$ {{ cli }}</code></div>{% endif %}
+{% if cli %}<div class="solver-log-cmd" tabindex="0"><code>$ {{ cli }}</code></div>{% endif %}
 <div id="code-{{ id }}" class="solver-log-code">{{ fenced | markdown | safe }}</div>
 </div>
 </div>

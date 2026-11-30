@@ -1,6 +1,8 @@
 +++
 title = "Application Note 02: Stimulated Brillouin Scattering in Waveguides & Cavities"
+date = 2026-11-30
 weight = 102
+slug = "brillouin-optomechanics-wiederhecker-2019"
 description = "Reproduce Wiederhecker, Dainese & Alegre (APL Photonics 4, 071101, 2019) end-to-end in nyx 0.3.1: forward intramodal and intermodal Brillouin gain, native backward Stokes coupling via sign-flipped longitudinal fields and -n_target stashing, and 2pi r axisymmetric silicon microdisk & microring cavity coupling."
 
 [extra]
@@ -9,6 +11,8 @@ kind = "application_note"
 app_number = "02"
 tabs = "Design · Mesh · Materials · Physics · Results · Analysis"
 commands = "project_new · add_physics · stash_result · analyse"
+paper = "Wiederhecker, Dainese & Alegre, APL Photonics 4, 071101 (2019)"
+reading_time = "14 min"
 +++
 
 G. S. Wiederhecker, P. Dainese, and T. P. M. Alegre, *"Brillouin optomechanics in nanophotonic structures,"* **APL Photonics 4**, 071101 (2019) is the standard field-level benchmark for photoelastic ($\mathrm{PE}$) and radiation-pressure moving-boundary ($\mathrm{MB}$) Brillouin coupling across both straight dielectric waveguides and whispering-gallery resonators. Starting in **`nyx 0.3.1`**, the unified `ems` + `sms` + `analyse("optomechanics", ...)` workflow solves every regime natively inside one FEM engine and `*.nys` API:
@@ -35,7 +39,6 @@ A sub-wavelength fused-silica rod in air ($n = 1.45$, $E = 73.1\text{ GPa}$, $\n
 2. Add **Optics (`ems::modes`, P2)** at `freq = c0 / 1.55e-6` around `HE11` (`n_modes = 6`) and **Solid Mechanics (`sms::modes`, P2)** on `active_domains = ["Silica"]` at `wavevector = 0.0`.
 3. Evaluate `analyse("optomechanics", ...)` across the degenerate optical doublet `(i1, i2)` to obtain rotation-invariant $G\_{\mathrm{PE}}$, $G\_{\mathrm{MB}}$, $G\_0$, and $G\_B/Q\_m$.
 ---CODE---
-```python
 SILICA_TOML = """
 format = 2
 name = "silica_paper"
@@ -82,7 +85,6 @@ rep = nyx.analyse(analysis="optomechanics", physics="ems",
                   params={"optical_mode": 1, "stokes_mode": 1, "mechanical_mode": 4,
                           "scattering": "forward", "length_m": 1.0, "q_mech": 1.0})
 print("f_m (GHz)=", rep["mechanical_freq_hz"] / 1e9, "G_B/Q=", rep["sbs_gain_w_inv_m_inv"])
-```
 {% </gui_code> %}
 
 {{ <plate src="figures/app_brillouin_rod_forward.png" number="PLATE B1" alt="Forward intramodal Brillouin self-cancellation and gain map of a silica rod calculated in nyx 0.3.1" caption="**(a)** Destructive self-cancellation on AR₀₂ as G_PE and G_MB cross zero net coupling at d = 0.709 µm. **(b)** Principal TR₂₁, TR₂₂, and AR₀₅ photoelastic vs moving-boundary balance across d = 0.6–1.4 µm. **(c)** Forward intramodal Brillouin gain map (G_B/Q_m, W⁻¹m⁻¹) emitted directly by nyx 0.3.1." meta="Silica Rod · Forward Intramodal" /> }}
@@ -138,7 +140,6 @@ Whispering-gallery resonators rotate the invariant coordinate around the symmetr
 3. Solve **Mechanics (`sms::axisymmetric_eigenfrequency`, P2)** with **`active_domains = ["Si"]`** at **`azimuthal_order = 104`** ($M = 2m$).
 4. Call `analyse("optomechanics", ...)` using either `scattering = "backward"` on `"te_p52"` or `optical_slot = "te_p52", stokes_slot = "te_m52"`.
 ---CODE---
-```python
 C0 = 299792458.0
 F0 = C0 / 1.55e-6
 R, T = 5.0e-6, 250e-9
@@ -193,7 +194,6 @@ r_slt = nyx.analyse(analysis="optomechanics", physics="ems",
                     params={"optical_slot": "te_p52", "stokes_slot": "te_m52",
                             "optical_mode": 1, "stokes_mode": 1, "mechanical_mode": 9, "q_mech": 1.0})
 print("g0_native=", r_nat["g_0_hz"], "g0_slot=", r_slt["g_0_hz"])
-```
 {% </gui_code> %}
 
 {{ <plate src="figures/app_brillouin_microdisk.png" number="PLATE B4" alt="Silicon microdisk backward optomechanical spectra and thickness sweep in nyx 0.3.1" caption="**(a)** TE (m=52, M=104) backward coupling spectrum selecting the moving-boundary-dominated 20.47 GHz mode (|g₀|/2π = 53.24 kHz). **(b)** TM (m=35, M=70) spectrum resolving both the opposing-sign 16.87 GHz dilatational mode and the photoelastic-dominated 24.34 GHz whispering-gallery mode (65.90 kHz). **(c)** TE dilatational peak coupling versus disk thickness t = 150–350 nm." meta="Silicon Microdisk · Axisymmetric (FR-BRI-2)" /> }}

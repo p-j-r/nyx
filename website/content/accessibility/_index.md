@@ -7,9 +7,9 @@ template = "section.html"
 kicker = "ACCESSIBILITY · TARGET WCAG 2.2 AA"
 +++
 
-Accessibility in `nyx` is a continuing project responsibility that users and contributors can hold us accountable to, not a one-time checkbox. We work towards **WCAG 2.2 Level AA** for `nyxart.org` and equivalent practical usability across the desktop application, headless CLI, scripts, and generated figures.
+Accessibility in `nyx` is an ongoing engineering responsibility, not a one-time checklist. We work towards **WCAG 2.2 Level AA** on `nyxart.org` and equivalent practical usability across the desktop app, CLI, scripts, and exported plots.
 
-To keep this statement strictly factual, this page lists **only what is implemented and verified in the repository today**, followed honestly by **what has not yet been audited or remains pointer-centric**. We treat WCAG 2.2 Level AA as a target standard and do not claim audited conformance.
+To stay strictly accurate, this page lists **only what is built and tested in the repository today**, followed openly by **what still lacks a screen-reader audit or relies on pointer input**. We treat WCAG 2.2 Level AA as our target standard rather than claiming audited conformance.
 
 ## Implemented Today
 
