@@ -1459,11 +1459,11 @@ fn apply_remote_done(
             if !crate::worker::same_mesh(m, &model.solver_mesh()) {
                 if crate::amr::project_uses_amr(project, chain) && m.dim == model.solver_mesh().dim {
                     model = Arc::new(
-                        MeshedModel::new(
+                        MeshedModel::new_swept(
                             m.clone(),
                             model.evaluated().clone(),
                             model.labels().clone(),
-                            project.mesh.sweep.is_some(),
+                            project.mesh.sweep.as_ref().map(|_| project.mesh.resolved_sweep_axis()),
                         )?
                         .with_amr_adapted(),
                     );

@@ -512,25 +512,44 @@ fn set_mesh_takes_every_field_it_lists_and_refuses_others() {
     let mut e = Engine::new();
     e.call(
         "set_mesh",
-        &json!({ "h": 2e-7, "physics_sizing": true, "points_per_wavelength": 9.0, "structured_pml": true, "max_dev": 1e-9, "adapt_scale": 0.5 }),
+        &json!({ "h": 2e-7, "physics_sizing": true, "points_per_wavelength": 9.0, "structured_pml": true, "max_dev": 1e-9, "adapt_scale": 0.5, "sweep_axis": "Z" }),
     )
     .unwrap();
     let m = &e.project().mesh;
     assert_eq!(
-        (m.h, m.points_per_wavelength, m.structured_pml, m.max_dev, m.adapt_scale),
-        (2e-7, Some(9.0), Some(true), Some(1e-9), Some(0.5))
+        (m.h, m.points_per_wavelength, m.structured_pml, m.max_dev, m.adapt_scale, m.sweep_axis),
+        (2e-7, Some(9.0), Some(true), Some(1e-9), Some(0.5), Some(nyx_engine::SweepAxis::Z))
     );
     assert_eq!(m.resolved_pml_mode(), nyx_engine::PmlModeRequest::Structured);
-    e.call("set_mesh", &json!({ "points_per_wavelength": null, "max_dev": null, "pml_mode": "inline" })).unwrap();
-    assert_eq!((e.project().mesh.points_per_wavelength, e.project().mesh.max_dev), (None, None));
+    assert_eq!(m.resolved_sweep_axis(), nyx_engine::SweepAxis::Z);
+    e.call("set_mesh", &json!({ "sweep_axis": "X" })).unwrap();
+    assert_eq!(e.project().mesh.sweep_axis, Some(nyx_engine::SweepAxis::X));
+    e.call("set_mesh", &json!({ "sweep_axis": "z" })).unwrap();
+    assert_eq!(e.project().mesh.sweep_axis, Some(nyx_engine::SweepAxis::Z));
+    e.call(
+        "set_mesh",
+        &json!({ "points_per_wavelength": null, "max_dev": null, "pml_mode": "inline", "sweep_axis": null }),
+    )
+    .unwrap();
+    assert_eq!(
+        (e.project().mesh.points_per_wavelength, e.project().mesh.max_dev, e.project().mesh.sweep_axis),
+        (None, None, None)
+    );
+    assert_eq!(e.project().mesh.resolved_sweep_axis(), nyx_engine::SweepAxis::Y);
     assert_eq!(e.project().mesh.pml_mode, nyx_engine::PmlModeRequest::Inline);
     assert!(e.call("set_mesh", &json!({ "no_such_field": 1 })).is_err());
     // a refused call changes nothing
     assert!(e.call("set_mesh", &json!({ "h": -1.0, "pml_mode": "structured" })).is_err());
+    assert!(e.call("set_mesh", &json!({ "sweep_axis": "W", "pml_mode": "structured" })).is_err());
     assert_eq!(
         e.project().mesh.pml_mode,
         nyx_engine::PmlModeRequest::Inline,
         "a refused set_mesh left the settings as they were"
+    );
+    assert_eq!(
+        e.project().mesh.sweep_axis,
+        None,
+        "a refused set_mesh left sweep_axis as it was"
     );
 }
 

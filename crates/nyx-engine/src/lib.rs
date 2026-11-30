@@ -62,7 +62,7 @@ pub use engine::Engine;
 pub use estimate::{Estimate, History};
 pub use jobs::{JobId, JobInfo, JobOutput, JobRunner, JobState, Lane, Submit, WorkerRun};
 pub use meshing::{FemcoreMesher, MeshedModel, Mesher};
-pub use project::{CoupledLoopConfig, MeshSettings, PmlModeRequest, Project, SweepLayer};
+pub use project::{CoupledLoopConfig, MeshSettings, PmlModeRequest, Project, SweepAxis, SweepLayer};
 pub use queue::QueueOpts;
 
 use nyx_physics::{Error, Registry};

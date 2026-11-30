@@ -962,7 +962,27 @@ pub fn extrude_y_with_remap(
     layers: &[RemappedLayer],
     y0: f64,
 ) -> Result<SimplexMesh, String> {
-    extrude_with(m2, layers, y0, |p, t| [p[0], t, p[1]])
+    extrude_axis_with_remap(m2, layers, y0, geom::model::Axis::Y)
+}
+
+/// Sweeps a 2D cross-section mesh along `axis` through `layers`, starting at `t0`, with an optional per-layer domain map
+/// `(source_domain -> target_domain)` applied when `l.fill` is `None`.
+///
+/// Maps 2D section coordinates `(u, v)` and sweep coordinate `t` into 3D via `geom::scene::axis_perm(axis.index())`.
+pub fn extrude_axis_with_remap(
+    m2: &SimplexMesh,
+    layers: &[RemappedLayer],
+    t0: f64,
+    axis: geom::model::Axis,
+) -> Result<SimplexMesh, String> {
+    let perm = geom::scene::axis_perm(axis.index());
+    extrude_with(m2, layers, t0, |p, t| {
+        let mut q = [0.0; 3];
+        q[perm[0]] = p[0];
+        q[perm[1]] = p[1];
+        q[perm[2]] = t;
+        q
+    })
 }
 
 fn extrude_with(
@@ -1048,10 +1068,8 @@ fn extrude_with(
     Ok(mesh)
 }
 
-/// Sweeps a 3D `geom` model along the propagation axis `y` through `layers`: extracts the combined 2D `(x, z)` cross-section
-/// arrangement across all layer midpoints, triangulates it with local `Size` rules and `sort_nodes`, extrudes conformal Dompierre
-/// prisms from the model's `ymin`, assigns cell domain labels from `l.fill` / `l.regions` / `Evaluated::classify`, and tags outer,
-/// cap, and material-interface facets via `GeomDomain3::boundary_label` so all 3D selectors and periodic pairs work directly.
+/// Sweeps a 3D `geom` model along the propagation axis `y` through `layers`: delegates to [`sweep_model_3d_axis`] with [`geom::model::Axis::Y`].
+#[allow(clippy::too_many_arguments)]
 pub fn sweep_model_3d(
     ev: &geom::eval::Evaluated,
     labels: &geom::labels::LabelMap,
@@ -1060,6 +1078,25 @@ pub fn sweep_model_3d(
     min_angle_deg: f64,
     sizes: &crate::meshing::geomdrive3::Sizes3,
     layers: &[RemappedLayer],
+) -> Result<SimplexMesh, String> {
+    sweep_model_3d_axis(ev, labels, h_global, max_dev, min_angle_deg, sizes, layers, geom::model::Axis::Y)
+}
+
+/// Sweeps a 3D `geom` model along `axis` (`X`, `Y`, or `Z`) through `layers`: extracts the combined 2D cross-section
+/// arrangement across all layer midpoints in the `geom::scene::axis_perm` sweep frame, triangulates it with local `Size` rules and
+/// `sort_nodes`, extrudes conformal Dompierre prisms from the model's minimum coordinate along `axis`, assigns cell domain labels from
+/// `l.fill` / remap / `Evaluated::classify`, and tags outer, cap, and material-interface facets via `GeomDomain3::boundary_label` so all
+/// 3D selectors and periodic pairs work directly.
+#[allow(clippy::too_many_arguments)]
+pub fn sweep_model_3d_axis(
+    ev: &geom::eval::Evaluated,
+    labels: &geom::labels::LabelMap,
+    h_global: f64,
+    max_dev: Option<f64>,
+    min_angle_deg: f64,
+    sizes: &crate::meshing::geomdrive3::Sizes3,
+    layers: &[RemappedLayer],
+    axis: geom::model::Axis,
 ) -> Result<SimplexMesh, String> {
     use crate::meshing::geomdrive::sort_nodes;
     use crate::meshing::geomdrive3::GeomDomain3;
@@ -1075,44 +1112,55 @@ pub fn sweep_model_3d(
     if layers.is_empty() || layers.iter().any(|(l, _)| l.thickness <= 0.0 || l.n == 0) {
         return Err("every layer needs a positive thickness and at least one element layer".into());
     }
+    let axis_idx = axis.index();
+    let perm = geom::scene::axis_perm(axis_idx);
+    let (au, av, asw) = (perm[0], perm[1], perm[2]);
+    let place = |u: f64, v: f64, t: f64| -> [f64; 3] {
+        let mut p = [0.0; 3];
+        p[au] = u;
+        p[av] = v;
+        p[asw] = t;
+        p
+    };
+
     let dom = GeomDomain3::new_with(ev, labels, h_global, sizes)?.with_max_dev(max_dev);
     let nr = ev.regions().len();
-    let y0 = (0..nr)
+    let t0 = (0..nr)
         .filter(|&r| dom.is_meshed(r as u32))
-        .map(|r| ev.regions()[r].bbox.lo[1])
+        .map(|r| ev.regions()[r].bbox.lo[asw])
         .fold(f64::INFINITY, f64::min);
-    let y0 = if y0.is_finite() { y0 } else { ev.bounds().lo[1] };
+    let t0 = if t0.is_finite() { t0 } else { ev.bounds().lo[asw] };
 
-    let mut y_planes = vec![y0];
+    let mut t_planes = vec![t0];
     let mut layer_of_slab = Vec::new();
-    let mut sample_ys = Vec::new();
+    let mut sample_ts = Vec::new();
     for (li, (l, _)) in layers.iter().enumerate() {
-        let ys = *y_planes.last().unwrap();
-        sample_ys.push(ys + 0.5 * l.thickness);
+        let ts = *t_planes.last().unwrap();
+        sample_ts.push(ts + 0.5 * l.thickness);
         for _ in 0..l.n {
-            let yn = *y_planes.last().unwrap() + l.thickness / l.n as f64;
-            sample_ys.push(0.5 * (*y_planes.last().unwrap() + yn));
-            y_planes.push(yn);
+            let tn = *t_planes.last().unwrap() + l.thickness / l.n as f64;
+            sample_ts.push(0.5 * (*t_planes.last().unwrap() + tn));
+            t_planes.push(tn);
             layer_of_slab.push(li);
         }
     }
     for r in 0..nr {
         if dom.is_meshed(r as u32) {
             let b = ev.regions()[r].bbox;
-            if b.hi[1] > b.lo[1] {
-                sample_ys.push(0.5 * (b.lo[1] + b.hi[1]));
+            if b.hi[asw] > b.lo[asw] {
+                sample_ts.push(0.5 * (b.lo[asw] + b.hi[asw]));
             }
         }
     }
     let tol = ev.tol().max(1e-12);
-    sample_ys.sort_by(|a, b| a.total_cmp(b));
-    sample_ys.dedup_by(|a, b| (*a - *b).abs() <= tol);
+    sample_ts.sort_by(|a, b| a.total_cmp(b));
+    sample_ts.dedup_by(|a, b| (*a - *b).abs() <= tol);
 
     let md = max_dev.unwrap_or(h_global / 50.0);
     let has_any_fill = layers.iter().any(|(l, _)| l.fill.is_some());
 
-    // Build combined 2D (x, z) cross-section mesh
-    let m2_raw = if ev.complex().axis == 1 && ev.complex().stack.is_some() {
+    // Build combined 2D (u, v) cross-section mesh in the internal sweep frame (perm[0], perm[1])
+    let m2_raw = if ev.complex().axis == axis_idx && ev.complex().stack.is_some() {
         let st = ev.complex().stack.as_ref().unwrap();
         let ov = &st.overlay;
         let ncell = ov.regions.len();
@@ -1188,48 +1236,49 @@ pub fn sweep_model_3d(
         .0
     } else {
         let cx = ev.complex();
-        let mut xs = Vec::new();
-        let mut zs = Vec::new();
+        let mut us = Vec::new();
+        let mut vs = Vec::new();
         for r in 0..nr {
             if dom.is_meshed(r as u32) || has_any_fill {
                 let b = ev.regions()[r].bbox;
                 if !b.is_empty() {
-                    xs.extend_from_slice(&[b.lo[0], b.hi[0]]);
-                    zs.extend_from_slice(&[b.lo[2], b.hi[2]]);
+                    us.extend_from_slice(&[b.lo[au], b.hi[au]]);
+                    vs.extend_from_slice(&[b.lo[av], b.hi[av]]);
                 }
             }
         }
         for fi in 0..cx.facet_count() as u32 {
             let b = cx.facet_bbox(fi);
             if !b.is_empty() {
-                xs.extend_from_slice(&[b.lo[0], b.hi[0]]);
-                zs.extend_from_slice(&[b.lo[2], b.hi[2]]);
+                us.extend_from_slice(&[b.lo[au], b.hi[au]]);
+                vs.extend_from_slice(&[b.lo[av], b.hi[av]]);
             }
         }
         for v in ev.vertices() {
-            xs.push(v.p[0]);
-            zs.push(v.p[2]);
+            us.push(v.p[au]);
+            vs.push(v.p[av]);
         }
-        xs.retain(|x| x.is_finite());
-        zs.retain(|z| z.is_finite());
-        xs.sort_by(|a, b| a.total_cmp(b));
-        xs.dedup_by(|a, b| (*a - *b).abs() <= tol);
-        zs.sort_by(|a, b| a.total_cmp(b));
-        zs.dedup_by(|a, b| (*a - *b).abs() <= tol);
-        if xs.len() < 2 || zs.len() < 2 {
-            return Err("the 3D model has no (x, z) cross-section extent".into());
+        us.retain(|u| u.is_finite());
+        vs.retain(|v| v.is_finite());
+        us.sort_by(|a, b| a.total_cmp(b));
+        us.dedup_by(|a, b| (*a - *b).abs() <= tol);
+        vs.sort_by(|a, b| a.total_cmp(b));
+        vs.dedup_by(|a, b| (*a - *b).abs() <= tol);
+        if us.len() < 2 || vs.len() < 2 {
+            let names = ["x", "y", "z"];
+            return Err(format!("the 3D model has no ({}, {}) cross-section extent", names[au], names[av]));
         }
-        let (nx, nz) = (xs.len() - 1, zs.len() - 1);
-        let mut sig: Vec<Vec<Vec<Option<u32>>>> = vec![vec![Vec::new(); nz]; nx];
-        let mut active = vec![vec![false; nz]; nx];
-        let mut cell_h = vec![vec![h_global; nz]; nx];
-        for ix in 0..nx {
-            let cx0 = 0.5 * (xs[ix] + xs[ix + 1]);
-            for iz in 0..nz {
-                let cz0 = 0.5 * (zs[iz] + zs[iz + 1]);
-                let s: Vec<Option<u32>> = sample_ys.iter().map(|&ym| dom.region_at([cx0, ym, cz0])).collect();
+        let (nu, nv) = (us.len() - 1, vs.len() - 1);
+        let mut sig: Vec<Vec<Vec<Option<u32>>>> = vec![vec![Vec::new(); nv]; nu];
+        let mut active = vec![vec![false; nv]; nu];
+        let mut cell_h = vec![vec![h_global; nv]; nu];
+        for iu in 0..nu {
+            let cu = 0.5 * (us[iu] + us[iu + 1]);
+            for iv in 0..nv {
+                let cv = 0.5 * (vs[iv] + vs[iv + 1]);
+                let s: Vec<Option<u32>> = sample_ts.iter().map(|&tm| dom.region_at(place(cu, cv, tm))).collect();
                 let mut act = s.iter().any(|r| r.is_some());
-                if !act && has_any_fill && sample_ys.iter().any(|&ym| ev.classify([cx0, ym, cz0]).is_some()) {
+                if !act && has_any_fill && sample_ts.iter().any(|&tm| ev.classify(place(cu, cv, tm)).is_some()) {
                     act = true;
                 }
                 let mut h = h_global;
@@ -1237,15 +1286,15 @@ pub fn sweep_model_3d(
                     h = h.min(dom.region_sizes()[r as usize]);
                 }
                 if dom.asks_size_at() {
-                    for &ym in &sample_ys {
-                        if let Some(sh) = dom.size_at([cx0, ym, cz0]) {
+                    for &tm in &sample_ts {
+                        if let Some(sh) = dom.size_at(place(cu, cv, tm)) {
                             h = h.min(sh);
                         }
                     }
                 }
-                sig[ix][iz] = s;
-                active[ix][iz] = act;
-                cell_h[ix][iz] = h;
+                sig[iu][iv] = s;
+                active[iu][iv] = act;
+                cell_h[iu][iv] = h;
             }
         }
         let subdiv = |p0: [f64; 2], p1: [f64; 2], h_seg: f64| -> Vec<[f64; 2]> {
@@ -1265,42 +1314,42 @@ pub fn sweep_model_3d(
                 .collect()
         };
         let mut chains = Vec::new();
-        for iz in 0..=nz {
-            for ix in 0..nx {
-                let below = (iz > 0 && active[ix][iz - 1]).then(|| &sig[ix][iz - 1]);
-                let above = (iz < nz && active[ix][iz]).then(|| &sig[ix][iz]);
+        for iv in 0..=nv {
+            for iu in 0..nu {
+                let below = (iv > 0 && active[iu][iv - 1]).then(|| &sig[iu][iv - 1]);
+                let above = (iv < nv && active[iu][iv]).then(|| &sig[iu][iv]);
                 if below != above {
                     let mut h_seg = h_global;
-                    if iz > 0 && active[ix][iz - 1] {
-                        h_seg = h_seg.min(cell_h[ix][iz - 1]);
+                    if iv > 0 && active[iu][iv - 1] {
+                        h_seg = h_seg.min(cell_h[iu][iv - 1]);
                     }
-                    if iz < nz && active[ix][iz] {
-                        h_seg = h_seg.min(cell_h[ix][iz]);
+                    if iv < nv && active[iu][iv] {
+                        h_seg = h_seg.min(cell_h[iu][iv]);
                     }
                     let id = chains.len();
                     chains.push(Chain {
-                        pts: subdiv([xs[ix], zs[iz]], [xs[ix + 1], zs[iz]], h_seg),
+                        pts: subdiv([us[iu], vs[iv]], [us[iu + 1], vs[iv]], h_seg),
                         label: (id + 1) as i32,
                         part: id,
                     });
                 }
             }
         }
-        for ix in 0..=nx {
-            for iz in 0..nz {
-                let left = (ix > 0 && active[ix - 1][iz]).then(|| &sig[ix - 1][iz]);
-                let right = (ix < nx && active[ix][iz]).then(|| &sig[ix][iz]);
+        for iu in 0..=nu {
+            for iv in 0..nv {
+                let left = (iu > 0 && active[iu - 1][iv]).then(|| &sig[iu - 1][iv]);
+                let right = (iu < nu && active[iu][iv]).then(|| &sig[iu][iv]);
                 if left != right {
                     let mut h_seg = h_global;
-                    if ix > 0 && active[ix - 1][iz] {
-                        h_seg = h_seg.min(cell_h[ix - 1][iz]);
+                    if iu > 0 && active[iu - 1][iv] {
+                        h_seg = h_seg.min(cell_h[iu - 1][iv]);
                     }
-                    if ix < nx && active[ix][iz] {
-                        h_seg = h_seg.min(cell_h[ix][iz]);
+                    if iu < nu && active[iu][iv] {
+                        h_seg = h_seg.min(cell_h[iu][iv]);
                     }
                     let id = chains.len();
                     chains.push(Chain {
-                        pts: subdiv([xs[ix], zs[iz]], [xs[ix], zs[iz + 1]], h_seg),
+                        pts: subdiv([us[iu], vs[iv]], [us[iu], vs[iv + 1]], h_seg),
                         label: (id + 1) as i32,
                         part: id,
                     });
@@ -1309,26 +1358,26 @@ pub fn sweep_model_3d(
         }
         let mut fills = Vec::new();
         let mut h_fine_min = h_global;
-        for ix in 0..nx {
-            for iz in 0..nz {
-                if active[ix][iz] && cell_h[ix][iz] < h_global * 0.999 {
-                    let (x0, x1, z0, z1) = (xs[ix], xs[ix + 1], zs[iz], zs[iz + 1]);
-                    let ch = cell_h[ix][iz];
+        for iu in 0..nu {
+            for iv in 0..nv {
+                if active[iu][iv] && cell_h[iu][iv] < h_global * 0.999 {
+                    let (u0, u1, v0, v1) = (us[iu], us[iu + 1], vs[iv], vs[iv + 1]);
+                    let ch = cell_h[iu][iv];
                     h_fine_min = h_fine_min.min(ch);
                     fills.push(Fill {
-                        lo: [x0, z0],
-                        hi: [x1, z1],
+                        lo: [u0, v0],
+                        hi: [u1, v1],
                         h: ch,
-                        owner: Box::new(move |p| p[0] > x0 && p[0] < x1 && p[1] > z0 && p[1] < z1),
+                        owner: Box::new(move |p| p[0] > u0 && p[0] < u1 && p[1] > v0 && p[1] < v1),
                     });
                 }
             }
         }
         let locate_grid = |p: [f64; 2]| -> Option<i32> {
-            let ix = xs.partition_point(|&x| x <= p[0]).checked_sub(1)?;
-            let iz = zs.partition_point(|&z| z <= p[1]).checked_sub(1)?;
-            if ix < nx && iz < nz && active[ix][iz] {
-                Some((iz * nx + ix + 1) as i32)
+            let iu = us.partition_point(|&u| u <= p[0]).checked_sub(1)?;
+            let iv = vs.partition_point(|&v| v <= p[1]).checked_sub(1)?;
+            if iu < nu && iv < nv && active[iu][iv] {
+                Some((iv * nu + iu + 1) as i32)
             } else {
                 None
             }
@@ -1340,8 +1389,8 @@ pub fn sweep_model_3d(
                 h: h_global,
                 h_fine_min: h_fine_min.max(1e-12 * h_global),
                 min_angle_deg,
-                lo: [xs[0], zs[0]],
-                hi: [*xs.last().unwrap(), *zs.last().unwrap()],
+                lo: [us[0], vs[0]],
+                hi: [*us.last().unwrap(), *vs.last().unwrap()],
                 max_steiner_multiplier: None,
                 strict_mesh: true,
                 max_cells: None,
@@ -1354,22 +1403,23 @@ pub fn sweep_model_3d(
     let m2 = sort_nodes(&m2_raw);
     let n2 = m2.n_points();
     let ntri2 = m2.n_cells();
-    let nslab = y_planes.len() - 1;
+    let nslab = t_planes.len() - 1;
     let region_of_dom: HashMap<i32, u32> = labels.domains.iter().map(|d| (d.id, d.region)).collect();
 
     // Determine active prisms (ti, k) -> (dom_id, eff_region_id)
     let mut prism_info: Vec<Option<(i32, u32)>> = vec![None; nslab * ntri2];
     let mut used_v = vec![u32::MAX; (nslab + 1) * n2];
     for k in 0..nslab {
-        let ym = 0.5 * (y_planes[k] + y_planes[k + 1]);
+        let tm = 0.5 * (t_planes[k] + t_planes[k + 1]);
         let (l, remap) = &layers[layer_of_slab[k]];
         for ti in 0..ntri2 {
             let tv = m2.cell(ti);
-            let cx0 = (m2.points[2 * tv[0] as usize] + m2.points[2 * tv[1] as usize] + m2.points[2 * tv[2] as usize]) / 3.0;
-            let cz0 = (m2.points[2 * tv[0] as usize + 1] + m2.points[2 * tv[1] as usize + 1] + m2.points[2 * tv[2] as usize + 1]) / 3.0;
-            let r_raw = dom.region_at([cx0, ym, cz0]);
+            let cu = (m2.points[2 * tv[0] as usize] + m2.points[2 * tv[1] as usize] + m2.points[2 * tv[2] as usize]) / 3.0;
+            let cv = (m2.points[2 * tv[0] as usize + 1] + m2.points[2 * tv[1] as usize + 1] + m2.points[2 * tv[2] as usize + 1]) / 3.0;
+            let p_mid = place(cu, cv, tm);
+            let r_raw = dom.region_at(p_mid);
             let info = if let Some(fdom) = l.fill {
-                if r_raw.is_some() || ev.classify([cx0, ym, cz0]).is_some() {
+                if r_raw.is_some() || ev.classify(p_mid).is_some() {
                     let reff = region_of_dom.get(&fdom).copied().or(r_raw).unwrap_or(0);
                     Some((fdom, reff))
                 } else {
@@ -1395,13 +1445,13 @@ pub fn sweep_model_3d(
 
     let mut points = Vec::new();
     let mut n_pts3 = 0u32;
-    for (k, &yk) in y_planes.iter().enumerate() {
+    for (k, &tk) in t_planes.iter().enumerate() {
         for v2 in 0..n2 {
             let slot = &mut used_v[k * n2 + v2];
             if *slot == 0 {
                 *slot = n_pts3;
                 n_pts3 += 1;
-                points.extend_from_slice(&[m2.points[2 * v2], yk, m2.points[2 * v2 + 1]]);
+                points.extend_from_slice(&place(m2.points[2 * v2], m2.points[2 * v2 + 1], tk));
             }
         }
     }
@@ -1622,5 +1672,268 @@ mod tests {
         assert_eq!(m1.cell_labels, m8.cell_labels);
         assert_eq!(m1.facets, m8.facets);
         assert_eq!(m1.facet_labels, m8.facet_labels);
+    }
+
+    fn cell_centroid(mesh: &SimplexMesh, c: usize) -> [f64; 3] {
+        let mut cen = [0.0; 3];
+        for &v in mesh.cell(c) {
+            let p = mesh.point(v as usize);
+            for k in 0..3 {
+                cen[k] += 0.25 * p[k];
+            }
+        }
+        cen
+    }
+
+    fn assert_bbox(mesh: &SimplexMesh, exp_lo: [f64; 3], exp_hi: [f64; 3]) {
+        let (lo, hi) = mesh.bbox();
+        for k in 0..3 {
+            assert!((lo[k] - exp_lo[k]).abs() < 1e-12, "lo[{k}]={} != {}", lo[k], exp_lo[k]);
+            assert!((hi[k] - exp_hi[k]).abs() < 1e-12, "hi[{k}]={} != {}", hi[k], exp_hi[k]);
+        }
+    }
+
+    #[test]
+    fn extrude_axis_with_remap_supports_x_y_z_and_remaps() {
+        let mut pts = Vec::new();
+        // 2D rectangle [1.0, 3.0] x [-2.0, 1.0] split into 2 triangles (domain 1)
+        for p in [[1.0, -2.0], [3.0, -2.0], [3.0, 1.0], [1.0, 1.0]] {
+            pts.extend_from_slice(&p);
+        }
+        let m2 = SimplexMesh::new(
+            2,
+            pts,
+            vec![0, 1, 2, 0, 2, 3],
+            vec![1, 1],
+            vec![0, 1, 1, 2, 2, 3, 3, 0],
+            vec![1, 2, 3, 4],
+        );
+        m2.check().unwrap();
+
+        let mut remap0 = std::collections::BTreeMap::new();
+        remap0.insert(1, 7);
+        let layers = vec![
+            (Layer { thickness: 0.5, n: 2, domain_offset: 0, fill: None }, remap0),
+            (Layer { thickness: 0.75, n: 1, domain_offset: 10, fill: None }, std::collections::BTreeMap::new()),
+            (Layer { thickness: 0.25, n: 1, domain_offset: 0, fill: Some(99) }, std::collections::BTreeMap::new()),
+        ];
+
+        let t0 = -0.5;
+        let expected_bounds = [
+            ([t0, 1.0, -2.0], [t0 + 1.5, 3.0, 1.0]), // X: perm = [1, 2, 0] -> (t, u, v)
+            ([1.0, t0, -2.0], [3.0, t0 + 1.5, 1.0]), // Y: perm = [0, 2, 1] -> (u, t, v)
+            ([1.0, -2.0, t0], [3.0, 1.0, t0 + 1.5]), // Z: perm = [0, 1, 2] -> (u, v, t)
+        ];
+
+        for (axis, (exp_lo, exp_hi)) in [
+            geom::model::Axis::X,
+            geom::model::Axis::Y,
+            geom::model::Axis::Z,
+        ]
+        .into_iter()
+        .zip(expected_bounds)
+        {
+            let m3 = extrude_axis_with_remap(&m2, &layers, t0, axis).unwrap();
+            m3.check().unwrap();
+            assert_bbox(&m3, exp_lo, exp_hi);
+            assert_eq!(m3.domain_labels(), vec![7, 11, 99]);
+        }
+
+        let my_alias = extrude_y_with_remap(&m2, &layers, t0).unwrap();
+        let my_axis = extrude_axis_with_remap(&m2, &layers, t0, geom::model::Axis::Y).unwrap();
+        assert_eq!(my_alias.points, my_axis.points);
+        assert_eq!(my_alias.cells, my_axis.cells);
+        assert_eq!(my_alias.cell_labels, my_axis.cell_labels);
+        assert_eq!(my_alias.facets, my_axis.facets);
+        assert_eq!(my_alias.facet_labels, my_axis.facet_labels);
+    }
+
+    #[test]
+    fn sweep_model_3d_axis_z_patterned_slab_and_periodic_walls() {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let mut model = geom::model::Model::new_3d();
+        let air = model.box_("air", (-0.5, -0.4, -0.3), (0.5, 0.4, 0.5));
+        let slab_profile = model.rect("slab_profile", (-0.2, -0.15), (0.2, 0.15));
+        let si = model.extrude_along("si", geom::model::Axis::Z, slab_profile, 0.0, 0.2);
+        model.overlay(&[("air", air), ("si", si)]);
+
+        let list: geom::model::FeatureList = model.list;
+        assert_eq!(list.dim, 3);
+
+        let ev = geom::eval::Evaluator::new()
+            .eval(&list, geom::eval::Tier::Complex)
+            .unwrap();
+        assert_eq!(ev.complex().axis, 2);
+        let labels = geom::labels::compile(&ev).unwrap();
+        let air_dom = labels.domain("air").unwrap();
+        let si_dom = labels.domain("si").unwrap();
+        assert_ne!(air_dom, si_dom);
+
+        let sizes = crate::meshing::geomdrive3::Sizes3::default();
+        let layers_phys: Vec<RemappedLayer> = vec![
+            (Layer { thickness: 0.3, n: 2, domain_offset: 0, fill: None }, BTreeMap::new()),
+            (Layer { thickness: 0.2, n: 2, domain_offset: 0, fill: None }, BTreeMap::new()),
+            (Layer { thickness: 0.3, n: 2, domain_offset: 0, fill: None }, BTreeMap::new()),
+        ];
+
+        let mesh = sweep_model_3d_axis(
+            &ev,
+            &labels,
+            0.2,
+            None,
+            25.0,
+            &sizes,
+            &layers_phys,
+            geom::model::Axis::Z,
+        )
+        .unwrap();
+        mesh.check().unwrap();
+        assert_bbox(&mesh, [-0.5, -0.4, -0.3], [0.5, 0.4, 0.5]);
+
+        // Verify domain labels per Z layer and inside/outside the patterned slab footprint
+        let mut counts = (0usize, 0usize, 0usize, 0usize);
+        for c in 0..mesh.n_cells() {
+            let cen = cell_centroid(&mesh, c);
+            let dom = mesh.cell_labels[c];
+            if cen[2] < 0.0 {
+                assert_eq!(dom, air_dom, "bottom air cell at {cen:?} had label {dom}");
+                counts.0 += 1;
+            } else if cen[2] < 0.2 {
+                if cen[0].abs() < 0.2 && cen[1].abs() < 0.15 {
+                    assert_eq!(dom, si_dom, "mid Si cell at {cen:?} had label {dom}");
+                    counts.1 += 1;
+                } else {
+                    assert_eq!(dom, air_dom, "mid cladding cell at {cen:?} had label {dom}");
+                    counts.2 += 1;
+                }
+            } else {
+                assert_eq!(dom, air_dom, "top air cell at {cen:?} had label {dom}");
+                counts.3 += 1;
+            }
+        }
+        assert!(counts.0 > 0 && counts.1 > 0 && counts.2 > 0 && counts.3 > 0, "counts={counts:?}");
+
+        // Verify identical shifted 3D boundary vertex sets on opposite x and y walls
+        let quant = |x: f64| (x * 1e9).round() as i64;
+        let collect_wall = |axis_idx: usize, coord: f64| -> BTreeSet<[i64; 2]> {
+            let (u, v) = ((axis_idx + 1) % 3, (axis_idx + 2) % 3);
+            let mut set = BTreeSet::new();
+            for f in 0..mesh.n_facets() {
+                let tri = mesh.facet(f);
+                let ps: Vec<&[f64]> = tri.iter().map(|&vi| mesh.point(vi as usize)).collect();
+                if ps.iter().all(|p| (p[axis_idx] - coord).abs() < 1e-12) {
+                    for p in ps {
+                        set.insert([quant(p[u]), quant(p[v])]);
+                    }
+                }
+            }
+            set
+        };
+
+        let x_lo_verts = collect_wall(0, -0.5);
+        let x_hi_verts = collect_wall(0, 0.5);
+        assert!(!x_lo_verts.is_empty());
+        assert_eq!(x_lo_verts, x_hi_verts, "x=-0.5 and x=0.5 boundary vertices must match under periodic shift");
+
+        let y_lo_verts = collect_wall(1, -0.4);
+        let y_hi_verts = collect_wall(1, 0.4);
+        assert!(!y_lo_verts.is_empty());
+        assert_eq!(y_lo_verts, y_hi_verts, "y=-0.4 and y=0.4 boundary vertices must match under periodic shift");
+
+        // Also check RemappedLayer (fill + remap + domain_offset) across the 3 Z layers
+        let mut mid_remap = BTreeMap::new();
+        mid_remap.insert(si_dom, 20);
+        let layers_remapped: Vec<RemappedLayer> = vec![
+            (Layer { thickness: 0.3, n: 1, domain_offset: 0, fill: Some(10) }, BTreeMap::new()),
+            (Layer { thickness: 0.2, n: 1, domain_offset: 0, fill: None }, mid_remap),
+            (Layer { thickness: 0.3, n: 1, domain_offset: 30, fill: None }, BTreeMap::new()),
+        ];
+        let mesh_remapped = sweep_model_3d_axis(
+            &ev,
+            &labels,
+            0.2,
+            None,
+            25.0,
+            &sizes,
+            &layers_remapped,
+            geom::model::Axis::Z,
+        )
+        .unwrap();
+        mesh_remapped.check().unwrap();
+        for c in 0..mesh_remapped.n_cells() {
+            let cen = cell_centroid(&mesh_remapped, c);
+            let dom = mesh_remapped.cell_labels[c];
+            if cen[2] < 0.0 {
+                assert_eq!(dom, 10);
+            } else if cen[2] < 0.2 {
+                let expected = if cen[0].abs() < 0.2 && cen[1].abs() < 0.15 { 20 } else { air_dom };
+                assert_eq!(dom, expected);
+            } else {
+                assert_eq!(dom, air_dom + 30);
+            }
+        }
+    }
+
+    #[test]
+    fn sweep_model_3d_delegates_to_axis_y_and_fallback_grid_works() {
+        use std::collections::BTreeMap;
+
+        let mut model = geom::model::Model::new_3d();
+        let air = model.box_("air", (-0.4, -0.3, -0.2), (0.4, 0.3, 0.2));
+        let core = model.box_("core", (-0.15, -0.1, -0.1), (0.15, 0.1, 0.1));
+        model.overlay(&[("air", air), ("core", core)]);
+
+        let ev = geom::eval::Evaluator::new()
+            .eval(&model.list, geom::eval::Tier::Complex)
+            .unwrap();
+        let labels = geom::labels::compile(&ev).unwrap();
+        let sizes = crate::meshing::geomdrive3::Sizes3::default();
+
+        // Box-only model has ev.complex().axis == 2, so sweeping along Y exercises the fallback grid branch
+        let layers_y = vec![
+            (Layer { thickness: 0.2, n: 1, domain_offset: 0, fill: None }, BTreeMap::new()),
+            (Layer { thickness: 0.2, n: 1, domain_offset: 0, fill: None }, BTreeMap::new()),
+            (Layer { thickness: 0.2, n: 1, domain_offset: 0, fill: None }, BTreeMap::new()),
+        ];
+        let m_y = sweep_model_3d(&ev, &labels, 0.2, None, 25.0, &sizes, &layers_y).unwrap();
+        let m_axis_y = sweep_model_3d_axis(
+            &ev,
+            &labels,
+            0.2,
+            None,
+            25.0,
+            &sizes,
+            &layers_y,
+            geom::model::Axis::Y,
+        )
+        .unwrap();
+        m_y.check().unwrap();
+        assert_eq!(m_y.points, m_axis_y.points);
+        assert_eq!(m_y.cells, m_axis_y.cells);
+        assert_eq!(m_y.cell_labels, m_axis_y.cell_labels);
+        assert_bbox(&m_y, [-0.4, -0.3, -0.2], [0.4, 0.3, 0.2]);
+        assert_eq!(m_y.domain_labels(), vec![labels.domain("air").unwrap(), labels.domain("core").unwrap()]);
+
+        // Sweeping along X also exercises the fallback grid branch for Axis::X
+        let layers_x = vec![
+            (Layer { thickness: 0.25, n: 1, domain_offset: 0, fill: None }, BTreeMap::new()),
+            (Layer { thickness: 0.3, n: 1, domain_offset: 0, fill: None }, BTreeMap::new()),
+            (Layer { thickness: 0.25, n: 1, domain_offset: 0, fill: None }, BTreeMap::new()),
+        ];
+        let m_x = sweep_model_3d_axis(
+            &ev,
+            &labels,
+            0.2,
+            None,
+            25.0,
+            &sizes,
+            &layers_x,
+            geom::model::Axis::X,
+        )
+        .unwrap();
+        m_x.check().unwrap();
+        assert_bbox(&m_x, [-0.4, -0.3, -0.2], [0.4, 0.3, 0.2]);
+        assert_eq!(m_x.domain_labels(), vec![labels.domain("air").unwrap(), labels.domain("core").unwrap()]);
     }
 }
