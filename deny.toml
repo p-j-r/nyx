@@ -20,6 +20,7 @@ ignore = []
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+allow-wildcard-paths = true
 highlight = "all"
 deny = [
     { crate = "aws-lc-sys", reason = "Banned native C TLS/crypto sys crate (SEC-17; removed with monty-pool)" },
