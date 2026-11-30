@@ -743,3 +743,48 @@
     border-right: 1px solid var(--color-separator);
   }
 }
+
+// Benchmark Report Prose & Compact Data Tables (loaded after _sidenotes.scss)
+.tutorial-article.benchmarks-article {
+  max-width: 100%;
+  min-width: 0;
+}
+
+.tutorial-body.prose.benchmarks-prose,
+.benchmarks-prose {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.benchmarks-prose > p,
+.benchmarks-prose > ul,
+.benchmarks-prose > ol,
+.benchmarks-prose > h2,
+.benchmarks-prose > h3,
+.benchmarks-prose > blockquote,
+.benchmarks-prose > .callout,
+.benchmarks-prose > .solver-log {
+  max-width: min(74ch, 100%);
+}
+
+.benchmarks-prose > .katex-display {
+  max-width: min(74ch, 100%);
+  overflow-x: auto;
+}
+
+.benchmarks-prose > .table-wrap {
+  margin: 1.35rem 0 1.75rem;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.data-table--compact th,
+.data-table--compact td {
+  padding: 0.55rem 0.62rem;
+  font-size: 0.81rem;
+}
+
+.data-table--compact td.tabular {
+  white-space: nowrap;
+}

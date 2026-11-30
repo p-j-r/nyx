@@ -1,0 +1,104 @@
+name: Verify Tutorials & Benchmarks (Release)
+
+on:
+  push:
+    tags:
+      - "v*"
+  release:
+    types:
+      - published
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Subset to run (all, tutorials, or benchmarks)"
+        type: choice
+        options:
+          - all
+          - tutorials
+          - benchmarks
+        default: all
+      include_app_notes:
+        description: "Execute multi-minute 3D OMC crystal sweeps in Application Note 01"
+        type: boolean
+        default: false
+      check_figures:
+        description: "Run tools/gen_site_figures.sh against the release binary"
+        type: boolean
+        default: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_TARGET_DIR: ${{ github.workspace }}/target
+  NYX_REQUIRE_H5PY: "1"
+  NYX_QUEUE_LEASE_DEAD_SECS: "60"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-verify-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify_release_tutorials_and_benchmarks:
+    name: "Run Tutorials, Showcase Figures & Benchmarks"
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install pinned Rust toolchain (1.99.1)
+        uses: dtolnay/rust-toolchain@maste
+        with:
+          toolchain: 1.99.1
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python h5py & numpy for HDF5 checks
+        run: python -m pip install --quiet h5py numpy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release nyx, worker, and script binaries
+        run: |
+          cargo build --release -p nyx -p nyx-script
+          cargo build --release -p nyx-engine --bin nyx-worke
+
+      - name: Run automated tutorial scripts, figure checks, and validation benchmarks
+        shell: bash
+        env:
+          INPUT_MODE: ${{ inputs.mode || 'all' }}
+          INPUT_APP_NOTES: ${{ inputs.include_app_notes || false }}
+          INPUT_CHECK_FIGURES: ${{ github.event_name != 'workflow_dispatch' || inputs.check_figures }}
+        run: |
+          set -euo pipefail
+          EXTRA_ARGS=()
+          if [ "${INPUT_APP_NOTES}" = "true" ]; then
+            EXTRA_ARGS+=(--include-app-notes)
+          fi
+          if [ "${INPUT_CHECK_FIGURES}" = "true" ]; then
+            EXTRA_ARGS+=(--check-figures)
+          fi
+          python3 tools/verify_tutorials_and_benchmarks.py \
+            --mode "${INPUT_MODE}" \
+            "${EXTRA_ARGS[@]}" \
+            --out runs/release-verify
+
+      - name: Publish verification summary
+        if: always() && hashFiles('runs/release-verify/verification_report.md') != ''
+        shell: bash
+        run: cat runs/release-verify/verification_report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload benchmark & tutorial verification artifacts
+        if: always() && hashFiles('runs/release-verify/**') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-benchmarks-tutorials-${{ github.ref_name }}
+          path: runs/release-verify/**
