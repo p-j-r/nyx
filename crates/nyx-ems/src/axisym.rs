@@ -581,6 +581,87 @@ pub fn power_along_theta(mesh: &Discretisation, mat: &AxiMaterial, modes: &AxiMo
     p
 }
 
+/// Computes azimuthal linear group velocity $v_g = 2\pi R_{\text{eff}} P_\theta / U_{\text{tot}}$ ($\text{m/s}$)
+/// and effective group index $n_g = c_0 / v_g$ for mode `j` on non-PML cells.
+fn axisym_mode_vg(mesh: &Discretisation, mat: &AxiMaterial, modes: &AxiModes, j: usize) -> Option<(f64, f64)> {
+    if modes.m.abs() < 1e-9 {
+        return None;
+    }
+    let ctx = AxiCtx::new(mesh, modes.order);
+    let (pts, wts) = fine_rule();
+    let omega = 2.0 * std::f64::consts::PI * modes.freqs[j];
+    if !(omega > 0.0 && omega.is_finite()) {
+        return None;
+    }
+    let mut p_theta = 0.0_f64;
+    let mut u_tot = 0.0_f64;
+    let mut r_u_tot = 0.0_f64;
+    for ci in 0..mesh.n_cells() {
+        if mat.pml.as_ref().is_some_and(|p| p.is_pml(ci)) {
+            continue;
+        }
+        let area = ctx.geo.vol[ci];
+        let v = mesh.cell(ci);
+        let r0 = mesh.point(v[0] as usize)[0];
+        let r1 = mesh.point(v[1] as usize)[0];
+        let r2 = mesh.point(v[2] as usize)[0];
+        for (l, &w) in pts.iter().zip(&wts) {
+            let r = (l[0] * r0 + l[1] * r1 + l[2] * r2).max(0.0);
+            let f = ctx.fields(&modes.vectors[j], modes.m, omega, mat, ci, l);
+            let da = w * area;
+            // S_theta = 0.5 Re(Ez* Hr - Er* Hz)
+            p_theta += 0.5 * (f.e[1].conj() * f.h[0] - f.e[0].conj() * f.h[1]).re * da;
+            let u_e = 0.25 * (f.e[0].conj() * f.d[0] + f.e[1].conj() * f.d[1] + f.e[2].conj() * f.d[2]).re;
+            let u_m = 0.25 * MU0 * (f.h[0].norm_sqr() + f.h[1].norm_sqr() + f.h[2].norm_sqr());
+            let dv = 2.0 * std::f64::consts::PI * r * da;
+            let u_em = u_e + u_m;
+            u_tot += dv * u_em;
+            r_u_tot += dv * r * u_em;
+        }
+    }
+    if !(u_tot > 0.0 && u_tot.is_finite() && p_theta.is_finite()) {
+        return None;
+    }
+    let r_eff = r_u_tot / u_tot;
+    let vg = (2.0 * std::f64::consts::PI * r_eff * p_theta) / u_tot;
+    if vg.abs() > 1e-3 && vg.is_finite() {
+        Some((vg, C0 / vg))
+    } else {
+        None
+    }
+}
+
+fn push_axisym_vg_scalars(
+    mode_num: usize,
+    vg_ng: Option<(f64, f64)>,
+    scalars: &mut Vec<(String, Scalar)>,
+    mode_scalars: &mut Vec<nyx_physics::ModeScalarMeta>,
+) {
+    if let Some((vg, ng)) = vg_ng {
+        let mode_index = mode_num.saturating_sub(1);
+        nyx_physics::push_mode_scalar(
+            scalars,
+            mode_scalars,
+            mode_index,
+            "v_g",
+            "m/s",
+            format!("v_g {mode_num} (m/s)"),
+            Scalar::Num(vg),
+        );
+        if ng.is_finite() {
+            nyx_physics::push_mode_scalar(
+                scalars,
+                mode_scalars,
+                mode_index,
+                "n_g",
+                "",
+                format!("n_g {mode_num}"),
+                Scalar::Num(ng),
+            );
+        }
+    }
+}
+
 /// Stage 3 on `SimplexMesh`: plot fields (`|E|`, `Re Ex`, `Re Ey`, `Re Ez`) and complex cell fields (`Ex`, `Ey`, `Ez`).
 pub fn axisym_fields_cells(
     mesh: &Discretisation,
@@ -699,7 +780,9 @@ pub fn solve_axisymmetric(mesh: &Discretisation, problem: &Problem) -> Result<So
                 Scalar::Num(f.re),
             );
         }
+        push_axisym_vg_scalars(j + 1, axisym_mode_vg(mesh, &mat, &modes, j), &mut scalars, &mut mode_scalars);
     }
+    scalars.push(("azimuthal_order".into(), Scalar::Num(azimuthal_order as f64)));
     let mut log = vec![format!("azimuthal order {azimuthal_order}, {} dofs, shift {:.4e} Hz", asm.n_tot, f_search)];
     if !modes.converged {
         log.push("warning: the eigensolver did not converge every mode to the requested tolerance".into());
@@ -796,6 +879,7 @@ pub fn solve_axisymmetric_mixed(
             );
         }
     }
+    scalars.push(("azimuthal_order".into(), Scalar::Num(azimuthal_order as f64)));
     let mut log = vec![format!(
         "axisymmetric mixed order {}, azimuthal order {azimuthal_order}, {} dofs, shift {:.4e} Hz",
         problem.order, asm.n_tot, f_search

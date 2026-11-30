@@ -1261,8 +1261,14 @@ fn finish_cross_section_log(
 ) -> Vec<String> {
     let m_az = solved.modes.m_az;
     let what = match asm.kind {
-        CrossSection::Axisymmetric(_) => format!("axisymmetric, azimuthal order m = {m_az}"),
-        CrossSection::Waveguide(q) => format!("waveguide modes, longitudinal wavevector q = {q} rad/m"),
+        CrossSection::Axisymmetric(_) => {
+            scalars.push(("azimuthal_order".into(), Scalar::Num(m_az)));
+            format!("axisymmetric, azimuthal order m = {m_az}")
+        }
+        CrossSection::Waveguide(q) => {
+            scalars.push(("wavevector".into(), Scalar::Num(q)));
+            format!("waveguide modes, longitudinal wavevector q = {q} rad/m")
+        }
     };
     let mut log = asm.diagnostics.clone();
     log.push(format!(

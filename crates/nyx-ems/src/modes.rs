@@ -315,12 +315,13 @@ pub(crate) fn assemble_modes_with_bcs_and_symmetry(
 /// closeness to it, as effective indices, edge coefficients and `phi = Ez / (j beta)`.
 pub fn solve_mode_pairs(asm: &ModeAssembly, n_target: f64, evanescent: bool, k: usize) -> Result<Modes, String> {
     let (k0, net, n_tot, free) = (asm.k0, asm.net, asm.n_tot, &asm.free);
+    let sign_re = if !evanescent && n_target < 0.0 { -1.0 } else { 1.0 };
     let sigma = if evanescent { (n_target * k0).powi(2) } else { -(n_target * k0).powi(2) };
     let pairs = eigs_general(&asm.a, &asm.b, sigma, k, &EigOpts::default())?;
     let mut out = vec![];
     for (i, &lam) in pairs.values.iter().enumerate() {
         let beta2 = -lam;
-        let neff = if beta2 >= 0.0 { (beta2.sqrt() / k0, 0.0) } else { (0.0, (-beta2).sqrt() / k0) };
+        let neff = if beta2 >= 0.0 { (sign_re * beta2.sqrt() / k0, 0.0) } else { (0.0, (-beta2).sqrt() / k0) };
         let mut x = vec![0.0; n_tot];
         for (a, &dof) in free.iter().enumerate() {
             x[dof] = pairs.vectors[i][a];
@@ -388,11 +389,11 @@ pub fn mode_fields_cells(
             ety[c * nloc + a] = y;
         }
     }
-    // Ez = j beta phi: magnitude |beta| |phi|; beta is real for propagating modes, imaginary
-    // (Ez real) for evanescent ones
+    // Ez = j beta phi: signed amplitude along +y for propagating modes (negative beta flips Ey),
+    // or |beta| phi for evanescent modes
     let beta = (modes.neff[j].0 * k0, modes.neff[j].1 * k0);
-    let bmag = beta.0.hypot(beta.1);
-    let ezs: Vec<f64> = modes.phi[j].iter().map(|p| bmag * p).collect(); // signed profile of Ez up to a phase
+    let ez_scale = if beta.0 != 0.0 { beta.0 } else { beta.1 };
+    let ezs: Vec<f64> = modes.phi[j].iter().map(|p| ez_scale * p).collect(); // signed profile of Ez up to a phase
     let n = mesh.n_dofs(order);
     let ez_nodal_signed = ezs;
     let mut pd = Vec::new();
@@ -845,7 +846,7 @@ fn mode_fields_cells_mixed(
 ) -> (Vec<Field>, CellFields) {
     let k0 = 2.0 * std::f64::consts::PI * freq / C0;
     let beta = (modes.neff[j].0 * k0, modes.neff[j].1 * k0);
-    let bmag = beta.0.hypot(beta.1);
+    let ez_scale = if beta.0 != 0.0 { beta.0 } else { beta.1 };
     let isos: Vec<IsoparametricCell> = (0..mixed.n_cells()).map(|ci| IsoparametricCell::from_mesh(mixed, ci)).collect();
     let mut scratch = NedEvalScratch::new();
     let mut w = Vec::new();
@@ -867,7 +868,7 @@ fn mode_fields_cells_mixed(
         for (a, &gp) in pd.iter().enumerate() {
             pval += modes.phi[j][gp] * nv_s[a];
         }
-        [x, y, bmag * pval]
+        [x, y, ez_scale * pval]
     });
 
     let etx: Vec<f64> = sampled.iter().map(|v| v[0]).collect();
@@ -884,7 +885,7 @@ fn mode_fields_cells_mixed(
     let ez_nodal_signed = proj.project_lagrange_blocks(
         mixed,
         phi_map,
-        &modes.phi[j].iter().map(|&p| bmag * p).collect::<Vec<_>>(),
+        &modes.phi[j].iter().map(|&p| ez_scale * p).collect::<Vec<_>>(),
         1,
         order,
     );
