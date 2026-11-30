@@ -529,3 +529,185 @@ fn cross_mesh_eoom_thread_determinism_1_vs_8() {
     let s8 = run_with_threads(8);
     assert_eq!(s1, s8, "NYX_THREADS=1 vs 8 produced non-identical bits: {s1} vs {s8}");
 }
+
+#[test]
+fn axis_z_swept_slab_ems_cavity_and_sms_optomechanics_uses_solved_cavity_freq() {
+    use nyx_physics::LabelResolver;
+
+    let (l_x, w_clad, w_si) = (0.36e-6, 0.80e-6, 0.40e-6);
+    let (h_si, h_air) = (0.11e-6, 0.33e-6);
+    let h_tot = h_si + h_air;
+
+    let mut gm = Model::new_3d();
+    let air = gm.box_("air", (0.0, -0.5 * w_clad, 0.0), (l_x, 0.5 * w_clad, h_tot));
+    let si = gm.box_("si", (0.0, -0.5 * w_si, 0.0), (l_x, 0.5 * w_si, h_si));
+    gm.overlay(&[("Air", air), ("Si", si)]);
+    gm.periodic(
+        "px",
+        geom::select::Selector::parse("outer & plane(x = 0)").unwrap(),
+        geom::select::Selector::parse(&format!("outer & plane(x = {l_x:e})")).unwrap(),
+        (l_x, 0.0, 0.0),
+    );
+
+    let mut proj = Project::new("3D Axis::Z Swept Si Slab", 3);
+    proj.geometry = gm.list;
+    proj.materials.insert(
+        "si_optomech".into(),
+        r#"
+format = 2
+name = "si_optomech"
+kind = "semiconductor"
+point_group = "m-3m"
+density = "2329 kg/m^3"
+
+[elastic]
+class = "cubic"
+unit = "GPa"
+c11 = 165.6
+c12 = 63.9
+c44 = 79.5
+
+[dielectric]
+eps_clamped = 11.7
+
+[photoelastic]
+wavelength = "1.55 um"
+p11 = -0.094
+p12 = 0.017
+p44 = -0.051
+
+[optical]
+wavelength_unit = "um"
+range = [0.8, 3.0]
+model = "tabulated"
+data = [[0.80, 3.48], [1.55, 3.4757], [3.00, 3.45]]
+"#
+        .trim()
+        .into(),
+    );
+
+    let mut eng = Engine::new();
+    eng.set_project(proj);
+    eng.call(
+        "set_mesh",
+        &json!({
+            "h": 0.16e-6,
+            "sweep": [
+                { "thickness": h_si, "n": 2 },
+                { "thickness": h_air, "n": 2 }
+            ],
+            "sweep_axis": "Z"
+        }),
+    )
+    .unwrap();
+    eng.call("mesh_build", &json!({})).unwrap();
+
+    let model = eng.model().unwrap().clone();
+    assert_eq!(model.mesh().dim(), 3);
+    assert!(!model.boundaries("zmin").unwrap().is_empty());
+    assert!(!model.boundaries("zmax").unwrap().is_empty());
+
+    // Deliberately set optical `f_search` > 10% below the fundamental guided TE-like cavity mode
+    let f_search_opt = 140.0e12;
+    eng.call(
+        "add_physics",
+        &json!({
+            "physics": "ems",
+            "study": "cavity",
+            "order": 2,
+            "study_params": { "n_modes": 1, "f_search": f_search_opt }
+        }),
+    )
+    .unwrap();
+    eng.call("set_material", &json!({ "physics": "ems", "region": "Si", "material": "si_optomech" })).unwrap();
+    eng.call("set_material", &json!({ "physics": "ems", "region": "Air", "material": { "eps_r": 1.0 } })).unwrap();
+    eng.call("add_condition", &json!({ "physics": "ems", "on": "zmin", "kind": "pmc", "params": {} })).unwrap();
+    eng.call(
+        "add_condition",
+        &json!({
+            "physics": "ems",
+            "on": "outer & plane(x = 0)",
+            "kind": "periodic",
+            "params": { "dest": format!("outer & plane(x = {l_x:e})"), "phase": PI }
+        }),
+    )
+    .unwrap();
+
+    eng.call(
+        "add_physics",
+        &json!({
+            "physics": "sms",
+            "study": "eigenfrequency",
+            "order": 2,
+            "study_params": { "n_modes": 6, "f_search": 9.5e9 }
+        }),
+    )
+    .unwrap();
+    eng.call("set_mesh", &json!({ "physics": "sms", "active_domains": ["Si"] })).unwrap();
+    eng.call("set_material", &json!({ "physics": "sms", "region": "Si", "material": "si_optomech" })).unwrap();
+    eng.call(
+        "add_condition",
+        &json!({
+            "physics": "sms",
+            "on": "outer & plane(x = 0)",
+            "kind": "periodic",
+            "params": { "dest": format!("outer & plane(x = {l_x:e})"), "phase": 0.0 }
+        }),
+    )
+    .unwrap();
+
+    eng.call("solve_run", &json!({ "physics": "sms" })).unwrap();
+    eng.call("solve_run", &json!({ "physics": "ems" })).unwrap();
+
+    let ems_cells = eng.result_model("ems").unwrap().mesh().n_cells();
+    let sms_cells = eng.result_model("sms").unwrap().mesh().n_cells();
+    assert!(sms_cells < ems_cells, "expected active_domains=[Si] mesh ({sms_cells}) < full ems mesh ({ems_cells})");
+
+    let ems_res = eng.result("ems").unwrap().0.clone();
+    let f_cav = ems_res.solutions[0]
+        .value
+        .or_else(|| ems_res.solutions[0].eigenvalue.map(|e| e[0]))
+        .expect("ems::cavity eigenvalue");
+    assert!(f_cav > 0.0 && f_cav.is_finite());
+    assert!(
+        (f_cav - f_search_opt).abs() / f_cav > 0.10,
+        "expected solved cavity frequency ({f_cav:.6e} Hz) to differ by >10% from f_search ({f_search_opt:.6e} Hz)"
+    );
+
+    let sms_res = eng.result("sms").unwrap().0.clone();
+    let mut best_rep: Option<Value> = None;
+    let mut best_g0 = -1.0_f64;
+    for idx in 0..sms_res.solutions.len() {
+        let f_mech = sms_res.solutions[idx].value.unwrap_or(0.0);
+        if f_mech < 1.0e9 {
+            continue;
+        }
+        let rep = eng
+            .call(
+                "analyse",
+                &json!({
+                    "analysis": "optomechanics",
+                    "physics": "ems",
+                    "params": {
+                        "optical_mode": 1,
+                        "mechanical_mode": idx + 1
+                    }
+                }),
+            )
+            .expect("optomechanics analysis without explicit optical_freq_hz");
+        let reported_f = rep["optical_freq_hz"].as_f64().unwrap();
+        assert!(
+            (reported_f - f_cav).abs() <= 1e-12 * f_cav,
+            "BUG-OMC-2: expected optical_freq_hz ({reported_f:.6e}) == solved cavity eigenvalue ({f_cav:.6e}), not f_search ({f_search_opt:.6e})"
+        );
+        let g0 = rep["g_0_hz"].as_f64().unwrap().abs();
+        if g0 > best_g0 {
+            best_g0 = g0;
+            best_rep = Some(rep);
+        }
+    }
+    let rep = best_rep.expect("expected at least one GHz mechanical mode");
+    assert_eq!(rep["cross_mesh"], json!(true));
+    assert!(rep["m_eff_kg"].as_f64().unwrap() > 0.0);
+    assert!(best_g0 > 0.0 && best_g0.is_finite());
+}

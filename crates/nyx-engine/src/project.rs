@@ -6,6 +6,7 @@
 //! of another format, or without the key, is refused with a plain message (there is no migration code).
 
 pub use femcore::meshing::request::PmlModeRequest;
+pub use geom::model::Axis as SweepAxis;
 use geom::model::FeatureList;
 use nyx_physics::{canonical_json, Error, ProblemSpec, Registry};
 use serde::{Deserialize, Serialize};
@@ -42,9 +43,12 @@ pub struct SweepLayer {
 pub struct MeshSettings {
     /// global element size in metres
     pub h: f64,
-    /// sweep the 2D cross-section along y through these layers (3D mesh)
+    /// sweep the 2D cross-section or 3D model along `sweep_axis` through these layers (3D mesh)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sweep: Option<Vec<SweepLayer>>,
+    /// axis along which `sweep` extrudes a 2D or 3D model (`X`, `Y`, or `Z`; absent: `Y`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sweep_axis: Option<SweepAxis>,
     /// adaptive meshing: the factor on the sizes the model asks for (smaller is finer); `None` is the simple mesher
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adapt_scale: Option<f64>,
@@ -136,6 +140,7 @@ impl Default for MeshSettings {
         MeshSettings {
             h: 1e-7,
             sweep: None,
+            sweep_axis: None,
             adapt_scale: None,
             physics_sizing: false,
             points_per_wavelength: None,
@@ -167,6 +172,11 @@ impl Default for MeshSettings {
 }
 
 impl MeshSettings {
+    /// Resolves effective [`SweepAxis`], defaulting to [`SweepAxis::Y`] when `sweep_axis` is `None`.
+    pub fn resolved_sweep_axis(&self) -> SweepAxis {
+        self.sweep_axis.unwrap_or(SweepAxis::Y)
+    }
+
     /// Resolves effective [`PmlModeRequest`], honoring legacy `structured_pml: Some(true | false)`
     /// when `pml_mode` was left at its default `Auto`.
     pub fn resolved_pml_mode(&self) -> PmlModeRequest {

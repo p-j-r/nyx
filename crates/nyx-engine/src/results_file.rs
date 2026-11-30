@@ -132,11 +132,11 @@ pub(crate) fn read_and_mesh(
             {
                 if s.n_cells() > 0 && crate::amr::project_has_amr(&project) && made.dim == s.dim {
                     std::sync::Arc::new(
-                        crate::meshing::MeshedModel::new(
+                        crate::meshing::MeshedModel::new_swept(
                             stored.mesh,
                             model.evaluated().clone(),
                             model.labels().clone(),
-                            project.mesh.sweep.is_some(),
+                            project.mesh.sweep.as_ref().map(|_| project.mesh.resolved_sweep_axis()),
                         )?
                         .with_amr_adapted(),
                     )

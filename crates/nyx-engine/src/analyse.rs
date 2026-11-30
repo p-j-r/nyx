@@ -574,16 +574,26 @@ impl Engine {
         let lib = self.library().ok();
         if let Some(opt_spec) = self.project.spec(&opt_phys) {
             if opts.optical_freq_hz.is_none() {
-                if let Some(f) = opt_spec
-                    .study
-                    .params
-                    .get("freq")
-                    .or_else(|| opt_spec.study.params.get("f_search"))
-                    .or_else(|| opt_spec.params.get("freq"))
-                    .or_else(|| opt_spec.params.get("f_search"))
-                    .and_then(Value::as_f64)
-                    .filter(|f| *f > 0.0 && f.is_finite())
-                {
+                let solved_freq = matches!(opt_result.study.as_str(), "cavity" | "axisymmetric_modes" | "driven")
+                    .then(|| {
+                        opt_result.solutions.get(opts.optical_mode_index).and_then(|sol| {
+                            sol.value
+                                .filter(|f| *f > 0.0 && f.is_finite())
+                                .or_else(|| sol.eigenvalue.map(|e| e[0]).filter(|f| *f > 0.0 && f.is_finite()))
+                        })
+                    })
+                    .flatten();
+                if let Some(f) = solved_freq.or_else(|| {
+                    opt_spec
+                        .study
+                        .params
+                        .get("freq")
+                        .or_else(|| opt_spec.study.params.get("f_search"))
+                        .or_else(|| opt_spec.params.get("freq"))
+                        .or_else(|| opt_spec.params.get("f_search"))
+                        .and_then(Value::as_f64)
+                        .filter(|f| *f > 0.0 && f.is_finite())
+                }) {
                     opts.optical_freq_hz = Some(f);
                 }
             }

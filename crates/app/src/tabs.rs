@@ -15,7 +15,7 @@ use crate::theme;
 use eframe::egui::{self, Color32, DragValue, RichText, Ui};
 use nyx_engine::facade::geom::model::{FeatureList, Model};
 use nyx_engine::facade::physics::{Applies, MaterialAssign, ProblemSpec, PropDesc, PropKind};
-use nyx_engine::SweepLayer;
+use nyx_engine::{SweepAxis, SweepLayer};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -236,13 +236,27 @@ fn plate(lx: f64, lz: f64) -> FeatureList {
     m.list
 }
 
-/// Layers along y (the propagation axis) of a swept cross-section.
-fn sweep_editor(ui: &mut Ui, sweep: &mut Option<Vec<SweepLayer>>, units: DisplayUnits) {
+/// Layers along the chosen sweep axis (`X`, `Y`, or `Z`) of a swept 2D or 3D model.
+fn sweep_editor(
+    ui: &mut Ui,
+    sweep: &mut Option<Vec<SweepLayer>>,
+    sweep_axis: &mut Option<SweepAxis>,
+    units: DisplayUnits,
+) {
     let mut on = sweep.is_some();
-    if ui.checkbox(&mut on, "Sweep along y into 3D layers").changed() {
+    if ui.checkbox(&mut on, "Sweep into 3D layers").changed() {
         *sweep = if on { Some(vec![SweepLayer { thickness: 0.1, n: 2, domain_offset: 0, fill: None, regions: None }]) } else { None };
     }
     if let Some(layers) = sweep {
+        let cur_axis = sweep_axis.unwrap_or(SweepAxis::Y);
+        ui.horizontal(|ui| {
+            ui.label("axis");
+            for (ax, label) in [(SweepAxis::X, "X"), (SweepAxis::Y, "Y"), (SweepAxis::Z, "Z")] {
+                if ui.selectable_label(cur_axis == ax, label).clicked() {
+                    *sweep_axis = if ax == SweepAxis::Y { None } else { Some(ax) };
+                }
+            }
+        });
         let mut rm = None;
         for (i, l) in layers.iter_mut().enumerate() {
             ui.horizontal(|ui| {
@@ -269,7 +283,15 @@ fn sweep_editor(ui: &mut Ui, sweep: &mut Option<Vec<SweepLayer>>, units: Display
         if ui.small_button("+ layer").clicked() {
             layers.push(SweepLayer { thickness: 0.1, n: 2, domain_offset: 0, fill: None, regions: None });
         }
-        ui.weak("The ends of the swept model are the boundaries ymin (at y = 0) and ymax.");
+        let (min_end, max_end) = match cur_axis {
+            SweepAxis::X => ("xmin", "xmax"),
+            SweepAxis::Y => ("ymin", "ymax"),
+            SweepAxis::Z => ("zmin", "zmax"),
+        };
+        ui.weak(format!(
+            "The ends of the swept model along {} are the boundaries {min_end} and {max_end}.",
+            cur_axis.name()
+        ));
     }
 }
 
@@ -743,11 +765,13 @@ impl App {
                     g = plate(1.0, 0.5);
                     m.h = 0.05;
                     m.sweep = None;
+                    m.sweep_axis = None;
                 }
                 if ui.button("block (plate swept along y)").clicked() {
                     g = plate(1.0, 0.5);
                     m.h = 0.1;
                     m.sweep = Some(vec![SweepLayer { thickness: 1.0, n: 8, domain_offset: 0, fill: None, regions: None }]);
+                    m.sweep_axis = None;
                 }
             });
         } else {
@@ -763,12 +787,14 @@ impl App {
                         g = plate(1.0, 0.5);
                         m.h = 0.05;
                         m.sweep = None;
+                        m.sweep_axis = None;
                         confirming = false;
                     }
                     if ui.small_button("block (3D swept)").clicked() {
                         g = plate(1.0, 0.5);
                         m.h = 0.1;
                         m.sweep = Some(vec![SweepLayer { thickness: 1.0, n: 8, domain_offset: 0, fill: None, regions: None }]);
+                        m.sweep_axis = None;
                         confirming = false;
                     }
                     if ui.small_button("Cancel").clicked() {
@@ -793,11 +819,21 @@ impl App {
             }
         });
         let mesh_hint = if g.dim == 3 {
-            "3D model; the size rules of the model refine it"
+            if m.sweep.as_ref().is_some_and(|s| !s.is_empty()) {
+                format!(
+                    "3D swept model along {}; the size rules of the model refine it",
+                    m.resolved_sweep_axis().name()
+                )
+            } else {
+                "3D model; the size rules of the model refine it".to_string()
+            }
         } else if m.sweep.as_ref().is_some_and(|s| !s.is_empty()) {
-            "3D swept model (x-z cross-section along y); the size rules of the model refine it"
+            format!(
+                "3D swept model (cross-section along {}); the size rules of the model refine it",
+                m.resolved_sweep_axis().name()
+            )
         } else {
-            "2D model, x-z cross-section; the size rules of the model refine it"
+            "2D model, x-z cross-section; the size rules of the model refine it".to_string()
         };
         ui.add(egui::Label::new(RichText::new(mesh_hint).weak()).wrap());
         if is_dfs {
@@ -851,8 +887,8 @@ impl App {
                 }
             }
         });
-        if g.dim == 2 {
-            sweep_editor(ui, &mut m.sweep, units);
+        if g.dim == 2 || g.dim == 3 {
+            sweep_editor(ui, &mut m.sweep, &mut m.sweep_axis, units);
         }
         ui.add_space(6.0);
         let changed = g != self.geom_edit || m != self.mesh_edit;
@@ -1947,7 +1983,7 @@ impl App {
                 ui.weak("• Named boundaries or regions: plate, core.top, air|core");
                 ui.weak("• Geometric regions: outer, inner, plane(x = 0), extreme(+z), box([x0,z0], [x1,z1])");
                 ui.weak("• Combine with & (and), | (or), ! (not), or id(N) for boundary #N");
-                ui.weak("• Swept 3D ends: ymin and ymax");
+                ui.weak("• Swept 3D ends: xmin/xmax, ymin/ymax, or zmin/zmax (matching sweep_axis)");
             })
             .response
             .on_hover_text("Selector syntax help");

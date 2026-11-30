@@ -2325,6 +2325,7 @@ fn mesh_settings_args(m: &MeshSettings) -> Value {
     let MeshSettings {
         h,
         sweep,
+        sweep_axis,
         adapt_scale,
         physics_sizing,
         points_per_wavelength,
@@ -2355,6 +2356,7 @@ fn mesh_settings_args(m: &MeshSettings) -> Value {
     json!({
         "h": h,
         "sweep": sweep,
+        "sweep_axis": sweep_axis,
         "adapt_scale": adapt_scale,
         "physics_sizing": physics_sizing,
         "points_per_wavelength": points_per_wavelength,
