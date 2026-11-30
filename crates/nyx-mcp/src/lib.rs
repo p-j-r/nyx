@@ -13,17 +13,23 @@
 //! or `script_wait` that arrives answers the waiting call `running` at once (the host that sent it gave up on it) and is then served; a
 //! `notifications/cancelled` for the waiting call stops the wait and sends no answer; `ping` and `tools/list` are answered during a wait. A wait is
 //! never longer than `--max-wait` (default 90 s) whatever the call asked: a host's tool timeout is often 180 s or less.
+use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::hash::{BuildHasher, Hasher};
 use std::io::{BufRead, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use nyx_engine::commands::Access;
 use nyx_engine::guide::{self, SERVER_INSTRUCTIONS};
 use nyx_engine::Engine;
 use nyx_script::kernel::{Kernel, Step};
 use nyx_script::{stubs, Limits, Options};
+use ruff_python_ast::visitor::{self, Visitor};
+use ruff_python_ast::{Expr, Stmt};
 use serde_json::{json, Value};
 
 pub const NAME: &str = "nyx-mcp";
@@ -43,8 +49,12 @@ const SLICE: Duration = Duration::from_millis(200);
 const PROGRESS_EVERY: Duration = Duration::from_secs(5);
 /// A script's value is cut past this many bytes of JSON: the point of a script is that fields stay in the engine.
 pub const MAX_VALUE_BYTES: usize = 48 << 10;
+/// Maximum cumulative bytes of printed lines retained across a script's execution slices.
+pub const MCP_OUTPUT_BYTES: usize = 64 << 10;
 /// Maximum accepted JSON-RPC line length on stdin (16 MiB).
 pub const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum number of requests accepted in a single JSON-RPC batch array.
+pub const MAX_BATCH_LEN: usize = 32;
 /// Bounded reader-to-server channel and backlog capacity.
 pub const CHANNEL_CAP: usize = 256;
 /// Maximum number of concurrent isolated MCP sessions (`"default"` plus named sessions).
@@ -52,21 +62,13 @@ pub const MAX_SESSIONS: usize = 32;
 /// Idle timeout before inactive non-`"default"` sessions are reaped.
 pub const SESSION_IDLE_TTL: Duration = Duration::from_secs(3600);
 
-fn home() -> Option<PathBuf> {
-    std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from)
-}
-
 fn default_dir() -> PathBuf {
     nyx_script::mcp_dir()
 }
 
-/// The folder the file arguments of a script's commands must lie in (the engine's path guard, ADR 93): `--root`, else the workspace when
-/// `--dir` was given, else the person's Documents folder (their projects are there, and so is the default workspace).
-fn default_root(dir_given: bool, dir: &Path) -> PathBuf {
-    if dir_given {
-        return dir.to_path_buf();
-    }
-    home().map(|h| h.join("Documents")).unwrap_or_else(|| dir.to_path_buf())
+/// The folder the file arguments of a script's commands must lie in by default when `--root` is omitted: `--dir` (never raw `~/Documents/*`).
+fn default_root(dir: &Path) -> PathBuf {
+    dir.to_path_buf()
 }
 
 fn tools(max_wait: f64) -> Value {
@@ -82,7 +84,7 @@ fn tools(max_wait: f64) -> Value {
                 "path": { "type": "string", "description": "the name of a script saved in the workspace instead of `source` (letters, digits, - and _)" },
                 "params": { "type": "object", "description": "values for the script, which reads them as the dict `params`" },
                 "wait_s": wait,
-                "allow_destructive": { "type": "boolean", "description": "allow project_new, project_load, project_open, store_open and remove_* (they discard the project or a part of it); ask the person first" },
+                "allow_destructive": { "type": "boolean", "description": "allow project_new, project_load, project_open, store_open, open_results and remove_* (they discard the project or a part of it); ask the person first" },
                 "save_as": { "type": "string", "description": "also save `source` in the workspace under this name, to run again with `path`" },
                 "reset_session": { "type": "boolean", "description": "clear the script session's variables and functions before running (or without `source`/`path` to reset alone); the engine project and results are kept" },
                 "session": session
@@ -119,11 +121,114 @@ fn session_id() -> String {
     format!("s_{:08x}", (t ^ ((std::process::id() as u128) << 20)) as u32)
 }
 
-/// A saved script's file stem: letters, digits, `-` and `_`, with `.nys` allowed and dropped; nothing that names a folder.
+const WINDOWS_RESERVED_NAMES: &[&str] = &[
+    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9", "lpt1", "lpt2",
+    "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+];
+
+fn is_windows_reserved_stem(s: &str) -> bool {
+    WINDOWS_RESERVED_NAMES.contains(&s.to_ascii_lowercase().as_str())
+}
+
+fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn reject_symlink_path(path: &Path, label: &str, expect_dir: Option<bool>) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) {
+                return Err(format!("refusing symlink for {label}"));
+            }
+            if expect_dir == Some(true) && !meta.is_dir() {
+                return Err(format!("{label} is not a folder"));
+            }
+            if expect_dir == Some(false) && !meta.is_file() {
+                return Err(format!("{label} is not a regular file"));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("cannot inspect {label}: {e}")),
+    }
+}
+
+fn write_script_atomic(target: &Path, content: &str) -> Result<(), String> {
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let base = target.file_name().unwrap_or_default().to_string_lossy();
+    let pid = std::process::id();
+    let mut created: Option<(PathBuf, std::fs::File)> = None;
+    for _ in 0..64 {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let mut h = RandomState::new().build_hasher();
+        h.write_u32(pid);
+        h.write_u64(seq);
+        h.write_u128(nanos);
+        let tok = h.finish();
+        let tmp = target.with_file_name(format!(".{base}.tmp.{pid}.{seq}.{tok:016x}"));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&tmp) {
+            Ok(file) => {
+                created = Some((tmp, file));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("cannot save the script: {e}")),
+        }
+    }
+    let Some((tmp, mut file)) = created else {
+        return Err("cannot save the script: could not allocate temporary file".to_string());
+    };
+    let write_res = (|| -> std::io::Result<()> {
+        file.write_all(content.as_bytes())?;
+        file.flush()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(())
+    })();
+    drop(file);
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("cannot save the script: {e}"));
+    }
+    std::fs::rename(&tmp, target).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("cannot save the script: {e}")
+    })
+}
+
+/// A saved script's file stem: letters, digits, `-` and `_`, with `.nys` allowed and dropped; nothing that names a folder, starts with `.`, or is a Windows reserved device name.
 fn script_stem(name: &str) -> Result<String, String> {
+    if name.starts_with('.') {
+        return Err(format!("`{name}` is not a script name: cannot start with `.`"));
+    }
     let stem = name.strip_suffix(".nys").unwrap_or(name);
-    if stem.is_empty() || stem.len() > 80 || !stem.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+    if stem.is_empty() || stem.starts_with('.') || stem.len() > 80 || !stem.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
         return Err(format!("`{name}` is not a script name: letters, digits, - and _ (the file is scripts/<name>.nys of the workspace)"));
+    }
+    if is_windows_reserved_stem(stem) {
+        return Err(format!("`{name}` is a reserved script name and cannot be used"));
     }
     Ok(stem.to_string())
 }
@@ -315,14 +420,16 @@ pub fn session_name(args: &Value) -> Result<String, String> {
     };
     if s.is_empty()
         || s.len() > 80
+        || s.starts_with('.')
         || s == "."
         || s.contains("..")
         || s.contains('/')
         || s.contains('\\')
         || !s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        || is_windows_reserved_stem(s)
     {
         return Err(format!(
-            "invalid session name `{s}`: must be non-empty letters, digits, `-` or `_` (no `/`, `\\`, or `..`)"
+            "invalid session name `{s}`: must be non-empty letters, digits, `-` or `_` (no `/`, `\\`, `..`, leading `.`, or reserved device names)"
         ));
     }
     Ok(s.to_string())
@@ -334,23 +441,47 @@ pub struct McpSession {
     kernel: Option<Kernel>,
     dir: PathBuf,
     root: PathBuf,
+    extra_roots: Vec<PathBuf>,
     id: String,
     /// counts the scripts that ran a command in this session, so a host can tell that something moved
     revision: u64,
     last_used: Instant,
+    printed_bytes: usize,
+    printed_truncated: bool,
 }
 
 impl McpSession {
-    fn new(name: &str, dir: PathBuf, root: PathBuf, queue: PathBuf, base_id: &str, now: Instant) -> McpSession {
+    fn new(
+        name: &str,
+        dir: PathBuf,
+        root: PathBuf,
+        extra_roots: Vec<PathBuf>,
+        queue: PathBuf,
+        base_id: &str,
+        now: Instant,
+    ) -> McpSession {
         let mut engine = Engine::new();
         engine.set_workspace(dir.clone(), true);
         engine.set_owner("ai"); // its requests queue behind a person's at the same priority (ADR 87)
         engine.set_self_as_worker(true); // solves run in a child process: running out of memory fails the job, not the server (ADR 86)
+        engine.lock_worker_isolation(); // refuse isolate=false, shared=false, and force=true from untrusted MCP scripts
         engine.set_history_file(&dir.join("solve_history.jsonl")); // what solves cost, for memory estimates
         // one queue with the window: solves are run by the queue worker of that folder, in order, whoever asked (Q3, ADR 95)
         engine.set_shared_queue(&queue, true);
         let id = if name == "default" { base_id.to_string() } else { format!("{base_id}:{name}") };
-        McpSession { name: name.to_string(), engine, kernel: None, dir, root, id, revision: 0, last_used: now }
+        McpSession {
+            name: name.to_string(),
+            engine,
+            kernel: None,
+            dir,
+            root,
+            extra_roots,
+            id,
+            revision: 0,
+            last_used: now,
+            printed_bytes: 0,
+            printed_truncated: false,
+        }
     }
 
     pub fn is_busy(&self) -> bool {
@@ -370,12 +501,16 @@ impl McpSession {
     fn ensure_kernel(&mut self) -> Result<&mut Kernel, String> {
         if self.kernel.is_none() {
             // the path guard wants its folder to exist; the workspace is made here the first time a script needs it
-            for d in [&self.dir, &self.root] {
-                std::fs::create_dir_all(d).map_err(|e| format!("cannot create {}: {e}", d.display()))?;
+            for d in [&self.dir, &self.root].into_iter().chain(self.extra_roots.iter()) {
+                std::fs::create_dir_all(d).map_err(|e| format!("cannot create workspace directory: {e}"))?;
             }
             // what a script prints and returns is what costs a model's context: a smaller cap than a person's `nyx run`
-            let limits = Limits { output_bytes: 64 << 10, ..Limits::default() };
-            self.kernel = Some(Kernel::new(&self.engine, limits, Options::new(self.root.clone()))?);
+            let limits = Limits { output_bytes: MCP_OUTPUT_BYTES, ..Limits::default() };
+            let mut kernel = Kernel::new(&self.engine, limits, Options::new(self.root.clone()))?;
+            if !self.extra_roots.is_empty() {
+                kernel.set_extra_roots(self.extra_roots.clone());
+            }
+            self.kernel = Some(kernel);
         }
         Ok(self.kernel.as_mut().expect("the kernel was just made"))
     }
@@ -390,6 +525,8 @@ pub struct Server {
     session_idle_ttl: Duration,
     dir: PathBuf,
     root: PathBuf,
+    root_explicit: bool,
+    read_only: bool,
     proto: &'static str,
     base_session_id: String,
     /// the longest wait of a call (`--max-wait`)
@@ -420,15 +557,38 @@ impl Server {
         rx: mpsc::Receiver<Incoming>,
         session_idle_ttl: Duration,
     ) -> Server {
+        let root_explicit = root != dir;
+        Self::with_root_explicit(dir, root, root_explicit, queue, max_wait, rx, session_idle_ttl)
+    }
+
+    pub fn with_root_explicit(
+        dir: PathBuf,
+        root: PathBuf,
+        root_explicit: bool,
+        queue: PathBuf,
+        max_wait: f64,
+        rx: mpsc::Receiver<Incoming>,
+        session_idle_ttl: Duration,
+    ) -> Server {
         let base_session_id = session_id();
         let now = Instant::now();
         let mut sessions = BTreeMap::new();
-        sessions.insert("default".to_string(), McpSession::new("default", dir.clone(), root.clone(), queue, &base_session_id, now));
+        let default_extra_roots = if !root_explicit && queue != dir {
+            vec![queue.clone()]
+        } else {
+            Vec::new()
+        };
+        sessions.insert(
+            "default".to_string(),
+            McpSession::new("default", dir.clone(), root.clone(), default_extra_roots, queue, &base_session_id, now),
+        );
         Server {
             sessions,
             session_idle_ttl,
             dir,
             root,
+            root_explicit,
+            read_only: false,
             proto: PROTOCOLS[0],
             base_session_id,
             max_wait,
@@ -441,6 +601,14 @@ impl Server {
             note: None,
             suppress: false,
         }
+    }
+
+    pub fn set_read_only(&mut self, read_only: bool) {
+        self.read_only = read_only;
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
     }
 
     pub fn reap_idle_sessions(&mut self, now: Instant) {
@@ -460,10 +628,13 @@ impl Server {
                     format!("SESSION_LIMIT_EXCEEDED: maximum of {MAX_SESSIONS} active sessions reached"),
                 ));
             }
-            let s_dir = self.dir.join("sessions").join(name);
-            let s_root = if self.root == self.dir { s_dir.clone() } else { self.root.join("sessions").join(name) };
+            let sessions_dir = self.dir.join("sessions");
+            reject_symlink_path(&sessions_dir, "sessions folder", Some(true)).map_err(|m| (-32602, m))?;
+            let s_dir = sessions_dir.join(name);
+            reject_symlink_path(&s_dir, &format!("session `{name}` folder"), Some(true)).map_err(|m| (-32602, m))?;
+            let s_root = if self.root_explicit { self.root.clone() } else { s_dir.clone() };
             let s_queue = s_dir.clone();
-            let sess = McpSession::new(name, s_dir, s_root, s_queue, &self.base_session_id, now);
+            let sess = McpSession::new(name, s_dir, s_root, Vec::new(), s_queue, &self.base_session_id, now);
             self.sessions.insert(name.to_string(), sess);
         }
         let sess = self.sessions.get_mut(name).expect("session inserted");
@@ -482,7 +653,14 @@ impl Server {
         if let Some(sess) = self.sessions.get_mut(name) {
             sess.kernel = None;
             let _ = std::fs::create_dir_all(&sess.root);
-            let _ = sess.engine.set_path_root(Some(&sess.root));
+            let mut roots = vec![sess.root.clone()];
+            for extra in &sess.extra_roots {
+                if !roots.contains(extra) {
+                    roots.push(extra.clone());
+                }
+            }
+            let _ = sess.engine.set_path_roots(roots);
+            sess.engine.lock_worker_isolation();
             sess.engine.set_script(None);
         }
     }
@@ -598,6 +776,377 @@ impl Server {
             "instructions": SERVER_INSTRUCTIONS,
         })
     }
+}
+
+fn path_variants(p: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push = |cand: &Path| {
+        let s = cand.to_string_lossy();
+        let trimmed = s.trim_end_matches(['/', '\\']);
+        if trimmed.is_empty() || trimmed == "/" || trimmed == "\\" {
+            return;
+        }
+        let plain = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
+        for v in [
+            plain.to_string(),
+            plain.replace('\\', "/"),
+            format!(r"\\?\{plain}"),
+        ] {
+            if !v.is_empty() && !out.contains(&v) {
+                out.push(v);
+            }
+        }
+    };
+    push(p);
+    if let Ok(canon) = p.canonicalize() {
+        push(&canon);
+    }
+    out
+}
+
+fn eq_host_path(a: &str, b: &str) -> bool {
+    if cfg!(windows) {
+        a.len() == b.len()
+            && a.bytes().zip(b.bytes()).all(|(x, y)| {
+                x.eq_ignore_ascii_case(&y) || (matches!(x, b'/' | b'\\') && matches!(y, b'/' | b'\\'))
+            })
+    } else {
+        a == b
+    }
+}
+
+fn is_boundary_before(s: &str, idx: usize) -> bool {
+    idx == 0 || matches!(s.as_bytes()[idx - 1], b' ' | b'"' | b'\'' | b'(' | b'[' | b'{' | b'=' | b':' | b',' | b';' | b'\n' | b'\r' | b'\t')
+}
+
+fn is_path_terminator(b: u8) -> bool {
+    b.is_ascii_whitespace()
+        || matches!(b, b'"' | b'\'' | b'(' | b')' | b'[' | b']' | b'{' | b'}' | b'<' | b'>' | b',' | b';' | b'`')
+}
+
+fn scan_path_end(s: &str, start: usize, allow_drive_colon: bool) -> usize {
+    let bytes = s.as_bytes();
+    let mut j = start;
+    while j < bytes.len() {
+        let b = bytes[j];
+        if is_path_terminator(b) {
+            break;
+        }
+        if b == b':' {
+            // Keep Windows drive colon (`C:\`) or verbatim colon if followed by slash
+            let is_drive = allow_drive_colon && j == start + 1 && bytes[start].is_ascii_alphabetic() && matches!(bytes.get(j + 1), Some(b'\\' | b'/'));
+            if !is_drive {
+                break;
+            }
+        }
+        j += 1;
+    }
+    while j > start && !s.is_char_boundary(j) {
+        j -= 1;
+    }
+    j
+}
+
+fn replace_allowed_prefix(msg: &str, prefix: &str) -> String {
+    let plen = prefix.len();
+    let mut out = String::with_capacity(msg.len());
+    let mut i = 0;
+    while i < msg.len() {
+        if !msg.is_char_boundary(i) {
+            i += 1;
+            continue;
+        }
+        let rest = &msg[i..];
+        if rest.len() >= plen && is_boundary_before(msg, i) {
+            if let Some(head) = rest.get(..plen) {
+                if eq_host_path(head, prefix) {
+                    let after = &rest[plen..];
+                    if after.starts_with('/') || after.starts_with('\\') {
+                        i += plen + 1;
+                        continue;
+                    }
+                    if after.is_empty() || is_path_terminator(after.as_bytes()[0]) || after.starts_with(':') {
+                        out.push_str("<workspace>");
+                        i += plen;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = rest.chars().next().expect("non-empty rest");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn replace_restricted_prefix(msg: &str, prefix: &str) -> String {
+    let plen = prefix.len();
+    let mut out = String::with_capacity(msg.len());
+    let mut i = 0;
+    while i < msg.len() {
+        if !msg.is_char_boundary(i) {
+            i += 1;
+            continue;
+        }
+        let rest = &msg[i..];
+        if rest.len() >= plen && is_boundary_before(msg, i) {
+            if let Some(head) = rest.get(..plen) {
+                if eq_host_path(head, prefix) {
+                    let after = &rest[plen..];
+                    if after.is_empty()
+                        || after.starts_with('/')
+                        || after.starts_with('\\')
+                        || is_path_terminator(after.as_bytes()[0])
+                        || after.starts_with(':')
+                    {
+                        let end = scan_path_end(msg, i, true);
+                        out.push_str("<restricted>");
+                        i = end.max(i + plen);
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = rest.chars().next().expect("non-empty rest");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn redact_absolute_host_paths(msg: &str) -> String {
+    let mut out = String::with_capacity(msg.len());
+    let mut i = 0;
+    while i < msg.len() {
+        if !msg.is_char_boundary(i) {
+            i += 1;
+            continue;
+        }
+        let rest = &msg[i..];
+        // Leave http:// and https:// URLs untouched
+        if rest.starts_with("http://") || rest.starts_with("https://") {
+            let url_end = rest.find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '}' | '>' | ',' | ';')).unwrap_or(rest.len());
+            out.push_str(&rest[..url_end]);
+            i += url_end;
+            continue;
+        }
+        if is_boundary_before(msg, i) {
+            let bytes = rest.as_bytes();
+            let is_win_verbatim = rest.starts_with(r"\\?\") || rest.starts_with(r"\\.\");
+            let is_win_unc = rest.starts_with(r"\\") && bytes.get(2).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'.');
+            let is_win_drive = bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && matches!(bytes[2], b'\\' | b'/');
+            let is_unix_abs = bytes.first() == Some(&b'/')
+                && bytes.get(1).is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'@' | b'-'));
+            if is_win_verbatim || is_win_unc || is_win_drive || is_unix_abs {
+                let end = scan_path_end(msg, i, is_win_drive || is_win_verbatim);
+                if end > i {
+                    out.push_str("<restricted>");
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        let ch = rest.chars().next().expect("non-empty rest");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn validate_read_only_script(src: &str, engine: &Engine) -> Result<(), String> {
+    let src = src.strip_prefix('\u{feff}').unwrap_or(src);
+    let parsed = ruff_python_parser::parse_module(src)
+        .map_err(|e| format!("read-only mode: script failed static parse ({e})"))?;
+    let allowed: HashSet<String> = engine
+        .catalog()
+        .into_iter()
+        .filter(|c| c.access == Access::Read && !matches!(c.name.as_str(), "figure" | "poll_jobs"))
+        .map(|c| c.name)
+        .collect();
+
+    struct ReadOnlyChecker<'a> {
+        allowed: &'a HashSet<String>,
+        err: Option<String>,
+    }
+
+    impl<'a> Visitor<'a> for ReadOnlyChecker<'_> {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
+            if self.err.is_some() {
+                return;
+            }
+            match stmt {
+                Stmt::Import(imp) => {
+                    for alias in &imp.names {
+                        let name = alias.name.as_str();
+                        if name == "nyx" || name.starts_with("nyx.") || name.starts_with("_nyx") {
+                            self.err = Some(format!("read-only mode: importing `{name}` is not allowed"));
+                            return;
+                        }
+                    }
+                }
+                Stmt::ImportFrom(imp) => {
+                    if let Some(m) = &imp.module {
+                        let name = m.as_str();
+                        if name == "nyx" || name.starts_with("nyx.") || name.starts_with("_nyx") {
+                            self.err = Some(format!("read-only mode: importing from `{name}` is not allowed"));
+                            return;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            visitor::walk_stmt(self, stmt);
+        }
+
+        fn visit_expr(&mut self, e: &'a Expr) {
+            if self.err.is_some() {
+                return;
+            }
+            if let Expr::Call(c) = e {
+                if let Expr::Attribute(outer) = &*c.func {
+                    if let Expr::Name(n) = &*outer.value {
+                        if n.id.as_str() == "nyx" {
+                            let attr = outer.attr.as_str();
+                            if attr == "call" {
+                                match c.arguments.args.first() {
+                                    Some(Expr::StringLiteral(lit)) => {
+                                        let target = lit.value.to_str();
+                                        if !self.allowed.contains(target) {
+                                            self.err = Some(format!(
+                                                "read-only mode: `nyx.{target}` is not allowed (only read-only commands are permitted)"
+                                            ));
+                                            return;
+                                        }
+                                    }
+                                    _ => {
+                                        self.err = Some(
+                                            "read-only mode: `nyx.call` requires a literal read-only command name".to_string(),
+                                        );
+                                        return;
+                                    }
+                                }
+                            } else if !self.allowed.contains(attr) {
+                                self.err = Some(format!(
+                                    "read-only mode: `nyx.{attr}` is not allowed (only read-only commands are permitted)"
+                                ));
+                                return;
+                            }
+                            for arg in &c.arguments.args {
+                                self.visit_expr(arg);
+                            }
+                            for kw in &c.arguments.keywords {
+                                self.visit_expr(&kw.value);
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+            if let Expr::Name(n) = e {
+                let id = n.id.as_str();
+                if id == "nyx" {
+                    self.err = Some("read-only mode: `nyx` may only be used in direct `nyx.<read_only_command>(...)` calls".to_string());
+                    return;
+                }
+                if id == "_nyx_host" || id.starts_with("_nyx_") {
+                    self.err = Some(format!("read-only mode: `{id}` is not allowed"));
+                    return;
+                }
+                if matches!(id, "getattr" | "setattr" | "delattr" | "globals" | "locals" | "vars" | "eval" | "exec" | "__import__" | "compile" | "open") {
+                    self.err = Some(format!("read-only mode: `{id}` is not allowed"));
+                    return;
+                }
+            }
+            visitor::walk_expr(self, e);
+        }
+    }
+
+    let mut checker = ReadOnlyChecker { allowed: &allowed, err: None };
+    for stmt in &parsed.syntax().body {
+        checker.visit_stmt(stmt);
+        if checker.err.is_some() {
+            break;
+        }
+    }
+    match checker.err {
+        Some(m) => Err(m),
+        None => Ok(()),
+    }
+}
+
+/// Appends printed lines up to `max_bytes` cumulatively across slices; once exceeded, appends stop and a single truncation note is added.
+pub fn append_bounded_printed(
+    dst: &mut Vec<String>,
+    used_bytes: &mut usize,
+    truncated: &mut bool,
+    incoming: Vec<String>,
+    max_bytes: usize,
+) {
+    if *truncated {
+        return;
+    }
+    for line in incoming {
+        let cost = line.len().max(1);
+        if used_bytes.saturating_add(cost) <= max_bytes {
+            *used_bytes = used_bytes.saturating_add(cost);
+            dst.push(line);
+        } else {
+            let rem = max_bytes.saturating_sub(*used_bytes);
+            if rem > 0 && !line.is_empty() {
+                let mut end = line.len().min(rem);
+                while end > 0 && !line.is_char_boundary(end) {
+                    end -= 1;
+                }
+                if end > 0 {
+                    *used_bytes = used_bytes.saturating_add(end);
+                    dst.push(line[..end].to_string());
+                }
+            }
+            *truncated = true;
+            dst.push(format!("[printed output truncated: exceeded {max_bytes} bytes]"));
+            break;
+        }
+    }
+}
+
+impl Server {
+    fn sanitize_error(&self, sname: &str, msg: &str) -> String {
+        let mut allowed: Vec<String> = Vec::new();
+        let mut restricted: Vec<String> = Vec::new();
+        if let Some(sess) = self.sessions.get(sname) {
+            allowed.extend(path_variants(&sess.root));
+            for extra in &sess.extra_roots {
+                allowed.extend(path_variants(extra));
+            }
+            if sess.dir != sess.root {
+                restricted.extend(path_variants(&sess.dir));
+            }
+        } else if sname == "default" {
+            allowed.extend(path_variants(&self.root));
+        }
+        restricted.extend(path_variants(&self.dir));
+        for var in ["USERPROFILE", "HOME"] {
+            if let Some(v) = std::env::var_os(var).filter(|v| !v.is_empty()) {
+                restricted.extend(path_variants(Path::new(&v)));
+            }
+        }
+        restricted.extend(path_variants(&std::env::temp_dir()));
+
+        allowed.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        allowed.dedup();
+        restricted.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        restricted.dedup();
+
+        let mut out = msg.to_string();
+        for p in &allowed {
+            out = replace_allowed_prefix(&out, p);
+        }
+        for p in &restricted {
+            out = replace_restricted_prefix(&out, p);
+        }
+        redact_absolute_host_paths(&out)
+    }
 
     /// The script a call names: its text and the name its errors and its run records carry.
     fn script_of(&mut self, sname: &str, args: &Value) -> Result<(String, String), String> {
@@ -614,8 +1163,10 @@ impl Server {
             }
             (None, Some(p)) => {
                 let stem = script_stem(p)?;
+                reject_symlink_path(&scripts_dir, "scripts folder", Some(true))?;
                 let file = scripts_dir.join(format!("{stem}.nys"));
-                let text = std::fs::read_to_string(&file).map_err(|_| format!("no saved script `{stem}` (they are the files of {})", scripts_dir.display()))?;
+                reject_symlink_path(&file, &format!("saved script `{stem}`"), Some(false))?;
+                let text = std::fs::read_to_string(&file).map_err(|_| format!("no saved script `{stem}` (they are the files of `scripts/` in the workspace)"))?;
                 let text = text.strip_prefix('\u{feff}').unwrap_or(&text).to_string();
                 Ok((text, format!("{stem}.nys")))
             }
@@ -664,6 +1215,10 @@ impl Server {
         let mut r = {
             let sess = self.session_mut(sname);
             sess.ensure_kernel()?;
+            if matches!(go, Go::Run { .. }) && sess.kernel.as_ref().is_none_or(|k| k.waiting().is_none()) {
+                sess.printed_bytes = 0;
+                sess.printed_truncated = false;
+            }
             let (engine, kernel) = (&mut sess.engine, sess.kernel.as_mut().expect("made above"));
             match go {
                 Go::Run { name, src, params, allow } => kernel.run(engine, &name, &src, params.as_ref(), Some(slice), allow),
@@ -673,7 +1228,17 @@ impl Server {
         loop {
             match r {
                 Ok(Step::Running(mut p)) => {
-                    printed.append(&mut p.printed);
+                    let incoming = std::mem::take(&mut p.printed);
+                    {
+                        let sess = self.session_mut(sname);
+                        append_bounded_printed(
+                            &mut printed,
+                            &mut sess.printed_bytes,
+                            &mut sess.printed_truncated,
+                            incoming,
+                            MCP_OUTPUT_BYTES,
+                        );
+                    }
                     let now = Instant::now();
                     let current = self.current.clone();
                     let got = self.pump_for(current.as_deref(), Some(sname));
@@ -700,7 +1265,17 @@ impl Server {
                     r = kernel.wait(engine, Some(slice));
                 }
                 Ok(Step::Done(mut o)) => {
-                    printed.append(&mut o.printed);
+                    let incoming = std::mem::take(&mut o.printed);
+                    {
+                        let sess = self.session_mut(sname);
+                        append_bounded_printed(
+                            &mut printed,
+                            &mut sess.printed_bytes,
+                            &mut sess.printed_truncated,
+                            incoming,
+                            MCP_OUTPUT_BYTES,
+                        );
+                    }
                     o.printed = printed;
                     return Ok(Step::Done(o));
                 }
@@ -712,6 +1287,10 @@ impl Server {
     /// The JSON the host gets for one answer of the kernel.
     fn answer(&mut self, sname: &str, r: Result<Step, String>) -> (Value, bool) {
         let note = self.note.take();
+        let sanitized_err = match &r {
+            Err(m) => Some(self.sanitize_error(sname, m)),
+            Ok(_) => None,
+        };
         let sess = self.session_mut(sname);
         let (mut v, is_error) = match r {
             Ok(Step::Done(o)) => {
@@ -742,7 +1321,7 @@ impl Server {
                 }
                 (v, false)
             }
-            Err(m) => (json!({ "status": "error", "message": m }), true),
+            Err(_) => (json!({ "status": "error", "message": sanitized_err.unwrap_or_default() }), true),
         };
         v["nyx"] = sess.header();
         (v, is_error)
@@ -753,28 +1332,42 @@ impl Server {
             Ok(s) => s,
             Err(m) => return self.answer("default", Err(m)),
         };
+        if self.read_only {
+            if args.get("save_as").is_some_and(|v| !v.is_null()) {
+                return self.answer(&sname, Err("read-only mode: `save_as` is disabled".to_string()));
+            }
+            if args.get("allow_destructive").and_then(Value::as_bool) == Some(true) {
+                return self.answer(&sname, Err("read-only mode: `allow_destructive` is disabled".to_string()));
+            }
+        }
         let reset = args.get("reset_session").and_then(Value::as_bool).unwrap_or(false);
         let has_src = args.get("source").is_some_and(|v| !v.is_null());
         let has_path = args.get("path").is_some_and(|v| !v.is_null());
-        if reset {
+        if reset && !has_src && !has_path {
             let reset_res = self.session_mut(&sname).kernel.as_mut().map_or(Ok(()), Kernel::reset);
             if let Err(m) = reset_res {
                 return self.answer(&sname, Err(m));
             }
-            if !has_src && !has_path {
-                let mut v = json!({ "ok": true, "reset_session": true, "status": "done" });
-                v["nyx"] = self.header_for(&sname);
-                return (v, false);
-            }
+            let mut v = json!({ "ok": true, "reset_session": true, "status": "done" });
+            v["nyx"] = self.header_for(&sname);
+            return (v, false);
         }
         let prepared = (|| {
             let (src, name) = self.script_of(&sname, args)?;
+            if self.read_only {
+                let engine = &self.session_mut(&sname).engine;
+                validate_read_only_script(&src, engine)?;
+            }
             let wait = self.wait_of(args)?;
             if let (Some(_), Some(save)) = (args.get("source"), args.get("save_as").and_then(Value::as_str)) {
                 let stem = script_stem(save)?;
                 let scripts_dir = self.session_mut(&sname).scripts_dir();
+                reject_symlink_path(&scripts_dir, "scripts folder", Some(true))?;
                 std::fs::create_dir_all(&scripts_dir).map_err(|e| format!("cannot create the scripts folder: {e}"))?;
-                std::fs::write(scripts_dir.join(format!("{stem}.nys")), &src).map_err(|e| format!("cannot save the script: {e}"))?;
+                reject_symlink_path(&scripts_dir, "scripts folder", Some(true))?;
+                let file = scripts_dir.join(format!("{stem}.nys"));
+                reject_symlink_path(&file, &format!("saved script `{stem}`"), Some(false))?;
+                write_script_atomic(&file, &src)?;
             }
             Ok::<_, String>((src, name, wait))
         })();
@@ -782,6 +1375,12 @@ impl Server {
             Ok(x) => x,
             Err(m) => return self.answer(&sname, Err(m)),
         };
+        if reset {
+            let reset_res = self.session_mut(&sname).kernel.as_mut().map_or(Ok(()), Kernel::reset);
+            if let Err(m) = reset_res {
+                return self.answer(&sname, Err(m));
+            }
+        }
         let params = args.get("params").cloned().filter(|p| !p.is_null());
         if params.as_ref().is_some_and(|p| !p.is_object()) {
             return self.answer(&sname, Err("`params` is an object (a dict)".to_string()));
@@ -800,6 +1399,9 @@ impl Server {
             Ok(s) => s,
             Err(m) => return self.answer("default", Err(m)),
         };
+        if self.read_only {
+            return self.answer(&sname, Err("read-only mode: `script_wait` is disabled".to_string()));
+        }
         let (wait, cut) = match self.wait_of(args) {
             Ok(w) => w,
             Err(m) => return self.answer(&sname, Err(m)),
@@ -810,6 +1412,8 @@ impl Server {
         if cancel {
             return match kernel.cancel(&mut sess.engine) {
                 Ok(()) => {
+                    sess.printed_bytes = 0;
+                    sess.printed_truncated = false;
                     let mut v = json!({ "status": "cancelled" });
                     v["nyx"] = sess.header();
                     (v, false)
@@ -922,6 +1526,16 @@ impl Server {
     pub fn handle_incoming(&mut self, incoming: Incoming) -> Option<Value> {
         match incoming {
             Incoming::Msg(Value::Array(batch)) => {
+                if batch.is_empty() || batch.len() > MAX_BATCH_LEN {
+                    return Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": null,
+                        "error": {
+                            "code": -32600,
+                            "message": format!("Invalid Request: batch must contain 1..={MAX_BATCH_LEN} requests")
+                        }
+                    }));
+                }
                 let out: Vec<Value> = batch.iter().filter_map(|m| self.handle(m)).collect();
                 if out.is_empty() { None } else { Some(Value::Array(out)) }
             }
@@ -967,8 +1581,9 @@ impl Server {
     }
 }
 
-fn serve(dir: PathBuf, root: PathBuf, queue: PathBuf, max_wait: f64) {
-    let mut s = Server::new(dir, root, queue, max_wait, spawn_reader());
+fn serve(dir: PathBuf, root: PathBuf, root_explicit: bool, queue: PathBuf, max_wait: f64, read_only: bool) {
+    let mut s = Server::with_root_explicit(dir, root, root_explicit, queue, max_wait, spawn_reader(), SESSION_IDLE_TTL);
+    s.set_read_only(read_only);
     eprintln!("{NAME} {VERSION} ready");
     while let Some(incoming) = s.next_message() {
         let reply = s.handle_incoming(incoming);
@@ -983,9 +1598,18 @@ fn serve(dir: PathBuf, root: PathBuf, queue: PathBuf, max_wait: f64) {
 
 fn usage() {
     println!(
-        "nyx-mcp {VERSION}\n\nUSAGE\n  nyx-mcp [--dir PATH] [--root PATH] [--max-wait SECONDS]   serve MCP on stdio: the tools script_run, script_wait, script_check and api\n\nWorkflows and saved scripts go to --dir (default {}). The files a script's commands may name must lie in --root (default: --dir when given, else your Documents folder).\nA call never waits longer than --max-wait seconds (default {MAX_WAIT_S}, at most {LIMIT_WAIT_S}) whatever its wait_s says: keep it under your host's tool timeout; script_wait continues.\nThe program nyx-script-worker must sit next to this one (or be named in NYX_SCRIPT_WORKER).",
+        "nyx-mcp {VERSION}\n\nUSAGE\n  nyx-mcp [--dir PATH] [--root PATH] [--max-wait SECONDS] [--read-only]   serve MCP on stdio: the tools script_run, script_wait, script_check and api\n\nWorkflows and saved scripts go to --dir (default {}, or <root>/.nyx_mcp when --root is given without --dir). The files a script's commands may name must lie in --root (default: --dir, plus the default workspace for the default session when neither --dir nor --root is given).\nWith --read-only, scripts and calls are restricted to read-only inspection (`save_as`, `allow_destructive`, edits, solves, and file writes are refused).\nA call never waits longer than --max-wait seconds (default {MAX_WAIT_S}, at most {LIMIT_WAIT_S}) whatever its wait_s says: keep it under your host's tool timeout; script_wait continues.\nThe program nyx-script-worker must sit next to this one (or be named in NYX_SCRIPT_WORKER).",
         default_dir().display()
     );
+}
+
+fn take_flag(args: &mut Vec<String>, flag: &str) -> bool {
+    if let Some(i) = args.iter().position(|a| a == flag) {
+        args.remove(i);
+        true
+    } else {
+        false
+    }
 }
 
 /// Takes `--flag VALUE` out of the arguments.
@@ -1003,11 +1627,13 @@ fn take_opt(args: &mut Vec<String>, flag: &str) -> Option<PathBuf> {
 /// CLI entrypoint for the `nyx-mcp` server and `--job` worker dispatch.
 pub fn cli_main() {
     nyx_engine::process::opt_out_of_power_throttling();
+    let _ = nyx_engine::init_thread_pool();
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     // started by an engine as its worker (`--job FOLDER`, see `nyx_engine::worker`): solve and answer on stdout, never serve MCP
     if matches!(args.first().map(String::as_str), Some("--job" | "--worker")) {
         std::process::exit(nyx_engine::worker::serve(&args));
     }
+    let read_only = take_flag(&mut args, "--read-only");
     let dir_arg = take_opt(&mut args, "--dir");
     let root_arg = take_opt(&mut args, "--root");
     let max_wait = match take_opt(&mut args, "--max-wait") {
@@ -1021,13 +1647,25 @@ pub fn cli_main() {
         },
     };
     let dir_given = dir_arg.is_some();
-    let dir = dir_arg.unwrap_or_else(default_dir);
-    let root = root_arg.unwrap_or_else(|| default_root(dir_given, &dir));
+    let root_explicit = root_arg.is_some();
+    let (dir, root) = match (dir_arg, root_arg) {
+        (Some(d), Some(r)) => (d, r),
+        (None, Some(r)) => (r.join(".nyx_mcp"), r),
+        (Some(d), None) => {
+            let r = default_root(&d);
+            (d, r)
+        }
+        (None, None) => {
+            let d = default_dir();
+            let r = default_root(&d);
+            (d, r)
+        }
+    };
     match args.first().map(String::as_str) {
         None => {
-            // the queue is the window's (`NYX_WORKSPACE`, else Documents/nyx) unless `--dir` named a folder: then the folder has its own
-            let queue = if dir_given { dir.clone() } else { nyx_engine::shared_queue::default_workspace() };
-            serve(dir, root, queue, max_wait)
+            // the queue is the window's (`NYX_WORKSPACE`, else Documents/nyx) unless `--dir` or `--root` isolated the server's workspace
+            let queue = if dir_given || root_explicit { dir.clone() } else { nyx_engine::shared_queue::default_workspace() };
+            serve(dir, root, root_explicit, queue, max_wait, read_only)
         }
         Some("--version") => println!("{NAME} {VERSION}"),
         Some("--help") | Some("-h") => usage(),
@@ -1121,13 +1759,21 @@ mod tests {
         let root = dir.join("user_docs");
         let _ = std::fs::remove_dir_all(&dir);
         let (tx, rx) = mpsc::channel();
-        let mut server = Server::new(dir.join("app_dir"), root.clone(), dir.join("queue"), MAX_WAIT_S, rx);
+        let mut server = Server::with_root_explicit(
+            dir.join("app_dir"),
+            root.clone(),
+            false,
+            dir.join("queue"),
+            MAX_WAIT_S,
+            rx,
+            SESSION_IDLE_TTL,
+        );
 
         assert_ne!(dir.join("app_dir"), root);
         let alpha_root = server.ensure_session("alpha").unwrap().root.clone();
         let beta_root = server.ensure_session("beta").unwrap().root.clone();
-        assert_eq!(alpha_root, root.join("sessions").join("alpha"));
-        assert_eq!(beta_root, root.join("sessions").join("beta"));
+        assert_eq!(alpha_root, dir.join("app_dir").join("sessions").join("alpha"));
+        assert_eq!(beta_root, dir.join("app_dir").join("sessions").join("beta"));
         assert_ne!(alpha_root, beta_root);
 
         tx.send(Incoming::Msg(json!({
@@ -1162,5 +1808,62 @@ mod tests {
         assert_eq!(actual_root.as_deref(), Some(expected_root.as_path()));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_error_strips_session_root_and_redacts_out_of_root_paths() {
+        let dir = std::env::temp_dir().join(format!("nyx_mcp_unit_san_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sessions/s1")).unwrap();
+        let (_tx, rx) = mpsc::channel();
+        let mut server = Server::with_idle_ttl(
+            dir.clone(),
+            dir.clone(),
+            dir.clone(),
+            MAX_WAIT_S,
+            rx,
+            Duration::from_secs(30),
+        );
+        server.ensure_session("s1").unwrap();
+
+        let s1_file = dir.join("sessions/s1/model.nyx.json");
+        let s2_file = dir.join("sessions/s2/secret.nyx.json");
+        let s1_root = dir.join("sessions/s1");
+        let msg = format!(
+            "cannot open {}: outside ({}); sibling {}; unix /etc/passwd; url https://example.com/a/b",
+            s1_file.display(),
+            s1_root.display(),
+            s2_file.display(),
+        );
+        let sanitized = server.sanitize_error("s1", &msg);
+        assert!(sanitized.contains("model.nyx.json"), "{sanitized}");
+        assert!(sanitized.contains("<workspace>"), "{sanitized}");
+        assert!(!sanitized.contains(s2_file.to_string_lossy().as_ref()), "{sanitized}");
+        assert!(!sanitized.contains("/etc/passwd"), "{sanitized}");
+        assert!(sanitized.contains("<restricted>"), "{sanitized}");
+        assert!(sanitized.contains("https://example.com/a/b"), "{sanitized}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_read_only_script_allows_reads_and_blocks_mutations_and_escapes() {
+        let engine = Engine::new();
+        assert!(validate_read_only_script("1 + 1\nnyx.project_info()\nnyx.call('list_commands')", &engine).is_ok());
+        for bad in [
+            "nyx.set_param(name='w', value=1)",
+            "nyx.project_new(dim=2)",
+            "nyx.solve_run()",
+            "nyx.figure(physics='ems', path='out.png')",
+            "nyx.aio.solve_run()",
+            "nyx.call('set_param', name='w', value=1)",
+            "cmd = 'project_info'\nnyx.call(cmd)",
+            "m = nyx\nm.set_param(name='w', value=1)",
+            "_nyx_host.set_param(name='w', value=1)",
+            "getattr(nyx, 'set_param')",
+            "import nyx",
+        ] {
+            assert!(validate_read_only_script(bad, &engine).is_err(), "must refuse: {bad}");
+        }
     }
 }

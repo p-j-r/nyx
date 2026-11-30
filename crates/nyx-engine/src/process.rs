@@ -90,50 +90,346 @@ pub fn peak_memory() -> Option<(u64, u64)> {
     }
 }
 
-/// The physical memory of the machine and what is available now without paging, in bytes: `(total, available)`. Admission (`estimate.rs`)
-/// compares a solve's estimate with it. `None` where the system does not say.
+/// Returns `true` when running inside an HPC batch allocation (`SLURM_JOB_ID`, `PBS_JOBID`, or `LSB_JOBID`).
+pub(crate) fn in_hpc_job() -> bool {
+    in_hpc_job_from(&|k| std::env::var(k).ok())
+}
+
+pub(crate) fn in_hpc_job_from(get_env: &dyn Fn(&str) -> Option<String>) -> bool {
+    ["SLURM_JOB_ID", "PBS_JOBID", "LSB_JOBID"].iter().any(|var| get_env(var).is_some_and(|v| !v.trim().is_empty()))
+}
+
+fn clamp_memory_cap((host_total, host_avail): (u64, u64), cap_total: u64, cap_used: Option<u64>) -> (u64, u64) {
+    let total = host_total.min(cap_total);
+    let cap_avail = match cap_used {
+        Some(used) => cap_total.saturating_sub(used),
+        None => cap_total,
+    };
+    let avail = host_avail.min(cap_avail).min(total);
+    (total, avail)
+}
+
+fn parse_positive_u64_prefix(s: &str) -> Option<u64> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let digits = trimmed.split(|c: char| !c.is_ascii_digit()).next().unwrap_or("");
+    digits.parse::<u64>().ok().filter(|&v| v > 0)
+}
+
+fn parse_slurm_memory_limit(get_env: &dyn Fn(&str) -> Option<String>) -> Option<u64> {
+    const MIB: u64 = 1_048_576;
+    let mut best: Option<u64> = None;
+    if let Some(node_mib) = get_env("SLURM_MEM_PER_NODE").as_deref().and_then(parse_positive_u64_prefix) {
+        let bytes = node_mib.saturating_mul(MIB);
+        best = Some(best.map_or(bytes, |b| b.min(bytes)));
+    }
+    if let Some(cpu_mib) = get_env("SLURM_MEM_PER_CPU").as_deref().and_then(parse_positive_u64_prefix) {
+        let cpus = get_env("SLURM_CPUS_PER_TASK")
+            .as_deref()
+            .and_then(parse_positive_u64_prefix)
+            .or_else(|| get_env("SLURM_CPUS_ON_NODE").as_deref().and_then(parse_positive_u64_prefix))
+            .unwrap_or(1);
+        let bytes = cpu_mib.saturating_mul(cpus).saturating_mul(MIB);
+        best = Some(best.map_or(bytes, |b| b.min(bytes)));
+    }
+    best
+}
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn parse_cgroup_v2_limits(max_text: &str, current_text: Option<&str>) -> Option<(u64, Option<u64>)> {
+    let t = max_text.trim();
+    if t.is_empty() || t == "max" {
+        return None;
+    }
+    let cap = t.parse::<u64>().ok()?;
+    let used = current_text.and_then(|s| s.trim().parse::<u64>().ok());
+    Some((cap, used))
+}
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn parse_cgroup_v1_limits(limit_text: &str, usage_text: Option<&str>, host_total: u64) -> Option<(u64, Option<u64>)> {
+    let cap = limit_text.trim().parse::<u64>().ok().filter(|&v| v > 0 && v < host_total)?;
+    let used = usage_text.and_then(|s| s.trim().parse::<u64>().ok());
+    Some((cap, used))
+}
+
+#[cfg(target_os = "linux")]
+fn apply_linux_cgroup_limits(host_total: u64, mut mem: (u64, u64)) -> (u64, u64) {
+    use std::path::{Path, PathBuf};
+
+    let cgroup_proc = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    let mut v2_dirs: Vec<PathBuf> = vec![PathBuf::from("/sys/fs/cgroup")];
+    let mut v1_dirs: Vec<PathBuf> = vec![PathBuf::from("/sys/fs/cgroup/memory")];
+
+    for line in cgroup_proc.lines() {
+        if let Some(rel) = line.strip_prefix("0::") {
+            let trimmed = rel.trim().trim_start_matches('/');
+            let mut cur = PathBuf::from("/sys/fs/cgroup");
+            if !trimmed.is_empty() {
+                for comp in Path::new(trimmed).components() {
+                    if let std::path::Component::Normal(seg) = comp {
+                        cur.push(seg);
+                        v2_dirs.push(cur.clone());
+                    }
+                }
+            }
+        } else if let Some((_id_ctrl, rel)) = line.split_once(':').and_then(|(_, rest)| rest.split_once(':')) {
+            let ctrls = line.split(':').nth(1).unwrap_or("");
+            if ctrls.split(',').any(|c| c == "memory") {
+                let trimmed = rel.trim().trim_start_matches('/');
+                let mut cur = PathBuf::from("/sys/fs/cgroup/memory");
+                if !trimmed.is_empty() {
+                    for comp in Path::new(trimmed).components() {
+                        if let std::path::Component::Normal(seg) = comp {
+                            cur.push(seg);
+                            v1_dirs.push(cur.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for dir in v2_dirs {
+        if let Ok(max_text) = std::fs::read_to_string(dir.join("memory.max")) {
+            let current_text = std::fs::read_to_string(dir.join("memory.current")).ok();
+            if let Some((cap, used)) = parse_cgroup_v2_limits(&max_text, current_text.as_deref()) {
+                mem = clamp_memory_cap(mem, cap, used);
+            }
+        }
+    }
+    for dir in v1_dirs {
+        if let Ok(limit_text) = std::fs::read_to_string(dir.join("memory.limit_in_bytes")) {
+            let usage_text = std::fs::read_to_string(dir.join("memory.usage_in_bytes")).ok();
+            if let Some((cap, used)) = parse_cgroup_v1_limits(&limit_text, usage_text.as_deref(), host_total) {
+                mem = clamp_memory_cap(mem, cap, used);
+            }
+        }
+    }
+    mem
+}
+
+#[cfg(windows)]
+mod win_job {
+    use std::ffi::c_void;
+
+    pub(crate) const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+    pub(crate) const JOB_OBJECT_LIMIT_PROCESS_MEMORY: u32 = 0x0000_0100;
+    pub(crate) const JOB_OBJECT_LIMIT_JOB_MEMORY: u32 = 0x0000_0200;
+    pub(crate) const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+    #[repr(C)]
+    #[derive(Default)]
+    pub(crate) struct JobObjectBasicLimitInformation {
+        pub(crate) per_process_user_time_limit: i64,
+        pub(crate) per_job_user_time_limit: i64,
+        pub(crate) limit_flags: u32,
+        pub(crate) minimum_working_set_size: usize,
+        pub(crate) maximum_working_set_size: usize,
+        pub(crate) active_process_limit: u32,
+        pub(crate) affinity: usize,
+        pub(crate) priority_class: u32,
+        pub(crate) scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    pub(crate) struct IoCounters {
+        pub(crate) read_operation_count: u64,
+        pub(crate) write_operation_count: u64,
+        pub(crate) other_operation_count: u64,
+        pub(crate) read_transfer_count: u64,
+        pub(crate) write_transfer_count: u64,
+        pub(crate) other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    pub(crate) struct JobObjectExtendedLimitInformation {
+        pub(crate) basic: JobObjectBasicLimitInformation,
+        pub(crate) io_info: IoCounters,
+        pub(crate) process_memory_limit: usize,
+        pub(crate) job_memory_limit: usize,
+        pub(crate) peak_process_memory_used: usize,
+        pub(crate) peak_job_memory_used: usize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        pub(crate) fn CreateJobObjectW(attributes: *const c_void, name: *const u16) -> *mut c_void;
+        pub(crate) fn SetInformationJobObject(
+            job: *mut c_void,
+            info_class: u32,
+            info: *const c_void,
+            info_len: u32,
+        ) -> i32;
+        pub(crate) fn QueryInformationJobObject(
+            job: *mut c_void,
+            info_class: u32,
+            info: *mut c_void,
+            info_len: u32,
+            return_length: *mut u32,
+        ) -> i32;
+        pub(crate) fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+        pub(crate) fn TerminateJobObject(job: *mut c_void, exit_code: u32) -> i32;
+        pub(crate) fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    pub(crate) fn query_job_memory_limit(job: *mut c_void) -> Option<u64> {
+        let mut info = JobObjectExtendedLimitInformation::default();
+        let mut ret_len = 0u32;
+        // SAFETY: `info` is correctly sized and aligned for `JobObjectExtendedLimitInformation`; `job` is either null (current job) or valid.
+        let ok = unsafe {
+            QueryInformationJobObject(
+                job,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                (&raw mut info).cast(),
+                std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+                &mut ret_len,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        let flags = info.basic.limit_flags;
+        let mut best: Option<u64> = None;
+        if flags & JOB_OBJECT_LIMIT_JOB_MEMORY != 0 && info.job_memory_limit > 0 {
+            let lim = info.job_memory_limit as u64;
+            best = Some(best.map_or(lim, |b| b.min(lim)));
+        }
+        if flags & JOB_OBJECT_LIMIT_PROCESS_MEMORY != 0 && info.process_memory_limit > 0 {
+            let lim = info.process_memory_limit as u64;
+            best = Some(best.map_or(lim, |b| b.min(lim)));
+        }
+        best
+    }
+
+    pub(crate) struct ChildJob {
+        handle: *mut c_void,
+    }
+
+    impl ChildJob {
+        pub(crate) fn kill_on_close_for(child: &std::process::Child) -> Option<Self> {
+            use std::os::windows::io::AsRawHandle;
+            // SAFETY: creates an anonymous Job Object, configures KILL_ON_JOB_CLOSE, and assigns the live child process handle.
+            unsafe {
+                let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+                if job.is_null() {
+                    return None;
+                }
+                let mut info = JobObjectExtendedLimitInformation::default();
+                info.basic.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                if SetInformationJobObject(
+                    job,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                    (&raw const info).cast(),
+                    std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+                ) == 0
+                {
+                    CloseHandle(job);
+                    return None;
+                }
+                if AssignProcessToJobObject(job, child.as_raw_handle()) == 0 {
+                    CloseHandle(job);
+                    return None;
+                }
+                Some(Self { handle: job })
+            }
+        }
+
+        pub(crate) fn terminate(&self, exit_code: u32) {
+            if !self.handle.is_null() {
+                // SAFETY: `self.handle` is a valid Job Object owned by `self`.
+                unsafe {
+                    let _ = TerminateJobObject(self.handle, exit_code);
+                }
+            }
+        }
+    }
+
+    impl Drop for ChildJob {
+        fn drop(&mut self) {
+            if !self.handle.is_null() {
+                // SAFETY: `self.handle` is owned by `self` and closed once on drop.
+                unsafe {
+                    let _ = CloseHandle(self.handle);
+                }
+                self.handle = std::ptr::null_mut();
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(crate) use win_job::ChildJob;
+
+/// The memory of the machine and what is available now without paging, in bytes: `(total, available)`,
+/// clamped to the tightest active limit across physical RAM, Linux cgroups (v2/v1), Slurm allocations,
+/// and Windows Job Object limits. `None` where the system does not say.
 pub fn system_memory() -> Option<(u64, u64)> {
+    let mut mem = {
+        #[cfg(windows)]
+        {
+            #[repr(C)]
+            struct Status {
+                length: u32,
+                memory_load: u32,
+                total_phys: u64,
+                avail_phys: u64,
+                total_page_file: u64,
+                avail_page_file: u64,
+                total_virtual: u64,
+                avail_virtual: u64,
+                avail_extended_virtual: u64,
+            }
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn GlobalMemoryStatusEx(status: *mut Status) -> i32;
+            }
+            let mut s = Status {
+                length: std::mem::size_of::<Status>() as u32,
+                memory_load: 0,
+                total_phys: 0,
+                avail_phys: 0,
+                total_page_file: 0,
+                avail_page_file: 0,
+                total_virtual: 0,
+                avail_virtual: 0,
+                avail_extended_virtual: 0,
+            };
+            // SAFETY: a correctly sized struct with its length field set, which outlives the call.
+            let ok = unsafe { GlobalMemoryStatusEx(&mut s) };
+            (ok != 0).then_some((s.total_phys, s.avail_phys))?
+        }
+        #[cfg(not(windows))]
+        {
+            let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+            let kb = |key: &str| -> Option<u64> {
+                text.lines()
+                    .find(|l| l.starts_with(key))?
+                    .split_whitespace()
+                    .nth(1)?
+                    .parse::<u64>()
+                    .ok()
+                    .map(|k| k * 1024)
+            };
+            (kb("MemTotal:")?, kb("MemAvailable:")?)
+        }
+    };
+    #[cfg(target_os = "linux")]
+    {
+        mem = apply_linux_cgroup_limits(mem.0, mem);
+    }
     #[cfg(windows)]
-    {
-        #[repr(C)]
-        struct Status {
-            length: u32,
-            memory_load: u32,
-            total_phys: u64,
-            avail_phys: u64,
-            total_page_file: u64,
-            avail_page_file: u64,
-            total_virtual: u64,
-            avail_virtual: u64,
-            avail_extended_virtual: u64,
-        }
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn GlobalMemoryStatusEx(status: *mut Status) -> i32;
-        }
-        let mut s = Status {
-            length: std::mem::size_of::<Status>() as u32,
-            memory_load: 0,
-            total_phys: 0,
-            avail_phys: 0,
-            total_page_file: 0,
-            avail_page_file: 0,
-            total_virtual: 0,
-            avail_virtual: 0,
-            avail_extended_virtual: 0,
-        };
-        // SAFETY: a correctly sized struct with its length field set, which outlives the call.
-        let ok = unsafe { GlobalMemoryStatusEx(&mut s) };
-        (ok != 0).then_some((s.total_phys, s.avail_phys))
+    if let Some(job_cap) = win_job::query_job_memory_limit(std::ptr::null_mut()) {
+        mem = clamp_memory_cap(mem, job_cap, None);
     }
-    #[cfg(not(windows))]
-    {
-        let text = std::fs::read_to_string("/proc/meminfo").ok()?;
-        let kb = |key: &str| -> Option<u64> {
-            text.lines().find(|l| l.starts_with(key))?.split_whitespace().nth(1)?.parse::<u64>().ok().map(|k| k * 1024)
-        };
-        Some((kb("MemTotal:")?, kb("MemAvailable:")?))
+    if let Some(slurm_cap) = parse_slurm_memory_limit(&|k| std::env::var(k).ok()) {
+        mem = clamp_memory_cap(mem, slurm_cap, None);
     }
+    Some(mem)
 }
 
 /// Starts `program args...` as a process that belongs to nobody: it outlives the program that started it, has no console and no standard
@@ -220,10 +516,12 @@ pub fn spawn_detached(program: &std::path::Path, args: &[std::ffi::OsString]) ->
         }
         line.push(0);
         let app: Vec<u16> = program.as_os_str().encode_wide().chain(Some(0)).collect();
-        // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW, and CREATE_BREAKAWAY_FROM_JOB, which a job that does not allow it refuses
+        // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW, and CREATE_BREAKAWAY_FROM_JOB unless inside an HPC scheduler job.
         const BASE: u32 = 0x0000_0008 | 0x0000_0200 | 0x0800_0000;
         const BREAKAWAY: u32 = 0x0100_0000;
-        for flags in [BASE | BREAKAWAY, BASE] {
+        let hpc = in_hpc_job();
+        let flag_attempts: &[u32] = if hpc { &[BASE] } else { &[BASE | BREAKAWAY, BASE] };
+        for &flags in flag_attempts {
             let si = StartupInfoW {
                 cb: std::mem::size_of::<StartupInfoW>() as u32,
                 reserved: std::ptr::null_mut(),
@@ -277,14 +575,433 @@ pub fn spawn_detached(program: &std::path::Path, args: &[std::ffi::OsString]) ->
     #[cfg(not(windows))]
     {
         use std::os::unix::process::CommandExt;
-        std::process::Command::new(program)
-            .args(args)
+        let mut cmd = std::process::Command::new(program);
+        cmd.args(args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .process_group(0)
-            .spawn()
-            .map(|_| ())
+            .stderr(std::process::Stdio::null());
+        if !in_hpc_job() {
+            cmd.process_group(0);
+        }
+        cmd.spawn().map(|_| ())
+    }
+}
+
+/// Parsed CLI flags for `nyx-worker` (`--sandbox` / `NYX_WORKER_SANDBOX=1` plus `--job <dir>` or `<dir>`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkerCliArgs {
+    pub sandbox: bool,
+    pub job_dir: Option<std::path::PathBuf>,
+    pub forward_args: Vec<String>,
+}
+
+/// Returns `true` when `NYX_WORKER_SANDBOX` asks for opt-in worker containment (`1`, `true`, or `yes`).
+pub fn is_sandbox_env_enabled(val: Option<&str>) -> bool {
+    val.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+/// Parses `nyx-worker` CLI flags, extracting optional `--sandbox` while preserving `--job <dir>`, `--worker <dir>`, and `<dir>`.
+pub fn parse_worker_args(args: &[String], sandbox_env: Option<&str>) -> WorkerCliArgs {
+    let mut sandbox = is_sandbox_env_enabled(sandbox_env);
+    let mut forward_args = Vec::with_capacity(args.len());
+    for arg in args {
+        if arg == "--sandbox" {
+            sandbox = true;
+        } else {
+            forward_args.push(arg.clone());
+        }
+    }
+    if forward_args.len() == 1 && !forward_args[0].starts_with('-') {
+        let dir = forward_args[0].clone();
+        forward_args = vec!["--job".to_string(), dir];
+    }
+    let job_dir = match forward_args.as_slice() {
+        [flag, dir] if flag == "--job" || flag == "--worker" => Some(std::path::PathBuf::from(dir)),
+        _ => None,
+    };
+    WorkerCliArgs { sandbox, job_dir, forward_args }
+}
+
+/// Filesystem access tier for a path rule in the worker Landlock allowlist.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SandboxAccess {
+    ReadOnly,
+    ReadWrite,
+    DeviceReadWrite,
+}
+
+/// One path rule in the opt-in worker sandbox allowlist.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SandboxPathRule {
+    pub path: std::path::PathBuf,
+    pub access: SandboxAccess,
+    pub required: bool,
+}
+
+fn push_sandbox_rule(
+    rules: &mut Vec<SandboxPathRule>,
+    path: std::path::PathBuf,
+    access: SandboxAccess,
+    required: bool,
+) {
+    if path.as_os_str().is_empty() {
+        return;
+    }
+    if let Some(existing) = rules.iter_mut().find(|r| r.path == path) {
+        existing.required |= required;
+        existing.access = match (existing.access, access) {
+            (SandboxAccess::ReadWrite, _) | (_, SandboxAccess::ReadWrite) => SandboxAccess::ReadWrite,
+            (SandboxAccess::DeviceReadWrite, _) | (_, SandboxAccess::DeviceReadWrite) => SandboxAccess::DeviceReadWrite,
+            _ => SandboxAccess::ReadOnly,
+        };
+        return;
+    }
+    rules.push(SandboxPathRule { path, access, required });
+}
+
+/// Builds the directory/device allowlist for `apply_worker_sandbox` from an explicit environment and path probe.
+pub fn build_worker_sandbox_allowlist_with(
+    job_dir: &std::path::Path,
+    exe_path: Option<&std::path::Path>,
+    get_env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+    nvidia_devs: &[std::path::PathBuf],
+    path_exists: &dyn Fn(&std::path::Path) -> bool,
+) -> Vec<SandboxPathRule> {
+    use std::path::{Path, PathBuf};
+
+    let mut rules = Vec::new();
+    push_sandbox_rule(&mut rules, job_dir.to_path_buf(), SandboxAccess::ReadWrite, true);
+    let job_tmp = job_dir.join("tmp");
+    if path_exists(&job_tmp) {
+        push_sandbox_rule(&mut rules, job_tmp, SandboxAccess::ReadWrite, false);
+    }
+
+    for sys_ro in [
+        "/usr",
+        "/lib",
+        "/lib64",
+        "/etc",
+        "/opt",
+        "/proc/self",
+        "/proc/meminfo",
+        "/proc/cpuinfo",
+        "/sys/fs/cgroup",
+        "/sys/devices",
+        "/sys/dev",
+    ] {
+        let p = Path::new(sys_ro);
+        if path_exists(p) {
+            push_sandbox_rule(&mut rules, p.to_path_buf(), SandboxAccess::ReadOnly, false);
+        }
+    }
+
+    if let Some(mats) = get_env("NYX_MATERIALS") {
+        for dir in std::env::split_paths(&mats) {
+            if !dir.as_os_str().is_empty() && path_exists(&dir) {
+                push_sandbox_rule(&mut rules, dir, SandboxAccess::ReadOnly, false);
+            }
+        }
+    }
+
+    if let Some(exe_dir) = exe_path.and_then(Path::parent) {
+        for rel in [
+            exe_dir.join("materials"),
+            exe_dir.join("..").join("materials"),
+            exe_dir.join("..").join("share").join("nyx").join("materials"),
+        ] {
+            if path_exists(&rel) {
+                push_sandbox_rule(&mut rules, rel, SandboxAccess::ReadOnly, false);
+            }
+        }
+    }
+
+    for dev_path in ["/dev/dri", "/dev/null", "/dev/zero", "/dev/urandom"] {
+        let p = Path::new(dev_path);
+        if path_exists(p) {
+            push_sandbox_rule(&mut rules, p.to_path_buf(), SandboxAccess::DeviceReadWrite, false);
+        }
+    }
+    for dev in nvidia_devs {
+        if path_exists(dev) {
+            push_sandbox_rule(&mut rules, dev.clone(), SandboxAccess::DeviceReadWrite, false);
+        }
+    }
+
+    if let Some(slurm_tmp) = get_env("SLURM_TMPDIR").filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(&slurm_tmp);
+        if path_exists(&p) {
+            push_sandbox_rule(&mut rules, p.clone(), SandboxAccess::ReadOnly, false);
+        }
+        let p_tmp = p.join("tmp");
+        if path_exists(&p_tmp) {
+            push_sandbox_rule(&mut rules, p_tmp, SandboxAccess::ReadOnly, false);
+        }
+    }
+    if in_hpc_job_from(&|k| get_env(k).and_then(|v| v.into_string().ok())) {
+        let tmp = Path::new("/tmp");
+        if path_exists(tmp) {
+            push_sandbox_rule(&mut rules, tmp.to_path_buf(), SandboxAccess::ReadOnly, false);
+        }
+    }
+
+    rules
+}
+
+/// Builds the host allowlist for `apply_worker_sandbox(job_dir)`.
+pub fn build_worker_sandbox_allowlist(job_dir: &std::path::Path) -> Vec<SandboxPathRule> {
+    let exe = std::env::current_exe().ok();
+    let nvidia_devs = {
+        #[cfg(target_os = "linux")]
+        {
+            let mut devs = Vec::new();
+            if let Ok(rd) = std::fs::read_dir("/dev") {
+                for entry in rd.flatten() {
+                    if let Some(name) = entry.file_name().to_str() {
+                        if name.starts_with("nvidia") {
+                            devs.push(entry.path());
+                        }
+                    }
+                }
+                devs.sort();
+            }
+            devs
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Vec::new()
+        }
+    };
+    build_worker_sandbox_allowlist_with(job_dir, exe.as_deref(), &|k| std::env::var_os(k), &nvidia_devs, &|p| {
+        p.exists()
+    })
+}
+
+/// Applies opt-in OS containment scoped to `job_dir` (`--sandbox` / `NYX_WORKER_SANDBOX=1`).
+///
+/// On Linux this enforces `PR_SET_NO_NEW_PRIVS` and a directory-scoped Landlock ruleset (degrading gracefully
+/// on legacy HPC kernels returning `ENOSYS` or `EOPNOTSUPP`). On Windows it applies child-process creation
+/// mitigation where supported without blocking dynamic code needed by GPU ICD drivers.
+pub fn apply_worker_sandbox(job_dir: &std::path::Path) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::ffi::{c_char, CString};
+        use std::os::unix::ffi::OsStrExt;
+
+        const PR_SET_NO_NEW_PRIVS: i32 = 38;
+        const SYS_LANDLOCK_CREATE_RULESET: isize = 444;
+        const SYS_LANDLOCK_ADD_RULE: isize = 445;
+        const SYS_LANDLOCK_RESTRICT_SELF: isize = 446;
+        const LANDLOCK_CREATE_RULESET_VERSION: usize = 1;
+        const LANDLOCK_RULE_PATH_BENEATH: usize = 1;
+
+        const LANDLOCK_ACCESS_FS_EXECUTE: u64 = 1 << 0;
+        const LANDLOCK_ACCESS_FS_WRITE_FILE: u64 = 1 << 1;
+        const LANDLOCK_ACCESS_FS_READ_FILE: u64 = 1 << 2;
+        const LANDLOCK_ACCESS_FS_READ_DIR: u64 = 1 << 3;
+        const LANDLOCK_ACCESS_FS_ABI1_ALL: u64 = (1u64 << 13) - 1;
+        const LANDLOCK_ACCESS_FS_REFER: u64 = 1 << 13;
+        const LANDLOCK_ACCESS_FS_TRUNCATE: u64 = 1 << 14;
+
+        const O_PATH: i32 = 0o10000000;
+        const O_CLOEXEC: i32 = 0x80000;
+        const ENOENT: i32 = 2;
+        const EACCES: i32 = 13;
+        const ENOTDIR: i32 = 20;
+        const ENOSYS: i32 = 38;
+        const ELOOP: i32 = 40;
+        const EOPNOTSUPP: i32 = 95;
+
+        #[repr(C)]
+        struct LandlockRulesetAttr {
+            handled_access_fs: u64,
+        }
+
+        #[repr(C, packed)]
+        struct LandlockPathBeneathAttr {
+            allowed_access: u64,
+            parent_fd: i32,
+        }
+
+        extern "C" {
+            fn prctl(option: i32, ...) -> i32;
+            fn syscall(number: isize, ...) -> isize;
+            fn open(pathname: *const c_char, flags: i32, ...) -> i32;
+            fn close(fd: i32) -> i32;
+        }
+
+        // SAFETY: `prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)` takes scalar arguments only.
+        if unsafe { prctl(PR_SET_NO_NEW_PRIVS, 1usize, 0usize, 0usize, 0usize) } != 0 {
+            return Err(format!("prctl(PR_SET_NO_NEW_PRIVS) failed: {}", std::io::Error::last_os_error()));
+        }
+
+        // SAFETY: `LANDLOCK_CREATE_RULESET_VERSION` takes null attr pointer and size 0.
+        let abi = unsafe {
+            syscall(
+                SYS_LANDLOCK_CREATE_RULESET,
+                std::ptr::null::<LandlockRulesetAttr>(),
+                0usize,
+                LANDLOCK_CREATE_RULESET_VERSION,
+            )
+        };
+        if abi < 0 {
+            let err = std::io::Error::last_os_error();
+            if matches!(err.raw_os_error(), Some(ENOSYS | EOPNOTSUPP)) {
+                return Ok(());
+            }
+            return Err(format!("landlock ABI probe failed: {err}"));
+        }
+        if abi < 1 {
+            return Ok(());
+        }
+
+        let mut handled = LANDLOCK_ACCESS_FS_ABI1_ALL;
+        if abi >= 2 {
+            handled |= LANDLOCK_ACCESS_FS_REFER;
+        }
+        if abi >= 3 {
+            handled |= LANDLOCK_ACCESS_FS_TRUNCATE;
+        }
+
+        let attr = LandlockRulesetAttr { handled_access_fs: handled };
+        // SAFETY: `attr` is valid initialized storage matching `LandlockRulesetAttr` size.
+        let ruleset_fd = unsafe {
+            syscall(
+                SYS_LANDLOCK_CREATE_RULESET,
+                &attr as *const LandlockRulesetAttr,
+                std::mem::size_of::<LandlockRulesetAttr>(),
+                0usize,
+            )
+        };
+        if ruleset_fd < 0 {
+            let err = std::io::Error::last_os_error();
+            if matches!(err.raw_os_error(), Some(ENOSYS | EOPNOTSUPP)) {
+                return Ok(());
+            }
+            return Err(format!("landlock_create_ruleset failed: {err}"));
+        }
+        let ruleset_i32 = ruleset_fd as i32;
+
+        let apply_rules = || -> Result<(), String> {
+            let allowlist = build_worker_sandbox_allowlist(job_dir);
+            for rule in allowlist {
+                let meta = match std::fs::metadata(&rule.path) {
+                    Ok(m) => m,
+                    Err(e) if !rule.required => {
+                        let _ = e;
+                        continue;
+                    }
+                    Err(e) => {
+                        return Err(format!("sandbox path {}: {e}", rule.path.display()));
+                    }
+                };
+                let c_path = match CString::new(rule.path.as_os_str().as_bytes()) {
+                    Ok(c) => c,
+                    Err(_) if !rule.required => continue,
+                    Err(e) => return Err(format!("sandbox path {}: {e}", rule.path.display())),
+                };
+                // SAFETY: `c_path` is a NUL-terminated path string; `O_PATH | O_CLOEXEC` opens only a path descriptor.
+                let path_fd = unsafe { open(c_path.as_ptr(), O_PATH | O_CLOEXEC) };
+                if path_fd < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if !rule.required && matches!(err.raw_os_error(), Some(ENOENT | ENOTDIR | EACCES | ELOOP)) {
+                        continue;
+                    }
+                    return Err(format!("open(O_PATH) {}: {err}", rule.path.display()));
+                }
+                let is_dir = meta.is_dir();
+                let allowed_access = match (rule.access, is_dir) {
+                    (SandboxAccess::ReadOnly, true) => {
+                        (LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR | LANDLOCK_ACCESS_FS_EXECUTE)
+                            & handled
+                    }
+                    (SandboxAccess::ReadOnly, false) => {
+                        (LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_EXECUTE) & handled
+                    }
+                    (SandboxAccess::ReadWrite, true) => handled,
+                    (SandboxAccess::ReadWrite, false) => {
+                        (LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_TRUNCATE)
+                            & handled
+                    }
+                    (SandboxAccess::DeviceReadWrite, true) => {
+                        (LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_READ_DIR)
+                            & handled
+                    }
+                    (SandboxAccess::DeviceReadWrite, false) => {
+                        (LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE) & handled
+                    }
+                };
+                let path_beneath = LandlockPathBeneathAttr { allowed_access, parent_fd: path_fd };
+                // SAFETY: `ruleset_fd` and `path_fd` are live open descriptors and `path_beneath` is `#[repr(C, packed)]`.
+                let rc = unsafe {
+                    syscall(
+                        SYS_LANDLOCK_ADD_RULE,
+                        ruleset_fd,
+                        LANDLOCK_RULE_PATH_BENEATH,
+                        &path_beneath as *const LandlockPathBeneathAttr,
+                        0usize,
+                    )
+                };
+                let add_err = if rc < 0 { Some(std::io::Error::last_os_error()) } else { None };
+                // SAFETY: `path_fd` is owned by this loop iteration and closed unconditionally.
+                unsafe {
+                    let _ = close(path_fd);
+                }
+                if let Some(err) = add_err {
+                    if rule.required {
+                        return Err(format!("landlock_add_rule {}: {err}", rule.path.display()));
+                    }
+                }
+            }
+            // SAFETY: `ruleset_fd` is a valid configured Landlock ruleset descriptor.
+            if unsafe { syscall(SYS_LANDLOCK_RESTRICT_SELF, ruleset_fd, 0usize) } < 0 {
+                return Err(format!("landlock_restrict_self failed: {}", std::io::Error::last_os_error()));
+            }
+            Ok(())
+        };
+
+        let res = apply_rules();
+        // SAFETY: `ruleset_i32` is closed unconditionally before returning.
+        unsafe {
+            let _ = close(ruleset_i32);
+        }
+        res
+    }
+    #[cfg(windows)]
+    {
+        let _ = job_dir;
+        const PROCESS_CHILD_PROCESS_POLICY: i32 = 13;
+        const ERROR_NOT_SUPPORTED: i32 = 50;
+        const ERROR_INVALID_PARAMETER: i32 = 87;
+
+        #[repr(C)]
+        struct PolicyFlags {
+            flags: u32,
+        }
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn SetProcessMitigationPolicy(mitigation_policy: i32, buffer: *const PolicyFlags, length: usize) -> i32;
+        }
+
+        // Only restrict child process creation; do NOT enable ProcessDynamicCodePolicy so GPU ICD drivers keep working.
+        let buf = PolicyFlags { flags: 1 };
+        // SAFETY: `buf` is a 4-byte `#[repr(C)]` `PROCESS_MITIGATION_CHILD_PROCESS_POLICY` struct that outlives the call.
+        let ok = unsafe {
+            SetProcessMitigationPolicy(PROCESS_CHILD_PROCESS_POLICY, &buf, std::mem::size_of::<PolicyFlags>())
+        };
+        if ok != 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if matches!(err.raw_os_error(), Some(ERROR_NOT_SUPPORTED | ERROR_INVALID_PARAMETER)) {
+            return Ok(());
+        }
+        Err(format!("ProcessChildProcessPolicy failed: {err}"))
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let _ = job_dir;
+        Ok(())
     }
 }
 
@@ -313,5 +1030,206 @@ mod tests {
         if !cfg!(windows) {
             assert!(!accepted);
         }
+    }
+
+    #[test]
+    fn system_memory_clamping_parsers_for_cgroup_and_slurm() {
+        let host = (64_u64 * 1024 * 1024 * 1024, 32_u64 * 1024 * 1024 * 1024);
+
+        // cgroup v2: "max" ignored, numeric cap clamps total and available via memory.current
+        assert!(super::parse_cgroup_v2_limits("max\n", Some("1000\n")).is_none());
+        let (cap, used) = super::parse_cgroup_v2_limits("4294967296\n", Some("1073741824\n")).unwrap();
+        assert_eq!(super::clamp_memory_cap(host, cap, used), (4_294_967_296, 3_221_225_472));
+
+        // cgroup v1: sentinel values >= host are ignored
+        assert!(super::parse_cgroup_v1_limits("9223372036854771712\n", Some("100\n"), host.0).is_none());
+        let (cap1, used1) = super::parse_cgroup_v1_limits("2147483648\n", Some("536870912\n"), host.0).unwrap();
+        assert_eq!(super::clamp_memory_cap(host, cap1, used1), (2_147_483_648, 1_610_612_736));
+
+        // SLURM_MEM_PER_NODE and SLURM_MEM_PER_CPU * cpus
+        let slurm_node = super::parse_slurm_memory_limit(&|k| match k {
+            "SLURM_MEM_PER_NODE" => Some("2048".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(slurm_node, 2048 * 1_048_576);
+
+        let slurm_cpu = super::parse_slurm_memory_limit(&|k| match k {
+            "SLURM_MEM_PER_CPU" => Some("512".into()),
+            "SLURM_CPUS_PER_TASK" => Some("4".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(slurm_cpu, 2048 * 1_048_576);
+
+        let slurm_fallback_node_cpus = super::parse_slurm_memory_limit(&|k| match k {
+            "SLURM_MEM_PER_CPU" => Some("256".into()),
+            "SLURM_CPUS_ON_NODE" => Some("8(x2)".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(slurm_fallback_node_cpus, 2048 * 1_048_576);
+
+        // Process-level HPC job detector
+        assert!(!super::in_hpc_job_from(&|_| None));
+        assert!(super::in_hpc_job_from(&|k| (k == "SLURM_JOB_ID").then(|| "12345".into())));
+        assert!(super::in_hpc_job_from(&|k| (k == "PBS_JOBID").then(|| "99.pbs".into())));
+        assert!(super::in_hpc_job_from(&|k| (k == "LSB_JOBID").then(|| "77".into())));
+    }
+
+    #[test]
+    fn system_memory_clamps_slurm_env_in_subprocess() {
+        if std::env::var("NYX_TEST_SLURM_MEM_CHILD").as_deref() == Ok("1") {
+            let (total, avail) = super::system_memory().expect("system_memory");
+            assert!(total <= 128 * 1_048_576, "expected clamped total <= 128 MiB, got {total}");
+            assert!(avail <= total && avail > 0, "unexpected avail={avail} total={total}");
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        let out = std::process::Command::new(exe)
+            .args(["--exact", "process::tests::system_memory_clamps_slurm_env_in_subprocess", "--nocapture"])
+            .env("NYX_TEST_SLURM_MEM_CHILD", "1")
+            .env("SLURM_MEM_PER_NODE", "128")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_job_object_memory_limit_queries_active_limits() {
+        use super::win_job::*;
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            assert!(!job.is_null());
+            let mut info = JobObjectExtendedLimitInformation::default();
+            info.basic.limit_flags = JOB_OBJECT_LIMIT_JOB_MEMORY | JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+            info.job_memory_limit = 512 * 1024 * 1024;
+            info.process_memory_limit = 256 * 1024 * 1024;
+            let ok = SetInformationJobObject(
+                job,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                (&raw const info).cast(),
+                std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+            );
+            assert_ne!(ok, 0);
+            assert_eq!(query_job_memory_limit(job), Some(256 * 1024 * 1024));
+            CloseHandle(job);
+        }
+    }
+
+    #[test]
+    fn worker_cli_sandbox_parsing_handles_flags_shorthand_and_env() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+
+        // Default `--job <dir>` without `--sandbox` or env
+        let p = super::parse_worker_args(&s(&["--job", "/tmp/job1"]), None);
+        assert!(!p.sandbox);
+        assert_eq!(p.job_dir.as_deref(), Some(std::path::Path::new("/tmp/job1")));
+        assert_eq!(p.forward_args, s(&["--job", "/tmp/job1"]));
+
+        // `--sandbox --job <dir>` and `--job <dir> --sandbox`
+        let p = super::parse_worker_args(&s(&["--sandbox", "--job", "/tmp/job2"]), None);
+        assert!(p.sandbox);
+        assert_eq!(p.job_dir.as_deref(), Some(std::path::Path::new("/tmp/job2")));
+        assert_eq!(p.forward_args, s(&["--job", "/tmp/job2"]));
+
+        let p = super::parse_worker_args(&s(&["--job", "/tmp/job3", "--sandbox"]), None);
+        assert!(p.sandbox);
+        assert_eq!(p.job_dir.as_deref(), Some(std::path::Path::new("/tmp/job3")));
+        assert_eq!(p.forward_args, s(&["--job", "/tmp/job3"]));
+
+        // Bare `<dir>` shorthand + `--sandbox <dir>`
+        let p = super::parse_worker_args(&s(&["/tmp/job4"]), None);
+        assert!(!p.sandbox);
+        assert_eq!(p.job_dir.as_deref(), Some(std::path::Path::new("/tmp/job4")));
+        assert_eq!(p.forward_args, s(&["--job", "/tmp/job4"]));
+
+        let p = super::parse_worker_args(&s(&["--sandbox", "/tmp/job5"]), None);
+        assert!(p.sandbox);
+        assert_eq!(p.job_dir.as_deref(), Some(std::path::Path::new("/tmp/job5")));
+        assert_eq!(p.forward_args, s(&["--job", "/tmp/job5"]));
+
+        // `NYX_WORKER_SANDBOX=1` enables sandbox; `"0"` keeps it disabled
+        let p = super::parse_worker_args(&s(&["--job", "/tmp/job6"]), Some("1"));
+        assert!(p.sandbox);
+        let p = super::parse_worker_args(&s(&["--job", "/tmp/job6"]), Some("0"));
+        assert!(!p.sandbox);
+    }
+
+    #[test]
+    fn worker_sandbox_allowlist_builder_scopes_job_materials_gpu_and_slurm() {
+        use super::{build_worker_sandbox_allowlist_with, SandboxAccess};
+        use std::ffi::OsString;
+        use std::path::{Path, PathBuf};
+
+        let job_dir = Path::new("/scratch/nyx-job-42");
+        let exe = Path::new("/opt/nyx/bin/nyx-worker");
+        let mat_a = Path::new("/shared/custom_mats");
+        let slurm_tmp = Path::new("/scratch/slurm_99");
+        let nvidia0 = PathBuf::from("/dev/nvidia0");
+
+        let joined_mats = std::env::join_paths([mat_a]).unwrap();
+        let existing: std::collections::BTreeSet<PathBuf> = [
+            job_dir.to_path_buf(),
+            job_dir.join("tmp"),
+            PathBuf::from("/usr"),
+            PathBuf::from("/lib"),
+            PathBuf::from("/etc"),
+            mat_a.to_path_buf(),
+            PathBuf::from("/opt/nyx/bin/materials"),
+            PathBuf::from("/dev/dri"),
+            nvidia0.clone(),
+            slurm_tmp.to_path_buf(),
+            slurm_tmp.join("tmp"),
+        ]
+        .into_iter()
+        .collect();
+
+        let rules = build_worker_sandbox_allowlist_with(
+            job_dir,
+            Some(exe),
+            &|k| match k {
+                "NYX_MATERIALS" => Some(joined_mats.clone()),
+                "SLURM_TMPDIR" => Some(OsString::from(slurm_tmp)),
+                "SLURM_JOB_ID" => Some(OsString::from("99")),
+                _ => None,
+            },
+            std::slice::from_ref(&nvidia0),
+            &|p| existing.contains(p),
+        );
+
+        let find = |p: &Path| rules.iter().find(|r| r.path == p);
+        assert_eq!(find(job_dir).map(|r| (r.access, r.required)), Some((SandboxAccess::ReadWrite, true)));
+        assert_eq!(find(&job_dir.join("tmp")).map(|r| r.access), Some(SandboxAccess::ReadWrite));
+        assert_eq!(find(Path::new("/usr")).map(|r| r.access), Some(SandboxAccess::ReadOnly));
+        assert_eq!(find(Path::new("/lib")).map(|r| r.access), Some(SandboxAccess::ReadOnly));
+        assert_eq!(find(Path::new("/etc")).map(|r| r.access), Some(SandboxAccess::ReadOnly));
+        assert!(find(Path::new("/lib64")).is_none(), "non-existent /lib64 must be omitted");
+        assert_eq!(find(mat_a).map(|r| r.access), Some(SandboxAccess::ReadOnly));
+        assert_eq!(find(Path::new("/opt/nyx/bin/materials")).map(|r| r.access), Some(SandboxAccess::ReadOnly));
+        assert_eq!(find(Path::new("/dev/dri")).map(|r| r.access), Some(SandboxAccess::DeviceReadWrite));
+        assert_eq!(find(&nvidia0).map(|r| r.access), Some(SandboxAccess::DeviceReadWrite));
+        assert_eq!(find(slurm_tmp).map(|r| r.access), Some(SandboxAccess::ReadOnly));
+        assert_eq!(find(&slurm_tmp.join("tmp")).map(|r| r.access), Some(SandboxAccess::ReadOnly));
+    }
+
+    #[test]
+    fn worker_sandbox_applies_safely_in_subprocess() {
+        if std::env::var("NYX_TEST_WORKER_SANDBOX_CHILD").as_deref() == Ok("1") {
+            let dir = std::env::temp_dir().join(format!("nyx-sandbox-unit-{}", std::process::id()));
+            std::fs::create_dir_all(dir.join("tmp")).unwrap();
+            let res = super::apply_worker_sandbox(&dir);
+            let _ = std::fs::remove_dir_all(&dir);
+            res.expect("apply_worker_sandbox must succeed or degrade gracefully");
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        let out = std::process::Command::new(exe)
+            .args(["--exact", "process::tests::worker_sandbox_applies_safely_in_subprocess", "--nocapture"])
+            .env("NYX_TEST_WORKER_SANDBOX_CHILD", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     }
 }

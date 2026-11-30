@@ -328,3 +328,31 @@ fn version_and_help_exit_zero_headlessly() {
         assert!(out.contains("Usage:") && out.contains("--batch"), "{flag}: {out}");
     }
 }
+
+#[test]
+fn run_sandbox_confines_jsonl_paths_without_breaking_default_cwd_runs() {
+    let dir = tmp("jsonl-sandbox");
+    let sub = dir.join("work");
+    std::fs::create_dir_all(&sub).unwrap();
+    let esc = sub.join("escape.jsonl");
+    std::fs::write(
+        &esc,
+        "{\"cmd\":\"project_new\",\"args\":{\"dim\":2,\"title\":\"sb\"}}\n{\"cmd\":\"project_save\",\"args\":{\"path\":\"../outside.nyx.json\"}}\n",
+    )
+    .unwrap();
+    for flag in ["--sandbox", "--strict-paths"] {
+        let o = nyx(&["run", esc.to_str().unwrap(), flag]);
+        assert_eq!(o.status.code(), Some(1), "{flag}: {}", text(&o.stderr));
+        assert!(!dir.join("outside.nyx.json").exists(), "{flag} wrote outside sandbox");
+    }
+
+    let ok = sub.join("inside.jsonl");
+    std::fs::write(
+        &ok,
+        "{\"cmd\":\"project_new\",\"args\":{\"dim\":2,\"title\":\"ok\"}}\n{\"cmd\":\"project_save\",\"args\":{\"path\":\"saved.nyx.json\"}}\n",
+    )
+    .unwrap();
+    let o = nyx(&["run", ok.to_str().unwrap(), "--sandbox"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    assert!(sub.join("saved.nyx.json").is_file());
+}

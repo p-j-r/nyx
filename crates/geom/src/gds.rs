@@ -859,10 +859,46 @@ impl Default for FlatWorld {
     }
 }
 
-/// Expands a GDSII `PATH` centerline into one or more closed counter-clockwise polygons in metres.
+/// Expands a GDSII `PATH` centerline into one or more closed counter-clockwise polygons in metres,
+/// enforcing [`GdsImportLimits::default().max_decompose_vertices`].
 pub fn expand_path_polygons(centerline: &[V2], width: f64, pathtype: i16, bgnextn: f64, endextn: f64) -> Vec<Vec<V2>> {
+    expand_path_polygons_with_limits(
+        centerline,
+        width,
+        pathtype,
+        bgnextn,
+        endextn,
+        GdsImportLimits::default().max_decompose_vertices,
+    )
+    .unwrap_or_default()
+}
+
+/// Expands a GDSII `PATH` centerline into one or more closed counter-clockwise polygons in metres,
+/// enforcing finite coordinates/extensions and `max_vertices` caps on input centerline and output polygons.
+pub fn expand_path_polygons_with_limits(
+    centerline: &[V2],
+    width: f64,
+    pathtype: i16,
+    bgnextn: f64,
+    endextn: f64,
+    max_vertices: usize,
+) -> GeomResult<Vec<Vec<V2>>> {
     if width <= 0.0 || !width.is_finite() {
-        return Vec::new();
+        return Ok(Vec::new());
+    }
+    if centerline.len() > max_vertices {
+        return Err(GeomError(format!(
+            "GDSII PATH centerline has {} vertices, exceeding max_decompose_vertices limit ({max_vertices})",
+            centerline.len()
+        )));
+    }
+    if pathtype == 4 && (!bgnextn.is_finite() || !endextn.is_finite()) {
+        return Err(GeomError("GDSII PATH extensions (BGNEXTN/ENDEXTN) must be finite".into()));
+    }
+    for &p in centerline {
+        if !p[0].is_finite() || !p[1].is_finite() {
+            return Err(GeomError("GDSII PATH centerline contains non-finite coordinates".into()));
+        }
     }
     let eps = 1e-13 * width.max(1e-12);
     let mut pts: Vec<V2> = Vec::with_capacity(centerline.len());
@@ -872,7 +908,13 @@ pub fn expand_path_polygons(centerline: &[V2], width: f64, pathtype: i16, bgnext
         }
     }
     if pts.len() < 2 {
-        return Vec::new();
+        return Ok(Vec::new());
+    }
+    if pts.len() > max_vertices {
+        return Err(GeomError(format!(
+            "GDSII PATH centerline has {} vertices, exceeding max_decompose_vertices limit ({max_vertices})",
+            pts.len()
+        )));
     }
     let hw = 0.5 * width;
     let m = pts.len() - 1;
@@ -882,6 +924,9 @@ pub fn expand_path_polygons(centerline: &[V2], width: f64, pathtype: i16, bgnext
     for i in 0..m {
         let d = sub2(pts[i + 1], pts[i]);
         let l = norm2(d);
+        if !l.is_finite() || l <= 0.0 {
+            return Err(GeomError("GDSII PATH segment length is degenerate or non-finite".into()));
+        }
         seg_lens.push(l);
         let t = [d[0] / l, d[1] / l];
         tangents.push(t);
@@ -970,20 +1015,37 @@ pub fn expand_path_polygons(centerline: &[V2], width: f64, pathtype: i16, bgnext
             }
         }
         let ring = clean_ring(&ring, eps);
+        if ring.len() > max_vertices {
+            return Err(GeomError(format!(
+                "GDSII PATH expansion has {} vertices, exceeding max_decompose_vertices limit ({max_vertices})",
+                ring.len()
+            )));
+        }
         if ring.len() >= 3 && is_simple_ring(&ring, eps) && polygon_area(&ring) > 0.0 {
-            return vec![ring];
+            return Ok(vec![ring]);
         }
     }
 
     // Fallback for tight self-overlapping bends: emit one convex rectangle/capsule per segment plus round/square vertex joins
     // (boolean union in `arrange` merges them cleanly).
     let mut out = Vec::new();
+    let mut total_verts = 0usize;
+    let mut push_piece = |piece: Vec<V2>| -> GeomResult<()> {
+        total_verts = total_verts.saturating_add(piece.len());
+        if total_verts > max_vertices {
+            return Err(GeomError(format!(
+                "GDSII PATH fallback expansion reaches {total_verts} vertices, exceeding max_decompose_vertices limit ({max_vertices})"
+            )));
+        }
+        out.push(piece);
+        Ok(())
+    };
     for i in 0..m {
         let a = if i == 0 { p_start } else { pts[i] };
         let b = if i + 1 == m { p_end } else { pts[i + 1] };
         if dist2(a, b) > eps {
             let n = normals[i];
-            out.push(vec![sub2(a, mul2(n, hw)), sub2(b, mul2(n, hw)), add2(b, mul2(n, hw)), add2(a, mul2(n, hw))]);
+            push_piece(vec![sub2(a, mul2(n, hw)), sub2(b, mul2(n, hw)), add2(b, mul2(n, hw)), add2(a, mul2(n, hw))])?;
         }
     }
     let disk = |c: V2| -> Vec<V2> {
@@ -996,13 +1058,13 @@ pub fn expand_path_polygons(centerline: &[V2], width: f64, pathtype: i16, bgnext
             .collect()
     };
     for &p in &pts[1..m] {
-        out.push(disk(p));
+        push_piece(disk(p))?;
     }
     if pathtype == 1 {
-        out.push(disk(pts[0]));
-        out.push(disk(pts[m]));
+        push_piece(disk(pts[0]))?;
+        push_piece(disk(pts[m]))?;
     }
-    out
+    Ok(out)
 }
 
 fn seg_properly_crosses(a: V2, b: V2, c: V2, d: V2, tol: f64) -> bool {
@@ -1113,45 +1175,99 @@ fn is_simple_ring(ring: &[V2], tol: f64) -> bool {
     true
 }
 
+struct TransitiveFrame {
+    idx: usize,
+    depth: usize,
+    has_req: bool,
+    total: usize,
+    children: Vec<(usize, usize)>,
+    next_child: usize,
+}
+
 fn count_transitive(
     cells: &[GdsCell],
     cell_map: &HashMap<&str, usize>,
-    idx: usize,
+    root_idx: usize,
     req_layers: &HashSet<(i16, i16)>,
+    max_depth: usize,
     memo: &mut HashMap<usize, (bool, usize)>,
     visiting: &mut HashSet<usize>,
 ) -> (bool, usize) {
-    if let Some(&res) = memo.get(&idx) {
+    if let Some(&res) = memo.get(&root_idx) {
         return res;
     }
-    if !visiting.insert(idx) {
+    let mut stack: Vec<TransitiveFrame> = Vec::new();
+    let make_frame = |idx: usize, depth: usize| -> TransitiveFrame {
+        let c = &cells[idx];
+        let has_req = c.boundaries.iter().any(|b| req_layers.contains(&(b.layer, b.datatype)))
+            || c.paths.iter().any(|p| req_layers.contains(&(p.layer, p.datatype)));
+        let total = c.boundaries.len() + c.paths.len() + c.texts.len();
+        let mut children = Vec::with_capacity(c.srefs.len() + c.arefs.len());
+        for s in &c.srefs {
+            if let Some(&ci) = cell_map.get(s.sname.as_str()) {
+                children.push((ci, 1usize));
+            }
+        }
+        for a in &c.arefs {
+            if let Some(&ci) = cell_map.get(a.sname.as_str()) {
+                let mult = (a.cols.max(0) as usize).saturating_mul(a.rows.max(0) as usize);
+                children.push((ci, mult));
+            }
+        }
+        TransitiveFrame { idx, depth, has_req, total, children, next_child: 0 }
+    };
+
+    if !visiting.insert(root_idx) {
         return (false, 0);
     }
-    let c = &cells[idx];
-    let mut has_req = c.boundaries.iter().any(|b| req_layers.contains(&(b.layer, b.datatype)))
-        || c.paths.iter().any(|p| req_layers.contains(&(p.layer, p.datatype)));
-    let mut total = c.boundaries.len() + c.paths.len() + c.texts.len();
-    for s in &c.srefs {
-        if let Some(&ci) = cell_map.get(s.sname.as_str()) {
-            let (hr, t) = count_transitive(cells, cell_map, ci, req_layers, memo, visiting);
-            has_req |= hr;
-            total = total.saturating_add(t);
+    stack.push(make_frame(root_idx, 0));
+
+    loop {
+        let step_child = {
+            let top = stack.last_mut().unwrap();
+            if top.next_child < top.children.len() {
+                let (ci, mult) = top.children[top.next_child];
+                let child_depth = top.depth + 1;
+                top.next_child += 1;
+                Some((ci, mult, child_depth))
+            } else {
+                None
+            }
+        };
+
+        if let Some((ci, mult, child_depth)) = step_child {
+            if let Some(&res) = memo.get(&ci) {
+                let parent = stack.last_mut().unwrap();
+                parent.has_req |= res.0;
+                parent.total = parent.total.saturating_add(res.1.saturating_mul(mult));
+            } else if child_depth > max_depth || !visiting.insert(ci) {
+                // Depth bound or cycle: contribute (false, 0) safely without stack growth.
+            } else {
+                stack.push(make_frame(ci, child_depth));
+            }
+            continue;
+        }
+
+        let done = stack.pop().unwrap();
+        visiting.remove(&done.idx);
+        let res = (done.has_req, done.total);
+        memo.insert(done.idx, res);
+        if let Some(parent) = stack.last_mut() {
+            let (_, mult) = parent.children[parent.next_child - 1];
+            parent.has_req |= res.0;
+            parent.total = parent.total.saturating_add(res.1.saturating_mul(mult));
+        } else {
+            return res;
         }
     }
-    for a in &c.arefs {
-        if let Some(&ci) = cell_map.get(a.sname.as_str()) {
-            let (hr, t) = count_transitive(cells, cell_map, ci, req_layers, memo, visiting);
-            has_req |= hr;
-            let mult = (a.cols as usize).saturating_mul(a.rows as usize);
-            total = total.saturating_add(t.saturating_mul(mult));
-        }
-    }
-    visiting.remove(&idx);
-    memo.insert(idx, (has_req, total));
-    (has_req, total)
 }
 
-fn resolve_top_cell(lib: &GdsLibrary, explicit: Option<&str>, req_layers: &HashSet<(i16, i16)>) -> GeomResult<usize> {
+fn resolve_top_cell(
+    lib: &GdsLibrary,
+    explicit: Option<&str>,
+    req_layers: &HashSet<(i16, i16)>,
+    max_depth: usize,
+) -> GeomResult<usize> {
     if lib.cells.is_empty() {
         return Err(GeomError("GDSII library contains no structures (BGNSTR)".into()));
     }
@@ -1186,7 +1302,8 @@ fn resolve_top_cell(lib: &GdsLibrary, explicit: Option<&str>, req_layers: &HashS
     Ok(*roots
         .iter()
         .max_by_key(|&&i| {
-            let (has_req, total) = count_transitive(&lib.cells, &cell_map, i, req_layers, &mut memo, &mut visiting);
+            let (has_req, total) =
+                count_transitive(&lib.cells, &cell_map, i, req_layers, max_depth, &mut memo, &mut visiting);
             (has_req, total, i)
         })
         .unwrap())
@@ -1216,31 +1333,80 @@ fn transform_aabb_2d(bb: &Aabb, xf: &GdsXf) -> Option<Aabb> {
     Some(out)
 }
 
+enum MetaChildRef<'a> {
+    Sref(&'a GdsSref),
+    Aref(&'a GdsAref),
+}
+
+struct MetaFrame<'a> {
+    idx: usize,
+    depth: usize,
+    has_req: bool,
+    bb: Option<Aabb>,
+    children: Vec<(usize, MetaChildRef<'a>)>,
+    next_child: usize,
+}
+
+fn merge_cell_meta_child(dbu_m: f64, edge: &MetaChildRef<'_>, cm: CellMeta, has_req: &mut bool, bb: &mut Option<Aabb>) {
+    if !cm.has_req {
+        return;
+    }
+    *has_req = true;
+    let to_m = |p: [i32; 2]| -> V2 { [p[0] as f64 * dbu_m, p[1] as f64 * dbu_m] };
+    match edge {
+        MetaChildRef::Sref(s) => match (bb.as_mut(), cm.req_bbox) {
+            (Some(box_acc), Some(cbb)) => {
+                if let Ok(xf) = GdsXf::from_instance(s.strans, s.mag, s.angle_deg, to_m(s.xy)) {
+                    if let Some(tbb) = transform_aabb_2d(&cbb, &xf) {
+                        *box_acc = box_acc.union(&tbb);
+                    } else {
+                        *bb = None;
+                    }
+                } else {
+                    *bb = None;
+                }
+            }
+            _ => *bb = None,
+        },
+        MetaChildRef::Aref(a) => match (bb.as_mut(), cm.req_bbox) {
+            (Some(box_acc), Some(cbb)) if a.cols > 0 && a.rows > 0 && !cbb.is_empty() => {
+                let p0 = to_m(a.xy[0]);
+                let p1 = to_m(a.xy[1]);
+                let p2 = to_m(a.xy[2]);
+                let cols = a.cols as usize;
+                let rows = a.rows as usize;
+                let col_step = mul2(sub2(p1, p0), 1.0 / (cols as f64));
+                let row_step = mul2(sub2(p2, p0), 1.0 / (rows as f64));
+                if let Ok(lin) = GdsXf::from_instance(a.strans, a.mag, a.angle_deg, [0.0, 0.0]) {
+                    if let Some(rbb) = transform_aabb_2d(&cbb, &lin) {
+                        let corners = [(0usize, 0usize), (cols - 1, 0), (0, rows - 1), (cols - 1, rows - 1)];
+                        for (ic, ir) in corners {
+                            let org = add2(p0, add2(mul2(col_step, ic as f64), mul2(row_step, ir as f64)));
+                            box_acc.grow([org[0] + rbb.lo[0], org[1] + rbb.lo[1], 0.0]);
+                            box_acc.grow([org[0] + rbb.hi[0], org[1] + rbb.hi[1], 0.0]);
+                        }
+                    } else {
+                        *bb = None;
+                    }
+                } else {
+                    *bb = None;
+                }
+            }
+            _ => *bb = None,
+        },
+    }
+}
+
 fn compute_cell_meta(
     lib: &GdsLibrary,
     cell_map: &HashMap<&str, usize>,
     req_layers: &HashSet<(i16, i16)>,
     pin_layer: Option<(i16, i16)>,
+    max_depth: usize,
 ) -> Vec<CellMeta> {
-    fn dfs(
-        lib: &GdsLibrary,
-        cell_map: &HashMap<&str, usize>,
-        req_layers: &HashSet<(i16, i16)>,
-        pin_layer: Option<(i16, i16)>,
-        idx: usize,
-        state: &mut [u8],
-        out: &mut [CellMeta],
-    ) -> CellMeta {
-        if state[idx] == 2 {
-            return out[idx];
-        }
-        if state[idx] == 1 {
-            // Cycle: keep `has_req = true, req_bbox = None` so `flatten_rec` catches the cycle cleanly.
-            return CellMeta { has_req: true, req_bbox: None };
-        }
-        state[idx] = 1;
-        let dbu_m = lib.dbu_m;
-        let to_m = |p: [i32; 2]| -> V2 { [p[0] as f64 * dbu_m, p[1] as f64 * dbu_m] };
+    let dbu_m = lib.dbu_m;
+    let to_m = |p: [i32; 2]| -> V2 { [p[0] as f64 * dbu_m, p[1] as f64 * dbu_m] };
+    let make_frame = |idx: usize, depth: usize| -> MetaFrame<'_> {
         let c = &lib.cells[idx];
         let mut has_req = false;
         let mut bb = Some(Aabb::EMPTY);
@@ -1285,81 +1451,79 @@ fn compute_cell_meta(
                 }
             }
         }
+
+        let mut children = Vec::with_capacity(c.srefs.len() + c.arefs.len());
         for s in &c.srefs {
-            let Some(&ci) = cell_map.get(s.sname.as_str()) else {
+            if let Some(&ci) = cell_map.get(s.sname.as_str()) {
+                children.push((ci, MetaChildRef::Sref(s)));
+            } else {
                 has_req = true;
                 bb = None;
-                continue;
-            };
-            let cm = dfs(lib, cell_map, req_layers, pin_layer, ci, state, out);
-            if cm.has_req {
-                has_req = true;
-                match (bb.as_mut(), cm.req_bbox) {
-                    (Some(box_acc), Some(cbb)) => {
-                        if let Ok(xf) = GdsXf::from_instance(s.strans, s.mag, s.angle_deg, to_m(s.xy)) {
-                            if let Some(tbb) = transform_aabb_2d(&cbb, &xf) {
-                                *box_acc = box_acc.union(&tbb);
-                            } else {
-                                bb = None;
-                            }
-                        } else {
-                            bb = None;
-                        }
-                    }
-                    _ => bb = None,
-                }
             }
         }
         for a in &c.arefs {
-            let Some(&ci) = cell_map.get(a.sname.as_str()) else {
+            if let Some(&ci) = cell_map.get(a.sname.as_str()) {
+                children.push((ci, MetaChildRef::Aref(a)));
+            } else {
                 has_req = true;
                 bb = None;
-                continue;
-            };
-            let cm = dfs(lib, cell_map, req_layers, pin_layer, ci, state, out);
-            if cm.has_req {
-                has_req = true;
-                match (bb.as_mut(), cm.req_bbox) {
-                    (Some(box_acc), Some(cbb)) if a.cols > 0 && a.rows > 0 && !cbb.is_empty() => {
-                        let p0 = to_m(a.xy[0]);
-                        let p1 = to_m(a.xy[1]);
-                        let p2 = to_m(a.xy[2]);
-                        let cols = a.cols as usize;
-                        let rows = a.rows as usize;
-                        let col_step = mul2(sub2(p1, p0), 1.0 / (cols as f64));
-                        let row_step = mul2(sub2(p2, p0), 1.0 / (rows as f64));
-                        if let Ok(lin) = GdsXf::from_instance(a.strans, a.mag, a.angle_deg, [0.0, 0.0]) {
-                            if let Some(rbb) = transform_aabb_2d(&cbb, &lin) {
-                                let corners = [(0usize, 0usize), (cols - 1, 0), (0, rows - 1), (cols - 1, rows - 1)];
-                                for (ic, ir) in corners {
-                                    let org = add2(p0, add2(mul2(col_step, ic as f64), mul2(row_step, ir as f64)));
-                                    box_acc.grow([org[0] + rbb.lo[0], org[1] + rbb.lo[1], 0.0]);
-                                    box_acc.grow([org[0] + rbb.hi[0], org[1] + rbb.hi[1], 0.0]);
-                                }
-                            } else {
-                                bb = None;
-                            }
-                        } else {
-                            bb = None;
-                        }
-                    }
-                    _ => bb = None,
-                }
             }
         }
-
-        let res = CellMeta { has_req, req_bbox: bb };
-        out[idx] = res;
-        state[idx] = 2;
-        res
-    }
+        MetaFrame { idx, depth, has_req, bb, children, next_child: 0 }
+    };
 
     let n = lib.cells.len();
     let mut state = vec![0u8; n];
     let mut out = vec![CellMeta { has_req: true, req_bbox: None }; n];
-    for i in 0..n {
-        if state[i] == 0 {
-            dfs(lib, cell_map, req_layers, pin_layer, i, &mut state, &mut out);
+    let mut stack: Vec<MetaFrame<'_>> = Vec::new();
+
+    for root in 0..n {
+        if state[root] != 0 {
+            continue;
+        }
+        state[root] = 1;
+        stack.push(make_frame(root, 0));
+
+        while !stack.is_empty() {
+            let step = {
+                let top = stack.last_mut().unwrap();
+                if top.next_child < top.children.len() {
+                    let ci = top.children[top.next_child].0;
+                    let child_depth = top.depth + 1;
+                    let edge_idx = top.next_child;
+                    top.next_child += 1;
+                    Some((ci, child_depth, edge_idx))
+                } else {
+                    None
+                }
+            };
+
+            if let Some((ci, child_depth, edge_idx)) = step {
+                if state[ci] == 2 {
+                    let cm = out[ci];
+                    let parent = stack.last_mut().unwrap();
+                    merge_cell_meta_child(dbu_m, &parent.children[edge_idx].1, cm, &mut parent.has_req, &mut parent.bb);
+                } else if state[ci] == 1 || child_depth > max_depth {
+                    // Cycle or depth limit exceeded: keep conservative `has_req = true, req_bbox = None`
+                    // so `flatten_rec` reports the cycle/depth violation cleanly.
+                    let cm = CellMeta { has_req: true, req_bbox: None };
+                    let parent = stack.last_mut().unwrap();
+                    merge_cell_meta_child(dbu_m, &parent.children[edge_idx].1, cm, &mut parent.has_req, &mut parent.bb);
+                } else {
+                    state[ci] = 1;
+                    stack.push(make_frame(ci, child_depth));
+                }
+                continue;
+            }
+
+            let done = stack.pop().unwrap();
+            let res = CellMeta { has_req: done.has_req, req_bbox: done.bb };
+            out[done.idx] = res;
+            state[done.idx] = 2;
+            if let Some(parent) = stack.last_mut() {
+                let edge_idx = parent.next_child - 1;
+                merge_cell_meta_child(dbu_m, &parent.children[edge_idx].1, res, &mut parent.has_req, &mut parent.bb);
+            }
         }
     }
     out
@@ -1582,25 +1746,38 @@ fn compute_aref_roi_window(
     Ok(Some(ArefRoiWindow { ir_lo, ir_hi, ic_lo, ic_hi, o_w, u_w, v_w, tx_lo, tx_hi, ty_lo, ty_hi, cols }))
 }
 
-fn flatten_rec(
-    lib: &GdsLibrary,
-    cell_map: &HashMap<&str, usize>,
+struct FlattenArefState {
+    target: usize,
+    strans: u16,
+    mag: f64,
+    angle_deg: f64,
+    p0: V2,
+    col_step: V2,
+    row_step: V2,
+    ir: usize,
+    ir_hi: usize,
+    ic: usize,
+    ic_hi: usize,
+    cols: usize,
+    win: Option<ArefRoiWindow>,
+}
+
+struct FlattenFrame {
     cell_idx: usize,
     xf: GdsXf,
     depth: usize,
+    next_sref: usize,
+    next_aref: usize,
+    cur_aref: Option<FlattenArefState>,
+}
+
+fn emit_cell_leaf_geometry(
+    lib: &GdsLibrary,
+    cell: &GdsCell,
+    xf: GdsXf,
     budget: &mut FlattenBudget<'_>,
     out: &mut FlatWorld,
 ) -> GeomResult<()> {
-    let cell = &lib.cells[cell_idx];
-    if depth > budget.limits.max_depth {
-        return Err(GeomError(format!(
-            "GDSII hierarchy exceeds {} levels at cell '{}' (cyclic SREF/AREF?)",
-            budget.limits.max_depth, cell.name
-        )));
-    }
-    let elem_count = cell.boundaries.len() + cell.paths.len() + cell.texts.len() + cell.srefs.len() + cell.arefs.len();
-    budget.bump_records(elem_count, &cell.name)?;
-
     let dbu_m = lib.dbu_m;
     let to_m = |p: [i32; 2]| -> V2 { [p[0] as f64 * dbu_m, p[1] as f64 * dbu_m] };
 
@@ -1679,6 +1856,14 @@ fn flatten_rec(
             }
             continue;
         }
+        if p.xy.len() > budget.limits.max_decompose_vertices {
+            return Err(GeomError(format!(
+                "GDSII PATH in '{}' has {} vertices, exceeding max_decompose_vertices limit ({})",
+                cell.name,
+                p.xy.len(),
+                budget.limits.max_decompose_vertices
+            )));
+        }
         let mut center: Vec<V2> = Vec::with_capacity(p.xy.len());
         let mut cbb = Aabb::EMPTY;
         for &q in &p.xy {
@@ -1695,7 +1880,14 @@ fn flatten_rec(
                 continue;
             }
         }
-        for poly in expand_path_polygons(&center, w_m, p.pathtype, bgn_m, end_m) {
+        for poly in expand_path_polygons_with_limits(
+            &center,
+            w_m,
+            p.pathtype,
+            bgn_m,
+            end_m,
+            budget.limits.max_decompose_vertices,
+        )? {
             let mut pbb = Aabb::EMPTY;
             for &q in &poly {
                 pbb.grow([q[0], q[1], 0.0]);
@@ -1730,102 +1922,212 @@ fn flatten_rec(
             }
         }
     }
+    Ok(())
+}
 
-    for s in &cell.srefs {
-        let &target = cell_map
-            .get(s.sname.as_str())
-            .ok_or_else(|| GeomError(format!("GDSII SREF in '{}' references unknown cell '{}'", cell.name, s.sname)))?;
-        let child_xf = GdsXf::from_instance(s.strans, s.mag, s.angle_deg, to_m(s.xy))?;
-        let next_xf = xf.compose(&child_xf)?;
-        let cmeta = budget.cell_meta[target];
-        if !cmeta.has_req {
-            continue;
+fn flatten_rec(
+    lib: &GdsLibrary,
+    cell_map: &HashMap<&str, usize>,
+    root_idx: usize,
+    root_xf: GdsXf,
+    root_depth: usize,
+    budget: &mut FlattenBudget<'_>,
+    out: &mut FlatWorld,
+) -> GeomResult<()> {
+    let dbu_m = lib.dbu_m;
+    let to_m = |p: [i32; 2]| -> V2 { [p[0] as f64 * dbu_m, p[1] as f64 * dbu_m] };
+
+    let push_cell = |stack: &mut Vec<FlattenFrame>,
+                     budget: &mut FlattenBudget<'_>,
+                     out: &mut FlatWorld,
+                     cell_idx: usize,
+                     xf: GdsXf,
+                     depth: usize|
+     -> GeomResult<()> {
+        let cell = &lib.cells[cell_idx];
+        if depth > budget.limits.max_depth {
+            return Err(GeomError(format!(
+                "GDSII hierarchy exceeds {} levels at cell '{}' (cyclic SREF/AREF?)",
+                budget.limits.max_depth, cell.name
+            )));
         }
-        if let (Some(roi), Some(cbb)) = (budget.roi, cmeta.req_bbox) {
-            if let Some(wbb) = transform_aabb_2d(&cbb, &next_xf) {
-                if !roi_overlaps_aabb(roi, &wbb) {
-                    continue;
-                }
-            }
-        }
-        budget.bump_instance(1, &cell.name)?;
-        flatten_rec(lib, cell_map, target, next_xf, depth + 1, budget, out)?;
-    }
+        let elem_count =
+            cell.boundaries.len() + cell.paths.len() + cell.texts.len() + cell.srefs.len() + cell.arefs.len();
+        budget.bump_records(elem_count, &cell.name)?;
+        emit_cell_leaf_geometry(lib, cell, xf, budget, out)?;
+        stack.push(FlattenFrame { cell_idx, xf, depth, next_sref: 0, next_aref: 0, cur_aref: None });
+        Ok(())
+    };
 
-    for a in &cell.arefs {
-        let &target = cell_map
-            .get(a.sname.as_str())
-            .ok_or_else(|| GeomError(format!("GDSII AREF in '{}' references unknown cell '{}'", cell.name, a.sname)))?;
-        let cols = usize::try_from(a.cols)
-            .ok()
-            .filter(|&c| c > 0)
-            .ok_or_else(|| GeomError(format!("GDSII AREF cols ({}) in '{}' must be positive", a.cols, cell.name)))?;
-        let rows = usize::try_from(a.rows)
-            .ok()
-            .filter(|&r| r > 0)
-            .ok_or_else(|| GeomError(format!("GDSII AREF rows ({}) in '{}' must be positive", a.rows, cell.name)))?;
-        let total_cells = rows.checked_mul(cols).ok_or_else(|| {
-            GeomError(format!("GDSII AREF dimensions {}x{} overflow usize in '{}'", rows, cols, cell.name))
-        })?;
+    let mut stack: Vec<FlattenFrame> = Vec::new();
+    push_cell(&mut stack, budget, out, root_idx, root_xf, root_depth)?;
 
-        let cmeta = budget.cell_meta[target];
-        if !cmeta.has_req {
-            // Lazy layer clipping: skip million-element arrays with no requested layer or pin geometry.
-            continue;
-        }
+    while let Some(top) = stack.last_mut() {
+        let cell = &lib.cells[top.cell_idx];
+        let parent_xf = top.xf;
+        let child_depth = top.depth + 1;
 
-        let p0 = to_m(a.xy[0]);
-        let p1 = to_m(a.xy[1]);
-        let p2 = to_m(a.xy[2]);
-        let col_step = mul2(sub2(p1, p0), 1.0 / (cols as f64));
-        let row_step = mul2(sub2(p2, p0), 1.0 / (rows as f64));
-
-        if let (Some(roi), Some(cbb)) = (budget.roi, cmeta.req_bbox) {
-            let Some(win) = compute_aref_roi_window(&xf, a, dbu_m, cbb, roi)? else {
-                // Lazy ROI clipping: array lies completely outside ROI, skip before allocation.
+        if top.next_sref < cell.srefs.len() {
+            let s = &cell.srefs[top.next_sref];
+            top.next_sref += 1;
+            let &target = cell_map.get(s.sname.as_str()).ok_or_else(|| {
+                GeomError(format!("GDSII SREF in '{}' references unknown cell '{}'", cell.name, s.sname))
+            })?;
+            let child_xf = GdsXf::from_instance(s.strans, s.mag, s.angle_deg, to_m(s.xy))?;
+            let next_xf = parent_xf.compose(&child_xf)?;
+            let cmeta = budget.cell_meta[target];
+            if !cmeta.has_req {
                 continue;
-            };
-            let span_ir = win.ir_hi - win.ir_lo + 1;
-            let span_ic = win.ic_hi - win.ic_lo + 1;
-            if span_ir > budget.limits.max_instances.saturating_mul(4).max(4096)
-                && span_ic > budget.limits.max_instances.saturating_mul(4).max(4096)
-            {
-                return Err(GeomError(format!(
-                    "GDSII AREF ROI window ({span_ir}x{span_ic}) exceeds max_instances limit ({}) in '{}'",
-                    budget.limits.max_instances, cell.name
-                )));
             }
-            for ir in win.ir_lo..=win.ir_hi {
-                let Some((ic_lo, ic_hi)) = win.row_ic_range(ir) else {
-                    continue;
-                };
-                for ic in ic_lo..=ic_hi {
-                    budget.bump_instance(1, &cell.name)?;
-                    let origin = add2(p0, add2(mul2(col_step, ic as f64), mul2(row_step, ir as f64)));
-                    let child_xf = GdsXf::from_instance(a.strans, a.mag, a.angle_deg, origin)?;
-                    let next_xf = xf.compose(&child_xf)?;
-                    flatten_rec(lib, cell_map, target, next_xf, depth + 1, budget, out)?;
+            if let (Some(roi), Some(cbb)) = (budget.roi, cmeta.req_bbox) {
+                if let Some(wbb) = transform_aabb_2d(&cbb, &next_xf) {
+                    if !roi_overlaps_aabb(roi, &wbb) {
+                        continue;
+                    }
                 }
             }
-        } else {
-            if budget.instances.checked_add(total_cells).is_none_or(|n| n > budget.limits.max_instances) {
-                return Err(GeomError(format!(
-                    "GDSII AREF ({rows}x{cols} = {total_cells} instances) exceeds max_instances limit ({}) in '{}'",
-                    budget.limits.max_instances, cell.name
-                )));
-            }
-            for ir in 0..rows {
-                for ic in 0..cols {
-                    budget.bump_instance(1, &cell.name)?;
-                    let origin = add2(p0, add2(mul2(col_step, ic as f64), mul2(row_step, ir as f64)));
-                    let child_xf = GdsXf::from_instance(a.strans, a.mag, a.angle_deg, origin)?;
-                    let next_xf = xf.compose(&child_xf)?;
-                    flatten_rec(lib, cell_map, target, next_xf, depth + 1, budget, out)?;
+            budget.bump_instance(1, &cell.name)?;
+            push_cell(&mut stack, budget, out, target, next_xf, child_depth)?;
+            continue;
+        }
+
+        if top.cur_aref.is_none() {
+            while top.next_aref < cell.arefs.len() {
+                let a = &cell.arefs[top.next_aref];
+                top.next_aref += 1;
+                let &target = cell_map.get(a.sname.as_str()).ok_or_else(|| {
+                    GeomError(format!("GDSII AREF in '{}' references unknown cell '{}'", cell.name, a.sname))
+                })?;
+                let cols = usize::try_from(a.cols).ok().filter(|&c| c > 0).ok_or_else(|| {
+                    GeomError(format!("GDSII AREF cols ({}) in '{}' must be positive", a.cols, cell.name))
+                })?;
+                let rows = usize::try_from(a.rows).ok().filter(|&r| r > 0).ok_or_else(|| {
+                    GeomError(format!("GDSII AREF rows ({}) in '{}' must be positive", a.rows, cell.name))
+                })?;
+                let total_cells = rows.checked_mul(cols).ok_or_else(|| {
+                    GeomError(format!("GDSII AREF dimensions {}x{} overflow usize in '{}'", rows, cols, cell.name))
+                })?;
+
+                let cmeta = budget.cell_meta[target];
+                if !cmeta.has_req {
+                    continue;
+                }
+                let p0 = to_m(a.xy[0]);
+                let p1 = to_m(a.xy[1]);
+                let p2 = to_m(a.xy[2]);
+                let col_step = mul2(sub2(p1, p0), 1.0 / (cols as f64));
+                let row_step = mul2(sub2(p2, p0), 1.0 / (rows as f64));
+
+                if let (Some(roi), Some(cbb)) = (budget.roi, cmeta.req_bbox) {
+                    let Some(win) = compute_aref_roi_window(&parent_xf, a, dbu_m, cbb, roi)? else {
+                        continue;
+                    };
+                    let span_ir = win.ir_hi - win.ir_lo + 1;
+                    let span_ic = win.ic_hi - win.ic_lo + 1;
+                    if span_ir > budget.limits.max_instances.saturating_mul(4).max(4096)
+                        || span_ic > budget.limits.max_instances.saturating_mul(4).max(4096)
+                    {
+                        return Err(GeomError(format!(
+                            "GDSII AREF ROI window ({span_ir}x{span_ic}) exceeds max_instances limit ({}) in '{}'",
+                            budget.limits.max_instances, cell.name
+                        )));
+                    }
+                    let mut ir = win.ir_lo;
+                    let mut found_row = None;
+                    while ir <= win.ir_hi {
+                        if let Some((ic_lo, ic_hi)) = win.row_ic_range(ir) {
+                            found_row = Some((ir, ic_lo, ic_hi));
+                            break;
+                        }
+                        ir += 1;
+                    }
+                    if let Some((ir0, ic_lo, ic_hi)) = found_row {
+                        top.cur_aref = Some(FlattenArefState {
+                            target,
+                            strans: a.strans,
+                            mag: a.mag,
+                            angle_deg: a.angle_deg,
+                            p0,
+                            col_step,
+                            row_step,
+                            ir: ir0,
+                            ir_hi: win.ir_hi,
+                            ic: ic_lo,
+                            ic_hi,
+                            cols,
+                            win: Some(win),
+                        });
+                        break;
+                    }
+                } else {
+                    if budget.instances.checked_add(total_cells).is_none_or(|n| n > budget.limits.max_instances) {
+                        return Err(GeomError(format!(
+                            "GDSII AREF ({rows}x{cols} = {total_cells} instances) exceeds max_instances limit ({}) in '{}'",
+                            budget.limits.max_instances, cell.name
+                        )));
+                    }
+                    top.cur_aref = Some(FlattenArefState {
+                        target,
+                        strans: a.strans,
+                        mag: a.mag,
+                        angle_deg: a.angle_deg,
+                        p0,
+                        col_step,
+                        row_step,
+                        ir: 0,
+                        ir_hi: rows - 1,
+                        ic: 0,
+                        ic_hi: cols - 1,
+                        cols,
+                        win: None,
+                    });
+                    break;
                 }
             }
         }
-    }
 
+        if let Some(st) = top.cur_aref.as_mut() {
+            let ic = st.ic;
+            let ir = st.ir;
+            let origin = add2(st.p0, add2(mul2(st.col_step, ic as f64), mul2(st.row_step, ir as f64)));
+            let child_xf = GdsXf::from_instance(st.strans, st.mag, st.angle_deg, origin)?;
+            let next_xf = parent_xf.compose(&child_xf)?;
+            let target = st.target;
+
+            if st.ic < st.ic_hi {
+                st.ic += 1;
+            } else if let Some(ref win) = st.win {
+                let mut next_ir = st.ir + 1;
+                let mut found = None;
+                while next_ir <= st.ir_hi {
+                    if let Some((ic_lo, ic_hi)) = win.row_ic_range(next_ir) {
+                        found = Some((next_ir, ic_lo, ic_hi));
+                        break;
+                    }
+                    next_ir += 1;
+                }
+                if let Some((nir, nlo, nhi)) = found {
+                    st.ir = nir;
+                    st.ic = nlo;
+                    st.ic_hi = nhi;
+                } else {
+                    top.cur_aref = None;
+                }
+            } else if st.ir < st.ir_hi {
+                st.ir += 1;
+                st.ic = 0;
+                st.ic_hi = st.cols - 1;
+            } else {
+                top.cur_aref = None;
+            }
+
+            budget.bump_instance(1, &cell.name)?;
+            push_cell(&mut stack, budget, out, target, next_xf, child_depth)?;
+            continue;
+        }
+
+        stack.pop();
+    }
     Ok(())
 }
 
@@ -2498,10 +2800,10 @@ pub fn import_gds_library_with_limits(
     }
 
     let req_set: HashSet<(i16, i16)> = opts.layers.iter().map(|(_, ld)| *ld).collect();
-    let top_idx = resolve_top_cell(lib, opts.cell.as_deref(), &req_set)?;
+    let top_idx = resolve_top_cell(lib, opts.cell.as_deref(), &req_set, limits.max_depth)?;
     let top_name = lib.cells[top_idx].name.clone();
     let cell_map: HashMap<&str, usize> = lib.cells.iter().enumerate().map(|(i, c)| (c.name.as_str(), i)).collect();
-    let cell_meta = compute_cell_meta(lib, &cell_map, &req_set, opts.pin_layer);
+    let cell_meta = compute_cell_meta(lib, &cell_map, &req_set, opts.pin_layer, limits.max_depth);
 
     let mut world = FlatWorld::default();
     let mut budget = FlattenBudget {

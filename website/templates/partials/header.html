@@ -5,7 +5,7 @@
     </a>
 
     {% set path_now = current_path | default(value="/") %}
-    <nav class="header-nav" id="primary-nav" data-nav-menu aria-label="Primary navigation">
+    <nav class="header-nav" id="primary-nav" popover="auto" data-nav-menu aria-label="Primary navigation">
       {% for item in config.extra.nav %}
         {% set is_active = false %}
         {% if item.url == "/" %}
@@ -31,8 +31,9 @@
       <button type="button"
               class="nav-toggle"
               data-nav-toggle
+              popovertarget="primary-nav"
+              popovertargetaction="toggle"
               aria-controls="primary-nav"
-              aria-expanded="false"
               aria-label="Toggle navigation menu">
         Menu
       </button>

@@ -243,7 +243,7 @@ impl<T: Scalar> Vector for CpuVec<T> {
         let yc = par::RawCols::new(&mut self.0, n, 1);
         par::chunk_map(nch, par::worth_parallel(n * k), |ch| {
             let (s, e) = (ch * BCHUNK, ((ch + 1) * BCHUNK).min(n));
-            // SAFETY: Chunk `ch` exclusively owns row range `s..e` of column `0`.
+            // SAFETY: Chunk `ch` owns disjoint row range `s..e` of column `0`.
             let dst = unsafe { yc.chunk_mut(0, s, e) };
             let len = dst.len();
             let mut j = 0usize;
@@ -281,16 +281,34 @@ pub trait DeviceLinearOperator<V: Vector> {
     /// `y ← A x`.
     fn apply(&self, x: &V, y: &mut V);
 
+    /// Fallible `y ← A x`, propagating device/allocation/timeout errors instead of panicking.
+    fn try_apply(&self, x: &V, y: &mut V) -> Result<(), String> {
+        self.apply(x, y);
+        Ok(())
+    }
+
     /// `y ← A x`, returning `xᴴ y`.
     fn apply_dotc(&self, x: &V, y: &mut V) -> V::Scalar {
         self.apply(x, y);
         x.dotc(y)
     }
 
+    /// Fallible `y ← A x`, returning `xᴴ y`.
+    fn try_apply_dotc(&self, x: &V, y: &mut V) -> Result<V::Scalar, String> {
+        self.try_apply(x, y)?;
+        Ok(x.dotc(y))
+    }
+
     /// `y ← A x`, returning `xᵀ y` without conjugation.
     fn apply_dotu(&self, x: &V, y: &mut V) -> V::Scalar {
         self.apply(x, y);
         x.dotu(y)
+    }
+
+    /// Fallible `y ← A x`, returning `xᵀ y` without conjugation.
+    fn try_apply_dotu(&self, x: &V, y: &mut V) -> Result<V::Scalar, String> {
+        self.try_apply(x, y)?;
+        Ok(x.dotu(y))
     }
 }
 
@@ -304,12 +322,24 @@ impl<V: Vector, O: DeviceLinearOperator<V> + ?Sized> DeviceLinearOperator<V> for
         (**self).apply(x, y);
     }
     #[inline]
+    fn try_apply(&self, x: &V, y: &mut V) -> Result<(), String> {
+        (**self).try_apply(x, y)
+    }
+    #[inline]
     fn apply_dotc(&self, x: &V, y: &mut V) -> V::Scalar {
         (**self).apply_dotc(x, y)
     }
     #[inline]
+    fn try_apply_dotc(&self, x: &V, y: &mut V) -> Result<V::Scalar, String> {
+        (**self).try_apply_dotc(x, y)
+    }
+    #[inline]
     fn apply_dotu(&self, x: &V, y: &mut V) -> V::Scalar {
         (**self).apply_dotu(x, y)
+    }
+    #[inline]
+    fn try_apply_dotu(&self, x: &V, y: &mut V) -> Result<V::Scalar, String> {
+        (**self).try_apply_dotu(x, y)
     }
 }
 
@@ -353,12 +383,22 @@ impl<T: Scalar> DeviceLinearOperator<CpuVec<T>> for Csr<T> {
 /// Preconditioner `z ← M⁻¹ r` acting on device-resident vectors `V`.
 pub trait DevicePreconditioner<V: Vector> {
     fn apply(&self, r: &V, z: &mut V);
+
+    /// Fallible `z ← M⁻¹ r`, propagating device/allocation/timeout errors instead of panicking.
+    fn try_apply(&self, r: &V, z: &mut V) -> Result<(), String> {
+        self.apply(r, z);
+        Ok(())
+    }
 }
 
 impl<V: Vector, M: DevicePreconditioner<V> + ?Sized> DevicePreconditioner<V> for &M {
     #[inline]
     fn apply(&self, r: &V, z: &mut V) {
         (**self).apply(r, z);
+    }
+    #[inline]
+    fn try_apply(&self, r: &V, z: &mut V) -> Result<(), String> {
+        (**self).try_apply(r, z)
     }
 }
 
@@ -403,17 +443,40 @@ where
     A: DeviceLinearOperator<V> + ?Sized,
     M: DevicePreconditioner<V> + ?Sized,
 {
+    match try_cg_vec(a, m, b, x, opts) {
+        Ok(info) => info,
+        Err(msg) => {
+            crate::progress::note(format!("gpu_fallback_to_cpu: device CG failed ({msg})"));
+            SolveInfo {
+                iterations: 0,
+                reason: ConvergedReason::DivergedBreakdown,
+                residual_norm: f64::NAN,
+                history: Vec::new(),
+                matvecs: 0,
+                pc_applies: 0,
+            }
+        }
+    }
+}
+
+/// Fallible device-resident Conjugate Gradient / COCG returning `Err` on device failure instead of panicking.
+pub fn try_cg_vec<V, A, M>(a: &A, m: &M, b: &V, x: &mut V, opts: &CgOptions) -> Result<SolveInfo, String>
+where
+    V: Vector,
+    A: DeviceLinearOperator<V> + ?Sized,
+    M: DevicePreconditioner<V> + ?Sized,
+{
     type S<V> = <V as Vector>::Scalar;
     let n = a.dim();
     if b.len() != n || x.len() != n {
-        return SolveInfo {
+        return Ok(SolveInfo {
             iterations: 0,
             reason: ConvergedReason::DivergedBreakdown,
             residual_norm: f64::NAN,
             history: Vec::new(),
             matvecs: 0,
             pc_applies: 0,
-        };
+        });
     }
 
     let conj = opts.kind == CgKind::Hermitian;
@@ -440,7 +503,7 @@ where
     let mut w = b.zeros_like();
 
     if opts.initial_guess_nonzero {
-        a.apply(x, &mut r);
+        a.try_apply(x, &mut r)?;
         info.matvecs += 1;
         r.aypx(-S::<V>::ONE, b);
     } else {
@@ -448,7 +511,7 @@ where
         r.copy_from(b);
     }
 
-    m.apply(&r, &mut z);
+    m.try_apply(&r, &mut z)?;
     info.pc_applies += 1;
     let zr0 = dot(&z, &r);
     let zz0 = z.norm2_sq();
@@ -458,7 +521,7 @@ where
 
     let reference = if opts.initial_guess_nonzero {
         let mut zb = b.zeros_like();
-        m.apply(b, &mut zb);
+        m.try_apply(b, &mut zb)?;
         info.pc_applies += 1;
         let snorm = match opts.norm {
             CgNorm::Preconditioned => zb.norm2(),
@@ -477,7 +540,7 @@ where
     }
     if let Some(reason) = conv.check(dp) {
         info.reason = reason;
-        return info;
+        return Ok(info);
     }
 
     let mut betaold = S::<V>::ONE;
@@ -498,7 +561,7 @@ where
         } else {
             p.aypx(beta / betaold, &z);
         }
-        let dpi = if conj { a.apply_dotc(&p, &mut w) } else { a.apply_dotu(&p, &mut w) };
+        let dpi = if conj { a.try_apply_dotc(&p, &mut w)? } else { a.try_apply_dotu(&p, &mut w)? };
         info.matvecs += 1;
         betaold = beta;
         let sign_flip = i > 0 && (conj || opts.petsc_sign_test) && dpi.re() * dpi_old.re() < 0.0;
@@ -518,7 +581,7 @@ where
         let alpha = beta / dpi;
         x.axpy(alpha, &p);
         r.axpy(-alpha, &w);
-        m.apply(&r, &mut z);
+        m.try_apply(&r, &mut z)?;
         info.pc_applies += 1;
         let zr = dot(&z, &r);
         let zz = z.norm2_sq();
@@ -540,7 +603,7 @@ where
             break;
         }
     }
-    info
+    Ok(info)
 }
 
 const HAPPY_TOL: f64 = 1e-30;
@@ -608,17 +671,40 @@ where
     A: DeviceLinearOperator<V> + ?Sized,
     M: DevicePreconditioner<V> + ?Sized,
 {
+    match try_fgmres_vec(a, m, b, x, opts) {
+        Ok(info) => info,
+        Err(msg) => {
+            crate::progress::note(format!("gpu_fallback_to_cpu: device FGMRES failed ({msg})"));
+            SolveInfo {
+                iterations: 0,
+                reason: ConvergedReason::DivergedBreakdown,
+                residual_norm: f64::NAN,
+                history: Vec::new(),
+                matvecs: 0,
+                pc_applies: 0,
+            }
+        }
+    }
+}
+
+/// Fallible device-resident GMRES(m)/FGMRES returning `Err` on device failure instead of panicking.
+pub fn try_fgmres_vec<V, A, M>(a: &A, m: &M, b: &V, x: &mut V, opts: &GmresOptions) -> Result<SolveInfo, String>
+where
+    V: Vector,
+    A: DeviceLinearOperator<V> + ?Sized,
+    M: DevicePreconditioner<V> + ?Sized,
+{
     type S<V> = <V as Vector>::Scalar;
     let n = a.dim();
     if b.len() != n || x.len() != n {
-        return SolveInfo {
+        return Ok(SolveInfo {
             iterations: 0,
             reason: ConvergedReason::DivergedBreakdown,
             residual_norm: f64::NAN,
             history: Vec::new(),
             matvecs: 0,
             pc_applies: 0,
-        };
+        });
     }
 
     let restart = opts.restart.max(1);
@@ -657,14 +743,14 @@ where
 
     'outer: loop {
         if guess_nonzero {
-            a.apply(x, &mut r);
+            a.try_apply(x, &mut r)?;
             info.matvecs += 1;
             r.aypx(-S::<V>::ONE, b);
         } else {
             r.copy_from(b);
         }
         if left {
-            m.apply(&r, &mut v[0]);
+            m.try_apply(&r, &mut v[0])?;
             info.pc_applies += 1;
         } else {
             v[0].copy_from(&r);
@@ -678,7 +764,7 @@ where
         if first_cycle {
             let reference = if guess_nonzero {
                 let s = if left {
-                    m.apply(b, &mut t);
+                    m.try_apply(b, &mut t)?;
                     info.pc_applies += 1;
                     t.norm2()
                 } else {
@@ -719,14 +805,14 @@ where
                 let vk = &head[k];
                 let w = &mut tail[0];
                 if left {
-                    a.apply(vk, &mut t);
-                    m.apply(&t, w);
+                    a.try_apply(vk, &mut t)?;
+                    m.try_apply(&t, w)?;
                 } else if flexible {
-                    m.apply(vk, &mut zb[k]);
-                    a.apply(&zb[k], w);
+                    m.try_apply(vk, &mut zb[k])?;
+                    a.try_apply(&zb[k], w)?;
                 } else {
-                    m.apply(vk, &mut t);
-                    a.apply(&t, w);
+                    m.try_apply(vk, &mut t)?;
+                    a.try_apply(&t, w)?;
                 }
                 info.matvecs += 1;
                 info.pc_applies += 1;
@@ -806,7 +892,7 @@ where
                 t.fill_zero();
                 let cols: Vec<&V> = v.iter().take(k).collect();
                 t.add_combination(&cols, &y, 1.0);
-                m.apply(&t, &mut u);
+                m.try_apply(&t, &mut u)?;
                 info.pc_applies += 1;
                 x.axpy(S::<V>::ONE, &u);
             }
@@ -823,7 +909,7 @@ where
         guess_nonzero = true;
         first_cycle = false;
     }
-    info
+    Ok(info)
 }
 
 /// Result of [`lobpcg_vec`], keeping converged Ritz vectors on the target device `V`.
@@ -838,7 +924,7 @@ pub struct LobpcgVecResult<V: Vector> {
     pub active_history: Vec<usize>,
 }
 
-fn apply_b_vec<V, B>(b: Option<&B>, x: &V) -> V
+fn try_apply_b_vec<V, B>(b: Option<&B>, x: &V) -> Result<V, LobpcgError>
 where
     V: Vector,
     B: DeviceLinearOperator<V> + ?Sized,
@@ -846,10 +932,10 @@ where
     match b {
         Some(op) => {
             let mut y = x.zeros_like();
-            op.apply(x, &mut y);
-            y
+            op.try_apply(x, &mut y).map_err(LobpcgError::DeviceError)?;
+            Ok(y)
         }
-        None => x.clone(),
+        None => Ok(x.clone()),
     }
 }
 
@@ -943,7 +1029,7 @@ where
             return Err(LobpcgError::InvalidArgument("constraint vector length mismatch"));
         }
         let mut v = y.clone();
-        let mut bv = apply_b_vec(b, y);
+        let mut bv = try_apply_b_vec(b, y)?;
         if orth_column_vec(&mut v, &mut bv, &[&cons]) {
             cons.push((v, bv));
         }
@@ -963,7 +1049,7 @@ where
                 }
             };
             seed = seed.wrapping_add(0x9E37);
-            let mut bv = apply_b_vec(b, &v);
+            let mut bv = try_apply_b_vec(b, &v)?;
             if orth_column_vec(&mut v, &mut bv, &[&cons, &x]) {
                 x.push((v, bv));
                 break;
@@ -971,14 +1057,12 @@ where
         }
     }
 
-    let mut ax: Vec<V> = x
-        .iter()
-        .map(|(v, _)| {
-            let mut y = proto.zeros_like();
-            a.apply(v, &mut y);
-            y
-        })
-        .collect();
+    let mut ax: Vec<V> = Vec::with_capacity(x.len());
+    for (v, _) in &x {
+        let mut y = proto.zeros_like();
+        a.try_apply(v, &mut y).map_err(LobpcgError::DeviceError)?;
+        ax.push(y);
+    }
     let mut matvecs = m;
     let mut lambda = vec![0.0f64; m];
 
@@ -1033,13 +1117,13 @@ where
         for &j in &active {
             let mut wj = proto.zeros_like();
             match pc {
-                Some(p_op) => p_op.apply(&r[j], &mut wj),
+                Some(p_op) => p_op.try_apply(&r[j], &mut wj).map_err(LobpcgError::DeviceError)?,
                 None => wj.copy_from(&r[j]),
             }
-            let mut bw = apply_b_vec(b, &wj);
+            let mut bw = try_apply_b_vec(b, &wj)?;
             if orth_column_vec(&mut wj, &mut bw, &[&cons, &x, &w_basis]) {
                 let mut aw = proto.zeros_like();
-                a.apply(&wj, &mut aw);
+                a.try_apply(&wj, &mut aw).map_err(LobpcgError::DeviceError)?;
                 matvecs += 1;
                 w_basis.push((wj.clone(), bw.clone()));
                 w_dirs.push((wj, bw, aw));
@@ -1050,10 +1134,10 @@ where
         let mut p_basis: Vec<(V, V)> = Vec::new();
         for (pv, _, _) in p_dirs.iter() {
             let mut v = pv.clone();
-            let mut bv = apply_b_vec(b, &v);
+            let mut bv = try_apply_b_vec(b, &v)?;
             if orth_column_vec(&mut v, &mut bv, &[&cons, &x, &w_basis, &p_basis]) {
                 let mut av = proto.zeros_like();
-                a.apply(&v, &mut av);
+                a.try_apply(&v, &mut av).map_err(LobpcgError::DeviceError)?;
                 matvecs += 1;
                 p_basis.push((v.clone(), bv.clone()));
                 p_new.push((v, bv, av));
@@ -1784,5 +1868,63 @@ impl<T: Scalar> DeviceLinearOperator<CpuVec<T>> for Csr64<T> {
     }
     fn apply(&self, x: &CpuVec<T>, y: &mut CpuVec<T>) {
         self.spmv(&x.0, &mut y.0);
+    }
+}
+
+#[cfg(test)]
+mod sec20_device_tests {
+    use super::*;
+    use crate::linalg::ksp::{CgOptions, GmresOptions};
+    use crate::linalg::lobpcg::LobpcgOptions;
+
+    struct FailingOp(usize);
+    impl DeviceLinearOperator<CpuVec<f64>> for FailingOp {
+        fn dim(&self) -> usize {
+            self.0
+        }
+        fn apply(&self, _x: &CpuVec<f64>, _y: &mut CpuVec<f64>) {}
+        fn try_apply(&self, _x: &CpuVec<f64>, _y: &mut CpuVec<f64>) -> Result<(), String> {
+            Err("simulated GPU device lost".to_string())
+        }
+    }
+
+    struct FailingPc;
+    impl DevicePreconditioner<CpuVec<f64>> for FailingPc {
+        fn apply(&self, _r: &CpuVec<f64>, _z: &mut CpuVec<f64>) {}
+        fn try_apply(&self, _r: &CpuVec<f64>, _z: &mut CpuVec<f64>) -> Result<(), String> {
+            Err("simulated GPU OOM in preconditioner".to_string())
+        }
+    }
+
+    #[test]
+    fn sec20_device_trait_errors_propagate_without_panicking() {
+        let a = Csr::from_triplets(4, 4, &[(0, 0, 2.0), (1, 1, 2.0), (2, 2, 2.0), (3, 3, 2.0)]).unwrap();
+        let b = CpuVec::new(vec![1.0; 4]);
+        let mut x = CpuVec::new(vec![0.0; 4]);
+
+        let p = crate::progress::Progress::new();
+        let _guard = crate::progress::install(&p);
+
+        assert!(try_cg_vec(&a, &FailingPc, &b, &mut x, &CgOptions::default()).is_err());
+        let cg_info = cg_vec(&a, &FailingPc, &b, &mut x, &CgOptions::default());
+        assert_eq!(cg_info.reason, ConvergedReason::DivergedBreakdown);
+
+        let fail_op = FailingOp(4);
+        assert!(try_fgmres_vec(&fail_op, &FailingPc, &b, &mut x, &GmresOptions::default()).is_err());
+        let fg_info = fgmres_vec(&fail_op, &FailingPc, &b, &mut x, &GmresOptions::default());
+        assert_eq!(fg_info.reason, ConvergedReason::DivergedBreakdown);
+
+        let opts = LobpcgOptions { block: 1, max_it: 4, ..LobpcgOptions::new(1) };
+        let eig_res = lobpcg_vec(
+            &fail_op,
+            Option::<&FailingOp>::None,
+            Some(&FailingPc),
+            &b,
+            None,
+            &[],
+            &opts,
+        );
+        assert!(matches!(eig_res, Err(LobpcgError::DeviceError(_))));
+        assert!(p.log().iter().any(|l| l.contains("gpu_fallback_to_cpu")));
     }
 }

@@ -41,7 +41,9 @@ mod viewport;
 mod wfview;
 
 fn main() -> eframe::Result {
+    nyx_engine::path_guard::harden_process_dll_search();
     nyx_engine::process::opt_out_of_power_throttling();
+    let _ = nyx_engine::init_thread_pool();
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     args.retain(|a| !a.starts_with("-psn_"));
     if console::wants_console(&args) {
@@ -131,6 +133,10 @@ fn main() -> eframe::Result {
         match acquire_workspace_lock(&workspace_root, arg.as_deref()) {
             LockResult::Acquired(guard) => Some(guard),
             LockResult::AlreadyRunning => return Ok(()),
+            LockResult::Failed(why) => {
+                eprintln!("nyx: workspace lock failed: {why}");
+                std::process::exit(1);
+            }
         }
     } else {
         None
@@ -295,29 +301,11 @@ fn window_icon() -> Option<eframe::egui::IconData> {
 enum LockResult {
     Acquired(WorkspaceLockGuard),
     AlreadyRunning,
+    Failed(String),
 }
 
 struct WorkspaceLockGuard {
-    #[cfg(windows)]
-    _file: Option<std::fs::File>,
-    #[cfg(unix)]
-    lock_path: std::path::PathBuf,
-    #[cfg(unix)]
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-}
-
-#[cfg(unix)]
-impl Drop for WorkspaceLockGuard {
-    fn drop(&mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        if let Ok(text) = std::fs::read_to_string(&self.lock_path) {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
-                if v["pid"].as_u64() == Some(u64::from(std::process::id())) {
-                    let _ = std::fs::remove_file(&self.lock_path);
-                }
-            }
-        }
-    }
+    _file: std::fs::File,
 }
 
 fn unix_secs() -> u64 {
@@ -325,6 +313,48 @@ fn unix_secs() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+fn ensure_lock_workspace(workspace: &std::path::Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(workspace) {
+        Ok(meta) => {
+            if nyx_engine::path_guard::is_reparse_or_symlink(&meta) || !meta.is_dir() {
+                return Err(format!("workspace {} is a symbolic link or non-directory", workspace.display()));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if meta.uid() != nyx_engine::path_guard::current_euid() {
+                    return Err(format!("workspace {} is owned by another user", workspace.display()));
+                }
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(workspace).map_err(|e| format!("{}: {e}", workspace.display()))
+        }
+        Err(e) => Err(format!("{}: {e}", workspace.display())),
+    }
+}
+
+fn validate_lock_file_path(lock_path: &std::path::Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(lock_path) {
+        Ok(meta) => {
+            if nyx_engine::path_guard::is_reparse_or_symlink(&meta) || !meta.is_file() {
+                return Err(format!("refusing symbolic link or non-regular file at {}", lock_path.display()));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if meta.uid() != nyx_engine::path_guard::current_euid() {
+                    return Err(format!("{} is owned by another user", lock_path.display()));
+                }
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("{}: {e}", lock_path.display())),
+    }
 }
 
 fn write_open_request(workspace: &std::path::Path, raw_arg: &str) -> std::io::Result<()> {
@@ -340,33 +370,93 @@ fn write_open_request(workspace: &std::path::Path, raw_arg: &str) -> std::io::Re
         "ts": unix_secs(),
     });
     let bytes = serde_json::to_vec(&payload).unwrap_or_default();
-    let tmp = workspace.join(format!("open-request.json.tmp.{}", std::process::id()));
     let dst = workspace.join("open-request.json");
-    std::fs::write(&tmp, bytes)?;
-    if std::fs::rename(&tmp, &dst).is_err() {
-        let _ = std::fs::remove_file(&tmp);
-        std::fs::write(&dst, serde_json::to_vec(&payload).unwrap_or_default())?;
+    if let Ok(meta) = std::fs::symlink_metadata(&dst) {
+        if nyx_engine::path_guard::is_reparse_or_symlink(&meta) || !meta.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("refusing symbolic link or non-file {}", dst.display()),
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.uid() != nyx_engine::path_guard::current_euid() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("{} is owned by another user", dst.display()),
+                ));
+            }
+        }
     }
-    Ok(())
+    nyx_engine::path_guard::write_private_atomic(&dst, &bytes)
 }
 
 #[cfg(windows)]
 fn acquire_workspace_lock(workspace: &std::path::Path, open_arg: Option<&str>) -> LockResult {
     use std::os::windows::fs::OpenOptionsExt;
-    if std::fs::create_dir_all(workspace).is_err() {
-        return LockResult::Acquired(WorkspaceLockGuard { _file: None });
+    if let Err(e) = ensure_lock_workspace(workspace) {
+        return LockResult::Failed(e);
     }
     let lock_path = workspace.join("nyx-gui.lock");
+    if let Err(e) = validate_lock_file_path(&lock_path) {
+        return LockResult::Failed(e);
+    }
     match std::fs::OpenOptions::new().write(true).create(true).truncate(false).share_mode(0).open(&lock_path) {
-        Ok(file) => LockResult::Acquired(WorkspaceLockGuard { _file: Some(file) }),
-        Err(e) if e.raw_os_error() == Some(32) || e.kind() == std::io::ErrorKind::PermissionDenied => {
+        Ok(file) => LockResult::Acquired(WorkspaceLockGuard { _file: file }),
+        Err(e) if e.raw_os_error() == Some(32) => {
             if let Some(arg) = open_arg {
                 let _ = write_open_request(workspace, arg);
             }
             focus_existing_nyx_window();
             LockResult::AlreadyRunning
         }
-        Err(_) => LockResult::Acquired(WorkspaceLockGuard { _file: None }),
+        Err(e) => LockResult::Failed(format!("{}: {e}", lock_path.display())),
+    }
+}
+
+#[cfg(windows)]
+fn current_exe_basename() -> String {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "nyx.exe".to_string())
+}
+
+#[cfg(windows)]
+fn process_matches_exe_basename(pid: u32, expected_basename: &str) -> bool {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    if pid == 0 {
+        return false;
+    }
+    type Handle = *mut core::ffi::c_void;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(desired_access: u32, inherit_handles: i32, process_id: u32) -> Handle;
+        fn QueryFullProcessImageNameW(process: Handle, flags: u32, exe_name: *mut u16, size: *mut u32) -> i32;
+        fn CloseHandle(handle: Handle) -> i32;
+    }
+    // SAFETY: Standard Win32 limited process query; handle is always closed when non-null, and buffer length is checked.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len);
+        CloseHandle(handle);
+        if ok == 0 || len == 0 || (len as usize) > buf.len() {
+            return false;
+        }
+        let exe_path = OsString::from_wide(&buf[..len as usize]);
+        std::path::Path::new(&exe_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case(expected_basename))
     }
 }
 
@@ -385,16 +475,24 @@ fn focus_existing_nyx_window() {
         fn SetForegroundWindow(hwnd: Hwnd) -> Bool;
         fn GetWindowThreadProcessId(hwnd: Hwnd, pid: *mut u32) -> u32;
     }
+    struct SearchState {
+        expected_exe: String,
+        found: Option<Hwnd>,
+    }
     const SW_RESTORE: i32 = 9;
     unsafe extern "system" fn enum_cb(hwnd: Hwnd, lparam: Lparam) -> Bool {
-        // SAFETY: Win32 passes a live window handle and our `Option<Hwnd>` pointer in `lparam`.
+        // SAFETY: Win32 passes a live window handle and our `SearchState` pointer in `lparam`.
         unsafe {
             if IsWindowVisible(hwnd) == 0 {
                 return 1;
             }
             let mut pid: u32 = 0;
             GetWindowThreadProcessId(hwnd, &mut pid);
-            if pid == std::process::id() {
+            if pid == 0 || pid == std::process::id() {
+                return 1;
+            }
+            let state = &mut *(lparam as *mut SearchState);
+            if !process_matches_exe_basename(pid, &state.expected_exe) {
                 return 1;
             }
             let mut buf = [0u16; 64];
@@ -402,19 +500,18 @@ fn focus_existing_nyx_window() {
             if len > 0 {
                 let title = String::from_utf16_lossy(&buf[..len as usize]);
                 if title == "nyx" || title.starts_with("nyx ") || title.starts_with("nyx —") {
-                    let out = &mut *(lparam as *mut Option<Hwnd>);
-                    *out = Some(hwnd);
+                    state.found = Some(hwnd);
                     return 0;
                 }
             }
         }
         1
     }
-    let mut found: Option<Hwnd> = None;
-    // SAFETY: `found` lives on the stack for the synchronous duration of `EnumWindows`.
+    let mut state = SearchState { expected_exe: current_exe_basename(), found: None };
+    // SAFETY: `state` lives on the stack for the synchronous duration of `EnumWindows`.
     unsafe {
-        EnumWindows(enum_cb, (&mut found as *mut Option<Hwnd>) as Lparam);
-        if let Some(hwnd) = found {
+        EnumWindows(enum_cb, (&mut state as *mut SearchState) as Lparam);
+        if let Some(hwnd) = state.found {
             if IsIconic(hwnd) != 0 {
                 ShowWindow(hwnd, SW_RESTORE);
             }
@@ -424,83 +521,70 @@ fn focus_existing_nyx_window() {
 }
 
 #[cfg(unix)]
+#[allow(dead_code)]
 fn unix_pid_alive(pid: u32) -> bool {
-    if pid == 0 {
+    if pid == 0 || pid > i32::MAX as u32 {
         return false;
     }
-    let proc_dir = std::path::PathBuf::from(format!("/proc/{pid}"));
-    if proc_dir.exists() {
+    // SAFETY: `pid` is checked to lie within `1..=i32::MAX`; signal 0 probes process existence.
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    if rc == 0 {
         return true;
     }
-    std::process::Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 #[cfg(unix)]
 fn acquire_workspace_lock(workspace: &std::path::Path, open_arg: Option<&str>) -> LockResult {
-    use std::io::Write;
-    if std::fs::create_dir_all(workspace).is_err() {
-        return LockResult::Acquired(WorkspaceLockGuard {
-            lock_path: workspace.join("nyx-gui.lock"),
-            stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
-        });
+    use std::io::{Seek, SeekFrom, Write};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    if let Err(e) = ensure_lock_workspace(workspace) {
+        return LockResult::Failed(e);
     }
     let lock_path = workspace.join("nyx-gui.lock");
-    for _ in 0..2 {
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&lock_path) {
-            Ok(mut f) => {
-                let lease = serde_json::json!({ "pid": std::process::id(), "ts": unix_secs() });
-                let _ = f.write_all(lease.to_string().as_bytes());
-                let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-                let stop_bg = stop.clone();
-                let path_bg = lock_path.clone();
-                std::thread::spawn(move || {
-                    while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
-                        std::thread::sleep(std::time::Duration::from_secs(5));
-                        if stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
-                            break;
-                        }
-                        let lease = serde_json::json!({ "pid": std::process::id(), "ts": unix_secs() });
-                        let tmp = path_bg.with_extension(format!("lock.tmp.{}", std::process::id()));
-                        if std::fs::write(&tmp, lease.to_string()).is_ok() {
-                            let _ = std::fs::rename(&tmp, &path_bg);
-                        }
-                    }
-                });
-                return LockResult::Acquired(WorkspaceLockGuard { lock_path, stop });
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                let stale = match std::fs::read_to_string(&lock_path) {
-                    Ok(s) => match serde_json::from_str::<serde_json::Value>(&s) {
-                        Ok(v) => {
-                            let pid = v["pid"].as_u64().unwrap_or(0) as u32;
-                            let ts = v["ts"].as_u64().unwrap_or(0);
-                            unix_secs().saturating_sub(ts) > 30 || !unix_pid_alive(pid)
-                        }
-                        Err(_) => true,
-                    },
-                    Err(_) => false,
-                };
-                if stale {
-                    let _ = std::fs::remove_file(&lock_path);
-                    continue;
-                }
-                if let Some(arg) = open_arg {
-                    let _ = write_open_request(workspace, arg);
-                }
-                return LockResult::AlreadyRunning;
-            }
-            Err(_) => break,
-        }
+    if let Err(e) = validate_lock_file_path(&lock_path) {
+        return LockResult::Failed(e);
     }
-    LockResult::Acquired(WorkspaceLockGuard {
-        lock_path,
-        stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
-    })
+    let mut file = match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&lock_path)
+    {
+        Ok(f) => f,
+        Err(e) => return LockResult::Failed(format!("{}: {e}", lock_path.display())),
+    };
+    let meta = match file.metadata() {
+        Ok(m) => m,
+        Err(e) => return LockResult::Failed(format!("{}: {e}", lock_path.display())),
+    };
+    if !meta.is_file() || meta.uid() != nyx_engine::path_guard::current_euid() {
+        return LockResult::Failed(format!("{} has invalid file type or owner", lock_path.display()));
+    }
+    if (meta.mode() & 0o7777) != 0o600 {
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    // SAFETY: `file.as_raw_fd()` is an open file descriptor owned by `file`.
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 {
+        let lease = serde_json::json!({ "pid": std::process::id(), "ts": unix_secs() });
+        let _ = file.set_len(0);
+        let _ = file.seek(SeekFrom::Start(0));
+        let _ = file.write_all(lease.to_string().as_bytes());
+        let _ = file.flush();
+        return LockResult::Acquired(WorkspaceLockGuard { _file: file });
+    }
+    let err = std::io::Error::last_os_error();
+    if matches!(err.raw_os_error(), Some(code) if code == libc::EWOULDBLOCK || code == libc::EAGAIN) {
+        if let Some(arg) = open_arg {
+            let _ = write_open_request(workspace, arg);
+        }
+        return LockResult::AlreadyRunning;
+    }
+    LockResult::Failed(format!("{}: {err}", lock_path.display()))
 }
 
 #[cfg(test)]
@@ -528,5 +612,67 @@ mod tests {
         assert!(matches!(third, LockResult::Acquired(_)));
         drop(third);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workspace_lock_and_open_request_fail_closed_on_symlinks() {
+        let dir = nyx_engine::path_guard::create_private_temp_dir("nyx-lock-sym").unwrap();
+        let outside = dir.join("outside_dir");
+        std::fs::create_dir_all(&outside).unwrap();
+        let lock_path = dir.join("nyx-gui.lock");
+        #[cfg(unix)]
+        {
+            let target = outside.join("victim");
+            std::fs::write(&target, "keep").unwrap();
+            std::os::unix::fs::symlink(&target, &lock_path).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let st = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&lock_path)
+                .arg(&outside)
+                .output()
+                .unwrap();
+            assert!(st.status.success(), "mklink failed: {}", String::from_utf8_lossy(&st.stdout));
+        }
+        assert!(matches!(acquire_workspace_lock(&dir, Some("demo.nyx")), LockResult::Failed(_)));
+
+        let _ = std::fs::remove_dir(&lock_path);
+        let _ = std::fs::remove_file(&lock_path);
+
+        let req_path = dir.join("open-request.json");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.join("req_target"), &req_path).unwrap();
+        #[cfg(windows)]
+        {
+            let st = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&req_path)
+                .arg(&outside)
+                .output()
+                .unwrap();
+            assert!(st.status.success(), "mklink failed: {}", String::from_utf8_lossy(&st.stdout));
+        }
+        assert!(write_open_request(&dir, "demo.nyx").is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn process_matches_exe_basename_checks_current_process() {
+        let me = current_exe_basename();
+        assert!(process_matches_exe_basename(std::process::id(), &me));
+        assert!(!process_matches_exe_basename(std::process::id(), "totally-unrelated-app.exe"));
+        assert!(!process_matches_exe_basename(0, &me));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_pid_alive_checks_bounds_and_self() {
+        assert!(!unix_pid_alive(0));
+        assert!(!unix_pid_alive(u32::MAX));
+        assert!(unix_pid_alive(std::process::id()));
     }
 }

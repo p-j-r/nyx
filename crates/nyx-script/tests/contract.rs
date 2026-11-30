@@ -62,7 +62,7 @@ fn current() -> Value {
             "waiting_rule": "started without waiting, then polled by the host; when the caller's time is spent the script stays paused at the call and the run answers `running`; the value is the value of the blocking call; the polling is not a script command",
             "blocked_job": "a job that cannot start (held, queue paused) is an error, not an endless wait",
             "futures": { "namespace": "nyx.aio", "commands": POLLABLE, "use": "await asyncio.gather(nyx.aio.solve_run(...), ...)", "pending_at_end": "the job of a future left pending when a script ends is cancelled", "missing_in_monty_1_6_0": ["asyncio.gather(return_exceptions=True)", "asyncio.create_task"] },
-            "destructive_commands": "project_new, project_load, project_open, store_open and remove_*: RuntimeError unless the run allows them; `nyx run` allows them",
+            "destructive_commands": "project_new, project_load, project_open, store_open, open_results and remove_*: RuntimeError unless the run allows them; `nyx run` allows them",
             "worker_loss": "a worker that dies is replaced and restored from the dump taken after the last script that finished",
             "check": "type-checks in a copy of the session; what the part of the script before its first command raises at run time (it has no params) is not an error of the check",
             "guard_limit_kernel": "the traced-function guard reads one script: a function defined by an earlier script and given as a formula in a later one is not seen",

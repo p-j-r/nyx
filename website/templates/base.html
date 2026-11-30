@@ -1,8 +1,9 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="light">
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
   <title>{% block title %}{{ config.title }} — {{ config.description }}{% endblock title %}</title>
   <meta name="description" content="{% block description %}{{ config.description }}{% endblock description %}">
 
@@ -10,9 +11,9 @@
     (function () {
       try {
         var saved = localStorage.getItem("nyx-theme");
-        var prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
-        var theme = saved === "dark" || saved === "light" ? saved : (prefersDark ? "dark" : "light");
-        document.documentElement.setAttribute("data-theme", theme);
+        if (saved === "dark" || saved === "light") {
+          document.documentElement.setAttribute("data-theme", saved);
+        }
       } catch (e) {}
     })();
   </script>
@@ -26,7 +27,7 @@
   <link rel="stylesheet" href="{{ get_url(path='main.css') }}">
   <link rel="alternate" type="application/atom+xml" title="{{ config.title }} Atom Feed" href="{{ get_url(path='atom.xml') }}">
 
-  {% include "partials/katex.html" %}
+  {% block katex %}{% if page is defined and page.extra.math is defined and page.extra.math %}{% include "partials/katex.html" %}{% elif section is defined and section.extra.math is defined and section.extra.math %}{% include "partials/katex.html" %}{% endif %}{% endblock katex %}
   {% block extra_head %}{% endblock extra_head %}
 </head>
 <body>

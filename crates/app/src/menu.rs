@@ -321,6 +321,19 @@ fn separator_before(act: Act) -> bool {
     }
 }
 
+#[cfg(windows)]
+fn is_valid_window(hwnd: isize) -> bool {
+    #[link(name = "user32")]
+    extern "system" {
+        fn IsWindow(hwnd: *mut std::ffi::c_void) -> i32;
+    }
+    if hwnd == 0 {
+        return false;
+    }
+    // SAFETY: `IsWindow` validates whether `hwnd` still identifies a live Win32 window before menu dispatch.
+    unsafe { IsWindow(hwnd as _) != 0 }
+}
+
 /// The native menu bar (Windows). Other platforms use the command palette until their `muda` integration is tried: GTK on Linux and the main
 /// thread on macOS are the risks recorded in docs/ux/UX_MERGED_PLAN.md (R2).
 #[cfg(windows)]
@@ -337,11 +350,11 @@ pub struct Native {
 impl Native {
     /// The menu bar takes the look of the window: dark when the window is dark, also when the system is light (and the other way round).
     pub fn set_dark(&mut self, dark: bool) {
-        if self.dark == Some(dark) {
+        if self.dark == Some(dark) || !is_valid_window(self.hwnd) {
             return;
         }
         let theme = if dark { muda::MenuTheme::Dark } else { muda::MenuTheme::Light };
-        // SAFETY: `hwnd` is the window this menu was attached to in `install`; the menu lives as long as `Native`.
+        // SAFETY: `hwnd` passed `IsWindow` and is the window this menu was attached to in `install`; the menu lives as long as `Native`.
         if unsafe { self._menu.set_theme_for_hwnd(self.hwnd, theme) }.is_ok() {
             self.dark = Some(dark);
         }
@@ -352,6 +365,10 @@ impl Native {
         use muda::{accelerator::Accelerator, Menu, MenuEvent, MenuItem, Submenu};
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
         let RawWindowHandle::Win32(h) = cc.window_handle().ok()?.as_raw() else { return None };
+        let hwnd = h.hwnd.get();
+        if !is_valid_window(hwnd) {
+            return None;
+        }
         let menu = Menu::new();
         for name in menus() {
             let sub = Submenu::new(name, true);
@@ -371,15 +388,25 @@ impl Native {
                 ctx.request_repaint();
             }
         }));
-        // SAFETY: the handle comes from the live window of this creation context.
-        unsafe { menu.init_for_hwnd_with_theme(h.hwnd.get(), muda::MenuTheme::Auto).ok()? };
-        Some(Native { _menu: menu, clicked, hwnd: h.hwnd.get(), dark: None })
+        // SAFETY: the handle comes from the live window of this creation context and passed `IsWindow`.
+        unsafe { menu.init_for_hwnd_with_theme(hwnd, muda::MenuTheme::Auto).ok()? };
+        Some(Native { _menu: menu, clicked, hwnd, dark: None })
     }
 
     /// The actions clicked in the menu since the last call.
     pub fn take(&self) -> Vec<Act> {
         let v: Vec<usize> = self.clicked.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default();
         v.into_iter().filter_map(|i| ACTIONS.get(i).map(|a| a.act)).collect()
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Native {
+    fn drop(&mut self) {
+        if is_valid_window(self.hwnd) {
+            // SAFETY: `self.hwnd` passed `IsWindow` so detaching the menu bar does not touch a destroyed window handle.
+            let _ = unsafe { self._menu.remove_for_hwnd(self.hwnd) };
+        }
     }
 }
 
@@ -463,5 +490,22 @@ mod tests {
             egui::Panel::top("menu_test").show(ui, |ui| a.bar_ui(ui));
         });
         out.textures_delta.clear();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_menu_ignores_invalid_or_destroyed_hwnd() {
+        assert!(!is_valid_window(0));
+        assert!(!is_valid_window(-1));
+        assert!(!is_valid_window(0xDEAD_BEEF_isize));
+
+        let mut native = Native {
+            _menu: muda::Menu::new(),
+            clicked: std::sync::Arc::new(std::sync::Mutex::new(vec![])),
+            hwnd: 0xDEAD_BEEF_isize,
+            dark: None,
+        };
+        native.set_dark(true);
+        assert_eq!(native.dark, None, "set_dark must not dispatch to an invalid HWND");
     }
 }

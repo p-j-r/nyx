@@ -2,6 +2,7 @@
 
 {% block title %}{{ section.title | default(value=config.title) }} — Multiphysics Simulation Workbench{% endblock title %}
 {% block description %}{{ section.description | default(value=config.description) }}{% endblock description %}
+{% block katex %}{% include "partials/katex.html" %}{% endblock katex %}
 
 {% block content %}
 <div class="container">
@@ -51,10 +52,12 @@
                 </div>
 
                 {% for slide in slides %}
+                  {% set img_meta = get_image_metadata(path=slide.image, allow_missing=true) %}
                   <div class="plate-slide" data-slide {% if not loop.first %}hidden{% endif %}>
                     <img src="{{ get_url(path=slide.image) }}"
                          alt="{{ slide.alt | default(value=slide.title | default(value='nyx capability plate')) }}"
-                         {% if not loop.first %}loading="lazy"{% endif %}>
+                         {% if img_meta %}width="{{ img_meta.width }}" height="{{ img_meta.height }}"{% endif %}
+                         {% if loop.first %}fetchpriority="high"{% else %}loading="lazy"{% endif %}>
                     <script type="application/json" data-slide-json>{{ slide | json_encode | safe }}</script>
                   </div>
                 {% endfor %}
@@ -95,7 +98,7 @@
                           data-log-copy
                           data-copy-text="{{ first.command | default(value='') }}">Copy cmd</button>
                 </div>
-                <div class="solver-log-cmd">
+                <div class="solver-log-cmd" role="region" aria-label="Solver command" tabindex="0">
                   <span>$ <code data-log-cmd>{{ first.command | default(value="") }}</code></span>
                 </div>
                 <div class="plate-solver-metrics" data-log-metrics {% if not first.metrics %}hidden{% endif %}>

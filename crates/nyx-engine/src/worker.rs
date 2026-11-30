@@ -43,8 +43,8 @@ pub(crate) struct RemoteSpec {
     pub post_analyses: Vec<Value>,
     /// keep transient cellwise `ElectroAmrData` indicators on `SolveResult`
     pub retain_amr_data: bool,
-    /// optional sandbox root from parent `Engine`
-    pub path_root: Option<PathBuf>,
+    /// optional sandbox roots from parent `Engine`
+    pub path_roots: Vec<PathBuf>,
 }
 
 /// The modes handed to a worker for a warm start (none for the first point, which only records).
@@ -153,7 +153,24 @@ fn say(v: &Value) {
 }
 
 #[cfg(feature = "hdf5")]
+fn job_file_mode(dir: &Path) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if std::fs::symlink_metadata(dir)
+            .is_ok_and(|m| !crate::path_guard::is_reparse_or_symlink(&m) && (m.mode() & 0o2000) != 0)
+        {
+            return 0o660;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    0o600
+}
+
+#[cfg(feature = "hdf5")]
 fn serve_job(dir: &Path) -> Result<(), String> {
+    let file_mode = job_file_mode(dir);
     let read =
         |name: &str| std::fs::read_to_string(dir.join(name)).map_err(|e| format!("{}: {e}", dir.join(name).display()));
     let job: Value = serde_json::from_str(&read("job.json")?).map_err(|e| format!("job.json: {e}"))?;
@@ -176,7 +193,17 @@ fn serve_job(dir: &Path) -> Result<(), String> {
     let mut e = Engine::with(crate::registry(), Arc::new(crate::meshing::FemcoreMesher));
     e.set_base_library(library);
     e.set_project(project);
-    if let Some(root) = job.get("path_root").and_then(Value::as_str) {
+    if let Some(arr) = job.get("path_roots").and_then(Value::as_array) {
+        let roots: Vec<PathBuf> = arr
+            .iter()
+            .map(|v| {
+                v.as_str().map(PathBuf::from).ok_or_else(|| "job.json: path_roots entries must be strings".to_string())
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if !roots.is_empty() {
+            e.set_path_roots(roots)?;
+        }
+    } else if let Some(root) = job.get("path_root").and_then(Value::as_str) {
         e.set_path_root(Some(Path::new(root)))?;
     }
     if std::env::var("NYX_WORKER_DRILL").as_deref() == Ok("abort") {
@@ -222,8 +249,12 @@ fn serve_job(dir: &Path) -> Result<(), String> {
         match e.run_post_analyses(&post_analyses, &targets) {
             Ok(pa_out) => {
                 let text = serde_json::to_string(&pa_out).map_err(|x| x.to_string())?;
-                std::fs::write(dir.join("post_analyses.json"), text)
-                    .map_err(|err| format!("post_analyses.json: {err}"))?;
+                crate::path_guard::write_atomic_exclusive_with_mode(
+                    &dir.join("post_analyses.json"),
+                    text.as_bytes(),
+                    Some(file_mode),
+                )
+                .map_err(|err| format!("post_analyses.json: {err}"))?;
             }
             Err(pa_err) => {
                 error = Some(pa_err);
@@ -233,8 +264,9 @@ fn serve_job(dir: &Path) -> Result<(), String> {
     let has_results = match e.results_snapshot() {
         Ok(s) => {
             let refs: Vec<(String, &SolveResult)> = s.results.iter().map(|(c, r)| (c.clone(), r.as_ref())).collect();
+            let h5_path = dir.join("results.h5");
             crate::h5io::write_results_with_full_provenance(
-                &dir.join("results.h5"),
+                &h5_path,
                 &s.project,
                 &s.model.solver_mesh(),
                 &refs,
@@ -243,16 +275,30 @@ fn serve_job(dir: &Path) -> Result<(), String> {
                 Some(&s.checks),
                 Some(&s.materials),
             )?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&h5_path, std::fs::Permissions::from_mode(file_mode));
+            }
             true
         }
         Err(_) => false,
     };
     if let Some(d) = warm_on.then(|| warm_cell.get()).flatten() {
         if let Some(b) = &d.bytes {
-            std::fs::write(dir.join("warm_out.bin"), b.as_slice()).map_err(|e| format!("warm_out.bin: {e}"))?;
+            crate::path_guard::write_atomic_exclusive_with_mode(
+                &dir.join("warm_out.bin"),
+                b.as_slice(),
+                Some(file_mode),
+            )
+            .map_err(|e| format!("warm_out.bin: {e}"))?;
         }
-        std::fs::write(dir.join("warm_calls.json"), json!(d.calls).to_string())
-            .map_err(|e| format!("warm_calls.json: {e}"))?;
+        crate::path_guard::write_atomic_exclusive_with_mode(
+            &dir.join("warm_calls.json"),
+            json!(d.calls).to_string().as_bytes(),
+            Some(file_mode),
+        )
+        .map_err(|e| format!("warm_calls.json: {e}"))?;
     }
     let (ws, commit) = crate::process::peak_memory().unzip();
     // the size of what was solved, for the estimates of later solves (the queue worker adds the row to the history)
@@ -294,11 +340,8 @@ impl Drop for JobDir {
 }
 
 fn new_job_dir() -> Result<JobDir, Error> {
-    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let dir = std::env::temp_dir().join(format!("nyx-job-{}-{n}", std::process::id()));
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| Error::Solver(format!("could not make the job folder {}: {e}", dir.display())))?;
+    let dir = crate::path_guard::create_private_temp_dir("nyx-job")
+        .map_err(|e| Error::Solver(format!("could not make the job folder: {e}")))?;
     Ok(JobDir(dir))
 }
 
@@ -326,29 +369,106 @@ pub(crate) struct ChildEnd {
     pub stderr: String,
 }
 
+/// Writes what a worker is given into `dir` using `unix_mode` for the created files on Unix.
+#[cfg(feature = "hdf5")]
+pub(crate) fn write_job_files_with_mode(dir: &Path, spec: &RemoteSpec, unix_mode: u32) -> Result<(), Error> {
+    let io = |what: &str, e: std::io::Error| Error::Solver(format!("{what}: {e}"));
+    crate::path_guard::write_private_file_with_mode(
+        &dir.join("project.nyx.json"),
+        spec.project_json.as_bytes(),
+        unix_mode,
+    )
+    .map_err(|e| io("writing the job's project", e))?;
+    let job_bytes = json!({
+        "targets": spec.targets,
+        "materials": spec.materials,
+        "warm": spec.warm.is_some(),
+        "save_fields": spec.save_fields,
+        "retain_amr_data": spec.retain_amr_data,
+        "post_analyses": spec.post_analyses,
+        "path_roots": spec.path_roots.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>(),
+        "path_root": spec.path_roots.first().map(|p| p.to_string_lossy().into_owned()),
+    })
+    .to_string();
+    crate::path_guard::write_private_file_with_mode(&dir.join("job.json"), job_bytes.as_bytes(), unix_mode)
+        .map_err(|e| io("writing the job's description", e))?;
+    if let Some(input) = spec.warm.as_ref().and_then(|w| w.input.as_ref()) {
+        crate::path_guard::write_private_file_with_mode(&dir.join("warm_in.bin"), input.as_slice(), unix_mode)
+            .map_err(|e| io("writing the job's warm start", e))?;
+    }
+    Ok(())
+}
+
 /// Writes what a worker is given into `dir`: the frozen project and the job's description.
 #[cfg(feature = "hdf5")]
 pub(crate) fn write_job_files(dir: &Path, spec: &RemoteSpec) -> Result<(), Error> {
-    let io = |what: &str, e: std::io::Error| Error::Solver(format!("{what}: {e}"));
-    std::fs::write(dir.join("project.nyx.json"), &spec.project_json).map_err(|e| io("writing the job's project", e))?;
-    std::fs::write(
-        dir.join("job.json"),
-        json!({
-            "targets": spec.targets,
-            "materials": spec.materials,
-            "warm": spec.warm.is_some(),
-            "save_fields": spec.save_fields,
-            "retain_amr_data": spec.retain_amr_data,
-            "post_analyses": spec.post_analyses,
-            "path_root": spec.path_root.as_ref().map(|p| p.to_string_lossy().into_owned()),
-        })
-        .to_string(),
-    )
-    .map_err(|e| io("writing the job's description", e))?;
-    if let Some(input) = spec.warm.as_ref().and_then(|w| w.input.as_ref()) {
-        std::fs::write(dir.join("warm_in.bin"), input.as_slice()).map_err(|e| io("writing the job's warm start", e))?;
+    write_job_files_with_mode(dir, spec, 0o600)
+}
+
+#[cfg(feature = "hdf5")]
+fn is_allowed_worker_env_key(key: &str) -> bool {
+    const EXACT: &[&str] = &["PATH", "LD_LIBRARY_PATH", "SystemRoot", "WINDIR", "LOCALAPPDATA", "ProgramData"];
+    const PREFIXES: &[&str] = &["NYX_", "CUDA_", "ROCR_", "HIP_", "VK_", "SLURM_", "PBS_", "LSB_", "OMPI_", "PMI_"];
+    #[cfg(windows)]
+    {
+        if EXACT.iter().any(|allowed| key.eq_ignore_ascii_case(allowed)) {
+            return true;
+        }
+        let upper = key.to_ascii_uppercase();
+        PREFIXES.iter().any(|p| upper.starts_with(p))
     }
-    Ok(())
+    #[cfg(not(windows))]
+    {
+        EXACT.contains(&key) || PREFIXES.iter().any(|p| key.starts_with(p))
+    }
+}
+
+#[cfg(any(feature = "hdf5", test))]
+fn is_allowed_worker_env_key_platform(key: &str) -> bool {
+    #[cfg(feature = "hdf5")]
+    {
+        is_allowed_worker_env_key(key)
+    }
+    #[cfg(not(feature = "hdf5"))]
+    {
+        const EXACT: &[&str] = &["PATH", "LD_LIBRARY_PATH", "SystemRoot", "WINDIR", "LOCALAPPDATA", "ProgramData"];
+        const PREFIXES: &[&str] = &["NYX_", "CUDA_", "ROCR_", "HIP_", "VK_", "SLURM_", "PBS_", "LSB_", "OMPI_", "PMI_"];
+        #[cfg(windows)]
+        {
+            EXACT.iter().any(|allowed| key.eq_ignore_ascii_case(allowed))
+                || PREFIXES.iter().any(|p| key.to_ascii_uppercase().starts_with(p))
+        }
+        #[cfg(not(windows))]
+        {
+            EXACT.contains(&key) || PREFIXES.iter().any(|p| key.starts_with(p))
+        }
+    }
+}
+
+#[cfg(any(feature = "hdf5", test))]
+pub(crate) fn build_clean_worker_env<I>(
+    vars: I,
+    job_dir: &Path,
+    tmp_dir: &Path,
+) -> Vec<(std::ffi::OsString, std::ffi::OsString)>
+where
+    I: IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+{
+    use std::ffi::OsString;
+    let mut out = Vec::new();
+    for (k, v) in vars {
+        if let Some(ks) = k.to_str() {
+            if is_allowed_worker_env_key_platform(ks) {
+                out.push((k, v));
+            }
+        }
+    }
+    out.push((OsString::from("OMP_NUM_THREADS"), OsString::from("1")));
+    out.push((OsString::from("TEMP"), tmp_dir.as_os_str().to_os_string()));
+    out.push((OsString::from("TMP"), tmp_dir.as_os_str().to_os_string()));
+    out.push((OsString::from("TMPDIR"), tmp_dir.as_os_str().to_os_string()));
+    out.push((OsString::from("HOME"), job_dir.as_os_str().to_os_string()));
+    out
 }
 
 /// Runs `worker --job dir` as a child and waits for it. Every `status` message goes to `on_status`; `on_spawn` gets the child's process id once
@@ -367,15 +487,57 @@ pub(crate) fn run_child(
     use std::sync::mpsc;
     use std::time::Duration;
     let io = |what: &str, e: std::io::Error| Error::Solver(format!("{what}: {e}"));
+    let abs_dir = if dir.is_relative() {
+        std::env::current_dir().map(|cwd| cwd.join(dir)).unwrap_or_else(|_| dir.to_path_buf())
+    } else {
+        dir.to_path_buf()
+    };
+    let worker_tmp = abs_dir.join("tmp");
+    crate::path_guard::ensure_private_dir(&worker_tmp, 0o700).map_err(|e| io("making the worker's temp folder", e))?;
     let stderr_path = dir.join("stderr.txt");
-    let stderr = std::fs::File::create(&stderr_path).map_err(|e| io("making the worker's log file", e))?;
+    let stderr = crate::path_guard::create_private_file_with_mode(&stderr_path, job_file_mode(dir))
+        .map_err(|e| io("making the worker's log file", e))?;
+    let in_hpc = crate::process::in_hpc_job();
     let mut cmd = Command::new(worker);
-    cmd.arg("--job").arg(dir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::from(stderr));
+    cmd.arg("--job").arg(dir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::from(stderr)).env_clear();
+    for (k, v) in build_clean_worker_env(std::env::vars_os(), &abs_dir, &worker_tmp) {
+        cmd.env(k, v);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        // no console window flashing up beside the application
+        // no console window flashing up beside the application; never pass CREATE_BREAKAWAY_FROM_JOB
         cmd.creation_flags(0x0800_0000);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        if !in_hpc {
+            cmd.process_group(0);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            const PR_SET_PDEATHSIG: i32 = 1;
+            const SIGKILL: usize = 9;
+            extern "C" {
+                fn prctl(option: i32, arg2: usize, arg3: usize, arg4: usize, arg5: usize) -> i32;
+                fn getppid() -> i32;
+                fn _exit(status: i32) -> !;
+            }
+            let expected_ppid = std::process::id();
+            // SAFETY: post-fork `pre_exec` hook uses only async-signal-safe `prctl`, `getppid`, and `_exit`.
+            unsafe {
+                cmd.pre_exec(move || {
+                    if prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if getppid() as u32 != expected_ppid {
+                        _exit(127);
+                    }
+                    Ok(())
+                });
+            }
+        }
     }
     let mut child = cmd.spawn().map_err(|e| {
         Error::Solver(format!(
@@ -383,6 +545,10 @@ pub(crate) fn run_child(
             worker.display()
         ))
     })?;
+    #[cfg(windows)]
+    let _child_job = if !in_hpc { crate::process::ChildJob::kill_on_close_for(&child) } else { None };
+    #[cfg(not(windows))]
+    let _ = in_hpc;
     on_spawn(child.id());
     // keeping this end open is what tells the worker its parent is alive
     let _alive = child.stdin.take();
@@ -411,6 +577,10 @@ pub(crate) fn run_child(
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
         if cancelled() {
+            #[cfg(windows)]
+            if let Some(ref job) = _child_job {
+                job.terminate(1);
+            }
             let _ = child.kill();
             let _ = child.wait();
             return Err(Error::Cancelled);
@@ -515,4 +685,122 @@ pub(crate) fn same_mesh(a: &femcore::mesh::SimplexMesh, b: &femcore::mesh::Simpl
         && a.cell_labels == b.cell_labels
         && a.facets == b.facets
         && a.facet_labels == b.facet_labels
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_job_dir_creates_unpredictable_private_dirs_and_cleans_up() {
+        let d1 = new_job_dir().unwrap();
+        let d2 = new_job_dir().unwrap();
+        assert_ne!(d1.0, d2.0);
+        let n1 = d1.0.file_name().unwrap().to_str().unwrap().to_string();
+        let n2 = d2.0.file_name().unwrap().to_str().unwrap().to_string();
+        let pid_prefix = format!("nyx-job-{}-", std::process::id());
+        assert!(n1.starts_with(&pid_prefix) && n2.starts_with(&pid_prefix));
+        let tok1 = &n1[pid_prefix.len()..];
+        let tok2 = &n2[pid_prefix.len()..];
+        assert!(tok1.len() >= 32 && tok1.bytes().all(|b| b.is_ascii_hexdigit()), "non-predictable hex token: {n1}");
+        assert!(tok2.len() >= 32 && tok2.bytes().all(|b| b.is_ascii_hexdigit()), "non-predictable hex token: {n2}");
+        assert_ne!(tok1, tok2);
+
+        for p in [&d1.0, &d2.0] {
+            let meta = std::fs::symlink_metadata(p).unwrap();
+            assert!(!crate::path_guard::is_reparse_or_symlink(&meta));
+            assert!(meta.is_dir());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                assert_eq!(meta.mode() & 0o777, 0o700);
+                assert_eq!(meta.uid(), crate::path_guard::current_euid());
+            }
+        }
+
+        let p1 = d1.0.clone();
+        drop(d1);
+        assert!(!p1.exists(), "JobDir Drop must remove temp dir");
+    }
+
+    #[cfg(feature = "hdf5")]
+    #[test]
+    fn write_job_files_writes_private_files() {
+        let dir = new_job_dir().unwrap();
+        let spec = RemoteSpec {
+            worker: PathBuf::from("nyx-worker"),
+            project_json: "{}".into(),
+            materials: BTreeMap::new(),
+            targets: vec!["dfs".into()],
+            warm: None,
+            save_fields: true,
+            post_analyses: vec![],
+            retain_amr_data: false,
+            path_roots: Vec::new(),
+        };
+        write_job_files(&dir.0, &spec).unwrap();
+        for name in ["project.nyx.json", "job.json"] {
+            let p = dir.0.join(name);
+            assert!(p.is_file());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let meta = std::fs::symlink_metadata(&p).unwrap();
+                assert_eq!(meta.mode() & 0o777, 0o600);
+            }
+        }
+    }
+
+    #[test]
+    fn clean_worker_env_filters_secrets_and_isolates_home_and_tmp() {
+        use std::ffi::OsString;
+        let job_dir = new_job_dir().unwrap();
+        let tmp_dir = job_dir.0.join("tmp");
+        crate::path_guard::ensure_private_dir(&tmp_dir, 0o700).unwrap();
+
+        let input = vec![
+            (OsString::from("PATH"), OsString::from("/usr/bin")),
+            (OsString::from("NYX_THREADS"), OsString::from("4")),
+            (OsString::from("CUDA_VISIBLE_DEVICES"), OsString::from("0")),
+            (OsString::from("SLURM_JOB_ID"), OsString::from("99")),
+            (OsString::from("PBS_JOBID"), OsString::from("12.pbs")),
+            (OsString::from("LSB_JOBID"), OsString::from("77")),
+            (OsString::from("OMPI_COMM_WORLD_RANK"), OsString::from("0")),
+            (OsString::from("PMI_SIZE"), OsString::from("1")),
+            (OsString::from("ROCR_VISIBLE_DEVICES"), OsString::from("0")),
+            (OsString::from("HIP_VISIBLE_DEVICES"), OsString::from("0")),
+            (OsString::from("VK_ICD_FILENAMES"), OsString::from("/icd.json")),
+            (OsString::from("SystemRoot"), OsString::from("C:\\Windows")),
+            (OsString::from("WINDIR"), OsString::from("C:\\Windows")),
+            (OsString::from("LOCALAPPDATA"), OsString::from("C:\\Users\\x\\AppData\\Local")),
+            (OsString::from("ProgramData"), OsString::from("C:\\ProgramData")),
+            (OsString::from("LD_LIBRARY_PATH"), OsString::from("/opt/lib")),
+            // Denied secrets & overrides
+            (OsString::from("AWS_SECRET_ACCESS_KEY"), OsString::from("supersecret")),
+            (OsString::from("MP_API_KEY"), OsString::from("secret_mp")),
+            (OsString::from("HOME"), OsString::from("/home/attacker")),
+            (OsString::from("TEMP"), OsString::from("/tmp")),
+            (OsString::from("TMP"), OsString::from("/tmp")),
+            (OsString::from("TMPDIR"), OsString::from("/tmp")),
+            (OsString::from("OMP_NUM_THREADS"), OsString::from("64")),
+        ];
+
+        let out = build_clean_worker_env(input, &job_dir.0, &tmp_dir);
+        let map: std::collections::BTreeMap<String, String> = out
+            .into_iter()
+            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned()))
+            .collect();
+
+        assert!(!map.contains_key("AWS_SECRET_ACCESS_KEY"));
+        assert!(!map.contains_key("MP_API_KEY"));
+        assert_eq!(map.get("PATH").map(String::as_str), Some("/usr/bin"));
+        assert_eq!(map.get("NYX_THREADS").map(String::as_str), Some("4"));
+        assert_eq!(map.get("CUDA_VISIBLE_DEVICES").map(String::as_str), Some("0"));
+        assert_eq!(map.get("SLURM_JOB_ID").map(String::as_str), Some("99"));
+        assert_eq!(map.get("OMP_NUM_THREADS").map(String::as_str), Some("1"));
+        assert_eq!(map.get("HOME").map(String::as_str), Some(job_dir.0.to_string_lossy().as_ref()));
+        for k in ["TEMP", "TMP", "TMPDIR"] {
+            assert_eq!(map.get(k).map(String::as_str), Some(tmp_dir.to_string_lossy().as_ref()));
+        }
+    }
 }

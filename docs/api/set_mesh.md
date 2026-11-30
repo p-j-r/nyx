@@ -2,7 +2,7 @@
 
 **Set the mesh settings** · access `edit`: changes the project
 
-Give only what changes. `adapt_scale`, `adapt_grade`, `adapt_max_cells`, `gap_cells`, `max_cells`, `dz_min`, `max_z_slabs`, `z_growth_ratio`, `max_steiner_multiplier`, `singular_edges`, `quarter_point_xi`, `pml_mode`, `structured_pml`, or `sweep` set to null return to their defaults. `sweep` extrudes a 2D cross-section or a 3D geometry model along y through layered intervals with optional `fill` or per-layer `regions` remap. With `physics` the settings that physics is meshed with on its own are edited instead (per-physics meshing, ADR 135), and `active_domains` keeps only some regions of a mesh.
+Give only what changes. `adapt_scale`, `adapt_grade`, `adapt_max_cells`, `gap_cells`, `max_cells`, `dz_min`, `max_z_slabs`, `z_growth_ratio`, `max_steiner_multiplier`, `singular_edges`, `quarter_point_xi`, `pml_mode`, `structured_pml`, `sweep`, or `sweep_axis` set to null return to their defaults. `sweep` extrudes a 2D cross-section or a 3D geometry model along `sweep_axis` (default "Y") through layered intervals with optional `fill` or per-layer `regions` remap. With `physics` the settings that physics is meshed with on its own are edited instead (per-physics meshing, ADR 135), and `active_domains` keeps only some regions of a mesh.
 
 ## Arguments
 
@@ -34,12 +34,13 @@ Give only what changes. `adapt_scale`, `adapt_grade`, `adapt_max_cells`, `gap_ce
 | `singular_edges` | text or null: `none`, `quarter_point`, `null` | no |  | 3D sheet stack: edge singularity enrichment on zero-thickness conductor rims ("none" or "quarter_point"); null uses study defaults |
 | `strict_mesh` | true or false | no |  | fail meshing if 2D Ruppert refinement terminates early before completion or drops unhealed collinear sliver triangles, default true |
 | `structured_pml` | true or false or null | no |  | legacy boolean alias for pml_mode (true -> "structured", false -> "inline") |
-| `sweep` | list of object or null | no |  | layers to sweep a 2D cross-section or 3D geometry model along y |
+| `sweep` | list of object or null | no |  | layers to sweep a 2D cross-section or 3D geometry model along sweep_axis (default Y) |
 | `sweep[].domain_offset` | integer | no |  | added to the domain numbers of the layer's cells |
 | `sweep[].fill` | text | no |  | region name: every cell of the layer belongs to it |
 | `sweep[].n` | integer | yes |  | cells across the thickness |
 | `sweep[].regions` | object | no |  | optional per-layer region remap { source_region: target_region } in this layer |
-| `sweep[].thickness` | number | yes |  | thickness of the layer along y, metres |
+| `sweep[].thickness` | number | yes |  | thickness of the layer along sweep_axis, metres |
+| `sweep_axis` | text or null: `X`, `Y`, `Z`, `x`, `y`, `z`, `null` | no |  | axis along which `sweep` extrudes a 2D cross-section or 3D model ("X", "Y", or "Z"); null defaults to "Y" |
 | `target_tol` | number or null | no |  | target relative discretization tolerance used to certify error bounds (e.g. Prager-Synge flux_bounds) before a convergence check; null uses default 1e-2 |
 | `z_coarsen` | true or false | no |  | 3D sheet stack: progressively coarsen the 2D sheet triangulation away from the conductor plane along z via conforming pure-tetrahedral transition slabs, default false |
 | `z_growth_ratio` | number or null | no |  | 3D sheet stack: geometric growth ratio (> 1.0) for vertical z-slab thickness away from sheet planes; null uses default 1.35 |

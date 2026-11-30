@@ -215,6 +215,7 @@ fn push_edits_for_set_mesh_preserves_all_settings_fields() {
     wait_idle(&mut a, 30);
     let m = &mut a.mesh_edit;
     m.h = 1.25e-7;
+    m.sweep_axis = Some(nyx_engine::SweepAxis::Z);
     m.adapt_grade = Some(0.35);
     m.adapt_max_cells = Some(123_456);
     m.singular_edges = Some("quarter_point".to_string());

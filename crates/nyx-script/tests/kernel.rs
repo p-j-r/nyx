@@ -143,9 +143,41 @@ fn a_job_that_cannot_start_is_an_error_not_an_endless_wait() {
 fn commands_that_discard_the_project_need_the_flag() {
     let mut e = Engine::new();
     let mut k = kernel(&e, Limits::default());
-    for src in ["nyx.project_new(dim=2, title='x')", "nyx.call('project_new', dim=2, title='x')"] {
+    assert!(nyx_script::kernel::is_destructive("open_results"));
+    for src in [
+        "nyx.project_new(dim=2, title='x')",
+        "nyx.call('project_new', dim=2, title='x')",
+        "nyx.open_results(path='res.h5')",
+        "nyx.call('open_results', path='res.h5')",
+        "cmd = 'project_' + 'new'\nnyx.call(cmd, dim=2, title='x')",
+        "fn_alias = nyx.project_new\nfn_alias(dim=2, title='x')",
+        "cmd = 'open_' + 'results'\nnyx.call(cmd, path='res.h5')",
+        "fn_alias = nyx.open_results\nfn_alias(path='res.h5')",
+    ] {
+        assert!(
+            !src.starts_with("cmd =") && !src.starts_with("fn_alias =") || destructive_commands(src).is_empty(),
+            "dynamic alias should bypass AST scan so runtime gate is exercised: {src}"
+        );
         let err = k.run(&mut e, "t.nys", src, None, None, false).unwrap_err();
-        assert!(err.contains("allow_destructive"), "{err}");
+        assert!(err.contains("allow_destructive"), "{src}: {err}");
+    }
+    // host::run_with_destructive(..., false) also blocks dynamic destructive calls
+    let opts = Options { root: root("host_destr"), worker: Some(PathBuf::from(env!("CARGO_BIN_EXE_nyx-script-worker"))) };
+    for dyn_src in [
+        "cmd = 'project_' + 'new'\nnyx.call(cmd, dim=2)",
+        "fn_alias = nyx.project_new\nfn_alias(dim=2)",
+    ] {
+        assert!(destructive_commands(dyn_src).is_empty());
+        let err = nyx_script::host::run_with_destructive(
+            &mut e,
+            "dyn.nys",
+            dyn_src,
+            &Limits::default(),
+            &opts,
+            false,
+        )
+        .unwrap_err();
+        assert!(err.contains("allow_destructive"), "{dyn_src}: {err}");
     }
     // a script can still catch the refusal and the session goes on
     let Step::Done(o) = k.run(&mut e, "t.nys", "try:\n    nyx.project_new(dim=2)\n    r = 'ran'\nexcept RuntimeError:\n    r = 'refused'\nr", None, None, false).unwrap() else { panic!() };
@@ -294,10 +326,11 @@ def helper():
     nyx.remove_feature(name="core")
     nyx.project_new(dim=3)
 nyx.call("remove_material", name="Si")
+nyx.open_results(path="c.h5")
 "#;
     assert_eq!(
         destructive_commands(src),
-        vec!["project_new", "project_load", "remove_feature", "remove_material"]
+        vec!["project_new", "project_load", "remove_feature", "remove_material", "open_results"]
     );
     assert!(destructive_commands("def broken(:").is_empty());
 }
@@ -454,4 +487,53 @@ fn runtime_traceback_hides_prelude_and_rewrites_filename() {
     assert!(!err2.contains("_nyx_host"), "traceback leaked _nyx_host: {err2}");
     assert!(!err2.contains("<python-input-"), "traceback leaked <python-input-*>: {err2}");
     assert!(err2.contains("t.nys") && err2.contains("helper") && err2.contains("RuntimeError"), "{err2}");
+}
+
+#[test]
+fn kernel_extra_roots_allows_additional_roots_and_restores_prior_engine_roots() {
+    let pre_root = root("pre");
+    let main_root = root("main");
+    let extra_root = root("extra");
+    let outside_root = root("outside");
+
+    let mut e = Engine::new();
+    e.set_path_roots(vec![pre_root.clone()]).unwrap();
+    let expected_before = e.path_roots().to_vec();
+
+    let mut k = Kernel::new(
+        &e,
+        Limits::default(),
+        Options {
+            root: main_root.clone(),
+            worker: Some(PathBuf::from(env!("CARGO_BIN_EXE_nyx-script-worker"))),
+        },
+    )
+    .unwrap();
+    k.set_extra_roots(vec![extra_root.clone()]);
+
+    let extra_file = extra_root.join("extra.nyx.json").to_string_lossy().replace('\\', "/");
+    let pre_file = pre_root.join("pre.nyx.json").to_string_lossy().replace('\\', "/");
+    let out_file = outside_root.join("out.nyx.json").to_string_lossy().replace('\\', "/");
+
+    go(
+        &mut k,
+        &mut e,
+        &format!(
+            "nyx.project_new(dim=2, title='multi')\nnyx.project_save(path='main.nyx.json')\nnyx.project_save(path={extra_file:?})"
+        ),
+    )
+    .unwrap();
+    assert!(main_root.join("main.nyx.json").is_file());
+    assert!(extra_root.join("extra.nyx.json").is_file());
+    assert_eq!(e.path_roots(), expected_before.as_slice(), "prior engine path_roots must be restored after run");
+
+    for bad in [&pre_file, &out_file] {
+        let err = go(&mut k, &mut e, &format!("nyx.project_save(path={bad:?})")).unwrap_err();
+        assert!(err.contains("outside") || err.contains("folder"), "{bad}: {err}");
+    }
+    assert_eq!(e.path_roots(), expected_before.as_slice(), "prior engine path_roots must be restored after error");
+
+    for d in [pre_root, main_root, extra_root, outside_root] {
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }

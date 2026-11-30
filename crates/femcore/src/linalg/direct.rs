@@ -50,6 +50,8 @@ pub enum SolverError {
     OutOfMemory,
     /// More non-zeros than the 32-bit indices used here can address.
     TooLarge,
+    /// Interrupted via [`crate::progress::check`].
+    Cancelled,
     InvalidArgument(&'static str),
 }
 
@@ -61,6 +63,7 @@ impl std::fmt::Display for SolverError {
             SolverError::NotFactored => write!(f, "solver has not been factored (call set_shift first)"),
             SolverError::OutOfMemory => write!(f, "out of memory in the sparse factorisation"),
             SolverError::TooLarge => write!(f, "matrix exceeds 32-bit index range"),
+            SolverError::Cancelled => write!(f, "factorisation cancelled"),
             SolverError::InvalidArgument(m) => write!(f, "invalid argument: {m}"),
         }
     }
@@ -1937,6 +1940,8 @@ pub struct ShiftedFactorization<T: FaerScalar> {
     solves: AtomicUsize,
     krylov_its: AtomicUsize,
     skip_rcond: bool,
+    #[cfg(test)]
+    force_direct_oom: bool,
 }
 
 impl<T: FaerScalar> ShiftedFactorization<T> {
@@ -2002,6 +2007,8 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
             solves: AtomicUsize::new(0),
             krylov_its: AtomicUsize::new(0),
             skip_rcond: b.is_some(),
+            #[cfg(test)]
+            force_direct_oom: false,
         })
     }
 
@@ -2744,6 +2751,10 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
     }
 
     fn factorize_direct_at(&mut self, sigma: T) -> Result<(), SolverError> {
+        #[cfg(test)]
+        if self.force_direct_oom {
+            return Err(SolverError::OutOfMemory);
+        }
         let mut done = false;
         if self.definiteness == Definiteness::PositiveDefinite {
             if self.try_cholesky(sigma)? {
@@ -2755,7 +2766,7 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
         if !done { self.do_lu(sigma) } else { Ok(()) }
     }
 
-    fn try_krylov_fallback(&mut self, sigma: T) -> Result<(), SolverError> {
+    fn try_krylov_fallback(&mut self, sigma: T, skip_ilu: bool) -> Result<(), SolverError> {
         let n = self.n;
         self.ensure_full()?;
         let full = self
@@ -2774,7 +2785,7 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
             self.diagnostics.first_bad_pivot_index.get_or_insert(0);
             return Err(SolverError::Singular);
         }
-        let pc = if n > 0 {
+        let pc = if n > 0 && !skip_ilu {
             let ilu = Ilu::ilu_k(&csr, 0);
             if ilu.nnz() > 0 {
                 KrylovPc::Ilu(Box::new(ilu))
@@ -2796,10 +2807,10 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
         Ok(())
     }
 
-    fn try_perturbed_shift(&mut self, sigma: T) -> Result<bool, SolverError> {
+    fn try_perturbed_shift(&mut self, sigma: T) -> Result<(bool, bool), SolverError> {
         let n = self.n;
         if n == 0 {
-            return Ok(false);
+            return Ok((false, false));
         }
         self.ensure_full()?;
         let (scale, b_scale) = {
@@ -2818,7 +2829,7 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
             (scale, b_scale)
         };
         if scale == 0.0 || b_scale == 0.0 {
-            return Ok(false);
+            return Ok((false, false));
         }
         let base_delta = (scale / b_scale).max(sigma.modulus()).max(1e-12);
         let init_diag = self.diagnostics;
@@ -2837,25 +2848,39 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
         }
 
         for delta in deltas {
+            crate::progress::check().map_err(|_| SolverError::Cancelled)?;
             let sigma_p = sigma + delta;
             self.diagnostics = FactorDiagnostics::default();
-            if self.factorize_direct_at(sigma_p).is_ok() {
-                self.factor_sigma = sigma_p;
-                self.sigma = sigma;
-                self.perturbed_active = true;
-                self.diagnostics.first_bad_pivot_index = init_diag.first_bad_pivot_index;
-                if self.diagnostics.zero_inertia.is_none() {
-                    self.diagnostics.positive_inertia = init_diag.positive_inertia;
-                    self.diagnostics.negative_inertia = init_diag.negative_inertia;
-                    self.diagnostics.zero_inertia = init_diag.zero_inertia;
+            match self.factorize_direct_at(sigma_p) {
+                Ok(()) => {
+                    self.factor_sigma = sigma_p;
+                    self.sigma = sigma;
+                    self.perturbed_active = true;
+                    self.diagnostics.first_bad_pivot_index = init_diag.first_bad_pivot_index;
+                    if self.diagnostics.zero_inertia.is_none() {
+                        self.diagnostics.positive_inertia = init_diag.positive_inertia;
+                        self.diagnostics.negative_inertia = init_diag.negative_inertia;
+                        self.diagnostics.zero_inertia = init_diag.zero_inertia;
+                    }
+                    self.diagnostics.shift_perturbation_re = delta.re();
+                    self.diagnostics.shift_perturbation_im = delta.im();
+                    return Ok((true, false));
                 }
-                self.diagnostics.shift_perturbation_re = delta.re();
-                self.diagnostics.shift_perturbation_im = delta.im();
-                return Ok(true);
+                Err(SolverError::Cancelled) => {
+                    self.diagnostics = init_diag;
+                    return Err(SolverError::Cancelled);
+                }
+                Err(SolverError::OutOfMemory) => {
+                    self.diagnostics = init_diag;
+                    self.release_lblt_buffers();
+                    self.release_lu_buffers();
+                    return Ok((false, true));
+                }
+                Err(_) => {}
             }
         }
         self.diagnostics = init_diag;
-        Ok(false)
+        Ok((false, false))
     }
 
     fn solve_factor_only_in_place(&self, rhs: &mut [T], nrhs: usize) -> Result<(), SolverError> {
@@ -3171,7 +3196,7 @@ impl<T: FaerScalar> ShiftedSolver<T> for ShiftedFactorization<T> {
         self.krylov_state = None;
 
         let result = if self.iterative_threshold.is_some_and(|th| self.n > th) {
-            self.try_krylov_fallback(sigma)
+            self.try_krylov_fallback(sigma, false)
         } else {
             match self.factorize_direct_at(sigma) {
                 Ok(()) => Ok(()),
@@ -3179,24 +3204,30 @@ impl<T: FaerScalar> ShiftedSolver<T> for ShiftedFactorization<T> {
                     let recovered = match (err.clone(), self.recovery) {
                         (_, SingularRecovery::Disabled) => Err(err),
                         (SolverError::OutOfMemory, SingularRecovery::Auto | SingularRecovery::IterativeFallback) => {
-                            self.try_krylov_fallback(sigma)
+                            self.release_lblt_buffers();
+                            self.release_lu_buffers();
+                            self.try_krylov_fallback(sigma, true)
                         }
                         (SolverError::OutOfMemory, SingularRecovery::PerturbShift) => Err(SolverError::OutOfMemory),
                         (SolverError::Singular, SingularRecovery::PerturbShift) => {
-                            if self.try_perturbed_shift(sigma)? {
+                            let (ok, hit_oom) = self.try_perturbed_shift(sigma)?;
+                            if ok {
                                 Ok(())
+                            } else if hit_oom {
+                                Err(SolverError::OutOfMemory)
                             } else {
                                 Err(SolverError::Singular)
                             }
                         }
                         (SolverError::Singular, SingularRecovery::IterativeFallback) => {
-                            self.try_krylov_fallback(sigma)
+                            self.try_krylov_fallback(sigma, false)
                         }
                         (SolverError::Singular, SingularRecovery::Auto) => {
-                            if self.try_perturbed_shift(sigma)? {
+                            let (ok, hit_oom) = self.try_perturbed_shift(sigma)?;
+                            if ok {
                                 Ok(())
                             } else {
-                                self.try_krylov_fallback(sigma)
+                                self.try_krylov_fallback(sigma, hit_oom)
                             }
                         }
                         _ => Err(err),
@@ -3846,5 +3877,50 @@ mod tests {
             "expected symmetric matrix to recover LBLT after unsymmetric solve, got {:?}",
             fac.stats().backend
         );
+    }
+
+    #[test]
+    fn sec34_oom_fallback_skips_ilu_preconditioner() {
+        let a = Csr::from_triplets(
+            4,
+            4,
+            &[
+                (0, 0, 4.0f64), (0, 1, -1.0),
+                (1, 0, -1.0), (1, 1, 4.0), (1, 2, -1.0),
+                (2, 1, -1.0), (2, 2, 4.0), (2, 3, -1.0),
+                (3, 2, -1.0), (3, 3, 4.0),
+            ],
+        )
+        .unwrap();
+
+        // Singular fallback still uses ILU when nnz > 0.
+        let mut f_ilu = ShiftedFactorization::new(&a, None, Definiteness::General).unwrap();
+        f_ilu.try_krylov_fallback(0.0, false).unwrap();
+        assert!(matches!(f_ilu.krylov_state.as_ref().unwrap().pc, KrylovPc::Ilu(_)));
+
+        // DirectSolver OutOfMemory recovery must skip Ilu::ilu_k and use Jacobi.
+        for rec in [SingularRecovery::Auto, SingularRecovery::IterativeFallback] {
+            let mut f_oom = ShiftedFactorization::new(&a, None, Definiteness::General).unwrap();
+            f_oom.recovery = rec;
+            f_oom.force_direct_oom = true;
+            f_oom.set_shift(0.0).unwrap();
+            assert!(f_oom.diagnostics().krylov_fallback);
+            assert!(matches!(f_oom.krylov_state.as_ref().unwrap().pc, KrylovPc::Jacobi(_)));
+            let mut x = vec![3.0, 2.0, 2.0, 3.0];
+            f_oom.solve_block_in_place(&mut x, 1).unwrap();
+            assert!((x[0] - 1.0).abs() < 1e-6 && (x[3] - 1.0).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn sec34_shift_retries_check_progress_cancel() {
+        let singular = Csr::from_triplets(2, 2, &[(0, 0, 0.0f64), (1, 1, 2.0)]).unwrap();
+        let mut fac = ShiftedFactorization::new(&singular, None, Definiteness::General).unwrap();
+        fac.recovery = SingularRecovery::PerturbShift;
+
+        let p = crate::progress::Progress::new();
+        p.cancel();
+        let _guard = crate::progress::install(&p);
+        assert_eq!(fac.set_shift(0.0), Err(SolverError::Cancelled));
     }
 }

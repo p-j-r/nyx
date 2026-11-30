@@ -880,7 +880,7 @@
   },
   {
     "access": "edit",
-    "description": "Give only what changes. `adapt_scale`, `adapt_grade`, `adapt_max_cells`, `gap_cells`, `max_cells`, `dz_min`, `max_z_slabs`, `z_growth_ratio`, `max_steiner_multiplier`, `singular_edges`, `quarter_point_xi`, `pml_mode`, `structured_pml`, or `sweep` set to null return to their defaults. `sweep` extrudes a 2D cross-section or a 3D geometry model along y through layered intervals with optional `fill` or per-layer `regions` remap. With `physics` the settings that physics is meshed with on its own are edited instead (per-physics meshing, ADR 135), and `active_domains` keeps only some regions of a mesh.",
+    "description": "Give only what changes. `adapt_scale`, `adapt_grade`, `adapt_max_cells`, `gap_cells`, `max_cells`, `dz_min`, `max_z_slabs`, `z_growth_ratio`, `max_steiner_multiplier`, `singular_edges`, `quarter_point_xi`, `pml_mode`, `structured_pml`, `sweep`, or `sweep_axis` set to null return to their defaults. `sweep` extrudes a 2D cross-section or a 3D geometry model along `sweep_axis` (default \"Y\") through layered intervals with optional `fill` or per-layer `regions` remap. With `physics` the settings that physics is meshed with on its own are edited instead (per-physics meshing, ADR 135), and `active_domains` keeps only some regions of a mesh.",
     "name": "set_mesh",
     "schema": {
       "additionalProperties": false,
@@ -1068,7 +1068,7 @@
           ]
         },
         "sweep": {
-          "description": "layers to sweep a 2D cross-section or 3D geometry model along y",
+          "description": "layers to sweep a 2D cross-section or 3D geometry model along sweep_axis (default Y)",
           "items": {
             "properties": {
               "domain_offset": {
@@ -1088,7 +1088,7 @@
                 "type": "object"
               },
               "thickness": {
-                "description": "thickness of the layer along y, metres",
+                "description": "thickness of the layer along sweep_axis, metres",
                 "type": "number"
               }
             },
@@ -1100,6 +1100,22 @@
           },
           "type": [
             "array",
+            "null"
+          ]
+        },
+        "sweep_axis": {
+          "description": "axis along which `sweep` extrudes a 2D cross-section or 3D model (\"X\", \"Y\", or \"Z\"); null defaults to \"Y\"",
+          "enum": [
+            "X",
+            "Y",
+            "Z",
+            "x",
+            "y",
+            "z",
+            null
+          ],
+          "type": [
+            "string",
             "null"
           ]
         },

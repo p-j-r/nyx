@@ -751,3 +751,35 @@ fn busy_process_and_open_queue_require_force_before_mutating() {
     assert_eq!(*inspector.resumed_calls.lock().unwrap(), 1);
     let _ = file_blake3_hex(&prefix.join("bin/nyx")).unwrap();
 }
+
+#[test]
+fn default_root_rejects_missing_home_and_xdg_and_bare_temp_is_forbidden() {
+    let empty = HostPaths {
+        home: None,
+        appdata: None,
+        local_appdata: None,
+        program_files: None,
+        program_data: None,
+        xdg_data_home: None,
+        shell: None,
+        display: None,
+        wayland_display: None,
+        desktop_dir: None,
+        documents_dir: None,
+        temp_dir: std::env::temp_dir(),
+    };
+    assert!(nyx_install::platform::linux::default_root(InstallScope::User, &empty).is_err());
+    assert!(nyx_install::platform::macos::default_root(InstallScope::User, &empty).is_err());
+    assert!(nyx_install::platform::windows::default_root(InstallScope::User, &empty).is_err());
+
+    assert!(validate_install_root(
+        &std::env::temp_dir(),
+        TargetOs::current(),
+        InstallScope::Custom,
+        None,
+        None,
+        None,
+        false
+    )
+    .is_err());
+}

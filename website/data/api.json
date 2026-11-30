@@ -1,6 +1,6 @@
 {
   "command_count": 118,
-  "catalog_hash": "b3:f4c059caae7ee3100bbf472db2c560bd",
+  "catalog_hash": "b3:a8b691974525e2b6bdfad5a8f085c0f3",
   "categories": [
     "Analyses & Fields",
     "Discovery & Reference",
@@ -4843,8 +4843,8 @@
       "category": "Geometry & Meshing",
       "access": "edit",
       "summary": "Set the mesh settings",
-      "description": "Give only what changes. `adapt_scale`, `adapt_grade`, `adapt_max_cells`, `gap_cells`, `max_cells`, `dz_min`, `max_z_slabs`, `z_growth_ratio`, `max_steiner_multiplier`, `singular_edges`, `quarter_point_xi`, `pml_mode`, `structured_pml`, or `sweep` set to null return to their defaults. `sweep` extrudes a 2D cross-section or a 3D geometry model along y through layered intervals with optional `fill` or per-layer `regions` remap. With `physics` the settings that physics is meshed with on its own are edited instead (per-physics meshing, ADR 135), and `active_domains` keeps only some regions of a mesh.",
-      "signature": "set_mesh([active_domains: list of text or null], [adapt_grade: number or null], [adapt_growth: number or null], [adapt_max_cells: integer or null], [adapt_passes: integer or null], [adapt_rel_tol: number or null], [adapt_scale: number or null], [corner_grading: true or false], [curved: true or false], [dz_min: number or null], [gap_cells: number or null], [h: number], [max_cells: integer or null], [max_dev: number or null], [max_steiner_multiplier: integer or null], [max_z_slabs: integer or null], [own: true or false], [physics: text], [physics_sizing: true or false], [pml_mode: text or null: `auto`, `structured`, `inline`, `null`], [points_per_wavelength: number or null], [quarter_point_xi: number or null], [retain_amr_data: true or false], [singular_edges: text or null: `none`, `quarter_point`, `null`], [strict_mesh: true or false], [structured_pml: true or false or null], [sweep: list of object or null], [target_tol: number or null], [z_coarsen: true or false], [z_growth_ratio: number or null])",
+      "description": "Give only what changes. `adapt_scale`, `adapt_grade`, `adapt_max_cells`, `gap_cells`, `max_cells`, `dz_min`, `max_z_slabs`, `z_growth_ratio`, `max_steiner_multiplier`, `singular_edges`, `quarter_point_xi`, `pml_mode`, `structured_pml`, `sweep`, or `sweep_axis` set to null return to their defaults. `sweep` extrudes a 2D cross-section or a 3D geometry model along `sweep_axis` (default \"Y\") through layered intervals with optional `fill` or per-layer `regions` remap. With `physics` the settings that physics is meshed with on its own are edited instead (per-physics meshing, ADR 135), and `active_domains` keeps only some regions of a mesh.",
+      "signature": "set_mesh([active_domains: list of text or null], [adapt_grade: number or null], [adapt_growth: number or null], [adapt_max_cells: integer or null], [adapt_passes: integer or null], [adapt_rel_tol: number or null], [adapt_scale: number or null], [corner_grading: true or false], [curved: true or false], [dz_min: number or null], [gap_cells: number or null], [h: number], [max_cells: integer or null], [max_dev: number or null], [max_steiner_multiplier: integer or null], [max_z_slabs: integer or null], [own: true or false], [physics: text], [physics_sizing: true or false], [pml_mode: text or null: `auto`, `structured`, `inline`, `null`], [points_per_wavelength: number or null], [quarter_point_xi: number or null], [retain_amr_data: true or false], [singular_edges: text or null: `none`, `quarter_point`, `null`], [strict_mesh: true or false], [structured_pml: true or false or null], [sweep: list of object or null], [sweep_axis: text or null: `X`, `Y`, `Z`, `x`, `y`, `z`, `null`], [target_tol: number or null], [z_coarsen: true or false], [z_growth_ratio: number or null])",
       "arguments": [
         {
           "name": "active_domains",
@@ -5033,7 +5033,7 @@
           "type": "list of object or null",
           "required": false,
           "default": null,
-          "description": "layers to sweep a 2D cross-section or 3D geometry model along y"
+          "description": "layers to sweep a 2D cross-section or 3D geometry model along sweep_axis (default Y)"
         },
         {
           "name": "sweep[].domain_offset",
@@ -5068,7 +5068,14 @@
           "type": "number",
           "required": true,
           "default": null,
-          "description": "thickness of the layer along y, metres"
+          "description": "thickness of the layer along sweep_axis, metres"
+        },
+        {
+          "name": "sweep_axis",
+          "type": "text or null: `X`, `Y`, `Z`, `x`, `y`, `z`, `null`",
+          "required": false,
+          "default": null,
+          "description": "axis along which `sweep` extrudes a 2D cross-section or 3D model (\"X\", \"Y\", or \"Z\"); null defaults to \"Y\""
         },
         {
           "name": "target_tol",

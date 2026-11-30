@@ -303,17 +303,18 @@ fn a_wait_with_no_timeout_for_a_job_in_a_paused_or_held_queue_is_refused_and_doe
 fn configured_lease_dead_overrides_default_and_recovers_killed_worker_promptly() {
     match std::env::var("NYX_SQ_LEASE_CHILD").ok().as_deref() {
         Some("validate") => {
+            assert_eq!(LEASE_DEAD, Duration::from_secs(15));
             assert_eq!(lease_dead(), LEASE_DEAD);
             for bad in ["", "   ", "0", "-2.5", "NaN", "inf", "-inf", "abc"] {
                 std::env::set_var("NYX_QUEUE_LEASE_DEAD_SECS", bad);
                 assert_eq!(lease_dead(), LEASE_DEAD, "invalid value {bad:?} must fall back to default");
             }
             std::env::set_var("NYX_QUEUE_LEASE_DEAD_SECS", "0.5");
-            assert_eq!(lease_dead(), Duration::from_millis(500));
+            assert_eq!(lease_dead(), Duration::from_secs(1));
             std::env::set_var("NYX_QUEUE_LEASE_DEAD_SECS", " 45 ");
             assert_eq!(lease_dead(), Duration::from_secs(45));
             std::env::set_var("NYX_QUEUE_LEASE_DEAD_SECS", "0.001");
-            assert_eq!(lease_dead(), Duration::from_millis(100));
+            assert_eq!(lease_dead(), Duration::from_secs(1));
             std::env::set_var("NYX_QUEUE_LEASE_DEAD_SECS", "9999999");
             assert_eq!(lease_dead(), Duration::from_secs(86_400));
             return;
@@ -376,4 +377,145 @@ fn configured_lease_dead_overrides_default_and_recovers_killed_worker_promptly()
         String::from_utf8_lossy(&out_take.stdout),
         String::from_utf8_lossy(&out_take.stderr)
     );
+}
+
+#[test]
+fn shared_id_traversal_and_symlink_items_are_refused_and_idle_secs_is_clamped() {
+    use nyx_engine::shared_queue::{validate_id, RunnerOptions};
+
+    if std::env::var("NYX_SQ_IDLE_CHILD").ok().as_deref() == Some("probe") {
+        let ws = workspace("idle-clamp");
+        for (raw, expected) in [
+            ("0", Duration::ZERO),
+            ("12.5", Duration::from_secs_f64(12.5)),
+            ("9999999", Duration::from_secs(86_400)),
+            ("-5.0", Duration::from_secs(30)),
+            ("NaN", Duration::from_secs(30)),
+            ("inf", Duration::from_secs(30)),
+            ("-inf", Duration::from_secs(30)),
+            ("not_a_number", Duration::from_secs(30)),
+        ] {
+            std::env::set_var("NYX_QUEUE_IDLE_SECS", raw);
+            let opts = RunnerOptions::standard(&ws);
+            assert_eq!(opts.idle_exit, expected, "NYX_QUEUE_IDLE_SECS={raw:?}");
+        }
+        let _ = std::fs::remove_dir_all(&ws);
+        return;
+    }
+
+    assert!(validate_id("1795967520000-001a2b-001").is_ok());
+    assert!(validate_id("job_01").is_ok());
+    let too_long = "a".repeat(65);
+    for bad in ["", "../x", "..", "a/b", "a\\b", "a.b", "con", "CON", "nul", "lpt9", "id:stream", &too_long] {
+        assert!(validate_id(bad).is_err(), "validate_id must reject {bad:?}");
+    }
+
+    let ws = workspace("traversal");
+    let q = SharedQueue::new(&ws);
+    let mut e = Engine::new();
+    e.set_shared_queue(&ws, false);
+
+    // Plant an item-looking file outside `queue/items` so `../x` would resolve to it if unguarded
+    let escaped = q.root().join("x");
+    std::fs::create_dir_all(&escaped).unwrap();
+    std::fs::write(
+        escaped.join("request.json"),
+        json!({
+            "id": "../x", "owner": "ai", "priority": 2, "label": "escape", "targets": ["dfs"],
+            "stamp": "s", "submitted_ms": 0, "force": false, "estimate": null, "from_pid": 1
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    for bad_id in ["../x", "..", "a/b", "con", ""] {
+        for (cmd, args) in [
+            ("queue_get", json!({ "shared_id": bad_id })),
+            ("queue_cancel", json!({ "shared_id": bad_id })),
+            ("queue_hold", json!({ "shared_id": bad_id })),
+            ("queue_release", json!({ "shared_id": bad_id })),
+            ("queue_set_priority", json!({ "shared_id": bad_id, "priority": 1 })),
+        ] {
+            let err = e.call(cmd, &args).unwrap_err();
+            assert!(matches!(err, Error::Invalid(_)), "{cmd} {args} -> {err:?}");
+        }
+    }
+    assert!(!escaped.join("cancel").exists(), "traversal must not touch outside queue/items");
+
+    // Symlink/junction item folder inside queue/items must be ignored/refused
+    std::fs::create_dir_all(q.root().join("items")).unwrap();
+    let link_item = q.item_dir("symlinked_item");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&escaped, &link_item).unwrap();
+    #[cfg(windows)]
+    {
+        let status = Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&link_item).arg(&escaped).output().unwrap();
+        assert!(status.status.success());
+    }
+    assert!(q.item("symlinked_item").is_none());
+    assert!(!q.cancel("symlinked_item"));
+    assert!(!q.remove("symlinked_item"));
+    assert!(!escaped.join("cancel").exists() && escaped.exists());
+
+    // Subprocess check for NYX_QUEUE_IDLE_SECS clamping
+    let exe = std::env::current_exe().unwrap();
+    let out = Command::new(&exe)
+        .args(["--exact", "shared_id_traversal_and_symlink_items_are_refused_and_idle_secs_is_clamped", "--nocapture"])
+        .env("NYX_SQ_IDLE_CHILD", "probe")
+        .output()
+        .expect("spawn idle secs probe");
+    assert!(
+        out.status.success(),
+        "idle secs probe failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn lease_loss_cancels_running_solver_child_and_suppresses_state_and_order_writes() {
+    let ws = workspace("lease-loss-e2e");
+    let q = SharedQueue::new(&ws);
+    let slow = slow_project(&ws);
+    let id = submit_from_a_process(&ws, &slow, &[]);
+    wait_for("slow item running in solver child", 90, || {
+        q.item(&id).and_then(|i| i.state).is_some_and(|s| s.state == "running" && s.child_pid.is_some())
+    });
+
+    // Replace order.json with a sentinel and steal runner.lock with a foreign token while the solver child is running
+    let order_path = q.root().join("order.json");
+    std::fs::write(&order_path, b"[\"sentinel-owner\"]").unwrap();
+    let foreign = json!({
+        "version": 1,
+        "pid": std::process::id(),
+        "token": "new-owner-token",
+        "started_ms": 1,
+        "host_id": "new-owner-host",
+        "boot_id": "b",
+        "uid": 0,
+        "pid_ns_inode": 0,
+        "epoch": 1,
+        "seq": 1
+    });
+    std::fs::write(q.root().join("runner.lock"), foreign.to_string()).unwrap();
+
+    // Give the stale queue worker time to detect lease loss, kill its child, and exit without overwriting state.json or order.json
+    let orig_lease: Value =
+        serde_json::from_str(&std::fs::read_to_string(q.root().join("runner.lock")).unwrap()).unwrap();
+    assert_eq!(orig_lease["token"], "new-owner-token");
+
+    std::thread::sleep(Duration::from_millis(800));
+    let item_after = q.item(&id).expect("item present");
+    let st = item_after.state.expect("state present");
+    assert_eq!(st.state, "running", "stale worker must suppress final state.json write on lease loss: {st:?}");
+    assert!(st.ended_ms.is_none());
+    assert_eq!(
+        std::fs::read_to_string(&order_path).unwrap(),
+        "[\"sentinel-owner\"]",
+        "stale worker must not overwrite order.json after lease loss"
+    );
+
+    let _ = std::fs::remove_dir_all(&ws);
 }

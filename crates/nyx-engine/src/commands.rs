@@ -346,7 +346,7 @@ impl Engine {
                     ("vac_top_region", text("region name of the top vacuum in Overlay, default \"VacTop\"")),
                     ("overlay", boolean("create or update the project's Overlay feature with the stack regions, default true")),
                 ], &[])),
-            cmd("set_mesh", "Set the mesh settings", "Give only what changes. `adapt_scale`, `adapt_grade`, `adapt_max_cells`, `gap_cells`, `max_cells`, `dz_min`, `max_z_slabs`, `z_growth_ratio`, `max_steiner_multiplier`, `singular_edges`, `quarter_point_xi`, `pml_mode`, `structured_pml`, or `sweep` set to null return to their defaults. `sweep` extrudes a 2D cross-section or a 3D geometry model along y through layered intervals with optional `fill` or per-layer `regions` remap. With `physics` the settings that physics is meshed with on its own are edited instead (per-physics meshing, ADR 135), and `active_domains` keeps only some regions of a mesh.", Edit,
+            cmd("set_mesh", "Set the mesh settings", "Give only what changes. `adapt_scale`, `adapt_grade`, `adapt_max_cells`, `gap_cells`, `max_cells`, `dz_min`, `max_z_slabs`, `z_growth_ratio`, `max_steiner_multiplier`, `singular_edges`, `quarter_point_xi`, `pml_mode`, `structured_pml`, `sweep`, or `sweep_axis` set to null return to their defaults. `sweep` extrudes a 2D cross-section or a 3D geometry model along `sweep_axis` (default \"Y\") through layered intervals with optional `fill` or per-layer `regions` remap. With `physics` the settings that physics is meshed with on its own are edited instead (per-physics meshing, ADR 135), and `active_domains` keeps only some regions of a mesh.", Edit,
                 schema(vec![("h", number("global element size in metres")), ("adapt_scale", json!({ "type": ["number", "null"], "description": "adaptive meshing: the factor on the sizes the model asks for (smaller is finer); null is the simple mesher" })), ("adapt_grade", json!({ "type": ["number", "null"], "description": "adaptive / AMR metric gradation slope (> 0); null uses 0.4" })), ("adapt_max_cells", json!({ "type": ["integer", "null"], "minimum": 1, "description": "adaptive / AMR maximum cell count (>= 1); null uses 2000000" })), ("physics_sizing", boolean("size the elements from the waves of the physics (points per wavelength)")), ("points_per_wavelength", json!({ "type": ["number", "null"], "description": "points per shortest wavelength when physics_sizing is on; null: 12 for order 1, 6 for order 2" })), ("pml_mode", json!({ "type": ["string", "null"], "enum": ["auto", "structured", "inline", null], "description": "how absorbing layers are meshed: \"auto\" (default, structured native Quad/Prism/Hex layers when PML regions exist), \"structured\", or \"inline\" (legacy unstructured simplices)" })), ("structured_pml", json!({ "type": ["boolean", "null"], "description": "legacy boolean alias for pml_mode (true -> \"structured\", false -> \"inline\")" })), ("max_dev", json!({ "type": ["number", "null"], "description": "largest chord deviation from a curved edge or face, metres; null: h / 50 for the adaptive mesher and no limit for the simple 3D mesher" })), ("curved", boolean("3D: curved (quadratic) isoparametric geometry for cells on curved surfaces and fitted sheet arc rims (ems, dfs, and sheet3d), default false")),
                     ("gap_cells", json!({ "type": ["number", "null"], "description": "3D sheet stack: target minimum number of 2D triangles across narrow coplanar gaps between conductor sheets (positive number, e.g. 2.5); null disables automatic gap clamping" })),
                     ("z_coarsen", boolean("3D sheet stack: progressively coarsen the 2D sheet triangulation away from the conductor plane along z via conforming pure-tetrahedral transition slabs, default false")),
@@ -367,7 +367,8 @@ impl Engine {
                     ("active_domains", json!({ "type": ["array", "null"], "items": { "type": "string" }, "description": "mesh only these regions (names or name* patterns); the other cells are dropped and the region names are kept, so fields still pair by region name across meshes; null meshes every region" })),
                     ("physics", text("edit the settings this physics is meshed with on its own (per-physics meshing; it starts from the project mesh settings); fields of physics on different meshes are transferred by region name")),
                     ("own", boolean("with physics: false drops the physics' own mesh settings so it uses the project mesh again")),
-                    ("sweep", json!({ "type": ["array", "null"], "items": { "type": "object", "properties": { "thickness": { "type": "number", "description": "thickness of the layer along y, metres" }, "n": { "type": "integer", "description": "cells across the thickness" }, "domain_offset": { "type": "integer", "description": "added to the domain numbers of the layer's cells" }, "fill": { "type": "string", "description": "region name: every cell of the layer belongs to it" }, "regions": { "type": "object", "description": "optional per-layer region remap { source_region: target_region } in this layer" } }, "required": ["thickness", "n"] }, "description": "layers to sweep a 2D cross-section or 3D geometry model along y" }))], &[])),
+                    ("sweep", json!({ "type": ["array", "null"], "items": { "type": "object", "properties": { "thickness": { "type": "number", "description": "thickness of the layer along sweep_axis, metres" }, "n": { "type": "integer", "description": "cells across the thickness" }, "domain_offset": { "type": "integer", "description": "added to the domain numbers of the layer's cells" }, "fill": { "type": "string", "description": "region name: every cell of the layer belongs to it" }, "regions": { "type": "object", "description": "optional per-layer region remap { source_region: target_region } in this layer" } }, "required": ["thickness", "n"] }, "description": "layers to sweep a 2D cross-section or 3D geometry model along sweep_axis (default Y)" })),
+                    ("sweep_axis", json!({ "type": ["string", "null"], "enum": ["X", "Y", "Z", "x", "y", "z", null], "description": "axis along which `sweep` extrudes a 2D cross-section or 3D model (\"X\", \"Y\", or \"Z\"); null defaults to \"Y\"" }))], &[])),
             cmd("mesh_build", "Mesh the geometry", "Meshes the geometry with the current settings. With wait false it starts a job and returns its id.", Expensive, schema(vec![("wait", boolean("wait for the mesh, default true"))], &[])),
             cmd("solve_run", "Solve", "Solves the active physics (or the named ones, in coupling order), meshing first when needed. With wait false it starts a job. When the project is bound to a workflow the run is recorded.", Expensive,
                 schema(vec![("physics", json!({ "oneOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }], "description": "physics code(s); default the active one" })), ("wait", boolean("wait for the result, default true")), ("isolate", boolean("run the solve in a worker process: running out of memory or crashing fails this job and not the program, and a cancel stops it at once; the cost is a results round trip. Default: what the program was set up to do")), ("shared", boolean("hand the solve to the queue of the workspace, which every program that uses the workspace shares (the window, the MCP server, `nyx queue`): a queue worker process runs the items one at a time in a worker, and keeps running when the program that asked is closed. Default: what the program was set up to do; implies a worker process")), ("force", boolean("start even when the memory estimate says this machine cannot hold the solve (an estimate exists once earlier solves of this kind ran in workers); without it such a solve is refused, and one that fits the machine but not the memory free now waits")), ("save_fields", boolean("when false, omit mesh and nodal/cell field arrays from worker HDF5 I/O and stored results after running any post_analyses, keeping scalars and eigenvalues; default true")), ("retain_amr_data", boolean("retain transient cellwise ElectroAmrData indicators on SolveResult instead of stripping them after solve; default false")), ("strict_material_range", boolean("refuse out-of-range material temperature evaluations with an error instead of clamping and emitting a warning (default false; overrides project strict_material_range)")), ("post_analyses", post_analyses_schema()), ("memory_wait_timeout_s", number("maximum seconds (>= 0) to wait when free RAM is below the solve estimate (overrides NYX_MEMORY_WAIT_TIMEOUT_S and engine default)"))], &[])),
@@ -676,8 +677,8 @@ impl Engine {
     /// Runs the command `name` with JSON arguments and returns its JSON reply.
     pub fn call(&mut self, name: &str, args: &Value) -> R {
         let mut a = args_obj(args)?.clone();
-        if let Some(root) = &self.path_root {
-            crate::path_guard::confine_args(root, name, &mut a)?;
+        if !self.path_roots.is_empty() {
+            crate::path_guard::confine_args(&self.path_roots, name, &mut a)?;
         }
         let args = &Value::Object(a.clone());
         if let Some(kind) = geom_kind(name) {
@@ -864,13 +865,14 @@ impl Engine {
                 }
             }
             "solve_run" => {
+                self.check_isolation_args(args)?;
                 let targets = match args.get("physics") {
                     None | Some(Value::Null) => None,
                     Some(Value::String(s)) => Some(vec![s.clone()]),
                     Some(Value::Array(a)) => Some(a.iter().filter_map(|x| x.as_str().map(String::from)).collect()),
                     Some(_) => return Err(Error::invalid("`physics` is a code or a list of codes")),
                 };
-                let opts = QueueOpts {
+                let mut opts = QueueOpts {
                     isolate: args.get("isolate").and_then(Value::as_bool),
                     force: opt_bool(args, "force", false),
                     shared: args.get("shared").and_then(Value::as_bool),
@@ -881,6 +883,10 @@ impl Engine {
                     strict_material_range: crate::queue::strict_material_range_of(args)?,
                     ..Default::default()
                 };
+                if self.isolate_locked {
+                    opts.isolate = Some(true);
+                    opts.force = false;
+                }
                 let id = self.start_solve_with(targets, &opts)?;
                 if opt_bool(args, "wait", true) {
                     self.wait(id)
@@ -1023,13 +1029,18 @@ impl Engine {
             }
             "bcs_surface_impedance" => self.bcs_surface_impedance_cmd(args),
             "convergence_check" => {
+                self.check_isolation_args(args)?;
                 let (physics, factor, tolerance) = (
                     get_str(args, "physics")?,
                     args.get("factor").and_then(Value::as_f64).unwrap_or(0.6),
                     args.get("tolerance").and_then(Value::as_f64),
                 );
                 let matching = crate::convergence::Matching::from_args(args)?;
-                let limits = crate::convergence::Limits::from_args(args)?;
+                let mut limits = crate::convergence::Limits::from_args(args)?;
+                if self.isolate_locked {
+                    limits.isolate = Some(true);
+                    limits.force = false;
+                }
                 if opt_bool(args, "dry_run", false) {
                     // what the check would cost: both meshes are built, nothing is solved
                     return self.convergence_job().with_limits(limits).plan(physics, factor);
@@ -1445,9 +1456,18 @@ impl Engine {
                         Some(serde_json::from_value(v.clone()).map_err(|e| Error::invalid(format!("`sweep`: {e}")))?)
                     }
                 }
+                "sweep_axis" => {
+                    s.sweep_axis = if v.is_null() {
+                        None
+                    } else {
+                        Some(serde_json::from_value::<geom::model::Axis>(v.clone()).map_err(|_| {
+                            Error::invalid("`sweep_axis` must be \"X\", \"Y\", \"Z\", or null")
+                        })?)
+                    }
+                }
                 other => {
                     return Err(Error::invalid(format!(
-                        "set_mesh has no field '{other}' (h, adapt_scale, adapt_grade, adapt_max_cells, physics_sizing, points_per_wavelength, pml_mode, structured_pml, max_dev, curved, gap_cells, z_coarsen, max_cells, dz_min, max_z_slabs, z_growth_ratio, max_steiner_multiplier, strict_mesh, singular_edges, quarter_point_xi, corner_grading, target_tol, adapt_passes, adapt_rel_tol, adapt_growth, retain_amr_data, sweep, active_domains, physics, own)"
+                        "set_mesh has no field '{other}' (h, adapt_scale, adapt_grade, adapt_max_cells, physics_sizing, points_per_wavelength, pml_mode, structured_pml, max_dev, curved, gap_cells, z_coarsen, max_cells, dz_min, max_z_slabs, z_growth_ratio, max_steiner_multiplier, strict_mesh, singular_edges, quarter_point_xi, corner_grading, target_tol, adapt_passes, adapt_rel_tol, adapt_growth, retain_amr_data, sweep, sweep_axis, active_domains, physics, own)"
                     )))
                 }
             }

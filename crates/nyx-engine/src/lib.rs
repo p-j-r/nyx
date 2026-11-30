@@ -62,7 +62,7 @@ pub use engine::Engine;
 pub use estimate::{Estimate, History};
 pub use jobs::{JobId, JobInfo, JobOutput, JobRunner, JobState, Lane, Submit, WorkerRun};
 pub use meshing::{FemcoreMesher, MeshedModel, Mesher};
-pub use project::{CoupledLoopConfig, MeshSettings, PmlModeRequest, Project, SweepLayer};
+pub use project::{CoupledLoopConfig, MeshSettings, PmlModeRequest, Project, SweepAxis, SweepLayer};
 pub use queue::QueueOpts;
 
 use nyx_physics::{Error, Registry};
@@ -87,6 +87,11 @@ pub fn physics_for<'a>(registry: &'a Registry, id: &str) -> Result<&'a dyn nyx_p
     registry.get(id).ok_or_else(|| {
         Error::Unsupported(format!("this build has no physics '{id}' (it has: {})", registry.ids().join(", ")))
     })
+}
+
+/// Initializes the global femcore/Rayon thread pool before any parallel work runs.
+pub fn init_thread_pool() -> usize {
+    femcore::par::threads()
 }
 
 /// What a front-end needs from the layers below without depending on them: it draws on these types and edits the geometry with them, so

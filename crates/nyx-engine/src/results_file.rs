@@ -18,20 +18,47 @@ pub struct Snapshot {
     pub materials: std::collections::BTreeMap<String, crate::provenance::MaterialProvenance>,
 }
 
-/// Writes `snapshot` into the HDF5 file `path` and its XDMF description. With `atomic` the file is written under another name and renamed when it
-/// is complete, so an interrupted or failed write never leaves a file that looks finished (not with `parallel`: all processes write one file).
+/// Writes `snapshot` into the HDF5 file `path` and its XDMF description. With `atomic` the file is written under a randomized exclusive
+/// temp name and renamed when complete, so an interrupted or failed write never leaves a file that looks finished.
 pub fn write_snapshot(snapshot: &Snapshot, path: &str, parallel: bool, atomic: bool) -> Result<Value, Error> {
+    write_snapshot_confined(snapshot, path, parallel, atomic, &[])
+}
+
+/// Like [`write_snapshot`], additionally validating `path` and its derived `.xdmf` sidecar against `path_roots` when non-empty.
+pub(crate) fn write_snapshot_confined(
+    snapshot: &Snapshot,
+    path: &str,
+    parallel: bool,
+    atomic: bool,
+    path_roots: &[std::path::PathBuf],
+) -> Result<Value, Error> {
     #[cfg(feature = "hdf5")]
     {
+        let confined = crate::path_guard::check_path(path_roots, "export_results", "path", path)?;
+        if !path_roots.is_empty() {
+            let xdmf_cand = confined.with_extension("xdmf");
+            let xdmf_str = xdmf_cand
+                .to_str()
+                .ok_or_else(|| Error::invalid("export_results: derived XDMF path is not valid UTF-8"))?;
+            crate::path_guard::check_path(path_roots, "export_results", "path", xdmf_str)?;
+        }
+        let path_str = confined.to_string_lossy().into_owned();
         let refs: Vec<(String, &nyx_physics::SolveResult)> =
             snapshot.results.iter().map(|(c, r)| (c.clone(), r.as_ref())).collect();
-        let p = std::path::Path::new(path);
+        let p = confined.as_path();
         let mesh = snapshot.model.solver_mesh();
         let mode = if parallel { crate::h5io::H5Mode::Parallel } else { crate::h5io::H5Mode::Serial };
-        let temporary = std::path::PathBuf::from(format!("{path}.partial"));
         let atomic = atomic && !parallel;
-        let target = if atomic { temporary.as_path() } else { p };
-        let written = crate::h5io::write_results_mode_with_full_provenance(
+        let mut temp_guard = if atomic {
+            let (tmp, file) =
+                crate::path_guard::create_exclusive_temp(p).map_err(|e| Error::invalid(format!("{path_str}: {e}")))?;
+            drop(file);
+            Some(crate::path_guard::TempFileGuard::new(tmp))
+        } else {
+            None
+        };
+        let target = temp_guard.as_ref().map(|g| g.path()).unwrap_or(p);
+        let root = crate::h5io::write_results_mode_with_full_provenance(
             target,
             mode,
             &snapshot.project,
@@ -40,37 +67,27 @@ pub fn write_snapshot(snapshot: &Snapshot, path: &str, parallel: bool, atomic: b
             Some(&snapshot.checks),
             Some(&snapshot.materials),
         )
-        .map_err(Error::invalid);
-        let root = match written {
-            Ok(r) => r,
-            Err(e) => {
-                if atomic {
-                    let _ = std::fs::remove_file(&temporary);
-                }
-                return Err(e);
-            }
-        };
-        if atomic {
-            std::fs::rename(&temporary, p).map_err(|e| {
-                let _ = std::fs::remove_file(&temporary);
-                Error::invalid(format!("{path}: {e}"))
-            })?;
+        .map_err(Error::invalid)?;
+        if let Some(ref mut guard) = temp_guard {
+            crate::path_guard::rename_replace(guard.path(), p)
+                .map_err(|e| Error::invalid(format!("{path_str}: {e}")))?;
+            guard.disarm();
         }
         let physics = snapshot.results.iter().map(|(c, _)| c.clone()).collect::<Vec<_>>();
         if !root {
             // another process of an MPI run writes the XDMF file and reports
             return Ok(
-                json!({ "path": path, "writer": "parallel", "written_by_this_process": false, "physics": physics }),
+                json!({ "path": path_str, "writer": "parallel", "written_by_this_process": false, "physics": physics }),
             );
         }
-        let xdmf = crate::h5io::write_xdmf(p, &mesh, &refs).map_err(Error::invalid)?;
+        let xdmf = crate::h5io::write_xdmf_confined(p, &mesh, &refs, path_roots).map_err(Error::invalid)?;
         Ok(
-            json!({ "path": path, "xdmf": xdmf, "bytes": crate::h5io::file_bytes(p), "physics": physics, "writer": if parallel { "parallel" } else { "serial" } }),
+            json!({ "path": path_str, "xdmf": xdmf, "bytes": crate::h5io::file_bytes(p), "physics": physics, "writer": if parallel { "parallel" } else { "serial" } }),
         )
     }
     #[cfg(not(feature = "hdf5"))]
     {
-        let _ = (snapshot, path, parallel, atomic);
+        let _ = (snapshot, path, parallel, atomic, path_roots);
         Err(Error::Unsupported(
             "this build of nyx was made without HDF5 support (rebuild nyx-engine with the `hdf5` feature)".into(),
         ))
@@ -132,11 +149,11 @@ pub(crate) fn read_and_mesh(
             {
                 if s.n_cells() > 0 && crate::amr::project_has_amr(&project) && made.dim == s.dim {
                     std::sync::Arc::new(
-                        crate::meshing::MeshedModel::new(
+                        crate::meshing::MeshedModel::new_swept(
                             stored.mesh,
                             model.evaluated().clone(),
                             model.labels().clone(),
-                            project.mesh.sweep.is_some(),
+                            project.mesh.sweep.as_ref().map(|_| project.mesh.resolved_sweep_axis()),
                         )?
                         .with_amr_adapted(),
                     )
@@ -210,7 +227,21 @@ impl Engine {
     /// of rows; the XDMF file is written by process 0); only a build with the `phdf5` feature can, any other answers with what is missing.
     /// A window or a host that must not wait uses `start_export_results`.
     pub fn export_results(&self, path: &str, parallel: bool) -> Result<Value, Error> {
-        write_snapshot(&self.results_snapshot()?, path, parallel, false)
+        let confined = crate::path_guard::check_path(&self.path_roots, "export_results", "path", path)?;
+        if !self.path_roots.is_empty() {
+            let xdmf_cand = confined.with_extension("xdmf");
+            let xdmf_str = xdmf_cand
+                .to_str()
+                .ok_or_else(|| Error::invalid("export_results: derived XDMF path is not valid UTF-8"))?;
+            crate::path_guard::check_path(&self.path_roots, "export_results", "path", xdmf_str)?;
+        }
+        write_snapshot_confined(
+            &self.results_snapshot()?,
+            &confined.to_string_lossy(),
+            parallel,
+            false,
+            &self.path_roots,
+        )
     }
 
     /// Opens a results file: its project becomes the project, the project is meshed again and the stored results become the latest results
@@ -224,9 +255,10 @@ impl Engine {
 
     /// What a results file holds: the project title, the mesh size and, per physics, the study, the solutions, the scalars, diagnostics and error budgets.
     pub fn results_file_info(&self, path: &str) -> Result<Value, Error> {
+        let confined = crate::path_guard::check_path(&self.path_roots, "results_file_info", "path", path)?;
         #[cfg(feature = "hdf5")]
         {
-            let s = crate::h5io::read_results_summary(std::path::Path::new(path)).map_err(Error::invalid)?;
+            let s = crate::h5io::read_results_summary(&confined).map_err(Error::invalid)?;
             let title = serde_json::from_str::<Value>(&s.project)
                 .ok()
                 .and_then(|v| v.get("title").cloned())
@@ -253,7 +285,7 @@ impl Engine {
         }
         #[cfg(not(feature = "hdf5"))]
         {
-            let _ = path;
+            let _ = confined;
             Err(Error::Unsupported(
                 "this build of nyx was made without HDF5 support (rebuild nyx-engine with the `hdf5` feature)".into(),
             ))

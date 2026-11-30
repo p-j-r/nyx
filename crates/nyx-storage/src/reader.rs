@@ -10,8 +10,12 @@ use crate::{
 use anyhow::{anyhow, bail, Result};
 use hdf5_pure::{AttrValue, Dataset, File, Group};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
+
+/// Maximum total HDF5 group visits/OIDs allowed during [`fuzz_walk_untrusted`] before aborting
+/// cyclic or exponential hardlink DAGs (`SEC-23`).
+pub const MAX_VISITED_GROUPS: usize = 10_000;
 
 /// Extracts a UTF-8 string attribute, handling both scalar strings (`as_str()`) and 1-element string arrays (`as_strings()`).
 pub fn attr_str(attrs: &HashMap<String, AttrValue>, key: &str) -> Result<String> {
@@ -826,7 +830,7 @@ impl NyxReader {
     }
 }
 
-fn check_shape_budget(shape: &[u64], elem_bytes: u64, max_dataset_bytes: u64) -> Result<u64> {
+pub(crate) fn check_shape_budget(shape: &[u64], elem_bytes: u64, max_dataset_bytes: u64) -> Result<u64> {
     let elems = shape
         .iter()
         .try_fold(1u64, |acc, &d| acc.checked_mul(d))
@@ -838,7 +842,7 @@ fn check_shape_budget(shape: &[u64], elem_bytes: u64, max_dataset_bytes: u64) ->
     Ok(elems)
 }
 
-fn account_budget_bytes(
+pub(crate) fn account_budget_bytes(
     total_bytes: &mut u64,
     add_bytes: u64,
     max_total_result_bytes: u64,
@@ -1009,36 +1013,250 @@ fn attr_approx_bytes(attrs: &HashMap<String, AttrValue>) -> u64 {
         .sum()
 }
 
-fn walk_group_checked(reader: &NyxReader, grp: &Group, depth: usize, total_bytes: &mut u64) -> Result<usize> {
+fn read_uint_le(bytes: &[u8], width: usize) -> Option<u64> {
+    if !matches!(width, 1 | 2 | 4 | 8) || bytes.len() < width {
+        return None;
+    }
+    let mut buf = [0u8; 8];
+    buf[..width].copy_from_slice(&bytes[..width]);
+    Some(u64::from_le_bytes(buf))
+}
+
+fn is_undefined_offset(raw: u64, offset_width: usize) -> bool {
+    match offset_width {
+        2 => raw == 0xFFFF,
+        4 => raw == 0xFFFF_FFFF,
+        8 => raw == u64::MAX,
+        _ => true,
+    }
+}
+
+fn file_effective_base(file: &File) -> Option<u64> {
+    if file.as_bytes().is_empty() {
+        return None;
+    }
+    let sb = file.superblock();
+    let root_phys = file.resolve_address(sb.root_group_address).ok()?.get();
+    root_phys.checked_sub(sb.root_group_address.get())
+}
+
+fn root_group_oid(file: &File) -> Option<u64> {
+    if file.as_bytes().is_empty() {
+        return None;
+    }
+    file.resolve_address(file.superblock().root_group_address).ok().map(|p| p.get())
+}
+
+fn v2_ohdr_hardlink_oids(file: &File, ohdr_phys_addr: u64) -> HashMap<String, u64> {
+    let mut out = HashMap::new();
+    let bytes = file.as_bytes();
+    let Some(base_addr) = file_effective_base(file) else {
+        return out;
+    };
+    let Ok(addr) = usize::try_from(ohdr_phys_addr) else {
+        return out;
+    };
+    let Some(hdr) = bytes.get(addr..addr + 6) else {
+        return out;
+    };
+    if &hdr[..4] != b"OHDR" || hdr[4] != 2 {
+        return out;
+    }
+    let flags = hdr[5];
+    let mut pos = addr + 6;
+    if flags & 0x20 != 0 {
+        let Some(next) = pos.checked_add(16) else { return out };
+        pos = next;
+    }
+    if flags & 0x10 != 0 {
+        let Some(next) = pos.checked_add(4) else { return out };
+        pos = next;
+    }
+    let chunk0_width = 1usize << (flags & 0x03);
+    let Some(chunk0_size_u64) = bytes.get(pos..).and_then(|s| read_uint_le(s, chunk0_width)) else {
+        return out;
+    };
+    let Ok(chunk0_size) = usize::try_from(chunk0_size_u64) else {
+        return out;
+    };
+    pos += chunk0_width;
+    let Some(chunk0_end) = pos.checked_add(chunk0_size) else {
+        return out;
+    };
+    let msg_prefix_len = if flags & 0x04 != 0 { 6usize } else { 4usize };
+    let offset_width = usize::from(file.superblock().offset_size.get());
+    let length_width = usize::from(file.superblock().length_size.get());
+
+    let mut chunks = vec![(pos, chunk0_end.min(bytes.len()))];
+    let mut seen_conts: HashSet<u64> = HashSet::new();
+    let mut idx = 0usize;
+    while idx < chunks.len() && idx < 256 {
+        let (start, end) = chunks[idx];
+        idx += 1;
+        let Some(chunk) = bytes.get(start..end) else {
+            continue;
+        };
+        let mut c = 0usize;
+        while c + msg_prefix_len <= chunk.len() {
+            let msg_type = chunk[c];
+            let msg_size = u16::from_le_bytes([chunk[c + 1], chunk[c + 2]]) as usize;
+            let body_start = c + msg_prefix_len;
+            let Some(body_end) = body_start.checked_add(msg_size) else {
+                break;
+            };
+            if body_end > chunk.len() {
+                break;
+            }
+            let body = &chunk[body_start..body_end];
+            if msg_type == 0x06 && body.len() >= 2 && body[0] == 1 {
+                let lflags = body[1];
+                let name_width = 1usize << (lflags & 0x03);
+                let mut lp = 2usize;
+                let link_type = if lflags & 0x08 != 0 {
+                    let Some(&t) = body.get(lp) else {
+                        c = body_end;
+                        continue;
+                    };
+                    lp += 1;
+                    t
+                } else {
+                    0
+                };
+                if lflags & 0x04 != 0 {
+                    lp = lp.saturating_add(8);
+                }
+                if lflags & 0x10 != 0 {
+                    lp = lp.saturating_add(1);
+                }
+                if let Some(name_len_u64) = body.get(lp..).and_then(|s| read_uint_le(s, name_width)) {
+                    lp += name_width;
+                    if let Ok(name_len) = usize::try_from(name_len_u64) {
+                        if let Some(name_bytes) = lp.checked_add(name_len).and_then(|e| body.get(lp..e)) {
+                            let target_pos = lp + name_len;
+                            if link_type == 0 {
+                                if let Some(target_raw) = body.get(target_pos..).and_then(|s| read_uint_le(s, offset_width)) {
+                                    if !is_undefined_offset(target_raw, offset_width) {
+                                        if let Some(phys) = base_addr.checked_add(target_raw) {
+                                            if let Ok(name) = std::str::from_utf8(name_bytes) {
+                                                out.insert(name.to_string(), phys);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if msg_type == 0x10 {
+                if let (Some(cont_raw), Some(cont_len_u64)) = (
+                    read_uint_le(body, offset_width),
+                    body.get(offset_width..).and_then(|s| read_uint_le(s, length_width)),
+                ) {
+                    if !is_undefined_offset(cont_raw, offset_width) {
+                        if let Some(phys) = base_addr.checked_add(cont_raw) {
+                            if seen_conts.insert(phys) {
+                                if let (Ok(cstart), Ok(clen)) = (usize::try_from(phys), usize::try_from(cont_len_u64)) {
+                                    if clen >= 8 {
+                                        if let Some(cend) = cstart.checked_add(clen - 4) {
+                                            if bytes.get(cstart..cstart + 4) == Some(b"OCHK") {
+                                                chunks.push((cstart + 4, cend.min(bytes.len())));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            c = body_end;
+        }
+    }
+    out
+}
+
+#[derive(Default)]
+struct GroupWalkState {
+    active_oids: HashSet<u64>,
+    visited_oids: HashSet<u64>,
+    visited_count: usize,
+}
+
+fn walk_group_checked(
+    reader: &NyxReader,
+    grp: &Group,
+    grp_oid: Option<u64>,
+    depth: usize,
+    total_bytes: &mut u64,
+    state: &mut GroupWalkState,
+) -> Result<usize> {
     if depth > reader.budget.max_group_depth {
         bail!("group recursion depth {} exceeds configured limit {}", depth, reader.budget.max_group_depth);
     }
-    let mut local_bytes = 0usize;
-    let gattrs = grp.attrs()?;
-    reader.account_bytes(total_bytes, attr_approx_bytes(&gattrs), "group_attrs")?;
-    for ds_name in grp.datasets()? {
-        let ds = grp.dataset(&ds_name)?;
-        let dattrs = ds.attrs()?;
-        reader.account_bytes(total_bytes, attr_approx_bytes(&dattrs), &ds_name)?;
-        let elem_bytes = u64::from(ds.datatype()?.type_size()).max(1);
-        reader.check_dataset_budget_tracked(&ds, elem_bytes, total_bytes, &ds_name)?;
-        let raw = ds.read_raw()?;
-        local_bytes = local_bytes.saturating_add(raw.len());
+    state.visited_count = state.visited_count.saturating_add(1);
+    if state.visited_count > MAX_VISITED_GROUPS {
+        bail!("visited HDF5 group count {} exceeds configured limit {}", state.visited_count, MAX_VISITED_GROUPS);
     }
-    for sub_name in grp.groups()? {
-        let sub = grp.group(&sub_name)?;
-        local_bytes = local_bytes.saturating_add(walk_group_checked(reader, &sub, depth + 1, total_bytes)?);
+    if let Some(oid) = grp_oid {
+        if !state.active_oids.insert(oid) {
+            bail!("cyclic HDF5 hardlink cycle detected at object header 0x{:x}", oid);
+        }
+        state.visited_oids.insert(oid);
+        if state.visited_oids.len() > MAX_VISITED_GROUPS {
+            state.active_oids.remove(&oid);
+            bail!(
+                "unique visited HDF5 group OIDs {} exceeds configured limit {}",
+                state.visited_oids.len(),
+                MAX_VISITED_GROUPS
+            );
+        }
     }
-    Ok(local_bytes)
+
+    let walk_result = (|| -> Result<usize> {
+        let mut local_bytes = 0usize;
+        let gattrs = grp.attrs()?;
+        reader.account_bytes(total_bytes, attr_approx_bytes(&gattrs), "group_attrs")?;
+        for ds_name in grp.datasets()? {
+            let ds = grp.dataset(&ds_name)?;
+            let dattrs = ds.attrs()?;
+            reader.account_bytes(total_bytes, attr_approx_bytes(&dattrs), &ds_name)?;
+            let elem_bytes = u64::from(ds.datatype()?.type_size()).max(1);
+            reader.check_dataset_budget_tracked(&ds, elem_bytes, total_bytes, &ds_name)?;
+            let raw = ds.read_raw()?;
+            local_bytes = local_bytes.saturating_add(raw.len());
+        }
+        let child_oids = grp_oid.map(|oid| v2_ohdr_hardlink_oids(reader.file(), oid)).unwrap_or_default();
+        for sub_name in grp.groups()? {
+            let child_oid = child_oids.get(&sub_name).copied();
+            let sub = grp.group(&sub_name)?;
+            local_bytes = local_bytes.saturating_add(walk_group_checked(
+                reader,
+                &sub,
+                child_oid,
+                depth + 1,
+                total_bytes,
+                state,
+            )?);
+        }
+        Ok(local_bytes)
+    })();
+
+    if let Some(oid) = grp_oid {
+        state.active_oids.remove(&oid);
+    }
+    walk_result
 }
 
-/// Walks an untrusted HDF5 byte buffer enforcing [`ReadBudgetConfig`] (`checked_mul` byte ceiling
-/// and recursion depth limit) without panicking or OOM-aborting (`Gate 5 / EC-11`).
+/// Walks an untrusted HDF5 byte buffer enforcing [`ReadBudgetConfig`] (`checked_mul` byte ceiling,
+/// recursion depth limit, cyclic hardlink detection, and `MAX_VISITED_GROUPS = 10_000`) without
+/// panicking or OOM-aborting (`Gate 5 / EC-11 / SEC-23`).
 pub fn fuzz_walk_untrusted(bytes: &[u8], budget: ReadBudgetConfig) -> Result<usize> {
     let reader = NyxReader::from_bytes(bytes.to_vec(), budget)?;
     let root = reader.file().root();
+    let root_oid = root_group_oid(reader.file());
     let mut total_bytes = 0u64;
-    walk_group_checked(&reader, &root, 0, &mut total_bytes)
+    let mut state = GroupWalkState::default();
+    walk_group_checked(&reader, &root, root_oid, 0, &mut total_bytes, &mut state)
 }
 
 fn opt_attr_str(attrs: &HashMap<String, AttrValue>, name: &str) -> Option<String> {
@@ -1727,6 +1945,181 @@ mod tests {
         let r_no_im = NyxReader::from_bytes(bytes_no_im, budget)?;
         let err_no_im = r_no_im.read_mode_cell_fields("ems", 0).err().ok_or_else(|| anyhow!("expected error"))?.to_string();
         assert!(err_no_im.contains("cumulative result size"), "unexpected no-im budget error: {err_no_im}");
+        Ok(())
+    }
+
+    fn jenkins_lookup3(data: &[u8]) -> u32 {
+        let mut a = 0xdead_beefu32.wrapping_add(data.len() as u32);
+        let mut b = a;
+        let mut c = a;
+        let mut i = 0usize;
+        while data.len() - i > 12 {
+            a = a.wrapping_add(u32::from_le_bytes(data[i..i + 4].try_into().unwrap()));
+            b = b.wrapping_add(u32::from_le_bytes(data[i + 4..i + 8].try_into().unwrap()));
+            c = c.wrapping_add(u32::from_le_bytes(data[i + 8..i + 12].try_into().unwrap()));
+            a = a.wrapping_sub(c);
+            a ^= c.rotate_left(4);
+            c = c.wrapping_add(b);
+            b = b.wrapping_sub(a);
+            b ^= a.rotate_left(6);
+            a = a.wrapping_add(c);
+            c = c.wrapping_sub(b);
+            c ^= b.rotate_left(8);
+            b = b.wrapping_add(a);
+            a = a.wrapping_sub(c);
+            a ^= c.rotate_left(16);
+            c = c.wrapping_add(b);
+            b = b.wrapping_sub(a);
+            b ^= a.rotate_left(19);
+            a = a.wrapping_add(c);
+            c = c.wrapping_sub(b);
+            c ^= b.rotate_left(4);
+            b = b.wrapping_add(a);
+            i += 12;
+        }
+        let rem = &data[i..];
+        if !rem.is_empty() {
+            let mut tail = [0u8; 12];
+            tail[..rem.len()].copy_from_slice(rem);
+            a = a.wrapping_add(u32::from_le_bytes(tail[0..4].try_into().unwrap()));
+            b = b.wrapping_add(u32::from_le_bytes(tail[4..8].try_into().unwrap()));
+            c = c.wrapping_add(u32::from_le_bytes(tail[8..12].try_into().unwrap()));
+            c ^= b;
+            c = c.wrapping_sub(b.rotate_left(14));
+            a ^= c;
+            a = a.wrapping_sub(c.rotate_left(11));
+            b ^= a;
+            b = b.wrapping_sub(a.rotate_left(25));
+            c ^= b;
+            c = c.wrapping_sub(b.rotate_left(16));
+            a ^= c;
+            a = a.wrapping_sub(c.rotate_left(4));
+            b ^= a;
+            b = b.wrapping_sub(a.rotate_left(14));
+            c ^= b;
+            c = c.wrapping_sub(b.rotate_left(24));
+        }
+        c
+    }
+
+    fn patch_v2_ohdr_hardlink(bytes: &mut [u8], ohdr_addr: u64, offset_width: usize, link_name: &str, new_target: u64) {
+        let addr = usize::try_from(ohdr_addr).unwrap();
+        assert_eq!(&bytes[addr..addr + 4], b"OHDR");
+        let flags = bytes[addr + 5];
+        let mut pos = addr + 6;
+        if flags & 0x20 != 0 {
+            pos += 16;
+        }
+        if flags & 0x10 != 0 {
+            pos += 4;
+        }
+        let chunk0_width = 1usize << (flags & 0x03);
+        let chunk0_size = usize::try_from(read_uint_le(&bytes[pos..], chunk0_width).unwrap()).unwrap();
+        pos += chunk0_width;
+        let msg_prefix_len = if flags & 0x04 != 0 { 6usize } else { 4usize };
+        let chunk_end = pos + chunk0_size;
+
+        let mut c = pos;
+        let mut patched = false;
+        while c + msg_prefix_len <= chunk_end {
+            let msg_type = bytes[c];
+            let msg_size = u16::from_le_bytes([bytes[c + 1], bytes[c + 2]]) as usize;
+            let body_start = c + msg_prefix_len;
+            let body_end = body_start + msg_size;
+            if msg_type == 0x06 {
+                let lflags = bytes[body_start + 1];
+                let name_width = 1usize << (lflags & 0x03);
+                let mut lp = body_start + 2;
+                if lflags & 0x08 != 0 {
+                    lp += 1;
+                }
+                if lflags & 0x04 != 0 {
+                    lp += 8;
+                }
+                if lflags & 0x10 != 0 {
+                    lp += 1;
+                }
+                let nlen = usize::try_from(read_uint_le(&bytes[lp..], name_width).unwrap()).unwrap();
+                lp += name_width;
+                if std::str::from_utf8(&bytes[lp..lp + nlen]) == Ok(link_name) {
+                    let target_pos = lp + nlen;
+                    let enc = new_target.to_le_bytes();
+                    bytes[target_pos..target_pos + offset_width].copy_from_slice(&enc[..offset_width]);
+                    patched = true;
+                }
+            }
+            c = body_end;
+        }
+        assert!(patched, "link '{link_name}' not found in OHDR at 0x{ohdr_addr:x}");
+        let csum = jenkins_lookup3(&bytes[addr..chunk_end]);
+        bytes[chunk_end..chunk_end + 4].copy_from_slice(&csum.to_le_bytes());
+    }
+
+    #[test]
+    fn fuzz_walk_untrusted_rejects_cyclic_hardlink_group() -> Result<()> {
+        let mut fb = FileBuilder::new();
+        let mut a = fb.create_group("a");
+        let b = a.create_group("loop");
+        a.add_group(b.finish());
+        fb.add_group(a.finish());
+        let mut bytes = fb.finish()?;
+
+        let file = File::from_bytes(bytes.clone())?;
+        let root_oid = root_group_oid(&file).unwrap();
+        let a_oid = *v2_ohdr_hardlink_oids(&file, root_oid).get("a").unwrap();
+        let offset_width = usize::from(file.superblock().offset_size.get());
+        let rel_root = file.superblock().root_group_address.get();
+        drop(file);
+
+        // Point `/a/loop` directly back to root OHDR, creating a cyclic hardlink graph.
+        patch_v2_ohdr_hardlink(&mut bytes, a_oid, offset_width, "loop", rel_root);
+
+        // Use high max_group_depth so cycle detection (not depth limit) must stop the walk.
+        let budget = ReadBudgetConfig { max_group_depth: 512, ..ReadBudgetConfig::default() };
+        let err = fuzz_walk_untrusted(&bytes, budget).unwrap_err().to_string();
+        assert!(err.contains("cyclic HDF5 hardlink"), "expected cyclic error, got: {err}");
+        Ok(())
+    }
+
+    #[test]
+    fn fuzz_walk_untrusted_rejects_diamond_dag_past_max_visited_groups() -> Result<()> {
+        // Build 15 levels of branching (`depth = 15 <= max_group_depth 24`), where both `left` and
+        // `right` hardlink to the same child level => 2^15 = 32,768 paths > MAX_VISITED_GROUPS (10,000).
+        fn make_level(depth: usize) -> hdf5_pure::GroupBuilder {
+            let mut g = FileBuilder::new().create_group(&format!("n{depth}"));
+            if depth < 15 {
+                g.add_group(make_level(depth + 1).finish());
+                let dummy = FileBuilder::new().create_group("alias").finish();
+                g.add_group(dummy);
+            }
+            g
+        }
+        let mut fb = FileBuilder::new();
+        let top = make_level(0);
+        fb.add_group(top.finish());
+        let mut bytes = fb.finish()?;
+
+        let file = File::from_bytes(bytes.clone())?;
+        let offset_width = usize::from(file.superblock().offset_size.get());
+        let base_addr = file.superblock().base_address.get();
+        let root_oid = root_group_oid(&file).unwrap();
+        let mut cur_oid = *v2_ohdr_hardlink_oids(&file, root_oid).get("n0").unwrap();
+        let mut patches = Vec::new();
+        for d in 1..=15 {
+            let map = v2_ohdr_hardlink_oids(&file, cur_oid);
+            let next_oid = *map.get(&format!("n{d}")).unwrap();
+            assert!(map.contains_key("alias"));
+            patches.push((cur_oid, next_oid - base_addr));
+            cur_oid = next_oid;
+        }
+        drop(file);
+
+        for (ohdr_oid, rel_target) in patches {
+            patch_v2_ohdr_hardlink(&mut bytes, ohdr_oid, offset_width, "alias", rel_target);
+        }
+
+        let err = fuzz_walk_untrusted(&bytes, ReadBudgetConfig::default()).unwrap_err().to_string();
+        assert!(err.contains("visited HDF5 group"), "expected MAX_VISITED_GROUPS error, got: {err}");
         Ok(())
     }
 }

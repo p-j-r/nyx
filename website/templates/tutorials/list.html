@@ -23,40 +23,96 @@
   {% endif %}
 
   {% if section.pages | length > 0 %}
+    <div class="kicker" style="margin-bottom: 0.75rem;">
+      <span class="kicker-rule" aria-hidden="true"></span>
+      <span>CORE WORKFLOW TUTORIALS · 01–06</span>
+    </div>
     <div>
       {% for guide in section.pages %}
-        <article class="note-list-item">
-          <div class="note-list-index tabular">
-            <div>TUTORIAL {% if loop.index < 10 %}0{% endif %}{{ loop.index }}</div>
-            {% if guide.extra.tabs %}
-              <div>{{ guide.extra.tabs }}</div>
-            {% endif %}
-            <div>{{ guide.reading_time }} min read</div>
-          </div>
-          <div>
-            {% if guide.extra.kicker %}
-              <div class="kicker" style="margin-bottom: 0.35rem;">
-                <span>{{ guide.extra.kicker }}</span>
-              </div>
-            {% endif %}
-            <h2 style="margin-bottom: 0.45rem;">
-              <a href="{{ guide.permalink }}" style="text-decoration: none; color: var(--color-text);">{{ guide.title }}</a>
-            </h2>
-            {% if guide.description %}
-              <p style="color: var(--color-muted); max-width: 68ch; margin-bottom: 0.65rem;">{{ guide.description }}</p>
-            {% endif %}
-            <div style="display: flex; flex-wrap: wrap; gap: 0.4rem; align-items: center;">
-              <a class="btn btn-mono" href="{{ guide.permalink }}">Start tutorial →</a>
-              {% if guide.extra.commands %}
-                {% for cmd_name in guide.extra.commands | split(pat=" · ") %}
-                  <span class="chip">{{ cmd_name }}</span>
-                {% endfor %}
+        {% if guide.extra.kind is not defined or guide.extra.kind != "application_note" %}
+          <article class="note-list-item">
+            <div class="note-list-index tabular">
+              <div>TUTORIAL {% if loop.index < 10 %}0{% endif %}{{ loop.index }}</div>
+              {% if guide.extra.tabs %}
+                <div>{{ guide.extra.tabs }}</div>
               {% endif %}
+              <div>{{ guide.reading_time }} min read</div>
             </div>
-          </div>
-        </article>
+            <div>
+              {% if guide.extra.kicker %}
+                <div class="kicker" style="margin-bottom: 0.35rem;">
+                  <span>{{ guide.extra.kicker }}</span>
+                </div>
+              {% endif %}
+              <h2 style="margin-bottom: 0.45rem;">
+                <a href="{{ guide.permalink }}" style="text-decoration: none; color: var(--color-text);">{{ guide.title }}</a>
+              </h2>
+              {% if guide.description %}
+                <p style="color: var(--color-muted); max-width: 68ch; margin-bottom: 0.65rem;">{{ guide.description }}</p>
+              {% endif %}
+              <div style="display: flex; flex-wrap: wrap; gap: 0.4rem; align-items: center;">
+                <a class="btn btn-mono" href="{{ guide.permalink }}">Start tutorial →</a>
+                {% if guide.extra.commands %}
+                  {% for cmd_name in guide.extra.commands | split(pat=" · ") %}
+                    <span class="chip">{{ cmd_name }}</span>
+                  {% endfor %}
+                {% endif %}
+              </div>
+            </div>
+          </article>
+        {% endif %}
       {% endfor %}
     </div>
+
+    {% set_global has_app_notes = false %}
+    {% for guide in section.pages %}
+      {% if guide.extra.kind is defined and guide.extra.kind == "application_note" %}
+        {% set_global has_app_notes = true %}
+      {% endif %}
+    {% endfor %}
+
+    {% if has_app_notes %}
+      <div class="kicker" style="margin-top: 2.5rem; margin-bottom: 0.75rem;">
+        <span class="kicker-rule" aria-hidden="true"></span>
+        <span>APPLICATION NOTES · BENCHMARK REPRODUCTIONS</span>
+      </div>
+      <div>
+        {% for guide in section.pages %}
+          {% if guide.extra.kind is defined and guide.extra.kind == "application_note" %}
+            <article class="note-list-item">
+              <div class="note-list-index tabular">
+                <div>APP NOTE {{ guide.extra.app_number | default(value="01") }}</div>
+                {% if guide.extra.tabs %}
+                  <div>{{ guide.extra.tabs }}</div>
+                {% endif %}
+                <div>{{ guide.reading_time }} min read</div>
+              </div>
+              <div>
+                {% if guide.extra.kicker %}
+                  <div class="kicker" style="margin-bottom: 0.35rem;">
+                    <span>{{ guide.extra.kicker }}</span>
+                  </div>
+                {% endif %}
+                <h2 style="margin-bottom: 0.45rem;">
+                  <a href="{{ guide.permalink }}" style="text-decoration: none; color: var(--color-text);">{{ guide.title }}</a>
+                </h2>
+                {% if guide.description %}
+                  <p style="color: var(--color-muted); max-width: 68ch; margin-bottom: 0.65rem;">{{ guide.description }}</p>
+                {% endif %}
+                <div style="display: flex; flex-wrap: wrap; gap: 0.4rem; align-items: center;">
+                  <a class="btn btn-mono" href="{{ guide.permalink }}">Read application note →</a>
+                  {% if guide.extra.commands %}
+                    {% for cmd_name in guide.extra.commands | split(pat=" · ") %}
+                      <span class="chip">{{ cmd_name }}</span>
+                    {% endfor %}
+                  {% endif %}
+                </div>
+              </div>
+            </article>
+          {% endif %}
+        {% endfor %}
+      </div>
+    {% endif %}
   {% else %}
     <div class="empty-state">
       No tutorials published yet.

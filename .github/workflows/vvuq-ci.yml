@@ -42,12 +42,12 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Detect Rust and crates/app changes on PRs
         id: changes
         if: github.event_name == 'pull_request'
-        uses: dorny/paths-filter@v3
+        uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3
         with:
           filters: |
             app:
@@ -58,6 +58,7 @@ jobs:
               - 'crates/**'
               - 'Cargo.toml'
               - 'Cargo.lock'
+              - 'deny.toml'
               - 'rust-toolchain.toml'
               - 'materials/**'
               - 'examples/**'
@@ -74,28 +75,54 @@ jobs:
 
       - name: Install pinned Rust toolchain (1.99.1)
         if: github.event_name != 'pull_request' || steps.changes.outputs.rust == 'true'
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: 1.99.1
           components: clippy, rustfmt
 
       - name: Set up Python 3.12
         if: github.event_name != 'pull_request' || steps.changes.outputs.rust == 'true'
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
-      - name: Install Python h5py & numpy for HDF5 interop tests
+      - name: Install pinned Python h5py & numpy for HDF5 interop tests
         if: github.event_name != 'pull_request' || steps.changes.outputs.rust == 'true'
-        run: python -m pip install --quiet h5py numpy
+        run: |
+          python -m pip install --quiet --only-binary=:all: h5py==3.13.0 numpy==2.2.4
 
       - name: Cache Cargo artifacts
         if: github.event_name != 'pull_request' || steps.changes.outputs.rust == 'true'
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: ADR governance check (Linux)
         if: runner.os == 'Linux'
         run: bash docs/architecture/check_code_to_adr.sh
+
+      - name: Supply-chain dependency ban check (cargo tree)
+        if: github.event_name != 'pull_request' || steps.changes.outputs.rust == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo tree --locked --workspace --target all -e normal --depth 0 >/dev/null
+          for banned in aws-lc-sys openssl-sys ring zstd-sys; do
+            hits=$(cargo tree --locked --workspace --target all -e normal -i "$banned" 2>/dev/null || true)
+            if [ -n "$hits" ]; then
+              echo "error: forbidden normal dependency '${banned}' found in workspace graph:" >&2
+              echo "$hits" >&2
+              exit 1
+            fi
+          done
+
+      - name: Supply-chain audit & policy check (cargo-deny + cargo-audit, Linux)
+        if: runner.os == 'Linux' && (github.event_name != 'pull_request' || steps.changes.outputs.rust == 'true')
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo install --locked cargo-deny --version 0.22.0
+          cargo install --locked cargo-audit --version 0.23.0
+          cargo deny check
+          cargo audit
 
       - name: ADR 65 formatting check (7 crates)
         if: github.event_name != 'pull_request' || steps.changes.outputs.rust == 'true'
@@ -168,24 +195,25 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install pinned Rust toolchain (1.99.1)
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: 1.99.1
           components: clippy, rustfmt
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
-      - name: Install Python h5py & numpy for HDF5 interop tests
-        run: python -m pip install --quiet h5py numpy
+      - name: Install pinned Python h5py & numpy for HDF5 interop tests
+        run: |
+          python -m pip install --quiet --only-binary=:all: h5py==3.13.0 numpy==2.2.4
 
       - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Run Tier 2 via local playbook script
         if: runner.os == 'Linux'
@@ -208,23 +236,25 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install pinned Rust toolchain (1.99.1)
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: 1.99.1
+          components: clippy, rustfmt
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
-      - name: Install Python h5py & numpy for HDF5 interop tests
-        run: python -m pip install --quiet h5py numpy
+      - name: Install pinned Python h5py & numpy for HDF5 interop tests
+        run: |
+          python -m pip install --quiet --only-binary=:all: h5py==3.13.0 numpy==2.2.4
 
       - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Build nyx-script worker, nyx-worker & nyx-connect fake_mcp
         run: |
@@ -284,13 +314,15 @@ jobs:
 
       - name: Quiet-runner best-of-3 telemetry ledger (wall-time, RSS, accuracy |E|)
         shell: bash
+        env:
+          MATRIX_OS: ${{ matrix.os }}
         run: |
           set -euo pipefail
-          python3 tools/vvuq_telemetry.py --trials 3 --out "runs/vvuq-telemetry-${{ matrix.os }}.json"
+          python3 tools/vvuq_telemetry.py --trials 3 --out "runs/vvuq-telemetry-${MATRIX_OS}.json"
 
       - name: Upload Tier 3 telemetry ledger artifact
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: vvuq-telemetry-${{ matrix.os }}
           path: runs/vvuq-telemetry-${{ matrix.os }}.json
@@ -305,16 +337,16 @@ jobs:
     timeout-minutes: 90
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Rust nightly + Miri component (without modifying rust-toolchain.toml)
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: nightly
           components: miri
 
       - name: Cache Cargo Miri artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: miri-nightly
 
@@ -362,10 +394,10 @@ jobs:
       CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Kani verifier
-        uses: model-checking/kani-github-action@v1
+        uses: model-checking/kani-github-action@f838096619a707b0f6b2118cf435eaccfa33e51f # v1.1
 
       - name: Run Kani K1 (femcore sparse CSR & RawCols)
         run: |
@@ -378,7 +410,7 @@ jobs:
       - name: Run Kani K2 (nyx-storage read budgets & packed slice arithmetic)
         run: cargo kani -p nyx-storage --harness verify_read_budget_no_overflow
 
-      - name: Run Kani K3 (geom GDSII IBM float codec & framing bounds)
+      - name: Run Kani K3 (geom GDSII IBM float codec & framing bounds, 4/4 harnesses)
         run: |
           cargo kani -p geom --harness verify_decode_ibm_f64_total
           cargo kani -p geom --harness verify_decode_ibm_f32_total
@@ -394,15 +426,15 @@ jobs:
     timeout-minutes: 120
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Rust nightly for libFuzzer/ASan
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: nightly
 
-      - name: Install cargo-bolero
-        run: cargo +nightly install --locked cargo-bolero
+      - name: Install pinned cargo-bolero
+        run: cargo +nightly install --locked cargo-bolero --version 0.13.0
 
       - name: Run time-boxed (900s/target) Bolero LibFuzzer + ASan campaigns
         run: |

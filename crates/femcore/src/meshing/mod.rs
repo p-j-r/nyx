@@ -91,10 +91,15 @@ pub struct MeshPlan {
     pub pml: PmlMode,
 }
 
+/// Default structural cell cap when using [`Mesher::Simple`] without an explicit `opts.max_cells`.
+pub use geomdrive3::{DEFAULT_SIMPLE_MAX_CELLS, effective_simple_max_cells};
+
 impl MeshPlan {
     /// The simple mesher at element size `h` (physics-controlled `PmlMode::Auto` default).
     pub fn simple(h: f64) -> Self {
-        MeshPlan { opts: GeomMeshOpts::new(h), mesher: Mesher::Simple, pml: PmlMode::Auto }
+        let mut opts = GeomMeshOpts::new(h);
+        opts.max_cells = Some(DEFAULT_SIMPLE_MAX_CELLS);
+        MeshPlan { opts, mesher: Mesher::Simple, pml: PmlMode::Auto }
     }
 
     /// The adaptive mesher: start at element size `h`, adapt to `scale * h` (and to the curvature of the edges at that scale).
@@ -186,7 +191,11 @@ pub(crate) fn mesh_evaluated_with_pml_report(
     }
     let use_structured = plan.pml.is_structured(!ev.pml_regions().is_empty());
     let skip = pml_skip_mask(&ev, use_structured);
-    let start = mesh_geom_2d_with_skip(ev, &plan.opts, &skip)?;
+    let mut simple_opts = plan.opts.clone();
+    if matches!(plan.mesher, Mesher::Simple) && simple_opts.max_cells.is_none() {
+        simple_opts.max_cells = Some(effective_simple_max_cells(None));
+    }
+    let start = mesh_geom_2d_with_skip(ev, &simple_opts, &skip)?;
     let (g, report) = match plan.mesher {
         Mesher::Simple => (start, None),
         Mesher::Adaptive(a) => {
@@ -230,7 +239,11 @@ pub(crate) fn mesh_evaluated_native_inner(
     }
     let use_structured = plan.pml.is_structured(!ev.pml_regions().is_empty());
     let skip = pml_skip_mask(&ev, use_structured);
-    let start = mesh_geom_2d_with_skip(ev, &plan.opts, &skip)?;
+    let mut simple_opts = plan.opts.clone();
+    if matches!(plan.mesher, Mesher::Simple) && simple_opts.max_cells.is_none() {
+        simple_opts.max_cells = Some(effective_simple_max_cells(None));
+    }
+    let start = mesh_geom_2d_with_skip(ev, &simple_opts, &skip)?;
     let (g, adapt) = match plan.mesher {
         Mesher::Simple => (start, None),
         Mesher::Adaptive(a) => {
@@ -379,6 +392,9 @@ fn mesh_waves_2d_phys(
     let skip = pml_skip_mask(&ev0, use_structured);
     let (g, report) = match plan.mesher {
         Mesher::Simple => {
+            if opts.max_cells.is_none() {
+                opts.max_cells = Some(effective_simple_max_cells(None));
+            }
             let probe = mesh_geom_2d_with_skip(ev0, &opts, &skip)?;
             let hmin = vertex_sizes(&probe.mesh)?.into_iter().fold(f64::INFINITY, f64::min);
             if hmin < opts.h {
@@ -489,6 +505,9 @@ fn mesh_3d_physical_interior(
     let mut start_opts = plan.opts.clone();
     if curve_after_adapt {
         start_opts.curved = false;
+    }
+    if matches!(plan.mesher, Mesher::Simple) && start_opts.max_cells.is_none() {
+        start_opts.max_cells = Some(effective_simple_max_cells(None));
     }
     let (g, _, _) = geomdrive3::mesh_geom_3d_with(ev, &start_opts, &start_sizes)?;
     let (mut g, report) = match plan.mesher {

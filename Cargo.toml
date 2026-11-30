@@ -36,6 +36,8 @@ opt-level = 3
 [profile.release]
 opt-level = 3
 debug = false
+strip = "debuginfo"
+overflow-checks = false
 
 [workspace.dependencies]
 # Primary pure-Rust HDF5 read/write/in-place-edit engine (13/13 EC gates passed)

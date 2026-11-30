@@ -7,6 +7,7 @@ description = "Configure element size, wavelength-based physics sizing, local re
 kicker = "TUTORIAL 02 · MESHING PLATES & BLOCKS"
 tabs = "Geometry"
 commands = "add_size · set_mesh · mesh_build"
+math = false
 +++
 
 Before any finite-element matrix is assembled, the resolved geometry must be discretised into non-overlapping cells. In 2D plates `nyx` combines unstructured triangles (`Tri`) with structured quadrilateral absorbing layers (`Quad`); in 3D blocks it combines tetrahedra (`Tet`) with native prisms (`Prism`) and hexahedra (`Hex`) rather than splitting structured layers into skewed simplices.

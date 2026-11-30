@@ -374,16 +374,17 @@ impl Engine {
         let remesh = args.get("remesh").and_then(Value::as_bool).unwrap_or(false);
         let apply_project = args.get("apply").and_then(Value::as_bool).unwrap_or(true);
         let step_rel = args.get("shape_step_rel").and_then(Value::as_f64);
-        let checkpoint_path = args
-            .get("checkpoint_path")
-            .filter(|v| !v.is_null())
-            .map(|v| {
-                v.as_str()
+        let checkpoint_path = match args.get("checkpoint_path").filter(|v| !v.is_null()) {
+            None => None,
+            Some(v) => {
+                let s = v
+                    .as_str()
                     .filter(|s| !s.trim().is_empty())
-                    .map(String::from)
-                    .ok_or_else(|| Error::invalid("`checkpoint_path` must be a non-empty file path string"))
-            })
-            .transpose()?;
+                    .ok_or_else(|| Error::invalid("`checkpoint_path` must be a non-empty file path string"))?;
+                let p = crate::path_guard::check_path(&self.path_roots, "optimize_run", "checkpoint_path", s)?;
+                Some(p.to_string_lossy().into_owned())
+            }
+        };
 
         let has_topology = params.iter().any(|p| matches!(p, DesignParam::TopologyDensity { .. }));
         if has_topology && remesh {
@@ -1183,13 +1184,15 @@ impl Engine {
         }
 
         if let Some(cp) = checkpoint_path {
-            if let Some(parent) = std::path::Path::new(&cp).parent().filter(|p| !p.as_os_str().is_empty()) {
+            let checked = crate::path_guard::check_path(&self.path_roots, "optimize_run", "checkpoint_path", &cp)?;
+            if let Some(parent) = checked.parent().filter(|p| !p.as_os_str().is_empty()) {
                 std::fs::create_dir_all(parent).map_err(|e| Error::invalid(format!("{}: {e}", parent.display())))?;
             }
             let text = serde_json::to_string_pretty(&nyx_physics::canonical_json(&reply))
                 .map_err(|e| Error::invalid(format!("checkpoint serialization failed: {e}")))?;
-            std::fs::write(&cp, text).map_err(|e| Error::invalid(format!("{cp}: {e}")))?;
-            reply["checkpoint_path"] = json!(cp);
+            crate::path_guard::write_atomic_exclusive(&checked, text.as_bytes())
+                .map_err(|e| Error::invalid(format!("{}: {e}", checked.display())))?;
+            reply["checkpoint_path"] = json!(checked.to_string_lossy());
         }
 
         Ok(reply)

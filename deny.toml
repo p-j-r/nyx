@@ -1,0 +1,68 @@
+# Supply-chain policy for cargo-deny (SEC-17, ADR 147)
+# Validate with: cargo deny check
+
+[graph]
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+]
+all-features = false
+
+[advisories]
+version = 2
+db-path = "~/.cargo/advisory-dbs"
+db-urls = ["https://github.com/rustsec/advisory-db"]
+yanked = "warn"
+ignore = []
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+highlight = "all"
+deny = [
+    { crate = "aws-lc-sys", reason = "Banned native C TLS/crypto sys crate (SEC-17; removed with monty-pool)" },
+    { crate = "openssl-sys", reason = "Banned native C OpenSSL wrapper (SEC-17; pure-Rust transport only)" },
+    { crate = "ring", reason = "Banned C/assembly crypto crate (SEC-17; removed with monty-pool)" },
+    # `zstd-sys` is strictly forbidden from normal runtime dependencies (verified by `cargo tree -e normal`
+    # in CI and tools/package_dist.sh). Upstream `monty-proto` 1.7.0 still pulls `zstd` -> `zstd-safe` ->
+    # `zstd-sys` inside build-dependencies of `monty-typeshed` / `ty_vendored`.
+    { crate = "zstd-sys", wrappers = ["zstd-safe"], reason = "Banned native C zstd wrapper (SEC-17); allowed only via upstream monty-proto build-dependency zstd-safe" },
+    { crate = "zstd", wrappers = ["zip"], reason = "Banned C zstd crate (SEC-17); workspace zip uses deflate only (pure-Rust flate2/zlib-rs per ADR 107)" },
+]
+
+[licenses]
+version = 2
+confidence-threshold = 0.8
+allow = [
+    "0BSD",
+    "AGPL-3.0-only",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "BlueOak-1.0.0",
+    "CC0-1.0",
+    "ISC",
+    "LicenseRef-nyx-Commercial",
+    "MIT",
+    "MIT-0",
+    "MPL-2.0",
+    "OFL-1.1",
+    "Python-2.0.1",
+    "Ubuntu-font-1.0",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "Unlicense",
+    "Zlib",
+]
+private = { ignore = true }
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

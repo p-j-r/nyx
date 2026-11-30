@@ -5,11 +5,13 @@ set -u
 cd "$(dirname "$0")/../.." || exit 2
 map=docs/architecture/CODE_TO_ADR.md
 fail=0
-set -f   # brace patterns are expanded by eval below, but never against the file system
+set -f   # brace patterns are expanded cleanly by python3 below, never against the file system or via eval
+
+command -v python3 >/dev/null 2>&1 || { echo "python3 is required for check_code_to_adr.sh" >&2; exit 2; }
 
 rows=$(sed -n '/<!-- map:begin -->/,/<!-- map:end -->/p' "$map" | grep '^| `' | sed -E 's/^\| `([^`]*)` \| ([^|]*) \|.*/\1\t\2/')
 
-# patterns (brace-expanded once) and every ADR number named in the table
+# patterns (pure-Python brace/glob expansion without eval) and every ADR number named in the table
 patterns=()
 pat_hits=()
 adrs=""
@@ -21,16 +23,68 @@ while IFS=$'\t' read -r glob nums; do
       fail=1
       ;;
   esac
-  for g in $(eval "echo $glob"); do
-    patterns+=("$g")
-    pat_hits+=(0)
-  done
   adrs="$adrs,$nums"
 done <<< "$rows"
 
+while IFS= read -r g; do
+  [ -z "$g" ] && continue
+  patterns+=("$g")
+  pat_hits+=(0)
+done < <(
+  printf '%s\n' "$rows" | python3 -c '
+import glob as py_glob
+import sys
+
+def expand_braces(s: str) -> list[str]:
+    depth = 0
+    start = -1
+    parts: list[str] = []
+    cur_start = 0
+    has_top_comma = False
+    for i, ch in enumerate(s):
+        if ch == "{":
+            if depth == 0:
+                start = i
+                cur_start = i + 1
+                parts = []
+                has_top_comma = False
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0 and start != -1 and has_top_comma:
+                parts.append(s[cur_start:i])
+                prefix = s[:start]
+                suffix_list = expand_braces(s[i + 1:])
+                out: list[str] = []
+                for part in parts:
+                    for sub in expand_braces(part):
+                        for suf in suffix_list:
+                            out.append(prefix + sub + suf)
+                return out
+        elif ch == "," and depth == 1:
+            has_top_comma = True
+            parts.append(s[cur_start:i])
+            cur_start = i + 1
+    return [s]
+
+# Touch py_glob.escape sanity check (zero eval/shell invocation); preserve * across / for bash pattern matching.
+_ = py_glob.escape
+for line in sys.stdin:
+    line = line.rstrip("\n")
+    if not line:
+        continue
+    pat = line.split("\t", 1)[0]
+    for expanded in expand_braces(pat):
+        print(expanded)
+'
+)
+
 for n in $(printf '%s\n' "$adrs" | tr ',' '\n' | tr -d ' ' | grep -E '^[0-9]+$' | sort -un); do
   f=$(printf 'docs/architecture/adr/%04d-*.md' "$n")
-  set +f; ls $f >/dev/null 2>&1 || { echo "CODE_TO_ADR names ADR $n but $f does not exist"; fail=1; }; set -f
+  if ! compgen -G "$f" >/dev/null; then
+    echo "CODE_TO_ADR names ADR $n but $f does not exist"
+    fail=1
+  fi
 done
 
 if command -v jj >/dev/null 2>&1 && jj file list >/dev/null 2>&1; then

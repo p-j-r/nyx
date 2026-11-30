@@ -292,13 +292,15 @@ pub fn refine_to_size_periodic(
         report.rounds += 1;
 
         // 2. cells around every edge, and boundary facets around every boundary edge
-        let mut around: HashMap<u64, Vec<u32>> = HashMap::with_capacity(cells.len() * 2);
+        let cap_around = cells.len().saturating_mul(2);
+        let cap_facets = facets.len().saturating_mul(2);
+        let mut around: HashMap<u64, Vec<u32>> = HashMap::with_capacity(cap_around);
         for (c, t) in cells.iter().enumerate() {
             for &(i, j) in &PAIRS {
                 around.entry(key(t[i], t[j])).or_default().push(c as u32);
             }
         }
-        let mut facet_edges: HashMap<u64, Vec<u32>> = HashMap::with_capacity(facets.len() * 2);
+        let mut facet_edges: HashMap<u64, Vec<u32>> = HashMap::with_capacity(cap_facets);
         for (f, t) in facets.iter().enumerate() {
             for (i, j) in [(0, 1), (0, 2), (1, 2)] {
                 facet_edges.entry(key(t[i], t[j])).or_default().push(f as u32);

@@ -10,10 +10,33 @@ fn main() {
     let mode = std::env::var("FAKE_MCP").unwrap_or_default();
     let stdin = std::io::stdin();
     let mut out = std::io::stdout();
-    for line in stdin.lock().lines().map_while(Result::ok) {
+    'lines: for line in stdin.lock().lines().map_while(Result::ok) {
         let Ok(req) = serde_json::from_str::<Value>(&line) else { continue };
         if mode == "silent" {
             continue;
+        }
+        if mode == "oversize_line" {
+            let big = "x".repeat(70 * 1024);
+            let _ = writeln!(out, "{big}");
+            let _ = out.flush();
+            continue;
+        }
+        if mode == "flood_lines" {
+            for i in 0..300 {
+                let _ = writeln!(out, "{}", json!({ "jsonrpc": "2.0", "method": "notifications/message", "params": { "i": i } }));
+            }
+            let _ = out.flush();
+            continue;
+        }
+        if mode == "check_env" {
+            for var in ["LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH", "SSLKEYLOGFILE"] {
+                if std::env::var_os(var).is_some() {
+                    let id = req["id"].clone();
+                    let _ = writeln!(out, "{}", json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32603, "message": format!("leaked {var}") } }));
+                    let _ = out.flush();
+                    continue 'lines;
+                }
+            }
         }
         if mode == "noise" {
             let _ = writeln!(out, "{}", json!({ "jsonrpc": "2.0", "method": "notifications/message", "params": { "level": "info", "data": "hello" } }));

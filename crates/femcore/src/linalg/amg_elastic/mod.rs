@@ -182,6 +182,15 @@ impl LineSmoother {
         if cols.is_empty() {
             return None;
         }
+        debug_assert!(
+            {
+                let mut seen = vec![false; n];
+                cols.iter().all(|c| {
+                    !c.nodes.is_empty() && c.nodes.iter().all(|&u| u < n && !std::mem::replace(&mut seen[u], true))
+                })
+            },
+            "LineSmoother::build constructed non-disjoint or out-of-bounds column nodes"
+        );
         let isolated: Vec<usize> = (0..n).filter(|&i| !in_col[i]).collect();
         Some(LineSmoother::new(n, cols, isolated))
     }
@@ -213,16 +222,13 @@ impl LineSmoother {
                         y[i + 1] = r[col.nodes[i + 1]] - col.l[i] * y[i];
                     }
                     let mut prev = y[m - 1] * col.inv_d[m - 1];
-                    // SAFETY: `self.cols` partitions non-isolated DOFs into vertex-disjoint lines.
-                    unsafe {
-                        z_cols.chunk_mut(0, col.nodes[m - 1], col.nodes[m - 1] + 1)[0] = prev;
-                    }
+                    // SAFETY: `LineSmoother` enforces that all `col.nodes` are distinct across and
+                    // within columns (`< self.n`), so each 1-element tile is owned by one column/step.
+                    unsafe { z_cols.chunk_mut(0, col.nodes[m - 1], col.nodes[m - 1] + 1)[0] = prev };
                     for i in (0..m - 1).rev() {
                         prev = y[i] * col.inv_d[i] - col.l[i] * prev;
-                        // SAFETY: `self.cols` partitions non-isolated DOFs into vertex-disjoint lines.
-                        unsafe {
-                            z_cols.chunk_mut(0, col.nodes[i], col.nodes[i] + 1)[0] = prev;
-                        }
+                        // SAFETY: Same unique-node invariant; `col.nodes[i]` is disjoint from all other steps and columns.
+                        unsafe { z_cols.chunk_mut(0, col.nodes[i], col.nodes[i] + 1)[0] = prev };
                     }
                 }
             });
@@ -286,7 +292,8 @@ impl LineSmoother {
                     }
                     let nm = col.nodes[m - 1] * k;
                     let inv_dm = col.inv_d[m - 1];
-                    // SAFETY: `self.cols` partitions non-isolated node blocks of stride `k` into disjoint lines.
+                    // SAFETY: `LineSmoother` guarantees unique node indices `< self.n`, so the `k`-wide
+                    // slice `nm..nm + k` is disjoint across all columns and nodes.
                     let z_nm = unsafe { z_cols.chunk_mut(0, nm, nm + k) };
                     for j in 0..k {
                         let val = y[(m - 1) * k + j] * inv_dm;
@@ -297,7 +304,7 @@ impl LineSmoother {
                         let ni = col.nodes[i] * k;
                         let inv_di = col.inv_d[i];
                         let li = col.l[i];
-                        // SAFETY: `self.cols` partitions non-isolated node blocks of stride `k` into disjoint lines; `ni..ni+k` is not live outside this iteration.
+                        // SAFETY: Same unique-node invariant; `ni..ni + k` is disjoint from every other node's block.
                         let z_ni = unsafe { z_cols.chunk_mut(0, ni, ni + k) };
                         for j in 0..k {
                             let val = y[i * k + j] * inv_di - li * y[(i + 1) * k + j];
@@ -1280,8 +1287,10 @@ pub fn block_pcg(a: &Csr, b: &[f64], k: usize, amg: &Amg, tol: f64, max_iter: us
         let r_sq_parts = crate::linalg::par::chunk_map(nchunks, par, |ci| {
             let (r0, r1) = (ci * BLOCK_ROW_CHUNK, ((ci + 1) * BLOCK_ROW_CHUNK).min(n));
             let (s, e) = (r0 * k, r1 * k);
-            // SAFETY: `xs` and `rs` are distinct buffers and chunk `ci` owns disjoint range `s..e`.
-            let (xc, rc) = unsafe { (xs.chunk_mut(0, s, e), rs.chunk_mut(0, s, e)) };
+            // SAFETY: Worker `ci` owns disjoint row-block range `s..e` of distinct buffers `x` and `r`.
+            let xc = unsafe { xs.chunk_mut(0, s, e) };
+            // SAFETY: Worker `ci` owns disjoint row-block range `s..e` of `r`.
+            let rc = unsafe { rs.chunk_mut(0, s, e) };
             let pc = &p[s..e];
             let apc = &ap[s..e];
             let mut rsq = vec![0.0; k];
@@ -1376,6 +1385,32 @@ mod tests {
     fn line_smoother_rejects_oob_vertex_at_construction() {
         let col = TridiagCol { nodes: vec![0, 1, 5], inv_d: vec![1.0; 3], l: vec![0.0; 2] };
         let _ = LineSmoother::new(4, vec![col], vec![]);
+    }
+
+    #[test]
+    #[should_panic(expected = "LineSmoother duplicate vertex")]
+    fn line_smoother_rejects_overlapping_columns_at_construction() {
+        let c1 = TridiagCol { nodes: vec![0, 1, 2], inv_d: vec![1.0; 3], l: vec![0.0; 2] };
+        let c2 = TridiagCol { nodes: vec![2, 3, 4], inv_d: vec![1.0; 3], l: vec![0.0; 2] };
+        let _ = LineSmoother::new(5, vec![c1, c2], vec![]);
+    }
+
+    #[test]
+    fn line_smoother_build_skips_overlapping_and_duplicate_columns() {
+        let n = 7;
+        let a = Csr::from_triplets(n, n, &(0..n).map(|i| (i, i, 4.0)).collect::<Vec<_>>()).unwrap();
+        let diag = vec![4.0; n];
+        let raw_cols = vec![
+            vec![0, 1, 2],       // accepted
+            vec![2, 3, 4],       // overlaps node 2 -> skipped
+            vec![3, 4, 3],       // intra-column duplicate -> skipped
+            vec![3, 4, 5],       // disjoint -> accepted
+        ];
+        let ls = LineSmoother::build(&a, &raw_cols, &diag).unwrap();
+        assert_eq!(ls.cols.len(), 2);
+        assert_eq!(ls.cols[0].nodes, vec![0, 1, 2]);
+        assert_eq!(ls.cols[1].nodes, vec![3, 4, 5]);
+        assert_eq!(ls.isolated, vec![6]);
     }
 
     #[test]

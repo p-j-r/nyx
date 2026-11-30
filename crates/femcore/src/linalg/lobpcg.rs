@@ -85,6 +85,7 @@ pub struct LobpcgResult<T: Scalar> {
 pub enum LobpcgError {
     InvalidArgument(&'static str),
     Dense(DenseError),
+    DeviceError(String),
 }
 
 impl std::fmt::Display for LobpcgError {
@@ -92,6 +93,7 @@ impl std::fmt::Display for LobpcgError {
         match self {
             LobpcgError::InvalidArgument(m) => write!(f, "invalid argument: {m}"),
             LobpcgError::Dense(e) => write!(f, "dense step failed: {e}"),
+            LobpcgError::DeviceError(m) => write!(f, "device operator error: {m}"),
         }
     }
 }

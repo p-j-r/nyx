@@ -27,15 +27,52 @@ use super::{FdtdAssembly, FdtdSolve};
 use crate::problem::TdPrecision;
 use bytemuck::{Pod, Zeroable};
 use femcore::linalg::csr::c;
+use femcore::linalg::gpu::{
+    checked_elem_bytes, checked_workgroup_grid, gpu_timeout, poll_map_with_timeout, poll_submission_with_timeout,
+    pop_error_scopes, push_error_scopes, validate_gpu_buffer_limits, GpuError, TdrSubBatchController, TDR_BLOCK_STEPS,
+};
 use femcore::material::HBAR;
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 use wgpu::util::DeviceExt;
 
 const TPA_RMS_SCALE: f64 = 0.816_496_580_927_726;
 const FDTD_NC_REF: f64 = 1.0e20;
+
+#[derive(Clone)]
+enum EmsGpuHealth {
+    Femcore(femcore::linalg::gpu::GpuContext),
+    Standalone { device_lost: Arc<AtomicBool>, fatal_error: Arc<Mutex<Option<String>>> },
+}
+
+/// Internal outcome distinction separating user cancellation (abort immediately) and GPU runtime
+/// failures/limits (fall back cleanly to CPU with a diagnostic warning) from unrecoverable numerical faults.
+pub(crate) enum GpuRunError {
+    Cancelled,
+    Fallback(String),
+    Fatal(String),
+}
+
+#[inline]
+pub(crate) fn gpu_error_to_run(err: GpuError, stage: &str) -> GpuRunError {
+    match err {
+        GpuError::Cancelled => GpuRunError::Cancelled,
+        other => GpuRunError::Fallback(format!("{stage}: {other}; falling back to CPU")),
+    }
+}
+
+#[inline]
+pub(crate) fn finish_gpu_solver_result<T>(res: Result<T, GpuRunError>) -> Result<Result<T, String>, String> {
+    match res {
+        Ok(val) => Ok(Ok(val)),
+        Err(GpuRunError::Fallback(reason)) => Ok(Err(reason)),
+        Err(GpuRunError::Cancelled) => Err("cancelled".to_string()),
+        Err(GpuRunError::Fatal(msg)) => Err(msg),
+    }
+}
 
 /// Shared `wgpu` compute device and queue for `nyx-ems` time-domain solvers (`Study::Fdtd` & `Study::Dgtd`),
 /// backed by [`femcore::linalg::gpu::GpuContext::shared`] so linear-algebra and time-domain solvers share
@@ -44,18 +81,214 @@ pub struct EmsGpuContext {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub adapter_info: wgpu::AdapterInfo,
+    health: EmsGpuHealth,
 }
 
 impl EmsGpuContext {
-    /// Wraps an existing `wgpu::Device` and `wgpu::Queue` (e.g. from `femcore::linalg::gpu::GpuContext`).
+    /// Wraps an existing `wgpu::Device` and `wgpu::Queue` and attaches uncaptured error + device-lost handlers.
     pub fn from_wgpu(device: wgpu::Device, queue: wgpu::Queue) -> Self {
         let adapter_info = device.adapter_info();
-        Self { device, queue, adapter_info }
+        let device_lost = Arc::new(AtomicBool::new(false));
+        let fatal_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        {
+            let err_slot = Arc::clone(&fatal_error);
+            device.on_uncaptured_error(Arc::new(move |err: wgpu::Error| {
+                let mut g = err_slot.lock().unwrap_or_else(|e| e.into_inner());
+                if g.is_none() {
+                    *g = Some(format!("{err}"));
+                }
+            }));
+        }
+        {
+            let lost_flag = Arc::clone(&device_lost);
+            let err_slot = Arc::clone(&fatal_error);
+            device.set_device_lost_callback(move |reason, message| {
+                lost_flag.store(true, Ordering::SeqCst);
+                let mut g = err_slot.lock().unwrap_or_else(|e| e.into_inner());
+                if g.is_none() {
+                    *g = Some(format!("device lost ({reason:?}): {message}"));
+                }
+            });
+        }
+        Self { device, queue, adapter_info, health: EmsGpuHealth::Standalone { device_lost, fatal_error } }
     }
 
-    /// Creates an `EmsGpuContext` sharing the underlying `wgpu::Device` and `wgpu::Queue` of `ctx`.
+    /// Creates an `EmsGpuContext` sharing the underlying `wgpu::Device`, `wgpu::Queue`, and health monitors of `ctx`.
     pub fn from_femcore(ctx: &femcore::linalg::gpu::GpuContext) -> Self {
-        Self::from_wgpu(ctx.wgpu_device().clone(), ctx.wgpu_queue().clone())
+        let device = ctx.wgpu_device().clone();
+        let queue = ctx.wgpu_queue().clone();
+        let adapter_info = device.adapter_info();
+        Self { device, queue, adapter_info, health: EmsGpuHealth::Femcore(ctx.clone()) }
+    }
+
+    /// Checks whether the logical GPU device is still healthy (neither lost nor invalidated by an uncaptured error).
+    pub fn check_health(&self) -> Result<(), GpuError> {
+        match &self.health {
+            EmsGpuHealth::Femcore(ctx) => ctx.check_health(),
+            EmsGpuHealth::Standalone { device_lost, fatal_error } => {
+                if let Ok(g) = fatal_error.lock() {
+                    if let Some(msg) = g.as_ref() {
+                        return Err(if device_lost.load(Ordering::Acquire) {
+                            GpuError::DeviceLost(msg.clone())
+                        } else {
+                            GpuError::Uncaptured(msg.clone())
+                        });
+                    }
+                }
+                if device_lost.load(Ordering::Acquire) {
+                    return Err(GpuError::DeviceLost("wgpu device lost".to_string()));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Validates that a buffer byte size fits `max_buffer_size` and the appropriate binding limit.
+    pub(crate) fn validate_buffer_bytes(
+        &self,
+        label: &str,
+        bytes: u64,
+        usage: wgpu::BufferUsages,
+    ) -> Result<u64, GpuRunError> {
+        let limits = self.device.limits();
+        let max_binding = if usage.contains(wgpu::BufferUsages::STORAGE) {
+            limits.max_storage_buffer_binding_size
+        } else if usage.contains(wgpu::BufferUsages::UNIFORM) {
+            limits.max_uniform_buffer_binding_size
+        } else {
+            limits.max_buffer_size
+        };
+        validate_gpu_buffer_limits(label, bytes, limits.max_buffer_size, max_binding)
+            .map_err(|e| gpu_error_to_run(e, label))
+    }
+
+    /// Validates limits, allocates a `wgpu::Buffer` inside error scopes, and checks device health.
+    pub(crate) fn checked_create_buffer(&self, desc: &wgpu::BufferDescriptor<'_>) -> Result<wgpu::Buffer, GpuRunError> {
+        self.check_health().map_err(|e| gpu_error_to_run(e, "wgpu context unhealthy"))?;
+        let label = desc.label.unwrap_or("ems_buffer");
+        self.validate_buffer_bytes(label, desc.size, desc.usage)?;
+        let guards = push_error_scopes(&self.device);
+        let buf = self.device.create_buffer(desc);
+        pop_error_scopes(guards).map_err(|e| {
+            GpuRunError::Fallback(format!("wgpu buffer allocation failed for '{label}': {e}; falling back to CPU"))
+        })?;
+        self.check_health().map_err(|e| gpu_error_to_run(e, label))?;
+        Ok(buf)
+    }
+
+    /// Validates limits, initializes a `wgpu::Buffer` inside error scopes, and checks device health.
+    pub(crate) fn checked_create_buffer_init(
+        &self,
+        desc: &wgpu::util::BufferInitDescriptor<'_>,
+    ) -> Result<wgpu::Buffer, GpuRunError> {
+        self.check_health().map_err(|e| gpu_error_to_run(e, "wgpu context unhealthy"))?;
+        let label = desc.label.unwrap_or("ems_init_buffer");
+        self.validate_buffer_bytes(label, desc.contents.len() as u64, desc.usage)?;
+        let guards = push_error_scopes(&self.device);
+        let buf = self.device.create_buffer_init(desc);
+        pop_error_scopes(guards).map_err(|e| {
+            GpuRunError::Fallback(format!("wgpu buffer init failed for '{label}': {e}; falling back to CPU"))
+        })?;
+        self.check_health().map_err(|e| gpu_error_to_run(e, label))?;
+        Ok(buf)
+    }
+
+    /// Compiles a WGSL shader module inside validation/OOM error scopes.
+    pub(crate) fn checked_create_shader_module(
+        &self,
+        desc: wgpu::ShaderModuleDescriptor<'_>,
+    ) -> Result<wgpu::ShaderModule, GpuRunError> {
+        self.check_health().map_err(|e| gpu_error_to_run(e, "wgpu context unhealthy"))?;
+        let guards = push_error_scopes(&self.device);
+        let shader = self.device.create_shader_module(desc);
+        pop_error_scopes(guards)
+            .map_err(|e| GpuRunError::Fallback(format!("wgpu shader compilation failed: {e}; falling back to CPU")))?;
+        self.check_health().map_err(|e| gpu_error_to_run(e, "shader compile"))?;
+        Ok(shader)
+    }
+
+    /// Creates a compute pipeline inside error scopes so compilation failures trigger CPU fallback cleanly.
+    pub(crate) fn checked_create_compute_pipeline(
+        &self,
+        desc: &wgpu::ComputePipelineDescriptor<'_>,
+    ) -> Result<wgpu::ComputePipeline, GpuRunError> {
+        self.check_health().map_err(|e| gpu_error_to_run(e, "wgpu context unhealthy"))?;
+        let label = desc.label.unwrap_or("compute_pipeline");
+        let guards = push_error_scopes(&self.device);
+        let pipe = self.device.create_compute_pipeline(desc);
+        pop_error_scopes(guards).map_err(|e| {
+            GpuRunError::Fallback(format!("wgpu pipeline '{label}' creation failed: {e}; falling back to CPU"))
+        })?;
+        self.check_health().map_err(|e| gpu_error_to_run(e, label))?;
+        Ok(pipe)
+    }
+
+    /// Computes a 2D workgroup dispatch grid clamped to `limits.max_compute_workgroups_per_dimension`.
+    pub(crate) fn checked_workgroup_grid(&self, n: u64, wg: u32) -> Result<(u32, u32), GpuRunError> {
+        checked_workgroup_grid(n, wg, self.device.limits().max_compute_workgroups_per_dimension)
+            .map_err(|e| gpu_error_to_run(e, "compute workgroup grid"))
+    }
+
+    /// Copies a device buffer to a temporary `MAP_READ` staging buffer and reads it back with bounded poll pacing.
+    pub(crate) fn copy_and_read_typed_checked<T: Pod>(
+        &self,
+        src_buf: &wgpu::Buffer,
+        count: usize,
+    ) -> Result<Vec<T>, GpuRunError> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let byte_len = checked_elem_bytes(count, std::mem::size_of::<T>())
+            .map_err(|e| gpu_error_to_run(e, "readback byte count"))?;
+        let staging = self.checked_create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ems_gpu_readback_staging"),
+            size: byte_len.max(8),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })?;
+        let guards = push_error_scopes(&self.device);
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ems_gpu_readback_encoder") });
+        encoder.copy_buffer_to_buffer(src_buf, 0, &staging, 0, byte_len);
+        let _ = self.queue.submit(Some(encoder.finish()));
+        pop_error_scopes(guards)
+            .map_err(|e| GpuRunError::Fallback(format!("wgpu readback copy failed: {e}; falling back to CPU")))?;
+        self.read_back_typed_slice_checked(&staging, count)
+    }
+
+    /// Reads back `count` elements from a `MAP_READ` staging buffer using `<= 250 ms` waits, cancellation checks, and timeout.
+    pub(crate) fn read_back_typed_slice_checked<T: Pod>(
+        &self,
+        staging: &wgpu::Buffer,
+        count: usize,
+    ) -> Result<Vec<T>, GpuRunError> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let byte_len = checked_elem_bytes(count, std::mem::size_of::<T>())
+            .map_err(|e| gpu_error_to_run(e, "readback staging slice"))?;
+        let slice = staging.slice(0..byte_len);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res.map_err(|e| e.to_string()));
+        });
+        let map_res = poll_map_with_timeout(&self.device, gpu_timeout(), &rx, || {
+            if femcore::progress::is_cancelled() {
+                return Err(GpuError::Cancelled);
+            }
+            self.check_health()
+        })
+        .map_err(|e| gpu_error_to_run(e, "wgpu readback poll"))?;
+        map_res.map_err(|e| GpuRunError::Fallback(format!("wgpu map_async failed: {e}; falling back to CPU")))?;
+
+        let view = slice
+            .get_mapped_range()
+            .map_err(|e| GpuRunError::Fallback(format!("wgpu get_mapped_range failed: {e}; falling back to CPU")))?;
+        let elems: Vec<T> = bytemuck::cast_slice(&view).to_vec();
+        drop(view);
+        staging.unmap();
+        Ok(elems)
     }
 
     /// True when the active adapter is a dedicated discrete GPU.
@@ -333,6 +566,7 @@ impl_pod_scalar_struct!(GpuNlRunParams, 16, 32);
 /// - `Ok(Err(reason))` when `asm` uses a feature requiring CPU fallback (or no qualifying GPU is present).
 /// - `Err(err)` on a fatal runtime error (such as cancellation or non-finite blowup).
 pub fn try_solve_fdtd_gpu(asm: &FdtdAssembly, require_discrete: bool) -> Result<Result<FdtdSolve, String>, String> {
+    femcore::progress::check()?;
     if asm.is_complex_bloch {
         return Ok(Err(
             "FDTD complex Bloch periodicity (bloch_k != 0) requires dual complex grids; falling back to CPU FDTD"
@@ -352,6 +586,9 @@ pub fn try_solve_fdtd_gpu(asm: &FdtdAssembly, require_discrete: bool) -> Result<
             return Ok(Err(format!("wgpu compute context unavailable ({e}); falling back to CPU FDTD")));
         }
     };
+    if let Err(err) = ctx.check_health() {
+        return Ok(Err(format!("wgpu compute device unhealthy ({err}); falling back to CPU FDTD")));
+    }
     if require_discrete && !ctx.is_discrete() {
         return Ok(Err(format!(
             "wgpu adapter '{}' is not a discrete GPU; keeping backend='auto' on CPU FDTD",
@@ -365,30 +602,63 @@ pub fn try_solve_fdtd_gpu(asm: &FdtdAssembly, require_discrete: bool) -> Result<
         Err(reason) => return Ok(Err(reason)),
     };
 
-    let elem_bytes = if use_f64 { std::mem::size_of::<f64>() } else { std::mem::size_of::<f32>() };
-    let max_binding = ctx.device.limits().max_storage_buffer_binding_size as u64;
-    let max_buf = ctx.device.limits().max_buffer_size;
-    let limit_bytes = max_binding.min(max_buf);
-    let slab_len = asm.grid.slab_len();
-    let coeff_bytes = (3 * slab_len * 2 * elem_bytes) as u64;
-    let psi_bytes = (6 * slab_len * elem_bytes) as u64;
-    let vol_pts = asm.vol_dfts.first().map_or(0, |v| v.n_pts());
-    let vol_freqs = asm.vol_dfts.first().map_or(0, |v| v.freqs_hz.len());
-    let vol_dft_bytes = (vol_pts * vol_freqs * 3 * 4 * elem_bytes) as u64;
-    if coeff_bytes > limit_bytes || psi_bytes > limit_bytes || vol_dft_bytes > limit_bytes {
+    if u32::try_from(asm.n_steps).is_err() {
         return Ok(Err(format!(
-            "FDTD device buffer requirement ({:.1} MB) exceeds wgpu storage binding limit ({:.1} MB); falling back to CPU FDTD",
-            (coeff_bytes.max(psi_bytes).max(vol_dft_bytes) as f64) / (1024.0 * 1024.0),
-            (limit_bytes as f64) / (1024.0 * 1024.0)
+            "FDTD step count ({}) exceeds u32 GPU uniform limit; falling back to CPU FDTD",
+            asm.n_steps
+        )));
+    }
+    let slab_len = asm.grid.slab_len();
+    if slab_len.checked_mul(3).and_then(|n| u32::try_from(n).ok()).is_none() {
+        return Ok(Err(format!(
+            "FDTD slab index range (3 * {slab_len}) exceeds u32 GPU addressing limit; falling back to CPU FDTD"
         )));
     }
 
-    let sol = if use_f64 {
-        solve_fdtd_on_gpu_typed::<f64>(&ctx, asm, true)?
-    } else {
-        solve_fdtd_on_gpu_typed::<f32>(&ctx, asm, false)?
+    let elem_bytes = if use_f64 { std::mem::size_of::<f64>() } else { std::mem::size_of::<f32>() };
+    let validate_storage = |label: &str, count: usize, width: usize| -> Result<(), String> {
+        let total = count
+            .checked_mul(width)
+            .ok_or_else(|| format!("FDTD {label} element count overflows usize; falling back to CPU FDTD"))?;
+        let bytes = checked_elem_bytes(total, elem_bytes)
+            .map_err(|e| format!("FDTD {label} size invalid ({e}); falling back to CPU FDTD"))?;
+        ctx.validate_buffer_bytes(label, bytes, wgpu::BufferUsages::STORAGE).map_err(|e| match e {
+            GpuRunError::Fallback(r) | GpuRunError::Fatal(r) => r,
+            GpuRunError::Cancelled => "cancelled".to_string(),
+        })?;
+        Ok(())
     };
-    Ok(Ok(sol))
+    if let Err(reason) =
+        (|| -> Result<(), String> {
+            validate_storage("fdtd_fields_e", slab_len, 3)?;
+            validate_storage("fdtd_coeffs_e", slab_len, 3 * 2)?;
+            validate_storage("fdtd_psi_e", slab_len, 6)?;
+            let vol_pts = asm.vol_dfts.first().map_or(0, |v| v.n_pts());
+            let vol_freqs = asm.vol_dfts.first().map_or(0, |v| v.freqs_hz.len());
+            let vol_elems = vol_pts
+                .checked_mul(vol_freqs)
+                .and_then(|v| v.checked_mul(3 * 4))
+                .ok_or_else(|| "FDTD volume DFT size overflows usize; falling back to CPU FDTD".to_string())?;
+            validate_storage("fdtd_vol_dft_out", vol_elems.max(1), 1)?;
+            let mut total_dft_freqs = asm.planar_dfts.iter().map(|pd| pd.freqs_hz.len()).sum::<usize>();
+            total_dft_freqs += vol_freqs;
+            let phasor_elems =
+                asm.n_steps.max(1).checked_mul(total_dft_freqs.max(1)).and_then(|v| v.checked_mul(4)).ok_or_else(
+                    || "FDTD DFT phasor buffer size overflows usize; falling back to CPU FDTD".to_string(),
+                )?;
+            validate_storage("fdtd_dft_phasors", phasor_elems, 1)?;
+            Ok(())
+        })()
+    {
+        return Ok(Err(reason));
+    }
+
+    let res = if use_f64 {
+        solve_fdtd_on_gpu_typed::<f64>(&ctx, asm, true)
+    } else {
+        solve_fdtd_on_gpu_typed::<f32>(&ctx, asm, false)
+    };
+    finish_gpu_solver_result(res)
 }
 
 fn non_empty_typed_bytes<T: Pod>(slice: &[T], fallback_one: &[T; 1]) -> Vec<u8> {
@@ -509,11 +779,20 @@ fn compile_gpu_nl<R: GpuScalar>(
     (doms, rank4_flat, edges, u32::from(bank.has_carriers))
 }
 
+#[inline]
+fn fill_fdtd_step_uniforms(out: &mut [GpuStepUniform], start_step: usize, count: usize) -> usize {
+    let n = count.min(out.len());
+    for (local_i, slot) in out[..n].iter_mut().enumerate() {
+        slot.step = (start_step + local_i) as u32;
+    }
+    n
+}
+
 fn solve_fdtd_on_gpu_typed<R: GpuScalar>(
     ctx: &EmsGpuContext,
     asm: &FdtdAssembly,
     use_f64: bool,
-) -> Result<FdtdSolve, String>
+) -> Result<FdtdSolve, GpuRunError>
 where
     GpuSrcTerm<R>: Pod,
     GpuOffDiagEntry<R>: Pod,
@@ -761,7 +1040,11 @@ where
         total_time_samples += n_samp;
     }
 
-    let n_energy_wgs = (slab_len as u32).div_ceil(256).max(1);
+    let grid_energy = ctx.checked_workgroup_grid(slab_len as u64, 256)?;
+    let n_energy_wgs = u32::try_from((slab_len as u64).div_ceil(256).max(1)).map_err(|_| {
+        GpuRunError::Fallback("FDTD energy reduction workgroup count overflows u32; falling back to CPU".into())
+    })?;
+    let _ = &grid_energy;
     let has_cpml_x = u32::from(asm.cpml.x.has_cpml());
     let has_cpml_y = u32::from(asm.cpml.y.has_cpml());
     let has_cpml_z = u32::from(asm.cpml.z.has_cpml());
@@ -818,72 +1101,83 @@ where
         _pad0: 0,
     };
 
-    // 6. Allocate wgpu buffers
+    // 6. Allocate wgpu buffers (checking byte sizes against adapter limits & error scopes before creation)
     let dev = &ctx.device;
     let scalar_bytes = std::mem::size_of::<R>();
-    let params_buf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    let checked_bytes = |label: &str, count: usize, width: usize| -> Result<u64, GpuRunError> {
+        let total = count.checked_mul(width).ok_or_else(|| {
+            GpuRunError::Fallback(format!("FDTD buffer '{label}' element count overflows usize; falling back to CPU"))
+        })?;
+        checked_elem_bytes(total, scalar_bytes).map_err(|e| gpu_error_to_run(e, label))
+    };
+
+    let params_buf = ctx.checked_create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("fdtd_params"),
         contents: bytemuck::bytes_of(&params),
         usage: wgpu::BufferUsages::UNIFORM,
-    });
+    })?;
 
-    let step_uniforms: Vec<GpuStepUniform> =
-        (0..n_steps.max(1)).map(|s| GpuStepUniform { step: s as u32, _pad: [0; 63] }).collect();
-    let step_buf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    // SEC-20 / SEC-21: Keep `step_buf` strictly bounded to one 40-step early-shutoff block (`40 * 256 = 10,240 B`)
+    // rather than allocating `n_steps * 256` bytes up front, preventing OOM and `dyn_off` `u32` wraparound.
+    let step_buf_bytes = checked_elem_bytes(TDR_BLOCK_STEPS.max(1), std::mem::size_of::<GpuStepUniform>())
+        .map_err(|e| gpu_error_to_run(e, "fdtd_step_uniforms"))?;
+    let step_buf = ctx.checked_create_buffer(&wgpu::BufferDescriptor {
         label: Some("fdtd_step_uniforms"),
-        contents: bytemuck::cast_slice(&step_uniforms),
-        usage: wgpu::BufferUsages::UNIFORM,
-    });
+        size: step_buf_bytes,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })?;
 
-    let fields_bytes = (3 * slab_len * scalar_bytes) as u64;
-    let fields_e_buf = dev.create_buffer(&wgpu::BufferDescriptor {
+    let fields_bytes = checked_bytes("fdtd_fields", slab_len, 3)?;
+    let fields_e_buf = ctx.checked_create_buffer(&wgpu::BufferDescriptor {
         label: Some("fdtd_fields_e"),
         size: fields_bytes.max(32),
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
-    });
-    let fields_h_buf = dev.create_buffer(&wgpu::BufferDescriptor {
+    })?;
+    let fields_h_buf = ctx.checked_create_buffer(&wgpu::BufferDescriptor {
         label: Some("fdtd_fields_h"),
         size: fields_bytes.max(32),
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
+    let fields_h_buf = fields_h_buf?;
 
-    let coeffs_e_buf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    let coeffs_e_buf = ctx.checked_create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("fdtd_coeffs_e"),
         contents: bytemuck::cast_slice(&coeffs_e),
         usage: wgpu::BufferUsages::STORAGE,
-    });
-    let coeffs_h_buf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    })?;
+    let coeffs_h_buf = ctx.checked_create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("fdtd_coeffs_h"),
         contents: bytemuck::cast_slice(&coeffs_h),
         usage: wgpu::BufferUsages::STORAGE,
-    });
+    })?;
 
-    let psi_alloc_bytes = if any_cpml { (6 * slab_len * scalar_bytes) as u64 } else { 32 };
-    let psi_e_buf = dev.create_buffer(&wgpu::BufferDescriptor {
+    let psi_alloc_bytes = if any_cpml { checked_bytes("fdtd_psi", slab_len, 6)? } else { 32 };
+    let psi_e_buf = ctx.checked_create_buffer(&wgpu::BufferDescriptor {
         label: Some("fdtd_psi_e"),
-        size: psi_alloc_bytes,
+        size: psi_alloc_bytes.max(32),
         usage: wgpu::BufferUsages::STORAGE,
         mapped_at_creation: false,
-    });
-    let psi_h_buf = dev.create_buffer(&wgpu::BufferDescriptor {
+    })?;
+    let psi_h_buf = ctx.checked_create_buffer(&wgpu::BufferDescriptor {
         label: Some("fdtd_psi_h"),
-        size: psi_alloc_bytes,
+        size: psi_alloc_bytes.max(32),
         usage: wgpu::BufferUsages::STORAGE,
         mapped_at_creation: false,
-    });
+    })?;
 
-    let tables_buf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    let tables_buf = ctx.checked_create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("fdtd_tables"),
         contents: bytemuck::cast_slice(&tables),
         usage: wgpu::BufferUsages::STORAGE,
-    });
-    let pec_len_buf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    })?;
+    let pec_len_buf = ctx.checked_create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("fdtd_pec_len"),
         contents: bytemuck::cast_slice(&pec_len_host),
         usage: wgpu::BufferUsages::STORAGE,
-    });
+    })?;
 
     let dummy_site = [GpuSrcSite::default()];
     let dummy_term = [GpuSrcTerm::<R>::default()];
@@ -895,114 +1189,116 @@ where
     let dummy_nledge = [GpuNlEdge::<R>::default()];
     let dummy_r4 = [R::default(); 4];
 
-    let src_h_sites_buf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    let src_h_sites_buf = ctx.checked_create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("fdtd_src_h_sites"),
         contents: &non_empty_typed_bytes(&src_h_sites, &dummy_site),
         usage: wgpu::BufferUsages::STORAGE,
-    });
-    let src_h_terms_buf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    })?;
+    let src_h_terms_buf = ctx.checked_create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("fdtd_src_h_terms"),
         contents: &non_empty_typed_bytes(&src_h_terms, &dummy_term),
         usage: wgpu::BufferUsages::STORAGE,
-    });
-    let src_h_waves_buf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    })?;
+    let src_h_waves_buf = ctx.checked_create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("fdtd_src_h_waves"),
         contents: &non_empty_typed_bytes(&src_h_waves, &dummy_wave),
         usage: wgpu::BufferUsages::STORAGE,
-    });
-    let src_e_sites_buf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    })?;
+    let src_e_sites_buf = ctx.checked_create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("fdtd_src_e_sites"),
         contents: &non_empty_typed_bytes(&src_e_sites, &dummy_site),
         usage: wgpu::BufferUsages::STORAGE,
-    });
-    let src_e_terms_buf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    })?;
+    let src_e_terms_buf = ctx.checked_create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("fdtd_src_e_terms"),
         contents: &non_empty_typed_bytes(&src_e_terms, &dummy_term),
         usage: wgpu::BufferUsages::STORAGE,
-    });
-    let src_e_waves_buf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    })?;
+    let src_e_waves_buf = ctx.checked_create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("fdtd_src_e_waves"),
         contents: &non_empty_typed_bytes(&src_e_waves, &dummy_wave),
         usage: wgpu::BufferUsages::STORAGE,
-    });
+    })?;
 
-    let offdiag_buf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    let offdiag_buf = ctx.checked_create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("fdtd_offdiag_entries"),
         contents: &non_empty_typed_bytes(&offdiag_entries, &dummy_offdiag),
         usage: wgpu::BufferUsages::STORAGE,
-    });
-    let offdiag_delta_buf = dev.create_buffer(&wgpu::BufferDescriptor {
+    })?;
+    let offdiag_delta_bytes = checked_bytes("fdtd_offdiag_delta", offdiag_entries.len().max(1), 1)?;
+    let offdiag_delta_buf = ctx.checked_create_buffer(&wgpu::BufferDescriptor {
         label: Some("fdtd_offdiag_delta"),
-        size: ((offdiag_entries.len().max(1)) * scalar_bytes) as u64,
+        size: offdiag_delta_bytes,
         usage: wgpu::BufferUsages::STORAGE,
         mapped_at_creation: false,
-    });
+    })?;
 
-    let dft_phasors_buf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    let dft_phasors_buf = ctx.checked_create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("fdtd_dft_phasors"),
         contents: bytemuck::cast_slice(&dft_phasors),
         usage: wgpu::BufferUsages::STORAGE,
-    });
-    let planar_patches_buf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    })?;
+    let planar_patches_buf = ctx.checked_create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("fdtd_planar_patches"),
         contents: &non_empty_typed_bytes(&gpu_planar_patches, &dummy_patch),
         usage: wgpu::BufferUsages::STORAGE,
-    });
-    let planar_dft_bytes = (total_planar_out_vec4s.max(1) * 4 * scalar_bytes) as u64;
-    let planar_dft_out_buf = dev.create_buffer(&wgpu::BufferDescriptor {
+    })?;
+    let planar_dft_bytes = checked_bytes("fdtd_planar_dft_out", total_planar_out_vec4s.max(1), 4)?;
+    let planar_dft_out_buf = ctx.checked_create_buffer(&wgpu::BufferDescriptor {
         label: Some("fdtd_planar_dft_out"),
         size: planar_dft_bytes,
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
         mapped_at_creation: false,
-    });
+    })?;
 
-    let vol_dft_bytes = (total_vol_out_vec4s.max(1) * 4 * scalar_bytes) as u64;
-    let vol_dft_out_buf = dev.create_buffer(&wgpu::BufferDescriptor {
+    let vol_dft_bytes = checked_bytes("fdtd_vol_dft_out", total_vol_out_vec4s.max(1), 4)?;
+    let vol_dft_out_buf = ctx.checked_create_buffer(&wgpu::BufferDescriptor {
         label: Some("fdtd_vol_dft_out"),
         size: vol_dft_bytes,
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
         mapped_at_creation: false,
-    });
+    })?;
 
-    let time_monitors_buf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    let time_monitors_buf = ctx.checked_create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("fdtd_time_monitors"),
         contents: &non_empty_typed_bytes(&gpu_time_monitors, &dummy_tmon),
         usage: wgpu::BufferUsages::STORAGE,
-    });
-    let time_out_bytes = (total_time_samples.max(1) * scalar_bytes) as u64;
-    let time_out_buf = dev.create_buffer(&wgpu::BufferDescriptor {
+    })?;
+    let time_out_bytes = checked_bytes("fdtd_time_out", total_time_samples.max(1), 1)?;
+    let time_out_buf = ctx.checked_create_buffer(&wgpu::BufferDescriptor {
         label: Some("fdtd_time_out"),
         size: time_out_bytes,
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
         mapped_at_creation: false,
-    });
+    })?;
 
-    let energy_partials_buf = dev.create_buffer(&wgpu::BufferDescriptor {
+    let energy_partials_bytes = checked_bytes("fdtd_energy_partials", (n_energy_wgs as usize).max(1), 1)?;
+    let energy_partials_buf = ctx.checked_create_buffer(&wgpu::BufferDescriptor {
         label: Some("fdtd_energy_partials"),
-        size: ((n_energy_wgs as usize).max(1) * scalar_bytes) as u64,
+        size: energy_partials_bytes,
         usage: wgpu::BufferUsages::STORAGE,
         mapped_at_creation: false,
-    });
-    let energy_out_buf = dev.create_buffer(&wgpu::BufferDescriptor {
+    })?;
+    let energy_out_buf = ctx.checked_create_buffer(&wgpu::BufferDescriptor {
         label: Some("fdtd_energy_out"),
         size: 32,
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
         mapped_at_creation: false,
-    });
-    let energy_readback_buf = dev.create_buffer(&wgpu::BufferDescriptor {
+    })?;
+    let energy_readback_buf = ctx.checked_create_buffer(&wgpu::BufferDescriptor {
         label: Some("fdtd_energy_readback"),
         size: 32,
         usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
-    });
+    })?;
 
     // Group 3: Nonlinear polarization & carrier buffers
-    let nl_domains_buf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    let nl_domains_buf = ctx.checked_create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("fdtd_nl_domains"),
         contents: &non_empty_typed_bytes(&nl_domains, &dummy_nldom),
         usage: wgpu::BufferUsages::STORAGE,
-    });
-    let nl_rank4_buf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    })?;
+    let nl_rank4_buf = ctx.checked_create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("fdtd_nl_rank4"),
         contents: if nl_rank4_flat.is_empty() {
             bytemuck::cast_slice(&dummy_r4)
@@ -1010,36 +1306,37 @@ where
             bytemuck::cast_slice(&nl_rank4_flat)
         },
         usage: wgpu::BufferUsages::STORAGE,
-    });
-    let nl_edges_buf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    })?;
+    let nl_edges_buf = ctx.checked_create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("fdtd_nl_edges"),
         contents: &non_empty_typed_bytes(&nl_edges, &dummy_nledge),
         usage: wgpu::BufferUsages::STORAGE,
-    });
-    let nl_state_buf = dev.create_buffer(&wgpu::BufferDescriptor {
+    })?;
+    let nl_state_bytes = checked_bytes("fdtd_nl_state", n_nl_edges.max(1), 5)?;
+    let nl_state_buf = ctx.checked_create_buffer(&wgpu::BufferDescriptor {
         label: Some("fdtd_nl_state"),
-        size: ((5 * n_nl_edges.max(1)) * scalar_bytes).max(32) as u64,
+        size: nl_state_bytes.max(32),
         usage: wgpu::BufferUsages::STORAGE,
         mapped_at_creation: false,
-    });
+    })?;
     let nl_run = GpuNlRunParams {
         e_ref: R::from_f64(e_ref),
         inv_e_ref: R::from_f64(1.0 / e_ref),
         _pad0: R::default(),
         _pad1: R::default(),
     };
-    let nl_run_buf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    let nl_run_buf = ctx.checked_create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("fdtd_nl_run"),
         contents: bytemuck::bytes_of(&nl_run),
         usage: wgpu::BufferUsages::UNIFORM,
-    });
+    })?;
 
     // 7. Compile WGSL shader and pipelines
     let wgsl_src = build_fdtd_wgsl(use_f64);
-    let shader = dev.create_shader_module(wgpu::ShaderModuleDescriptor {
+    let shader = ctx.checked_create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some(if use_f64 { "fdtd_wgsl_f64" } else { "fdtd_wgsl_f32" }),
         source: wgpu::ShaderSource::Wgsl(wgsl_src.into()),
-    });
+    })?;
 
     let bgl0 = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("fdtd_bgl0"),
@@ -1098,8 +1395,8 @@ where
         immediate_size: 0,
     });
 
-    let make_pipe = |entry: &str| -> wgpu::ComputePipeline {
-        dev.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+    let make_pipe = |entry: &str| -> Result<wgpu::ComputePipeline, GpuRunError> {
+        ctx.checked_create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some(entry),
             layout: Some(&pipeline_layout),
             module: &shader,
@@ -1109,27 +1406,27 @@ where
         })
     };
 
-    let pipe_update_h = make_pipe("update_h");
-    let pipe_inject_h = make_pipe("inject_h");
-    let pipe_offdiag_save = make_pipe("offdiag_save");
-    let pipe_update_e = make_pipe("update_e");
-    let pipe_offdiag_apply = make_pipe("offdiag_apply");
-    let pipe_offdiag_commit = make_pipe("offdiag_commit");
-    let pipe_inject_e = make_pipe("inject_e");
-    let pipe_sync_per_x = make_pipe("sync_periodic_x");
-    let pipe_sync_per_y = make_pipe("sync_periodic_y");
-    let pipe_sync_per_z = make_pipe("sync_periodic_z");
-    let pipe_clamp_pec = make_pipe("clamp_pec_e");
-    let pipe_nl_save_old = make_pipe("nl_save_old");
-    let pipe_nl_save_lin = make_pipe("nl_save_lin");
-    let pipe_nl_newton = make_pipe("nl_newton_iter");
-    let pipe_nl_commit = make_pipe("nl_commit_e");
-    let pipe_nl_finish = make_pipe("nl_finish_step");
-    let pipe_planar_dft = make_pipe("accum_planar_dft");
-    let pipe_vol_dft = make_pipe("accum_vol_dft");
-    let pipe_time_mon = make_pipe("sample_time_monitors");
-    let pipe_energy_p1 = make_pipe("energy_reduce_pass1");
-    let pipe_energy_p2 = make_pipe("energy_reduce_pass2");
+    let pipe_update_h = make_pipe("update_h")?;
+    let pipe_inject_h = make_pipe("inject_h")?;
+    let pipe_offdiag_save = make_pipe("offdiag_save")?;
+    let pipe_update_e = make_pipe("update_e")?;
+    let pipe_offdiag_apply = make_pipe("offdiag_apply")?;
+    let pipe_offdiag_commit = make_pipe("offdiag_commit")?;
+    let pipe_inject_e = make_pipe("inject_e")?;
+    let pipe_sync_per_x = make_pipe("sync_periodic_x")?;
+    let pipe_sync_per_y = make_pipe("sync_periodic_y")?;
+    let pipe_sync_per_z = make_pipe("sync_periodic_z")?;
+    let pipe_clamp_pec = make_pipe("clamp_pec_e")?;
+    let pipe_nl_save_old = make_pipe("nl_save_old")?;
+    let pipe_nl_save_lin = make_pipe("nl_save_lin")?;
+    let pipe_nl_newton = make_pipe("nl_newton_iter")?;
+    let pipe_nl_commit = make_pipe("nl_commit_e")?;
+    let pipe_nl_finish = make_pipe("nl_finish_step")?;
+    let pipe_planar_dft = make_pipe("accum_planar_dft")?;
+    let pipe_vol_dft = make_pipe("accum_vol_dft")?;
+    let pipe_time_mon = make_pipe("sample_time_monitors")?;
+    let pipe_energy_p1 = make_pipe("energy_reduce_pass1")?;
+    let pipe_energy_p2 = make_pipe("energy_reduce_pass2")?;
 
     let make_bg0 = |label: &str, psi_buf: &wgpu::Buffer| -> wgpu::BindGroup {
         dev.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1201,166 +1498,229 @@ where
         ],
     });
 
-    // 8. Time-marching loop batched in chunks of `check_interval = 40` steps per CommandEncoder submission!
-    let wg_slab = (slab_len as u32).div_ceil(256);
-    let wg_src_h = (src_h_sites.len() as u32).div_ceil(64);
-    let wg_src_e = (src_e_sites.len() as u32).div_ceil(64);
-    let wg_offdiag = (offdiag_entries.len() as u32).div_ceil(64);
-    let wg_nl = (n_nl_edges as u32).div_ceil(64);
-    let wg_planar = (gpu_planar_patches.len() as u32).div_ceil(64);
-    let wg_vol = n_vol_pts.div_ceil(64);
-    let wg_tmon = (gpu_time_monitors.len() as u32).div_ceil(64);
+    // 8. Time-marching loop batched in exact 40-step early-shutoff blocks, sub-split via EWMA TDR controller!
+    let grid_slab = grid_energy;
+    let has_src_h = !src_h_sites.is_empty();
+    let grid_src_h = ctx.checked_workgroup_grid(src_h_sites.len() as u64, 64)?;
+    let has_src_e = !src_e_sites.is_empty();
+    let grid_src_e = ctx.checked_workgroup_grid(src_e_sites.len() as u64, 64)?;
+    let has_offdiag = !offdiag_entries.is_empty();
+    let grid_offdiag = ctx.checked_workgroup_grid(offdiag_entries.len() as u64, 64)?;
+    let has_nl = n_nl_edges > 0;
+    let grid_nl = ctx.checked_workgroup_grid(n_nl_edges as u64, 64)?;
+    let has_planar = !gpu_planar_patches.is_empty();
+    let grid_planar = ctx.checked_workgroup_grid(gpu_planar_patches.len() as u64, 64)?;
+    let has_vol = n_vol_pts > 0 && n_vol_freqs > 0;
+    let grid_vol = ctx.checked_workgroup_grid(u64::from(n_vol_pts), 64)?;
+    let has_tmon = !gpu_time_monitors.is_empty();
+    let grid_tmon = ctx.checked_workgroup_grid(gpu_time_monitors.len() as u64, 64)?;
     let iy_hi = if matches!(grid.dim, FdtdDim::TwoD { .. }) { 0 } else { ny };
-    let wg_per_x = (((iy_hi + 1) * (nz + 1)) as u32).div_ceil(64);
-    let wg_per_y = (((nx + 1) * (nz + 1)) as u32).div_ceil(64);
-    let wg_per_z = (((nx + 1) * (iy_hi + 1)) as u32).div_ceil(64);
+    let n_per_x = (iy_hi + 1).checked_mul(nz + 1).ok_or_else(|| {
+        GpuRunError::Fallback("FDTD periodic-x face count overflows usize; falling back to CPU".into())
+    })?;
+    let n_per_y = (nx + 1).checked_mul(nz + 1).ok_or_else(|| {
+        GpuRunError::Fallback("FDTD periodic-y face count overflows usize; falling back to CPU".into())
+    })?;
+    let n_per_z = (nx + 1).checked_mul(iy_hi + 1).ok_or_else(|| {
+        GpuRunError::Fallback("FDTD periodic-z face count overflows usize; falling back to CPU".into())
+    })?;
+    let has_per_x = (per_mask & 1) != 0 && n_per_x > 0;
+    let has_per_y = (per_mask & 2) != 0 && n_per_y > 0;
+    let has_per_z = (per_mask & 4) != 0 && n_per_z > 0;
+    let grid_per_x = ctx.checked_workgroup_grid(n_per_x as u64, 64)?;
+    let grid_per_y = ctx.checked_workgroup_grid(n_per_y as u64, 64)?;
+    let grid_per_z = ctx.checked_workgroup_grid(n_per_z as u64, 64)?;
     let need_pec_clamp = pec_mask != 0 || use_conf != 0;
 
-    let check_interval = 40usize;
+    let check_interval = TDR_BLOCK_STEPS;
     let min_steps_before_shutoff = ((1.25 * asm.pulse_end_s / asm.dt).ceil() as usize).max(80);
     let mut peak_energy = 0.0_f64;
     let mut final_energy = 0.0_f64;
     let mut n_steps_run = 0usize;
     let mut early_shutoff = false;
 
+    let mut tdr_ctrl = TdrSubBatchController::new();
+    let mut step_uniforms = vec![GpuStepUniform { step: 0, _pad: [0; 63] }; check_interval];
+    let gpu_timeout_dur = gpu_timeout();
+
     let mut batch_start = 0usize;
     while batch_start < n_steps {
-        femcore::progress::check()?;
+        if femcore::progress::is_cancelled() {
+            return Err(GpuRunError::Cancelled);
+        }
+        ctx.check_health().map_err(|e| gpu_error_to_run(e, "FDTD pre-block health check"))?;
         let batch_end = (batch_start + check_interval).min(n_steps);
-        let mut encoder =
-            dev.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("fdtd_batch_encoder") });
+        let mut sub_start = batch_start;
+        while sub_start < batch_end {
+            if femcore::progress::is_cancelled() {
+                return Err(GpuRunError::Cancelled);
+            }
+            ctx.check_health().map_err(|e| gpu_error_to_run(e, "FDTD pre-subbatch health check"))?;
+            let remaining_in_block = batch_end - sub_start;
+            let sub_steps = tdr_ctrl.sub_batch_steps(remaining_in_block);
+            let sub_end = (sub_start + sub_steps).min(batch_end);
+            let sub_len = sub_end - sub_start;
+            let is_block_end = sub_end == batch_end;
 
-        {
-            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("fdtd_batch_cpass"),
-                timestamp_writes: None,
-            });
-            cpass.set_bind_group(2, &bg2, &[]);
-            cpass.set_bind_group(3, &bg3, &[]);
+            let actual = fill_fdtd_step_uniforms(&mut step_uniforms, sub_start, sub_len);
+            ctx.queue.write_buffer(&step_buf, 0, bytemuck::cast_slice(&step_uniforms[..actual]));
 
-            for step in batch_start..batch_end {
-                let dyn_off = [(step * std::mem::size_of::<GpuStepUniform>()) as u32];
-                cpass.set_bind_group(1, &bg1, &dyn_off);
+            let sub_t0 = Instant::now();
+            let scopes = push_error_scopes(dev);
+            let mut encoder =
+                dev.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("fdtd_sub_batch_encoder") });
 
-                // 1. Update H^{n-1/2} -> H^{n+1/2}
-                cpass.set_bind_group(0, &bg0_h, &[]);
-                cpass.set_pipeline(&pipe_update_h);
-                cpass.dispatch_workgroups(wg_slab, 1, 1);
+            {
+                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("fdtd_sub_batch_cpass"),
+                    timestamp_writes: None,
+                });
+                cpass.set_bind_group(2, &bg2, &[]);
+                cpass.set_bind_group(3, &bg3, &[]);
 
-                // 2. Inject H sources at t_n
-                if wg_src_h > 0 {
-                    cpass.set_pipeline(&pipe_inject_h);
-                    cpass.dispatch_workgroups(wg_src_h, 1, 1);
-                }
+                for local_i in 0..sub_len {
+                    let dyn_off = [(local_i * std::mem::size_of::<GpuStepUniform>()) as u32];
+                    cpass.set_bind_group(1, &bg1, &dyn_off);
 
-                // 3. Save nonlinear E^n and off-diagonal E^n before Ampere update
-                cpass.set_bind_group(0, &bg0_e, &[]);
-                if wg_nl > 0 {
-                    cpass.set_pipeline(&pipe_nl_save_old);
-                    cpass.dispatch_workgroups(wg_nl, 1, 1);
-                }
-                if wg_offdiag > 0 {
-                    cpass.set_pipeline(&pipe_offdiag_save);
-                    cpass.dispatch_workgroups(wg_offdiag, 1, 1);
-                }
+                    // 1. Update H^{n-1/2} -> H^{n+1/2}
+                    cpass.set_bind_group(0, &bg0_h, &[]);
+                    cpass.set_pipeline(&pipe_update_h);
+                    cpass.dispatch_workgroups(grid_slab.0, grid_slab.1, 1);
 
-                // 4. Update E^n -> E^{n+1} (including periodic low faces i = 0)
-                cpass.set_pipeline(&pipe_update_e);
-                cpass.dispatch_workgroups(wg_slab, 1, 1);
-
-                // 5. Apply off-diagonal delta E^{n+1}
-                if wg_offdiag > 0 {
-                    cpass.set_pipeline(&pipe_offdiag_apply);
-                    cpass.dispatch_workgroups(wg_offdiag, 1, 1);
-                    cpass.set_pipeline(&pipe_offdiag_commit);
-                    cpass.dispatch_workgroups(wg_offdiag, 1, 1);
-                }
-
-                // 6. Inject E sources at t_{n+1/2}
-                if wg_src_e > 0 {
-                    cpass.set_pipeline(&pipe_inject_e);
-                    cpass.dispatch_workgroups(wg_src_e, 1, 1);
-                }
-
-                // 7. Synchronize periodic high faces (i = n) and clamp PEC boundaries
-                if (per_mask & 1) != 0 && wg_per_x > 0 {
-                    cpass.set_pipeline(&pipe_sync_per_x);
-                    cpass.dispatch_workgroups(wg_per_x, 1, 1);
-                }
-                if (per_mask & 2) != 0 && wg_per_y > 0 {
-                    cpass.set_pipeline(&pipe_sync_per_y);
-                    cpass.dispatch_workgroups(wg_per_y, 1, 1);
-                }
-                if (per_mask & 4) != 0 && wg_per_z > 0 {
-                    cpass.set_pipeline(&pipe_sync_per_z);
-                    cpass.dispatch_workgroups(wg_per_z, 1, 1);
-                }
-                if need_pec_clamp {
-                    cpass.set_pipeline(&pipe_clamp_pec);
-                    cpass.dispatch_workgroups(wg_slab, 1, 1);
-                }
-
-                // 7b. Synchronous 3-iteration nonlinear chi^(2)/chi^(3)/TPA/FCA/FCD Newton solve
-                if wg_nl > 0 {
-                    cpass.set_pipeline(&pipe_nl_save_lin);
-                    cpass.dispatch_workgroups(wg_nl, 1, 1);
-                    for _ in 0..3 {
-                        cpass.set_pipeline(&pipe_nl_newton);
-                        cpass.dispatch_workgroups(wg_nl, 1, 1);
-                        cpass.set_pipeline(&pipe_nl_commit);
-                        cpass.dispatch_workgroups(wg_nl, 1, 1);
-                        if (per_mask & 1) != 0 && wg_per_x > 0 {
-                            cpass.set_pipeline(&pipe_sync_per_x);
-                            cpass.dispatch_workgroups(wg_per_x, 1, 1);
-                        }
-                        if (per_mask & 2) != 0 && wg_per_y > 0 {
-                            cpass.set_pipeline(&pipe_sync_per_y);
-                            cpass.dispatch_workgroups(wg_per_y, 1, 1);
-                        }
-                        if (per_mask & 4) != 0 && wg_per_z > 0 {
-                            cpass.set_pipeline(&pipe_sync_per_z);
-                            cpass.dispatch_workgroups(wg_per_z, 1, 1);
-                        }
-                        if need_pec_clamp {
-                            cpass.set_pipeline(&pipe_clamp_pec);
-                            cpass.dispatch_workgroups(wg_slab, 1, 1);
-                        }
+                    // 2. Inject H sources at t_n
+                    if has_src_h {
+                        cpass.set_pipeline(&pipe_inject_h);
+                        cpass.dispatch_workgroups(grid_src_h.0, grid_src_h.1, 1);
                     }
-                    cpass.set_pipeline(&pipe_nl_finish);
-                    cpass.dispatch_workgroups(wg_nl, 1, 1);
+
+                    // 3. Save nonlinear E^n and off-diagonal E^n before Ampere update
+                    cpass.set_bind_group(0, &bg0_e, &[]);
+                    if has_nl {
+                        cpass.set_pipeline(&pipe_nl_save_old);
+                        cpass.dispatch_workgroups(grid_nl.0, grid_nl.1, 1);
+                    }
+                    if has_offdiag {
+                        cpass.set_pipeline(&pipe_offdiag_save);
+                        cpass.dispatch_workgroups(grid_offdiag.0, grid_offdiag.1, 1);
+                    }
+
+                    // 4. Update E^n -> E^{n+1} (including periodic low faces i = 0)
+                    cpass.set_pipeline(&pipe_update_e);
+                    cpass.dispatch_workgroups(grid_slab.0, grid_slab.1, 1);
+
+                    // 5. Apply off-diagonal delta E^{n+1}
+                    if has_offdiag {
+                        cpass.set_pipeline(&pipe_offdiag_apply);
+                        cpass.dispatch_workgroups(grid_offdiag.0, grid_offdiag.1, 1);
+                        cpass.set_pipeline(&pipe_offdiag_commit);
+                        cpass.dispatch_workgroups(grid_offdiag.0, grid_offdiag.1, 1);
+                    }
+
+                    // 6. Inject E sources at t_{n+1/2}
+                    if has_src_e {
+                        cpass.set_pipeline(&pipe_inject_e);
+                        cpass.dispatch_workgroups(grid_src_e.0, grid_src_e.1, 1);
+                    }
+
+                    // 7. Synchronize periodic high faces (i = n) and clamp PEC boundaries
+                    if has_per_x {
+                        cpass.set_pipeline(&pipe_sync_per_x);
+                        cpass.dispatch_workgroups(grid_per_x.0, grid_per_x.1, 1);
+                    }
+                    if has_per_y {
+                        cpass.set_pipeline(&pipe_sync_per_y);
+                        cpass.dispatch_workgroups(grid_per_y.0, grid_per_y.1, 1);
+                    }
+                    if has_per_z {
+                        cpass.set_pipeline(&pipe_sync_per_z);
+                        cpass.dispatch_workgroups(grid_per_z.0, grid_per_z.1, 1);
+                    }
+                    if need_pec_clamp {
+                        cpass.set_pipeline(&pipe_clamp_pec);
+                        cpass.dispatch_workgroups(grid_slab.0, grid_slab.1, 1);
+                    }
+
+                    // 7b. Synchronous 3-iteration nonlinear chi^(2)/chi^(3)/TPA/FCA/FCD Newton solve
+                    if has_nl {
+                        cpass.set_pipeline(&pipe_nl_save_lin);
+                        cpass.dispatch_workgroups(grid_nl.0, grid_nl.1, 1);
+                        for _ in 0..3 {
+                            cpass.set_pipeline(&pipe_nl_newton);
+                            cpass.dispatch_workgroups(grid_nl.0, grid_nl.1, 1);
+                            cpass.set_pipeline(&pipe_nl_commit);
+                            cpass.dispatch_workgroups(grid_nl.0, grid_nl.1, 1);
+                            if has_per_x {
+                                cpass.set_pipeline(&pipe_sync_per_x);
+                                cpass.dispatch_workgroups(grid_per_x.0, grid_per_x.1, 1);
+                            }
+                            if has_per_y {
+                                cpass.set_pipeline(&pipe_sync_per_y);
+                                cpass.dispatch_workgroups(grid_per_y.0, grid_per_y.1, 1);
+                            }
+                            if has_per_z {
+                                cpass.set_pipeline(&pipe_sync_per_z);
+                                cpass.dispatch_workgroups(grid_per_z.0, grid_per_z.1, 1);
+                            }
+                            if need_pec_clamp {
+                                cpass.set_pipeline(&pipe_clamp_pec);
+                                cpass.dispatch_workgroups(grid_slab.0, grid_slab.1, 1);
+                            }
+                        }
+                        cpass.set_pipeline(&pipe_nl_finish);
+                        cpass.dispatch_workgroups(grid_nl.0, grid_nl.1, 1);
+                    }
+
+                    // 8. Accumulate planar & volumetric running DFTs and sample time probes
+                    if has_planar {
+                        cpass.set_pipeline(&pipe_planar_dft);
+                        cpass.dispatch_workgroups(grid_planar.0, grid_planar.1, 1);
+                    }
+                    if has_vol {
+                        cpass.set_pipeline(&pipe_vol_dft);
+                        cpass.dispatch_workgroups(grid_vol.0, grid_vol.1, 1);
+                    }
+                    if has_tmon {
+                        cpass.set_pipeline(&pipe_time_mon);
+                        cpass.dispatch_workgroups(grid_tmon.0, grid_tmon.1, 1);
+                    }
                 }
 
-                // 8. Accumulate planar & volumetric running DFTs and sample time probes
-                if wg_planar > 0 {
-                    cpass.set_pipeline(&pipe_planar_dft);
-                    cpass.dispatch_workgroups(wg_planar, 1, 1);
-                }
-                if wg_vol > 0 && n_vol_freqs > 0 {
-                    cpass.set_pipeline(&pipe_vol_dft);
-                    cpass.dispatch_workgroups(wg_vol, 1, 1);
-                }
-                if wg_tmon > 0 {
-                    cpass.set_pipeline(&pipe_time_mon);
-                    cpass.dispatch_workgroups(wg_tmon, 1, 1);
+                // 9. Fixed-order two-level tree reduction of total field energy proxy ONLY at end of 40-step block!
+                if is_block_end {
+                    cpass.set_bind_group(0, &bg0_e, &[]);
+                    cpass.set_pipeline(&pipe_energy_p1);
+                    cpass.dispatch_workgroups(grid_energy.0, grid_energy.1, 1);
+                    cpass.set_pipeline(&pipe_energy_p2);
+                    cpass.dispatch_workgroups(1, 1, 1);
                 }
             }
 
-            // 9. Fixed-order two-level tree reduction of total field energy proxy at end of batch
-            cpass.set_bind_group(0, &bg0_e, &[]);
-            cpass.set_pipeline(&pipe_energy_p1);
-            cpass.dispatch_workgroups(n_energy_wgs, 1, 1);
-            cpass.set_pipeline(&pipe_energy_p2);
-            cpass.dispatch_workgroups(1, 1, 1);
+            if is_block_end {
+                encoder.copy_buffer_to_buffer(&energy_out_buf, 0, &energy_readback_buf, 0, scalar_bytes as u64);
+            }
+            let sub_idx = ctx.queue.submit(Some(encoder.finish()));
+            pop_error_scopes(scopes).map_err(|e| {
+                GpuRunError::Fallback(format!("wgpu FDTD sub-batch encode/submit error: {e}; falling back to CPU"))
+            })?;
+            poll_submission_with_timeout(dev, Some(sub_idx), gpu_timeout_dur, || {
+                if femcore::progress::is_cancelled() {
+                    return Err(GpuError::Cancelled);
+                }
+                ctx.check_health()
+            })
+            .map_err(|e| gpu_error_to_run(e, "FDTD sub-batch poll"))?;
+
+            tdr_ctrl.record_sample_ms(sub_t0.elapsed().as_secs_f64() * 1000.0, sub_len);
+            sub_start = sub_end;
         }
 
-        encoder.copy_buffer_to_buffer(&energy_out_buf, 0, &energy_readback_buf, 0, scalar_bytes as u64);
-        ctx.queue.submit(Some(encoder.finish()));
-
-        let e_slice: Vec<R> = read_back_typed_slice(dev, &energy_readback_buf, 1)?;
+        let e_slice: Vec<R> = ctx.read_back_typed_slice_checked(&energy_readback_buf, 1)?;
         let e_now = e_slice[0].to_f64();
         n_steps_run = batch_end;
         if !e_now.is_finite() {
-            return Err(format!("FDTD GPU instability detected at step {n_steps_run}: non-finite field energy"));
+            return Err(GpuRunError::Fatal(format!(
+                "FDTD GPU instability detected at step {n_steps_run}: non-finite field energy"
+            )));
         }
         peak_energy = peak_energy.max(e_now);
         final_energy = e_now;
@@ -1378,7 +1738,7 @@ where
     // 9. Read back ONLY monitor spectra (`planar_dft_out`, `vol_dft_out`, `time_out`)!
     let mut planar_dfts = asm.planar_dfts.clone();
     if total_planar_out_vec4s > 0 {
-        let raw: Vec<R> = copy_and_read_typed(dev, &ctx.queue, &planar_dft_out_buf, total_planar_out_vec4s * 4)?;
+        let raw: Vec<R> = ctx.copy_and_read_typed_checked(&planar_dft_out_buf, total_planar_out_vec4s * 4)?;
         let mut cur = 0usize;
         for pd in &mut planar_dfts {
             for eh in &mut pd.dft_eh {
@@ -1393,7 +1753,7 @@ where
 
     let mut vol_dfts = asm.vol_dfts.clone();
     if total_vol_out_vec4s > 0 {
-        let raw: Vec<R> = copy_and_read_typed(dev, &ctx.queue, &vol_dft_out_buf, total_vol_out_vec4s * 4)?;
+        let raw: Vec<R> = ctx.copy_and_read_typed_checked(&vol_dft_out_buf, total_vol_out_vec4s * 4)?;
         if let Some(vd) = vol_dfts.first_mut() {
             let mut cur = 0usize;
             for eh in &mut vd.eh_dft {
@@ -1410,7 +1770,7 @@ where
 
     let mut time_traces = Vec::with_capacity(asm.time_monitors.len());
     if total_time_samples > 0 {
-        let raw_time: Vec<R> = copy_and_read_typed(dev, &ctx.queue, &time_out_buf, total_time_samples)?;
+        let raw_time: Vec<R> = ctx.copy_and_read_typed_checked(&time_out_buf, total_time_samples)?;
         for (mi, tm) in asm.time_monitors.iter().enumerate() {
             let stride = tm.sample_stride.max(1);
             let w_off = gpu_time_monitors[mi].write_offset as usize;
@@ -1505,56 +1865,6 @@ fn to_gpu_stencil<R: GpuScalar>(st: &StaggeredStencil8, comp: usize, slab_len: u
         }
     }
     GpuStencil8 { idx, w0, w1 }
-}
-
-pub(crate) fn copy_and_read_typed<T: Pod>(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    src_buf: &wgpu::Buffer,
-    count: usize,
-) -> Result<Vec<T>, String> {
-    let byte_len = (count * std::mem::size_of::<T>()) as u64;
-    let staging = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("ems_gpu_readback_staging"),
-        size: byte_len.max(8),
-        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    let mut encoder =
-        device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ems_gpu_readback_encoder") });
-    encoder.copy_buffer_to_buffer(src_buf, 0, &staging, 0, byte_len);
-    queue.submit(Some(encoder.finish()));
-    read_back_typed_slice(device, &staging, count)
-}
-
-pub(crate) fn read_back_typed_slice<T: Pod>(
-    device: &wgpu::Device,
-    staging: &wgpu::Buffer,
-    count: usize,
-) -> Result<Vec<T>, String> {
-    let byte_len = (count * std::mem::size_of::<T>()) as u64;
-    let slice = staging.slice(0..byte_len);
-    let status: Arc<Mutex<Option<Result<(), String>>>> = Arc::new(Mutex::new(None));
-    let status_cb = Arc::clone(&status);
-    slice.map_async(wgpu::MapMode::Read, move |res| {
-        if let Ok(mut guard) = status_cb.lock() {
-            *guard = Some(res.map_err(|e| e.to_string()));
-        }
-    });
-    device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| format!("wgpu device poll failed: {e}"))?;
-
-    let map_res = status
-        .lock()
-        .map_err(|_| "wgpu readback mutex poisoned".to_string())?
-        .take()
-        .ok_or_else(|| "wgpu map_async callback did not complete".to_string())?;
-    map_res?;
-
-    let view = slice.get_mapped_range().map_err(|e| format!("wgpu get_mapped_range failed: {e}"))?;
-    let elems: Vec<T> = bytemuck::cast_slice(&view).to_vec();
-    drop(view);
-    staging.unmap();
-    Ok(elems)
 }
 
 /// Compiles all FDTD sources into deduplicated `GpuSrcSite` lists and pre-evaluates temporal waveforms
@@ -2302,8 +2612,11 @@ fn eval_stencil_h(st: Stencil8) -> __R__ {
 // psi_h layout (6 slabs):
 // 0: psi_hy_x, 1: psi_hz_x, 2: psi_hx_y, 3: psi_hz_y, 4: psi_hx_z, 5: psi_hy_z
 @compute @workgroup_size(256)
-fn update_h(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let g = gid.x;
+fn update_h(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {
+    let g = gid.y * (num_wg.x * 256u) + gid.x;
     let slab = params.slab_len;
     if (g >= slab) { return; }
 
@@ -2514,8 +2827,11 @@ fn update_h(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn inject_h(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let tid = gid.x;
+fn inject_h(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {
+    let tid = gid.y * (num_wg.x * 64u) + gid.x;
     if (tid >= params.n_src_h_sites) { return; }
     let site = src_h_sites[tid];
     let step_base = step_u.step * params.n_src_h_chans;
@@ -2540,30 +2856,42 @@ fn eval_offdiag_rhs(e: OffDiagEntry) -> __R__ {
 }
 
 @compute @workgroup_size(64)
-fn offdiag_save(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let tid = gid.x;
+fn offdiag_save(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {
+    let tid = gid.y * (num_wg.x * 64u) + gid.x;
     if (tid >= params.n_offdiag) { return; }
     offdiag_delta[tid] = -eval_offdiag_rhs(offdiag_entries[tid]);
 }
 
 @compute @workgroup_size(64)
-fn offdiag_apply(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let tid = gid.x;
+fn offdiag_apply(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {
+    let tid = gid.y * (num_wg.x * 64u) + gid.x;
     if (tid >= params.n_offdiag) { return; }
     offdiag_delta[tid] += eval_offdiag_rhs(offdiag_entries[tid]);
 }
 
 @compute @workgroup_size(64)
-fn offdiag_commit(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let tid = gid.x;
+fn offdiag_commit(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {
+    let tid = gid.y * (num_wg.x * 64u) + gid.x;
     if (tid >= params.n_offdiag) { return; }
     let e = offdiag_entries[tid];
     fields_e[e.target_offset] += offdiag_delta[tid];
 }
 
 @compute @workgroup_size(256)
-fn update_e(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let g = gid.x;
+fn update_e(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {
+    let g = gid.y * (num_wg.x * 256u) + gid.x;
     let slab = params.slab_len;
     if (g >= slab) { return; }
 
@@ -2855,8 +3183,11 @@ fn update_e(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn inject_e(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let tid = gid.x;
+fn inject_e(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {
+    let tid = gid.y * (num_wg.x * 64u) + gid.x;
     if (tid >= params.n_src_e_sites) { return; }
     let site = src_e_sites[tid];
     let step_base = step_u.step * params.n_src_e_chans;
@@ -2870,8 +3201,11 @@ fn inject_e(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn sync_periodic_x(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let tid = gid.x;
+fn sync_periodic_x(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {
+    let tid = gid.y * (num_wg.x * 64u) + gid.x;
     let is_2d = params.dim_mode != 0u;
     let iy_hi = select(params.ny, 0u, is_2d);
     let nz1 = params.nz + 1u;
@@ -2887,8 +3221,11 @@ fn sync_periodic_x(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn sync_periodic_y(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let tid = gid.x;
+fn sync_periodic_y(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {
+    let tid = gid.y * (num_wg.x * 64u) + gid.x;
     let nz1 = params.nz + 1u;
     let total = (params.nx + 1u) * nz1;
     if (tid >= total) { return; }
@@ -2902,8 +3239,11 @@ fn sync_periodic_y(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn sync_periodic_z(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let tid = gid.x;
+fn sync_periodic_z(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {
+    let tid = gid.y * (num_wg.x * 64u) + gid.x;
     let is_2d = params.dim_mode != 0u;
     let iy_hi = select(params.ny, 0u, is_2d);
     let ny1 = iy_hi + 1u;
@@ -2919,8 +3259,11 @@ fn sync_periodic_z(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 @compute @workgroup_size(256)
-fn clamp_pec_e(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let g = gid.x;
+fn clamp_pec_e(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {
+    let g = gid.y * (num_wg.x * 256u) + gid.x;
     let slab = params.slab_len;
     if (g >= slab) { return; }
     let sx = params.stride_x;
@@ -3133,8 +3476,11 @@ fn eval_nl_scaled(
 }
 
 @compute @workgroup_size(64)
-fn nl_save_old(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let k = gid.x;
+fn nl_save_old(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {
+    let k = gid.y * (num_wg.x * 64u) + gid.x;
     let n = params.n_nl_edges;
     if (k >= n) { return; }
     let ed = nl_edges[k];
@@ -3142,8 +3488,11 @@ fn nl_save_old(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn nl_save_lin(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let k = gid.x;
+fn nl_save_lin(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {
+    let k = gid.y * (num_wg.x * 64u) + gid.x;
     let n = params.n_nl_edges;
     if (k >= n) { return; }
     let ed = nl_edges[k];
@@ -3151,8 +3500,11 @@ fn nl_save_lin(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn nl_newton_iter(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let k = gid.x;
+fn nl_newton_iter(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {
+    let k = gid.y * (num_wg.x * 64u) + gid.x;
     let n = params.n_nl_edges;
     if (k >= n) { return; }
     let ed = nl_edges[k];
@@ -3179,8 +3531,11 @@ fn nl_newton_iter(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn nl_commit_e(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let k = gid.x;
+fn nl_commit_e(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {
+    let k = gid.y * (num_wg.x * 64u) + gid.x;
     let n = params.n_nl_edges;
     if (k >= n) { return; }
     let ed = nl_edges[k];
@@ -3188,8 +3543,11 @@ fn nl_commit_e(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn nl_finish_step(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let k = gid.x;
+fn nl_finish_step(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {
+    let k = gid.y * (num_wg.x * 64u) + gid.x;
     let n = params.n_nl_edges;
     if (k >= n) { return; }
     let ed = nl_edges[k];
@@ -3220,8 +3578,11 @@ fn nl_finish_step(@builtin(global_invocation_id) gid: vec3<u32>) {
 // ---------------------------------------------------------------------------
 
 @compute @workgroup_size(64)
-fn accum_planar_dft(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let pid = gid.x;
+fn accum_planar_dft(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {
+    let pid = gid.y * (num_wg.x * 64u) + gid.x;
     if (pid >= params.n_planar_patches) { return; }
     let pt = planar_patches[pid];
     let eu = eval_stencil_e(pt.st_eu);
@@ -3239,8 +3600,11 @@ fn accum_planar_dft(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn accum_vol_dft(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let vid = gid.x;
+fn accum_vol_dft(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {
+    let vid = gid.y * (num_wg.x * 64u) + gid.x;
     if (vid >= params.n_vol_pts) { return; }
     let ny_v = params.vol_j1 - params.vol_j0;
     let nz_v = params.vol_k1 - params.vol_k0;
@@ -3298,8 +3662,11 @@ fn accum_vol_dft(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn sample_time_monitors(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let mid = gid.x;
+fn sample_time_monitors(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {
+    let mid = gid.y * (num_wg.x * 64u) + gid.x;
     if (mid >= params.n_time_monitors) { return; }
     let tm = time_monitors[mid];
     if (step_u.step % tm.sample_stride != 0u) { return; }
@@ -3315,9 +3682,11 @@ fn energy_reduce_pass1(
     @builtin(global_invocation_id) gid: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
     @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
 ) {
-    let g = gid.x;
+    let g = gid.y * (num_wg.x * 256u) + gid.x;
     let l = lid.x;
+    let wg = wid.y * num_wg.x + wid.x;
     let slab = params.slab_len;
     var val: __R__ = __R__(0.0);
     if (g < slab) {
@@ -3339,8 +3708,8 @@ fn energy_reduce_pass1(
         }
         workgroupBarrier();
     }
-    if (l == 0u) {
-        energy_partials[wid.x] = wg_sum[0];
+    if (l == 0u && wg < params.n_energy_wgs) {
+        energy_partials[wg] = wg_sum[0];
     }
 }
 
@@ -3368,3 +3737,47 @@ fn energy_reduce_pass2(@builtin(local_invocation_id) lid: vec3<u32>) {
     }
 }
 "#;
+
+#[cfg(test)]
+mod sec20_sec21_tests {
+    use super::*;
+
+    #[test]
+    fn bounded_step_uniform_batch_avoids_u32_wraparound_at_huge_step() {
+        // Beyond 16,777,216 steps, `step * 256` would wrap `u32`, but the bounded 40-slot buffer
+        // keeps `dyn_off` inside `0..10_240` regardless of `start_step`.
+        let mut slots = vec![GpuStepUniform { step: 0, _pad: [0; 63] }; TDR_BLOCK_STEPS];
+        let huge_start = 20_000_000usize;
+        let written = fill_fdtd_step_uniforms(&mut slots, huge_start, 20);
+        assert_eq!(written, 20);
+        assert_eq!(slots.len(), 40);
+        for local_i in 0..written {
+            assert_eq!(slots[local_i].step, (huge_start + local_i) as u32);
+            let dyn_off = local_i * std::mem::size_of::<GpuStepUniform>();
+            assert!(dyn_off < 40 * 256);
+        }
+    }
+
+    #[test]
+    fn tdr_controller_preserves_40_step_early_shutoff_block_boundaries() {
+        let mut ctrl = TdrSubBatchController::new();
+        assert_eq!(ctrl.divisor(), 2);
+
+        let mut readback_steps = Vec::new();
+        let mut batch_start = 0usize;
+        let n_steps = 120usize;
+        while batch_start < n_steps {
+            let batch_end = (batch_start + TDR_BLOCK_STEPS).min(n_steps);
+            let mut sub_start = batch_start;
+            while sub_start < batch_end {
+                let sub = ctrl.sub_batch_steps(batch_end - sub_start);
+                sub_start += sub;
+                // Simulate heavy WDDM load (>1500 ms) forcing smaller sub-batches without changing 40-step block end.
+                ctrl.record_sample_ms(1600.0, sub);
+            }
+            readback_steps.push(batch_end);
+            batch_start = batch_end;
+        }
+        assert_eq!(readback_steps, vec![40, 80, 120]);
+    }
+}

@@ -317,9 +317,11 @@ impl Engine {
         let mut e = Engine::with(self.registry.clone(), self.mesher.clone());
         e.set_base_library_arc(self.base_library().clone());
         e.project = self.project.clone();
-        e.path_root = self.path_root.clone();
         e.owner = self.owner.clone();
         e.memory_wait_timeout = self.memory_wait_timeout;
+        e.path_roots = self.path_roots.clone();
+        e.isolate_locked = self.isolate_locked;
+        e.offline = self.offline;
         e
     }
 
@@ -345,24 +347,25 @@ impl Engine {
         Ok(e)
     }
 
-    /// The edit commands a point may use.
+    /// The edit commands a point may use (excludes project-replacing and filesystem-path commands).
     fn point_commands(&self) -> Vec<String> {
+        const EXCLUDED: &[&str] = &[
+            "project_new",
+            "project_load",
+            "project_open",
+            "store_open",
+            "open_results",
+            "import_gds",
+            "import_material",
+        ];
         self.catalog()
             .into_iter()
-            .filter(|c| c.access == crate::commands::Access::Edit)
-            .map(|c| c.name)
-            .filter(|n| {
-                !matches!(
-                    n.as_str(),
-                    "project_new"
-                        | "project_load"
-                        | "project_open"
-                        | "store_open"
-                        | "open_results"
-                        | "import_gds"
-                        | "import_material"
-                )
+            .filter(|c| {
+                c.access == crate::commands::Access::Edit
+                    && !EXCLUDED.contains(&c.name.as_str())
+                    && !schema_has_path_arg(&c.schema)
             })
+            .map(|c| c.name)
             .collect()
     }
 
@@ -413,9 +416,10 @@ impl Engine {
                 _ => return Err(Error::invalid("`priority` is 1, 2 or 3 (3, the default, is for sweeps)")),
             },
         };
+        self.check_isolation_args(args)?;
         let memory_wait_timeout_s = crate::queue::memory_wait_timeout_of(args)?;
         let _ = crate::estimate::resolve_memory_wait_timeout(memory_wait_timeout_s, self.memory_wait_timeout)?;
-        let opts = QueueOpts {
+        let mut opts = QueueOpts {
             priority: Some(priority),
             supersede: false,
             hold: args.get("hold").and_then(Value::as_bool).unwrap_or(false),
@@ -429,6 +433,10 @@ impl Engine {
             retain_amr_data: false,
             strict_material_range: None,
         };
+        if self.isolate_locked {
+            opts.isolate = Some(true);
+            opts.force = false;
+        }
         let warm = match args.get("reuse").and_then(Value::as_str) {
             None | Some("none") => false,
             Some("warm") => true,
@@ -440,7 +448,8 @@ impl Engine {
                 if cfg!(not(feature = "hdf5")) {
                     return Err(Error::Unsupported("checkpoint_path requires a build with the `hdf5` feature".into()));
                 }
-                Some(s.clone())
+                let p = crate::path_guard::check_path(&self.path_roots, "sweep_run", "checkpoint_path", s)?;
+                Some(p.to_string_lossy().into_owned())
             }
             Some(_) => return Err(Error::invalid("`checkpoint_path` must be a non-empty file path string")),
         };
@@ -590,7 +599,14 @@ impl Engine {
         let post_analyses = opts.post_analyses.clone();
         let qmc_for_job = qmc.clone();
         let ckpt_for_job = checkpoint_path.clone();
-        let path_root = self.path_root.clone();
+        let path_roots = self.path_roots.clone();
+        let isolate_locked = self.isolate_locked;
+        let offline = self.offline;
+        let history = Arc::clone(&self.history);
+        let memory_probe = Arc::clone(&self.memory_probe);
+        let wait_timeout =
+            crate::estimate::resolve_memory_wait_timeout(opts.memory_wait_timeout_s, self.memory_wait_timeout)?;
+        let force = opts.force && !isolate_locked;
 
         let job_id = self.jobs.submit(submit, move |progress| {
             run_streaming_qmc_job(
@@ -607,7 +623,13 @@ impl Engine {
                 retain_amr_data,
                 ckpt_for_job,
                 checkpoint_lzf,
-                path_root,
+                path_roots,
+                isolate_locked,
+                offline,
+                history,
+                memory_probe,
+                wait_timeout,
+                force,
             )
         });
         self.pending.insert(job_id, Pending::QmcSweep { sweep: id });
@@ -926,7 +948,13 @@ fn run_streaming_qmc_job(
     retain_amr_data: bool,
     checkpoint_path: Option<String>,
     checkpoint_lzf: bool,
-    path_root: Option<std::path::PathBuf>,
+    path_roots: Vec<std::path::PathBuf>,
+    isolate_locked: bool,
+    offline: bool,
+    history: Arc<crate::estimate::History>,
+    memory_probe: crate::estimate::MemoryProbe,
+    wait_timeout: Option<f64>,
+    force: bool,
 ) -> Result<JobOutput, Error> {
     let n_samples = qmc.samples.len();
     let mut rows = Vec::with_capacity(n_samples);
@@ -965,7 +993,9 @@ fn run_streaming_qmc_job(
         let mut sample_eng = Engine::with(registry.clone(), mesher.clone());
         sample_eng.set_base_library_arc(base_library.clone());
         sample_eng.project = base_project.clone();
-        sample_eng.path_root = path_root.clone();
+        sample_eng.path_roots = path_roots.clone();
+        sample_eng.isolate_locked = isolate_locked;
+        sample_eng.offline = offline;
 
         let pre_check: Result<_, Error> = (|| {
             for edit in &edits {
@@ -1045,6 +1075,15 @@ fn run_streaming_qmc_job(
             }
         };
 
+        let est = history.estimate(
+            &crate::estimate::chain_key_for_project(&sample_eng.project, &chain),
+            model.mesh().dim() as u8,
+            model.mesh().n_cells() as u64,
+        );
+        if let Some(est) = &est {
+            crate::estimate::admit(est, force, &memory_probe, &progress, wait_timeout)?;
+        }
+
         let (solved_model, mut results, failed) = crate::solve::run_chain_partial_amr_with(
             &registry,
             &sample_eng.project,
@@ -1079,7 +1118,9 @@ fn run_streaming_qmc_job(
             let mut tmp = Engine::with(registry.clone(), mesher.clone());
             tmp.set_base_library_arc(base_library.clone());
             tmp.project = sample_eng.project.clone();
-            tmp.path_root = path_root.clone();
+            tmp.path_roots = path_roots.clone();
+            tmp.isolate_locked = isolate_locked;
+            tmp.offline = offline;
             tmp.model = Some((mesh_key, solved_model.clone()));
             let now = Instant::now();
             for res in std::mem::take(&mut results) {
@@ -1133,9 +1174,10 @@ fn run_streaming_qmc_job(
                 .unwrap_or_default();
 
             if ckpt.is_none() {
+                let checked_cpath = crate::path_guard::check_path(&path_roots, "sweep_run", "checkpoint_path", cpath)?;
                 let col_refs: Vec<&str> = col_names.iter().map(String::as_str).collect();
                 let created = nyx_storage::SweepCheckpoint::create_with_options(
-                    std::path::Path::new(cpath),
+                    &checked_cpath,
                     &col_refs,
                     eig_re_raw.len(),
                     checkpoint_lzf,
@@ -1195,14 +1237,11 @@ fn run_streaming_qmc_job(
     #[cfg(feature = "hdf5")]
     if let Some(ref cpath) = checkpoint_path {
         if ckpt.is_none() {
+            let checked_cpath = crate::path_guard::check_path(&path_roots, "sweep_run", "checkpoint_path", cpath)?;
             let col_refs: Vec<&str> = col_names.iter().map(String::as_str).collect();
-            let created = nyx_storage::SweepCheckpoint::create_with_options(
-                std::path::Path::new(cpath),
-                &col_refs,
-                0,
-                checkpoint_lzf,
-            )
-            .map_err(|e| Error::invalid(format!("failed to create SweepCheckpoint '{cpath}': {e}")))?;
+            let created =
+                nyx_storage::SweepCheckpoint::create_with_options(&checked_cpath, &col_refs, 0, checkpoint_lzf)
+                    .map_err(|e| Error::invalid(format!("failed to create SweepCheckpoint '{cpath}': {e}")))?;
             if !pending_skipped.is_empty() {
                 created
                     .record_skipped_batch(&pending_skipped)
@@ -1220,6 +1259,28 @@ fn run_streaming_qmc_job(
         "failed": n_failed,
         "cancelled": n_cancelled,
     })))
+}
+
+fn schema_has_path_arg(schema: &Value) -> bool {
+    match schema {
+        Value::Object(obj) => {
+            if let Some(Value::Object(props)) = obj.get("properties") {
+                for (key, sub) in props {
+                    if crate::path_guard::PATH_ARGS.contains(&key.as_str()) || schema_has_path_arg(sub) {
+                        return true;
+                    }
+                }
+            }
+            for (key, val) in obj {
+                if key != "properties" && schema_has_path_arg(val) {
+                    return true;
+                }
+            }
+            false
+        }
+        Value::Array(arr) => arr.iter().any(schema_has_path_arg),
+        _ => false,
+    }
 }
 
 fn sweep_id(args: &Value) -> Result<u64, Error> {

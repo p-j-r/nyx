@@ -10,41 +10,132 @@ use crate::manifest::{
     TargetOs,
 };
 use crate::report::DoctorCheck;
-#[cfg(windows)]
-use anyhow::bail;
-use anyhow::Result;
-use std::path::{Path, PathBuf};
+use anyhow::{bail, Context, Result};
+use std::path::{Component, Path, PathBuf};
 
 pub const ARP_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\nyx";
 pub const AUMID: &str = "dev.pjr.nyx";
 
-pub fn default_root(scope: InstallScope, paths: &HostPaths) -> PathBuf {
+pub fn default_root(scope: InstallScope, paths: &HostPaths) -> Result<PathBuf> {
     match scope {
-        InstallScope::System => paths
+        InstallScope::System => Ok(paths
             .program_files
             .clone()
             .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"))
-            .join("nyx"),
-        InstallScope::User | InstallScope::Custom => paths
-            .local_appdata
-            .clone()
-            .or_else(|| paths.home.as_ref().map(|h| h.join("AppData/Local")))
-            .unwrap_or_else(|| PathBuf::from(r"C:\Users\Default\AppData\Local"))
-            .join("Programs")
-            .join("nyx"),
+            .join("nyx")),
+        InstallScope::User | InstallScope::Custom => {
+            if let Some(la) = &paths.local_appdata {
+                Ok(la.join("Programs").join("nyx"))
+            } else if let Some(h) = &paths.home {
+                Ok(h.join("AppData/Local").join("Programs").join("nyx"))
+            } else {
+                bail!("LOCALAPPDATA / USERPROFILE not set")
+            }
+        }
     }
 }
 
-/// Normalizes a single Windows `Path` segment solely for case/slash/quote-insensitive comparison.
+/// Normalizes a single Windows `Path` segment (collapsing `.` and `..` via `Path::components()`)
+/// solely for case/slash/quote-insensitive comparison.
 pub fn norm_win_path(seg: &str) -> String {
     let s = seg.trim().trim_matches('"').trim();
-    let s = s.strip_prefix(r"\\?\").unwrap_or(s);
-    let mut s = s.replace('/', "\\");
-    while s.ends_with('\\') && !(s.len() == 3 && s.as_bytes().get(1) == Some(&b':')) && s.len() > 1
-    {
-        s.pop();
+    if s.is_empty() {
+        return String::new();
     }
-    s.to_lowercase()
+    let cleaned = if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else {
+        s.strip_prefix(r"\\?\").unwrap_or(s).to_string()
+    };
+
+    let mut prefix: Option<String> = None;
+    let mut has_root = false;
+    let mut parts: Vec<String> = Vec::new();
+
+    #[cfg(windows)]
+    {
+        let slashed = cleaned.replace('/', "\\");
+        for comp in Path::new(&slashed).components() {
+            match comp {
+                Component::Prefix(p) => {
+                    prefix = Some(p.as_os_str().to_string_lossy().into_owned());
+                }
+                Component::RootDir => {
+                    has_root = true;
+                }
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if !parts.is_empty() && parts.last().map(String::as_str) != Some("..") {
+                        parts.pop();
+                    } else if prefix.is_none() && !has_root {
+                        parts.push("..".to_string());
+                    }
+                }
+                Component::Normal(c) => {
+                    parts.push(c.to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        let fwd = cleaned.replace('\\', "/");
+        let rest: &str = if let Some(unc) = fwd.strip_prefix("//") {
+            let mut it = unc.splitn(3, '/');
+            let server = it.next().unwrap_or("");
+            let share = it.next().unwrap_or("");
+            if !server.is_empty() && !share.is_empty() {
+                prefix = Some(format!(r"\\{server}\{share}"));
+                has_root = true;
+                it.next().unwrap_or("")
+            } else {
+                fwd.as_str()
+            }
+        } else {
+            let b = fwd.as_bytes();
+            if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+                prefix = Some(fwd[..2].to_string());
+                &fwd[2..]
+            } else {
+                fwd.as_str()
+            }
+        };
+        for comp in Path::new(rest).components() {
+            match comp {
+                Component::Prefix(_) => {}
+                Component::RootDir => {
+                    has_root = true;
+                }
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if !parts.is_empty() && parts.last().map(String::as_str) != Some("..") {
+                        parts.pop();
+                    } else if prefix.is_none() && !has_root {
+                        parts.push("..".to_string());
+                    }
+                }
+                Component::Normal(c) => {
+                    parts.push(c.to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+
+    if prefix.is_none() && !has_root && parts.is_empty() {
+        return ".".to_string();
+    }
+    let mut out = prefix.unwrap_or_default();
+    if has_root && !out.ends_with('\\') {
+        out.push('\\');
+    }
+    if !parts.is_empty() {
+        if !out.is_empty() && !out.ends_with('\\') && !out.ends_with(':') {
+            out.push('\\');
+        }
+        out.push_str(&parts.join("\\"));
+    }
+    out.to_ascii_lowercase()
 }
 
 /// Appends `add_entry` (preserving all existing segments verbatim) and optionally strips `remove_old`.
@@ -136,7 +227,7 @@ impl PlatformBackend for WindowsBackend {
         TargetOs::Windows
     }
 
-    fn default_install_root(&self, scope: InstallScope, paths: &HostPaths) -> PathBuf {
+    fn default_install_root(&self, scope: InstallScope, paths: &HostPaths) -> Result<PathBuf> {
         default_root(scope, paths)
     }
 
@@ -386,6 +477,20 @@ pub fn attach_parent_console_if_needed() {
     win32::attach_console_if_unredirected();
 }
 
+pub fn system32_path() -> PathBuf {
+    #[cfg(windows)]
+    {
+        win32::system32_dir()
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("SystemRoot")
+            .filter(|v| !v.is_empty())
+            .map(|r| PathBuf::from(r).join("System32"))
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32"))
+    }
+}
+
 pub fn prepare_self_delete_sync_reaper(
     uninstaller_exe: &Path,
     install_root: &Path,
@@ -393,11 +498,29 @@ pub fn prepare_self_delete_sync_reaper(
 ) -> Result<()> {
     #[cfg(windows)]
     {
-        win32::spawn_reap_final(uninstaller_exe, install_root, wait_pid)
+        let system_scope = win32::is_process_elevated();
+        win32::spawn_reap_final(uninstaller_exe, install_root, wait_pid, system_scope)
     }
     #[cfg(not(windows))]
     {
         let _ = (uninstaller_exe, install_root, wait_pid);
+        Ok(())
+    }
+}
+
+pub fn prepare_self_delete_sync_reaper_for_scope(
+    uninstaller_exe: &Path,
+    install_root: &Path,
+    wait_pid: u32,
+    system_scope: bool,
+) -> Result<()> {
+    #[cfg(windows)]
+    {
+        win32::spawn_reap_final(uninstaller_exe, install_root, wait_pid, system_scope)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (uninstaller_exe, install_root, wait_pid, system_scope);
         Ok(())
     }
 }
@@ -466,31 +589,112 @@ pub fn is_safe_nyx_registry_subtree(subkey: &str) -> bool {
     false
 }
 
-/// Guards `execute_reap_final` against operating on bare drive roots or top-level Windows OS
-/// directories when scheduling `MoveFileExW(..., MOVEFILE_DELAY_UNTIL_REBOOT)` or directory removal.
+/// Guards `execute_reap_final` against operating on bare drive roots, traversal paths, or
+/// protected Windows directories when scheduling `MoveFileExW(..., MOVEFILE_DELAY_UNTIL_REBOOT)`
+/// or directory removal.
 pub fn is_safe_reap_root(install_root: &Path) -> bool {
-    let s = norm_win_path(&install_root.to_string_lossy());
-    if s.is_empty() || s.contains('\0') {
+    let raw = install_root.to_string_lossy();
+    if raw.is_empty() || raw.contains('\0') {
+        return false;
+    }
+    let s = norm_win_path(&raw);
+    if s.is_empty() || s.contains('\0') || s == "." {
         return false;
     }
     let trimmed = s.trim_end_matches('\\');
     if trimmed.len() <= 2 || trimmed.ends_with(':') {
         return false;
     }
-    let Some(leaf) = install_root.file_name().and_then(|n| n.to_str()) else {
+    let b = trimmed.as_bytes();
+    let is_drive_abs = b.len() > 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\';
+    let is_unc_abs = trimmed.starts_with(r"\\") && trimmed.split('\\').filter(|p| !p.is_empty()).count() >= 3;
+    if !is_drive_abs && !is_unc_abs {
         return false;
-    };
+    }
+    if trimmed.split('\\').any(|seg| seg == "." || seg == "..") {
+        return false;
+    }
+    let leaf = trimmed.rsplit('\\').next().unwrap_or("");
     if leaf.is_empty() {
         return false;
     }
-    !matches!(
+    if matches!(
         trimmed,
         r"c:\windows"
+            | r"c:\windows\system32"
             | r"c:\program files"
             | r"c:\program files (x86)"
             | r"c:\users"
             | r"c:\programdata"
-    ) && install_root.parent().is_some()
+    ) {
+        return false;
+    }
+
+    let mut protected = vec![
+        std::env::temp_dir().to_string_lossy().into_owned(),
+    ];
+    for key in [
+        "SystemRoot",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramData",
+        "USERPROFILE",
+        "HOME",
+        "LOCALAPPDATA",
+        "APPDATA",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+    ] {
+        if let Some(v) = std::env::var_os(key).filter(|v| !v.is_empty()) {
+            let vs = v.to_string_lossy().into_owned();
+            if key == "SystemRoot" {
+                protected.push(format!(r"{vs}\System32"));
+            }
+            if key == "LOCALAPPDATA" {
+                protected.push(format!(r"{vs}\Programs"));
+            }
+            if key == "USERPROFILE" || key == "HOME" {
+                for sub in [
+                    "Documents",
+                    r"Documents\nyx",
+                    r"Documents\nyx_runs",
+                    "Desktop",
+                    "Downloads",
+                    "AppData",
+                    r"AppData\Local",
+                    r"AppData\Local\Programs",
+                    r"AppData\Roaming",
+                ] {
+                    protected.push(format!(r"{vs}\{sub}"));
+                }
+            }
+            protected.push(vs);
+        }
+    }
+    if protected.iter().any(|p| norm_win_path(p) == trimmed) {
+        return false;
+    }
+
+    #[cfg(windows)]
+    {
+        let paths = HostPaths::detect();
+        if crate::safety::validate_install_root(
+            Path::new(trimmed),
+            TargetOs::Windows,
+            InstallScope::Custom,
+            paths.home.as_deref(),
+            paths.local_appdata.as_deref(),
+            paths.program_files.as_deref(),
+            true,
+        )
+        .is_err()
+        {
+            return false;
+        }
+    }
+
+    true
 }
 
 /// Evacuates a running installed `nyx-uninstall.exe` into `%TEMP%` and relaunches GUI uninstall (Mode A).
@@ -626,6 +830,13 @@ pub mod win32 {
         tid: u32,
     }
 
+    #[repr(C)]
+    struct SecurityAttributes {
+        n_length: u32,
+        lp_security_descriptor: *mut c_void,
+        b_inherit_handle: i32,
+    }
+
     // Compile-time ABI layout invariants matching the Windows SDK `#[repr(C)]` definitions.
     const _: () = {
         assert!(std::mem::size_of::<Guid>() == 16);
@@ -642,11 +853,13 @@ pub mod win32 {
         );
         assert!(std::mem::size_of::<StartupInfoW>() > 0);
         assert!(std::mem::size_of::<ProcessInformation>() > 0);
+        assert!(std::mem::size_of::<SecurityAttributes>() > 0);
     };
 
     #[link(name = "kernel32")]
     extern "system" {
         fn SetDefaultDllDirectories(flags: u32) -> i32;
+        fn GetSystemDirectoryW(lp_buffer: *mut u16, u_size: u32) -> u32;
         fn GetStdHandle(n_std_handle: u32) -> *mut c_void;
         fn GetFileType(handle: *mut c_void) -> u32;
         fn AttachConsole(pid: u32) -> i32;
@@ -654,6 +867,8 @@ pub mod win32 {
         fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
         fn WaitForSingleObject(h: *mut c_void, ms: u32) -> u32;
         fn CloseHandle(h: *mut c_void) -> i32;
+        fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+        fn CreateDirectoryW(lp_path_name: *const u16, lp_security_attributes: *const SecurityAttributes) -> i32;
         fn MoveFileExW(src: *const u16, dst: *const u16, flags: u32) -> i32;
         fn CreateProcessW(
             application: *const u16,
@@ -679,6 +894,23 @@ pub mod win32 {
             len: u32,
             ret_len: *mut u32,
         ) -> i32;
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            string_security_descriptor: *const u16,
+            string_sd_revision: u32,
+            security_descriptor: *mut *mut c_void,
+            security_descriptor_size: *mut u32,
+        ) -> i32;
+        fn GetNamedSecurityInfoW(
+            object_name: *const u16,
+            object_type: i32,
+            security_info: u32,
+            psid_owner: *mut *mut c_void,
+            psid_group: *mut *mut c_void,
+            pdacl: *mut *mut c_void,
+            psacl: *mut *mut c_void,
+            pp_security_descriptor: *mut *mut c_void,
+        ) -> u32;
+        fn IsWellKnownSid(psid: *mut c_void, well_known_sid_type: i32) -> i32;
         fn RegOpenKeyExW(
             hkey: isize,
             subkey: *const u16,
@@ -1754,6 +1986,19 @@ pub mod win32 {
         out.push(QUOTE);
     }
 
+    pub fn system32_dir() -> PathBuf {
+        let mut buf = vec![0u16; 512];
+        // SAFETY: `buf` is a writable UTF-16 buffer of `buf.len()` `u16` code units.
+        let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        if len > 0 && len < buf.len() {
+            return PathBuf::from(String::from_utf16_lossy(&buf[..len]));
+        }
+        std::env::var_os("SystemRoot")
+            .filter(|v| !v.is_empty())
+            .map(|r| PathBuf::from(r).join("System32"))
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32"))
+    }
+
     fn spawn_win32_detached(program: &Path, args: &[std::ffi::OsString]) -> Result<()> {
         let mut line: Vec<u16> = vec![];
         quote_win32_arg(program.as_os_str(), &mut line);
@@ -1763,8 +2008,8 @@ pub mod win32 {
         }
         line.push(0);
         let app: Vec<u16> = program.as_os_str().encode_wide().chain(Some(0)).collect();
-        let temp_dir = std::env::temp_dir();
-        let w_cwd = wide_path(&temp_dir);
+        let cwd = system32_dir();
+        let w_cwd = wide_path(&cwd);
         // SAFETY: `StartupInfoW` is a `#[repr(C)]` POD struct of integers and pointers where zero
         // is valid; `cb` is set to the exact struct byte size immediately below.
         let mut si: StartupInfoW = unsafe { std::mem::zeroed() };
@@ -1807,10 +2052,190 @@ pub mod win32 {
         Ok(())
     }
 
-    fn temp_reaper_copy(src_exe: &Path) -> Result<PathBuf> {
-        let temp_dir = std::env::temp_dir();
-        let copy_path = temp_dir.join(format!("nyx-uninstall-reaper-{}.exe", std::process::id()));
-        std::fs::copy(src_exe, &copy_path)?;
+    fn verify_dir_owned_by_admin_or_system(dir: &Path) -> Result<()> {
+        const SE_FILE_OBJECT: i32 = 1;
+        const OWNER_SECURITY_INFORMATION: u32 = 1;
+        const WIN_LOCAL_SYSTEM_SID: i32 = 22;
+        const WIN_BUILTIN_ADMINISTRATORS_SID: i32 = 26;
+
+        let meta = std::fs::symlink_metadata(dir)
+            .with_context(|| format!("inspecting '{}'", dir.display()))?;
+        if crate::safety::is_symlink_or_reparse(&meta) || !meta.is_dir() {
+            bail!("refusing symlink, reparse point, or non-directory '{}'", dir.display());
+        }
+        let w = wide_path(dir);
+        let mut owner_sid: *mut c_void = null_mut();
+        let mut sd: *mut c_void = null_mut();
+        // SAFETY: `w` is NUL-terminated UTF-16 and `owner_sid`/`sd` are valid out-pointers; `sd`
+        // is freed via `LocalFree` immediately after checking `IsWellKnownSid`.
+        let rc = unsafe {
+            GetNamedSecurityInfoW(
+                w.as_ptr(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                &mut owner_sid,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                &mut sd,
+            )
+        };
+        if rc != 0 {
+            bail!(
+                "GetNamedSecurityInfoW failed ({rc}) on '{}'",
+                dir.display()
+            );
+        }
+        let ok = !owner_sid.is_null()
+            && unsafe {
+                IsWellKnownSid(owner_sid, WIN_BUILTIN_ADMINISTRATORS_SID) != 0
+                    || IsWellKnownSid(owner_sid, WIN_LOCAL_SYSTEM_SID) != 0
+            };
+        unsafe {
+            if !sd.is_null() {
+                LocalFree(sd);
+            }
+        }
+        if !ok {
+            bail!(
+                "refusing directory '{}' not owned by Administrators or SYSTEM",
+                dir.display()
+            );
+        }
+        Ok(())
+    }
+
+    fn create_dir_with_admin_dacl(dir: &Path) -> Result<()> {
+        const SDDL_REVISION_1: u32 = 1;
+        const ERROR_ALREADY_EXISTS: i32 = 183;
+        // Protected DACL granting Generic All exclusively to SYSTEM and Builtin Administrators.
+        let w_sddl = wide("O:BAG:BAD:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)");
+        let mut sd: *mut c_void = null_mut();
+        // SAFETY: `w_sddl` is a static valid SDDL UTF-16 string and `&mut sd` is a valid pointer;
+        // `sd` is freed with `LocalFree` before return.
+        if unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                w_sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                null_mut(),
+            )
+        } == 0
+            || sd.is_null()
+        {
+            return Err(std::io::Error::last_os_error()).context("converting admin SDDL");
+        }
+        let sa = SecurityAttributes {
+            n_length: std::mem::size_of::<SecurityAttributes>() as u32,
+            lp_security_descriptor: sd,
+            b_inherit_handle: 0,
+        };
+        let w_dir = wide_path(dir);
+        // SAFETY: `w_dir` is NUL-terminated UTF-16 and `sa` points to `sd` valid across the call.
+        let ok = unsafe { CreateDirectoryW(w_dir.as_ptr(), &sa) };
+        let last_err = std::io::Error::last_os_error();
+        unsafe {
+            LocalFree(sd);
+        }
+        if ok != 0 {
+            return Ok(());
+        }
+        if last_err.raw_os_error() == Some(ERROR_ALREADY_EXISTS) {
+            return Err(last_err.into());
+        }
+        Err(last_err).with_context(|| format!("creating admin directory '{}'", dir.display()))
+    }
+
+    fn ensure_admin_nyx_dir(nyx_dir: &Path) -> Result<()> {
+        match std::fs::symlink_metadata(nyx_dir) {
+            Ok(_) => verify_dir_owned_by_admin_or_system(nyx_dir),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Err(err) = create_dir_with_admin_dacl(nyx_dir) {
+                    if std::fs::symlink_metadata(nyx_dir).is_ok() {
+                        return verify_dir_owned_by_admin_or_system(nyx_dir);
+                    }
+                    return Err(err);
+                }
+                Ok(())
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn ensure_user_nyx_dir(nyx_dir: &Path) -> Result<()> {
+        match std::fs::symlink_metadata(nyx_dir) {
+            Ok(meta) => {
+                if crate::safety::is_symlink_or_reparse(&meta) || !meta.is_dir() {
+                    bail!(
+                        "refusing symlink, reparse point, or non-directory '{}'",
+                        nyx_dir.display()
+                    );
+                }
+                Ok(())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir_all(nyx_dir)?;
+                let meta = std::fs::symlink_metadata(nyx_dir)?;
+                if crate::safety::is_symlink_or_reparse(&meta) || !meta.is_dir() {
+                    bail!(
+                        "refusing symlink, reparse point, or non-directory '{}'",
+                        nyx_dir.display()
+                    );
+                }
+                Ok(())
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn create_reap_staging_dir(system_scope: bool) -> Result<PathBuf> {
+        for _ in 0..16 {
+            let token = crate::safety::csprng_hex(16)?;
+            let reap_name = format!("reap-{token}");
+
+            if system_scope {
+                if let Some(pd) = std::env::var_os("ProgramData").filter(|v| !v.is_empty()) {
+                    let nyx_dir = PathBuf::from(pd).join("nyx");
+                    ensure_admin_nyx_dir(&nyx_dir)?;
+                    let reap_dir = nyx_dir.join(&reap_name);
+                    match create_dir_with_admin_dacl(&reap_dir) {
+                        Ok(()) => return Ok(reap_dir),
+                        Err(_) if reap_dir.exists() => continue,
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+            if let Some(la) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+                let nyx_dir = PathBuf::from(la).join("nyx");
+                ensure_user_nyx_dir(&nyx_dir)?;
+                let reap_dir = nyx_dir.join(&reap_name);
+                match crate::safety::create_dir_exclusive(&reap_dir, 0o700) {
+                    Ok(()) => return Ok(reap_dir),
+                    Err(_) if reap_dir.exists() => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+
+            // Fall back to temp_dir ONLY when neither ProgramData (for --system) nor LOCALAPPDATA is set.
+            let fallback_dir = std::env::temp_dir().join(format!("nyx-reap-{token}"));
+            match crate::safety::create_dir_exclusive(&fallback_dir, 0o700) {
+                Ok(()) => return Ok(fallback_dir),
+                Err(_) if fallback_dir.exists() => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        bail!("exhausted attempts creating private Windows reaper staging directory")
+    }
+
+    pub(crate) fn temp_reaper_copy(src_exe: &Path, system_scope: bool) -> Result<PathBuf> {
+        let reap_dir = create_reap_staging_dir(system_scope)?;
+        let copy_path = reap_dir.join("nyx-uninstall-reaper.exe");
+        let mut src = std::fs::File::open(src_exe)
+            .with_context(|| format!("opening uninstaller binary '{}'", src_exe.display()))?;
+        let mut dst = crate::safety::open_exclusive_file(&copy_path, 0o700)?;
+        std::io::copy(&mut src, &mut dst)?;
+        use std::io::Write;
+        dst.flush()?;
         Ok(copy_path)
     }
 
@@ -1818,14 +2243,15 @@ pub mod win32 {
         uninstaller_exe: &Path,
         install_root: &Path,
         wait_pid: u32,
+        system_scope: bool,
     ) -> Result<()> {
-        let _ = std::env::set_current_dir(std::env::temp_dir());
+        let _ = std::env::set_current_dir(system32_dir());
         let src = if uninstaller_exe.is_file() {
             uninstaller_exe.to_path_buf()
         } else {
             std::env::current_exe()?
         };
-        let copy_path = temp_reaper_copy(&src)?;
+        let copy_path = temp_reaper_copy(&src, system_scope)?;
         let args = vec![
             std::ffi::OsString::from("--_reap-final"),
             std::ffi::OsString::from("--wait-pid"),
@@ -1843,7 +2269,17 @@ pub mod win32 {
                 install_root.display()
             );
         }
-        let _ = std::env::set_current_dir(std::env::temp_dir());
+        let paths = HostPaths::detect();
+        crate::safety::validate_install_root(
+            install_root,
+            TargetOs::Windows,
+            InstallScope::Custom,
+            paths.home.as_deref(),
+            paths.local_appdata.as_deref(),
+            paths.program_files.as_deref(),
+            true,
+        )?;
+        let _ = std::env::set_current_dir(system32_dir());
         // SAFETY: `OpenProcess(SYNCHRONIZE, FALSE, wait_pid)` takes scalar arguments; `h` is
         // checked non-null (and != `INVALID_HANDLE_VALUE`) before waiting and closing via `CloseHandle`.
         unsafe {
@@ -1853,9 +2289,20 @@ pub mod win32 {
                 CloseHandle(h);
             }
         }
-        let bin_uninst = install_root.join("bin").join("nyx-uninstall.exe");
+        let bin_dir = install_root.join("bin");
+        let bin_uninst = bin_dir.join("nyx-uninstall.exe");
+        for check_p in [install_root, &bin_dir, &bin_uninst] {
+            if let Ok(meta) = std::fs::symlink_metadata(check_p) {
+                if crate::safety::is_symlink_or_reparse(&meta) {
+                    bail!(
+                        "refusing symlink or reparse point during reap_final: {}",
+                        check_p.display()
+                    );
+                }
+            }
+        }
         for attempt in 0..40 {
-            if !bin_uninst.exists() {
+            if std::fs::symlink_metadata(&bin_uninst).is_err() {
                 break;
             }
             if std::fs::remove_file(&bin_uninst).is_ok() {
@@ -1863,16 +2310,19 @@ pub mod win32 {
             }
             std::thread::sleep(std::time::Duration::from_millis(25 + attempt * 5));
         }
-        let _ = std::fs::remove_dir(install_root.join("bin"));
+        let _ = std::fs::remove_dir(&bin_dir);
         let _ = std::fs::remove_dir(install_root);
 
-        if bin_uninst.is_file() && is_process_elevated() {
+        if std::fs::symlink_metadata(&bin_uninst)
+            .is_ok_and(|m| !crate::safety::is_symlink_or_reparse(&m) && m.file_type().is_file())
+            && is_process_elevated()
+        {
             let w_uninst = wide_path(&bin_uninst);
-            let w_bin = wide_path(&install_root.join("bin"));
+            let w_bin = wide_path(&bin_dir);
             let w_root = wide_path(install_root);
-            // SAFETY: `install_root` passed `is_safe_reap_root`; `w_uninst`, `w_bin`, and `w_root`
-            // are NUL-terminated UTF-16 buffers alive for the synchronous `MoveFileExW` calls, with
-            // `lpNewFileName = NULL` and `MOVEFILE_DELAY_UNTIL_REBOOT`.
+            // SAFETY: `install_root` passed `is_safe_reap_root` and `validate_install_root`;
+            // `w_uninst`, `w_bin`, and `w_root` are NUL-terminated UTF-16 buffers alive for the
+            // synchronous `MoveFileExW` calls, with `lpNewFileName = NULL` and `MOVEFILE_DELAY_UNTIL_REBOOT`.
             unsafe {
                 let _ = MoveFileExW(w_uninst.as_ptr(), null(), MOVEFILE_DELAY_UNTIL_REBOOT);
                 let _ = MoveFileExW(w_bin.as_ptr(), null(), MOVEFILE_DELAY_UNTIL_REBOOT);
@@ -1880,17 +2330,21 @@ pub mod win32 {
             }
         }
 
-        // Sweep older temporary reapers left in %TEMP%.
+        // Sweep older private reaper staging directories (never following symlinks/reparse points).
         let me = std::env::current_exe().ok();
-        if let Ok(rd) = std::fs::read_dir(std::env::temp_dir()) {
-            for e in rd.filter_map(Result::ok) {
-                let p = e.path();
-                let name = e.file_name().to_string_lossy().into_owned();
-                if name.starts_with("nyx-uninstall-reaper-")
-                    && name.ends_with(".exe")
-                    && me.as_ref() != Some(&p)
-                {
-                    let _ = std::fs::remove_file(p);
+        let my_reap_dir = me.as_deref().and_then(Path::parent);
+        if let Some(reap_parent) = my_reap_dir.and_then(Path::parent) {
+            if let Ok(rd) = std::fs::read_dir(reap_parent) {
+                for e in rd.filter_map(Result::ok) {
+                    let p = e.path();
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    if name.starts_with("reap-")
+                        && my_reap_dir != Some(p.as_path())
+                        && std::fs::symlink_metadata(&p)
+                            .is_ok_and(|m| !crate::safety::is_symlink_or_reparse(&m) && m.is_dir())
+                    {
+                        let _ = std::fs::remove_dir_all(p);
+                    }
                 }
             }
         }
@@ -1898,8 +2352,9 @@ pub mod win32 {
     }
 
     pub fn evacuate_to_temp_and_relaunch(current_exe: &Path, args: &[String]) -> Result<bool> {
-        let _ = std::env::set_current_dir(std::env::temp_dir());
-        let copy_path = temp_reaper_copy(current_exe)?;
+        let _ = std::env::set_current_dir(system32_dir());
+        let system_scope = args.iter().any(|a| a == "--system") || is_process_elevated();
+        let copy_path = temp_reaper_copy(current_exe, system_scope)?;
         let mut child_args: Vec<std::ffi::OsString> = Vec::new();
         for a in args {
             child_args.push(std::ffi::OsString::from(a));
@@ -1969,14 +2424,63 @@ mod tests {
             r"C:\",
             "C:",
             r"C:\Windows",
+            r"C:\foo\..\Windows",
+            r"C:\Windows\System32",
             r"C:\Program Files",
             r"C:\Program Files (x86)",
+            r"C:\ProgramData\..\Program Files",
             r"C:\Users",
+            r"C:\Users\Alice\..\..",
         ] {
             assert!(
                 !is_safe_reap_root(Path::new(bad)),
                 "guard must reject reap root {bad:?}"
             );
         }
+        assert!(!is_safe_reap_root(&std::env::temp_dir()));
+        assert_eq!(
+            super::norm_win_path(r"C:\foo\..\Windows"),
+            r"c:\windows"
+        );
+        assert_eq!(
+            super::norm_win_path(r"C:\Users\Alice\.\AppData\..\Desktop\"),
+            r"c:\users\alice\desktop"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reaper_staging_relocates_out_of_shared_temp_and_uses_system32_cwd() {
+        let src_dir = std::env::temp_dir().join(format!(
+            "nyx-reap-unit-{}",
+            crate::safety::csprng_hex(8).unwrap()
+        ));
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let dummy = src_dir.join("dummy.exe");
+        std::fs::write(&dummy, b"MZ").unwrap();
+
+        let copied = super::win32::temp_reaper_copy(&dummy, false).unwrap();
+        let temp_norm = super::norm_win_path(&std::env::temp_dir().to_string_lossy());
+        let copied_norm = super::norm_win_path(&copied.to_string_lossy());
+        if std::env::var_os("LOCALAPPDATA").is_some_and(|v| !v.is_empty()) {
+            assert!(
+                !copied_norm.starts_with(&format!("{temp_norm}\\")),
+                "reaper copy must not live under shared %TEMP%: {copied_norm}"
+            );
+            assert!(copied_norm.contains(r"\nyx\reap-"));
+        }
+        assert!(copied.is_file());
+
+        let sys32 = super::system32_path();
+        assert!(
+            sys32.to_string_lossy().to_ascii_lowercase().ends_with(r"\system32"),
+            "expected System32 path, got {}",
+            sys32.display()
+        );
+
+        if let Some(reap_dir) = copied.parent() {
+            let _ = std::fs::remove_dir_all(reap_dir);
+        }
+        let _ = std::fs::remove_dir_all(&src_dir);
     }
 }

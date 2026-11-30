@@ -190,6 +190,10 @@ struct WriteOpts {
     json: bool,
 }
 
+fn warn_cli_api_key() {
+    eprintln!("warning: --api-key exposes your API key in process listings and shell history; prefer setting MP_API_KEY in the environment instead.");
+}
+
 fn parse_write_opts(args: &[String], max_pos: usize) -> Result<WriteOpts, Exit> {
     let mut o = WriteOpts {
         pos: vec![],
@@ -207,7 +211,10 @@ fn parse_write_opts(args: &[String], max_pos: usize) -> Result<WriteOpts, Exit> 
             "--name" => o.name = Some(take_flag_value(args, &mut i, "--name")?),
             "--extends" => o.extends = Some(take_flag_value(args, &mut i, "--extends")?),
             "--description" => o.description = Some(take_flag_value(args, &mut i, "--description")?),
-            "--api-key" => o.api_key = Some(take_flag_value(args, &mut i, "--api-key")?),
+            "--api-key" => {
+                warn_cli_api_key();
+                o.api_key = Some(take_flag_value(args, &mut i, "--api-key")?);
+            }
             "--save" => o.save = true,
             "--out" => o.out = Some(PathBuf::from(take_flag_value(args, &mut i, "--out")?)),
             "--json" => o.json = true,
@@ -417,7 +424,10 @@ fn cmd_search(args: &[String]) -> Result<(), Exit> {
             "--domain" => domain = Some(take_flag_value(args, &mut i, "--domain")?),
             "--source" => source = Some(take_flag_value(args, &mut i, "--source")?),
             "--live" => live = true,
-            "--api-key" => api_key = Some(take_flag_value(args, &mut i, "--api-key")?),
+            "--api-key" => {
+                warn_cli_api_key();
+                api_key = Some(take_flag_value(args, &mut i, "--api-key")?);
+            }
             "--json" => json_out = true,
             flag if flag.starts_with('-') => return Err(usage(&format!("unknown option {flag}"))),
             pos if query.is_none() => query = Some(pos.to_string()),
@@ -514,7 +524,7 @@ fn cmd_import(args: &[String]) -> Result<(), Exit> {
     }
     let format = &o.pos[0];
     let file = Path::new(&o.pos[1]);
-    let content = std::fs::read_to_string(file)
+    let content = nyx_engine::material_fetch::read_material_file(file)
         .map_err(|e| (1, format!("cannot read '{}': {e}", file.display())))?;
     let name = o.name.unwrap_or_else(|| default_name_from_target(&o.pos[1]));
     let (folder_arg, file_out) = resolve_folder_arg(o.save, o.out.as_deref())?;

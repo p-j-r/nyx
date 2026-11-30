@@ -2,10 +2,26 @@
 // Copyright (C) 2026 p-j-r
 //! Detects running `nyx` binaries inside an install root and cooperates with ADR 95 shared workspace queues.
 
+use crate::safety::is_symlink_or_reparse;
 use anyhow::Result;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
+
+/// Validates that a raw `u32` process ID is non-zero and fits within signed 32-bit `pid_t`.
+pub fn validate_pid_range(pid: u32) -> Result<i32> {
+    if pid == 0 || pid > i32::MAX as u32 {
+        anyhow::bail!("invalid process id {pid} (must be in 1..={})", i32::MAX);
+    }
+    Ok(pid as i32)
+}
+
+/// Converts `pid` into a positive `libc::pid_t`, rejecting `0` and values `> i32::MAX` (`kill(-1)` guard).
+#[cfg(unix)]
+pub fn checked_pid_t(pid: u32) -> Result<libc::pid_t> {
+    let v = validate_pid_range(pid)?;
+    Ok(v as libc::pid_t)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunningProc {
@@ -113,25 +129,66 @@ pub fn purge_cache_and_history(workspace: Option<&Path>, temp_dir: &Path) -> usi
     if let Ok(rd) = std::fs::read_dir(temp_dir) {
         for e in rd.filter_map(Result::ok) {
             let name = e.file_name().to_string_lossy().into_owned();
-            if name.starts_with("nyx-")
-                && e.path().is_dir()
-                && std::fs::remove_dir_all(e.path()).is_ok()
+            if !name.starts_with("nyx-") {
+                continue;
+            }
+            let p = e.path();
+            let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if is_symlink_or_reparse(&meta) || !meta.is_dir() {
+                continue;
+            }
+            #[cfg(unix)]
             {
+                use std::os::unix::fs::MetadataExt;
+                if meta.uid() != unsafe { libc::geteuid() } {
+                    continue;
+                }
+            }
+            if std::fs::remove_dir_all(&p).is_ok() {
                 removed += 1;
             }
         }
     }
     if let Some(ws) = workspace {
         let hist = ws.join("solve_history.jsonl");
-        if hist.is_file() && std::fs::remove_file(&hist).is_ok() {
-            removed += 1;
+        if let Ok(meta) = std::fs::symlink_metadata(&hist) {
+            let own_ok = {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    meta.uid() == unsafe { libc::geteuid() }
+                }
+                #[cfg(not(unix))]
+                {
+                    true
+                }
+            };
+            if !is_symlink_or_reparse(&meta)
+                && meta.file_type().is_file()
+                && own_ok
+                && std::fs::remove_file(&hist).is_ok()
+            {
+                removed += 1;
+            }
         }
         let items_dir = ws.join("queue").join("items");
         if let Ok(rd) = std::fs::read_dir(&items_dir) {
             for e in rd.filter_map(Result::ok) {
                 let p = e.path();
-                if !p.is_dir() {
+                let Ok(meta) = std::fs::symlink_metadata(&p) else {
                     continue;
+                };
+                if is_symlink_or_reparse(&meta) || !meta.is_dir() {
+                    continue;
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if meta.uid() != unsafe { libc::geteuid() } {
+                        continue;
+                    }
                 }
                 let finished = std::fs::read_to_string(p.join("state.json"))
                     .ok()
@@ -244,6 +301,10 @@ fn os_running_in_root(root: &Path) -> Vec<RunningProc> {
 
 #[cfg(windows)]
 fn os_terminate_pid(pid: u32) -> Result<()> {
+    let _ = validate_pid_range(pid)?;
+    if pid == std::process::id() {
+        anyhow::bail!("refusing to terminate current installer process");
+    }
     use std::ffi::c_void;
     const PROCESS_TERMINATE: u32 = 0x0001;
     const SYNCHRONIZE: u32 = 0x0010_0000;
@@ -271,7 +332,9 @@ fn os_terminate_pid(pid: u32) -> Result<()> {
 
 #[cfg(target_os = "linux")]
 fn os_running_in_root(root: &Path) -> Vec<RunningProc> {
+    use std::os::unix::fs::MetadataExt;
     let me = std::process::id();
+    let euid = unsafe { libc::geteuid() };
     let mut out = Vec::new();
     let Ok(rd) = std::fs::read_dir("/proc") else {
         return out;
@@ -280,7 +343,13 @@ fn os_running_in_root(root: &Path) -> Vec<RunningProc> {
         let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
             continue;
         };
-        if pid == me {
+        if pid == me || validate_pid_range(pid).is_err() {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if meta.uid() != euid {
             continue;
         }
         if let Ok(exe) = std::fs::read_link(entry.path().join("exe")) {
@@ -305,9 +374,10 @@ fn os_running_in_root(root: &Path) -> Vec<RunningProc> {
 #[cfg(target_os = "macos")]
 fn os_running_in_root(root: &Path) -> Vec<RunningProc> {
     let me = std::process::id();
+    let euid = unsafe { libc::geteuid() };
     let mut out = Vec::new();
-    let Ok(ps) = std::process::Command::new("ps")
-        .args(["-Ao", "pid=,comm="])
+    let Ok(ps) = std::process::Command::new("/bin/ps")
+        .args(["-Ao", "pid=,uid=,comm="])
         .output()
     else {
         return out;
@@ -315,13 +385,19 @@ fn os_running_in_root(root: &Path) -> Vec<RunningProc> {
     let text = String::from_utf8_lossy(&ps.stdout);
     for line in text.lines() {
         let trimmed = line.trim();
-        let Some((pid_s, comm)) = trimmed.split_once(char::is_whitespace) else {
+        let Some((pid_s, rest)) = trimmed.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let Some((uid_s, comm)) = rest.trim_start().split_once(char::is_whitespace) else {
             continue;
         };
         let Ok(pid) = pid_s.trim().parse::<u32>() else {
             continue;
         };
-        if pid == me {
+        let Ok(uid) = uid_s.trim().parse::<u32>() else {
+            continue;
+        };
+        if pid == me || uid != euid || validate_pid_range(pid).is_err() {
             continue;
         }
         let exe = PathBuf::from(comm.trim());
@@ -353,12 +429,57 @@ pub(crate) fn is_valid_kill_pid(pid: u32) -> bool {
 
 #[cfg(unix)]
 fn os_terminate_pid(pid: u32) -> Result<()> {
+    let pid_t = checked_pid_t(pid)?;
     if !is_valid_kill_pid(pid) {
-        return Ok(());
+        anyhow::bail!("refusing to terminate protected sentinel pid {pid}");
     }
-    // SAFETY: `pid` is validated to lie in `2..=i32::MAX` so `pid as libc::pid_t` cannot trigger special `kill(0|-1|<-1)` semantics.
+    if pid == std::process::id() {
+        anyhow::bail!("refusing to terminate current installer process");
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let proc_dir = PathBuf::from(format!("/proc/{pid}"));
+        match std::fs::symlink_metadata(&proc_dir) {
+            Ok(meta) => {
+                // SAFETY: `geteuid()` takes no pointers and always succeeds.
+                let euid = unsafe { libc::geteuid() };
+                if meta.uid() != euid {
+                    anyhow::bail!(
+                        "refusing to terminate pid {pid}: process uid {} does not match euid {euid}",
+                        meta.uid()
+                    );
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: `geteuid()` takes no pointers and always succeeds.
+        let euid = unsafe { libc::geteuid() };
+        if let Ok(out) = std::process::Command::new("/bin/ps")
+            .args(["-p", &pid.to_string(), "-o", "uid="])
+            .output()
+        {
+            if !out.status.success() {
+                return Ok(());
+            }
+            let txt = String::from_utf8_lossy(&out.stdout);
+            let parsed = txt.trim().parse::<u32>();
+            match parsed {
+                Ok(uid) if uid == euid => {}
+                Ok(uid) => anyhow::bail!(
+                    "refusing to terminate pid {pid}: process uid {uid} does not match euid {euid}"
+                ),
+                Err(_) => return Ok(()),
+            }
+        }
+    }
+    // SAFETY: `pid_t` is validated in `2..=i32::MAX` and confirmed to belong to `euid`.
     unsafe {
-        if libc::kill(pid as libc::pid_t, libc::SIGTERM) != 0 {
+        if libc::kill(pid_t, libc::SIGTERM) != 0 {
             return Ok(());
         }
     }
@@ -366,26 +487,34 @@ fn os_terminate_pid(pid: u32) -> Result<()> {
         std::thread::sleep(Duration::from_millis(50));
         // SAFETY: `pid` is validated in `2..=i32::MAX`; signal `0` performs existence/permission probing only.
         unsafe {
-            if libc::kill(pid as libc::pid_t, 0) != 0 {
+            if libc::kill(pid_t, 0) != 0 {
                 return Ok(());
             }
         }
     }
     // SAFETY: `pid` is validated in `2..=i32::MAX` and still alive after SIGTERM grace period.
     unsafe {
-        let _ = libc::kill(pid as libc::pid_t, libc::SIGKILL);
+        let _ = libc::kill(pid_t, libc::SIGKILL);
     }
     Ok(())
 }
 
 #[cfg(not(any(windows, unix)))]
-fn os_terminate_pid(_pid: u32) -> Result<()> {
+fn os_terminate_pid(pid: u32) -> Result<()> {
+    let _ = validate_pid_range(pid)?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::is_valid_kill_pid;
+    use super::*;
+
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
 
     #[test]
     fn valid_kill_pid_rejects_sentinel_and_overflow_pids() {
@@ -395,5 +524,66 @@ mod tests {
         assert!(!is_valid_kill_pid(u32::MAX));
         assert!(is_valid_kill_pid(2));
         assert!(is_valid_kill_pid(i32::MAX as u32));
+    }
+
+    #[test]
+    fn checked_pid_and_terminate_reject_zero_and_overflow() {
+        assert!(validate_pid_range(0).is_err());
+        assert!(validate_pid_range(u32::MAX).is_err());
+        assert!(validate_pid_range((i32::MAX as u32) + 1).is_err());
+        assert!(validate_pid_range(1).is_ok());
+
+        assert!(os_terminate_pid(0).is_err());
+        assert!(os_terminate_pid(u32::MAX).is_err());
+
+        #[cfg(unix)]
+        {
+            assert!(checked_pid_t(0).is_err());
+            assert!(checked_pid_t(u32::MAX).is_err());
+            assert!(checked_pid_t((i32::MAX as u32) + 1).is_err());
+            assert_eq!(checked_pid_t(1).unwrap(), 1);
+            assert!(os_terminate_pid(1).is_err());
+        }
+    }
+
+    #[test]
+    fn purge_cache_and_history_skips_symlinks_and_removes_regular_nyx_dirs() {
+        let sb = Cleanup(std::env::temp_dir().join(format!(
+            "nyx-proc-test-{}",
+            crate::safety::csprng_hex(8).unwrap()
+        )));
+        let tmp = sb.0.join("tmp");
+        let target = sb.0.join("victim_dir");
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("secret.txt"), b"keep").unwrap();
+
+        let real_cache = tmp.join("nyx-cache-1");
+        std::fs::create_dir_all(&real_cache).unwrap();
+        std::fs::write(real_cache.join("junk.bin"), b"123").unwrap();
+
+        let sym_cache = tmp.join("nyx-sym-cache");
+        let sym_made = {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&target, &sym_cache).is_ok()
+            }
+            #[cfg(windows)]
+            {
+                std::os::windows::fs::symlink_dir(&target, &sym_cache).is_ok()
+            }
+            #[cfg(not(any(unix, windows)))]
+            {
+                false
+            }
+        };
+
+        let removed = purge_cache_and_history(None, &tmp);
+        assert_eq!(removed, 1);
+        assert!(!real_cache.exists());
+        assert_eq!(std::fs::read(target.join("secret.txt")).unwrap(), b"keep");
+        if sym_made {
+            assert!(std::fs::symlink_metadata(&sym_cache).is_ok());
+        }
     }
 }

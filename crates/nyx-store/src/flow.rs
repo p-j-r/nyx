@@ -23,25 +23,262 @@ use crate::runs::{self, RunPatch, RunRecord};
 use crate::util::*;
 use crate::versions::{self, Version, VersionKind};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 /// Automatic versions closer than this on the same experiment (and with no run on the earlier one) are merged.
 pub const MERGE_SECS: i64 = 300;
 
+/// Schema version written into `LockInfo` for cluster-aware leases.
+pub const LOCK_INFO_VERSION: u32 = 1;
+/// Recommended lease refresh interval (seconds) for heartbeat callers.
+pub const WORKFLOW_LOCK_REFRESH_SECS: i64 = 5;
+/// Lease TTL (seconds) for a local `WorkflowLock` whose holder PID still reports alive.
+pub const WORKFLOW_LOCK_LOCAL_TTL_SECS: u64 = 15;
+/// Lease TTL (seconds) for remote or legacy `version == 0` locks measured via MDS probe timestamps.
+pub const WORKFLOW_LOCK_REMOTE_TTL_SECS: u64 = 45;
+/// Orphan expiry (seconds) for an abandoned `.reclaim.<victim_token>` sentinel file.
+pub const RECLAIM_ORPHAN_EXPIRY_SECS: u64 = 30;
+
+/// Host/user/namespace identity used to decide whether local `is_pid_alive` probing is valid.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HostIdentity {
+    pub host_id: String,
+    pub boot_id: String,
+    pub uid: u32,
+    pub pid_ns_inode: u64,
+}
+
+impl HostIdentity {
+    /// Returns `true` only when `version >= 1` and `(host_id, boot_id, uid, pid_ns_inode)` all match `self`.
+    pub fn matches_fields(&self, version: u32, host_id: &str, boot_id: &str, uid: u32, pid_ns_inode: u64) -> bool {
+        version >= LOCK_INFO_VERSION
+            && !host_id.is_empty()
+            && !boot_id.is_empty()
+            && host_id == self.host_id
+            && boot_id == self.boot_id
+            && uid == self.uid
+            && pid_ns_inode == self.pid_ns_inode
+    }
+
+    /// Returns `true` when `info` belongs to the current host, boot session, user, and PID namespace.
+    pub fn matches_lock(&self, info: &LockInfo) -> bool {
+        self.matches_fields(info.version, &info.host_id, &info.boot_id, info.uid, info.pid_ns_inode)
+    }
+}
+
+#[cfg(windows)]
+fn platform_host_id() -> String {
+    extern "system" {
+        fn GetComputerNameW(lpBuffer: *mut u16, nSize: *mut u32) -> i32;
+    }
+    let mut buf = [0u16; 256];
+    let mut len = buf.len() as u32;
+    // SAFETY: `buf` holds `len` UTF-16 code units; `GetComputerNameW` writes at most `len` and updates `len`.
+    let ok = unsafe { GetComputerNameW(buf.as_mut_ptr(), &mut len) };
+    if ok != 0 && len > 0 {
+        let name = String::from_utf16_lossy(&buf[..len as usize]);
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    std::env::var("COMPUTERNAME")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown-host".to_string())
+}
+
+#[cfg(unix)]
+fn platform_host_id() -> String {
+    extern "C" {
+        fn gethostname(name: *mut std::ffi::c_char, len: usize) -> std::ffi::c_int;
+    }
+    let mut buf = [0u8; 256];
+    // SAFETY: `buf` is a writable 256-byte buffer; `gethostname` writes within `buf.len()`.
+    let rc = unsafe { gethostname(buf.as_mut_ptr().cast::<std::ffi::c_char>(), buf.len()) };
+    if rc == 0 {
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        let name = String::from_utf8_lossy(&buf[..end]).trim().to_string();
+        if !name.is_empty() {
+            return name;
+        }
+    }
+    std::env::var("HOSTNAME")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown-host".to_string())
+}
+
+#[cfg(all(not(windows), not(unix)))]
+fn platform_host_id() -> String {
+    "unknown-host".to_string()
+}
+
+#[cfg(target_os = "linux")]
+fn platform_boot_id() -> String {
+    if let Ok(s) = std::fs::read_to_string("/proc/sys/kernel/random/boot_id") {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    if let Ok(stat) = std::fs::read_to_string("/proc/stat") {
+        if let Some(btime) = stat.lines().find_map(|l| l.strip_prefix("btime ")).map(str::trim) {
+            if !btime.is_empty() {
+                return format!("linux-btime-{btime}");
+            }
+        }
+    }
+    "linux-unknown".to_string()
+}
+
+#[cfg(target_os = "macos")]
+fn platform_boot_id() -> String {
+    extern "C" {
+        fn sysctlbyname(
+            name: *const std::ffi::c_char,
+            oldp: *mut std::ffi::c_void,
+            oldlenp: *mut usize,
+            newp: *const std::ffi::c_void,
+            newlen: usize,
+        ) -> std::ffi::c_int;
+    }
+    let mut buf = [0u8; 128];
+    let mut len = buf.len();
+    let name = b"kern.bootsessionuuid\0";
+    // SAFETY: `name` is NUL-terminated; `buf` is writable for `len` bytes.
+    let rc = unsafe {
+        sysctlbyname(
+            name.as_ptr().cast::<std::ffi::c_char>(),
+            buf.as_mut_ptr().cast::<std::ffi::c_void>(),
+            &mut len,
+            std::ptr::null(),
+            0,
+        )
+    };
+    if rc == 0 && len > 0 {
+        let slice = &buf[..len.min(buf.len())];
+        let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+        let uuid = String::from_utf8_lossy(&slice[..end]).trim().to_string();
+        if !uuid.is_empty() {
+            return uuid;
+        }
+    }
+    "macos-unknown".to_string()
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn platform_boot_id() -> String {
+    if let Ok(s) = std::fs::read_to_string("/etc/machine-id") {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    "unix-unknown".to_string()
+}
+
+#[cfg(windows)]
+fn platform_boot_id() -> String {
+    static BOOT_ID: OnceLock<String> = OnceLock::new();
+    BOOT_ID
+        .get_or_init(|| {
+            extern "system" {
+                fn GetTickCount64() -> u64;
+            }
+            // SAFETY: Standard Win32 uptime counter taking no arguments.
+            let uptime_ms = unsafe { GetTickCount64() };
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let boot_ms = now_ms.saturating_sub(uptime_ms);
+            // Bucket to nearest 60 s so concurrent processes on the same boot agree across timer jitter.
+            let bucket = (boot_ms.saturating_add(30_000)) / 60_000;
+            format!("win-boot-{bucket}")
+        })
+        .clone()
+}
+
+#[cfg(all(not(windows), not(unix)))]
+fn platform_boot_id() -> String {
+    "unknown-boot".to_string()
+}
+
+#[cfg(unix)]
+fn platform_uid() -> u32 {
+    extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: `geteuid` has no preconditions and always succeeds.
+    unsafe { geteuid() }
+}
+
+#[cfg(not(unix))]
+fn platform_uid() -> u32 {
+    0
+}
+
+#[cfg(target_os = "linux")]
+fn platform_pid_ns_inode() -> u64 {
+    if let Ok(target) = std::fs::read_link("/proc/self/ns/pid") {
+        let s = target.to_string_lossy();
+        if let Some(rest) = s.strip_prefix("pid:[").and_then(|r| r.strip_suffix(']')) {
+            if let Ok(ino) = rest.parse::<u64>() {
+                return ino;
+            }
+        }
+    }
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata("/proc/self/ns/pid").map(|m| m.ino()).unwrap_or(0)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn platform_pid_ns_inode() -> u64 {
+    0
+}
+
+/// Returns the current process's host, boot session, user, and PID-namespace identity.
+pub fn current_host_identity() -> HostIdentity {
+    HostIdentity {
+        host_id: platform_host_id(),
+        boot_id: platform_boot_id(),
+        uid: platform_uid(),
+        pid_ns_inode: platform_pid_ns_inode(),
+    }
+}
+
 /// Metadata stored inside `<workflow_root>/workflow.lock`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LockInfo {
     pub pid: u32,
     pub started_at: i64,
     pub heartbeat: i64,
     pub token: String,
+    #[serde(default)]
+    pub version: u32,
+    #[serde(default)]
+    pub host_id: String,
+    #[serde(default)]
+    pub boot_id: String,
+    #[serde(default)]
+    pub uid: u32,
+    #[serde(default)]
+    pub pid_ns_inode: u64,
+    #[serde(default)]
+    pub epoch: u64,
+    #[serde(default)]
+    pub seq: u64,
 }
 
-const LOCK_STALE_SECS: i64 = 15;
-
 #[cfg(windows)]
-fn is_pid_alive(pid: u32) -> bool {
+pub fn is_pid_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
@@ -66,12 +303,12 @@ fn is_pid_alive(pid: u32) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn is_pid_alive(pid: u32) -> bool {
+pub fn is_pid_alive(pid: u32) -> bool {
     pid > 0 && Path::new(&format!("/proc/{pid}")).exists()
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
-fn is_pid_alive(pid: u32) -> bool {
+pub fn is_pid_alive(pid: u32) -> bool {
     if pid == 0 || pid > i32::MAX as u32 {
         return false;
     }
@@ -88,8 +325,160 @@ fn is_pid_alive(pid: u32) -> bool {
 }
 
 #[cfg(all(not(windows), not(unix)))]
-fn is_pid_alive(_pid: u32) -> bool {
+pub fn is_pid_alive(_pid: u32) -> bool {
     false
+}
+
+fn sanitize_lock_token(raw: &str) -> String {
+    if !raw.is_empty() && raw.len() <= 64 && raw.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+        raw.to_string()
+    } else {
+        blake3::hash(raw.as_bytes()).to_hex()[..32].to_string()
+    }
+}
+
+struct UnlinkOnDrop(Option<PathBuf>);
+
+impl UnlinkOnDrop {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+}
+
+impl Drop for UnlinkOnDrop {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+fn create_mds_probe_file(lock_dir: &Path, self_token: &str) -> Result<(UnlinkOnDrop, std::time::SystemTime), String> {
+    let base_tok = sanitize_lock_token(self_token);
+    for attempt in 0..4 {
+        let name = if attempt == 0 {
+            format!(".lock-probe.{base_tok}")
+        } else {
+            format!(".lock-probe.{base_tok}.{}", random_token())
+        };
+        let probe_path = lock_dir.join(name);
+        match open_exclusive_private_file(&probe_path) {
+            Ok(file) => {
+                drop(file);
+                let guard = UnlinkOnDrop::new(probe_path.clone());
+                let mtime = std::fs::metadata(&probe_path)
+                    .and_then(|m| m.modified())
+                    .map_err(|e| io_err(&probe_path, e))?;
+                return Ok((guard, mtime));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(io_err(&probe_path, e)),
+        }
+    }
+    Err(io_err(lock_dir, "could not create unique .lock-probe file"))
+}
+
+/// Measures whether `lock_path` has exceeded `ttl` against the filesystem MDS clock by creating
+/// a 0-byte `.lock-probe.<self_token>` file in `lock_dir`, comparing `probe_mtime - lock_mtime >= ttl`,
+/// confirming via `confirm_unchanged` on re-open that `(token, seq)` did not advance, and unlinking the probe.
+pub fn mds_lock_probe_stale<F>(
+    lock_dir: &Path,
+    lock_path: &Path,
+    self_token: &str,
+    ttl: Duration,
+    confirm_unchanged: F,
+) -> Result<bool, String>
+where
+    F: FnOnce(&Path) -> Result<bool, String>,
+{
+    let (_guard, probe_mtime) = create_mds_probe_file(lock_dir, self_token)?;
+    let lock_mtime = match std::fs::metadata(lock_path) {
+        Ok(meta) => meta.modified().map_err(|e| io_err(lock_path, e))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(io_err(lock_path, e)),
+    };
+    let elapsed = probe_mtime.duration_since(lock_mtime).unwrap_or(Duration::ZERO);
+    if elapsed < ttl {
+        return Ok(false);
+    }
+    confirm_unchanged(lock_path)
+}
+
+/// Serializes stale lock reclamation on `(victim_token, victim_seq)` via an exclusive
+/// `.reclaim.<victim_token>` file (`create_new(true)`, 30s MDS-probed orphan expiry).
+/// Re-verifies via `confirm_victim` that the same `(victim_token, victim_seq)` is still active
+/// on disk before calling `replace_lock`. Returns `Ok(None)` cleanly if another node holds the
+/// reclaim sentinel or already replaced the victim lock.
+pub fn try_claim_victim_reclaim<T, FVerify, FReplace>(
+    lock_dir: &Path,
+    lock_path: &Path,
+    victim_token: &str,
+    probe_token: &str,
+    confirm_victim: FVerify,
+    replace_lock: FReplace,
+) -> Result<Option<T>, String>
+where
+    FVerify: FnOnce(&Path) -> Result<bool, String>,
+    FReplace: FnOnce(&Path) -> Result<T, String>,
+{
+    let safe_victim = sanitize_lock_token(victim_token);
+    let reclaim_path = lock_dir.join(format!(".reclaim.{safe_victim}"));
+    let mut reclaimed_orphan = false;
+    let _guard = loop {
+        match open_exclusive_private_file(&reclaim_path) {
+            Ok(f) => {
+                drop(f);
+                break UnlinkOnDrop::new(reclaim_path.clone());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if reclaimed_orphan {
+                    return Ok(None);
+                }
+                let orphan_ttl = Duration::from_secs(RECLAIM_ORPHAN_EXPIRY_SECS);
+                let expired = mds_lock_probe_stale(lock_dir, &reclaim_path, probe_token, orphan_ttl, |_| Ok(true))?;
+                if !expired {
+                    return Ok(None);
+                }
+                match std::fs::remove_file(&reclaim_path) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(io_err(&reclaim_path, err)),
+                }
+                reclaimed_orphan = true;
+            }
+            Err(e) => return Err(io_err(&reclaim_path, e)),
+        }
+    };
+
+    if !confirm_victim(lock_path)? {
+        return Ok(None);
+    }
+    let replaced = replace_lock(lock_path)?;
+    Ok(Some(replaced))
+}
+
+fn in_process_locks() -> &'static Mutex<HashSet<String>> {
+    static TOKENS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    TOKENS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn register_in_process_lock(token: &str) {
+    in_process_locks().lock().unwrap_or_else(|e| e.into_inner()).insert(token.to_string());
+}
+
+fn unregister_in_process_lock(token: &str) {
+    in_process_locks().lock().unwrap_or_else(|e| e.into_inner()).remove(token);
+}
+
+fn is_in_process_lock(token: &str) -> bool {
+    in_process_locks().lock().unwrap_or_else(|e| e.into_inner()).contains(token)
+}
+
+fn record_run_mutex(root: &Path) -> Arc<Mutex<()>> {
+    static PATH_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let key = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut map = PATH_LOCKS.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(map.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
 }
 
 fn read_lock_info(path: &Path) -> Result<LockInfo, String> {
@@ -103,13 +492,40 @@ fn read_lock_info(path: &Path) -> Result<LockInfo, String> {
             Err(e) => last_err = e.to_string(),
         }
         if attempt < 9 {
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
     Err(io_err(path, last_err))
 }
 
-/// Advisory exclusive lock on `<workflow_root>/workflow.lock` with heartbeat and token verification.
+/// Checks whether an existing `LockInfo` on disk is stale:
+/// - Same `(host_id, boot_id, uid, pid_ns_inode)` and `version >= 1`: immediate `0s` recovery if `!is_pid_alive(pid)`,
+///   otherwise MDS-probed `15s` local TTL.
+/// - Remote host/boot/uid/namespace or legacy `version == 0`: strictly MDS-probed `45s` remote TTL (never calls `is_pid_alive`).
+pub fn is_lock_info_stale(lock_dir: &Path, lock_path: &Path, existing: &LockInfo, probe_token: &str) -> Result<bool, String> {
+    let self_id = current_host_identity();
+    if self_id.matches_lock(existing) {
+        if !is_pid_alive(existing.pid) {
+            return Ok(true);
+        }
+        return mds_lock_probe_stale(
+            lock_dir,
+            lock_path,
+            probe_token,
+            Duration::from_secs(WORKFLOW_LOCK_LOCAL_TTL_SECS),
+            |p| Ok(read_lock_info(p).is_ok_and(|cur| cur.token == existing.token && cur.seq == existing.seq)),
+        );
+    }
+    mds_lock_probe_stale(
+        lock_dir,
+        lock_path,
+        probe_token,
+        Duration::from_secs(WORKFLOW_LOCK_REMOTE_TTL_SECS),
+        |p| Ok(read_lock_info(p).is_ok_and(|cur| cur.token == existing.token && cur.seq == existing.seq)),
+    )
+}
+
+/// Advisory exclusive lock on `<workflow_root>/workflow.lock` with cluster identity, MDS-probed TTL, and atomic refresh.
 #[derive(Debug)]
 pub struct WorkflowLock {
     path: PathBuf,
@@ -117,31 +533,59 @@ pub struct WorkflowLock {
 }
 
 impl WorkflowLock {
-    fn try_create(path: &Path) -> std::io::Result<WorkflowLock> {
+    fn build_info(epoch: u64) -> LockInfo {
         let now = now_secs();
-        let info = LockInfo {
+        let id = current_host_identity();
+        LockInfo {
             pid: std::process::id(),
             started_at: now,
             heartbeat: now,
-            token: short_id(),
-        };
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+            token: random_token(),
+            version: LOCK_INFO_VERSION,
+            host_id: id.host_id,
+            boot_id: id.boot_id,
+            uid: id.uid,
+            pid_ns_inode: id.pid_ns_inode,
+            epoch,
+            seq: 0,
+        }
+    }
+
+    fn try_create(path: &Path) -> std::io::Result<WorkflowLock> {
+        let info = Self::build_info(1);
         let json = serde_json::to_string(&info).map_err(std::io::Error::other)?;
-        f.write_all(json.as_bytes())?;
-        f.flush()?;
+        let mut f = open_exclusive_private_file(path)?;
+        if let Err(e) = f.write_all(json.as_bytes()).and_then(|()| f.flush()) {
+            drop(f);
+            let _ = std::fs::remove_file(path);
+            return Err(e);
+        }
         drop(f);
+        Ok(WorkflowLock { path: path.to_path_buf(), info })
+    }
+
+    fn replace_atomic(path: &Path, prev_epoch: u64) -> Result<WorkflowLock, String> {
+        let info = Self::build_info(prev_epoch.saturating_add(1).max(1));
+        let json = serde_json::to_string(&info).map_err(|e| e.to_string())?;
+        write_atomic(path, json.as_bytes()).map_err(|e| io_err(path, e))?;
+        let on_disk = read_lock_info(path)?;
+        if on_disk.token != info.token {
+            return Err(format!("{}: workflow lock was taken over concurrently", path.display()));
+        }
+        register_in_process_lock(&info.token);
         Ok(WorkflowLock { path: path.to_path_buf(), info })
     }
 
     /// Acquires `<root>/workflow.lock`. Returns `Ok(Ok(lock))` on success, or `Ok(Err(holder))` if an active lock is held.
     pub fn acquire(root: &Path) -> Result<Result<WorkflowLock, LockInfo>, String> {
-        std::fs::create_dir_all(root).map_err(|e| io_err(root, e))?;
+        create_private_dir_all(root).map_err(|e| io_err(root, e))?;
         let path = root.join("workflow.lock");
-        for _ in 0..3 {
+        for _ in 0..4 {
             match Self::try_create(&path) {
                 Ok(lock) => {
                     let on_disk = read_lock_info(&path)?;
                     if on_disk.token == lock.info.token {
+                        register_in_process_lock(&lock.info.token);
                         return Ok(Ok(lock));
                     }
                     std::mem::forget(lock);
@@ -153,12 +597,25 @@ impl WorkflowLock {
                         Err(_) if !path.exists() => continue,
                         Err(err) => return Err(err),
                     };
-                    let stale = now_secs() - existing.heartbeat > LOCK_STALE_SECS;
-                    if stale && !is_pid_alive(existing.pid) {
-                        let _ = std::fs::remove_file(&path);
-                        continue;
+                    let probe_tok = random_token();
+                    if !is_lock_info_stale(root, &path, &existing, &probe_tok)? {
+                        return Ok(Err(existing));
                     }
-                    return Ok(Err(existing));
+                    let victim_tok = existing.token.clone();
+                    let victim_seq = existing.seq;
+                    let victim_epoch = existing.epoch;
+                    let reclaimed = try_claim_victim_reclaim(
+                        root,
+                        &path,
+                        &victim_tok,
+                        &probe_tok,
+                        |p| Ok(read_lock_info(p).is_ok_and(|cur| cur.token == victim_tok && cur.seq == victim_seq)),
+                        |p| Self::replace_atomic(p, victim_epoch),
+                    )?;
+                    if let Some(lock) = reclaimed {
+                        return Ok(Ok(lock));
+                    }
+                    continue;
                 }
                 Err(e) => return Err(io_err(&path, e)),
             }
@@ -169,36 +626,28 @@ impl WorkflowLock {
         }
     }
 
-    /// Updates the heartbeat timestamp in `workflow.lock` if this lock still owns the token on disk.
+    /// Updates `heartbeat` and increments `seq` via atomic temp+rename if this lock still owns the token on disk.
     pub fn refresh(&mut self) -> Result<(), String> {
         let on_disk = read_lock_info(&self.path)?;
         if on_disk.token != self.info.token {
             return Err(format!("{}: workflow lock was taken over", self.path.display()));
         }
         self.info.heartbeat = now_secs();
+        self.info.seq = self.info.seq.saturating_add(1);
         let json = serde_json::to_string(&self.info).map_err(|e| e.to_string())?;
         write_atomic(&self.path, json.as_bytes()).map_err(|e| io_err(&self.path, e))
     }
 
     /// Forcibly replaces any existing lock at `<root>/workflow.lock` with a new lock owned by this process.
     pub fn take_over(root: &Path) -> Result<WorkflowLock, String> {
-        std::fs::create_dir_all(root).map_err(|e| io_err(root, e))?;
+        create_private_dir_all(root).map_err(|e| io_err(root, e))?;
         let path = root.join("workflow.lock");
-        match std::fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(io_err(&path, e)),
-        }
-        let lock = Self::try_create(&path).map_err(|e| io_err(&path, e))?;
-        let on_disk = read_lock_info(&path)?;
-        if on_disk.token != lock.info.token {
-            std::mem::forget(lock);
-            return Err(format!("{}: workflow lock was taken over concurrently", path.display()));
-        }
-        Ok(lock)
+        let prev_epoch = read_lock_info(&path).map(|i| i.epoch).unwrap_or(0);
+        Self::replace_atomic(&path, prev_epoch)
     }
 
     fn remove_if_owned(&self) -> Result<(), String> {
+        unregister_in_process_lock(&self.info.token);
         let Ok(text) = std::fs::read_to_string(&self.path) else {
             return Ok(());
         };
@@ -291,7 +740,7 @@ impl WorkflowDir {
             wf.id = id.to_string();
         }
         let root = workspace.join(format!("{}_{}", slug(title), wf.id));
-        std::fs::create_dir_all(&root).map_err(|e| io_err(&root, e))?;
+        create_private_dir_all(&root).map_err(|e| io_err(&root, e))?;
         wf.experiments.clear();
         let mut d = WorkflowDir { root, wf, card_of, loaded_manifest_hash: String::new() };
         d.add_experiment("Experiment 1", spec_json, None)?;
@@ -320,7 +769,7 @@ impl WorkflowDir {
         &self.loaded_manifest_hash
     }
 
-    pub fn save(&mut self) -> Result<(), String> {
+    fn verify_manifest_hash(&self) -> Result<(), String> {
         let p = self.manifest_path();
         if !self.loaded_manifest_hash.is_empty() || p.exists() {
             let disk_bytes = std::fs::read(&p).map_err(|e| io_err(&p, e))?;
@@ -334,6 +783,34 @@ impl WorkflowDir {
                 ));
             }
         }
+        Ok(())
+    }
+
+    fn acquire_lock_for_write(root: &Path) -> Result<Option<WorkflowLock>, String> {
+        for attempt in 0..10 {
+            match WorkflowLock::acquire(root)? {
+                Ok(lock) => return Ok(Some(lock)),
+                Err(holder) if !holder.token.is_empty() && is_in_process_lock(&holder.token) => {
+                    return Ok(None);
+                }
+                Err(holder) if attempt == 9 => {
+                    return Err(format!(
+                        "{}: workflow locked by pid {} on host '{}' (token {})",
+                        root.display(),
+                        holder.pid,
+                        holder.host_id,
+                        holder.token
+                    ));
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(25)),
+            }
+        }
+        unreachable!()
+    }
+
+    pub fn save(&mut self) -> Result<(), String> {
+        self.verify_manifest_hash()?;
+        let p = self.manifest_path();
         let text = serde_json::to_string_pretty(&self.wf).map_err(|e| e.to_string())?;
         write_atomic(&p, text.as_bytes()).map_err(|e| io_err(&p, e))?;
         self.loaded_manifest_hash = hash_bytes(text.as_bytes());
@@ -524,7 +1001,13 @@ impl WorkflowDir {
     }
 
     /// Adds a run to `eid`: freezes the spec it solved, appends the line and refreshes the digest.
+    /// Holds `WorkflowLock` across the `loaded_manifest_hash` check, `runs.jsonl` append, and `save()`.
     pub fn record_run(&mut self, eid: &str, mut r: RunRecord, spec_json: &str) -> Result<RunRecord, String> {
+        let proc_guard = record_run_mutex(&self.root);
+        let _proc_lock = proc_guard.lock().unwrap_or_else(|e| e.into_inner());
+        let _wf_lock = Self::acquire_lock_for_write(&self.root)?;
+        self.verify_manifest_hash()?;
+
         r.spec = self.freeze(spec_json)?;
         let (existing, _) = self.runs(eid);
         if r.id.is_empty() {
@@ -700,18 +1183,231 @@ pub(crate) mod tests {
         lock2.release().unwrap();
         assert!(!ws.join("workflow.lock").exists());
 
-        // Stale & dead lock is automatically cleaned up and re-acquired
+        // Same host/boot/uid/pid_ns_inode with dead PID is immediately reclaimed (0s local recovery)
+        let local_id = current_host_identity();
         let dead = LockInfo {
             pid: u32::MAX - 1,
             started_at: now_secs() - 100,
             heartbeat: now_secs() - 30,
             token: "deadtoken".into(),
+            version: LOCK_INFO_VERSION,
+            host_id: local_id.host_id,
+            boot_id: local_id.boot_id,
+            uid: local_id.uid,
+            pid_ns_inode: local_id.pid_ns_inode,
+            epoch: 1,
+            seq: 0,
         };
         std::fs::write(ws.join("workflow.lock"), serde_json::to_string(&dead).unwrap()).unwrap();
         let lock3 = WorkflowLock::acquire(&ws).unwrap().expect("stale dead lock should be reclaimed");
         assert_ne!(lock3.info.token, "deadtoken");
+        assert_eq!(lock3.info.epoch, 2);
         drop(lock3);
         assert!(!ws.join("workflow.lock").exists(), "Drop must remove owned lock");
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    fn set_file_age_secs(path: &Path, age_secs: u64) {
+        let target = std::time::SystemTime::now() - Duration::from_secs(age_secs);
+        let f = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        f.set_modified(target).unwrap();
+    }
+
+    #[test]
+    fn workflow_lock_legacy_v0_json_uses_45s_ttl_not_pid_liveness() {
+        let ws = tmp("lock-v0-ttl");
+        create_private_dir_all(&ws).unwrap();
+        let lock_path = ws.join("workflow.lock");
+
+        // Legacy v0 JSON without host_id/boot_id/version/epoch/seq fields must deserialize cleanly
+        let legacy_json = format!(
+            "{{\"pid\":{},\"started_at\":{},\"heartbeat\":{},\"token\":\"legacyv0\"}}",
+            u32::MAX - 1,
+            now_secs() - 100,
+            now_secs() - 100
+        );
+        let parsed: LockInfo = serde_json::from_str(&legacy_json).unwrap();
+        assert_eq!(parsed.version, 0);
+        assert!(parsed.host_id.is_empty());
+
+        std::fs::write(&lock_path, &legacy_json).unwrap();
+        // Fresh mtime must NOT trust dead PID on legacy v0 locks (0s PID check forbidden)
+        let denied_fresh = WorkflowLock::acquire(&ws).unwrap().unwrap_err();
+        assert_eq!(denied_fresh.token, "legacyv0");
+
+        // 30s old is still under 45s remote TTL
+        set_file_age_secs(&lock_path, 30);
+        assert!(WorkflowLock::acquire(&ws).unwrap().is_err());
+
+        // >= 45s old is reclaimed via MDS probe and cleans up .lock-probe.* / .reclaim.*
+        set_file_age_secs(&lock_path, 50);
+        let acquired = WorkflowLock::acquire(&ws).unwrap().expect("v0 lock past 45s TTL should reclaim");
+        assert_ne!(acquired.info.token, "legacyv0");
+        assert_eq!(acquired.info.version, LOCK_INFO_VERSION);
+        let leftover_probes: Vec<_> = std::fs::read_dir(&ws)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                let n = e.file_name().to_string_lossy().into_owned();
+                n.starts_with(".lock-probe.") || n.starts_with(".reclaim.")
+            })
+            .collect();
+        assert!(leftover_probes.is_empty(), "leftover sentinels: {:?}", leftover_probes);
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn workflow_lock_remote_host_mds_probe_and_seq_refresh() {
+        let ws = tmp("lock-remote");
+        create_private_dir_all(&ws).unwrap();
+        let lock_path = ws.join("workflow.lock");
+
+        // Even with our own live PID, a different host_id / boot_id / uid / pid_ns_inode triggers remote 45s TTL
+        let local_id = current_host_identity();
+        let mut remote_lock = LockInfo {
+            pid: std::process::id(),
+            started_at: now_secs(),
+            heartbeat: now_secs(),
+            token: "remotetok".into(),
+            version: LOCK_INFO_VERSION,
+            host_id: format!("{}-other-node", local_id.host_id),
+            boot_id: local_id.boot_id.clone(),
+            uid: local_id.uid,
+            pid_ns_inode: local_id.pid_ns_inode,
+            epoch: 3,
+            seq: 7,
+        };
+        std::fs::write(&lock_path, serde_json::to_string(&remote_lock).unwrap()).unwrap();
+
+        set_file_age_secs(&lock_path, 20);
+        assert!(WorkflowLock::acquire(&ws).unwrap().is_err(), "20s < 45s remote TTL");
+
+        // If seq incremented while probe checks disk, mds_lock_probe_stale must return false
+        set_file_age_secs(&lock_path, 50);
+        let stale_if_seq_changed = mds_lock_probe_stale(&ws, &lock_path, "testprobe", Duration::from_secs(45), |p| {
+            remote_lock.seq += 1;
+            std::fs::write(p, serde_json::to_string(&remote_lock).unwrap()).unwrap();
+            let cur: LockInfo = serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap();
+            Ok(cur.token == "remotetok" && cur.seq == 7)
+        })
+        .unwrap();
+        assert!(!stale_if_seq_changed, "changed seq must abort stale classification");
+
+        // Unchanged seq past 45s TTL IS reclaimed and increments epoch
+        set_file_age_secs(&lock_path, 50);
+        let mut reclaimed = WorkflowLock::acquire(&ws).unwrap().expect("remote past 45s TTL should reclaim");
+        assert_eq!(reclaimed.info.epoch, 4);
+        assert_eq!(reclaimed.info.seq, 0);
+        reclaimed.refresh().unwrap();
+        assert_eq!(reclaimed.info.seq, 1);
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn workflow_lock_reclaim_contention_and_orphan_expiry() {
+        let ws = tmp("lock-reclaim");
+        create_private_dir_all(&ws).unwrap();
+        let lock_path = ws.join("workflow.lock");
+        let victim = LockInfo {
+            pid: u32::MAX - 1,
+            started_at: now_secs() - 120,
+            heartbeat: now_secs() - 120,
+            token: "victimtok".into(),
+            version: LOCK_INFO_VERSION,
+            host_id: "remote-a".into(),
+            boot_id: "boot-a".into(),
+            uid: 1000,
+            pid_ns_inode: 0,
+            epoch: 2,
+            seq: 4,
+        };
+        std::fs::write(&lock_path, serde_json::to_string(&victim).unwrap()).unwrap();
+
+        // Contending fresh .reclaim.<victim_token> causes clean Ok(None) abort without replacement
+        let sentinel = ws.join(".reclaim.victimtok");
+        std::fs::write(&sentinel, b"").unwrap();
+        let contended = try_claim_victim_reclaim::<usize, _, _>(
+            &ws,
+            &lock_path,
+            "victimtok",
+            "prober",
+            |_| Ok(true),
+            |_| panic!("must not replace while another node holds fresh reclaim sentinel"),
+        )
+        .unwrap();
+        assert!(contended.is_none());
+
+        // When reclaim sentinel is orphaned (>= 30s) but victim seq/token changed, confirm_victim aborts cleanly
+        set_file_age_secs(&sentinel, 35);
+        let seq_changed = try_claim_victim_reclaim::<usize, _, _>(
+            &ws,
+            &lock_path,
+            "victimtok",
+            "prober",
+            |_| Ok(false),
+            |_| panic!("must not replace when victim token/seq already changed"),
+        )
+        .unwrap();
+        assert!(seq_changed.is_none());
+        assert!(!sentinel.exists(), "orphan reclaim sentinel should be cleaned up");
+
+        // Orphaned sentinel + matching victim token/seq proceeds to replace cleanly
+        std::fs::write(&sentinel, b"").unwrap();
+        set_file_age_secs(&sentinel, 35);
+        let won = try_claim_victim_reclaim(&ws, &lock_path, "victimtok", "prober", |_| Ok(true), |_| Ok(42usize))
+            .unwrap();
+        assert_eq!(won, Some(42));
+        assert!(!sentinel.exists());
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn record_run_holds_lock_and_verifies_manifest_hash_before_runs_append() {
+        let ws = tmp("record-run-lock");
+        let mut d1 = WorkflowDir::create(&ws, "LockedRun", "gui", &spec_json(5e-7, 4)).unwrap();
+        let eid = d1.wf.experiments[0].id.clone();
+        let mut d2 = WorkflowDir::open(&d1.root).unwrap();
+
+        // d1 updates workflow manifest (changing loaded_manifest_hash)
+        d1.set_title("UpdatedTitle").unwrap();
+        assert!(!d2.runs_path(&eid).exists());
+
+        // d2 has stale loaded_manifest_hash: record_run must fail BEFORE appending to runs.jsonl
+        let err = d2.record_run(&eid, RunRecord::default(), &spec_json(5e-7, 4)).unwrap_err();
+        assert!(err.contains("modified on disk"), "{err}");
+        assert!(!d2.runs_path(&eid).exists(), "stale record_run must not append orphan line to runs.jsonl");
+
+        // Caller holding WorkflowLock in-process can record_run smoothly without deadlocking
+        let held = WorkflowLock::acquire(&d1.root).unwrap().expect("acquire workflow lock");
+        let recorded = d1.record_run(&eid, RunRecord::default(), &spec_json(5e-7, 4)).unwrap();
+        assert!(recorded.id.starts_with("r0001_"), "unexpected id {}", recorded.id);
+        assert!(d1.root.join("workflow.lock").exists(), "caller's WorkflowLock remains held after record_run");
+        drop(held);
+
+        // External fresh holder blocks record_run cleanly without modifying runs.jsonl
+        let ext_lock_path = d1.root.join("workflow.lock");
+        let local_id = current_host_identity();
+        let ext = LockInfo {
+            pid: std::process::id(),
+            started_at: now_secs(),
+            heartbeat: now_secs(),
+            token: "externalholder".into(),
+            version: LOCK_INFO_VERSION,
+            host_id: format!("{}-remote", local_id.host_id),
+            boot_id: local_id.boot_id,
+            uid: local_id.uid,
+            pid_ns_inode: local_id.pid_ns_inode,
+            epoch: 1,
+            seq: 0,
+        };
+        std::fs::write(&ext_lock_path, serde_json::to_string(&ext).unwrap()).unwrap();
+        let ext_err = d1.record_run(&eid, RunRecord::default(), &spec_json(5e-7, 4)).unwrap_err();
+        assert!(ext_err.contains("locked"), "{ext_err}");
+        assert_eq!(d1.runs(&eid).0.len(), 1);
 
         let _ = std::fs::remove_dir_all(&ws);
     }
@@ -771,5 +1467,47 @@ pub(crate) mod tests {
         std::fs::write(d.manifest_path(), text).unwrap();
         assert!(WorkflowDir::open(&d.root).unwrap_err().contains("newer nyx"));
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn workflow_lock_uses_128_bit_csprng_token() {
+        let ws = tmp("lock-tok");
+        let lock = WorkflowLock::acquire(&ws).unwrap().expect("acquire lock");
+        assert_eq!(lock.info.token.len(), 32);
+        assert!(lock.info.token.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        lock.release().unwrap();
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workflow_dir_and_lock_use_private_and_setgid_modes() {
+        use std::os::unix::fs::PermissionsExt;
+        let _lock = crate::util::tests::perm_env_lock();
+        let _env = crate::util::tests::EnvVarGuard::set("NYX_SHARED_GROUP", None);
+
+        let base = std::env::temp_dir().join(format!("nyx-store-flow-modes-{}", random_token()));
+        create_private_dir_all(&base).unwrap();
+
+        let personal_ws = base.join("personal");
+        let wf = WorkflowDir::create(&personal_ws, "Modes", "gui", &spec_json(5e-7, 4)).unwrap();
+        let lock = WorkflowLock::acquire(&wf.root).unwrap().expect("acquire lock");
+        assert_eq!(std::fs::metadata(&personal_ws).unwrap().permissions().mode() & 0o7777, 0o700);
+        assert_eq!(std::fs::metadata(&wf.root).unwrap().permissions().mode() & 0o7777, 0o700);
+        assert_eq!(std::fs::metadata(wf.manifest_path()).unwrap().permissions().mode() & 0o7777, 0o600);
+        assert_eq!(std::fs::metadata(wf.root.join("workflow.lock")).unwrap().permissions().mode() & 0o7777, 0o600);
+        lock.release().unwrap();
+
+        let shared_ws = base.join("shared");
+        std::fs::create_dir(&shared_ws).unwrap();
+        std::fs::set_permissions(&shared_ws, std::fs::Permissions::from_mode(0o2770)).unwrap();
+        let swf = WorkflowDir::create(&shared_ws, "Shared Modes", "gui", &spec_json(5e-7, 4)).unwrap();
+        let slock = WorkflowLock::acquire(&swf.root).unwrap().expect("acquire shared lock");
+        assert_eq!(std::fs::metadata(&swf.root).unwrap().permissions().mode() & 0o7777, 0o2770);
+        assert_eq!(std::fs::metadata(swf.manifest_path()).unwrap().permissions().mode() & 0o7777, 0o660);
+        assert_eq!(std::fs::metadata(swf.root.join("workflow.lock")).unwrap().permissions().mode() & 0o7777, 0o660);
+        slock.release().unwrap();
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -11,6 +11,69 @@ use nyx_physics::Error;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Maximum accepted size for imported or fetched material files (`5 MiB`).
+pub const MAX_MATERIAL_BYTES: usize = 5 * 1024 * 1024;
+const MAX_FETCH_STDERR_BYTES: usize = 64 * 1024;
+
+static OFFLINE_MODE: AtomicBool = AtomicBool::new(false);
+
+/// Sets the process-wide programmatic offline flag blocking remote material downloads.
+pub fn set_offline(offline: bool) {
+    OFFLINE_MODE.store(offline, Ordering::Relaxed);
+}
+
+/// Returns true if remote material downloads are disabled programmatically or via `NYX_OFFLINE`.
+pub fn is_offline() -> bool {
+    OFFLINE_MODE.load(Ordering::Relaxed)
+        || std::env::var("NYX_OFFLINE")
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+            .unwrap_or(false)
+}
+
+fn check_online(action: &str) -> Result<(), Error> {
+    if is_offline() {
+        return Err(Error::invalid(format!(
+            "{action} is disabled in offline mode (NYX_OFFLINE or programmatic offline flag); use `import_material` with a local file"
+        )));
+    }
+    Ok(())
+}
+
+fn check_material_size(len: usize, label: &str) -> Result<(), Error> {
+    if len > MAX_MATERIAL_BYTES {
+        return Err(Error::invalid(format!(
+            "{label} ({len} bytes) exceeds maximum material payload limit of {MAX_MATERIAL_BYTES} bytes (5 MiB)"
+        )));
+    }
+    Ok(())
+}
+
+/// Reads a local material file enforcing [`MAX_MATERIAL_BYTES`] (`5 MiB`) before full allocation.
+pub fn read_material_file(path: &Path) -> Result<String, Error> {
+    use std::io::Read;
+    let file =
+        std::fs::File::open(path).map_err(|e| Error::invalid(format!("cannot open '{}': {e}", path.display())))?;
+    let meta = file.metadata().map_err(|e| Error::invalid(format!("cannot inspect '{}': {e}", path.display())))?;
+    if !meta.is_file() {
+        return Err(Error::invalid(format!("'{}' is not a regular file", path.display())));
+    }
+    if meta.len() > MAX_MATERIAL_BYTES as u64 {
+        return Err(Error::invalid(format!(
+            "material file '{}' ({} bytes) exceeds maximum limit of {MAX_MATERIAL_BYTES} bytes (5 MiB)",
+            path.display(),
+            meta.len()
+        )));
+    }
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(MAX_MATERIAL_BYTES));
+    let cap = (MAX_MATERIAL_BYTES as u64).saturating_add(1);
+    file.take(cap)
+        .read_to_end(&mut buf)
+        .map_err(|e| Error::invalid(format!("cannot read '{}': {e}", path.display())))?;
+    check_material_size(buf.len(), "material file")?;
+    String::from_utf8(buf).map_err(|e| Error::invalid(format!("material file is not valid UTF-8: {e}")))
+}
 
 /// One curated remote preset exposed to front-ends (`nyx` GUI and CLI) without leaking `femcore` types.
 #[derive(Clone, Debug)]
@@ -56,15 +119,27 @@ fn is_installed_bundle_dir(dir: &Path) -> bool {
 }
 
 fn dir_is_writable(dir: &Path) -> bool {
-    let probe = dir.join(format!(".nyx-write-probe-{}", std::process::id()));
-    match std::fs::OpenOptions::new().write(true).create_new(true).open(&probe) {
-        Ok(f) => {
-            drop(f);
-            let _ = std::fs::remove_file(&probe);
-            true
-        }
-        Err(_) => false,
+    let Ok(meta) = std::fs::symlink_metadata(dir) else {
+        return false;
+    };
+    if crate::path_guard::is_reparse_or_symlink(&meta) || !meta.is_dir() {
+        return false;
     }
+    let pid = std::process::id();
+    for _ in 0..8 {
+        let tok = crate::path_guard::random_hex_token(8);
+        let probe = dir.join(format!(".nyx-write-probe-{pid}-{tok}"));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&probe) {
+            Ok(f) => {
+                drop(f);
+                let _ = std::fs::remove_file(&probe);
+                return true;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 /// First writable `materials/` directory for CLI `--save` or GUI save-to-library toggles.
@@ -86,6 +161,11 @@ pub fn default_materials_folder() -> Option<PathBuf> {
     crate::materials::user_materials_dir()
 }
 
+/// Validates an `extends` base material identifier using the same `[A-Za-z0-9_-]{1..=64}` and Windows-reserved-name rules as `validate_material_name`.
+pub fn validate_extends(extends: &str) -> Result<&str, Error> {
+    validate_material_name(extends).map_err(|e| Error::invalid(format!("`extends`: {e}")))
+}
+
 /// Converts raw external database text into validated `format = 1` material TOML text (`rii`, `aflow`, `mp`, `numbat`).
 pub fn convert_to_toml(
     format: &str,
@@ -95,6 +175,9 @@ pub fn convert_to_toml(
     extends: Option<&str>,
     source_url: Option<&str>,
 ) -> Result<String, Error> {
+    check_material_size(content.len(), "material content")?;
+    let name = validate_material_name(name)?;
+    let extends = extends.map(validate_extends).transpose()?;
     let fmt = ImportFormat::parse(format).map_err(|e| Error::invalid(e.to_string()))?;
     let opts = ImportOptions { name, description, extends, source_url };
     import_to_toml(fmt, content, &opts).map_err(|e| Error::invalid(e.to_string()))
@@ -122,9 +205,9 @@ pub struct ValidatedUrl {
 /// Validates that `url` is a clean `https://` URL targeting an allowlisted remote material host (no userinfo, custom port, backslash, or path traversal).
 pub fn validate_remote_url(url: &str) -> Result<ValidatedUrl, Error> {
     let u = url.trim();
-    if u.is_empty() || u.chars().any(|c| c.is_ascii_control() || c.is_ascii_whitespace()) {
+    if u.is_empty() || u.contains('\\') || u.chars().any(|c| c.is_ascii_control() || c.is_ascii_whitespace()) {
         return Err(Error::invalid(format!(
-            "invalid remote URL '{u}': empty or contains whitespace/control characters"
+            "invalid remote URL '{u}': empty or contains backslash, whitespace, or control characters"
         )));
     }
     let Some(rest) = u.strip_prefix("https://") else {
@@ -173,13 +256,104 @@ pub fn validate_remote_url(url: &str) -> Result<ValidatedUrl, Error> {
     Ok(ValidatedUrl { url: u.to_string(), host })
 }
 
-fn build_curl_args(url: &str, with_stdin_config: bool) -> Vec<String> {
+#[cfg(windows)]
+fn resolve_curl_binary() -> Result<PathBuf, Error> {
+    let sys_root = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute() && p.is_dir())
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let pinned = sys_root.join("System32").join("curl.exe");
+    if pinned.is_file() {
+        return Ok(pinned);
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            if dir.as_os_str().is_empty() || !dir.is_absolute() {
+                continue;
+            }
+            if let Ok(dmeta) = std::fs::symlink_metadata(&dir) {
+                if crate::path_guard::is_reparse_or_symlink(&dmeta) || !dmeta.is_dir() {
+                    continue;
+                }
+            } else {
+                continue;
+            }
+            let cand = dir.join("curl.exe");
+            if cand.is_file() {
+                return Ok(cand);
+            }
+        }
+    }
+    Err(Error::invalid(format!(
+        "could not find '{}' or curl.exe on an absolute PATH directory (download the file manually and use `nyx material import`)",
+        pinned.display()
+    )))
+}
+
+#[cfg(not(windows))]
+fn is_safe_unix_curl(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let euid = crate::path_guard::current_euid();
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let Ok(pmeta) = std::fs::metadata(parent) else {
+        return false;
+    };
+    if !pmeta.is_dir() || (pmeta.mode() & 0o002) != 0 || (pmeta.uid() != 0 && pmeta.uid() != euid) {
+        return false;
+    }
+    if let Ok(lmeta) = std::fs::symlink_metadata(path) {
+        if lmeta.uid() != 0 && lmeta.uid() != euid {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    meta.is_file() && (meta.mode() & 0o002) == 0 && (meta.uid() == 0 || meta.uid() == euid)
+}
+
+#[cfg(not(windows))]
+fn resolve_curl_binary() -> Result<PathBuf, Error> {
+    let pinned = PathBuf::from("/usr/bin/curl");
+    if is_safe_unix_curl(&pinned) {
+        return Ok(pinned);
+    }
+    for fixed in ["/usr/local/bin/curl", "/opt/homebrew/bin/curl"] {
+        let cand = PathBuf::from(fixed);
+        if is_safe_unix_curl(&cand) {
+            return Ok(cand);
+        }
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            if dir.as_os_str().is_empty() || !dir.is_absolute() {
+                continue;
+            }
+            let cand = dir.join("curl");
+            if is_safe_unix_curl(&cand) {
+                return Ok(cand);
+            }
+        }
+    }
+    Err(Error::invalid(
+        "could not find a verified non-world-writable /usr/bin/curl or safe curl binary (download the file manually and use `nyx material import`)",
+    ))
+}
+
+fn build_curl_args_with_proxy(url: &str, with_stdin_config: bool, no_proxy: bool) -> Vec<String> {
     let mut args = vec![
+        "--disable".to_string(),
         "--fail".to_string(),
         "--silent".to_string(),
         "--show-error".to_string(),
         "--proto".to_string(),
         "=https".to_string(),
+        "--tlsv1.2".to_string(),
         "--max-redirs".to_string(),
         "0".to_string(),
         "--max-time".to_string(),
@@ -187,6 +361,10 @@ fn build_curl_args(url: &str, with_stdin_config: bool) -> Vec<String> {
         "--max-filesize".to_string(),
         "5242880".to_string(),
     ];
+    if no_proxy {
+        args.push("--noproxy".to_string());
+        args.push("*".to_string());
+    }
     if with_stdin_config {
         args.push("--config".to_string());
         args.push("-".to_string());
@@ -196,19 +374,27 @@ fn build_curl_args(url: &str, with_stdin_config: bool) -> Vec<String> {
     args
 }
 
-/// Downloads a UTF-8 text payload over HTTPS using system `curl` (`--proto =https --max-redirs 0 --max-time 20`, 5 MiB cap).
+#[cfg_attr(not(test), allow(dead_code))]
+fn build_curl_args(url: &str, with_stdin_config: bool) -> Vec<String> {
+    build_curl_args_with_proxy(url, with_stdin_config, false)
+}
+
+/// Downloads a UTF-8 text payload over HTTPS using system `curl` (`--proto =https --tlsv1.2 --max-redirs 0 --max-time 20`, 5 MiB cap).
 pub fn fetch_url_text(url: &str) -> Result<String, Error> {
     fetch_url_text_with_api_key(url, None)
 }
 
-/// Downloads a UTF-8 text payload over HTTPS using system `curl` (`--proto =https --max-redirs 0 --max-time 20`, 5 MiB cap),
+/// Downloads a UTF-8 text payload over HTTPS using system `curl` (`--proto =https --tlsv1.2 --max-redirs 0 --max-time 20`, 5 MiB cap),
 /// passing an optional `X-API-KEY` header (only for `api.materialsproject.org`) via `curl --config -` on stdin so the key never appears in `argv` or logs.
 pub fn fetch_url_text_with_api_key(url: &str, api_key: Option<&str>) -> Result<String, Error> {
-    use std::io::Write;
+    use std::io::{Read, Write};
     use std::process::Stdio;
+    check_online("remote material download")?;
     let parsed = validate_remote_url(url)?;
     let u = parsed.url.as_str();
-    let bin = if cfg!(windows) { "curl.exe" } else { "curl" };
+    if api_key.is_some_and(|raw| raw.bytes().any(|b| b < 0x20 || b == 0x7f)) {
+        return Err(Error::invalid("API key must not contain control characters"));
+    }
     let key_clean = api_key.map(str::trim).filter(|s| !s.is_empty());
     if let Some(k) = key_clean {
         if parsed.host != "api.materialsproject.org" {
@@ -217,40 +403,91 @@ pub fn fetch_url_text_with_api_key(url: &str, api_key: Option<&str>) -> Result<S
                 parsed.host
             )));
         }
-        if k.contains(['\r', '\n']) {
-            return Err(Error::invalid("API key must not contain newline characters"));
+        if k.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err(Error::invalid("API key must not contain control characters"));
         }
     }
-    let args = build_curl_args(u, key_clean.is_some());
-    let mut cmd = Command::new(bin);
-    cmd.args(&args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let bin = resolve_curl_binary()?;
+    let no_proxy = std::env::var("NYX_NO_PROXY").as_deref() == Ok("1");
+    let args = build_curl_args_with_proxy(u, key_clean.is_some(), no_proxy);
+    let mut cmd = Command::new(&bin);
+    cmd.args(&args).stdout(Stdio::piped()).stderr(Stdio::piped()).env_remove("SSLKEYLOGFILE");
+    if no_proxy {
+        for var in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] {
+            cmd.env_remove(var);
+        }
+    }
     if key_clean.is_some() {
         cmd.stdin(Stdio::piped());
     }
     let mut child = cmd.spawn().map_err(|e| {
         Error::invalid(format!(
-            "could not run {bin} to download '{u}': {e} (download the file manually and use `nyx material import`)"
+            "could not run {} to download '{u}': {e} (download the file manually and use `nyx material import`)",
+            bin.display()
         ))
     })?;
     if let Some(k) = key_clean {
-        if let Some(mut stdin) = child.stdin.take() {
-            let escaped = k.replace('\\', "\\\\").replace('"', "\\\"");
-            let _ = writeln!(stdin, "header = \"X-API-KEY: {escaped}\"");
+        let mut stdin = match child.stdin.take() {
+            Some(s) => s,
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(Error::invalid("could not open stdin pipe to curl for API key"));
+            }
+        };
+        let escaped = k.replace('\\', "\\\\").replace('"', "\\\"");
+        if let Err(e) = writeln!(stdin, "header = \"X-API-KEY: {escaped}\"").and_then(|()| stdin.flush()) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(Error::invalid(format!("could not write curl header configuration to stdin: {e}")));
         }
     }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| Error::invalid(format!("could not wait on {bin} while downloading '{u}': {e}")))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stderr_handle = std::thread::spawn(move || -> Vec<u8> {
+        let mut buf = Vec::new();
+        if let Some(s) = stderr_pipe {
+            let _ = s.take((MAX_FETCH_STDERR_BYTES as u64).saturating_add(1)).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let mut stdout_buf = Vec::new();
+    let read_res = if let Some(s) = stdout_pipe {
+        s.take((MAX_MATERIAL_BYTES as u64).saturating_add(1)).read_to_end(&mut stdout_buf)
+    } else {
+        Ok(0)
+    };
+    if stdout_buf.len() > MAX_MATERIAL_BYTES {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = stderr_handle.join();
+        return Err(Error::invalid(format!(
+            "downloaded payload from '{u}' exceeds maximum limit of {MAX_MATERIAL_BYTES} bytes (5 MiB)"
+        )));
+    }
+    if let Err(e) = read_res {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = stderr_handle.join();
+        return Err(Error::invalid(format!(
+            "could not read output from {} while downloading '{u}': {e}",
+            bin.display()
+        )));
+    }
+    let stderr_buf = stderr_handle.join().unwrap_or_default();
+    let status = child
+        .wait()
+        .map_err(|e| Error::invalid(format!("could not wait on {} while downloading '{u}': {e}", bin.display())))?;
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_buf);
         let msg = stderr.trim();
         return Err(Error::invalid(if msg.is_empty() {
-            format!("download of '{u}' failed with status {}", out.status)
+            format!("download of '{u}' failed with status {status}")
         } else {
             format!("download of '{u}' failed: {msg}")
         }));
     }
-    let text = String::from_utf8(out.stdout)
+    let text = String::from_utf8(stdout_buf)
         .map_err(|e| Error::invalid(format!("downloaded payload from '{u}' is not valid UTF-8: {e}")))?;
     if text.trim().is_empty() {
         return Err(Error::invalid(format!("downloaded payload from '{u}' is empty")));
@@ -303,11 +540,58 @@ pub fn default_name_from_target(target: &str) -> String {
     }
 }
 
+fn check_save_target(engine: &Engine, folder: Option<&Path>, name: &str) -> Result<Option<PathBuf>, Error> {
+    let Some(dir) = folder else {
+        return Ok(None);
+    };
+    let dir_str = dir.to_str().ok_or_else(|| Error::invalid("`folder` path is not valid UTF-8"))?;
+    let checked_dir = crate::path_guard::check_path(&engine.path_roots, "import_material", "folder", dir_str)?;
+    if !engine.path_roots.is_empty() {
+        let sidecar = checked_dir.join(format!("{name}.toml"));
+        let sidecar_str =
+            sidecar.to_str().ok_or_else(|| Error::invalid("derived material file path is not valid UTF-8"))?;
+        crate::path_guard::check_path(&engine.path_roots, "import_material", "folder", sidecar_str)?;
+    }
+    Ok(Some(checked_dir))
+}
+
 fn save_toml_to_folder(folder: &Path, name: &str, toml_text: &str) -> Result<PathBuf, Error> {
-    std::fs::create_dir_all(folder)
-        .map_err(|e| Error::invalid(format!("cannot create folder '{}': {e}", folder.display())))?;
+    match std::fs::symlink_metadata(folder) {
+        Ok(meta) => {
+            if crate::path_guard::is_reparse_or_symlink(&meta) || !meta.is_dir() {
+                return Err(Error::invalid(format!(
+                    "refusing symbolic link or non-directory folder '{}'",
+                    folder.display()
+                )));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(folder)
+                .map_err(|e| Error::invalid(format!("cannot create folder '{}': {e}", folder.display())))?;
+            let meta = std::fs::symlink_metadata(folder)
+                .map_err(|e| Error::invalid(format!("cannot stat folder '{}': {e}", folder.display())))?;
+            if crate::path_guard::is_reparse_or_symlink(&meta) || !meta.is_dir() {
+                return Err(Error::invalid(format!(
+                    "refusing symbolic link or non-directory folder '{}'",
+                    folder.display()
+                )));
+            }
+        }
+        Err(e) => {
+            return Err(Error::invalid(format!("cannot inspect folder '{}': {e}", folder.display())));
+        }
+    }
     let path = folder.join(format!("{name}.toml"));
-    std::fs::write(&path, toml_text).map_err(|e| Error::invalid(format!("cannot write '{}': {e}", path.display())))?;
+    if let Ok(meta) = std::fs::symlink_metadata(&path) {
+        if crate::path_guard::is_reparse_or_symlink(&meta) || meta.is_dir() {
+            return Err(Error::invalid(format!(
+                "refusing to overwrite symbolic link or directory '{}'",
+                path.display()
+            )));
+        }
+    }
+    crate::path_guard::write_atomic_exclusive(&path, toml_text.as_bytes())
+        .map_err(|e| Error::invalid(format!("cannot write '{}': {e}", path.display())))?;
     Ok(path)
 }
 
@@ -319,6 +603,7 @@ fn finalize_import(
     folder: Option<&Path>,
     extra: &[(&str, Value)],
 ) -> Result<Value, Error> {
+    let checked_folder = check_save_target(engine, folder, name)?;
     let mut v = if add_to_project {
         engine.add_material(name, toml_text)?
     } else {
@@ -329,7 +614,7 @@ fn finalize_import(
     if let Some(obj) = v.as_object_mut() {
         obj.insert("added_to_project".into(), Value::Bool(add_to_project));
         obj.insert("imported_toml".into(), Value::String(toml_text.to_string()));
-        if let Some(dir) = folder {
+        if let Some(dir) = checked_folder.as_deref() {
             let saved = save_toml_to_folder(dir, name, toml_text)?;
             obj.insert("saved_path".into(), Value::String(saved.to_string_lossy().into_owned()));
         }
@@ -382,7 +667,10 @@ impl Engine {
         add_to_project: bool,
         folder: Option<&Path>,
     ) -> Result<Value, Error> {
+        check_material_size(content.len(), "material content")?;
         let name = validate_material_name(name)?;
+        let extends = extends.map(validate_extends).transpose()?;
+        let _ = check_save_target(self, folder, name)?;
         let fmt = ImportFormat::parse(format).map_err(|e| Error::invalid(e.to_string()))?;
         let opts = ImportOptions { name, description, extends, source_url: None };
         let toml_text = import_to_toml(fmt, content, &opts).map_err(|e| Error::invalid(e.to_string()))?;
@@ -423,6 +711,11 @@ impl Engine {
                 "fetch_material is refused in sandboxed script mode (path_root is set); use `import_material` instead",
             ));
         }
+        if self.is_offline() {
+            return Err(Error::invalid(
+                "fetch_material is disabled in offline mode (NYX_OFFLINE or programmatic offline flag is set); use `import_material` instead",
+            ));
+        }
         let src = source.trim();
         let tgt_opt = target.map(str::trim).filter(|s| !s.is_empty());
 
@@ -459,6 +752,8 @@ impl Engine {
 
         let final_name =
             validate_material_name(name.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&default_name))?.to_string();
+        let resolved_extends = resolved_extends.map(validate_extends).transpose()?;
+        let _ = check_save_target(self, folder, &final_name)?;
         let env_mp_key = std::env::var("MP_API_KEY").ok();
         let api_key_clean = api_key.map(str::trim).filter(|s| !s.is_empty());
         let env_key_clean = env_mp_key.as_deref().map(str::trim).filter(|s| !s.is_empty());
@@ -521,6 +816,11 @@ impl Engine {
         if live && self.path_root().is_some() {
             return Err(Error::invalid(
                 "search_remote_materials with live=true is refused in sandboxed script mode (path_root is set)",
+            ));
+        }
+        if live && self.is_offline() {
+            return Err(Error::invalid(
+                "search_remote_materials with live=true is disabled in offline mode (NYX_OFFLINE or programmatic offline flag is set)",
             ));
         }
         let q = query.trim();
@@ -721,5 +1021,146 @@ mod tests {
         ] {
             assert!(validate_material_name(bad).is_err(), "expected rejection for {bad:?}");
         }
+    }
+
+    #[test]
+    fn curl_args_include_disable_tlsv12_and_optional_noproxy() {
+        let args = build_curl_args("https://aflow.org/API/aflux/?species(Si)", false);
+        assert_eq!(args.first().map(String::as_str), Some("--disable"), "{args:?}");
+        assert!(args.iter().any(|a| a == "--tlsv1.2"), "{args:?}");
+
+        let noproxy = build_curl_args_with_proxy("https://aflow.org/API/aflux/?species(Si)", false, true);
+        let sep_pos = noproxy.iter().position(|a| a == "--").unwrap();
+        let np_pos = noproxy.windows(2).position(|w| w == ["--noproxy", "*"]).unwrap();
+        assert!(np_pos < sep_pos, "{noproxy:?}");
+    }
+
+    #[test]
+    fn api_key_rejects_nul_and_control_characters_without_leaking_secret() {
+        for bad in ["secret\0key", "secret\nheader = evil", "secret\rkey", "secret\x7fkey", "\x01secret"] {
+            let err = fetch_url_text_with_api_key(
+                "https://api.materialsproject.org/materials/summary/?material_ids=mp-149",
+                Some(bad),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("control"), "unexpected error for {bad:?}: {err}");
+            assert!(!err.contains("secret"), "error leaked secret: {err}");
+        }
+    }
+
+    #[test]
+    fn save_toml_to_folder_rejects_symlink_and_junction_targets() {
+        let root = crate::path_guard::create_private_temp_dir("nyx-mat-symlink").unwrap();
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let outside_secret = outside.join("keep.toml");
+        std::fs::write(&outside_secret, "sentinel").unwrap();
+
+        // 1. Folder itself is a symlink/junction
+        let linked_folder = root.join("linked_folder");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &linked_folder).unwrap();
+        #[cfg(windows)]
+        {
+            let st =
+                Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&linked_folder).arg(&outside).output().unwrap();
+            assert!(st.status.success(), "mklink failed: {}", String::from_utf8_lossy(&st.stdout));
+        }
+        let err = save_toml_to_folder(&linked_folder, "keep", "name = \"keep\"\n").unwrap_err().to_string();
+        assert!(err.contains("symbolic link") || err.contains("link"), "{err}");
+        assert_eq!(std::fs::read_to_string(&outside_secret).unwrap(), "sentinel");
+
+        // 2. Target file path inside a real folder is a symlink/junction
+        let real_folder = root.join("real_folder");
+        std::fs::create_dir_all(&real_folder).unwrap();
+        let linked_toml = real_folder.join("evil_mat.toml");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside_secret, &linked_toml).unwrap();
+        #[cfg(windows)]
+        {
+            let st = Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&linked_toml).arg(&outside).output().unwrap();
+            assert!(st.status.success(), "mklink failed: {}", String::from_utf8_lossy(&st.stdout));
+        }
+        let err = save_toml_to_folder(&real_folder, "evil_mat", "name = \"evil_mat\"\n").unwrap_err().to_string();
+        assert!(err.contains("symbolic link") || err.contains("link"), "{err}");
+        assert_eq!(std::fs::read_to_string(&outside_secret).unwrap(), "sentinel");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn material_import_and_convert_reject_over_5mib() {
+        let dir = crate::path_guard::create_private_temp_dir("nyx-mat-cap").unwrap();
+        let big_file = dir.join("big.yml");
+        let over = MAX_MATERIAL_BYTES + 1;
+        std::fs::write(&big_file, vec![b'a'; over]).unwrap();
+        let err = read_material_file(&big_file).unwrap_err().to_string();
+        assert!(err.contains("5 MiB"), "{err}");
+
+        let ok_file = dir.join("ok.txt");
+        std::fs::write(&ok_file, "hello").unwrap();
+        assert_eq!(read_material_file(&ok_file).unwrap(), "hello");
+
+        let big_text = "x".repeat(over);
+        let err = convert_to_toml("rii", &big_text, "BigMat", None, None, None).unwrap_err().to_string();
+        assert!(err.contains("5 MiB"), "{err}");
+
+        let mut engine = Engine::new();
+        let err = engine.import_material("BigMat", "rii", &big_text, None, None, false, None).unwrap_err().to_string();
+        assert!(err.contains("5 MiB"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nyx_offline_blocks_fetch_and_live_search() {
+        if std::env::var("NYX_TEST_OFFLINE_CHILD").as_deref() == Ok("1") {
+            let err =
+                fetch_url_text_with_api_key("https://aflow.org/API/aflux/?species(Si)", None).unwrap_err().to_string();
+            assert!(err.contains("offline"), "expected offline error, got: {err}");
+
+            let mut engine = Engine::new();
+            let err =
+                engine.fetch_material("aflow", Some("Si"), None, None, None, false, None).unwrap_err().to_string();
+            assert!(err.contains("offline"), "expected offline error, got: {err}");
+
+            let err = engine.search_remote_materials("Si", None, None, true, None).unwrap_err().to_string();
+            assert!(err.contains("offline"), "expected offline error, got: {err}");
+
+            // Static catalog search still works while offline
+            let catalog_only = engine.search_remote_materials("Si", None, None, false, None).unwrap();
+            assert!(catalog_only["catalog_matches"].as_array().is_some_and(|a| !a.is_empty()));
+
+            // Also verify programmatic flag when NYX_OFFLINE is removed
+            std::env::remove_var("NYX_OFFLINE");
+            set_offline(true);
+            let err =
+                fetch_url_text_with_api_key("https://aflow.org/API/aflux/?species(Si)", None).unwrap_err().to_string();
+            assert!(err.contains("offline"), "expected offline error from programmatic flag, got: {err}");
+            return;
+        }
+
+        // Instance-level offline works without touching process globals
+        let mut engine = Engine::new();
+        engine.set_offline(true);
+        let err = engine.fetch_material("aflow", Some("Si"), None, None, None, false, None).unwrap_err().to_string();
+        assert!(err.contains("offline"), "expected offline error, got: {err}");
+        let err = engine.search_remote_materials("Si", None, None, true, None).unwrap_err().to_string();
+        assert!(err.contains("offline"), "expected offline error, got: {err}");
+
+        let exe = std::env::current_exe().unwrap();
+        let out = Command::new(exe)
+            .args(["--exact", "material_fetch::tests::nyx_offline_blocks_fetch_and_live_search", "--nocapture"])
+            .env("NYX_TEST_OFFLINE_CHILD", "1")
+            .env("NYX_OFFLINE", "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "offline child failed: stdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }

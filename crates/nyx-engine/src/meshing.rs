@@ -14,13 +14,23 @@ use nyx_physics::{Error, LabelResolver, Mesh, Sizing};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
+fn sweep_end_names(axis: geom::model::Axis) -> (&'static str, &'static str) {
+    match axis {
+        geom::model::Axis::X => ("xmin", "xmax"),
+        geom::model::Axis::Y => ("ymin", "ymax"),
+        geom::model::Axis::Z => ("zmin", "zmax"),
+    }
+}
+
 pub struct MeshedModel {
     mesh: Arc<Mesh>,
     eval: Arc<Evaluated>,
     labels: LabelMap,
-    /// the boundary labels of the two end faces of a 2D model swept along y (`ymin`, `ymax`)
+    /// the axis along which a swept 2D or 3D model was extruded (`None` when not swept)
+    sweep_axis: Option<geom::model::Axis>,
+    /// the boundary labels of the two end faces of a swept 2D model (`xmin`/`xmax`, `ymin`/`ymax`, or `zmin`/`zmax`)
     ends: Option<(i32, i32)>,
-    /// the boundary label sets of the two end planes (`ymin`, `ymax`) of a 3D model swept along y
+    /// the boundary label sets of the two end planes of a swept 3D model (`xmin`/`xmax`, `ymin`/`ymax`, or `zmin`/`zmax`)
     ends_3d: Option<(Vec<i32>, Vec<i32>)>,
     /// what the mesher reports (domains, cells per domain, the element size the waves asked for, the adaptation); absent for a swept mesh
     report: Option<femcore::meshing::request::MeshReport>,
@@ -39,37 +49,52 @@ impl MeshedModel {
         labels: LabelMap,
         swept: bool,
     ) -> Result<MeshedModel, Error> {
+        Self::from_exchange_swept(mesh, eval, labels, swept.then_some(geom::model::Axis::Y))
+    }
+
+    /// Like [`MeshedModel::from_exchange`], tagging swept end caps along `sweep_axis` when `Some`.
+    pub fn from_exchange_swept(
+        mesh: Mesh,
+        eval: Arc<Evaluated>,
+        labels: LabelMap,
+        sweep_axis: Option<geom::model::Axis>,
+    ) -> Result<MeshedModel, Error> {
         let top = match &mesh {
             Mesh::D2(cm) => cm.facet_label.iter().copied().max().unwrap_or(0),
             Mesh::D3(cm) => cm.facet_label.iter().copied().max().unwrap_or(0),
         };
-        let (ends, ends_3d) = if swept && eval.list.dim == 2 {
-            (Some((top - 1, top)), None)
-        } else if swept && eval.list.dim == 3 {
-            if let Mesh::D3(cm) = &mesh {
-                if !cm.points.is_empty() {
-                    let mut lo_y = f64::INFINITY;
-                    let mut hi_y = f64::NEG_INFINITY;
-                    for p in &cm.points {
-                        lo_y = lo_y.min(p[1]);
-                        hi_y = hi_y.max(p[1]);
-                    }
-                    let tol = 1e-8 * (hi_y - lo_y).abs().max(1e-30);
-                    let mut ymin_l = Vec::new();
-                    let mut ymax_l = Vec::new();
-                    for f in 0..cm.n_facets() {
-                        let fv = cm.facet(f);
-                        if fv.iter().all(|&v| (cm.points[v as usize][1] - lo_y).abs() <= tol) {
-                            ymin_l.push(cm.facet_label[f]);
-                        } else if fv.iter().all(|&v| (cm.points[v as usize][1] - hi_y).abs() <= tol) {
-                            ymax_l.push(cm.facet_label[f]);
+        let (ends, ends_3d) = if let Some(ax) = sweep_axis {
+            if eval.list.dim == 2 {
+                (Some((top - 1, top)), None)
+            } else if eval.list.dim == 3 {
+                if let Mesh::D3(cm) = &mesh {
+                    if !cm.points.is_empty() {
+                        let axis_idx = ax.index();
+                        let mut lo_t = f64::INFINITY;
+                        let mut hi_t = f64::NEG_INFINITY;
+                        for p in &cm.points {
+                            lo_t = lo_t.min(p[axis_idx]);
+                            hi_t = hi_t.max(p[axis_idx]);
                         }
+                        let tol = 1e-8 * (hi_t - lo_t).abs().max(1e-30);
+                        let mut lo_l = Vec::new();
+                        let mut hi_l = Vec::new();
+                        for f in 0..cm.n_facets() {
+                            let fv = cm.facet(f);
+                            if fv.iter().all(|&v| (cm.points[v as usize][axis_idx] - lo_t).abs() <= tol) {
+                                lo_l.push(cm.facet_label[f]);
+                            } else if fv.iter().all(|&v| (cm.points[v as usize][axis_idx] - hi_t).abs() <= tol) {
+                                hi_l.push(cm.facet_label[f]);
+                            }
+                        }
+                        lo_l.sort_unstable();
+                        lo_l.dedup();
+                        hi_l.sort_unstable();
+                        hi_l.dedup();
+                        (None, Some((lo_l, hi_l)))
+                    } else {
+                        (None, None)
                     }
-                    ymin_l.sort_unstable();
-                    ymin_l.dedup();
-                    ymax_l.sort_unstable();
-                    ymax_l.dedup();
-                    (None, Some((ymin_l, ymax_l)))
                 } else {
                     (None, None)
                 }
@@ -83,6 +108,7 @@ impl MeshedModel {
             mesh: Arc::new(mesh),
             eval,
             labels,
+            sweep_axis,
             ends,
             ends_3d,
             report: None,
@@ -98,8 +124,18 @@ impl MeshedModel {
         labels: LabelMap,
         swept: bool,
     ) -> Result<MeshedModel, Error> {
+        Self::new_swept(mesh, eval, labels, swept.then_some(geom::model::Axis::Y))
+    }
+
+    /// Like [`MeshedModel::new`], tagging swept end caps along `sweep_axis` when `Some`.
+    pub fn new_swept(
+        mesh: femcore::mesh::SimplexMesh,
+        eval: Arc<Evaluated>,
+        labels: LabelMap,
+        sweep_axis: Option<geom::model::Axis>,
+    ) -> Result<MeshedModel, Error> {
         let exchange = Mesh::from_solver_mesh(&mesh).map_err(Error::Invalid)?;
-        let model = Self::from_exchange(exchange, eval, labels, swept)?;
+        let model = Self::from_exchange_swept(exchange, eval, labels, sweep_axis)?;
         let _ = model.solver.set(Arc::new(mesh));
         Ok(model)
     }
@@ -168,7 +204,9 @@ impl MeshedModel {
             "regions": self.labels.domains.iter().map(|d| json!({ "label": d.id, "name": d.name })).collect::<Vec<_>>(),
             "boundaries": boundaries,
             "groups": self.labels.groups.iter().map(|g| json!({ "name": g.name, "rule": g.rule })).collect::<Vec<_>>(),
-            "swept_ends": (self.ends.is_some() || self.ends_3d.is_some()).then(|| json!(["ymin", "ymax"])),
+            "swept_ends": (self.ends.is_some() || self.ends_3d.is_some())
+                .then(|| sweep_end_names(self.sweep_axis.unwrap_or(geom::model::Axis::Y)))
+                .map(|(lo, hi)| json!([lo, hi])),
             "report": self.report,
         })
     }
@@ -208,22 +246,25 @@ impl LabelResolver for MeshedModel {
 
     fn boundaries(&self, selector: &str) -> Result<Vec<i32>, Error> {
         let s = selector.trim();
-        if s == "ymin" {
-            if let Some((a, _)) = self.ends {
-                return Ok(vec![a]);
+        if let Some(ax) = self.sweep_axis {
+            let (min_name, max_name) = sweep_end_names(ax);
+            if s == min_name {
+                if let Some((a, _)) = self.ends {
+                    return Ok(vec![a]);
+                }
+                if let Some((a, _)) = &self.ends_3d {
+                    return Ok(a.clone());
+                }
             }
-            if let Some((a, _)) = &self.ends_3d {
-                return Ok(a.clone());
+            if s == max_name {
+                if let Some((_, b)) = self.ends {
+                    return Ok(vec![b]);
+                }
+                if let Some((_, b)) = &self.ends_3d {
+                    return Ok(b.clone());
+                }
             }
-            return Err(Error::invalid("ymin and ymax are the ends of a model swept along y; this model is not swept"));
-        }
-        if s == "ymax" {
-            if let Some((_, b)) = self.ends {
-                return Ok(vec![b]);
-            }
-            if let Some((_, b)) = &self.ends_3d {
-                return Ok(b.clone());
-            }
+        } else if s == "ymin" || s == "ymax" {
             return Err(Error::invalid("ymin and ymax are the ends of a model swept along y; this model is not swept"));
         }
         // a boundary name (`rib.top`, `air|rib`) or a tag first; these are not always valid selector text
@@ -446,8 +487,13 @@ impl FemcoreMesher {
         use femcore::meshing::request::mesh_request_native;
         let req = build_mesh_request(s, sizing)?;
         if let Some(layers) = &s.sweep {
+            let sweep_axis = s.resolved_sweep_axis();
             if geometry.dim == 3 {
-                let _stage = femcore::progress::stage(format!("sweeping 3D geometry along y (element size {} m)", s.h));
+                let _stage = femcore::progress::stage(format!(
+                    "sweeping 3D geometry along {} (element size {} m)",
+                    sweep_axis.name(),
+                    s.h
+                ));
                 let scale_factor = s.adapt_scale.unwrap_or(1.0);
                 if !(scale_factor > 0.0 && scale_factor.is_finite()) {
                     return Err(Error::invalid("the adaptation scale must be positive"));
@@ -488,7 +534,7 @@ impl FemcoreMesher {
                     }
                 }
                 let sizes = femcore::meshing::geomdrive3::Sizes3 { region_h, skip };
-                let mesh = femcore::meshing::mesher::sweep_model_3d(
+                let mesh = femcore::meshing::mesher::sweep_model_3d_axis(
                     &ev,
                     &labels,
                     s.h * scale_factor,
@@ -496,6 +542,7 @@ impl FemcoreMesher {
                     25.0,
                     &sizes,
                     &ls,
+                    sweep_axis,
                 )
                 .map_err(mesh_error)?;
                 let ev_arc = Arc::new(ev);
@@ -511,14 +558,14 @@ impl FemcoreMesher {
                         .map_err(mesh_error)?
                     {
                         femcore::meshing::pml_geom3::Native3::Unchanged(g, _) => {
-                            MeshedModel::new(g.mesh, g.eval, g.labels, true)
+                            MeshedModel::new_swept(g.mesh, g.eval, g.labels, Some(sweep_axis))
                         }
                         femcore::meshing::pml_geom3::Native3::Cells(cells, _) => {
-                            MeshedModel::from_exchange(Mesh::D3(cells), ev_arc, labels, true)
+                            MeshedModel::from_exchange_swept(Mesh::D3(cells), ev_arc, labels, Some(sweep_axis))
                         }
                     };
                 }
-                return MeshedModel::new(mesh, ev_arc, labels, true);
+                return MeshedModel::new_swept(mesh, ev_arc, labels, Some(sweep_axis));
             }
         }
         // the stage a job reports while it meshes (its log gets the mesher's laps below it)
@@ -526,15 +573,16 @@ impl FemcoreMesher {
         let (mesh, labels, eval, _adapt, report, _warnings) =
             mesh_request_native(geometry, &req).map_err(mesh_error)?;
         if let Some(layers) = &s.sweep {
+            let sweep_axis = s.resolved_sweep_axis();
             let ls = resolve_sweep_layers(layers, &labels)?;
             let mut sm = mesh.discretise().map_err(Error::Invalid)?;
             // numbered in the order of their coordinates, so that opposite side walls of a periodic cell are cut the same way
             // and a Floquet condition can pair them (`sort_nodes`)
             sm = femcore::meshing::geomdrive::sort_nodes(&sm);
-            sm = femcore::meshing::mesher::extrude_y_with_remap(&sm, &ls, 0.0).map_err(mesh_error)?;
-            return MeshedModel::new(sm, eval, labels, true);
+            sm = femcore::meshing::mesher::extrude_axis_with_remap(&sm, &ls, 0.0, sweep_axis).map_err(mesh_error)?;
+            return MeshedModel::new_swept(sm, eval, labels, Some(sweep_axis));
         }
-        Ok(MeshedModel::from_exchange(mesh, eval, labels, false)?.with_report(report))
+        Ok(MeshedModel::from_exchange_swept(mesh, eval, labels, None)?.with_report(report))
     }
 }
 
@@ -550,6 +598,7 @@ impl MeshedModel {
             mesh: self.mesh.clone(),
             eval: self.eval.clone(),
             labels: self.labels.clone(),
+            sweep_axis: self.sweep_axis,
             ends: self.ends,
             ends_3d: self.ends_3d.clone(),
             report: self.report.clone(),
@@ -693,6 +742,7 @@ impl MeshedModel {
             mesh: Arc::new(mesh),
             eval: self.eval,
             labels: self.labels,
+            sweep_axis: self.sweep_axis,
             ends: self.ends,
             ends_3d: self.ends_3d,
             report: None,
@@ -715,11 +765,12 @@ impl MeshedModel {
     /// after a click on the mesh.
     pub fn suggest(&self, labels: &[i32]) -> Vec<String> {
         if let Some((a, b)) = self.ends {
+            let (min_name, max_name) = sweep_end_names(self.sweep_axis.unwrap_or(geom::model::Axis::Y));
             if labels == [a] {
-                return vec!["ymin".into()];
+                return vec![min_name.into()];
             }
             if labels == [b] {
-                return vec!["ymax".into()];
+                return vec![max_name.into()];
             }
         }
         let ids: Vec<u32> = self

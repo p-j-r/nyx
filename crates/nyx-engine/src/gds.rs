@@ -6,7 +6,7 @@
 
 use crate::engine::Engine;
 use crate::geometry;
-use geom::gds::{import_gds_bytes, GdsImportOptions};
+use geom::gds::{import_gds_bytes, GdsImportLimits, GdsImportOptions};
 use nyx_physics::Error;
 use serde_json::{json, Map, Value};
 use std::path::PathBuf;
@@ -117,11 +117,7 @@ impl Engine {
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| Error::invalid("import_gds: `path` is required and must be a non-empty file path"))?;
 
-        let resolved_path: PathBuf = match &self.path_root {
-            Some(root) => crate::path_guard::confine(root, raw_path)
-                .map_err(|why| Error::invalid(format!("import_gds: `path`: {why}")))?,
-            None => PathBuf::from(raw_path),
-        };
+        let resolved_path: PathBuf = crate::path_guard::check_path(&self.path_roots, "import_gds", "path", raw_path)?;
 
         let layers_obj = obj.get("layers").and_then(Value::as_object).filter(|m| !m.is_empty()).ok_or_else(|| {
             Error::invalid(
@@ -194,8 +190,7 @@ impl Engine {
                 .ok_or_else(|| Error::invalid("import_gds: `lateral_pad` must be a non-negative finite number"))?,
         };
 
-        let bytes = std::fs::read(&resolved_path)
-            .map_err(|e| Error::invalid(format!("import_gds: failed to read '{}': {e}", resolved_path.display())))?;
+        let bytes = read_gds_bounded(&resolved_path, GdsImportLimits::default().max_file_bytes)?;
 
         let gds_opts = GdsImportOptions { layers, cell, split_islands, pin_layer, simplify_tol, arc_tol };
         let imported = import_gds_bytes(&bytes, &gds_opts).map_err(|e| Error::invalid(format!("import_gds: {e}")))?;
@@ -565,4 +560,54 @@ fn infer_xy_bbox(list: &geom::model::FeatureList) -> Result<[f64; 4], Error> {
         ));
     }
     Ok([xmin, ymin, xmax, ymax])
+}
+
+/// Reads a GDS file up to `max_bytes`, rejecting oversized files before buffering unbounded input.
+fn read_gds_bounded(path: &std::path::Path, max_bytes: usize) -> Result<Vec<u8>, Error> {
+    use std::io::Read;
+    let file = std::fs::File::open(path)
+        .map_err(|e| Error::invalid(format!("import_gds: failed to read '{}': {e}", path.display())))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| Error::invalid(format!("import_gds: failed to inspect '{}': {e}", path.display())))?;
+    if !meta.is_file() {
+        return Err(Error::invalid(format!("import_gds: '{}' is not a regular file", path.display())));
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(Error::invalid(format!(
+            "import_gds: '{}' is {} bytes, exceeding max_file_bytes ({max_bytes} bytes)",
+            path.display(),
+            meta.len()
+        )));
+    }
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(max_bytes));
+    let cap = (max_bytes as u64).saturating_add(1);
+    file.take(cap)
+        .read_to_end(&mut bytes)
+        .map_err(|e| Error::invalid(format!("import_gds: failed to read '{}': {e}", path.display())))?;
+    if bytes.len() > max_bytes {
+        return Err(Error::invalid(format!(
+            "import_gds: '{}' exceeds max_file_bytes ({max_bytes} bytes)",
+            path.display()
+        )));
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_gds_bounded;
+    use geom::gds::GdsImportLimits;
+
+    #[test]
+    fn gds_read_enforces_pre_read_size_cap() {
+        let dir = crate::path_guard::create_private_temp_dir("nyx-gds-cap").unwrap();
+        let path = dir.join("sample.gds");
+        std::fs::write(&path, [1u8; 32]).unwrap();
+        assert_eq!(read_gds_bounded(&path, 32).unwrap().len(), 32);
+        let err = read_gds_bounded(&path, 31).unwrap_err().to_string();
+        assert!(err.contains("max_file_bytes"), "unexpected error: {err}");
+        assert_eq!(GdsImportLimits::default().max_file_bytes, 256 * 1024 * 1024);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
