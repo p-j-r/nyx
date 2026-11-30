@@ -9,9 +9,10 @@
 *.hdf5
 *.xdmf
 temp_untitled_*
-# nothing Python ships with the product; the one tracked exception is the CI telemetry script
+# nothing Python ships with the product; CI verification & telemetry scripts stay tracked
 *.py
 !/tools/vvuq_telemetry.py
+!/tools/verify_tutorials_and_benchmarks.py
 *.tmp
 
 # outputs of the photonic example programs (run from the repository folder)

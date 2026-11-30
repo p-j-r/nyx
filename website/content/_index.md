@@ -97,11 +97,11 @@ solver_log = [
 ]
 +++
 
-`nyx` is a desktop and headless multiphysics simulation workbench (`AGPL-3.0-only OR LicenseRef-nyx-Commercial`). Its default CPU engine — geometry evaluation, constrained Delaunay and 3D isosurface-stuffing meshing, finite-element and time-domain (DGTD/FDTD) kernels, sparse direct factorisations (`faer`), smoothed-aggregation algebraic multigrid, complex Krylov eigensolvers, and self-contained HDF5 storage (`hdf5-pure` + `zlib-rs`) — runs with zero external C solver or Python runtime dependencies. Opt-in GPU acceleration (`--features gpu`) currently runs portable WGSL compute shaders via `wgpu`, backed by hardware-agnostic `Vector` traits intended to transition to Rust-native GPU toolchains over time.
+`nyx` is a desktop and headless multiphysics workbench (`AGPL-3.0-only OR LicenseRef-nyx-Commercial`). Its default CPU engine—geometry evaluation, constrained Delaunay and 3D isosurface-stuffing meshing, finite-element and time-domain (`DGTD`/`FDTD`) kernels, sparse direct factorisations (`faer`), algebraic multigrid, complex Krylov eigensolvers, and self-contained HDF5 storage (`hdf5-pure` + `zlib-rs`)—runs with zero external C solver or Python runtime dependencies. Opt-in GPU acceleration (`--features gpu`) currently runs portable WGSL compute shaders via `wgpu`, backed by hardware-agnostic `Vector` traits intended to move to Rust-native GPU stacks as `f64` support matures.
 
 ## One engine, four front-ends
 
-Every action in `nyx` maps onto a single versioned catalog of **118 JSON-Schema commands** (`nyx api list`), ensuring identical numerical results across:
+Every action in `nyx` calls the same versioned catalog of **118 JSON-Schema commands** (`nyx api list`), keeping results identical across four ways to run:
 
 1. **The desktop window** (`nyx`, built on `eframe`/`egui` with `wgpu` rendering and live field probing).
 2. **Typed Monty scripts** (`*.nys`, Python syntax executed in an isolated `nyx-script-worker` sandbox).
@@ -110,7 +110,7 @@ Every action in `nyx` maps onto a single versioned catalog of **118 JSON-Schema 
 
 ## Core physics & verification pillars
 
-- **Electromagnetic waves (`nyx-ems`):** Full-vector Nédélec(2)+P2 cross-section waveguide modes ($\exp(-j \beta y)$ in the wafer frame), axisymmetric rings, Floquet–Bloch periodic lattices, driven multi-port Loewner/PROM frequency sweeps, surface-impedance sheets, and 3D cavity eigenmodes with gradient projection and curved tetrahedral geometry.
-- **Solid mechanics (`nyx-sms`):** Linear anisotropic elasticity, 2.5D elastic waveguide modes ($\exp(-j q y)$), axisymmetric eigenfrequencies with `r = 0` regularity enforcement, Kelvin–Voigt/Akhiezer viscoelastic damping, low-reflecting boundaries, and Cartesian/cylindrical/spherical perfectly matched layers ($Q = \mathrm{Re}\,f / (2 |\mathrm{Im}\,f|)$).
-- **Diffusion & static fields (`nyx-dfs`):** P1/P2 electrostatics (2D/3D plus 3-layer planar BEM `planar_bem`), stationary and transient heat transfer (exact modal/matrix exponential for small systems, BDF2 with AMG above 2,500 free unknowns), magnetostatics, and AC surface loss.
-- **Verification & cQED analysis (`nyx-analysis` & `femcore::vvuq`):** Equilibrated H(div) Raviart–Thomas Prager–Synge dual capacitance bounds, Stokes/Poincaré optical polarisation classification, Craig–Bampton hierarchical circuit quantisation, Schur-complement Black-Box Quantisation, Taubin $S\_{21}$ circle fits, and ASME V&V 20 validation suites.
+- **Electromagnetic waves (`nyx-ems`):** Full-vector Nédélec(2)+P2 waveguide modes ($\exp(-j \beta y)$ in the wafer frame), axisymmetric rings, Floquet–Bloch lattices, driven multi-port Loewner/PROM sweeps, surface-impedance sheets, and 3D cavities with gradient projection and curved tetrahedra.
+- **Solid mechanics (`nyx-sms`):** Linear anisotropic elasticity, 2.5D elastic waveguide modes ($\exp(-j q y)$), axisymmetric eigenfrequencies with `r = 0` regularity, Kelvin–Voigt/Akhiezer damping, low-reflecting boundaries, and Cartesian/cylindrical/spherical Perfectly Matched Layers ($Q = \mathrm{Re}\,f / (2 |\mathrm{Im}\,f|)$).
+- **Diffusion & static fields (`nyx-dfs`):** P1/P2 electrostatics (2D/3D plus 3-layer planar `planar_bem`), stationary and transient heat transfer (exact matrix exponential for small problems, BDF2 with algebraic multigrid above `2,500` free unknowns), magnetostatics, and AC surface loss.
+- **Verification & cQED analysis (`nyx-analysis` & `femcore::vvuq`):** Equilibrated $H(\mathrm{div})$ Raviart–Thomas Prager–Synge dual bounds, Stokes/Poincaré polarisation classification, Craig–Bampton circuit quantisation, Schur-complement Black-Box Quantisation, Taubin $S\_{21}$ circle fits, and ASME V&V 20 validation suites.

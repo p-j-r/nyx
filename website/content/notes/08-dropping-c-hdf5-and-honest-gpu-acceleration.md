@@ -1,7 +1,7 @@
 +++
 title = "Dropping C HDF5, Fixed-Chunk Determinism, and Where the GPU Code Stands"
 date = 2026-11-28
-description = "Replacing libhdf5 and CMake with pure-Rust storage, keeping parallel reductions bitwise identical, and separating today's WGSL shaders from long-term Rust GPU plans."
+description = "Replacing libhdf5 and CMake with pure-Rust storage, keeping multi-core reductions bitwise reproducible, and clarifying WGSL shaders vs. long-term Rust GPU plans."
 
 [extra]
 note_number = "08"
@@ -9,47 +9,45 @@ crates = "nyx-storage · femcore::par · femcore::linalg::gpu · nyx-ems"
 reading_time = "7 min"
 +++
 
-Scientific Rust tools often claim pure-Rust portability until you inspect how they read and write field data — at which point CMake, a C compiler, and a platform `hdf5.dll` or `libhdf5.so` quietly reappear. `nyx` spent its first phases linking `hdf5-metno`, forcing contributors and CI runners to wrestle with `HDF5_DIR` while producing results files whose layout fractured badly on 3D quadratic meshes (`ADR 0107`).
+Many scientific Rust packages promise pure-Rust portability until results storage reintroduces `CMake`, a C compiler, and `libhdf5.so` or `hdf5.dll`. Early `nyx` builds linked `hdf5-metno`, forcing CI and contributors to configure `HDF5_DIR` while writing field files whose scattered layout scaled poorly on 3D quadratic meshes (`ADR 0107`).
 
-In that original layout (`L1LegacyGzip3`), saving a 14-mode 3D mechanical or electromagnetic run created $O(16 \times M)$ separate B-tree dataset headers compressed individually with `Deflate(3)`. Files grew to 69–600 MB with only 1.07×–2.45× compression on `cell_fields`, reading one quantity buffered the whole archive into memory, and long parameter sweeps had no way to append points incrementally.
+In the old `L1LegacyGzip3` layout, exporting a `14`-mode 3D solve wrote $O(16 \times M)$ tiny B-tree datasets compressed with `Deflate(3)`. Files grew to `69–600 MB` with `1.07×–2.45×` compression on `cell_fields`, reading one quantity loaded the whole archive, and sweeps could not append checkpoints safely.
 
-## Zero-C `hdf5-pure` and a Packed 5D Layout
+## 1. Pure-Rust `hdf5-pure` and a Packed 5D Layout
 
-`ADR 0107` replaced `hdf5-metno` across the workspace with `crates/nyx-storage`, built on pure-Rust `hdf5-pure` and pure-Rust SIMD `zlib-rs` (with `fast-deflate` deliberately disabled so C `zlib-ng` cannot sneak into the build graph). CI Gate `EC-00` enforces zero C toolchain involvement directly by compiling with poisoned `CC`, `CXX`, and `CMAKE` variables.
+`ADR 0107` replaced `hdf5-metno` with `crates/nyx-storage`, built on pure-Rust `hdf5-pure` and SIMD `zlib-rs` (with `fast-deflate` disabled so C `zlib-ng` cannot enter the build). CI Gate `EC-00` proves zero C involvement by compiling with poisoned `CC`, `CXX`, and `CMAKE` variables.
 
-Just swapping the reader was not enough; changing the on-disk layout solved the scaling bottleneck (`FieldStorageLayout::L2ShuffleLzfPacked`):
+Alongside the pure-Rust codec, switching to `FieldStorageLayout::L2ShuffleLzfPacked` solved file size and read speed:
 
 {{ <interactive_figure src="figures/interactive/packed_hdf5_chunks.html" number="FIG A3" title="Interactive Colorfigure: Packed 5D HDF5 Chunks and Streaming" meta="Colorfigures · 3D Orbit" caption="Compare legacy `L1LegacyGzip3` scattered datasets against pure-Rust `L2ShuffleLzfPacked` (`[M, C, N_c, N_v, R]`), toggle **Byte-shuffle lanes**, or lift a single chunk with **Stream 1 mode**." height="560" /> }}
 
-- All $M$ modes of a physics study pack into one 5D dataset, `/results/<physics>/cell_fields_packed`, shaped `[M, C, N_c, N_v, R]` (`R = 1` for real fields, `R = 2` when any component is complex).
-- Each mode occupies one chunk `[1, C, N_c, N_v, R]` filtered with HDF5's standard byte-shuffle (`id = 2`) followed by `LZF` (`id = 32000`), leaving every file readable directly by vanilla Python `h5py` without custom filter plugins.
-- Byte-shuffling IEEE-754 mantissa and exponent lanes ahead of `LZF` cut file size by 3.2× (reaching 16.3× compression on 3D `Tet10` meshes) and accelerated writes 4.2× compared to `Deflate(3)`.
-- Positional streaming (`open_streaming` plus `ReadBudgetConfig`) lets `nyx` slice a single 60 MB mode from a 600 MB 3D solve with ~57.2 MB peak RSS delta while asserting `CHECKED` integer bounds on corrupted headers before allocating memory.
+- All $M$ modes pack into one 5D HDF5 dataset, `/results/<physics>/cell_fields_packed`, shaped `[M, C, N_c, N_v, R]` (`R = 1` for real, `R = 2` for complex).
+- Each mode fills one chunk `[1, C, N_c, N_v, R]` encoded with standard HDF5 byte-shuffle (`id = 2`) plus `LZF` (`id = 32000`), so vanilla Python `h5py` reads every file directly with zero custom filter plugins.
+- Byte-shuffling IEEE-754 byte lanes before `LZF` shrank files **`3.2×`** (`16.3×` compression on 3D `Tet10` meshes) and sped up exports **`4.2×`** over `Deflate(3)`.
+- Positional streaming (`open_streaming` + `ReadBudgetConfig`) extracts a single `60 MB` mode from a `600 MB` 3D file using `~57.2 MB` peak RAM delta while checking integer bounds before allocating buffers.
 
-One legacy promise was cut cleanly during that work: the old `phdf5` MPI-IO parallel write flag had never been built or run (`RESULTS_FORMAT_STUDY.md`), so `H5Mode::Parallel` now stays an explicit zero-C stub returning an error in favour of atomic whole-file renames and in-place sweep checkpoints (`SweepCheckpoint`).
+Because `phdf5` MPI-IO parallel writes were never active in practice, `H5Mode::Parallel` now stays an explicit zero-C stub, replaced by atomic file renames and per-point `SweepCheckpoint` saves.
 
-## Fixed-Chunk Parallelism — and Where Determinism Stops
+## 2. Fixed-Chunk Parallelism & Determinism Boundaries
 
-Reproducing regression baselines requires numerical answers not to wander when a run moves from 1 core to 8. Standard parallel `.sum()` folds over `rayon` iterators reassociate floating-point rounding differently whenever work-stealing schedules shift chunks between threads.
-
-`ADR 0011` solved thread-count drift by enforcing fixed-size chunking in `femcore::par` and `femcore::linalg::par`: parallel element assembly and vector reductions always partition into chunk sizes independent of thread count (`NYX_THREADS`), accumulate per-chunk partials, and fold chunks strictly in index order. Across electrostatics, adaptation, DGTD, FDTD, and post-processing, `NYX_THREADS=1` and `NYX_THREADS=8` match to zero ULPs.
+Standard parallel `.sum()` folds across Rayon threads change floating-point rounding order whenever work-stealing shifts chunks between CPU cores. `ADR 0011` fixes that inside `femcore::par` and `femcore::linalg::par` by splitting work into fixed-size chunks independent of `NYX_THREADS` and summing chunk partials in deterministic index order. Across electrostatics, adaptation, `DGTD`, `FDTD`, and reductions, `NYX_THREADS = 1` and `8` agree to zero Units in the Last Place (`0 ULP`).
 
 {{ <interactive_figure src="figures/interactive/fixed_chunk_determinism.html" number="FIG A4" title="Interactive Colorfigure: Fixed-Chunk Parallelism and GPU Dispatch" meta="Colorfigures · 3D Orbit" caption="Switch **Reduction path** between fixed-size CPU chunks (`0 ULP` drift), dynamic `.sum()` work-stealing, and the `wgpu`/WGSL two-level shared-memory binary tree with CPU fallbacks." height="560" /> }}
 
-Where determinism does *not* hold is documented just as explicitly:
+Where small differences can still arise is documented explicitly:
 
-- **Cross-machine BLAS/FMA differences:** High-throughput CPU BLAS kernels vary FMA contraction and cache blocking by instruction set (`--features portable-kernels` trades some restart-multiply speed for cross-CPU parity under `< 1e-13` differential gates).
-- **Parallel 3D sparse direct factorisations (`faer`):** Multi-threaded `faer` sparse LU/LDL<sup>T</sup> in 3D `ems` exhibits `3.59e-10` to `1.15e-7` relative eigenvalue drift between 1 and 8 threads due to internal task scheduling.
+- **Cross-CPU `BLAS`/`FMA` contraction:** Different SIMD instruction sets fuse multiply-adds differently (`--features portable-kernels` trades modest restart-multiply speed for `< 1e-13` cross-architecture parity).
+- **Parallel 3D direct factorisations (`faer`):** On `9480093a`, parallel `faer` `LU`/`LDL^T` in 3D `ems` drifted by `3.59e-10` to `1.15e-7` between `1` and `8` threads. `FR-29` (`ADR 0125`) introduced fixed-chunk assembly trees and serial supernodal merges, cutting drift below `< 1e-13` (`bug5_ems_thread_determinism_drift` passing in CI).
 
-## Where the GPU Code Stands Today
+## 3. Where the GPU Code Stands Today
 
-Recent additions (`ADR 0146`) added GPU execution to `nyx`, and it is important to be clear about what language actually runs on the hardware today.
+`ADR 0146` added opt-in GPU acceleration—and it helps to state clearly what runs on the hardware today.
 
-Default builds (`cargo build --release`) remain 100% pure Rust on the CPU with zero GPU dependencies compiled into the workspace. Passing `--features gpu` enables a shared `wgpu` runtime across Vulkan, DirectX 12, and Metal targeting two time-domain electromagnetic solvers (`Study::Fdtd` and `Study::Dgtd`) plus mixed-precision `AmgF32`/`SellCSigma` linear operators (`femcore::linalg::gpu`). Those compute kernels are currently written as **WGSL shaders executed through `wgpu`**, not Rust code compiled directly to the GPU.{% <sidenote id="sn-08-gpu-tree" label="1"> %}To preserve repeatability across GPU runs, energy integrals and vector inner products avoid floating-point atomics and use two-level workgroup shared-memory binary reduction trees (`@workgroup_size(64)` and `@workgroup_size(256)`).{% </sidenote> %}
+Default builds (`cargo build --release`) compile 100% pure Rust on CPU with zero GPU dependencies. Enabling `--features gpu` activates a portable `wgpu` runtime (Vulkan, DirectX 12, Metal) for time-domain `Study::Fdtd` and `Study::Dgtd` plus mixed-precision `AmgF32`/`SellCSigma` linear operators (`femcore::linalg::gpu`). Those compute kernels execute **WGSL shaders via `wgpu`**, not Rust code compiled directly to GPU bytecode.{% <sidenote id="sn-08-gpu-tree" label="1"> %}To stay deterministic across GPU threads, inner products avoid floating-point atomics and reduce through two-level workgroup shared-memory binary trees (`@workgroup_size(64)` and `256`).{% </sidenote> %}
 
-Several explicit guardrails govern when `gpu` falls back to CPU with a `gpu_fallback_to_cpu` warning:
+Automatic fallback guardrails emit a `gpu_fallback_to_cpu` warning cleanly when needed:
 
-- **Double precision hardware support:** `backend = "auto"` picks `f32` for large linear time-domain grids (`>= 250,000` FDTD cells or `>= 50,000` DGTD DOFs on discrete GPUs), selecting `f64` only when nonlinear optics is enabled and the adapter exposes `wgpu::Features::SHADER_F64`. Requesting `precision = "f64"` on a card without `SHADER_F64` drops cleanly back to CPU `f64`.
-- **Advanced features still CPU-only:** Multi-tier Local Time-Stepping (`n_lts_tiers > 1`) in `Dgtd` and dispersive Drude/Lorentz ADE poles currently execute on the CPU rather than maintaining diverging shader paths.
+- **Double precision support:** `backend = "auto"` runs `f32` on large linear time-domain grids (`>= 250,000` FDTD cells or `>= 50,000` DGTD DOFs) and selects `f64` only when nonlinear optics is active *and* the GPU supports `wgpu::Features::SHADER_F64`. Requesting `precision = "f64"` without `SHADER_F64` drops cleanly back to CPU `f64`.
+- **CPU-only advanced time-domain features:** Multi-tier Local Time-Stepping (`n_lts_tiers > 1`) in `Dgtd` and dispersive Drude/Lorentz `ADE` poles run on the CPU today.
 
-Because solvers program against `femcore::linalg::device`'s backend-agnostic `Vector`, `DeviceLinearOperator`, and `DevicePreconditioner` traits rather than raw buffer handles, `wgpu`/WGSL acts as a portable Tier-1 layer. Longer term, the roadmap plans to move compute kernels to Rust-native GPU toolchains (such as `CubeCL` or `rust-gpu`) once portable `f64` support stabilises, alongside native CUDA/ROCm/cluster backends.
+Because solvers talk only to abstract `Vector`, `DeviceLinearOperator`, and `DevicePreconditioner` traits (`femcore::linalg::device`), `wgpu`/WGSL gives immediate cross-vendor portability today while preparing cleanly for Rust-native GPU stacks (`CubeCL`, `rust-gpu`) as portable `f64` support matures.

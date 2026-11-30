@@ -12,6 +12,8 @@
   flex: 1 0 auto;
   padding-bottom: 4.5rem;
   min-width: 0;
+  max-width: 100%;
+  overflow-x: clip;
 }
 
 // Header specification bar
@@ -499,7 +501,7 @@
 }
 
 @media (max-width: 720px) {
-  .prose table {
+  .prose > table {
     display: block;
     max-width: 100%;
     overflow-x: auto;

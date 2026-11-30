@@ -1,0 +1,166 @@
+{% extends "base.html" %}
+
+{% block title %}{{ section.title }} — {{ config.title }}{% endblock title %}
+{% block description %}{{ section.description | default(value=config.description) }}{% endblock description %}
+{% block katex %}{% include "partials/katex.html" %}{% endblock katex %}
+
+{% block content %}
+<div class="container">
+  <header class="page-head">
+    <div class="kicker">
+      <span class="kicker-rule" aria-hidden="true"></span>
+      <span>{{ section.extra.kicker | default(value="VERIFICATION, VALIDATION & HARDWARE BENCHMARKS") }}</span>
+    </div>
+    <h1>{{ section.title }}</h1>
+    {% if section.description %}
+      <p class="lead">{{ section.description }}</p>
+    {% endif %}
+  </header>
+
+  <section style="margin-bottom: 2rem;" aria-labelledby="vv-primer-heading">
+    <div class="section-head">
+      <div>
+        <div class="kicker"><span class="kicker-rule" aria-hidden="true"></span><span>HOW NYX TESTS ACCURACY</span></div>
+        <h2 id="vv-primer-heading">Verification, validation, and uncertainty in plain terms</h2>
+      </div>
+    </div>
+
+    <div class="grid-3">
+      <article class="card">
+        <div class="card-kicker"><span>01 · VERIFICATION</span><span>MATH &amp; MESH</span></div>
+        <h3 class="card-title">Do we solve the equations right?</h3>
+        <p class="card-desc">Each solver is tested against exact closed-form problems. We refine the mesh step by step and track numerical discretisation error $u_{\text{num}}$ directly.</p>
+      </article>
+
+      <article class="card">
+        <div class="card-kicker"><span>02 · VALIDATION</span><span>LAB &amp; CROSS-CODE</span></div>
+        <h3 class="card-title">Do the equations match reality?</h3>
+        <p class="card-desc">Simulation outputs ($S$) are compared against cryogenic measurements and reference tools ($D$, such as Ansys Q3D/HFSS, Palace, and NAFEMS) with lab tolerances.</p>
+      </article>
+
+      <article class="card">
+        <div class="card-kicker"><span>03 · ASME V&amp;V 20</span><span>STRICT PASS GATE</span></div>
+        <h3 class="card-title">Must pass both checks at once</h3>
+        <p class="card-desc">A suite passes only if the error $|S - D|$ stays inside the fixed engineering limit <strong>and</strong> inside the combined uncertainty band ($k\,u_{\text{val}}$).</p>
+      </article>
+    </div>
+  </section>
+
+  <section class="vv-banner" aria-labelledby="vv20-rule-heading">
+    <div class="card-kicker" style="margin-bottom: 0.45rem;">
+      <span>ASME V&amp;V 20 QUANTITATIVE PASS RULE</span>
+      <span class="status-badge status-badge--pass">✓ BOTH REQUIRED</span>
+    </div>
+    <h2 id="vv20-rule-heading" style="margin-bottom: 0.5rem;">Every benchmark tracks a full error budget</h2>
+    <p style="margin-bottom: 0.65rem; max-width: 76ch;">
+      In <code>nyx-engine::validated</code>, each check compares the error $E = S - D$ against the combined uncertainty $u_{\text{val}} = \sqrt{u_{\text{num}}^2 + u_{\text{input}}^2 + u_D^2}$. Both rules below must pass together:
+    </p>
+    <div class="grid-2" style="gap: 0.85rem;">
+      <div class="chip" style="white-space: normal; padding: 0.55rem 0.75rem; justify-content: flex-start;">
+        <strong>1.</strong>&nbsp;<span>$|E| \le k\,u_{\text{val}}$ ($k = 2$, ~95% confidence) on every tracked quantity</span>
+      </div>
+      <div class="chip" style="white-space: normal; padding: 0.55rem 0.75rem; justify-content: flex-start;">
+        <strong>AND 2.</strong>&nbsp;<span>Numerical error $u_{\text{num}}$ (Grid Convergence Index or Prager–Synge bound) stays inside the target limit</span>
+      </div>
+    </div>
+  </section>
+
+  <section style="margin-bottom: 2.25rem;" aria-label="SQuADDS benchmark parity scorecard">
+    <div class="section-head">
+      <div>
+        <div class="kicker"><span class="kicker-rule" aria-hidden="true"></span><span>9480093a BASELINE (418 RUNS) &amp; LIVE CI AUDIT</span></div>
+        <h2>Verified Parity Scorecard</h2>
+      </div>
+      <span class="chip">Seed SHA256("nyx-squadds-v2")</span>
+    </div>
+
+    <div class="scorecard-grid">
+      <article class="scorecard-tile">
+        <div class="scorecard-label">S1.1–S1.3 Capacitance</div>
+        <div class="scorecard-metric">1.11%</div>
+        <div class="status-badge status-badge--pass" style="margin-bottom: 0.45rem;">✓ 60 / 60 ok</div>
+        <p class="scorecard-note">Zero-thickness P2 quarter-point self median vs Q3D (1.04% HT; MAE 1.369 fF). S1.4 locked on 9480093a (365.6% vs 4.04% <code>planar_bem</code>; <code>bug4</code> fixed in v0.2+).</p>
+      </article>
+
+      <article class="scorecard-tile">
+        <div class="scorecard-label">Prager–Synge Brackets</div>
+        <div class="scorecard-metric">68 / 69</div>
+        <div class="status-badge status-badge--pass" style="margin-bottom: 0.45rem;">✓ 98.6% enclosed</div>
+        <p class="scorecard-note">Goal-oriented AMR + $H(\mathrm{div})$ flux bounds enclose Ansys Q3D across S1.1–S1.4 (100% on S1.2–S1.4).</p>
+      </article>
+
+      <article class="scorecard-tile">
+        <div class="scorecard-label">WM1 Readout (W1 PEC)</div>
+        <div class="scorecard-metric">1.32%</div>
+        <div class="status-badge status-badge--pass" style="margin-bottom: 0.45rem;">✓ 2.3× vs HFSS</div>
+        <p class="scorecard-note">Cryo $f_r$ error across Q1..Q6 on MIT-LL WM1 (+0.9 µm etch bias) vs 3.0% HFSS; coarse port boxes still hurt $\alpha$/$g$ on 9480093a.</p>
+      </article>
+
+      <article class="scorecard-tile">
+        <div class="scorecard-label">Kubo TRK Sum Rule</div>
+        <div class="scorecard-metric">1.000000000000</div>
+        <div class="status-badge status-badge--pass" style="margin-bottom: 0.45rem;">✓ 12 / 12 ±2.7e-10</div>
+        <p class="scorecard-note">Four-way <code>QubitCavity</code> agreement (M1, M2, M3 BBQ) with median $|\Delta\alpha| \le 0.0056\%$ (11/12 $f_{01} \le 0.0001\%$).</p>
+      </article>
+
+      <article class="scorecard-tile">
+        <div class="scorecard-label">Thread Determinism</div>
+        <div class="scorecard-metric">0.000e0</div>
+        <div class="status-badge status-badge--pass" style="margin-bottom: 0.45rem;">✓ dfs + FR-29 ems</div>
+        <p class="scorecard-note"><code>dfs</code> AMG is bitwise identical (0.000e0, 3.08×–3.67× faster at 8 threads). <code>ems</code> drifted on 9480093a; <code>FR-29</code> (&lt; 1e-13) passes in CI.</p>
+      </article>
+    </div>
+  </section>
+
+  {% if section.content %}
+    <div class="prose" style="margin-bottom: 2rem;">
+      {{ section.content | safe }}
+    </div>
+  {% endif %}
+
+  {% if section.pages | length > 0 %}
+    <div class="kicker" style="margin-bottom: 0.75rem;">
+      <span class="kicker-rule" aria-hidden="true"></span>
+      <span>BENCHMARK REPORTS · 01–04</span>
+    </div>
+    <div>
+      {% for bench in section.pages %}
+        <article class="note-list-item">
+          <div class="note-list-index tabular">
+            <div>BENCHMARK {% if loop.index < 10 %}0{% endif %}{{ loop.index }}</div>
+            {% if bench.extra.suite_tag %}
+              <div>{{ bench.extra.suite_tag }}</div>
+            {% endif %}
+            <div>{{ bench.reading_time }} min read</div>
+          </div>
+          <div>
+            {% if bench.extra.kicker %}
+              <div class="kicker" style="margin-bottom: 0.35rem;">
+                <span>{{ bench.extra.kicker }}</span>
+              </div>
+            {% endif %}
+            <h2 style="margin-bottom: 0.45rem;">
+              <a href="{{ bench.permalink }}" style="text-decoration: none; color: var(--color-text);">{{ bench.title }}</a>
+            </h2>
+            {% if bench.description %}
+              <p style="color: var(--color-muted); max-width: 68ch; margin-bottom: 0.65rem;">{{ bench.description }}</p>
+            {% endif %}
+            <div style="display: flex; flex-wrap: wrap; gap: 0.4rem; align-items: center;">
+              <a class="btn btn-mono" href="{{ bench.permalink }}">Open benchmark →</a>
+              {% if bench.extra.tags %}
+                {% for tag_name in bench.extra.tags | split(pat=" · ") %}
+                  <span class="chip">{{ tag_name }}</span>
+                {% endfor %}
+              {% endif %}
+            </div>
+          </div>
+        </article>
+      {% endfor %}
+    </div>
+  {% else %}
+    <div class="empty-state">
+      No benchmark reports published yet.
+    </div>
+  {% endif %}
+</div>
+{% endblock content %}

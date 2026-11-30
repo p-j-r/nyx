@@ -1,24 +1,24 @@
 +++
 title = "Install & Quickstart"
-description = "Download prebuilt Windows, Linux, and macOS installers, or build nyx yourself from source and connect AI hosts with nyx-connect."
+description = "Download prebuilt Windows, Linux, and macOS installers, build nyx from source with Cargo, or wire AI hosts using nyx-connect."
 template = "install.html"
 +++
 
 ## Managing Installed Bundles (`nyx-setup`)
 
-On Windows and Linux, the self-extracting `nyx-setup` installer also acts as a lifecycle manager once installed:
+On Windows and Linux, the `nyx-setup` installer also manages updates, repairs, and uninstalls once installed:
 
 ```sh
-nyx-setup install --user --yes                 # current-user install, PATH & file associations
-nyx-setup install --prefix /opt/nyx --cli -y   # custom prefix without GUI wizard
-nyx-setup status --json                        # machine-readable install_report.v1 status
-nyx-setup doctor                               # verify binary layout, PATH, and MCP links
-nyx-setup uninstall --purge-cache              # removes binaries & temp cache; preserves Documents/nyx
+nyx-setup install --user --yes                 # install for current user, add PATH & file links
+nyx-setup install --prefix /opt/nyx --cli -y   # install CLI binaries into a custom folder
+nyx-setup status --json                        # inspect install_report.v1 status as JSON
+nyx-setup doctor                               # check binaries, PATH, and MCP host links
+nyx-setup uninstall --purge-cache              # remove binaries & cache; keep Documents/nyx
 ```
 
 ## Headless Batch & Script CLI
 
-Every installed or source-built `nyx` executable runs deterministic headless jobs using the same engine as the desktop UI:
+Every installed or source-built `nyx` binary runs batch files and Monty scripts using the same engine as the desktop GUI:
 
 ```sh
 nyx --batch model.nyx.json [--physics ems,sms]
@@ -29,13 +29,13 @@ nyx api show figure
 nyx queue submit WORKSPACE PROJECT.nyx.json ems --priority 1
 ```
 
-When running scripts (`nyx run FILE.nys`), all file I/O is confined strictly to `--workspace` (or the script's parent directory if omitted). On Windows, `nyx` opts out of OS power-throttling efficiency-core demotion (`nyx_engine::process::opt_out_of_power_throttling`) so background solves retain full performance-core clock speeds.
+When running `nyx run FILE.nys`, file reads and writes stay locked inside `--workspace` (or the script's folder if omitted). On Windows, background workers opt out of OS efficiency-core power throttling (`nyx_engine::process::opt_out_of_power_throttling`) so solves run at full performance clock speeds.
 
-### Latency & Timeout Guidance for MCP Sessions (`docs/HOST_SETUP.md`)
+### Fast, Timeout-Safe AI Host Sessions (`docs/HOST_SETUP.md`)
 
-Experience from instrumented MCP sessions shows that over 90% of wall time in unoptimised sessions goes to model turns and tool timeouts rather than solving. `nyx-mcp` therefore enforces four protections:
+Instrumented AI sessions show that over `90%` of wall time often goes to chat round-trips and tool timeouts rather than solving. `nyx-mcp` prevents stalled calls with four built-in guards:
 
-1. **Bounded Blocking (`--max-wait`):** Calls never block longer than 90 s by default (`--max-wait SECONDS` in 1–900 s inside the host's `args` array). If a host imposes a shorter timeout, set `"args": ["--max-wait", "60"]`.
-2. **Pre-emptible Waits & Progress Heartbeats:** Sending `notifications/cancelled`, `ping`, or a follow-up `script_wait` interrupts a blocked wait cleanly without killing the worker job, and `_meta.progressToken` requests receive `notifications/progress` every 5 s.
-3. **One `script_run` per Task:** Combine geometry construction, `mesh_build`, `solve_run`, reductions (`result_info`, `analyse`, `confinement`, `probe`), and `print` into a single script rather than issuing separate round-trips per command.
-4. **Inspect `cost` Before Refining:** `mesh_build` reports predicted time and memory from local solve history, and `convergence_check` supports `dry_run = true`, `max_cells`, and `max_seconds` to reject unaffordable meshes before solving.
+1. **Bounded wait (`--max-wait`):** Calls block for at most `90 s` by default (configurable from `1–900 s` via `"args": ["--max-wait", "60"]`).
+2. **Interruptible waits & heartbeats:** Sending `notifications/cancelled`, `ping`, or another `script_wait` returns cleanly without killing the worker, while `_meta.progressToken` streams `notifications/progress` every `5 s`.
+3. **One script per task:** Group geometry setup, `mesh_build`, `solve_run`, reductions (`result_info`, `analyse`, `confinement`, `probe`), and `print` into one `script_run` call instead of calling one command per turn.
+4. **Estimate cost before refining:** `mesh_build` predicts RAM and runtime from local solve history, and `convergence_check` accepts `dry_run = true`, `max_cells`, and `max_seconds` to reject oversized grids before solving.

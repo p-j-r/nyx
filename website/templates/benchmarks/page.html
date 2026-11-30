@@ -1,0 +1,174 @@
+{% extends "base.html" %}
+
+{% block title %}{{ page.title }} — {{ config.title }}{% endblock title %}
+{% block description %}{{ page.description | default(value=config.description) }}{% endblock description %}
+{% block katex %}{% include "partials/katex.html" %}{% endblock katex %}
+
+{% block content %}
+<div class="container">
+  <article>
+    <header class="note-header">
+      <div class="kicker">
+        <span class="kicker-rule" aria-hidden="true"></span>
+        <span>{{ page.extra.kicker | default(value="BENCHMARK REPORT") }}</span>
+      </div>
+      <h1>{{ page.title }}</h1>
+      {% if page.description %}
+        <p class="lead">{{ page.description }}</p>
+      {% endif %}
+
+      <div class="note-meta-strip tabular">
+        {% if page.extra.suite_tag %}
+          <span>Scope: {{ page.extra.suite_tag }}</span>
+        {% endif %}
+        <span>{{ page.reading_time }} min read</span>
+        {% if page.extra.baseline %}
+          <span>Baseline: <code>{{ page.extra.baseline }}</code></span>
+        {% endif %}
+        <a href="{{ get_url(path='/benchmarks/') }}">All Benchmarks</a>
+      </div>
+    </header>
+
+    <div class="tutorial-article" style="max-width: 100%;">
+      {% if page.toc | length > 0 %}
+        <nav class="note-toc" aria-label="Table of contents" style="max-width: min(74ch, 100%);">
+          <div class="note-toc-title">Contents</div>
+          <ol>
+            {% for h1 in page.toc %}
+              <li>
+                <a href="{{ h1.permalink | safe }}">{{ h1.title }}</a>
+                {% if h1.children | length > 0 %}
+                  <ol>
+                    {% for h2 in h1.children %}
+                      <li><a href="{{ h2.permalink | safe }}">{{ h2.title }}</a></li>
+                    {% endfor %}
+                  </ol>
+                {% endif %}
+              </li>
+            {% endfor %}
+          </ol>
+        </nav>
+      {% endif %}
+
+      <div class="tutorial-body prose benchmarks-prose">
+        {{ page.content | safe }}
+      </div>
+
+      {% if page.extra.show_registry is defined and page.extra.show_registry %}
+        {% set raw = load_data(path="data/benchmarks.json", required=false) %}
+        {% set targets = [] %}
+        {% if raw %}
+          {% if raw.targets is defined %}
+            {% set targets = raw.targets %}
+          {% elif raw.benchmarks is defined %}
+            {% set targets = raw.benchmarks %}
+          {% elif raw.items is defined %}
+            {% set targets = raw.items %}
+          {% else %}
+            {% set targets = raw %}
+          {% endif %}
+        {% endif %}
+
+        <section aria-labelledby="validation-targets-heading" style="margin-top: 2.5rem;">
+          <div class="section-head">
+            <div>
+              <div class="kicker"><span class="kicker-rule" aria-hidden="true"></span><span>BENCHMARK REGISTRY · benchmarks/validation/*.json</span></div>
+              <h2 id="validation-targets-heading">Validation Targets</h2>
+            </div>
+          </div>
+
+          <div data-filter-root>
+            <div class="filter-toolbar">
+              <div class="filter-pills" role="group" aria-label="Filter validation targets by suite">
+                <button type="button" class="filter-pill" data-filter-btn data-filter-group="suite" data-filter-value="all" aria-pressed="true">All Suites</button>
+                <button type="button" class="filter-pill" data-filter-btn data-filter-group="suite" data-filter-value="photonics" aria-pressed="false">Photonics</button>
+                <button type="button" class="filter-pill" data-filter-btn data-filter-group="suite" data-filter-value="cqed" aria-pressed="false">cQED</button>
+                <button type="button" class="filter-pill" data-filter-btn data-filter-group="suite" data-filter-value="solid" aria-pressed="false">Mechanics &amp; Piezo</button>
+                <button type="button" class="filter-pill" data-filter-btn data-filter-group="suite" data-filter-value="thermal" aria-pressed="false">Thermal &amp; NAFEMS</button>
+              </div>
+
+              <div class="search-wrap">
+                <label class="sr-only" for="bench-search">Search validation targets</label>
+                <input id="bench-search" class="search-input" type="search" data-filter-search placeholder="Filter target ID, quantity, reference..." autocomplete="off">
+                <span class="filter-count tabular" data-filter-count aria-live="polite" aria-atomic="true">{{ targets | length }} / {{ targets | length }}</span>
+              </div>
+            </div>
+
+            {% if targets | length > 0 %}
+              <div class="table-wrap" role="region" aria-label="Validation benchmark targets" tabindex="0">
+                <table class="data-table" aria-label="Validation benchmark targets">
+                  <thead>
+                    <tr>
+                      <th scope="col">Target ID</th>
+                      <th scope="col">Suite</th>
+                      <th scope="col">Quantity</th>
+                      <th scope="col">Reference</th>
+                      <th scope="col">Tol / u<sub>val</sub></th>
+                      <th scope="col">Description</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {% for t in targets %}
+                      {% set suite_raw = t.suite | default(value=t.benchmark_suite | default(value="")) | lower %}
+                      {% set suite_tokens = suite_raw %}
+                      {% if "photonic" in suite_raw %}{% set suite_tokens = suite_tokens ~ " photonics" %}{% endif %}
+                      {% if "cqed" in suite_raw or "squadds" in suite_raw or "park" in suite_raw or "scqubits" in suite_raw %}{% set suite_tokens = suite_tokens ~ " cqed" %}{% endif %}
+                      {% if "solid" in suite_raw or "mems" in suite_raw or "piezo" in suite_raw %}{% set suite_tokens = suite_tokens ~ " solid" %}{% endif %}
+                      {% if "thermal" in suite_raw or "nafems" in suite_raw %}{% set suite_tokens = suite_tokens ~ " thermal" %}{% endif %}
+                      {% set search_blob = (t.id | default(value="") ~ " " ~ suite_raw ~ " " ~ t.quantity | default(value="") ~ " " ~ t.description | default(value="")) | lower %}
+                      <tr data-filter-item data-suite="{{ suite_tokens }}" data-search="{{ search_blob }}">
+                        <td class="tabular"><code>{{ t.id | default(value="—") }}</code></td>
+                        <td><span class="chip">{{ t.suite | default(value=t.benchmark_suite | default(value="suite")) }}</span></td>
+                        <td><code>{{ t.quantity | default(value="—") }}</code></td>
+                        <td class="tabular">
+                          {% if t.reference_value is defined %}{{ t.reference_value }}{% if t.unit %} {{ t.unit }}{% endif %}{% else %}—{% endif %}
+                        </td>
+                        <td class="tabular">
+                          {% if t.tol_rel is defined and t.tol_rel %}
+                            tol<sub>rel</sub>={{ t.tol_rel }}
+                          {% elif t.tol_abs is defined and t.tol_abs %}
+                            tol<sub>abs</sub>={{ t.tol_abs }}
+                          {% else %}
+                            —
+                          {% endif %}
+                          {% if t.coverage_k is defined %} (k={{ t.coverage_k }}){% endif %}
+                        </td>
+                        <td>{{ t.description | default(value="") }}</td>
+                      </tr>
+                    {% endfor %}
+                  </tbody>
+                </table>
+              </div>
+              <div class="empty-state" data-filter-empty hidden>No validation targets match your filter.</div>
+            {% else %}
+              <div class="empty-state">
+                Validation target registry <code>website/data/benchmarks.json</code> has not been generated yet. Run the site-prep extractor to populate benchmark targets.
+              </div>
+            {% endif %}
+          </div>
+        </section>
+      {% endif %}
+
+      {% if page.lower or page.higher %}
+        <nav class="note-pager" aria-label="Adjacent benchmarks" style="max-width: min(74ch, 100%);">
+          {% if page.lower %}
+            <a class="note-pager-link" href="{{ page.lower.permalink }}">
+              <span class="note-pager-dir">← Previous Benchmark</span>
+              <span class="note-pager-title">{{ page.lower.title }}</span>
+            </a>
+          {% else %}
+            <div></div>
+          {% endif %}
+
+          {% if page.higher %}
+            <a class="note-pager-link" href="{{ page.higher.permalink }}" style="text-align: right;">
+              <span class="note-pager-dir">Next Benchmark →</span>
+              <span class="note-pager-title">{{ page.higher.title }}</span>
+            </a>
+          {% endif %}
+        </nav>
+      {% endif %}
+    </div>
+  </article>
+</div>
+{% endblock content %}
