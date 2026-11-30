@@ -1,0 +1,280 @@
+{% extends "base.html" %}
+
+{% block title %}{{ section.title }} — {{ config.title }}{% endblock title %}
+{% block description %}{{ section.description | default(value=config.description) }}{% endblock description %}
+
+{% block content %}
+{% set feedback_url = config.extra.feedback_form_url | default(value="") %}
+{% set repo_url = config.extra.repo_url | default(value="https://github.com/p-j-r/nyx") %}
+<div class="container"
+     data-feedback-root
+     data-feedback-form-url="{{ feedback_url }}"
+     data-repo-url="{{ repo_url }}">
+  <header class="page-head">
+    <div class="kicker">
+      <span class="kicker-rule" aria-hidden="true"></span>
+      <span>{{ section.extra.kicker | default(value="WORKFLOW PULSE · GUIDED FEEDBACK · ZERO TELEMETRY") }}</span>
+    </div>
+    <h1>{{ section.title }}</h1>
+    {% if section.description %}
+      <p class="lead">{{ section.description }}</p>
+    {% endif %}
+  </header>
+
+  <div class="callout callout--theorem" data-feedback-hydrated-banner hidden style="margin-top: 0; margin-bottom: 1.75rem;">
+    <div class="callout-title">
+      <span aria-hidden="true">◆</span>
+      <span>Pre-filled from your local nyx session (Client-Side URL Fragment)</span>
+    </div>
+    <div class="callout-body">
+      <p style="margin-bottom: 0;">
+        The fields below were hydrated locally in your browser from the <code>#</code> URL fragment and have not been sent to any server. Review or edit anything before submitting.
+      </p>
+    </div>
+  </div>
+
+  <div class="feedback-grid">
+    <div class="feedback-form-col">
+      <section class="card card--shadow feedback-section" aria-labelledby="tier1-pulse-heading">
+        <div class="section-head" style="margin-bottom: 0.75rem;">
+          <div>
+            <div class="kicker" style="margin-bottom: 0.35rem;">
+              <span class="kicker-rule" aria-hidden="true"></span>
+              <span>01 · TIER 1 — QUICK 15-SECOND PULSE</span>
+            </div>
+            <h2 id="tier1-pulse-heading" style="margin-bottom: 0.25rem;">How did your workflow feel?</h2>
+          </div>
+        </div>
+
+        <p class="card-desc" id="mood-group-desc">
+          Pick a 1-tap mood chip and add an optional one-line note. That alone is enough to submit.
+        </p>
+
+        <div class="feedback-field">
+          <span class="feedback-label" id="mood-group-label">Overall experience (1-tap pulse)</span>
+          <div class="feedback-chips" role="group" aria-labelledby="mood-group-label" aria-describedby="mood-group-desc">
+            <button type="button" class="feedback-chip" data-feedback-mood="Smooth" data-mood-slug="smooth" aria-pressed="false">
+              <span aria-hidden="true">●</span>
+              <span>Smooth</span>
+            </button>
+            <button type="button" class="feedback-chip" data-feedback-mood="Small friction" data-mood-slug="small_friction" aria-pressed="false">
+              <span aria-hidden="true">◐</span>
+              <span>Small friction</span>
+            </button>
+            <button type="button" class="feedback-chip" data-feedback-mood="Confusing" data-mood-slug="confusing" aria-pressed="false">
+              <span aria-hidden="true">?</span>
+              <span>Confusing</span>
+            </button>
+            <button type="button" class="feedback-chip" data-feedback-mood="Slow" data-mood-slug="slow" aria-pressed="false">
+              <span aria-hidden="true">◷</span>
+              <span>Slow</span>
+            </button>
+            <button type="button" class="feedback-chip" data-feedback-mood="Bug" data-mood-slug="bug" aria-pressed="false">
+              <span aria-hidden="true">▲</span>
+              <span>Bug</span>
+            </button>
+            <button type="button" class="feedback-chip" data-feedback-mood="Idea" data-mood-slug="idea" aria-pressed="false">
+              <span aria-hidden="true">✦</span>
+              <span>Idea</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="feedback-field">
+          <label class="feedback-label" for="feedback-note">One-line summary or quick note <span class="feedback-optional">(optional)</span></label>
+          <input type="text"
+                 id="feedback-note"
+                 class="feedback-input"
+                 data-feedback-note
+                 maxlength="280"
+                 placeholder="e.g., Waveguide mode sweep converged cleanly, or syntax error message on line 14 was unclear">
+        </div>
+      </section>
+
+      <section class="feedback-section" aria-labelledby="tier2-guided-heading" style="margin-top: 1.5rem;">
+        <details class="feedback-details" data-feedback-details>
+          <summary class="feedback-summary">
+            <div>
+              <div class="kicker" style="margin-bottom: 0.25rem;">
+                <span class="kicker-rule" aria-hidden="true"></span>
+                <span>02 · TIER 2 — DETAILED GUIDED FORM (OPTIONAL)</span>
+              </div>
+              <h2 id="tier2-guided-heading" class="feedback-summary-title">Add workflow areas, guided prompts &amp; context snapshot</h2>
+            </div>
+            <span class="chip" data-feedback-details-badge>Expand ↓</span>
+          </summary>
+
+          <div class="feedback-details-body">
+            <div class="feedback-field">
+              <span class="feedback-label" id="area-group-label">Which areas were you working with? <span class="feedback-optional">(select any)</span></span>
+              <div class="feedback-chips" role="group" aria-labelledby="area-group-label">
+                <button type="button" class="feedback-chip" data-feedback-area="Geometry" data-area-slug="geometry" aria-pressed="false">
+                  <span aria-hidden="true">◇</span>
+                  <span>Geometry</span>
+                </button>
+                <button type="button" class="feedback-chip" data-feedback-area="Materials" data-area-slug="materials" aria-pressed="false">
+                  <span aria-hidden="true">◈</span>
+                  <span>Materials</span>
+                </button>
+                <button type="button" class="feedback-chip" data-feedback-area="Meshing" data-area-slug="meshing" aria-pressed="false">
+                  <span aria-hidden="true">△</span>
+                  <span>Meshing</span>
+                </button>
+                <button type="button" class="feedback-chip" data-feedback-area="Physics &amp; Solver" data-area-slug="physics_solver" aria-pressed="false">
+                  <span aria-hidden="true">∫</span>
+                  <span>Physics &amp; Solver</span>
+                </button>
+                <button type="button" class="feedback-chip" data-feedback-area="Script editor" data-area-slug="script_editor" aria-pressed="false">
+                  <span aria-hidden="true">⌘</span>
+                  <span>Script editor</span>
+                </button>
+                <button type="button" class="feedback-chip" data-feedback-area="Results &amp; Plots" data-area-slug="results_plots" aria-pressed="false">
+                  <span aria-hidden="true">▤</span>
+                  <span>Results &amp; Plots</span>
+                </button>
+                <button type="button" class="feedback-chip" data-feedback-area="Install / AI MCP" data-area-slug="install_mcp" aria-pressed="false">
+                  <span aria-hidden="true">⚙</span>
+                  <span>Install / AI MCP</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="feedback-field">
+              <label class="feedback-label" for="feedback-goal">What were you trying to accomplish? <span class="feedback-optional">(optional)</span></label>
+              <textarea id="feedback-goal"
+                        class="feedback-textarea"
+                        data-feedback-goal
+                        rows="3"
+                        placeholder="e.g., Sweeping bend radius on a ridge waveguide in a .nys script and checking TE0/TM0 confinement"></textarea>
+            </div>
+
+            <div class="feedback-field">
+              <label class="feedback-label" for="feedback-friction">Where did you hesitate, retry, or expect something different? <span class="feedback-optional">(optional)</span></label>
+              <textarea id="feedback-friction"
+                        class="feedback-textarea"
+                        data-feedback-friction
+                        rows="4"
+                        placeholder="e.g., Expected the script editor autocomplete or error span to highlight the unit mismatch before running solve_run"></textarea>
+            </div>
+
+            <div class="feedback-field">
+              <label class="feedback-label" for="feedback-context">Context Snapshot <span class="feedback-optional">(optional — version, OS, active tab, solver/mesh summary)</span></label>
+              <textarea id="feedback-context"
+                        class="feedback-textarea feedback-textarea--mono"
+                        data-feedback-context
+                        rows="4"
+                        placeholder="nyx v0.3.0 · OS / arch · active tab or command · optional non-confidential snippet"></textarea>
+            </div>
+          </div>
+        </details>
+      </section>
+    </div>
+
+    <div class="feedback-submit-col">
+      <section class="card card--shadow feedback-preview-card" aria-labelledby="submit-preview-heading">
+        <div class="kicker" style="margin-bottom: 0.25rem;">
+          <span class="kicker-rule" aria-hidden="true"></span>
+          <span>03 · PREVIEW &amp; SEND</span>
+        </div>
+        <h2 id="submit-preview-heading" style="margin-bottom: 0.35rem;">Formatted Feedback Packet</h2>
+        <p class="card-desc">
+          Live Markdown preview generated in your browser. Copy it with one click or send it via your preferred channel below.
+        </p>
+
+        <div class="solver-log" style="margin: 0.5rem 0 0.75rem;">
+          <div class="solver-log-head">
+            <span class="solver-log-title">MARKDOWN PREVIEW · LOCAL BUFFER</span>
+            <div style="display: flex; align-items: center; gap: 0.45rem;">
+              <button type="button" class="btn-copy" data-feedback-reset title="Clear all feedback fields">Reset</button>
+              <button type="button" class="btn-copy" data-feedback-copy>Copy Markdown</button>
+            </div>
+          </div>
+          <pre class="solver-log-pre" id="feedback-preview-pre" aria-label="Formatted feedback markdown preview"><code data-feedback-preview></code></pre>
+        </div>
+
+        <p class="feedback-status" data-feedback-status aria-live="polite" style="margin: 0 0 0.5rem;"></p>
+
+        {% if feedback_url != "" %}
+          <div class="feedback-actions">
+            <button type="button" class="btn btn-primary" data-feedback-yakforms-btn>
+              Copy feedback &amp; open Yakforms →
+            </button>
+            <a class="btn"
+               data-feedback-yakforms-link
+               href="{{ feedback_url }}"
+               target="_blank"
+               rel="noopener">
+              Open Yakforms directly ↗
+            </a>
+            <button type="button" class="btn" data-feedback-copy-primary>
+              Copy formatted feedback
+            </button>
+            <a class="btn"
+               data-feedback-github-link
+               href="{{ repo_url }}/issues/new?template=feedback.yml"
+               target="_blank"
+               rel="noopener">
+              Open pre-filled GitHub Issue ↗
+            </a>
+          </div>
+        {% else %}
+          <div class="feedback-actions">
+            <button type="button" class="btn btn-primary" data-feedback-copy-primary>
+              Copy formatted feedback
+            </button>
+            <a class="btn"
+               data-feedback-github-link
+               href="{{ repo_url }}/issues/new?template=feedback.yml"
+               target="_blank"
+               rel="noopener">
+              Open pre-filled GitHub Issue ↗
+            </a>
+          </div>
+        {% endif %}
+
+        <div class="feedback-alt-channels">
+          <h3 class="feedback-alt-heading">Other Channels &amp; Private Reporting</h3>
+          <ul class="footer-list" style="font-size: 0.84rem;">
+            <li>
+              <a href="{{ get_url(path='/accessibility/') }}">Private / accessibility barrier reporting →</a>
+            </li>
+            <li>
+              <a href="{{ repo_url }}/issues/new?template=bug_report.yml" target="_blank" rel="noopener">Reproducible solver or crash bug report (GitHub) ↗</a>
+            </li>
+          </ul>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  {% if feedback_url != "" %}
+  <section class="section-band" aria-labelledby="yakforms-embed-heading">
+    <div class="section-head">
+      <div>
+        <div class="kicker"><span class="kicker-rule" aria-hidden="true"></span><span>04 · EMBEDDED YAKFORMS</span></div>
+        <h2 id="yakforms-embed-heading">Submit Directly via Yakforms</h2>
+      </div>
+      <a class="btn" data-feedback-yakforms-link href="{{ feedback_url }}" target="_blank" rel="noopener">Open in new tab ↗</a>
+    </div>
+    <p style="color: var(--color-muted); max-width: 72ch;">
+      Hosted on Yakforms (Framaforms / Drupal Webform, no GitHub account required). If you already selected chips above, click <strong>Copy feedback &amp; open Yakforms</strong> to pre-fill query parameters and paste your formatted packet.
+    </p>
+    <div class="feedback-iframe-wrap">
+      <iframe class="feedback-iframe"
+              data-feedback-iframe
+              src="{{ feedback_url }}"
+              title="nyx feedback form (Yakforms)"
+              loading="lazy"></iframe>
+    </div>
+  </section>
+  {% endif %}
+
+  {% if section.content %}
+  <section class="section-band">
+    <div class="prose">
+      {{ section.content | safe }}
+    </div>
+  </section>
+  {% endif %}
+</div>
+{% endblock content %}

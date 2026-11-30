@@ -11,12 +11,11 @@ use crate::platform::windows::{evacuate_to_temp_and_relaunch, run_reap_final};
 use crate::platform::{native_backend, HostPaths};
 use crate::process::OsProcessInspector;
 use crate::report::InstallReport;
-#[cfg(feature = "gui")]
-use crate::tx::locate_manifest;
 use crate::tx::{
-    exit_code_of, run_doctor, run_install_or_upgrade, run_repair, run_status, run_uninstall,
-    ExitError, TxOptions, TxProgress,
+    exit_code_of, locate_manifest, run_doctor, run_install_or_upgrade, run_repair, run_status,
+    run_uninstall, ExitError, TxOptions, TxProgress,
 };
+use crate::update::{check_latest_release, download_and_verify_update, UpdateCheck};
 use anyhow::{bail, Result};
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -25,6 +24,8 @@ use std::path::{Path, PathBuf};
 pub enum Action {
     Install,
     Upgrade,
+    Update,
+    CheckUpdate,
     Repair,
     Uninstall,
     Status,
@@ -39,6 +40,8 @@ pub struct ParsedArgs {
     pub bundle: Option<PathBuf>,
     pub from_dir: Option<PathBuf>,
     pub from_app: Option<PathBuf>,
+    pub check: bool,
+    pub prerelease: bool,
     pub yes: bool,
     pub quiet: bool,
     pub json: bool,
@@ -50,9 +53,9 @@ pub struct ParsedArgs {
 
 pub fn print_help(prog_name: &str) {
     println!(
-        "{prog_name} {} — installer and uninstaller for nyx\n\n\
+        "{prog_name} {} — installer, updater, and uninstaller for nyx\n\n\
          Usage:\n\
-           {prog_name} [install|upgrade|repair|uninstall|status|doctor] [OPTIONS]\n\n\
+           {prog_name} [install|upgrade|update|check-update|repair|uninstall|status|doctor] [OPTIONS]\n\n\
          Options:\n\
            --user                 Install for current user only (default)\n\
            --system               Install system-wide (requires Admin/root)\n\
@@ -60,6 +63,8 @@ pub fn print_help(prog_name: &str) {
            --bundle FILE          Install from .nyxpack or .zip bundle instead of embedded payload\n\
            --from-dir DIR         Install from unpacked distribution directory\n\
            --from-app APP         Install macOS app bundle from existing Nyx.app\n\
+           --check                (update) Check for newer release without downloading or installing\n\
+           --prerelease           (update/check-update) Include pre-release builds\n\
            --no-path              Do not modify user/system PATH\n\
            --no-desktop           Do not create Start Menu / desktop entry\n\
            --desktop              Force desktop entry creation on headless Linux\n\
@@ -74,7 +79,7 @@ pub fn print_help(prog_name: &str) {
            --cli                  Force terminal CLI/TTY mode (skip GUI wizard)\n\
            -y, --yes              Non-interactive confirmation\n\
            -q, --quiet            Minimal output\n\
-           --json                 Emit machine-readable install_report.v1 JSON on stdout\n\
+           --json                 Emit machine-readable JSON on stdout\n\
            -V, --version          Print version and exit\n\
            -h, --help             Print this help message and exit",
         env!("CARGO_PKG_VERSION")
@@ -87,6 +92,8 @@ pub fn parse_args(args: &[String]) -> Result<ParsedArgs> {
     let mut bundle = None;
     let mut from_dir = None;
     let mut from_app = None;
+    let mut check = false;
+    let mut prerelease = false;
     let mut yes = false;
     let mut quiet = false;
     let mut json = false;
@@ -106,6 +113,8 @@ pub fn parse_args(args: &[String]) -> Result<ParsedArgs> {
         match a {
             "install" if action.is_none() => action = Some(Action::Install),
             "upgrade" if action.is_none() => action = Some(Action::Upgrade),
+            "update" if action.is_none() => action = Some(Action::Update),
+            "check-update" if action.is_none() => action = Some(Action::CheckUpdate),
             "repair" if action.is_none() => action = Some(Action::Repair),
             "uninstall" | "remove" if action.is_none() => action = Some(Action::Uninstall),
             "status" if action.is_none() => action = Some(Action::Status),
@@ -143,6 +152,8 @@ pub fn parse_args(args: &[String]) -> Result<ParsedArgs> {
                 from_app = Some(PathBuf::from(need_val(i, "--from-app")?));
                 i += 1;
             }
+            "--check" => check = true,
+            "--prerelease" => prerelease = true,
             "--no-path" => tx.add_path = false,
             "--no-desktop" => tx.desktop = false,
             "--desktop" => {
@@ -184,6 +195,8 @@ pub fn parse_args(args: &[String]) -> Result<ParsedArgs> {
         bundle,
         from_dir,
         from_app,
+        check,
+        prerelease,
         yes,
         quiet,
         json,
@@ -246,6 +259,37 @@ fn print_human_report(r: &InstallReport, quiet: bool) {
     }
     for n in &r.next_steps {
         println!("next: {n}");
+    }
+}
+
+fn print_check_update(info: &UpdateCheck, json: bool, quiet: bool) {
+    if json {
+        let payload = serde_json::json!({
+            "current": info.current,
+            "latest": info.latest,
+            "update_available": info.update_available,
+            "release_url": info.release_url,
+            "asset": info.asset_name,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).unwrap_or_default()
+        );
+        return;
+    }
+    if quiet {
+        return;
+    }
+    if info.update_available {
+        println!("update available: nyx {} -> {}", info.current, info.latest);
+        println!("  release: {}", info.release_url);
+        println!("  asset:   {}", info.asset_name);
+        println!("next: run `nyx-setup update` to download and install");
+    } else {
+        println!(
+            "nyx {} is up to date (latest: {})",
+            info.current, info.latest
+        );
     }
 }
 
@@ -388,7 +432,173 @@ pub fn entry() -> i32 {
         }
     };
 
+    if resolved_action == Action::CheckUpdate
+        || (resolved_action == Action::Update && parsed.check)
+    {
+        let current_version = locate_manifest(
+            parsed.tx.prefix.as_deref(),
+            Some(&current_exe),
+            backend.as_ref(),
+            parsed.tx.effective_scope(),
+            &paths,
+        )
+        .map(|(_, m)| m.nyx_version)
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+        return match check_latest_release(&current_version, parsed.prerelease) {
+            Ok(info) => {
+                print_check_update(&info, parsed.json, parsed.quiet);
+                0
+            }
+            Err(e) => {
+                let code = exit_code_of(&e);
+                if parsed.json {
+                    let payload = serde_json::json!({
+                        "ok": false,
+                        "error": e.to_string(),
+                    });
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&payload).unwrap_or_default()
+                    );
+                } else {
+                    eprintln!("{prog_name}: error: {e}");
+                }
+                code
+            }
+        };
+    }
+
     let result: Result<InstallReport> = match resolved_action {
+        Action::Update => {
+            let current_version = locate_manifest(
+                parsed.tx.prefix.as_deref(),
+                Some(&current_exe),
+                backend.as_ref(),
+                parsed.tx.effective_scope(),
+                &paths,
+            )
+            .map(|(_, m)| m.nyx_version)
+            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+            let info = match check_latest_release(&current_version, parsed.prerelease) {
+                Ok(info) => info,
+                Err(e) => {
+                    let code = exit_code_of(&e);
+                    if parsed.json {
+                        let mut err_report = InstallReport::new(
+                            "upgrade",
+                            parsed.tx.effective_scope(),
+                            parsed
+                                .tx
+                                .prefix
+                                .as_ref()
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_default(),
+                            parsed.tx.dry_run,
+                        );
+                        err_report.ok = false;
+                        err_report.errors.push(e.to_string());
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&err_report).unwrap_or_default()
+                        );
+                    } else {
+                        eprintln!("{prog_name}: error: {e}");
+                    }
+                    return code;
+                }
+            };
+            if !info.update_available {
+                if !parsed.json {
+                    if !parsed.quiet {
+                        println!(
+                            "nyx {} is already up to date (latest: {})",
+                            info.current, info.latest
+                        );
+                    }
+                    return 0;
+                }
+                let root = parsed
+                    .tx
+                    .prefix
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .or_else(|| {
+                        backend
+                            .default_install_root(parsed.tx.effective_scope(), &paths)
+                            .ok()
+                            .map(|p| p.display().to_string())
+                    })
+                    .unwrap_or_default();
+                let mut r = InstallReport::new(
+                    "upgrade",
+                    parsed.tx.effective_scope(),
+                    root,
+                    parsed.tx.dry_run,
+                );
+                r.nyx_version = Some(info.current.clone());
+                r.previous_version = Some(info.current);
+                r.next_steps.push("nyx is already up to date".into());
+                Ok(r)
+            } else {
+                if !parsed.yes
+                    && !parsed.tx.dry_run
+                    && !confirm_tty(&format!("Update nyx {} -> {}?", info.current, info.latest))
+                {
+                    eprintln!("{prog_name}: aborted (pass --yes for non-interactive update)");
+                    return 2;
+                }
+                if parsed.tx.dry_run {
+                    let root = parsed
+                        .tx
+                        .prefix
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .or_else(|| {
+                            backend
+                                .default_install_root(parsed.tx.effective_scope(), &paths)
+                                .ok()
+                                .map(|p| p.display().to_string())
+                        })
+                        .unwrap_or_default();
+                    let mut r = InstallReport::new(
+                        "upgrade",
+                        parsed.tx.effective_scope(),
+                        root,
+                        true,
+                    );
+                    r.nyx_version = Some(info.latest.clone());
+                    r.previous_version = Some(info.current);
+                    r.next_steps
+                        .push(format!("would download and verify {}", info.asset_name));
+                    Ok(r)
+                } else {
+                    if !parsed.quiet && !parsed.json {
+                        println!("Downloading nyx {} ({})...", info.latest, info.asset_name);
+                    }
+                    match download_and_verify_update(&info) {
+                        Ok(verified) => {
+                            if !parsed.quiet && !parsed.json {
+                                println!("Verified SHA-256: {}", verified.sha256);
+                            }
+                            let zip_source = PayloadSource::Zip {
+                                path: verified.path().to_path_buf(),
+                            };
+                            run_install_or_upgrade(
+                                "upgrade",
+                                &zip_source,
+                                &parsed.tx,
+                                backend.as_ref(),
+                                &inspector,
+                                &paths,
+                                &mut progress_printer,
+                            )
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+            }
+        }
+        Action::CheckUpdate => unreachable!(),
         Action::Install | Action::Upgrade => {
             let Some(ref src) = source else {
                 eprintln!("{prog_name}: no embedded payload or --bundle / --from-dir / --from-app source found");
@@ -489,7 +699,7 @@ pub fn entry() -> i32 {
                 let mut err_report = InstallReport::new(
                     match resolved_action {
                         Action::Install => "install",
-                        Action::Upgrade => "upgrade",
+                        Action::Upgrade | Action::Update | Action::CheckUpdate => "upgrade",
                         Action::Repair => "repair",
                         Action::Uninstall => "uninstall",
                         Action::Status => "status",

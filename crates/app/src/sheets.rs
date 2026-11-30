@@ -192,6 +192,7 @@ impl App {
             Sheet::Share => kit::modal(ctx, "share", 820.0, |ui| self.sheet_share(ui)),
             Sheet::Open => kit::modal(ctx, "open", 820.0, |ui| self.sheet_open(ui)),
             Sheet::About => kit::modal(ctx, "about", 760.0, |ui| self.sheet_about(ui)),
+            Sheet::Feedback => kit::modal(ctx, "feedback", 740.0, |ui| self.sheet_feedback(ui)),
         };
         if close {
             self.shell.sheet = Sheet::None;
@@ -375,11 +376,11 @@ impl App {
         let line_count = self.nys.code.split('\n').count().max(1);
         let digits = line_count.to_string().len().max(2);
         let gutter_w = digits as f32 * char_w + 26.0;
-        let error_map: BTreeMap<usize, String> = self.nys.error_lines.iter().cloned().collect();
-        let error_set: BTreeSet<usize> = error_map.keys().copied().collect();
+        let check_error_set: BTreeSet<usize> = self.nys.error_lines.iter().map(|(ln, _)| *ln).collect();
+        let nys_commands = std::sync::Arc::clone(&self.nys_commands);
 
         let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _wrap_width: f32| {
-            let job = nys_highlight_layout(ui.ctx(), buf.as_str(), mono_font.clone(), &error_set);
+            let job = nys_highlight_layout(ui.ctx(), buf.as_str(), mono_font.clone(), &check_error_set, Some(nys_commands.as_ref()));
             ui.fonts_mut(|f| f.layout_job(job))
         };
 
@@ -408,6 +409,10 @@ impl App {
                                 .layouter(&mut layouter)
                                 .hint_text("# Write .nys commands here, e.g.\n# nyx.mesh_build()\n# nyx.solve_run()")
                                 .show(ui);
+
+                            // Merge live parse diagnostics with check/run errors (check/run errors take priority on the same line).
+                            let live_parsed = cached_highlight_parse(&ctx, &self.nys.code, Some(self.nys_commands.as_ref()));
+                            let error_map = merge_error_lines(&self.nys.code, &self.nys.error_lines, &live_parsed.diagnostics);
 
                             // Paint gutter aligned 1:1 with the laid-out rows of the TextEdit galley
                             let full_gutter = egui::Rect::from_min_max(
@@ -1561,9 +1566,95 @@ impl App {
 
     /// The version, the licence and what the fonts are (no font is shipped with nyx; the fonts inside egui keep their own licences).
     fn sheet_about(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
         ui.label(kit::title("nyx", 42.0));
         ui.label(RichText::new("creative chaos.").font(theme::title(20.0)));
         ui.label(kit::muted(ui, format!("Version {}. Finite-element photonics and phononics.", env!("CARGO_PKG_VERSION"))));
+        ui.add_space(10.0);
+        kit::label_caps(ui, "Updates & feedback", "");
+        if let Some(ws) = &mut self.shell.ws {
+            let mut auto = ws.settings.check_updates;
+            if ui
+                .checkbox(&mut auto, "Check for updates automatically (once daily, GitHub Releases only)")
+                .changed()
+            {
+                ws.settings.check_updates = auto;
+                let _ = ws.save_settings();
+            }
+        }
+        let status = self.updater.status.clone();
+        let checking = matches!(status, crate::update::UpdateStatus::Checking);
+        let mut do_check = false;
+        let mut do_install = false;
+        let mut open_notes: Option<String> = None;
+        let mut open_feedback = false;
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(!checking, egui::Button::new(if checking { "Checking…" } else { "Check now" }))
+                .clicked()
+            {
+                do_check = true;
+            }
+            match &status {
+                crate::update::UpdateStatus::Idle => {
+                    ui.label(kit::muted(ui, "Checks GitHub Releases over HTTPS with zero telemetry.").size(12.5));
+                }
+                crate::update::UpdateStatus::Checking => {
+                    ui.spinner();
+                    ui.label(kit::muted(ui, "Checking GitHub Releases…").size(12.5));
+                }
+                crate::update::UpdateStatus::UpToDate => {
+                    kit::status(ui, kit::State::Done, "Up to date");
+                }
+                crate::update::UpdateStatus::Available(rel) => {
+                    ui.label(
+                        RichText::new(format!("v{} available", rel.version))
+                            .color(theme::accent(&ctx))
+                            .strong(),
+                    );
+                    if kit::primary(ui, "Install update").clicked() {
+                        do_install = true;
+                    }
+                    if kit::ghost(ui, "Release notes").clicked() {
+                        open_notes = Some(rel.html_url.clone());
+                    }
+                }
+                crate::update::UpdateStatus::Failed(err) => {
+                    ui.label(RichText::new(err).color(theme::danger(&ctx)).size(12.5));
+                }
+            }
+            if kit::ghost(ui, "Send feedback…").clicked() {
+                open_feedback = true;
+            }
+        });
+        if let Some(note) = &self.updater.install_note {
+            ui.label(kit::muted(ui, note).size(12.5));
+        }
+        if do_check {
+            self.check_for_updates_now();
+        }
+        if do_install {
+            let fallback_url = match &self.updater.status {
+                crate::update::UpdateStatus::Available(rel) => rel.html_url.clone(),
+                _ => crate::update::RELEASES_HTML_URL.to_string(),
+            };
+            match crate::update::launch_self_update() {
+                Ok(()) => {
+                    self.updater.install_note = Some("Launched nyx-setup update in the background.".into());
+                }
+                Err(msg) => {
+                    self.updater.install_note = Some(msg);
+                    ctx.open_url(egui::OpenUrl::new_tab(fallback_url));
+                }
+            }
+        }
+        if let Some(url) = open_notes {
+            ctx.open_url(egui::OpenUrl::new_tab(url));
+        }
+        if open_feedback {
+            self.user_feedback.status_msg = None;
+            self.shell.sheet = Sheet::Feedback;
+        }
         ui.add_space(10.0);
         kit::label_caps(ui, "Licence", "");
         ui.label("nyx is dual licensed: you may use it under the GNU Affero General Public License, version 3, or under a commercial licence, whichever you choose.");
@@ -1584,6 +1675,12 @@ impl App {
         let before = s.clone();
         let mut go_back = false;
         let mut reveal_root = false;
+        let mut do_check_update = false;
+        let mut do_install_update = false;
+        let mut open_release_url: Option<String> = None;
+        let mut open_feedback = false;
+        let update_status = self.updater.status.clone();
+        let update_install_note = self.updater.install_note.clone();
         let (auto_base, eff_zoom) = crate::shell::resolve_effective_scale(
             "auto",
             s.zoom,
@@ -1655,6 +1752,73 @@ impl App {
                         ui.horizontal(|ui| {
                             ui.label("Run shared scripts");
                             kit::readonly_chip(ui, "ask first");
+                        });
+                    });
+                    ui.add_space(10.0);
+                    kit::plain_card(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(RichText::new("UPDATES & FEEDBACK").size(12.5).strong());
+                        ui.horizontal(|ui| {
+                            ui.label("Current version");
+                            kit::readonly_chip(ui, concat!("v", env!("CARGO_PKG_VERSION")));
+                        });
+                        ui.checkbox(
+                            &mut s.check_updates,
+                            "Check for updates automatically (once daily, GitHub Releases only)",
+                        );
+                        let checking = matches!(update_status, crate::update::UpdateStatus::Checking);
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .add_enabled(!checking, egui::Button::new(if checking { "Checking…" } else { "Check now" }))
+                                .clicked()
+                            {
+                                do_check_update = true;
+                            }
+                            match &update_status {
+                                crate::update::UpdateStatus::Idle => {
+                                    ui.label(
+                                        kit::muted(ui, "Zero telemetry. Respects NYX_OFFLINE and NYX_NO_UPDATE_CHECK.")
+                                            .size(12.5),
+                                    );
+                                }
+                                crate::update::UpdateStatus::Checking => {
+                                    ui.spinner();
+                                    ui.label(kit::muted(ui, "Checking GitHub Releases…").size(12.5));
+                                }
+                                crate::update::UpdateStatus::UpToDate => {
+                                    kit::status(ui, kit::State::Done, "Up to date");
+                                }
+                                crate::update::UpdateStatus::Available(rel) => {
+                                    ui.label(
+                                        RichText::new(format!("v{} available", rel.version))
+                                            .color(theme::accent(&ctx))
+                                            .strong(),
+                                    );
+                                    if kit::primary(ui, "Install update").clicked() {
+                                        do_install_update = true;
+                                    }
+                                    if ui.link("Release notes").clicked() {
+                                        open_release_url = Some(rel.html_url.clone());
+                                    }
+                                }
+                                crate::update::UpdateStatus::Failed(err) => {
+                                    ui.label(RichText::new(err).color(theme::danger(&ctx)).size(12.5));
+                                }
+                            }
+                        });
+                        if let Some(note) = &update_install_note {
+                            ui.label(kit::muted(ui, note).size(12.5));
+                        }
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if kit::ghost(ui, "Send feedback…").clicked() {
+                                open_feedback = true;
+                            }
+                            ui.label(
+                                kit::muted(ui, "Quick pulse or detailed feedback with live opt-in preview.").size(12.5),
+                            );
                         });
                     });
                 };
@@ -1802,6 +1966,31 @@ impl App {
         if reveal_root {
             self.reveal(&root);
         }
+        if do_check_update {
+            self.check_for_updates_now();
+        }
+        if do_install_update {
+            let fallback_url = match &self.updater.status {
+                crate::update::UpdateStatus::Available(rel) => rel.html_url.clone(),
+                _ => crate::update::RELEASES_HTML_URL.to_string(),
+            };
+            match crate::update::launch_self_update() {
+                Ok(()) => {
+                    self.updater.install_note = Some("Launched nyx-setup update in the background.".into());
+                }
+                Err(msg) => {
+                    self.updater.install_note = Some(msg);
+                    ctx.open_url(egui::OpenUrl::new_tab(fallback_url));
+                }
+            }
+        }
+        if let Some(url) = open_release_url {
+            ctx.open_url(egui::OpenUrl::new_tab(url));
+        }
+        if open_feedback {
+            self.user_feedback.status_msg = None;
+            self.shell.sheet = Sheet::Feedback;
+        }
         if s != before {
             ctx.request_repaint(); // `sync_look` applies the look at the start of the next frame
             if let Some(ws) = &mut self.shell.ws {
@@ -1946,182 +2135,313 @@ fn lcs_line_diff(old: &str, new: &str) -> Vec<DiffLine> {
     out
 }
 
-const PY_KEYWORDS: &[&str] = &[
-    "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class",
-    "continue", "def", "del", "elif", "else", "except", "finally", "for", "from", "global",
-    "if", "import", "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise",
-    "return", "try", "while", "with", "yield",
-];
-
-fn is_ident_start(b: u8) -> bool {
-    b.is_ascii_alphabetic() || b == b'_'
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ParseCacheKey {
+    text_hash: u64,
+    text_len: usize,
+    has_commands: bool,
 }
 
-fn is_ident_cont(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
+#[derive(Clone)]
+struct ParseCacheEntry {
+    key: ParseCacheKey,
+    result: std::sync::Arc<nyx_script::highlight::HighlightResult>,
 }
 
-/// Builds an unwrapped (`wrap.max_width = INFINITY`) syntax-highlighted `LayoutJob` using only `theme::syntax_*` colors.
-fn nys_highlight_layout(ctx: &egui::Context, text: &str, font: egui::FontId, error_lines: &BTreeSet<usize>) -> egui::text::LayoutJob {
-    let mut job = egui::text::LayoutJob::default();
-    job.wrap.max_width = f32::INFINITY;
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LayoutCacheKey {
+    text_hash: u64,
+    text_len: usize,
+    is_dark: bool,
+    high_contrast: bool,
+    font_size_bits: u32,
+    error_lines_fp: u64,
+    has_commands: bool,
+}
 
-    let col_text = theme::text(ctx);
-    let col_kw = theme::syntax_keyword(ctx);
-    let col_str = theme::syntax_string(ctx);
-    let col_cmt = theme::syntax_comment(ctx);
-    let col_num = theme::syntax_number(ctx);
-    let col_call = theme::syntax_call(ctx);
-    let err_bg = theme::syntax_error_bg(ctx);
-    let err_stroke = egui::Stroke::new(1.0, theme::danger(ctx));
+#[derive(Clone)]
+struct LayoutCacheEntry {
+    key: LayoutCacheKey,
+    job: egui::text::LayoutJob,
+}
 
-    let push_span = |job: &mut egui::text::LayoutJob, slice: &str, color: Color32, line_no: &mut usize| {
-        let mut start = 0;
-        for (idx, ch) in slice.char_indices() {
-            if ch == '\n' {
-                if idx > start {
-                    let has_err = error_lines.contains(line_no);
-                    job.append(
-                        &slice[start..idx],
-                        0.0,
-                        egui::TextFormat {
-                            font_id: font.clone(),
-                            color,
-                            background: if has_err { err_bg } else { Color32::TRANSPARENT },
-                            underline: if has_err { err_stroke } else { egui::Stroke::NONE },
-                            ..Default::default()
-                        },
-                    );
-                }
-                job.append(
-                    "\n",
-                    0.0,
-                    egui::TextFormat { font_id: font.clone(), color, ..Default::default() },
-                );
-                *line_no += 1;
-                start = idx + 1;
-            }
-        }
-        if start < slice.len() {
-            let has_err = error_lines.contains(line_no);
-            job.append(
-                &slice[start..],
-                0.0,
-                egui::TextFormat {
-                    font_id: font.clone(),
-                    color,
-                    background: if has_err { err_bg } else { Color32::TRANSPARENT },
-                    underline: if has_err { err_stroke } else { egui::Stroke::NONE },
-                    ..Default::default()
-                },
-            );
-        }
+fn hash_bytes(s: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    s.hash(&mut h);
+    h.finish()
+}
+
+fn hash_error_lines(lines: &BTreeSet<usize>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for &ln in lines {
+        ln.hash(&mut h);
+    }
+    h.finish()
+}
+
+fn cached_highlight_parse(
+    ctx: &egui::Context,
+    text: &str,
+    commands: Option<&std::collections::HashSet<String>>,
+) -> std::sync::Arc<nyx_script::highlight::HighlightResult> {
+    let key = ParseCacheKey {
+        text_hash: hash_bytes(text),
+        text_len: text.len(),
+        has_commands: commands.is_some(),
     };
-
-    let bytes = text.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
-    let mut line_no = 1usize;
-
-    while i < len {
-        let b = bytes[i];
-        // Comment `# ...`
-        if b == b'#' {
-            let start = i;
-            while i < len && bytes[i] != b'\n' {
-                i += 1;
-            }
-            push_span(&mut job, &text[start..i], col_cmt, &mut line_no);
-            continue;
+    let id = egui::Id::unique("nyx_nys_parse_cache");
+    if let Some(entry) = ctx.data(|d| d.get_temp::<ParseCacheEntry>(id)) {
+        if entry.key == key {
+            return entry.result;
         }
-        // String literal (single, double, or triple-quoted)
-        if b == b'"' || b == b'\'' {
-            let start = i;
-            let q = b;
-            let triple = i + 2 < len && bytes[i + 1] == q && bytes[i + 2] == q;
-            i += if triple { 3 } else { 1 };
-            while i < len {
-                if bytes[i] == b'\\' && i + 1 < len {
-                    let next_len = text[i + 1..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
-                    i += 1 + next_len;
+    }
+    let result = std::sync::Arc::new(nyx_script::highlight::highlight(text, commands));
+    ctx.data_mut(|d| d.insert_temp(id, ParseCacheEntry { key, result: std::sync::Arc::clone(&result) }));
+    result
+}
+
+fn merge_error_lines(
+    text: &str,
+    check_errors: &[(usize, String)],
+    diagnostics: &[nyx_script::highlight::DiagnosticSpan],
+) -> BTreeMap<usize, String> {
+    let mut map: BTreeMap<usize, String> = BTreeMap::new();
+    if !diagnostics.is_empty() {
+        let mut line_starts = vec![0usize];
+        for (i, &b) in text.as_bytes().iter().enumerate() {
+            if b == b'\n' {
+                line_starts.push(i + 1);
+            }
+        }
+        for d in diagnostics {
+            let off = d.range.start.min(text.len());
+            let ln = line_starts.partition_point(|&s| s <= off).max(1);
+            map.entry(ln)
+                .and_modify(|e| {
+                    if !e.contains(&d.message) {
+                        e.push('\n');
+                        e.push_str(&d.message);
+                    }
+                })
+                .or_insert_with(|| d.message.clone());
+        }
+    }
+    // Check/run errors take priority over live parse diagnostics on the same line.
+    for (ln, msg) in check_errors {
+        map.insert(*ln, msg.clone());
+    }
+    map
+}
+
+fn clamp_floor_char(text: &str, mut idx: usize) -> usize {
+    idx = idx.min(text.len());
+    while idx > 0 && !text.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn clamp_ceil_char(text: &str, mut idx: usize) -> usize {
+    idx = idx.min(text.len());
+    while idx < text.len() && !text.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
+}
+
+fn collect_underline_ranges(
+    text: &str,
+    diagnostics: &[nyx_script::highlight::DiagnosticSpan],
+    error_lines: &BTreeSet<usize>,
+) -> Vec<std::ops::Range<usize>> {
+    let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
+    for d in diagnostics {
+        let s = clamp_floor_char(text, d.range.start);
+        let e = clamp_ceil_char(text, d.range.end);
+        if s < e {
+            ranges.push(s..e);
+        }
+    }
+    if !error_lines.is_empty() {
+        let bytes = text.as_bytes();
+        let mut line_no = 1usize;
+        let mut line_start = 0usize;
+        for (i, &b) in bytes.iter().enumerate() {
+            if b == b'\n' {
+                if error_lines.contains(&line_no) {
+                    let line_end = if i > line_start && bytes[i - 1] == b'\r' { i - 1 } else { i };
+                    if line_start < line_end {
+                        ranges.push(line_start..line_end);
+                    }
+                }
+                line_no += 1;
+                line_start = i + 1;
+            }
+        }
+        if line_start < bytes.len() && error_lines.contains(&line_no) {
+            let line_end = if bytes.ends_with(b"\r") && bytes.len() > line_start { bytes.len() - 1 } else { bytes.len() };
+            if line_start < line_end {
+                ranges.push(line_start..line_end);
+            }
+        }
+    }
+    if ranges.len() > 1 {
+        ranges.sort_by_key(|r| (r.start, r.end));
+        let mut merged: Vec<std::ops::Range<usize>> = Vec::with_capacity(ranges.len());
+        for r in ranges {
+            if let Some(last) = merged.last_mut() {
+                if r.start <= last.end {
+                    last.end = last.end.max(r.end);
                     continue;
                 }
-                if triple {
-                    if i + 2 < len && bytes[i] == q && bytes[i + 1] == q && bytes[i + 2] == q {
-                        i += 3;
-                        break;
-                    }
-                } else if bytes[i] == q || bytes[i] == b'\n' {
-                    if bytes[i] == q {
-                        i += 1;
-                    }
-                    break;
-                }
-                let ch_len = text[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
-                i += ch_len;
             }
-            push_span(&mut job, &text[start..i], col_str, &mut line_no);
-            continue;
+            merged.push(r);
         }
-        // Number literal
-        if b.is_ascii_digit() || (b == b'.' && i + 1 < len && bytes[i + 1].is_ascii_digit()) {
-            let start = i;
-            if b == b'0' && i + 1 < len && matches!(bytes[i + 1], b'x' | b'X' | b'b' | b'B' | b'o' | b'O') {
-                i += 2;
-                while i < len && (bytes[i].is_ascii_hexdigit() || bytes[i] == b'_') {
-                    i += 1;
-                }
-            } else {
-                while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'_' || bytes[i] == b'.') {
-                    i += 1;
-                }
-                if i < len && matches!(bytes[i], b'e' | b'E') {
-                    i += 1;
-                    if i < len && matches!(bytes[i], b'+' | b'-') {
-                        i += 1;
-                    }
-                    while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
-                        i += 1;
-                    }
-                }
-            }
-            push_span(&mut job, &text[start..i], col_num, &mut line_no);
-            continue;
-        }
-        // Identifier / keyword / function call
-        if is_ident_start(b) {
-            let start = i;
-            // String prefix like f"..." or r"..."
-            if matches!(b, b'f' | b'F' | b'r' | b'R' | b'b' | b'B') && i + 1 < len && matches!(bytes[i + 1], b'"' | b'\'') {
-                i += 1;
-                push_span(&mut job, &text[start..i], col_str, &mut line_no);
-                continue;
-            }
-            while i < len && is_ident_cont(bytes[i]) {
-                i += 1;
-            }
-            let ident = &text[start..i];
-            let mut look = i;
-            while look < len && bytes[look] == b' ' {
-                look += 1;
-            }
-            let is_call = look < len && bytes[look] == b'(';
-            let col = if PY_KEYWORDS.contains(&ident) {
-                col_kw
-            } else if is_call || ident == "nyx" {
-                col_call
-            } else {
-                col_text
-            };
-            push_span(&mut job, ident, col, &mut line_no);
-            continue;
-        }
-        // Single character / punctuation / newline / UTF-8 char
-        let ch_len = text[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
-        push_span(&mut job, &text[i..i + ch_len], col_text, &mut line_no);
-        i += ch_len;
+        return merged;
+    }
+    ranges
+}
+
+fn build_highlight_layout_job(
+    ctx: &egui::Context,
+    text: &str,
+    parsed: &nyx_script::highlight::HighlightResult,
+    font: &egui::FontId,
+    error_lines: &BTreeSet<usize>,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob {
+        text: text.to_owned(),
+        wrap: egui::text::TextWrapping { max_width: f32::INFINITY, ..Default::default() },
+        ..Default::default()
+    };
+    let len = text.len();
+    if len == 0 {
+        return job;
     }
 
+    let default_color = theme::text(ctx);
+    let err_stroke = egui::Stroke::new(1.0, theme::danger(ctx));
+    let underline_ranges = collect_underline_ranges(text, &parsed.diagnostics, error_lines);
+    let spans = &parsed.spans;
+
+    let mut span_idx = 0usize;
+    let mut ul_idx = 0usize;
+    let mut pos = 0usize;
+
+    while pos < len {
+        while span_idx < spans.len() && spans[span_idx].range.end <= pos {
+            span_idx += 1;
+        }
+        while ul_idx < underline_ranges.len() && underline_ranges[ul_idx].end <= pos {
+            ul_idx += 1;
+        }
+
+        let (in_gap, base_color, base_italics, base_ul, next_span_end) =
+            if span_idx < spans.len() && spans[span_idx].range.start <= pos {
+                let sp = &spans[span_idx];
+                let fmt = theme::syntax_format(ctx, sp.class, font.clone());
+                (false, fmt.color, fmt.italics, fmt.underline, sp.range.end)
+            } else {
+                let next_end = if span_idx < spans.len() { spans[span_idx].range.start } else { len };
+                (true, default_color, false, egui::Stroke::NONE, next_end)
+            };
+
+        let (has_overlay_ul, next_ul_end) =
+            if ul_idx < underline_ranges.len() && underline_ranges[ul_idx].start <= pos {
+                (true, underline_ranges[ul_idx].end)
+            } else {
+                let next_end = if ul_idx < underline_ranges.len() { underline_ranges[ul_idx].start } else { len };
+                (false, next_end)
+            };
+
+        let seg_end = next_span_end.min(next_ul_end).min(len);
+        if seg_end <= pos {
+            break;
+        }
+
+        let underline = if has_overlay_ul { err_stroke } else { base_ul };
+
+        // Coalesce pure-whitespace non-underlined gaps into the preceding non-underlined section
+        // so whitespace/newlines never fragment LayoutSections.
+        let pos_idx = egui::text::ByteIndex(pos);
+        let end_idx = egui::text::ByteIndex(seg_end);
+        let merged_ws = in_gap
+            && underline == egui::Stroke::NONE
+            && text.as_bytes()[pos..seg_end].iter().all(|b| b.is_ascii_whitespace())
+            && job.sections.last_mut().is_some_and(|last| {
+                if last.byte_range.end == pos_idx && last.format.underline == egui::Stroke::NONE {
+                    last.byte_range.end = end_idx;
+                    true
+                } else {
+                    false
+                }
+            });
+
+        if !merged_ws {
+            let merged_same = job.sections.last_mut().is_some_and(|last| {
+                if last.byte_range.end == pos_idx
+                    && last.format.color == base_color
+                    && last.format.italics == base_italics
+                    && last.format.underline == underline
+                {
+                    last.byte_range.end = end_idx;
+                    true
+                } else {
+                    false
+                }
+            });
+            if !merged_same {
+                job.sections.push(egui::text::LayoutSection {
+                    leading_space: 0.0,
+                    byte_range: pos_idx..end_idx,
+                    format: egui::TextFormat {
+                        font_id: font.clone(),
+                        color: base_color,
+                        italics: base_italics,
+                        underline,
+                        ..Default::default()
+                    },
+                });
+            }
+        }
+
+        pos = seg_end;
+    }
+
+    job
+}
+
+/// Builds an unwrapped (`wrap.max_width = INFINITY`) syntax-highlighted `LayoutJob` using
+/// `nyx_script::highlight` with 2-level memoization (parse cache + layout cache).
+fn nys_highlight_layout(
+    ctx: &egui::Context,
+    text: &str,
+    font: egui::FontId,
+    error_lines: &BTreeSet<usize>,
+    commands: Option<&std::collections::HashSet<String>>,
+) -> egui::text::LayoutJob {
+    let text_hash = hash_bytes(text);
+    let look = theme::look(ctx);
+    let key = LayoutCacheKey {
+        text_hash,
+        text_len: text.len(),
+        is_dark: theme::is_dark(ctx),
+        high_contrast: look.high_contrast,
+        font_size_bits: font.size.to_bits(),
+        error_lines_fp: hash_error_lines(error_lines),
+        has_commands: commands.is_some(),
+    };
+    let layout_id = egui::Id::unique("nyx_nys_layout_cache");
+    if let Some(entry) = ctx.data(|d| d.get_temp::<LayoutCacheEntry>(layout_id)) {
+        if entry.key == key {
+            return entry.job;
+        }
+    }
+    let parsed = cached_highlight_parse(ctx, text, commands);
+    let job = build_highlight_layout_job(ctx, text, &parsed, &font, error_lines);
+    ctx.data_mut(|d| d.insert_temp(layout_id, LayoutCacheEntry { key, job: job.clone() }));
     job
 }
 
@@ -2482,16 +2802,89 @@ mod tests {
 
         let ctx = egui::Context::default();
         theme::apply(&ctx);
+        let engine = nyx_engine::Engine::new();
+        let cmds = nyx_script::highlight::command_names(&engine);
+        let src = "# comment\nif True:\n    nyx.mesh_build(h=1e-7, name='a')\n";
         let mut errs = BTreeSet::new();
         errs.insert(2);
         let job = nys_highlight_layout(
             &ctx,
-            "# comment\nif True:\n    nyx.mesh_build(h=1e-7, name='a')\n",
+            src,
             egui::FontId::monospace(13.0),
             &errs,
+            Some(&cmds),
         );
         assert_eq!(job.wrap.max_width, f32::INFINITY);
+        assert_eq!(job.text, src);
         assert!(!job.sections.is_empty());
+        // Error-line background is painted once by the gutter/row post-pass, never inside LayoutJob.
+        assert!(job.sections.iter().all(|s| s.format.background == Color32::TRANSPARENT));
+    }
+
+    #[test]
+    fn nys_highlight_coalesces_sections_and_distinguishes_modes_and_diagnostics() {
+        let ctx = egui::Context::default();
+        let engine = nyx_engine::Engine::new();
+        let cmds = nyx_script::highlight::command_names(&engine);
+        let font = egui::FontId::monospace(13.0);
+        let no_errs = BTreeSet::new();
+
+        // Multi-line comment + indentation should coalesce aggressively rather than 1 section per char.
+        let cmt_src = "# line one\n# line two\n# line three\n";
+        theme::apply_mode(&ctx, false);
+        let cmt_job = nys_highlight_layout(&ctx, cmt_src, font.clone(), &no_errs, Some(&cmds));
+        assert_eq!(cmt_job.text, cmt_src);
+        assert_eq!(cmt_job.sections.len(), 1, "contiguous comments and newlines should coalesce to 1 section");
+        assert!(cmt_job.sections[0].format.italics);
+
+        // Full script: verify exact byte coverage, coalescing, and Light vs Dark semantic color differences.
+        let src = "# λ = 1.55 µm\ndef setup(w):\n    nyx.mesh_build(h=1e-7, name='core')\n    nyx.bogus_cmd()\n";
+        theme::apply_mode(&ctx, false);
+        let light_job = nys_highlight_layout(&ctx, src, font.clone(), &no_errs, Some(&cmds));
+        theme::apply_mode(&ctx, true);
+        let dark_job = nys_highlight_layout(&ctx, src, font.clone(), &no_errs, Some(&cmds));
+
+        for job in [&light_job, &dark_job] {
+            assert_eq!(job.text, src);
+            assert!(job.sections.len() < src.len() / 2, "sections ({}) should be coalesced well below byte length ({})", job.sections.len(), src.len());
+            let mut cursor = egui::text::ByteIndex(0);
+            for sec in &job.sections {
+                assert_eq!(sec.byte_range.start, cursor);
+                assert!(sec.byte_range.end > sec.byte_range.start);
+                assert_eq!(sec.format.background, Color32::TRANSPARENT);
+                cursor = sec.byte_range.end;
+            }
+            assert_eq!(cursor, egui::text::ByteIndex(src.len()));
+        }
+
+        let fmt_at = |job: &egui::text::LayoutJob, needle: &str| {
+            let start = egui::text::ByteIndex(src.find(needle).expect("needle in src"));
+            job.sections
+                .iter()
+                .find(|s| s.byte_range.start <= start && start < s.byte_range.end)
+                .expect("section covering needle")
+                .format
+                .clone()
+        };
+
+        for tok in ["# λ", "def", "setup", "nyx", "mesh_build", "h=", "1e-7", "'core'", "bogus_cmd"] {
+            let l = fmt_at(&light_job, tok);
+            let d = fmt_at(&dark_job, tok);
+            assert_ne!(l.color, d.color, "token {tok:?} should have distinct Light and Dark colors");
+        }
+        assert!(fmt_at(&dark_job, "h=").italics, "keyword arg should be italic");
+        assert_ne!(fmt_at(&dark_job, "bogus_cmd").underline, egui::Stroke::NONE, "unknown nyx command should be underlined");
+        assert_eq!(fmt_at(&dark_job, "mesh_build").underline, egui::Stroke::NONE, "valid nyx command should not be underlined");
+
+        // Verify live parse diagnostics merge with check/run errors, with check/run taking priority on the same line.
+        let parsed = cached_highlight_parse(&ctx, src, Some(&cmds));
+        assert!(!parsed.diagnostics.is_empty(), "unknown nyx.bogus_cmd() should emit a live diagnostic");
+        let merged_live = merge_error_lines(src, &[], &parsed.diagnostics);
+        assert!(merged_live.contains_key(&4), "live diagnostic should mark line 4");
+        let check_errs = vec![(4, "check error wins".to_string()), (2, "line 2 check error".to_string())];
+        let merged_prio = merge_error_lines(src, &check_errs, &parsed.diagnostics);
+        assert_eq!(merged_prio.get(&4).map(String::as_str), Some("check error wins"));
+        assert_eq!(merged_prio.get(&2).map(String::as_str), Some("line 2 check error"));
     }
 
     #[test]

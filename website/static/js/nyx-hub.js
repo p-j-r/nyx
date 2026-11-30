@@ -672,7 +672,7 @@
         }
       });
     } catch (_) {
-      // Static v0.2.0 download URLs stay active if offline or rate-limited
+      // Static v0.3.0 download URLs stay active if offline or rate-limited
     }
   }
 
@@ -691,6 +691,332 @@
   }
 
   // ---------------------------------------------------------------------------
+  // Product Feedback Page (Client-Side #Fragment Hydration & Yakforms Integration)
+  // ---------------------------------------------------------------------------
+  function initFeedbackPage() {
+    const root = document.querySelector("[data-feedback-root]");
+    if (!root) return;
+
+    const baseFormUrl = (root.getAttribute("data-feedback-form-url") || "").trim();
+    const repoUrl = (root.getAttribute("data-repo-url") || "https://github.com/p-j-r/nyx").replace(/\/+$/, "");
+
+    const moodBtns = Array.from(root.querySelectorAll("[data-feedback-mood]"));
+    const areaBtns = Array.from(root.querySelectorAll("[data-feedback-area]"));
+    const noteInput = root.querySelector("[data-feedback-note]");
+    const goalInput = root.querySelector("[data-feedback-goal]");
+    const frictionInput = root.querySelector("[data-feedback-friction]");
+    const ctxInput = root.querySelector("[data-feedback-context]");
+    const detailsEl = root.querySelector("[data-feedback-details]");
+    const detailsBadge = root.querySelector("[data-feedback-details-badge]");
+    const hydratedBanner = root.querySelector("[data-feedback-hydrated-banner]");
+    const previewCode = root.querySelector("[data-feedback-preview]");
+    const statusEl = root.querySelector("[data-feedback-status]");
+    const copyBtns = Array.from(root.querySelectorAll("[data-feedback-copy], [data-feedback-copy-primary]"));
+    const resetBtn = root.querySelector("[data-feedback-reset]");
+    const githubLink = root.querySelector("[data-feedback-github-link]");
+    const yakformsBtn = root.querySelector("[data-feedback-yakforms-btn]");
+    const yakformsLinks = Array.from(root.querySelectorAll("[data-feedback-yakforms-link]"));
+
+    const normalizeToken = (raw) =>
+      String(raw || "")
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "_")
+        .replace(/^_+|_+$/g, "");
+
+    const matchMoodBtn = (raw) => {
+      const norm = normalizeToken(raw);
+      if (!norm) return null;
+      return (
+        moodBtns.find((b) => {
+          const labelNorm = normalizeToken(b.getAttribute("data-feedback-mood"));
+          const slugNorm = normalizeToken(b.getAttribute("data-mood-slug"));
+          if (norm === labelNorm || norm === slugNorm) return true;
+          if (norm === "friction" && slugNorm === "small_friction") return true;
+          return false;
+        }) || null
+      );
+    };
+
+    const matchAreaBtn = (raw) => {
+      const norm = normalizeToken(raw);
+      if (!norm) return null;
+      return (
+        areaBtns.find((b) => {
+          const labelNorm = normalizeToken(b.getAttribute("data-feedback-area"));
+          const slugNorm = normalizeToken(b.getAttribute("data-area-slug"));
+          if (norm === labelNorm || norm === slugNorm) return true;
+          if ((norm === "physics" || norm === "solver") && slugNorm === "physics_solver") return true;
+          if ((norm === "script" || norm === "editor" || norm === "nys") && slugNorm === "script_editor") return true;
+          if ((norm === "results" || norm === "plots" || norm === "figures") && slugNorm === "results_plots") return true;
+          if ((norm === "install" || norm === "mcp" || norm === "ai" || norm === "ai_mcp") && slugNorm === "install_mcp") return true;
+          return false;
+        }) || null
+      );
+    };
+
+    const getState = () => {
+      const activeMoodBtn = moodBtns.find((b) => b.getAttribute("aria-pressed") === "true");
+      const mood = activeMoodBtn ? activeMoodBtn.getAttribute("data-feedback-mood") || "" : "";
+      const moodSlug = activeMoodBtn ? activeMoodBtn.getAttribute("data-mood-slug") || normalizeToken(mood) : "";
+      const activeAreaBtns = areaBtns.filter((b) => b.getAttribute("aria-pressed") === "true");
+      const areas = activeAreaBtns.map((b) => b.getAttribute("data-feedback-area") || "");
+      const areaSlugs = activeAreaBtns.map((b) => b.getAttribute("data-area-slug") || normalizeToken(b.getAttribute("data-feedback-area")));
+      const note = noteInput ? noteInput.value.trim() : "";
+      const goal = goalInput ? goalInput.value.trim() : "";
+      const friction = frictionInput ? frictionInput.value.trim() : "";
+      const ctx = ctxInput ? ctxInput.value.trim() : "";
+      return { mood, moodSlug, areas, areaSlugs, note, goal, friction, ctx };
+    };
+
+    const formatMarkdown = (st) => {
+      const lines = ["## nyx Product Feedback", ""];
+      lines.push(`- **Mood:** ${st.mood || "_(not selected)_"}`);
+      lines.push(`- **Areas:** ${st.areas.length > 0 ? st.areas.join(", ") : "_(none selected)_"}`);
+      if (st.note) {
+        lines.push(`- **Summary:** ${st.note}`);
+      }
+      if (st.goal) {
+        lines.push("", "### What were you trying to accomplish?", st.goal);
+      }
+      if (st.friction) {
+        lines.push("", "### Where did you hesitate, retry, or expect something different?", st.friction);
+      }
+      if (st.ctx) {
+        lines.push("", "### Context Snapshot", "```text", st.ctx, "```");
+      }
+      return lines.join("\n");
+    };
+
+    const buildYakformsUrl = (st) => {
+      if (!baseFormUrl) return "";
+      try {
+        const url = new URL(baseFormUrl, window.location.origin);
+        if (st.moodSlug) url.searchParams.set("mood", st.moodSlug);
+        if (st.areaSlugs.length > 0) url.searchParams.set("area", st.areaSlugs.join(","));
+        if (st.note) url.searchParams.set("notes", st.note);
+        if (st.goal) url.searchParams.set("goal", st.goal);
+        if (st.friction) url.searchParams.set("friction", st.friction);
+        if (st.ctx) url.searchParams.set("context", st.ctx);
+        return url.toString();
+      } catch (_) {
+        const params = new URLSearchParams();
+        if (st.moodSlug) params.set("mood", st.moodSlug);
+        if (st.areaSlugs.length > 0) params.set("area", st.areaSlugs.join(","));
+        const qs = params.toString();
+        if (!qs) return baseFormUrl;
+        return `${baseFormUrl}${baseFormUrl.includes("?") ? "&" : "?"}${qs}`;
+      }
+    };
+
+    const buildGithubIssueUrl = (st) => {
+      const params = new URLSearchParams();
+      params.set("template", "feedback.yml");
+      const titleSuffix = st.note || (st.mood ? `${st.mood}${st.areas.length ? ` (${st.areas.join(", ")})` : ""}` : "");
+      if (titleSuffix) {
+        params.set("title", `[feedback]: ${titleSuffix}`);
+      }
+      if (st.mood) {
+        params.set("mood", st.mood);
+      }
+      const summaryParts = [];
+      if (st.note) summaryParts.push(st.note);
+      if (st.areas.length > 0) summaryParts.push(`Areas: ${st.areas.join(", ")}`);
+      if (summaryParts.length > 0) {
+        params.set("summary", summaryParts.join("\n"));
+      }
+      const frictionParts = [];
+      if (st.goal) frictionParts.push(`Goal:\n${st.goal}`);
+      if (st.friction) frictionParts.push(`Friction / expectations:\n${st.friction}`);
+      if (frictionParts.length > 0) {
+        params.set("friction", frictionParts.join("\n\n"));
+      }
+      if (st.ctx) {
+        params.set("context", st.ctx);
+      }
+      return `${repoUrl}/issues/new?${params.toString()}`;
+    };
+
+    const syncUI = () => {
+      const st = getState();
+      const md = formatMarkdown(st);
+      if (previewCode) {
+        previewCode.textContent = md;
+      }
+      if (githubLink) {
+        githubLink.setAttribute("href", buildGithubIssueUrl(st));
+      }
+      if (baseFormUrl) {
+        const yUrl = buildYakformsUrl(st);
+        yakformsLinks.forEach((a) => a.setAttribute("href", yUrl));
+      }
+      if (detailsEl && detailsBadge) {
+        detailsBadge.textContent = detailsEl.open ? "Collapse ↑" : "Expand ↓";
+      }
+    };
+
+    const hydrateFromHash = () => {
+      const rawHash = window.location.hash ? window.location.hash.replace(/^#/, "") : "";
+      if (!rawHash || !rawHash.includes("=")) return;
+
+      const params = new URLSearchParams(rawHash);
+      let hydratedAny = false;
+      let hydratedTier2 = false;
+
+      const moodParam = params.get("mood");
+      if (moodParam) {
+        const btn = matchMoodBtn(moodParam);
+        if (btn) {
+          moodBtns.forEach((b) => b.setAttribute("aria-pressed", String(b === btn)));
+          hydratedAny = true;
+        }
+      }
+
+      const rawAreas = params.getAll("area").concat(params.getAll("areas"));
+      const areaTokens = rawAreas
+        .flatMap((v) => String(v).split(/[,;|]+/))
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (areaTokens.length > 0) {
+        areaTokens.forEach((tok) => {
+          const btn = matchAreaBtn(tok);
+          if (btn) {
+            btn.setAttribute("aria-pressed", "true");
+            hydratedAny = true;
+            hydratedTier2 = true;
+          }
+        });
+      }
+
+      const noteParam = params.get("note") || params.get("notes") || params.get("summary");
+      if (noteParam && noteInput) {
+        noteInput.value = noteParam;
+        hydratedAny = true;
+      }
+
+      const goalParam = params.get("goal");
+      if (goalParam && goalInput) {
+        goalInput.value = goalParam;
+        hydratedAny = true;
+        hydratedTier2 = true;
+      }
+
+      const frictionParam = params.get("friction");
+      if (frictionParam && frictionInput) {
+        frictionInput.value = frictionParam;
+        hydratedAny = true;
+        hydratedTier2 = true;
+      }
+
+      const ctxParam = params.get("ctx") || params.get("context");
+      if (ctxParam && ctxInput) {
+        ctxInput.value = ctxParam;
+        hydratedAny = true;
+        hydratedTier2 = true;
+      }
+
+      if (hydratedTier2 && detailsEl) {
+        detailsEl.open = true;
+      }
+      if (hydratedAny && hydratedBanner) {
+        hydratedBanner.hidden = false;
+      }
+    };
+
+    moodBtns.forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const wasPressed = btn.getAttribute("aria-pressed") === "true";
+        moodBtns.forEach((b) => b.setAttribute("aria-pressed", "false"));
+        btn.setAttribute("aria-pressed", String(!wasPressed));
+        syncUI();
+      });
+    });
+
+    areaBtns.forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const wasPressed = btn.getAttribute("aria-pressed") === "true";
+        btn.setAttribute("aria-pressed", String(!wasPressed));
+        syncUI();
+      });
+    });
+
+    [noteInput, goalInput, frictionInput, ctxInput].forEach((inp) => {
+      if (inp) {
+        inp.addEventListener("input", syncUI);
+      }
+    });
+
+    if (detailsEl) {
+      detailsEl.addEventListener("toggle", syncUI);
+    }
+
+    const showStatus = (msg) => {
+      if (!statusEl) return;
+      statusEl.textContent = msg;
+      window.clearTimeout(statusEl._timer);
+      statusEl._timer = window.setTimeout(() => {
+        statusEl.textContent = "";
+      }, 4000);
+    };
+
+    copyBtns.forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const md = formatMarkdown(getState());
+        try {
+          await copyText(md);
+          const orig = btn.getAttribute("data-orig-label") || btn.textContent;
+          btn.setAttribute("data-orig-label", orig);
+          btn.textContent = "Copied ✓";
+          btn.classList.add("is-copied");
+          showStatus("Copied formatted feedback Markdown to clipboard.");
+          window.clearTimeout(btn._copyTimer);
+          btn._copyTimer = window.setTimeout(() => {
+            btn.textContent = orig;
+            btn.classList.remove("is-copied");
+          }, 1800);
+        } catch (_) {
+          showStatus("Could not access clipboard automatically — select the preview text above to copy.");
+        }
+      });
+    });
+
+    if (resetBtn) {
+      resetBtn.addEventListener("click", () => {
+        moodBtns.forEach((b) => b.setAttribute("aria-pressed", "false"));
+        areaBtns.forEach((b) => b.setAttribute("aria-pressed", "false"));
+        [noteInput, goalInput, frictionInput, ctxInput].forEach((inp) => {
+          if (inp) inp.value = "";
+        });
+        if (hydratedBanner) hydratedBanner.hidden = true;
+        syncUI();
+        showStatus("Cleared feedback form fields.");
+      });
+    }
+
+    if (yakformsBtn && baseFormUrl) {
+      yakformsBtn.addEventListener("click", async () => {
+        const st = getState();
+        const md = formatMarkdown(st);
+        const targetUrl = buildYakformsUrl(st);
+        try {
+          await copyText(md);
+          showStatus("Copied feedback Markdown to clipboard — opening Yakforms…");
+        } catch (_) {
+          showStatus("Opening Yakforms…");
+        }
+        window.open(targetUrl, "_blank", "noopener");
+      });
+    }
+
+    hydrateFromHash();
+    syncUI();
+    window.addEventListener("hashchange", () => {
+      hydrateFromHash();
+      syncUI();
+    });
+  }
+
+  // ---------------------------------------------------------------------------
   // Boot
   // ---------------------------------------------------------------------------
   document.addEventListener("DOMContentLoaded", () => {
@@ -703,6 +1029,7 @@
     initTabs();
     initScrollableRegions();
     initReleaseDownloads();
+    initFeedbackPage();
   });
   window.addEventListener("load", initScrollableRegions);
 })();
