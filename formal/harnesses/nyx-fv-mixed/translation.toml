@@ -1,0 +1,22 @@
+crates = ["nyx-fv-mixed", "femcore"]
+target = "aarch64-unknown-linux-musl"
+obj_name = "nyxFvMixed"
+obj_file = "Generated/NyxFvMixedObj.lean"
+namespace_prefix = "NyxBinary"
+page_separate_data = true
+
+[placed]
+placed_only = true
+multi = true
+exports = [
+    "nyx_fv_sorted_tri_face",
+    "nyx_fv_d3_perm_u32",
+    "nyx_fv_d3_apply_u32",
+    "nyx_fv_d4_dihedral_u32",
+    "nyx_fv_d4_apply_u32",
+    "nyx_fv_canonical_quad_by_keys_u32",
+    "nyx_fv_canonical_quad_face",
+]
+elf = "../../binary/Elf/nyx_fv_mixed_cli.elf"
+elf_sha256 = "171f3ab6b14e29efa96f1f9ec8314cc7bf682d2edc3b387393e551558198e0dc"
+linked = true

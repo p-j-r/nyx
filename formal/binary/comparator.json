@@ -1,0 +1,19 @@
+{
+  "challenge_module": "NyxBinaryChallenge",
+  "solution_module": "NyxBinarySolution",
+  "theorem_names": [
+    "NyxBinary.Theorems.nyxFvMixed_linkedIn",
+    "NyxBinary.Theorems.sorted_tri_face_subroutineOk",
+    "NyxBinary.Theorems.d3_perm_subroutineOk",
+    "NyxBinary.Theorems.d3_apply_subroutineOk",
+    "NyxBinary.Theorems.d4_dihedral_subroutineOk",
+    "NyxBinary.Theorems.d4_apply_subroutineOk",
+    "NyxBinary.Theorems.canonical_quad_by_keys_subroutineOk",
+    "NyxBinary.Theorems.canonical_quad_face_core_ok",
+    "NyxBinary.Theorems.canonical_quad_face_subroutineOk",
+    "NyxBinary.Theorems.mixed_binary_spec_invariants",
+    "NyxBinary.Tests.nyxFvMixed_non_vacuity",
+    "NyxBinary.Tests.d3_apply_perm6_panic_disproof"
+  ],
+  "permitted_axioms": ["propext", "Quot.sound", "Classical.choice"]
+}

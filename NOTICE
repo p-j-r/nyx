@@ -38,6 +38,12 @@ them, and the AGPL and the commercial licence do not apply to them.
                                            Cargo.lock (run `cargo metadata`
                                            for the licence of each)
 
+  * formal/ (optional Lean 4 oracle)   Adapted interface & TrustedClosure patterns
+                                         from google-deepmind/code-verification
+                                         (commit 8c8d371f1962ac73435c8eb148678991f5c3470d),
+                                         Apache-2.0 License; vendored at runtime into
+                                         gitignored formal/.vendor/code-verification/
+
 Source files
 ------------
 

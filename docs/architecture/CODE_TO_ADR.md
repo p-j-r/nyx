@@ -10,24 +10,25 @@ Every source, test, example, data and doc file of the repository maps to the ADR
 <!-- map:begin -->
 | Glob | ADRs | Note |
 |---|---|---|
-| `Cargo.toml` | 13, 20, 107, 147 | workspace, profile choices (`strip = "debuginfo"`, `overflow-checks = false`), pure-Rust `hdf5-pure` + `zlib-rs` |
+| `Cargo.toml` | 13, 20, 107, 147, 149 | workspace, profile choices (`strip = "debuginfo"`, `overflow-checks = false`), pure-Rust `hdf5-pure` + `zlib-rs` |
 | `Cargo.lock` | 13, 107, 147 | |
 | `deny.toml` | 13, 147 | `cargo-deny` supply-chain policy: RustSec advisories, banned native C crypto/zstd crates, SPDX allowlists, crates.io-only sources |
 | `rust-toolchain.toml` | 13 | pinned compiler |
 | `CLAUDE.md` | 1, 10, 12, 13, 20 | conventions |
-| `AGENTS.md` | 1, 10, 12, 13, 20 | agent-neutral repository guide |
+| `AGENTS.md` | 1, 10, 12, 13, 20, 149 | agent-neutral repository guide |
 | `.agents/skills/*` | 94, 97, 113, 120, 133 | project-level AI agent skills and machine-readable solver-selection catalog |
 | `README.md` | 13 | |
 | `LICENSE` | 100 | the AGPL-3.0 text |
-| `NOTICE` | 100 | the dual licence and the parts that keep their own |
+| `NOTICE` | 100, 149 | the dual licence and the parts that keep their own |
 | `CONTRIBUTING.md` | 13, 19, 100 | contributor workflow, VVUQ checks, and inbound contribution licence |
 | `SECURITY.md` | 93, 100, 131 | vulnerability reporting policy and security boundaries |
 | `CITATION.cff` | 13, 100 | Citation File Format metadata for academic attribution |
 | `ACCESSIBILITY.md` | 88, 130, 134 | accessibility statement, implemented colour-vision/contrast/CLI provisions, known limits, and reporting |
-| `.gitignore` | 13, 20 | `*.py` ignored on purpose |
+| `.gitignore` | 13, 20, 149 | `*.py` ignored on purpose; excludes `formal/.vendor/` and Lean `.lake/` caches |
+| `.gitattributes` | 149 | LF line endings for Lean 4 formal sources/scripts and binary attributes for verified `.elf`/`.bin` files |
 | `docs/architecture/adr/*` | 19, 147 | the ADRs themselves |
 | `docs/architecture/contracts/*` | 19, 147 | exemplars and `VERSIONS.md` (`script_api` `1.6` per `SEC-29`) |
-| `docs/architecture/check_code_to_adr.sh` | 19, 20, 147 | pure-Python brace-expansion ADR governance checker (zero `eval`) |
+| `docs/architecture/check_code_to_adr.sh` | 19, 20, 147, 149 | pure-Python brace-expansion ADR governance checker (zero `eval`) |
 | `docs/architecture/*` | 19, 20, 147 | model, rough spots, indexes |
 | `docs/history/architecture/*` | 19, 20 | archived restructure plan, proposals and decision rounds |
 | `docs/history/README.md` | 20 | what the archive is |
@@ -39,7 +40,8 @@ Every source, test, example, data and doc file of the repository maps to the ADR
 | `docs/history/LATENCY_STATUS.md` | 97, 20 | handoff for the latency work L1 to L3 |
 | `docs/ux/*` | 88, 123 | colour tokens (`tokens.json`, compared with the app by a test) |
 | `docs/history/ux/*` | 88, 123 | archived UX review and plans |
-| `docs/vvuq/*` | 10, 19, 61, 91, 112, 120, 131 | ASME VVUQ & Rust formal verification plan and EGM-refined plan |
+| `docs/vvuq/*` | 10, 19, 61, 91, 112, 120, 131, 149 | ASME VVUQ, AlphaProof Code reference/plan, and measured proof budget reports |
+| `formal/*` | 149 | standalone Lean 4 verification workspace (`core/` Track C math, `binary/` Track A4 AArch64 ELF, `harnesses/` excluded from `[workspace]`, POSIX `scripts/`) |
 | `benchmarks/validation/*` | 133 | ASME V&V 20 versioned validation datasets (Park 2026, Palace/Q3D/SQuADDS, `scqubits`/TLS, photonics, MEMS/piezo, NAFEMS T1–T4) |
 | `docs/history/FRAME_UNIFICATION_STATUS.md` | 1 | |
 | `docs/history/KERNEL_PORT_STATUS.md` | 1, 9, 10, 12 | |
@@ -225,7 +227,7 @@ Every source, test, example, data and doc file of the repository maps to the ADR
 | `crates/nyx-mcp/tests/{reset_session,multi_session}.rs` | 113, 94, 147 | `reset_session` REPL global reset and isolated concurrent multi-session (`session`) MCP tests |
 | `crates/nyx-mcp/*` | 94, 97, 15, 113, 131, 147 | the MCP server: four script tools (`script_run`, `script_wait`, `script_check`, `api`) over isolated `McpSession` kernels with bounded framing, `--read-only`, `MAX_BATCH_LEN`, cumulative `64 KiB` output cap, and locked worker isolation |
 | `crates/nyx-connect/*` | 15, 28, 19, 98, 147 | one copy of the Connect logic (R07 resolved), symlink/mode-`0o600`-clamped atomic host configs, and validated `NYX_MCP` binary resolution |
-| `.github/workflows/*` | 122, 131, 20, 133, 134, 147 | 40-hex SHA-pinned 3-tier VVUQ CI (`vvuq-ci.yml` with `cargo-deny`/`cargo-audit`/`cargo-tree` bans, pinned `cargo-bolero`, 4/4 Kani), cross-OS GPU-enabled release packaging (`release.yml` with SemVer check & VVUQ tag gate), and least-privilege SHA-256 Zola Pages (`pages.yml`) |
+| `.github/workflows/*` | 122, 131, 20, 133, 134, 147, 149 | 40-hex SHA-pinned 3-tier VVUQ CI (`vvuq-ci.yml` with `cargo-deny`/`cargo-audit`/`cargo-tree` bans, pinned `cargo-bolero`, 4/4 Kani), cross-OS GPU-enabled release packaging (`release.yml` with SemVer check & VVUQ tag gate), and least-privilege SHA-256 Zola Pages (`pages.yml`) |
 | `.github/*` | 19, 100 | repository ownership (`CODEOWNERS`), issue forms (`ISSUE_TEMPLATE/*`), and PR checklist (`pull_request_template.md`) |
 | `tools/vvuq_ci.*` | 131, 20, 133 | local Linux/WSL and Windows PowerShell VVUQ 3-tier CI playbook runners |
 | `tools/vvuq_telemetry.py` | 133, 20 | best-of-N quiet-runner wall-time, peak RSS (`ru_maxrss`/`K32GetProcessMemoryInfo`), and ASME V&V 20 telemetry ledger |

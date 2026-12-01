@@ -1,0 +1,26 @@
+{
+  "challenge_module": "NyxCoreChallenge",
+  "solution_module": "NyxCoreSolution",
+  "theorem_names": [
+    "NyxCore.Theorems.bernstein3_partition_of_unity",
+    "NyxCore.Theorems.bernstein3_basis_nonneg",
+    "NyxCore.Theorems.bernstein3_convex_hull_lb",
+    "NyxCore.Theorems.bernstein3_lagrange_inversion_exact",
+    "NyxCore.Theorems.bernstein3_subdivision_covers",
+    "NyxCore.Theorems.bernstein3_subdivision_step_covers",
+    "NyxCore.Theorems.bernstein3_convex_hull_fp_margin",
+    "NyxCore.Theorems.bernstein3_lagrange_inversion_error_bound",
+    "NyxCore.Tests.bernstein3_non_vacuity",
+    "NyxCore.Tests.bernstein3_mutation_disproof",
+    "NyxCore.Theorems.d3_perm_lt_six",
+    "NyxCore.Theorems.d4_dihedral_lt_eight",
+    "NyxCore.Theorems.sorted_tri_face_sorted",
+    "NyxCore.Theorems.d3_eq_sorted_tri_face",
+    "NyxCore.Theorems.d3_orbit_invariant_of_distinct",
+    "NyxCore.Theorems.d4_orbit_invariant_of_distinct",
+    "NyxCore.Theorems.d4_apply_dihedral_eq_canonical_quad_face",
+    "NyxCore.Tests.mixed_non_vacuity",
+    "NyxCore.Tests.mixed_mutation_disproof"
+  ],
+  "permitted_axioms": ["propext", "Quot.sound", "Classical.choice"]
+}
