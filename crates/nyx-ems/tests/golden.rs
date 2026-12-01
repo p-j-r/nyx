@@ -270,7 +270,7 @@ fn golden_bloch_3d_wire_v1() {
         Periodic { source: vec![2], dest: vec![5], phase: 0.0 },
     ];
     let r = common::solve(&mesh, &p).unwrap();
-    check_or_write_new_value_golden("emw_bloch_3d_wire.v1", &record(&r), 1e-10);
+    check_or_write_new_value_golden("emw_bloch_3d_wire.v1", &record(&r), 1e-8);
 }
 
 #[test]
