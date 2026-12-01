@@ -32,7 +32,16 @@ use crate::convert::{args_json, from_object_with_limits, try_to_object, ConvertL
 use crate::{find_worker, lint, stubs, trace, Limits, Options, Outcome};
 
 /// The commands that wait for a job. Each is served by starting the job and polling it, and each has an `nyx.aio` twin.
-pub const POLLABLE: &[&str] = &["solve_run", "convergence_check", "mesh_build", "export_results", "open_results", "job_wait", "queue_wait"];
+pub const POLLABLE: &[&str] = &[
+    "solve_run",
+    "convergence_check",
+    "mesh_build",
+    "export_results",
+    "open_results",
+    "job_wait",
+    "queue_wait",
+    "circuit_sweep",
+];
 
 /// How often the host asks the engine whether a job has finished.
 const POLL: Duration = Duration::from_millis(20);
@@ -296,7 +305,7 @@ fn start_poll(engine: &mut Engine, cmd: &str, a: &Value) -> Result<Option<Poll>,
         timeout,
     };
     match cmd {
-        "solve_run" | "convergence_check" | "mesh_build" | "export_results" | "open_results" => {
+        "solve_run" | "convergence_check" | "mesh_build" | "export_results" | "open_results" | "circuit_sweep" => {
             if a.get("wait").and_then(Value::as_bool) == Some(false) {
                 return Ok(None);
             }

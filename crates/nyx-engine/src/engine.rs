@@ -64,6 +64,8 @@ pub(crate) enum Pending {
     QmcSweep {
         sweep: u64,
     },
+    /// a superconducting circuit sweep running on the heavy lane
+    CircuitSweep,
     /// the physics checked and the problem key it was checked for (a verdict belongs to a problem, not to a result, ADR 91)
     Convergence {
         physics: String,
@@ -134,6 +136,8 @@ pub struct Engine {
     pub(crate) script: Option<(String, String)>,
     /// most recently saved, opened, or run-recorded `results.h5` path paired with the project stamp it came from
     pub(crate) last_results_h5: Option<(String, PathBuf)>,
+    /// bounded LRU cache of solved circuit quantization handles (`circuit_quantize` / `inspect` / `export`)
+    pub(crate) circuit_runs: crate::circuit::CircuitRunCache,
 }
 
 /// What a worker reported, in words for the log of the run.
@@ -211,6 +215,7 @@ impl Engine {
             offline: false,
             script: None,
             last_results_h5: None,
+            circuit_runs: Default::default(),
         }
     }
 
@@ -1310,6 +1315,7 @@ impl Engine {
                 self.apply_point(id, sweep, index, *project, outcome)
             }
             (Pending::QmcSweep { sweep }, outcome) => self.apply_qmc_sweep(sweep, outcome),
+            (Pending::CircuitSweep, Ok(JobOutput::CircuitSweep(v))) => Ok(v),
             (Pending::Convergence { physics, key }, Ok(JobOutput::Convergence(v))) => {
                 let apply_ext = crate::convergence::should_apply_extrapolated(&v);
                 let ext_cap = if apply_ext { crate::convergence::extrapolated_capacitance(&v) } else { None };

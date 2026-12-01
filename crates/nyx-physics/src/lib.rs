@@ -18,6 +18,7 @@
 //!
 //! It depends on `femcore` for the mesh type and the progress handle, and on nothing else of nyx.
 
+pub mod circuit;
 pub mod contract;
 pub mod cqed;
 pub mod decode;
@@ -34,6 +35,10 @@ pub mod spec;
 pub mod testkit;
 pub mod validate;
 
+pub use circuit::{
+    validate_circuit_spec, CircuitBasisConfig, CircuitBranch, CircuitBranchKind, CircuitSpec, EigensolverKind,
+    ExtendedBasis, FluxGrouping, MutualInductance, SingularPolicy, SubsystemTree,
+};
 pub use cqed::{
     AdaptPassRecord, CapacitanceMatrixData, CircuitRom, DrivenPortData, ElectroAmrData, InductanceMatrixData,
     ModeEnergyRow, RomPort, TlsInterfaceSpec, TlsInterfaces, TlsMeta, CAPACITANCE_KEY, CIRCUIT_ROM_KEY,

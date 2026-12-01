@@ -197,6 +197,91 @@ fn post_analyses_schema() -> Value {
         }
     })
 }
+fn circuit_branches_schema() -> Value {
+    json!({
+        "type": "array",
+        "minItems": 1,
+        "description": "lumped-element circuit branches (SI units c_f, l_h, e_j_hz, c_j_f or c_fF, c_pF, e_c_GHz, l_nH, l_uH, e_j_GHz, c_j_fF, harmonics_GHz)",
+        "items": {
+            "type": "object",
+            "description": "one two-terminal circuit element",
+            "properties": {
+                "name": text("unique branch name"),
+                "node_a": text("first endpoint node name"),
+                "node_b": text("second endpoint node name"),
+                "type": { "type": "string", "enum": ["capacitor", "inductor", "junction"], "description": "branch element kind" },
+                "c_f": number("capacitance in farads"),
+                "c_fF": number("capacitance alias in femtofarads"),
+                "c_pF": number("capacitance alias in picofarads"),
+                "e_c_GHz": number("capacitor charging energy E_C = e^2/(2hC) alias in GHz"),
+                "l_h": number("inductance in henries"),
+                "l_nH": number("inductance alias in nanohenries"),
+                "l_uH": number("inductance alias in microhenries"),
+                "e_j_hz": number("Josephson energy E_{J,1} in hertz"),
+                "e_j_GHz": number("Josephson energy E_{J,1} alias in GHz"),
+                "c_j_f": number("parallel junction capacitance in farads"),
+                "c_j_fF": number("parallel junction capacitance alias in femtofarads"),
+                "harmonics": { "type": "array", "description": "higher Josephson harmonics [[m, E_{J,m}_Hz], ...] (signed)" },
+                "harmonics_GHz": { "type": "array", "description": "higher Josephson harmonics alias [[m, E_{J,m}_GHz], ...]" }
+            },
+            "required": ["name", "node_a", "node_b", "type"]
+        }
+    })
+}
+
+fn circuit_sweep_axis_schema(doc: &str) -> Value {
+    json!({
+        "type": "object",
+        "description": doc,
+        "properties": {
+            "param_kind": {
+                "type": "string",
+                "enum": ["flux_phi0", "offset_charge", "ej_hz", "ej_GHz", "c_f", "c_fF", "l_h", "l_nH"],
+                "description": "parameter category to sweep"
+            },
+            "param_key": text("inductive loop/branch name, junction branch name, or island node name"),
+            "values": {
+                "type": "array",
+                "minItems": 1,
+                "items": { "type": "number" },
+                "description": "parameter grid values"
+            }
+        },
+        "required": ["param_kind", "param_key", "values"]
+    })
+}
+
+fn circuit_spec_props(include_required_branches: bool) -> Vec<(&'static str, Value)> {
+    let _ = include_required_branches;
+    vec![
+        ("branches", circuit_branches_schema()),
+        ("name", text("optional circuit identifier")),
+        ("mutual_inductances", json!({
+            "type": "array",
+            "description": "mutual inductance couplings between pairs of inductor branches",
+            "items": {
+                "type": "object",
+                "description": "mutual coupling entry",
+                "properties": {
+                    "branch_a": text("first inductor branch name"),
+                    "branch_b": text("second inductor branch name"),
+                    "m_h": number("mutual inductance M in henries"),
+                    "m_nH": number("mutual inductance M alias in nanohenries"),
+                    "m_uH": number("mutual inductance M alias in microhenries")
+                },
+                "required": ["branch_a", "branch_b"]
+            }
+        })),
+        ("ground_node", text("reference ground node name (defaults to '0', 'gnd', or lexicographically first node)")),
+        ("flux_grouping", json!({ "type": ["string", "object"], "description": "external flux grouping policy ('auto', 'irrotational', 'closure', or custom branch map)" })),
+        ("loop_flux_phi0", object("external magnetic flux biases in units of Phi_0 keyed by loop or closure branch name")),
+        ("offset_charges", object("static gate offset charges n_g in units of 2e keyed by node or periodic mode index")),
+        ("custom_z", json!({ "type": "array", "description": "optional custom unimodular integer coordinate transformation matrix Z" })),
+        ("singular_policy", object("massless-node policy: { policy: 'reject' } or { policy: 'regularize_parasitic', c_p_f }")),
+        ("basis", object("basis/eigensolver/HD options (n_charge_cut, n_ho_cut, n_dvr, extended_basis, eigensolver, n_evals, tol, hierarchy, adaptive_ho_cutoff, mode_cutoffs, phi_grid_range)")),
+    ]
+}
+
 fn schema(props: Vec<(&str, Value)>, required: &[&str]) -> Value {
     let p: Map<String, Value> = props.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
     json!({ "type": "object", "properties": Value::Object(p), "required": required, "additionalProperties": false })
@@ -653,6 +738,36 @@ impl Engine {
                     ("camera", json!({ "oneOf": [{ "type": "object", "properties": { "azimuth_deg": { "type": "number" }, "elevation_deg": { "type": "number" }, "azimuth": { "type": "number" }, "elevation": { "type": "number" } } }, { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }], "description": "3D orthographic camera angles in degrees: { azimuth_deg, elevation_deg } or [azimuth_deg, elevation_deg]" })),
                     ("panel_width", json!({ "type": "number", "description": "width of a panel in drawing units, default 250" })),
                     ("scale", json!({ "type": "number", "description": "pixels per drawing unit of a PNG, default 2" }))], &["physics", "path"])),
+            cmd("circuit_quantize", "Quantize a superconducting circuit", "Quantizes a lumped-element superconducting circuit via 3-stage unimodular transform, Harmonic/SincDvr/Charge spectral bases, Dense/matrix-free LOBPCG, or Hierarchical Diagonalization, returning transition frequencies, anharmonicities, cross-Kerr chi, Unitary Lowdin effective Hamiltonian h_eff, and a session handle.", Expensive,
+                schema(circuit_spec_props(true), &["branches"])),
+            cmd("circuit_sweep", "Sweep parameters of a superconducting circuit", "Runs a deterministic 1D or 2D parameter sweep over flux_phi0, offset_charge, ej_hz, c_f, or l_h (and optional analytic Hellmann-Feynman/SOS derivatives) on the heavy job lane from either a circuit_quantize handle or an inline circuit specification.", Expensive, {
+                let mut props = vec![
+                    ("axis_a", circuit_sweep_axis_schema("primary sweep axis")),
+                    ("axis_b", circuit_sweep_axis_schema("optional secondary sweep axis for 2D grid sweeps")),
+                    ("handle", text("existing circuit_quantize handle to sweep (alternative to inline branches)")),
+                    ("with_derivative", boolean("compute analytic Hellmann-Feynman and SOS 2nd derivatives along axis_a, default false")),
+                    ("wait", boolean("block until sweep completes (default true); when false, returns { job }")),
+                ];
+                props.extend(circuit_spec_props(false));
+                schema(props, &["axis_a"])
+            }),
+            cmd("circuit_inspect", "Inspect a quantized circuit handle", "Queries full eigenenergies, labeled transitions, Lowdin h_eff, basis/truncation diagnostics, operator matrix elements (charge, flux, cos_phi, sin_phi), or analytic Hellmann-Feynman/SOS derivatives on a solved circuit handle.", Read,
+                schema(vec![
+                    ("handle", text("handle returned by circuit_quantize")),
+                    ("query", json!({ "type": "string", "enum": ["levels", "effective_hamiltonian", "basis", "matrix_element", "derivative"], "description": "inspection query kind" })),
+                    ("operator", json!({ "type": "string", "enum": ["charge", "flux", "cos_phi", "sin_phi"], "description": "operator for matrix_element query" })),
+                    ("mode", int("0-based transformed mode index for matrix_element")),
+                    ("junction", text("junction branch name for cos_phi / sin_phi matrix_element")),
+                    ("n_states", int("number of lowest eigenstates included in matrix_element")),
+                    ("param_kind", json!({ "type": "string", "enum": ["flux_phi0", "ej_hz", "offset_charge"], "description": "parameter category for derivative query" })),
+                    ("param_key", text("loop, junction branch, or node key for derivative query"))
+                ], &["handle", "query"])),
+            cmd("circuit_export", "Export quantized circuit results", "Writes full quantized circuit report, spectrum table, and effective Hamiltonian to JSON or CSV.", Expensive,
+                schema(vec![
+                    ("handle", text("handle returned by circuit_quantize")),
+                    ("path", text("output path (.json or .csv)")),
+                    ("format", json!({ "type": "string", "enum": ["json", "csv"], "description": "export format (inferred from path extension if omitted)" }))
+                ], &["handle", "path"])),
             cmd("store_save", "Save into a workspace", "Binds the project to a workflow folder (created in `workspace` the first time) or stores a new version of it. Later solves are recorded in the run table.", Expensive,
                 schema(vec![("workspace", text("workspace folder, needed the first time"))], &[])),
             cmd("store_open", "Open a workflow", "Opens a workflow folder and makes its experiment the project.", Edit, schema(vec![("folder", text("workflow folder")), ("experiment", text("experiment id, default the first"))], &["folder"])),
@@ -1088,6 +1203,10 @@ impl Engine {
                 get_str(args, "physics")?,
                 args.get("params").unwrap_or(&Value::Null),
             ),
+            "circuit_quantize" => self.cmd_circuit_quantize(args),
+            "circuit_sweep" => self.cmd_circuit_sweep(args),
+            "circuit_inspect" => self.cmd_circuit_inspect(args),
+            "circuit_export" => self.cmd_circuit_export(args),
             "store_save" => self.save_to_workspace(opt_str(args, "workspace").map(Into::into)),
             "store_open" => {
                 let folder = get_str(args, "folder")?.to_string();

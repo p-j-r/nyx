@@ -6,7 +6,7 @@ fn to_faer(a: &[f64], nrows: usize, ncols: usize) -> faer::Mat<f64> {
 }
 
 /// Eigen decomposition of a symmetric dense matrix (row-major, only the lower triangle is read): ascending eigenvalues and the
-/// eigenvectors (`vecs[j]` is the j-th). Uses `Par::Seq` for `n <= 512` (`ADR 11`).
+/// eigenvectors (`vecs[j]` is the j-th). Uses `Par::Seq` for `n <= 1024` (`ADR 11`).
 pub fn dense_eigh(a: &[f64], n: usize) -> Result<(Vec<f64>, Vec<Vec<f64>>), String> {
     use faer::dyn_stack::{MemBuffer, MemStack};
     use faer::linalg::evd::{ComputeEigenvectors, self_adjoint_evd, self_adjoint_evd_scratch};
@@ -40,7 +40,7 @@ pub fn dense_eigh(a: &[f64], n: usize) -> Result<(Vec<f64>, Vec<Vec<f64>>), Stri
 }
 
 /// Generalised symmetric-definite problem `K x = lambda M x` (dense, row-major, `M` positive definite) through the Cholesky factor
-/// of `M`: ascending eigenvalues and `M`-orthonormal eigenvectors. Uses `Par::Seq` for `n <= 512` (`ADR 11`).
+/// of `M`: ascending eigenvalues and `M`-orthonormal eigenvectors. Uses `Par::Seq` for `n <= 1024` (`ADR 11`).
 pub fn dense_gen_eigh(k: &[f64], m: &[f64], n: usize) -> Result<(Vec<f64>, Vec<Vec<f64>>), String> {
     use faer::dyn_stack::{MemBuffer, MemStack};
     use faer::linalg::cholesky::llt::factor::{cholesky_in_place, cholesky_in_place_scratch};
@@ -156,4 +156,100 @@ pub fn thin_svd_c64(cols: &[Vec<C64>]) -> Result<(Vec<f64>, Vec<Vec<C64>>), Stri
         let u_cols: Vec<Vec<C64>> = (0..n).map(|j| (0..n).map(|i| u[(i, j)]).collect()).collect();
         Ok((s, u_cols))
     }
+}
+
+/// `(s, u_row_major, vt_row_major)` returned by [`thin_svd_f64`].
+pub type ThinSvdF64 = (Vec<f64>, Vec<f64>, Vec<f64>);
+
+/// Thin real SVD of an `nrows × ncols` row-major matrix `a = U diag(s) V^T`.
+/// Returns `(s, u_row_major, vt_row_major)` where `k = nrows.min(ncols)`, `u` is `nrows × k`, and `vt` is `k × ncols`.
+/// Uses `Par::Seq` for `nrows.max(ncols) <= 1024` (`ADR 11`) so results are bitwise deterministic across `NYX_THREADS`.
+pub fn thin_svd_f64(a: &[f64], nrows: usize, ncols: usize) -> Result<ThinSvdF64, String> {
+    use faer::dyn_stack::{MemBuffer, MemStack};
+    use faer::linalg::svd::{ComputeSvdVectors, svd, svd_scratch};
+
+    if a.len() != nrows * ncols {
+        return Err(format!("thin_svd_f64: expected {} elements, got {}", nrows * ncols, a.len()));
+    }
+    if nrows == 0 || ncols == 0 {
+        return Ok((Vec::new(), Vec::new(), Vec::new()));
+    }
+    if a.iter().any(|x| !x.is_finite()) {
+        return Err("thin_svd_f64 failed: matrix contains NaN or infinity".into());
+    }
+    let m = to_faer(a, nrows, ncols);
+    let par = crate::linalg::faer_glue::dense_par_dim(nrows.max(ncols));
+    let k = nrows.min(ncols);
+    let mut s_diag = faer::diag::Diag::<f64>::zeros(k);
+    let mut u = faer::Mat::<f64>::zeros(nrows, k);
+    let mut v = faer::Mat::<f64>::zeros(ncols, k);
+    let mut mem = MemBuffer::new(svd_scratch::<f64>(
+        nrows,
+        ncols,
+        ComputeSvdVectors::Thin,
+        ComputeSvdVectors::Thin,
+        par,
+        Default::default(),
+    ));
+    let res = svd(
+        m.as_ref(),
+        s_diag.as_mut(),
+        Some(u.as_mut()),
+        Some(v.as_mut()),
+        par,
+        MemStack::new(&mut mem),
+        Default::default(),
+    )
+    .map_err(|e| format!("thin_svd_f64 failed: {e:?}"));
+    crate::linalg::faer_glue::clear_upper_vector_state();
+    res?;
+
+    let s: Vec<f64> = (0..k).map(|c| s_diag[c]).collect();
+    let mut u_row = vec![0.0; nrows * k];
+    for i in 0..nrows {
+        for c in 0..k {
+            u_row[i * k + c] = u[(i, c)];
+        }
+    }
+    let mut vt_row = vec![0.0; k * ncols];
+    for c in 0..k {
+        for j in 0..ncols {
+            vt_row[c * ncols + j] = v[(j, c)];
+        }
+    }
+    Ok((s, u_row, vt_row))
+}
+
+/// Moore–Penrose pseudoinverse `A^+` (`ncols × nrows` row-major) of `a` (`nrows × ncols` row-major),
+/// zeroing singular values `s <= rcond * max(s)`. Uses `Par::Seq` for `nrows.max(ncols) <= 1024`.
+pub fn pinv_f64(a: &[f64], nrows: usize, ncols: usize, rcond: f64) -> Result<Vec<f64>, String> {
+    if !rcond.is_finite() || rcond < 0.0 {
+        return Err(format!("pinv_f64: rcond must be finite and >= 0, got {rcond}"));
+    }
+    if nrows == 0 || ncols == 0 {
+        if a.len() != nrows * ncols {
+            return Err(format!("pinv_f64: expected {} elements, got {}", nrows * ncols, a.len()));
+        }
+        return Ok(Vec::new());
+    }
+    let (s, u_row, vt_row) = thin_svd_f64(a, nrows, ncols)?;
+    let k = s.len();
+    let s_max = s.iter().copied().fold(0.0_f64, f64::max);
+    let tol = if s_max > 0.0 { rcond * s_max } else { f64::INFINITY };
+    let mut out = vec![0.0; ncols * nrows];
+    for c in 0..k {
+        if s[c] > tol {
+            let inv_s = 1.0 / s[c];
+            for j in 0..ncols {
+                let v_jc = vt_row[c * ncols + j] * inv_s;
+                for i in 0..nrows {
+                    out[j * nrows + i] += v_jc * u_row[i * k + c];
+                }
+            }
+        }
+    }
+    if out.iter().any(|x| !x.is_finite()) {
+        return Err("pinv_f64: non-finite result".into());
+    }
+    Ok(out)
 }

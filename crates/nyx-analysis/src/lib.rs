@@ -17,6 +17,7 @@
 pub mod beam;
 pub mod canvas;
 pub mod capacitance;
+pub mod circuit;
 pub mod epr;
 pub mod farfield;
 pub mod figure;
@@ -42,6 +43,11 @@ pub use capacitance::{
     capacitance_matrix, capacitance_matrix_applies, capacitance_matrix_with_mesh_and_params,
     capacitance_matrix_with_params, extrapolate_open_box_maxwell, inductance_matrix, inductance_matrix_applies,
     CapacitanceMatrixAnalysis, InductanceMatrixAnalysis, OpenBoxExtrapolation,
+};
+pub use circuit::{
+    export_circuit, inspect_circuit, quantize_circuit, sweep_circuit, CircuitHandleState, CircuitInspectQuery,
+    CircuitQuantizeReport, CircuitSweepAxis, CircuitSweepPoint, CircuitSweepReport, CircuitSweepRequest,
+    InspectOperatorKind,
 };
 pub use epr::{epr, epr_applies, epr_with_params, is_nonlinear_port, squid_effective_ej, EprAnalysis, EprReport};
 pub use farfield::{

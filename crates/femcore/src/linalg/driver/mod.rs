@@ -21,7 +21,7 @@ mod p2_ams;
 pub use crate::linalg::arnoldi_real::{EigOpts, EigPairs};
 pub use crate::linalg::direct::{FactorBackend, FactorDiagnostics, FactorStats, Used};
 pub use cancel::{cancel_point, catching_cancel};
-pub use dense::{dense_eigh, dense_gen_eigh, thin_svd_c64};
+pub use dense::{dense_eigh, dense_gen_eigh, pinv_f64, thin_svd_c64, thin_svd_f64};
 pub use direct::{
     DirectSolveCheck, DirectSolver, backward_residual, backward_residual_many, backward_residual_with_fro,
 };
@@ -337,5 +337,47 @@ mod tests {
         let cp = eigs_complex_projected(&ac, &mc, C64::new(90.0, 0.0), 3, 1e-10, 12, None).unwrap();
         assert!(cp.converged);
         assert!(cp.dim <= 12, "expected dim <= 12, got {}", cp.dim);
+    }
+
+    #[test]
+    fn thin_svd_and_pinv_f64_handle_rank_deficient_rectangular_matrices() {
+        // 4 x 3 rank-2 matrix: col 2 == col 0 + 2 * col 1
+        let a = vec![
+            1.0, 0.0, 1.0,
+            0.0, 1.0, 2.0,
+            2.0, -1.0, 0.0,
+            1.0, 1.0, 3.0,
+        ];
+        let (s, u, vt) = thin_svd_f64(&a, 4, 3).unwrap();
+        assert_eq!(s.len(), 3);
+        assert!(s[0] >= s[1] && s[1] > 0.5 && s[2].abs() < 1e-13, "s={s:?}");
+        // Reconstruct U * diag(s) * V^T
+        for i in 0..4 {
+            for j in 0..3 {
+                let mut rec = 0.0;
+                for c in 0..3 {
+                    rec += u[i * 3 + c] * s[c] * vt[c * 3 + j];
+                }
+                assert!((rec - a[i * 3 + j]).abs() < 1e-13, "reconstruct({i},{j})");
+            }
+        }
+        let pinv = pinv_f64(&a, 4, 3, 1e-12).unwrap();
+        assert_eq!(pinv.len(), 12);
+        // Check Moore-Penrose A * A^+ * A == A
+        let mut aap = [0.0; 16];
+        for i in 0..4 {
+            for k in 0..4 {
+                aap[i * 4 + k] = (0..3).map(|j| a[i * 3 + j] * pinv[j * 4 + k]).sum();
+            }
+        }
+        for i in 0..4 {
+            for j in 0..3 {
+                let v: f64 = (0..4).map(|k| aap[i * 4 + k] * a[k * 3 + j]).sum();
+                assert!((v - a[i * 3 + j]).abs() < 1e-12, "A A^+ A mismatch at ({i},{j})");
+            }
+        }
+        // Determinism across repeated calls
+        assert_eq!(thin_svd_f64(&a, 4, 3).unwrap(), (s, u, vt));
+        assert_eq!(pinv_f64(&a, 4, 3, 1e-12).unwrap(), pinv);
     }
 }

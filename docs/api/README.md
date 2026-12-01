@@ -2,7 +2,7 @@
 
 Generated from `Engine::catalog()` by `nyx_engine::apiref` and checked by `crates/nyx-engine/tests/api_docs.rs`: **do not edit**. After a deliberate change of a command, rewrite with `NYX_WRITE_API=1 cargo test --release -p nyx-engine --test api_docs` (and the interface version, `engine_commands` in `docs/architecture/contracts/VERSIONS.md`, changes with it).
 
-Catalog hash: `b3:61b740a153b2e5eee6b81519b2b2ae1c` · 119 commands. `nyx api list` and `nyx api show <command>` print the same text.
+Catalog hash: `b3:518c8de8206770a67273f9b25b118854` · 123 commands. `nyx api list` and `nyx api show <command>` print the same text.
 
 | Command | Access | What it does |
 |---|---|---|
@@ -40,6 +40,10 @@ Catalog hash: `b3:61b740a153b2e5eee6b81519b2b2ae1c` · 119 commands. `nyx api li
 | [`analyse`](analyse.md) | read | Analyse a result |
 | [`bcs_surface_impedance`](bcs_surface_impedance.md) | read | BCS thin-film surface impedance |
 | [`check_project`](check_project.md) | read | Check the project |
+| [`circuit_export`](circuit_export.md) | expensive | Export quantized circuit results |
+| [`circuit_inspect`](circuit_inspect.md) | read | Inspect a quantized circuit handle |
+| [`circuit_quantize`](circuit_quantize.md) | expensive | Quantize a superconducting circuit |
+| [`circuit_sweep`](circuit_sweep.md) | expensive | Sweep parameters of a superconducting circuit |
 | [`confinement`](confinement.md) | read | Fraction of a field in a region |
 | [`convergence_check`](convergence_check.md) | expensive | Check mesh convergence |
 | [`describe_material`](describe_material.md) | read | Describe a material |
