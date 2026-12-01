@@ -357,7 +357,10 @@ fn soi_hybrid_wire_exhibits_tilted_poincare_hybrid_polarization() {
 fn wgm_cylindrical_pml_matches_exact_step_index_cylinder_modes() {
     let (e, _) = solved("18_wgm_cylindrical_pml");
     let res = e.result("ems").unwrap().0.clone();
-    let exact_modes = [2.335860_f64, 2.376073, 2.506467];
+    // Exact step-index cylinder dispersion roots (R = 1.2 um, eps_core = 12, eps_clad = 1,
+    // lambda = 1.55 um) in [2.30, 2.52]: TE0 (2.335860), HE/EH m=2 (2.376073), m=6 (2.411898),
+    // m=9 (2.430926), m=4 (2.495061), m=1 (2.506467), and m=7 (2.510599).
+    let exact_modes = [2.335860_f64, 2.376073, 2.411898, 2.430926, 2.495061, 2.506467, 2.510599];
     let guided: Vec<f64> = res
         .solutions
         .iter()
@@ -371,9 +374,13 @@ fn wgm_cylindrical_pml_matches_exact_step_index_cylinder_modes() {
     assert!(!guided.is_empty(), "expected confined guided dielectric cylinder modes");
     let best_err =
         guided.iter().flat_map(|&g| exact_modes.iter().map(move |&w| (g - w).abs())).fold(f64::INFINITY, f64::min);
+    let worst_mode_err = guided
+        .iter()
+        .map(|&g| exact_modes.iter().map(move |&w| (g - w).abs()).fold(f64::INFINITY, f64::min))
+        .fold(0.0_f64, f64::max);
     assert!(
-        best_err < 6.0e-3,
-        "cylindrical guided modes {guided:?} missed analytical {exact_modes:?} (err={best_err})"
+        best_err < 6.0e-3 && worst_mode_err < 1.2e-2,
+        "cylindrical guided modes {guided:?} missed analytical {exact_modes:?} (best_err={best_err}, worst_mode_err={worst_mode_err})"
     );
 }
 
