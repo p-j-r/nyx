@@ -48,6 +48,7 @@ Always use `--release`: the solvers are unusably slow unoptimised. The toolchain
 ## Conventions
 
 * Units are SI (metres) everywhere in the library and the MCP tools.
+* **Solver & workflow selection:** Consult [`.agents/skills/nyx-solver-selection/SKILL.md`](.agents/skills/nyx-solver-selection/SKILL.md) (and its machine-readable catalog `resources/solver_matrix.json`) when choosing `physics`, `study`, `set_mesh`, `bc_kinds`, or `analyse` pipelines.
 * **Wafer frame:** x lateral, z normal to the wafer, waves propagate along **+y** (`exp(-j beta y)`). `femcore::section` is the one place that knows axis numbers (`plane_tensor`, `local_tensor`, `LOCAL_AXES`, `wafer_point`); do not scatter axis permutations elsewhere. Solid kernels use the Voigt order `(x, z, y)`.
 * Physics carry three-letter codes chosen by Paul: `dfs` (diffusion), `sms` (solid mechanics), `ems` (EM waves). Brillouin (`sbs`) is removed (ADR 24). Name new physics the same way; a physics is a crate behind the `Physics` trait (ADR 25).
 * Golden files (`crates/nyx-{dfs,sms,ems}/tests/golden/*.json`, `crates/geom/golden/`) are the numerical oracle; the harness is `nyx_physics::testkit`. `NYX_WRITE_GOLDEN=1` rewrites them; do it only for a kernel known to be right, and say so in the commit. Never regenerate a golden to hide a difference (ADR 10).
