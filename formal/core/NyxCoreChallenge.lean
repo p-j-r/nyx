@@ -3,3 +3,5 @@
 
 import NyxCoreChallenge.Bernstein3
 import NyxCoreChallenge.Mixed
+import NyxCoreChallenge.Linalg
+import NyxCoreChallenge.Storage

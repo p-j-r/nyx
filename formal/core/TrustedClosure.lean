@@ -45,7 +45,28 @@ def headlines : Array Headline := #[
   ⟨"M-6",  `NyxCore.Theorems.d4_orbit_invariant_of_distinct, `NyxCore.Theorems.Mixed, "Mixed"⟩,
   ⟨"M-7",  `NyxCore.Theorems.d4_apply_dihedral_eq_canonical_quad_face, `NyxCore.Theorems.Mixed, "Mixed"⟩,
   ⟨"M-W",  `NyxCore.Tests.mixed_non_vacuity, `NyxCore.Tests.MixedNonVacuity, "Mixed"⟩,
-  ⟨"M-M",  `NyxCore.Tests.mixed_mutation_disproof, `NyxCore.Tests.MixedMutationDisproof, "Mixed"⟩
+  ⟨"M-M",  `NyxCore.Tests.mixed_mutation_disproof, `NyxCore.Tests.MixedMutationDisproof, "Mixed"⟩,
+  ⟨"B1-1", `NyxCore.Theorems.rawCols_tile_in_bounds, `NyxCore.Theorems.Linalg, "Linalg"⟩,
+  ⟨"B1-2", `NyxCore.Theorems.rawCols_disjoint_tiles, `NyxCore.Theorems.Linalg, "Linalg"⟩,
+  ⟨"B1-3", `NyxCore.Theorems.rawCols_tile_u64_no_overflow, `NyxCore.Theorems.Linalg, "Linalg"⟩,
+  ⟨"B1-4", `NyxCore.Theorems.rawCols_row_chunk_partition_disjoint_and_covers, `NyxCore.Theorems.Linalg, "Linalg"⟩,
+  ⟨"B1-5", `NyxCore.Theorems.csr_indptr_monotone_le_nnz, `NyxCore.Theorems.Linalg, "Linalg"⟩,
+  ⟨"B1-6", `NyxCore.Theorems.csr_rows_into_get_unchecked_safe, `NyxCore.Theorems.Linalg, "Linalg"⟩,
+  ⟨"B1-7", `NyxCore.Theorems.csr_spmv_chunk_partition_exact, `NyxCore.Theorems.Linalg, "Linalg"⟩,
+  ⟨"B1-8", `NyxCore.Theorems.csr_from_triplets_valid_and_sorted, `NyxCore.Theorems.Linalg, "Linalg"⟩,
+  ⟨"B1-W", `NyxCore.Tests.linalg_non_vacuity, `NyxCore.Tests.LinalgNonVacuity, "Linalg"⟩,
+  ⟨"B1-M1", `NyxCore.Tests.rawCols_mutation_disproof, `NyxCore.Tests.LinalgMutationDisproof, "Linalg"⟩,
+  ⟨"B1-M2", `NyxCore.Tests.csr_mutation_disproof, `NyxCore.Tests.LinalgMutationDisproof, "Linalg"⟩,
+  ⟨"S-1",  `NyxCore.Theorems.storage_account_budget_safe, `NyxCore.Theorems.Storage, "Storage"⟩,
+  ⟨"S-2",  `NyxCore.Theorems.storage_validate_solution_count_safe, `NyxCore.Theorems.Storage, "Storage"⟩,
+  ⟨"S-3",  `NyxCore.Theorems.storage_capped_solution_capacity_bounded, `NyxCore.Theorems.Storage, "Storage"⟩,
+  ⟨"S-4",  `NyxCore.Theorems.storage_packed_5d_slice_safe, `NyxCore.Theorems.Storage, "Storage"⟩,
+  ⟨"S-5",  `NyxCore.Theorems.storage_packed_1d_slice_range_safe, `NyxCore.Theorems.Storage, "Storage"⟩,
+  ⟨"S-6",  `NyxCore.Theorems.storage_packed_shape_from_tail_safe, `NyxCore.Theorems.Storage, "Storage"⟩,
+  ⟨"S-7",  `NyxCore.Theorems.storage_check_shape_budget_zero_and_safe, `NyxCore.Theorems.Storage, "Storage"⟩,
+  ⟨"S-8",  `NyxCore.Theorems.storage_packed_1d_rejects_neg_tail, `NyxCore.Theorems.Storage, "Storage"⟩,
+  ⟨"S-W",  `NyxCore.Tests.storage_non_vacuity, `NyxCore.Tests.StorageNonVacuity, "Storage"⟩,
+  ⟨"S-M",  `NyxCore.Tests.storage_neg_tail_mutation_disproof, `NyxCore.Tests.StorageMutationDisproof, "Storage"⟩
 ]
 
 def std3 : Array Name := #[``propext, ``Quot.sound, ``Classical.choice]
@@ -142,6 +163,8 @@ def runAudit : MetaM UInt32 := do
   -- 4. Per-headline axioms + Rule 5 closure + unfolded repo modules
   let mut c1RepoMods : NameSet := {}
   let mut mixedRepoMods : NameSet := {}
+  let mut linalgRepoMods : NameSet := {}
+  let mut storageRepoMods : NameSet := {}
   let mut armCount : Nat := 0
   for h in headlines do
     let axs ← collectAxioms h.name
@@ -158,10 +181,14 @@ def runAudit : MetaM UInt32 := do
         violations := violations.push s!"RULE5-PROOF-IN-CLOSURE: {c} ({m}) in {h.name}"
       if m.toString.startsWith "NyxCore." then
         if h.group == "C1" then c1RepoMods := c1RepoMods.insert m
-        else mixedRepoMods := mixedRepoMods.insert m
+        else if h.group == "Mixed" then mixedRepoMods := mixedRepoMods.insert m
+        else if h.group == "Linalg" then linalgRepoMods := linalgRepoMods.insert m
+        else storageRepoMods := storageRepoMods.insert m
 
   let mut c1CodeLines : Nat := 0
   let mut mixedCodeLines : Nat := 0
+  let mut linalgCodeLines : Nat := 0
+  let mut storageCodeLines : Nat := 0
   let mut md := "# NyxCore Trusted Closure Report\n\n"
   md := md ++ s!"- Headlines audited: {headlines.size}\n"
   md := md ++ s!"- Forbidden external modules (`Arm64`/`ProofLib`/`Mathlib`): {badExt.size}\n"
@@ -175,8 +202,18 @@ def runAudit : MetaM UInt32 := do
     let k ← countCodeLines (modToRelLean m)
     mixedCodeLines := mixedCodeLines + k
     md := md ++ s!"| Mixed | `{m}` | {k} |\n"
+  for m in linalgRepoMods.toArray.qsort Name.lt do
+    let k ← countCodeLines (modToRelLean m)
+    linalgCodeLines := linalgCodeLines + k
+    md := md ++ s!"| Linalg | `{m}` | {k} |\n"
+  for m in storageRepoMods.toArray.qsort Name.lt do
+    let k ← countCodeLines (modToRelLean m)
+    storageCodeLines := storageCodeLines + k
+    md := md ++ s!"| Storage | `{m}` | {k} |\n"
   md := md ++ s!"\n- C1 repo TCB code lines: {c1CodeLines} (budget <= 300)\n"
   md := md ++ s!"- Mixed repo TCB code lines: {mixedCodeLines}\n"
+  md := md ++ s!"- Linalg (Track B1) repo TCB code lines: {linalgCodeLines}\n"
+  md := md ++ s!"- Storage (Track A1-pure math) repo TCB code lines: {storageCodeLines}\n"
   md := md ++ s!"- Rule 5 / axiom / hygiene violations: {violations.size}\n"
   for v in violations do md := md ++ s!"  - {v}\n"
 
