@@ -1,0 +1,88 @@
+{
+  "schema_version": "1.0.0",
+  "benchmark_suite": "circuit_chitta2022",
+  "standard": "ASME V&V 20-2009 (strict AND gates: accuracy AND residual AND boundary_occupation AND label_overlap)",
+  "citations": [
+    "S. P. Chitta, T. Zhao, Z. Huang, I. Mondragon-Shem, and J. Koch, New J. Phys. 24, 103020 (2022) — Computer-aided quantization and numerical analysis of superconducting circuits",
+    "T. Rajabzadeh et al., Quantum 7, 1118 (2023) — SQcircuit generalized eigendecoupling and hierarchical diagonalization",
+    "D. Willsch et al., Nat. Phys. 20, 815 (2024) — Higher-harmonic Josephson energy potentials in aluminum junctions",
+    "J. Bryon et al., Phys. Rev. Applied 19, 034031 (2023) & R. P. You, J. A. Sauls, and J. Koch, Phys. Rev. B 99, 174512 (2019) — Irrotational flux allocation",
+    "M. Rymarz and D. P. DiVincenzo, Phys. Rev. X 13, 021017 (2023) — Singular capacitance matrix regularization"
+  ],
+  "strict_health_gate": {
+    "max_residual_hz_norm": 1.0e-9,
+    "max_boundary_occupation": 1.0e-4,
+    "min_label_overlap": 0.45
+  },
+  "cases": {
+    "transmon_mathieu": {
+      "c_s_f": 70.0e-15,
+      "c_j_f": 2.0e-15,
+      "e_j_hz": 15.0e9,
+      "n_charge_cut": 30,
+      "offset_charges_n_g": [0.0, 0.27],
+      "max_rel_err": 1.0e-11
+    },
+    "fluxonium_cross_basis": {
+      "ec_hz": 1.0e9,
+      "el_hz": 0.5e9,
+      "ej_hz": 4.0e9,
+      "flux_points_phi0": [0.0, 0.5],
+      "n_ho_cut": 65,
+      "n_dvr": 121,
+      "max_rel_err": 1.0e-9
+    },
+    "zero_pi_four_node": {
+      "c_shunt_f": 400.0e-15,
+      "c_j_f": 2.0e-15,
+      "l_h": 800.0e-9,
+      "ej_hz": 6.0e9,
+      "asymmetry_frac": 0.03,
+      "max_rel_err_sym_vs_asym_shift": 0.25,
+      "max_boundary_occupation": 1.0e-4
+    },
+    "five_node_hd": {
+      "n_cut": 10,
+      "n_ho_cut": 14,
+      "trunc_dim_2level": 18,
+      "max_freq_diff_hz": 1.0e6,
+      "max_unitarity_err": 1.0e-12
+    },
+    "seven_node_free_mutual": {
+      "expected_n_free": 1,
+      "max_boundary_occupation": 1.0e-4
+    },
+    "irrotational_gauge": {
+      "flux_phi0": 0.31,
+      "max_rel_diff": 1.0e-10,
+      "max_irrotational_leakage": 1.0e-12
+    },
+    "willsch_harmonics": {
+      "c_f": 70.0e-15,
+      "e_j1_hz": 14.0e9,
+      "e_j2_hz": -1.2e9,
+      "e_j3_hz": 0.45e9,
+      "n_g": 0.21,
+      "max_rel_err": 1.0e-11
+    },
+    "kite_loop_hf": {
+      "flux_phi0": 0.17,
+      "max_deriv_rel_err": 1.0e-7
+    },
+    "fem_foster_circuit_hd": {
+      "max_foster_z_open_rel_err": 1.0e-10,
+      "max_f01_diff_hz": 5.0e6,
+      "max_alpha_diff_hz": 5.0e6,
+      "max_fcav_diff_hz": 1.0e5
+    },
+    "dressed_coherence": {
+      "q_cap": 1.0e6,
+      "lc_rel_tol": 1.0e-6,
+      "sweet_spot_suppression_min_ratio": 10.0,
+      "qp_flux_selection_min_ratio": 100.0
+    },
+    "tier_a_determinism": {
+      "max_ulp_diff": 0
+    }
+  }
+}

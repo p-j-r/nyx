@@ -91,6 +91,7 @@ run_tier1() {
   run_step "P0/P1 soundness, SSRF, proptest & finite_guard regressions" \
     bash -c '
       set -euo pipefail
+      cargo test --release -p nyx-analysis --test circuit_vvuq
       cargo test --release -p nyx-engine --lib material_fetch
       cargo test --release -p geom --test props --test gds
       cargo test --release -p nyx-sms --test finite_guard
@@ -135,7 +136,7 @@ run_tier3() {
       NYX_THREADS="$nt" cargo test --release -p nyx-dfs --test qcap_solvers --test farfield_electro
       NYX_THREADS="$nt" cargo test --release -p nyx-sms --test determinism
       NYX_THREADS="$nt" cargo test --release -p nyx-ems --test pml_mixed_curvilinear
-      NYX_THREADS="$nt" cargo test --release -p nyx-analysis --test figure3d --test uq_cqed
+      NYX_THREADS="$nt" cargo test --release -p nyx-analysis --test figure3d --test uq_cqed --test circuit_vvuq
       NYX_THREADS="$nt" cargo test --release -p nyx-engine --test squadds_engine_smoke --test vvuq_phase4_uq
       for crate in nyx-dfs nyx-ems nyx-engine; do
         if [ -f "crates/${crate}/tests/determinism.rs" ]; then

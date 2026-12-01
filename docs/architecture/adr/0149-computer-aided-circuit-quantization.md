@@ -30,10 +30,29 @@ Accepted. Extends ADR 11, ADR 26, ADR 33, ADR 56, ADR 103, ADR 104, ADR 105, ADR
 ## Code
 
 * `docs/architecture/CIRCUIT_QUANTIZATION_PLAN_V2_EGM.md`
-* *(Populated incrementally across Phases 0–4 in `CODE_TO_ADR.md`.)*
+* `crates/femcore/src/linalg/sens.rs` (`hungarian_rectangular`), `crates/femcore/src/linalg/lobpcg.rs` (`?Sized` `LinearOperator` + complex `Par::Seq` dotc stability), `crates/femcore/src/linalg/driver/dense.rs` (`thin_svd_f64`, `pinv_f64`)
+* `crates/nyx-physics/src/cqed.rs` (`RomPort::dc_shunted`), `crates/nyx-physics/src/circuit.rs` (`CircuitSpec`, `CircuitBranch`, `CircuitBranchKind`, `MutualInductance`, `FluxGrouping`, `SingularPolicy`, `SubsystemTree`, `ExtendedBasis`, `EigensolverKind`, `CircuitBasisConfig`, `validate_circuit_spec`)
+* `crates/nyx-ems/src/driven.rs` (`extract_driven_circuit_rom` passive `CircuitRom` emission on `ImageProm` sweeps)
+* `crates/nyx-analysis/src/circuit/{integer,graph,transform,basis,ir,kron_op,assemble,hd,effective,foster,fem_bridge,noise,report,mod}.rs`
+  * IEEE-754 power-of-2 pre-scaling around `dense_eigh`/`dense_gen_eigh` (`graph.rs`, `transform.rs`, `assemble.rs`, `foster.rs`, `fem_bridge.rs`) for `1e-15 F` / `1e11 Hz` numerical conditioning
+  * Hartree self-consistent 1D mean-field bare-mode labeling (`hd.rs`, `effective.rs`) for sheared multi-mode Josephson cosines
+  * Multi-port positive-real Foster synthesis (`foster.rs`), `dfs`/`ems` bridge (`fem_bridge.rs`), and dressed-state $T_1/T_\phi/T_2$ noise engine (`noise.rs`) with dual-parity $4\pi$ $\sin(\hat\varphi/2)$ tunneling, Mattis–Bardeen thermal QP loss, and Hallmann–Feynman/SOS $1/f$ curvature
+* `crates/nyx-analysis/src/hamiltonian.rs` (`basis = "circuit_hd"`, `BUG-01`/`BUG-02` fixes, Hungarian labeling)
+* `crates/nyx-analysis/src/uq.rs` (`basis = "circuit_hd"`, Ambegaokar–Baratoff `R_n_ohm`/`delta_gap_ev` propagation, `correlated_tls` shared interface loss seeds, strict ASME V&V 20 Prager–Synge epistemic separation, `BUG-03` fix)
+* `crates/nyx-analysis/src/{capacitance,network,piezo_resonator}.rs` (`BUG-04` and `BUG-05` fixes)
+* `crates/nyx-engine/src/{circuit,commands,engine}.rs`, `crates/nyx-script/src/kernel.rs` (`POLLABLE`), `cards/cqed.md`
+* `benchmarks/validation/circuit_chitta2022.json`, `crates/nyx-analysis/tests/circuit_vvuq.rs` (ASME V&V 20 strict `AND` gates + Tier A `0-ULP` determinism under `NYX_THREADS={1,4}`, `NYX_FACTOR_THREADS=1`), `tools/vvuq_ci.{sh,ps1}`, `.github/workflows/vvuq-ci.yml`
 
 ## Contract
 
-* `docs/architecture/contracts/engine_commands.v1.json` (bumped additively per phase)
+* `docs/architecture/contracts/VERSIONS.md` (`physics_api` `1.10`, `engine_commands` `1.42`, `script_api` `1.7`)
+* `docs/architecture/contracts/engine_commands.v1.json` (`circuit_quantize` + `from_fem`, `circuit_sweep`, `circuit_inspect` + `coherence`, `circuit_export`)
 * `docs/architecture/contracts/script_api.v1.json` (`1.6 -> 1.7` for `POLLABLE` `circuit_sweep`)
-* `crates/nyx-physics/tests/contracts.rs` (`physics_api` `1.8 -> 1.9` for additive `RomPort::dc_shunted` and `CircuitSpec`)
+* `crates/nyx-physics/tests/contracts.rs` (`physics_api` `1.8 -> 1.10` for `RomPort::dc_shunted` and `CircuitSpec`)
+* `docs/api/circuit_{quantize,sweep,inspect,export}.md`
+
+## Verification
+
+* `nyx-analysis --lib`: Transmon (`< 1e-11` vs Mathieu), Fluxonium (`< 1e-9` HO vs Sinc-DVR), 4-node 0-$\pi$, 5-node 2-level & 3-level HD, 7-node free-mode elimination, Bryon/Riwar–DiVincenzo gauge invariance (`< 1e-12`), Willsch 2024 multi-harmonic JJs (`< 1e-10`), KITE dual-JJ loop, Foster open-port `Z_open` (`< 1e-10`), `circuit_hd` vs `craig_bampton`, dressed-state coherence ($T_1$, sweet-spot $1/f$ $T_\phi$, dual-parity QP), and Ambegaokar–Baratoff + Prager–Synge UQ isolation.
+* `nyx-analysis --test circuit_vvuq`: 12/12 strict ASME V&V 20 `AND` & Tier A `0-ULP` bitwise determinism tests pass across repeated runs and subprocesses with `NYX_THREADS=1` vs `NYX_THREADS=4` (`NYX_FACTOR_THREADS=1`).
+* `nyx-ems --test driven_prom`: passive `CircuitRom` emission matching `DrivenPortData::z_matrix` to `< 1e-4`.

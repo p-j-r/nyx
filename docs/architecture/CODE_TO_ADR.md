@@ -40,7 +40,7 @@ Every source, test, example, data and doc file of the repository maps to the ADR
 | `docs/ux/*` | 88, 123 | colour tokens (`tokens.json`, compared with the app by a test) |
 | `docs/history/ux/*` | 88, 123 | archived UX review and plans |
 | `docs/vvuq/*` | 10, 19, 61, 91, 112, 120, 131 | ASME VVUQ & Rust formal verification plan and EGM-refined plan |
-| `benchmarks/validation/*` | 133 | ASME V&V 20 versioned validation datasets (Park 2026, Palace/Q3D/SQuADDS, `scqubits`/TLS, photonics, MEMS/piezo, NAFEMS T1–T4) |
+| `benchmarks/validation/*` | 133, 149 | ASME V&V 20 versioned validation datasets (Park 2026, Palace/Q3D/SQuADDS, `scqubits`/TLS, Chitta 2022 circuit quantization, photonics, MEMS/piezo, NAFEMS T1–T4) |
 | `docs/history/FRAME_UNIFICATION_STATUS.md` | 1 | |
 | `docs/history/KERNEL_PORT_STATUS.md` | 1, 9, 10, 12 | |
 | `docs/history/GEOMETRY_ARCHITECTURE.md` | 2, 3, 18 | historical |
@@ -315,7 +315,8 @@ Every source, test, example, data and doc file of the repository maps to the ADR
 | `crates/nyx-analysis/src/piezo_resonator.rs` | 129, 118 | piezoelectric resonator mBVD 6-param fit, Schur-reduced multi-port admittance, phase-slope `Q_s`/`Q_p`, and IEEE `k_t^2`/`k_eff^2` |
 | `crates/nyx-analysis/src/{farfield,beam}.rs` | 138, 56, 25 | FR-36 Stratton-Chu NFFFT (`FarFieldAnalysis`, angular sphere, k-space, near-zone focal PSF/Strehl, stratified half-space) and vectorial beam / step-index LP fiber overlap (`BeamOverlapAnalysis`) |
 | `crates/nyx-analysis/tests/farfield_nffft.rs` | 138 | FR-36 Hertzian dipole NFFFT directivity/power, focusing aperture Airy PSF/Strehl, Gaussian and LP01 fiber mode overlaps, and `NYX_THREADS` bitwise determinism |
-| `crates/nyx-analysis/src/circuit/*` | 149, 105, 118 | generic lumped-element circuit quantization: exact HNF/SNF/irrotational 3-stage unimodular transform, Harmonic/`SincDvr`/Charge bases, factorized monomial IR, matrix-free LOBPCG, Hierarchical Diagonalization, Unitary Löwdin `H_eff`, and Hellmann–Feynman/SOS derivatives |
+| `crates/nyx-analysis/tests/circuit_vvuq.rs` | 149, 133 | ASME V&V 20 strict `AND` benchmark suite and Tier A `0-ULP` bitwise determinism verification (`NYX_THREADS={1,4}`) for generic circuit quantization, Foster/FEM bridge, and dressed-state coherence |
+| `crates/nyx-analysis/src/circuit/*` | 149, 105, 118 | generic lumped-element circuit quantization: exact HNF/SNF/irrotational 3-stage unimodular transform, Harmonic/`SincDvr`/Charge bases, factorized monomial IR, matrix-free LOBPCG, Hierarchical Diagonalization, Unitary Löwdin `H_eff`, Hellmann–Feynman/SOS derivatives, multi-port Foster synthesis, `dfs`/`ems` bridge, and dressed-state $T_1/T_\phi/T_2$ decoherence |
 | `crates/nyx-analysis/*` | 56, 25, 21, 99, 103, 105, 111, 115, 127, 129, 131, 133 | analyses of results (polarization, capacitance/inductance, EPR, circuit Hamiltonian, TLS, piezo_resonator, zero-solve `uq_cqed` with ASME V&V 20 interval separation, 2D/3D mode figures, §5.5 diagnostics) |
 | `crates/nyx-engine/tests/layering.rs` | 26, 107 | the layering table |
 | `crates/nyx-engine/tests/jobs.rs` | 85 | every long operation is a job: cancel tests per kind, the dropped job of a replaced project, the window never blocks |
