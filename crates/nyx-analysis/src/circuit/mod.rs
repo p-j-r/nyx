@@ -8,6 +8,8 @@
 pub mod assemble;
 pub mod basis;
 pub mod effective;
+pub mod fem_bridge;
+pub mod foster;
 pub mod graph;
 pub mod hd;
 pub mod integer;

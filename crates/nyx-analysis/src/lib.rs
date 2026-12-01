@@ -45,9 +45,11 @@ pub use capacitance::{
     CapacitanceMatrixAnalysis, InductanceMatrixAnalysis, OpenBoxExtrapolation,
 };
 pub use circuit::{
-    export_circuit, inspect_circuit, quantize_circuit, sweep_circuit, CircuitHandleState, CircuitInspectQuery,
-    CircuitQuantizeReport, CircuitSweepAxis, CircuitSweepPoint, CircuitSweepReport, CircuitSweepRequest,
-    InspectOperatorKind,
+    export_circuit,
+    fem_bridge::{build_circuit_spec_from_fem, circuit_spec_from_rom, FemBridgeOptions, FemJunctionOverlay},
+    foster::{eval_foster_z_open, synthesize_foster_network, FosterMode, FosterNetwork, FosterOptions},
+    inspect_circuit, quantize_circuit, sweep_circuit, CircuitHandleState, CircuitInspectQuery, CircuitQuantizeReport,
+    CircuitSweepAxis, CircuitSweepPoint, CircuitSweepReport, CircuitSweepRequest, InspectOperatorKind,
 };
 pub use epr::{epr, epr_applies, epr_with_params, is_nonlinear_port, squid_effective_ej, EprAnalysis, EprReport};
 pub use farfield::{

@@ -4358,7 +4358,7 @@
   },
   {
     "access": "expensive",
-    "description": "Quantizes a lumped-element superconducting circuit via 3-stage unimodular transform, Harmonic/SincDvr/Charge spectral bases, Dense/matrix-free LOBPCG, or Hierarchical Diagonalization, returning transition frequencies, anharmonicities, cross-Kerr chi, Unitary Lowdin effective Hamiltonian h_eff, and a session handle.",
+    "description": "Quantizes a lumped-element or 3D-FEM-bridged (`from_fem`) superconducting circuit via 3-stage unimodular transform, Harmonic/SincDvr/Charge spectral bases, Dense/matrix-free LOBPCG, or Hierarchical Diagonalization, returning transition frequencies, anharmonicities, cross-Kerr chi, Unitary Lowdin effective Hamiltonian h_eff, and a session handle.",
     "name": "circuit_quantize",
     "schema": {
       "additionalProperties": false,
@@ -4468,6 +4468,10 @@
             "object"
           ]
         },
+        "from_fem": {
+          "description": "synthesize CircuitSpec from solved/stashed 3D FEM results: { cap_slot?, ind_slot?, em_slot?, junctions?, c_j_included_in_fem?, max_modes?, f_min_ghz?, f_max_ghz?, terminal_nodes? }",
+          "type": "object"
+        },
         "ground_node": {
           "description": "reference ground node name (defaults to '0', 'gnd', or lexicographically first node)",
           "type": "string"
@@ -4523,9 +4527,7 @@
           "type": "object"
         }
       },
-      "required": [
-        "branches"
-      ],
+      "required": [],
       "type": "object"
     },
     "title": "Quantize a superconducting circuit"

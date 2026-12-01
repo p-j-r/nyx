@@ -2,14 +2,14 @@
 
 **Quantize a superconducting circuit** · access `expensive`: starts a mesh build or a solve, or writes files
 
-Quantizes a lumped-element superconducting circuit via 3-stage unimodular transform, Harmonic/SincDvr/Charge spectral bases, Dense/matrix-free LOBPCG, or Hierarchical Diagonalization, returning transition frequencies, anharmonicities, cross-Kerr chi, Unitary Lowdin effective Hamiltonian h_eff, and a session handle.
+Quantizes a lumped-element or 3D-FEM-bridged (`from_fem`) superconducting circuit via 3-stage unimodular transform, Harmonic/SincDvr/Charge spectral bases, Dense/matrix-free LOBPCG, or Hierarchical Diagonalization, returning transition frequencies, anharmonicities, cross-Kerr chi, Unitary Lowdin effective Hamiltonian h_eff, and a session handle.
 
 ## Arguments
 
 | Argument | Type | Required | Default | What it is |
 |---|---|---|---|---|
 | `basis` | object | no |  | basis/eigensolver/HD options (n_charge_cut, n_ho_cut, n_dvr, extended_basis, eigensolver, n_evals, tol, hierarchy, adaptive_ho_cutoff, mode_cutoffs, phi_grid_range) |
-| `branches` | list of object | yes |  | lumped-element circuit branches (SI units c_f, l_h, e_j_hz, c_j_f or c_fF, c_pF, e_c_GHz, l_nH, l_uH, e_j_GHz, c_j_fF, harmonics_GHz). each item: one two-terminal circuit element |
+| `branches` | list of object | no |  | lumped-element circuit branches (SI units c_f, l_h, e_j_hz, c_j_f or c_fF, c_pF, e_c_GHz, l_nH, l_uH, e_j_GHz, c_j_fF, harmonics_GHz). each item: one two-terminal circuit element |
 | `branches[].c_f` | number | no |  | capacitance in farads |
 | `branches[].c_fF` | number | no |  | capacitance alias in femtofarads |
 | `branches[].c_j_f` | number | no |  | parallel junction capacitance in farads |
@@ -29,6 +29,7 @@ Quantizes a lumped-element superconducting circuit via 3-stage unimodular transf
 | `branches[].type` | text: `capacitor`, `inductor`, `junction` | yes |  | branch element kind |
 | `custom_z` | list of any | no |  | optional custom unimodular integer coordinate transformation matrix Z |
 | `flux_grouping` | text or object | no |  | external flux grouping policy ('auto', 'irrotational', 'closure', or custom branch map) |
+| `from_fem` | object | no |  | synthesize CircuitSpec from solved/stashed 3D FEM results: { cap_slot?, ind_slot?, em_slot?, junctions?, c_j_included_in_fem?, max_modes?, f_min_ghz?, f_max_ghz?, terminal_nodes? } |
 | `ground_node` | text | no |  | reference ground node name (defaults to '0', 'gnd', or lexicographically first node) |
 | `loop_flux_phi0` | object | no |  | external magnetic flux biases in units of Phi_0 keyed by loop or closure branch name |
 | `mutual_inductances` | list of object | no |  | mutual inductance couplings between pairs of inductor branches. each item: mutual coupling entry |
@@ -48,5 +49,5 @@ Lengths are in metres and every unit is SI unless the argument says otherwise.
 A line of a command list (`nyx check`, `nyx run`), made from the schema with placeholder values (`<...>` is text to replace):
 
 ```json
-{"cmd":"circuit_quantize","args":{"branches":[{"name":"<name>","node_a":"<node_a>","node_b":"<node_b>","type":"capacitor"}]}}
+{"cmd":"circuit_quantize","args":{}}
 ```

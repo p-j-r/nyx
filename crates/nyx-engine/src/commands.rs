@@ -251,9 +251,8 @@ fn circuit_sweep_axis_schema(doc: &str) -> Value {
     })
 }
 
-fn circuit_spec_props(include_required_branches: bool) -> Vec<(&'static str, Value)> {
-    let _ = include_required_branches;
-    vec![
+fn circuit_spec_props(include_from_fem: bool) -> Vec<(&'static str, Value)> {
+    let mut props = vec![
         ("branches", circuit_branches_schema()),
         ("name", text("optional circuit identifier")),
         ("mutual_inductances", json!({
@@ -279,7 +278,14 @@ fn circuit_spec_props(include_required_branches: bool) -> Vec<(&'static str, Val
         ("custom_z", json!({ "type": "array", "description": "optional custom unimodular integer coordinate transformation matrix Z" })),
         ("singular_policy", object("massless-node policy: { policy: 'reject' } or { policy: 'regularize_parasitic', c_p_f }")),
         ("basis", object("basis/eigensolver/HD options (n_charge_cut, n_ho_cut, n_dvr, extended_basis, eigensolver, n_evals, tol, hierarchy, adaptive_ho_cutoff, mode_cutoffs, phi_grid_range)")),
-    ]
+    ];
+    if include_from_fem {
+        props.push((
+            "from_fem",
+            object("synthesize CircuitSpec from solved/stashed 3D FEM results: { cap_slot?, ind_slot?, em_slot?, junctions?, c_j_included_in_fem?, max_modes?, f_min_ghz?, f_max_ghz?, terminal_nodes? }"),
+        ));
+    }
+    props
 }
 
 fn schema(props: Vec<(&str, Value)>, required: &[&str]) -> Value {
@@ -738,8 +744,8 @@ impl Engine {
                     ("camera", json!({ "oneOf": [{ "type": "object", "properties": { "azimuth_deg": { "type": "number" }, "elevation_deg": { "type": "number" }, "azimuth": { "type": "number" }, "elevation": { "type": "number" } } }, { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }], "description": "3D orthographic camera angles in degrees: { azimuth_deg, elevation_deg } or [azimuth_deg, elevation_deg]" })),
                     ("panel_width", json!({ "type": "number", "description": "width of a panel in drawing units, default 250" })),
                     ("scale", json!({ "type": "number", "description": "pixels per drawing unit of a PNG, default 2" }))], &["physics", "path"])),
-            cmd("circuit_quantize", "Quantize a superconducting circuit", "Quantizes a lumped-element superconducting circuit via 3-stage unimodular transform, Harmonic/SincDvr/Charge spectral bases, Dense/matrix-free LOBPCG, or Hierarchical Diagonalization, returning transition frequencies, anharmonicities, cross-Kerr chi, Unitary Lowdin effective Hamiltonian h_eff, and a session handle.", Expensive,
-                schema(circuit_spec_props(true), &["branches"])),
+            cmd("circuit_quantize", "Quantize a superconducting circuit", "Quantizes a lumped-element or 3D-FEM-bridged (`from_fem`) superconducting circuit via 3-stage unimodular transform, Harmonic/SincDvr/Charge spectral bases, Dense/matrix-free LOBPCG, or Hierarchical Diagonalization, returning transition frequencies, anharmonicities, cross-Kerr chi, Unitary Lowdin effective Hamiltonian h_eff, and a session handle.", Expensive,
+                schema(circuit_spec_props(true), &[])),
             cmd("circuit_sweep", "Sweep parameters of a superconducting circuit", "Runs a deterministic 1D or 2D parameter sweep over flux_phi0, offset_charge, ej_hz, c_f, or l_h (and optional analytic Hellmann-Feynman/SOS derivatives) on the heavy job lane from either a circuit_quantize handle or an inline circuit specification.", Expensive, {
                 let mut props = vec![
                     ("axis_a", circuit_sweep_axis_schema("primary sweep axis")),

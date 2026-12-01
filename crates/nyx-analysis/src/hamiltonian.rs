@@ -2808,14 +2808,127 @@ pub fn hamiltonian(result: &SolveResult) -> Result<HamiltonianReport, Error> {
     hamiltonian_with_params(result, &Value::Null)
 }
 
+type ReorderedModeSpectrum = (Vec<String>, Vec<usize>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<Vec<f64>>, Vec<f64>);
+
+fn reorder_modes_to_cb_order(
+    spec_sum: &crate::circuit::effective::SpectralSummary,
+    port_names: &[String],
+    f_cav_hz: &[f64],
+) -> ReorderedModeSpectrum {
+    let n_ports = port_names.len();
+    let m_cav = f_cav_hz.len();
+    let n_modes = spec_sum.f01_hz.len();
+    let mut subsystems: Vec<String> = port_names.to_vec();
+    for m in 0..m_cav {
+        subsystems.push(format!("cavity_{}", m + 1));
+    }
+    if n_modes != n_ports + m_cav || n_modes == 0 {
+        while subsystems.len() < n_modes {
+            subsystems.push(format!("mode_{}", subsystems.len()));
+        }
+        subsystems.truncate(n_modes);
+        return (
+            subsystems,
+            spec_sum.sub_dims.clone(),
+            spec_sum.f01_hz.clone(),
+            spec_sum.f12_hz.clone(),
+            spec_sum.f02_hz.clone(),
+            spec_sum.alpha_hz.clone(),
+            spec_sum.chi_matrix_hz.clone(),
+            spec_sum.boundary_occupation_by_mode.clone(),
+        );
+    }
+
+    // Match cavity modes first by nearest frequency & small anharmonicity, then assign ports to remaining modes
+    let mut used = vec![false; n_modes];
+    let mut cav_assign = vec![0usize; m_cav];
+    for (m, &fc) in f_cav_hz.iter().enumerate() {
+        let mut best_idx = None;
+        let mut best_score = f64::INFINITY;
+        for (i, (&f01, &alpha)) in spec_sum.f01_hz.iter().zip(&spec_sum.alpha_hz).enumerate() {
+            if used[i] {
+                continue;
+            }
+            let score = (f01 - fc).abs() + 0.1 * alpha.abs();
+            if score < best_score {
+                best_score = score;
+                best_idx = Some(i);
+            }
+        }
+        let chosen = best_idx.unwrap_or(0);
+        used[chosen] = true;
+        cav_assign[m] = chosen;
+    }
+    let port_assign: Vec<usize> = (0..n_modes).filter(|&i| !used[i]).collect();
+    let mut perm = Vec::with_capacity(n_modes);
+    perm.extend_from_slice(&port_assign);
+    perm.extend_from_slice(&cav_assign);
+
+    let dims: Vec<usize> = perm.iter().map(|&i| spec_sum.sub_dims[i]).collect();
+    let f01: Vec<f64> = perm.iter().map(|&i| spec_sum.f01_hz[i]).collect();
+    let f12: Vec<f64> = perm.iter().map(|&i| spec_sum.f12_hz[i]).collect();
+    let f02: Vec<f64> = perm.iter().map(|&i| spec_sum.f02_hz[i]).collect();
+    let alpha: Vec<f64> = perm.iter().map(|&i| spec_sum.alpha_hz[i]).collect();
+    let bocc: Vec<f64> = perm.iter().map(|&i| spec_sum.boundary_occupation_by_mode[i]).collect();
+    let mut chi = vec![vec![0.0_f64; n_modes]; n_modes];
+    for (a, &pa) in perm.iter().enumerate() {
+        for (b, &pb) in perm.iter().enumerate() {
+            chi[a][b] = spec_sum.chi_matrix_hz[pa][pb];
+        }
+    }
+    (subsystems, dims, f01, f12, f02, alpha, chi, bocc)
+}
+
+/// Mode C: Full graph-reduced circuit quantization + hierarchical diagonalization (`basis = "circuit_hd"`).
+fn run_circuit_hd(result: &SolveResult, params: &Value) -> Result<HamiltonianReport, Error> {
+    let t0 = Instant::now();
+    let rom = CircuitRom::of(result).ok_or_else(|| {
+        Error::invalid(
+            "hamiltonian basis 'circuit_hd' requires a 3D result containing a passive CircuitRom (solve ems cavity/driven first)",
+        )
+    })?;
+    let sum = crate::circuit::fem_bridge::circuit_spec_from_rom(&rom, params)?;
+    let (rep, _) = crate::circuit::quantize_circuit(&sum.spec)?;
+    let (subsystems, dims, f01_hz, f12_hz, f02_hz, alpha_hz, chi_matrix_hz, bocc) =
+        reorder_modes_to_cb_order(&rep.spectrum, &sum.port_names, &sum.f_cav_hz);
+    let fock_truncation_warning = rep.spectrum.warnings.first().cloned();
+    let elapsed_s = t0.elapsed().as_secs_f64();
+
+    Ok(HamiltonianReport {
+        basis: "circuit_hd".into(),
+        hilbert_dim: rep.hilbert_dim,
+        subsystems,
+        dims,
+        f01_hz,
+        f12_hz,
+        f02_hz,
+        alpha_hz,
+        chi_matrix_hz,
+        eigenvalues_hz: rep.spectrum.evals_hz,
+        min_overlap: rep.spectrum.min_label_overlap,
+        max_fock_boundary_occupation: rep.spectrum.max_boundary_occupation,
+        fock_boundary_occupation_by_subsystem: bocc,
+        fock_truncation_warning,
+        regime_warning: None,
+        elapsed_s,
+        f_cav_hz: sum.f_cav_hz,
+        g_matrix_hz: sum.g_matrix_hz,
+        kappa_cav_hz: sum.kappa_cav_hz,
+        t1_purcell_s: sum.t1_purcell_s,
+        sweep: None,
+        sweep_elapsed_s: None,
+    })
+}
+
 /// Runs circuit quantization with optional JSON `params`.
 pub fn hamiltonian_with_params(result: &SolveResult, params: &Value) -> Result<HamiltonianReport, Error> {
     let basis = params.get("basis").and_then(|v| v.as_str()).unwrap_or("normal_fock");
     match basis {
         "normal_fock" => run_normal_fock(result, params),
         "craig_bampton" => run_craig_bampton(result, params),
+        "circuit_hd" => run_circuit_hd(result, params),
         other => Err(Error::invalid(format!(
-            "unknown hamiltonian basis '{other}' (expected 'normal_fock' or 'craig_bampton')"
+            "unknown hamiltonian basis '{other}' (expected 'normal_fock', 'craig_bampton', or 'circuit_hd')"
         ))),
     }
 }
@@ -3409,5 +3522,54 @@ mod tests {
         assert!((sp.f01_hz[0] - 5.0e9).abs() < 1e-6);
         assert!((sp.f02_hz[0] - 5.1e9).abs() < 1e-6);
         assert!(sp.min_overlap > 0.40);
+    }
+
+    #[test]
+    fn circuit_hd_basis_matches_craig_bampton_on_transmon_cavity_rom() {
+        let scale = jj_flux_scale();
+        let e_j_hz = 16.0e9;
+        let c_sigma = 80.0e-15_f64;
+        let c_r = 50.0e-15_f64;
+        let c_g = 2.0e-15_f64;
+        let omega_r = 2.0 * PI * 6.8e9;
+        let l_r_inv = omega_r * omega_r * (c_r + c_g);
+        let rom = CircuitRom {
+            ports: vec![RomPort {
+                name: "Q1_JJ".into(),
+                kind: "lumped_jj".into(),
+                l_j_h: Some(scale / e_j_hz),
+                e_j_hz: Some(e_j_hz),
+                c_j_f: 0.0,
+                e_l_hz: None,
+                phi_ext_rad: 0.0,
+                n_g: 0.0,
+                squid_asymmetry: None,
+                z0_ohm: None,
+                direction: [0.0, 1.0, 0.0],
+                formulation: "lumped".into(),
+                dc_shunted: Some(false),
+            }],
+            r_static: 1,
+            r_dyn: 1,
+            k_r: vec![vec![0.0, 0.0], vec![0.0, MU0 * l_r_inv]],
+            c_r: Vec::new(),
+            m_r: vec![
+                vec![(c_sigma + c_g * c_g / (c_r + c_g)) / EPS0, -c_g / EPS0],
+                vec![-c_g / EPS0, (c_r + c_g) / EPS0],
+            ],
+            b_r: vec![vec![1.0], vec![0.0]],
+            c_port_f: Vec::new(),
+            modes: Vec::new(),
+        };
+        let res = SolveResult { scalars: vec![rom.scalar()], ..Default::default() };
+        let cb =
+            hamiltonian_with_params(&res, &json!({ "basis": "craig_bampton", "port_trunc": 8, "fock_trunc": [6] }))
+                .unwrap();
+        let hd = hamiltonian_with_params(&res, &json!({ "basis": "circuit_hd", "n_charge_cut": 15, "n_ho_cut": 8 }))
+            .unwrap();
+        assert_eq!(hd.basis, "circuit_hd");
+        assert!((hd.f01_hz[0] - cb.f01_hz[0]).abs() < 2.0e6, "hd={} cb={}", hd.f01_hz[0], cb.f01_hz[0]);
+        assert!((hd.alpha_hz[0] - cb.alpha_hz[0]).abs() < 2.0e6);
+        assert!((hd.f_cav_hz[0] - cb.f_cav_hz[0]).abs() < 1.0e3);
     }
 }

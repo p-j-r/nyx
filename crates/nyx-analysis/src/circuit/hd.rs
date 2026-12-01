@@ -288,15 +288,17 @@ fn fold_1body_cosine(dst: &mut Dense<C64>, u_mat: &Dense<C64>, pre: C64) {
     }
 }
 
-/// Computes 2-pass self-consistent 1D Hartree ground states `|0_m>` across all modes so
-/// sheared/coupled multi-mode cosine & two-body terms inform optimal leaf basis truncation.
-fn compute_mode_ground_states(full_ir: &HamiltonianIr) -> Result<Vec<Vec<C64>>, Error> {
+/// Computes 2-pass self-consistent 1D Hartree eigenbases across all modes so sheared
+/// multi-mode cosine and two-body couplings inform both HD truncation and state labeling.
+pub(crate) fn compute_mode_mean_field_eigenbases(full_ir: &HamiltonianIr) -> Result<Vec<Dense<C64>>, Error> {
     let n_modes = full_ir.dims.len();
+    let mut bases = Vec::with_capacity(n_modes);
     let mut gnd: Vec<Vec<C64>> = Vec::with_capacity(n_modes);
     for m in 0..n_modes {
         let d = full_ir.dims[m];
         let (_, ev) = scaled_hermitian_eig(&full_ir.one_body[m])?;
         gnd.push((0..d).map(|r| ev[(r, 0)]).collect());
+        bases.push(ev);
     }
 
     for _pass in 0..2 {
@@ -339,10 +341,17 @@ fn compute_mode_ground_states(full_ir: &HamiltonianIr) -> Result<Vec<Vec<C64>>, 
             }
             let (_, ev) = scaled_hermitian_eig(&h1)?;
             gnd[m] = (0..d).map(|r| ev[(r, 0)]).collect();
+            bases[m] = ev;
         }
     }
 
-    Ok(gnd)
+    Ok(bases)
+}
+
+/// Computes 2-pass self-consistent 1D Hartree ground states `|0_m>` across all modes.
+fn compute_mode_ground_states(full_ir: &HamiltonianIr) -> Result<Vec<Vec<C64>>, Error> {
+    let bases = compute_mode_mean_field_eigenbases(full_ir)?;
+    Ok(bases.into_iter().map(|ev| (0..ev.rows()).map(|r| ev[(r, 0)]).collect()).collect())
 }
 
 /// Augments `extract_leaf_ir` with mean-field expectations of external modes for better leaf basis choice.

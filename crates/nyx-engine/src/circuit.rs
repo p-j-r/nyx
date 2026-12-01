@@ -6,14 +6,16 @@
 
 use crate::engine::{Engine, Pending};
 use crate::jobs::{JobId, JobOutput, Lane, Submit};
+use nyx_analysis::circuit::fem_bridge::{build_circuit_spec_from_fem, FemBridgeOptions, FemJunctionOverlay};
+use nyx_analysis::circuit::foster::FosterOptions;
 use nyx_analysis::circuit::{
     export_circuit, inspect_circuit, quantize_circuit, sweep_circuit, CircuitHandleState, CircuitInspectQuery,
     CircuitSweepAxis, CircuitSweepRequest,
 };
-use nyx_analysis::epr::{E_CHARGE, PLANCK_H};
-use nyx_physics::{CircuitSpec, Error};
+use nyx_analysis::epr::{jj_flux_scale, E_CHARGE, PLANCK_H};
+use nyx_physics::{CapacitanceMatrixData, CircuitRom, CircuitSpec, Error, FluxGrouping, InductanceMatrixData};
 use serde_json::{json, Map, Value};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 const CIRCUIT_RUN_CACHE_CAP: usize = 16;
 
@@ -263,9 +265,200 @@ fn parse_sweep_axis(val: &Value, name: &str) -> Result<CircuitSweepAxis, Error> 
     Ok(axis)
 }
 
+fn parse_junction_overlays(val: &Value) -> Result<Vec<FemJunctionOverlay>, Error> {
+    let arr = val.as_array().ok_or_else(|| Error::invalid("`from_fem.junctions` must be an array"))?;
+    let scale = jj_flux_scale();
+    let mut out = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let obj =
+            item.as_object().ok_or_else(|| Error::invalid(format!("from_fem.junctions[{idx}] must be an object")))?;
+        let name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("JJ_{idx}"));
+        let node_a = obj
+            .get("node_a")
+            .or_else(|| obj.get("node"))
+            .or_else(|| obj.get("pad"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| Error::invalid(format!("from_fem.junctions[{idx}] missing `node_a`")))?
+            .to_string();
+        let node_b = obj
+            .get("node_b")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("gnd")
+            .to_string();
+        let e_j_hz = if let Some(v) = obj.get("e_j_hz") {
+            require_finite(v, "e_j_hz")?
+        } else if let Some(v) = obj.get("e_j_GHz").or_else(|| obj.get("ej_GHz")) {
+            require_finite(v, "e_j_GHz")? * 1.0e9
+        } else if let Some(v) = obj.get("e_j_MHz") {
+            require_finite(v, "e_j_MHz")? * 1.0e6
+        } else if let Some(v) = obj.get("l_h") {
+            scale / require_finite_pos(v, "l_h")?
+        } else if let Some(v) = obj.get("l_nH") {
+            scale / (require_finite_pos(v, "l_nH")? * 1.0e-9)
+        } else {
+            return Err(Error::invalid(format!(
+                "from_fem.junctions[{idx}] requires `e_j_hz`, `e_j_GHz`, `l_h`, or `l_nH`"
+            )));
+        };
+        let c_j_f = if let Some(v) = obj.get("c_j_f") {
+            require_finite(v, "c_j_f")?
+        } else if let Some(v) = obj.get("c_j_fF") {
+            require_finite(v, "c_j_fF")? * 1.0e-15
+        } else if let Some(v) = obj.get("c_j_pF") {
+            require_finite(v, "c_j_pF")? * 1.0e-12
+        } else {
+            0.0
+        };
+        let mut harmonics = Vec::new();
+        if let Some(hv) = obj.get("harmonics").or_else(|| obj.get("harmonics_GHz")) {
+            let mult = if obj.contains_key("harmonics_GHz") { 1.0e9 } else { 1.0 };
+            let harr = hv
+                .as_array()
+                .ok_or_else(|| Error::invalid(format!("from_fem.junctions[{idx}].harmonics must be an array")))?;
+            for entry in harr {
+                let pair = entry
+                    .as_array()
+                    .filter(|p| p.len() == 2)
+                    .ok_or_else(|| Error::invalid("each harmonic entry must be `[order, amplitude]`"))?;
+                let m =
+                    pair[0].as_u64().ok_or_else(|| Error::invalid("harmonic order must be positive integer"))? as u32;
+                harmonics.push((m, require_finite(&pair[1], "harmonics")? * mult));
+            }
+        }
+        let loop_flux_phi0 = obj.get("loop_flux_phi0").map(|v| require_finite(v, "loop_flux_phi0")).transpose()?;
+        let offset_charge_ng =
+            obj.get("offset_charge_ng").map(|v| require_finite(v, "offset_charge_ng")).transpose()?;
+        out.push(FemJunctionOverlay {
+            name,
+            node_a,
+            node_b,
+            e_j_hz,
+            c_j_f,
+            harmonics,
+            loop_flux_phi0,
+            offset_charge_ng,
+        });
+    }
+    Ok(out)
+}
+
 impl Engine {
+    fn resolve_fem_slot(&self, key: &str, name: &str) -> Result<&nyx_physics::SolveResult, Error> {
+        let s = name.trim();
+        if s.is_empty() {
+            return Err(Error::invalid(format!("from_fem.`{key}` must be a non-empty slot or physics name")));
+        }
+        if let Some((stored, _)) = self.saved_results.get(s) {
+            return Ok(stored.result.as_ref());
+        }
+        if let Some(stored) = self.results.get(s) {
+            return Ok(stored.result.as_ref());
+        }
+        Err(Error::invalid(format!(
+            "unknown result slot or physics '{s}' for `{key}` (call stash_result or solve first)"
+        )))
+    }
+
+    fn build_from_fem_spec(&self, args: &Value, fem_val: &Value) -> Result<CircuitSpec, Error> {
+        let fem = fem_val.as_object().ok_or_else(|| Error::invalid("`from_fem` must be a JSON object"))?;
+        let cap = if let Some(s) = fem.get("cap_slot").and_then(Value::as_str) {
+            let res = self.resolve_fem_slot("cap_slot", s)?;
+            Some(CapacitanceMatrixData::of(res).ok_or_else(|| {
+                Error::invalid(format!("slot '{s}' does not contain a CapacitanceMatrixData payload (analyse capacitance_matrix or electrostatic solve)"))
+            })?)
+        } else {
+            None
+        };
+        let ind = if let Some(s) = fem.get("ind_slot").and_then(Value::as_str) {
+            let res = self.resolve_fem_slot("ind_slot", s)?;
+            Some(InductanceMatrixData::of(res).ok_or_else(|| {
+                Error::invalid(format!("slot '{s}' does not contain an InductanceMatrixData payload"))
+            })?)
+        } else {
+            None
+        };
+        let rom =
+            if let Some(s) = fem.get("em_slot").and_then(Value::as_str) {
+                let res = self.resolve_fem_slot("em_slot", s)?;
+                Some(CircuitRom::of(res).ok_or_else(|| {
+                    Error::invalid(format!("slot '{s}' does not contain a passive CircuitRom payload"))
+                })?)
+            } else {
+                None
+            };
+        let junctions = match fem.get("junctions").filter(|v| !v.is_null()) {
+            Some(v) => parse_junction_overlays(v)?,
+            None => Vec::new(),
+        };
+        let mut foster = FosterOptions::default();
+        if let Some(mm) = fem.get("max_modes").and_then(Value::as_u64) {
+            foster.max_modes = mm.max(1) as usize;
+        }
+        if let Some(fmin) = fem.get("f_min_ghz").and_then(Value::as_f64) {
+            foster.f_min_hz = fmin.max(0.0) * 1.0e9;
+        }
+        if let Some(fmax) = fem.get("f_max_ghz").and_then(Value::as_f64) {
+            foster.f_max_hz = fmax.max(0.1) * 1.0e9;
+        }
+        let mut opts = FemBridgeOptions {
+            name: args.get("name").and_then(Value::as_str).map(str::to_string),
+            c_j_included_in_fem: fem.get("c_j_included_in_fem").and_then(Value::as_bool).unwrap_or(false),
+            foster,
+            ..Default::default()
+        };
+        if let Some(bval) = args.get("basis").filter(|v| !v.is_null()) {
+            opts.basis = serde_json::from_value(bval.clone())
+                .map_err(|e| Error::invalid(format!("invalid circuit basis options: {e}")))?;
+        }
+        if let Some(fg) = args.get("flux_grouping").filter(|v| !v.is_null()) {
+            opts.flux_grouping = serde_json::from_value::<FluxGrouping>(fg.clone())
+                .map_err(|e| Error::invalid(format!("invalid flux_grouping: {e}")))?;
+        }
+        if let Some(lf) = args.get("loop_flux_phi0").and_then(Value::as_object) {
+            for (k, v) in lf {
+                opts.loop_flux_phi0.insert(k.clone(), require_finite(v, k)?);
+            }
+        }
+        if let Some(ng) = args.get("offset_charges").and_then(Value::as_object) {
+            for (k, v) in ng {
+                opts.offset_charges.insert(k.clone(), require_finite(v, k)?);
+            }
+        }
+        if let Some(tn) = fem.get("terminal_nodes").and_then(Value::as_object) {
+            let mut map = BTreeMap::new();
+            for (k, v) in tn {
+                let pair = v
+                    .as_array()
+                    .filter(|a| a.len() == 2)
+                    .ok_or_else(|| Error::invalid("terminal_nodes entries must be `[node_a, node_b]`"))?;
+                let na = pair[0].as_str().ok_or_else(|| Error::invalid("terminal node_a must be string"))?;
+                let nb = pair[1].as_str().ok_or_else(|| Error::invalid("terminal node_b must be string"))?;
+                map.insert(k.clone(), (na.to_string(), nb.to_string()));
+            }
+            opts.terminal_nodes = map;
+        }
+        Ok(build_circuit_spec_from_fem(cap.as_ref(), ind.as_ref(), rom.as_ref(), &junctions, &opts)?.0)
+    }
+
     pub(crate) fn cmd_circuit_quantize(&mut self, args: &Value) -> Result<Value, Error> {
-        let spec = parse_circuit_spec_value(args)?;
+        let spec = if let Some(fem_val) = args.get("from_fem").filter(|v| !v.is_null()) {
+            if args.get("branches").is_some_and(|v| !v.is_null()) {
+                return Err(Error::invalid("specify either `branches` or `from_fem`, not both"));
+            }
+            self.build_from_fem_spec(args, fem_val)?
+        } else {
+            parse_circuit_spec_value(args)?
+        };
         let (report, state) = quantize_circuit(&spec)?;
         let summary = report.to_summary_json();
         let handle = self.circuit_runs.insert(state);
@@ -405,6 +598,7 @@ impl Engine {
 
 #[cfg(test)]
 mod tests {
+    use crate::engine::Stored;
     use serde_json::json;
 
     #[test]
@@ -513,6 +707,114 @@ mod tests {
                 .unwrap();
         }
         assert!(e.call("circuit_inspect", &json!({ "handle": h1, "query": "levels" })).is_err());
+
+        // 6. Verify from_fem bridge with stashed CapacitanceMatrixData and CircuitRom
+        use nyx_physics::{CapacitanceMatrixData, CircuitRom, RomPort, SolveResult};
+        use std::f64::consts::PI;
+        use std::sync::Arc;
+        e.call("project_new", &json!({ "title": "from_fem", "dim": 2, "h": 1.0 })).unwrap();
+        e.call("add_rect", &json!({ "name": "box", "min": [0.0, 0.0], "max": [1.0, 1.0] })).unwrap();
+        e.call("add_overlay", &json!({ "regions": [{ "name": "box", "input": "box", "kind": "Material" }] })).unwrap();
+        let mesh_job = e.start_mesh().unwrap();
+        e.wait(mesh_job).unwrap();
+        let mesh_arc = e.model.as_ref().unwrap().1.clone();
+
+        let cap = CapacitanceMatrixData {
+            terminals: vec!["pad_a".into(), "pad_b".into()],
+            maxwell_matrix_f: vec![vec![70.0e-15, -10.0e-15], vec![-10.0e-15, 70.0e-15]],
+            mutual_matrix_f: vec![vec![60.0e-15, 10.0e-15], vec![10.0e-15, 60.0e-15]],
+            ec_matrix_hz: vec![vec![0.0; 2]; 2],
+            maxwell_lower_matrix_f: None,
+            maxwell_upper_matrix_f: None,
+            maxwell_mid_matrix_f: None,
+            maxwell_error_bound_f: None,
+            conductance_matrix_s: None,
+            q_dielectric_matrix: None,
+            adapt_history: Vec::new(),
+        };
+        let cap_res = Arc::new(SolveResult { scalars: vec![cap.scalar()], ..Default::default() });
+        e.saved_results.insert(
+            "cap_s".into(),
+            (
+                Stored {
+                    result: cap_res,
+                    key: String::new(),
+                    job: 0,
+                    at: std::time::Instant::now(),
+                    model: mesh_arc.clone(),
+                    run: None,
+                },
+                None,
+            ),
+        );
+
+        let mu0 = 4.0 * PI * 1e-7;
+        let eps0 = 1.0 / (mu0 * 299_792_458.0 * 299_792_458.0);
+        let rom = CircuitRom {
+            ports: vec![RomPort {
+                name: "Q1".into(),
+                kind: "lumped_jj".into(),
+                l_j_h: None,
+                e_j_hz: Some(15.0e9),
+                c_j_f: 2.0e-15,
+                e_l_hz: None,
+                phi_ext_rad: 0.0,
+                n_g: 0.0,
+                squid_asymmetry: None,
+                z0_ohm: None,
+                direction: [0.0, 1.0, 0.0],
+                formulation: "lumped".into(),
+                dc_shunted: Some(false),
+            }],
+            r_static: 0,
+            r_dyn: 1,
+            k_r: vec![vec![0.0]],
+            c_r: Vec::new(),
+            m_r: vec![vec![75.0e-15 / eps0]],
+            b_r: vec![vec![1.0]],
+            c_port_f: Vec::new(),
+            modes: Vec::new(),
+        };
+        let rom_res = Arc::new(SolveResult { scalars: vec![rom.scalar()], ..Default::default() });
+        e.saved_results.insert(
+            "em_s".into(),
+            (
+                Stored {
+                    result: rom_res,
+                    key: String::new(),
+                    job: 0,
+                    at: std::time::Instant::now(),
+                    model: mesh_arc,
+                    run: None,
+                },
+                None,
+            ),
+        );
+
+        let q_cap = e
+            .call(
+                "circuit_quantize",
+                &json!({
+                    "from_fem": {
+                        "cap_slot": "cap_s",
+                        "junctions": [{ "name": "JJ", "node_a": "pad_a", "node_b": "pad_b", "e_j_GHz": 15.0, "c_j_fF": 5.0 }]
+                    },
+                    "basis": { "n_charge_cut": 11, "n_evals": 4 }
+                }),
+            )
+            .unwrap();
+        assert!(q_cap["spectrum"]["f01_hz"][0].as_f64().unwrap() > 6.0e9);
+
+        let q_rom = e
+            .call(
+                "circuit_quantize",
+                &json!({
+                    "from_fem": { "em_slot": "em_s" },
+                    "basis": { "n_charge_cut": 11, "n_evals": 4 }
+                }),
+            )
+            .unwrap();
+        assert!(q_rom["spectrum"]["f01_hz"][0].as_f64().unwrap() > 4.5e9);
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -113,7 +113,10 @@ fn is_nearly_diagonal(m: &Dense<C64>) -> bool {
     true
 }
 
-fn build_bare_mode_vectors(ir: &HamiltonianIr) -> Result<Vec<Dense<C64>>, Error> {
+fn build_bare_mode_vectors(ir: &HamiltonianIr, is_hd_root: bool) -> Result<Vec<Dense<C64>>, Error> {
+    if !is_hd_root && !ir.cosine_terms.is_empty() {
+        return crate::circuit::hd::compute_mode_mean_field_eigenbases(ir);
+    }
     let mut vecs = Vec::with_capacity(ir.dims.len());
     for (m, &d) in ir.dims.iter().enumerate() {
         let h_m = &ir.one_body[m];
@@ -451,7 +454,7 @@ pub fn analyze_spectrum(
     };
     let n_sub = sub_dims.len();
     let n_vecs = solution.evals_hz.len().min(solution.evecs.len());
-    let mode_vecs = build_bare_mode_vectors(target_ir)?;
+    let mode_vecs = build_bare_mode_vectors(target_ir, hd_root.is_some())?;
     let mut warnings = Vec::new();
 
     // Build excitation target states prioritized so core levels fit inside solved n_vecs
