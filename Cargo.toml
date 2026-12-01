@@ -17,7 +17,7 @@ members = [
     "crates/nyx-install",
     "crates/app",
 ]
-exclude = ["formal/harnesses/nyx-fv-mixed"]
+exclude = ["formal/harnesses/nyx-fv-mixed", "formal/harnesses/nyx-fv-storage", "formal/harnesses/nyx-fv-vectors"]
 
 [workspace.package]
 version = "0.3.1"

@@ -4,3 +4,6 @@
 import NyxBinary.Theorems.Mixed
 import NyxBinary.Tests.NonVacuity
 import NyxBinary.Tests.MutationDisproof
+import NyxBinary.Theorems.Storage
+import NyxBinary.Tests.StorageNonVacuity
+import NyxBinary.Tests.StorageMutationDisproof

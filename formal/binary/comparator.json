@@ -13,7 +13,20 @@
     "NyxBinary.Theorems.canonical_quad_face_subroutineOk",
     "NyxBinary.Theorems.mixed_binary_spec_invariants",
     "NyxBinary.Tests.nyxFvMixed_non_vacuity",
-    "NyxBinary.Tests.d3_apply_perm6_panic_disproof"
+    "NyxBinary.Tests.d3_apply_perm6_panic_disproof",
+    "NyxBinary.Theorems.nyxFvStorage_linkedIn",
+    "NyxBinary.Theorems.account_budget_bytes_subroutineOk",
+    "NyxBinary.Theorems.capped_solution_capacity_subroutineOk",
+    "NyxBinary.Theorems.validate_solution_count_subroutineOk",
+    "NyxBinary.Theorems.packed_5d_slice_bytes_subroutineOk",
+    "NyxBinary.Theorems.packed_shape_from_tail_subroutineOk",
+    "NyxBinary.Theorems.packed_1d_slice_range_core_ok",
+    "NyxBinary.Theorems.packed_1d_slice_range_subroutineOk",
+    "NyxBinary.Theorems.check_shape_budget_core_ok",
+    "NyxBinary.Theorems.check_shape_budget_subroutineOk",
+    "NyxBinary.Theorems.storage_binary_spec_invariants",
+    "NyxBinary.Tests.nyxFvStorage_non_vacuity",
+    "NyxBinary.Tests.packed_1d_clamped_mutation_disproof"
   ],
   "permitted_axioms": ["propext", "Quot.sound", "Classical.choice"]
 }

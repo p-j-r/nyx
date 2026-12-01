@@ -1,0 +1,126 @@
+{
+  "schema_version": 1,
+  "description": "Cross-ISA differential oracle vectors covering Track C1 (Bernstein3), Track A4 (Mixed), Track A1-pure (Storage budget_core), and Track B1 (Csr / Triplets).",
+  "c1_bernstein3": [
+    {
+      "name": "identity_ref_tet_threshold_positive",
+      "vertices": [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+      "threshold": 0.5,
+      "expected_certified": true
+    },
+    {
+      "name": "translated_million_ref_tet_certified",
+      "vertices": [
+        [1000000.0, -2000000.0, 3000000.0],
+        [1000001.0, -2000000.0, 3000000.0],
+        [1000000.0, -1999999.0, 3000000.0],
+        [1000000.0, -2000000.0, 3000001.0]
+      ],
+      "threshold": 0.5,
+      "expected_certified": true
+    },
+    {
+      "name": "threshold_above_det_rejected",
+      "vertices": [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+      "threshold": 1.0001,
+      "expected_certified": false
+    }
+  ],
+  "a4_mixed": [
+    {
+      "name": "tri_perm_and_apply_42_10_99",
+      "tri_keys": [42, 10, 99],
+      "expected_d3_perm": 2,
+      "expected_sorted_tri": [10, 42, 99]
+    },
+    {
+      "name": "tri_duplicates_7_7_3",
+      "tri_keys": [7, 7, 3],
+      "expected_d3_perm": 4,
+      "expected_sorted_tri": [3, 7, 7]
+    },
+    {
+      "name": "quad_dihedral_and_canonical_30_10_20_40",
+      "quad_keys": [30, 10, 20, 40],
+      "quad_vals": [300, 100, 200, 400],
+      "expected_d4_dihedral": 1,
+      "expected_canonical_vals": [100, 200, 400, 300]
+    },
+    {
+      "name": "quad_dihedral_reflection_5_80_20_10",
+      "quad_keys": [5, 80, 20, 10],
+      "quad_vals": [50, 800, 200, 100],
+      "expected_d4_dihedral": 4,
+      "expected_canonical_vals": [50, 100, 200, 800]
+    }
+  ],
+  "a1_storage_budget": {
+    "account_budget": [
+      {"total": 100, "add": 50, "max_total": 150, "ok": true, "out": 150, "err": 0},
+      {"total": 100, "add": 51, "max_total": 150, "ok": false, "out": 0, "err": 2},
+      {"total": 18446744073709551615, "add": 1, "max_total": 18446744073709551615, "ok": false, "out": 0, "err": 1}
+    ],
+    "validate_solution_count": [
+      {"raw_n": -1, "min_bps": 16, "max_sol": 100, "file_bytes": 1024, "ok": false, "out": 0, "err": 3},
+      {"raw_n": 10, "min_bps": 16, "max_sol": 100, "file_bytes": 160, "ok": true, "out": 10, "err": 0},
+      {"raw_n": 10, "min_bps": 16, "max_sol": 100, "file_bytes": 159, "ok": false, "out": 0, "err": 2},
+      {"raw_n": 101, "min_bps": 0, "max_sol": 100, "file_bytes": 1024, "ok": false, "out": 0, "err": 2},
+      {"raw_n": 1152921504606846976, "min_bps": 16, "max_sol": 9223372036854775807, "file_bytes": 18446744073709551615, "ok": true, "out": 1152921504606846976, "err": 0},
+      {"raw_n": 1152921504606846976, "min_bps": 16, "max_sol": 9223372036854775807, "file_bytes": 18446744073709551614, "ok": false, "out": 0, "err": 2}
+    ],
+    "capped_solution_capacity": [
+      {"n_sol": 100, "max_sol": 200, "file_bytes": 512, "expected": 32},
+      {"n_sol": 10000, "max_sol": 10000, "file_bytes": 1000000, "expected": 4096},
+      {"n_sol": 50, "max_sol": 10, "file_bytes": 1000000, "expected": 10}
+    ],
+    "packed_5d_slice_bytes": [
+      {"s": [4, 18446744073709551615, 0, 2, 3], "mode_idx": 3, "max_ds": 100, "ok": true, "elems": 0, "bytes": 0, "err": 0},
+      {"s": [4, 0, 18446744073709551615, 2, 3], "mode_idx": 0, "max_ds": 100, "ok": true, "elems": 0, "bytes": 0, "err": 0},
+      {"s": [4, 2, 3, 5, 2], "mode_idx": 4, "max_ds": 1000, "ok": false, "elems": 0, "bytes": 0, "err": 5},
+      {"s": [4, 2, 3, 5, 2], "mode_idx": 2, "max_ds": 480, "ok": true, "elems": 60, "bytes": 480, "err": 0},
+      {"s": [4, 2, 3, 5, 2], "mode_idx": 2, "max_ds": 479, "ok": false, "elems": 0, "bytes": 0, "err": 2}
+    ],
+    "packed_1d_slice_range": [
+      {"flat_len": 100, "tail": [-1, 10, 10, 2], "mode_idx": 0, "max_ds": 10000, "ok": false, "elems": 0, "bytes": 0, "start": 0, "err": 3},
+      {"flat_len": 100, "tail": [2, 0, 5, 2], "mode_idx": 999, "max_ds": 100, "ok": true, "elems": 0, "bytes": 0, "start": 0, "err": 0},
+      {"flat_len": 400, "tail": [2, 10, 5, 2], "mode_idx": 1, "max_ds": 1600, "ok": true, "elems": 200, "bytes": 1600, "start": 200, "err": 0},
+      {"flat_len": 399, "tail": [2, 10, 5, 2], "mode_idx": 1, "max_ds": 1600, "ok": false, "elems": 0, "bytes": 0, "start": 0, "err": 5}
+    ],
+    "packed_shape_from_tail": [
+      {"flat_len": 120, "tail": [2, -3, 5, 2], "ok": false, "dims": [0, 0, 0, 0, 0], "needs_nsol": false, "err": 3},
+      {"flat_len": 120, "tail": [2, 0, 5, 2], "ok": true, "dims": [0, 2, 0, 5, 2], "needs_nsol": true, "err": 0},
+      {"flat_len": 120, "tail": [2, 3, 5, 2], "ok": true, "dims": [2, 2, 3, 5, 2], "needs_nsol": false, "err": 0}
+    ],
+    "check_shape_budget": [
+      {"shape": [], "elem_bytes": 8, "max_ds": 8, "ok": true, "out": 1, "err": 0},
+      {"shape": [], "elem_bytes": 8, "max_ds": 7, "ok": false, "out": 0, "err": 2},
+      {"shape": [18446744073709551615, 2, 0], "elem_bytes": 8, "max_ds": 1600, "ok": true, "out": 0, "err": 0},
+      {"shape": [0, 18446744073709551615, 2], "elem_bytes": 8, "max_ds": 1600, "ok": true, "out": 0, "err": 0},
+      {"shape": [2, 3, 4, 5, 2], "elem_bytes": 8, "max_ds": 1920, "ok": true, "out": 240, "err": 0},
+      {"shape": [2, 3, 4, 5, 2], "elem_bytes": 8, "max_ds": 1919, "ok": false, "out": 0, "err": 2},
+      {"shape": [4294967296, 4294967296], "elem_bytes": 1, "max_ds": 18446744073709551615, "ok": false, "out": 0, "err": 1}
+    ]
+  },
+  "b1_linalg_csr": [
+    {
+      "name": "duplicate_unsorted_triplets_merged_and_sorted",
+      "nrows": 3,
+      "ncols": 4,
+      "triplets": [[2, 3, 1.5], [0, 2, 4.0], [0, 0, 1.0], [0, 2, 2.5], [1, 1, 3.0]],
+      "x": [2.0, -1.0, 0.5, 4.0],
+      "expected_nnz": 4,
+      "expected_indptr": [0, 2, 3, 4],
+      "expected_spmv": [5.25, -3.0, 6.0]
+    },
+    {
+      "name": "empty_rows_and_out_of_order_triplets",
+      "nrows": 4,
+      "ncols": 3,
+      "triplets": [[3, 1, 2.0], [0, 2, -1.0], [3, 0, 5.0], [3, 1, 1.0]],
+      "x": [1.0, 2.0, 3.0],
+      "expected_nnz": 3,
+      "expected_indptr": [0, 1, 1, 1, 3],
+      "expected_spmv": [-3.0, 0.0, 0.0, 11.0]
+    }
+  ]
+}

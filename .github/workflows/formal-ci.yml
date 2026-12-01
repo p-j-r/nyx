@@ -4,18 +4,28 @@ on:
   pull_request:
     paths:
       - "formal/**"
+      - "crates/femcore/src/fem.rs"
+      - "crates/femcore/src/linalg/par.rs"
+      - "crates/femcore/src/linalg/csr.rs"
       - "crates/femcore/src/mesh/mixed.rs"
       - "crates/femcore/src/mesh/cells.rs"
       - "crates/femcore/src/meshing/curve3.rs"
+      - "crates/nyx-storage/src/budget_core.rs"
+      - "crates/nyx-storage/src/reader.rs"
       - ".github/workflows/formal-ci.yml"
   push:
     branches:
       - main
     paths:
       - "formal/**"
+      - "crates/femcore/src/fem.rs"
+      - "crates/femcore/src/linalg/par.rs"
+      - "crates/femcore/src/linalg/csr.rs"
       - "crates/femcore/src/mesh/mixed.rs"
       - "crates/femcore/src/mesh/cells.rs"
       - "crates/femcore/src/meshing/curve3.rs"
+      - "crates/nyx-storage/src/budget_core.rs"
+      - "crates/nyx-storage/src/reader.rs"
       - ".github/workflows/formal-ci.yml"
   schedule:
     - cron: "0 4 * * 0"
@@ -66,18 +76,26 @@ jobs:
         run: |
           set -euo pipefail
           unset RUSTFLAGS
-          EXPECTED_SHA=$(sed -n 's/^elf_sha256 = "\(.*\)"/\1/p' formal/harnesses/nyx-fv-mixed/translation.toml)
-          ACTUAL_COMMITTED_SHA=$(sha256sum formal/binary/Elf/nyx_fv_mixed_cli.elf | awk '{print $1}')
-          if [ "$EXPECTED_SHA" != "$ACTUAL_COMMITTED_SHA" ]; then
-            echo "error: translation.toml elf_sha256 ($EXPECTED_SHA) != committed ELF ($ACTUAL_COMMITTED_SHA)" >&2
-            exit 1
-          fi
-          (
-            cd formal/harnesses/nyx-fv-mixed
-            cargo build --release --target aarch64-unknown-linux-musl
-          )
-          REBUILT_SHA=$(sha256sum formal/harnesses/nyx-fv-mixed/target/aarch64-unknown-linux-musl/release/nyx-fv-mixed-cli | awk '{print $1}')
-          echo "committed=$ACTUAL_COMMITTED_SHA rebuilt=$REBUILT_SHA"
+          check_harness() {
+            local dir="$1"
+            local elf="$2"
+            local bin="$3"
+            local expected actual rebuilt
+            expected=$(sed -n 's/^elf_sha256 = "\(.*\)"/\1/p' "$dir/translation.toml")
+            actual=$(sha256sum "$elf" | awk '{print $1}')
+            if [ "$expected" != "$actual" ]; then
+              echo "error: $dir/translation.toml elf_sha256 ($expected) != committed ELF ($actual)" >&2
+              exit 1
+            fi
+            (
+              cd "$dir"
+              cargo build --release --target aarch64-unknown-linux-musl
+            )
+            rebuilt=$(sha256sum "$dir/target/aarch64-unknown-linux-musl/release/$bin" | awk '{print $1}')
+            echo "$bin committed=$actual rebuilt=$rebuilt"
+          }
+          check_harness formal/harnesses/nyx-fv-mixed formal/binary/Elf/nyx_fv_mixed_cli.elf nyx-fv-mixed-cli
+          check_harness formal/harnesses/nyx-fv-storage formal/binary/Elf/nyx_fv_storage_cli.elf nyx-fv-storage-cli
 
       - name: Verify Lean 4 Core & Binary suites (builds, comparators, TrustedClosure)
         run: |

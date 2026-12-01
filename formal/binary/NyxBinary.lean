@@ -12,3 +12,15 @@ import NyxBinary.Proofs.Quad
 import NyxBinary.Theorems.Mixed
 import NyxBinary.Tests.NonVacuity
 import NyxBinary.Tests.MutationDisproof
+import NyxBinary.GeneratedStorage.NyxFvStoragePlacedObj
+import NyxBinary.GeneratedStorage.NyxFvStorageElfObj
+import NyxBinary.GeneratedStorage.NyxFvStorageElfFacts
+import NyxBinary.GeneratedStorage.NyxFvStoragePlacedWitness
+import NyxBinary.Specs.Storage
+import NyxBinary.Proofs.StoragePlacedCode
+import NyxBinary.Proofs.StorageScalar
+import NyxBinary.Proofs.StoragePacked
+import NyxBinary.Proofs.StorageLoop
+import NyxBinary.Theorems.Storage
+import NyxBinary.Tests.StorageNonVacuity
+import NyxBinary.Tests.StorageMutationDisproof

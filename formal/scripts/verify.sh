@@ -50,4 +50,7 @@ echo "=== 5. Run lake comparator (6-kernel --paranoid on core, strict bwrap on b
 echo "=== 6. Run TrustedClosure & Rule 5 audits ==="
 bash "$SCRIPT_DIR/trusted-closure.sh"
 
+echo "=== 7. Run cross-ISA differential Rust vector harness ==="
+cargo test --release --manifest-path "$FORMAL_DIR/harnesses/nyx-fv-vectors/Cargo.toml"
+
 echo "ALL formal/scripts/verify.sh CHECKS PASSED!"

@@ -40,7 +40,20 @@ def headlines : Array Headline := #[
   ⟨"A4-8",  `NyxBinary.Theorems.canonical_quad_face_subroutineOk, `NyxBinary.Theorems.Mixed⟩,
   ⟨"A4-9",  `NyxBinary.Theorems.mixed_binary_spec_invariants, `NyxBinary.Theorems.Mixed⟩,
   ⟨"A4-W",  `NyxBinary.Tests.nyxFvMixed_non_vacuity, `NyxBinary.Tests.NonVacuity⟩,
-  ⟨"A4-M",  `NyxBinary.Tests.d3_apply_perm6_panic_disproof, `NyxBinary.Tests.MutationDisproof⟩
+  ⟨"A4-M",  `NyxBinary.Tests.d3_apply_perm6_panic_disproof, `NyxBinary.Tests.MutationDisproof⟩,
+  ⟨"A1-0",  `NyxBinary.Theorems.nyxFvStorage_linkedIn, `NyxBinary.Theorems.Storage⟩,
+  ⟨"A1-1",  `NyxBinary.Theorems.account_budget_bytes_subroutineOk, `NyxBinary.Theorems.Storage⟩,
+  ⟨"A1-2",  `NyxBinary.Theorems.capped_solution_capacity_subroutineOk, `NyxBinary.Theorems.Storage⟩,
+  ⟨"A1-3",  `NyxBinary.Theorems.validate_solution_count_subroutineOk, `NyxBinary.Theorems.Storage⟩,
+  ⟨"A1-4",  `NyxBinary.Theorems.packed_5d_slice_bytes_subroutineOk, `NyxBinary.Theorems.Storage⟩,
+  ⟨"A1-5",  `NyxBinary.Theorems.packed_shape_from_tail_subroutineOk, `NyxBinary.Theorems.Storage⟩,
+  ⟨"A1-6",  `NyxBinary.Theorems.packed_1d_slice_range_core_ok, `NyxBinary.Theorems.Storage⟩,
+  ⟨"A1-7",  `NyxBinary.Theorems.packed_1d_slice_range_subroutineOk, `NyxBinary.Theorems.Storage⟩,
+  ⟨"A1-8",  `NyxBinary.Theorems.check_shape_budget_core_ok, `NyxBinary.Theorems.Storage⟩,
+  ⟨"A1-9",  `NyxBinary.Theorems.check_shape_budget_subroutineOk, `NyxBinary.Theorems.Storage⟩,
+  ⟨"A1-10", `NyxBinary.Theorems.storage_binary_spec_invariants, `NyxBinary.Theorems.Storage⟩,
+  ⟨"A1-W",  `NyxBinary.Tests.nyxFvStorage_non_vacuity, `NyxBinary.Tests.StorageNonVacuity⟩,
+  ⟨"A1-M",  `NyxBinary.Tests.packed_1d_clamped_mutation_disproof, `NyxBinary.Tests.StorageMutationDisproof⟩
 ]
 
 def std3 : Array Name := #[``propext, ``Quot.sound, ``Classical.choice]
@@ -53,7 +66,9 @@ def isForbiddenProofOrUntrustedMod (m : Name) : Bool :=
     s.startsWith "NyxCore.Proofs." || s.startsWith "NyxCore.Tests." ||
     s.startsWith "Mathlib" ||
     s == "NyxBinary.Generated.NyxFvMixedPlacedWitness" ||
-    s == "NyxBinary.Generated.NyxFvMixedElfFacts"
+    s == "NyxBinary.Generated.NyxFvMixedElfFacts" ||
+    s == "NyxBinary.GeneratedStorage.NyxFvStoragePlacedWitness" ||
+    s == "NyxBinary.GeneratedStorage.NyxFvStorageElfFacts"
 
 def isForbiddenGlobalMod (m : Name) : Bool :=
   let s := m.toString
@@ -69,6 +84,8 @@ def isAllowedSpecImport (m : Name) : Bool :=
     s == "Arm64" || s.startsWith "Arm64.Trusted." ||
     s == "NyxBinary.Generated.NyxFvMixedPlacedObj" ||
     s == "NyxBinary.Generated.NyxFvMixedElfObj" ||
+    s == "NyxBinary.GeneratedStorage.NyxFvStoragePlacedObj" ||
+    s == "NyxBinary.GeneratedStorage.NyxFvStorageElfObj" ||
     s.startsWith "Init" || s.startsWith "Std" || s == "Lean"
 
 def isCodeLine (line : String) : Bool :=
@@ -180,13 +197,16 @@ def runAudit : MetaM UInt32 := do
     a4TransLines := a4TransLines + k
     if m.toString.startsWith "NyxBinary." then
       a4OnlyLines := a4OnlyLines + k
-      md := md ++ s!"| A4 | `{m}` | {k} |\n"
+      md := md ++ s!"| Binary | `{m}` | {k} |\n"
     else
-      md := md ++ s!"| C1-Mixed (transitive) | `{m}` | {k} |\n"
+      md := md ++ s!"| Core-Spec (transitive) | `{m}` | {k} |\n"
   let specPkgLines ← countCodeLines "NyxBinary/Specs/Mixed.lean"
   let thmPkgLines ← countCodeLines "NyxBinary/Theorems/Mixed.lean"
-  md := md ++ s!"\n- A4 hand-authored repo TCB (`NyxBinary/Specs/Mixed.lean` {specPkgLines} + `NyxBinary/Theorems/Mixed.lean` {thmPkgLines}): {specPkgLines + thmPkgLines} code lines (budget <= 500)\n"
-  md := md ++ s!"- Transitive hand-authored TCB (incl. `NyxCore.Specs.Mixed`): {a4TransLines} code lines\n"
+  let stgSpecLines ← countCodeLines "NyxBinary/Specs/Storage.lean"
+  let stgThmLines ← countCodeLines "NyxBinary/Theorems/Storage.lean"
+  md := md ++ s!"\n- A4 Mixed hand-authored repo TCB (`NyxBinary/Specs/Mixed.lean` {specPkgLines} + `NyxBinary/Theorems/Mixed.lean` {thmPkgLines}): {specPkgLines + thmPkgLines} code lines (budget <= 500)\n"
+  md := md ++ s!"- A1-pure Storage hand-authored repo TCB (`NyxBinary/Specs/Storage.lean` {stgSpecLines} + `NyxBinary/Theorems/Storage.lean` {stgThmLines}): {stgSpecLines + stgThmLines} code lines (budget <= 500)\n"
+  md := md ++ s!"- Transitive hand-authored TCB (incl. `NyxCore.Specs.*`): {a4TransLines} code lines\n"
   md := md ++ s!"- Rule 5 / axiom / hygiene violations: {violations.size}\n"
   for v in violations do md := md ++ s!"  - {v}\n"
 
@@ -195,6 +215,9 @@ def runAudit : MetaM UInt32 := do
   IO.println md
   if specPkgLines + thmPkgLines > 500 then
     IO.eprintln s!"FAIL: A4 repo TCB {specPkgLines + thmPkgLines} > 500"
+    return 1
+  if stgSpecLines + stgThmLines > 500 then
+    IO.eprintln s!"FAIL: A1-pure repo TCB {stgSpecLines + stgThmLines} > 500"
     return 1
   return if violations.isEmpty then 0 else 1
 
