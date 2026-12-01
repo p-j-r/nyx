@@ -74,6 +74,7 @@ pub enum ExtendedBasis {
     #[default]
     Harmonic,
     SincDvr,
+    PoDvr,
 }
 
 /// Eigensolver dispatch selection for transformed circuit Hamiltonians.
@@ -111,6 +112,9 @@ fn default_n_ho_cut() -> usize {
 fn default_n_dvr() -> usize {
     45
 }
+fn default_n_po_dvr() -> usize {
+    18
+}
 fn default_phi_grid_range() -> f64 {
     6.0 * PI
 }
@@ -132,6 +136,8 @@ pub struct CircuitBasisConfig {
     pub n_ho_cut: usize,
     #[serde(default = "default_n_dvr")]
     pub n_dvr: usize,
+    #[serde(default = "default_n_po_dvr")]
+    pub n_po_dvr: usize,
     #[serde(default = "default_phi_grid_range")]
     pub phi_grid_range: f64,
     #[serde(default)]
@@ -157,6 +163,7 @@ impl Default for CircuitBasisConfig {
             n_charge_cut: default_n_charge_cut(),
             n_ho_cut: default_n_ho_cut(),
             n_dvr: default_n_dvr(),
+            n_po_dvr: default_n_po_dvr(),
             phi_grid_range: default_phi_grid_range(),
             extended_basis: ExtendedBasis::Harmonic,
             eigensolver: EigensolverKind::Auto,
@@ -362,6 +369,9 @@ pub fn validate_circuit_spec(spec: &CircuitSpec) -> Result<(), Error> {
     }
     if b.n_dvr < 3 {
         return Err(Error::invalid("basis.n_dvr must be >= 3"));
+    }
+    if b.n_po_dvr < 3 {
+        return Err(Error::invalid("basis.n_po_dvr must be >= 3"));
     }
     if !b.phi_grid_range.is_finite() || b.phi_grid_range <= 0.0 {
         return Err(Error::invalid("basis.phi_grid_range must be finite and > 0"));

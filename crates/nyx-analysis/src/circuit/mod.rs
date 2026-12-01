@@ -7,6 +7,7 @@
 
 pub mod assemble;
 pub mod basis;
+pub mod bounds;
 pub mod effective;
 pub mod fem_bridge;
 pub mod foster;
@@ -22,8 +23,10 @@ pub mod weyl;
 
 pub use assemble::{solve_ir_spectrum, solve_ir_spectrum_targeted, SpectrumSolution, DENSE_THRESHOLD, MAX_HILBERT_DIM};
 pub use basis::{build_mode_bases, ModeBasis};
+pub use bounds::{compute_spectral_bounds, kato_temple_intervals, LevelSpectralBound, SpectralBoundsReport};
 pub use effective::{
-    analyze_spectrum, compute_matrix_elements, compute_spectral_derivatives, evaluate_operator_ir_matrix,
+    analyze_spectrum, compute_csm_multi_block, compute_matrix_elements, compute_spectral_derivatives,
+    csm_block_diagonalize_matrix, evaluate_operator_ir_matrix, CsmBlockResult, CsmBlockSpec, CsmMultiBlockResult,
     DerivativeResult, EffectiveHamiltonian, InspectOperatorKind, InspectOperatorTarget, MatrixElementResult,
     SpectralSummary,
 };

@@ -6,9 +6,10 @@
 
 use crate::circuit::assemble::{solve_ir_spectrum_targeted, SpectrumSolution, MAX_HILBERT_DIM};
 use crate::circuit::basis::{build_mode_bases, ModeBasis};
+use crate::circuit::bounds::compute_spectral_bounds;
 use crate::circuit::effective::{
-    analyze_spectrum, compute_matrix_elements, compute_spectral_derivatives, DerivativeResult, InspectOperatorKind,
-    InspectOperatorTarget, SpectralSummary,
+    analyze_spectrum, compute_csm_multi_block, compute_matrix_elements, compute_spectral_derivatives, CsmBlockSpec,
+    DerivativeResult, InspectOperatorKind, InspectOperatorTarget, SpectralSummary,
 };
 use crate::circuit::hd::{default_static_hierarchy, solve_hierarchical_targeted, validate_hierarchy, SolvedHdNode};
 use crate::circuit::ir::{compile_hamiltonian_ir, CircuitDerivParam, HamiltonianIr};
@@ -110,6 +111,13 @@ pub enum CircuitInspectQuery {
     GateInvariants {
         #[serde(default)]
         gate_time_s: Option<f64>,
+    },
+    SpectralBounds {
+        #[serde(default)]
+        max_levels: Option<usize>,
+    },
+    BlockDiagonalize {
+        blocks: Vec<CsmBlockSpec>,
     },
 }
 
@@ -261,7 +269,7 @@ pub fn quantize_circuit(spec: &CircuitSpec) -> Result<(CircuitQuantizeReport, Ci
                             next_raw
                         }
                     }
-                    ModeBasis::Harmonic { .. } | ModeBasis::SincDvr { .. } => next_raw,
+                    ModeBasis::Harmonic { .. } | ModeBasis::SincDvr { .. } | ModeBasis::PoDvr { .. } => next_raw,
                 };
                 if next > cur {
                     bumped_spec.basis.mode_cutoffs.insert(m, next);
@@ -378,6 +386,14 @@ pub fn inspect_circuit_with_rom(
                 )
             })?;
             let rep = analyze_effective_hamiltonian_gate(h_eff, *gate_time_s)?;
+            serde_json::to_value(rep).map_err(|e| Error::invalid(e.to_string()))
+        }
+        CircuitInspectQuery::SpectralBounds { max_levels } => {
+            let rep = compute_spectral_bounds(&state.ir, &state.solution, *max_levels)?;
+            serde_json::to_value(rep).map_err(|e| Error::invalid(e.to_string()))
+        }
+        CircuitInspectQuery::BlockDiagonalize { blocks } => {
+            let rep = compute_csm_multi_block(&state.tc, &state.bases, &state.ir, &state.solution, blocks)?;
             serde_json::to_value(rep).map_err(|e| Error::invalid(e.to_string()))
         }
     }

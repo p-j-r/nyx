@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-nyx-Commercial
 // Copyright (C) 2026 p-j-r
 //! Bare-to-dressed state labeling via rectangular Hungarian assignment, Unitary Löwdin
-//! effective computational Hamiltonians (`U_eff = M S^{-1/2}`), boundary occupation diagnostics,
-//! operator matrix elements (`charge`, `flux`, `cos_phi`, `sin_phi`), and exact Hellmann–Feynman
-//! 1st / Sum-Over-States 2nd spectral derivatives.
+//! / Cederbaum–Schirmer–Meyer (1989) SVD polar-factor block diagonalization (`F_nn = V_n U_n^H`),
+//! boundary occupation diagnostics, operator matrix elements (`charge`, `flux`, `cos_phi`, `sin_phi`),
+//! and exact Hellmann–Feynman 1st / Sum-Over-States 2nd spectral derivatives.
 
 use crate::circuit::assemble::{scaled_hermitian_eig, SpectrumSolution};
 use crate::circuit::basis::ModeBasis;
@@ -14,6 +14,7 @@ use crate::circuit::ir::{
 use crate::circuit::kron_op::KronSumOperator;
 use crate::circuit::transform::TransformedCircuit;
 use femcore::linalg::dense::Dense;
+use femcore::linalg::driver::svd_c64_dense;
 use femcore::linalg::linop::LinearOperator;
 use femcore::linalg::scalar::{Scalar, C64};
 use femcore::linalg::sens::hungarian_rectangular;
@@ -336,30 +337,18 @@ fn compute_lowdin_h_eff(
     }
     let assigned_k = hungarian_rectangular(&cost);
 
-    // Assemble d_eff x d_eff overlap matrix M_sub[(beta, alpha)] = <psi_{k_beta} | bare_alpha>
-    let mut m_sub = Dense::<C64>::zeros(d_eff, d_eff);
-    for beta in 0..d_eff {
-        let k_beta = assigned_k[beta];
-        for alpha in 0..d_eff {
-            m_sub[(beta, alpha)] = m_mat[(alpha, k_beta)];
+    // Assemble d_eff x d_eff overlap matrix S_nn[(alpha, beta)] = <bare_alpha | psi_{k_beta}>
+    let mut s_nn = Dense::<C64>::zeros(d_eff, d_eff);
+    for alpha in 0..d_eff {
+        for (beta, &k_beta) in assigned_k.iter().enumerate() {
+            s_nn[(alpha, beta)] = m_mat[(alpha, k_beta)].conj();
         }
     }
 
-    // S = M_sub^H M_sub (Hermitian positive-semidefinite)
-    let mut s_mat = Dense::<C64>::zeros(d_eff, d_eff);
-    for a in 0..d_eff {
-        for b in a..d_eff {
-            let mut sum = C64::ZERO;
-            for beta in 0..d_eff {
-                sum += m_sub[(beta, a)].conj() * m_sub[(beta, b)];
-            }
-            s_mat[(a, b)] = sum;
-            s_mat[(b, a)] = sum.conj();
-        }
-    }
-
-    let (s_eigs, w_vecs) = scaled_hermitian_eig(&s_mat)?;
-    let min_eig = s_eigs.first().copied().unwrap_or(0.0);
+    let e0 = evals_hz[0];
+    let e_sub: Vec<f64> = assigned_k.iter().map(|&k| evals_hz[k] - e0).collect();
+    let tr = csm_polar_block_transform(&s_nn, &e_sub)?;
+    let min_eig = tr.min_singular_value * tr.min_singular_value;
     if min_eig < LOWDIN_WARN_MIN_EIG {
         warnings.push(format!(
             "Löwdin overlap matrix min_eig(S) = {min_eig:.3e} < {LOWDIN_WARN_MIN_EIG:.1e}; computational subspace is strongly hybridized"
@@ -369,75 +358,357 @@ fn compute_lowdin_h_eff(
         return Ok(None);
     }
 
-    // Compute S^{-1/2} = W diag(lam^{-1/2}) W^H
-    let mut s_inv_half = Dense::<C64>::zeros(d_eff, d_eff);
-    for (p, &lam) in s_eigs.iter().enumerate() {
-        let scale = 1.0 / lam.sqrt();
-        for a in 0..d_eff {
-            for b in 0..d_eff {
-                let prev = s_inv_half[(a, b)];
-                s_inv_half[(a, b)] = prev + (w_vecs[(a, p)] * w_vecs[(b, p)].conj()).scale(scale);
-            }
-        }
-    }
-
-    // U_eff = M_sub * S^{-1/2}
-    let mut u_eff = Dense::<C64>::zeros(d_eff, d_eff);
-    for beta in 0..d_eff {
-        for b in 0..d_eff {
-            let mut acc = C64::ZERO;
-            for a in 0..d_eff {
-                acc += m_sub[(beta, a)] * s_inv_half[(a, b)];
-            }
-            u_eff[(beta, b)] = acc;
-        }
-    }
-
-    let mut max_unitarity_err = 0.0_f64;
-    for a in 0..d_eff {
-        for b in 0..d_eff {
-            let mut dot = C64::ZERO;
-            for beta in 0..d_eff {
-                dot += u_eff[(beta, a)].conj() * u_eff[(beta, b)];
-            }
-            let target = if a == b { C64::ONE } else { C64::ZERO };
-            max_unitarity_err = max_unitarity_err.max((dot - target).norm());
-        }
-    }
-
-    let e0 = evals_hz[0];
-    let e_sub: Vec<f64> = assigned_k.iter().map(|&k| evals_hz[k] - e0).collect();
-    let mut h_eff_re_hz = vec![vec![0.0_f64; d_eff]; d_eff];
-    let mut h_eff_im_hz = vec![vec![0.0_f64; d_eff]; d_eff];
-    let mut h_eff_raw = Dense::<C64>::zeros(d_eff, d_eff);
-    for a in 0..d_eff {
-        for b in 0..d_eff {
-            let mut acc = C64::ZERO;
-            for beta in 0..d_eff {
-                acc += (u_eff[(beta, a)].conj() * u_eff[(beta, b)]).scale(e_sub[beta]);
-            }
-            h_eff_raw[(a, b)] = acc;
-            h_eff_re_hz[a][b] = acc.re;
-            h_eff_im_hz[a][b] = acc.im;
-        }
-    }
-    let mut max_hermiticity_err_hz = 0.0_f64;
-    for a in 0..d_eff {
-        for b in 0..d_eff {
-            let err = (h_eff_raw[(a, b)] - h_eff_raw[(b, a)].conj()).norm();
-            max_hermiticity_err_hz = max_hermiticity_err_hz.max(err);
-        }
-    }
+    let (h_eff_re_hz, h_eff_im_hz) = dense_to_re_im(&tr.h_block);
 
     Ok(Some(EffectiveHamiltonian {
         basis_labels: comp_states.iter().map(|s| format_state_label(s)).collect(),
         matched_eigenstates: assigned_k,
         min_overlap_eig: min_eig,
-        max_hermiticity_err_hz,
-        max_unitarity_err,
+        max_hermiticity_err_hz: tr.hermiticity_err_hz,
+        max_unitarity_err: tr.max_unitarity_entry_err,
         h_eff_re_hz,
         h_eff_im_hz,
     }))
+}
+
+/// Specification of one diabatic manifold block for Cederbaum–Schirmer–Meyer unitary block diagonalization.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CsmBlockSpec {
+    pub label: String,
+    pub bare_labels: Vec<String>,
+}
+
+/// Unitary least-action block-diagonalized Hamiltonian and overlap diagnostics for a single manifold.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CsmBlockResult {
+    pub label: String,
+    pub bare_labels: Vec<String>,
+    pub matched_eigenstates: Vec<usize>,
+    pub matched_evals_hz: Vec<f64>,
+    pub h_eff_re_hz: Vec<Vec<f64>>,
+    pub h_eff_im_hz: Vec<Vec<f64>>,
+    pub singular_values: Vec<f64>,
+    pub min_singular_value: f64,
+    pub mean_overlap: f64,
+    pub least_action_norm: f64,
+    pub unitarity_err: f64,
+    pub hermiticity_err_hz: f64,
+    pub isospectral_err_hz: f64,
+}
+
+/// Multi-block Cederbaum–Schirmer–Meyer (1989) unitary block diagonalization result across manifolds.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CsmMultiBlockResult {
+    pub n_blocks: usize,
+    pub total_dim: usize,
+    pub blocks: Vec<CsmBlockResult>,
+    pub max_unitarity_err: f64,
+    pub max_hermiticity_err_hz: f64,
+    pub max_isospectral_err_hz: f64,
+    pub total_least_action_norm: f64,
+    pub global_mean_overlap: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+struct PolarBlockTransform {
+    h_block: Dense<C64>,
+    singular_values: Vec<f64>,
+    min_singular_value: f64,
+    mean_overlap: f64,
+    least_action_norm: f64,
+    unitarity_frob_err: f64,
+    max_unitarity_entry_err: f64,
+    hermiticity_err_hz: f64,
+}
+
+/// Computes Cederbaum–Schirmer–Meyer (1989) Eqs. (11–14, 25a) unitary block transform from SVD of `S_nn`.
+/// `s_nn[(a, beta)] = <bare_a | psi_{k_beta}>` yields polar factor `F_nn = V_n U_n^H` and `H_nn = F_nn^H diag(e_sub) F_nn`.
+fn csm_polar_block_transform(s_nn: &Dense<C64>, e_sub: &[f64]) -> Result<PolarBlockTransform, Error> {
+    let d = s_nn.rows();
+    if s_nn.cols() != d || e_sub.len() != d || d == 0 {
+        return Err(Error::invalid("csm_polar_block_transform requires matching non-empty square dimensions"));
+    }
+    let (u_n, singular_values, v_n) = svd_c64_dense(s_nn).map_err(Error::from_kernel)?;
+    let min_singular_value = singular_values.last().copied().unwrap_or(0.0);
+    let f_nn = v_n.matmul(&u_n.adjoint());
+
+    let mut max_unitarity_entry_err = 0.0_f64;
+    let mut unitarity_frob_sq = 0.0_f64;
+    let ft_f = f_nn.adjoint().matmul(&f_nn);
+    for a in 0..d {
+        for b in 0..d {
+            let target = if a == b { C64::ONE } else { C64::ZERO };
+            let diff = (ft_f[(a, b)] - target).norm();
+            max_unitarity_entry_err = max_unitarity_entry_err.max(diff);
+            unitarity_frob_sq += diff * diff;
+        }
+    }
+
+    let mut h_block = Dense::<C64>::zeros(d, d);
+    for a in 0..d {
+        for b in 0..d {
+            let mut acc = C64::ZERO;
+            for (beta, &eb) in e_sub.iter().enumerate() {
+                acc += (f_nn[(beta, a)].conj() * f_nn[(beta, b)]).scale(eb);
+            }
+            h_block[(a, b)] = acc;
+        }
+    }
+
+    let mut hermiticity_err_hz = 0.0_f64;
+    for a in 0..d {
+        for b in 0..d {
+            hermiticity_err_hz = hermiticity_err_hz.max((h_block[(a, b)] - h_block[(b, a)].conj()).norm());
+        }
+    }
+
+    let mean_overlap = singular_values.iter().sum::<f64>() / (d as f64);
+    let least_action_norm = singular_values.iter().map(|&sv| (1.0 - sv) * (1.0 - sv)).sum::<f64>().sqrt();
+
+    Ok(PolarBlockTransform {
+        h_block,
+        singular_values,
+        min_singular_value,
+        mean_overlap,
+        least_action_norm,
+        unitarity_frob_err: unitarity_frob_sq.sqrt(),
+        max_unitarity_entry_err,
+        hermiticity_err_hz,
+    })
+}
+
+fn dense_to_re_im(m: &Dense<C64>) -> (Vec<Vec<f64>>, Vec<Vec<f64>>) {
+    let r = m.rows();
+    let c = m.cols();
+    let re = (0..r).map(|i| (0..c).map(|j| m[(i, j)].re).collect()).collect();
+    let im = (0..r).map(|i| (0..c).map(|j| m[(i, j)].im).collect()).collect();
+    (re, im)
+}
+
+fn parse_state_label(label: &str, dims: &[usize]) -> Result<Vec<usize>, Error> {
+    let trimmed = label.trim();
+    let inner = trimmed.strip_prefix('|').and_then(|s| s.strip_suffix('>')).unwrap_or(trimmed);
+    let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+    if parts.len() != dims.len() {
+        return Err(Error::invalid(format!(
+            "bare state label '{label}' has {} modes, expected {}",
+            parts.len(),
+            dims.len()
+        )));
+    }
+    let mut tuple = Vec::with_capacity(dims.len());
+    for (m, &part) in parts.iter().enumerate() {
+        let idx = part
+            .parse::<usize>()
+            .map_err(|_| Error::invalid(format!("invalid mode occupation '{part}' in bare label '{label}'")))?;
+        if idx >= dims[m] {
+            return Err(Error::invalid(format!(
+                "bare state label '{label}' occupation {idx} >= mode {m} dim {}",
+                dims[m]
+            )));
+        }
+        tuple.push(idx);
+    }
+    Ok(tuple)
+}
+
+fn build_csm_block_result(
+    label: String,
+    bare_labels: Vec<String>,
+    matched_eigenstates: Vec<usize>,
+    matched_evals_hz: Vec<f64>,
+    s_nn: &Dense<C64>,
+) -> Result<CsmBlockResult, Error> {
+    let tr = csm_polar_block_transform(s_nn, &matched_evals_hz)?;
+    let (h_eff_re_hz, h_eff_im_hz) = dense_to_re_im(&tr.h_block);
+    let (mut block_eigs, _) = scaled_hermitian_eig(&tr.h_block)?;
+    let mut target_eigs = matched_evals_hz.clone();
+    block_eigs.sort_by(|a, b| a.total_cmp(b));
+    target_eigs.sort_by(|a, b| a.total_cmp(b));
+    let isospectral_err_hz = block_eigs.iter().zip(&target_eigs).map(|(&a, &b)| (a - b).abs()).fold(0.0_f64, f64::max);
+
+    Ok(CsmBlockResult {
+        label,
+        bare_labels,
+        matched_eigenstates,
+        matched_evals_hz,
+        h_eff_re_hz,
+        h_eff_im_hz,
+        singular_values: tr.singular_values,
+        min_singular_value: tr.min_singular_value,
+        mean_overlap: tr.mean_overlap,
+        least_action_norm: tr.least_action_norm,
+        unitarity_err: tr.unitarity_frob_err,
+        hermiticity_err_hz: tr.hermiticity_err_hz,
+        isospectral_err_hz,
+    })
+}
+
+fn finalize_csm_result(blocks: Vec<CsmBlockResult>, total_dim: usize, warnings: Vec<String>) -> CsmMultiBlockResult {
+    let max_unitarity_err = blocks.iter().map(|b| b.unitarity_err).fold(0.0_f64, f64::max);
+    let max_hermiticity_err_hz = blocks.iter().map(|b| b.hermiticity_err_hz).fold(0.0_f64, f64::max);
+    let max_isospectral_err_hz = blocks.iter().map(|b| b.isospectral_err_hz).fold(0.0_f64, f64::max);
+    let total_least_action_norm = blocks.iter().map(|b| b.least_action_norm * b.least_action_norm).sum::<f64>().sqrt();
+    let total_sv_sum: f64 = blocks.iter().flat_map(|b| b.singular_values.iter().copied()).sum();
+    let global_mean_overlap = if total_dim > 0 { total_sv_sum / (total_dim as f64) } else { 0.0 };
+
+    CsmMultiBlockResult {
+        n_blocks: blocks.len(),
+        total_dim,
+        blocks,
+        max_unitarity_err,
+        max_hermiticity_err_hz,
+        max_isospectral_err_hz,
+        total_least_action_norm,
+        global_mean_overlap,
+        warnings,
+    }
+}
+
+/// Exact Cederbaum–Schirmer–Meyer (1989) multi-block unitary block diagonalization of an `N x N`
+/// Hermitian matrix partitioned consecutively into blocks of sizes `block_dims` (`sum == N`).
+pub fn csm_block_diagonalize_matrix(h: &Dense<C64>, block_dims: &[usize]) -> Result<CsmMultiBlockResult, Error> {
+    let n = h.rows();
+    if n == 0 || h.cols() != n {
+        return Err(Error::invalid("csm_block_diagonalize_matrix requires a non-empty square matrix"));
+    }
+    if block_dims.is_empty() || block_dims.contains(&0) {
+        return Err(Error::invalid("block_dims must be non-empty positive integers"));
+    }
+    if block_dims.iter().sum::<usize>() != n {
+        return Err(Error::invalid(format!(
+            "sum(block_dims)={} does not match matrix dimension {n}",
+            block_dims.iter().sum::<usize>()
+        )));
+    }
+
+    let (evals, evecs_dense) = scaled_hermitian_eig(h)?;
+    let mut cost = vec![vec![1.0_f64; n]; n];
+    for a in 0..n {
+        for k in 0..n {
+            cost[a][k] = 1.0 - evecs_dense[(a, k)].norm_sqr().clamp(0.0, 1.0);
+        }
+    }
+    let assigned_k = hungarian_rectangular(&cost);
+
+    let mut results = Vec::with_capacity(block_dims.len());
+    let mut warnings = Vec::new();
+    let mut offset = 0usize;
+    for (b_idx, &d_b) in block_dims.iter().enumerate() {
+        let mut matched: Vec<usize> = assigned_k[offset..(offset + d_b)].to_vec();
+        matched.sort_unstable();
+        let e_sub: Vec<f64> = matched.iter().map(|&k| evals[k]).collect();
+        let mut s_nn = Dense::<C64>::zeros(d_b, d_b);
+        let mut bare_labels = Vec::with_capacity(d_b);
+        for a in 0..d_b {
+            bare_labels.push(format!("|{}>", offset + a));
+            for beta in 0..d_b {
+                s_nn[(a, beta)] = evecs_dense[(offset + a, matched[beta])];
+            }
+        }
+        let blk = build_csm_block_result(format!("block_{b_idx}"), bare_labels, matched, e_sub, &s_nn)?;
+        if blk.min_singular_value < 0.5 {
+            warnings.push(format!(
+                "block '{}' min singular value {:.3e} < 0.5 indicates strong intruder-state hybridization",
+                blk.label, blk.min_singular_value
+            ));
+        }
+        results.push(blk);
+        offset += d_b;
+    }
+
+    Ok(finalize_csm_result(results, n, warnings))
+}
+
+/// Computes exact Cederbaum–Schirmer–Meyer (1989) multi-block unitary block diagonalization across
+/// user-specified diabatic manifolds `blocks` from a solved circuit spectrum.
+pub fn compute_csm_multi_block(
+    _tc: &TransformedCircuit,
+    _bases: &[ModeBasis],
+    ir: &HamiltonianIr,
+    solution: &SpectrumSolution,
+    blocks: &[CsmBlockSpec],
+) -> Result<CsmMultiBlockResult, Error> {
+    if blocks.is_empty() {
+        return Err(Error::invalid("block_diagonalize requires at least one block specification"));
+    }
+    if solution.evecs.is_empty() {
+        return Err(Error::invalid("block_diagonalize requires solved eigenvectors in SpectrumSolution"));
+    }
+    if solution.evecs.iter().any(|v| v.len() != ir.d_tot) {
+        return Err(Error::invalid(format!(
+            "block_diagonalize requires full-space eigenvectors matching d_tot={}",
+            ir.d_tot
+        )));
+    }
+
+    let mut all_tuples = Vec::new();
+    let mut seen_tuples: Vec<Vec<usize>> = Vec::new();
+    let mut block_ranges = Vec::with_capacity(blocks.len());
+    for blk in blocks {
+        if blk.bare_labels.is_empty() {
+            return Err(Error::invalid(format!("block '{}' bare_labels must be non-empty", blk.label)));
+        }
+        let start = all_tuples.len();
+        for lbl in &blk.bare_labels {
+            let tuple = parse_state_label(lbl, &ir.dims)?;
+            if seen_tuples.contains(&tuple) {
+                return Err(Error::invalid(format!(
+                    "duplicate bare state label '{lbl}' across blocks in block_diagonalize"
+                )));
+            }
+            seen_tuples.push(tuple.clone());
+            all_tuples.push(tuple);
+        }
+        block_ranges.push((blk.label.clone(), blk.bare_labels.clone(), start..all_tuples.len()));
+    }
+
+    let total_dim = all_tuples.len();
+    let n_vecs = solution.evals_hz.len().min(solution.evecs.len());
+    if total_dim > n_vecs {
+        return Err(Error::invalid(format!(
+            "block_diagonalize requires {total_dim} solved eigenstates, but only {n_vecs} were computed"
+        )));
+    }
+
+    let mode_vecs = build_bare_mode_vectors(ir, false)?;
+    let mut s_full = Dense::<C64>::zeros(total_dim, n_vecs);
+    let mut cost = vec![vec![1.0_f64; n_vecs]; total_dim];
+    for (i, tuple) in all_tuples.iter().enumerate() {
+        let bare = build_bare_product_vec(&mode_vecs, tuple);
+        for k in 0..n_vecs {
+            let s_ik = dotc(&bare, &solution.evecs[k]);
+            s_full[(i, k)] = s_ik;
+            cost[i][k] = 1.0 - s_ik.norm_sqr().clamp(0.0, 1.0);
+        }
+    }
+    let assigned_k = hungarian_rectangular(&cost);
+
+    let mut results = Vec::with_capacity(block_ranges.len());
+    let mut warnings = Vec::new();
+    for (label, bare_labels, range) in block_ranges {
+        let d_b = range.len();
+        let mut matched: Vec<usize> = assigned_k[range.clone()].to_vec();
+        matched.sort_unstable();
+        let e_sub: Vec<f64> = matched.iter().map(|&k| solution.evals_hz[k]).collect();
+        let mut s_nn = Dense::<C64>::zeros(d_b, d_b);
+        for (a, row_idx) in range.enumerate() {
+            for (beta, &k_beta) in matched.iter().enumerate() {
+                s_nn[(a, beta)] = s_full[(row_idx, k_beta)];
+            }
+        }
+        let blk = build_csm_block_result(label, bare_labels, matched, e_sub, &s_nn)?;
+        if blk.min_singular_value < 0.5 {
+            warnings.push(format!(
+                "block '{}' min singular value {:.3e} < 0.5 indicates strong intruder-state hybridization",
+                blk.label, blk.min_singular_value
+            ));
+        }
+        results.push(blk);
+    }
+
+    Ok(finalize_csm_result(results, total_dim, warnings))
 }
 
 /// Extracts transition frequencies, anharmonicities, cross-Kerr matrix, boundary weights,
@@ -776,4 +1047,97 @@ pub fn compute_spectral_derivatives(
     };
 
     Ok(DerivativeResult { param: param_label, de_dparam, d2e_dparam2, df01_dparam, d2f01_dparam2 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn csm_schucan_weidenmuller_3x3_matches_exact_closed_form() {
+        // Cederbaum, Schirmer & Meyer (1989), J. Phys. A 22, 2427, Section 3 Eqs. (29)-(33).
+        let e1 = 0.0_f64;
+        let e2 = 1.0_f64;
+        let e3 = 4.5_f64;
+        let v1 = C64::new(0.35, 0.15);
+        let v2 = C64::new(-0.25, 0.30);
+
+        let mut h = Dense::<C64>::zeros(3, 3);
+        h[(0, 0)] = C64::new(e1, 0.0);
+        h[(1, 1)] = C64::new(e2, 0.0);
+        h[(2, 2)] = C64::new(e3, 0.0);
+        h[(0, 2)] = v1;
+        h[(2, 0)] = v1.conj();
+        h[(1, 2)] = v2;
+        h[(2, 1)] = v2.conj();
+
+        let res = csm_block_diagonalize_matrix(&h, &[2, 1]).unwrap();
+        assert_eq!(res.n_blocks, 2);
+        assert_eq!(res.total_dim, 3);
+        assert!(res.max_unitarity_err < 1e-13, "unitarity_err={}", res.max_unitarity_err);
+        assert!(res.max_hermiticity_err_hz < 1e-13);
+        assert!(res.max_isospectral_err_hz < 1e-13);
+
+        let lambda = res.blocks[1].h_eff_re_hz[0][0];
+        let x1 = v1.scale(1.0 / (lambda - e1));
+        let x2 = v2.scale(1.0 / (lambda - e2));
+        let x1_sq = x1.norm_sqr();
+        let x2_sq = x2.norm_sqr();
+        let q = (1.0 + x1_sq + x2_sq).sqrt();
+
+        // Eq. (31): non-Hermitian H_NH,11
+        let nh00 = C64::new(e1 + v1.norm_sqr() / (e1 - lambda), 0.0);
+        let nh11 = C64::new(e2 + v2.norm_sqr() / (e2 - lambda), 0.0);
+        let nh01 = (v1 * v2.conj()).scale(1.0 / (e2 - lambda));
+        let nh10 = (v1.conj() * v2).scale(1.0 / (e1 - lambda));
+
+        // Eqs. (32)-(33): Hermitian H_11 = 0.5*(H_NH + H_NH^H) + ((E2 - E1)/(1+q)^2) * C
+        let pre = (e2 - e1) / ((1.0 + q) * (1.0 + q));
+        let c00 = x1_sq * x2_sq;
+        let c01 = (x1 * x2.conj()).scale(0.5 * (x2_sq - x1_sq));
+        let c10 = c01.conj();
+        let c11 = -x1_sq * x2_sq;
+
+        let want = [
+            [C64::new(0.5 * (nh00.re + nh00.re) + pre * c00, 0.0), (nh01 + nh10.conj()).scale(0.5) + c01.scale(pre)],
+            [(nh10 + nh01.conj()).scale(0.5) + c10.scale(pre), C64::new(0.5 * (nh11.re + nh11.re) + pre * c11, 0.0)],
+        ];
+
+        for (r, row) in want.iter().enumerate() {
+            for (c, &w_rc) in row.iter().enumerate() {
+                let got = C64::new(res.blocks[0].h_eff_re_hz[r][c], res.blocks[0].h_eff_im_hz[r][c]);
+                assert!((got - w_rc).norm() < 1e-13, "CSM Eq. (32) mismatch at ({r},{c}): got={got:?} want={w_rc:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn csm_multi_block_three_manifolds_partitions_eigenstates_cleanly() {
+        // 5x5 matrix with three weakly coupled blocks of sizes [1, 2, 2].
+        let diag = [0.0, 4.8, 5.1, 9.6, 10.2];
+        let mut h = Dense::<C64>::zeros(5, 5);
+        for (i, &d) in diag.iter().enumerate() {
+            h[(i, i)] = C64::new(d, 0.0);
+        }
+        // Within-block coupling + weak inter-block couplings
+        h[(1, 2)] = C64::new(0.12, 0.04);
+        h[(2, 1)] = h[(1, 2)].conj();
+        h[(3, 4)] = C64::new(0.20, -0.05);
+        h[(4, 3)] = h[(3, 4)].conj();
+        h[(0, 1)] = C64::new(0.08, 0.0);
+        h[(1, 0)] = h[(0, 1)].conj();
+        h[(2, 3)] = C64::new(0.15, 0.06);
+        h[(3, 2)] = h[(2, 3)].conj();
+
+        let res = csm_block_diagonalize_matrix(&h, &[1, 2, 2]).unwrap();
+        assert_eq!(res.n_blocks, 3);
+        assert_eq!(res.total_dim, 5);
+        let mut seen: Vec<usize> = res.blocks.iter().flat_map(|b| b.matched_eigenstates.iter().copied()).collect();
+        seen.sort_unstable();
+        assert_eq!(seen, vec![0, 1, 2, 3, 4], "blocks must form a disjoint partition");
+        assert!(res.max_unitarity_err < 1e-13);
+        assert!(res.max_hermiticity_err_hz < 1e-13);
+        assert!(res.max_isospectral_err_hz < 1e-13);
+        assert!(res.global_mean_overlap > 0.99);
+    }
 }

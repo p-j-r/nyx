@@ -9,9 +9,11 @@ use femcore::linalg::dense::{hermitian_eig, Dense};
 use femcore::linalg::scalar::C64;
 use nyx_analysis::circuit::foster::{eval_foster_z_open, eval_rom_z_open, synthesize_foster_network, FosterOptions};
 use nyx_analysis::circuit::{
-    build_circuit_graph, compute_coherence, compute_spectral_derivatives, inspect_circuit, quantize_circuit, snf_i128,
-    sweep_circuit, CircuitDerivParam, CircuitInspectQuery, CircuitQuantizeReport, CircuitSweepAxis,
-    CircuitSweepRequest, CoherenceRequest, WeylGateAnalysis,
+    build_circuit_graph, compute_coherence, compute_csm_multi_block, compute_spectral_bounds,
+    compute_spectral_derivatives, csm_block_diagonalize_matrix, inspect_circuit, kato_temple_intervals,
+    quantize_circuit, snf_i128, sweep_circuit, CircuitDerivParam, CircuitInspectQuery, CircuitQuantizeReport,
+    CircuitSweepAxis, CircuitSweepRequest, CoherenceRequest, CsmBlockSpec, CsmMultiBlockResult, SpectralBoundsReport,
+    WeylGateAnalysis,
 };
 use nyx_analysis::epr::{jj_flux_scale, EPS0, E_CHARGE, MU0, PLANCK_H};
 use nyx_analysis::hamiltonian_with_params;
@@ -92,6 +94,9 @@ fn fluxonium_spec(
         }
         ExtendedBasis::SincDvr => {
             CircuitBasisConfig { extended_basis: ext, n_dvr: cut, n_evals: 8, ..Default::default() }
+        }
+        ExtendedBasis::PoDvr => {
+            CircuitBasisConfig { extended_basis: ext, n_po_dvr: cut, n_evals: 8, ..Default::default() }
         }
     };
     CircuitSpec {
@@ -957,6 +962,51 @@ fn compute_determinism_bitstream() -> Vec<(String, Vec<u64>)> {
         ],
     ));
 
+    let fl_po = fluxonium_spec(1.0e9, 0.5e9, 4.0e9, 0.5, ExtendedBasis::PoDvr, 16);
+    let (r_po, st_po) = quantize_circuit(&fl_po).unwrap();
+    rows.push(("po_fl_evals".into(), r_po.spectrum.evals_hz.iter().map(|v| v.to_bits()).collect()));
+
+    let kb_val = inspect_circuit(&st_po, &CircuitInspectQuery::SpectralBounds { max_levels: Some(6) }).unwrap();
+    let kb: SpectralBoundsReport = serde_json::from_value(kb_val).unwrap();
+    let mut kb_bits = Vec::new();
+    for lvl in &kb.levels {
+        kb_bits.push(lvl.rayleigh_hz.to_bits());
+        kb_bits.push(lvl.residual_hz.to_bits());
+        if let Some(lo) = lvl.kato_lower_hz {
+            kb_bits.push(lo.to_bits());
+        }
+        if let Some(hi) = lvl.kato_upper_hz {
+            kb_bits.push(hi.to_bits());
+        }
+    }
+    rows.push(("kato_bounds".into(), kb_bits));
+
+    let csm_val = inspect_circuit(
+        &st_2q,
+        &CircuitInspectQuery::BlockDiagonalize {
+            blocks: vec![
+                CsmBlockSpec { label: "vac".into(), bare_labels: vec!["|0,0>".into()] },
+                CsmBlockSpec { label: "single".into(), bare_labels: vec!["|0,1>".into(), "|1,0>".into()] },
+                CsmBlockSpec { label: "two".into(), bare_labels: vec!["|0,2>".into(), "|1,1>".into(), "|2,0>".into()] },
+            ],
+        },
+    )
+    .unwrap();
+    let csm: CsmMultiBlockResult = serde_json::from_value(csm_val).unwrap();
+    let csm_bits: Vec<u64> = csm
+        .blocks
+        .iter()
+        .flat_map(|b| {
+            b.h_eff_re_hz
+                .iter()
+                .flatten()
+                .chain(b.h_eff_im_hz.iter().flatten())
+                .chain(b.singular_values.iter())
+                .map(|v| v.to_bits())
+        })
+        .collect();
+    rows.push(("csm_2q".into(), csm_bits));
+
     rows
 }
 
@@ -1230,4 +1280,251 @@ fn vvuq_makhlin_weyl_two_qubit_gate_invariants() {
     assert!(w.gate_time_s.is_some_and(|t| t > 0.0 && t.is_finite()));
     let pauli = w.pauli_hz.as_ref().expect("pauli decomposition present");
     assert_eq!(pauli.len(), 16);
+}
+
+#[test]
+fn vvuq_po_dvr_fluxonium_compression_and_accuracy() {
+    let vvuq = load_vvuq_spec();
+
+    // 1D heavy fluxonium at half-flux frustration: PO-DVR(N=14) matches SincDvr(N=101) to < 1 Hz.
+    let spec_ref = fluxonium_spec(1.0e9, 0.5e9, 4.0e9, 0.5, ExtendedBasis::SincDvr, 101);
+    let spec_po = fluxonium_spec(1.0e9, 0.5e9, 4.0e9, 0.5, ExtendedBasis::PoDvr, 14);
+    let (rep_ref, _) = quantize_circuit(&spec_ref).unwrap();
+    let (rep_po, _) = quantize_circuit(&spec_po).unwrap();
+    assert_eq!(rep_po.hilbert_dim, 14);
+    assert_eq!(rep_ref.hilbert_dim, 101);
+    assert_strict_health(&vvuq, &rep_po, "po_dvr_fluxonium_1d", false);
+    for k in 1..6 {
+        let err = (rep_po.spectrum.evals_rel_hz[k] - rep_ref.spectrum.evals_rel_hz[k]).abs();
+        assert!(err < 1.0, "1D PO-DVR(14) vs SincDvr(101) level {k}: err={err:.6} Hz");
+    }
+
+    // 2-mode fluxonium capacitively coupled to a harmonic resonator: PO-DVR compresses total D by >4x.
+    let c_fl = (E_CHARGE * E_CHARGE) / (2.0 * PLANCK_H * 1.0e9);
+    let l_fl = jj_flux_scale() / 0.5e9;
+    let base_2m = CircuitSpec {
+        name: Some("fluxonium_resonator_po".into()),
+        branches: vec![
+            CircuitBranch {
+                name: "C_fl".into(),
+                node_a: "0".into(),
+                node_b: "1".into(),
+                kind: CircuitBranchKind::Capacitor { c_f: c_fl },
+            },
+            CircuitBranch {
+                name: "L_fl".into(),
+                node_a: "0".into(),
+                node_b: "1".into(),
+                kind: CircuitBranchKind::Inductor { l_h: l_fl },
+            },
+            CircuitBranch {
+                name: "JJ".into(),
+                node_a: "0".into(),
+                node_b: "1".into(),
+                kind: CircuitBranchKind::Junction { e_j_hz: 4.0e9, c_j_f: 0.0, harmonics: vec![] },
+            },
+            CircuitBranch {
+                name: "C_res".into(),
+                node_a: "0".into(),
+                node_b: "2".into(),
+                kind: CircuitBranchKind::Capacitor { c_f: 50.0e-15 },
+            },
+            CircuitBranch {
+                name: "L_res".into(),
+                node_a: "0".into(),
+                node_b: "2".into(),
+                kind: CircuitBranchKind::Inductor { l_h: 12.0e-9 },
+            },
+            CircuitBranch {
+                name: "C_c".into(),
+                node_a: "1".into(),
+                node_b: "2".into(),
+                kind: CircuitBranchKind::Capacitor { c_f: 2.5e-15 },
+            },
+        ],
+        loop_flux_phi0: [("JJ".into(), 0.5)].into(),
+        ..Default::default()
+    };
+    let tc = nyx_analysis::circuit::transform_circuit(&base_2m).unwrap();
+    let max_jj_coeff = |a: usize| tc.junctions.iter().map(|j| j.coeff_ext[a].abs()).fold(0.0_f64, f64::max);
+    let res_mode = (0..tc.n_extended)
+        .min_by(|&a, &b| max_jj_coeff(a).total_cmp(&max_jj_coeff(b)))
+        .expect("two extended normal modes exist");
+
+    let mut sp_2m_sinc = base_2m.clone();
+    sp_2m_sinc.basis =
+        CircuitBasisConfig { extended_basis: ExtendedBasis::SincDvr, n_dvr: 45, n_evals: 6, ..Default::default() };
+    sp_2m_sinc.basis.mode_cutoffs.insert(res_mode, 21);
+
+    let mut sp_2m_po = base_2m;
+    sp_2m_po.basis =
+        CircuitBasisConfig { extended_basis: ExtendedBasis::PoDvr, n_po_dvr: 18, n_evals: 6, ..Default::default() };
+    sp_2m_po.basis.mode_cutoffs.insert(res_mode, 14);
+
+    let (rep_2m_sinc, _) = quantize_circuit(&sp_2m_sinc).unwrap();
+    let (rep_2m_po, _) = quantize_circuit(&sp_2m_po).unwrap();
+    assert_eq!(rep_2m_sinc.hilbert_dim, 945);
+    assert_eq!(rep_2m_po.hilbert_dim, 252);
+    assert_strict_health(&vvuq, &rep_2m_po, "po_dvr_fluxonium_resonator_2m", false);
+    for k in 1..6 {
+        let err = (rep_2m_po.spectrum.evals_rel_hz[k] - rep_2m_sinc.spectrum.evals_rel_hz[k]).abs();
+        let rel = err / rep_2m_sinc.spectrum.evals_rel_hz[k].abs().max(1.0);
+        assert!(
+            rel < 5.0e-4 && err < 1.0e6,
+            "2-mode PO-DVR(18x14) vs SincDvr(45x21) level {k}: err={err:.1} Hz (rel={rel:.3e})"
+        );
+    }
+}
+
+#[test]
+fn vvuq_kato_temple_certified_two_sided_bounds() {
+    let vvuq = load_vvuq_spec();
+    let mut fl = fluxonium_spec(1.0e9, 0.5e9, 4.0e9, 0.37, ExtendedBasis::PoDvr, 18);
+    fl.basis.n_evals = 7;
+    let (rep, st) = quantize_circuit(&fl).unwrap();
+    assert_strict_health(&vvuq, &rep, "kato_temple_fl", false);
+
+    let val = inspect_circuit(&st, &CircuitInspectQuery::SpectralBounds { max_levels: Some(6) }).unwrap();
+    let bounds: SpectralBoundsReport = serde_json::from_value(val).unwrap();
+    assert_eq!(bounds.n_levels, 6);
+    assert_eq!(bounds.n_certified, 6);
+    assert!(bounds.max_certified_half_width_hz < 1.0);
+    for (k, b) in bounds.levels.iter().enumerate() {
+        assert!(b.kato_certified);
+        let lo = b.kato_lower_hz.unwrap();
+        let hi = b.kato_upper_hz.unwrap();
+        let ev = rep.spectrum.evals_hz[k];
+        assert!(lo - 1.0 <= ev && ev <= hi + 1.0, "level {k}: {ev} outside [{lo}, {hi}]");
+    }
+
+    // Synthetic perturbation check via KronSumOperator vs exact eigenvalues: quadratic O(eps^2) tightening.
+    let (ref_rep, ref_st) =
+        quantize_circuit(&fluxonium_spec(1.0e9, 0.5e9, 4.0e9, 0.37, ExtendedBasis::SincDvr, 35)).unwrap();
+    let d = ref_st.ir.d_tot;
+    let mut widths_1e2 = Vec::new();
+    let mut widths_1e4 = Vec::new();
+    for (delta, out_vec) in [(1.0e-2_f64, &mut widths_1e2), (1.0e-4_f64, &mut widths_1e4)] {
+        let mut pert_sol = ref_st.solution.clone();
+        for k in 0..5 {
+            let mut w: Vec<C64> =
+                (0..d).map(|r| ref_st.solution.evecs[k][r] + ref_st.solution.evecs[k + 1][r].scale(delta)).collect();
+            let inv = 1.0 / (1.0 + delta * delta).sqrt();
+            for x in &mut w {
+                *x = x.scale(inv);
+            }
+            pert_sol.evecs[k] = w;
+        }
+        let b_rep = compute_spectral_bounds(&ref_st.ir, &pert_sol, Some(4)).unwrap();
+        assert_eq!(b_rep.n_certified, 4);
+        for k in 0..4 {
+            let b = &b_rep.levels[k];
+            let lo = b.kato_lower_hz.unwrap();
+            let hi = b.kato_upper_hz.unwrap();
+            let exact = ref_rep.spectrum.evals_hz[k];
+            assert!(lo <= exact + 1.0e-3 && exact <= hi + 1.0e-3, "delta={delta} k={k}: {exact} not in [{lo},{hi}]");
+            out_vec.push(b.half_width_hz);
+        }
+    }
+    for k in 0..4 {
+        assert!(widths_1e4[k] / widths_1e2[k] < 2.0e-4, "level {k} O(delta^2) scaling failed");
+    }
+    // Check direct interval helper edge behavior on well-separated inputs
+    let direct = kato_temple_intervals(&[1.0e9, 2.0e9, 3.0e9], &[1.0e5, 2.0e5, 1.0e5]);
+    assert_eq!(direct.n_certified, 2);
+}
+
+#[test]
+fn vvuq_csm_multi_block_schucan_weidenmuller_and_coupled_qubits() {
+    // 1. Exact CSM (1989) Section 3 Eqs. (29)-(33) verification on complex 3x3 Hamiltonian.
+    let e1 = 0.0_f64;
+    let e2 = 1.0_f64;
+    let e3 = 5.0_f64;
+    let v1 = C64::new(0.4, -0.2);
+    let v2 = C64::new(0.3, 0.25);
+    let mut h3 = Dense::<C64>::zeros(3, 3);
+    h3[(0, 0)] = C64::new(e1, 0.0);
+    h3[(1, 1)] = C64::new(e2, 0.0);
+    h3[(2, 2)] = C64::new(e3, 0.0);
+    h3[(0, 2)] = v1;
+    h3[(2, 0)] = v1.conj();
+    h3[(1, 2)] = v2;
+    h3[(2, 1)] = v2.conj();
+
+    let csm3 = csm_block_diagonalize_matrix(&h3, &[2, 1]).unwrap();
+    assert!(csm3.max_unitarity_err < 1e-13);
+    assert!(csm3.max_isospectral_err_hz < 1e-13);
+    let lam = csm3.blocks[1].h_eff_re_hz[0][0];
+    let x1 = v1.scale(1.0 / (lam - e1));
+    let x2 = v2.scale(1.0 / (lam - e2));
+    let q = (1.0 + x1.norm_sqr() + x2.norm_sqr()).sqrt();
+    let c01 = (x1 * x2.conj()).scale(0.5 * (x2.norm_sqr() - x1.norm_sqr()));
+    let want_01 = ((v1 * v2.conj()).scale(1.0 / (e2 - lam)) + (v1 * v2.conj()).scale(1.0 / (e1 - lam))).scale(0.5)
+        + c01.scale((e2 - e1) / ((1.0 + q) * (1.0 + q)));
+    let got_01 = C64::new(csm3.blocks[0].h_eff_re_hz[0][1], csm3.blocks[0].h_eff_im_hz[0][1]);
+    assert!((got_01 - want_01).norm() < 1e-13);
+
+    // 2. Coupled two-transmon multi-manifold block diagonalization across [0-exc, 1-exc, 2-exc].
+    let spec = CircuitSpec {
+        name: Some("csm_two_transmon".into()),
+        branches: vec![
+            CircuitBranch {
+                name: "J1".into(),
+                node_a: "0".into(),
+                node_b: "1".into(),
+                kind: CircuitBranchKind::Junction { e_j_hz: 16.0e9, c_j_f: 70.0e-15, harmonics: vec![] },
+            },
+            CircuitBranch {
+                name: "J2".into(),
+                node_a: "0".into(),
+                node_b: "2".into(),
+                kind: CircuitBranchKind::Junction { e_j_hz: 11.0e9, c_j_f: 68.0e-15, harmonics: vec![] },
+            },
+            CircuitBranch {
+                name: "Cc".into(),
+                node_a: "1".into(),
+                node_b: "2".into(),
+                kind: CircuitBranchKind::Capacitor { c_f: 1.2e-15 },
+            },
+        ],
+        basis: CircuitBasisConfig { n_charge_cut: 10, n_evals: 8, ..Default::default() },
+        ..Default::default()
+    };
+    let (rep, st) = quantize_circuit(&spec).unwrap();
+    assert_strict_health(&load_vvuq_spec(), &rep, "csm_2q", true);
+
+    let val = inspect_circuit(
+        &st,
+        &CircuitInspectQuery::BlockDiagonalize {
+            blocks: vec![
+                CsmBlockSpec { label: "0-exc".into(), bare_labels: vec!["|0,0>".into()] },
+                CsmBlockSpec { label: "1-exc".into(), bare_labels: vec!["|0,1>".into(), "|1,0>".into()] },
+                CsmBlockSpec {
+                    label: "2-exc".into(),
+                    bare_labels: vec!["|0,2>".into(), "|1,1>".into(), "|2,0>".into()],
+                },
+            ],
+        },
+    )
+    .unwrap();
+    let res: CsmMultiBlockResult = serde_json::from_value(val).unwrap();
+    assert_eq!(res.n_blocks, 3);
+    assert_eq!(res.total_dim, 6);
+    assert!(res.max_unitarity_err < 1e-12);
+    assert!(res.max_hermiticity_err_hz < 1e-2);
+    assert!(res.max_isospectral_err_hz < 1.0);
+    assert!(res.global_mean_overlap > 0.99);
+    // Disjoint eigenstates covering indices 0..6
+    let mut all_k: Vec<usize> = res.blocks.iter().flat_map(|b| b.matched_eigenstates.iter().copied()).collect();
+    all_k.sort_unstable();
+    assert_eq!(all_k, vec![0, 1, 2, 3, 4, 5]);
+    // Also exercise direct compute_csm_multi_block API cleanly
+    let direct = compute_csm_multi_block(
+        &st.tc,
+        &st.bases,
+        &st.ir,
+        &st.solution,
+        &[CsmBlockSpec { label: "1-exc".into(), bare_labels: vec!["|0,1>".into(), "|1,0>".into()] }],
+    )
+    .unwrap();
+    assert_eq!(direct.blocks[0].matched_eigenstates, res.blocks[1].matched_eigenstates);
 }

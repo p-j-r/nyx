@@ -2,13 +2,15 @@
 // Copyright (C) 2026 p-j-r
 //! Single-mode spectral bases for superconducting circuit coordinates:
 //! - Periodic islands (`Charge` basis `|-N_c .. +N_c>`)
-//! - Extended modes (`Harmonic` Fock basis with `expm(i c phi)`, and Colbert–Miller uniform `SincDvr`)
+//! - Extended modes (`Harmonic` Fock basis with `expm(i c phi)`, Colbert–Miller uniform `SincDvr`,
+//!   and Echave–Clary (1992) Potential-Optimized DVR `PoDvr`)
 
+use crate::circuit::assemble::scaled_hermitian_eig;
 use crate::circuit::transform::{ModeKind, TransformedCircuit};
 use femcore::linalg::dense::Dense;
 use femcore::linalg::expm::expm;
 use femcore::linalg::scalar::C64;
-use nyx_physics::{CircuitSpec, Error, ExtendedBasis};
+use nyx_physics::{CircuitBasisConfig, CircuitSpec, Error, ExtendedBasis};
 use std::f64::consts::PI;
 
 /// Prebuilt 1D operator representation for a single transformed circuit mode.
@@ -45,34 +47,53 @@ pub enum ModeBasis {
         n_op: Dense<C64>,
         h0_op_hz: Dense<C64>,
     },
+    /// Echave–Clary (1992) Potential-Optimized DVR contracted from a fine Sinc-DVR 1D reference grid.
+    PoDvr {
+        dim: usize,
+        n_prim: usize,
+        f_hz: f64,
+        u_zpf: f64,
+        coord_scale: f64,
+        h_flux_hz: f64,
+        u_grid: Vec<f64>,
+        phi_op: Dense<C64>,
+        n_op: Dense<C64>,
+        h0_op_hz: Dense<C64>,
+    },
 }
 
 impl ModeBasis {
     pub fn dim(&self) -> usize {
         match self {
-            ModeBasis::Periodic { dim, .. } | ModeBasis::Harmonic { dim, .. } | ModeBasis::SincDvr { dim, .. } => *dim,
+            ModeBasis::Periodic { dim, .. }
+            | ModeBasis::Harmonic { dim, .. }
+            | ModeBasis::SincDvr { dim, .. }
+            | ModeBasis::PoDvr { dim, .. } => *dim,
         }
     }
 
     pub fn kind(&self) -> ModeKind {
         match self {
             ModeBasis::Periodic { .. } => ModeKind::Periodic,
-            ModeBasis::Harmonic { .. } | ModeBasis::SincDvr { .. } => ModeKind::Extended,
+            ModeBasis::Harmonic { .. } | ModeBasis::SincDvr { .. } | ModeBasis::PoDvr { .. } => ModeKind::Extended,
         }
     }
 
     pub fn n_operator(&self) -> &Dense<C64> {
         match self {
-            ModeBasis::Periodic { n_op, .. } | ModeBasis::Harmonic { n_op, .. } | ModeBasis::SincDvr { n_op, .. } => {
-                n_op
-            }
+            ModeBasis::Periodic { n_op, .. }
+            | ModeBasis::Harmonic { n_op, .. }
+            | ModeBasis::SincDvr { n_op, .. }
+            | ModeBasis::PoDvr { n_op, .. } => n_op,
         }
     }
 
     pub fn phi_operator(&self) -> Option<&Dense<C64>> {
         match self {
             ModeBasis::Periodic { .. } => None,
-            ModeBasis::Harmonic { phi_op, .. } | ModeBasis::SincDvr { phi_op, .. } => Some(phi_op),
+            ModeBasis::Harmonic { phi_op, .. }
+            | ModeBasis::SincDvr { phi_op, .. }
+            | ModeBasis::PoDvr { phi_op, .. } => Some(phi_op),
         }
     }
 
@@ -86,7 +107,9 @@ impl ModeBasis {
                 }
                 m
             }
-            ModeBasis::Harmonic { h0_op_hz, .. } | ModeBasis::SincDvr { h0_op_hz, .. } => h0_op_hz.clone(),
+            ModeBasis::Harmonic { h0_op_hz, .. }
+            | ModeBasis::SincDvr { h0_op_hz, .. }
+            | ModeBasis::PoDvr { h0_op_hz, .. } => h0_op_hz.clone(),
         }
     }
 
@@ -125,7 +148,7 @@ impl ModeBasis {
                 }
                 Ok(expm(&i_c_phi))
             }
-            ModeBasis::SincDvr { dim, coord_scale, u_grid, .. } => {
+            ModeBasis::SincDvr { dim, coord_scale, u_grid, .. } | ModeBasis::PoDvr { dim, coord_scale, u_grid, .. } => {
                 if coeff == 0.0 {
                     return Ok(Dense::identity(*dim));
                 }
@@ -147,8 +170,82 @@ impl ModeBasis {
             return Vec::new();
         }
         match self {
-            ModeBasis::Periodic { .. } | ModeBasis::SincDvr { .. } => vec![0, d - 1],
+            ModeBasis::Periodic { .. } | ModeBasis::SincDvr { .. } | ModeBasis::PoDvr { .. } => vec![0, d - 1],
             ModeBasis::Harmonic { .. } => vec![d - 1],
+        }
+    }
+}
+
+struct SincDvrArrays {
+    u_zpf: f64,
+    coord_scale: f64,
+    u_grid: Vec<f64>,
+    phi_op: Dense<C64>,
+    n_op: Dense<C64>,
+    h0_op_hz: Dense<C64>,
+}
+
+fn build_sinc_dvr_arrays(
+    tc: &TransformedCircuit,
+    cfg: &CircuitBasisConfig,
+    alpha: usize,
+    dim: usize,
+    f_hz: f64,
+    zpf: f64,
+    h_flux_hz: f64,
+) -> SincDvrArrays {
+    let max_jj_c = tc.junctions.iter().map(|j| j.coeff_ext[alpha].abs()).fold(0.0_f64, f64::max);
+    let coord_scale = if max_jj_c > 1.0e-15 { max_jj_c } else { 1.0 / zpf };
+    let u_zpf = coord_scale * zpf;
+    let u_center = if f_hz > 0.0 { -2.0 * u_zpf * u_zpf * (h_flux_hz / (coord_scale * f_hz)) } else { 0.0 };
+    // Cover [u_center - half_range, u_center + half_range] for multi-well fluxonium or shifted envelope
+    let half_range = if u_zpf >= 0.25 {
+        cfg.phi_grid_range.max(10.0 * u_zpf)
+    } else {
+        (12.0 * u_zpf).min(cfg.phi_grid_range).max(1.0e-6)
+    };
+    let dx = (2.0 * half_range) / ((dim - 1) as f64);
+    let u_grid: Vec<f64> = (0..dim).map(|r| (u_center - half_range) + (r as f64) * dx).collect();
+
+    let mut phi_op = Dense::<C64>::zeros(dim, dim);
+    let mut n_op = Dense::<C64>::zeros(dim, dim);
+    let mut h0_op_hz = Dense::<C64>::zeros(dim, dim);
+    let diag_d2 = (PI * PI) / (3.0 * dx * dx);
+    let inv_4uzpf2 = 0.25 / (u_zpf * u_zpf);
+    let uzpf2 = u_zpf * u_zpf;
+
+    for r in 0..dim {
+        let ur = u_grid[r];
+        let xi_r = ur / coord_scale;
+        phi_op[(r, r)] = C64::new(xi_r, 0.0);
+        let pot = f_hz * (ur * ur * inv_4uzpf2 + uzpf2 * diag_d2) + h_flux_hz * xi_r;
+        h0_op_hz[(r, r)] = C64::new(pot, 0.0);
+        for s in 0..dim {
+            if r == s {
+                continue;
+            }
+            let d = (r as isize) - (s as isize);
+            let sgn = if d.abs() % 2 == 1 { -1.0 } else { 1.0 };
+            let df = d as f64;
+            let neg_d2_rs = 2.0 * sgn / (df * df * dx * dx);
+            h0_op_hz[(r, s)] = C64::new(f_hz * uzpf2 * neg_d2_rs, 0.0);
+            // n_xi = -i * coord_scale * d/du
+            let d1_rs = sgn / (df * dx);
+            n_op[(r, s)] = C64::new(0.0, -coord_scale * d1_rs);
+        }
+    }
+
+    SincDvrArrays { u_zpf, coord_scale, u_grid, phi_op, n_op, h0_op_hz }
+}
+
+fn symmetrize_hermitian(m: &mut Dense<C64>) {
+    let n = m.rows();
+    for r in 0..n {
+        m[(r, r)] = C64::new(m[(r, r)].re, 0.0);
+        for c in (r + 1)..n {
+            let avg = (m[(r, c)] + m[(c, r)].conj()).scale(0.5);
+            m[(r, c)] = avg;
+            m[(c, r)] = avg.conj();
         }
     }
 }
@@ -160,11 +257,12 @@ pub fn build_mode_bases(tc: &TransformedCircuit, spec: &CircuitSpec) -> Result<V
     let n_p = tc.n_periodic;
     let mut bases = Vec::with_capacity(n_e + n_p);
 
-    // Compute natural coordinate scale per extended mode so SincDvr resolves both localized and multi-well states
+    // Compute natural coordinate scale per extended mode so SincDvr/PoDvr resolves both localized and multi-well states
     for alpha in 0..n_e {
         let dim = cfg.mode_cutoffs.get(&alpha).copied().unwrap_or(match cfg.extended_basis {
             ExtendedBasis::Harmonic => cfg.n_ho_cut,
             ExtendedBasis::SincDvr => cfg.n_dvr,
+            ExtendedBasis::PoDvr => cfg.n_po_dvr,
         });
         if dim < 2 {
             return Err(Error::invalid(format!("extended mode {alpha} cutoff {dim} must be >= 2")));
@@ -200,51 +298,93 @@ pub fn build_mode_bases(tc: &TransformedCircuit, spec: &CircuitSpec) -> Result<V
                 if dim < 3 {
                     return Err(Error::invalid("SincDvr extended mode cutoff must be >= 3"));
                 }
-                let max_jj_c = tc.junctions.iter().map(|j| j.coeff_ext[alpha].abs()).fold(0.0_f64, f64::max);
-                let coord_scale = if max_jj_c > 1.0e-15 { max_jj_c } else { 1.0 / zpf };
-                let u_zpf = coord_scale * zpf;
-                let u_center = if f_hz > 0.0 { -2.0 * u_zpf * u_zpf * (h_flux_hz / (coord_scale * f_hz)) } else { 0.0 };
-                // Cover [u_center - half_range, u_center + half_range] for multi-well fluxonium or shifted envelope
-                let half_range = if u_zpf >= 0.25 {
-                    cfg.phi_grid_range.max(10.0 * u_zpf)
-                } else {
-                    (12.0 * u_zpf).min(cfg.phi_grid_range).max(1.0e-6)
-                };
-                let dx = (2.0 * half_range) / ((dim - 1) as f64);
-                let u_grid: Vec<f64> = (0..dim).map(|r| (u_center - half_range) + (r as f64) * dx).collect();
-
-                let mut phi_op = Dense::<C64>::zeros(dim, dim);
-                let mut n_op = Dense::<C64>::zeros(dim, dim);
-                let mut h0_op_hz = Dense::<C64>::zeros(dim, dim);
-                let diag_d2 = (PI * PI) / (3.0 * dx * dx);
-                let inv_4uzpf2 = 0.25 / (u_zpf * u_zpf);
-                let uzpf2 = u_zpf * u_zpf;
-
-                for r in 0..dim {
-                    let ur = u_grid[r];
-                    let xi_r = ur / coord_scale;
-                    phi_op[(r, r)] = C64::new(xi_r, 0.0);
-                    let pot = f_hz * (ur * ur * inv_4uzpf2 + uzpf2 * diag_d2) + h_flux_hz * xi_r;
-                    h0_op_hz[(r, r)] = C64::new(pot, 0.0);
-                    for s in 0..dim {
-                        if r == s {
-                            continue;
-                        }
-                        let d = (r as isize) - (s as isize);
-                        let sgn = if d.abs() % 2 == 1 { -1.0 } else { 1.0 };
-                        let df = d as f64;
-                        let neg_d2_rs = 2.0 * sgn / (df * df * dx * dx);
-                        h0_op_hz[(r, s)] = C64::new(f_hz * uzpf2 * neg_d2_rs, 0.0);
-                        // n_xi = -i * coord_scale * d/du
-                        let d1_rs = sgn / (df * dx);
-                        n_op[(r, s)] = C64::new(0.0, -coord_scale * d1_rs);
-                    }
-                }
+                let arr = build_sinc_dvr_arrays(tc, cfg, alpha, dim, f_hz, zpf, h_flux_hz);
                 bases.push(ModeBasis::SincDvr {
                     dim,
                     f_hz,
-                    u_zpf,
-                    coord_scale,
+                    u_zpf: arr.u_zpf,
+                    coord_scale: arr.coord_scale,
+                    h_flux_hz,
+                    u_grid: arr.u_grid,
+                    phi_op: arr.phi_op,
+                    n_op: arr.n_op,
+                    h0_op_hz: arr.h0_op_hz,
+                });
+            }
+            ExtendedBasis::PoDvr => {
+                if dim < 3 {
+                    return Err(Error::invalid("PoDvr extended mode cutoff must be >= 3"));
+                }
+                // Echave–Clary (1992) Eqs. (1)/(4)/(6): solve 1D reference H_ref on a fine Sinc-DVR grid,
+                // form X_PO = Phi_PO^H xi Phi_PO -> (xi_PO, T), Q = Phi_PO T, and absorb the exact 1-body
+                // potential into H_0^PO-DVR (cancelling compile_hamiltonian_ir's diagonal V_1body quadrature).
+                let n_prim = ((dim * 4).clamp(101, 201).max(dim)) | 1;
+                let prim = build_sinc_dvr_arrays(tc, cfg, alpha, n_prim, f_hz, zpf, h_flux_hz);
+                let mut h_ref = prim.h0_op_hz.clone();
+                let mut h_1body_prim = prim.h0_op_hz.clone();
+                let mut v_1body_po = vec![0.0_f64; dim];
+                let mut one_body_terms: Vec<(f64, f64, f64, f64)> = Vec::new();
+                for jj in &tc.junctions {
+                    let ce = jj.coeff_ext[alpha];
+                    for &(m_order, e_jm_hz) in &jj.harmonics {
+                        if e_jm_hz == 0.0 {
+                            continue;
+                        }
+                        let m_f = f64::from(m_order);
+                        if (m_f * ce).abs() <= 1.0e-14 {
+                            continue;
+                        }
+                        let is_one_body_on_alpha = jj
+                            .coeff_ext
+                            .iter()
+                            .enumerate()
+                            .all(|(beta, &cb)| beta == alpha || (m_f * cb).abs() <= 1.0e-14)
+                            && jj.coeff_per.iter().all(|&cp| cp == 0);
+                        for (r, &ur) in prim.u_grid.iter().enumerate() {
+                            let xi_r = ur / prim.coord_scale;
+                            let v = C64::new(-e_jm_hz * (m_f * (ce * xi_r + jj.phi_e_rad)).cos(), 0.0);
+                            h_ref[(r, r)] += v;
+                            if is_one_body_on_alpha {
+                                h_1body_prim[(r, r)] += v;
+                            }
+                        }
+                        if is_one_body_on_alpha {
+                            one_body_terms.push((e_jm_hz, m_f, ce, m_f * jj.phi_e_rad));
+                        }
+                    }
+                }
+                let (_, ref_vecs) = scaled_hermitian_eig(&h_ref)?;
+                let phi_po = Dense::from_fn(n_prim, dim, |r, c| ref_vecs[(r, c)]);
+                let mut x_po = phi_po.adjoint().matmul(&prim.phi_op.matmul(&phi_po));
+                symmetrize_hermitian(&mut x_po);
+                let (xi_po, rot_t) = scaled_hermitian_eig(&x_po)?;
+
+                let q = phi_po.matmul(&rot_t);
+                let q_adj = q.adjoint();
+                let u_grid: Vec<f64> = xi_po.iter().map(|&xi| prim.coord_scale * xi).collect();
+                let mut phi_op = Dense::<C64>::zeros(dim, dim);
+                for (r, &xi) in xi_po.iter().enumerate() {
+                    phi_op[(r, r)] = C64::new(xi, 0.0);
+                    let mut v_sum = 0.0_f64;
+                    for &(e_jm_hz, m_f, ce, phase_rad) in &one_body_terms {
+                        v_sum += -e_jm_hz * (m_f * ce * xi + phase_rad).cos();
+                    }
+                    v_1body_po[r] = v_sum;
+                }
+                let mut n_op = q_adj.matmul(&prim.n_op.matmul(&q));
+                symmetrize_hermitian(&mut n_op);
+                let mut h0_op_hz = q_adj.matmul(&h_1body_prim.matmul(&q));
+                for (r, &v) in v_1body_po.iter().enumerate() {
+                    h0_op_hz[(r, r)] -= C64::new(v, 0.0);
+                }
+                symmetrize_hermitian(&mut h0_op_hz);
+
+                bases.push(ModeBasis::PoDvr {
+                    dim,
+                    n_prim,
+                    f_hz,
+                    u_zpf: prim.u_zpf,
+                    coord_scale: prim.coord_scale,
                     h_flux_hz,
                     u_grid,
                     phi_op,
@@ -285,6 +425,7 @@ pub fn build_mode_bases(tc: &TransformedCircuit, spec: &CircuitSpec) -> Result<V
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::circuit::ir::compile_hamiltonian_ir;
     use crate::circuit::transform::transform_circuit;
     use femcore::linalg::dense::hermitian_eig;
     use nyx_physics::{CircuitBasisConfig, CircuitBranch, CircuitBranchKind};
@@ -317,6 +458,81 @@ mod tests {
         for (k, &ev) in evals.iter().enumerate().take(6) {
             let want = f_exact * (k as f64 + 0.5);
             assert!((ev - want).abs() / want < 1e-11, "level {k}: got {ev:.6} vs want {want:.6}");
+        }
+    }
+
+    #[test]
+    fn po_dvr_matches_sinc_dvr_fluxonium_at_frustration_with_far_fewer_states() {
+        const H_PLANCK: f64 = 6.626_070_15e-34;
+        const E_CHARGE: f64 = 1.602_176_634e-19;
+        let ec_hz = 1.0e9;
+        let el_hz = 0.5e9;
+        let ej_hz = 4.0e9;
+        let c_f = (E_CHARGE * E_CHARGE) / (2.0 * H_PLANCK * ec_hz);
+        let phi0 = H_PLANCK / (2.0 * E_CHARGE);
+        let l_h = (phi0 / (2.0 * PI)).powi(2) / (H_PLANCK * el_hz);
+
+        let mk_spec = |ext: ExtendedBasis, cut: usize| CircuitSpec {
+            branches: vec![
+                CircuitBranch {
+                    name: "C".into(),
+                    node_a: "0".into(),
+                    node_b: "1".into(),
+                    kind: CircuitBranchKind::Capacitor { c_f },
+                },
+                CircuitBranch {
+                    name: "L".into(),
+                    node_a: "0".into(),
+                    node_b: "1".into(),
+                    kind: CircuitBranchKind::Inductor { l_h },
+                },
+                CircuitBranch {
+                    name: "JJ".into(),
+                    node_a: "0".into(),
+                    node_b: "1".into(),
+                    kind: CircuitBranchKind::Junction { e_j_hz: ej_hz, c_j_f: 0.0, harmonics: vec![] },
+                },
+            ],
+            loop_flux_phi0: [("JJ".into(), 0.5)].into(),
+            basis: CircuitBasisConfig { extended_basis: ext, n_dvr: cut, n_po_dvr: cut, ..Default::default() },
+            ..Default::default()
+        };
+
+        let solve_gaps = |spec: &CircuitSpec| {
+            let tc = transform_circuit(spec).unwrap();
+            let bases = build_mode_bases(&tc, spec).unwrap();
+            let ir = compile_hamiltonian_ir(&tc, &bases).unwrap();
+            let (evals, _) = scaled_hermitian_eig(&ir.one_body[0]).unwrap();
+            let gaps: Vec<f64> = evals.iter().take(6).map(|&e| e - evals[0]).collect();
+            (bases, gaps)
+        };
+
+        let (_, ref_gaps) = solve_gaps(&mk_spec(ExtendedBasis::SincDvr, 101));
+        let (_, sinc14_gaps) = solve_gaps(&mk_spec(ExtendedBasis::SincDvr, 14));
+        let (po14_bases, po14_gaps) = solve_gaps(&mk_spec(ExtendedBasis::PoDvr, 14));
+        assert_eq!(po14_bases[0].dim(), 14);
+        if let ModeBasis::PoDvr { u_grid, phi_op, .. } = &po14_bases[0] {
+            assert!(u_grid.windows(2).all(|w| w[0] < w[1]), "PO-DVR grid must be strictly increasing");
+            for r in 0..14 {
+                for c in 0..14 {
+                    if r != c {
+                        assert!(phi_op[(r, c)].norm() < 1e-13, "PO-DVR phi_op must be diagonal");
+                    }
+                }
+            }
+        } else {
+            panic!("expected ModeBasis::PoDvr");
+        }
+        for k in 1..6 {
+            let err_po14 = (po14_gaps[k] - ref_gaps[k]).abs();
+            let err_sinc14 = (sinc14_gaps[k] - ref_gaps[k]).abs();
+            assert!(
+                err_po14 < 1.0 && err_po14 < 1.0e-6 * err_sinc14,
+                "level {k} PO-DVR(N=14) vs SincDVR(N=101): po14={:.3} Hz sinc14={:.1} Hz ref={:.3} Hz err_po14={err_po14:.6} Hz",
+                po14_gaps[k],
+                sinc14_gaps[k],
+                ref_gaps[k]
+            );
         }
     }
 }

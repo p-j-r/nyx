@@ -277,7 +277,7 @@ fn circuit_spec_props(include_from_fem: bool) -> Vec<(&'static str, Value)> {
         ("offset_charges", object("static gate offset charges n_g in units of 2e keyed by node or periodic mode index")),
         ("custom_z", json!({ "type": "array", "description": "optional custom unimodular integer coordinate transformation matrix Z" })),
         ("singular_policy", object("massless-node policy: { policy: 'reject' } or { policy: 'regularize_parasitic', c_p_f }")),
-        ("basis", object("basis/eigensolver/HD options (n_charge_cut, n_ho_cut, n_dvr, extended_basis, eigensolver ['auto' | 'dense' | 'lobpcg' | 'jacobi_davidson'], target_energy_hz, n_evals, tol, hierarchy, adaptive_ho_cutoff, mode_cutoffs, phi_grid_range)")),
+        ("basis", object("basis/eigensolver/HD options (n_charge_cut, n_ho_cut, n_dvr, n_po_dvr, extended_basis ['harmonic' | 'sinc_dvr' | 'po_dvr'], eigensolver ['auto' | 'dense' | 'lobpcg' | 'jacobi_davidson'], target_energy_hz, n_evals, tol, hierarchy, adaptive_ho_cutoff, mode_cutoffs, phi_grid_range)")),
     ];
     if include_from_fem {
         props.push((
@@ -744,7 +744,7 @@ impl Engine {
                     ("camera", json!({ "oneOf": [{ "type": "object", "properties": { "azimuth_deg": { "type": "number" }, "elevation_deg": { "type": "number" }, "azimuth": { "type": "number" }, "elevation": { "type": "number" } } }, { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }], "description": "3D orthographic camera angles in degrees: { azimuth_deg, elevation_deg } or [azimuth_deg, elevation_deg]" })),
                     ("panel_width", json!({ "type": "number", "description": "width of a panel in drawing units, default 250" })),
                     ("scale", json!({ "type": "number", "description": "pixels per drawing unit of a PNG, default 2" }))], &["physics", "path"])),
-            cmd("circuit_quantize", "Quantize a superconducting circuit", "Quantizes a lumped-element or 3D-FEM-bridged (`from_fem`) superconducting circuit via 3-stage unimodular LLL-reduced transform, Harmonic/SincDvr/Charge spectral bases, Dense / matrix-free LOBPCG or Jacobi-Davidson, or Hierarchical Diagonalization, returning transition frequencies, anharmonicities, cross-Kerr chi, Unitary Lowdin effective Hamiltonian h_eff, and a session handle.", Expensive,
+            cmd("circuit_quantize", "Quantize a superconducting circuit", "Quantizes a lumped-element or 3D-FEM-bridged (`from_fem`) superconducting circuit via 3-stage unimodular LLL-reduced transform, Harmonic/SincDvr/PO-DVR/Charge spectral bases, Dense / matrix-free LOBPCG or Jacobi-Davidson, or Hierarchical Diagonalization, returning transition frequencies, anharmonicities, cross-Kerr chi, Unitary Lowdin effective Hamiltonian h_eff, and a session handle.", Expensive,
                 schema(circuit_spec_props(true), &[])),
             cmd("circuit_sweep", "Sweep parameters of a superconducting circuit", "Runs a deterministic 1D or 2D parameter sweep over flux_phi0, offset_charge, ej_hz, c_f, or l_h (and optional analytic Hellmann-Feynman/SOS derivatives) on the heavy job lane from either a circuit_quantize handle or an inline circuit specification.", Expensive, {
                 let mut props = vec![
@@ -757,10 +757,10 @@ impl Engine {
                 props.extend(circuit_spec_props(false));
                 schema(props, &["axis_a"])
             }),
-            cmd("circuit_inspect", "Inspect a quantized circuit handle", "Queries full eigenenergies, labeled transitions, Lowdin h_eff, basis/truncation diagnostics, operator matrix elements (charge, flux, cos_phi, sin_phi), analytic Hellmann-Feynman/SOS derivatives, dressed-state T1/Tphi/T2 coherence, or two-qubit Makhlin/Cartan Weyl-chamber gate invariants on a solved circuit handle.", Read,
+            cmd("circuit_inspect", "Inspect a quantized circuit handle", "Queries full eigenenergies, labeled transitions, Lowdin h_eff, basis/truncation diagnostics, operator matrix elements (charge, flux, cos_phi, sin_phi), analytic Hellmann-Feynman/SOS derivatives, dressed-state T1/Tphi/T2 coherence, two-qubit Makhlin/Cartan Weyl-chamber gate invariants, Kato-Temple certified two-sided spectral bounds, or Cederbaum-Schirmer-Meyer multi-block unitary block diagonalization on a solved circuit handle.", Read,
                 schema(vec![
                     ("handle", text("handle returned by circuit_quantize")),
-                    ("query", json!({ "type": "string", "enum": ["levels", "effective_hamiltonian", "basis", "matrix_element", "derivative", "coherence", "gate_invariants"], "description": "inspection query kind" })),
+                    ("query", json!({ "type": "string", "enum": ["levels", "effective_hamiltonian", "basis", "matrix_element", "derivative", "coherence", "gate_invariants", "spectral_bounds", "block_diagonalize"], "description": "inspection query kind" })),
                     ("operator", json!({ "type": "string", "enum": ["charge", "flux", "cos_phi", "sin_phi"], "description": "operator for matrix_element query" })),
                     ("mode", int("0-based transformed mode index for matrix_element")),
                     ("junction", text("junction branch name for cos_phi / sin_phi matrix_element")),
@@ -772,6 +772,8 @@ impl Engine {
                     ("em_slot", text("optional EM slot or physics name containing passive CircuitRom for Purcell admittance")),
                     ("gate_time_s", number("optional gate duration in seconds for gate_invariants query (auto-selected from h_eff coupling if omitted)")),
                     ("gate_time_ns", number("optional gate duration in nanoseconds for gate_invariants query")),
+                    ("max_levels", int("maximum number of lowest levels to certify in spectral_bounds query")),
+                    ("blocks", json!({ "type": "array", "description": "manifold block definitions for block_diagonalize query: [{ label, bare_labels }]" })),
                 ], &["handle", "query"])),
             cmd("circuit_export", "Export quantized circuit results", "Writes full quantized circuit report, spectrum table, and effective Hamiltonian to JSON or CSV.", Expensive,
                 schema(vec![

@@ -253,3 +253,63 @@ pub fn pinv_f64(a: &[f64], nrows: usize, ncols: usize, rcond: f64) -> Result<Vec
     }
     Ok(out)
 }
+
+/// `(U, s, V)` returned by [`svd_c64_dense`].
+pub type DenseSvdC64 = (crate::linalg::dense::Dense<C64>, Vec<f64>, crate::linalg::dense::Dense<C64>);
+
+/// Thin complex SVD of a `Dense<C64>` matrix (`nrows × ncols`): returns `(U, s, V)` such that
+/// `A = U * diag(s) * V^H` with `U` (`nrows × k`), `s` (`k = min(nrows, ncols)` descending), and `V` (`ncols × k`).
+pub fn svd_c64_dense(
+    a: &crate::linalg::dense::Dense<C64>,
+) -> Result<DenseSvdC64, String> {
+    use crate::linalg::dense::Dense;
+    use faer::dyn_stack::{MemBuffer, MemStack};
+    use faer::linalg::svd::{ComputeSvdVectors, svd, svd_scratch};
+
+    let nrows = a.rows();
+    let ncols = a.cols();
+    if nrows == 0 || ncols == 0 {
+        return Ok((Dense::zeros(nrows, 0), Vec::new(), Dense::zeros(ncols, 0)));
+    }
+    if a.as_slice().iter().any(|v| !v.is_finite()) {
+        return Err("svd_c64_dense: matrix contains NaN or infinity".into());
+    }
+
+    let k = nrows.min(ncols);
+    let m = faer::Mat::<faer::c64>::from_fn(nrows, ncols, |i, j| a[(i, j)]);
+    let par = crate::linalg::faer_glue::dense_par(nrows * ncols);
+    let mut s_diag = faer::diag::Diag::<faer::c64>::zeros(k);
+    let mut u = faer::Mat::<faer::c64>::zeros(nrows, k);
+    let mut v = faer::Mat::<faer::c64>::zeros(ncols, k);
+    let mut mem = MemBuffer::new(svd_scratch::<faer::c64>(
+        nrows,
+        ncols,
+        ComputeSvdVectors::Thin,
+        ComputeSvdVectors::Thin,
+        par,
+        Default::default(),
+    ));
+    let res = svd(
+        m.as_ref(),
+        s_diag.as_mut(),
+        Some(u.as_mut()),
+        Some(v.as_mut()),
+        par,
+        MemStack::new(&mut mem),
+        Default::default(),
+    )
+    .map_err(|_| "svd_c64_dense: thin SVD failed to converge".to_string());
+    crate::linalg::faer_glue::clear_upper_vector_state();
+    res?;
+
+    let u_dense = Dense::from_fn(nrows, k, |r, c| u[(r, c)]);
+    let s: Vec<f64> = (0..k).map(|i| s_diag[i].re).collect();
+    let v_dense = Dense::from_fn(ncols, k, |r, c| v[(r, c)]);
+    if u_dense.as_slice().iter().any(|x| !x.is_finite())
+        || v_dense.as_slice().iter().any(|x| !x.is_finite())
+        || s.iter().any(|x| !x.is_finite())
+    {
+        return Err("svd_c64_dense: non-finite result".into());
+    }
+    Ok((u_dense, s, v_dense))
+}

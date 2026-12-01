@@ -10,7 +10,7 @@ use nyx_analysis::circuit::fem_bridge::{build_circuit_spec_from_fem, FemBridgeOp
 use nyx_analysis::circuit::foster::FosterOptions;
 use nyx_analysis::circuit::{
     export_circuit, inspect_circuit_with_rom, quantize_circuit, sweep_circuit, CircuitHandleState, CircuitInspectQuery,
-    CircuitSweepAxis, CircuitSweepRequest, CoherenceRequest, TlsInterfaceInput,
+    CircuitSweepAxis, CircuitSweepRequest, CoherenceRequest, CsmBlockSpec, TlsInterfaceInput,
 };
 use nyx_analysis::epr::{jj_flux_scale, E_CHARGE, PLANCK_H};
 use nyx_physics::{CapacitanceMatrixData, CircuitRom, CircuitSpec, Error, FluxGrouping, InductanceMatrixData, TlsMeta};
@@ -626,9 +626,33 @@ impl Engine {
                 };
                 CircuitInspectQuery::GateInvariants { gate_time_s }
             }
+            "spectral_bounds" => {
+                let max_levels = match args.get("max_levels").filter(|v| !v.is_null()) {
+                    Some(v) => {
+                        let n = v.as_u64().ok_or_else(|| {
+                            Error::invalid("`max_levels` for spectral_bounds query must be an integer >= 1")
+                        })? as usize;
+                        if n == 0 {
+                            return Err(Error::invalid("`max_levels` for spectral_bounds query must be >= 1"));
+                        }
+                        Some(n)
+                    }
+                    None => None,
+                };
+                CircuitInspectQuery::SpectralBounds { max_levels }
+            }
+            "block_diagonalize" => {
+                let blocks_val = args.get("blocks").ok_or_else(|| {
+                    Error::invalid("block_diagonalize query requires `blocks` array of { label, bare_labels }")
+                })?;
+                let blocks: Vec<CsmBlockSpec> = serde_json::from_value(blocks_val.clone()).map_err(|e| {
+                    Error::invalid(format!("invalid `blocks` specification for block_diagonalize query: {e}"))
+                })?;
+                CircuitInspectQuery::BlockDiagonalize { blocks }
+            }
             other => {
                 return Err(Error::invalid(format!(
-                    "unknown circuit_inspect query '{other}' (expected 'levels', 'effective_hamiltonian', 'basis', 'matrix_element', 'derivative', 'coherence', or 'gate_invariants')"
+                    "unknown circuit_inspect query '{other}' (expected 'levels', 'effective_hamiltonian', 'basis', 'matrix_element', 'derivative', 'coherence', 'gate_invariants', 'spectral_bounds', or 'block_diagonalize')"
                 )));
             }
         };
@@ -947,6 +971,50 @@ mod tests {
             .call("circuit_inspect", &json!({ "handle": h_2q, "query": "gate_invariants", "gate_time_ns": 100.0 }))
             .unwrap();
         assert!((gi_fixed["gate_time_s"].as_f64().unwrap() - 100.0e-9).abs() < 1e-18);
+
+        // Exercise PO-DVR basis + Kato-Temple spectral_bounds on fluxonium
+        let q_po = e
+            .call(
+                "circuit_quantize",
+                &json!({
+                    "name": "fluxonium_po_dvr",
+                    "branches": [
+                        { "name": "C", "node_a": "0", "node_b": "1", "type": "capacitor", "c_fF": 19.37024 },
+                        { "name": "L", "node_a": "0", "node_b": "1", "type": "inductor", "l_nH": 326.923 },
+                        { "name": "JJ", "node_a": "0", "node_b": "1", "type": "junction", "e_j_GHz": 4.0 }
+                    ],
+                    "loop_flux_phi0": { "JJ": 0.5 },
+                    "basis": { "extended_basis": "po_dvr", "n_po_dvr": 16, "n_evals": 6 }
+                }),
+            )
+            .unwrap();
+        assert_eq!(q_po["hilbert_dim"], 16);
+        let h_po = q_po["handle"].as_str().unwrap();
+        let sb =
+            e.call("circuit_inspect", &json!({ "handle": h_po, "query": "spectral_bounds", "max_levels": 5 })).unwrap();
+        assert_eq!(sb["n_levels"], 5);
+        assert_eq!(sb["n_certified"], 5);
+        assert!(sb["max_certified_half_width_hz"].as_f64().unwrap() < 1.0);
+
+        // Exercise multi-block CSM block_diagonalize on the coupled two-transmon handle h_2q
+        let bd = e
+            .call(
+                "circuit_inspect",
+                &json!({
+                    "handle": h_2q,
+                    "query": "block_diagonalize",
+                    "blocks": [
+                        { "label": "vac", "bare_labels": ["|0,0>"] },
+                        { "label": "single_exc", "bare_labels": ["|0,1>", "|1,0>"] },
+                        { "label": "two_exc", "bare_labels": ["|0,2>", "|1,1>", "|2,0>"] }
+                    ]
+                }),
+            )
+            .unwrap();
+        assert_eq!(bd["n_blocks"], 3);
+        assert_eq!(bd["total_dim"], 6);
+        assert!(bd["max_unitarity_err"].as_f64().unwrap() < 1e-12);
+        assert!(bd["max_isospectral_err_hz"].as_f64().unwrap() < 1.0);
 
         let _ = std::fs::remove_dir_all(&root);
     }
