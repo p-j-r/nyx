@@ -87,6 +87,7 @@ pub enum ExtendedBasis {
     Harmonic,
     SincDvr,
     PoDvr,
+    ZakModular,
 }
 
 /// Eigensolver dispatch selection for transformed circuit Hamiltonians.
@@ -127,6 +128,12 @@ fn default_n_dvr() -> usize {
 fn default_n_po_dvr() -> usize {
     18
 }
+fn default_n_zak_q() -> usize {
+    8
+}
+fn default_n_zak_p() -> usize {
+    8
+}
 fn default_phi_grid_range() -> f64 {
     6.0 * PI
 }
@@ -150,6 +157,10 @@ pub struct CircuitBasisConfig {
     pub n_dvr: usize,
     #[serde(default = "default_n_po_dvr")]
     pub n_po_dvr: usize,
+    #[serde(default = "default_n_zak_q")]
+    pub n_zak_q: usize,
+    #[serde(default = "default_n_zak_p")]
+    pub n_zak_p: usize,
     #[serde(default = "default_phi_grid_range")]
     pub phi_grid_range: f64,
     #[serde(default)]
@@ -166,6 +177,8 @@ pub struct CircuitBasisConfig {
     pub hierarchy: Option<SubsystemTree>,
     #[serde(default)]
     pub adaptive_ho_cutoff: bool,
+    #[serde(default)]
+    pub adaptive_hd: bool,
 }
 
 impl Default for CircuitBasisConfig {
@@ -176,6 +189,8 @@ impl Default for CircuitBasisConfig {
             n_ho_cut: default_n_ho_cut(),
             n_dvr: default_n_dvr(),
             n_po_dvr: default_n_po_dvr(),
+            n_zak_q: default_n_zak_q(),
+            n_zak_p: default_n_zak_p(),
             phi_grid_range: default_phi_grid_range(),
             extended_basis: ExtendedBasis::Harmonic,
             eigensolver: EigensolverKind::Auto,
@@ -184,6 +199,7 @@ impl Default for CircuitBasisConfig {
             tol: default_tol(),
             hierarchy: None,
             adaptive_ho_cutoff: false,
+            adaptive_hd: false,
         }
     }
 }
@@ -420,6 +436,12 @@ pub fn validate_circuit_spec(spec: &CircuitSpec) -> Result<(), Error> {
     }
     if b.n_po_dvr < 3 {
         return Err(Error::invalid("basis.n_po_dvr must be >= 3"));
+    }
+    if b.n_zak_q == 0 || b.n_zak_p == 0 {
+        return Err(Error::invalid("basis.n_zak_q and basis.n_zak_p must be >= 1"));
+    }
+    if b.extended_basis == ExtendedBasis::ZakModular && (b.n_zak_q < 2 || b.n_zak_p < 2) {
+        return Err(Error::invalid("basis.n_zak_q and basis.n_zak_p must both be >= 2 for zak_modular"));
     }
     if !b.phi_grid_range.is_finite() || b.phi_grid_range <= 0.0 {
         return Err(Error::invalid("basis.phi_grid_range must be finite and > 0"));

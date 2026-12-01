@@ -7,17 +7,24 @@
 
 use femcore::linalg::dense::{hermitian_eig, Dense};
 use femcore::linalg::scalar::C64;
+use nyx_analysis::circuit::deprit::power_of_linear_form;
 use nyx_analysis::circuit::foster::{eval_foster_z_open, eval_rom_z_open, synthesize_foster_network, FosterOptions};
+use nyx_analysis::circuit::yurke_denker_spectral_density;
 use nyx_analysis::circuit::{
-    analyze_brayton_moser_stability, build_circuit_graph, build_dimensionless_drive_operator,
+    analyze_1d_instanton_potential, analyze_brayton_moser_stability, analyze_circuit_deprit, analyze_circuit_instanton,
+    build_circuit_graph, build_dimensionless_drive_operator, chebyshev_propagate_dense, check_controllability,
     check_herglotz_nevanlinna_sum_rules, compute_bode_fano_bounds, compute_coherence, compute_csm_multi_block,
-    compute_floquet_analysis, compute_spectral_bounds, compute_spectral_derivatives, csm_block_diagonalize_matrix,
-    eval_rom_lossy_nonreciprocal_z_open, fano_two_pole_limit, finite_order_chebyshev_reflection, inspect_circuit,
-    inspect_circuit_with_rom, kato_temple_intervals, monodromy_quasienergies, quantize_circuit, snf_i128,
-    sweep_circuit, synthesize_kyp_multiport, BodeFanoReport, BodeFanoRequest, CircuitDerivParam, CircuitInspectQuery,
-    CircuitQuantizeReport, CircuitSweepAxis, CircuitSweepRequest, CoherenceRequest, CsmBlockSpec, CsmMultiBlockResult,
-    FloquetReport, FloquetRequest, InspectOperatorKind, InspectOperatorTarget, SpectralBoundsReport,
-    SynthesizedPassiveMultiport, WeylGateAnalysis,
+    compute_floquet_analysis, compute_open_system, compute_spectral_bounds, compute_spectral_derivatives,
+    csm_block_diagonalize_matrix, eval_rom_lossy_nonreciprocal_z_open, fano_two_pole_limit,
+    finite_order_chebyshev_reflection, inspect_circuit, inspect_circuit_with_rom, kato_temple_intervals,
+    krotov_optimize_pulse, monodromy_quasienergies, quantize_circuit, snf_i128, solve_adaptive_ml_mctdh,
+    solve_deprit_lie_normal_form, solve_open_system_from_matrices, sweep_circuit, synthesize_kyp_multiport,
+    time_evolve_circuit, zak_modular_stabilizers, BodeFanoReport, BodeFanoRequest, BosonPoly, CircuitDerivParam,
+    CircuitInspectQuery, CircuitQuantizeReport, CircuitSweepAxis, CircuitSweepRequest, CoherenceRequest, CsmBlockSpec,
+    CsmMultiBlockResult, DepritNormalFormReport, DepritRequest, EvalDeriv, FloquetReport, FloquetRequest,
+    InspectOperatorKind, InspectOperatorTarget, InstantonReport, InstantonRequest, KrotovOptions, OpenSystemReport,
+    OpenSystemRequest, SpectralBoundsReport, SynthesizedPassiveMultiport, TimeEvolveReport, TimeEvolveRequest,
+    WeylGateAnalysis,
 };
 use nyx_analysis::epr::{jj_flux_scale, EPS0, E_CHARGE, MU0, PLANCK_H};
 use nyx_analysis::hamiltonian_with_params;
@@ -101,6 +108,18 @@ fn fluxonium_spec(
         }
         ExtendedBasis::PoDvr => {
             CircuitBasisConfig { extended_basis: ext, n_po_dvr: cut, n_evals: 8, ..Default::default() }
+        }
+        ExtendedBasis::ZakModular => {
+            let q = 2usize.max((cut as f64).sqrt().round() as usize);
+            let p = (cut / q).max(2);
+            CircuitBasisConfig {
+                extended_basis: ext,
+                n_dvr: cut,
+                n_zak_q: q,
+                n_zak_p: p,
+                n_evals: 8,
+                ..Default::default()
+            }
         }
     };
     CircuitSpec {
@@ -1204,6 +1223,76 @@ fn compute_determinism_bitstream() -> Vec<(String, Vec<u64>)> {
         ],
     ));
 
+    // Wave C determinism bitstreams (ZakModular, Chebyshev evolution, open_system, instanton, Deprit)
+    let zak_spec = fluxonium_spec(1.0e9, 0.5e9, 4.0e9, 0.5, ExtendedBasis::SincDvr, 24);
+    let mut zak_cfg = zak_spec;
+    zak_cfg.basis.extended_basis = ExtendedBasis::ZakModular;
+    zak_cfg.basis.n_zak_q = 6;
+    zak_cfg.basis.n_zak_p = 6;
+    let (_, st_zak) = quantize_circuit(&zak_cfg).unwrap();
+    rows.push((
+        "wave_c_zak".into(),
+        vec![st_zak.report.spectrum.evals_hz[0].to_bits(), st_zak.report.spectrum.evals_hz[1].to_bits()],
+    ));
+
+    let te_val = inspect_circuit(
+        &st_zak,
+        &CircuitInspectQuery::TimeEvolve {
+            request: Box::new(TimeEvolveRequest {
+                duration_s: 5.0e-9,
+                initial_state: 1,
+                n_sample_steps: 4,
+                ..Default::default()
+            }),
+        },
+    )
+    .unwrap();
+    let te_rep: TimeEvolveReport = serde_json::from_value(te_val).unwrap();
+    rows.push((
+        "wave_c_chebyshev".into(),
+        vec![
+            te_rep.norm_drift.to_bits(),
+            te_rep.final_dressed_probs[0].to_bits(),
+            te_rep.final_dressed_probs[1].to_bits(),
+        ],
+    ));
+
+    let os_val = inspect_circuit(
+        &st_zak,
+        &CircuitInspectQuery::OpenSystem {
+            request: Box::new(OpenSystemRequest { temp_k: 0.05, ..Default::default() }),
+        },
+    )
+    .unwrap();
+    let os_rep: OpenSystemReport = serde_json::from_value(os_val).unwrap();
+    rows.push((
+        "wave_c_open_system".into(),
+        vec![
+            os_rep.max_gibbs_err.to_bits(),
+            os_rep.steady_state_pops[0].to_bits(),
+            os_rep.max_passivity_violation.to_bits(),
+        ],
+    ));
+
+    let inst_val =
+        inspect_circuit(&st_zak, &CircuitInspectQuery::Instanton { request: Box::new(InstantonRequest::default()) })
+            .unwrap();
+    let inst_rep: InstantonReport = serde_json::from_value(inst_val).unwrap();
+    rows.push((
+        "wave_c_instanton".into(),
+        vec![inst_rep.euclidean_action_hbar.to_bits(), inst_rep.tunnel_splitting_hz.unwrap_or(0.0).to_bits()],
+    ));
+
+    let dep_spec = fluxonium_spec(1.0e9, 0.5e9, 4.0e9, 0.0, ExtendedBasis::Harmonic, 16);
+    let (_, st_dep) = quantize_circuit(&dep_spec).unwrap();
+    let dep_val = inspect_circuit(
+        &st_dep,
+        &CircuitInspectQuery::DepritNormalForm { request: Box::new(DepritRequest::default()) },
+    )
+    .unwrap();
+    let dep_rep: DepritNormalFormReport = serde_json::from_value(dep_val).unwrap();
+    rows.push(("wave_c_deprit".into(), vec![dep_rep.self_kerr_hz[0].to_bits(), dep_rep.dressed_freqs_hz[0].to_bits()]));
+
     rows
 }
 
@@ -1908,5 +1997,198 @@ fn vvuq_wave_b_gyrator_williamson_floquet_bode_fano_and_kyp() {
         eval_rom_lossy_nonreciprocal_z_open,
         fano_two_pole_limit,
         finite_order_chebyshev_reflection,
+    );
+}
+
+#[test]
+fn vvuq_wave_c_dynamics_open_system_zak_instanton_adaptive_hd_and_deprit() {
+    // 1. Chebyshev matrix-free time evolution + Jurdjevic-Sussmann Lie rank + Krotov pi-pulse
+    let fl_spec = fluxonium_spec(1.0e9, 0.5e9, 4.0e9, 0.5, ExtendedBasis::SincDvr, 24);
+    let (_, st_fl) = quantize_circuit(&fl_spec).unwrap();
+    let te = time_evolve_circuit(
+        &st_fl,
+        &TimeEvolveRequest {
+            duration_s: 10.0e-9,
+            initial_dressed_amplitudes: vec![[0.6, 0.0], [0.8, 0.0]],
+            n_sample_steps: 5,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(te.norm_drift < 1.0e-12);
+    assert!((te.final_dressed_probs[0] - 0.36).abs() < 1.0e-10);
+    assert!((te.final_dressed_probs[1] - 0.64).abs() < 1.0e-10);
+
+    let mut sz = Dense::<C64>::zeros(2, 2);
+    sz[(0, 0)] = C64::ONE;
+    sz[(1, 1)] = C64::new(-1.0, 0.0);
+    let mut sx = Dense::<C64>::zeros(2, 2);
+    sx[(0, 1)] = C64::ONE;
+    sx[(1, 0)] = C64::ONE;
+    assert!(check_controllability(&sz, &[sx.clone()], 1.0e-11).is_fully_controllable);
+    assert!(!check_controllability(&sz, &[sz.clone()], 1.0e-11).is_fully_controllable);
+
+    let mut h0_kr = Dense::<C64>::zeros(3, 3);
+    h0_kr[(1, 1)] = C64::new(5.0e9, 0.0);
+    h0_kr[(2, 2)] = C64::new(9.75e9, 0.0);
+    let mut hx_kr = Dense::<C64>::zeros(3, 3);
+    hx_kr[(0, 1)] = C64::ONE;
+    hx_kr[(1, 0)] = C64::ONE;
+    let s2 = 2.0_f64.sqrt();
+    hx_kr[(1, 2)] = C64::new(s2, 0.0);
+    hx_kr[(2, 1)] = C64::new(s2, 0.0);
+    let kr = krotov_optimize_pulse(
+        &h0_kr,
+        &[hx_kr],
+        &[vec![C64::ONE, C64::ZERO, C64::ZERO]],
+        &[vec![C64::ZERO, C64::ONE, C64::ZERO]],
+        None,
+        &KrotovOptions {
+            duration_s: 15.0e-9,
+            n_steps: 300,
+            max_iters: 35,
+            target_fidelity: 0.995,
+            step_penalty: 0.04,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(kr.is_monotonic && kr.final_fidelity > 0.99);
+
+    // 2. Yurke-Denker KMS FDT + secular Davies Gibbs + Gardiner-Collett 2-port unitarity
+    let os_sec = compute_open_system(
+        &st_fl,
+        &OpenSystemRequest {
+            n_states: Some(4),
+            temp_k: 0.15,
+            coupling_hz: 5.0e6,
+            secular: true,
+            duration_s: 200.0e-9,
+            n_time_points: 8,
+            kappa_in_hz: 2.0e6,
+            kappa_out_hz: 2.0e6,
+            kappa_int_hz: 0.0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(os_sec.max_gibbs_err < 1.0e-10);
+    assert!(os_sec.max_trace_drift < 1.0e-12);
+    assert!(os_sec.steady_state_min_eig >= -1.0e-12);
+    assert!(os_sec.max_passivity_violation < 1.0e-12);
+    for pt in &os_sec.scattering {
+        assert!((pt.s11_mag2_plus_s21_mag2 - 1.0).abs() < 1.0e-12);
+    }
+
+    // 3. ZakModular exact unitary equivalence to SincDvr + GKP stabilizers
+    let mut zak_spec = fluxonium_spec(1.0e9, 0.5e9, 4.0e9, 0.25, ExtendedBasis::ZakModular, 36);
+    zak_spec.basis.n_zak_q = 6;
+    zak_spec.basis.n_zak_p = 6;
+    zak_spec.basis.n_evals = 6;
+    let mut sinc36_spec = fluxonium_spec(1.0e9, 0.5e9, 4.0e9, 0.25, ExtendedBasis::SincDvr, 36);
+    sinc36_spec.basis.n_evals = 6;
+    let (rep_zak, st_zak) = quantize_circuit(&zak_spec).unwrap();
+    let (rep_sinc36, _) = quantize_circuit(&sinc36_spec).unwrap();
+    for k in 0..6 {
+        assert!((rep_zak.spectrum.evals_hz[k] - rep_sinc36.spectrum.evals_hz[k]).abs() < 1.0);
+    }
+    let (sq, sp) = zak_modular_stabilizers(&st_zak.bases[0]).unwrap();
+    assert!((sq.adjoint().matmul(&sq)[(0, 0)] - C64::ONE).norm() < 1.0e-12);
+    assert!((sp.adjoint().matmul(&sp)[(0, 0)] - C64::ONE).norm() < 1.0e-12);
+
+    // 4. 1-loop Callan-Coleman Mathieu instanton vs Koch asymptotic + adaptive ML-MCTDH
+    let ej_inst = 50.0e9_f64;
+    let ec_inst = 0.5e9_f64;
+    let inst =
+        analyze_1d_instanton_potential("mathieu_vvuq".into(), 0.125 / ec_inst, -PI, PI, true, 0.02, 1.0e7, 301, |x| {
+            EvalDeriv { v: ej_inst * (1.0 - x.cos()), dv: ej_inst * x.sin(), d2v: ej_inst * x.cos() }
+        })
+        .unwrap();
+    let s_exact = (8.0 * ej_inst / ec_inst).sqrt();
+    let eps0_koch = 32.0 * (2.0 / PI).sqrt() * (ej_inst / (2.0 * ec_inst)).powf(0.75) * ec_inst * (-s_exact).exp();
+    let rel_inst = (inst.tunnel_splitting_hz.unwrap() - eps0_koch).abs() / eps0_koch;
+    assert!(rel_inst < 0.02, "Mathieu instanton vs Koch rel={rel_inst:.4}");
+
+    let ahd_spec = CircuitSpec {
+        name: Some("ahd_2q_vvuq".into()),
+        branches: vec![
+            CircuitBranch {
+                name: "C1".into(),
+                node_a: "0".into(),
+                node_b: "1".into(),
+                kind: CircuitBranchKind::Capacitor { c_f: 80.0e-15 },
+            },
+            CircuitBranch {
+                name: "L1".into(),
+                node_a: "0".into(),
+                node_b: "1".into(),
+                kind: CircuitBranchKind::Inductor { l_h: 14.0e-9 },
+            },
+            CircuitBranch {
+                name: "C2".into(),
+                node_a: "0".into(),
+                node_b: "2".into(),
+                kind: CircuitBranchKind::Capacitor { c_f: 80.0e-15 },
+            },
+            CircuitBranch {
+                name: "L2".into(),
+                node_a: "0".into(),
+                node_b: "2".into(),
+                kind: CircuitBranchKind::Inductor { l_h: 13.5e-9 },
+            },
+            CircuitBranch {
+                name: "JJ12".into(),
+                node_a: "1".into(),
+                node_b: "2".into(),
+                kind: CircuitBranchKind::Junction { e_j_hz: 12.0e9, c_j_f: 35.0e-15, harmonics: vec![] },
+            },
+        ],
+        basis: CircuitBasisConfig {
+            n_ho_cut: 8,
+            n_evals: 4,
+            adaptive_hd: true,
+            hierarchy: Some(SubsystemTree::Node {
+                children: vec![
+                    SubsystemTree::Leaf { modes: vec![0], trunc_dim: Some(3) },
+                    SubsystemTree::Leaf { modes: vec![1], trunc_dim: Some(3) },
+                ],
+                trunc_dim: 4,
+            }),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (rep_ahd, st_ahd) = quantize_circuit(&ahd_spec).unwrap();
+    assert!(rep_ahd.used_hierarchy);
+    let (_, ahd_diag) = solve_adaptive_ml_mctdh(
+        &st_ahd.ir,
+        ahd_spec.basis.hierarchy.as_ref().unwrap(),
+        4,
+        EigensolverKind::Dense,
+        1.0e-11,
+        None,
+        1.0e-4,
+        4,
+    )
+    .unwrap();
+    assert!(ahd_diag.converged && ahd_diag.iterations >= 2);
+
+    // 5. Deprit-Hori-Kamel 2nd-order Lie normal form exact Kerr check
+    let w0 = 5.0e9_f64;
+    let ec_d = 0.25e9_f64;
+    let mut h1 = BosonPoly::zero();
+    h1.add_scaled(&power_of_linear_form(&[1.0], &[], 4), C64::new(-ec_d / 12.0, 0.0));
+    let dep = solve_deprit_lie_normal_form(&[w0], vec![0.0], &h1, &BosonPoly::zero(), None, &DepritRequest::default())
+        .unwrap();
+    let alpha_exact_2nd = -ec_d - (17.0 / 4.0) * ec_d * ec_d / w0;
+    assert!((dep.self_kerr_hz[0] - alpha_exact_2nd).abs() < 1.0);
+    assert!(dep.max_nonsecular_residual_hz < 1.0e-6);
+
+    let _ = (
+        analyze_circuit_deprit,
+        analyze_circuit_instanton,
+        chebyshev_propagate_dense,
+        solve_open_system_from_matrices,
+        yurke_denker_spectral_density,
     );
 }

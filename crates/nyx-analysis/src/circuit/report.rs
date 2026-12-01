@@ -8,15 +8,21 @@ use crate::circuit::assemble::{solve_ir_spectrum_targeted, SpectrumSolution, MAX
 use crate::circuit::basis::{build_mode_bases, ModeBasis};
 use crate::circuit::bode_fano::{compute_bode_fano_bounds, BodeFanoRequest};
 use crate::circuit::bounds::compute_spectral_bounds;
+use crate::circuit::deprit::{analyze_circuit_deprit, DepritRequest};
+use crate::circuit::dynamics::{optimize_circuit_krotov, time_evolve_circuit, KrotovOptions, TimeEvolveRequest};
 use crate::circuit::effective::{
     analyze_spectrum, compute_csm_multi_block, compute_matrix_elements, compute_spectral_derivatives, CsmBlockSpec,
     DerivativeResult, InspectOperatorKind, InspectOperatorTarget, SpectralSummary,
 };
 use crate::circuit::floquet::{compute_floquet_analysis, FloquetRequest};
-use crate::circuit::hd::{default_static_hierarchy, solve_hierarchical_targeted, validate_hierarchy, SolvedHdNode};
+use crate::circuit::hd::{
+    default_static_hierarchy, solve_adaptive_ml_mctdh, solve_hierarchical_targeted, validate_hierarchy, SolvedHdNode,
+};
+use crate::circuit::instanton::{analyze_circuit_instanton, InstantonRequest};
 use crate::circuit::ir::{compile_hamiltonian_ir, CircuitDerivParam, HamiltonianIr};
 use crate::circuit::kyp::synthesize_kyp_multiport;
 use crate::circuit::noise::{compute_coherence, CoherenceRequest};
+use crate::circuit::open_system::{compute_open_system, OpenSystemRequest};
 use crate::circuit::transform::{transform_circuit, TransformSummary, TransformedCircuit};
 use crate::circuit::weyl::analyze_effective_hamiltonian_gate;
 use femcore::par::map_chunks;
@@ -133,6 +139,26 @@ pub enum CircuitInspectQuery {
         #[serde(default)]
         g_gyr_r: Option<Vec<Vec<f64>>>,
     },
+    TimeEvolve {
+        #[serde(default)]
+        request: Box<TimeEvolveRequest>,
+    },
+    KrotovOptimize {
+        #[serde(default)]
+        options: Box<KrotovOptions>,
+    },
+    OpenSystem {
+        #[serde(default)]
+        request: Box<OpenSystemRequest>,
+    },
+    Instanton {
+        #[serde(default)]
+        request: Box<InstantonRequest>,
+    },
+    DepritNormalForm {
+        #[serde(default)]
+        request: Box<DepritRequest>,
+    },
 }
 
 /// One sweep axis targeting a named circuit parameter.
@@ -196,7 +222,35 @@ fn solve_once(
     let basis_cutoffs_used: Vec<usize> = bases.iter().map(ModeBasis::dim).collect();
     let mut extra_warnings = Vec::new();
 
-    let (solution, hd_root, used_hierarchy, reduced_dim) = if let Some(ref tree) = spec.basis.hierarchy {
+    let (solution, hd_root, used_hierarchy, reduced_dim) = if spec.basis.adaptive_hd
+        && (spec.basis.hierarchy.is_some() || ir.d_tot > MAX_HILBERT_DIM || n_modes >= 2)
+    {
+        let tree = if let Some(ref explicit) = spec.basis.hierarchy {
+            validate_hierarchy(explicit, n_modes)?;
+            explicit.clone()
+        } else {
+            default_static_hierarchy(&ir, spec.basis.n_evals)
+        };
+        let (root, diag) = solve_adaptive_ml_mctdh(
+            &ir,
+            &tree,
+            spec.basis.n_evals,
+            spec.basis.eigensolver,
+            spec.basis.tol,
+            spec.basis.target_energy_hz,
+            1.0e-4,
+            4,
+        )?;
+        if !diag.converged {
+            extra_warnings.push(format!(
+                "adaptive ML-MCTDH stopped after {} iterations with max natural-orbital tail weight {:.3e} > 1e-4",
+                diag.iterations, diag.max_discarded_natural_orbital_weight
+            ));
+        }
+        let rdim = root.ir.d_tot;
+        let sol = root.solution.clone();
+        (sol, Some(root), true, rdim)
+    } else if let Some(ref tree) = spec.basis.hierarchy {
         validate_hierarchy(tree, n_modes)?;
         let root = solve_hierarchical_targeted(
             &ir,
@@ -283,7 +337,10 @@ pub fn quantize_circuit(spec: &CircuitSpec) -> Result<(CircuitQuantizeReport, Ci
                             next_raw
                         }
                     }
-                    ModeBasis::Harmonic { .. } | ModeBasis::SincDvr { .. } | ModeBasis::PoDvr { .. } => next_raw,
+                    ModeBasis::Harmonic { .. }
+                    | ModeBasis::SincDvr { .. }
+                    | ModeBasis::PoDvr { .. }
+                    | ModeBasis::ZakModular { .. } => next_raw,
                 };
                 if next > cur {
                     bumped_spec.basis.mode_cutoffs.insert(m, next);
@@ -423,6 +480,26 @@ pub fn inspect_circuit_with_rom(
                 Error::invalid("kyp_synthesis query requires a passive CircuitRom supplied via `em_slot`")
             })?;
             let rep = synthesize_kyp_multiport(rom_ref, g_gyr_r.as_deref())?;
+            serde_json::to_value(rep).map_err(|e| Error::invalid(e.to_string()))
+        }
+        CircuitInspectQuery::TimeEvolve { request } => {
+            let rep = time_evolve_circuit(state, request)?;
+            serde_json::to_value(rep).map_err(|e| Error::invalid(e.to_string()))
+        }
+        CircuitInspectQuery::KrotovOptimize { options } => {
+            let rep = optimize_circuit_krotov(state, options)?;
+            serde_json::to_value(rep).map_err(|e| Error::invalid(e.to_string()))
+        }
+        CircuitInspectQuery::OpenSystem { request } => {
+            let rep = compute_open_system(state, request)?;
+            serde_json::to_value(rep).map_err(|e| Error::invalid(e.to_string()))
+        }
+        CircuitInspectQuery::Instanton { request } => {
+            let rep = analyze_circuit_instanton(&state.tc, request)?;
+            serde_json::to_value(rep).map_err(|e| Error::invalid(e.to_string()))
+        }
+        CircuitInspectQuery::DepritNormalForm { request } => {
+            let rep = analyze_circuit_deprit(&state.tc, request)?;
             serde_json::to_value(rep).map_err(|e| Error::invalid(e.to_string()))
         }
     }

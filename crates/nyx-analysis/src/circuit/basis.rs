@@ -60,6 +60,20 @@ pub enum ModeBasis {
         n_op: Dense<C64>,
         h0_op_hz: Dense<C64>,
     },
+    /// Discrete Zak (1967) modular `(q_bar, p_bar)` unitary frame over a Sinc-DVR coordinate lattice.
+    ZakModular {
+        dim: usize,
+        n_q: usize,
+        n_p: usize,
+        f_hz: f64,
+        u_zpf: f64,
+        coord_scale: f64,
+        h_flux_hz: f64,
+        phi_op: Dense<C64>,
+        n_op: Dense<C64>,
+        h0_op_hz: Dense<C64>,
+        zak_u: Dense<C64>,
+    },
 }
 
 impl ModeBasis {
@@ -68,14 +82,18 @@ impl ModeBasis {
             ModeBasis::Periodic { dim, .. }
             | ModeBasis::Harmonic { dim, .. }
             | ModeBasis::SincDvr { dim, .. }
-            | ModeBasis::PoDvr { dim, .. } => *dim,
+            | ModeBasis::PoDvr { dim, .. }
+            | ModeBasis::ZakModular { dim, .. } => *dim,
         }
     }
 
     pub fn kind(&self) -> ModeKind {
         match self {
             ModeBasis::Periodic { .. } => ModeKind::Periodic,
-            ModeBasis::Harmonic { .. } | ModeBasis::SincDvr { .. } | ModeBasis::PoDvr { .. } => ModeKind::Extended,
+            ModeBasis::Harmonic { .. }
+            | ModeBasis::SincDvr { .. }
+            | ModeBasis::PoDvr { .. }
+            | ModeBasis::ZakModular { .. } => ModeKind::Extended,
         }
     }
 
@@ -84,7 +102,8 @@ impl ModeBasis {
             ModeBasis::Periodic { n_op, .. }
             | ModeBasis::Harmonic { n_op, .. }
             | ModeBasis::SincDvr { n_op, .. }
-            | ModeBasis::PoDvr { n_op, .. } => n_op,
+            | ModeBasis::PoDvr { n_op, .. }
+            | ModeBasis::ZakModular { n_op, .. } => n_op,
         }
     }
 
@@ -93,7 +112,8 @@ impl ModeBasis {
             ModeBasis::Periodic { .. } => None,
             ModeBasis::Harmonic { phi_op, .. }
             | ModeBasis::SincDvr { phi_op, .. }
-            | ModeBasis::PoDvr { phi_op, .. } => Some(phi_op),
+            | ModeBasis::PoDvr { phi_op, .. }
+            | ModeBasis::ZakModular { phi_op, .. } => Some(phi_op),
         }
     }
 
@@ -109,7 +129,8 @@ impl ModeBasis {
             }
             ModeBasis::Harmonic { h0_op_hz, .. }
             | ModeBasis::SincDvr { h0_op_hz, .. }
-            | ModeBasis::PoDvr { h0_op_hz, .. } => h0_op_hz.clone(),
+            | ModeBasis::PoDvr { h0_op_hz, .. }
+            | ModeBasis::ZakModular { h0_op_hz, .. } => h0_op_hz.clone(),
         }
     }
 
@@ -133,16 +154,16 @@ impl ModeBasis {
                 }
                 Ok(u)
             }
-            ModeBasis::Harmonic { dim, phi_op, .. } => {
+            ModeBasis::Harmonic { dim, phi_op, .. } | ModeBasis::ZakModular { dim, phi_op, .. } => {
                 if coeff == 0.0 {
                     return Ok(Dense::identity(*dim));
                 }
                 let mut i_c_phi = Dense::<C64>::zeros(*dim, *dim);
                 for r in 0..*dim {
                     for c in 0..*dim {
-                        let v = phi_op[(r, c)].re * coeff;
-                        if v != 0.0 {
-                            i_c_phi[(r, c)] = C64::new(0.0, v);
+                        let v = phi_op[(r, c)] * C64::new(0.0, coeff);
+                        if v.norm_sqr() > 0.0 {
+                            i_c_phi[(r, c)] = v;
                         }
                     }
                 }
@@ -192,6 +213,7 @@ impl ModeBasis {
         match self {
             ModeBasis::Periodic { .. } | ModeBasis::SincDvr { .. } | ModeBasis::PoDvr { .. } => vec![0, d - 1],
             ModeBasis::Harmonic { .. } => vec![d - 1],
+            ModeBasis::ZakModular { .. } => Vec::new(),
         }
     }
 }
@@ -283,6 +305,7 @@ pub fn build_mode_bases(tc: &TransformedCircuit, spec: &CircuitSpec) -> Result<V
             ExtendedBasis::Harmonic => cfg.n_ho_cut,
             ExtendedBasis::SincDvr => cfg.n_dvr,
             ExtendedBasis::PoDvr => cfg.n_po_dvr,
+            ExtendedBasis::ZakModular => cfg.n_zak_q * cfg.n_zak_p,
         });
         if dim < 2 {
             return Err(Error::invalid(format!("extended mode {alpha} cutoff {dim} must be >= 2")));
@@ -413,6 +436,44 @@ pub fn build_mode_bases(tc: &TransformedCircuit, spec: &CircuitSpec) -> Result<V
                     h0_op_hz,
                 });
             }
+            ExtendedBasis::ZakModular => {
+                let n_q = cfg.n_zak_q.max(2);
+                let n_p = if cfg.mode_cutoffs.contains_key(&alpha) { (dim / n_q).max(2) } else { cfg.n_zak_p.max(2) };
+                let eff_dim = n_q * n_p;
+                let prim = build_sinc_dvr_arrays(tc, cfg, alpha, eff_dim, f_hz, zpf, h_flux_hz);
+                let mut zak_u = Dense::<C64>::zeros(eff_dim, eff_dim);
+                let norm = 1.0 / (n_p as f64).sqrt();
+                for j_q in 0..n_q {
+                    for j_p in 0..n_p {
+                        let row_z = j_q * n_p + j_p;
+                        for m in 0..n_p {
+                            let col_s = m * n_q + j_q;
+                            let ang = -2.0 * PI * ((m * j_p) as f64) / (n_p as f64);
+                            zak_u[(row_z, col_s)] = C64::new(ang.cos(), ang.sin()).scale(norm);
+                        }
+                    }
+                }
+                let zak_adj = zak_u.adjoint();
+                let mut phi_op = zak_u.matmul(&prim.phi_op.matmul(&zak_adj));
+                let mut n_op = zak_u.matmul(&prim.n_op.matmul(&zak_adj));
+                let mut h0_op_hz = zak_u.matmul(&prim.h0_op_hz.matmul(&zak_adj));
+                symmetrize_hermitian(&mut phi_op);
+                symmetrize_hermitian(&mut n_op);
+                symmetrize_hermitian(&mut h0_op_hz);
+                bases.push(ModeBasis::ZakModular {
+                    dim: eff_dim,
+                    n_q,
+                    n_p,
+                    f_hz,
+                    u_zpf: prim.u_zpf,
+                    coord_scale: prim.coord_scale,
+                    h_flux_hz,
+                    phi_op,
+                    n_op,
+                    h0_op_hz,
+                    zak_u,
+                });
+            }
         }
     }
 
@@ -441,6 +502,41 @@ pub fn build_mode_bases(tc: &TransformedCircuit, spec: &CircuitSpec) -> Result<V
     }
 
     Ok(bases)
+}
+
+/// Computes canonical unitary GKP modular displacement stabilizers
+/// `S_q = exp(i 2 sqrt(pi) q)` and `S_p = exp(-i 2 sqrt(pi) p)` in `basis`,
+/// using dimensionless quadratures `q = phi / (sqrt(2) * zpf)` and `p = sqrt(2) * zpf * n`
+/// (`[q, p] = i`, continuum `[S_q, S_p] = 0`).
+pub fn zak_modular_stabilizers(basis: &ModeBasis) -> Result<(Dense<C64>, Dense<C64>), Error> {
+    let zpf = match basis {
+        ModeBasis::ZakModular { u_zpf, coord_scale, .. }
+        | ModeBasis::SincDvr { u_zpf, coord_scale, .. }
+        | ModeBasis::PoDvr { u_zpf, coord_scale, .. } => (*u_zpf / *coord_scale).abs(),
+        ModeBasis::Harmonic { zpf, .. } => zpf.abs(),
+        ModeBasis::Periodic { .. } => {
+            return Err(Error::invalid("zak_modular_stabilizers requires an extended (or ZakModular) mode basis"));
+        }
+    };
+    if !zpf.is_finite() || zpf <= 0.0 {
+        return Err(Error::invalid("zak_modular_stabilizers encountered non-positive zero-point fluctuation scale"));
+    }
+    let dim = basis.dim();
+    let phi_op = basis.phi_operator().ok_or_else(|| Error::invalid("missing phi_operator for Zak stabilizers"))?;
+    let n_op = basis.n_operator();
+    let two_sqrt_pi = 2.0 * PI.sqrt();
+    let q_scale = two_sqrt_pi / (2.0_f64.sqrt() * zpf);
+    let p_scale = two_sqrt_pi * 2.0_f64.sqrt() * zpf;
+
+    let mut arg_q = Dense::<C64>::zeros(dim, dim);
+    let mut arg_p = Dense::<C64>::zeros(dim, dim);
+    for r in 0..dim {
+        for c in 0..dim {
+            arg_q[(r, c)] = phi_op[(r, c)] * C64::new(0.0, q_scale);
+            arg_p[(r, c)] = n_op[(r, c)] * C64::new(0.0, -p_scale);
+        }
+    }
+    Ok((expm(&arg_q), expm(&arg_p)))
 }
 
 #[cfg(test)]
@@ -555,5 +651,91 @@ mod tests {
                 ref_gaps[k]
             );
         }
+    }
+
+    #[test]
+    fn zak_modular_is_unitarily_isospectral_to_sinc_dvr_and_builds_commuting_gkp_stabilizers() {
+        let mk_spec = |ext: ExtendedBasis, n_q: usize, n_p: usize| CircuitSpec {
+            branches: vec![
+                CircuitBranch {
+                    name: "C".into(),
+                    node_a: "0".into(),
+                    node_b: "1".into(),
+                    kind: CircuitBranchKind::Capacitor { c_f: 25.0e-15 },
+                },
+                CircuitBranch {
+                    name: "L".into(),
+                    node_a: "0".into(),
+                    node_b: "1".into(),
+                    kind: CircuitBranchKind::Inductor { l_h: 250.0e-9 },
+                },
+                CircuitBranch {
+                    name: "JJ".into(),
+                    node_a: "0".into(),
+                    node_b: "1".into(),
+                    kind: CircuitBranchKind::Junction { e_j_hz: 4.0e9, c_j_f: 0.0, harmonics: vec![] },
+                },
+            ],
+            loop_flux_phi0: [("JJ".into(), 0.25)].into(),
+            basis: CircuitBasisConfig {
+                extended_basis: ext,
+                n_dvr: n_q * n_p,
+                n_zak_q: n_q,
+                n_zak_p: n_p,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let spec_sinc = mk_spec(ExtendedBasis::SincDvr, 6, 6);
+        let tc = transform_circuit(&spec_sinc).unwrap();
+        let bases_sinc = build_mode_bases(&tc, &spec_sinc).unwrap();
+        let ir_sinc = compile_hamiltonian_ir(&tc, &bases_sinc).unwrap();
+        let (e_sinc, _) = scaled_hermitian_eig(&ir_sinc.one_body[0]).unwrap();
+
+        let spec_zak = mk_spec(ExtendedBasis::ZakModular, 8, 8);
+        let bases_zak = build_mode_bases(&tc, &spec_zak).unwrap();
+        if let ModeBasis::ZakModular { zak_u, dim, .. } = &bases_zak[0] {
+            assert_eq!(*dim, 64);
+            let gram = zak_u.adjoint().matmul(zak_u);
+            let mut unit_err = 0.0_f64;
+            for r in 0..*dim {
+                for c in 0..*dim {
+                    let target = if r == c { C64::ONE } else { C64::ZERO };
+                    unit_err = unit_err.max((gram[(r, c)] - target).norm());
+                }
+            }
+            assert!(unit_err < 1.0e-13, "U_Zak not unitary: err={unit_err:.3e}");
+        } else {
+            panic!("expected ModeBasis::ZakModular");
+        }
+
+        // Exact 6x6 = 36 ZakModular vs 36 SincDVR spectrum
+        let spec_zak36 = mk_spec(ExtendedBasis::ZakModular, 6, 6);
+        let bases_zak36 = build_mode_bases(&tc, &spec_zak36).unwrap();
+        let ir_zak36 = compile_hamiltonian_ir(&tc, &bases_zak36).unwrap();
+        let (e_zak, _) = scaled_hermitian_eig(&ir_zak36.one_body[0]).unwrap();
+        for k in 0..6 {
+            assert!((e_zak[k] - e_sinc[k]).abs() < 1.0, "Zak vs SincDVR level {k} mismatch");
+        }
+
+        // GKP stabilizers on 64-pt ZakModular basis: unitary and near-commuting on low-energy subspace
+        let (sq, sp) = zak_modular_stabilizers(&bases_zak[0]).unwrap();
+        let ir_zak64 = compile_hamiltonian_ir(&tc, &bases_zak).unwrap();
+        let (_, evecs64) = scaled_hermitian_eig(&ir_zak64.one_body[0]).unwrap();
+        let sq_sp = sq.matmul(&sp);
+        let sp_sq = sp.matmul(&sq);
+        let comm = Dense::from_fn(64, 64, |r, c| sq_sp[(r, c)] - sp_sq[(r, c)]);
+        let mut low_comm_norm = 0.0_f64;
+        for c in 0..2 {
+            let mut v = vec![C64::ZERO; 64];
+            for r in 0..64 {
+                for k in 0..64 {
+                    v[r] += comm[(r, k)] * evecs64[(k, c)];
+                }
+            }
+            low_comm_norm = low_comm_norm.max(v.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt());
+        }
+        assert!(low_comm_norm < 0.05, "GKP [S_q, S_p] on low-energy states too large: {low_comm_norm:.3e}");
     }
 }

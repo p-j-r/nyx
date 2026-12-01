@@ -9,29 +9,42 @@ pub mod assemble;
 pub mod basis;
 pub mod bode_fano;
 pub mod bounds;
+pub mod deprit;
+pub mod dynamics;
 pub mod effective;
 pub mod fem_bridge;
 pub mod floquet;
 pub mod foster;
 pub mod graph;
 pub mod hd;
+pub mod instanton;
 pub mod integer;
 pub mod ir;
 pub mod kron_op;
 pub mod kyp;
 pub mod noise;
+pub mod open_system;
 pub mod report;
 pub mod symplectic;
 pub mod transform;
 pub mod weyl;
 
 pub use assemble::{solve_ir_spectrum, solve_ir_spectrum_targeted, SpectrumSolution, DENSE_THRESHOLD, MAX_HILBERT_DIM};
-pub use basis::{build_mode_bases, ModeBasis};
+pub use basis::{build_mode_bases, zak_modular_stabilizers, ModeBasis};
 pub use bode_fano::{
     check_herglotz_nevanlinna_sum_rules, compute_bode_fano_bounds, fano_two_pole_limit,
     finite_order_chebyshev_reflection, BodeFanoReport, BodeFanoRequest, HerglotzSumRuleReport,
 };
 pub use bounds::{compute_spectral_bounds, kato_temple_intervals, LevelSpectralBound, SpectralBoundsReport};
+pub use deprit::{
+    analyze_circuit_deprit, solve_deprit_lie_normal_form, BosonMonomial, BosonPoly, DepritNormalFormReport,
+    DepritRequest, ResonanceWarning,
+};
+pub use dynamics::{
+    bessel_j_series, chebyshev_propagate_dense, chebyshev_propagate_op, check_controllability, krotov_optimize_pulse,
+    optimize_circuit_krotov, time_evolve_circuit, ControllabilityReport, KrotovOptions, KrotovReport, TimeEvolveReport,
+    TimeEvolveRequest,
+};
 pub use effective::{
     analyze_spectrum, compute_csm_multi_block, compute_matrix_elements, compute_spectral_derivatives,
     csm_block_diagonalize_matrix, evaluate_operator_ir_matrix, CsmBlockResult, CsmBlockSpec, CsmMultiBlockResult,
@@ -45,7 +58,12 @@ pub use floquet::{
 };
 pub use graph::{build_circuit_graph, CircuitGraph, IndLoop, JunctionTerm};
 pub use hd::{
-    default_static_hierarchy, solve_hierarchical, solve_hierarchical_targeted, validate_hierarchy, SolvedHdNode,
+    default_static_hierarchy, solve_adaptive_ml_mctdh, solve_hierarchical, solve_hierarchical_targeted,
+    validate_hierarchy, AdaptiveHdDiagnostics, SolvedHdNode,
+};
+pub use instanton::{
+    analyze_1d_instanton_potential, analyze_circuit_instanton, EvalDeriv, InstantonKind, InstantonReport,
+    InstantonRequest,
 };
 pub use integer::{
     det_i128, hnf_i128, inv_unimodular_i128, lll_reduce_columns_i128, snf_i128, validate_unimodular_z_pp, LllResult,
@@ -63,6 +81,10 @@ pub use kyp::{
 };
 pub use noise::{
     compute_coherence, CoherenceReport, CoherenceRequest, NoiseChannelRate, PurcellPortInput, TlsInterfaceInput,
+};
+pub use open_system::{
+    compute_open_system, solve_open_system_from_matrices, yurke_denker_spectral_density, OpenSystemReport,
+    OpenSystemRequest, ScatteringPoint,
 };
 pub use report::{
     export_circuit, inspect_circuit, inspect_circuit_with_rom, parse_deriv_param, quantize_circuit, sweep_circuit,

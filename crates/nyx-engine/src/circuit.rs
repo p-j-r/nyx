@@ -10,8 +10,8 @@ use nyx_analysis::circuit::fem_bridge::{build_circuit_spec_from_fem, FemBridgeOp
 use nyx_analysis::circuit::foster::FosterOptions;
 use nyx_analysis::circuit::{
     export_circuit, inspect_circuit_with_rom, quantize_circuit, sweep_circuit, BodeFanoRequest, CircuitHandleState,
-    CircuitInspectQuery, CircuitSweepAxis, CircuitSweepRequest, CoherenceRequest, CsmBlockSpec, FloquetRequest,
-    TlsInterfaceInput,
+    CircuitInspectQuery, CircuitSweepAxis, CircuitSweepRequest, CoherenceRequest, CsmBlockSpec, DepritRequest,
+    FloquetRequest, InstantonRequest, KrotovOptions, OpenSystemRequest, TimeEvolveRequest, TlsInterfaceInput,
 };
 use nyx_analysis::epr::{jj_flux_scale, E_CHARGE, PLANCK_H};
 use nyx_physics::{CapacitanceMatrixData, CircuitRom, CircuitSpec, Error, FluxGrouping, InductanceMatrixData, TlsMeta};
@@ -701,9 +701,49 @@ impl Engine {
                 };
                 CircuitInspectQuery::KypSynthesis { g_gyr_r }
             }
+            "time_evolve" => {
+                let req: TimeEvolveRequest = match args.get("time_evolve_params") {
+                    Some(v) if !v.is_null() => serde_json::from_value(v.clone())
+                        .map_err(|e| Error::invalid(format!("invalid `time_evolve_params`: {e}")))?,
+                    _ => TimeEvolveRequest::default(),
+                };
+                CircuitInspectQuery::TimeEvolve { request: Box::new(req) }
+            }
+            "krotov_optimize" => {
+                let opts: KrotovOptions = match args.get("krotov_params") {
+                    Some(v) if !v.is_null() => serde_json::from_value(v.clone())
+                        .map_err(|e| Error::invalid(format!("invalid `krotov_params`: {e}")))?,
+                    _ => KrotovOptions::default(),
+                };
+                CircuitInspectQuery::KrotovOptimize { options: Box::new(opts) }
+            }
+            "open_system" => {
+                let req: OpenSystemRequest = match args.get("open_system_params") {
+                    Some(v) if !v.is_null() => serde_json::from_value(v.clone())
+                        .map_err(|e| Error::invalid(format!("invalid `open_system_params`: {e}")))?,
+                    _ => OpenSystemRequest::default(),
+                };
+                CircuitInspectQuery::OpenSystem { request: Box::new(req) }
+            }
+            "instanton" => {
+                let req: InstantonRequest = match args.get("instanton_params") {
+                    Some(v) if !v.is_null() => serde_json::from_value(v.clone())
+                        .map_err(|e| Error::invalid(format!("invalid `instanton_params`: {e}")))?,
+                    _ => InstantonRequest::default(),
+                };
+                CircuitInspectQuery::Instanton { request: Box::new(req) }
+            }
+            "deprit_normal_form" => {
+                let req: DepritRequest = match args.get("deprit_params") {
+                    Some(v) if !v.is_null() => serde_json::from_value(v.clone())
+                        .map_err(|e| Error::invalid(format!("invalid `deprit_params`: {e}")))?,
+                    _ => DepritRequest::default(),
+                };
+                CircuitInspectQuery::DepritNormalForm { request: Box::new(req) }
+            }
             other => {
                 return Err(Error::invalid(format!(
-                    "unknown circuit_inspect query '{other}' (expected 'levels', 'effective_hamiltonian', 'basis', 'matrix_element', 'derivative', 'coherence', 'gate_invariants', 'spectral_bounds', 'block_diagonalize', 'floquet', 'bode_fano', or 'kyp_synthesis')"
+                    "unknown circuit_inspect query '{other}' (expected 'levels', 'effective_hamiltonian', 'basis', 'matrix_element', 'derivative', 'coherence', 'gate_invariants', 'spectral_bounds', 'block_diagonalize', 'floquet', 'bode_fano', 'kyp_synthesis', 'time_evolve', 'krotov_optimize', 'open_system', 'instanton', or 'deprit_normal_form')"
                 )));
             }
         };
@@ -1144,6 +1184,88 @@ mod tests {
             )
             .unwrap();
         assert_eq!(kyp_res["kyp"]["is_passive"], true);
+
+        // 9. Wave C: ZakModular, adaptive_hd, Chebyshev time_evolve, Krotov, open_system, instanton, Deprit
+        let q_zak = e
+            .call(
+                "circuit_quantize",
+                &json!({
+                    "name": "fluxonium_zak",
+                    "branches": [
+                        { "name": "C", "node_a": "0", "node_b": "1", "type": "capacitor", "c_fF": 19.37024 },
+                        { "name": "L", "node_a": "0", "node_b": "1", "type": "inductor", "l_nH": 326.923 },
+                        { "name": "JJ", "node_a": "0", "node_b": "1", "type": "junction", "e_j_GHz": 4.0 }
+                    ],
+                    "loop_flux_phi0": { "JJ": 0.5 },
+                    "basis": { "extended_basis": "zak_modular", "n_zak_q": 6, "n_zak_p": 6, "n_evals": 6 }
+                }),
+            )
+            .unwrap();
+        let h_zak = q_zak["handle"].as_str().unwrap();
+        assert_eq!(q_zak["hilbert_dim"], 36);
+
+        let inst_res = e
+            .call(
+                "circuit_inspect",
+                &json!({ "handle": h_zak, "query": "instanton", "instanton_params": { "mode_index": 0 } }),
+            )
+            .unwrap();
+        assert!(inst_res["euclidean_action_hbar"].as_f64().unwrap() > 1.0);
+
+        let te_res = e
+            .call(
+                "circuit_inspect",
+                &json!({ "handle": h_zak, "query": "time_evolve", "time_evolve_params": { "duration_s": 5.0e-9, "initial_state": 1, "n_sample_steps": 4 } }),
+            )
+            .unwrap();
+        assert!(te_res["norm_drift"].as_f64().unwrap() < 1.0e-12);
+
+        let os_res = e
+            .call(
+                "circuit_inspect",
+                &json!({ "handle": h_zak, "query": "open_system", "open_system_params": { "temp_k": 0.05, "secular": true } }),
+            )
+            .unwrap();
+        assert!(os_res["max_gibbs_err"].as_f64().unwrap() < 1.0e-9);
+
+        let q_ahd = e
+            .call(
+                "circuit_quantize",
+                &json!({
+                    "name": "transmon_ahd",
+                    "branches": [
+                        { "name": "C1", "node_a": "0", "node_b": "1", "type": "capacitor", "c_fF": 80.0 },
+                        { "name": "JJ1", "node_a": "0", "node_b": "1", "type": "junction", "e_j_GHz": 12.0 },
+                        { "name": "C2", "node_a": "0", "node_b": "2", "type": "capacitor", "c_fF": 80.0 },
+                        { "name": "L2", "node_a": "0", "node_b": "2", "type": "inductor", "l_nH": 12.0 },
+                        { "name": "Cg", "node_a": "1", "node_b": "2", "type": "capacitor", "c_fF": 5.0 }
+                    ],
+                    "basis": { "n_ho_cut": 6, "n_charge_cut": 4, "n_evals": 4, "adaptive_hd": true }
+                }),
+            )
+            .unwrap();
+        assert_eq!(q_ahd["used_hierarchy"], true);
+        let h_ahd = q_ahd["handle"].as_str().unwrap();
+
+        let dep_res = e
+            .call(
+                "circuit_inspect",
+                &json!({ "handle": h_ahd, "query": "deprit_normal_form", "deprit_params": { "lie_order": 2 } }),
+            )
+            .unwrap();
+        assert!(!dep_res["self_kerr_hz"].as_array().unwrap().is_empty());
+
+        let kr_res = e
+            .call(
+                "circuit_inspect",
+                &json!({
+                    "handle": h_ahd,
+                    "query": "krotov_optimize",
+                    "krotov_params": { "duration_s": 10.0e-9, "n_steps": 120, "max_iters": 6, "n_states": 4 }
+                }),
+            )
+            .unwrap();
+        assert!(kr_res["is_monotonic"].as_bool().unwrap());
 
         let _ = std::fs::remove_dir_all(&root);
     }

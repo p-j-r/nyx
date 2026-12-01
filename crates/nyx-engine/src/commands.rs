@@ -296,7 +296,7 @@ fn circuit_spec_props(include_from_fem: bool) -> Vec<(&'static str, Value)> {
         ("offset_charges", object("static gate offset charges n_g in units of 2e keyed by node or periodic mode index")),
         ("custom_z", json!({ "type": "array", "description": "optional custom unimodular integer coordinate transformation matrix Z" })),
         ("singular_policy", object("massless-node policy: { policy: 'reject' } or { policy: 'regularize_parasitic', c_p_f }")),
-        ("basis", object("basis/eigensolver/HD options (n_charge_cut, n_ho_cut, n_dvr, n_po_dvr, extended_basis ['harmonic' | 'sinc_dvr' | 'po_dvr'], eigensolver ['auto' | 'dense' | 'lobpcg' | 'jacobi_davidson'], target_energy_hz, n_evals, tol, hierarchy, adaptive_ho_cutoff, mode_cutoffs, phi_grid_range)")),
+        ("basis", object("basis/eigensolver/HD options (n_charge_cut, n_ho_cut, n_dvr, n_po_dvr, n_zak_q, n_zak_p, extended_basis ['harmonic' | 'sinc_dvr' | 'po_dvr' | 'zak_modular'], eigensolver ['auto' | 'dense' | 'lobpcg' | 'jacobi_davidson'], target_energy_hz, n_evals, tol, hierarchy, adaptive_ho_cutoff, adaptive_hd, mode_cutoffs, phi_grid_range)")),
     ];
     if include_from_fem {
         props.push((
@@ -776,10 +776,10 @@ impl Engine {
                 props.extend(circuit_spec_props(false));
                 schema(props, &["axis_a"])
             }),
-            cmd("circuit_inspect", "Inspect a quantized circuit handle", "Queries full eigenenergies, labeled transitions, Lowdin h_eff, basis/truncation diagnostics, operator matrix elements (charge, flux, cos_phi, sin_phi), analytic Hellmann-Feynman/SOS derivatives, dressed-state T1/Tphi/T2 coherence, two-qubit Makhlin/Cartan Weyl-chamber gate invariants, Kato-Temple certified two-sided spectral bounds, Cederbaum-Schirmer-Meyer multi-block unitary block diagonalization, Shirley-Sambe-Breuer-Holthaus Floquet & MIST analysis, Bode-Fano broadband matching / Herglotz sum rules, or Anderson KYP passive multi-port synthesis on a solved circuit handle.", Read,
+            cmd("circuit_inspect", "Inspect a quantized circuit handle", "Queries full eigenenergies, labeled transitions, Lowdin h_eff, basis/truncation diagnostics, operator matrix elements (charge, flux, cos_phi, sin_phi), analytic Hellmann-Feynman/SOS derivatives, dressed-state T1/Tphi/T2 coherence, two-qubit Makhlin/Cartan Weyl-chamber gate invariants, Kato-Temple certified two-sided spectral bounds, Cederbaum-Schirmer-Meyer multi-block unitary block diagonalization, Shirley-Sambe-Breuer-Holthaus Floquet & MIST analysis, Bode-Fano broadband matching / Herglotz sum rules, Anderson KYP passive multi-port synthesis, Chebyshev matrix-free time evolution, Krotov optimal quantum control & Lie controllability, Yurke-Denker open-system Liouvillian & Gardiner-Collett scattering, 1-loop Callan-Coleman/Kramers instanton tunneling rates, or Deprit Lie-transform normal forms on a solved circuit handle.", Read,
                 schema(vec![
                     ("handle", text("handle returned by circuit_quantize")),
-                    ("query", json!({ "type": "string", "enum": ["levels", "effective_hamiltonian", "basis", "matrix_element", "derivative", "coherence", "gate_invariants", "spectral_bounds", "block_diagonalize", "floquet", "bode_fano", "kyp_synthesis"], "description": "inspection query kind" })),
+                    ("query", json!({ "type": "string", "enum": ["levels", "effective_hamiltonian", "basis", "matrix_element", "derivative", "coherence", "gate_invariants", "spectral_bounds", "block_diagonalize", "floquet", "bode_fano", "kyp_synthesis", "time_evolve", "krotov_optimize", "open_system", "instanton", "deprit_normal_form"], "description": "inspection query kind" })),
                     ("operator", json!({ "type": "string", "enum": ["charge", "flux", "cos_phi", "sin_phi"], "description": "operator for matrix_element query" })),
                     ("mode", int("0-based transformed mode index for matrix_element")),
                     ("junction", text("junction branch name for cos_phi / sin_phi matrix_element")),
@@ -796,6 +796,11 @@ impl Engine {
                     ("floquet_params", object("Floquet/MIST parameters (drive_freq_hz, drive_amplitudes_hz, drive_phase_rad, operator, mode, junction, n_harmonics, n_states, tracked_states, ramp_rate_hz_per_s)")),
                     ("bode_fano_params", object("Bode-Fano broadband limit and Herglotz check parameters (port_index, center_freq_hz, bandwidth_hz, matching_order_n, load_r_ohm, load_c_f, load_l_series_h, target_reflection_db, qubit_freq_hz, jpa_target_gain_db)")),
                     ("g_gyr_r", json!({ "type": "array", "description": "optional skew-symmetric reduced-basis gyrator conductance matrix G_gyr in Siemens for kyp_synthesis" })),
+                    ("time_evolve_params", object("Chebyshev time evolution parameters (duration_s, initial_dressed_amplitudes, initial_state, n_sample_steps)")),
+                    ("krotov_params", object("Krotov optimal control parameters (duration_s, n_steps, max_iters, step_penalty, target_fidelity, initial_state, target_state, n_states, control_modes, target_gate_matrix)")),
+                    ("open_system_params", object("Yurke-Denker open-system Liouvillian parameters (n_states, temp_k, port_re_y_s, coupling_hz, secular, duration_s, n_time_points, initial_state, operator, mode, junction, probe_freqs_hz, kappa_in_hz, kappa_out_hz, kappa_int_hz)")),
+                    ("instanton_params", object("1-loop Callan-Coleman & Kramers instanton parameters (mode_index, temperature_k, damping_rad_s, n_fluc_grid)")),
+                    ("deprit_params", object("Deprit Lie-transform normal form parameters (lie_order, include_sextic, resonance_tol)")),
                 ], &["handle", "query"])),
             cmd("circuit_export", "Export quantized circuit results", "Writes full quantized circuit report, spectrum table, and effective Hamiltonian to JSON or CSV.", Expensive,
                 schema(vec![

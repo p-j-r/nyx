@@ -4364,7 +4364,7 @@
       "additionalProperties": false,
       "properties": {
         "basis": {
-          "description": "basis/eigensolver/HD options (n_charge_cut, n_ho_cut, n_dvr, n_po_dvr, extended_basis ['harmonic' | 'sinc_dvr' | 'po_dvr'], eigensolver ['auto' | 'dense' | 'lobpcg' | 'jacobi_davidson'], target_energy_hz, n_evals, tol, hierarchy, adaptive_ho_cutoff, mode_cutoffs, phi_grid_range)",
+          "description": "basis/eigensolver/HD options (n_charge_cut, n_ho_cut, n_dvr, n_po_dvr, n_zak_q, n_zak_p, extended_basis ['harmonic' | 'sinc_dvr' | 'po_dvr' | 'zak_modular'], eigensolver ['auto' | 'dense' | 'lobpcg' | 'jacobi_davidson'], target_energy_hz, n_evals, tol, hierarchy, adaptive_ho_cutoff, adaptive_hd, mode_cutoffs, phi_grid_range)",
           "type": "object"
         },
         "branches": {
@@ -4662,7 +4662,7 @@
           "type": "object"
         },
         "basis": {
-          "description": "basis/eigensolver/HD options (n_charge_cut, n_ho_cut, n_dvr, n_po_dvr, extended_basis ['harmonic' | 'sinc_dvr' | 'po_dvr'], eigensolver ['auto' | 'dense' | 'lobpcg' | 'jacobi_davidson'], target_energy_hz, n_evals, tol, hierarchy, adaptive_ho_cutoff, mode_cutoffs, phi_grid_range)",
+          "description": "basis/eigensolver/HD options (n_charge_cut, n_ho_cut, n_dvr, n_po_dvr, n_zak_q, n_zak_p, extended_basis ['harmonic' | 'sinc_dvr' | 'po_dvr' | 'zak_modular'], eigensolver ['auto' | 'dense' | 'lobpcg' | 'jacobi_davidson'], target_energy_hz, n_evals, tol, hierarchy, adaptive_ho_cutoff, adaptive_hd, mode_cutoffs, phi_grid_range)",
           "type": "object"
         },
         "branches": {
@@ -4890,7 +4890,7 @@
   },
   {
     "access": "read",
-    "description": "Queries full eigenenergies, labeled transitions, Lowdin h_eff, basis/truncation diagnostics, operator matrix elements (charge, flux, cos_phi, sin_phi), analytic Hellmann-Feynman/SOS derivatives, dressed-state T1/Tphi/T2 coherence, two-qubit Makhlin/Cartan Weyl-chamber gate invariants, Kato-Temple certified two-sided spectral bounds, Cederbaum-Schirmer-Meyer multi-block unitary block diagonalization, Shirley-Sambe-Breuer-Holthaus Floquet & MIST analysis, Bode-Fano broadband matching / Herglotz sum rules, or Anderson KYP passive multi-port synthesis on a solved circuit handle.",
+    "description": "Queries full eigenenergies, labeled transitions, Lowdin h_eff, basis/truncation diagnostics, operator matrix elements (charge, flux, cos_phi, sin_phi), analytic Hellmann-Feynman/SOS derivatives, dressed-state T1/Tphi/T2 coherence, two-qubit Makhlin/Cartan Weyl-chamber gate invariants, Kato-Temple certified two-sided spectral bounds, Cederbaum-Schirmer-Meyer multi-block unitary block diagonalization, Shirley-Sambe-Breuer-Holthaus Floquet & MIST analysis, Bode-Fano broadband matching / Herglotz sum rules, Anderson KYP passive multi-port synthesis, Chebyshev matrix-free time evolution, Krotov optimal quantum control & Lie controllability, Yurke-Denker open-system Liouvillian & Gardiner-Collett scattering, 1-loop Callan-Coleman/Kramers instanton tunneling rates, or Deprit Lie-transform normal forms on a solved circuit handle.",
     "name": "circuit_inspect",
     "schema": {
       "additionalProperties": false,
@@ -4901,6 +4901,10 @@
         },
         "bode_fano_params": {
           "description": "Bode-Fano broadband limit and Herglotz check parameters (port_index, center_freq_hz, bandwidth_hz, matching_order_n, load_r_ohm, load_c_f, load_l_series_h, target_reflection_db, qubit_freq_hz, jpa_target_gain_db)",
+          "type": "object"
+        },
+        "deprit_params": {
+          "description": "Deprit Lie-transform normal form parameters (lie_order, include_sextic, resonance_tol)",
           "type": "object"
         },
         "em_slot": {
@@ -4927,9 +4931,17 @@
           "description": "handle returned by circuit_quantize",
           "type": "string"
         },
+        "instanton_params": {
+          "description": "1-loop Callan-Coleman & Kramers instanton parameters (mode_index, temperature_k, damping_rad_s, n_fluc_grid)",
+          "type": "object"
+        },
         "junction": {
           "description": "junction branch name for cos_phi / sin_phi matrix_element",
           "type": "string"
+        },
+        "krotov_params": {
+          "description": "Krotov optimal control parameters (duration_s, n_steps, max_iters, step_penalty, target_fidelity, initial_state, target_state, n_states, control_modes, target_gate_matrix)",
+          "type": "object"
         },
         "max_levels": {
           "description": "maximum number of lowest levels to certify in spectral_bounds query",
@@ -4945,6 +4957,10 @@
         },
         "noise_params": {
           "description": "noise channel parameters for coherence query (state_i, state_j, temperature_k, q_cap, tan_delta_cap, tls_interfaces, q_ind, delta_bcs_ev, x_qp, purcell_ports, flux_line_m_h, charge_line_c_f, line_z0_ohm, a_flux_phi0, a_charge_2e, a_ic_rel, shot_noise_chi_hz, shot_noise_kappa_hz, shot_noise_f_cav_hz)",
+          "type": "object"
+        },
+        "open_system_params": {
+          "description": "Yurke-Denker open-system Liouvillian parameters (n_states, temp_k, port_re_y_s, coupling_hz, secular, duration_s, n_time_points, initial_state, operator, mode, junction, probe_freqs_hz, kappa_in_hz, kappa_out_hz, kappa_int_hz)",
           "type": "object"
         },
         "operator": {
@@ -4984,9 +5000,18 @@
             "block_diagonalize",
             "floquet",
             "bode_fano",
-            "kyp_synthesis"
+            "kyp_synthesis",
+            "time_evolve",
+            "krotov_optimize",
+            "open_system",
+            "instanton",
+            "deprit_normal_form"
           ],
           "type": "string"
+        },
+        "time_evolve_params": {
+          "description": "Chebyshev time evolution parameters (duration_s, initial_dressed_amplitudes, initial_state, n_sample_steps)",
+          "type": "object"
         },
         "tls_slot": {
           "description": "optional electrostatic/EM slot or physics name containing electric field for 3D FEM TLS participations",

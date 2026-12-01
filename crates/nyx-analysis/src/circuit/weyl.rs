@@ -17,7 +17,7 @@ const UNITARITY_TOL: f64 = 1.0e-6;
 const DEGEN_CLUSTER_TOL: f64 = 1.0e-8;
 
 /// Local-unitary invariant classification and Weyl-chamber geometry of a two-qubit gate `U in U(4)`.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WeylGateAnalysis {
     pub makhlin_g1: f64,
     pub makhlin_g2: f64,
