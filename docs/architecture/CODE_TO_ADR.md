@@ -24,9 +24,10 @@ Every source, test, example, data and doc file of the repository maps to the ADR
 | `CITATION.cff` | 13, 100 | Citation File Format metadata for academic attribution |
 | `ACCESSIBILITY.md` | 88, 130, 134 | accessibility statement, implemented colour-vision/contrast/CLI provisions, known limits, and reporting |
 | `.gitignore` | 13, 20 | `*.py` ignored on purpose |
-| `docs/architecture/adr/*` | 19, 147 | the ADRs themselves |
+| `docs/architecture/adr/*` | 19, 147, 149 | the ADRs themselves |
 | `docs/architecture/contracts/*` | 19, 147 | exemplars and `VERSIONS.md` (`script_api` `1.6` per `SEC-29`) |
 | `docs/architecture/check_code_to_adr.sh` | 19, 20, 147 | pure-Python brace-expansion ADR governance checker (zero `eval`) |
+| `docs/architecture/CIRCUIT_QUANTIZATION_PLAN_V2_EGM.md` | 149 | EGM-refined computer-aided superconducting circuit quantization & integration plan V2 |
 | `docs/architecture/*` | 19, 20, 147 | model, rough spots, indexes |
 | `docs/history/architecture/*` | 19, 20 | archived restructure plan, proposals and decision rounds |
 | `docs/history/README.md` | 20 | what the archive is |
