@@ -4,16 +4,17 @@
 //! handle-backed inspection & export (`inspect_circuit`, `export_circuit`),
 //! and deterministic parallel 1D/2D parameter sweeps (`sweep_circuit`).
 
-use crate::circuit::assemble::{solve_ir_spectrum, SpectrumSolution, MAX_HILBERT_DIM};
+use crate::circuit::assemble::{solve_ir_spectrum_targeted, SpectrumSolution, MAX_HILBERT_DIM};
 use crate::circuit::basis::{build_mode_bases, ModeBasis};
 use crate::circuit::effective::{
     analyze_spectrum, compute_matrix_elements, compute_spectral_derivatives, DerivativeResult, InspectOperatorKind,
     InspectOperatorTarget, SpectralSummary,
 };
-use crate::circuit::hd::{default_static_hierarchy, solve_hierarchical, validate_hierarchy, SolvedHdNode};
+use crate::circuit::hd::{default_static_hierarchy, solve_hierarchical_targeted, validate_hierarchy, SolvedHdNode};
 use crate::circuit::ir::{compile_hamiltonian_ir, CircuitDerivParam, HamiltonianIr};
 use crate::circuit::noise::{compute_coherence, CoherenceRequest};
 use crate::circuit::transform::{transform_circuit, TransformSummary, TransformedCircuit};
+use crate::circuit::weyl::analyze_effective_hamiltonian_gate;
 use femcore::par::map_chunks;
 use nyx_physics::{CircuitBranchKind, CircuitRom, CircuitSpec, Error, ExtendedBasis};
 use serde::{Deserialize, Serialize};
@@ -106,6 +107,10 @@ pub enum CircuitInspectQuery {
         #[serde(default)]
         request: Box<CoherenceRequest>,
     },
+    GateInvariants {
+        #[serde(default)]
+        gate_time_s: Option<f64>,
+    },
 }
 
 /// One sweep axis targeting a named circuit parameter.
@@ -171,7 +176,15 @@ fn solve_once(
 
     let (solution, hd_root, used_hierarchy, reduced_dim) = if let Some(ref tree) = spec.basis.hierarchy {
         validate_hierarchy(tree, n_modes)?;
-        let root = solve_hierarchical(&ir, tree, spec.basis.n_evals, spec.basis.eigensolver, spec.basis.tol, true)?;
+        let root = solve_hierarchical_targeted(
+            &ir,
+            tree,
+            spec.basis.n_evals,
+            spec.basis.eigensolver,
+            spec.basis.tol,
+            true,
+            spec.basis.target_energy_hz,
+        )?;
         let rdim = root.ir.d_tot;
         let sol = root.solution.clone();
         (sol, Some(root), true, rdim)
@@ -181,13 +194,26 @@ fn solve_once(
             "flat Hilbert dimension {} > {MAX_HILBERT_DIM}; automatically switched to static Hierarchical Diagonalization",
             ir.d_tot
         ));
-        let root =
-            solve_hierarchical(&ir, &auto_tree, spec.basis.n_evals, spec.basis.eigensolver, spec.basis.tol, true)?;
+        let root = solve_hierarchical_targeted(
+            &ir,
+            &auto_tree,
+            spec.basis.n_evals,
+            spec.basis.eigensolver,
+            spec.basis.tol,
+            true,
+            spec.basis.target_energy_hz,
+        )?;
         let rdim = root.ir.d_tot;
         let sol = root.solution.clone();
         (sol, Some(root), true, rdim)
     } else {
-        let sol = solve_ir_spectrum(&ir, spec.basis.n_evals, spec.basis.eigensolver, spec.basis.tol)?;
+        let sol = solve_ir_spectrum_targeted(
+            &ir,
+            spec.basis.n_evals,
+            spec.basis.eigensolver,
+            spec.basis.tol,
+            spec.basis.target_energy_hz,
+        )?;
         (sol, None, false, ir.d_tot)
     };
 
@@ -343,6 +369,15 @@ pub fn inspect_circuit_with_rom(
         }
         CircuitInspectQuery::Coherence { request } => {
             let rep = compute_coherence(state, request, rom)?;
+            serde_json::to_value(rep).map_err(|e| Error::invalid(e.to_string()))
+        }
+        CircuitInspectQuery::GateInvariants { gate_time_s } => {
+            let h_eff = state.report.spectrum.h_eff.as_ref().ok_or_else(|| {
+                Error::invalid(
+                    "gate_invariants requires a 4x4 two-qubit computational effective Hamiltonian (`h_eff` is unavailable)",
+                )
+            })?;
+            let rep = analyze_effective_hamiltonian_gate(h_eff, *gate_time_s)?;
             serde_json::to_value(rep).map_err(|e| Error::invalid(e.to_string()))
         }
     }

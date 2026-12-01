@@ -16,7 +16,7 @@ Runs a deterministic 1D or 2D parameter sweep over flux_phi0, offset_charge, ej_
 | `axis_b.param_key` | text | yes |  | inductive loop/branch name, junction branch name, or island node name |
 | `axis_b.param_kind` | text: `flux_phi0`, `offset_charge`, `ej_hz`, `ej_GHz`, `c_f`, `c_fF`, `l_h`, `l_nH` | yes |  | parameter category to sweep |
 | `axis_b.values` | list of number | yes |  | parameter grid values |
-| `basis` | object | no |  | basis/eigensolver/HD options (n_charge_cut, n_ho_cut, n_dvr, extended_basis, eigensolver, n_evals, tol, hierarchy, adaptive_ho_cutoff, mode_cutoffs, phi_grid_range) |
+| `basis` | object | no |  | basis/eigensolver/HD options (n_charge_cut, n_ho_cut, n_dvr, extended_basis, eigensolver ['auto' \| 'dense' \| 'lobpcg' \| 'jacobi_davidson'], target_energy_hz, n_evals, tol, hierarchy, adaptive_ho_cutoff, mode_cutoffs, phi_grid_range) |
 | `branches` | list of object | no |  | lumped-element circuit branches (SI units c_f, l_h, e_j_hz, c_j_f or c_fF, c_pF, e_c_GHz, l_nH, l_uH, e_j_GHz, c_j_fF, harmonics_GHz). each item: one two-terminal circuit element |
 | `branches[].c_f` | number | no |  | capacitance in farads |
 | `branches[].c_fF` | number | no |  | capacitance alias in femtofarads |

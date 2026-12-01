@@ -9,14 +9,15 @@ use femcore::linalg::dense::{hermitian_eig, Dense};
 use femcore::linalg::scalar::C64;
 use nyx_analysis::circuit::foster::{eval_foster_z_open, eval_rom_z_open, synthesize_foster_network, FosterOptions};
 use nyx_analysis::circuit::{
-    compute_coherence, compute_spectral_derivatives, quantize_circuit, sweep_circuit, CircuitDerivParam,
-    CircuitQuantizeReport, CircuitSweepAxis, CircuitSweepRequest, CoherenceRequest,
+    build_circuit_graph, compute_coherence, compute_spectral_derivatives, inspect_circuit, quantize_circuit, snf_i128,
+    sweep_circuit, CircuitDerivParam, CircuitInspectQuery, CircuitQuantizeReport, CircuitSweepAxis,
+    CircuitSweepRequest, CoherenceRequest, WeylGateAnalysis,
 };
 use nyx_analysis::epr::{jj_flux_scale, EPS0, E_CHARGE, MU0, PLANCK_H};
 use nyx_analysis::hamiltonian_with_params;
 use nyx_physics::{
-    CircuitBasisConfig, CircuitBranch, CircuitBranchKind, CircuitRom, CircuitSpec, ExtendedBasis, FluxGrouping,
-    MutualInductance, RomPort, SolveResult, SubsystemTree,
+    CircuitBasisConfig, CircuitBranch, CircuitBranchKind, CircuitRom, CircuitSpec, EigensolverKind, ExtendedBasis,
+    FluxGrouping, MutualInductance, RomPort, SolveResult, SubsystemTree,
 };
 use serde_json::{json, Value};
 use std::f64::consts::PI;
@@ -916,6 +917,46 @@ fn compute_determinism_bitstream() -> Vec<(String, Vec<u64>)> {
     let (r_hd5, _) = quantize_circuit(&five_node_coupled_fluxonia_spec(false)).unwrap();
     rows.push(("hd5_evals".into(), r_hd5.spectrum.evals_hz.iter().map(|v| v.to_bits()).collect()));
 
+    let det_2q = CircuitSpec {
+        name: Some("det_2q_weyl".into()),
+        branches: vec![
+            CircuitBranch {
+                name: "J1".into(),
+                node_a: "0".into(),
+                node_b: "1".into(),
+                kind: CircuitBranchKind::Junction { e_j_hz: 16.0e9, c_j_f: 70.0e-15, harmonics: vec![] },
+            },
+            CircuitBranch {
+                name: "J2".into(),
+                node_a: "0".into(),
+                node_b: "2".into(),
+                kind: CircuitBranchKind::Junction { e_j_hz: 11.0e9, c_j_f: 68.0e-15, harmonics: vec![] },
+            },
+            CircuitBranch {
+                name: "Cc".into(),
+                node_a: "1".into(),
+                node_b: "2".into(),
+                kind: CircuitBranchKind::Capacitor { c_f: 1.2e-15 },
+            },
+        ],
+        basis: CircuitBasisConfig { n_charge_cut: 9, n_evals: 8, ..Default::default() },
+        ..Default::default()
+    };
+    let (_, st_2q) = quantize_circuit(&det_2q).unwrap();
+    let weyl_val = inspect_circuit(&st_2q, &CircuitInspectQuery::GateInvariants { gate_time_s: None }).unwrap();
+    let weyl: WeylGateAnalysis = serde_json::from_value(weyl_val).unwrap();
+    rows.push((
+        "weyl_2q".into(),
+        vec![
+            weyl.makhlin_g1.to_bits(),
+            weyl.makhlin_g2.to_bits(),
+            weyl.makhlin_g3.to_bits(),
+            weyl.weyl_coords_rad[0].to_bits(),
+            weyl.weyl_coords_rad[1].to_bits(),
+            weyl.weyl_coords_rad[2].to_bits(),
+        ],
+    ));
+
     rows
 }
 
@@ -971,4 +1012,222 @@ fn tier_a_zero_ulp_determinism_across_runs_and_threads() {
     let t4 = run_worker("4");
     assert!(!t1.is_empty(), "worker produced zero BITSTREAM lines");
     assert_eq!(t1, t4, "0-ULP determinism violated between NYX_THREADS=1 and NYX_THREADS=4");
+}
+
+#[test]
+fn vvuq_lll_periodic_basis_reduction_and_spectrum_invariance() {
+    let spec_lll = CircuitSpec {
+        name: Some("lll_3island".into()),
+        branches: vec![
+            CircuitBranch {
+                name: "C1".into(),
+                node_a: "0".into(),
+                node_b: "1".into(),
+                kind: CircuitBranchKind::Capacitor { c_f: 8.0e-15 },
+            },
+            CircuitBranch {
+                name: "C2".into(),
+                node_a: "0".into(),
+                node_b: "2".into(),
+                kind: CircuitBranchKind::Capacitor { c_f: 9.0e-15 },
+            },
+            CircuitBranch {
+                name: "C3".into(),
+                node_a: "0".into(),
+                node_b: "3".into(),
+                kind: CircuitBranchKind::Capacitor { c_f: 10.0e-15 },
+            },
+            CircuitBranch {
+                name: "J12".into(),
+                node_a: "1".into(),
+                node_b: "2".into(),
+                kind: CircuitBranchKind::Junction { e_j_hz: 2.5e9, c_j_f: 0.5e-15, harmonics: vec![] },
+            },
+            CircuitBranch {
+                name: "J23".into(),
+                node_a: "2".into(),
+                node_b: "3".into(),
+                kind: CircuitBranchKind::Junction { e_j_hz: 2.2e9, c_j_f: 0.5e-15, harmonics: vec![] },
+            },
+            CircuitBranch {
+                name: "J03".into(),
+                node_a: "0".into(),
+                node_b: "3".into(),
+                kind: CircuitBranchKind::Junction { e_j_hz: 2.6e9, c_j_f: 0.5e-15, harmonics: vec![] },
+            },
+            CircuitBranch {
+                name: "J01".into(),
+                node_a: "0".into(),
+                node_b: "1".into(),
+                kind: CircuitBranchKind::Junction { e_j_hz: 2.8e9, c_j_f: 0.5e-15, harmonics: vec![] },
+            },
+            CircuitBranch {
+                name: "J02".into(),
+                node_a: "0".into(),
+                node_b: "2".into(),
+                kind: CircuitBranchKind::Junction { e_j_hz: 2.4e9, c_j_f: 0.5e-15, harmonics: vec![] },
+            },
+        ],
+        basis: CircuitBasisConfig {
+            n_charge_cut: 4, // 9^3 = 729 <= 1024 (Dense exact reference)
+            n_evals: 6,
+            eigensolver: EigensolverKind::Dense,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let (rep_lll, st_lll) = quantize_circuit(&spec_lll).unwrap();
+    assert!(rep_lll.transform.lll_reduced, "expected LLL reduction on 3-island JJ mesh");
+    assert_eq!(rep_lll.transform.max_periodic_jj_weight, 1);
+    assert!(
+        rep_lll.spectrum.max_boundary_occupation < 1.0e-6,
+        "boundary_occ={:e}",
+        rep_lll.spectrum.max_boundary_occupation
+    );
+
+    // Compare converged spectrum against raw unreduced SNF via explicit custom_z
+    let g = build_circuit_graph(&spec_lll).unwrap();
+    let m_jj: Vec<Vec<i128>> = g.junctions.iter().map(|j| j.edge_vec.clone()).collect();
+    let snf = snf_i128(&m_jj).unwrap();
+    let raw_z: Vec<Vec<i64>> = snf.v.iter().map(|r| r.iter().map(|&v| v as i64).collect()).collect();
+    let mut spec_snf = spec_lll.clone();
+    spec_snf.custom_z = Some(raw_z);
+    let (rep_snf, st_snf) = quantize_circuit(&spec_snf).unwrap();
+    assert!(!rep_snf.transform.lll_reduced);
+    assert!(
+        rep_lll.spectrum.max_boundary_occupation <= rep_snf.spectrum.max_boundary_occupation,
+        "expected LLL boundary occ ({:e}) <= raw SNF ({:e})",
+        rep_lll.spectrum.max_boundary_occupation,
+        rep_snf.spectrum.max_boundary_occupation
+    );
+
+    let lll_frob: i64 = st_lll.tc.junctions.iter().flat_map(|j| j.coeff_per.iter()).map(|&w| w * w).sum();
+    let snf_frob: i64 = st_snf.tc.junctions.iter().flat_map(|j| j.coeff_per.iter()).map(|&w| w * w).sum();
+    assert!(lll_frob < snf_frob, "expected LLL ||W_p||_F^2 ({lll_frob}) < raw SNF ({snf_frob})");
+    // Variational Rayleigh-Ritz optimality at coarse n_charge_cut=4: LLL attains lower or equal ground energy
+    assert!(rep_lll.spectrum.evals_hz[0] <= rep_snf.spectrum.evals_hz[0] + 1.0e-3);
+
+    // At converged cutoff (n_charge_cut = 6, 13^3 = 2197), LLL and raw SNF spectra match to < 1e-11.
+    let mut conv_lll = spec_lll.clone();
+    conv_lll.basis.n_charge_cut = 6;
+    conv_lll.basis.eigensolver = EigensolverKind::Auto;
+    conv_lll.basis.tol = 1.0e-12;
+    let mut conv_snf = spec_snf.clone();
+    conv_snf.basis.n_charge_cut = 6;
+    conv_snf.basis.eigensolver = EigensolverKind::Auto;
+    conv_snf.basis.tol = 1.0e-12;
+    let (rep_lll_c, _) = quantize_circuit(&conv_lll).unwrap();
+    let (rep_snf_c, _) = quantize_circuit(&conv_snf).unwrap();
+    for k in 0..6 {
+        let e_l = rep_lll_c.spectrum.evals_hz[k];
+        let e_s = rep_snf_c.spectrum.evals_hz[k];
+        let rel = (e_l - e_s).abs() / e_s.abs().max(1.0e9);
+        assert!(rel < 1.0e-11, "converged level {k}: LLL={e_l:.3} SNF={e_s:.3} rel={rel:e}");
+    }
+}
+
+#[test]
+fn vvuq_jacobi_davidson_lowest_and_interior_d1225() {
+    let mk = |solver: EigensolverKind, n_evals: usize, target_energy_hz: Option<f64>| CircuitSpec {
+        name: Some("coupled_transmons_jd_vvuq".into()),
+        branches: vec![
+            CircuitBranch {
+                name: "J1".into(),
+                node_a: "0".into(),
+                node_b: "1".into(),
+                kind: CircuitBranchKind::Junction { e_j_hz: 15.0e9, c_j_f: 70.0e-15, harmonics: vec![] },
+            },
+            CircuitBranch {
+                name: "J2".into(),
+                node_a: "0".into(),
+                node_b: "2".into(),
+                kind: CircuitBranchKind::Junction { e_j_hz: 13.5e9, c_j_f: 68.0e-15, harmonics: vec![] },
+            },
+            CircuitBranch {
+                name: "Cc".into(),
+                node_a: "1".into(),
+                node_b: "2".into(),
+                kind: CircuitBranchKind::Capacitor { c_f: 4.0e-15 },
+            },
+        ],
+        basis: CircuitBasisConfig {
+            n_charge_cut: 17, // 35 x 35 = 1225 > 1024 (DENSE_THRESHOLD)
+            n_evals,
+            eigensolver: solver,
+            target_energy_hz,
+            tol: 1.0e-11,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let (rep_dense, _) = quantize_circuit(&mk(EigensolverKind::Dense, 12, None)).unwrap();
+    assert_eq!(rep_dense.hilbert_dim, 1225);
+
+    // 1. Lowest eigenpairs via matrix-free Jacobi-Davidson
+    let (rep_jd_low, _) = quantize_circuit(&mk(EigensolverKind::JacobiDavidson, 6, None)).unwrap();
+    assert_eq!(rep_jd_low.solver_used, "matrix_free_jacobi_davidson");
+    for k in 0..6 {
+        let g = rep_jd_low.spectrum.evals_hz[k];
+        let w = rep_dense.spectrum.evals_hz[k];
+        let rel = (g - w).abs() / w.abs().max(1.0e9);
+        assert!(rel < 1.0e-10, "JD lowest k={k}: got={g:.3} want={w:.3} rel={rel:e}");
+    }
+
+    // 2. Interior excited manifold targeting between levels 7 and 8 via Auto/Harmonic JD
+    let tau = 0.5 * (rep_dense.spectrum.evals_hz[7] + rep_dense.spectrum.evals_hz[8]);
+    let mut want_int = rep_dense.spectrum.evals_hz.clone();
+    want_int.sort_by(|a, b| (a - tau).abs().total_cmp(&(b - tau).abs()));
+    want_int.truncate(4);
+    want_int.sort_by(|a, b| a.total_cmp(b));
+
+    let (rep_jd_int, _) = quantize_circuit(&mk(EigensolverKind::JacobiDavidson, 4, Some(tau))).unwrap();
+    assert_eq!(rep_jd_int.solver_used, "matrix_free_jacobi_davidson");
+    for k in 0..4 {
+        let g = rep_jd_int.spectrum.evals_hz[k];
+        let w = want_int[k];
+        let rel = (g - w).abs() / w.abs().max(1.0e9);
+        assert!(rel < 1.0e-10, "JD interior k={k}: got={g:.3} want={w:.3} rel={rel:e}");
+    }
+}
+
+#[test]
+fn vvuq_makhlin_weyl_two_qubit_gate_invariants() {
+    let spec = CircuitSpec {
+        name: Some("dispersive_cz_pair".into()),
+        branches: vec![
+            CircuitBranch {
+                name: "J1".into(),
+                node_a: "0".into(),
+                node_b: "1".into(),
+                kind: CircuitBranchKind::Junction { e_j_hz: 16.0e9, c_j_f: 70.0e-15, harmonics: vec![] },
+            },
+            CircuitBranch {
+                name: "J2".into(),
+                node_a: "0".into(),
+                node_b: "2".into(),
+                kind: CircuitBranchKind::Junction { e_j_hz: 11.0e9, c_j_f: 68.0e-15, harmonics: vec![] },
+            },
+            CircuitBranch {
+                name: "Cc".into(),
+                node_a: "1".into(),
+                node_b: "2".into(),
+                kind: CircuitBranchKind::Capacitor { c_f: 1.2e-15 },
+            },
+        ],
+        basis: CircuitBasisConfig { n_charge_cut: 10, n_evals: 8, ..Default::default() },
+        ..Default::default()
+    };
+    let (rep, st) = quantize_circuit(&spec).unwrap();
+    assert_strict_health(&load_vvuq_spec(), &rep, "makhlin_weyl_2q", true);
+
+    let val = inspect_circuit(&st, &CircuitInspectQuery::GateInvariants { gate_time_s: None }).unwrap();
+    let w: WeylGateAnalysis = serde_json::from_value(val).unwrap();
+    assert!(w.is_perfect_entangler);
+    assert!(w.gate_distances_rad["cnot_cz"] < 5.0e-2);
+    assert!(w.invariant_check_err < 1.0e-11);
+    assert!(w.gate_time_s.is_some_and(|t| t > 0.0 && t.is_finite()));
+    let pauli = w.pauli_hz.as_ref().expect("pauli decomposition present");
+    assert_eq!(pauli.len(), 16);
 }

@@ -4358,13 +4358,13 @@
   },
   {
     "access": "expensive",
-    "description": "Quantizes a lumped-element or 3D-FEM-bridged (`from_fem`) superconducting circuit via 3-stage unimodular transform, Harmonic/SincDvr/Charge spectral bases, Dense/matrix-free LOBPCG, or Hierarchical Diagonalization, returning transition frequencies, anharmonicities, cross-Kerr chi, Unitary Lowdin effective Hamiltonian h_eff, and a session handle.",
+    "description": "Quantizes a lumped-element or 3D-FEM-bridged (`from_fem`) superconducting circuit via 3-stage unimodular LLL-reduced transform, Harmonic/SincDvr/Charge spectral bases, Dense / matrix-free LOBPCG or Jacobi-Davidson, or Hierarchical Diagonalization, returning transition frequencies, anharmonicities, cross-Kerr chi, Unitary Lowdin effective Hamiltonian h_eff, and a session handle.",
     "name": "circuit_quantize",
     "schema": {
       "additionalProperties": false,
       "properties": {
         "basis": {
-          "description": "basis/eigensolver/HD options (n_charge_cut, n_ho_cut, n_dvr, extended_basis, eigensolver, n_evals, tol, hierarchy, adaptive_ho_cutoff, mode_cutoffs, phi_grid_range)",
+          "description": "basis/eigensolver/HD options (n_charge_cut, n_ho_cut, n_dvr, extended_basis, eigensolver ['auto' | 'dense' | 'lobpcg' | 'jacobi_davidson'], target_energy_hz, n_evals, tol, hierarchy, adaptive_ho_cutoff, mode_cutoffs, phi_grid_range)",
           "type": "object"
         },
         "branches": {
@@ -4614,7 +4614,7 @@
           "type": "object"
         },
         "basis": {
-          "description": "basis/eigensolver/HD options (n_charge_cut, n_ho_cut, n_dvr, extended_basis, eigensolver, n_evals, tol, hierarchy, adaptive_ho_cutoff, mode_cutoffs, phi_grid_range)",
+          "description": "basis/eigensolver/HD options (n_charge_cut, n_ho_cut, n_dvr, extended_basis, eigensolver ['auto' | 'dense' | 'lobpcg' | 'jacobi_davidson'], target_energy_hz, n_evals, tol, hierarchy, adaptive_ho_cutoff, mode_cutoffs, phi_grid_range)",
           "type": "object"
         },
         "branches": {
@@ -4794,7 +4794,7 @@
   },
   {
     "access": "read",
-    "description": "Queries full eigenenergies, labeled transitions, Lowdin h_eff, basis/truncation diagnostics, operator matrix elements (charge, flux, cos_phi, sin_phi), analytic Hellmann-Feynman/SOS derivatives, or dressed-state T1/Tphi/T2 coherence on a solved circuit handle.",
+    "description": "Queries full eigenenergies, labeled transitions, Lowdin h_eff, basis/truncation diagnostics, operator matrix elements (charge, flux, cos_phi, sin_phi), analytic Hellmann-Feynman/SOS derivatives, dressed-state T1/Tphi/T2 coherence, or two-qubit Makhlin/Cartan Weyl-chamber gate invariants on a solved circuit handle.",
     "name": "circuit_inspect",
     "schema": {
       "additionalProperties": false,
@@ -4802,6 +4802,14 @@
         "em_slot": {
           "description": "optional EM slot or physics name containing passive CircuitRom for Purcell admittance",
           "type": "string"
+        },
+        "gate_time_ns": {
+          "description": "optional gate duration in nanoseconds for gate_invariants query",
+          "type": "number"
+        },
+        "gate_time_s": {
+          "description": "optional gate duration in seconds for gate_invariants query (auto-selected from h_eff coupling if omitted)",
+          "type": "number"
         },
         "handle": {
           "description": "handle returned by circuit_quantize",
@@ -4854,7 +4862,8 @@
             "basis",
             "matrix_element",
             "derivative",
-            "coherence"
+            "coherence",
+            "gate_invariants"
           ],
           "type": "string"
         },

@@ -4,8 +4,9 @@
 //! over [`HamiltonianIr`], with `0-ULP` determinism across `NYX_THREADS`.
 
 use crate::circuit::ir::HamiltonianIr;
-use crate::circuit::kron_op::{DiagShiftPreconditioner, KronSumOperator};
+use crate::circuit::kron_op::{DiagShiftPreconditioner, DiagTargetPreconditioner, KronSumOperator};
 use femcore::linalg::dense::{hermitian_eig, Dense};
+use femcore::linalg::jd::{jacobi_davidson_op, JdOptions};
 use femcore::linalg::linop::LinearOperator;
 use femcore::linalg::lobpcg::{lobpcg, LobpcgOptions, LobpcgReason, LobpcgWhich};
 use femcore::linalg::rng::random_vector;
@@ -86,12 +87,44 @@ pub fn matrix_element_ir(ir: &HamiltonianIr, left: &[C64], right: &[C64]) -> C64
     dotc(left, &y)
 }
 
-/// Solves lowest `n_evals` eigenpairs of `ir` using Dense (`<= 1024`) or shifted preconditioned LOBPCG (`<= 65536`).
+struct ScaledKronOp {
+    op: KronSumOperator,
+    inv_scale: f64,
+}
+
+impl LinearOperator<C64> for ScaledKronOp {
+    fn dim(&self) -> usize {
+        self.op.dim()
+    }
+
+    fn apply(&self, x: &[C64], y: &mut [C64]) {
+        self.op.apply(x, y);
+        if self.inv_scale != 1.0 {
+            for v in y.iter_mut() {
+                *v = v.scale(self.inv_scale);
+            }
+        }
+    }
+}
+
+/// Solves lowest `n_evals` eigenpairs of `ir` using Dense (`<= 1024`) or matrix-free LOBPCG (`<= 65536`).
 pub fn solve_ir_spectrum(
     ir: &HamiltonianIr,
     n_evals: usize,
     solver_kind: EigensolverKind,
     tol: f64,
+) -> Result<SpectrumSolution, Error> {
+    solve_ir_spectrum_targeted(ir, n_evals, solver_kind, tol, None)
+}
+
+/// Solves `n_evals` eigenpairs of `ir` (lowest if `target_energy_hz == None`, or closest to `target` via
+/// Dense / matrix-free harmonic Jacobi–Davidson when `target_energy_hz == Some(target)`).
+pub fn solve_ir_spectrum_targeted(
+    ir: &HamiltonianIr,
+    n_evals: usize,
+    solver_kind: EigensolverKind,
+    tol: f64,
+    target_energy_hz: Option<f64>,
 ) -> Result<SpectrumSolution, Error> {
     let d_tot = ir.d_tot;
     if d_tot == 0 {
@@ -102,25 +135,44 @@ pub fn solve_ir_spectrum(
             "Hilbert space dimension {d_tot} exceeds maximum {MAX_HILBERT_DIM}; use Hierarchical Diagonalization (`hierarchy`) or reduce cutoffs"
         )));
     }
+    if solver_kind == EigensolverKind::Lobpcg && target_energy_hz.is_some() {
+        return Err(Error::invalid(
+            "LOBPCG only supports lowest eigenpairs; use eigensolver = 'jacobi_davidson', 'dense', or 'auto' with target_energy_hz",
+        ));
+    }
     let nev = n_evals.clamp(1, d_tot);
 
     let use_dense = match solver_kind {
         EigensolverKind::Dense => true,
         EigensolverKind::Lobpcg => 3 * (nev + nev.div_ceil(4).max(2)) >= d_tot,
-        EigensolverKind::Auto => d_tot <= DENSE_THRESHOLD || 3 * (nev + nev.div_ceil(4).max(2)) >= d_tot,
+        EigensolverKind::JacobiDavidson => d_tot < (nev + 6).max(16) || nev >= d_tot,
+        EigensolverKind::Auto => {
+            d_tot <= DENSE_THRESHOLD || (target_energy_hz.is_none() && 3 * (nev + nev.div_ceil(4).max(2)) >= d_tot)
+        }
     };
 
     if use_dense {
         if d_tot > 4096 {
             return Err(Error::invalid(format!(
-                "explicit Dense eigensolver requested for d={d_tot} > 4096; use Auto or Lobpcg"
+                "explicit Dense eigensolver requested for d={d_tot} > 4096; use Auto, Lobpcg, or JacobiDavidson"
             )));
         }
         let h_mat = ir_to_dense(ir);
         let (evals, evecs_dense) = scaled_hermitian_eig(&h_mat)?;
-        let evecs: Vec<Vec<C64>> = (0..nev).map(|k| (0..d_tot).map(|r| evecs_dense[(r, k)]).collect()).collect();
+        let selected: Vec<usize> = if let Some(tau) = target_energy_hz {
+            let mut order: Vec<usize> = (0..d_tot).collect();
+            order.sort_by(|&a, &b| (evals[a] - tau).abs().total_cmp(&(evals[b] - tau).abs()).then_with(|| a.cmp(&b)));
+            order.truncate(nev);
+            order.sort_unstable();
+            order
+        } else {
+            (0..nev).collect()
+        };
+        let evals_hz: Vec<f64> = selected.iter().map(|&k| evals[k]).collect();
+        let evecs: Vec<Vec<C64>> =
+            selected.into_iter().map(|k| (0..d_tot).map(|r| evecs_dense[(r, k)]).collect()).collect();
         return Ok(SpectrumSolution {
-            evals_hz: evals.into_iter().take(nev).collect(),
+            evals_hz,
             evecs,
             solver_used: "dense_hermitian_eig".into(),
             iterations: 0,
@@ -128,16 +180,106 @@ pub fn solve_ir_spectrum(
         });
     }
 
-    // Matrix-free shifted diagonally preconditioned LOBPCG
     let ir_arc = Arc::new(ir.clone());
     let op_unshifted = KronSumOperator::new(ir_arc.clone(), 0.0);
     let d_min = op_unshifted.diag_hz.iter().copied().fold(f64::INFINITY, f64::min);
+    let d_max = op_unshifted.diag_hz.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     let mut diag_sorted = op_unshifted.diag_hz.clone();
     diag_sorted.sort_by(|a, b| a.total_cmp(b));
     let span_low = (diag_sorted[nev.min(d_tot - 1)] - diag_sorted[0]).abs().max(1.0e8);
     let off_bound = op_unshifted.off_diag_gershgorin_bound();
     // Safe shift guaranteeing H + shift * I strictly positive definite
     let shift_hz = (-(d_min - off_bound) + span_low).max(0.0);
+
+    let use_jd = solver_kind == EigensolverKind::JacobiDavidson
+        || (solver_kind == EigensolverKind::Auto && target_energy_hz.is_some());
+    if use_jd {
+        let max_mag = (d_max + shift_hz + off_bound).abs().max(1.0);
+        let scale = 2.0_f64.powi(max_mag.log2().ceil() as i32);
+        let inv_scale = 1.0 / scale;
+
+        let op_shifted = KronSumOperator::new(ir_arc, shift_hz);
+        let scaled_op = ScaledKronOp { op: op_shifted, inv_scale };
+        let (target_raw_hz, harmonic) = match target_energy_hz {
+            Some(tau) => (tau, true),
+            None => (d_min - off_bound - 0.1 * span_low, false),
+        };
+        let damping_hz = (0.05 * span_low).max(1.0e6);
+        let pc = DiagTargetPreconditioner::from_operator(&op_unshifted, target_raw_hz, damping_hz, inv_scale);
+
+        let seed_target = target_energy_hz.unwrap_or(d_min);
+        let mut diag_near: Vec<(usize, f64)> =
+            op_unshifted.diag_hz.iter().enumerate().map(|(i, &d)| (i, (d - seed_target).abs())).collect();
+        diag_near.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+
+        let mut start_vec = random_vector::<C64>(d_tot, 0x1D_5EED);
+        let noise_scale = 1.0e-3 / (d_tot as f64).sqrt();
+        for x in &mut start_vec {
+            *x = x.scale(noise_scale);
+        }
+        for (rank, &(idx, _)) in diag_near.iter().take(nev.clamp(1, 4)).enumerate() {
+            start_vec[idx] += C64::new(1.0 / ((rank + 1) as f64), 0.0);
+        }
+
+        let nev_ask = if target_energy_hz.is_some() && d_tot > nev + 10 { (nev + 4).min(d_tot - 7) } else { nev };
+        let m_min = (nev_ask + 4).clamp(6, (d_tot.saturating_sub(4)) / 2).max(2);
+        let m_max = (m_min * 2 + 8).min(d_tot - 2);
+        let target_scaled = C64::new((target_raw_hz + shift_hz) * inv_scale, 0.0);
+
+        let mut opts = JdOptions::new(nev_ask, target_scaled, true);
+        opts.tol = tol;
+        opts.m_min = m_min;
+        opts.m_max = m_max;
+        opts.max_it = 400;
+        opts.inner_its = 16;
+        opts.inner_tol = 0.05;
+        opts.harmonic = harmonic;
+        opts.seed = 0x1D_5EED;
+
+        let mut res = jacobi_davidson_op(&scaled_op, None, &pc, Some(&start_vec), &opts)
+            .map_err(|e| Error::Solver(e.to_string()))?;
+        if !res.converged {
+            let retry_opts = JdOptions { m_max: (m_max + 12).min(d_tot - 2), max_it: 800, inner_its: 24, ..opts };
+            let retry = jacobi_davidson_op(&scaled_op, None, &pc, Some(&start_vec), &retry_opts)
+                .map_err(|e| Error::Solver(e.to_string()))?;
+            let max_cur = res.residuals.iter().copied().fold(f64::INFINITY, f64::max);
+            let max_ret = retry.residuals.iter().copied().fold(f64::INFINITY, f64::max);
+            if retry.converged || max_ret < max_cur {
+                res = retry;
+            }
+        }
+        if !res.converged || res.values.len() < nev {
+            let max_res = res.residuals.iter().copied().fold(0.0_f64, f64::max);
+            return Err(Error::Solver(format!(
+                "matrix-free Jacobi-Davidson did not converge after {} iterations (converged={}/{}, max_residual={max_res:.3e}, tol={tol:.1e})",
+                res.iterations,
+                res.values.len(),
+                nev_ask
+            )));
+        }
+
+        let mut pairs: Vec<(f64, Vec<C64>, f64)> = (0..res.values.len())
+            .map(|j| (res.values[j].re * scale - shift_hz, res.vectors.col(j).to_vec(), res.residuals[j]))
+            .collect();
+        if let Some(tau) = target_energy_hz {
+            pairs.sort_by(|a, b| (a.0 - tau).abs().total_cmp(&(b.0 - tau).abs()));
+            pairs.truncate(nev);
+        }
+        pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+        let max_residual = pairs.iter().map(|p| p.2).fold(0.0_f64, f64::max);
+        let evals_hz: Vec<f64> = pairs.iter().map(|p| p.0).collect();
+        let evecs: Vec<Vec<C64>> = pairs.into_iter().map(|p| p.1).collect();
+        return Ok(SpectrumSolution {
+            evals_hz,
+            evecs,
+            solver_used: "matrix_free_jacobi_davidson".into(),
+            iterations: res.iterations,
+            max_residual,
+        });
+    }
+
+    // Matrix-free shifted diagonally preconditioned LOBPCG
     let op = KronSumOperator::new(ir_arc, shift_hz);
     let pc = DiagShiftPreconditioner::from_operator(&op, (0.05 * span_low).max(1.0e6));
 

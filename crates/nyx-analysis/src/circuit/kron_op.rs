@@ -332,3 +332,34 @@ impl Preconditioner<C64> for DiagShiftPreconditioner {
         }
     }
 }
+
+/// Complex-damped diagonal target preconditioner `M^{-1}_i = 1 / ((d_i - target) * s - i * gamma * s)`
+/// for interior Jacobi–Davidson solves; strictly positive imaginary part keeps `X^H M^{-1} X` invertible.
+#[derive(Clone, Debug)]
+pub struct DiagTargetPreconditioner {
+    inv_diag: Vec<C64>,
+}
+
+impl DiagTargetPreconditioner {
+    pub fn from_operator(op: &KronSumOperator, target_hz: f64, damping_hz: f64, inv_scale: f64) -> Self {
+        let gamma = (damping_hz * inv_scale).abs().max(1.0e-6);
+        let inv_diag = op
+            .diag_hz
+            .iter()
+            .map(|&d| {
+                let delta = (d - target_hz) * inv_scale;
+                let denom = delta * delta + gamma * gamma;
+                C64::new(delta / denom, gamma / denom)
+            })
+            .collect();
+        Self { inv_diag }
+    }
+}
+
+impl Preconditioner<C64> for DiagTargetPreconditioner {
+    fn apply(&self, r: &[C64], z: &mut [C64]) {
+        for ((zi, &ri), &inv_d) in z.iter_mut().zip(r).zip(&self.inv_diag) {
+            *zi = inv_d * ri;
+        }
+    }
+}

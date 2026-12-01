@@ -2,13 +2,15 @@
 
 **Inspect a quantized circuit handle** · access `read`: reads the project or the results
 
-Queries full eigenenergies, labeled transitions, Lowdin h_eff, basis/truncation diagnostics, operator matrix elements (charge, flux, cos_phi, sin_phi), analytic Hellmann-Feynman/SOS derivatives, or dressed-state T1/Tphi/T2 coherence on a solved circuit handle.
+Queries full eigenenergies, labeled transitions, Lowdin h_eff, basis/truncation diagnostics, operator matrix elements (charge, flux, cos_phi, sin_phi), analytic Hellmann-Feynman/SOS derivatives, dressed-state T1/Tphi/T2 coherence, or two-qubit Makhlin/Cartan Weyl-chamber gate invariants on a solved circuit handle.
 
 ## Arguments
 
 | Argument | Type | Required | Default | What it is |
 |---|---|---|---|---|
 | `em_slot` | text | no |  | optional EM slot or physics name containing passive CircuitRom for Purcell admittance |
+| `gate_time_ns` | number | no |  | optional gate duration in nanoseconds for gate_invariants query |
+| `gate_time_s` | number | no |  | optional gate duration in seconds for gate_invariants query (auto-selected from h_eff coupling if omitted) |
 | `handle` | text | yes |  | handle returned by circuit_quantize |
 | `junction` | text | no |  | junction branch name for cos_phi / sin_phi matrix_element |
 | `mode` | integer | no |  | 0-based transformed mode index for matrix_element |
@@ -17,7 +19,7 @@ Queries full eigenenergies, labeled transitions, Lowdin h_eff, basis/truncation 
 | `operator` | text: `charge`, `flux`, `cos_phi`, `sin_phi` | no |  | operator for matrix_element query |
 | `param_key` | text | no |  | loop, junction branch, or node key for derivative query |
 | `param_kind` | text: `flux_phi0`, `ej_hz`, `offset_charge` | no |  | parameter category for derivative query |
-| `query` | text: `levels`, `effective_hamiltonian`, `basis`, `matrix_element`, `derivative`, `coherence` | yes |  | inspection query kind |
+| `query` | text: `levels`, `effective_hamiltonian`, `basis`, `matrix_element`, `derivative`, `coherence`, `gate_invariants` | yes |  | inspection query kind |
 | `tls_slot` | text | no |  | optional electrostatic/EM slot or physics name containing electric field for 3D FEM TLS participations |
 
 Lengths are in metres and every unit is SI unless the argument says otherwise.

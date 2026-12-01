@@ -84,6 +84,7 @@ pub enum EigensolverKind {
     Auto,
     Dense,
     Lobpcg,
+    JacobiDavidson,
 }
 
 /// Explicit recursive Hierarchical Diagonalization tree over transformed mode indices (`0..n_modes`).
@@ -137,6 +138,8 @@ pub struct CircuitBasisConfig {
     pub extended_basis: ExtendedBasis,
     #[serde(default)]
     pub eigensolver: EigensolverKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_energy_hz: Option<f64>,
     #[serde(default = "default_n_evals")]
     pub n_evals: usize,
     #[serde(default = "default_tol")]
@@ -157,6 +160,7 @@ impl Default for CircuitBasisConfig {
             phi_grid_range: default_phi_grid_range(),
             extended_basis: ExtendedBasis::Harmonic,
             eigensolver: EigensolverKind::Auto,
+            target_energy_hz: None,
             n_evals: default_n_evals(),
             tol: default_tol(),
             hierarchy: None,
@@ -367,6 +371,11 @@ pub fn validate_circuit_spec(spec: &CircuitSpec) -> Result<(), Error> {
     }
     if !b.tol.is_finite() || b.tol <= 0.0 {
         return Err(Error::invalid("basis.tol must be finite and > 0"));
+    }
+    if let Some(target_hz) = b.target_energy_hz {
+        if !target_hz.is_finite() {
+            return Err(Error::invalid("basis.target_energy_hz must be finite"));
+        }
     }
     for (&m, &dim) in &b.mode_cutoffs {
         if dim < 2 {

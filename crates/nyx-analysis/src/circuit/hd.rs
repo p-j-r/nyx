@@ -5,7 +5,7 @@
 //! charge/phase/cosine operators accurately into dressed child eigenbases, and solves the coupled
 //! parent Hamiltonian at `<= d_tot <= 65536`.
 
-use crate::circuit::assemble::{scaled_hermitian_eig, solve_ir_spectrum, SpectrumSolution};
+use crate::circuit::assemble::{scaled_hermitian_eig, solve_ir_spectrum, solve_ir_spectrum_targeted, SpectrumSolution};
 use crate::circuit::ir::{compute_strides, CosineProductTerm, HamiltonianIr, TwoBodyTerm};
 use femcore::linalg::dense::Dense;
 use femcore::linalg::scalar::{Scalar, C64};
@@ -476,10 +476,24 @@ pub fn solve_hierarchical(
     tol: f64,
     is_root: bool,
 ) -> Result<SolvedHdNode, Error> {
-    let gnd = compute_mode_ground_states(full_ir)?;
-    solve_hierarchical_with_gs(full_ir, tree, n_evals, solver_kind, tol, is_root, &gnd)
+    solve_hierarchical_targeted(full_ir, tree, n_evals, solver_kind, tol, is_root, None)
 }
 
+/// Recursively solves `full_ir` following `tree`, optionally targeting `target_energy_hz` at the root level.
+pub fn solve_hierarchical_targeted(
+    full_ir: &HamiltonianIr,
+    tree: &SubsystemTree,
+    n_evals: usize,
+    solver_kind: EigensolverKind,
+    tol: f64,
+    is_root: bool,
+    target_energy_hz: Option<f64>,
+) -> Result<SolvedHdNode, Error> {
+    let gnd = compute_mode_ground_states(full_ir)?;
+    solve_hierarchical_with_gs(full_ir, tree, n_evals, solver_kind, tol, is_root, target_energy_hz, &gnd)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn solve_hierarchical_with_gs(
     full_ir: &HamiltonianIr,
     tree: &SubsystemTree,
@@ -487,6 +501,7 @@ fn solve_hierarchical_with_gs(
     solver_kind: EigensolverKind,
     tol: f64,
     is_root: bool,
+    target_energy_hz: Option<f64>,
     gnd: &[Vec<C64>],
 ) -> Result<SolvedHdNode, Error> {
     match tree {
@@ -497,7 +512,11 @@ fn solve_hierarchical_with_gs(
             }
             let keep = if is_root { n_evals } else { trunc_dim.unwrap_or(leaf_ir.d_tot) };
             let basis_ir = if is_root { leaf_ir.clone() } else { build_surrogate_leaf_ir(full_ir, modes, gnd) };
-            let sol = solve_ir_spectrum(&basis_ir, keep, solver_kind, tol)?;
+            let sol = if is_root {
+                solve_ir_spectrum_targeted(&basis_ir, keep, solver_kind, tol, target_energy_hz)?
+            } else {
+                solve_ir_spectrum(&basis_ir, keep, solver_kind, tol)?
+            };
             Ok(SolvedHdNode {
                 dims: leaf_ir.dims.clone(),
                 strides: leaf_ir.strides.clone(),
@@ -511,7 +530,7 @@ fn solve_hierarchical_with_gs(
         SubsystemTree::Node { children, trunc_dim } => {
             let mut solved_children = Vec::with_capacity(children.len());
             for child in children {
-                let sc = solve_hierarchical_with_gs(full_ir, child, n_evals, solver_kind, tol, false, gnd)?;
+                let sc = solve_hierarchical_with_gs(full_ir, child, n_evals, solver_kind, tol, false, None, gnd)?;
                 solved_children.push(sc);
             }
             let mut owned_modes = Vec::new();
@@ -615,7 +634,11 @@ fn solve_hierarchical_with_gs(
                 surr
             };
             let keep = if is_root { n_evals } else { *trunc_dim };
-            let sol = solve_ir_spectrum(&basis_ir, keep, solver_kind, tol)?;
+            let sol = if is_root {
+                solve_ir_spectrum_targeted(&basis_ir, keep, solver_kind, tol, target_energy_hz)?
+            } else {
+                solve_ir_spectrum(&basis_ir, keep, solver_kind, tol)?
+            };
             Ok(SolvedHdNode {
                 dims,
                 strides,

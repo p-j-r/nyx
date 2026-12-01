@@ -611,9 +611,24 @@ impl Engine {
                 }
                 CircuitInspectQuery::Coherence { request: Box::new(req) }
             }
+            "gate_invariants" => {
+                let t_s = args.get("gate_time_s").filter(|v| !v.is_null());
+                let t_ns = args.get("gate_time_ns").filter(|v| !v.is_null());
+                if t_s.is_some() && t_ns.is_some() {
+                    return Err(Error::invalid("specify at most one of `gate_time_s` or `gate_time_ns`"));
+                }
+                let gate_time_s = if let Some(v) = t_s {
+                    Some(require_finite_pos(v, "gate_time_s")?)
+                } else if let Some(v) = t_ns {
+                    Some(require_finite_pos(v, "gate_time_ns")? * 1.0e-9)
+                } else {
+                    None
+                };
+                CircuitInspectQuery::GateInvariants { gate_time_s }
+            }
             other => {
                 return Err(Error::invalid(format!(
-                    "unknown circuit_inspect query '{other}' (expected 'levels', 'effective_hamiltonian', 'basis', 'matrix_element', 'derivative', or 'coherence')"
+                    "unknown circuit_inspect query '{other}' (expected 'levels', 'effective_hamiltonian', 'basis', 'matrix_element', 'derivative', 'coherence', or 'gate_invariants')"
                 )));
             }
         };
@@ -904,6 +919,34 @@ mod tests {
             )
             .unwrap();
         assert!(q_rom["spectrum"]["f01_hz"][0].as_f64().unwrap() > 4.5e9);
+
+        // 7. Verify Wave A Jacobi-Davidson solver selection and Makhlin/Weyl gate_invariants query
+        let q_2q = e
+            .call(
+                "circuit_quantize",
+                &json!({
+                    "name": "two_qubit_cz",
+                    "branches": [
+                        { "name": "J1", "node_a": "0", "node_b": "1", "type": "junction", "e_j_GHz": 16.0, "c_j_fF": 70.0 },
+                        { "name": "J2", "node_a": "0", "node_b": "2", "type": "junction", "e_j_GHz": 11.0, "c_j_fF": 68.0 },
+                        { "name": "Cc", "node_a": "1", "node_b": "2", "type": "capacitor", "c_fF": 1.2 }
+                    ],
+                    "basis": { "n_charge_cut": 17, "n_evals": 8, "eigensolver": "jacobi_davidson", "tol": 1.0e-10 }
+                }),
+            )
+            .unwrap();
+        assert_eq!(q_2q["solver_used"], "matrix_free_jacobi_davidson");
+        let h_2q = q_2q["handle"].as_str().unwrap();
+
+        let gi_auto = e.call("circuit_inspect", &json!({ "handle": h_2q, "query": "gate_invariants" })).unwrap();
+        assert!(gi_auto["is_perfect_entangler"].as_bool().unwrap());
+        assert!(gi_auto["gate_distances_rad"]["cnot_cz"].as_f64().unwrap() < 5.0e-2);
+        assert!(gi_auto["pauli_hz"].as_object().unwrap().len() == 16);
+
+        let gi_fixed = e
+            .call("circuit_inspect", &json!({ "handle": h_2q, "query": "gate_invariants", "gate_time_ns": 100.0 }))
+            .unwrap();
+        assert!((gi_fixed["gate_time_s"].as_f64().unwrap() - 100.0e-9).abs() < 1e-18);
 
         let _ = std::fs::remove_dir_all(&root);
     }

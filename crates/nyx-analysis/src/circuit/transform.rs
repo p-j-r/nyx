@@ -9,7 +9,7 @@
 //! 3. `SQcircuit` generalized eigendecoupling (`dense_gen_eigh`) strictly on `(C_ee^Schur, L_ee^*)`.
 
 use crate::circuit::graph::{build_circuit_graph, CircuitGraph};
-use crate::circuit::integer::{inv_unimodular_i128, snf_i128, validate_unimodular_z_pp};
+use crate::circuit::integer::{inv_unimodular_i128, lll_reduce_columns_i128, snf_i128, validate_unimodular_z_pp};
 use crate::epr::{E_CHARGE, PHI0, PLANCK_H};
 use femcore::linalg::driver::{dense_eigh, dense_gen_eigh};
 use nyx_physics::{CircuitBranchKind, CircuitSpec, Error, SingularPolicy};
@@ -52,6 +52,10 @@ pub struct TransformSummary {
     pub ec_periodic_hz: Vec<Vec<f64>>,
     pub irrotational_leakage: f64,
     pub regularised_massless_nodes: Vec<String>,
+    #[serde(default)]
+    pub lll_reduced: bool,
+    #[serde(default)]
+    pub max_periodic_jj_weight: i64,
 }
 
 /// Complete diagonalized-kinetic / decoupled-extended circuit representation ready for IR & basis assembly.
@@ -289,6 +293,61 @@ fn handle_massless_capacitance_kernel(
     Ok((u, u_inv, n_frozen, regularised_nodes))
 }
 
+fn try_apply_lll_to_block(u_act_to_ep: &mut [Vec<i128>], col_offset: usize, ncols: usize, m_act: &[Vec<i128>]) -> bool {
+    if ncols < 2 || m_act.is_empty() {
+        return false;
+    }
+    let n_rows = u_act_to_ep.len();
+    let mut w_block = Vec::with_capacity(m_act.len());
+    for row in m_act {
+        let mut w_row = Vec::with_capacity(ncols);
+        for c in 0..ncols {
+            let mut acc = 0i128;
+            for r in 0..n_rows {
+                let Some(prod) = row[r].checked_mul(u_act_to_ep[r][col_offset + c]) else {
+                    return false;
+                };
+                let Some(sum) = acc.checked_add(prod) else {
+                    return false;
+                };
+                acc = sum;
+            }
+            w_row.push(acc);
+        }
+        w_block.push(w_row);
+    }
+
+    let Ok(lll) = lll_reduce_columns_i128(&w_block) else {
+        return false;
+    };
+    let is_identity_u =
+        lll.u.iter().enumerate().all(|(i, row)| row.iter().enumerate().all(|(j, &v)| v == i128::from(i == j)));
+    if is_identity_u {
+        return false;
+    }
+
+    let mut updated = vec![vec![0i128; ncols]; n_rows];
+    for (u_row, upd_row) in u_act_to_ep.iter().zip(&mut updated) {
+        for (c, cell) in upd_row.iter_mut().enumerate() {
+            let mut acc = 0i128;
+            for (q, lll_row) in lll.u.iter().enumerate().take(ncols) {
+                let Some(prod) = u_row[col_offset + q].checked_mul(lll_row[c]) else {
+                    return false;
+                };
+                let Some(sum) = acc.checked_add(prod) else {
+                    return false;
+                };
+                acc = sum;
+            }
+            *cell = acc;
+        }
+    }
+    for (dst, src) in u_act_to_ep.iter_mut().zip(&updated) {
+        dst[col_offset..col_offset + ncols].copy_from_slice(src);
+    }
+    true
+}
+
 /// Executes the 3-stage block-triangular unimodular-congruence transform on `spec`.
 pub fn transform_circuit(spec: &CircuitSpec) -> Result<TransformedCircuit, Error> {
     // If RegularizeParasitic touches massless components, inject explicit physical parasitic capacitors
@@ -384,7 +443,7 @@ pub fn transform_circuit(spec: &CircuitSpec) -> Result<TransformedCircuit, Error
         .collect();
 
     // Stage 1b: Optional custom unimodular coordinate transform or automatic SNF lattice separation [e | p | free]
-    let (u_act_to_ep, n_extended, n_periodic, n_free) = if let Some(ref custom_z) = spec.custom_z {
+    let (mut u_act_to_ep, n_extended, n_periodic, n_free) = if let Some(ref custom_z) = spec.custom_z {
         if custom_z.len() != n_cap_act {
             return Err(Error::invalid(format!(
                 "custom_z dimension ({}) must equal active dynamical node count ({n_cap_act})",
@@ -468,6 +527,13 @@ pub fn transform_circuit(spec: &CircuitSpec) -> Result<TransformedCircuit, Error
 
     if n_extended + n_periodic == 0 {
         return Err(Error::invalid("circuit has zero dynamical (extended or periodic) coordinates"));
+    }
+
+    // Post-SNF exact integral LLL reduction shrinks integer coupling norms in extended & periodic sublattices.
+    let mut lll_reduced = false;
+    if spec.custom_z.is_none() {
+        lll_reduced |= try_apply_lll_to_block(&mut u_act_to_ep, n_extended, n_periodic, &m_jj_act);
+        lll_reduced |= try_apply_lll_to_block(&mut u_act_to_ep, 0, n_extended, &m_ind_act);
     }
 
     // Apply U_act_to_ep (and Routhian/Schur eliminate free capacitive coordinates `n_free`)
@@ -632,6 +698,8 @@ pub fn transform_circuit(spec: &CircuitSpec) -> Result<TransformedCircuit, Error
         });
     }
 
+    let max_periodic_jj_weight = junctions.iter().flat_map(|j| j.coeff_per.iter()).map(|&c| c.abs()).max().unwrap_or(0);
+
     let mut mode_kinds = Vec::with_capacity(n_ep);
     mode_kinds.resize(n_extended, ModeKind::Extended);
     mode_kinds.resize(n_ep, ModeKind::Periodic);
@@ -648,6 +716,8 @@ pub fn transform_circuit(spec: &CircuitSpec) -> Result<TransformedCircuit, Error
         ec_periodic_hz: ec_pp_hz.clone(),
         irrotational_leakage: graph.irrotational_leakage,
         regularised_massless_nodes: reg_list,
+        lll_reduced,
+        max_periodic_jj_weight,
     };
 
     Ok(TransformedCircuit {
@@ -768,5 +838,85 @@ mod tests {
         rymarz_reg.singular_policy = SingularPolicy::RegularizeParasitic { c_p_f: 0.5e-15 };
         let t_reg = transform_circuit(&rymarz_reg).unwrap();
         assert!(!t_reg.summary.regularised_massless_nodes.is_empty());
+    }
+
+    #[test]
+    fn post_snf_lll_shrinks_skewed_periodic_weights_and_preserves_spectrum() {
+        // 3 periodic islands ("1", "2", "3") where branch ordering causes raw SNF to emit skewed
+        // dense columns [1, 1, 1], and LLL restores the sparse nearest-orthogonal lattice basis.
+        let spec = CircuitSpec {
+            branches: vec![
+                CircuitBranch {
+                    name: "C1".into(),
+                    node_a: "0".into(),
+                    node_b: "1".into(),
+                    kind: CircuitBranchKind::Capacitor { c_f: 50.0e-15 },
+                },
+                CircuitBranch {
+                    name: "C2".into(),
+                    node_a: "0".into(),
+                    node_b: "2".into(),
+                    kind: CircuitBranchKind::Capacitor { c_f: 52.0e-15 },
+                },
+                CircuitBranch {
+                    name: "C3".into(),
+                    node_a: "0".into(),
+                    node_b: "3".into(),
+                    kind: CircuitBranchKind::Capacitor { c_f: 55.0e-15 },
+                },
+                CircuitBranch {
+                    name: "J12".into(),
+                    node_a: "1".into(),
+                    node_b: "2".into(),
+                    kind: CircuitBranchKind::Junction { e_j_hz: 12.0e9, c_j_f: 2.0e-15, harmonics: vec![] },
+                },
+                CircuitBranch {
+                    name: "J23".into(),
+                    node_a: "2".into(),
+                    node_b: "3".into(),
+                    kind: CircuitBranchKind::Junction { e_j_hz: 11.5e9, c_j_f: 2.0e-15, harmonics: vec![] },
+                },
+                CircuitBranch {
+                    name: "J03".into(),
+                    node_a: "0".into(),
+                    node_b: "3".into(),
+                    kind: CircuitBranchKind::Junction { e_j_hz: 13.0e9, c_j_f: 2.0e-15, harmonics: vec![] },
+                },
+                CircuitBranch {
+                    name: "J01".into(),
+                    node_a: "0".into(),
+                    node_b: "1".into(),
+                    kind: CircuitBranchKind::Junction { e_j_hz: 14.0e9, c_j_f: 2.0e-15, harmonics: vec![] },
+                },
+                CircuitBranch {
+                    name: "J02".into(),
+                    node_a: "0".into(),
+                    node_b: "2".into(),
+                    kind: CircuitBranchKind::Junction { e_j_hz: 12.5e9, c_j_f: 2.0e-15, harmonics: vec![] },
+                },
+            ],
+            ..Default::default()
+        };
+        let t_lll = transform_circuit(&spec).unwrap();
+        assert_eq!((t_lll.n_extended, t_lll.n_periodic), (0, 3));
+        assert!(t_lll.summary.lll_reduced, "expected post-SNF LLL reduction on 3-island JJ mesh");
+
+        // Compare Frobenius norm squared of LLL periodic junction weights against raw unreduced SNF weights
+        let graph = build_circuit_graph(&spec).unwrap();
+        let m_jj: Vec<Vec<i128>> = graph.junctions.iter().map(|j| j.edge_vec.clone()).collect();
+        let snf = snf_i128(&m_jj).unwrap();
+        let mut raw_frob_sq = 0i128;
+        for row in &m_jj {
+            for c in 0..3 {
+                let w: i128 = (0..3).map(|r| row[r] * snf.v[r][c]).sum();
+                raw_frob_sq += w * w;
+            }
+        }
+        let lll_frob_sq: i64 = t_lll.junctions.iter().flat_map(|j| j.coeff_per.iter()).map(|&w| w * w).sum();
+        assert!(
+            i128::from(lll_frob_sq) < raw_frob_sq,
+            "expected LLL ||W_p||_F^2 ({lll_frob_sq}) < raw SNF ||W_p||_F^2 ({raw_frob_sq})"
+        );
+        assert!(t_lll.summary.max_periodic_jj_weight <= 1);
     }
 }

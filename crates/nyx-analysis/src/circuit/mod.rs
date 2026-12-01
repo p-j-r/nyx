@@ -18,8 +18,9 @@ pub mod kron_op;
 pub mod noise;
 pub mod report;
 pub mod transform;
+pub mod weyl;
 
-pub use assemble::{solve_ir_spectrum, SpectrumSolution, DENSE_THRESHOLD, MAX_HILBERT_DIM};
+pub use assemble::{solve_ir_spectrum, solve_ir_spectrum_targeted, SpectrumSolution, DENSE_THRESHOLD, MAX_HILBERT_DIM};
 pub use basis::{build_mode_bases, ModeBasis};
 pub use effective::{
     analyze_spectrum, compute_matrix_elements, compute_spectral_derivatives, evaluate_operator_ir_matrix,
@@ -27,13 +28,18 @@ pub use effective::{
     SpectralSummary,
 };
 pub use graph::{build_circuit_graph, CircuitGraph, IndLoop, JunctionTerm};
-pub use hd::{default_static_hierarchy, solve_hierarchical, validate_hierarchy, SolvedHdNode};
-pub use integer::{det_i128, hnf_i128, inv_unimodular_i128, snf_i128, validate_unimodular_z_pp, SnfResult};
+pub use hd::{
+    default_static_hierarchy, solve_hierarchical, solve_hierarchical_targeted, validate_hierarchy, SolvedHdNode,
+};
+pub use integer::{
+    det_i128, hnf_i128, inv_unimodular_i128, lll_reduce_columns_i128, snf_i128, validate_unimodular_z_pp, LllResult,
+    SnfResult,
+};
 pub use ir::{
     compile_derivative_ir, compile_hamiltonian_ir, compile_second_derivative_ir, compute_strides, CircuitDerivParam,
     CosineProductTerm, HamiltonianIr, TwoBodyTerm,
 };
-pub use kron_op::{DiagShiftPreconditioner, KronSumOperator};
+pub use kron_op::{DiagShiftPreconditioner, DiagTargetPreconditioner, KronSumOperator};
 pub use noise::{
     compute_coherence, CoherenceReport, CoherenceRequest, NoiseChannelRate, PurcellPortInput, TlsInterfaceInput,
 };
@@ -43,6 +49,7 @@ pub use report::{
     CircuitSweepReport, CircuitSweepRequest,
 };
 pub use transform::{transform_circuit, ModeKind, TransformSummary, TransformedCircuit, TransformedJunction};
+pub use weyl::{analyze_effective_hamiltonian_gate, analyze_two_qubit_unitary, WeylGateAnalysis};
 
 #[cfg(test)]
 mod tests {

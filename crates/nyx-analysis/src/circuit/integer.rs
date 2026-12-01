@@ -321,6 +321,173 @@ pub fn inv_unimodular_i128(u: &[Vec<i128>]) -> Result<Vec<Vec<i128>>, Error> {
     Ok(inv)
 }
 
+/// Exact fraction-free de Weger integral LLL column reduction `B_red = B * U` (`|det U| == 1`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LllResult {
+    pub reduced: Vec<Vec<i128>>,
+    pub u: Vec<Vec<i128>>,
+    pub u_inv: Vec<Vec<i128>>,
+    pub swaps: usize,
+}
+
+fn dot_cols_checked(b: &[Vec<i128>], col_a: usize, col_b: usize) -> Result<i128, Error> {
+    let mut acc = 0i128;
+    for row in b {
+        acc = add_scaled(acc, row[col_a], row[col_b])?;
+    }
+    Ok(acc)
+}
+
+fn compute_gram_de_weger(b: &[Vec<i128>], n: usize) -> Result<(Vec<i128>, Vec<Vec<i128>>), Error> {
+    let mut d = vec![0i128; n + 1];
+    d[0] = 1;
+    let mut lam = vec![vec![0i128; n]; n];
+    for i in 0..n {
+        for j in 0..=i {
+            let mut u = dot_cols_checked(b, i, j)?;
+            for l in 0..j {
+                let du = d[l + 1].checked_mul(u).ok_or_else(|| Error::invalid("i128 overflow in LLL Gram step"))?;
+                let prod =
+                    lam[i][l].checked_mul(lam[j][l]).ok_or_else(|| Error::invalid("i128 overflow in LLL lambda"))?;
+                let diff = du.checked_sub(prod).ok_or_else(|| Error::invalid("i128 overflow in LLL Gram update"))?;
+                u = diff / d[l];
+            }
+            if j < i {
+                lam[i][j] = u;
+            } else {
+                if u <= 0 {
+                    return Err(Error::invalid("lll_reduce_columns_i128 requires linearly independent columns"));
+                }
+                d[i + 1] = u;
+            }
+        }
+    }
+    Ok((d, lam))
+}
+
+fn size_reduce_de_weger(
+    b: &mut [Vec<i128>],
+    u: &mut [Vec<i128>],
+    u_inv: &mut [Vec<i128>],
+    d: &[i128],
+    lam: &mut [Vec<i128>],
+    k: usize,
+    j: usize,
+) -> Result<(), Error> {
+    let dk = d[j + 1];
+    let lkj = lam[k][j];
+    let two_abs_l = lkj.unsigned_abs().checked_mul(2);
+    let dk_u = dk.unsigned_abs();
+    if two_abs_l.is_none_or(|v| v > dk_u) {
+        let two_l = lkj.checked_mul(2).ok_or_else(|| Error::invalid("i128 overflow in LLL size_reduce"))?;
+        let signed_dk = if lkj >= 0 { dk } else { -dk };
+        let num = two_l.checked_add(signed_dk).ok_or_else(|| Error::invalid("i128 overflow in LLL rounding"))?;
+        let two_dk = dk.checked_mul(2).ok_or_else(|| Error::invalid("i128 overflow in LLL denominator"))?;
+        let q = num / two_dk;
+        if q != 0 {
+            col_add_scaled(b, k, j, -q)?;
+            col_add_scaled(u, k, j, -q)?;
+            row_add_scaled(u_inv, j, k, q)?;
+            let q_dk = q.checked_mul(dk).ok_or_else(|| Error::invalid("i128 overflow updating LLL lambda"))?;
+            lam[k][j] = lam[k][j].checked_sub(q_dk).ok_or_else(|| Error::invalid("i128 overflow in LLL lambda"))?;
+            let (head, tail) = lam.split_at_mut(k);
+            for (dst, &ljl) in tail[0].iter_mut().zip(&head[j][..j]) {
+                let q_ljl = q.checked_mul(ljl).ok_or_else(|| Error::invalid("i128 overflow in LLL lambda row"))?;
+                *dst = dst.checked_sub(q_ljl).ok_or_else(|| Error::invalid("i128 overflow in LLL lambda row"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+fn mul_u128_wide(a: u128, b: u128) -> (u128, u128) {
+    let mask64 = u128::from(u64::MAX);
+    let (a0, a1) = (a & mask64, a >> 64);
+    let (b0, b1) = (b & mask64, b >> 64);
+    let p00 = a0 * b0;
+    let p01 = a0 * b1;
+    let p10 = a1 * b0;
+    let p11 = a1 * b1;
+    let mid = (p00 >> 64) + (p01 & mask64) + (p10 & mask64);
+    let lo = (p00 & mask64) | ((mid & mask64) << 64);
+    let hi = p11 + (p01 >> 64) + (p10 >> 64) + (mid >> 64);
+    (hi, lo)
+}
+
+#[inline]
+fn add_u256(a: (u128, u128), b: (u128, u128)) -> (u128, u128) {
+    let (lo, carry) = a.1.overflowing_add(b.1);
+    (a.0 + b.0 + u128::from(carry), lo)
+}
+
+#[inline]
+fn mul_u256_small(a: (u128, u128), s: u128) -> (u128, u128) {
+    let (_, a_lo) = a;
+    let (c_hi, lo) = mul_u128_wide(a_lo, s);
+    let (_, hi_part) = mul_u128_wide(a.0, s);
+    (hi_part + c_hi, lo)
+}
+
+fn lovasz_violated(d_prev: i128, d_curr: i128, d_next: i128, lam_k_km1: i128) -> bool {
+    // 4 * (d[k-1] * d[k+1] + lam[k][k-1]^2) < 3 * d[k]^2 (exact u256 arithmetic)
+    let prod = mul_u128_wide(d_prev as u128, d_next as u128);
+    let lam_sq = mul_u128_wide(lam_k_km1.unsigned_abs(), lam_k_km1.unsigned_abs());
+    let lhs = mul_u256_small(add_u256(prod, lam_sq), 4);
+    let dk_sq = mul_u128_wide(d_curr as u128, d_curr as u128);
+    let rhs = mul_u256_small(dk_sq, 3);
+    lhs < rhs
+}
+
+/// Computes exact de Weger integral LLL reduction (`delta = 3/4`) on linearly independent columns of `basis`.
+/// Returns `B_red = basis * U` with `|det U| == 1` and tracked inverse `U * U_inv == I`.
+pub fn lll_reduce_columns_i128(basis: &[Vec<i128>]) -> Result<LllResult, Error> {
+    const MAX_SWAPS: usize = 10_000;
+    let n = basis.first().map_or(0, Vec::len);
+    if basis.iter().any(|r| r.len() != n) {
+        return Err(Error::invalid("lll_reduce_columns_i128 matrix has ragged rows"));
+    }
+    let mut b = basis.to_vec();
+    let mut u = eye_i128(n);
+    let mut u_inv = eye_i128(n);
+    if n == 0 {
+        return Ok(LllResult { reduced: b, u, u_inv, swaps: 0 });
+    }
+
+    let (mut d, mut lam) = compute_gram_de_weger(&b, n)?;
+    let mut k = 1usize;
+    let mut swaps = 0usize;
+    while k < n {
+        size_reduce_de_weger(&mut b, &mut u, &mut u_inv, &d, &mut lam, k, k - 1)?;
+        if lovasz_violated(d[k - 1], d[k], d[k + 1], lam[k][k - 1]) && swaps < MAX_SWAPS {
+            col_swap(&mut b, k - 1, k);
+            col_swap(&mut u, k - 1, k);
+            row_swap(&mut u_inv, k - 1, k);
+            (d, lam) = compute_gram_de_weger(&b, n)?;
+            swaps += 1;
+            k = (k - 1).max(1);
+        } else {
+            for j in (0..(k - 1)).rev() {
+                size_reduce_de_weger(&mut b, &mut u, &mut u_inv, &d, &mut lam, k, j)?;
+            }
+            k += 1;
+        }
+    }
+
+    // Canonical sign normalization: first nonzero entry of each column is positive.
+    for j in 0..n {
+        if let Some(first_nz) = b.iter().map(|row| row[j]).find(|&v| v != 0) {
+            if first_nz < 0 {
+                col_neg(&mut b, j)?;
+                col_neg(&mut u, j)?;
+                row_neg(&mut u_inv, j)?;
+            }
+        }
+    }
+
+    Ok(LllResult { reduced: b, u, u_inv, swaps })
+}
+
 /// Enforces that the periodic coordinate block of a custom integer transformation satisfies `|det Z_pp| == 1`.
 pub fn validate_unimodular_z_pp(z_pp: &[Vec<i64>]) -> Result<(), Error> {
     let mat: Vec<Vec<i128>> = z_pp.iter().map(|row| row.iter().map(|&x| i128::from(x)).collect()).collect();
@@ -386,5 +553,47 @@ mod tests {
         assert_eq!(matmul_i128(&h.u, &a), h.h);
         assert_eq!(h.pivot_cols.len(), 2);
         assert!(h.h[2].iter().all(|&x| x == 0));
+    }
+
+    fn frob_sq(a: &[Vec<i128>]) -> i128 {
+        a.iter().flatten().map(|&x| x * x).sum()
+    }
+
+    #[test]
+    fn lll_reduces_skewed_and_rectangular_bases_unimodularly() {
+        // 1. 2x2 skewed unimodular
+        let b2 = vec![vec![1, 5], vec![0, 1]];
+        let r2 = lll_reduce_columns_i128(&b2).unwrap();
+        assert_eq!(det_i128(&r2.u).unwrap().abs(), 1);
+        assert_eq!(matmul_i128(&r2.u, &r2.u_inv), eye_i128(2));
+        assert_eq!(matmul_i128(&b2, &r2.u), r2.reduced);
+        assert!(frob_sq(&r2.reduced) < frob_sq(&b2));
+        assert_eq!(frob_sq(&r2.reduced), 2);
+
+        // 2. 3x3 skewed unimodular (requires swaps + size reductions)
+        let b3 = vec![vec![1, 2, 7], vec![0, 1, 3], vec![0, 0, 1]];
+        let r3 = lll_reduce_columns_i128(&b3).unwrap();
+        assert_eq!(det_i128(&r3.u).unwrap().abs(), 1);
+        assert_eq!(matmul_i128(&r3.u, &r3.u_inv), eye_i128(3));
+        assert_eq!(matmul_i128(&b3, &r3.u), r3.reduced);
+        assert!(frob_sq(&r3.reduced) < frob_sq(&b3));
+        assert_eq!(frob_sq(&r3.reduced), 3);
+
+        // 3. Rectangular 4x3 full-column-rank basis
+        let brect = vec![vec![1, 4, 11], vec![0, 2, 7], vec![1, 3, 9], vec![0, 1, 3]];
+        let rr = lll_reduce_columns_i128(&brect).unwrap();
+        assert_eq!(det_i128(&rr.u).unwrap().abs(), 1);
+        assert_eq!(matmul_i128(&rr.u, &rr.u_inv), eye_i128(3));
+        assert_eq!(matmul_i128(&brect, &rr.u), rr.reduced);
+        assert!(frob_sq(&rr.reduced) < frob_sq(&brect));
+
+        // 4. Already orthogonal identity basis is untouched
+        let rid = lll_reduce_columns_i128(&eye_i128(3)).unwrap();
+        assert_eq!(rid.u, eye_i128(3));
+        assert_eq!(rid.swaps, 0);
+
+        // 5. Rank-deficient input rejected cleanly
+        let dep = vec![vec![1, 2], vec![2, 4]];
+        assert!(lll_reduce_columns_i128(&dep).is_err());
     }
 }
