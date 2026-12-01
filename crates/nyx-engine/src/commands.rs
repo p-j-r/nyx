@@ -757,16 +757,19 @@ impl Engine {
                 props.extend(circuit_spec_props(false));
                 schema(props, &["axis_a"])
             }),
-            cmd("circuit_inspect", "Inspect a quantized circuit handle", "Queries full eigenenergies, labeled transitions, Lowdin h_eff, basis/truncation diagnostics, operator matrix elements (charge, flux, cos_phi, sin_phi), or analytic Hellmann-Feynman/SOS derivatives on a solved circuit handle.", Read,
+            cmd("circuit_inspect", "Inspect a quantized circuit handle", "Queries full eigenenergies, labeled transitions, Lowdin h_eff, basis/truncation diagnostics, operator matrix elements (charge, flux, cos_phi, sin_phi), analytic Hellmann-Feynman/SOS derivatives, or dressed-state T1/Tphi/T2 coherence on a solved circuit handle.", Read,
                 schema(vec![
                     ("handle", text("handle returned by circuit_quantize")),
-                    ("query", json!({ "type": "string", "enum": ["levels", "effective_hamiltonian", "basis", "matrix_element", "derivative"], "description": "inspection query kind" })),
+                    ("query", json!({ "type": "string", "enum": ["levels", "effective_hamiltonian", "basis", "matrix_element", "derivative", "coherence"], "description": "inspection query kind" })),
                     ("operator", json!({ "type": "string", "enum": ["charge", "flux", "cos_phi", "sin_phi"], "description": "operator for matrix_element query" })),
                     ("mode", int("0-based transformed mode index for matrix_element")),
                     ("junction", text("junction branch name for cos_phi / sin_phi matrix_element")),
                     ("n_states", int("number of lowest eigenstates included in matrix_element")),
                     ("param_kind", json!({ "type": "string", "enum": ["flux_phi0", "ej_hz", "offset_charge"], "description": "parameter category for derivative query" })),
-                    ("param_key", text("loop, junction branch, or node key for derivative query"))
+                    ("param_key", text("loop, junction branch, or node key for derivative query")),
+                    ("noise_params", object("noise channel parameters for coherence query (state_i, state_j, temperature_k, q_cap, tan_delta_cap, tls_interfaces, q_ind, delta_bcs_ev, x_qp, purcell_ports, flux_line_m_h, charge_line_c_f, line_z0_ohm, a_flux_phi0, a_charge_2e, a_ic_rel, shot_noise_chi_hz, shot_noise_kappa_hz, shot_noise_f_cav_hz)")),
+                    ("tls_slot", text("optional electrostatic/EM slot or physics name containing electric field for 3D FEM TLS participations")),
+                    ("em_slot", text("optional EM slot or physics name containing passive CircuitRom for Purcell admittance")),
                 ], &["handle", "query"])),
             cmd("circuit_export", "Export quantized circuit results", "Writes full quantized circuit report, spectrum table, and effective Hamiltonian to JSON or CSV.", Expensive,
                 schema(vec![

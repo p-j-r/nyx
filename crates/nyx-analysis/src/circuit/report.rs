@@ -12,9 +12,10 @@ use crate::circuit::effective::{
 };
 use crate::circuit::hd::{default_static_hierarchy, solve_hierarchical, validate_hierarchy, SolvedHdNode};
 use crate::circuit::ir::{compile_hamiltonian_ir, CircuitDerivParam, HamiltonianIr};
+use crate::circuit::noise::{compute_coherence, CoherenceRequest};
 use crate::circuit::transform::{transform_circuit, TransformSummary, TransformedCircuit};
 use femcore::par::map_chunks;
-use nyx_physics::{CircuitBranchKind, CircuitSpec, Error, ExtendedBasis};
+use nyx_physics::{CircuitBranchKind, CircuitRom, CircuitSpec, Error, ExtendedBasis};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -100,6 +101,10 @@ pub enum CircuitInspectQuery {
     Derivative {
         param_kind: String,
         param_key: String,
+    },
+    Coherence {
+        #[serde(default)]
+        request: Box<CoherenceRequest>,
     },
 }
 
@@ -263,8 +268,17 @@ pub fn parse_deriv_param(param_kind: &str, param_key: &str) -> Result<CircuitDer
 }
 
 /// Queries a solved circuit handle for levels, effective Hamiltonian, basis stats,
-/// operator matrix elements, or Hellmann–Feynman/SOS spectral derivatives.
+/// operator matrix elements, Hellmann–Feynman/SOS spectral derivatives, or coherence.
 pub fn inspect_circuit(state: &CircuitHandleState, query: &CircuitInspectQuery) -> Result<Value, Error> {
+    inspect_circuit_with_rom(state, query, None)
+}
+
+/// Same as [`inspect_circuit`], supplying an optional passive `CircuitRom` for `coherence` Purcell evaluation.
+pub fn inspect_circuit_with_rom(
+    state: &CircuitHandleState,
+    query: &CircuitInspectQuery,
+    rom: Option<&CircuitRom>,
+) -> Result<Value, Error> {
     match query {
         CircuitInspectQuery::Levels => Ok(json!({
             "evals_hz": state.report.spectrum.evals_hz,
@@ -326,6 +340,10 @@ pub fn inspect_circuit(state: &CircuitHandleState, query: &CircuitInspectQuery) 
                 &p,
             )?;
             serde_json::to_value(deriv).map_err(|e| Error::invalid(e.to_string()))
+        }
+        CircuitInspectQuery::Coherence { request } => {
+            let rep = compute_coherence(state, request, rom)?;
+            serde_json::to_value(rep).map_err(|e| Error::invalid(e.to_string()))
         }
     }
 }

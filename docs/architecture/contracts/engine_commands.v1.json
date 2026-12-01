@@ -4794,11 +4794,15 @@
   },
   {
     "access": "read",
-    "description": "Queries full eigenenergies, labeled transitions, Lowdin h_eff, basis/truncation diagnostics, operator matrix elements (charge, flux, cos_phi, sin_phi), or analytic Hellmann-Feynman/SOS derivatives on a solved circuit handle.",
+    "description": "Queries full eigenenergies, labeled transitions, Lowdin h_eff, basis/truncation diagnostics, operator matrix elements (charge, flux, cos_phi, sin_phi), analytic Hellmann-Feynman/SOS derivatives, or dressed-state T1/Tphi/T2 coherence on a solved circuit handle.",
     "name": "circuit_inspect",
     "schema": {
       "additionalProperties": false,
       "properties": {
+        "em_slot": {
+          "description": "optional EM slot or physics name containing passive CircuitRom for Purcell admittance",
+          "type": "string"
+        },
         "handle": {
           "description": "handle returned by circuit_quantize",
           "type": "string"
@@ -4814,6 +4818,10 @@
         "n_states": {
           "description": "number of lowest eigenstates included in matrix_element",
           "type": "integer"
+        },
+        "noise_params": {
+          "description": "noise channel parameters for coherence query (state_i, state_j, temperature_k, q_cap, tan_delta_cap, tls_interfaces, q_ind, delta_bcs_ev, x_qp, purcell_ports, flux_line_m_h, charge_line_c_f, line_z0_ohm, a_flux_phi0, a_charge_2e, a_ic_rel, shot_noise_chi_hz, shot_noise_kappa_hz, shot_noise_f_cav_hz)",
+          "type": "object"
         },
         "operator": {
           "description": "operator for matrix_element query",
@@ -4845,8 +4853,13 @@
             "effective_hamiltonian",
             "basis",
             "matrix_element",
-            "derivative"
+            "derivative",
+            "coherence"
           ],
+          "type": "string"
+        },
+        "tls_slot": {
+          "description": "optional electrostatic/EM slot or physics name containing electric field for 3D FEM TLS participations",
           "type": "string"
         }
       },

@@ -15,6 +15,7 @@ pub mod hd;
 pub mod integer;
 pub mod ir;
 pub mod kron_op;
+pub mod noise;
 pub mod report;
 pub mod transform;
 
@@ -33,10 +34,13 @@ pub use ir::{
     CosineProductTerm, HamiltonianIr, TwoBodyTerm,
 };
 pub use kron_op::{DiagShiftPreconditioner, KronSumOperator};
+pub use noise::{
+    compute_coherence, CoherenceReport, CoherenceRequest, NoiseChannelRate, PurcellPortInput, TlsInterfaceInput,
+};
 pub use report::{
-    export_circuit, inspect_circuit, parse_deriv_param, quantize_circuit, sweep_circuit, CircuitHandleState,
-    CircuitInspectQuery, CircuitQuantizeReport, CircuitSweepAxis, CircuitSweepPoint, CircuitSweepReport,
-    CircuitSweepRequest,
+    export_circuit, inspect_circuit, inspect_circuit_with_rom, parse_deriv_param, quantize_circuit, sweep_circuit,
+    CircuitHandleState, CircuitInspectQuery, CircuitQuantizeReport, CircuitSweepAxis, CircuitSweepPoint,
+    CircuitSweepReport, CircuitSweepRequest,
 };
 pub use transform::{transform_circuit, ModeKind, TransformSummary, TransformedCircuit, TransformedJunction};
 

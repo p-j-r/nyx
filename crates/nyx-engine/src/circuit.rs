@@ -9,11 +9,11 @@ use crate::jobs::{JobId, JobOutput, Lane, Submit};
 use nyx_analysis::circuit::fem_bridge::{build_circuit_spec_from_fem, FemBridgeOptions, FemJunctionOverlay};
 use nyx_analysis::circuit::foster::FosterOptions;
 use nyx_analysis::circuit::{
-    export_circuit, inspect_circuit, quantize_circuit, sweep_circuit, CircuitHandleState, CircuitInspectQuery,
-    CircuitSweepAxis, CircuitSweepRequest,
+    export_circuit, inspect_circuit_with_rom, quantize_circuit, sweep_circuit, CircuitHandleState, CircuitInspectQuery,
+    CircuitSweepAxis, CircuitSweepRequest, CoherenceRequest, TlsInterfaceInput,
 };
 use nyx_analysis::epr::{jj_flux_scale, E_CHARGE, PLANCK_H};
-use nyx_physics::{CapacitanceMatrixData, CircuitRom, CircuitSpec, Error, FluxGrouping, InductanceMatrixData};
+use nyx_physics::{CapacitanceMatrixData, CircuitRom, CircuitSpec, Error, FluxGrouping, InductanceMatrixData, TlsMeta};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
@@ -356,13 +356,33 @@ impl Engine {
     fn resolve_fem_slot(&self, key: &str, name: &str) -> Result<&nyx_physics::SolveResult, Error> {
         let s = name.trim();
         if s.is_empty() {
-            return Err(Error::invalid(format!("from_fem.`{key}` must be a non-empty slot or physics name")));
+            return Err(Error::invalid(format!("`{key}` must be a non-empty slot or physics name")));
         }
         if let Some((stored, _)) = self.saved_results.get(s) {
             return Ok(stored.result.as_ref());
         }
         if let Some(stored) = self.results.get(s) {
             return Ok(stored.result.as_ref());
+        }
+        Err(Error::invalid(format!(
+            "unknown result slot or physics '{s}' for `{key}` (call stash_result or solve first)"
+        )))
+    }
+
+    fn resolve_fem_slot_with_model(
+        &self,
+        key: &str,
+        name: &str,
+    ) -> Result<(&crate::meshing::MeshedModel, &nyx_physics::SolveResult), Error> {
+        let s = name.trim();
+        if s.is_empty() {
+            return Err(Error::invalid(format!("`{key}` must be a non-empty slot or physics name")));
+        }
+        if let Some((stored, _)) = self.saved_results.get(s) {
+            return Ok((stored.model.as_ref(), stored.result.as_ref()));
+        }
+        if let Some(stored) = self.results.get(s) {
+            return Ok((stored.model.as_ref(), stored.result.as_ref()));
         }
         Err(Error::invalid(format!(
             "unknown result slot or physics '{s}' for `{key}` (call stash_result or solve first)"
@@ -548,15 +568,71 @@ impl Engine {
                     .to_string();
                 CircuitInspectQuery::Derivative { param_kind, param_key }
             }
+            "coherence" => {
+                let mut req: CoherenceRequest = match args.get("noise_params").filter(|v| !v.is_null()) {
+                    Some(v) => serde_json::from_value(v.clone())
+                        .map_err(|e| Error::invalid(format!("invalid `noise_params`: {e}")))?,
+                    None => CoherenceRequest::default(),
+                };
+                if let Some(s) = args.get("tls_slot").and_then(Value::as_str) {
+                    let (model, res) = self.resolve_fem_slot_with_model("tls_slot", s)?;
+                    if !nyx_analysis::tls_participation_applies(res) {
+                        return Err(Error::invalid(format!(
+                            "slot '{s}' cannot evaluate 3D FEM TLS participations (requires electrostatic/EM field)"
+                        )));
+                    }
+                    let tls_rep = nyx_analysis::tls_participation(model.mesh(), res)?;
+                    let meta = TlsMeta::of(res).unwrap_or_default();
+                    let ifaces = meta.interfaces.as_ref();
+                    let td_ma = ifaces.and_then(|i| i.ma.as_ref()).map_or(1.0e-3, |i| i.tan_delta);
+                    let td_ms = ifaces.and_then(|i| i.ms.as_ref()).map_or(1.0e-3, |i| i.tan_delta);
+                    let td_sa = ifaces.and_then(|i| i.sa.as_ref()).map_or(1.0e-3, |i| i.tan_delta);
+                    if tls_rep.p_ma > 0.0 {
+                        req.tls_interfaces.push(TlsInterfaceInput {
+                            name: "MA".into(),
+                            participation: tls_rep.p_ma,
+                            tan_delta: td_ma,
+                        });
+                    }
+                    if tls_rep.p_ms > 0.0 {
+                        req.tls_interfaces.push(TlsInterfaceInput {
+                            name: "MS".into(),
+                            participation: tls_rep.p_ms,
+                            tan_delta: td_ms,
+                        });
+                    }
+                    if tls_rep.p_sa > 0.0 {
+                        req.tls_interfaces.push(TlsInterfaceInput {
+                            name: "SA".into(),
+                            participation: tls_rep.p_sa,
+                            tan_delta: td_sa,
+                        });
+                    }
+                }
+                CircuitInspectQuery::Coherence { request: Box::new(req) }
+            }
             other => {
                 return Err(Error::invalid(format!(
-                    "unknown circuit_inspect query '{other}' (expected 'levels', 'effective_hamiltonian', 'basis', 'matrix_element', or 'derivative')"
+                    "unknown circuit_inspect query '{other}' (expected 'levels', 'effective_hamiltonian', 'basis', 'matrix_element', 'derivative', or 'coherence')"
                 )));
             }
         };
 
+        let rom_opt: Option<CircuitRom> = if matches!(query, CircuitInspectQuery::Coherence { .. }) {
+            if let Some(s) = args.get("em_slot").and_then(Value::as_str) {
+                let res = self.resolve_fem_slot("em_slot", s)?;
+                Some(CircuitRom::of(res).ok_or_else(|| {
+                    Error::invalid(format!("slot '{s}' does not contain a passive CircuitRom payload"))
+                })?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let state = self.circuit_runs.get_mut(handle)?;
-        inspect_circuit(state, &query)
+        inspect_circuit_with_rom(state, &query, rom_opt.as_ref())
     }
 
     pub(crate) fn cmd_circuit_export(&mut self, args: &Value) -> Result<Value, Error> {
@@ -652,6 +728,19 @@ mod tests {
             )
             .unwrap();
         assert_eq!(df["de_dparam"].as_array().unwrap().len(), 6);
+        let coh = e
+            .call(
+                "circuit_inspect",
+                &json!({
+                    "handle": h1,
+                    "query": "coherence",
+                    "noise_params": { "q_cap": 1.0e6, "a_flux_phi0": 1.0e-6, "x_qp": 1.0e-7 }
+                }),
+            )
+            .unwrap();
+        assert!(coh["t1_s"].as_f64().unwrap().is_finite() && coh["t1_s"].as_f64().unwrap() > 0.0);
+        assert!(coh["t_phi_s"].as_f64().unwrap().is_finite() && coh["t_phi_s"].as_f64().unwrap() > 0.0);
+        assert!(coh["t2_s"].as_f64().unwrap().is_finite() && coh["t2_s"].as_f64().unwrap() > 0.0);
 
         // 3. Sweep blocking and async job wait=false + job_wait
         let sw_sync = e

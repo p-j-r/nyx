@@ -22,7 +22,7 @@ use crate::capacitance::{
 };
 use crate::epr::{
     epr_applies, epr_with_params, is_nonlinear_port, jj_flux_scale, resolve_jj_l_and_ej, squid_effective_ej, EprReport,
-    C0, EPS0, MU0,
+    C0, EPS0, E_CHARGE, MU0,
 };
 use crate::hamiltonian::{hamiltonian_applies, hamiltonian_with_params, HamiltonianReport};
 use crate::tls::{
@@ -40,6 +40,49 @@ use std::time::Instant;
 const DEFAULT_SEED: u64 = 0x4E59_585F_5551_0004;
 const DEFAULT_N_SAMPLES: usize = 512;
 const MAX_N_SAMPLES: usize = 100_000;
+const K_BOLTZMANN: f64 = 1.380_649e-23;
+const DEFAULT_DELTA_GAP_EV: f64 = 180.0e-6;
+const DEFAULT_AB_TEMP_K: f64 = 0.015;
+
+/// Ambegaokar–Baratoff Josephson energy `E_J / h` (Hz) from normal-state tunnel resistance `R_n` (Ohm),
+/// superconducting gap `Delta` (eV), and temperature `T` (K).
+#[inline]
+pub fn ambegaokar_baratoff_ej_hz(r_n_ohm: f64, delta_gap_ev: f64, temp_k: f64) -> f64 {
+    if !r_n_ohm.is_finite() || !delta_gap_ev.is_finite() || r_n_ohm <= 0.0 || delta_gap_ev <= 0.0 {
+        return 0.0;
+    }
+    let delta_j = delta_gap_ev * E_CHARGE;
+    let thermal = if !temp_k.is_finite() || temp_k <= 0.0 {
+        1.0
+    } else {
+        let arg = delta_j / (2.0 * K_BOLTZMANN * temp_k);
+        if arg > 300.0 {
+            1.0
+        } else {
+            arg.tanh()
+        }
+    };
+    (delta_j / (8.0 * E_CHARGE * E_CHARGE * r_n_ohm)) * thermal
+}
+
+#[inline]
+fn ambegaokar_baratoff_rn_ohm(e_j_hz: f64, delta_gap_ev: f64, temp_k: f64) -> f64 {
+    if !e_j_hz.is_finite() || !delta_gap_ev.is_finite() || e_j_hz <= 0.0 || delta_gap_ev <= 0.0 {
+        return 0.0;
+    }
+    let delta_j = delta_gap_ev * E_CHARGE;
+    let thermal = if !temp_k.is_finite() || temp_k <= 0.0 {
+        1.0
+    } else {
+        let arg = delta_j / (2.0 * K_BOLTZMANN * temp_k);
+        if arg > 300.0 {
+            1.0
+        } else {
+            arg.tanh()
+        }
+    };
+    (delta_j / (8.0 * E_CHARGE * E_CHARGE * e_j_hz)) * thermal
+}
 
 /// Deterministic Box–Muller standard-normal generator seeded by [`SplitMix64`].
 struct NormalRng {
@@ -728,6 +771,7 @@ fn eval_rom_with_vars(ctx: &RomEvalCtx<'_>, vals: &[f64]) -> Result<RomEvalValue
     }
 
     let mut drawn_ej_sum: Vec<Option<f64>> = vec![None; rom.ports.len()];
+    let mut ab_state: Vec<Option<(f64, f64, f64)>> = vec![None; rom.ports.len()];
     let mut squid_state: Vec<Option<(f64, f64, f64)>> = vec![None; rom.ports.len()];
 
     for (vi, b) in vars_meta.iter().enumerate() {
@@ -749,6 +793,14 @@ fn eval_rom_with_vars(ctx: &RomEvalCtx<'_>, vals: &[f64]) -> Result<RomEvalValue
                 drawn_ej_sum[*p_idx] = Some(val);
                 clear_port_override(&mut eval_params, &p.name, "lj_override");
                 clear_port_override(&mut eval_params, &p.name, "ej_hz_override");
+            }
+            RomVarBinding::RnPort { p_idx, delta_gap_ev, temp_k } => {
+                let st = ab_state[*p_idx].get_or_insert((val, *delta_gap_ev, *temp_k));
+                st.0 = val;
+            }
+            RomVarBinding::DeltaGapPort { p_idx, r_n_ohm, temp_k } => {
+                let st = ab_state[*p_idx].get_or_insert((*r_n_ohm, val, *temp_k));
+                st.1 = val;
             }
             RomVarBinding::ElPort(p_idx) => {
                 rom.ports[*p_idx].e_l_hz = Some(val);
@@ -789,6 +841,18 @@ fn eval_rom_with_vars(ctx: &RomEvalCtx<'_>, vals: &[f64]) -> Result<RomEvalValue
                 rom.ports[*p_idx].z0_ohm = Some(val);
             }
             RomVarBinding::TanDeltaBulk => {}
+        }
+    }
+
+    for (p_idx, st_opt) in ab_state.into_iter().enumerate() {
+        if let Some((rn, delta_ev, temp_k)) = st_opt {
+            let ej_ab = ambegaokar_baratoff_ej_hz(rn, delta_ev, temp_k);
+            let p = &mut rom.ports[p_idx];
+            p.e_j_hz = (ej_ab > 0.0).then_some(ej_ab);
+            p.l_j_h = (ej_ab > 0.0).then(|| scale / ej_ab);
+            drawn_ej_sum[p_idx] = Some(ej_ab);
+            clear_port_override(&mut eval_params, &p.name, "lj_override");
+            clear_port_override(&mut eval_params, &p.name, "ej_hz_override");
         }
     }
 
@@ -871,6 +935,8 @@ fn clear_param_key(params: &mut Value, key: &str) {
 enum RomVarBinding {
     LjPort(usize),
     EjPort(usize),
+    RnPort { p_idx: usize, delta_gap_ev: f64, temp_k: f64 },
+    DeltaGapPort { p_idx: usize, r_n_ohm: f64, temp_k: f64 },
     ElPort(usize),
     CjPort(usize),
     SquidAsymmetry { p_idx: usize, ej_sum_hz: f64, flux_phi0: f64 },
@@ -1071,9 +1137,9 @@ fn run_rom_uq(
     let raw_unc = state.raw_unc;
     let base_rom = CircuitRom::of(result).ok_or_else(|| Error::invalid("SolveResult has no CircuitRom"))?;
     let basis = params.get("basis").and_then(Value::as_str).unwrap_or("normal_fock");
-    if !matches!(basis, "normal_fock" | "craig_bampton" | "epr") {
+    if !matches!(basis, "normal_fock" | "craig_bampton" | "circuit_hd" | "epr") {
         return Err(Error::invalid(format!(
-            "unknown basis '{basis}' (expected 'normal_fock', 'craig_bampton', or 'epr')"
+            "unknown basis '{basis}' (expected 'normal_fock', 'craig_bampton', 'circuit_hd', or 'epr')"
         )));
     }
     let use_hamiltonian = basis != "epr" && hamiltonian_applies(result);
@@ -1096,13 +1162,26 @@ fn run_rom_uq(
             let (l_nom, e_nom) = resolve_jj_l_and_ej(port.l_j_h.unwrap_or(0.0), port.e_j_hz.unwrap_or(0.0));
             let ej_key_q = format!("E_J_Hz:{}", port.name);
             let lj_key_q = format!("L_J_H:{}", port.name);
+            let rn_key_q = format!("R_n_ohm:{}", port.name);
+            let dg_key_q = format!("delta_gap_ev:{}", port.name);
             let has_ej =
                 raw_unc.contains_key(&ej_key_q) || raw_unc.contains_key("E_J_Hz") || raw_unc.contains_key("ej_hz");
             let has_lj =
                 raw_unc.contains_key(&lj_key_q) || raw_unc.contains_key("L_J_H") || raw_unc.contains_key("lj_h");
+            let has_rn =
+                raw_unc.contains_key(&rn_key_q) || raw_unc.contains_key("R_n_ohm") || raw_unc.contains_key("r_n_ohm");
+            let has_dg = raw_unc.contains_key(&dg_key_q)
+                || raw_unc.contains_key("delta_gap_ev")
+                || raw_unc.contains_key("Delta_gap_eV");
             if has_ej && has_lj {
                 return Err(Error::invalid(format!(
                     "cannot specify aleatoric uncertainties on both E_J_Hz and L_J_H for port '{}'",
+                    port.name
+                )));
+            }
+            if (has_ej || has_lj) && (has_rn || has_dg) {
+                return Err(Error::invalid(format!(
+                    "cannot specify both R_n_ohm/delta_gap_ev and E_J_Hz/L_J_H uncertainties for port '{}'",
                     port.name
                 )));
             }
@@ -1130,6 +1209,54 @@ fn run_rom_uq(
                 if let Some(rv) = resolve_var(raw_unc, k, format!("L_J_H{qtag}"), "rom", l_nom, 1e-24, f64::INFINITY)? {
                     vars.push(rv);
                     bindings.push(RomVarBinding::LjPort(p_idx));
+                }
+            } else if (has_rn || has_dg) && e_nom > 0.0 {
+                let delta_nom = params
+                    .get("delta_gap_ev")
+                    .or_else(|| params.get("Delta_gap_eV"))
+                    .and_then(Value::as_f64)
+                    .filter(|&v| v.is_finite() && v > 0.0)
+                    .unwrap_or(DEFAULT_DELTA_GAP_EV);
+                let temp_k = params
+                    .get("temperature_k")
+                    .and_then(Value::as_f64)
+                    .filter(|&v| v.is_finite() && v >= 0.0)
+                    .unwrap_or(DEFAULT_AB_TEMP_K);
+                let rn_nom = params
+                    .get("r_n_ohm")
+                    .or_else(|| params.get("R_n_ohm"))
+                    .and_then(Value::as_f64)
+                    .filter(|&v| v.is_finite() && v > 0.0)
+                    .unwrap_or_else(|| ambegaokar_baratoff_rn_ohm(e_nom, delta_nom, temp_k));
+                if has_rn && rn_nom > 0.0 {
+                    let k = if raw_unc.contains_key(&rn_key_q) {
+                        rn_key_q.as_str()
+                    } else if raw_unc.contains_key("R_n_ohm") {
+                        "R_n_ohm"
+                    } else {
+                        "r_n_ohm"
+                    };
+                    if let Some(rv) =
+                        resolve_var(raw_unc, k, format!("R_n_ohm{qtag}"), "rom", rn_nom, 1e-6, f64::INFINITY)?
+                    {
+                        vars.push(rv);
+                        bindings.push(RomVarBinding::RnPort { p_idx, delta_gap_ev: delta_nom, temp_k });
+                    }
+                }
+                if has_dg {
+                    let k = if raw_unc.contains_key(&dg_key_q) {
+                        dg_key_q.as_str()
+                    } else if raw_unc.contains_key("delta_gap_ev") {
+                        "delta_gap_ev"
+                    } else {
+                        "Delta_gap_eV"
+                    };
+                    if let Some(rv) =
+                        resolve_var(raw_unc, k, format!("delta_gap_ev{qtag}"), "rom", delta_nom, 1e-9, f64::INFINITY)?
+                    {
+                        vars.push(rv);
+                        bindings.push(RomVarBinding::DeltaGapPort { p_idx, r_n_ohm: rn_nom, temp_k });
+                    }
                 }
             }
 
@@ -1297,6 +1424,34 @@ fn run_rom_uq(
             .collect()
     });
     state.push_with_eb(&nom_eval.defs, &nom_eval.vals, &aleatoric_vec, result, companion_ep.as_deref());
+
+    if basis == "circuit_hd" && use_hamiltonian {
+        if let Ok(sum) = crate::circuit::fem_bridge::circuit_spec_from_rom(&rom_nom, params) {
+            if let Ok((_, hd_state)) = crate::circuit::quantize_circuit(&sum.spec) {
+                let mut hf_count = 0usize;
+                for jj in &hd_state.tc.junctions {
+                    if crate::circuit::effective::compute_spectral_derivatives(
+                        &hd_state.spec,
+                        &hd_state.tc,
+                        &hd_state.bases,
+                        &hd_state.solution,
+                        hd_state.hd_root.as_ref(),
+                        &hd_state.report.spectrum,
+                        &crate::circuit::ir::CircuitDerivParam::JunctionEj(jj.name.clone()),
+                    )
+                    .is_ok()
+                    {
+                        hf_count += 1;
+                    }
+                }
+                if hf_count > 0 {
+                    state.diagnostics.push(format!(
+                        "circuit_hd: analytic Hellmann-Feynman sensitivities computed for {hf_count} nonlinear port(s)"
+                    ));
+                }
+            }
+        }
+    }
 
     for rv in vars {
         state.all_var_specs.push(rv.spec);
@@ -1964,16 +2119,25 @@ fn run_tls_uq(
             None => vec![0.0; modal_voltages.len()],
         };
         let modes = prepare_quasi_electrostatic_tls(e_mesh, e_res, &modal_voltages, &modal_freqs_hz, &tls_val)?;
+        let correlated_tls = params.get("correlated_tls").and_then(Value::as_bool).unwrap_or(true);
         let multi = modes.len() > 1;
+        if multi && correlated_tls {
+            state.diagnostics.push(format!("tls: correlated shared interface loss seeds across {} modes", modes.len()));
+        }
         for m in &modes {
             let prefix = if multi { format!("m{}.", m.mode) } else { String::new() };
+            let mode_seed = if multi && correlated_tls {
+                state.seed ^ 0x7150_C022
+            } else {
+                state.seed ^ (0x7150_0000 + m.mode as u64)
+            };
             push_tls_mode_uq(
                 &m.prepared,
                 &m.params,
                 (m.freq_hz > 0.0).then_some(m.freq_hz),
                 &prefix,
                 e_res,
-                state.seed ^ (0x7150_0000 + m.mode as u64),
+                mode_seed,
                 state,
             )?;
         }
@@ -2174,5 +2338,149 @@ mod tests {
         assert!((rom.c_port_f[0][0] - 75.0e-15).abs() < 1e-28);
         shift_rom_port_capacitance(&mut rom, 1, 1, 2, -3.0e-15);
         assert!((rom.c_port_f[1][1] - 77.0e-15).abs() < 1e-28);
+    }
+
+    #[test]
+    fn ambegaokar_baratoff_formula_and_rom_uq_propagation() {
+        let delta_ev = 180.0e-6_f64;
+        let rn = 8000.0_f64;
+        let temp_k = 0.015_f64;
+        let ej_calc = ambegaokar_baratoff_ej_hz(rn, delta_ev, temp_k);
+        let ej_ref = delta_ev / (8.0 * E_CHARGE * rn);
+        assert!((ej_calc - ej_ref).abs() / ej_ref < 1e-12, "got={ej_calc}, ref={ej_ref}");
+        assert!((ambegaokar_baratoff_rn_ohm(ej_calc, delta_ev, temp_k) - rn).abs() / rn < 1e-12);
+
+        let scale = jj_flux_scale();
+        let c_q = 78.0e-15_f64;
+        let rom = CircuitRom {
+            ports: vec![RomPort {
+                name: "Q1_JJ".into(),
+                kind: "lumped_jj".into(),
+                l_j_h: Some(scale / ej_calc),
+                e_j_hz: Some(ej_calc),
+                c_j_f: 2.0e-15,
+                e_l_hz: None,
+                phi_ext_rad: 0.0,
+                n_g: 0.0,
+                squid_asymmetry: None,
+                z0_ohm: None,
+                direction: [0.0, 1.0, 0.0],
+                formulation: "rank1".into(),
+                dc_shunted: Some(false),
+            }],
+            r_static: 0,
+            r_dyn: 1,
+            k_r: vec![vec![0.0]],
+            c_r: Vec::new(),
+            m_r: vec![vec![c_q / EPS0]],
+            b_r: vec![vec![1.0]],
+            c_port_f: vec![vec![c_q]],
+            modes: Vec::new(),
+        };
+        let res = SolveResult { scalars: vec![rom.scalar()], ..Default::default() };
+        let rep = uq_cqed_with_params(
+            &res,
+            &json!({
+                "basis": "circuit_hd",
+                "n_charge_cut": 15,
+                "seed": 17,
+                "n_samples": 32,
+                "uncertainties": {
+                    "R_n_ohm": { "rel_tol": 0.03 }
+                }
+            }),
+        )
+        .unwrap();
+        assert!(rep.domains_evaluated.iter().any(|d| d == "rom:circuit_hd"));
+        assert!(rep.diagnostics.iter().any(|d| d.contains("Hellmann-Feynman")));
+        let f01 = rep.quantity("f01_Hz").unwrap().aleatoric.as_ref().unwrap();
+        // f01 ~ sqrt(8 E_J E_C) => d ln(f01) / d ln(R_n) ~ -0.5 => ~1.5% rel_sigma for 3% R_n sigma
+        assert!(f01.rel_linear_sigma > 0.01 && f01.rel_linear_sigma < 0.025, "rel={}", f01.rel_linear_sigma);
+    }
+
+    #[test]
+    fn uq_circuit_hd_keeps_prager_synge_epistemic_strictly_separate_from_aleatoric() {
+        let scale = jj_flux_scale();
+        let ej_hz = 16.0e9_f64;
+        let c_q = 75.0e-15_f64;
+        let c_r = 50.0e-15_f64;
+        let c_g = 2.0e-15_f64;
+        let omega_r = 2.0 * PI * 6.8e9;
+        let l_r_inv = omega_r * omega_r * (c_r + c_g);
+        let rom = CircuitRom {
+            ports: vec![RomPort {
+                name: "Q1_JJ".into(),
+                kind: "lumped_jj".into(),
+                l_j_h: Some(scale / ej_hz),
+                e_j_hz: Some(ej_hz),
+                c_j_f: 2.0e-15,
+                e_l_hz: None,
+                phi_ext_rad: 0.0,
+                n_g: 0.0,
+                squid_asymmetry: None,
+                z0_ohm: None,
+                direction: [0.0, 1.0, 0.0],
+                formulation: "rank1".into(),
+                dc_shunted: Some(false),
+            }],
+            r_static: 1,
+            r_dyn: 1,
+            k_r: vec![vec![0.0, 0.0], vec![0.0, MU0 * l_r_inv]],
+            c_r: Vec::new(),
+            m_r: vec![vec![(c_q + c_g * c_g / (c_r + c_g)) / EPS0, -c_g / EPS0], vec![-c_g / EPS0, (c_r + c_g) / EPS0]],
+            b_r: vec![vec![1.0], vec![0.0]],
+            c_port_f: Vec::new(),
+            modes: Vec::new(),
+        };
+        let res = SolveResult { scalars: vec![rom.scalar()], ..Default::default() };
+
+        let mk_cap = |lo: f64, hi: f64| CapacitanceMatrixData {
+            terminals: vec!["Q1_JJ".into()],
+            maxwell_matrix_f: vec![vec![c_q]],
+            mutual_matrix_f: vec![vec![c_q]],
+            ec_matrix_hz: vec![vec![(E_CHARGE * E_CHARGE) / (2.0 * crate::epr::PLANCK_H * c_q)]],
+            maxwell_lower_matrix_f: Some(vec![vec![lo]]),
+            maxwell_upper_matrix_f: Some(vec![vec![hi]]),
+            maxwell_mid_matrix_f: Some(vec![vec![0.5 * (lo + hi)]]),
+            maxwell_error_bound_f: Some(vec![vec![0.5 * (hi - lo)]]),
+            conductance_matrix_s: None,
+            q_dielectric_matrix: None,
+            adapt_history: Vec::new(),
+        };
+        let comp_narrow =
+            SolveResult { scalars: vec![mk_cap(c_q - 1.0e-15, c_q + 1.0e-15).scalar()], ..Default::default() };
+        let comp_wide =
+            SolveResult { scalars: vec![mk_cap(c_q - 5.0e-15, c_q + 5.0e-15).scalar()], ..Default::default() };
+        let dummy_mesh = Mesh::new(2, vec![], vec![], vec![], vec![], vec![]);
+        let params = json!({
+            "basis": "circuit_hd",
+            "n_charge_cut": 13,
+            "n_ho_cut": 6,
+            "qubits": [{ "name": "Q1_JJ", "pads": ["Q1_JJ"] }],
+            "seed": 99,
+            "n_samples": 16,
+            "uncertainties": { "E_J_Hz": { "rel_tol": 0.02 } }
+        });
+
+        let uq_none = uq_cqed_with_params(&res, &params).unwrap();
+        let uq_narrow =
+            uq_cqed_with_companion_and_params(None, &res, Some((&dummy_mesh, &comp_narrow)), &params).unwrap();
+        let uq_wide = uq_cqed_with_companion_and_params(None, &res, Some((&dummy_mesh, &comp_wide)), &params).unwrap();
+
+        let q_none = uq_none.quantity("f01_Hz").unwrap();
+        let q_nar = uq_narrow.quantity("f01_Hz").unwrap();
+        let q_wid = uq_wide.quantity("f01_Hz").unwrap();
+        assert_eq!(
+            q_none.aleatoric.as_ref().unwrap().linear_sigma.to_bits(),
+            q_nar.aleatoric.as_ref().unwrap().linear_sigma.to_bits()
+        );
+        assert_eq!(
+            q_none.aleatoric.as_ref().unwrap().mc_sigma.to_bits(),
+            q_wid.aleatoric.as_ref().unwrap().mc_sigma.to_bits()
+        );
+        assert!(q_wid.epistemic.as_ref().unwrap().half_width > 4.0 * q_nar.epistemic.as_ref().unwrap().half_width);
+        let env_nar = q_nar.outer_envelope.as_ref().unwrap();
+        let env_wid = q_wid.outer_envelope.as_ref().unwrap();
+        assert!(env_wid.bracket_95[1] > env_nar.bracket_95[1]);
     }
 }
