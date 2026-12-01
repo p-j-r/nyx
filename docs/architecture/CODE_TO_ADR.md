@@ -16,6 +16,7 @@ Every source, test, example, data and doc file of the repository maps to the ADR
 | `rust-toolchain.toml` | 13 | pinned compiler |
 | `CLAUDE.md` | 1, 10, 12, 13, 20 | conventions |
 | `AGENTS.md` | 1, 10, 12, 13, 20 | agent-neutral repository guide |
+| `.agents/skills/*` | 94, 97, 113, 120, 133 | project-level AI agent skills and machine-readable solver-selection catalog |
 | `README.md` | 13 | |
 | `LICENSE` | 100 | the AGPL-3.0 text |
 | `NOTICE` | 100 | the dual licence and the parts that keep their own |

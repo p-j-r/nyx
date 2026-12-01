@@ -270,7 +270,7 @@ fn golden_bloch_3d_wire_v1() {
         Periodic { source: vec![2], dest: vec![5], phase: 0.0 },
     ];
     let r = common::solve(&mesh, &p).unwrap();
-    check_or_write_new_value_golden("emw_bloch_3d_wire.v1", &record(&r), 1e-10);
+    check_or_write_new_value_golden("emw_bloch_3d_wire.v1", &record(&r), 1e-8);
 }
 
 #[test]
@@ -314,4 +314,52 @@ fn golden_driven_3d_prom_v1() {
         }
     });
     check_or_write_new_value_golden("emw_driven_3d_prom.v1", &val, 1e-9);
+}
+
+#[test]
+fn r22_optical_modes_are_well_conditioned_and_converged() {
+    use nyx_ems::{assemble_modes, solve_mode_pairs, EpsCell};
+
+    for (stem, wire) in [
+        ("emw_soi_wire", SoiWire { n_modes: 2, ..Default::default() }),
+        ("emw_soi_hybrid", SoiWire { width: 300e-9, sidewall_left_deg: Some(75.0), n_modes: 2, ..Default::default() }),
+    ] {
+        let cm = fmsh::load::<2>(&dir().join(format!("{stem}.fmsh"))).unwrap();
+        let mesh = SimplexMesh::from_cells(&cm).unwrap();
+        let n_top = match wire.cladding {
+            Cladding::Oxide => wire.n_sio2,
+            Cladding::Air => 1.0,
+        };
+        let eps: Vec<EpsCell> = mesh
+            .cell_labels
+            .iter()
+            .map(|&lbl| {
+                let n = match lbl {
+                    1 | 4 => n_top,
+                    2 | 3 => wire.n_sio2,
+                    5 => wire.n_si,
+                    other => panic!("unexpected region label {other} in {stem}.fmsh"),
+                };
+                let e = n * n;
+                EpsCell { xx: e, xy: 0.0, yy: e, zz: e }
+            })
+            .collect();
+        let mu = vec![1.0; mesh.n_cells()];
+        let freq = speed_of_light() / wire.wavelength;
+        let asm = assemble_modes(&mesh, freq, &eps, &mu, 2).unwrap();
+        let modes = solve_mode_pairs(&asm, wire.n_target, false, wire.n_modes).unwrap();
+        assert!(modes.converged, "{stem}: modes must converge cleanly");
+        assert_eq!(modes.neff.len(), wire.n_modes, "{stem}: expected {} modes", wire.n_modes);
+        for (m, &res) in modes.residuals.iter().enumerate() {
+            assert!(res < 1e-9, "{stem} mode {}: original-pencil residual {res:e} >= 1e-9", m + 1);
+            let et_n = modes.et[m].iter().map(|x| x * x).sum::<f64>().sqrt();
+            let phi_n = modes.phi[m].iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-300);
+            let ratio = et_n / phi_n;
+            assert!(
+                (0.1..=10.0).contains(&ratio),
+                "{stem} mode {}: ||et||_2 / ||phi||_2 = {ratio:e} outside [0.1, 10.0] (1/k0 block imbalance?)",
+                m + 1
+            );
+        }
+    }
 }

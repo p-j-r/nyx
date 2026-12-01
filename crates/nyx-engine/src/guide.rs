@@ -27,8 +27,9 @@ mod tests {
     fn every_topic_has_a_card_within_its_size_budget() {
         for t in TOPICS {
             let c = card(t).unwrap_or_else(|| panic!("no card for {t}"));
-            // about 4 characters per token: 800 tokens at most
-            assert!(c.len() < 3600, "{t} has {} characters", c.len());
+            // Ignore Windows CRLF `\r` bytes added by git checkout when checking the token budget (~4 chars/token).
+            let len = c.bytes().filter(|&b| b != b'\r').count();
+            assert!(len < 3600, "{t} has {len} characters");
         }
         assert!(card("nope").is_none());
     }

@@ -467,12 +467,15 @@ pub fn bloch_fields_cells(
             }
         }
 
-        let big =
-            e_phys
-                .iter()
-                .flat_map(|v| v.iter())
-                .cloned()
-                .fold(c(0.0, 0.0), |m, z| if z.norm() > m.norm() { z } else { m });
+        // Require a clear margin (> 1e-7 rel) before replacing `big` so symmetric twin maxima in
+        // periodic unit cells deterministically select the first node across x86_64 and arm64.
+        let big = e_phys.iter().flat_map(|v| v.iter()).cloned().fold(c(0.0, 0.0), |m, z| {
+            if z.norm() > m.norm() * (1.0 + 1e-7) {
+                z
+            } else {
+                m
+            }
+        });
         let rot = if big.norm() > 0.0 { big.conj() / big.norm() } else { c(1.0, 0.0) };
         let mag: Vec<f64> =
             e_phys.iter().map(|v| (v[0].norm_sqr() + v[1].norm_sqr() + v[2].norm_sqr()).sqrt()).collect();
@@ -996,12 +999,15 @@ pub fn bloch_fields_cells_mixed(
         let e_phys: Vec<[C; 3]> = sampled.iter().map(|p| p.0).collect();
         let curl_k_phys: Vec<[C; 3]> = sampled.iter().map(|p| p.1).collect();
 
-        let big =
-            e_phys
-                .iter()
-                .flat_map(|v| v.iter())
-                .cloned()
-                .fold(c(0.0, 0.0), |m, z| if z.norm() > m.norm() { z } else { m });
+        // Require a clear margin (> 1e-7 rel) before replacing `big` so symmetric twin maxima in
+        // periodic unit cells deterministically select the first node across x86_64 and arm64.
+        let big = e_phys.iter().flat_map(|v| v.iter()).cloned().fold(c(0.0, 0.0), |m, z| {
+            if z.norm() > m.norm() * (1.0 + 1e-7) {
+                z
+            } else {
+                m
+            }
+        });
         let rot = if big.norm() > 0.0 { big.conj() / big.norm() } else { c(1.0, 0.0) };
         let mag: Vec<f64> =
             e_phys.iter().map(|v| (v[0].norm_sqr() + v[1].norm_sqr() + v[2].norm_sqr()).sqrt()).collect();

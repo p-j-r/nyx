@@ -223,10 +223,15 @@ fn xcut_tfln_electro_optic_modulator_vpi_l_vs_analytical_overlap() {
     let ems_manual = Ems.solve(&mesh_opt, &manual_spec, &mut ctx_manual).expect("manual perturbed solve");
     let d_neff_manual = ems_manual.solutions[te_idx_0].eigenvalue.unwrap()[0] - neff_0;
 
-    let rel_err_oracle = (d_neff_sim - d_neff_manual).abs() / d_neff_manual.abs();
+    let rel_err_oracle = (d_neff_pos - d_neff_manual).abs() / d_neff_manual.abs();
     assert!(
         rel_err_oracle < 1e-5,
-        "EO Delta n_eff ({d_neff_sim:.6e}) vs manual rotated tensor oracle ({d_neff_manual:.6e}): rel_err = {rel_err_oracle:.3e} >= 1e-5"
+        "EO +V Delta n_eff ({d_neff_pos:.6e}) vs manual rotated tensor oracle ({d_neff_manual:.6e}): rel_err = {rel_err_oracle:.3e} >= 1e-5"
+    );
+    let rel_err_sym = (d_neff_sim - d_neff_pos).abs() / d_neff_pos.abs();
+    assert!(
+        rel_err_sym < 2e-4,
+        "EO symmetric central diff ({d_neff_sim:.6e}) vs +V ({d_neff_pos:.6e}) O(Delta_eps^2) curvature: rel_err = {rel_err_sym:.3e} >= 2e-4"
     );
 
     // Compute exact geometric group index n_g_geom = c_0 * U_tot / P_y from unperturbed non-dispersive tensor solve

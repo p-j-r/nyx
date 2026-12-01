@@ -1,0 +1,2848 @@
+{
+  "meta": {
+    "schema_version": "1.0",
+    "nyx_version": "0.3.1",
+    "si_units_only": true,
+    "wafer_frame": {
+      "x": "lateral",
+      "y": "propagation (+y, exp(-j beta y))",
+      "z": "wafer surface normal",
+      "solid_voigt_order": "(x, z, y)"
+    },
+    "domains": [
+      {
+        "id": "cqed",
+        "label": "Superconducting Qubits & cQED",
+        "summary": "Planar and 3D transmon/fluxonium capacitance, kinetic inductance, EPR, Craig-Bampton quantization, microwave S-parameters, TLS loss, and ASME V&V 20 UQ.",
+        "accent_hex": "#2563EB"
+      },
+      {
+        "id": "photonics",
+        "label": "Integrated & Free-Space Photonics",
+        "summary": "2D waveguides, WGM microdisks, 3D photonic/Bloch crystals, long-device EME, multi-port driven scattering, chi(2)/chi(3) nonlinear optics, DGTD, and FDTD.",
+        "accent_hex": "#7C3AED"
+      },
+      {
+        "id": "optomechanics",
+        "label": "Optomechanics & Brillouin Scattering (SBS)",
+        "summary": "Forward and backward stimulated Brillouin scattering (FSBS/BSBS) in 2D waveguides and axisymmetric WGM resonators plus 3D optomechanical crystal (OMC) cavities.",
+        "accent_hex": "#059669"
+      },
+      {
+        "id": "mems_piezo",
+        "label": "Solid Mechanics, MEMS & Piezoelectrics",
+        "summary": "Static structural/thermomechanical elasticity, 3D and axisymmetric PML anchor-loss eigenmodes, Akhiezer Q_m, 2.5D SAW/Lamb waveguides, and multi-port piezo mBVD resonators.",
+        "accent_hex": "#D97706"
+      },
+      {
+        "id": "thermal_multiphysics",
+        "label": "Thermal, Conduction, Multiphysics & Adjoint Optimization",
+        "summary": "Stationary/transient heat transfer, Ohmic Joule conduction, two-way Anderson coupled loops, one-way field transfers, and discrete adjoint shape/material/topology optimization.",
+        "accent_hex": "#DC2626"
+      }
+    ]
+  },
+  "decision_tree": [
+    {
+      "node_id": "root",
+      "domain": "all",
+      "question": "Which primary physical domain describes your device or workflow?",
+      "help_text": "All inputs and outputs in nyx use strict SI units (m, Hz, K, W, F, H, Ohm) in the wafer frame (x lateral, +y propagation, z wafer normal).",
+      "options": [
+        {
+          "id": "opt_cqed",
+          "label": "Superconducting Qubits & cQED",
+          "description": "Qubit/coupler capacitance, kinetic/geometric inductance, 3D cavity EPR/Hamiltonian quantization, microwave S21/BBQ, TLS Q-factor, or UQ.",
+          "next_node": "cqed_goal"
+        },
+        {
+          "id": "opt_photonics",
+          "label": "Integrated & Free-Space Photonics",
+          "description": "Guided modes, WGM rings/disks, Bloch gratings, long tapers/DBRs, 3D cavities, driven S-params/scattering, nonlinear chi(2)/chi(3), or time-domain DGTD/FDTD.",
+          "next_node": "photonics_regime"
+        },
+        {
+          "id": "opt_optomech",
+          "label": "Optomechanics & Brillouin Scattering (SBS)",
+          "description": "Photoelastic + moving-boundary vacuum coupling g_0 and forward/backward SBS gain G_B across optical and mechanical modes.",
+          "next_node": "optomech_geom"
+        },
+        {
+          "id": "opt_mems",
+          "label": "Solid Mechanics, MEMS & Piezoelectrics",
+          "description": "Static deformation, 3D or axisymmetric mechanical resonators with PML anchor loss, 2.5D SAW/Lamb waveguides, or driven piezoelectric BAW/SAW mBVD extraction.",
+          "next_node": "mems_goal"
+        },
+        {
+          "id": "opt_thermal_opt",
+          "label": "Thermal, Conduction, Multiphysics Loops & Adjoint Optimization",
+          "description": "Stationary/transient heat, DC Joule conduction, two-way Anderson electrothermal/photothermal loops, or gradient-based shape/topology optimization.",
+          "next_node": "thermal_opt_goal"
+        }
+      ]
+    },
+    {
+      "node_id": "cqed_goal",
+      "domain": "cqed",
+      "question": "What cQED quantity do you need to extract?",
+      "help_text": "For planar chips, combine electrostatic C_ij (dfs) with full-wave 3D cavity/driven EM (ems) for the highest kappa and E_C accuracy.",
+      "options": [
+        {
+          "id": "cqed_cap",
+          "label": "Capacitance matrix C_ij, E_C, AC dielectric loss, or quasi-static TLS",
+          "description": "P2 quarter-point volumetric FEM + far_field, no-QP FR-11/3D TLS, Prager-Synge AMR bounds, or planar_bem for narrow-gap IDCs.",
+          "recipe_ids": [
+            "dfs_electrostatic"
+          ]
+        },
+        {
+          "id": "cqed_ind",
+          "label": "Inductance matrix L_ij or London thin-film kinetic inductance",
+          "description": "2D cross-section, planar stream-function, or 3D mixed magnetostatics with london_sheet, current_terminal, and flux_loop.",
+          "recipe_ids": [
+            "dfs_magnetostatic"
+          ]
+        },
+        {
+          "id": "cqed_cavity",
+          "label": "3D cavity/qubit eigenmodes, EPR, Craig-Bampton / Fock Hamiltonian, or Purcell T_1",
+          "description": "Planar sheet-stack or 3D cavity with lumped_jj, lumped_port, and surface_impedance BCS thin films.",
+          "recipe_ids": [
+            "ems_cavity"
+          ]
+        },
+        {
+          "id": "cqed_driven",
+          "label": "Driven microwave S21/Z/Y sweep, Taubin circle fit, BBQ modes, or Touchstone",
+          "description": "3D frequency-domain Hermite/Galerkin PROM sweep with waveport / lumped_port.",
+          "recipe_ids": [
+            "ems_driven"
+          ]
+        },
+        {
+          "id": "cqed_full",
+          "label": "Full hybrid planar chip workflow (C_ij + 3D EPR/Hamiltonian + TLS + UQ)",
+          "description": "Recommended end-to-end cQED flow combining dfs::electrostatic, ems::cavity/driven, hybrid TLS, and zero-solve uq_cqed.",
+          "recipe_ids": [
+            "cqed_planar_hybrid_full"
+          ]
+        }
+      ]
+    },
+    {
+      "node_id": "photonics_regime",
+      "domain": "photonics",
+      "question": "Is your photonic problem linear frequency-domain, nonlinear frequency-domain, or broadband time-domain?",
+      "help_text": "Prefer frequency-domain FEM/EME for narrowband high-Q or modal problems; choose DGTD/FDTD for broadband pulses or large transient volumes.",
+      "options": [
+        {
+          "id": "phot_lin_eigen",
+          "label": "Linear eigenmodes (waveguide, WGM, Bloch crystal, or 3D cavity)",
+          "description": "Compute n_eff, resonant frequency f_0, Q-factor, polarization, or Bloch dispersion n_B / n_g.",
+          "next_node": "photonics_eigen"
+        },
+        {
+          "id": "phot_lin_prop",
+          "label": "Linear transmission, scattering, tapers, couplers, DBRs, or far-field radiation",
+          "description": "Multi-port S-parameters, diffraction gratings, Gaussian/dipole scattered-field excitations, or long +y propagation.",
+          "next_node": "photonics_prop"
+        },
+        {
+          "id": "phot_nonlin",
+          "label": "Nonlinear optics: chi(2) SHG/SFG/DFG/OPA (QPM) or chi(3) Kerr/TPA/FCA",
+          "description": "2D nonlinear waveguide gamma/A_eff/n_eff(P) or 3D harmonic-balance / coupled-wave FEM with arclength bistability.",
+          "next_node": "photonics_nonlinear"
+        },
+        {
+          "id": "phot_td",
+          "label": "Time-domain pulse propagation, broadband spectra, or multiscale nanogaps",
+          "description": "Unstructured curved high-order DGTD (LTS) or structured subpixel Yee FDTD (CPU/GPU).",
+          "next_node": "photonics_timedomain"
+        }
+      ]
+    },
+    {
+      "node_id": "photonics_eigen",
+      "domain": "photonics",
+      "question": "What is the geometry dimensionality and periodicity of the optical eigenmode problem?",
+      "help_text": "Use 2D cross-sections whenever translational or rotational invariance holds; reserve 3D for true 3D confinement or periodic unit cells.",
+      "options": [
+        {
+          "id": "phot_wg_2d",
+          "label": "2D waveguide cross-section (x-z plane, propagation along +y)",
+          "description": "SOI/SiN/LN wires, ribs, graphene sheet_2d, gyrotropic isolators, PML radiation loss.",
+          "recipe_ids": [
+            "ems_modes"
+          ]
+        },
+        {
+          "id": "phot_wgm",
+          "label": "2D axisymmetric body of revolution (r-z half-plane, WGM microdisk/ring)",
+          "description": "Whispering-gallery modes indexed by azimuthal_order m.",
+          "recipe_ids": [
+            "ems_axisymmetric_modes"
+          ]
+        },
+        {
+          "id": "phot_bloch",
+          "label": "3D periodic waveguide or leaky grating unit cell at fixed frequency",
+          "description": "Sub-wavelength gratings (SWG) and leaky couplers solving directly for complex Bloch index n_B and n_g.",
+          "recipe_ids": [
+            "ems_bloch"
+          ]
+        },
+        {
+          "id": "phot_cav3d",
+          "label": "3D photonic crystal cavity, Mie resonator, or Bloch k-point sweep",
+          "description": "Full 3D curl-curl eigensolver with optional sweep_axis='Z' conformal prisms and curved=True.",
+          "recipe_ids": [
+            "ems_cavity"
+          ]
+        }
+      ]
+    },
+    {
+      "node_id": "photonics_prop",
+      "domain": "photonics",
+      "question": "Does the device propagate mostly along +y over many wavelengths (taper/coupler/DBR), or is it a general 3D scatterer/circuit?",
+      "help_text": "EME beats 3D driven FEM by orders of magnitude on long devices and O(log N) periodic Bragg reflectors.",
+      "options": [
+        {
+          "id": "phot_eme",
+          "label": "Long +y waveguide structure: taper, directional coupler, bend, or N-period DBR",
+          "description": "FEM-native Eigenmode Expansion with BLAKE3 slice deduplication and analytical eme_sweep.",
+          "recipe_ids": [
+            "ems_eme"
+          ]
+        },
+        {
+          "id": "phot_driven",
+          "label": "General 3D multi-port S-parameters, diffraction grating, or beam/dipole scattering",
+          "description": "3D driven FEM with PROM fast frequency sweep, waveport/diffraction_port, farfield, and overlap_beam.",
+          "recipe_ids": [
+            "ems_driven"
+          ]
+        }
+      ]
+    },
+    {
+      "node_id": "photonics_nonlinear",
+      "domain": "photonics",
+      "question": "Do you want 2D nonlinear waveguide parameters or a 3D driven nonlinear interaction?",
+      "help_text": "Material TOML files carry [nonlinear] chi2/qpm/chi3 blocks (format = 2).",
+      "options": [
+        {
+          "id": "phot_nl_2d",
+          "label": "2D waveguide Kerr gamma, A_eff, TPA FOM, and power-dependent n_eff(P)",
+          "description": "Fixed-power bordered Newton continuation on a 2D cross-section.",
+          "recipe_ids": [
+            "ems_nonlinear_modes"
+          ]
+        },
+        {
+          "id": "phot_nl_3d",
+          "label": "3D chi(2) QPM SHG/SFG/DFG/OPA or chi(3) Kerr arclength optical bistability",
+          "description": "Harmonic-balance and coupled-wave 3D FEM with depleted/undepleted coupling and Keller arclength continuation.",
+          "recipe_ids": [
+            "ems_nonlinear_driven"
+          ]
+        }
+      ]
+    },
+    {
+      "node_id": "photonics_timedomain",
+      "domain": "photonics",
+      "question": "Does the geometry feature multiscale nanogaps/curved scatterers/2D sheets, or is it a large broadband volume suited to a Cartesian Yee grid?",
+      "help_text": "Both DGTD and FDTD support CPU and opt-in wgpu GPU backends plus instantaneous chi(2)/chi(3) nonlinearity.",
+      "options": [
+        {
+          "id": "phot_dgtd",
+          "label": "Multiscale nanogaps, curved scatterers, mixed cells, or 2D graphene sheets",
+          "description": "High-order unstructured DGTD with power-of-two Local Time-Stepping (LTS) and Rankine-Hugoniot upwind flux.",
+          "recipe_ids": [
+            "ems_dgtd"
+          ]
+        },
+        {
+          "id": "phot_fdtd",
+          "label": "Broadband transmission/reflection, large 3D volume, or Prony cavity Q-finder",
+          "description": "SIMD structured subpixel Yee FDTD with Farjadpour averaging, Dey-Mittra PEC, and FEM-seeded mode ports.",
+          "recipe_ids": [
+            "ems_fdtd"
+          ]
+        }
+      ]
+    },
+    {
+      "node_id": "optomech_geom",
+      "domain": "optomechanics",
+      "question": "What geometry hosts the optomechanical or Brillouin interaction?",
+      "help_text": "Use per-physics set_mesh(physics='sms', active_domains=['Si']) so mechanical solves skip air/vacuum cleanly while analyse('optomechanics') transfers fields across meshes.",
+      "options": [
+        {
+          "id": "om_wg_sbs",
+          "label": "2D waveguide Forward (FSBS) or Backward (BSBS) Brillouin scattering",
+          "description": "ems::modes (with n_target < 0 + stash_result for BSBS if non-reciprocal) + sms::modes (q = beta_p - beta_s) -> analyse('optomechanics').",
+          "recipe_ids": [
+            "optomechanics_brillouin_sbs",
+            "ems_modes",
+            "sms_modes"
+          ]
+        },
+        {
+          "id": "om_wgm_sbs",
+          "label": "2D axisymmetric WGM microdisk/ring Brillouin scattering (m_p - m_s = M)",
+          "description": "ems::axisymmetric_modes + sms::axisymmetric_eigenfrequency with 2*pi*r weighting and azimuthal phase matching.",
+          "recipe_ids": [
+            "optomechanics_brillouin_sbs",
+            "ems_axisymmetric_modes",
+            "sms_axisymmetric_eigenfrequency"
+          ]
+        },
+        {
+          "id": "om_3d_omc",
+          "label": "3D optomechanical crystal (OMC) cavity",
+          "description": "ems::cavity + sms::eigenfrequency on sweep_axis='Z' conformal prisms (curved=True for ems) -> analyse('optomechanics').",
+          "recipe_ids": [
+            "optomechanics_brillouin_sbs",
+            "ems_cavity",
+            "sms_eigenfrequency"
+          ]
+        }
+      ]
+    },
+    {
+      "node_id": "mems_goal",
+      "domain": "mems_piezo",
+      "question": "What solid-mechanics or piezoelectric response are you computing?",
+      "help_text": "Set piezoelectric='auto' (default) to automatically couple (u, phi) whenever electrical BCs are present; use u_domains when piezo devices are surrounded by air.",
+      "options": [
+        {
+          "id": "mems_static",
+          "label": "Static displacement, stress, thermal expansion, or static piezoelectric actuation",
+          "description": "2D plane strain/stress or 3D elasticity with fixed/load BCs, imported temperature, or static infinite_element.",
+          "recipe_ids": [
+            "sms_static"
+          ]
+        },
+        {
+          "id": "mems_eig3d",
+          "label": "3D (or 2D planar) vibration modes, PML anchor loss, or Akhiezer Q_m",
+          "description": "Signed complex Q = Re(f) / (2 Im(f)) with structured curvilinear PML and viscoelastic damping.",
+          "recipe_ids": [
+            "sms_eigenfrequency"
+          ]
+        },
+        {
+          "id": "mems_axisym",
+          "label": "Axisymmetric disk/ring vibration modes, cylindrical PML anchor loss, or 6mm piezo",
+          "description": "2D (r, z) half-plane with azimuthal_order m and cylindrical absorbing layers.",
+          "recipe_ids": [
+            "sms_axisymmetric_eigenfrequency"
+          ]
+        },
+        {
+          "id": "mems_wg",
+          "label": "2.5D elastic / piezoelectric waveguide modes (SAW, Lamb, or acoustic cores)",
+          "description": "Cross-section (x, z) modes with exp(-j q y) longitudinal wavevector q.",
+          "recipe_ids": [
+            "sms_modes"
+          ]
+        },
+        {
+          "id": "mems_driven",
+          "label": "Driven multi-port piezoelectric Y/Z/S sweep and mBVD resonator extraction",
+          "description": "Hermite/Galerkin PROM sweep with terminal electrodes -> analyse('piezo_resonator') and analyse('network').",
+          "recipe_ids": [
+            "sms_driven"
+          ]
+        }
+      ]
+    },
+    {
+      "node_id": "thermal_opt_goal",
+      "domain": "thermal_multiphysics",
+      "question": "Which thermal, conduction, coupled multiphysics, or optimization workflow do you need?",
+      "help_text": "One-way coupling runs automatically in dependency order; two-way thermal feedback uses opt-in set_coupled_loop (Anderson acceleration).",
+      "options": [
+        {
+          "id": "th_stat",
+          "label": "Stationary heat transfer (Kirchhoff k(T), convection, radiation, far_field/IE)",
+          "description": "Steady-state temperature T(x) in 2D or 3D.",
+          "recipe_ids": [
+            "dfs_heat_stationary"
+          ]
+        },
+        {
+          "id": "th_trans",
+          "label": "Transient heat transfer (BDF2 time stepping)",
+          "description": "Time-dependent thermal evolution from initial field t0 to t_end.",
+          "recipe_ids": [
+            "dfs_heat_transient"
+          ]
+        },
+        {
+          "id": "th_cond",
+          "label": "Steady DC electrical conduction & Ohmic Joule heating",
+          "description": "Computes current flow and exports conservative Q_joule (heat_source) for thermal coupling.",
+          "recipe_ids": [
+            "dfs_conduction"
+          ]
+        },
+        {
+          "id": "th_coupled",
+          "label": "Two-way Anderson electrothermal / photothermal loop or one-way multiphysics chain",
+          "description": "Self-consistent conduction <-> heat_stationary, ems::driven <-> heat_stationary, or thermo-optic/EO/PE/thermomechanical pipelines.",
+          "recipe_ids": [
+            "multiphysics_anderson_thermal"
+          ]
+        },
+        {
+          "id": "th_adjoint",
+          "label": "Discrete adjoint sensitivities or gradient-based shape/material/topology optimization",
+          "description": "sensitivity_run and optimize_run (L-BFGS, NCG, MMA + Helmholtz PDE density filter + beta continuation).",
+          "recipe_ids": [
+            "adjoint_topology_optimization"
+          ]
+        }
+      ]
+    }
+  ],
+  "recipes": [
+    {
+      "id": "dfs_electrostatic",
+      "domain": "cqed",
+      "title": "Electrostatics & Multi-Terminal Capacitance (dfs::electrostatic)",
+      "when_to_pick": "Computing potential V, electric field E, multi-terminal Maxwell/mutual capacitance C_ij, charging energy E_C, AC dielectric loss G_ij/Q_diel (freq > 0), or quasi-static dielectric TLS participation in 2D or 3D.",
+      "when_not_to_pick": "Do not pick when wave retardation (device size > lambda/15), inductive coupling, or microwave resonant modes dominate; use ems::cavity or ems::driven instead.",
+      "alternatives": [
+        "dfs_magnetostatic",
+        "ems_cavity",
+        "cqed_planar_hybrid_full"
+      ],
+      "dim": [
+        2,
+        3
+      ],
+      "physics": "dfs",
+      "study": "electrostatic",
+      "order": 2,
+      "study_params": {
+        "formulation": "volumetric_fem",
+        "singular_edges": "quarter_point",
+        "flux_bounds": "none",
+        "adapt_passes": 1,
+        "freq": 0.0
+      },
+      "physics_params": {
+        "solver": "auto",
+        "tol": 1e-10,
+        "amg_line_smooth": true
+      },
+      "mesh_profile": {
+        "key_settings": {
+          "h": "device_scale / 10",
+          "singular_edges": "quarter_point (omit for FR-11 / 3D TLS / flux_bounds)",
+          "corner_grading": true,
+          "gap_cells": 1.05,
+          "z_coarsen": false
+        },
+        "notes": "Use P2 + singular_edges='quarter_point' + far_field(order=2) for highest single-grid accuracy (~0.6-1.5% vs Q3D). Turn singular_edges='none' for FR-11 metal_thickness_m, 3D tls_participation, or AMR + flux_bounds='midpoint'. Switch to formulation='planar_bem' with richardson=True for narrow-gap (< 3 um) filleted IDCs."
+      },
+      "conditions": [
+        {
+          "physics": "dfs",
+          "kind": "terminal",
+          "on_example": "pad1",
+          "params": {
+            "name": "c1"
+          },
+          "note": "Solves N terminals in one factorization for Maxwell C_ij."
+        },
+        {
+          "physics": "dfs",
+          "kind": "far_field",
+          "on_example": "outer",
+          "params": {
+            "order": 2
+          },
+          "note": "Exact 2nd-order spherical/circular asymptotic Robin BC (single-solve open boundary; replaces box ground when modeling isolated chips)."
+        },
+        {
+          "physics": "dfs",
+          "kind": "ground",
+          "on_example": "outer",
+          "params": {},
+          "note": "Use instead of far_field for shielded metallic enclosures."
+        },
+        {
+          "physics": "dfs",
+          "kind": "open",
+          "on_example": "outer",
+          "params": {},
+          "note": "1st-order 1/r Robin open boundary alternative."
+        },
+        {
+          "physics": "dfs",
+          "kind": "infinite_element",
+          "on_example": "ie_shell",
+          "params": {
+            "coord": "spherical",
+            "profile": "rational"
+          },
+          "note": "Native Quad/Prism/Hex rational or exponential IE for open domains."
+        },
+        {
+          "physics": "dfs",
+          "kind": "potential",
+          "on_example": "gate",
+          "params": {
+            "value": 1.0
+          },
+          "note": "Fixed potential Dirichlet BC (e.g. for gated graphene dfs.V -> ems.potential or EO modulator dfs.E -> ems.electric_field)."
+        },
+        {
+          "physics": "dfs",
+          "kind": "surface_charge",
+          "on_example": "interface",
+          "params": {
+            "density": 0.0
+          },
+          "note": "Prescribed Neumann surface charge density (C/m^2)."
+        }
+      ],
+      "analyses": [
+        "capacitance_matrix",
+        "tls_participation",
+        "uq_cqed"
+      ],
+      "verification": "Run convergence_check(physics='dfs', factor=1/1.5, scale_sizes=True, extrapolate='richardson_log_spd') or enable flux_bounds='midpoint' with adapt_passes=3 (no QP) for certified Prager-Synge [C_low, C_up] brackets.",
+      "references": [
+        "ADR 103",
+        "ADR 115",
+        "ADR 120",
+        "ADR 121",
+        "crates/nyx-engine/tests/accuracy_features_e2e.rs"
+      ]
+    },
+    {
+      "id": "dfs_magnetostatic",
+      "domain": "cqed",
+      "title": "Magnetostatics & London Kinetic Inductance (dfs::magnetostatic)",
+      "when_to_pick": "Computing multi-terminal geometric and kinetic inductance matrices L_ij, magnetic vector potential A, flux B, and London supercurrent sheets in 2D cross-sections, planar thin films, or 3D loops.",
+      "when_not_to_pick": "Do not pick for microwave resonant frequency shifts with capacitive/displacement currents; use ems::cavity with surface_impedance instead.",
+      "alternatives": [
+        "dfs_electrostatic",
+        "ems_cavity"
+      ],
+      "dim": [
+        2,
+        3
+      ],
+      "physics": "dfs",
+      "study": "magnetostatic",
+      "order": 2,
+      "study_params": {
+        "formulation": "auto"
+      },
+      "physics_params": {
+        "solver": "auto",
+        "tol": 1e-10
+      },
+      "mesh_profile": {
+        "key_settings": {
+          "h": "trace_width / 4",
+          "pml_mode": "auto"
+        },
+        "notes": "formulation='auto' picks cross_section in 2D and mixed_3d in 3D; choose planar_stream for thin-film planar stream-function inductance. Use curl-Robin far_field or native Prism/Hex infinite_element on tight 3D boxes to cut wall bias by >10x."
+      },
+      "conditions": [
+        {
+          "physics": "dfs",
+          "kind": "current_terminal",
+          "on_example": "coil_port",
+          "params": {
+            "name": "L1",
+            "current": 1.0
+          },
+          "note": "Excites loop/trace terminal for inductance_matrix extraction."
+        },
+        {
+          "physics": "dfs",
+          "kind": "london_sheet",
+          "on_example": "nb_film",
+          "params": {
+            "material": "niobium_sc_emft",
+            "thickness": 1e-07
+          },
+          "note": "Superconducting thin-film kinetic inductance sheet."
+        },
+        {
+          "physics": "dfs",
+          "kind": "flux_loop",
+          "on_example": "squid_loop",
+          "params": {
+            "name": "Phi1",
+            "flux_wb": 0.0
+          },
+          "note": "Fluxoid / trapped-flux loop constraint."
+        },
+        {
+          "physics": "dfs",
+          "kind": "far_field",
+          "on_example": "outer",
+          "params": {
+            "order": 1
+          },
+          "note": "3D curl-Robin open boundary reducing wall bias vs PEC box."
+        },
+        {
+          "physics": "dfs",
+          "kind": "infinite_element",
+          "on_example": "ie_shell",
+          "params": {
+            "coord": "spherical",
+            "profile": "rational"
+          },
+          "note": "Native mixed-cell rational IE open boundary."
+        }
+      ],
+      "analyses": [
+        "inductance_matrix"
+      ],
+      "verification": "Check inductance symmetry/SPD and run convergence_check(physics='dfs', factor=0.7, scale_sizes=True); verify open-boundary sensitivity.",
+      "references": [
+        "ADR 103",
+        "ADR 128",
+        "crates/nyx-dfs/tests/open_boundaries_ie.rs"
+      ]
+    },
+    {
+      "id": "dfs_conduction",
+      "domain": "thermal_multiphysics",
+      "title": "Steady DC Conduction & Joule Heating (dfs::conduction)",
+      "when_to_pick": "Computing steady Ohmic current flow (-div(sigma(T) grad V) = 0), resistance, and conservative volumetric Joule heat source Q_joule for thermal heaters, thermo-optic phase shifters, and interconnects.",
+      "when_not_to_pick": "Do not pick for capacitive displacement currents (use dfs::electrostatic) or RF/microwave skin-effect losses (use ems::driven).",
+      "alternatives": [
+        "dfs_heat_stationary",
+        "multiphysics_anderson_thermal"
+      ],
+      "dim": [
+        2,
+        3
+      ],
+      "physics": "dfs",
+      "study": "conduction",
+      "order": 2,
+      "study_params": {},
+      "physics_params": {
+        "solver": "auto",
+        "tol": 1e-10
+      },
+      "mesh_profile": {
+        "key_settings": {
+          "h": "heater_width / 4"
+        },
+        "notes": "Exports conservative mass-projected dfs.Q_joule ('heat_source') and accepts dfs.temperature for temperature-dependent sigma(T) inside set_coupled_loop."
+      },
+      "conditions": [
+        {
+          "physics": "dfs",
+          "kind": "voltage",
+          "on_example": "pad_pos",
+          "params": {
+            "value": 1.0
+          },
+          "note": "Applied DC voltage (V)."
+        },
+        {
+          "physics": "dfs",
+          "kind": "ground",
+          "on_example": "pad_gnd",
+          "params": {},
+          "note": "0 V reference electrode."
+        },
+        {
+          "physics": "dfs",
+          "kind": "current_density",
+          "on_example": "inlet",
+          "params": {
+            "value": 1000000.0
+          },
+          "note": "Prescribed normal current density (A/m^2)."
+        }
+      ],
+      "analyses": [],
+      "verification": "Verify total integrated Q_joule equals V * I (Joule power conservation) via integrate(physics='dfs', expr='Q_joule').",
+      "references": [
+        "ADR 139",
+        "crates/nyx-dfs/tests/fr38_thermal.rs"
+      ]
+    },
+    {
+      "id": "dfs_heat_stationary",
+      "domain": "thermal_multiphysics",
+      "title": "Stationary Heat Transfer (dfs::heat_stationary)",
+      "when_to_pick": "Computing steady-state temperature fields T(x) with nonlinear Kirchhoff conductivity k(T), convective cooling, Stefan-Boltzmann radiation, open-domain far_field/infinite_element, or imported Joule/optical heat sources.",
+      "when_not_to_pick": "Do not pick for thermal rise/fall dynamics or pulsed heating; use dfs::heat_transient instead.",
+      "alternatives": [
+        "dfs_heat_transient",
+        "multiphysics_anderson_thermal"
+      ],
+      "dim": [
+        2,
+        3
+      ],
+      "physics": "dfs",
+      "study": "heat_stationary",
+      "order": 2,
+      "study_params": {},
+      "physics_params": {
+        "solver": "auto",
+        "tol": 1e-10
+      },
+      "mesh_profile": {
+        "key_settings": {
+          "h": "feature_size / 3"
+        },
+        "notes": "Exports dfs.T ('temperature') to ems (thermo-optic dn/dT), sms (thermal expansion), or dfs::conduction (sigma(T)). Supports far_field(t_inf=...) and native mixed-cell infinite_element."
+      },
+      "conditions": [
+        {
+          "physics": "dfs",
+          "kind": "temperature",
+          "on_example": "substrate.bottom",
+          "params": {
+            "value": 293.15
+          },
+          "note": "Fixed heat-sink temperature in Kelvin."
+        },
+        {
+          "physics": "dfs",
+          "kind": "flux",
+          "on_example": "heater_face",
+          "params": {
+            "value": 10000.0
+          },
+          "note": "Prescribed inward heat flux (W/m^2)."
+        },
+        {
+          "physics": "dfs",
+          "kind": "convection",
+          "on_example": "top",
+          "params": {
+            "h": 10.0,
+            "t_ext": 293.15
+          },
+          "note": "Robin convective cooling h*(T - T_ext)."
+        },
+        {
+          "physics": "dfs",
+          "kind": "radiation",
+          "on_example": "top",
+          "params": {
+            "emissivity": 0.85,
+            "t_ambient": 293.15,
+            "view_factor": 1.0
+          },
+          "note": "Nonlinear Newton-solved Stefan-Boltzmann surface radiation."
+        },
+        {
+          "physics": "dfs",
+          "kind": "far_field",
+          "on_example": "outer",
+          "params": {
+            "order": 1,
+            "t_inf": 293.15
+          },
+          "note": "Asymptotic Robin open thermal boundary approaching t_inf."
+        },
+        {
+          "physics": "dfs",
+          "kind": "infinite_element",
+          "on_example": "ie_shell",
+          "params": {
+            "coord": "spherical",
+            "profile": "rational"
+          },
+          "note": "Native mixed-cell rational/exponential open thermal IE."
+        }
+      ],
+      "analyses": [],
+      "verification": "Check energy balance (heat in = flux + convection + radiation out) and mesh convergence via convergence_check(physics='dfs').",
+      "references": [
+        "ADR 128",
+        "ADR 139",
+        "crates/nyx-dfs/tests/fr38_thermal.rs",
+        "crates/nyx-dfs/tests/open_boundaries_ie.rs"
+      ]
+    },
+    {
+      "id": "dfs_heat_transient",
+      "domain": "thermal_multiphysics",
+      "title": "Transient Heat Transfer (dfs::heat_transient)",
+      "when_to_pick": "Computing time-dependent thermal diffusion rho*Cp*dT/dt = div(k grad T) + Q with BDF2 time integration, temperature-dependent k(T)/Cp(T), and transient radiation/convection.",
+      "when_not_to_pick": "Do not pick for steady-state operating temperatures (use dfs::heat_stationary). Never combine with infinite_element or far_field.",
+      "alternatives": [
+        "dfs_heat_stationary",
+        "multiphysics_anderson_thermal"
+      ],
+      "dim": [
+        2,
+        3
+      ],
+      "physics": "dfs",
+      "study": "heat_transient",
+      "order": 2,
+      "study_params": {
+        "t_end": 0.001,
+        "n_out": 20,
+        "t0": "293.15"
+      },
+      "physics_params": {
+        "solver": "auto",
+        "tol": 1e-10
+      },
+      "mesh_profile": {
+        "key_settings": {
+          "h": "diffusion_length / 5"
+        },
+        "notes": "Open boundaries: infinite_element and far_field are explicitly rejected because coordinate stretching distorts rho*Cp*det(J). Pad domain with unstretched geometrically graded layers of thickness d = sqrt(4 * D_max * t_end * ln(1/R_0))."
+      },
+      "conditions": [
+        {
+          "physics": "dfs",
+          "kind": "temperature",
+          "on_example": "base",
+          "params": {
+            "value": 293.15
+          },
+          "note": "Dirichlet boundary temperature (K)."
+        },
+        {
+          "physics": "dfs",
+          "kind": "flux",
+          "on_example": "top",
+          "params": {
+            "value": 100000.0
+          },
+          "note": "Inward boundary heat flux (W/m^2)."
+        },
+        {
+          "physics": "dfs",
+          "kind": "convection",
+          "on_example": "sides",
+          "params": {
+            "h": 15.0,
+            "t_ext": 293.15
+          },
+          "note": "Convective cooling BC."
+        },
+        {
+          "physics": "dfs",
+          "kind": "radiation",
+          "on_example": "top",
+          "params": {
+            "emissivity": 0.9,
+            "t_ambient": 293.15
+          },
+          "note": "Transient Stefan-Boltzmann radiation BC."
+        }
+      ],
+      "analyses": [],
+      "verification": "Refine both spatial mesh h and output step count n_out; compare long-time limit against dfs::heat_stationary.",
+      "references": [
+        "ADR 128",
+        "ADR 139",
+        "crates/nyx-dfs/tests/open_boundaries_ie.rs"
+      ]
+    },
+    {
+      "id": "ems_modes",
+      "domain": "photonics",
+      "title": "2D Waveguide Eigenmodes (ems::modes)",
+      "when_to_pick": "Finding guided or leaky modes (n_eff, field profile, polarization, group index, overlap) of a 2D (x, z) waveguide cross-section propagating along +y, including graphene sheet_2d, gyrotropic magneto-optics, and backward Stokes modes (n_target < 0).",
+      "when_not_to_pick": "Do not pick for curved rings/disks (use ems::axisymmetric_modes), 3D periodic gratings (use ems::bloch), or propagation along changing cross-sections (use ems::eme or ems::driven).",
+      "alternatives": [
+        "ems_axisymmetric_modes",
+        "ems_bloch",
+        "ems_eme",
+        "ems_nonlinear_modes"
+      ],
+      "dim": [
+        2
+      ],
+      "physics": "ems",
+      "study": "modes",
+      "order": 2,
+      "study_params": {
+        "freq": 193400000000000.0,
+        "n_target": 2.9,
+        "n_modes": 4,
+        "evanescent": false,
+        "symmetry": "none"
+      },
+      "physics_params": {},
+      "mesh_profile": {
+        "key_settings": {
+          "h": 2e-07,
+          "adapt_scale": 0.6,
+          "physics_sizing": true,
+          "points_per_wavelength": 6,
+          "pml_mode": "auto"
+        },
+        "notes": "Aim for 2,000-4,000 P2 cells initially. Place outer boundary >= 1 um from core. Add add_pml for leaky modes or lossy materials (lossy materials are refused by the real-mode solver without PML/complex path). Use n_target < 0 for backward-propagating Stokes modes."
+      },
+      "conditions": [
+        {
+          "physics": "ems",
+          "kind": "pml",
+          "on_example": "pml*",
+          "params": {
+            "auto_scale": true
+          },
+          "note": "Structured absorbing layer for leaky/radiative or lossy waveguide modes."
+        },
+        {
+          "physics": "ems",
+          "kind": "sheet_2d",
+          "on_example": "Si|Clad",
+          "params": {
+            "material": "graphene",
+            "mu_c_eV": 0.4
+          },
+          "note": "Zero-thickness Kubo/Drude 2D surface conductivity sheet (accepts electrostatically gated dfs.V -> ems.potential)."
+        },
+        {
+          "physics": "ems",
+          "kind": "pec",
+          "on_example": "outer",
+          "params": {},
+          "note": "Default exterior electric wall; also usable on symmetry planes via study_params.symmetry."
+        },
+        {
+          "physics": "ems",
+          "kind": "pmc",
+          "on_example": "sym_plane",
+          "params": {},
+          "note": "Magnetic symmetry wall (or use study_params.symmetry='pec_x_pmc_z' for TE0 on x>=0, z>=0)."
+        }
+      ],
+      "analyses": [
+        "polarization",
+        "overlap_beam"
+      ],
+      "verification": "Always inspect analyse('polarization') to confirm TE0/TM0 class and run convergence_check(physics='ems', dry_run=True) before convergence_check(tolerance=1e-4, match='nearest').",
+      "references": [
+        "ADR 45",
+        "ADR 136",
+        "ADR 137",
+        "ADR 148",
+        "crates/nyx-engine/cards/optical-modes.md"
+      ]
+    },
+    {
+      "id": "ems_axisymmetric_modes",
+      "domain": "photonics",
+      "title": "2D Axisymmetric WGM Modes (ems::axisymmetric_modes)",
+      "when_to_pick": "Computing whispering-gallery modes (f_res, radiation Q, dispersion, polarization) of circular microdisks, microrings, and bottle resonators on the 2D (r, z) half-plane with x = r and azimuthal order m.",
+      "when_not_to_pick": "Do not pick for straight waveguides (use ems::modes) or non-axisymmetric 3D cavities with couplers/defects (use ems::cavity).",
+      "alternatives": [
+        "ems_modes",
+        "ems_cavity",
+        "optomechanics_brillouin_sbs"
+      ],
+      "dim": [
+        2
+      ],
+      "physics": "ems",
+      "study": "axisymmetric_modes",
+      "order": 2,
+      "study_params": {
+        "f_search": 193400000000000.0,
+        "azimuthal_order": 50,
+        "n_modes": 4
+      },
+      "physics_params": {},
+      "mesh_profile": {
+        "key_settings": {
+          "h": 2e-07,
+          "physics_sizing": true,
+          "pml_mode": "auto"
+        },
+        "notes": "Mesh the (r, z) half-plane with x = r >= 0. Add cylindrical PML on outer +r and +/-z boundaries for bend-radiation Q. Emits 'azimuthal_order' scalar automatically for axisymmetric Brillouin optomechanics."
+      },
+      "conditions": [
+        {
+          "physics": "ems",
+          "kind": "pml",
+          "on_example": "pml*",
+          "params": {
+            "coord": "cylindrical",
+            "auto_scale": true
+          },
+          "note": "Cylindrical absorbing layer for WGM bend radiation loss."
+        },
+        {
+          "physics": "ems",
+          "kind": "pmc",
+          "on_example": "z_mid",
+          "params": {},
+          "note": "Optional z=0 mirror symmetry plane."
+        }
+      ],
+      "analyses": [
+        "polarization",
+        "optomechanics"
+      ],
+      "verification": "Filter physical WGM modes from PML modes via 'layer fraction N', verify polarization, and run convergence_check(physics='ems', match='nearest').",
+      "references": [
+        "ADR 46",
+        "ADR 128",
+        "ADR 148"
+      ]
+    },
+    {
+      "id": "ems_cavity",
+      "domain": "cqed",
+      "title": "3D Resonant Cavities & cQED Eigenmodes (ems::cavity)",
+      "when_to_pick": "Computing 3D resonant frequencies, Q-factors, and fields for superconducting qubits/resonators (planar sheet-stack + lumped_jj + lumped_port + surface_impedance) OR 3D photonic/optomechanical crystal cavities and Bloch k-point supercells.",
+      "when_not_to_pick": "Do not pick for wide multi-frequency S-parameter sweeps or scattered-field beam problems (use ems::driven) or fixed-frequency 3D periodic waveguide dispersion n_B(f) (use ems::bloch).",
+      "alternatives": [
+        "ems_driven",
+        "ems_bloch",
+        "cqed_planar_hybrid_full"
+      ],
+      "dim": [
+        3
+      ],
+      "physics": "ems",
+      "study": "cavity",
+      "order": 1,
+      "study_params": {
+        "f_search": 6000000000.0,
+        "n_modes": 6,
+        "symmetry": "none"
+      },
+      "physics_params": {},
+      "mesh_profile": {
+        "key_settings": {
+          "cQED_planar": "order=1, z_coarsen=False, NO gap_cells, >=30 um unrefined port/JJ exclusion box, dz_min pinned (~3-5 um), max_z_slabs=8..14",
+          "photonic_OMC": "order=2, sweep_axis='Z' conformal prisms, curved=True on curved dielectric surfaces"
+        },
+        "notes": "For planar cQED cavities, keep z_coarsen=False, omit gap_cells, and keep rank1 lumped_port/lumped_jj unrefined inside a >=30 um exclusion box so krylov_schur never stalls. For 3D photonic/OMC slabs, use order=2 with sweep_axis='Z' and curved=True (only ems::cavity uses CurvedTet for wave eigenmodes)."
+      },
+      "conditions": [
+        {
+          "physics": "ems",
+          "kind": "lumped_jj",
+          "on_example": "jj_sheet",
+          "params": {
+            "name": "Q1",
+            "E_j_Hz": 15000000000.0,
+            "C_j": 2e-15
+          },
+          "note": "Josephson junction (or DC-SQUID with squid_asymmetry) populating CircuitRom for epr/hamiltonian."
+        },
+        {
+          "physics": "ems",
+          "kind": "lumped_port",
+          "on_example": "port_in",
+          "params": {
+            "name": "P1",
+            "Z_0": 50.0,
+            "complex_damping": false
+          },
+          "note": "Resistive port; complex_damping=False keeps real eigensolve and computes QEP damping inside analyse('network')."
+        },
+        {
+          "physics": "ems",
+          "kind": "surface_impedance",
+          "on_example": "metal_sheet",
+          "params": {
+            "material": "aluminium_sc_emft",
+            "thickness": 1e-07,
+            "lossless": true
+          },
+          "note": "Mattis-Bardeen BCS kinetic inductance / surface resistance IBC."
+        },
+        {
+          "physics": "ems",
+          "kind": "periodic",
+          "on_example": "xmin",
+          "params": {
+            "dest": "xmax",
+            "phase": 1.0
+          },
+          "note": "3D Floquet periodicity for photonic/OMC crystal k-points."
+        },
+        {
+          "physics": "ems",
+          "kind": "pml",
+          "on_example": "pml*",
+          "params": {
+            "auto_scale": true
+          },
+          "note": "Absorbing layer for open photonic cavity radiation Q."
+        },
+        {
+          "physics": "ems",
+          "kind": "pec",
+          "on_example": "outer",
+          "params": {},
+          "note": "Perfect electric enclosure or symmetry wall."
+        },
+        {
+          "physics": "ems",
+          "kind": "pmc",
+          "on_example": "zmin",
+          "params": {},
+          "note": "Half-slab TE-like mirror symmetry wall."
+        }
+      ],
+      "analyses": [
+        "epr",
+        "hamiltonian",
+        "network",
+        "tls_participation",
+        "uq_cqed"
+      ],
+      "verification": "Check equipartition_error (< 1e-8) in analyse('epr'), use craig_bampton in analyse('hamiltonian') for fluxonium/SQUID/strongly anharmonic circuits, and run convergence_check(physics='ems', match='nearest').",
+      "references": [
+        "ADR 82",
+        "ADR 104",
+        "ADR 105",
+        "ADR 106",
+        "docs/SQUADDS_BENCHMARK_REPORT.md"
+      ]
+    },
+    {
+      "id": "ems_bloch",
+      "domain": "photonics",
+      "title": "3D Fixed-Frequency Floquet-Bloch Modes (ems::bloch)",
+      "when_to_pick": "Computing complex Bloch index n_B = k_y / k_0, radiation/propagation loss alpha, and Poynting group index n_g of a 3D periodic waveguide, sub-wavelength grating (SWG), or leaky grating coupler at a fixed optical frequency.",
+      "when_not_to_pick": "Do not pick for finding f(k) of a closed 3D crystal cavity (use ems::cavity with periodic BCs) or finite-length multi-segment Bragg stacks (use ems::eme with periodic_subgrid).",
+      "alternatives": [
+        "ems_cavity",
+        "ems_eme",
+        "ems_modes"
+      ],
+      "dim": [
+        3
+      ],
+      "physics": "ems",
+      "study": "bloch",
+      "order": 2,
+      "study_params": {
+        "freq": 193400000000000.0,
+        "n_target": 2.2,
+        "n_modes": 6,
+        "brillouin_zone": 1,
+        "symmetry": "none"
+      },
+      "physics_params": {},
+      "mesh_profile": {
+        "key_settings": {
+          "h": "period / 8",
+          "pml_mode": "auto"
+        },
+        "notes": "Requires periodic pair along +y (add_periodic + add_condition kind='periodic'). Add PML above/below for leaky grating radiation loss alpha. Use brillouin_zone m to fold target by (m - 1) * lambda_0 / Lambda."
+      },
+      "conditions": [
+        {
+          "physics": "ems",
+          "kind": "periodic",
+          "on_example": "ymin",
+          "params": {
+            "dest": "ymax",
+            "phase": 1.0
+          },
+          "note": "Required unit-cell periodic pair along propagation axis +y."
+        },
+        {
+          "physics": "ems",
+          "kind": "pml",
+          "on_example": "pml*",
+          "params": {
+            "auto_scale": true
+          },
+          "note": "Absorbing cladding for leaky grating couplers."
+        },
+        {
+          "physics": "ems",
+          "kind": "sheet_2d",
+          "on_example": "grating_sheet",
+          "params": {
+            "material": "graphene"
+          },
+          "note": "Optional penetrable 2D conductive sheet."
+        }
+      ],
+      "analyses": [],
+      "verification": "Verify mode confinement ('share in Si') and convergence_check(physics='ems', track={'n_b': 2.2, 'min_share': 0.5, 'region': 'Si'}).",
+      "references": [
+        "ADR 110",
+        "crates/nyx-ems/tests/bloch3d.rs"
+      ]
+    },
+    {
+      "id": "ems_driven",
+      "domain": "photonics",
+      "title": "3D Driven Frequency-Domain S/Z/Y & Scattering (ems::driven)",
+      "when_to_pick": "Computing multi-port S/Z/Y parameters over a frequency band (Hermite/Galerkin PROM), microwave BBQ/Taubin S21 fits, Floquet diffraction grating efficiencies, scattered-field Gaussian/plane-wave/dipole excitation, near-to-far-field radiation, or optical heating Q_opt.",
+      "when_not_to_pick": "Do not pick for very long (> 20 lambda) slowly varying +y waveguides/tapers/DBRs (use ems::eme) or ultra-broadband multi-octave transient pulses (use ems::fdtd or ems::dgtd).",
+      "alternatives": [
+        "ems_eme",
+        "ems_cavity",
+        "ems_fdtd",
+        "ems_dgtd"
+      ],
+      "dim": [
+        3
+      ],
+      "physics": "ems",
+      "study": "driven",
+      "order": 1,
+      "study_params": {
+        "f_min": 4000000000.0,
+        "f_max": 8000000000.0,
+        "n_points": 201,
+        "prom_tol": 0.001,
+        "max_hdm_solves": 16,
+        "solver": "auto",
+        "symmetry": "none"
+      },
+      "physics_params": {},
+      "mesh_profile": {
+        "key_settings": {
+          "pml_mode": "auto",
+          "max_cells": 200000,
+          "z_coarsen": false
+        },
+        "notes": "3D complex sparse LU grows steeply in RAM: keep P1 multi-port complex meshes <= ~200k tets or switch study_params.solver to 'blr' or 'ams_fgmres'. Exports ems.Q_opt ('heat_source') for photothermal loops."
+      },
+      "conditions": [
+        {
+          "physics": "ems",
+          "kind": "waveport",
+          "on_example": "port_in",
+          "params": {
+            "name": "P1",
+            "mode": 1,
+            "n_eff_guess": 2.5
+          },
+          "note": "2D boundary-mode waveguide port (supports multi-mode and curved ports)."
+        },
+        {
+          "physics": "ems",
+          "kind": "lumped_port",
+          "on_example": "cpw_port",
+          "params": {
+            "name": "P1",
+            "Z_0": 50.0
+          },
+          "note": "Lumped microwave port for cQED S21/BBQ."
+        },
+        {
+          "physics": "ems",
+          "kind": "diffraction_port",
+          "on_example": "top_port",
+          "params": {
+            "name": "Top",
+            "m_max": 2,
+            "n_max": 2
+          },
+          "note": "Floquet Rayleigh-harmonic DtN port for periodic gratings/metasurfaces."
+        },
+        {
+          "physics": "ems",
+          "kind": "plane_wave",
+          "on_example": "scatterer",
+          "params": {
+            "name": "PW",
+            "direction": [
+              0,
+              0,
+              -1
+            ],
+            "polarization": [
+              1,
+              0,
+              0
+            ]
+          },
+          "note": "Scattered-field analytical plane-wave excitation."
+        },
+        {
+          "physics": "ems",
+          "kind": "gaussian_beam",
+          "on_example": "scatterer",
+          "params": {
+            "name": "GB",
+            "direction": [
+              0,
+              0,
+              -1
+            ],
+            "polarization": [
+              1,
+              0,
+              0
+            ],
+            "waist": 2e-06
+          },
+          "note": "Scattered-field Gaussian beam (see also astigmatic_gaussian_beam, thin_lens_beam)."
+        },
+        {
+          "physics": "ems",
+          "kind": "astigmatic_gaussian_beam",
+          "on_example": "scatterer",
+          "params": {
+            "name": "AGB",
+            "direction": [
+              0,
+              0,
+              -1
+            ],
+            "polarization": [
+              1,
+              0,
+              0
+            ],
+            "waist_x": 2e-06,
+            "waist_y": 3e-06
+          },
+          "note": "Scattered-field astigmatic Gaussian beam."
+        },
+        {
+          "physics": "ems",
+          "kind": "thin_lens_beam",
+          "on_example": "scatterer",
+          "params": {
+            "name": "TLB",
+            "direction": [
+              0,
+              0,
+              -1
+            ],
+            "polarization": [
+              1,
+              0,
+              0
+            ],
+            "NA": 0.65
+          },
+          "note": "High-NA vectorial angular-spectrum focused beam."
+        },
+        {
+          "physics": "ems",
+          "kind": "dipole",
+          "on_example": "emitter_region",
+          "params": {
+            "name": "Dip",
+            "position": [
+              0,
+              0,
+              0
+            ],
+            "moment": [
+              1e-30,
+              0,
+              0
+            ]
+          },
+          "note": "Electric or magnetic Hertzian dipole source for Purcell/radiation extraction."
+        },
+        {
+          "physics": "ems",
+          "kind": "pml",
+          "on_example": "pml*",
+          "params": {
+            "auto_scale": true
+          },
+          "note": "Curvilinear absorbing boundary for open radiation."
+        }
+      ],
+      "analyses": [
+        "network",
+        "farfield",
+        "overlap_beam"
+      ],
+      "verification": "Check max_prom_residual <= prom_tol, reciprocity |S - S^T| (for reciprocal media), lossless unitarity |S^H S - I|, and pass strict_prom_tol=True for production sweeps.",
+      "references": [
+        "ADR 106",
+        "ADR 127",
+        "ADR 128",
+        "ADR 138",
+        "crates/nyx-ems/tests/driven_prom.rs"
+      ]
+    },
+    {
+      "id": "ems_eme",
+      "domain": "photonics",
+      "title": "3D Eigenmode Expansion along +y (ems::eme)",
+      "when_to_pick": "Simulating long integrated-photonics devices propagating along +y: adiabatic tapers, directional couplers, MMIs, waveguide bends (bend_radius), and O(log N) N-period DBRs/Bragg gratings with instant post-solve eme_sweep(mode='length'|'periodicity'|'modes').",
+      "when_not_to_pick": "Do not pick for omni-directional 3D scattering, sub-wavelength sharp corners with wide radiation angles, or broadband single-pulse spectra (use ems::driven or ems::fdtd).",
+      "alternatives": [
+        "ems_driven",
+        "ems_modes",
+        "ems_bloch"
+      ],
+      "dim": [
+        3
+      ],
+      "physics": "ems",
+      "study": "eme",
+      "order": 2,
+      "study_params": {
+        "freq": 193400000000000.0,
+        "n_target": 2.6,
+        "n_modes": 10,
+        "grid_kind": "uniform",
+        "n_cells": 10,
+        "num_reps": 1,
+        "bend_radius": 0.0,
+        "reconstruct_fields": true,
+        "symmetry": "none"
+      },
+      "physics_params": {},
+      "mesh_profile": {
+        "key_settings": {
+          "h": 2e-07,
+          "pml_mode": "auto"
+        },
+        "notes": "BLAKE3 deduplicates identical cross-section slices automatically. Supports cross-mesh imports from dfs::heat_stationary (thermo-optic), dfs::electrostatic (EO), and sms (photoelastic). Use grid_kind='periodic_subgrid' + num_reps for O(log N) DBRs."
+      },
+      "conditions": [
+        {
+          "physics": "ems",
+          "kind": "pml",
+          "on_example": "pml*",
+          "params": {
+            "auto_scale": true
+          },
+          "note": "Cladding PML for radiation-mode absorption in tapers and bends."
+        },
+        {
+          "physics": "ems",
+          "kind": "waveport",
+          "on_example": "ymin",
+          "params": {
+            "name": "P1",
+            "mode": 1
+          },
+          "note": "Optional explicit port definitions; omitted waveports auto-expose end-slice modes."
+        }
+      ],
+      "analyses": [
+        "network"
+      ],
+      "verification": "Always sweep modal truncation via eme_sweep(mode='modes', mode_counts=[4, 8, 12, 16]) and verify S-matrix convergence and passivity before quoting transmission.",
+      "references": [
+        "ADR 140",
+        "ADR 141",
+        "docs/api/eme_sweep.md",
+        "crates/nyx-ems/tests/fr37_eme.rs"
+      ]
+    },
+    {
+      "id": "ems_nonlinear_modes",
+      "domain": "photonics",
+      "title": "2D Nonlinear Waveguide Modes (ems::nonlinear_modes)",
+      "when_to_pick": "Computing vectorial Kerr nonlinear parameter gamma (1/(W*m)), effective mode area A_eff, TPA figure of merit, and power-dependent effective index n_eff(P) on a 2D waveguide cross-section.",
+      "when_not_to_pick": "Do not pick for 3D longitudinal pump depletion, QPM second-harmonic generation, or cavity optical bistability (use ems::nonlinear_driven).",
+      "alternatives": [
+        "ems_nonlinear_driven",
+        "ems_modes"
+      ],
+      "dim": [
+        2
+      ],
+      "physics": "ems",
+      "study": "nonlinear_modes",
+      "order": 2,
+      "study_params": {
+        "freq": 193414489000000.0,
+        "n_target": 2.6,
+        "mode_index": 1,
+        "power_w": 1.0,
+        "rtol": 1e-10,
+        "max_it": 30,
+        "symmetry": "none"
+      },
+      "physics_params": {},
+      "mesh_profile": {
+        "key_settings": {
+          "h": 1.5e-07,
+          "adapt_scale": 0.5,
+          "physics_sizing": true
+        },
+        "notes": "Requires format = 2 material TOML with [nonlinear] chi3/n2 block. Pass powers_w=[0.0, 1.0, 5.0, ...] for Newton continuation curve n_eff(P)."
+      },
+      "conditions": [
+        {
+          "physics": "ems",
+          "kind": "pml",
+          "on_example": "pml*",
+          "params": {
+            "auto_scale": true
+          },
+          "note": "Optional absorbing cladding for leaky nonlinear modes."
+        }
+      ],
+      "analyses": [],
+      "verification": "Verify P -> 0 limit matches ems::modes n_eff and check Newton residual <= rtol and mesh convergence of gamma and A_eff.",
+      "references": [
+        "ADR 143",
+        "crates/nyx-ems/tests/fr41_nonlinear.rs"
+      ]
+    },
+    {
+      "id": "ems_nonlinear_driven",
+      "domain": "photonics",
+      "title": "3D Driven Nonlinear Optics: chi(2) QPM & chi(3) Bistability (ems::nonlinear_driven)",
+      "when_to_pick": "Simulating 3D continuous-wave nonlinear optics: chi(2) QPM SHG/SFG/DFG/OPA (depleted or undepleted with Manley-Rowe conservation) or chi(3) Kerr + TPA + FCA/FCD Harmonic Balance FEM with Keller pseudo-arclength continuation across bistable S-curves.",
+      "when_not_to_pick": "Do not pick for ultrashort broadband femtosecond soliton/supercontinuum pulses (use ems::dgtd or ems::fdtd with nonlinear=True).",
+      "alternatives": [
+        "ems_nonlinear_modes",
+        "ems_dgtd",
+        "ems_fdtd"
+      ],
+      "dim": [
+        3
+      ],
+      "physics": "ems",
+      "study": "nonlinear_driven",
+      "order": 2,
+      "study_params": {
+        "process": "auto",
+        "freq": 193414489000000.0,
+        "power_w": 1.0,
+        "continuation": "power_ramp",
+        "coupling": "depleted",
+        "nl_solver": "newton",
+        "rtol": 1e-10,
+        "max_it": 40
+      },
+      "physics_params": {},
+      "mesh_profile": {
+        "key_settings": {
+          "physics_sizing": true,
+          "points_per_wavelength": 6,
+          "pml_mode": "auto"
+        },
+        "notes": "Size mesh to shortest harmonic wavelength (e.g. lambda_2omega = lambda_1 / 2 for SHG). Set continuation='arclength' to trace upper/middle/lower branches past optical bistability turning points; switch nl_solver='jfnk' for large 3D systems."
+      },
+      "conditions": [
+        {
+          "physics": "ems",
+          "kind": "waveport",
+          "on_example": "port_in",
+          "params": {
+            "name": "P1",
+            "mode": 1
+          },
+          "note": "Pump/signal/idler waveguide ports driven by power_w / signal_power_w."
+        },
+        {
+          "physics": "ems",
+          "kind": "pml",
+          "on_example": "pml*",
+          "params": {
+            "auto_scale": true
+          },
+          "note": "Open boundary termination."
+        }
+      ],
+      "analyses": [],
+      "verification": "Verify Manley-Rowe photon-flux conservation on lossless depleted chi(2) runs and Newton residual <= rtol at every continuation step.",
+      "references": [
+        "ADR 143",
+        "crates/nyx-ems/tests/fr41_nonlinear.rs"
+      ]
+    },
+    {
+      "id": "ems_dgtd",
+      "domain": "photonics",
+      "title": "Discontinuous Galerkin Time-Domain (ems::dgtd)",
+      "when_to_pick": "Time-domain EM on unstructured curved or mixed-cell 2D/3D meshes with multiscale nanogaps, metallic/plasmonic sharp corners, penetrable 2D graphene sheet jumps, ADE dispersion, or instantaneous chi(2)/chi(3) nonlinearity accelerated by power-of-two Local Time-Stepping (LTS) and optional GPU.",
+      "when_not_to_pick": "Do not pick for large uniform Cartesian volumes without tiny geometric features (ems::fdtd is faster per voxel) or narrowband ultra-high-Q cavities (ems::cavity / ems::driven converge far faster).",
+      "alternatives": [
+        "ems_fdtd",
+        "ems_driven",
+        "ems_nonlinear_driven"
+      ],
+      "dim": [
+        2,
+        3
+      ],
+      "physics": "ems",
+      "study": "dgtd",
+      "order": 2,
+      "study_params": {
+        "t_final": 1e-13,
+        "cfl": 0.8,
+        "flux": "upwind",
+        "time_stepper": "lts",
+        "max_lts_tiers": 6,
+        "polarization": "full",
+        "pulse": "gaussian",
+        "f0": 193400000000000.0,
+        "backend": "auto",
+        "precision": "auto",
+        "nonlinear": false
+      },
+      "physics_params": {},
+      "mesh_profile": {
+        "key_settings": {
+          "curved": true,
+          "physics_sizing": true
+        },
+        "notes": "LTS partitions tiny nanogap cells into smaller power-of-two CFL tiers (dt_ell = 2^ell dt_0) without slowing the entire mesh. Set nonlinear=True explicitly to activate material [nonlinear] blocks (default False skips them for linear speed). Use backend='gpu' only when built with --features gpu."
+      },
+      "conditions": [
+        {
+          "physics": "ems",
+          "kind": "waveport",
+          "on_example": "port_in",
+          "params": {
+            "name": "P1",
+            "mode": 1
+          },
+          "note": "FEM-seeded modal port excitation and running DFT S-parameter monitor."
+        },
+        {
+          "physics": "ems",
+          "kind": "sheet_2d",
+          "on_example": "graphene_face",
+          "params": {
+            "material": "graphene"
+          },
+          "note": "Penetrable zero-thickness 2D sheet jump condition."
+        },
+        {
+          "physics": "ems",
+          "kind": "pml",
+          "on_example": "pml*",
+          "params": {
+            "auto_scale": true
+          },
+          "note": "Absorbing boundary (or use study_params.absorbing_on for first-order Silver-Muller)."
+        }
+      ],
+      "analyses": [],
+      "verification": "Verify energy conservation with flux='central' on closed cavities, confirm DFT monitor convergence with t_final, and compare single-frequency S-params against ems::driven.",
+      "references": [
+        "ADR 144",
+        "ADR 146"
+      ]
+    },
+    {
+      "id": "ems_fdtd",
+      "domain": "photonics",
+      "title": "Subpixel Yee FDTD Time-Domain (ems::fdtd)",
+      "when_to_pick": "Broadband multi-frequency transmission/reflection/diffraction sweeps in one run, large 2D/3D volumes, curved dielectric/PEC structures via Farjadpour polarized subpixel averaging + Dey-Mittra conformal PEC, Prony cavity ResonanceFinder, or GPU-accelerated time-domain photonics.",
+      "when_not_to_pick": "Do not pick for extreme multiscale aspect ratios (> 100:1 nanogaps, use ems::dgtd), long slow tapers/DBRs (use ems::eme), or ultra-high-Q > 1e5 narrowband cavities (use ems::cavity).",
+      "alternatives": [
+        "ems_dgtd",
+        "ems_driven",
+        "ems_eme"
+      ],
+      "dim": [
+        2,
+        3
+      ],
+      "physics": "ems",
+      "study": "fdtd",
+      "order": 1,
+      "study_params": {
+        "wavelength_min": 1.5e-06,
+        "min_steps_per_wave": 16.0,
+        "run_time": 0.0,
+        "courant": 0.95,
+        "shutoff_energy_ratio": 1e-09,
+        "subpixel": "polarized",
+        "conformal_pec": true,
+        "backend": "auto",
+        "precision": "auto",
+        "nonlinear": false
+      },
+      "physics_params": {},
+      "mesh_profile": {
+        "key_settings": {
+          "wavelength_min": "shortest free-space wavelength",
+          "min_steps_per_wave": 16.0
+        },
+        "notes": "Automatically generates a SIMD structured Yee grid from wavelength_min / n_max and min_steps_per_wave. Use config_json for custom ModeSource/ModeMonitor/ResonanceFinder/CFS-PML specs. Set nonlinear=True explicitly for chi(2)/chi(3) time-domain runs."
+      },
+      "conditions": [
+        {
+          "physics": "ems",
+          "kind": "waveport",
+          "on_example": "port_in",
+          "params": {
+            "name": "P1",
+            "mode": 1
+          },
+          "note": "FEM-seeded ModeSource and ModeMonitor port."
+        },
+        {
+          "physics": "ems",
+          "kind": "pml",
+          "on_example": "pml*",
+          "params": {
+            "auto_scale": true
+          },
+          "note": "CFS-PML absorbing boundaries."
+        }
+      ],
+      "analyses": [
+        "farfield",
+        "overlap_beam",
+        "network"
+      ],
+      "verification": "Check energy decay hits shutoff_energy_ratio before max_steps, verify grid convergence by increasing min_steps_per_wave (16 -> 24), and cross-check key frequencies with ems::driven.",
+      "references": [
+        "ADR 145",
+        "ADR 146"
+      ]
+    },
+    {
+      "id": "sms_static",
+      "domain": "mems_piezo",
+      "title": "Static Structural, Thermomechanical & Piezo Elasticity (sms::static)",
+      "when_to_pick": "Computing static displacement u, strain S, stress, thermal warping (imported dfs.T), static piezoelectric actuation (coupled u, phi), or static half-space foundation compliance (Kelvin infinite_element).",
+      "when_not_to_pick": "Do not pick for resonant frequencies or anchor loss (use sms::eigenfrequency or sms::axisymmetric_eigenfrequency) or frequency-swept piezo admittance (use sms::driven).",
+      "alternatives": [
+        "sms_eigenfrequency",
+        "sms_driven"
+      ],
+      "dim": [
+        2,
+        3
+      ],
+      "physics": "sms",
+      "study": "static",
+      "order": 2,
+      "study_params": {},
+      "physics_params": {
+        "plane": "strain",
+        "piezoelectric": "auto",
+        "thermal": "off",
+        "t_ref": 293.15,
+        "solver": "auto",
+        "inactive": [],
+        "u_domains": []
+      },
+      "mesh_profile": {
+        "key_settings": {
+          "active_domains": [
+            "solid_regions"
+          ],
+          "h": "min_thickness / 3"
+        },
+        "notes": "Set thermal='imported' to import dfs.T from heat_stationary. For piezo devices surrounded by air, set u_domains=['Piezo', 'Sub'] so air carries only electric potential phi while solid domains carry (u, phi). Exports sms.S ('strain') for photoelastic ems coupling."
+      },
+      "conditions": [
+        {
+          "physics": "sms",
+          "kind": "fixed",
+          "on_example": "anchor",
+          "params": {},
+          "note": "Zero-displacement clamp (required to eliminate rigid-body nullspace)."
+        },
+        {
+          "physics": "sms",
+          "kind": "load",
+          "on_example": "top",
+          "params": {
+            "traction": [
+              0.0,
+              0.0,
+              -1000.0
+            ]
+          },
+          "note": "Surface traction vector in Pa (N/m^2)."
+        },
+        {
+          "physics": "sms",
+          "kind": "infinite_element",
+          "on_example": "ie_substrate",
+          "params": {
+            "coord": "spherical",
+            "profile": "rational"
+          },
+          "note": "Static Kelvin infinite element for semi-infinite elastic substrates."
+        },
+        {
+          "physics": "sms",
+          "kind": "potential",
+          "on_example": "top_elec",
+          "params": {
+            "value": 1.0
+          },
+          "note": "Electrical voltage BC activating piezoelectric coupling when piezoelectric='auto'."
+        },
+        {
+          "physics": "sms",
+          "kind": "ground",
+          "on_example": "bot_elec",
+          "params": {},
+          "note": "0 V electrical reference electrode."
+        },
+        {
+          "physics": "sms",
+          "kind": "conductor",
+          "on_example": "metal_elec",
+          "params": {
+            "role": "floating"
+          },
+          "note": "Equipotential metallic electrode domain (floating, ground, fixed, or terminal)."
+        }
+      ],
+      "analyses": [],
+      "verification": "Ensure rigid-body modes are constrained, check mesh convergence via convergence_check(physics='sms'), and verify strain continuity.",
+      "references": [
+        "ADR 42",
+        "ADR 128",
+        "ADR 129",
+        "ADR 141"
+      ]
+    },
+    {
+      "id": "sms_eigenfrequency",
+      "domain": "mems_piezo",
+      "title": "3D / 2D Mechanical & MEMS Eigenmodes (sms::eigenfrequency)",
+      "when_to_pick": "Computing vibration eigenfrequencies, mode shapes, PML anchor-loss Q-factors, Akhiezer viscoelastic Q_m, piezoelectric open/short-circuit modes, or 3D optomechanical crystal (OMC) phononic bands.",
+      "when_not_to_pick": "Do not pick for circular bodies of revolution (use sms::axisymmetric_eigenfrequency), straight 2.5D acoustic waveguides (use sms::modes), or multi-port electrical admittance sweeps (use sms::driven).",
+      "alternatives": [
+        "sms_axisymmetric_eigenfrequency",
+        "sms_modes",
+        "sms_driven"
+      ],
+      "dim": [
+        2,
+        3
+      ],
+      "physics": "sms",
+      "study": "eigenfrequency",
+      "order": 2,
+      "study_params": {
+        "n_modes": 6,
+        "f_search": 0.0
+      },
+      "physics_params": {
+        "piezoelectric": "auto",
+        "solver": "auto",
+        "inactive": [],
+        "u_domains": []
+      },
+      "mesh_profile": {
+        "key_settings": {
+          "active_domains": [
+            "Si"
+          ],
+          "pml_mode": "auto",
+          "sweep_axis": "Z (for planar OMC slabs)"
+        },
+        "notes": "Always restrict sms to solid domains via set_mesh(physics='sms', active_domains=[...]) when sharing geometry with air/vacuum EM domains. For planar 3D OMC slabs with thin acute slots, use sweep_axis='Z' conformal prisms instead of non-swept mesh_geom_3d."
+      },
+      "conditions": [
+        {
+          "physics": "sms",
+          "kind": "fixed",
+          "on_example": "clamp",
+          "params": {},
+          "note": "Fixed mechanical anchor or outer PML clamp."
+        },
+        {
+          "physics": "sms",
+          "kind": "pml",
+          "on_example": "pml*",
+          "params": {
+            "auto_scale": true,
+            "clamp_outer": true
+          },
+          "note": "Elastodynamic PML for anchor-loss Q = Re(f) / (2 Im(f)); supports Christoffel backward-wave stabilization."
+        },
+        {
+          "physics": "sms",
+          "kind": "low_reflecting",
+          "on_example": "substrate.bottom",
+          "params": {},
+          "note": "First-order Lysmer-Kuhlemeyer acoustic impedance boundary."
+        },
+        {
+          "physics": "sms",
+          "kind": "periodic",
+          "on_example": "xmin",
+          "params": {
+            "dest": "xmax",
+            "phase": 1.0
+          },
+          "note": "Floquet-periodic phononic crystal boundary."
+        },
+        {
+          "physics": "sms",
+          "kind": "ground",
+          "on_example": "bot_elec",
+          "params": {},
+          "note": "Electrical short-circuit electrode for piezoelectric modal frequency f_s."
+        },
+        {
+          "physics": "sms",
+          "kind": "floating_potential",
+          "on_example": "top_elec",
+          "params": {
+            "charge": 0.0
+          },
+          "note": "Open-circuit floating electrode for piezoelectric anti-resonance f_p."
+        }
+      ],
+      "analyses": [],
+      "verification": "Filter resonator modes from PML modes via 'layer fraction N', verify signed Q > 0 (no backward-wave amplification), and run convergence_check(physics='sms', match='nearest').",
+      "references": [
+        "ADR 42",
+        "ADR 101",
+        "ADR 128",
+        "ADR 129",
+        "docs/OMC_BUG_FEATURE_REQUESTS.md"
+      ]
+    },
+    {
+      "id": "sms_axisymmetric_eigenfrequency",
+      "domain": "mems_piezo",
+      "title": "Axisymmetric Disk/Ring Mechanical Modes (sms::axisymmetric_eigenfrequency)",
+      "when_to_pick": "Computing vibration frequencies, cylindrical PML anchor-loss Q, radial/axial/azimuthal energy shares, 6mm piezoelectric disk modes, or WGM Brillouin mechanical breathing modes (exp(-j M theta)) on the 2D (r, z) half-plane.",
+      "when_not_to_pick": "Do not pick for non-axisymmetric anchors/spokes (use 3D sms::eigenfrequency) or straight waveguides (use sms::modes).",
+      "alternatives": [
+        "sms_eigenfrequency",
+        "optomechanics_brillouin_sbs"
+      ],
+      "dim": [
+        2
+      ],
+      "physics": "sms",
+      "study": "axisymmetric_eigenfrequency",
+      "order": 2,
+      "study_params": {
+        "n_modes": 6,
+        "f_search": 0.0,
+        "azimuthal_order": 0
+      },
+      "physics_params": {
+        "piezoelectric": "auto",
+        "solver": "auto",
+        "u_domains": []
+      },
+      "mesh_profile": {
+        "key_settings": {
+          "active_domains": [
+            "Disk",
+            "Stem",
+            "PML*"
+          ],
+          "pml_mode": "auto"
+        },
+        "notes": "Mesh the (r, z) half-plane with x = r >= 0. At m = 0, torsional modes are solved together with radial/axial modes (check 'azimuthal share N'). Emits 'azimuthal_order' scalar for axisymmetric Brillouin optomechanics."
+      },
+      "conditions": [
+        {
+          "physics": "sms",
+          "kind": "pml",
+          "on_example": "pml*",
+          "params": {
+            "coord": "cylindrical",
+            "auto_scale": true,
+            "clamp_outer": true
+          },
+          "note": "Cylindrical elastodynamic PML for stem/substrate anchor loss."
+        },
+        {
+          "physics": "sms",
+          "kind": "fixed",
+          "on_example": "stem.bottom",
+          "params": {},
+          "note": "Clamped base boundary."
+        },
+        {
+          "physics": "sms",
+          "kind": "ground",
+          "on_example": "bot_elec",
+          "params": {},
+          "note": "Optional electrical BC for 6mm axisymmetric piezoelectric resonators."
+        }
+      ],
+      "analyses": [],
+      "verification": "Check 'layer fraction N' < 0.05 to separate physical disk modes from PML modes and verify convergence_check(physics='sms', match='nearest').",
+      "references": [
+        "ADR 43",
+        "ADR 68",
+        "ADR 69",
+        "ADR 80",
+        "ADR 129",
+        "ADR 148"
+      ]
+    },
+    {
+      "id": "sms_modes",
+      "domain": "mems_piezo",
+      "title": "2.5D Elastic & SAW/Lamb Waveguide Modes (sms::modes)",
+      "when_to_pick": "Computing 3-component (ux, uz, uy) elastic or piezoelectric waveguide dispersion on a 2D (x, z) cross-section propagating as exp(-j q y) \u2014 SAW/Lamb waveguides, phononic ridges, and Brillouin (FSBS/BSBS) acoustic modes.",
+      "when_not_to_pick": "Do not pick for finite-length 3D cavities (use sms::eigenfrequency) or axisymmetric rings/disks (use sms::axisymmetric_eigenfrequency).",
+      "alternatives": [
+        "sms_eigenfrequency",
+        "optomechanics_brillouin_sbs"
+      ],
+      "dim": [
+        2
+      ],
+      "physics": "sms",
+      "study": "modes",
+      "order": 2,
+      "study_params": {
+        "n_modes": 6,
+        "f_search": 1000000000.0,
+        "wavevector": 0.0
+      },
+      "physics_params": {
+        "piezoelectric": "auto",
+        "solver": "auto",
+        "u_domains": []
+      },
+      "mesh_profile": {
+        "key_settings": {
+          "active_domains": [
+            "Si"
+          ],
+          "pml_mode": "auto"
+        },
+        "notes": "Set wavevector q = 0 for FSBS or q = beta_p - beta_s (~2*beta_p) for BSBS. Use per-physics set_mesh(physics='sms', active_domains=['Si']) to exclude air cladding. Add substrate PML for leaky SAW/Lamb acoustic radiation Q."
+      },
+      "conditions": [
+        {
+          "physics": "sms",
+          "kind": "pml",
+          "on_example": "sub_pml*",
+          "params": {
+            "auto_scale": true,
+            "clamp_outer": true
+          },
+          "note": "Substrate absorbing layer for leaky acoustic radiation loss."
+        },
+        {
+          "physics": "sms",
+          "kind": "fixed",
+          "on_example": "sub.bottom",
+          "params": {},
+          "note": "Fixed substrate floor."
+        },
+        {
+          "physics": "sms",
+          "kind": "ground",
+          "on_example": "idt_gnd",
+          "params": {},
+          "note": "Electrical boundary for piezoelectric SAW/Lamb modes."
+        }
+      ],
+      "analyses": [],
+      "verification": "Inspect 'share in <core> N' and 'layer fraction N' to identify guided acoustic modes; verify wavevector q phase-matching before running analyse('optomechanics').",
+      "references": [
+        "ADR 101",
+        "ADR 129",
+        "ADR 148"
+      ]
+    },
+    {
+      "id": "sms_driven",
+      "domain": "mems_piezo",
+      "title": "Driven Multi-Port Piezoelectric Sweep & mBVD (sms::driven)",
+      "when_to_pick": "Computing multi-port electrical admittance Y(f), impedance Z(f), and S-parameters of 2D/3D piezoelectric BAW/FBAR/SAW/contour-mode resonators with Hermite/Galerkin PROM acceleration and automatic 6-parameter mBVD equivalent-circuit extraction.",
+      "when_not_to_pick": "Do not pick for purely mechanical undriven mode searches (use sms::eigenfrequency or sms::modes).",
+      "alternatives": [
+        "sms_eigenfrequency",
+        "sms_static"
+      ],
+      "dim": [
+        2,
+        3
+      ],
+      "physics": "sms",
+      "study": "driven",
+      "order": 2,
+      "study_params": {
+        "f_min": 1000000000.0,
+        "f_max": 2000000000.0,
+        "n_points": 201,
+        "prom_tol": 0.001,
+        "max_hdm_solves": 16,
+        "solver": "auto"
+      },
+      "physics_params": {
+        "piezoelectric": "on",
+        "solver": "auto",
+        "u_domains": []
+      },
+      "mesh_profile": {
+        "key_settings": {
+          "h": "acoustic_wavelength / 8",
+          "pml_mode": "auto"
+        },
+        "notes": "For air-embedded piezoelectric resonators, list solid regions in physics_params.u_domains so surrounding air carries only electric potential phi (eliminates air mechanical DOFs while retaining fringe capacitance). Include mechanical damping (loss_factor/Q_m) or PML for finite resonance peaks."
+      },
+      "conditions": [
+        {
+          "physics": "sms",
+          "kind": "terminal",
+          "on_example": "top_elec",
+          "params": {
+            "name": "P1",
+            "Z_0": 50.0
+          },
+          "note": "Driven electrical port electrode for Y/Z/S and mBVD extraction."
+        },
+        {
+          "physics": "sms",
+          "kind": "ground",
+          "on_example": "bot_elec",
+          "params": {},
+          "note": "Electrical reference ground."
+        },
+        {
+          "physics": "sms",
+          "kind": "conductor",
+          "on_example": "metal_pad",
+          "params": {
+            "role": "terminal",
+            "name": "P1",
+            "Z_0": 50.0
+          },
+          "note": "Volumetric metallic electrode domain alternative to surface terminal."
+        },
+        {
+          "physics": "sms",
+          "kind": "surface_charge",
+          "on_example": "free_face",
+          "params": {
+            "density": 0.0
+          },
+          "note": "Optional electrical surface charge BC."
+        },
+        {
+          "physics": "sms",
+          "kind": "pml",
+          "on_example": "anchor_pml*",
+          "params": {
+            "auto_scale": true,
+            "clamp_outer": true
+          },
+          "note": "Anchor-loss PML for realistic Q_s and Q_p."
+        }
+      ],
+      "analyses": [
+        "piezo_resonator",
+        "network"
+      ],
+      "verification": "Verify PROM max_prom_residual <= prom_tol, inspect f_s_Hz, f_p_Hz, k_t2, k_eff2, Q_s, Q_p and 6-parameter mBVD fit residual in analyse('piezo_resonator'), and export Touchstone via analyse('network').",
+      "references": [
+        "ADR 129",
+        "ADR 141",
+        "crates/nyx-sms/tests/piezo_driven.rs",
+        "crates/nyx-sms/tests/fr39_piezo_submesh.rs"
+      ]
+    },
+    {
+      "id": "cqed_planar_hybrid_full",
+      "domain": "cqed",
+      "title": "Flagship Planar cQED Hybrid Workflow (dfs + ems + TLS + UQ)",
+      "when_to_pick": "End-to-end design and ASME V&V 20 verification of superconducting planar transmon/fluxonium + readout resonator chips where accurate E_C, coupling capacitance C_c, kappa, f_01, alpha, chi, T_1,TLS, and Purcell T_1 are all required.",
+      "when_not_to_pick": "Do not pick if you only need a single isolated pad capacitance (use dfs_electrostatic) or a single resonator frequency check (use ems_cavity).",
+      "alternatives": [
+        "dfs_electrostatic",
+        "ems_cavity",
+        "ems_driven"
+      ],
+      "dim": [
+        3
+      ],
+      "physics": "ems",
+      "study": "cavity",
+      "companion_studies": [
+        {
+          "physics": "dfs",
+          "study": "electrostatic",
+          "role": "Fine P2 capacitance matrix C_ij, E_C, C_c, and hybrid modal TLS field"
+        },
+        {
+          "physics": "ems",
+          "study": "driven",
+          "role": "Optional S21 Taubin circle fit / BBQ cross-check against cavity QEP"
+        }
+      ],
+      "order": 1,
+      "study_params": {
+        "f_search": 6000000000.0,
+        "n_modes": 6
+      },
+      "physics_params": {},
+      "mesh_profile": {
+        "key_settings": {
+          "dfs_mesh": "order=2, singular_edges='quarter_point' (or 'none' for FR-11/TLS/AMR), far_field(order=2), gap_cells=1.05, z_coarsen=False",
+          "ems_mesh": "order=1, z_coarsen=False, NO gap_cells, >=30 um unrefined port/JJ exclusion box, dz_min pinned"
+        },
+        "notes": "Use separate meshes or separate runs for dfs (fine P2 edge-graded capacitance/TLS) and ems (3D cavity P1 with unrefined rank1 ports). Pass electrostatic_physics='dfs' into analyse('tls_participation') and analyse('uq_cqed') for hybrid modal TLS and epistemic/aleatoric UQ."
+      },
+      "conditions": [
+        {
+          "physics": "dfs",
+          "kind": "terminal",
+          "on_example": "pad1",
+          "params": {
+            "name": "c1"
+          },
+          "note": "Electrostatic terminal for C_ij and hybrid TLS."
+        },
+        {
+          "physics": "dfs",
+          "kind": "far_field",
+          "on_example": "outer",
+          "params": {
+            "order": 2
+          },
+          "note": "Single-solve open boundary on chip stack."
+        },
+        {
+          "physics": "ems",
+          "kind": "lumped_jj",
+          "on_example": "jj_bridge",
+          "params": {
+            "name": "Q1",
+            "E_j_Hz": 15000000000.0,
+            "C_j": 2e-15
+          },
+          "note": "Nonlinear junction port in 3D cavity."
+        },
+        {
+          "physics": "ems",
+          "kind": "lumped_port",
+          "on_example": "feed_port",
+          "params": {
+            "name": "P1",
+            "Z_0": 50.0,
+            "complex_damping": false
+          },
+          "note": "Readout port for QEP kappa and Purcell T_1."
+        },
+        {
+          "physics": "ems",
+          "kind": "surface_impedance",
+          "on_example": "resonator_metal",
+          "params": {
+            "material": "aluminium_sc_emft",
+            "thickness": 1e-07,
+            "lossless": true
+          },
+          "note": "Optional BCS kinetic inductance shift."
+        }
+      ],
+      "analyses": [
+        "capacitance_matrix",
+        "epr",
+        "hamiltonian",
+        "network",
+        "tls_participation",
+        "uq_cqed"
+      ],
+      "verification": "Remember chi_matrix_Hz is the FULL dispersive shift (E_11 - E_0 - f_01_a - f_01_b = 2 * chi_half). Cross-check craig_bampton vs epr, verify equipartition_error < 1e-8, and run uq_cqed for ASME V&V 20 brackets.",
+      "references": [
+        "ADR 104",
+        "ADR 105",
+        "ADR 106",
+        "ADR 120",
+        "ADR 133",
+        "docs/SQUADDS_BENCHMARK_REPORT.md"
+      ]
+    },
+    {
+      "id": "optomechanics_brillouin_sbs",
+      "domain": "optomechanics",
+      "title": "Flagship Optomechanics & Brillouin Scattering (ems + sms -> optomechanics)",
+      "when_to_pick": "Computing photoelastic (g_pe_hz), moving-boundary (g_mb_hz), total vacuum optomechanical coupling g_0_hz, effective mass m_eff_kg, and forward/backward SBS gain G_B (sbs_gain_w_inv_m_inv) in 2D waveguides, 2D axisymmetric WGM disks/rings, or 3D OMC cavities.",
+      "when_not_to_pick": "Do not pick if you only want static photoelastic index shift dn(S) without modal overlap (use one-way sms::static -> ems::modes/eme instead).",
+      "alternatives": [
+        "ems_modes",
+        "sms_modes",
+        "ems_axisymmetric_modes",
+        "sms_axisymmetric_eigenfrequency",
+        "ems_cavity",
+        "sms_eigenfrequency"
+      ],
+      "dim": [
+        2,
+        3
+      ],
+      "physics": "ems",
+      "study": "modes",
+      "companion_studies": [
+        {
+          "physics": "sms",
+          "study": "modes",
+          "role": "2D waveguide FSBS/BSBS mechanical modes (q = 0 or q = beta_p - beta_s)"
+        },
+        {
+          "physics": "ems",
+          "study": "axisymmetric_modes",
+          "role": "2D axisymmetric WGM pump/Stokes modes (m_p, m_s)"
+        },
+        {
+          "physics": "sms",
+          "study": "axisymmetric_eigenfrequency",
+          "role": "2D axisymmetric WGM mechanical modes (M = m_p - m_s)"
+        },
+        {
+          "physics": "ems",
+          "study": "cavity",
+          "role": "3D OMC optical cavity mode (sweep_axis='Z', curved=True)"
+        },
+        {
+          "physics": "sms",
+          "study": "eigenfrequency",
+          "role": "3D OMC mechanical breathing mode (active_domains=['Si'])"
+        }
+      ],
+      "order": 2,
+      "study_params": {
+        "freq": 193400000000000.0,
+        "n_target": 2.8,
+        "n_modes": 4
+      },
+      "physics_params": {},
+      "mesh_profile": {
+        "key_settings": {
+          "ems_mesh": "full cladding + core + optional PML (order=2)",
+          "sms_mesh": "set_mesh(physics='sms', active_domains=['Si']) for pure solid core; sweep_axis='Z' for 3D OMC slabs"
+        },
+        "notes": "Cross-mesh transfer pairs ems (core+air) with sms (solid core only) automatically. For BSBS on reciprocal non-tilted guides, single-solve scattering='backward' auto-negates E_y; for non-reciprocal/gyrotropic or distinct pump/Stokes frequencies/orders, solve Stokes separately (n_target < 0 or m_s), call stash_result(physics='ems', name='stokes'), and pass stokes_slot='stokes'."
+      },
+      "conditions": [
+        {
+          "physics": "ems",
+          "kind": "pml",
+          "on_example": "pml*",
+          "params": {
+            "auto_scale": true
+          },
+          "note": "Optional optical cladding PML."
+        },
+        {
+          "physics": "sms",
+          "kind": "pml",
+          "on_example": "sub_pml*",
+          "params": {
+            "auto_scale": true,
+            "clamp_outer": true
+          },
+          "note": "Optional acoustic substrate PML."
+        }
+      ],
+      "analyses": [
+        "optomechanics",
+        "polarization"
+      ],
+      "verification": "Confirm phase_matched=True (m_p - m_s = M or q = beta_p - beta_s), inspect pe_mb_phase_deg (constructive vs destructive PE/MB interference), and verify both optical and mechanical convergence via convergence_check.",
+      "references": [
+        "ADR 135",
+        "ADR 141",
+        "ADR 148",
+        "docs/OMC_BUG_FEATURE_REQUESTS.md"
+      ]
+    },
+    {
+      "id": "multiphysics_anderson_thermal",
+      "domain": "thermal_multiphysics",
+      "title": "Flagship Multiphysics & Two-Way Anderson Coupled Loops",
+      "when_to_pick": "Self-consistent two-way electrothermal (dfs::conduction <-> dfs::heat_stationary) or photothermal (ems::driven <-> dfs::heat_stationary) loops via set_coupled_loop, OR one-way thermo-optic (heat -> ems::modes/eme), electro-optic/gated-graphene (electrostatic -> ems), photoelastic (sms -> ems), and thermomechanical (heat -> sms) chains.",
+      "when_not_to_pick": "Do not enable set_coupled_loop when feedback is strictly one-way (e.g. small-signal dn/dT or static thermal warping) \u2014 solve_run executes acyclic chains in dependency order automatically.",
+      "alternatives": [
+        "dfs_conduction",
+        "dfs_heat_stationary",
+        "ems_driven",
+        "ems_eme",
+        "sms_static"
+      ],
+      "dim": [
+        2,
+        3
+      ],
+      "physics": "dfs",
+      "study": "heat_stationary",
+      "companion_studies": [
+        {
+          "physics": "dfs",
+          "study": "conduction",
+          "role": "Auxiliary intra-physics conduction ProblemSpec for two-way electrothermal V <-> T loop"
+        },
+        {
+          "physics": "ems",
+          "study": "driven",
+          "role": "Exports Q_opt for two-way photothermal loop and imports T for dn/dT"
+        },
+        {
+          "physics": "ems",
+          "study": "eme",
+          "role": "Imports T (thermo-optic), E/V (EO/graphene), or S (photoelastic) onto 2D slices"
+        },
+        {
+          "physics": "sms",
+          "study": "static",
+          "role": "Imports T (thermal='imported') for thermomechanical warping and exports S for photoelasticity"
+        }
+      ],
+      "order": 2,
+      "study_params": {},
+      "physics_params": {
+        "solver": "auto",
+        "tol": 1e-10
+      },
+      "mesh_profile": {
+        "key_settings": {
+          "per_physics_mesh": "set_mesh(physics=..., h=..., active_domains=[...]) allowed; fields transfer across meshes by region name",
+          "coupled_loop": "set_coupled_loop(enabled=True, anderson_m=5, rtol=1e-6, max_iters=25, source_scale=1.0)"
+        },
+        "notes": "For intra-physics electrothermal coupling (dfs conduction <-> dfs heat_stationary), pass the conduction ProblemSpec as set_coupled_loop(auxiliary=...). For photothermal coupling (ems::driven <-> dfs::heat_stationary), add both physics and call set_coupled_loop(enabled=True, source_scale=P_in_W)."
+      },
+      "conditions": [
+        {
+          "physics": "dfs",
+          "kind": "temperature",
+          "on_example": "sink",
+          "params": {
+            "value": 293.15
+          },
+          "note": "Thermal sink anchoring temperature T."
+        },
+        {
+          "physics": "dfs",
+          "kind": "voltage",
+          "on_example": "heater_in",
+          "params": {
+            "value": 2.0
+          },
+          "note": "Applied bias in auxiliary conduction problem."
+        },
+        {
+          "physics": "dfs",
+          "kind": "ground",
+          "on_example": "heater_gnd",
+          "params": {},
+          "note": "Ground return in auxiliary conduction problem."
+        }
+      ],
+      "analyses": [],
+      "verification": "Check outer Anderson residual <= rtol in solve_run output and verify global thermal power balance (integrated heat_source equals boundary heat loss).",
+      "references": [
+        "ADR 135",
+        "ADR 139",
+        "ADR 141",
+        "docs/api/set_coupled_loop.md"
+      ]
+    },
+    {
+      "id": "adjoint_topology_optimization",
+      "domain": "thermal_multiphysics",
+      "title": "Flagship Discrete Adjoint Sensitivities & Inverse Design (sensitivity_run / optimize_run)",
+      "when_to_pick": "Computing exact gradients dJ/dp in O(1) solves or optimizing CAD shape parameters (param_var), scalar material properties (material_scalar), EME segment lengths (eme_segment_length), or Helmholtz-filtered topology densities (topology_density) with L-BFGS, NCG, or volume-constrained MMA.",
+      "when_not_to_pick": "Do not pick for noisy non-differentiable black-box objectives or discrete integer topology swaps without continuous relaxation; use parametric sweeps instead.",
+      "alternatives": [
+        "ems_driven",
+        "ems_eme",
+        "sms_static",
+        "dfs_heat_stationary"
+      ],
+      "dim": [
+        2,
+        3
+      ],
+      "physics": "ems",
+      "study": "driven",
+      "companion_studies": [
+        {
+          "physics": "ems",
+          "study": "modes",
+          "role": "Modal effective_index adjoint sensitivity"
+        },
+        {
+          "physics": "ems",
+          "study": "cavity",
+          "role": "Eigenfrequency / quality_factor adjoint sensitivity"
+        },
+        {
+          "physics": "ems",
+          "study": "eme",
+          "role": "Analytical Redheffer eme_segment_length & shape sensitivity"
+        },
+        {
+          "physics": "sms",
+          "study": "static",
+          "role": "Compliance SIMP/RAMP topology optimization"
+        },
+        {
+          "physics": "dfs",
+          "study": "heat_stationary",
+          "role": "Thermal compliance / target_temperature topology optimization"
+        },
+        {
+          "physics": "dfs",
+          "study": "electrostatic",
+          "role": "Capacitance shape/material/topology optimization"
+        }
+      ],
+      "order": 2,
+      "study_params": {
+        "f_min": 193400000000000.0,
+        "f_max": 193400000000000.0,
+        "n_points": 1,
+        "prom_tol": 0.0
+      },
+      "physics_params": {},
+      "mesh_profile": {
+        "key_settings": {
+          "filter_radius": "2.0 * h_design (unstructured Helmholtz PDE filter)",
+          "optimizer": "algorithm='lbfgs' for unconstrained shape/EME, algorithm='mma' with constraints=[{'kind':'volume_fraction', ...}] and continuation_schedule for binary topology"
+        },
+        "notes": "Use sensitivity_run first to spot-check dJ/dp magnitude and sign. For binary photonic/structural topology optimization, pair algorithm='mma' with a multi-stage Heaviside continuation_schedule (e.g. beta = 1 -> 4 -> 16 -> 32) and plasmon_damping > 0 for metallic optical designs."
+      },
+      "conditions": [
+        {
+          "physics": "ems",
+          "kind": "waveport",
+          "on_example": "port_in",
+          "params": {
+            "name": "P1",
+            "mode": 1
+          },
+          "note": "Ports for transmission or splitter_balance objectives."
+        },
+        {
+          "physics": "ems",
+          "kind": "pml",
+          "on_example": "pml*",
+          "params": {
+            "auto_scale": true
+          },
+          "note": "Open boundary around photonic design region."
+        }
+      ],
+      "analyses": [],
+      "verification": "Validate adjoint gradient against finite differences on 1-2 parameters if introducing a new objective, then re-verify the final binarized/CAD design on a refined mesh with convergence_check.",
+      "references": [
+        "ADR 140",
+        "ADR 142",
+        "docs/api/sensitivity_run.md",
+        "docs/api/optimize_run.md"
+      ]
+    }
+  ],
+  "incompatibilities": [
+    {
+      "id": "INC-01",
+      "severity": "error",
+      "applies_to": [
+        "dfs::electrostatic"
+      ],
+      "combination": "singular_edges='quarter_point' + flux_bounds != 'none'",
+      "symptom": "Engine returns Error::Invalid at solve_run.",
+      "fix": "Set singular_edges='none' when using Prager-Synge flux_bounds='report' or 'midpoint'.",
+      "evidence": "crates/nyx-engine/tests/accuracy_features_e2e.rs (Cross-Feature Rule 3)"
+    },
+    {
+      "id": "INC-02",
+      "severity": "error",
+      "applies_to": [
+        "dfs::electrostatic"
+      ],
+      "combination": "rho_v != 0 + flux_bounds != 'none'",
+      "symptom": "Engine returns Error::Invalid at solve_run.",
+      "fix": "Set flux_bounds='none' when volumetric charge density rho_v is non-zero.",
+      "evidence": "crates/nyx-engine/tests/accuracy_features_e2e.rs (Cross-Feature Rule 3)"
+    },
+    {
+      "id": "INC-03",
+      "severity": "critical",
+      "applies_to": [
+        "dfs::electrostatic",
+        "capacitance_matrix",
+        "tls_participation"
+      ],
+      "combination": "singular_edges='quarter_point' + FR-11 (metal_thickness_m) or 3D tls_participation",
+      "symptom": "Quarter-point singular rim Jacobian distorts edge-collar I_edge volume integrals used by FR-11 thickness perturbation and 3D zero-thickness TLS.",
+      "fix": "Disable quarter_point (singular_edges='none') and keep save_fields=True whenever running FR-11 metal_thickness_m or 3D tls_participation; or use conformal add_sheet(thickness > 0).",
+      "evidence": "crates/nyx-engine/examples/squadds_bench/electro.rs:606; docs/SQUADDS_BENCHMARK_REPORT.md"
+    },
+    {
+      "id": "INC-04",
+      "severity": "warning",
+      "applies_to": [
+        "dfs::electrostatic"
+      ],
+      "combination": "singular_edges='quarter_point' + add_sheet(thickness > 0)",
+      "symptom": "Quarter-point shifting is automatically skipped on conformal thick-metal slabs (has_qp() == false).",
+      "fix": "Expected behavior: conformal thick slabs have resolved 90-deg corners rather than knife-edge r^(-1/2) singularities; refine rim edges with add_size if higher accuracy is needed.",
+      "evidence": "crates/nyx-engine/tests/accuracy_features_e2e.rs (Cross-Feature Rule 2)"
+    },
+    {
+      "id": "INC-05",
+      "severity": "error",
+      "applies_to": [
+        "dfs::electrostatic"
+      ],
+      "combination": "formulation='planar_bem' + (thickness > 0 OR flux_bounds != 'none' OR far_field BC OR metal_thickness_m)",
+      "symptom": "Engine returns Error::Unsupported (or Error::Invalid for FR-11 metal_thickness_m because planar_bem stores boundary-only dummy fields).",
+      "fix": "Use zero-thickness sheets without far_field/flux_bounds/FR-11 in planar_bem (planar_bem natively models an infinite layered dielectric and supports freq + tan_delta); switch to volumetric_fem when those features are required.",
+      "evidence": "crates/nyx-engine/tests/accuracy_features_e2e.rs (Cross-Feature Rule 5); crates/nyx-analysis/src/capacitance.rs:535"
+    },
+    {
+      "id": "INC-06",
+      "severity": "error",
+      "applies_to": [
+        "set_mesh"
+      ],
+      "combination": "quarter_point_xi outside [0.25, 0.50], invalid singular_edges, adapt_grade <= 0, or adapt_max_cells == 0",
+      "symptom": "set_mesh immediately fails with Error::Invalid.",
+      "fix": "Keep quarter_point_xi in [0.25, 0.50] (default 0.25), singular_edges in {'none', 'quarter_point', null}, adapt_grade > 0, adapt_max_cells >= 1.",
+      "evidence": "crates/nyx-engine/tests/accuracy_features_e2e.rs (Cross-Feature Rule 1)"
+    },
+    {
+      "id": "INC-07",
+      "severity": "error",
+      "applies_to": [
+        "dfs::heat_transient"
+      ],
+      "combination": "heat_transient + (infinite_element OR far_field)",
+      "symptom": "Solve rejected with actionable error explaining heat-capacity distortion rho * c_p * det(J).",
+      "fix": "Remove infinite_element/far_field and pad the domain with unstretched geometrically graded diffusion-length layers of depth d = sqrt(4 * D_max * t_end * ln(1 / R_0)).",
+      "evidence": "crates/nyx-dfs/tests/open_boundaries_ie.rs"
+    },
+    {
+      "id": "INC-08",
+      "severity": "critical",
+      "applies_to": [
+        "ems::cavity",
+        "ems::driven"
+      ],
+      "combination": "Planar 3D cQED sheet-stack + (z_coarsen=True OR gap_cells OR refining rank1 lumped_port/lumped_jj within 30 um)",
+      "symptom": "z_coarsen=True risks cap-boundary collapse or capacitance distortion on finite dies; gap_cells explodes 3D EM tet counts; refining rank1 port sheets inserts interior/lateral vertices that can stall krylov_schur.",
+      "fix": "On planar 3D cQED EM stacks: keep z_coarsen=False, omit gap_cells, enforce a >= 30 um unrefined exclusion box around rank1 lumped_port/lumped_jj sheets, and pin dz_min / dz_pin + max_z_slabs + max_cells.",
+      "evidence": "docs/SQUADDS_BENCHMARK_REPORT.md; crates/nyx-engine/examples/squadds_bench/em_hw.rs"
+    },
+    {
+      "id": "INC-09",
+      "severity": "error",
+      "applies_to": [
+        "ems::modes"
+      ],
+      "combination": "Lossless real-mode solver + lossy material (tan_delta > 0 or eps_r_im != 0) without PML",
+      "symptom": "Engine returns Error::Unsupported refusing lossy material in real-mode solver.",
+      "fix": "Add absorbing layers via add_pml + add_condition(kind='pml') to engage the complex waveguide eigensolver.",
+      "evidence": "crates/nyx-engine/cards/optical-modes.md; crates/nyx-engine/cards/troubleshooting.md"
+    },
+    {
+      "id": "INC-10",
+      "severity": "error",
+      "applies_to": [
+        "ems::modes",
+        "ems::cavity"
+      ],
+      "combination": "Anisotropic tensor permittivity crystal + confinement(weight='eps_r')",
+      "symptom": "confinement refuses scalar weight 'eps_r' when material exposes tensor components eps_r_xx..eps_r_yz.",
+      "fix": "Use integrate(expr='re(conj(Ex)*(eps_r_xx*Ex + eps_r_xy*Ey + eps_r_xz*Ez) + ...)') over the core region divided by total domain integral.",
+      "evidence": "crates/nyx-engine/cards/optical-modes.md"
+    },
+    {
+      "id": "INC-11",
+      "severity": "error",
+      "applies_to": [
+        "optomechanics",
+        "ems::modes"
+      ],
+      "combination": "Single-solve analyse('optomechanics', scattering='backward') without stokes_slot on non-reciprocal/gyrotropic or tilted-crystal permittivity",
+      "symptom": "Reciprocity guard rejects automatic E_y negation when eps_r != eps_r^T or eps_xy/eps_zy != 0.",
+      "fix": "Solve the backward Stokes mode explicitly with ems::modes(n_target=-abs(n_eff)), call stash_result(physics='ems', name='stokes'), and pass stokes_slot='stokes' to analyse('optomechanics').",
+      "evidence": "docs/architecture/adr/0148-brillouin-backward-stokes-and-axisymmetric-optomechanics.md"
+    },
+    {
+      "id": "INC-12",
+      "severity": "critical",
+      "applies_to": [
+        "sms::static",
+        "sms::eigenfrequency",
+        "sms::modes",
+        "sms::driven"
+      ],
+      "combination": "Air/vacuum domains included in solid-mechanics mesh without active_domains, inactive, or u_domains",
+      "symptom": "Singular stiffness matrix or spurious zero-frequency displacement modes in air regions.",
+      "fix": "Use per-physics set_mesh(physics='sms', active_domains=['Si']) for pure mechanical solves on shared EM geometry, or set physics_params.u_domains=['Piezo', 'Sub'] for air-embedded piezoelectric solves.",
+      "evidence": "ADR 135; ADR 141; crates/nyx-sms/tests/fr39_piezo_submesh.rs"
+    },
+    {
+      "id": "INC-13",
+      "severity": "warning",
+      "applies_to": [
+        "set_mesh",
+        "sms::eigenfrequency",
+        "ems::cavity"
+      ],
+      "combination": "Relying on curved=True outside ems::cavity / dfs / sheet3d, OR using non-swept mesh_geom_3d on thin acute (< 80 nm) patterned wafer slots",
+      "symptom": "Other physics ignore CurvedTet and see straight cells; non-swept mesh_geom_3d rounds acute 30/120 deg concave notches (~15% frequency softening) and can fail pure-solid split-wall periodicity.",
+      "fix": "Use conformal prism extrusion via set_mesh(sweep=[...], sweep_axis='Z') for planar wafer-frame photonic/phononic/OMC slabs; reserve curved=True for ems::cavity, dfs, and sheet3d curved boundaries.",
+      "evidence": "AGENTS.md; docs/OMC_BUG_FEATURE_REQUESTS.md (BUG-OMC-3, FR-OMC-1)"
+    },
+    {
+      "id": "INC-14",
+      "severity": "warning",
+      "applies_to": [
+        "epr",
+        "hamiltonian",
+        "nyx_cli"
+      ],
+      "combination": "Misreading chi_matrix_Hz by factor of 2, OR shell stdout piping '>' on Windows GUI nyx.exe, OR writing files outside path_guard workspace",
+      "symptom": "Comparing nyx chi_matrix_Hz against half-shift papers produces a 2x discrepancy; Windows PowerShell '>' piping panics on GUI-subsystem nyx.exe; path_guard blocks external paths.",
+      "fix": "Treat chi_matrix_Hz as the FULL dispersive shift (E_11 - E_0 - f_01_a - f_01_b = 2 * chi_half). On Windows invoke nyx.exe via Python subprocess.run(..., capture_output=True) or explicit output flags, and keep script I/O inside the workspace folder.",
+      "evidence": "crates/nyx-analysis/src/hamiltonian.rs:357; crates/nyx-analysis/src/epr.rs:773; AGENTS.md (ADR 123, path_guard)"
+    }
+  ],
+  "couplings": [
+    {
+      "source_physics": "dfs",
+      "source_study": "heat_stationary",
+      "export_field": "dfs.T",
+      "target_physics": "ems",
+      "import_field": "ems.temperature",
+      "role": "temperature",
+      "two_way_loop_supported": true,
+      "cross_mesh_supported": true,
+      "application": "Thermo-optic dn/dT tuning in ems::modes, ems::cavity, ems::driven, and ems::eme."
+    },
+    {
+      "source_physics": "dfs",
+      "source_study": "heat_stationary",
+      "export_field": "dfs.T",
+      "target_physics": "sms",
+      "import_field": "sms.temperature",
+      "role": "temperature",
+      "two_way_loop_supported": false,
+      "cross_mesh_supported": true,
+      "application": "Thermomechanical thermal expansion and stress/warping (set sms thermal='imported')."
+    },
+    {
+      "source_physics": "dfs",
+      "source_study": "heat_stationary",
+      "export_field": "dfs.T",
+      "target_physics": "dfs",
+      "import_field": "dfs.temperature",
+      "role": "temperature",
+      "two_way_loop_supported": true,
+      "cross_mesh_supported": true,
+      "application": "Temperature-dependent electrical conductivity sigma(T) in two-way electrothermal conduction <-> heat_stationary loop."
+    },
+    {
+      "source_physics": "dfs",
+      "source_study": "conduction",
+      "export_field": "dfs.Q_joule",
+      "target_physics": "dfs",
+      "import_field": "dfs.heat_source",
+      "role": "heat_source",
+      "two_way_loop_supported": true,
+      "cross_mesh_supported": true,
+      "application": "Conservative volumetric Joule heating in thermo-optic heaters and interconnects (via set_coupled_loop auxiliary)."
+    },
+    {
+      "source_physics": "ems",
+      "source_study": "driven",
+      "export_field": "ems.Q_opt",
+      "target_physics": "dfs",
+      "import_field": "dfs.heat_source",
+      "role": "heat_source",
+      "two_way_loop_supported": true,
+      "cross_mesh_supported": true,
+      "application": "Photothermal self-heating from dielectric/ohmic, surface_impedance, and sheet_2d absorption (two-way Anderson loop)."
+    },
+    {
+      "source_physics": "dfs",
+      "source_study": "electrostatic",
+      "export_field": "dfs.V",
+      "target_physics": "ems",
+      "import_field": "ems.potential",
+      "role": "potential",
+      "two_way_loop_supported": false,
+      "cross_mesh_supported": true,
+      "application": "Electrostatically gated 2D graphene sheet_2d chemical potential modulation (Delta alpha(V_g))."
+    },
+    {
+      "source_physics": "dfs",
+      "source_study": "electrostatic",
+      "export_field": "dfs.E",
+      "target_physics": "ems",
+      "import_field": "ems.electric_field",
+      "role": "electric_field",
+      "two_way_loop_supported": false,
+      "cross_mesh_supported": true,
+      "application": "Pockels electro-optic modulator (e.g. X-cut TFLN LiNbO3 V_pi * L in ems::modes / ems::eme)."
+    },
+    {
+      "source_physics": "sms",
+      "source_study": "static",
+      "export_field": "sms.S",
+      "target_physics": "ems",
+      "import_field": "ems.strain",
+      "role": "strain",
+      "two_way_loop_supported": false,
+      "cross_mesh_supported": true,
+      "application": "Static photoelastic refractive-index perturbation (e.g. stress-optic waveguide modulators)."
+    },
+    {
+      "source_physics": "sms",
+      "source_study": "static",
+      "export_field": "sms.E",
+      "target_physics": "ems",
+      "import_field": "ems.electric_field",
+      "role": "electric_field",
+      "two_way_loop_supported": false,
+      "cross_mesh_supported": true,
+      "application": "Piezo-induced quasi-static electric field feeding Pockels electro-optic modulation in ems."
+    },
+    {
+      "source_physics": "ems",
+      "source_study": "modes",
+      "export_field": "ems.E",
+      "target_physics": "sms",
+      "import_field": "analyse:optomechanics",
+      "role": "optical_field",
+      "two_way_loop_supported": false,
+      "cross_mesh_supported": true,
+      "application": "Paired with sms.u in analyse('optomechanics') for photoelastic + moving-boundary g_0 and FSBS/BSBS gain G_B."
+    },
+    {
+      "source_physics": "sms",
+      "source_study": "modes",
+      "export_field": "sms.u",
+      "target_physics": "ems",
+      "import_field": "analyse:optomechanics",
+      "role": "displacement",
+      "two_way_loop_supported": false,
+      "cross_mesh_supported": true,
+      "application": "Paired with ems.E in analyse('optomechanics') for 2D waveguide, axisymmetric WGM, and 3D OMC optomechanical coupling."
+    },
+    {
+      "source_physics": "dfs",
+      "source_study": "magnetostatic",
+      "export_field": "dfs.B",
+      "target_physics": "ems",
+      "import_field": "material:gyrotropy_or_sheet_2d_b0",
+      "role": "magnetic_field",
+      "two_way_loop_supported": false,
+      "cross_mesh_supported": false,
+      "application": "Static magnetic bias field B for magneto-optic / gyrotropic or Hall graphene characterization."
+    }
+  ]
+}

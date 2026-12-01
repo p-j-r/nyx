@@ -107,7 +107,7 @@ pub fn solve_modes_tensor(
 }
 
 /// Stage 1 of the real mode solver: the generalized eigenproblem `A x = lambda B x` (`lambda = -beta^2`) of the
-/// edge-element + P2-phi formulation, with the PEC walls removed and the phi block scaled by `1/k0`.
+/// edge-element + P2-phi formulation, with the PEC walls removed.
 pub struct ModeAssembly {
     /// free-dof system matrices
     pub a: Csr,
@@ -299,16 +299,7 @@ pub(crate) fn assemble_modes_with_bcs_and_symmetry(
         fixed.extend(be.iter().map(|&e| net + nv + e));
     }
     let free = free_dofs(n_tot, &fixed);
-    // scale the phi block by 1/k0 so both blocks have comparable magnitude
-    let scale: Vec<f64> = (0..n_tot).map(|i| if i < net { 1.0 } else { 1.0 / k0 }).collect();
-    let mut bs = b_full.clone();
-    for r in 0..bs.nrows() {
-        for p in bs.row_range(r) {
-            let s = scale[r] * scale[bs.indices()[p] as usize];
-            bs.values_mut()[p] *= s;
-        }
-    }
-    Ok(ModeAssembly { a: a_full.submatrix(&free, &free), b: bs.submatrix(&free, &free), free, n_tot, net, k0 })
+    Ok(ModeAssembly { a: a_full.submatrix(&free, &free), b: b_full.submatrix(&free, &free), free, n_tot, net, k0 })
 }
 
 /// Stage 2: the `k` eigenpairs nearest the effective index `n_target` (real, or imaginary if `evanescent`), sorted by
@@ -327,7 +318,7 @@ pub fn solve_mode_pairs(asm: &ModeAssembly, n_target: f64, evanescent: bool, k: 
             x[dof] = pairs.vectors[i][a];
         }
         let et = x[..net].to_vec();
-        let phi: Vec<f64> = x[net..].iter().map(|v| v / k0).collect();
+        let phi: Vec<f64> = x[net..].to_vec();
         let res = pairs.residuals.get(i).copied().unwrap_or(0.0);
         out.push((neff, et, phi, res));
     }
@@ -817,16 +808,8 @@ pub fn assemble_modes_mixed(
         fixed.extend(be.iter().map(|&e| net + nv + e));
     }
     let free = free_dofs(n_tot, &fixed);
-    let scale: Vec<f64> = (0..n_tot).map(|i| if i < net { 1.0 } else { 1.0 / k0 }).collect();
-    let mut bs = b_full;
-    for r in 0..bs.nrows() {
-        for p in bs.row_range(r) {
-            let s = scale[r] * scale[bs.indices()[p] as usize];
-            bs.values_mut()[p] *= s;
-        }
-    }
     Ok((
-        ModeAssembly { a: a_full.submatrix(&free, &free), b: bs.submatrix(&free, &free), free, n_tot, net, k0 },
+        ModeAssembly { a: a_full.submatrix(&free, &free), b: b_full.submatrix(&free, &free), free, n_tot, net, k0 },
         ned,
         phi_map,
     ))
