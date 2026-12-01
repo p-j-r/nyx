@@ -466,10 +466,15 @@ fn check_bernstein_subtet(
     threshold: f64,
     depth_rem: u8,
 ) -> (bool, f64) {
+    if !threshold.is_finite() {
+        return (false, 0.0);
+    }
     let Some((b, sample_min)) = bernstein_subtet_coeffs(ct, det_s, verts) else {
         return (false, 0.0);
     };
     let b_min = b.iter().copied().fold(f64::INFINITY, f64::min);
+    let b_max_abs = b.iter().copied().fold(0.0_f64, |m, v| m.max(v.abs()));
+    let margin = 32.0 * f64::EPSILON * b_max_abs.max(1.0);
     if !b_min.is_finite() || !sample_min.is_finite() {
         return (false, 0.0);
     }
@@ -477,9 +482,9 @@ fn check_bernstein_subtet(
     if sample_min <= threshold {
         return (false, sample_min);
     }
-    // Fast certify: convex-hull bound proves p(lam) >= b_min > threshold everywhere on the sub-tet
-    if b_min > threshold {
-        return (true, b_min);
+    // Fast certify: convex-hull bound minus IEEE-754 safety margin proves p(lam) >= b_min - margin > threshold everywhere
+    if b_min - margin > threshold {
+        return (true, b_min - margin);
     }
     // Borderline (`b_min <= threshold < sample_min`): subdivide 1 -> 8 ONLY on this sub-tet
     if depth_rem == 0 {
@@ -517,6 +522,9 @@ fn check_bernstein_subtet(
 /// sub-tetrahedra where `min_i b_i <= threshold` while sampled values exceed `threshold`) that
 /// `det J(lam) / det_s > threshold` everywhere on `ct`. Returns `(certified, bound)`.
 pub fn certify_curved_tet_bernstein(ct: &CurvedTet, threshold: f64) -> (bool, f64) {
+    if !threshold.is_finite() {
+        return (false, 0.0);
+    }
     let v = [ct.x[0], ct.x[1], ct.x[2], ct.x[3]];
     let det_s = CurvedTet::straight(v).jacobian(&[0.25; 4]).1;
     if !det_s.is_finite() || det_s <= 0.0 {
@@ -1012,5 +1020,22 @@ mod tests {
         let ct_qp = CurvedTet::new(x_qp);
         let (cert_qp, _) = certify_curved_tet_bernstein(&ct_qp, 0.0);
         assert!(!cert_qp, "Barsoum QP tet must have det J = 0 at singular vertex and fail Bernstein");
+
+        // 5. Non-finite threshold returns immediately without traversing 37,449 sub-tets.
+        assert_eq!(certify_curved_tet_bernstein(&ct_ok, f64::NAN), (false, 0.0));
+        assert_eq!(certify_curved_tet_bernstein(&ct_ok, f64::INFINITY), (false, 0.0));
+
+        // 6. Far translation invariance with shifted dx_dlam.
+        let shift = [1.0e6, -2.0e6, 3.0e6];
+        let mut x_shifted = ct_ok.x;
+        for pt in &mut x_shifted {
+            for k in 0..3 {
+                pt[k] += shift[k];
+            }
+        }
+        let ct_shifted = CurvedTet::new(x_shifted);
+        let sj_orig = scaled_jacobian_min_tet(&ct_ok);
+        let sj_shifted = scaled_jacobian_min_tet(&ct_shifted);
+        assert!((sj_orig - sj_shifted).abs() < 1e-8, "orig={sj_orig} shifted={sj_shifted}");
     }
 }

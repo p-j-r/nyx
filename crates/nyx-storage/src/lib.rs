@@ -2,6 +2,7 @@
 // Copyright (C) 2026 p-j-r
 //! Pure-Rust HDF5 storage engine types, read-budget guards, and layout configuration for `nyx`.
 
+pub mod budget_core;
 pub mod reader;
 pub mod sweep;
 pub mod writer;

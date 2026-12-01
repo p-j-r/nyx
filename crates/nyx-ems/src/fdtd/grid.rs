@@ -1091,3 +1091,28 @@ mod sec22_tests {
         assert!(YeeGrid::from_vertices_with_cap(FdtdDim::ThreeD, vx, vy, vz, [false; 3], 11).is_err());
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_checked_fdtd_grid_dims() {
+        let nx: usize = kani::any();
+        let ny: usize = kani::any();
+        let nz: usize = kani::any();
+        let max_cells: usize = kani::any();
+
+        if let Ok((nz_pad, stride_x, stride_y, slab_len)) = checked_fdtd_grid_dims(nx, ny, nz, max_cells) {
+            assert!(max_cells >= 1);
+            let total_cells = (nx as u128) * (ny as u128) * (nz as u128);
+            assert!(total_cells <= max_cells as u128);
+            assert_eq!(nz_pad % 8, 0);
+            assert!(nz_pad >= nz + 1);
+            assert_eq!(stride_y, nz_pad);
+            assert_eq!(stride_x, (ny + 1) * nz_pad);
+            assert_eq!(slab_len, (nx + 1) * stride_x);
+            assert!(slab_len.checked_add(7).is_some());
+        }
+    }
+}

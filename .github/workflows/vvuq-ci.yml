@@ -413,7 +413,7 @@ jobs:
           cargo +nightly miri test -p nyx-physics --lib
 
   tier3_linux_kani:
-    name: "Tier 3: Linux Kani Bounded Model Checking (K1-K3)"
+    name: "Tier 3: Linux Kani Bounded Model Checking (K1-K4)"
     # Decoupled from windows-latest Tier 2 so Windows test failures never skip Linux formal verification.
     needs: tier1_pr_fast
     if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.run_formal)
@@ -452,6 +452,9 @@ jobs:
           cargo kani -p geom --harness verify_decode_ibm_f32_total
           cargo kani -p geom --harness verify_encode_ibm_f64_edge_cases
           cargo kani -p geom --harness verify_gds_ibm_and_framing
+
+      - name: Run Kani K4 (nyx-ems FDTD grid dimension overflow & Yee slab alignment)
+        run: cargo kani -p nyx-ems --harness verify_checked_fdtd_grid_dims
 
   tier3_linux_bolero:
     name: "Tier 3: Linux Nightly Bolero LibFuzzer + ASan (${{ matrix.pkg }})"
