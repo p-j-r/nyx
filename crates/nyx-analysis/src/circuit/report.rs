@@ -6,13 +6,16 @@
 
 use crate::circuit::assemble::{solve_ir_spectrum_targeted, SpectrumSolution, MAX_HILBERT_DIM};
 use crate::circuit::basis::{build_mode_bases, ModeBasis};
+use crate::circuit::bode_fano::{compute_bode_fano_bounds, BodeFanoRequest};
 use crate::circuit::bounds::compute_spectral_bounds;
 use crate::circuit::effective::{
     analyze_spectrum, compute_csm_multi_block, compute_matrix_elements, compute_spectral_derivatives, CsmBlockSpec,
     DerivativeResult, InspectOperatorKind, InspectOperatorTarget, SpectralSummary,
 };
+use crate::circuit::floquet::{compute_floquet_analysis, FloquetRequest};
 use crate::circuit::hd::{default_static_hierarchy, solve_hierarchical_targeted, validate_hierarchy, SolvedHdNode};
 use crate::circuit::ir::{compile_hamiltonian_ir, CircuitDerivParam, HamiltonianIr};
+use crate::circuit::kyp::synthesize_kyp_multiport;
 use crate::circuit::noise::{compute_coherence, CoherenceRequest};
 use crate::circuit::transform::{transform_circuit, TransformSummary, TransformedCircuit};
 use crate::circuit::weyl::analyze_effective_hamiltonian_gate;
@@ -118,6 +121,17 @@ pub enum CircuitInspectQuery {
     },
     BlockDiagonalize {
         blocks: Vec<CsmBlockSpec>,
+    },
+    Floquet {
+        request: Box<FloquetRequest>,
+    },
+    BodeFano {
+        #[serde(default)]
+        request: Box<BodeFanoRequest>,
+    },
+    KypSynthesis {
+        #[serde(default)]
+        g_gyr_r: Option<Vec<Vec<f64>>>,
     },
 }
 
@@ -394,6 +408,21 @@ pub fn inspect_circuit_with_rom(
         }
         CircuitInspectQuery::BlockDiagonalize { blocks } => {
             let rep = compute_csm_multi_block(&state.tc, &state.bases, &state.ir, &state.solution, blocks)?;
+            serde_json::to_value(rep).map_err(|e| Error::invalid(e.to_string()))
+        }
+        CircuitInspectQuery::Floquet { request } => {
+            let rep = compute_floquet_analysis(state, request)?;
+            serde_json::to_value(rep).map_err(|e| Error::invalid(e.to_string()))
+        }
+        CircuitInspectQuery::BodeFano { request } => {
+            let rep = compute_bode_fano_bounds(rom, request)?;
+            serde_json::to_value(rep).map_err(|e| Error::invalid(e.to_string()))
+        }
+        CircuitInspectQuery::KypSynthesis { g_gyr_r } => {
+            let rom_ref = rom.ok_or_else(|| {
+                Error::invalid("kyp_synthesis query requires a passive CircuitRom supplied via `em_slot`")
+            })?;
+            let rep = synthesize_kyp_multiport(rom_ref, g_gyr_r.as_deref())?;
             serde_json::to_value(rep).map_err(|e| Error::invalid(e.to_string()))
         }
     }

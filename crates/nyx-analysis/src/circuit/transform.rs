@@ -10,6 +10,7 @@
 
 use crate::circuit::graph::{build_circuit_graph, CircuitGraph};
 use crate::circuit::integer::{inv_unimodular_i128, lll_reduce_columns_i128, snf_i128, validate_unimodular_z_pp};
+use crate::circuit::symplectic::faddeev_jackiw_reduce;
 use crate::epr::{E_CHARGE, PHI0, PLANCK_H};
 use femcore::linalg::driver::{dense_eigh, dense_gen_eigh};
 use nyx_physics::{CircuitBranchKind, CircuitSpec, Error, SingularPolicy};
@@ -30,8 +31,10 @@ pub struct TransformedJunction {
     pub name: String,
     pub phi_e_rad: f64,
     pub harmonics: Vec<(u32, f64)>,
-    /// Continuous coefficients acting on normalized extended coordinates `xi_e` (`len == n_extended`).
+    /// Continuous coefficients acting on normalized extended flux operators `phi_op` (`len == n_extended`).
     pub coeff_ext: Vec<f64>,
+    /// Continuous conjugate coefficients acting on extended momentum/charge operators `n_op` for gyrator circuits (`len == n_extended`).
+    pub coeff_ext_p: Vec<f64>,
     /// Exact integer coefficients acting on shifted compact coordinates `tilde_theta_p` (`len == n_periodic`).
     pub coeff_per: Vec<i64>,
     /// Unsheared node-to-active-periodic matrix coefficients for derivative attribution.
@@ -56,6 +59,10 @@ pub struct TransformSummary {
     pub lll_reduced: bool,
     #[serde(default)]
     pub max_periodic_jj_weight: i64,
+    #[serde(default)]
+    pub has_gyrators: bool,
+    #[serde(default)]
+    pub symplectic_err: f64,
 }
 
 /// Complete diagonalized-kinetic / decoupled-extended circuit representation ready for IR & basis assembly.
@@ -69,8 +76,10 @@ pub struct TransformedCircuit {
     pub extended_freqs_hz: Vec<f64>,
     /// Zero-point flux amplitude `xi_zpf_alpha` in normalized `C=1` normal coordinates (length `n_e`).
     pub extended_zpf: Vec<f64>,
-    /// Linear static external flux drive force `h_flux_ext_hz[alpha] * xi_alpha` (Hz, length `n_e`).
+    /// Linear static external flux drive force `h_flux_ext_hz[alpha] * phi_op[alpha]` (Hz, length `n_e`).
     pub extended_h_flux_hz: Vec<f64>,
+    /// Linear momentum drive force `extended_h_flux_p_hz[alpha] * n_op[alpha]` induced by gyrators (Hz, length `n_e`).
+    pub extended_h_flux_p_hz: Vec<f64>,
     /// Periodic inverse charging energy matrix `E_{C,pp}` in Hz (`e^2/(2h) C_pp^{-1}`, size `n_p x n_p`).
     pub ec_pp_hz: Vec<Vec<f64>>,
     /// Offset charges `n_g` transformed onto each periodic mode (length `n_p`).
@@ -376,6 +385,9 @@ pub fn transform_circuit(spec: &CircuitSpec) -> Result<TransformedCircuit, Error
     let n_nodes = graph.node_names.len();
     if n_act == 0 {
         return Err(Error::invalid("circuit must have at least two distinct nodes"));
+    }
+    if !eff_spec.gyrators.is_empty() {
+        return transform_circuit_gyrator(&eff_spec, &graph, reg_list);
     }
 
     let (u_kern, _, n_frozen, _) = handle_massless_capacitance_kernel(&eff_spec, &graph)?;
@@ -693,6 +705,7 @@ pub fn transform_circuit(spec: &CircuitSpec) -> Result<TransformedCircuit, Error
             phi_e_rad: jj.phi_e_rad,
             harmonics: jj.harmonics.clone(),
             coeff_ext,
+            coeff_ext_p: vec![0.0; n_extended],
             coeff_per,
             raw_edge_node: jj.edge_vec.clone(),
         });
@@ -718,6 +731,8 @@ pub fn transform_circuit(spec: &CircuitSpec) -> Result<TransformedCircuit, Error
         regularised_massless_nodes: reg_list,
         lll_reduced,
         max_periodic_jj_weight,
+        has_gyrators: false,
+        symplectic_err: 0.0,
     };
 
     Ok(TransformedCircuit {
@@ -727,11 +742,291 @@ pub fn transform_circuit(spec: &CircuitSpec) -> Result<TransformedCircuit, Error
         extended_freqs_hz,
         extended_zpf,
         extended_h_flux_hz,
+        extended_h_flux_p_hz: vec![0.0; n_extended],
         ec_pp_hz,
         n_g_per,
         junctions,
         e_flux_const_hz,
-        c_nodal_f: graph.c_nodal_f,
+        c_nodal_f: graph.c_nodal_f.clone(),
+        c_pp_f,
+        c_ee_schur_f,
+        c_pe_f: c_pe,
+        u_act_to_ep,
+        w_e,
+    })
+}
+
+fn transform_circuit_gyrator(
+    spec: &CircuitSpec,
+    graph: &CircuitGraph,
+    reg_list: Vec<String>,
+) -> Result<TransformedCircuit, Error> {
+    let n_act = graph.active_nodes.len();
+    let n_nodes = graph.node_names.len();
+
+    let mut m_ext_act: Vec<Vec<i128>> = graph.ind_branches.iter().map(|&bi| graph.w_nodes[bi].clone()).collect();
+    m_ext_act.extend(graph.w_gyr.iter().cloned());
+    let m_jj_act: Vec<Vec<i128>> = graph.junctions.iter().map(|jj| jj.edge_vec.clone()).collect();
+
+    let (mut u_act_to_ep, n_e_pre, n_periodic, n_free) = if let Some(ref custom_z) = spec.custom_z {
+        if custom_z.len() != n_act {
+            return Err(Error::invalid(format!(
+                "custom_z dimension ({}) must equal active node count ({n_act})",
+                custom_z.len()
+            )));
+        }
+        let z_i128: Vec<Vec<i128>> = custom_z.iter().map(|row| row.iter().map(|&v| i128::from(v)).collect()).collect();
+        let _ = inv_unimodular_i128(&z_i128)?;
+        let has_ext_col: Vec<bool> = (0..n_act)
+            .map(|c| m_ext_act.iter().any(|row| (0..n_act).map(|r| row[r] * z_i128[r][c]).sum::<i128>() != 0))
+            .collect();
+        let has_jj_col: Vec<bool> = (0..n_act)
+            .map(|c| m_jj_act.iter().any(|row| (0..n_act).map(|r| row[r] * z_i128[r][c]).sum::<i128>() != 0))
+            .collect();
+        let mut perm_e = Vec::new();
+        let mut perm_p = Vec::new();
+        let mut perm_f = Vec::new();
+        for c in 0..n_act {
+            if has_ext_col[c] {
+                perm_e.push(c);
+            } else if has_jj_col[c] {
+                perm_p.push(c);
+            } else {
+                perm_f.push(c);
+            }
+        }
+        if !perm_p.is_empty() {
+            let z_pp: Vec<Vec<i64>> =
+                perm_p.iter().map(|&r| perm_p.iter().map(|&c| custom_z[r][c]).collect()).collect();
+            validate_unimodular_z_pp(&z_pp)?;
+        }
+        let mut z_perm = vec![vec![0i128; n_act]; n_act];
+        for (new_c, &old_c) in perm_e.iter().chain(perm_p.iter()).chain(perm_f.iter()).enumerate() {
+            for r in 0..n_act {
+                z_perm[r][new_c] = z_i128[r][old_c];
+            }
+        }
+        (z_perm, perm_e.len(), perm_p.len(), perm_f.len())
+    } else {
+        let snf_ext = snf_i128(&m_ext_act)?;
+        let ne = snf_ext.rank;
+        let n_rem = n_act - ne;
+        if n_rem == 0 {
+            (snf_ext.v, ne, 0, 0)
+        } else {
+            let m_jj_rem: Vec<Vec<i128>> = m_jj_act
+                .iter()
+                .map(|row| (ne..n_act).map(|c| (0..n_act).map(|r| row[r] * snf_ext.v[r][c]).sum()).collect())
+                .collect();
+            let (v_rem, np, nf) = if m_jj_rem.is_empty() {
+                let mut id = vec![vec![0i128; n_rem]; n_rem];
+                for (i, row) in id.iter_mut().enumerate() {
+                    row[i] = 1;
+                }
+                (id, 0, n_rem)
+            } else {
+                let snf_jj = snf_i128(&m_jj_rem)?;
+                (snf_jj.v, snf_jj.rank, n_rem - snf_jj.rank)
+            };
+            let mut u_tot = vec![vec![0i128; n_act]; n_act];
+            for (r, u_row) in u_tot.iter_mut().enumerate().take(n_act) {
+                u_row[..ne].copy_from_slice(&snf_ext.v[r][..ne]);
+                for (c, slot) in u_row[ne..ne + n_rem].iter_mut().enumerate() {
+                    *slot = (0..n_rem).map(|k| snf_ext.v[r][ne + k] * v_rem[k][c]).sum();
+                }
+            }
+            (u_tot, ne, np, nf)
+        }
+    };
+
+    if n_e_pre == 0 {
+        return Err(Error::invalid("gyrator circuit has zero extended/gyrator-coupled coordinates"));
+    }
+
+    let mut lll_reduced = false;
+    if spec.custom_z.is_none() {
+        lll_reduced |= try_apply_lll_to_block(&mut u_act_to_ep, n_e_pre, n_periodic, &m_jj_act);
+        lll_reduced |= try_apply_lll_to_block(&mut u_act_to_ep, 0, n_e_pre, &m_ext_act);
+    }
+
+    let transform_mat = |m: &[Vec<f64>], u: &[Vec<i128>]| -> Vec<Vec<f64>> {
+        let nr = u.len();
+        let nc = u.first().map_or(0, Vec::len);
+        let mut out = vec![vec![0.0; nc]; nc];
+        for i in 0..nc {
+            let col_i: Vec<f64> = (0..nr).map(|r| u[r][i] as f64).collect();
+            let mc: Vec<f64> = (0..nr).map(|a| (0..nr).map(|b| m[a][b] * col_i[b]).sum()).collect();
+            for j in 0..nc {
+                out[i][j] = (0..nr).map(|a| (u[a][j] as f64) * mc[a]).sum();
+            }
+        }
+        out
+    };
+
+    let c_epf = transform_mat(&graph.c_nodal_f, &u_act_to_ep);
+    let n_ep_pre = n_e_pre + n_periodic;
+    let c_ep = schur_complement_rows(&c_epf, n_ep_pre, n_free)?;
+    let l_inv_epf = transform_mat(&graph.l_nodal_inv_h, &u_act_to_ep);
+    let y_gyr_epf = transform_mat(&graph.y_gyr_s, &u_act_to_ep);
+    let l_ee_inv: Vec<Vec<f64>> = (0..n_e_pre).map(|i| l_inv_epf[i][..n_e_pre].to_vec()).collect();
+    let y_gyr_ee: Vec<Vec<f64>> = (0..n_e_pre).map(|i| y_gyr_epf[i][..n_e_pre].to_vec()).collect();
+    let h_ee_flux_hz: Vec<f64> =
+        (0..n_e_pre).map(|c| (0..n_act).map(|r| (u_act_to_ep[r][c] as f64) * graph.h_flux_hz[r]).sum()).collect();
+
+    let mut n_g_node = vec![0.0_f64; n_act];
+    for (k, &val) in &spec.offset_charges {
+        if let Some(pos) = graph.active_nodes.iter().position(|&v| graph.node_names[v] == *k) {
+            n_g_node[pos] += val;
+        }
+    }
+    let mut n_g_per: Vec<f64> =
+        (0..n_periodic).map(|p| (0..n_act).map(|r| (u_act_to_ep[r][n_e_pre + p] as f64) * n_g_node[r]).sum()).collect();
+    for (k, &val) in &spec.offset_charges {
+        if let Some(p) = k.strip_prefix("n_g_").and_then(|s| s.parse::<usize>().ok()) {
+            if p < n_periodic {
+                n_g_per[p] = val;
+            }
+        }
+    }
+
+    let mut c_ee = vec![vec![0.0_f64; n_e_pre]; n_e_pre];
+    let mut c_ep_off = vec![vec![0.0_f64; n_periodic]; n_e_pre];
+    let mut c_pe = vec![vec![0.0_f64; n_e_pre]; n_periodic];
+    let mut c_pp_f = vec![vec![0.0_f64; n_periodic]; n_periodic];
+    for i in 0..n_e_pre {
+        c_ee[i][..n_e_pre].copy_from_slice(&c_ep[i][..n_e_pre]);
+        for p in 0..n_periodic {
+            let v = c_ep[i][n_e_pre + p];
+            c_ep_off[i][p] = v;
+            c_pe[p][i] = v;
+        }
+    }
+    for p in 0..n_periodic {
+        c_pp_f[p][..n_periodic].copy_from_slice(&c_ep[n_e_pre + p][n_e_pre..(n_e_pre + n_periodic)]);
+    }
+
+    let c_pp_inv = invert_sym_pd(&c_pp_f, "periodic capacitance C_pp")?;
+    let ec_scale_hz_f = (E_CHARGE * E_CHARGE) / (2.0 * PLANCK_H);
+    let ec_pp_hz: Vec<Vec<f64>> =
+        (0..n_periodic).map(|i| (0..n_periodic).map(|j| ec_scale_hz_f * c_pp_inv[i][j]).collect()).collect();
+
+    let mut shear_mat = vec![vec![0.0_f64; n_e_pre]; n_periodic];
+    for p in 0..n_periodic {
+        for e in 0..n_e_pre {
+            shear_mat[p][e] = (0..n_periodic).map(|q| c_pp_inv[p][q] * c_pe[q][e]).sum();
+        }
+    }
+    let mut c_ee_schur_f = c_ee;
+    for i in 0..n_e_pre {
+        for j in 0..n_e_pre {
+            let sub: f64 = (0..n_periodic).map(|p| c_ep_off[i][p] * shear_mat[p][j]).sum();
+            c_ee_schur_f[i][j] -= sub;
+        }
+    }
+    #[allow(clippy::needless_range_loop)]
+    for i in 0..n_e_pre {
+        for j in (i + 1)..n_e_pre {
+            let sym = 0.5 * (c_ee_schur_f[i][j] + c_ee_schur_f[j][i]);
+            c_ee_schur_f[i][j] = sym;
+            c_ee_schur_f[j][i] = sym;
+        }
+    }
+
+    let fj = faddeev_jackiw_reduce(&c_ee_schur_f, &l_ee_inv, &y_gyr_ee, &h_ee_flux_hz)?;
+    let n_extended = fj.n_modes;
+    let hbar = PLANCK_H / (2.0 * PI);
+    let phi0_2pi = PHI0 / (2.0 * PI);
+    let sqrt2 = 2.0_f64.sqrt();
+
+    let extended_freqs_hz = fj.freqs_hz.clone();
+    let extended_zpf: Vec<f64> =
+        extended_freqs_hz.iter().map(|&f_hz| (hbar / (2.0 * 2.0 * PI * f_hz)).sqrt() / phi0_2pi).collect();
+    let extended_h_flux_hz: Vec<f64> =
+        fj.linear_h_x_hz.iter().zip(&extended_zpf).map(|(&hx, &zpf)| hx / (sqrt2 * zpf)).collect();
+    let extended_h_flux_p_hz: Vec<f64> =
+        fj.linear_h_p_hz.iter().zip(&extended_zpf).map(|(&hp, &zpf)| hp * sqrt2 * zpf).collect();
+    let mut w_e = vec![vec![0.0_f64; n_extended]; n_e_pre];
+    for (e, w_row) in w_e.iter_mut().enumerate().take(n_e_pre) {
+        for (alpha, cell) in w_row.iter_mut().enumerate().take(n_extended) {
+            *cell = fj.phi_from_x_wb[e][alpha] / (phi0_2pi * sqrt2 * extended_zpf[alpha]);
+        }
+    }
+
+    let mut junctions = Vec::with_capacity(graph.junctions.len());
+    for (ji, jj) in graph.junctions.iter().enumerate() {
+        let c_e_pre: Vec<f64> = (0..n_e_pre)
+            .map(|e| (0..n_act).map(|r| (m_jj_act[ji][r] as f64) * (u_act_to_ep[r][e] as f64)).sum())
+            .collect();
+        let coeff_per: Vec<i64> = (0..n_periodic)
+            .map(|p| {
+                let s: i128 = (0..n_act).map(|r| m_jj_act[ji][r] * u_act_to_ep[r][n_e_pre + p]).sum();
+                i64::try_from(s).map_err(|_| Error::invalid("i64 overflow in periodic JJ coefficient"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let tilde_c_e: Vec<f64> = (0..n_e_pre)
+            .map(|e| c_e_pre[e] - (0..n_periodic).map(|p| (coeff_per[p] as f64) * shear_mat[p][e]).sum::<f64>())
+            .collect();
+        let delta_shift_rad: f64 = tilde_c_e.iter().zip(&fj.delta_phi_wb).map(|(&ce, &dp)| ce * dp / phi0_2pi).sum();
+        let coeff_ext: Vec<f64> = (0..n_extended)
+            .map(|alpha| {
+                let raw_wb: f64 = (0..n_e_pre).map(|e| tilde_c_e[e] * fj.phi_from_x_wb[e][alpha]).sum();
+                raw_wb / (phi0_2pi * sqrt2 * extended_zpf[alpha])
+            })
+            .collect();
+        let coeff_ext_p: Vec<f64> = (0..n_extended)
+            .map(|alpha| {
+                let raw_wb: f64 = (0..n_e_pre).map(|e| tilde_c_e[e] * fj.phi_from_p_wb[e][alpha]).sum();
+                raw_wb * (sqrt2 * extended_zpf[alpha]) / phi0_2pi
+            })
+            .collect();
+        junctions.push(TransformedJunction {
+            name: jj.name.clone(),
+            phi_e_rad: jj.phi_e_rad + delta_shift_rad,
+            harmonics: jj.harmonics.clone(),
+            coeff_ext,
+            coeff_ext_p,
+            coeff_per,
+            raw_edge_node: jj.edge_vec.clone(),
+        });
+    }
+
+    let max_periodic_jj_weight = junctions.iter().flat_map(|j| j.coeff_per.iter()).map(|&c| c.abs()).max().unwrap_or(0);
+    let n_ep = n_extended + n_periodic;
+    let mut mode_kinds = Vec::with_capacity(n_ep);
+    mode_kinds.resize(n_extended, ModeKind::Extended);
+    mode_kinds.resize(n_ep, ModeKind::Periodic);
+
+    let summary = TransformSummary {
+        n_nodes,
+        n_active_nodes: n_act,
+        n_frozen_inductive: fj.n_constraints_eliminated,
+        n_free_capacitive: n_free,
+        n_extended,
+        n_periodic,
+        mode_kinds,
+        extended_freqs_hz: extended_freqs_hz.clone(),
+        ec_periodic_hz: ec_pp_hz.clone(),
+        irrotational_leakage: graph.irrotational_leakage,
+        regularised_massless_nodes: reg_list,
+        lll_reduced,
+        max_periodic_jj_weight,
+        has_gyrators: true,
+        symplectic_err: fj.symplectic_err,
+    };
+
+    Ok(TransformedCircuit {
+        summary,
+        n_extended,
+        n_periodic,
+        extended_freqs_hz,
+        extended_zpf,
+        extended_h_flux_hz,
+        extended_h_flux_p_hz,
+        ec_pp_hz,
+        n_g_per,
+        junctions,
+        e_flux_const_hz: graph.e_flux_const_hz + fj.e_const_shift_hz,
+        c_nodal_f: graph.c_nodal_f.clone(),
         c_pp_f,
         c_ee_schur_f,
         c_pe_f: c_pe,

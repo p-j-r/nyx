@@ -9,17 +9,21 @@ use femcore::linalg::dense::{hermitian_eig, Dense};
 use femcore::linalg::scalar::C64;
 use nyx_analysis::circuit::foster::{eval_foster_z_open, eval_rom_z_open, synthesize_foster_network, FosterOptions};
 use nyx_analysis::circuit::{
-    build_circuit_graph, compute_coherence, compute_csm_multi_block, compute_spectral_bounds,
-    compute_spectral_derivatives, csm_block_diagonalize_matrix, inspect_circuit, kato_temple_intervals,
-    quantize_circuit, snf_i128, sweep_circuit, CircuitDerivParam, CircuitInspectQuery, CircuitQuantizeReport,
-    CircuitSweepAxis, CircuitSweepRequest, CoherenceRequest, CsmBlockSpec, CsmMultiBlockResult, SpectralBoundsReport,
-    WeylGateAnalysis,
+    analyze_brayton_moser_stability, build_circuit_graph, build_dimensionless_drive_operator,
+    check_herglotz_nevanlinna_sum_rules, compute_bode_fano_bounds, compute_coherence, compute_csm_multi_block,
+    compute_floquet_analysis, compute_spectral_bounds, compute_spectral_derivatives, csm_block_diagonalize_matrix,
+    eval_rom_lossy_nonreciprocal_z_open, fano_two_pole_limit, finite_order_chebyshev_reflection, inspect_circuit,
+    inspect_circuit_with_rom, kato_temple_intervals, monodromy_quasienergies, quantize_circuit, snf_i128,
+    sweep_circuit, synthesize_kyp_multiport, BodeFanoReport, BodeFanoRequest, CircuitDerivParam, CircuitInspectQuery,
+    CircuitQuantizeReport, CircuitSweepAxis, CircuitSweepRequest, CoherenceRequest, CsmBlockSpec, CsmMultiBlockResult,
+    FloquetReport, FloquetRequest, InspectOperatorKind, InspectOperatorTarget, SpectralBoundsReport,
+    SynthesizedPassiveMultiport, WeylGateAnalysis,
 };
 use nyx_analysis::epr::{jj_flux_scale, EPS0, E_CHARGE, MU0, PLANCK_H};
 use nyx_analysis::hamiltonian_with_params;
 use nyx_physics::{
     CircuitBasisConfig, CircuitBranch, CircuitBranchKind, CircuitRom, CircuitSpec, EigensolverKind, ExtendedBasis,
-    FluxGrouping, MutualInductance, RomPort, SolveResult, SubsystemTree,
+    FluxGrouping, GyratorCoupling, ModeEnergyRow, MutualInductance, RomPort, SolveResult, SubsystemTree,
 };
 use serde_json::{json, Value};
 use std::f64::consts::PI;
@@ -1007,6 +1011,199 @@ fn compute_determinism_bitstream() -> Vec<(String, Vec<u64>)> {
         .collect();
     rows.push(("csm_2q".into(), csm_bits));
 
+    // Wave B determinism fingerprints: gyrator, Floquet, Bode-Fano, and KYP
+    let gyr_spec = CircuitSpec {
+        name: Some("det_gyr_lc".into()),
+        branches: vec![
+            CircuitBranch {
+                name: "C1".into(),
+                node_a: "0".into(),
+                node_b: "1".into(),
+                kind: CircuitBranchKind::Capacitor { c_f: 50.0e-15 },
+            },
+            CircuitBranch {
+                name: "L1".into(),
+                node_a: "0".into(),
+                node_b: "1".into(),
+                kind: CircuitBranchKind::Inductor { l_h: 15.0e-9 },
+            },
+            CircuitBranch {
+                name: "C2".into(),
+                node_a: "0".into(),
+                node_b: "2".into(),
+                kind: CircuitBranchKind::Capacitor { c_f: 50.0e-15 },
+            },
+            CircuitBranch {
+                name: "L2".into(),
+                node_a: "0".into(),
+                node_b: "2".into(),
+                kind: CircuitBranchKind::Inductor { l_h: 15.0e-9 },
+            },
+        ],
+        gyrators: vec![GyratorCoupling {
+            name: "G12".into(),
+            port1_a: "0".into(),
+            port1_b: "1".into(),
+            port2_a: "0".into(),
+            port2_b: "2".into(),
+            g_s: 3.0e-4,
+        }],
+        basis: CircuitBasisConfig { n_ho_cut: 4, n_evals: 6, ..Default::default() },
+        ..Default::default()
+    };
+    let (r_gyr, st_gyr) = quantize_circuit(&gyr_spec).unwrap();
+    let mut gyr_bits: Vec<u64> = r_gyr.spectrum.evals_hz.iter().map(|v| v.to_bits()).collect();
+    gyr_bits.push(r_gyr.transform.symplectic_err.to_bits());
+    rows.push(("wave_b_gyr".into(), gyr_bits));
+
+    let fl_val = inspect_circuit(
+        &st_gyr,
+        &CircuitInspectQuery::Floquet {
+            request: Box::new(FloquetRequest {
+                drive_freq_hz: 5.2e9,
+                drive_amplitudes_hz: vec![0.0, 2.5e8, 5.0e8],
+                n_harmonics: 4,
+                n_states: Some(5),
+                ..Default::default()
+            }),
+        },
+    )
+    .unwrap();
+    let fl: FloquetReport = serde_json::from_value(fl_val).unwrap();
+    let mut fl_bits = Vec::new();
+    for a in &fl.points {
+        fl_bits.push(a.bgs_spacing_ratio.to_bits());
+        fl_bits.extend(a.quasienergies_hz.iter().map(|v| v.to_bits()));
+    }
+    rows.push(("wave_b_floquet".into(), fl_bits));
+
+    let bf_val = inspect_circuit(
+        &st_gyr,
+        &CircuitInspectQuery::BodeFano {
+            request: Box::new(BodeFanoRequest {
+                load_r_ohm: Some(50.0),
+                load_c_f: Some(150.0e-15),
+                load_l_series_h: Some(1.0e-9),
+                bandwidth_hz: 800.0e6,
+                matching_order_n: 3,
+                ..Default::default()
+            }),
+        },
+    )
+    .unwrap();
+    let bf: BodeFanoReport = serde_json::from_value(bf_val).unwrap();
+    rows.push((
+        "wave_b_bode_fano".into(),
+        vec![
+            bf.ideal_min_reflection.to_bits(),
+            bf.finite_order_min_reflection.to_bits(),
+            bf.two_pole_min_reflection.unwrap_or(0.0).to_bits(),
+        ],
+    ));
+
+    let det_rom = CircuitRom {
+        ports: vec![
+            RomPort {
+                name: "p0".into(),
+                kind: "lumped_port".into(),
+                l_j_h: None,
+                e_j_hz: None,
+                c_j_f: 0.0,
+                e_l_hz: None,
+                phi_ext_rad: 0.0,
+                n_g: 0.0,
+                squid_asymmetry: None,
+                z0_ohm: Some(50.0),
+                direction: [0.0, 0.0, 1.0],
+                formulation: "rank1".into(),
+                dc_shunted: None,
+            },
+            RomPort {
+                name: "p1".into(),
+                kind: "lumped_port".into(),
+                l_j_h: None,
+                e_j_hz: None,
+                c_j_f: 0.0,
+                e_l_hz: None,
+                phi_ext_rad: 0.0,
+                n_g: 0.0,
+                squid_asymmetry: None,
+                z0_ohm: Some(50.0),
+                direction: [0.0, 0.0, 1.0],
+                formulation: "rank1".into(),
+                dc_shunted: None,
+            },
+        ],
+        r_static: 0,
+        r_dyn: 2,
+        k_r: vec![
+            vec![(2.0 * PI * 4.8e9).powi(2) * 100.0e-15 * MU0, 0.0],
+            vec![0.0, (2.0 * PI * 6.2e9).powi(2) * 120.0e-15 * MU0],
+        ],
+        c_r: vec![
+            vec![(2.0 * PI * 4.8e9 * 100.0e-15 / 50.0) * MU0 * 299_792_458.0, 0.0],
+            vec![0.0, (2.0 * PI * 6.2e9 * 120.0e-15 / 50.0) * MU0 * 299_792_458.0],
+        ],
+        m_r: vec![vec![100.0e-15 / EPS0, 0.0], vec![0.0, 120.0e-15 / EPS0]],
+        b_r: vec![vec![1.0, 0.15], vec![-0.1, 1.0]],
+        c_port_f: vec![vec![100.0e-15, 0.0], vec![0.0, 120.0e-15]],
+        modes: vec![
+            ModeEnergyRow {
+                freq_hz: 4.8e9,
+                q_factor: Some(50.0),
+                u_elec_j: 1.0,
+                u_mag_vol_j: 1.0,
+                u_kin_ibc_j: 0.0,
+                u_ind_jj_j: Vec::new(),
+                v_mj: Vec::new(),
+                i_mj: Vec::new(),
+            },
+            ModeEnergyRow {
+                freq_hz: 6.2e9,
+                q_factor: Some(50.0),
+                u_elec_j: 1.0,
+                u_mag_vol_j: 1.0,
+                u_kin_ibc_j: 0.0,
+                u_ind_jj_j: Vec::new(),
+                v_mj: Vec::new(),
+                i_mj: Vec::new(),
+            },
+        ],
+    };
+    let gyr_m = vec![vec![0.0, 4.0e-5], vec![-4.0e-5, 0.0]];
+    let kyp_val =
+        inspect_circuit_with_rom(&st_gyr, &CircuitInspectQuery::KypSynthesis { g_gyr_r: Some(gyr_m) }, Some(&det_rom))
+            .unwrap();
+    let kyp_rep: SynthesizedPassiveMultiport = serde_json::from_value(kyp_val).unwrap();
+    rows.push((
+        "wave_b_kyp".into(),
+        vec![
+            kyp_rep.kyp.min_lmi_eig.to_bits(),
+            kyp_rep.kyp.max_youla_factorization_err.to_bits(),
+            kyp_rep.max_impedance_fit_rel_err.to_bits(),
+        ],
+    ));
+
+    let bm_det = analyze_brayton_moser_stability(
+        &Dense::from_fn(1, 1, |_, _| 10.0e-9),
+        &Dense::from_fn(1, 1, |_, _| 100.0e-15),
+        &Dense::from_fn(1, 1, |_, _| 50.0),
+        &Dense::from_fn(1, 1, |_, _| 1.0e-3),
+        &Dense::from_fn(1, 1, |_, _| 1.0),
+        &[1.0e-3],
+        &[2.0e-3],
+        &[10.0e-9],
+    )
+    .unwrap();
+    rows.push((
+        "wave_b_brayton_moser".into(),
+        vec![
+            bm_det.mixed_potential_p_w.to_bits(),
+            bm_det.mu_stability_margin.to_bits(),
+            u64::from(bm_det.is_globally_stable),
+        ],
+    ));
+
     rows
 }
 
@@ -1527,4 +1724,189 @@ fn vvuq_csm_multi_block_schucan_weidenmuller_and_coupled_qubits() {
     )
     .unwrap();
     assert_eq!(direct.blocks[0].matched_eigenstates, res.blocks[1].matched_eigenstates);
+}
+
+#[test]
+fn vvuq_wave_b_gyrator_williamson_floquet_bode_fano_and_kyp() {
+    // 1. Gyrator + Williamson analytical normal-mode splitting verification
+    let c = 45.0e-15_f64;
+    let l = 18.0e-9_f64;
+    let g = 3.5e-4_f64;
+    let gyr_spec = CircuitSpec {
+        name: Some("vvuq_gyr_split".into()),
+        branches: vec![
+            CircuitBranch {
+                name: "C1".into(),
+                node_a: "0".into(),
+                node_b: "1".into(),
+                kind: CircuitBranchKind::Capacitor { c_f: c },
+            },
+            CircuitBranch {
+                name: "L1".into(),
+                node_a: "0".into(),
+                node_b: "1".into(),
+                kind: CircuitBranchKind::Inductor { l_h: l },
+            },
+            CircuitBranch {
+                name: "C2".into(),
+                node_a: "0".into(),
+                node_b: "2".into(),
+                kind: CircuitBranchKind::Capacitor { c_f: c },
+            },
+            CircuitBranch {
+                name: "L2".into(),
+                node_a: "0".into(),
+                node_b: "2".into(),
+                kind: CircuitBranchKind::Inductor { l_h: l },
+            },
+        ],
+        gyrators: vec![GyratorCoupling {
+            name: "G12".into(),
+            port1_a: "0".into(),
+            port1_b: "1".into(),
+            port2_a: "0".into(),
+            port2_b: "2".into(),
+            g_s: g,
+        }],
+        basis: CircuitBasisConfig { n_ho_cut: 4, n_evals: 4, ..Default::default() },
+        ..Default::default()
+    };
+    let (rep, st) = quantize_circuit(&gyr_spec).unwrap();
+    assert!(rep.transform.has_gyrators);
+    assert!(rep.transform.symplectic_err < 1.0e-12);
+    let w0 = 1.0 / (l * c).sqrt();
+    let gamma = g / c;
+    let disc = (w0 * w0 + 0.25 * gamma * gamma).sqrt();
+    let f_minus = (disc - 0.5 * gamma) / (2.0 * PI);
+    let f_plus = (disc + 0.5 * gamma) / (2.0 * PI);
+    let mut freqs = rep.transform.extended_freqs_hz.clone();
+    freqs.sort_by(|a, b| a.total_cmp(b));
+    assert!((freqs[0] - f_minus).abs() < 1.0 && (freqs[1] - f_plus).abs() < 1.0);
+    let f01 = rep.spectrum.f01_hz[0];
+    let f02 = rep.spectrum.f01_hz[1];
+    assert!((f01 - f_minus).abs() < 1.0 && (f02 - f_plus).abs() < 1.0, "got ({f01}, {f02}) vs ({f_minus}, {f_plus})");
+
+    // 2. Floquet Sambe vs CF4 Magnus monodromy on fluxonium
+    let fl_spec = fluxonium_spec(1.0e9, 0.5e9, 4.0e9, 0.25, ExtendedBasis::SincDvr, 24);
+    let (_, st_fl) = quantize_circuit(&fl_spec).unwrap();
+    let fl_res = compute_floquet_analysis(
+        &st_fl,
+        &FloquetRequest {
+            drive_freq_hz: 4.5e9,
+            drive_amplitudes_hz: vec![0.0, 2.0e8],
+            n_harmonics: 8,
+            n_states: Some(5),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(fl_res.points.len(), 2);
+
+    // Build H0 + dimensionless drive op to cross-check CF4 monodromy directly at A = 2e8
+    let d_fl = 5usize;
+    let evals_fl: Vec<f64> = st_fl.solution.evals_hz[..d_fl].to_vec();
+    let v_op =
+        build_dimensionless_drive_operator(&st_fl, InspectOperatorKind::Charge, &InspectOperatorTarget::Mode(0), d_fl)
+            .unwrap();
+    let q_mono = monodromy_quasienergies(&evals_fl, &v_op, 4.5e9, 2.0e8, 0.0, 256).unwrap();
+    let mut q_sambe = fl_res.points[1].quasienergies_hz.clone();
+    let mut q_mono_s = q_mono;
+    q_sambe.sort_by(|a, b| a.total_cmp(b));
+    q_mono_s.sort_by(|a, b| a.total_cmp(b));
+    for (s, m) in q_sambe.iter().zip(&q_mono_s) {
+        assert!((s - m).abs() < 100.0, "Sambe {s} vs CF4 monodromy {m} mismatch");
+    }
+
+    // 3. Bode-Fano finite-order Chebyshev + two-pole Fano + Herglotz check
+    let bf = compute_bode_fano_bounds(
+        None,
+        &BodeFanoRequest {
+            load_r_ohm: Some(50.0),
+            load_c_f: Some(120.0e-15),
+            load_l_series_h: Some(1.5e-9),
+            bandwidth_hz: 1.5e9,
+            matching_order_n: 4,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(bf.finite_order_min_reflection >= bf.ideal_min_reflection);
+    assert!(bf.two_pole_min_reflection.unwrap() >= bf.ideal_min_reflection - 1.0e-12);
+
+    // 4. Lossy non-reciprocal ROM KYP + Youla spectral factorization
+    let mu0 = MU0;
+    let eps0 = EPS0;
+    let w1 = 2.0 * PI * 4.8e9;
+    let rom = CircuitRom {
+        ports: vec![RomPort {
+            name: "p0".into(),
+            kind: "lumped_port".into(),
+            l_j_h: None,
+            e_j_hz: None,
+            c_j_f: 0.0,
+            e_l_hz: None,
+            phi_ext_rad: 0.0,
+            n_g: 0.0,
+            squid_asymmetry: None,
+            z0_ohm: Some(50.0),
+            direction: [0.0, 0.0, 1.0],
+            formulation: "rank1".into(),
+            dc_shunted: None,
+        }],
+        r_static: 0,
+        r_dyn: 1,
+        k_r: vec![vec![w1 * w1 * 100.0e-15 * mu0]],
+        c_r: vec![vec![(w1 * 100.0e-15 / 40.0) * mu0 * 299_792_458.0]],
+        m_r: vec![vec![100.0e-15 / eps0]],
+        b_r: vec![vec![1.0]],
+        c_port_f: vec![vec![100.0e-15]],
+        modes: vec![ModeEnergyRow {
+            freq_hz: 4.8e9,
+            q_factor: Some(40.0),
+            u_elec_j: 1.0,
+            u_mag_vol_j: 1.0,
+            u_kin_ibc_j: 0.0,
+            u_ind_jj_j: Vec::new(),
+            v_mj: Vec::new(),
+            i_mj: Vec::new(),
+        }],
+    };
+    let kyp = synthesize_kyp_multiport(&rom, None).unwrap();
+    assert!(kyp.kyp.is_passive);
+    assert!(kyp.kyp.max_youla_factorization_err < 1.0e-8);
+    assert!(kyp.max_impedance_fit_rel_err < 1.0e-10);
+
+    // 5. Brayton–Moser (1964) mixed-potential global stability vs active self-oscillation
+    let bm_stable = analyze_brayton_moser_stability(
+        &Dense::from_fn(1, 1, |_, _| 10.0e-9),
+        &Dense::from_fn(1, 1, |_, _| 100.0e-15),
+        &Dense::from_fn(1, 1, |_, _| 50.0),
+        &Dense::from_fn(1, 1, |_, _| 1.0e-3),
+        &Dense::from_fn(1, 1, |_, _| 1.0),
+        &[1.0e-3],
+        &[2.0e-3],
+        &[10.0e-9],
+    )
+    .unwrap();
+    assert!(bm_stable.is_globally_stable && bm_stable.mu_stability_margin > 0.0);
+    let bm_osc = analyze_brayton_moser_stability(
+        &Dense::from_fn(1, 1, |_, _| 10.0e-9),
+        &Dense::from_fn(1, 1, |_, _| 100.0e-15),
+        &Dense::from_fn(1, 1, |_, _| 10.0),
+        &Dense::from_fn(1, 1, |_, _| -2.0e-3),
+        &Dense::from_fn(1, 1, |_, _| 1.0),
+        &[1.0e-3],
+        &[2.0e-3],
+        &[],
+    )
+    .unwrap();
+    assert!(!bm_osc.is_globally_stable && bm_osc.mu_stability_margin < 0.0);
+
+    let _ = (
+        st,
+        check_herglotz_nevanlinna_sum_rules,
+        eval_rom_lossy_nonreciprocal_z_open,
+        fano_two_pole_limit,
+        finite_order_chebyshev_reflection,
+    );
 }

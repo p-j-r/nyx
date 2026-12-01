@@ -922,9 +922,9 @@ fn compile_inspect_operator_ir(
                     let phase_rad =
                         if kind == InspectOperatorKind::SinPhi { jj.phi_e_rad - 0.5 * PI } else { jj.phi_e_rad };
                     let mut factors = Vec::new();
-                    for (alpha, &ce) in jj.coeff_ext.iter().enumerate() {
-                        if ce.abs() > 1.0e-14 {
-                            factors.push((alpha, bases[alpha].exp_i_phase_op(ce)?));
+                    for (alpha, (&ce, &cep)) in jj.coeff_ext.iter().zip(&jj.coeff_ext_p).enumerate() {
+                        if ce.abs() > 1.0e-14 || cep.abs() > 1.0e-14 {
+                            factors.push((alpha, bases[alpha].exp_i_linear_op(ce, cep)?));
                         }
                     }
                     for (p, &cp) in jj.coeff_per.iter().enumerate() {

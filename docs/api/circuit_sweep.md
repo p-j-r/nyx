@@ -38,6 +38,15 @@ Runs a deterministic 1D or 2D parameter sweep over flux_phi0, offset_charge, ej_
 | `custom_z` | list of any | no |  | optional custom unimodular integer coordinate transformation matrix Z |
 | `flux_grouping` | text or object | no |  | external flux grouping policy ('auto', 'irrotational', 'closure', or custom branch map) |
 | `ground_node` | text | no |  | reference ground node name (defaults to '0', 'gnd', or lexicographically first node) |
+| `gyrators` | list of object | no |  | non-reciprocal two-port gyrator couplings between pairs of terminal branches (Faddeev–Jackiw / Williamson). each item: gyrator coupling entry: { name, port1_a, port1_b, port2_a, port2_b, g_s \| g_mS \| r_ohm } |
+| `gyrators[].g_mS` | number | no |  | gyration conductance G alias in millisiemens |
+| `gyrators[].g_s` | number | no |  | gyration conductance G in Siemens |
+| `gyrators[].name` | text | no |  | gyrator identifier |
+| `gyrators[].port1_a` | text | yes |  | first node of port 1 |
+| `gyrators[].port1_b` | text | yes |  | second node of port 1 |
+| `gyrators[].port2_a` | text | yes |  | first node of port 2 |
+| `gyrators[].port2_b` | text | yes |  | second node of port 2 |
+| `gyrators[].r_ohm` | number | no |  | gyration resistance R = 1/G alias in Ohms |
 | `handle` | text | no |  | existing circuit_quantize handle to sweep (alternative to inline branches) |
 | `loop_flux_phi0` | object | no |  | external magnetic flux biases in units of Phi_0 keyed by loop or closure branch name |
 | `mutual_inductances` | list of object | no |  | mutual inductance couplings between pairs of inductor branches. each item: mutual coupling entry |

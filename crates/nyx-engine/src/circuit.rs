@@ -9,8 +9,9 @@ use crate::jobs::{JobId, JobOutput, Lane, Submit};
 use nyx_analysis::circuit::fem_bridge::{build_circuit_spec_from_fem, FemBridgeOptions, FemJunctionOverlay};
 use nyx_analysis::circuit::foster::FosterOptions;
 use nyx_analysis::circuit::{
-    export_circuit, inspect_circuit_with_rom, quantize_circuit, sweep_circuit, CircuitHandleState, CircuitInspectQuery,
-    CircuitSweepAxis, CircuitSweepRequest, CoherenceRequest, CsmBlockSpec, TlsInterfaceInput,
+    export_circuit, inspect_circuit_with_rom, quantize_circuit, sweep_circuit, BodeFanoRequest, CircuitHandleState,
+    CircuitInspectQuery, CircuitSweepAxis, CircuitSweepRequest, CoherenceRequest, CsmBlockSpec, FloquetRequest,
+    TlsInterfaceInput,
 };
 use nyx_analysis::epr::{jj_flux_scale, E_CHARGE, PLANCK_H};
 use nyx_physics::{CapacitanceMatrixData, CircuitRom, CircuitSpec, Error, FluxGrouping, InductanceMatrixData, TlsMeta};
@@ -189,6 +190,7 @@ pub fn parse_circuit_spec_value(args: &Value) -> Result<CircuitSpec, Error> {
         "name",
         "branches",
         "mutual_inductances",
+        "gyrators",
         "ground_node",
         "flux_grouping",
         "loop_flux_phi0",
@@ -228,6 +230,29 @@ pub fn parse_circuit_spec_value(args: &Value) -> Result<CircuitSpec, Error> {
                 obj.insert("m_h".into(), json!(require_finite(&v, "m_nH")? * 1.0e-9));
             } else if let Some(v) = obj.remove("m_uH") {
                 obj.insert("m_h".into(), json!(require_finite(&v, "m_uH")? * 1.0e-6));
+            }
+        }
+    }
+
+    if let Some(gyr_arr) = norm.get_mut("gyrators").and_then(Value::as_array_mut) {
+        for (idx, gyr) in gyr_arr.iter_mut().enumerate() {
+            let obj =
+                gyr.as_object_mut().ok_or_else(|| Error::invalid(format!("gyrators[{idx}] must be an object")))?;
+            let has_si = obj.contains_key("g_s");
+            if has_si && (obj.contains_key("g_mS") || obj.contains_key("r_ohm")) {
+                return Err(Error::invalid(format!("gyrators[{idx}]: specify only one of `g_s`, `g_mS`, or `r_ohm`")));
+            }
+            if obj.contains_key("g_mS") && obj.contains_key("r_ohm") {
+                return Err(Error::invalid(format!("gyrators[{idx}]: specify either `g_mS` or `r_ohm`, not both")));
+            }
+            if let Some(v) = obj.remove("g_mS") {
+                obj.insert("g_s".into(), json!(require_finite(&v, "g_mS")? * 1.0e-3));
+            } else if let Some(v) = obj.remove("r_ohm") {
+                let r = require_finite(&v, "r_ohm")?;
+                if r.abs() <= 0.0 {
+                    return Err(Error::invalid(format!("gyrators[{idx}]: `r_ohm` must be non-zero")));
+                }
+                obj.insert("g_s".into(), json!(1.0 / r));
             }
         }
     }
@@ -650,14 +675,45 @@ impl Engine {
                 })?;
                 CircuitInspectQuery::BlockDiagonalize { blocks }
             }
+            "floquet" => {
+                let fp = args
+                    .get("floquet_params")
+                    .ok_or_else(|| Error::invalid("floquet query requires `floquet_params` object"))?;
+                let req: FloquetRequest = serde_json::from_value(fp.clone())
+                    .map_err(|e| Error::invalid(format!("invalid `floquet_params`: {e}")))?;
+                CircuitInspectQuery::Floquet { request: Box::new(req) }
+            }
+            "bode_fano" => {
+                let req: BodeFanoRequest = match args.get("bode_fano_params") {
+                    Some(v) if !v.is_null() => serde_json::from_value(v.clone())
+                        .map_err(|e| Error::invalid(format!("invalid `bode_fano_params`: {e}")))?,
+                    _ => BodeFanoRequest::default(),
+                };
+                CircuitInspectQuery::BodeFano { request: Box::new(req) }
+            }
+            "kyp_synthesis" => {
+                let g_gyr_r: Option<Vec<Vec<f64>>> = match args.get("g_gyr_r") {
+                    Some(v) if !v.is_null() => Some(
+                        serde_json::from_value(v.clone())
+                            .map_err(|e| Error::invalid(format!("invalid `g_gyr_r` matrix: {e}")))?,
+                    ),
+                    _ => None,
+                };
+                CircuitInspectQuery::KypSynthesis { g_gyr_r }
+            }
             other => {
                 return Err(Error::invalid(format!(
-                    "unknown circuit_inspect query '{other}' (expected 'levels', 'effective_hamiltonian', 'basis', 'matrix_element', 'derivative', 'coherence', 'gate_invariants', 'spectral_bounds', or 'block_diagonalize')"
+                    "unknown circuit_inspect query '{other}' (expected 'levels', 'effective_hamiltonian', 'basis', 'matrix_element', 'derivative', 'coherence', 'gate_invariants', 'spectral_bounds', 'block_diagonalize', 'floquet', 'bode_fano', or 'kyp_synthesis')"
                 )));
             }
         };
 
-        let rom_opt: Option<CircuitRom> = if matches!(query, CircuitInspectQuery::Coherence { .. }) {
+        let rom_opt: Option<CircuitRom> = if matches!(
+            query,
+            CircuitInspectQuery::Coherence { .. }
+                | CircuitInspectQuery::BodeFano { .. }
+                | CircuitInspectQuery::KypSynthesis { .. }
+        ) {
             if let Some(s) = args.get("em_slot").and_then(Value::as_str) {
                 let res = self.resolve_fem_slot("em_slot", s)?;
                 Some(CircuitRom::of(res).ok_or_else(|| {
@@ -1015,6 +1071,79 @@ mod tests {
         assert_eq!(bd["total_dim"], 6);
         assert!(bd["max_unitarity_err"].as_f64().unwrap() < 1e-12);
         assert!(bd["max_isospectral_err_hz"].as_f64().unwrap() < 1.0);
+
+        // 8. Wave B: Gyrator non-reciprocal quantization, Floquet, Bode-Fano, and KYP ROM synthesis
+        let gyr_q = e
+            .call(
+                "circuit_quantize",
+                &json!({
+                    "name": "gyr_2osc_eng",
+                    "branches": [
+                        { "name": "C1", "type": "capacitor", "node_a": "0", "node_b": "1", "c_fF": 50.0 },
+                        { "name": "L1", "type": "inductor", "node_a": "0", "node_b": "1", "l_nH": 15.0 },
+                        { "name": "C2", "type": "capacitor", "node_a": "0", "node_b": "2", "c_fF": 50.0 },
+                        { "name": "L2", "type": "inductor", "node_a": "0", "node_b": "2", "l_nH": 15.0 }
+                    ],
+                    "gyrators": [
+                        { "name": "G12", "port1_a": "0", "port1_b": "1", "port2_a": "0", "port2_b": "2", "g_mS": 0.4 }
+                    ],
+                    "basis": { "n_ho_cut": 4, "n_evals": 6 }
+                }),
+            )
+            .unwrap();
+        let h_gyr = gyr_q["handle"].as_str().unwrap();
+        assert_eq!(gyr_q["transform"]["has_gyrators"], true);
+        let f_split =
+            gyr_q["spectrum"]["evals_hz"][2].as_f64().unwrap() - gyr_q["spectrum"]["evals_hz"][1].as_f64().unwrap();
+        assert!(f_split > 1.0e8, "gyrator must lift degeneracy between modes: split={f_split}");
+
+        let fl_res = e
+            .call(
+                "circuit_inspect",
+                &json!({
+                    "handle": h_gyr,
+                    "query": "floquet",
+                    "floquet_params": {
+                        "drive_freq_hz": 5.5e9,
+                        "drive_amplitudes_hz": [0.0, 2.0e8],
+                        "n_harmonics": 4,
+                        "n_states": 5
+                    }
+                }),
+            )
+            .unwrap();
+        assert_eq!(fl_res["points"].as_array().unwrap().len(), 2);
+
+        let bf_res = e
+            .call(
+                "circuit_inspect",
+                &json!({
+                    "handle": h_gyr,
+                    "query": "bode_fano",
+                    "bode_fano_params": {
+                        "center_freq_hz": 7.0e9,
+                        "bandwidth_hz": 4.0e9,
+                        "matching_order_n": 3,
+                        "load_r_ohm": 50.0,
+                        "load_c_f": 2.0e-12,
+                        "target_reflection_db": -20.0
+                    }
+                }),
+            )
+            .unwrap();
+        assert_eq!(bf_res["target_is_physically_feasible"], false);
+
+        let kyp_res = e
+            .call(
+                "circuit_inspect",
+                &json!({
+                    "handle": q_rom["handle"].as_str().unwrap(),
+                    "query": "kyp_synthesis",
+                    "em_slot": "em_s"
+                }),
+            )
+            .unwrap();
+        assert_eq!(kyp_res["kyp"]["is_passive"], true);
 
         let _ = std::fs::remove_dir_all(&root);
     }

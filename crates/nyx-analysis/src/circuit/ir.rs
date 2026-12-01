@@ -82,8 +82,15 @@ pub fn compile_hamiltonian_ir(tc: &TransformedCircuit, bases: &[ModeBasis]) -> R
     let mut two_body = Vec::new();
     let mut cosine_terms = Vec::new();
 
-    // Off-diagonal periodic charging energy: 8 * E_{C,ab} n_a (x) n_b for a < b
+    // Linear momentum drive terms (non-reciprocal gyrator shifts): extended_h_flux_p_hz * n_op
     let n_e = tc.n_extended;
+    for (alpha, &hp) in tc.extended_h_flux_p_hz.iter().enumerate().take(n_e) {
+        if hp.abs() > 1.0e-18 {
+            add_scaled_dense(&mut one_body[alpha], bases[alpha].n_operator(), C64::new(hp, 0.0));
+        }
+    }
+
+    // Off-diagonal periodic charging energy: 8 * E_{C,ab} n_a (x) n_b for a < b
     for a in 0..tc.n_periodic {
         for b in (a + 1)..tc.n_periodic {
             let ec_ab = tc.ec_pp_hz[a][b];
@@ -110,10 +117,11 @@ pub fn compile_hamiltonian_ir(tc: &TransformedCircuit, bases: &[ModeBasis]) -> R
             let m_f = f64::from(m_order);
             let phase_rad = m_f * jj.phi_e_rad;
             let mut factors: Vec<(usize, Dense<C64>)> = Vec::new();
-            for (alpha, &ce) in jj.coeff_ext.iter().enumerate() {
-                let eff = m_f * ce;
-                if eff.abs() > 1.0e-14 {
-                    factors.push((alpha, bases[alpha].exp_i_phase_op(eff)?));
+            for (alpha, (&ce, &cep)) in jj.coeff_ext.iter().zip(&jj.coeff_ext_p).enumerate() {
+                let eff_phi = m_f * ce;
+                let eff_n = m_f * cep;
+                if eff_phi.abs() > 1.0e-14 || eff_n.abs() > 1.0e-14 {
+                    factors.push((alpha, bases[alpha].exp_i_linear_op(eff_phi, eff_n)?));
                 }
             }
             for (p, &cp) in jj.coeff_per.iter().enumerate() {
@@ -216,10 +224,11 @@ pub fn compile_second_derivative_ir(
                     let amp = m_f * m_f * e_jm_hz * dphi_jj * dphi_jj;
                     let phase_rad = m_f * jj.phi_e_rad;
                     let mut factors = Vec::new();
-                    for (alpha, &ce) in jj.coeff_ext.iter().enumerate() {
-                        let eff = m_f * ce;
-                        if eff.abs() > 1.0e-14 {
-                            factors.push((alpha, bases[alpha].exp_i_phase_op(eff)?));
+                    for (alpha, (&ce, &cep)) in jj.coeff_ext.iter().zip(&jj.coeff_ext_p).enumerate() {
+                        let eff_phi = m_f * ce;
+                        let eff_n = m_f * cep;
+                        if eff_phi.abs() > 1.0e-14 || eff_n.abs() > 1.0e-14 {
+                            factors.push((alpha, bases[alpha].exp_i_linear_op(eff_phi, eff_n)?));
                         }
                     }
                     for (p, &cp) in jj.coeff_per.iter().enumerate() {
@@ -281,9 +290,9 @@ pub fn compile_derivative_ir(
             // Derivative wrt E_{J,1} is -cos(phi + phi_e)
             let phase_rad = jj.phi_e_rad;
             let mut factors = Vec::new();
-            for (alpha, &ce) in jj.coeff_ext.iter().enumerate() {
-                if ce.abs() > 1.0e-14 {
-                    factors.push((alpha, bases[alpha].exp_i_phase_op(ce)?));
+            for (alpha, (&ce, &cep)) in jj.coeff_ext.iter().zip(&jj.coeff_ext_p).enumerate() {
+                if ce.abs() > 1.0e-14 || cep.abs() > 1.0e-14 {
+                    factors.push((alpha, bases[alpha].exp_i_linear_op(ce, cep)?));
                 }
             }
             for (p, &cp) in jj.coeff_per.iter().enumerate() {
@@ -393,10 +402,11 @@ pub fn compile_derivative_ir(
                     // sin(x) = -i/2 * (e^{ix} - e^{-ix}) = 0.5 * (e^{i(x - pi/2)} + e^{-i(x - pi/2)})!
                     let phase_rad = m_f * jj.phi_e_rad - 0.5 * PI;
                     let mut factors = Vec::new();
-                    for (alpha, &ce) in jj.coeff_ext.iter().enumerate() {
-                        let eff = m_f * ce;
-                        if eff.abs() > 1.0e-14 {
-                            factors.push((alpha, bases[alpha].exp_i_phase_op(eff)?));
+                    for (alpha, (&ce, &cep)) in jj.coeff_ext.iter().zip(&jj.coeff_ext_p).enumerate() {
+                        let eff_phi = m_f * ce;
+                        let eff_n = m_f * cep;
+                        if eff_phi.abs() > 1.0e-14 || eff_n.abs() > 1.0e-14 {
+                            factors.push((alpha, bases[alpha].exp_i_linear_op(eff_phi, eff_n)?));
                         }
                     }
                     for (p, &cp) in jj.coeff_per.iter().enumerate() {

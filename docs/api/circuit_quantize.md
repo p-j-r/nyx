@@ -31,6 +31,15 @@ Quantizes a lumped-element or 3D-FEM-bridged (`from_fem`) superconducting circui
 | `flux_grouping` | text or object | no |  | external flux grouping policy ('auto', 'irrotational', 'closure', or custom branch map) |
 | `from_fem` | object | no |  | synthesize CircuitSpec from solved/stashed 3D FEM results: { cap_slot?, ind_slot?, em_slot?, junctions?, c_j_included_in_fem?, max_modes?, f_min_ghz?, f_max_ghz?, terminal_nodes? } |
 | `ground_node` | text | no |  | reference ground node name (defaults to '0', 'gnd', or lexicographically first node) |
+| `gyrators` | list of object | no |  | non-reciprocal two-port gyrator couplings between pairs of terminal branches (Faddeev–Jackiw / Williamson). each item: gyrator coupling entry: { name, port1_a, port1_b, port2_a, port2_b, g_s \| g_mS \| r_ohm } |
+| `gyrators[].g_mS` | number | no |  | gyration conductance G alias in millisiemens |
+| `gyrators[].g_s` | number | no |  | gyration conductance G in Siemens |
+| `gyrators[].name` | text | no |  | gyrator identifier |
+| `gyrators[].port1_a` | text | yes |  | first node of port 1 |
+| `gyrators[].port1_b` | text | yes |  | second node of port 1 |
+| `gyrators[].port2_a` | text | yes |  | first node of port 2 |
+| `gyrators[].port2_b` | text | yes |  | second node of port 2 |
+| `gyrators[].r_ohm` | number | no |  | gyration resistance R = 1/G alias in Ohms |
 | `loop_flux_phi0` | object | no |  | external magnetic flux biases in units of Phi_0 keyed by loop or closure branch name |
 | `mutual_inductances` | list of object | no |  | mutual inductance couplings between pairs of inductor branches. each item: mutual coupling entry |
 | `mutual_inductances[].branch_a` | text | yes |  | first inductor branch name |

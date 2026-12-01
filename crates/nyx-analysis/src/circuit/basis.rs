@@ -163,6 +163,26 @@ impl ModeBasis {
         }
     }
 
+    /// Computes unitary exponential phase operator `exp(i * (coeff_phi * theta_op + coeff_n * n_op))`.
+    pub fn exp_i_linear_op(&self, coeff_phi: f64, coeff_n: f64) -> Result<Dense<C64>, Error> {
+        if coeff_n.abs() <= 1.0e-14 {
+            return self.exp_i_phase_op(coeff_phi);
+        }
+        let dim = self.dim();
+        let phi_op = self
+            .phi_operator()
+            .ok_or_else(|| Error::invalid("non-zero conjugate momentum coefficient cannot act on Periodic mode"))?;
+        let n_op = self.n_operator();
+        let mut arg = Dense::<C64>::zeros(dim, dim);
+        for r in 0..dim {
+            for c in 0..dim {
+                let lin = phi_op[(r, c)].scale(coeff_phi) + n_op[(r, c)].scale(coeff_n);
+                arg[(r, c)] = C64::new(0.0, 1.0) * lin;
+            }
+        }
+        Ok(expm(&arg))
+    }
+
     /// Maximum norm of eigenstates / basis functions at boundary edges for truncation diagnostics.
     pub fn boundary_indices(&self) -> Vec<usize> {
         let d = self.dim();
@@ -339,6 +359,7 @@ pub fn build_mode_bases(tc: &TransformedCircuit, spec: &CircuitSpec) -> Result<V
                             .iter()
                             .enumerate()
                             .all(|(beta, &cb)| beta == alpha || (m_f * cb).abs() <= 1.0e-14)
+                            && jj.coeff_ext_p.iter().all(|&cp| (m_f * cp).abs() <= 1.0e-14)
                             && jj.coeff_per.iter().all(|&cp| cp == 0);
                         for (r, &ur) in prim.u_grid.iter().enumerate() {
                             let xi_r = ur / prim.coord_scale;

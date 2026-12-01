@@ -4476,6 +4476,54 @@
           "description": "reference ground node name (defaults to '0', 'gnd', or lexicographically first node)",
           "type": "string"
         },
+        "gyrators": {
+          "description": "non-reciprocal two-port gyrator couplings between pairs of terminal branches (Faddeev–Jackiw / Williamson)",
+          "items": {
+            "description": "gyrator coupling entry: { name, port1_a, port1_b, port2_a, port2_b, g_s | g_mS | r_ohm }",
+            "properties": {
+              "g_mS": {
+                "description": "gyration conductance G alias in millisiemens",
+                "type": "number"
+              },
+              "g_s": {
+                "description": "gyration conductance G in Siemens",
+                "type": "number"
+              },
+              "name": {
+                "description": "gyrator identifier",
+                "type": "string"
+              },
+              "port1_a": {
+                "description": "first node of port 1",
+                "type": "string"
+              },
+              "port1_b": {
+                "description": "second node of port 1",
+                "type": "string"
+              },
+              "port2_a": {
+                "description": "first node of port 2",
+                "type": "string"
+              },
+              "port2_b": {
+                "description": "second node of port 2",
+                "type": "string"
+              },
+              "r_ohm": {
+                "description": "gyration resistance R = 1/G alias in Ohms",
+                "type": "number"
+              }
+            },
+            "required": [
+              "port1_a",
+              "port1_b",
+              "port2_a",
+              "port2_b"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
         "loop_flux_phi0": {
           "description": "external magnetic flux biases in units of Phi_0 keyed by loop or closure branch name",
           "type": "object"
@@ -4722,6 +4770,54 @@
           "description": "reference ground node name (defaults to '0', 'gnd', or lexicographically first node)",
           "type": "string"
         },
+        "gyrators": {
+          "description": "non-reciprocal two-port gyrator couplings between pairs of terminal branches (Faddeev–Jackiw / Williamson)",
+          "items": {
+            "description": "gyrator coupling entry: { name, port1_a, port1_b, port2_a, port2_b, g_s | g_mS | r_ohm }",
+            "properties": {
+              "g_mS": {
+                "description": "gyration conductance G alias in millisiemens",
+                "type": "number"
+              },
+              "g_s": {
+                "description": "gyration conductance G in Siemens",
+                "type": "number"
+              },
+              "name": {
+                "description": "gyrator identifier",
+                "type": "string"
+              },
+              "port1_a": {
+                "description": "first node of port 1",
+                "type": "string"
+              },
+              "port1_b": {
+                "description": "second node of port 1",
+                "type": "string"
+              },
+              "port2_a": {
+                "description": "first node of port 2",
+                "type": "string"
+              },
+              "port2_b": {
+                "description": "second node of port 2",
+                "type": "string"
+              },
+              "r_ohm": {
+                "description": "gyration resistance R = 1/G alias in Ohms",
+                "type": "number"
+              }
+            },
+            "required": [
+              "port1_a",
+              "port1_b",
+              "port2_a",
+              "port2_b"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
         "handle": {
           "description": "existing circuit_quantize handle to sweep (alternative to inline branches)",
           "type": "string"
@@ -4794,7 +4890,7 @@
   },
   {
     "access": "read",
-    "description": "Queries full eigenenergies, labeled transitions, Lowdin h_eff, basis/truncation diagnostics, operator matrix elements (charge, flux, cos_phi, sin_phi), analytic Hellmann-Feynman/SOS derivatives, dressed-state T1/Tphi/T2 coherence, two-qubit Makhlin/Cartan Weyl-chamber gate invariants, Kato-Temple certified two-sided spectral bounds, or Cederbaum-Schirmer-Meyer multi-block unitary block diagonalization on a solved circuit handle.",
+    "description": "Queries full eigenenergies, labeled transitions, Lowdin h_eff, basis/truncation diagnostics, operator matrix elements (charge, flux, cos_phi, sin_phi), analytic Hellmann-Feynman/SOS derivatives, dressed-state T1/Tphi/T2 coherence, two-qubit Makhlin/Cartan Weyl-chamber gate invariants, Kato-Temple certified two-sided spectral bounds, Cederbaum-Schirmer-Meyer multi-block unitary block diagonalization, Shirley-Sambe-Breuer-Holthaus Floquet & MIST analysis, Bode-Fano broadband matching / Herglotz sum rules, or Anderson KYP passive multi-port synthesis on a solved circuit handle.",
     "name": "circuit_inspect",
     "schema": {
       "additionalProperties": false,
@@ -4803,9 +4899,21 @@
           "description": "manifold block definitions for block_diagonalize query: [{ label, bare_labels }]",
           "type": "array"
         },
+        "bode_fano_params": {
+          "description": "Bode-Fano broadband limit and Herglotz check parameters (port_index, center_freq_hz, bandwidth_hz, matching_order_n, load_r_ohm, load_c_f, load_l_series_h, target_reflection_db, qubit_freq_hz, jpa_target_gain_db)",
+          "type": "object"
+        },
         "em_slot": {
-          "description": "optional EM slot or physics name containing passive CircuitRom for Purcell admittance",
+          "description": "optional EM slot or physics name containing passive CircuitRom for Purcell admittance, bode_fano, or kyp_synthesis",
           "type": "string"
+        },
+        "floquet_params": {
+          "description": "Floquet/MIST parameters (drive_freq_hz, drive_amplitudes_hz, drive_phase_rad, operator, mode, junction, n_harmonics, n_states, tracked_states, ramp_rate_hz_per_s)",
+          "type": "object"
+        },
+        "g_gyr_r": {
+          "description": "optional skew-symmetric reduced-basis gyrator conductance matrix G_gyr in Siemens for kyp_synthesis",
+          "type": "array"
         },
         "gate_time_ns": {
           "description": "optional gate duration in nanoseconds for gate_invariants query",
@@ -4873,7 +4981,10 @@
             "coherence",
             "gate_invariants",
             "spectral_bounds",
-            "block_diagonalize"
+            "block_diagonalize",
+            "floquet",
+            "bode_fano",
+            "kyp_synthesis"
           ],
           "type": "string"
         },

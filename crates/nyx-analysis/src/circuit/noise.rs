@@ -401,10 +401,11 @@ fn sin_half_phi_sq(
         let mut op_ir = zero_ir_from_bases(&state.bases);
         let phase_rad = 0.5 * jj.phi_e_rad - 0.5 * PI;
         let mut factors = Vec::new();
-        for (alpha, &ce) in jj.coeff_ext.iter().enumerate() {
-            let half = 0.5 * ce;
-            if half.abs() > 1.0e-14 {
-                factors.push((alpha, state.bases[alpha].exp_i_phase_op(half)?));
+        for (alpha, (&ce, &cep)) in jj.coeff_ext.iter().zip(&jj.coeff_ext_p).enumerate() {
+            let half_p = 0.5 * ce;
+            let half_n = 0.5 * cep;
+            if half_p.abs() > 1.0e-14 || half_n.abs() > 1.0e-14 {
+                factors.push((alpha, state.bases[alpha].exp_i_linear_op(half_p, half_n)?));
             }
         }
         for (p, &cp) in jj.coeff_per.iter().enumerate() {
@@ -472,11 +473,12 @@ fn sin_half_phi_sq(
     // and  T_- = exp(-i phi_e/2) prod_alpha exp(-i c_alpha/2 xi_alpha) prod_p S_p^{(-)}
     let mut f_plus = Vec::new();
     let mut f_minus = Vec::new();
-    for (alpha, &ce) in jj.coeff_ext.iter().enumerate() {
-        let half = 0.5 * ce;
-        if half.abs() > 1.0e-14 {
-            f_plus.push((alpha, state.bases[alpha].exp_i_phase_op(half)?));
-            f_minus.push((alpha, state.bases[alpha].exp_i_phase_op(-half)?));
+    for (alpha, (&ce, &cep)) in jj.coeff_ext.iter().zip(&jj.coeff_ext_p).enumerate() {
+        let half_p = 0.5 * ce;
+        let half_n = 0.5 * cep;
+        if half_p.abs() > 1.0e-14 || half_n.abs() > 1.0e-14 {
+            f_plus.push((alpha, state.bases[alpha].exp_i_linear_op(half_p, half_n)?));
+            f_minus.push((alpha, state.bases[alpha].exp_i_linear_op(-half_p, -half_n)?));
         }
     }
     for (p, &cp) in jj.coeff_per.iter().enumerate() {

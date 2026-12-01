@@ -7,28 +7,41 @@
 
 pub mod assemble;
 pub mod basis;
+pub mod bode_fano;
 pub mod bounds;
 pub mod effective;
 pub mod fem_bridge;
+pub mod floquet;
 pub mod foster;
 pub mod graph;
 pub mod hd;
 pub mod integer;
 pub mod ir;
 pub mod kron_op;
+pub mod kyp;
 pub mod noise;
 pub mod report;
+pub mod symplectic;
 pub mod transform;
 pub mod weyl;
 
 pub use assemble::{solve_ir_spectrum, solve_ir_spectrum_targeted, SpectrumSolution, DENSE_THRESHOLD, MAX_HILBERT_DIM};
 pub use basis::{build_mode_bases, ModeBasis};
+pub use bode_fano::{
+    check_herglotz_nevanlinna_sum_rules, compute_bode_fano_bounds, fano_two_pole_limit,
+    finite_order_chebyshev_reflection, BodeFanoReport, BodeFanoRequest, HerglotzSumRuleReport,
+};
 pub use bounds::{compute_spectral_bounds, kato_temple_intervals, LevelSpectralBound, SpectralBoundsReport};
 pub use effective::{
     analyze_spectrum, compute_csm_multi_block, compute_matrix_elements, compute_spectral_derivatives,
     csm_block_diagonalize_matrix, evaluate_operator_ir_matrix, CsmBlockResult, CsmBlockSpec, CsmMultiBlockResult,
     DerivativeResult, EffectiveHamiltonian, InspectOperatorKind, InspectOperatorTarget, MatrixElementResult,
     SpectralSummary,
+};
+pub use floquet::{
+    build_dimensionless_drive_operator, build_sambe_floquet_matrix, compute_floquet_analysis,
+    compute_floquet_sweep_from_matrix, magnus_ac_stark_coeffs, monodromy_quasienergies, FloquetBranchPoint,
+    FloquetReport, FloquetRequest,
 };
 pub use graph::{build_circuit_graph, CircuitGraph, IndLoop, JunctionTerm};
 pub use hd::{
@@ -43,6 +56,11 @@ pub use ir::{
     CosineProductTerm, HamiltonianIr, TwoBodyTerm,
 };
 pub use kron_op::{DiagShiftPreconditioner, DiagTargetPreconditioner, KronSumOperator};
+pub use kyp::{
+    analyze_brayton_moser_stability, certify_kyp_and_youla_factor, eval_rom_lossy_nonreciprocal_z_open,
+    eval_spectral_factor_w, eval_state_space_z, state_space_from_circuit_rom, synthesize_kyp_multiport,
+    BraytonMoserAnalysis, KypCertificate, StateSpaceSystem, SynthesizedPassiveMultiport,
+};
 pub use noise::{
     compute_coherence, CoherenceReport, CoherenceRequest, NoiseChannelRate, PurcellPortInput, TlsInterfaceInput,
 };
@@ -51,6 +69,7 @@ pub use report::{
     CircuitHandleState, CircuitInspectQuery, CircuitQuantizeReport, CircuitSweepAxis, CircuitSweepPoint,
     CircuitSweepReport, CircuitSweepRequest,
 };
+pub use symplectic::{faddeev_jackiw_reduce, williamson_normal_form, FaddeevJackiwResult, WilliamsonDecomposition};
 pub use transform::{transform_circuit, ModeKind, TransformSummary, TransformedCircuit, TransformedJunction};
 pub use weyl::{analyze_effective_hamiltonian_gate, analyze_two_qubit_unitary, WeylGateAnalysis};
 

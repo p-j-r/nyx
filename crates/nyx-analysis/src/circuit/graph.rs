@@ -56,6 +56,10 @@ pub struct CircuitGraph {
     pub h_flux_hz: Vec<f64>,
     /// Constant scalar inductive flux shift energy `0.5 * phi0_2pi^2 / h * phi_e_ind^T L_br^{-1} phi_e_ind` (Hz).
     pub e_flux_const_hz: f64,
+    /// Skew-symmetric nodal gyration admittance matrix `Y_G` (`n_act x n_act`, Siemens).
+    pub y_gyr_s: Vec<Vec<f64>>,
+    /// Gyrator port incidence rows (`2 * n_gyr x n_act`) identifying gyrator-coupled active coordinates.
+    pub w_gyr: Vec<Vec<i128>>,
 }
 
 fn dense_sym_inv_pd(a: &[Vec<f64>], ctx: &str) -> Result<Vec<Vec<f64>>, Error> {
@@ -97,6 +101,12 @@ pub fn build_circuit_graph(spec: &CircuitSpec) -> Result<CircuitGraph, Error> {
     for b in &spec.branches {
         node_set.insert(b.node_a.clone());
         node_set.insert(b.node_b.clone());
+    }
+    for g in &spec.gyrators {
+        node_set.insert(g.port1_a.clone());
+        node_set.insert(g.port1_b.clone());
+        node_set.insert(g.port2_a.clone());
+        node_set.insert(g.port2_b.clone());
     }
     let node_names: Vec<String> = node_set.into_iter().collect();
     let n_nodes = node_names.len();
@@ -429,6 +439,36 @@ pub fn build_circuit_graph(spec: &CircuitSpec) -> Result<CircuitGraph, Error> {
         }
     }
 
+    let mut y_gyr_s = vec![vec![0.0_f64; n_act]; n_act];
+    let mut w_gyr = Vec::with_capacity(2 * spec.gyrators.len());
+    for g in &spec.gyrators {
+        let mut w1 = vec![0i128; n_act];
+        let mut w2 = vec![0i128; n_act];
+        let i1a = node_idx_of[g.port1_a.as_str()];
+        let i1b = node_idx_of[g.port1_b.as_str()];
+        let i2a = node_idx_of[g.port2_a.as_str()];
+        let i2b = node_idx_of[g.port2_b.as_str()];
+        if i1a != ground_idx {
+            w1[act_pos[i1a]] += 1;
+        }
+        if i1b != ground_idx {
+            w1[act_pos[i1b]] -= 1;
+        }
+        if i2a != ground_idx {
+            w2[act_pos[i2a]] += 1;
+        }
+        if i2b != ground_idx {
+            w2[act_pos[i2b]] -= 1;
+        }
+        for i in 0..n_act {
+            for j in 0..n_act {
+                y_gyr_s[i][j] += g.g_s * ((w1[i] * w2[j] - w2[i] * w1[j]) as f64);
+            }
+        }
+        w_gyr.push(w1);
+        w_gyr.push(w2);
+    }
+
     Ok(CircuitGraph {
         node_names,
         ground_idx,
@@ -446,6 +486,8 @@ pub fn build_circuit_graph(spec: &CircuitSpec) -> Result<CircuitGraph, Error> {
         l_nodal_inv_h,
         h_flux_hz,
         e_flux_const_hz,
+        y_gyr_s,
+        w_gyr,
     })
 }
 

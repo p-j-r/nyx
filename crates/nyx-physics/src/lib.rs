@@ -37,7 +37,7 @@ pub mod validate;
 
 pub use circuit::{
     validate_circuit_spec, CircuitBasisConfig, CircuitBranch, CircuitBranchKind, CircuitSpec, EigensolverKind,
-    ExtendedBasis, FluxGrouping, MutualInductance, SingularPolicy, SubsystemTree,
+    ExtendedBasis, FluxGrouping, GyratorCoupling, MutualInductance, SingularPolicy, SubsystemTree,
 };
 pub use cqed::{
     AdaptPassRecord, CapacitanceMatrixData, CircuitRom, DrivenPortData, ElectroAmrData, InductanceMatrixData,

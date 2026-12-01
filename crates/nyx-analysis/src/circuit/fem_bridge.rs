@@ -845,6 +845,7 @@ pub fn build_circuit_spec_from_fem(
         name: opts.name.clone().or_else(|| Some("fem_bridge_circuit".into())),
         branches,
         mutual_inductances: mutuals,
+        gyrators: Vec::new(),
         ground_node: Some(gnd_name.into()),
         flux_grouping: opts.flux_grouping.clone(),
         loop_flux_phi0,

@@ -45,6 +45,18 @@ pub struct MutualInductance {
     pub m_h: f64,
 }
 
+/// Non-reciprocal ideal two-port gyrator coupling (`I_1 = g_s V_2`, `I_2 = -g_s V_1`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GyratorCoupling {
+    pub name: String,
+    pub port1_a: String,
+    pub port1_b: String,
+    pub port2_a: String,
+    pub port2_b: String,
+    /// Gyration conductance `g_s = 1 / R_g` in Siemens (`g_s != 0`).
+    pub g_s: f64,
+}
+
 /// External magnetic flux allocation policy across inductive loops.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -176,7 +188,7 @@ impl Default for CircuitBasisConfig {
     }
 }
 
-/// Complete lumped-element superconducting circuit specification (`SI`: Hz, F, H, Phi_0).
+/// Complete lumped-element superconducting circuit specification (`SI`: Hz, F, H, Phi_0, S).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 pub struct CircuitSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -184,6 +196,8 @@ pub struct CircuitSpec {
     pub branches: Vec<CircuitBranch>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mutual_inductances: Vec<MutualInductance>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gyrators: Vec<GyratorCoupling>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ground_node: Option<String>,
     #[serde(default)]
@@ -269,6 +283,40 @@ pub fn validate_circuit_spec(spec: &CircuitSpec) -> Result<(), Error> {
         nodes.insert(b.node_b.as_str());
         adj.entry(b.node_a.as_str()).or_default().push(b.node_b.as_str());
         adj.entry(b.node_b.as_str()).or_default().push(b.node_a.as_str());
+    }
+
+    let mut gyr_names: BTreeSet<&str> = BTreeSet::new();
+    for (idx, g) in spec.gyrators.iter().enumerate() {
+        let name = g.name.trim();
+        let p1a = g.port1_a.trim();
+        let p1b = g.port1_b.trim();
+        let p2a = g.port2_a.trim();
+        let p2b = g.port2_b.trim();
+        if name.is_empty() {
+            return Err(Error::invalid(format!("gyrators[{idx}] has an empty name")));
+        }
+        if branch_kinds.contains_key(g.name.as_str()) || !gyr_names.insert(g.name.as_str()) {
+            return Err(Error::invalid(format!("duplicate element name '{}'", g.name)));
+        }
+        if p1a.is_empty() || p1b.is_empty() || p2a.is_empty() || p2b.is_empty() {
+            return Err(Error::invalid(format!("gyrator '{name}' has an empty port endpoint node name")));
+        }
+        if p1a == p1b {
+            return Err(Error::invalid(format!("gyrator '{name}' port 1 is shorted on node '{p1a}'")));
+        }
+        if p2a == p2b {
+            return Err(Error::invalid(format!("gyrator '{name}' port 2 is shorted on node '{p2a}'")));
+        }
+        if !g.g_s.is_finite() || g.g_s == 0.0 {
+            return Err(Error::invalid(format!("gyrator '{name}' g_s must be finite and non-zero, got {}", g.g_s)));
+        }
+        for n in [g.port1_a.as_str(), g.port1_b.as_str(), g.port2_a.as_str(), g.port2_b.as_str()] {
+            nodes.insert(n);
+        }
+        adj.entry(g.port1_a.as_str()).or_default().push(g.port1_b.as_str());
+        adj.entry(g.port1_b.as_str()).or_default().push(g.port1_a.as_str());
+        adj.entry(g.port2_a.as_str()).or_default().push(g.port2_b.as_str());
+        adj.entry(g.port2_b.as_str()).or_default().push(g.port2_a.as_str());
     }
 
     if let Some(ref g) = spec.ground_node {
