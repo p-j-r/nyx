@@ -78,6 +78,7 @@ fn make_transmon_resonator_rom(ej_hz: f64, squid_asymmetry: Option<f64>, c_q_f: 
                 z0_ohm: None,
                 direction: [0.0, 1.0, 0.0],
                 formulation: "rank1".into(),
+                dc_shunted: None,
             },
             RomPort {
                 name: "ro_port".into(),
@@ -92,6 +93,7 @@ fn make_transmon_resonator_rom(ej_hz: f64, squid_asymmetry: Option<f64>, c_q_f: 
                 z0_ohm: Some(50.0),
                 direction: [1.0, 0.0, 0.0],
                 formulation: "rank1".into(),
+                dc_shunted: None,
             },
         ],
         r_static: 0,

@@ -268,9 +268,23 @@ impl NetworkParams {
             let obj =
                 v.as_object().ok_or_else(|| Error::invalid("terminations_ohm must be a port-keyed JSON object"))?;
             for (k, val) in obj {
-                let r = val.as_f64().filter(|&x| x.is_finite() && x > 0.0).ok_or_else(|| {
-                    Error::invalid(format!("terminations_ohm['{k}'] must be a positive finite impedance in Ohm"))
-                })?;
+                let r = if let Some(s) = val.as_str() {
+                    match s {
+                        "short" => 0.0,
+                        "open" => f64::INFINITY,
+                        _ => {
+                            return Err(Error::invalid(format!(
+                                "terminations_ohm['{k}'] string must be 'short' or 'open'"
+                            )));
+                        }
+                    }
+                } else {
+                    val.as_f64().filter(|&x| x.is_finite() && x >= 0.0).ok_or_else(|| {
+                        Error::invalid(format!(
+                            "terminations_ohm['{k}'] must be a non-negative finite impedance in Ohm, 'short', or 'open'"
+                        ))
+                    })?
+                };
                 terminations_ohm.insert(k.clone(), r);
             }
         }
@@ -508,13 +522,17 @@ fn solve_rom_qep(rom: &CircuitRom, ports: &[RomPort], c_tot: &[Vec<f64>]) -> Res
     }
 }
 
-/// Inverts a `p x p` complex matrix `a` with tiny diagonal regularization fallback if singular.
-fn invert_complex_matrix(a: &Dense<C64>) -> Dense<C64> {
+/// Inverts a `p x p` complex matrix `a` with tiny diagonal regularization fallback for rank-deficient ROMs,
+/// returning `Err` if the matrix is zero, non-finite, or numerically singular.
+fn invert_complex_matrix(a: &Dense<C64>) -> Result<Dense<C64>, Error> {
     let p = a.rows();
     if p == 0 {
-        return Dense::zeros(0, 0);
+        return Ok(Dense::zeros(0, 0));
     }
-    let scale = a.frobenius().max(1.0e-30);
+    let scale = a.frobenius();
+    if !scale.is_finite() || scale == 0.0 {
+        return Err(Error::invalid("complex matrix is numerically singular"));
+    }
     let mut reg_a = a.clone();
     let mut out = Dense::<C64>::zeros(p, p);
     for attempt in 0..2 {
@@ -531,8 +549,8 @@ fn invert_complex_matrix(a: &Dense<C64>) -> Dense<C64> {
                 break;
             }
         }
-        if ok {
-            return out;
+        if ok && out.is_finite() {
+            return Ok(out);
         }
         if attempt == 0 {
             for d in 0..p {
@@ -540,14 +558,14 @@ fn invert_complex_matrix(a: &Dense<C64>) -> Dense<C64> {
             }
         }
     }
-    out
+    Err(Error::invalid("complex matrix is numerically singular"))
 }
 
 /// Converts a `p x p` impedance matrix `Z` and positive reference impedances `z0_ports` into `S = (Z_n - I)(Z_n + I)^-1`.
-fn z_to_s_matrix(z_mat: &Dense<C64>, z0_ports: &[f64]) -> Dense<C64> {
+fn z_to_s_matrix(z_mat: &Dense<C64>, z0_ports: &[f64]) -> Result<Dense<C64>, Error> {
     let p = z_mat.rows();
     if p == 0 {
-        return Dense::zeros(0, 0);
+        return Ok(Dense::zeros(0, 0));
     }
     let inv_sqrt_z0: Vec<f64> = z0_ports.iter().map(|&z| 1.0 / z.max(1.0e-30).sqrt()).collect();
     let mut zn_minus = Dense::<C64>::zeros(p, p);
@@ -560,8 +578,8 @@ fn z_to_s_matrix(z_mat: &Dense<C64>, z0_ports: &[f64]) -> Dense<C64> {
             zn_plus[(i, j)] = zn_ij + d;
         }
     }
-    let zn_plus_inv = invert_complex_matrix(&zn_plus);
-    zn_minus.matmul(&zn_plus_inv)
+    let zn_plus_inv = invert_complex_matrix(&zn_plus)?;
+    Ok(zn_minus.matmul(&zn_plus_inv))
 }
 
 /// Evaluates the open-circuit impedance `Z(omega)` (`P x P`) and short-circuit admittance `Y(omega)` (`P x P`)
@@ -618,7 +636,7 @@ fn eval_rom_zy_at_omega(
             z_mat[(p, q)] = pref * acc;
         }
     }
-    let y_mat = invert_complex_matrix(&z_mat);
+    let y_mat = invert_complex_matrix(&z_mat).ok()?;
     Some((z_mat, y_mat))
 }
 
@@ -644,10 +662,10 @@ pub(crate) fn schur_reduced_admittance(
     active_idx: &[usize],
     term_idx: &[usize],
     z_load_ohm: &[f64],
-) -> Dense<C64> {
+) -> Result<Dense<C64>, Error> {
     let na = active_idx.len();
     if na == 0 {
-        return Dense::zeros(0, 0);
+        return Ok(Dense::zeros(0, 0));
     }
 
     if y_is_exact && y_full.is_finite() {
@@ -664,7 +682,7 @@ pub(crate) fn schur_reduced_admittance(
         let nt = eff_idx.len();
         let y_aa = Dense::from_fn(na, na, |i, j| y_full[(active_idx[i], active_idx[j])]);
         if nt == 0 {
-            return y_aa;
+            return Ok(y_aa);
         }
         let y_at = Dense::from_fn(na, nt, |i, j| y_full[(active_idx[i], eff_idx[j])]);
         let y_ta = Dense::from_fn(nt, na, |i, j| y_full[(eff_idx[i], active_idx[j])]);
@@ -689,7 +707,7 @@ pub(crate) fn schur_reduced_admittance(
         }
         if y_ok {
             let corr = y_at.matmul(&x_ta);
-            return Dense::from_fn(na, na, |i, j| y_aa[(i, j)] - corr[(i, j)]);
+            return Ok(Dense::from_fn(na, na, |i, j| y_aa[(i, j)] - corr[(i, j)]));
         }
     }
 
@@ -716,7 +734,7 @@ pub(crate) fn schur_reduced_admittance(
     for (t, &zl) in z_eff_zl.iter().enumerate() {
         z_tt[(t, t)] += C64::new(zl, 0.0);
     }
-    let z_tt_inv = invert_complex_matrix(&z_tt);
+    let z_tt_inv = invert_complex_matrix(&z_tt)?;
     let z_corr = z_at.matmul(&z_tt_inv.matmul(&z_ta));
     let z_red = Dense::from_fn(na, na, |i, j| z_aa[(i, j)] - z_corr[(i, j)]);
     invert_complex_matrix(&z_red)
@@ -767,27 +785,23 @@ fn extract_bbq_modes(
     terminations_ohm: &BTreeMap<String, f64>,
     qep_hints_hz: &[f64],
     exact_rom_eval: Option<&dyn Fn(f64) -> Option<Dense<C64>>>,
-) -> Vec<BbqMode> {
+) -> Result<Vec<BbqMode>, Error> {
     let n_pts = freqs_hz.len();
     if n_pts < 2 || active_idx.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
 
     let y_is_exact = exact_rom_eval.is_none();
-    let y_red_grid: Vec<Dense<C64>> = (0..n_pts)
-        .map(|k| {
-            let z_loads: Vec<f64> = term_idx
-                .iter()
-                .map(|&ti| {
-                    terminations_ohm
-                        .get(&ports[ti])
-                        .copied()
-                        .unwrap_or_else(|| z0_grid[k].get(ti).copied().unwrap_or(50.0))
-                })
-                .collect();
-            schur_reduced_admittance(&y_mats[k], &z_mats[k], y_is_exact, active_idx, term_idx, &z_loads)
-        })
-        .collect();
+    let mut y_red_grid = Vec::with_capacity(n_pts);
+    for k in 0..n_pts {
+        let z_loads: Vec<f64> = term_idx
+            .iter()
+            .map(|&ti| {
+                terminations_ohm.get(&ports[ti]).copied().unwrap_or_else(|| z0_grid[k].get(ti).copied().unwrap_or(50.0))
+            })
+            .collect();
+        y_red_grid.push(schur_reduced_admittance(&y_mats[k], &z_mats[k], y_is_exact, active_idx, term_idx, &z_loads)?);
+    }
 
     let refine_rom_bracket = |eval_fn: &dyn Fn(f64) -> Option<Dense<C64>>,
                               a_slot: usize,
@@ -997,7 +1011,7 @@ fn extract_bbq_modes(
     }
 
     modes.sort_by(|a, b| a.f_m_hz.total_cmp(&b.f_m_hz));
-    modes
+    Ok(modes)
 }
 
 // ------------------------------------------------------------------ 3. Taubin Algebraic Circle Fit + Phase Fit (Probst et al. 2015)
@@ -1510,14 +1524,14 @@ fn extract_terminated_sub_s(
     z0_row: &[f64],
     terminations_ohm: &BTreeMap<String, f64>,
     sel: [usize; 2],
-) -> C64 {
+) -> Result<C64, Error> {
     let p_tot = ports.len();
     let mut sub_ports = vec![sel[0]];
     if sel[1] != sel[0] {
         sub_ports.push(sel[1]);
     }
 
-    // Collect external non-selected ports that have a finite resistive termination
+    // Collect external non-selected ports that have a finite termination ("open"/inf is dropped cleanly in Z-space)
     let mut load_idx = Vec::new();
     let mut load_z = Vec::new();
     for q in 0..p_tot {
@@ -1525,8 +1539,10 @@ fn extract_terminated_sub_s(
             continue;
         }
         if let Some(&r_override) = terminations_ohm.get(&ports[q]) {
-            load_idx.push(q);
-            load_z.push(r_override);
+            if r_override.is_finite() {
+                load_idx.push(q);
+                load_z.push(r_override);
+            }
         } else if let Some(rp_list) = rom_ports {
             // In CircuitRom, nonlinear lumped_jj ports without z0_ohm are internal (open-circuited externally)
             if let Some(z0) = rp_list[q].z0_ohm.filter(|&z| z.is_finite() && z > 0.0) {
@@ -1551,22 +1567,29 @@ fn extract_terminated_sub_s(
         for (t, &zl) in load_z.iter().enumerate() {
             z_ll[(t, t)] += C64::new(zl, 0.0);
         }
-        let z_ll_inv = invert_complex_matrix(&z_ll);
+        let z_ll_inv = invert_complex_matrix(&z_ll)?;
         let corr = z_sl.matmul(&z_ll_inv.matmul(&z_ls));
         Dense::from_fn(ns, ns, |i, j| z_sa[(i, j)] - corr[(i, j)])
     };
 
     let z0_sub: Vec<f64> = sub_ports
         .iter()
-        .map(|&pi| terminations_ohm.get(&ports[pi]).copied().or_else(|| z0_row.get(pi).copied()).unwrap_or(50.0))
+        .map(|&pi| {
+            terminations_ohm
+                .get(&ports[pi])
+                .copied()
+                .filter(|&z| z.is_finite() && z > 0.0)
+                .or_else(|| z0_row.get(pi).copied().filter(|&z| z.is_finite() && z > 0.0))
+                .unwrap_or(50.0)
+        })
         .collect();
-    let s_sub = z_to_s_matrix(&z_ss, &z0_sub);
-    if sel[0] == sel[1] {
+    let s_sub = z_to_s_matrix(&z_ss, &z0_sub)?;
+    Ok(if sel[0] == sel[1] {
         s_sub[(0, 0)]
     } else {
         // S_{out, in}: sel[0] is input port (col 0), sel[1] is output port (row 1)
         s_sub[(1, 0)]
-    }
+    })
 }
 
 // ------------------------------------------------------------------ 4. Touchstone v1.1 (.sNp) Formatter
@@ -1733,7 +1756,8 @@ pub fn network_with_params(result: &SolveResult, params: &Value) -> Result<Netwo
                 let mut z0_re = Vec::with_capacity(p);
                 let mut has_term_override = false;
                 for (pi, p_name) in drv.ports.iter().enumerate() {
-                    if let Some(&r_ov) = net_params.terminations_ohm.get(p_name) {
+                    if let Some(&r_ov) = net_params.terminations_ohm.get(p_name).filter(|&&z| z.is_finite() && z > 0.0)
+                    {
                         z0_row_pairs.push([r_ov, 0.0]);
                         z0_re.push(r_ov);
                         has_term_override = true;
@@ -1744,7 +1768,7 @@ pub fn network_with_params(result: &SolveResult, params: &Value) -> Result<Netwo
                     }
                 }
                 let s_dense =
-                    if has_term_override { z_to_s_matrix(&z_dense, &z0_re) } else { pairs_to_dense(&drv.s_matrix[k]) };
+                    if has_term_override { z_to_s_matrix(&z_dense, &z0_re)? } else { pairs_to_dense(&drv.s_matrix[k]) };
                 z0_out.push(z0_row_pairs);
                 z_list.push(z_dense);
                 y_list.push(y_dense);
@@ -1778,7 +1802,13 @@ pub fn network_with_params(result: &SolveResult, params: &Value) -> Result<Netwo
             let mut z0_re = Vec::with_capacity(p);
             let mut z0_pairs_single = Vec::with_capacity(p);
             for rp in rports {
-                let z0 = net_params.terminations_ohm.get(&rp.name).copied().or(rp.z0_ohm).unwrap_or(50.0);
+                let z0 = net_params
+                    .terminations_ohm
+                    .get(&rp.name)
+                    .copied()
+                    .filter(|&z| z.is_finite() && z > 0.0)
+                    .or(rp.z0_ohm.filter(|&z| z.is_finite() && z > 0.0))
+                    .unwrap_or(50.0);
                 z0_re.push(z0);
                 z0_pairs_single.push([z0, 0.0]);
             }
@@ -1792,7 +1822,7 @@ pub fn network_with_params(result: &SolveResult, params: &Value) -> Result<Netwo
                 let omega = 2.0 * PI * f_hz;
                 let (z_m, y_m) = eval_rom_zy_at_omega(rom, &k_tot_rom, &m_tot_rom, &c_internal_rom, omega)
                     .ok_or_else(|| Error::invalid(format!("CircuitRom Z/Y synthesis is singular at {f_hz} Hz")))?;
-                let s_m = z_to_s_matrix(&z_m, &z0_re);
+                let s_m = z_to_s_matrix(&z_m, &z0_re)?;
                 z0_out.push(z0_pairs_single.clone());
                 z_list.push(z_m);
                 y_list.push(y_m);
@@ -1866,7 +1896,7 @@ pub fn network_with_params(result: &SolveResult, params: &Value) -> Result<Netwo
                 .collect();
             let eval_exact = |omega: f64| -> Option<Dense<C64>> {
                 let (zm, ym) = eval_rom_zy_at_omega(rom_ref, &k_tot_rom, &m_tot_rom, &c_internal_rom, omega)?;
-                Some(schur_reduced_admittance(&ym, &zm, false, &active_idx, &term_idx, &z_loads_rom))
+                schur_reduced_admittance(&ym, &zm, false, &active_idx, &term_idx, &z_loads_rom).ok()
             };
             extract_bbq_modes(
                 &ports,
@@ -1879,7 +1909,7 @@ pub fn network_with_params(result: &SolveResult, params: &Value) -> Result<Netwo
                 &net_params.terminations_ohm,
                 &qep_hints,
                 Some(&eval_exact),
-            )
+            )?
         } else {
             extract_bbq_modes(
                 &ports,
@@ -1892,7 +1922,7 @@ pub fn network_with_params(result: &SolveResult, params: &Value) -> Result<Netwo
                 &net_params.terminations_ohm,
                 &[],
                 None,
-            )
+            )?
         }
     } else {
         Vec::new()
@@ -1919,19 +1949,18 @@ pub fn network_with_params(result: &SolveResult, params: &Value) -> Result<Netwo
             NetworkSource::Rom { rports, .. } => Some(rports),
             NetworkSource::Driven(_) => None,
         };
-        let trace: Vec<[f64; 2]> = (0..freqs_hz.len())
-            .map(|k| {
-                let sk = extract_terminated_sub_s(
-                    &ports,
-                    rom_slice,
-                    &z_mats[k],
-                    &z0_grid_re[k],
-                    &net_params.terminations_ohm,
-                    [idx_in, idx_out],
-                );
-                [sk.re, sk.im]
-            })
-            .collect();
+        let mut trace: Vec<[f64; 2]> = Vec::with_capacity(freqs_hz.len());
+        for k in 0..freqs_hz.len() {
+            let sk = extract_terminated_sub_s(
+                &ports,
+                rom_slice,
+                &z_mats[k],
+                &z0_grid_re[k],
+                &net_params.terminations_ohm,
+                [idx_in, idx_out],
+            )?;
+            trace.push([sk.re, sk.im]);
+        }
         Some(fit_s21_circle(
             [ports[idx_in].clone(), ports[idx_out].clone()],
             net_params.resonator_branch,
@@ -1953,7 +1982,11 @@ pub fn network_with_params(result: &SolveResult, params: &Value) -> Result<Netwo
             s_mats.clone()
         } else {
             let ref_vec = vec![r_ref; ports.len()];
-            z_mats.iter().map(|zm| z_to_s_matrix(zm, &ref_vec)).collect()
+            let mut out = Vec::with_capacity(z_mats.len());
+            for zm in &z_mats {
+                out.push(z_to_s_matrix(zm, &ref_vec)?);
+            }
+            out
         };
         Some(format_touchstone_snp(&ports, &freqs_hz, &s_for_snp, r_ref, fmt))
     } else {
@@ -2047,6 +2080,7 @@ mod tests {
                     z0_ohm: None,
                     direction: [0.0, 1.0, 0.0],
                     formulation: "rank1".into(),
+                    dc_shunted: None,
                 },
                 RomPort {
                     name: "feed_1".into(),
@@ -2061,6 +2095,7 @@ mod tests {
                     z0_ohm: Some(50.0),
                     direction: [1.0, 0.0, 0.0],
                     formulation: "rank1".into(),
+                    dc_shunted: None,
                 },
                 RomPort {
                     name: "feed_2".into(),
@@ -2075,6 +2110,7 @@ mod tests {
                     z0_ohm: Some(50.0),
                     direction: [1.0, 0.0, 0.0],
                     formulation: "rank1".into(),
+                    dc_shunted: None,
                 },
             ],
             r_static: 0,
@@ -2223,9 +2259,9 @@ mod tests {
             // Z = 50 (I + S)(I - S)^-1
             let i_minus_s = Dense::from_fn(2, 2, |i, j| (if i == j { C64::ONE } else { C64::ZERO }) - s_mat[(i, j)]);
             let i_plus_s = Dense::from_fn(2, 2, |i, j| (if i == j { C64::ONE } else { C64::ZERO }) + s_mat[(i, j)]);
-            let z_mat = i_plus_s.matmul(&invert_complex_matrix(&i_minus_s));
+            let z_mat = i_plus_s.matmul(&invert_complex_matrix(&i_minus_s).unwrap());
             let z_mat = Dense::from_fn(2, 2, |i, j| z_mat[(i, j)].scale(50.0));
-            let y_mat = invert_complex_matrix(&z_mat);
+            let y_mat = invert_complex_matrix(&z_mat).unwrap();
 
             s_matrix.push(dense_to_pairs(&s_mat));
             z_matrix.push(dense_to_pairs(&z_mat));
@@ -2412,6 +2448,7 @@ mod tests {
                     z0_ohm: None,
                     direction: [1.0, 0.0, 0.0],
                     formulation: "rank1".into(),
+                    dc_shunted: None,
                 },
                 RomPort {
                     name: "ro".into(),
@@ -2426,6 +2463,7 @@ mod tests {
                     z0_ohm: Some(50.0),
                     direction: [1.0, 0.0, 0.0],
                     formulation: "rank1".into(),
+                    dc_shunted: None,
                 },
             ],
             r_static: 0,
@@ -2455,5 +2493,36 @@ mod tests {
             assert!(bj.get("foster_zero_rel_residual").is_some());
         }
         assert!(net_rom.to_json().get("max_foster_zero_residual_S").is_some());
+    }
+
+    #[test]
+    fn terminations_short_open_and_singular_matrix_inversion_behave_correctly() {
+        let p_short = NetworkParams::from_json(&json!({ "terminations_ohm": { "p2": "short" } })).unwrap();
+        assert_eq!(p_short.terminations_ohm["p2"], 0.0);
+        let p_zero = NetworkParams::from_json(&json!({ "terminations_ohm": { "p2": 0.0 } })).unwrap();
+        assert_eq!(p_zero.terminations_ohm["p2"], 0.0);
+        let p_open = NetworkParams::from_json(&json!({ "terminations_ohm": { "p2": "open" } })).unwrap();
+        assert!(p_open.terminations_ohm["p2"].is_infinite());
+        assert!(NetworkParams::from_json(&json!({ "terminations_ohm": { "p2": -5.0 } })).is_err());
+        assert!(NetworkParams::from_json(&json!({ "terminations_ohm": { "p2": "invalid" } })).is_err());
+
+        // 2-port purely inductive tee/series admittance: Y = [[1/(iwL), -1/(iwL)], [-1/(iwL), 1/(iwL)]]
+        // Wait: test Y = [[y_11, y_12], [y_12, y_22]] with Z invertible:
+        // Y_aa - Y_at (Y_tt + Y_L)^{-1} Y_ta: for short (Z_L=0), Y_red = Y_11; for open (Z_L=inf), Y_red = Y_11 - Y_12^2 / Y_22
+        let y_mat = Dense::from_fn(2, 2, |i, j| match (i, j) {
+            (0, 0) => C64::new(0.0, 2.0),
+            (1, 1) => C64::new(0.0, 4.0),
+            _ => C64::new(0.0, 1.0),
+        });
+        let z_mat = invert_complex_matrix(&y_mat).unwrap();
+        let y_short = schur_reduced_admittance(&y_mat, &z_mat, true, &[0], &[1], &[0.0]).unwrap();
+        assert!((y_short[(0, 0)] - C64::new(0.0, 2.0)).norm() < 1e-12);
+        let y_open = schur_reduced_admittance(&y_mat, &z_mat, true, &[0], &[1], &[f64::INFINITY]).unwrap();
+        // Y_11 - Y_12^2 / Y_22 = 2i - (i)^2 / (4i) = 2i - 0.25i = 1.75i
+        assert!((y_open[(0, 0)] - C64::new(0.0, 1.75)).norm() < 1e-12);
+
+        // Singular zero matrix must return Err instead of silently returning zeros
+        let zero = Dense::<C64>::zeros(2, 2);
+        assert!(invert_complex_matrix(&zero).is_err());
     }
 }

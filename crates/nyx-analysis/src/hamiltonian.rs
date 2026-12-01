@@ -32,6 +32,7 @@ use femcore::linalg::dense::{hermitian_eig, solve_small, Dense};
 use femcore::linalg::driver::{dense_eigh, dense_gen_eigh};
 use femcore::linalg::expm::expm;
 use femcore::linalg::scalar::{Scalar, C64};
+use femcore::linalg::sens::hungarian_rectangular;
 use nyx_physics::{CircuitRom, Error, Mesh, RomPort, SolveResult};
 use serde_json::{json, Value};
 use std::f64::consts::PI;
@@ -121,6 +122,7 @@ pub struct HamiltonianReport {
     pub max_fock_boundary_occupation: f64,
     pub fock_boundary_occupation_by_subsystem: Vec<f64>,
     pub fock_truncation_warning: Option<String>,
+    pub regime_warning: Option<String>,
     pub elapsed_s: f64,
     pub f_cav_hz: Vec<f64>,
     pub g_matrix_hz: Vec<Vec<f64>>,
@@ -155,6 +157,17 @@ impl HamiltonianReport {
         });
         if let Some(ref w) = self.fock_truncation_warning {
             obj["fock_truncation_warning"] = json!(w);
+        }
+        if let Some(ref rw) = self.regime_warning {
+            obj["regime_warning"] = json!(rw);
+        }
+        let combined_warning = match (&self.fock_truncation_warning, &self.regime_warning) {
+            (Some(w), Some(rw)) => Some(format!("{w}; {rw}")),
+            (Some(w), None) => Some(w.clone()),
+            (None, Some(rw)) => Some(rw.clone()),
+            (None, None) => None,
+        };
+        if let Some(w) = combined_warning {
             obj["warning"] = json!(w);
         }
         if let Some(ref sw) = self.sweep {
@@ -271,39 +284,56 @@ where
     let n_t = targets.len();
     let target_flat: Vec<usize> = targets.iter().map(|t| flat_index(t, &strides)).collect();
 
-    // Candidate edges (t_idx, eig_k, prob)
-    let mut edges: Vec<(usize, usize, f64)> = Vec::with_capacity(n_t * d_tot);
-    for (t_idx, &b_idx) in target_flat.iter().enumerate() {
-        for k in 0..d_tot {
-            let p = overlap_sq(b_idx, k);
-            if p > 0.0 {
-                edges.push((t_idx, k, p));
-            }
-        }
-    }
-    edges.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
-
     let mut matched_eig: Vec<Option<(usize, f64)>> = vec![None; n_t];
     let mut used_k = vec![false; d_tot];
-    let mut n_matched = 0usize;
 
-    for &(t_idx, k, p) in &edges {
-        if matched_eig[t_idx].is_none() && !used_k[k] {
-            matched_eig[t_idx] = Some((k, p));
-            used_k[k] = true;
-            n_matched += 1;
-            if n_matched == n_t {
-                break;
+    if n_t > 0 && n_t <= d_tot {
+        let mut cost = vec![vec![1.0_f64; d_tot]; n_t];
+        let mut ov = vec![vec![0.0_f64; d_tot]; n_t];
+        for (t_idx, &b_idx) in target_flat.iter().enumerate() {
+            for k in 0..d_tot {
+                let raw = overlap_sq(b_idx, k);
+                let p = if raw.is_finite() { raw.clamp(0.0, 1.0) } else { 0.0 };
+                ov[t_idx][k] = p;
+                cost[t_idx][k] = 1.0 - p;
             }
         }
-    }
+        let assignment = hungarian_rectangular(&cost);
+        for (t_idx, &k) in assignment.iter().enumerate() {
+            matched_eig[t_idx] = Some((k, ov[t_idx][k]));
+            used_k[k] = true;
+        }
+    } else {
+        // Fallback greedy assignment only if the target excitation manifold exceeds Hilbert space size.
+        let mut edges: Vec<(usize, usize, f64)> = Vec::with_capacity(n_t * d_tot);
+        for (t_idx, &b_idx) in target_flat.iter().enumerate() {
+            for k in 0..d_tot {
+                let p = overlap_sq(b_idx, k);
+                if p > 0.0 {
+                    edges.push((t_idx, k, p));
+                }
+            }
+        }
+        edges.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
 
-    // Fallback for any unmatched target state (if overlap was 0)
-    for slot in matched_eig.iter_mut().take(n_t) {
-        if slot.is_none() {
-            if let Some(k) = (0..d_tot).find(|&k| !used_k[k]) {
-                *slot = Some((k, 0.0));
+        let mut n_matched = 0usize;
+        for &(t_idx, k, p) in &edges {
+            if matched_eig[t_idx].is_none() && !used_k[k] {
+                matched_eig[t_idx] = Some((k, p));
                 used_k[k] = true;
+                n_matched += 1;
+                if n_matched == n_t {
+                    break;
+                }
+            }
+        }
+
+        for slot in matched_eig.iter_mut().take(n_t) {
+            if slot.is_none() {
+                if let Some(k) = (0..d_tot).find(|&k| !used_k[k]) {
+                    *slot = Some((k, 0.0));
+                    used_k[k] = true;
+                }
             }
         }
     }
@@ -610,6 +640,8 @@ struct LinearCbDecomposition {
     g_jm: Vec<Vec<f64>>,
     g_jk: Vec<Vec<f64>>,
     kappa_cav_hz: Vec<f64>,
+    el_passive_hz: Vec<Vec<f64>>,
+    omega_min_sq: f64,
 }
 
 fn dot_vec(a: &[f64], b: &[f64]) -> f64 {
@@ -669,13 +701,16 @@ fn build_linear_cb_decomposition(
         return Err(Error::invalid("CircuitRom matrix dimensions (k_r, m_r, b_r) are inconsistent"));
     }
 
-    // 1. Construct C_tot,r (F) and L_lin,r^-1 (1/H) including only passive elements + parallel C_j and E_L
+    // 1. Construct C_tot,r (F), 3D passive K_passive^-1 = k_r / MU0 (1/H), and total linear L_lin,r^-1 (1/H)
     let mut c_tot_r = vec![vec![0.0; r]; r];
+    let mut k_passive_inv = vec![vec![0.0; r]; r];
     let mut l_inv_r = vec![vec![0.0; r]; r];
     for i in 0..r {
         for j in 0..r {
             c_tot_r[i][j] = EPS0 * rom.m_r[i][j];
-            l_inv_r[i][j] = rom.k_r[i][j] / MU0;
+            let inv_k_3d = rom.k_r[i][j] / MU0;
+            k_passive_inv[i][j] = inv_k_3d;
+            l_inv_r[i][j] = inv_k_3d;
         }
     }
     let scale_flux = jj_flux_scale();
@@ -796,16 +831,14 @@ fn build_linear_cb_decomposition(
             all_tc.push((lam, tc));
         }
 
-        // Relax T_p against positive-stiffness interior modes when r_static > 0
-        if rom.r_static > 0 {
-            for (lam, tc) in &all_tc {
-                if *lam > 1.0e12 {
-                    let l_tc = mat_vec(&l_inv_r, tc);
-                    for tp_col in &mut t_p {
-                        let coupling = dot_vec(&l_tc, tp_col) / *lam;
-                        for k in 0..r {
-                            tp_col[k] -= coupling * tc[k];
-                        }
+        // Unconditionally relax T_p against positive-stiffness interior modes (Guyan static condensation)
+        for (lam, tc) in &all_tc {
+            if *lam > 1.0e12 {
+                let l_tc = mat_vec(&l_inv_r, tc);
+                for tp_col in &mut t_p {
+                    let coupling = dot_vec(&l_tc, tp_col) / *lam;
+                    for k in 0..r {
+                        tp_col[k] -= coupling * tc[k];
                     }
                 }
             }
@@ -872,6 +905,34 @@ fn build_linear_cb_decomposition(
                     t_c_keep.push(tc);
                     if t_c_keep.len() >= max_cav {
                         break;
+                    }
+                }
+            }
+        }
+    }
+
+    // Compute symmetrized, PSD-clipped 3D passive port inductive matrix E_{L,3D} = scale_flux * (T_p^T K_passive^-1 T_p)
+    let mut el_passive_hz = vec![vec![0.0; n_ports]; n_ports];
+    if n_ports > 0 {
+        let k_tp: Vec<Vec<f64>> = t_p.iter().map(|tp| mat_vec(&k_passive_inv, tp)).collect();
+        let mut l_inv_3d = vec![0.0; n_ports * n_ports];
+        for i in 0..n_ports {
+            for j in i..n_ports {
+                let sym = 0.5 * (dot_vec(&t_p[i], &k_tp[j]) + dot_vec(&t_p[j], &k_tp[i]));
+                l_inv_3d[i * n_ports + j] = sym;
+                l_inv_3d[j * n_ports + i] = sym;
+            }
+        }
+        let (eigs_l, vecs_l) = dense_eigh(&l_inv_3d, n_ports).map_err(Error::from_kernel)?;
+        let max_l = eigs_l.iter().copied().fold(0.0_f64, f64::max).max(0.0);
+        let clip_l = 1.0e-12 * max_l;
+        for k in 0..n_ports {
+            let lam = eigs_l[k];
+            if lam > clip_l {
+                let lam_hz = scale_flux * lam;
+                for i in 0..n_ports {
+                    for j in 0..n_ports {
+                        el_passive_hz[i][j] += lam_hz * vecs_l[k][i] * vecs_l[k][j];
                     }
                 }
             }
@@ -992,7 +1053,19 @@ fn build_linear_cb_decomposition(
         }
     }
 
-    Ok(LinearCbDecomposition { t_p, t_c_keep, c_inv, f_cav_hz, g_jm, g_jk, kappa_cav_hz })
+    let min_cav_f = f_cav_hz.iter().copied().filter(|f| f.is_finite() && *f > 0.0).fold(f64::INFINITY, f64::min);
+    let fallback_f =
+        rom.modes.iter().map(|m| m.freq_hz).filter(|f| f.is_finite() && *f > 0.0).fold(f64::INFINITY, f64::min);
+    let f_ref_min = if min_cav_f.is_finite() {
+        min_cav_f
+    } else if fallback_f.is_finite() {
+        fallback_f
+    } else {
+        5.0e9
+    };
+    let omega_min_sq = (2.0 * PI * f_ref_min).powi(2);
+
+    Ok(LinearCbDecomposition { t_p, t_c_keep, c_inv, f_cav_hz, g_jm, g_jk, kappa_cav_hz, el_passive_hz, omega_min_sq })
 }
 
 /// Evaluates the multi-mode Purcell energy relaxation time `T_{1,Purcell,j}` (s) for each nonlinear port `j`
@@ -1216,6 +1289,7 @@ fn kron_all(ops: &[Dense<C64>], dims: &[usize], strides: &[usize], d_tot: usize)
 struct PreparedNormalFock {
     modes_hz: Vec<f64>,
     e_j_hz: Vec<f64>,
+    lin_e_j_hz: Vec<f64>,
     phi_ops: Vec<Vec<Dense<C64>>>,
     phi2_ops: Vec<Vec<Dense<C64>>>,
     u_full_ports: Vec<Dense<C64>>,
@@ -1223,6 +1297,16 @@ struct PreparedNormalFock {
 
 impl PreparedNormalFock {
     fn from_epr(epr_rep: &crate::epr::EprReport, dims: &[usize], strides: &[usize], d_tot: usize) -> Self {
+        Self::from_epr_with_lin_ej(epr_rep, &epr_rep.e_j_hz, dims, strides, d_tot)
+    }
+
+    fn from_epr_with_lin_ej(
+        epr_rep: &crate::epr::EprReport,
+        lin_e_j_hz: &[f64],
+        dims: &[usize],
+        strides: &[usize],
+        d_tot: usize,
+    ) -> Self {
         let n_modes = epr_rep.modes_hz.len();
         let n_ports = epr_rep.ports.len();
         let mut phi_ops = Vec::with_capacity(n_ports);
@@ -1255,7 +1339,14 @@ impl PreparedNormalFock {
             phi2_ops.push(p2_j);
         }
 
-        Self { modes_hz: epr_rep.modes_hz.clone(), e_j_hz: epr_rep.e_j_hz.clone(), phi_ops, phi2_ops, u_full_ports }
+        Self {
+            modes_hz: epr_rep.modes_hz.clone(),
+            e_j_hz: epr_rep.e_j_hz.clone(),
+            lin_e_j_hz: lin_e_j_hz.to_vec(),
+            phi_ops,
+            phi2_ops,
+            u_full_ports,
+        }
     }
 
     fn solve_at_biases(
@@ -1277,41 +1368,44 @@ impl PreparedNormalFock {
             h_mat[(idx, idx)] = C64::new(diag_e, 0.0);
         }
 
-        for (j, &ej) in self.e_j_hz.iter().enumerate().take(n_ports) {
-            if ej <= 0.0 {
-                continue;
-            }
-            let phi_ext = phi_exts[j];
-            let cos_phi = phi_ext.cos();
-            let phase = C64::new(cos_phi, -phi_ext.sin());
-            let half_ej = 0.5 * ej;
-            let u_j = &self.u_full_ports[j];
+        for (j, (&ej, &phi_ext)) in self.e_j_hz.iter().zip(phi_exts).enumerate().take(n_ports) {
+            if ej > 0.0 {
+                let cos_phi = phi_ext.cos();
+                let phase = C64::new(cos_phi, -phi_ext.sin());
+                let half_ej = 0.5 * ej;
+                let u_j = &self.u_full_ports[j];
 
-            for c in 0..d_tot {
-                for r in 0..d_tot {
-                    let u_rc = phase * u_j[(r, c)];
-                    let u_cr_conj = (phase * u_j[(c, r)]).conj();
-                    h_mat[(r, c)] -= (u_rc + u_cr_conj).scale(half_ej);
+                for c in 0..d_tot {
+                    for r in 0..d_tot {
+                        let u_rc = phase * u_j[(r, c)];
+                        let u_cr_conj = (phase * u_j[(c, r)]).conj();
+                        h_mat[(r, c)] -= (u_rc + u_cr_conj).scale(half_ej);
+                    }
+                    h_mat[(c, c)] += C64::new(ej * cos_phi, 0.0);
                 }
-                h_mat[(c, c)] += C64::new(ej * cos_phi, 0.0);
             }
 
-            let quad_scale = -0.5 * ej * cos_phi;
-            for (m, phi2_jm) in self.phi2_ops[j].iter().enumerate().take(n_modes) {
-                add_single_mode_op(&mut h_mat, dims, strides, m, phi2_jm, quad_scale);
-            }
-            for m in 0..n_modes {
-                for n in (m + 1)..n_modes {
-                    add_two_mode_op(
-                        &mut h_mat,
-                        dims,
-                        strides,
-                        m,
-                        &self.phi_ops[j][m],
-                        n,
-                        &self.phi_ops[j][n],
-                        2.0 * quad_scale,
-                    );
+            // Always subtract exact linearized normal-mode quadratic term `-0.5 * lin_ej * phi^2` (even when
+            // nonlinear `ej == 0.0` at a symmetric SQUID cancellation point or when `phi_ext != 0.0`).
+            let lin_ej = self.lin_e_j_hz.get(j).copied().unwrap_or(ej);
+            if lin_ej > 0.0 {
+                let quad_scale = -0.5 * lin_ej;
+                for (m, phi2_jm) in self.phi2_ops[j].iter().enumerate().take(n_modes) {
+                    add_single_mode_op(&mut h_mat, dims, strides, m, phi2_jm, quad_scale);
+                }
+                for m in 0..n_modes {
+                    for n in (m + 1)..n_modes {
+                        add_two_mode_op(
+                            &mut h_mat,
+                            dims,
+                            strides,
+                            m,
+                            &self.phi_ops[j][m],
+                            n,
+                            &self.phi_ops[j][n],
+                            2.0 * quad_scale,
+                        );
+                    }
                 }
             }
         }
@@ -1445,6 +1539,22 @@ fn run_normal_fock(result: &SolveResult, params: &Value) -> Result<HamiltonianRe
         &spec.fock_boundary_occupation_by_subsystem,
     );
 
+    let non_zero_bias_ports: Vec<String> = nl_ports
+        .iter()
+        .enumerate()
+        .filter(|&(j, _)| base_phi_exts[j].abs() > 1.0e-12)
+        .map(|(_, p)| format!("{} (phi_ext={:.3} rad)", p.name, p.phi_ext_rad))
+        .collect();
+    let regime_warning = if non_zero_bias_ports.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "normal_fock expands around zero phase while port(s) [{}] carry non-zero static phase bias phi_ext_rad; \
+             displaced minimum shifts linear equilibrium — prefer basis='craig_bampton' for exact static bias",
+            non_zero_bias_ports.join(", ")
+        ))
+    };
+
     let (sweep, sweep_elapsed_s) = if let Some(schedule) =
         parse_sweep_schedule(&nl_ports, &base_ej_sum_hz, sweep_port, params)?
     {
@@ -1519,10 +1629,13 @@ fn run_normal_fock(result: &SolveResult, params: &Value) -> Result<HamiltonianRe
                                     ov.insert(target_name.clone(), json!(ej_floor));
                                     p_pt["ej_hz_override"] = Value::Object(ov);
                                     let mut epr_pt = epr_with_params(result, &p_pt)?;
+                                    let lin_ej_pt = epr_pt.e_j_hz.clone();
                                     if e_j_hz <= 0.0 {
                                         epr_pt.e_j_hz[sweep_port] = 0.0;
                                     }
-                                    let prep_pt = PreparedNormalFock::from_epr(&epr_pt, &dims, &strides, d_tot);
+                                    let prep_pt = PreparedNormalFock::from_epr_with_lin_ej(
+                                        &epr_pt, &lin_ej_pt, &dims, &strides, d_tot,
+                                    );
                                     phis[sweep_port] = 0.0;
                                     prep_pt.solve_at_biases(&dims, &strides, d_tot, &phis)?
                                 }
@@ -1534,10 +1647,13 @@ fn run_normal_fock(result: &SolveResult, params: &Value) -> Result<HamiltonianRe
                                 ov.insert(target_name.clone(), json!(ej_pos));
                                 p_pt["ej_hz_override"] = Value::Object(ov);
                                 let mut epr_pt = epr_with_params(result, &p_pt)?;
+                                let lin_ej_pt = epr_pt.e_j_hz.clone();
                                 if e_j_hz <= 0.0 {
                                     epr_pt.e_j_hz[sweep_port] = 0.0;
                                 }
-                                let prep_pt = PreparedNormalFock::from_epr(&epr_pt, &dims, &strides, d_tot);
+                                let prep_pt = PreparedNormalFock::from_epr_with_lin_ej(
+                                    &epr_pt, &lin_ej_pt, &dims, &strides, d_tot,
+                                );
                                 phis[sweep_port] = if target_el <= 1.0e3 { 0.0 } else { phi_ext_rad };
                                 prep_pt.solve_at_biases(&dims, &strides, d_tot, &phis)?
                             };
@@ -1591,6 +1707,7 @@ fn run_normal_fock(result: &SolveResult, params: &Value) -> Result<HamiltonianRe
         max_fock_boundary_occupation: spec.max_fock_boundary_occupation,
         fock_boundary_occupation_by_subsystem: spec.fock_boundary_occupation_by_subsystem,
         fock_truncation_warning: base_fock_warn,
+        regime_warning,
         elapsed_s,
         f_cav_hz,
         g_matrix_hz,
@@ -1790,6 +1907,8 @@ struct SolvedPort1D {
     evals_hz: Vec<f64>,
     /// Real skew-symmetric `y_proj = i n_proj` (Fluxonium).
     y_real: Option<Vec<f64>>,
+    /// Real symmetric dimensionless phase operator `phi_proj = phi_zpf (b + b^dagger)` (Fluxonium).
+    phi_real: Option<Vec<f64>>,
     /// Real symmetric `n_proj` (ChargePeriodic at `sin(phi_ext) == 0`).
     n_real: Option<Vec<f64>>,
     /// General complex Hermitian `n_proj`.
@@ -1848,6 +1967,33 @@ impl PreparedPort1D {
                     }
                 }
 
+                let mut phi_v = vec![0.0; n * d];
+                for col in 0..d {
+                    let v_col = &evecs[col];
+                    for i in 0..n {
+                        let mut s = 0.0;
+                        if i > 0 {
+                            s += *phi_zpf * (i as f64).sqrt() * v_col[i - 1];
+                        }
+                        if i + 1 < n {
+                            s += *phi_zpf * ((i + 1) as f64).sqrt() * v_col[i + 1];
+                        }
+                        phi_v[i * d + col] = s;
+                    }
+                }
+                let mut phi_proj = vec![0.0; d * d];
+                for a in 0..d {
+                    let va = &evecs[a];
+                    for b in 0..=a {
+                        let mut s = 0.0;
+                        for i in 0..n {
+                            s += va[i] * phi_v[i * d + b];
+                        }
+                        phi_proj[a * d + b] = s;
+                        phi_proj[b * d + a] = s;
+                    }
+                }
+
                 // Exact <0 | phi | 1> in harmonic oscillator basis: phi = phi_zpf (b + b^dagger)
                 let mut phi_01 = 0.0;
                 if d >= 2 {
@@ -1865,6 +2011,7 @@ impl PreparedPort1D {
                 Ok(SolvedPort1D {
                     evals_hz: evals.into_iter().take(d).collect(),
                     y_real: Some(y_proj),
+                    phi_real: Some(phi_proj),
                     n_real: None,
                     n_cplx: None,
                     flux_01_wb_sq,
@@ -1940,6 +2087,7 @@ impl PreparedPort1D {
                     Ok(SolvedPort1D {
                         evals_hz: evals.into_iter().take(d).collect(),
                         y_real: None,
+                        phi_real: None,
                         n_real: Some(n_proj),
                         n_cplx: None,
                         flux_01_wb_sq,
@@ -1988,6 +2136,7 @@ impl PreparedPort1D {
                     Ok(SolvedPort1D {
                         evals_hz: evals.into_iter().take(d).collect(),
                         y_real: None,
+                        phi_real: None,
                         n_real: None,
                         n_cplx: Some(n_proj),
                         flux_01_wb_sq,
@@ -2082,14 +2231,24 @@ fn run_craig_bampton(result: &SolveResult, params: &Value) -> Result<Hamiltonian
 
     // Prepare 1D nonlinear port models (caching `expm` once per Fluxonium port)
     let mut prepared_ports = Vec::with_capacity(n_ports);
+    let scale_flux = jj_flux_scale();
+    let mut port_is_ind_shunted = vec![false; n_ports];
     for (j, port) in nl_ports.iter().enumerate() {
         let (_, ej_hz) = resolve_jj_l_and_ej(port.l_j_h.unwrap_or(0.0), port.e_j_hz.unwrap_or(0.0));
         let inv_c_jj = cb.c_inv[j][j];
         let c_sigma_f = if inv_c_jj > 0.0 { 1.0 / inv_c_jj } else { 0.0 };
         let ec_hz = ((E_CHARGE * E_CHARGE) / (2.0 * PLANCK_H)) * inv_c_jj;
-        let el_hz = port.e_l_hz.unwrap_or(0.0).max(0.0);
+        let el_3d_jj = if port.dc_shunted != Some(false)
+            && (cb.el_passive_hz[j][j] / scale_flux) > 1.0e-6 * cb.omega_min_sq * c_sigma_f
+        {
+            cb.el_passive_hz[j][j]
+        } else {
+            0.0
+        };
+        let el_hz = port.e_l_hz.unwrap_or(0.0).max(0.0) + el_3d_jj;
 
         if el_hz > 1.0e3 {
+            port_is_ind_shunted[j] = true;
             let n_flux = n_flux_basis;
             let fp_hz = (8.0 * ec_hz * el_hz).sqrt();
             let phi_zpf = (2.0 * ec_hz / el_hz).powf(0.25);
@@ -2154,6 +2313,7 @@ fn run_craig_bampton(result: &SolveResult, params: &Value) -> Result<Hamiltonian
     let g_jk = cb.g_jk;
     let kappa_cav_hz = cb.kappa_cav_hz;
     let c_inv = cb.c_inv;
+    let el_passive_hz = cb.el_passive_hz;
 
     // Precompute cavity real operators `(a_m^dagger - a_m)` and `(a_m^dagger + a_m)` (`D_m x D_m`)
     let mut cav_adag_minus_a: Vec<Vec<f64>> = Vec::with_capacity(m_cav);
@@ -2260,6 +2420,48 @@ fn run_craig_bampton(result: &SolveResult, params: &Value) -> Result<Hamiltonian
                                 if yk != 0.0 {
                                     let idx_c = base_r + mj * sj + mk * sk;
                                     h_real[idx_r * d_tot + idx_c] -= g * yj * yk;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Off-diagonal 3D passive inductive couplings +sum_{j<k} E_{L,jk} phi_j (x) phi_k
+            for j in 0..n_ports {
+                if !port_is_ind_shunted[j] || nl_ports[j].dc_shunted == Some(false) {
+                    continue;
+                }
+                let Some(ref phi_j) = solved_ports[j].phi_real else {
+                    continue;
+                };
+                for k in (j + 1)..n_ports {
+                    if !port_is_ind_shunted[k] || nl_ports[k].dc_shunted == Some(false) {
+                        continue;
+                    }
+                    let el_jk = el_passive_hz[j][k];
+                    if el_jk.abs() <= 1.0e3 {
+                        continue;
+                    }
+                    let Some(ref phi_k) = solved_ports[k].phi_real else {
+                        continue;
+                    };
+                    let (sj, dj) = (strides[j], dims[j]);
+                    let (sk, dk) = (strides[k], dims[k]);
+                    for idx_r in 0..d_tot {
+                        let nj = (idx_r / sj) % dj;
+                        let nk = (idx_r / sk) % dk;
+                        let base_r = idx_r - nj * sj - nk * sk;
+                        for mj in 0..dj {
+                            let pj = phi_j[nj * dj + mj];
+                            if pj == 0.0 {
+                                continue;
+                            }
+                            for mk in 0..dk {
+                                let pk = phi_k[nk * dk + mk];
+                                if pk != 0.0 {
+                                    let idx_c = base_r + mj * sj + mk * sk;
+                                    h_real[idx_r * d_tot + idx_c] += el_jk * pj * pk;
                                 }
                             }
                         }
@@ -2434,6 +2636,23 @@ fn run_craig_bampton(result: &SolveResult, params: &Value) -> Result<Hamiltonian
                     if g.abs() > 1e-12 {
                         add_two_mode_op(&mut h_mat, &dims, &strides, j, &n_ops[j], k, &n_ops[k], g);
                     }
+                    if port_is_ind_shunted[j]
+                        && port_is_ind_shunted[k]
+                        && nl_ports[j].dc_shunted != Some(false)
+                        && nl_ports[k].dc_shunted != Some(false)
+                    {
+                        let el_jk = el_passive_hz[j][k];
+                        if el_jk.abs() > 1.0e3 {
+                            if let (Some(ref phi_j), Some(ref phi_k)) =
+                                (&solved_ports[j].phi_real, &solved_ports[k].phi_real)
+                            {
+                                let (dj, dk) = (dims[j], dims[k]);
+                                let phi_j_c = Dense::from_fn(dj, dj, |r_i, c_i| C64::new(phi_j[r_i * dj + c_i], 0.0));
+                                let phi_k_c = Dense::from_fn(dk, dk, |r_i, c_i| C64::new(phi_k[r_i * dk + c_i], 0.0));
+                                add_two_mode_op(&mut h_mat, &dims, &strides, j, &phi_j_c, k, &phi_k_c, el_jk);
+                            }
+                        }
+                    }
                 }
             }
 
@@ -2573,6 +2792,7 @@ fn run_craig_bampton(result: &SolveResult, params: &Value) -> Result<Hamiltonian
         max_fock_boundary_occupation: spec.max_fock_boundary_occupation,
         fock_boundary_occupation_by_subsystem: spec.fock_boundary_occupation_by_subsystem,
         fock_truncation_warning: base_fock_warn,
+        regime_warning: None,
         elapsed_s,
         f_cav_hz,
         g_matrix_hz: g_jm,
@@ -2662,6 +2882,7 @@ mod tests {
                 z0_ohm: None,
                 direction: [1.0, 0.0, 0.0],
                 formulation: "rank1".into(),
+                dc_shunted: None,
             }],
             r_static: 0,
             r_dyn: 2,
@@ -2722,6 +2943,7 @@ mod tests {
                 z0_ohm: None,
                 direction: [0.0, 1.0, 0.0],
                 formulation: "rank1".into(),
+                dc_shunted: None,
             }],
             r_static: 0,
             r_dyn: 2,
@@ -2788,6 +3010,7 @@ mod tests {
                     z0_ohm: None,
                     direction: [0.0, 1.0, 0.0],
                     formulation: "rank1".into(),
+                    dc_shunted: None,
                 },
                 RomPort {
                     name: "Dissipator_SQUID".into(),
@@ -2802,6 +3025,7 @@ mod tests {
                     z0_ohm: None,
                     direction: [0.0, 1.0, 0.0],
                     formulation: "rank1".into(),
+                    dc_shunted: None,
                 },
                 RomPort {
                     name: "feedline_port".into(),
@@ -2816,6 +3040,7 @@ mod tests {
                     z0_ohm: Some(50.0),
                     direction: [1.0, 0.0, 0.0],
                     formulation: "rank1".into(),
+                    dc_shunted: None,
                 },
             ],
             r_static: 0,
@@ -2924,6 +3149,7 @@ mod tests {
                 z0_ohm: None,
                 direction: [0.0, 1.0, 0.0],
                 formulation: "rank1".into(),
+                dc_shunted: None,
             }],
             r_static: 0,
             r_dyn: 2,
@@ -2985,5 +3211,203 @@ mod tests {
         let sw_pt = &rep_cb_ok.sweep.as_ref().unwrap()[0];
         assert!(sw_pt.max_fock_boundary_occupation < 1.0e-4);
         assert_eq!(sw_pt.to_json()["fock_truncation_adequate"], json!(true));
+    }
+
+    #[test]
+    fn bug01_normal_fock_phi_ext_quad_subtraction_and_ej_zero_cancellation() {
+        // Test 1: Non-zero phi_ext_rad = pi/3 on an inductively shunted JJ + spectator resonator.
+        // Previously quad_scale = -0.5 * E_J * cos(phi_ext) left 50% of E_J * phi^2 uncancelled!
+        let ej_hz = 4.0e9;
+        let el_hz = 0.8e9;
+        let ec_hz = 1.2e9;
+        let c_q = (E_CHARGE * E_CHARGE) / (2.0 * PLANCK_H * ec_hz);
+        let c_r = 60.0e-15;
+        let omega_r = 2.0 * PI * 7.2e9;
+        let l_r_inv = omega_r * omega_r * c_r;
+        let phi_ext = PI / 3.0;
+
+        let mut rom = CircuitRom {
+            ports: vec![RomPort {
+                name: "flx".into(),
+                kind: "lumped_jj".into(),
+                l_j_h: Some(jj_flux_scale() / ej_hz),
+                e_j_hz: Some(ej_hz),
+                c_j_f: 0.0,
+                e_l_hz: Some(el_hz),
+                phi_ext_rad: phi_ext,
+                n_g: 0.0,
+                squid_asymmetry: None,
+                z0_ohm: None,
+                direction: [1.0, 0.0, 0.0],
+                formulation: "rank1".into(),
+                dc_shunted: Some(true),
+            }],
+            r_static: 0,
+            r_dyn: 2,
+            k_r: vec![vec![0.0, 0.0], vec![0.0, MU0 * l_r_inv]],
+            c_r: vec![],
+            m_r: vec![vec![c_q / EPS0, 0.0], vec![0.0, c_r / EPS0]],
+            b_r: vec![vec![1.0], vec![0.0]],
+            c_port_f: vec![],
+            modes: vec![],
+        };
+        rom.modes = project_rom_modes(&rom, &rom.ports).unwrap();
+        let res = SolveResult { scalars: vec![rom.scalar()], ..Default::default() };
+
+        let rep_cb = hamiltonian_with_params(
+            &res,
+            &json!({ "basis": "craig_bampton", "port_trunc": 10, "fock_trunc": [4], "n_flux_basis": 44 }),
+        )
+        .unwrap();
+        let rep_nf = hamiltonian_with_params(&res, &json!({ "basis": "normal_fock", "fock_trunc": [18, 4] })).unwrap();
+
+        assert!(rep_nf.regime_warning.is_some());
+        assert!(rep_nf.fock_truncation_warning.is_none());
+        let j_nf = rep_nf.to_json();
+        assert_eq!(j_nf["fock_truncation_adequate"], json!(true));
+        assert!(j_nf["regime_warning"].as_str().is_some());
+        assert!(j_nf["warning"].as_str().unwrap().contains("phi_ext_rad"));
+
+        let rel_err = (rep_nf.f01_hz[0] - rep_cb.f01_hz[0]).abs() / rep_cb.f01_hz[0];
+        assert!(
+            rel_err < 1.5e-2,
+            "normal_fock f01={:.4} GHz vs craig_bampton f01={:.4} GHz (rel_err={rel_err:.3e})",
+            rep_nf.f01_hz[0] / 1e9,
+            rep_cb.f01_hz[0] / 1e9,
+        );
+
+        // Test 2: PreparedNormalFock at E_J == 0.0 with linearized E_J floor = 1e8 Hz (inductive mode).
+        // With exact quadratic subtraction, subtracting -0.5 * lin_ej * phi^2 cancels +0.5 * lin_ej * phi^2 cleanly,
+        // leaving only E_L = 0.8 GHz harmonic frequency f_p = sqrt(8 * E_C * E_L).
+        let mut rom_floor = rom.clone();
+        rom_floor.ports[0].phi_ext_rad = 0.0;
+        let ej_lin = 0.4e9_f64;
+        rom_floor.ports[0].e_j_hz = Some(ej_lin);
+        rom_floor.ports[0].l_j_h = Some(jj_flux_scale() / ej_lin);
+        rom_floor.modes = project_rom_modes(&rom_floor, &rom_floor.ports).unwrap();
+        let res_floor = SolveResult { scalars: vec![rom_floor.scalar()], ..Default::default() };
+        let mut epr_pt = epr_with_params(&res_floor, &json!({})).unwrap();
+        let lin_ej = epr_pt.e_j_hz.clone();
+        epr_pt.e_j_hz[0] = 0.0; // Pure E_L harmonic oscillator when nonlinear cosine is zeroed!
+        let dims = [14usize, 4usize];
+        let (d_tot, strides) = compute_strides(&dims);
+        let prep = PreparedNormalFock::from_epr_with_lin_ej(&epr_pt, &lin_ej, &dims, &strides, d_tot);
+        let sp = prep.solve_at_biases(&dims, &strides, d_tot, &[0.0]).unwrap();
+        let f_pure_el = (8.0 * ec_hz * el_hz).sqrt();
+        assert!(
+            (sp.f01_hz[0] - f_pure_el).abs() / f_pure_el < 1.0e-3,
+            "expected pure E_L f01={:.4} GHz, got {:.4} GHz",
+            f_pure_el / 1e9,
+            sp.f01_hz[0] / 1e9,
+        );
+    }
+
+    #[test]
+    fn bug02_craig_bampton_extracts_3d_shunt_and_mutual_inductance_safely() {
+        let scale = jj_flux_scale();
+        // Two shunted fluxonium-like ports with e_l_hz: None and mutual 3D inductance represented in k_r.
+        // H/h = 4 E_C n_j^2 + (1/2) E_{L,j} phi_j^2 + E_{L,12} phi_1 phi_2 - E_J cos(phi_j)
+        let ec_hz = 1.0e9_f64;
+        let c_p = (E_CHARGE * E_CHARGE) / (2.0 * PLANCK_H * ec_hz);
+        let el_1 = 0.8e9_f64;
+        let el_2 = 0.8e9_f64;
+        let el_12 = -0.15e9_f64;
+        let ej_hz = 3.0e9_f64;
+        let l_inv = [[el_1 / scale, el_12 / scale], [el_12 / scale, el_2 / scale]];
+        let make_shunted_port = |name: &str, dc_shunted: Option<bool>| RomPort {
+            name: name.into(),
+            kind: "lumped_jj".into(),
+            l_j_h: Some(scale / ej_hz),
+            e_j_hz: Some(ej_hz),
+            c_j_f: 0.0,
+            e_l_hz: None,
+            phi_ext_rad: 0.0,
+            n_g: 0.0,
+            squid_asymmetry: None,
+            z0_ohm: None,
+            direction: [1.0, 0.0, 0.0],
+            formulation: "rank1".into(),
+            dc_shunted,
+        };
+        let rom_shunted = CircuitRom {
+            ports: vec![make_shunted_port("F1", Some(true)), make_shunted_port("F2", Some(true))],
+            r_static: 0,
+            r_dyn: 2,
+            k_r: vec![vec![MU0 * l_inv[0][0], MU0 * l_inv[0][1]], vec![MU0 * l_inv[1][0], MU0 * l_inv[1][1]]],
+            c_r: vec![],
+            m_r: vec![vec![c_p / EPS0, 0.0], vec![0.0, c_p / EPS0]],
+            b_r: vec![vec![1.0, 0.0], vec![0.0, 1.0]],
+            c_port_f: vec![],
+            modes: vec![],
+        };
+        let res_s = SolveResult { scalars: vec![rom_shunted.scalar()], ..Default::default() };
+        let rep_coupled =
+            hamiltonian_with_params(&res_s, &json!({ "basis": "craig_bampton", "port_trunc": 8, "n_flux_basis": 36 }))
+                .unwrap();
+
+        // Compare against uncoupled case (el_12 = 0): mutual inductive coupling shifts lowest hybridized levels!
+        let mut rom_uncoupled = rom_shunted.clone();
+        rom_uncoupled.k_r[0][1] = 0.0;
+        rom_uncoupled.k_r[1][0] = 0.0;
+        let res_u = SolveResult { scalars: vec![rom_uncoupled.scalar()], ..Default::default() };
+        let rep_uncoupled =
+            hamiltonian_with_params(&res_u, &json!({ "basis": "craig_bampton", "port_trunc": 8, "n_flux_basis": 36 }))
+                .unwrap();
+        // With symmetric wells and off-diag E_{L,12} = -0.15 GHz, symmetric/antisymmetric |1> states split noticeably.
+        let split_coupled = (rep_coupled.eigenvalues_hz[2] - rep_coupled.eigenvalues_hz[1]).abs();
+        let split_uncoupled = (rep_uncoupled.eigenvalues_hz[2] - rep_uncoupled.eigenvalues_hz[1]).abs();
+        assert!(
+            split_coupled > 100.0e6 && split_uncoupled < 1.0e3,
+            "expected inductive hybridization splitting > 100 MHz, got coupled={:.2} MHz, uncoupled={:.2} Hz",
+            split_coupled / 1e6,
+            split_uncoupled,
+        );
+
+        // Case B: Unshunted transmon (dc_shunted = Some(false)) with tiny residual k_r stays ChargePeriodic!
+        let mut rom_transmon = CircuitRom {
+            ports: vec![make_shunted_port("T1", Some(false))],
+            r_static: 0,
+            r_dyn: 1,
+            k_r: vec![vec![MU0 * 10.0]],
+            c_r: vec![],
+            m_r: vec![vec![(80.0e-15) / EPS0]],
+            b_r: vec![vec![1.0]],
+            c_port_f: vec![],
+            modes: vec![],
+        };
+        rom_transmon.ports[0].e_j_hz = Some(15.0e9);
+        rom_transmon.ports[0].l_j_h = Some(scale / 15.0e9);
+        let res_t_false = SolveResult { scalars: vec![rom_transmon.scalar()], ..Default::default() };
+        let mut rom_transmon_zero = rom_transmon.clone();
+        rom_transmon_zero.k_r = vec![vec![0.0]];
+        let res_t_zero = SolveResult { scalars: vec![rom_transmon_zero.scalar()], ..Default::default() };
+        let rep_false = hamiltonian_with_params(&res_t_false, &json!({ "basis": "craig_bampton" })).unwrap();
+        let rep_zero = hamiltonian_with_params(&res_t_zero, &json!({ "basis": "craig_bampton" })).unwrap();
+        assert!(
+            (rep_false.f01_hz[0] - rep_zero.f01_hz[0]).abs() < 1e-3,
+            "dc_shunted=Some(false) must ignore spurious 3D k_r",
+        );
+    }
+
+    #[test]
+    fn label_spectrum_bipartite_hungarian_beats_greedy_on_avoided_crossing() {
+        // 1 subsystem of dim=4: targets are [|0>, |1>, |2>] at indices 0, 1, 2 across d_tot=4 eigenstates [0, 1, 2, 3].
+        // Construct an avoided-crossing overlap matrix where greedy picks (target 1 -> eig 2) with 0.56 leaving target 2 -> eig 3 (0.05),
+        // whereas Hungarian assigns (target 1 -> eig 1) and (target 2 -> eig 2) with overlaps (0.44, 0.55).
+        let dims = [4usize];
+        let evals = [0.0, 5.0e9, 5.1e9, 9.8e9];
+        let ov = [
+            // k = 0,    1,    2,    3
+            [0.98, 0.01, 0.01, 0.00], // |0>
+            [0.01, 0.44, 0.55, 0.00], // |1> (note greedy highest=0.55->k=2 or 0.56)
+            [0.00, 0.02, 0.54, 0.02], // |2> (depends almost exclusively on k=2!)
+            [0.01, 0.53, 0.00, 0.98],
+        ];
+        // Optimal Hungarian assignment of target 1 and target 2:
+        // (1->k=1, 2->k=2) => 0.44 + 0.54 = 0.98 > greedy (1->k=2, 2->k=1/3) => 0.55 + 0.02 = 0.57.
+        let sp = label_spectrum_bipartite(&dims, &evals, |b, k| ov[b][k]);
+        assert!((sp.f01_hz[0] - 5.0e9).abs() < 1e-6);
+        assert!((sp.f02_hz[0] - 5.1e9).abs() < 1e-6);
+        assert!(sp.min_overlap > 0.40);
     }
 }

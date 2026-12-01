@@ -340,6 +340,7 @@ fn dissipator_dc_squid_craig_bampton_vs_rom_port_flux_sweep_smoke() {
                 z0_ohm: None,
                 direction: [0.0, 1.0, 0.0],
                 formulation: "rank1".into(),
+                dc_shunted: None,
             },
             RomPort {
                 name: "dissipator_jj".into(),
@@ -354,6 +355,7 @@ fn dissipator_dc_squid_craig_bampton_vs_rom_port_flux_sweep_smoke() {
                 z0_ohm: None,
                 direction: [0.0, 1.0, 0.0],
                 formulation: "rank1".into(),
+                dc_shunted: None,
             },
             RomPort {
                 name: "readout_port".into(),
@@ -368,6 +370,7 @@ fn dissipator_dc_squid_craig_bampton_vs_rom_port_flux_sweep_smoke() {
                 z0_ohm: Some(z0),
                 direction: [1.0, 0.0, 0.0],
                 formulation: "rank1".into(),
+                dc_shunted: None,
             },
             RomPort {
                 name: "filter_port".into(),
@@ -382,6 +385,7 @@ fn dissipator_dc_squid_craig_bampton_vs_rom_port_flux_sweep_smoke() {
                 z0_ohm: Some(z0),
                 direction: [1.0, 0.0, 0.0],
                 formulation: "rank1".into(),
+                dc_shunted: None,
             },
         ],
         r_static: 0,

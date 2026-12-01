@@ -308,6 +308,8 @@ pub struct RomPort {
     pub z0_ohm: Option<f64>,
     pub direction: [f64; 3],
     pub formulation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dc_shunted: Option<bool>,
 }
 
 /// Exact energy partition and terminal phasors of one converged `ems` eigenmode.
@@ -533,6 +535,7 @@ mod tests {
                 z0_ohm: None,
                 direction: [1.0, 0.0, 0.0],
                 formulation: "rank1".into(),
+                dc_shunted: Some(true),
             }],
             r_static: 1,
             r_dyn: 1,

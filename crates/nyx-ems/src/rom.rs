@@ -146,6 +146,7 @@ pub fn compute_mode_energy_and_scale(f: C, x_red: &[C], rot: C, asm: &EmwAssembl
 }
 
 /// Simple Union-Find on vertex indices `0..nv`.
+#[derive(Clone)]
 struct VertexDsu {
     parent: Vec<usize>,
 }
@@ -177,10 +178,10 @@ fn compute_port_capacitance_and_static_cap(
     mesh: &Discretisation,
     problem: &Problem,
     asm: &EmwAssembly,
-) -> Result<(Vec<Vec<f64>>, Vec<Vec<f64>>), String> {
+) -> Result<(Vec<Vec<f64>>, Vec<Vec<f64>>, Vec<bool>), String> {
     let n_ports = asm.jj_ports.len() + asm.lumped_ports.len();
     if n_ports == 0 {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok((Vec::new(), Vec::new(), Vec::new()));
     }
     let nv = mesh.n_points();
     let ne = mesh.n_edges();
@@ -347,6 +348,21 @@ fn compute_port_capacitance_and_static_cap(
         cond_verts[v] = true;
     }
 
+    let mut dsu_dc = dsu.clone();
+    for &(a, b) in &sheet_cond_edges {
+        dsu_dc.union(a, b);
+    }
+    for &(a, b) in &ext_pec_edges {
+        dsu_dc.union(a, b);
+    }
+    let dc_shunted_ports: Vec<bool> = (0..n_ports)
+        .map(|j| {
+            !term_minus[j].is_empty()
+                && !term_plus[j].is_empty()
+                && dsu_dc.find(term_minus[j][0]) == dsu_dc.find(term_plus[j][0])
+        })
+        .collect();
+
     for &(a, b) in &sheet_cond_edges {
         if !would_short_port(&mut dsu, a, b) {
             dsu.union(a, b);
@@ -504,7 +520,7 @@ fn compute_port_capacitance_and_static_cap(
         }
     }
 
-    Ok((c_port_f, q_cap_red))
+    Ok((c_port_f, q_cap_red, dc_shunted_ports))
 }
 
 /// Diagnostics returned alongside [`CircuitRom`] construction.
@@ -629,10 +645,10 @@ fn compute_port_capacitance_and_static_cap_mixed(
     ned: &NedMixed,
     problem: &Problem,
     asm: &EmwAssembly,
-) -> Result<(Vec<Vec<f64>>, Vec<Vec<f64>>), String> {
+) -> Result<(Vec<Vec<f64>>, Vec<Vec<f64>>, Vec<bool>), String> {
     let n_ports = asm.jj_ports.len() + asm.lumped_ports.len();
     if n_ports == 0 {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok((Vec::new(), Vec::new(), Vec::new()));
     }
     let nv = mesh.n_points();
     let ne = mesh.n_edges();
@@ -805,6 +821,21 @@ fn compute_port_capacitance_and_static_cap_mixed(
         cond_verts[v] = true;
     }
 
+    let mut dsu_dc = dsu.clone();
+    for &(a, b) in &sheet_cond_edges {
+        dsu_dc.union(a, b);
+    }
+    for &(a, b) in &ext_pec_edges {
+        dsu_dc.union(a, b);
+    }
+    let dc_shunted_ports: Vec<bool> = (0..n_ports)
+        .map(|j| {
+            !term_minus[j].is_empty()
+                && !term_plus[j].is_empty()
+                && dsu_dc.find(term_minus[j][0]) == dsu_dc.find(term_plus[j][0])
+        })
+        .collect();
+
     for &(a, b) in &sheet_cond_edges {
         if !would_short_port(&mut dsu, a, b) {
             dsu.union(a, b);
@@ -963,7 +994,7 @@ fn compute_port_capacitance_and_static_cap_mixed(
         }
     }
 
-    Ok((c_port_f, q_cap_red))
+    Ok((c_port_f, q_cap_red, dc_shunted_ports))
 }
 
 fn build_circuit_rom_with_caps(
@@ -971,14 +1002,16 @@ fn build_circuit_rom_with_caps(
     solved_vectors: &[Vec<C>],
     freq_indices: &[(C, usize)],
     modes: Vec<ModeEnergyRow>,
-    (c_port_f, mut q_cap_list): (Vec<Vec<f64>>, Vec<Vec<f64>>),
+    (c_port_f, mut q_cap_list, dc_shunted_ports): (Vec<Vec<f64>>, Vec<Vec<f64>>, Vec<bool>),
     pert_eval: Option<&PerturbativeIbcEvaluator>,
 ) -> Result<(CircuitRom, RomBuildDiagnostics), String> {
     let mut rom_diag = RomBuildDiagnostics::default();
+    let n_jj_ports = asm.jj_ports.len();
     let mut ports: Vec<RomPort> = asm
         .jj_ports
         .iter()
-        .map(|p| RomPort {
+        .enumerate()
+        .map(|(idx, p)| RomPort {
             name: p.bc.name.clone(),
             kind: "lumped_jj".into(),
             l_j_h: (p.bc.l_j > 0.0).then_some(p.bc.l_j),
@@ -991,9 +1024,10 @@ fn build_circuit_rom_with_caps(
             z0_ohm: None,
             direction: p.bc.direction,
             formulation: p.bc.formulation.clone(),
+            dc_shunted: dc_shunted_ports.get(idx).copied(),
         })
         .collect();
-    for lp in &asm.lumped_ports {
+    for (lp_idx, lp) in asm.lumped_ports.iter().enumerate() {
         ports.push(RomPort {
             name: lp.bc.name.clone(),
             kind: "lumped_port".into(),
@@ -1007,6 +1041,7 @@ fn build_circuit_rom_with_caps(
             z0_ohm: Some(lp.bc.z0),
             direction: lp.bc.direction,
             formulation: if lp.bc.mode == "cpw_even" { "cpw_even".into() } else { "rank1".into() },
+            dc_shunted: dc_shunted_ports.get(n_jj_ports + lp_idx).copied(),
         });
     }
 

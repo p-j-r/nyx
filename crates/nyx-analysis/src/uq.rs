@@ -618,7 +618,7 @@ where
 }
 
 /// Applies capacitance delta `delta_c_f` to a nonlinear `CircuitRom` port cleanly across `c_port_f` and `m_r`.
-fn shift_rom_port_capacitance(rom: &mut CircuitRom, orig_port_idx: usize, nl_idx: usize, delta_c_f: f64) {
+fn shift_rom_port_capacitance(rom: &mut CircuitRom, orig_port_idx: usize, nl_idx: usize, n_nl: usize, delta_c_f: f64) {
     if delta_c_f == 0.0 {
         return;
     }
@@ -635,7 +635,7 @@ fn shift_rom_port_capacitance(rom: &mut CircuitRom, orig_port_idx: usize, nl_idx
     }
     if rom.c_port_f.len() == rom.ports.len() && rom.c_port_f.iter().all(|row| row.len() == rom.ports.len()) {
         rom.c_port_f[orig_port_idx][orig_port_idx] += delta_c_f;
-    } else if rom.c_port_f.len() == nl_idx.max(1) && rom.c_port_f.get(nl_idx).is_some_and(|row| row.len() > nl_idx) {
+    } else if rom.c_port_f.len() == n_nl && rom.c_port_f.iter().all(|row| row.len() == n_nl) && nl_idx < n_nl {
         rom.c_port_f[nl_idx][nl_idx] += delta_c_f;
     }
 }
@@ -1035,8 +1035,8 @@ fn eval_rom_bounds_from_companion(
             continue;
         };
         any_bounds = true;
-        shift_rom_port_capacitance(&mut rom_lo_cap, orig_idx, nl_idx, c_lo - c_nom);
-        shift_rom_port_capacitance(&mut rom_hi_cap, orig_idx, nl_idx, c_hi - c_nom);
+        shift_rom_port_capacitance(&mut rom_lo_cap, orig_idx, nl_idx, nl_indices.len(), c_lo - c_nom);
+        shift_rom_port_capacitance(&mut rom_hi_cap, orig_idx, nl_idx, nl_indices.len(), c_hi - c_nom);
     }
     if !any_bounds {
         return Ok(None);
@@ -2132,5 +2132,47 @@ impl Analysis for UqCqedAnalysis {
 
     fn run_with_params(&self, mesh: &Mesh, result: &SolveResult, params: &Value) -> Result<Value, Error> {
         Ok(uq_cqed_with_mesh_and_params(mesh, result, params)?.to_json())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nyx_physics::RomPort;
+
+    #[test]
+    fn shift_rom_port_capacitance_shifts_port0_when_c_port_f_is_nl_sized_multiport() {
+        // BUG-03 regression: 2 nonlinear ports with c_port_f sized (2 x 2) == n_nl x n_nl.
+        // Previously `rom.c_port_f.len() == nl_idx.max(1)` checked `2 == 1` for nl_idx=0 and skipped shifting port 0!
+        let make_jj = |name: &str| RomPort {
+            name: name.into(),
+            kind: "lumped_jj".into(),
+            l_j_h: Some(10.0e-9),
+            e_j_hz: Some(16.0e9),
+            c_j_f: 0.0,
+            e_l_hz: None,
+            phi_ext_rad: 0.0,
+            n_g: 0.0,
+            squid_asymmetry: None,
+            z0_ohm: None,
+            direction: [0.0, 1.0, 0.0],
+            formulation: "rank1".into(),
+            dc_shunted: None,
+        };
+        let mut rom = CircuitRom {
+            ports: vec![make_jj("JJ0"), make_jj("JJ1")],
+            r_static: 0,
+            r_dyn: 2,
+            k_r: vec![vec![0.0; 2]; 2],
+            c_r: vec![],
+            m_r: vec![vec![70.0e-15 / EPS0, 0.0], vec![0.0, 80.0e-15 / EPS0]],
+            b_r: vec![vec![1.0, 0.0], vec![0.0, 1.0]],
+            c_port_f: vec![vec![70.0e-15, 0.0], vec![0.0, 80.0e-15]],
+            modes: vec![],
+        };
+        shift_rom_port_capacitance(&mut rom, 0, 0, 2, 5.0e-15);
+        assert!((rom.c_port_f[0][0] - 75.0e-15).abs() < 1e-28);
+        shift_rom_port_capacitance(&mut rom, 1, 1, 2, -3.0e-15);
+        assert!((rom.c_port_f[1][1] - 77.0e-15).abs() < 1e-28);
     }
 }
