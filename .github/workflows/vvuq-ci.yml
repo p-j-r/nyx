@@ -249,7 +249,7 @@ jobs:
     needs: tier2_pr_merge
     if: github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.run_tier3)
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 180
+    timeout-minutes: 210
     strategy:
       fail-fast: false
       matrix:

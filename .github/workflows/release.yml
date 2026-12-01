@@ -267,7 +267,7 @@ jobs:
     name: "Checksums & GitHub Release"
     needs: build
     runs-on: ubuntu-latest
-    timeout-minutes: 270
+    timeout-minutes: 330
     permissions:
       contents: write
       id-token: write
@@ -338,7 +338,7 @@ jobs:
           endpoint = f"repos/{repo}/actions/workflows/vvuq-ci.yml/runs?head_sha={sha}&per_page=50"
 
           grace_deadline = time.monotonic() + 120.0
-          max_deadline = time.monotonic() + 250.0 * 60.0
+          max_deadline = time.monotonic() + 310.0 * 60.0
 
           while True:
               proc = subprocess.run(
