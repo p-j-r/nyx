@@ -895,6 +895,22 @@
             "null"
           ]
         },
+        "adapt_goal": {
+          "description": "goal functional for Dual-Weighted Residual (DWR) AMR including PML domains: null keeps standard residual/Hessian AMR (except axisymmetric_eigenfrequency PML); \"auto\", \"q_factor\", \"eigenfrequency\", \"s21\", \"compliance\", or \"energy\" activates goal-oriented DWR AMR",
+          "enum": [
+            "auto",
+            "q_factor",
+            "eigenfrequency",
+            "s21",
+            "compliance",
+            "energy",
+            null
+          ],
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "adapt_grade": {
           "description": "adaptive / AMR metric gradation slope (> 0); null uses 0.4",
           "type": [
@@ -1041,7 +1057,7 @@
           ]
         },
         "retain_amr_data": {
-          "description": "retain transient cellwise ElectroAmrData indicators on SolveResult instead of stripping them after solve, default false",
+          "description": "retain transient cellwise ElectroAmrData / CellErrorIndicator data on SolveResult instead of stripping them after solve, default false",
           "type": "boolean"
         },
         "singular_edges": {

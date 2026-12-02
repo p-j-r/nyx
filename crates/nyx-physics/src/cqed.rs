@@ -455,12 +455,64 @@ impl DrivenPortData {
     }
 }
 
+/// Scalar key carrying per-cell goal-oriented Dual-Weighted Residual (DWR) error indicators (`ADR 0152`).
+pub const CELL_ERROR_KEY: &str = "__cell_error_indicator__";
+
+/// Unified goal-oriented cellwise error indicator payload attached to [`SolveResult`] during AMR
+/// (including PML cells when present, retained only when `retain_amr_data` is enabled).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CellErrorIndicator {
+    pub eta: Vec<f64>,
+    pub goal: String,
+    pub est_error: f64,
+    pub includes_pml: bool,
+    pub pml_share: f64,
+}
+
+impl CellErrorIndicator {
+    pub fn of(result: &SolveResult) -> Option<Self> {
+        decode_json(CELL_ERROR_KEY, result)
+    }
+
+    pub fn validate_finite(&self) -> Result<(), Error> {
+        if self.eta.iter().any(|v| !v.is_finite() || *v < 0.0) {
+            return Err(Error::NonFinite("CellErrorIndicator.eta contains negative or non-finite values".into()));
+        }
+        if !self.est_error.is_finite() {
+            return Err(Error::NonFinite("CellErrorIndicator.est_error is not finite".into()));
+        }
+        if !self.pml_share.is_finite() || !(0.0..=1.0).contains(&self.pml_share) {
+            return Err(Error::NonFinite(format!(
+                "CellErrorIndicator.pml_share ({}) must be finite in [0, 1]",
+                self.pml_share
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn scalar(&self) -> (String, Scalar) {
+        encode_json(CELL_ERROR_KEY, self)
+    }
+
+    pub fn try_scalar(&self) -> Result<(String, Scalar), Error> {
+        self.validate_finite()?;
+        Ok(self.scalar())
+    }
+
+    pub fn strip_from(result: &mut SolveResult) {
+        result.scalars.retain(|(k, _)| k != CELL_ERROR_KEY);
+    }
+}
+
 /// Verifies that any cQED JSON payload stored under `key` parses cleanly (no silent `NaN`/`Inf` -> `null` corruption) and contains finite floats.
 pub fn validate_cqed_scalar(key: &str, text: &str) -> Result<(), Error> {
     let parse_err = |what: &str, e: serde_json::Error| {
         Error::NonFinite(format!("cQED payload '{what}' is invalid or contains non-finite numbers: {e}"))
     };
     match key {
+        CELL_ERROR_KEY => {
+            serde_json::from_str::<CellErrorIndicator>(text).map_err(|e| parse_err(key, e))?.validate_finite()
+        }
         ELECTRO_AMR_KEY => {
             serde_json::from_str::<ElectroAmrData>(text).map_err(|e| parse_err(key, e))?.validate_finite()
         }
@@ -508,6 +560,22 @@ mod tests {
         };
         let res_bounds = SolveResult { scalars: vec![cap_with_bounds.scalar()], ..Default::default() };
         assert_eq!(CapacitanceMatrixData::of(&res_bounds), Some(cap_with_bounds));
+
+        let cell_ind = CellErrorIndicator {
+            eta: vec![1.0e-3, 2.5e-4, 0.0],
+            goal: "q_factor".into(),
+            est_error: -1.1e-3,
+            includes_pml: true,
+            pml_share: 0.2,
+        };
+        let (k_ce, sc_ce) = cell_ind.try_scalar().unwrap();
+        let Scalar::Text(txt_ce) = &sc_ce else { panic!("expected text scalar") };
+        validate_cqed_scalar(&k_ce, txt_ce).unwrap();
+        let mut res_ce = SolveResult { scalars: vec![(k_ce, sc_ce)], ..Default::default() };
+        assert_eq!(CellErrorIndicator::of(&res_ce), Some(cell_ind));
+        CellErrorIndicator::strip_from(&mut res_ce);
+        assert_eq!(CellErrorIndicator::of(&res_ce), None);
+
         let tls = TlsMeta {
             domain_eps_r: [(1, 1.0), (2, 11.45)].into(),
             domain_names: [(1, "vacuum".into()), (2, "silicon".into())].into(),

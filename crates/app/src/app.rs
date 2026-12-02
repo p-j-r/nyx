@@ -2459,6 +2459,7 @@ fn mesh_settings_args(m: &MeshSettings) -> Value {
         adapt_passes,
         adapt_rel_tol,
         adapt_growth,
+        adapt_goal,
         retain_amr_data,
         active_domains,
     } = m;
@@ -2490,6 +2491,7 @@ fn mesh_settings_args(m: &MeshSettings) -> Value {
         "adapt_passes": adapt_passes,
         "adapt_rel_tol": adapt_rel_tol,
         "adapt_growth": adapt_growth,
+        "adapt_goal": adapt_goal,
         "retain_amr_data": retain_amr_data,
         "active_domains": active_domains,
     })

@@ -17,6 +17,15 @@ use super::subpixel::{OffDiagEntry, YeeMaterialCoeffs};
 /// Fixed slab chunk size for deterministic `femcore::par` multi-threading (`ADR 11`).
 const SLAB_CHUNK: usize = 4;
 
+/// One sparse electric or magnetic multi-frequency adjoint source entry injected during FDTD Pass 2.
+#[derive(Clone, Debug)]
+pub struct AdjointEdgeInjection {
+    pub comp: usize,
+    pub slab_idx: usize,
+    /// Multi-frequency basis weights of length `2 * n_freqs` (`cos`, `sin` per frequency).
+    pub weights: Vec<f64>,
+}
+
 /// Advances one complete leapfrog Yee time step `n -> n + 1`:
 /// 1. `H^{n - 1/2} -> H^{n + 1/2}` (Faraday curl + CPML `psi_H` + TF/SF magnetic corrections + Bloch/Periodic wraps)
 /// 2. `E^n -> E^{n + 1}` (Ampere curl + CPML `psi_E` + ADE Drude/Lorentz poles + anisotropic off-diagonal `W` + TF/SF & dipole sources + PEC/PMC/Bloch BCs)
@@ -30,11 +39,98 @@ pub fn step_yee_once(
     mats: &YeeMaterialCoeffs,
     coeffs: &mut AdeAndAmpereCoeffs,
     cpml_re: &mut CpmlState,
+    cpml_im: Option<&mut CpmlState>,
+    ade_im: Option<&mut [ComponentAdeBank; 3]>,
+    fields_re: &mut YeeFields,
+    fields_im: Option<&mut YeeFields>,
+    sources: &mut [CompiledSource],
+    planar_dfts: &mut [PlanarDftAccumulator],
+    vol_dfts: &mut [VolumeFieldDft],
+) {
+    step_yee_core(
+        step_idx,
+        dt,
+        grid,
+        bcs,
+        mats,
+        coeffs,
+        cpml_re,
+        cpml_im,
+        ade_im,
+        fields_re,
+        fields_im,
+        sources,
+        &[],
+        &[],
+        &[],
+        &[],
+        planar_dfts,
+        vol_dfts,
+    );
+}
+
+/// Advances one complete leapfrog Yee time step with sparse multi-frequency adjoint dipole injections (`ADR 0152`).
+#[allow(clippy::too_many_arguments)]
+pub fn step_yee_with_adjoint_sources(
+    step_idx: usize,
+    dt: f64,
+    grid: &YeeGrid,
+    bcs: &FdtdBoundaries,
+    mats: &YeeMaterialCoeffs,
+    coeffs: &mut AdeAndAmpereCoeffs,
+    cpml_re: &mut CpmlState,
+    cpml_im: Option<&mut CpmlState>,
+    ade_im: Option<&mut [ComponentAdeBank; 3]>,
+    fields_re: &mut YeeFields,
+    fields_im: Option<&mut YeeFields>,
+    sources: &mut [CompiledSource],
+    adj_h: &[AdjointEdgeInjection],
+    basis_h: &[f64],
+    adj_e: &[AdjointEdgeInjection],
+    basis_e: &[f64],
+    planar_dfts: &mut [PlanarDftAccumulator],
+    vol_dfts: &mut [VolumeFieldDft],
+) {
+    step_yee_core(
+        step_idx,
+        dt,
+        grid,
+        bcs,
+        mats,
+        coeffs,
+        cpml_re,
+        cpml_im,
+        ade_im,
+        fields_re,
+        fields_im,
+        sources,
+        adj_h,
+        basis_h,
+        adj_e,
+        basis_e,
+        planar_dfts,
+        vol_dfts,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_yee_core(
+    step_idx: usize,
+    dt: f64,
+    grid: &YeeGrid,
+    bcs: &FdtdBoundaries,
+    mats: &YeeMaterialCoeffs,
+    coeffs: &mut AdeAndAmpereCoeffs,
+    cpml_re: &mut CpmlState,
     mut cpml_im: Option<&mut CpmlState>,
     ade_im: Option<&mut [ComponentAdeBank; 3]>,
     fields_re: &mut YeeFields,
     mut fields_im: Option<&mut YeeFields>,
     sources: &mut [CompiledSource],
+    adj_h: &[AdjointEdgeInjection],
+    basis_h: &[f64],
+    adj_e: &[AdjointEdgeInjection],
+    basis_e: &[f64],
     planar_dfts: &mut [PlanarDftAccumulator],
     vol_dfts: &mut [VolumeFieldDft],
 ) {
@@ -51,6 +147,14 @@ pub fn step_yee_once(
     // Step 1D auxiliary lines for PlaneWave / TFSF sources and apply TF/SF magnetic corrections at `t_n`
     for src in sources.iter_mut() {
         apply_source_h(src, grid, coeffs, fields_re, t_n, dt);
+    }
+    if !adj_h.is_empty() && !basis_h.is_empty() {
+        for inj in adj_h {
+            let db = db_comp(coeffs, inj.comp);
+            let harr = h_comp_mut(fields_re, inj.comp);
+            let s: f64 = inj.weights.iter().zip(basis_h).map(|(w, b)| w * b).sum();
+            harr[inj.slab_idx] -= db[inj.slab_idx] * s;
+        }
     }
 
     // 2. Save dispersive `E^n` (and nonlinear `E^n` if active) before Ampere update, advance `E^n -> E^{n + 1}`, and apply ADE + off-diagonal + sources + nonlinear polarization
@@ -106,6 +210,14 @@ pub fn step_yee_once(
     // Inject TF/SF electric corrections and soft dipole sources at `t_{n + 1/2}`
     for src in sources.iter_mut() {
         apply_source_e(src, grid, coeffs, fields_re, t_half, dt);
+    }
+    if !adj_e.is_empty() && !basis_e.is_empty() {
+        for inj in adj_e {
+            let cb = cb_comp(coeffs, inj.comp);
+            let earr = e_comp_mut(fields_re, inj.comp);
+            let s: f64 = inj.weights.iter().zip(basis_e).map(|(w, b)| w * b).sum();
+            earr[inj.slab_idx] -= cb[inj.slab_idx] * s;
+        }
     }
 
     // Apply instantaneous chi^(2)/QPM/chi^(3) Kerr + TPA/FCA/FCD nonlinear polarization update (`ADR 143`)
@@ -196,9 +308,10 @@ fn update_h_slab(
                         for iz in 0..nz {
                             let g = base + iz;
                             let dey_dz = (ey[g + 1] - ey[g]) * grid.inv_dp_z[iz];
-                            let dey_s = if cpml.z.active_h[iz] {
-                                psi_z[g] = cpml.z.b_h[iz] * psi_z[g] + cpml.z.c_h[iz] * dey_dz;
-                                cpml.z.inv_kappa_h[iz] * dey_dz + psi_z[g]
+                            let slot_z = cpml.z.h_map[iz];
+                            let dey_s = if slot_z != usize::MAX {
+                                let p = psi_z.update(ix, 0, iz, slot_z, cpml.z.b_h[iz], cpml.z.c_h[iz], dey_dz);
+                                cpml.z.inv_kappa_h[iz] * dey_dz + p
                             } else {
                                 dey_dz
                             };
@@ -231,14 +344,14 @@ fn update_h_slab(
                     for ix in 0..nx {
                         let base = ix * sx;
                         let inv_dx = grid.inv_dp_x[ix];
-                        let act_x = cpml.x.active_h[ix];
+                        let slot_x = cpml.x.h_map[ix];
                         let (bx, cx_p, ikx) = (cpml.x.b_h[ix], cpml.x.c_h[ix], cpml.x.inv_kappa_h[ix]);
                         for iz in 0..=nz {
                             let g = base + iz;
                             let dey_dx = (ey[g + sx] - ey[g]) * inv_dx;
-                            let dey_s = if act_x {
-                                psi_x[g] = bx * psi_x[g] + cx_p * dey_dx;
-                                ikx * dey_dx + psi_x[g]
+                            let dey_s = if slot_x != usize::MAX {
+                                let p = psi_x.update(ix, 0, iz, slot_x, bx, cx_p, dey_dx);
+                                ikx * dey_dx + p
                             } else {
                                 dey_dx
                             };
@@ -274,7 +387,7 @@ fn update_h_slab(
                 for ix in 0..nx {
                     let base = ix * sx;
                     let inv_dx = grid.inv_dp_x[ix];
-                    let act_x = has_cpml_x && cpml.x.active_h[ix];
+                    let slot_x = if has_cpml_x { cpml.x.h_map[ix] } else { usize::MAX };
                     for iz in 0..nz {
                         let g = base + iz;
                         let (ex0, ex1, ez0, ez1) = if use_conf {
@@ -289,15 +402,16 @@ fn update_h_slab(
                         };
                         let dex_dz = (ex1 - ex0) * grid.inv_dp_z[iz];
                         let dez_dx = (ez1 - ez0) * inv_dx;
-                        let dex_s = if has_cpml_z && cpml.z.active_h[iz] {
-                            psi_z[g] = cpml.z.b_h[iz] * psi_z[g] + cpml.z.c_h[iz] * dex_dz;
-                            cpml.z.inv_kappa_h[iz] * dex_dz + psi_z[g]
+                        let slot_z = if has_cpml_z { cpml.z.h_map[iz] } else { usize::MAX };
+                        let dex_s = if slot_z != usize::MAX {
+                            let p = psi_z.update(ix, 0, iz, slot_z, cpml.z.b_h[iz], cpml.z.c_h[iz], dex_dz);
+                            cpml.z.inv_kappa_h[iz] * dex_dz + p
                         } else {
                             dex_dz
                         };
-                        let dez_s = if act_x {
-                            psi_x[g] = cpml.x.b_h[ix] * psi_x[g] + cpml.x.c_h[ix] * dez_dx;
-                            cpml.x.inv_kappa_h[ix] * dez_dx + psi_x[g]
+                        let dez_s = if slot_x != usize::MAX {
+                            let p = psi_x.update(ix, 0, iz, slot_x, cpml.x.b_h[ix], cpml.x.c_h[ix], dez_dx);
+                            cpml.x.inv_kappa_h[ix] * dez_dx + p
                         } else {
                             dez_dx
                         };
@@ -339,7 +453,7 @@ fn update_h_slab(
                         for iy in 0..ny {
                             let base = ix * sx + iy * sy;
                             let inv_dy = grid.inv_dp_y[iy];
-                            let act_y = !is_2d && has_cpml_y && cpml.y.active_h[iy];
+                            let slot_y = if !is_2d && has_cpml_y { cpml.y.h_map[iy] } else { usize::MAX };
                             for iz in 0..nz {
                                 let g = base + iz;
                                 let dez_dy = if is_2d {
@@ -350,9 +464,9 @@ fn update_h_slab(
                                     } else {
                                         ez[g + sy] - ez[g]
                                     } * inv_dy;
-                                    if act_y {
-                                        psi_y[g] = cpml.y.b_h[iy] * psi_y[g] + cpml.y.c_h[iy] * d;
-                                        cpml.y.inv_kappa_h[iy] * d + psi_y[g]
+                                    if slot_y != usize::MAX {
+                                        let p = psi_y.update(ix, iy, iz, slot_y, cpml.y.b_h[iy], cpml.y.c_h[iy], d);
+                                        cpml.y.inv_kappa_h[iy] * d + p
                                     } else {
                                         d
                                     }
@@ -362,9 +476,10 @@ fn update_h_slab(
                                 } else {
                                     ey[g + 1] - ey[g]
                                 } * grid.inv_dp_z[iz];
-                                let dey_dz = if has_cpml_z && cpml.z.active_h[iz] {
-                                    psi_z[g] = cpml.z.b_h[iz] * psi_z[g] + cpml.z.c_h[iz] * d_raw;
-                                    cpml.z.inv_kappa_h[iz] * d_raw + psi_z[g]
+                                let slot_z = if has_cpml_z { cpml.z.h_map[iz] } else { usize::MAX };
+                                let dey_dz = if slot_z != usize::MAX {
+                                    let p = psi_z.update(ix, iy, iz, slot_z, cpml.z.b_h[iz], cpml.z.c_h[iz], d_raw);
+                                    cpml.z.inv_kappa_h[iz] * d_raw + p
                                 } else {
                                     d_raw
                                 };
@@ -405,7 +520,7 @@ fn update_h_slab(
                     let psi_z = &mut cpml.psi_hy_z;
                     for ix in 0..nx {
                         let inv_dx = grid.inv_dp_x[ix];
-                        let act_x = has_cpml_x && cpml.x.active_h[ix];
+                        let slot_x = if has_cpml_x { cpml.x.h_map[ix] } else { usize::MAX };
                         for iy in 0..=iy_hi {
                             let base = ix * sx + iy * sy;
                             for iz in 0..nz {
@@ -420,15 +535,16 @@ fn update_h_slab(
                                 } else {
                                     ez[g + sx] - ez[g]
                                 } * inv_dx;
-                                let dex_dz = if has_cpml_z && cpml.z.active_h[iz] {
-                                    psi_z[g] = cpml.z.b_h[iz] * psi_z[g] + cpml.z.c_h[iz] * dex_raw;
-                                    cpml.z.inv_kappa_h[iz] * dex_raw + psi_z[g]
+                                let slot_z = if has_cpml_z { cpml.z.h_map[iz] } else { usize::MAX };
+                                let dex_dz = if slot_z != usize::MAX {
+                                    let p = psi_z.update(ix, iy, iz, slot_z, cpml.z.b_h[iz], cpml.z.c_h[iz], dex_raw);
+                                    cpml.z.inv_kappa_h[iz] * dex_raw + p
                                 } else {
                                     dex_raw
                                 };
-                                let dez_dx = if act_x {
-                                    psi_x[g] = cpml.x.b_h[ix] * psi_x[g] + cpml.x.c_h[ix] * dez_raw;
-                                    cpml.x.inv_kappa_h[ix] * dez_raw + psi_x[g]
+                                let dez_dx = if slot_x != usize::MAX {
+                                    let p = psi_x.update(ix, iy, iz, slot_x, cpml.x.b_h[ix], cpml.x.c_h[ix], dez_raw);
+                                    cpml.x.inv_kappa_h[ix] * dez_raw + p
                                 } else {
                                     dez_raw
                                 };
@@ -468,11 +584,11 @@ fn update_h_slab(
                     let psi_y = &mut cpml.psi_hz_y;
                     for ix in 0..nx {
                         let inv_dx = grid.inv_dp_x[ix];
-                        let act_x = has_cpml_x && cpml.x.active_h[ix];
+                        let slot_x = if has_cpml_x { cpml.x.h_map[ix] } else { usize::MAX };
                         for iy in 0..ny {
                             let base = ix * sx + iy * sy;
                             let inv_dy = grid.inv_dp_y[iy];
-                            let act_y = !is_2d && has_cpml_y && cpml.y.active_h[iy];
+                            let slot_y = if !is_2d && has_cpml_y { cpml.y.h_map[iy] } else { usize::MAX };
                             for iz in 0..=nz {
                                 let g = base + iz;
                                 let dey_raw = if use_conf {
@@ -480,9 +596,9 @@ fn update_h_slab(
                                 } else {
                                     ey[g + sx] - ey[g]
                                 } * inv_dx;
-                                let dey_dx = if act_x {
-                                    psi_x[g] = cpml.x.b_h[ix] * psi_x[g] + cpml.x.c_h[ix] * dey_raw;
-                                    cpml.x.inv_kappa_h[ix] * dey_raw + psi_x[g]
+                                let dey_dx = if slot_x != usize::MAX {
+                                    let p = psi_x.update(ix, iy, iz, slot_x, cpml.x.b_h[ix], cpml.x.c_h[ix], dey_raw);
+                                    cpml.x.inv_kappa_h[ix] * dey_raw + p
                                 } else {
                                     dey_raw
                                 };
@@ -494,9 +610,9 @@ fn update_h_slab(
                                     } else {
                                         ex[g + sy] - ex[g]
                                     } * inv_dy;
-                                    if act_y {
-                                        psi_y[g] = cpml.y.b_h[iy] * psi_y[g] + cpml.y.c_h[iy] * d;
-                                        cpml.y.inv_kappa_h[iy] * d + psi_y[g]
+                                    if slot_y != usize::MAX {
+                                        let p = psi_y.update(ix, iy, iz, slot_y, cpml.y.b_h[iy], cpml.y.c_h[iy], d);
+                                        cpml.y.inv_kappa_h[iy] * d + p
                                     } else {
                                         d
                                     }
@@ -572,7 +688,7 @@ fn update_e_slab(
                 for ix in ix_lo..=ix_hi {
                     let base = ix * sx;
                     let inv_ddx = grid.inv_dd_x[ix];
-                    let act_x = has_cpml_x && cpml.x.active_e[ix];
+                    let slot_x = if has_cpml_x { cpml.x.e_map[ix] } else { usize::MAX };
                     for iz in iz_lo..=iz_hi {
                         let g = base + iz;
                         let dhx_raw = if iz == 0 {
@@ -589,15 +705,16 @@ fn update_e_slab(
                         } else {
                             (hz[g] - hz[g - sx]) * inv_ddx
                         };
-                        let dhx_dz = if has_cpml_z && cpml.z.active_e[iz] {
-                            psi_z[g] = cpml.z.b_e[iz] * psi_z[g] + cpml.z.c_e[iz] * dhx_raw;
-                            cpml.z.inv_kappa_e[iz] * dhx_raw + psi_z[g]
+                        let slot_z = if has_cpml_z { cpml.z.e_map[iz] } else { usize::MAX };
+                        let dhx_dz = if slot_z != usize::MAX {
+                            let p = psi_z.update(ix, 0, iz, slot_z, cpml.z.b_e[iz], cpml.z.c_e[iz], dhx_raw);
+                            cpml.z.inv_kappa_e[iz] * dhx_raw + p
                         } else {
                             dhx_raw
                         };
-                        let dhz_dx = if act_x {
-                            psi_x[g] = cpml.x.b_e[ix] * psi_x[g] + cpml.x.c_e[ix] * dhz_raw;
-                            cpml.x.inv_kappa_e[ix] * dhz_raw + psi_x[g]
+                        let dhz_dx = if slot_x != usize::MAX {
+                            let p = psi_x.update(ix, 0, iz, slot_x, cpml.x.b_e[ix], cpml.x.c_e[ix], dhz_raw);
+                            cpml.x.inv_kappa_e[ix] * dhz_raw + p
                         } else {
                             dhz_raw
                         };
@@ -646,9 +763,10 @@ fn update_e_slab(
                         } else {
                             (hy[g] - hy[g - 1]) * grid.inv_dd_z[iz]
                         };
-                        let dhy_dz = if has_cpml_z && cpml.z.active_e[iz] {
-                            psi_z[g] = cpml.z.b_e[iz] * psi_z[g] + cpml.z.c_e[iz] * dhy_raw;
-                            cpml.z.inv_kappa_e[iz] * dhy_raw + psi_z[g]
+                        let slot_z = if has_cpml_z { cpml.z.e_map[iz] } else { usize::MAX };
+                        let dhy_dz = if slot_z != usize::MAX {
+                            let p = psi_z.update(ix, 0, iz, slot_z, cpml.z.b_e[iz], cpml.z.c_e[iz], dhy_raw);
+                            cpml.z.inv_kappa_e[iz] * dhy_raw + p
                         } else {
                             dhy_raw
                         };
@@ -664,7 +782,7 @@ fn update_e_slab(
                 for ix in ix_lo..=ix_hi {
                     let base = ix * sx;
                     let inv_ddx = grid.inv_dd_x[ix];
-                    let act_x = has_cpml_x && cpml.x.active_e[ix];
+                    let slot_x = if has_cpml_x { cpml.x.e_map[ix] } else { usize::MAX };
                     for iz in 0..nz {
                         let g = base + iz;
                         let dhy_raw = if ix == 0 {
@@ -674,9 +792,9 @@ fn update_e_slab(
                         } else {
                             (hy[g] - hy[g - sx]) * inv_ddx
                         };
-                        let dhy_dx = if act_x {
-                            psi_x[g] = cpml.x.b_e[ix] * psi_x[g] + cpml.x.c_e[ix] * dhy_raw;
-                            cpml.x.inv_kappa_e[ix] * dhy_raw + psi_x[g]
+                        let dhy_dx = if slot_x != usize::MAX {
+                            let p = psi_x.update(ix, 0, iz, slot_x, cpml.x.b_e[ix], cpml.x.c_e[ix], dhy_raw);
+                            cpml.x.inv_kappa_e[ix] * dhy_raw + p
                         } else {
                             dhy_raw
                         };
@@ -709,7 +827,7 @@ fn update_e_slab(
                         for iy in iy_lo..=iy_hi {
                             let base = ix * sx + iy * sy;
                             let inv_ddy = grid.inv_dd_y[iy];
-                            let act_y = !is_2d && has_cpml_y && cpml.y.active_e[iy];
+                            let slot_y = if !is_2d && has_cpml_y { cpml.y.e_map[iy] } else { usize::MAX };
                             for iz in iz_lo..=iz_hi {
                                 let g = base + iz;
                                 let dhz_dy = if is_2d {
@@ -722,9 +840,9 @@ fn update_e_slab(
                                     } else {
                                         (hz[g] - hz[g - sy]) * inv_ddy
                                     };
-                                    if act_y {
-                                        psi_y[g] = cpml.y.b_e[iy] * psi_y[g] + cpml.y.c_e[iy] * d;
-                                        cpml.y.inv_kappa_e[iy] * d + psi_y[g]
+                                    if slot_y != usize::MAX {
+                                        let p = psi_y.update(ix, iy, iz, slot_y, cpml.y.b_e[iy], cpml.y.c_e[iy], d);
+                                        cpml.y.inv_kappa_e[iy] * d + p
                                     } else {
                                         d
                                     }
@@ -736,9 +854,10 @@ fn update_e_slab(
                                 } else {
                                     (hy[g] - hy[g - 1]) * grid.inv_dd_z[iz]
                                 };
-                                let dhy_dz = if has_cpml_z && cpml.z.active_e[iz] {
-                                    psi_z[g] = cpml.z.b_e[iz] * psi_z[g] + cpml.z.c_e[iz] * dhy_raw;
-                                    cpml.z.inv_kappa_e[iz] * dhy_raw + psi_z[g]
+                                let slot_z = if has_cpml_z { cpml.z.e_map[iz] } else { usize::MAX };
+                                let dhy_dz = if slot_z != usize::MAX {
+                                    let p = psi_z.update(ix, iy, iz, slot_z, cpml.z.b_e[iz], cpml.z.c_e[iz], dhy_raw);
+                                    cpml.z.inv_kappa_e[iz] * dhy_raw + p
                                 } else {
                                     dhy_raw
                                 };
@@ -782,7 +901,7 @@ fn update_e_slab(
                     let psi_z = &mut cpml.psi_ey_z;
                     for ix in ix_lo..=ix_hi {
                         let inv_ddx = grid.inv_dd_x[ix];
-                        let act_x = has_cpml_x && cpml.x.active_e[ix];
+                        let slot_x = if has_cpml_x { cpml.x.e_map[ix] } else { usize::MAX };
                         for iy in 0..ny {
                             let base = ix * sx + iy * sy;
                             for iz in iz_lo..=iz_hi {
@@ -801,15 +920,16 @@ fn update_e_slab(
                                 } else {
                                     (hz[g] - hz[g - sx]) * inv_ddx
                                 };
-                                let dhx_dz = if has_cpml_z && cpml.z.active_e[iz] {
-                                    psi_z[g] = cpml.z.b_e[iz] * psi_z[g] + cpml.z.c_e[iz] * dhx_raw;
-                                    cpml.z.inv_kappa_e[iz] * dhx_raw + psi_z[g]
+                                let slot_z = if has_cpml_z { cpml.z.e_map[iz] } else { usize::MAX };
+                                let dhx_dz = if slot_z != usize::MAX {
+                                    let p = psi_z.update(ix, iy, iz, slot_z, cpml.z.b_e[iz], cpml.z.c_e[iz], dhx_raw);
+                                    cpml.z.inv_kappa_e[iz] * dhx_raw + p
                                 } else {
                                     dhx_raw
                                 };
-                                let dhz_dx = if act_x {
-                                    psi_x[g] = cpml.x.b_e[ix] * psi_x[g] + cpml.x.c_e[ix] * dhz_raw;
-                                    cpml.x.inv_kappa_e[ix] * dhz_raw + psi_x[g]
+                                let dhz_dx = if slot_x != usize::MAX {
+                                    let p = psi_x.update(ix, iy, iz, slot_x, cpml.x.b_e[ix], cpml.x.c_e[ix], dhz_raw);
+                                    cpml.x.inv_kappa_e[ix] * dhz_raw + p
                                 } else {
                                     dhz_raw
                                 };
@@ -862,11 +982,11 @@ fn update_e_slab(
                     let psi_y = &mut cpml.psi_ez_y;
                     for ix in ix_lo..=ix_hi {
                         let inv_ddx = grid.inv_dd_x[ix];
-                        let act_x = has_cpml_x && cpml.x.active_e[ix];
+                        let slot_x = if has_cpml_x { cpml.x.e_map[ix] } else { usize::MAX };
                         for iy in iy_lo..=iy_hi {
                             let base = ix * sx + iy * sy;
                             let inv_ddy = grid.inv_dd_y[iy];
-                            let act_y = !is_2d && has_cpml_y && cpml.y.active_e[iy];
+                            let slot_y = if !is_2d && has_cpml_y { cpml.y.e_map[iy] } else { usize::MAX };
                             for iz in 0..nz {
                                 let g = base + iz;
                                 let dhy_raw = if ix == 0 {
@@ -876,9 +996,9 @@ fn update_e_slab(
                                 } else {
                                     (hy[g] - hy[g - sx]) * inv_ddx
                                 };
-                                let dhy_dx = if act_x {
-                                    psi_x[g] = cpml.x.b_e[ix] * psi_x[g] + cpml.x.c_e[ix] * dhy_raw;
-                                    cpml.x.inv_kappa_e[ix] * dhy_raw + psi_x[g]
+                                let dhy_dx = if slot_x != usize::MAX {
+                                    let p = psi_x.update(ix, iy, iz, slot_x, cpml.x.b_e[ix], cpml.x.c_e[ix], dhy_raw);
+                                    cpml.x.inv_kappa_e[ix] * dhy_raw + p
                                 } else {
                                     dhy_raw
                                 };
@@ -892,9 +1012,9 @@ fn update_e_slab(
                                     } else {
                                         (hx[g] - hx[g - sy]) * inv_ddy
                                     };
-                                    if act_y {
-                                        psi_y[g] = cpml.y.b_e[iy] * psi_y[g] + cpml.y.c_e[iy] * d;
-                                        cpml.y.inv_kappa_e[iy] * d + psi_y[g]
+                                    if slot_y != usize::MAX {
+                                        let p = psi_y.update(ix, iy, iz, slot_y, cpml.y.b_e[iy], cpml.y.c_e[iy], d);
+                                        cpml.y.inv_kappa_e[iy] * d + p
                                     } else {
                                         d
                                     }

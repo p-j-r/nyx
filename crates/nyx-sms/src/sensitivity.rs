@@ -11,16 +11,27 @@
 //!   left_eigenvector, match_modes}` across real symmetric, PML complex-symmetric, and Floquet-reduced pencils.
 
 use crate::cross_section::{assemble_cross_section, solve_cross_section_modes, CrossSection};
+use crate::piezo::{
+    piezo_complex_equilibrated_scaling, solve_piezo_eigen_modes, solve_static_with_adjoint_rhs, PiezoModeSolved,
+};
+use crate::piezo_asm::{assemble_piezo_eigen_simplex, assemble_piezo_static_simplex, PiezoEigenAssembly};
+use crate::piezo_driven::{assemble_piezo_driven, run_piezo_driven_core, PiezoDrivenAssembly};
 use crate::problem::{decode, Problem, Study};
 use crate::solid::{assemble_solid, assemble_static, b_matrix, cell_rho, d_matrix, dof_layout, setup};
 use crate::Sms;
 use femcore::fem::{assemble_mass, free_dofs, geometry, shape_gradients, RefElement};
-use femcore::linalg::csr::{c, CCsr, RCsr as Csr, C};
+use femcore::linalg::csr::{c, CCoo, CCsr, RCsr as Csr, C};
 use femcore::linalg::direct::Definiteness;
 use femcore::linalg::driver::{eigs_sym, DirectSolver, EigOpts};
+use femcore::linalg::equilibrate::scale_symmetric;
+use femcore::linalg::nep::NonlinearEigenProblem;
 use femcore::linalg::opt::adjoint_gradient;
-use femcore::linalg::sens::{eigenvalue_derivative, left_eigenvector, match_modes};
-use femcore::material::M6;
+use femcore::linalg::prom::y_to_z_and_s_checked;
+use femcore::linalg::sens::{
+    biorthogonalize_cluster, degenerate_eigenvalue_derivative, detect_degenerate_cluster, eigenvalue_derivative,
+    invert_small_c64, left_eigenvector, match_modes, nonlinear_eigenvalue_derivative, rotated_cluster_cell_derivatives,
+};
+use femcore::material::{Stiffness, Tensor, M6};
 use femcore::topology::{displace_simplex_mesh, ramp_interpolate, simp_interpolate};
 use nyx_physics::{
     check_mesh, discretise, validate_spec, Ctx, DesignParam, Discretisation, Error, EvaluatedTopologyParam, Mesh,
@@ -46,16 +57,18 @@ pub fn compute_sensitivity(
     let base_problem = decode(spec, ctx)?;
 
     match base_problem.study {
+        Study::Static if base_problem.uses_piezoelectric() => piezo_static_sensitivity(mesh, ctx, &base_problem, req),
         Study::Static => static_sensitivity(mesh, ctx, &base_problem, req),
+        Study::Eigenfrequency { .. } if base_problem.uses_piezoelectric() => {
+            piezo_eigen_sensitivity(mesh, ctx, &base_problem, req)
+        }
         Study::Eigenfrequency { .. } => eigen_solid_sensitivity(mesh, ctx, &base_problem, req),
+        Study::Driven { .. } => piezo_driven_sensitivity(mesh, ctx, &base_problem, req),
         Study::Modes { wavevector, .. } => {
             cross_section_sensitivity(mesh, ctx, &base_problem, req, CrossSection::Waveguide(wavevector))
         }
         Study::AxisymmetricEigenfrequency { azimuthal_order, .. } => {
             cross_section_sensitivity(mesh, ctx, &base_problem, req, CrossSection::Axisymmetric(azimuthal_order as f64))
-        }
-        ref other => {
-            Err(Error::Unsupported(format!("sms study '{}' does not support adjoint sensitivities", other.kind())))
         }
     }
 }
@@ -525,6 +538,28 @@ fn target_mode_index(obj: &SensitivityObjective) -> usize {
     }
 }
 
+/// Evaluates directional objective derivative `g_k` across all `m` sorted branches of a degenerate cluster,
+/// storing `degenerate_split_{param_idx}_{k}` in `aux_scalars` and returning the `rank`-th branch slope.
+fn select_degenerate_branch(
+    dir_dlam: &[C],
+    rank: usize,
+    dlam_to_df: C,
+    df_weight: C,
+    param_idx: usize,
+    aux_scalars: &mut BTreeMap<String, f64>,
+) -> f64 {
+    let mut g_sel = 0.0_f64;
+    for (k, &dlam) in dir_dlam.iter().enumerate() {
+        let df = dlam * dlam_to_df;
+        let gk = df_weight.re * df.re + df_weight.im * df.im;
+        aux_scalars.insert(format!("degenerate_split_{param_idx}_{k}"), gk);
+        if k == rank {
+            g_sel = gk;
+        }
+    }
+    g_sel
+}
+
 fn eigen_solid_sensitivity(
     mesh: &Mesh,
     ctx: &mut Ctx,
@@ -622,6 +657,18 @@ fn eigen_solid_sensitivity(
     // lambda = (2 pi f)^2 => df/dp = dlambda/dp / (8 pi^2 f)
     let dlam_to_df = c(1.0 / (8.0 * PI * PI * f_hz.re), 0.0);
 
+    let mut cluster = detect_degenerate_cluster(&evals, mode_idx, 1e-5);
+    cluster.sort_by(|&a, &b| {
+        evals[a].re.total_cmp(&evals[b].re).then_with(|| evals[a].im.total_cmp(&evals[b].im)).then_with(|| a.cmp(&b))
+    });
+    let cluster_rank = cluster.iter().position(|&i| i == mode_idx).unwrap_or(0);
+    let is_degenerate = cluster.len() > 1;
+    if is_degenerate {
+        aux_scalars.insert("degenerate_cluster_size".into(), cluster.len() as f64);
+    }
+    let x_cluster: Vec<Vec<C>> = cluster.iter().map(|&i| evecs[i].clone()).collect();
+    let y_cluster: Vec<Vec<C>> = x_cluster.clone();
+
     let mut x_full = vec![c(0.0, 0.0); k_full.nrows()];
     for (a, &gi) in free.iter().enumerate() {
         x_full[gi] = x_free[a];
@@ -672,9 +719,29 @@ fn eigen_solid_sensitivity(
                     .add_scaled(&mm_mat.submatrix(&free, &free), -1.0)
                     .scaled(inv_2h)
                     .to_complex();
-                let dlam = eigenvalue_derivative(lambda, x_free, &y_free, Some(&mf_c), &dk_f, Some(&dm_f));
-                let df = dlam * dlam_to_df;
-                let g = df_weight.re * df.re + df_weight.im * df.im;
+                let g = if is_degenerate {
+                    let deg = degenerate_eigenvalue_derivative(
+                        lambda,
+                        &x_cluster,
+                        &y_cluster,
+                        Some(&mf_c),
+                        &dk_f,
+                        Some(&dm_f),
+                    )
+                    .map_err(|e| Error::Solver(e.to_string()))?;
+                    select_degenerate_branch(
+                        &deg.directional_derivatives,
+                        cluster_rank,
+                        dlam_to_df,
+                        df_weight,
+                        idx,
+                        &mut aux_scalars,
+                    )
+                } else {
+                    let dlam = eigenvalue_derivative(lambda, x_free, &y_free, Some(&mf_c), &dk_f, Some(&dm_f));
+                    let df = dlam * dlam_to_df;
+                    df_weight.re * df.re + df_weight.im * df.im
+                };
                 gradients.push(vec![g]);
                 flat_gradient.push(g);
             }
@@ -698,39 +765,146 @@ fn eigen_solid_sensitivity(
                     .add_scaled(&mm_mat.submatrix(&free, &free), -1.0)
                     .scaled(inv_2h)
                     .to_complex();
-                let dlam = eigenvalue_derivative(lambda, x_free, &y_free, Some(&mf_c), &dk_f, Some(&dm_f));
-                let df = dlam * dlam_to_df;
-                let g = df_weight.re * df.re + df_weight.im * df.im;
+                let g = if is_degenerate {
+                    let deg = degenerate_eigenvalue_derivative(
+                        lambda,
+                        &x_cluster,
+                        &y_cluster,
+                        Some(&mf_c),
+                        &dk_f,
+                        Some(&dm_f),
+                    )
+                    .map_err(|e| Error::Solver(e.to_string()))?;
+                    select_degenerate_branch(
+                        &deg.directional_derivatives,
+                        cluster_rank,
+                        dlam_to_df,
+                        df_weight,
+                        idx,
+                        &mut aux_scalars,
+                    )
+                } else {
+                    let dlam = eigenvalue_derivative(lambda, x_free, &y_free, Some(&mf_c), &dk_f, Some(&dm_f));
+                    let df = dlam * dlam_to_df;
+                    df_weight.re * df.re + df_weight.im * df.im
+                };
                 gradients.push(vec![g]);
                 flat_gradient.push(g);
             }
             DesignParam::TopologyDensity { simp_penalty, ramp_q, val_min, val_max, .. } => {
                 let ts = &topo_states[&idx];
                 let dcells = ts.filter.design_cells();
-                let km_dots = cell_complex_modal_dots(
-                    &simplex,
-                    order,
-                    base_problem.plane,
-                    base_problem.thickness,
-                    &base_c6,
-                    &base_rho,
-                    &x_full,
-                    &x_full,
-                    dcells,
-                );
-                let dj_dbar: Vec<f64> = ts
-                    .rho_bar
-                    .iter()
-                    .zip(&km_dots)
-                    .map(|(&rb, &(k_dot, m_dot))| {
-                        let (_, dk_w) = eval_scalar_interp(rb, *val_min, *val_max, *simp_penalty, *ramp_q);
-                        let (_, dm_w) = simp_interpolate(rb, (*val_min).max(1e-6), *val_max, 1.0);
-                        let num = k_dot * dk_w - lambda * m_dot * dm_w;
-                        let dlam = num / denom_ymx;
-                        let df = dlam * dlam_to_df;
-                        df_weight.re * df.re + df_weight.im * df.im
-                    })
-                    .collect();
+                let dj_dbar: Vec<f64> = if is_degenerate {
+                    let (xb, yb) = biorthogonalize_cluster(&x_cluster, &y_cluster, Some(&mf_c))
+                        .map_err(|e| Error::Solver(e.to_string()))?;
+                    let mc = cluster.len();
+                    let expand_vec = |xf: &[C]| -> Vec<C> {
+                        let mut out = vec![c(0.0, 0.0); k_full.nrows()];
+                        for (a, &gi) in free.iter().enumerate() {
+                            out[gi] = xf[a];
+                        }
+                        out
+                    };
+                    if mc <= 4 {
+                        let x_fulls: Vec<Vec<C>> = xb.iter().map(|v| expand_vec(v)).collect();
+                        let y_fulls: Vec<Vec<C>> = yb.iter().map(|v| expand_vec(v)).collect();
+                        let mut pair_dots = vec![vec![Vec::new(); mc]; mc];
+                        for a in 0..mc {
+                            for b in 0..mc {
+                                pair_dots[a][b] = cell_complex_modal_dots(
+                                    &simplex,
+                                    order,
+                                    base_problem.plane,
+                                    base_problem.thickness,
+                                    &base_c6,
+                                    &base_rho,
+                                    &y_fulls[a],
+                                    &x_fulls[b],
+                                    dcells,
+                                );
+                            }
+                        }
+                        let mut h_cells = Vec::with_capacity(dcells.len());
+                        for (slot, &rb) in ts.rho_bar.iter().enumerate() {
+                            let (_, dk_w) = eval_scalar_interp(rb, *val_min, *val_max, *simp_penalty, *ramp_q);
+                            let (_, dm_w) = simp_interpolate(rb, (*val_min).max(1e-6), *val_max, 1.0);
+                            let mut h_cell = vec![vec![c(0.0, 0.0); mc]; mc];
+                            for a in 0..mc {
+                                for b in 0..mc {
+                                    let (k_dot, m_dot) = pair_dots[a][b][slot];
+                                    h_cell[a][b] = k_dot * dk_w - lambda * m_dot * dm_w;
+                                }
+                            }
+                            h_cells.push(h_cell);
+                        }
+                        let (dir_dlam, per_cell) = rotated_cluster_cell_derivatives(&h_cells, cluster_rank)
+                            .map_err(|e| Error::Solver(e.to_string()))?;
+                        let _ = select_degenerate_branch(
+                            &dir_dlam,
+                            cluster_rank,
+                            dlam_to_df,
+                            df_weight,
+                            idx,
+                            &mut aux_scalars,
+                        );
+                        per_cell
+                            .into_iter()
+                            .map(|dlam| {
+                                let df = dlam * dlam_to_df;
+                                df_weight.re * df.re + df_weight.im * df.im
+                            })
+                            .collect()
+                    } else {
+                        let xf_r = expand_vec(&xb[cluster_rank]);
+                        let yf_r = expand_vec(&yb[cluster_rank]);
+                        let km_dots = cell_complex_modal_dots(
+                            &simplex,
+                            order,
+                            base_problem.plane,
+                            base_problem.thickness,
+                            &base_c6,
+                            &base_rho,
+                            &yf_r,
+                            &xf_r,
+                            dcells,
+                        );
+                        ts.rho_bar
+                            .iter()
+                            .zip(&km_dots)
+                            .map(|(&rb, &(k_dot, m_dot))| {
+                                let (_, dk_w) = eval_scalar_interp(rb, *val_min, *val_max, *simp_penalty, *ramp_q);
+                                let (_, dm_w) = simp_interpolate(rb, (*val_min).max(1e-6), *val_max, 1.0);
+                                let dlam = k_dot * dk_w - lambda * m_dot * dm_w;
+                                let df = dlam * dlam_to_df;
+                                df_weight.re * df.re + df_weight.im * df.im
+                            })
+                            .collect()
+                    }
+                } else {
+                    let km_dots = cell_complex_modal_dots(
+                        &simplex,
+                        order,
+                        base_problem.plane,
+                        base_problem.thickness,
+                        &base_c6,
+                        &base_rho,
+                        &x_full,
+                        &x_full,
+                        dcells,
+                    );
+                    ts.rho_bar
+                        .iter()
+                        .zip(&km_dots)
+                        .map(|(&rb, &(k_dot, m_dot))| {
+                            let (_, dk_w) = eval_scalar_interp(rb, *val_min, *val_max, *simp_penalty, *ramp_q);
+                            let (_, dm_w) = simp_interpolate(rb, (*val_min).max(1e-6), *val_max, 1.0);
+                            let num = k_dot * dk_w - lambda * m_dot * dm_w;
+                            let dlam = num / denom_ymx;
+                            let df = dlam * dlam_to_df;
+                            df_weight.re * df.re + df_weight.im * df.im
+                        })
+                        .collect()
+                };
                 let g_rho = ts.pullback(&dj_dbar)?;
                 let (vf, vf_grad) = ts.volume_fraction_and_grad()?;
                 aux_scalars.insert(format!("volume_fraction_{idx}"), vf);
@@ -823,16 +997,40 @@ fn cross_section_sensitivity(
     let omega = f_hz * (2.0 * PI);
     let lambda = omega * omega;
     let x_red = &red_vecs[mode_idx];
-    let y_red = if asm.kf.is_hermitian(1e-10) && asm.mf.is_hermitian(1e-10) {
-        x_red.clone()
-    } else if asm.kf.is_symmetric(1e-10) && asm.mf.is_symmetric(1e-10) {
-        x_red.iter().map(|z| z.conj()).collect()
-    } else {
-        left_eigenvector(&asm.kf, Some(&asm.mf), lambda, x_red, 4).map_err(|e| Error::Solver(e.to_string()))?
+    let is_herm = asm.kf.is_hermitian(1e-10) && asm.mf.is_hermitian(1e-10);
+    let is_sym = asm.kf.is_symmetric(1e-10) && asm.mf.is_symmetric(1e-10);
+    let left_of = |lam_i: C, xv: &[C]| -> Result<Vec<C>, Error> {
+        if is_herm {
+            Ok(xv.to_vec())
+        } else if is_sym {
+            Ok(xv.iter().map(|z| z.conj()).collect())
+        } else {
+            left_eigenvector(&asm.kf, Some(&asm.mf), lam_i, xv, 4).map_err(|e| Error::Solver(e.to_string()))
+        }
     };
+    let y_red = left_of(lambda, x_red)?;
 
-    let (objective, df_weight, aux_scalars) = eval_freq_or_q_objective(&req.objective, f_hz)?;
+    let (objective, df_weight, mut aux_scalars) = eval_freq_or_q_objective(&req.objective, f_hz)?;
     let dlam_to_df = c(1.0, 0.0) / (f_hz * (8.0 * PI * PI));
+
+    let evals: Vec<C> = freqs.iter().map(|&f| (f * (2.0 * PI)) * (f * (2.0 * PI))).collect();
+    let mut cluster = detect_degenerate_cluster(&evals, mode_idx, 1e-5);
+    cluster.sort_by(|&a, &b| {
+        evals[a].re.total_cmp(&evals[b].re).then_with(|| evals[a].im.total_cmp(&evals[b].im)).then_with(|| a.cmp(&b))
+    });
+    let cluster_rank = cluster.iter().position(|&i| i == mode_idx).unwrap_or(0);
+    let is_degenerate = cluster.len() > 1;
+    let (x_cluster, y_cluster): (Vec<Vec<C>>, Vec<Vec<C>>) = if is_degenerate {
+        aux_scalars.insert("degenerate_cluster_size".into(), cluster.len() as f64);
+        let xs: Vec<Vec<C>> = cluster.iter().map(|&i| red_vecs[i].clone()).collect();
+        let mut ys = Vec::with_capacity(cluster.len());
+        for &i in &cluster {
+            ys.push(left_of(evals[i], &red_vecs[i])?);
+        }
+        (xs, ys)
+    } else {
+        (Vec::new(), Vec::new())
+    };
 
     let char_len = {
         let (lo, hi) = simplex.bbox();
@@ -843,7 +1041,7 @@ fn cross_section_sensitivity(
     let mut flat_gradient = Vec::new();
     let mut param_names = Vec::with_capacity(req.params.len());
 
-    for param in &req.params {
+    for (idx, param) in req.params.iter().enumerate() {
         param_names.push(param.label());
         match param {
             DesignParam::MaterialScalar { region, property, .. } => {
@@ -866,9 +1064,23 @@ fn cross_section_sensitivity(
                 let inv_2h = c(1.0 / (2.0 * h), 0.0);
                 let dk = CCsr::axpby(inv_2h, &asm_p.kf, -inv_2h, &asm_m.kf);
                 let dm = CCsr::axpby(inv_2h, &asm_p.mf, -inv_2h, &asm_m.mf);
-                let dlam = eigenvalue_derivative(lambda, x_red, &y_red, Some(&asm.mf), &dk, Some(&dm));
-                let df = dlam * dlam_to_df;
-                let g = df_weight.re * df.re + df_weight.im * df.im;
+                let g = if is_degenerate {
+                    let deg =
+                        degenerate_eigenvalue_derivative(lambda, &x_cluster, &y_cluster, Some(&asm.mf), &dk, Some(&dm))
+                            .map_err(|e| Error::Solver(e.to_string()))?;
+                    select_degenerate_branch(
+                        &deg.directional_derivatives,
+                        cluster_rank,
+                        dlam_to_df,
+                        df_weight,
+                        idx,
+                        &mut aux_scalars,
+                    )
+                } else {
+                    let dlam = eigenvalue_derivative(lambda, x_red, &y_red, Some(&asm.mf), &dk, Some(&dm));
+                    let df = dlam * dlam_to_df;
+                    df_weight.re * df.re + df_weight.im * df.im
+                };
                 gradients.push(vec![g]);
                 flat_gradient.push(g);
             }
@@ -884,9 +1096,23 @@ fn cross_section_sensitivity(
                 let inv_2h = c(1.0 / (2.0 * h), 0.0);
                 let dk = CCsr::axpby(inv_2h, &asm_p.kf, -inv_2h, &asm_m.kf);
                 let dm = CCsr::axpby(inv_2h, &asm_p.mf, -inv_2h, &asm_m.mf);
-                let dlam = eigenvalue_derivative(lambda, x_red, &y_red, Some(&asm.mf), &dk, Some(&dm));
-                let df = dlam * dlam_to_df;
-                let g = df_weight.re * df.re + df_weight.im * df.im;
+                let g = if is_degenerate {
+                    let deg =
+                        degenerate_eigenvalue_derivative(lambda, &x_cluster, &y_cluster, Some(&asm.mf), &dk, Some(&dm))
+                            .map_err(|e| Error::Solver(e.to_string()))?;
+                    select_degenerate_branch(
+                        &deg.directional_derivatives,
+                        cluster_rank,
+                        dlam_to_df,
+                        df_weight,
+                        idx,
+                        &mut aux_scalars,
+                    )
+                } else {
+                    let dlam = eigenvalue_derivative(lambda, x_red, &y_red, Some(&asm.mf), &dk, Some(&dm));
+                    let df = dlam * dlam_to_df;
+                    df_weight.re * df.re + df_weight.im * df.im
+                };
                 gradients.push(vec![g]);
                 flat_gradient.push(g);
             }
@@ -900,8 +1126,6 @@ fn cross_section_sensitivity(
             }
         }
     }
-
-    let evals: Vec<C> = freqs.iter().map(|&f| (f * (2.0 * PI)) * (f * (2.0 * PI))).collect();
     let rep = SensitivityReport {
         objective,
         gradients,
@@ -912,6 +1136,846 @@ fn cross_section_sensitivity(
         volume_fractions: BTreeMap::new(),
         volume_fraction_gradients: BTreeMap::new(),
         mode_basis: Some(TrackedModeBasis { eigenvalues: evals, eigenvectors: red_vecs, mass_matrix: Some(asm.mf) }),
+        log: Vec::new(),
+    };
+    rep.check_finite()?;
+    Ok(rep)
+}
+
+// ---------------------------------------------------------------------------
+// Piezoelectric sensitivities: static, eigenfrequency / Q, driven multi-port
+// ---------------------------------------------------------------------------
+
+fn pad_block_to(mat: &CCsr, n_u: usize, n_tot: usize) -> CCsr {
+    let mut coo = CCoo::new(n_tot, n_tot);
+    for r in 0..n_u.min(mat.nrows()) {
+        let (cols, vals) = mat.row(r);
+        for (&col, &v) in cols.iter().zip(vals) {
+            coo.push(r, col as usize, v);
+        }
+    }
+    coo.to_csr()
+}
+
+fn transpose_ccsr(a: &CCsr) -> CCsr {
+    let mut coo = CCoo::new(a.ncols(), a.nrows());
+    for r in 0..a.nrows() {
+        let (cols, vals) = a.row(r);
+        for (&col, &v) in cols.iter().zip(vals) {
+            coo.push(col as usize, r, v);
+        }
+    }
+    coo.to_csr()
+}
+
+fn perturb_tensor_diag(t: &Tensor, h: f64) -> Tensor {
+    match *t {
+        Tensor::Uniaxial { perp, par } => Tensor::Uniaxial { perp: perp + h, par: par + h },
+        Tensor::Diagonal { x, y, z } => Tensor::Diagonal { x: x + h, y: y + h, z: z + h },
+        Tensor::Symmetric { xx, yy, zz, xy, yz, xz } => {
+            Tensor::Symmetric { xx: xx + h, yy: yy + h, zz: zz + h, xy, yz, xz }
+        }
+    }
+}
+
+fn tensor_trace_avg(t: &Tensor) -> f64 {
+    match t {
+        Tensor::Uniaxial { perp, par } => (2.0 * perp + par) / 3.0,
+        Tensor::Diagonal { x, y, z } => (x + y + z) / 3.0,
+        Tensor::Symmetric { xx, yy, zz, .. } => (xx + yy + zz) / 3.0,
+    }
+}
+
+fn perturb_piezo_material(base: &Problem, doms: &[i32], property: &str) -> Result<(Problem, Problem, f64), Error> {
+    if doms.is_empty() {
+        return Err(Error::invalid("material region resolved to zero mesh domains"));
+    }
+    let d0 = doms[0];
+    let mut prob_p = base.clone();
+    let mut prob_m = base.clone();
+
+    match property {
+        "e33" | "e_33" | "e31" | "e_31" | "e15" | "e_15" => {
+            let e_tb = base.materials.aniso.get(&d0).and_then(|a| a.piezo_e).ok_or_else(|| {
+                Error::invalid(format!("domain {d0} has no anisotropic piezo_e tensor for '{property}'"))
+            })?;
+            let p0 = match property {
+                "e33" | "e_33" => e_tb[2][2],
+                "e31" | "e_31" => e_tb[2][0],
+                _ => e_tb[0][4],
+            };
+            let h = 1e-4 * p0.abs().max(0.1);
+            for &d in doms {
+                let mut ep = prob_p
+                    .materials
+                    .aniso
+                    .get(&d)
+                    .and_then(|a| a.piezo_e)
+                    .ok_or_else(|| Error::invalid(format!("domain {d} missing piezo_e tensor")))?;
+                let mut em = ep;
+                match property {
+                    "e33" | "e_33" => {
+                        ep[2][2] += h;
+                        em[2][2] -= h;
+                    }
+                    "e31" | "e_31" => {
+                        ep[2][0] += h;
+                        ep[2][1] += h;
+                        em[2][0] -= h;
+                        em[2][1] -= h;
+                    }
+                    _ => {
+                        ep[0][4] += h;
+                        ep[1][3] += h;
+                        em[0][4] -= h;
+                        em[1][3] -= h;
+                    }
+                }
+                prob_p.materials.aniso.get_mut(&d).unwrap().piezo_e = Some(ep);
+                prob_m.materials.aniso.get_mut(&d).unwrap().piezo_e = Some(em);
+            }
+            Ok((prob_p, prob_m, h))
+        }
+        "c11" | "c12" | "c13" | "c33" | "c44" => {
+            let st0 = base.materials.aniso.get(&d0).and_then(|a| a.stiffness.as_ref()).ok_or_else(|| {
+                Error::invalid(format!("domain {d0} has no anisotropic stiffness tensor for '{property}'"))
+            })?;
+            let shift_stiffness = |st: &Stiffness, dh: f64| -> Result<(f64, Stiffness), Error> {
+                match (st, property) {
+                    (&Stiffness::Hexagonal { c11, c12, c13, c33, c44 }, "c11") => {
+                        Ok((c11, Stiffness::Hexagonal { c11: c11 + dh, c12, c13, c33, c44 }))
+                    }
+                    (&Stiffness::Hexagonal { c11, c12, c13, c33, c44 }, "c12") => {
+                        Ok((c12, Stiffness::Hexagonal { c11, c12: c12 + dh, c13, c33, c44 }))
+                    }
+                    (&Stiffness::Hexagonal { c11, c12, c13, c33, c44 }, "c13") => {
+                        Ok((c13, Stiffness::Hexagonal { c11, c12, c13: c13 + dh, c33, c44 }))
+                    }
+                    (&Stiffness::Hexagonal { c11, c12, c13, c33, c44 }, "c33") => {
+                        Ok((c33, Stiffness::Hexagonal { c11, c12, c13, c33: c33 + dh, c44 }))
+                    }
+                    (&Stiffness::Hexagonal { c11, c12, c13, c33, c44 }, "c44") => {
+                        Ok((c44, Stiffness::Hexagonal { c11, c12, c13, c33, c44: c44 + dh }))
+                    }
+                    (&Stiffness::Cubic { c11, c12, c44 }, "c11") => {
+                        Ok((c11, Stiffness::Cubic { c11: c11 + dh, c12, c44 }))
+                    }
+                    (&Stiffness::Cubic { c11, c12, c44 }, "c12") => {
+                        Ok((c12, Stiffness::Cubic { c11, c12: c12 + dh, c44 }))
+                    }
+                    (&Stiffness::Cubic { c11, c12, c44 }, "c44") => {
+                        Ok((c44, Stiffness::Cubic { c11, c12, c44: c44 + dh }))
+                    }
+                    (other, _) => Err(Error::Unsupported(format!(
+                        "property '{property}' perturbation not supported on {} stiffness",
+                        other.name()
+                    ))),
+                }
+            };
+            let (p0, _) = shift_stiffness(st0, 0.0)?;
+            let h = 1e-4 * p0.abs().max(1.0);
+            for &d in doms {
+                let st = base
+                    .materials
+                    .aniso
+                    .get(&d)
+                    .and_then(|a| a.stiffness.as_ref())
+                    .ok_or_else(|| Error::invalid(format!("domain {d} missing stiffness tensor")))?;
+                prob_p.materials.aniso.get_mut(&d).unwrap().stiffness = Some(shift_stiffness(st, h)?.1);
+                prob_m.materials.aniso.get_mut(&d).unwrap().stiffness = Some(shift_stiffness(st, -h)?.1);
+            }
+            Ok((prob_p, prob_m, h))
+        }
+        "eps_r" => {
+            if let Some(an) = base.materials.aniso.get(&d0).and_then(|a| a.permittivity.as_ref()) {
+                let p0 = tensor_trace_avg(an);
+                let h = 1e-4 * p0.abs().max(1.0);
+                for &d in doms {
+                    if let Some(ap) = prob_p.materials.aniso.get_mut(&d).and_then(|a| a.permittivity.as_mut()) {
+                        *ap = perturb_tensor_diag(ap, h);
+                    } else {
+                        let s = base.materials.get(d, "eps_r").unwrap_or(1.0);
+                        prob_p.materials.domains.entry(d).or_default().insert("eps_r".into(), s + h);
+                    }
+                    if let Some(am) = prob_m.materials.aniso.get_mut(&d).and_then(|a| a.permittivity.as_mut()) {
+                        *am = perturb_tensor_diag(am, -h);
+                    } else {
+                        let s = base.materials.get(d, "eps_r").unwrap_or(1.0);
+                        prob_m.materials.domains.entry(d).or_default().insert("eps_r".into(), s - h);
+                    }
+                }
+                Ok((prob_p, prob_m, h))
+            } else {
+                let p0 = base.materials.get(d0, "eps_r").unwrap_or(1.0);
+                let h = 1e-4 * p0.abs().max(1.0);
+                for &d in doms {
+                    prob_p.materials.domains.entry(d).or_default().insert("eps_r".into(), p0 + h);
+                    prob_m.materials.domains.entry(d).or_default().insert("eps_r".into(), p0 - h);
+                }
+                Ok((prob_p, prob_m, h))
+            }
+        }
+        _ => {
+            if (property == "E" || property == "nu")
+                && base.materials.aniso.get(&d0).and_then(|a| a.stiffness.as_ref()).is_some()
+            {
+                return Err(Error::invalid(format!(
+                    "domain {d0} uses an anisotropic stiffness tensor; use 'c11'/'c12'/'c13'/'c33'/'c44' instead of '{property}'"
+                )));
+            }
+            let p0 = base.materials.get(d0, property).unwrap_or(0.0);
+            let h = if property == "nu" { 1e-5 * p0.abs().max(1e-3) } else { 1e-4 * p0.abs().max(1.0) };
+            for &d in doms {
+                prob_p.materials.domains.entry(d).or_default().insert(property.to_string(), p0 + h);
+                prob_m.materials.domains.entry(d).or_default().insert(property.to_string(), p0 - h);
+            }
+            Ok((prob_p, prob_m, h))
+        }
+    }
+}
+
+fn piezo_static_sensitivity(
+    mesh: &Mesh,
+    ctx: &mut Ctx,
+    base_problem: &Problem,
+    req: &SensitivityRequest,
+) -> Result<SensitivityReport, Error> {
+    if req.params.iter().any(|p| matches!(p, DesignParam::TopologyDensity { .. })) {
+        return Err(Error::Unsupported(
+            "topology_density on piezoelectric studies is not yet enabled; use MaterialScalar or ParamVar".into(),
+        ));
+    }
+    let SensitivityObjective::Compliance { target } = &req.objective else {
+        return Err(Error::Unsupported(format!(
+            "sms piezoelectric static supports Compliance objective, got '{:?}'",
+            req.objective
+        )));
+    };
+    let simplex = discretise(mesh)?;
+    let asm = assemble_piezo_static_simplex(&simplex, base_problem).map_err(Error::from_kernel)?;
+    let f_full_c: Vec<C> = asm.f_full.iter().map(|&v| c(v, 0.0)).collect();
+    let adj_rhs_red: Vec<f64> = asm.constraints.red_all.restrict_rhs(&f_full_c).into_iter().map(|z| z.re).collect();
+    let (x_red, x_full, lam_red) = solve_static_with_adjoint_rhs(&asm, &adj_rhs_red).map_err(Error::from_kernel)?;
+
+    let comp: f64 = asm.f_full.iter().zip(&x_full).map(|(&fi, &xi)| fi * xi).sum();
+    let mut aux_scalars = BTreeMap::new();
+    aux_scalars.insert("compliance".into(), comp);
+    let (objective, chain_mult) = match target {
+        Some(t) => (0.5 * (comp - t).powi(2), comp - t),
+        None => (comp, 1.0),
+    };
+
+    let char_len = {
+        let (lo, hi) = simplex.bbox();
+        (0..simplex.dim).map(|a| hi[a] - lo[a]).fold(0.0f64, f64::max).max(1e-9)
+    };
+
+    let contract = |asm_p: &crate::piezo_asm::PiezoStaticAssembly,
+                    asm_m: &crate::piezo_asm::PiezoStaticAssembly,
+                    inv_2h: f64|
+     -> f64 {
+        let df_x: f64 =
+            asm_p.f_full.iter().zip(&asm_m.f_full).zip(&x_full).map(|((&fp, &fm), &xi)| (fp - fm) * inv_2h * xi).sum();
+        let dk = Csr::axpby(inv_2h, &asm_p.k_red, -inv_2h, &asm_m.k_red);
+        let dk_x = dk.matvec(&x_red);
+        let adj: f64 = lam_red
+            .iter()
+            .zip(asm_p.rhs_red.iter().zip(&asm_m.rhs_red))
+            .zip(&dk_x)
+            .map(|((&li, (&rp, &rm)), &dkxi)| li * ((rp - rm) * inv_2h - dkxi))
+            .sum();
+        chain_mult * (df_x + adj)
+    };
+
+    let mut gradients = Vec::with_capacity(req.params.len());
+    let mut flat_gradient = Vec::new();
+    let mut param_names = Vec::with_capacity(req.params.len());
+
+    for param in &req.params {
+        param_names.push(param.label());
+        match param {
+            DesignParam::MaterialScalar { region, property, .. } => {
+                let doms = ctx.resolver.domains(region)?;
+                let (prob_p, prob_m, h) = perturb_piezo_material(base_problem, &doms, property)?;
+                let asm_p = assemble_piezo_static_simplex(&simplex, &prob_p).map_err(Error::from_kernel)?;
+                let asm_m = assemble_piezo_static_simplex(&simplex, &prob_m).map_err(Error::from_kernel)?;
+                let g = contract(&asm_p, &asm_m, 1.0 / (2.0 * h));
+                gradients.push(vec![g]);
+                flat_gradient.push(g);
+            }
+            DesignParam::ParamVar { name, .. } => {
+                let Some(vel) = req.shape_velocities.get(name) else {
+                    return Err(Error::invalid(format!("missing precomputed shape velocity for parameter '{name}'")));
+                };
+                let h = vel.optimal_step(char_len, 1e-6);
+                let mp = displace_simplex_mesh(&simplex, h, vel).map_err(Error::from_kernel)?;
+                let mm = displace_simplex_mesh(&simplex, -h, vel).map_err(Error::from_kernel)?;
+                let asm_p = assemble_piezo_static_simplex(&mp, base_problem).map_err(Error::from_kernel)?;
+                let asm_m = assemble_piezo_static_simplex(&mm, base_problem).map_err(Error::from_kernel)?;
+                let g = contract(&asm_p, &asm_m, 1.0 / (2.0 * h));
+                gradients.push(vec![g]);
+                flat_gradient.push(g);
+            }
+            DesignParam::TopologyDensity { .. } => unreachable!(),
+            DesignParam::EmeSegmentLength { .. } => {
+                return Err(Error::invalid("eme_segment_length applies only to ems 'eme' studies"));
+            }
+        }
+    }
+
+    let rep = SensitivityReport {
+        objective,
+        gradients,
+        flat_gradient,
+        param_names,
+        aux_scalars,
+        projected_densities: BTreeMap::new(),
+        volume_fractions: BTreeMap::new(),
+        volume_fraction_gradients: BTreeMap::new(),
+        mode_basis: None,
+        log: Vec::new(),
+    };
+    rep.check_finite()?;
+    Ok(rep)
+}
+
+fn piezo_eigen_complex_mats(asm: &PiezoEigenAssembly) -> (CCsr, Option<CCsr>, CCsr) {
+    let n_u = asm.constraints.n_u_red;
+    let n_tot = asm.constraints.red_all.n_reduced();
+    if !asm.is_complex {
+        let k = asm.k_red_real.as_ref().expect("real K_red").to_complex();
+        let m_uu = asm.m_uu_red_real.as_ref().expect("real M_uu_red").to_complex();
+        (k, None, pad_block_to(&m_uu, n_u, n_tot))
+    } else {
+        let k = asm.k_red_c.as_ref().expect("complex K_red").clone();
+        let m_uu = asm.m_uu_red_c.as_ref().expect("complex M_uu_red");
+        let c_opt =
+            if asm.has_damping { asm.c_uu_red_c.as_ref().map(|cuu| pad_block_to(cuu, n_u, n_tot)) } else { None };
+        (k, c_opt, pad_block_to(m_uu, n_u, n_tot))
+    }
+}
+
+fn piezo_eigen_sensitivity(
+    mesh: &Mesh,
+    ctx: &mut Ctx,
+    base_problem: &Problem,
+    req: &SensitivityRequest,
+) -> Result<SensitivityReport, Error> {
+    if req.params.iter().any(|p| matches!(p, DesignParam::TopologyDensity { .. })) {
+        return Err(Error::Unsupported(
+            "topology_density on piezoelectric eigenfrequency is not yet enabled; use MaterialScalar or ParamVar"
+                .into(),
+        ));
+    }
+    let simplex = discretise(mesh)?;
+    let asm = assemble_piezo_eigen_simplex(&simplex, base_problem).map_err(Error::from_kernel)?;
+    let solved: PiezoModeSolved = solve_piezo_eigen_modes(&asm).map_err(Error::from_kernel)?;
+    if solved.freqs.is_empty() {
+        return Err(Error::Solver("no converged piezoelectric eigenfrequencies found".into()));
+    }
+    let (k_red, c_opt, m_full) = piezo_eigen_complex_mats(&asm);
+    let n_u = asm.constraints.n_u_red;
+    let n_tot = asm.constraints.red_all.n_reduced();
+    let mode_idx = target_mode_index(&req.objective);
+
+    let is_qep = c_opt.is_some();
+    let mut freqs = solved.freqs.clone();
+    let mut red_vecs = solved.reduced_vecs.clone();
+    let mut evals: Vec<C> = freqs
+        .iter()
+        .map(|&f| {
+            let w = f * (2.0 * PI);
+            if is_qep {
+                w
+            } else {
+                w * w
+            }
+        })
+        .collect();
+
+    if let Some(ref ref_basis) = req.reference_modes {
+        if ref_basis.eigenvectors.len() == red_vecs.len()
+            && ref_basis.eigenvectors.first().is_some_and(|v| v.len() == n_tot)
+        {
+            let matched = match_modes(&ref_basis.eigenvectors, &red_vecs, Some(&m_full), 0.1, 0.05);
+            let (old_f, old_e, old_x) = (freqs.clone(), evals.clone(), red_vecs.clone());
+            for (ok, &nj) in matched.assignment.iter().enumerate() {
+                freqs[ok] = old_f[nj];
+                evals[ok] = old_e[nj];
+                red_vecs[ok] = old_x[nj].clone();
+            }
+        }
+    }
+
+    if mode_idx >= freqs.len() {
+        return Err(Error::invalid(format!(
+            "requested mode {mode_idx} out of range (converged {} modes)",
+            freqs.len()
+        )));
+    }
+
+    let mut f_val = freqs[mode_idx];
+    let mut lambda = evals[mode_idx];
+    let x_free = &red_vecs[mode_idx];
+
+    let mut cluster = detect_degenerate_cluster(&evals, mode_idx, 1e-5);
+    cluster.sort_by(|&a, &b| {
+        evals[a].re.total_cmp(&evals[b].re).then_with(|| evals[a].im.total_cmp(&evals[b].im)).then_with(|| a.cmp(&b))
+    });
+    let cluster_rank = cluster.iter().position(|&i| i == mode_idx).unwrap_or(0);
+    let is_degenerate = cluster.len() > 1 && !is_qep;
+
+    let left_of_gep = |lam_i: C, x_i: &[C]| -> Result<Vec<C>, Error> {
+        if asm.is_hermitian {
+            Ok(x_i.to_vec())
+        } else if asm.n_pairs == 0 {
+            Ok(x_i.iter().map(|z| z.conj()).collect())
+        } else {
+            let d_sc = piezo_complex_equilibrated_scaling(n_tot, n_u, &k_red, &m_full, lam_i.norm());
+            let k_hat = scale_symmetric(&k_red, &d_sc);
+            let m_hat = scale_symmetric(&m_full, &d_sc);
+            let x_hat: Vec<C> = x_i.iter().zip(&d_sc).map(|(&xi, &di)| xi / di).collect();
+            let y_hat =
+                left_eigenvector(&k_hat, Some(&m_hat), lam_i, &x_hat, 4).map_err(|e| Error::Solver(e.to_string()))?;
+            Ok(y_hat.iter().zip(&d_sc).map(|(&yi, &di)| yi * di).collect())
+        }
+    };
+
+    let mut y_free = if let Some(ref c_full) = c_opt {
+        if asm.n_pairs == 0 {
+            x_free.iter().map(|z| z.conj()).collect()
+        } else {
+            let p_w = CCsr::axpby(
+                c(1.0, 0.0),
+                &CCsr::axpby(c(1.0, 0.0), &k_red, lambda * c(0.0, 1.0), c_full),
+                -(lambda * lambda),
+                &m_full,
+            );
+            let d_sc = piezo_complex_equilibrated_scaling(n_tot, n_u, &p_w, &m_full, lambda.norm_sqr());
+            let p_hat = scale_symmetric(&p_w, &d_sc);
+            let x_hat: Vec<C> = x_free.iter().zip(&d_sc).map(|(&xi, &di)| xi / di).collect();
+            let y_hat =
+                left_eigenvector(&p_hat, None, c(0.0, 0.0), &x_hat, 4).map_err(|e| Error::Solver(e.to_string()))?;
+            y_hat.iter().zip(&d_sc).map(|(&yi, &di)| yi * di).collect()
+        }
+    } else {
+        left_of_gep(lambda, x_free)?
+    };
+
+    let mut x_polished = x_free.clone();
+    let nep_qep = c_opt
+        .as_ref()
+        .map(|c_full| {
+            NonlinearEigenProblem::polynomial(vec![k_red.clone(), c_full.map(|v| v * c(0.0, 1.0)), m_full.map(|v| -v)])
+                .map_err(|e| Error::Solver(e.to_string()))
+        })
+        .transpose()?;
+
+    if let (Some(ref nep), Some(ref c_full)) = (&nep_qep, &c_opt) {
+        for _ in 0..2 {
+            let mut r_vec = vec![c(0.0, 0.0); n_tot];
+            nep.apply(lambda, &x_polished, &mut r_vec);
+            let cx = c_full.matvec(&x_polished);
+            let mx = m_full.matvec(&x_polished);
+            let num_r: C = y_free.iter().zip(&r_vec).map(|(&yi, &ri)| yi.conj() * ri).sum();
+            let den_dp: C = y_free
+                .iter()
+                .zip(cx.iter().zip(&mx))
+                .map(|(&yi, (&cxi, &mxi))| yi.conj() * (c(0.0, 1.0) * cxi - lambda * 2.0 * mxi))
+                .sum();
+            if den_dp.norm() > 1e-30 && num_r.re.is_finite() && num_r.im.is_finite() {
+                lambda -= num_r / den_dp;
+                f_val = lambda / (2.0 * PI);
+            }
+            if asm.n_pairs == 0 {
+                // Polish complex-symmetric QEP right & left eigenvector `(x, y = conj(x))` at updated lambda
+                let p_w = CCsr::axpby(
+                    c(1.0, 0.0),
+                    &CCsr::axpby(c(1.0, 0.0), &k_red, lambda * c(0.0, 1.0), c_full),
+                    -(lambda * lambda),
+                    &m_full,
+                );
+                let d_sc = piezo_complex_equilibrated_scaling(n_tot, n_u, &p_w, &m_full, lambda.norm_sqr());
+                let p_hat = scale_symmetric(&p_w, &d_sc);
+                let y_hat: Vec<C> = x_polished.iter().zip(&d_sc).map(|(&xi, &di)| xi.conj() / di).collect();
+                if let Ok(y_new_hat) = left_eigenvector(&p_hat, None, c(0.0, 0.0), &y_hat, 2) {
+                    let y_new: Vec<C> = y_new_hat.iter().zip(&d_sc).map(|(&yi, &di)| yi * di).collect();
+                    let yn = y_new.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt().max(1e-30);
+                    y_free = y_new.into_iter().map(|z| z / yn).collect();
+                    x_polished = y_free.iter().map(|z| z.conj()).collect();
+                }
+            }
+        }
+    } else if !is_degenerate {
+        let kx = k_red.matvec(&x_polished);
+        let mx = m_full.matvec(&x_polished);
+        let ykx: C = y_free.iter().zip(&kx).map(|(&yi, &kxi)| yi.conj() * kxi).sum();
+        let ymx: C = y_free.iter().zip(&mx).map(|(&yi, &mxi)| yi.conj() * mxi).sum();
+        if ymx.norm() > 1e-30 {
+            let lam_rq = ykx / ymx;
+            if lam_rq.re.is_finite() && lam_rq.im.is_finite() {
+                lambda = lam_rq;
+                let mut ff = lambda.sqrt() / (2.0 * PI);
+                if ff.re < 0.0 {
+                    ff = -ff;
+                }
+                f_val = ff;
+            }
+        }
+    }
+    let x_free = &x_polished;
+
+    let (x_cluster, y_cluster): (Vec<Vec<C>>, Vec<Vec<C>>) = if is_degenerate {
+        let mut xs = Vec::with_capacity(cluster.len());
+        let mut ys = Vec::with_capacity(cluster.len());
+        for &i in &cluster {
+            xs.push(red_vecs[i].clone());
+            ys.push(left_of_gep(evals[i], &red_vecs[i])?);
+        }
+        (xs, ys)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
+    let (objective, df_weight, mut aux_scalars) = eval_freq_or_q_objective(&req.objective, f_val)?;
+    if is_degenerate {
+        aux_scalars.insert("degenerate_cluster_size".into(), cluster.len() as f64);
+    }
+    let dlam_to_df = c(1.0, 0.0) / (f_val * (2.0 * (2.0 * PI) * (2.0 * PI)));
+
+    let char_len = {
+        let (lo, hi) = simplex.bbox();
+        (0..simplex.dim).map(|a| hi[a] - lo[a]).fold(0.0f64, f64::max).max(1e-9)
+    };
+
+    let contract_asm = |idx: usize,
+                        asm_p: &PiezoEigenAssembly,
+                        asm_m: &PiezoEigenAssembly,
+                        inv_2h: C,
+                        aux: &mut BTreeMap<String, f64>|
+     -> Result<f64, Error> {
+        let (kp, cp_opt, mp) = piezo_eigen_complex_mats(asm_p);
+        let (km, cm_opt, mm) = piezo_eigen_complex_mats(asm_m);
+        let dk = CCsr::axpby(inv_2h, &kp, -inv_2h, &km);
+        let dm = CCsr::axpby(inv_2h, &mp, -inv_2h, &mm);
+        if let Some(ref nep) = nep_qep {
+            let dc = match (&cp_opt, &cm_opt) {
+                (Some(cp), Some(cm)) => CCsr::axpby(inv_2h, cp, -inv_2h, cm),
+                _ => CCsr::zeros(n_tot, n_tot),
+            };
+            let dnep = NonlinearEigenProblem::polynomial(vec![dk, dc.map(|v| v * c(0.0, 1.0)), dm.map(|v| -v)])
+                .map_err(|e| Error::Solver(e.to_string()))?;
+            let dw = nonlinear_eigenvalue_derivative(nep, &dnep, lambda, x_free, &y_free);
+            let df = dw / (2.0 * PI);
+            Ok(df_weight.re * df.re + df_weight.im * df.im)
+        } else if is_degenerate {
+            let deg = degenerate_eigenvalue_derivative(lambda, &x_cluster, &y_cluster, Some(&m_full), &dk, Some(&dm))
+                .map_err(|e| Error::Solver(e.to_string()))?;
+            Ok(select_degenerate_branch(&deg.directional_derivatives, cluster_rank, dlam_to_df, df_weight, idx, aux))
+        } else {
+            let dlam = eigenvalue_derivative(lambda, x_free, &y_free, Some(&m_full), &dk, Some(&dm));
+            let df = dlam * dlam_to_df;
+            Ok(df_weight.re * df.re + df_weight.im * df.im)
+        }
+    };
+
+    let mut gradients = Vec::with_capacity(req.params.len());
+    let mut flat_gradient = Vec::new();
+    let mut param_names = Vec::with_capacity(req.params.len());
+
+    for (idx, param) in req.params.iter().enumerate() {
+        param_names.push(param.label());
+        match param {
+            DesignParam::MaterialScalar { region, property, .. } => {
+                let doms = ctx.resolver.domains(region)?;
+                let (prob_p, prob_m, h) = perturb_piezo_material(base_problem, &doms, property)?;
+                let asm_p = assemble_piezo_eigen_simplex(&simplex, &prob_p).map_err(Error::from_kernel)?;
+                let asm_m = assemble_piezo_eigen_simplex(&simplex, &prob_m).map_err(Error::from_kernel)?;
+                let g = contract_asm(idx, &asm_p, &asm_m, c(1.0 / (2.0 * h), 0.0), &mut aux_scalars)?;
+                gradients.push(vec![g]);
+                flat_gradient.push(g);
+            }
+            DesignParam::ParamVar { name, .. } => {
+                let Some(vel) = req.shape_velocities.get(name) else {
+                    return Err(Error::invalid(format!("missing precomputed shape velocity for parameter '{name}'")));
+                };
+                let h = vel.optimal_step(char_len, 1e-6);
+                let mp = displace_simplex_mesh(&simplex, h, vel).map_err(Error::from_kernel)?;
+                let mm = displace_simplex_mesh(&simplex, -h, vel).map_err(Error::from_kernel)?;
+                let asm_p = assemble_piezo_eigen_simplex(&mp, base_problem).map_err(Error::from_kernel)?;
+                let asm_m = assemble_piezo_eigen_simplex(&mm, base_problem).map_err(Error::from_kernel)?;
+                let g = contract_asm(idx, &asm_p, &asm_m, c(1.0 / (2.0 * h), 0.0), &mut aux_scalars)?;
+                gradients.push(vec![g]);
+                flat_gradient.push(g);
+            }
+            DesignParam::TopologyDensity { .. } => unreachable!(),
+            DesignParam::EmeSegmentLength { .. } => {
+                return Err(Error::invalid("eme_segment_length applies only to ems 'eme' studies"));
+            }
+        }
+    }
+
+    let rep = SensitivityReport {
+        objective,
+        gradients,
+        flat_gradient,
+        param_names,
+        aux_scalars,
+        projected_densities: BTreeMap::new(),
+        volume_fractions: BTreeMap::new(),
+        volume_fraction_gradients: BTreeMap::new(),
+        mode_basis: Some(TrackedModeBasis { eigenvalues: evals, eigenvectors: red_vecs, mass_matrix: Some(m_full) }),
+        log: Vec::new(),
+    };
+    rep.check_finite()?;
+    Ok(rep)
+}
+
+struct PiezoDrivenFreqAdjoint {
+    omega: f64,
+    x_cols: Vec<Vec<C>>,
+    z_rows: Vec<Vec<C>>,
+    wy_mat: Vec<Vec<C>>,
+}
+
+fn piezo_driven_sensitivity(
+    mesh: &Mesh,
+    ctx: &mut Ctx,
+    base_problem: &Problem,
+    req: &SensitivityRequest,
+) -> Result<SensitivityReport, Error> {
+    if req.params.iter().any(|p| matches!(p, DesignParam::TopologyDensity { .. })) {
+        return Err(Error::Unsupported(
+            "topology_density on piezoelectric driven sweeps is not yet enabled; use MaterialScalar or ParamVar".into(),
+        ));
+    }
+    let simplex = discretise(mesh)?;
+    let asm = assemble_piezo_driven(&simplex, base_problem).map_err(Error::from_kernel)?;
+    let core_out = run_piezo_driven_core(&asm).map_err(Error::from_kernel)?;
+    let all_freqs = &core_out.driven_data.freqs_hz;
+    let p_ports = asm.port_names.len();
+
+    let (active_freqs, in_port, out_ports, effective_targets, single_target) = match &req.objective {
+        SensitivityObjective::Transmission { out_port, in_port, freq_index, target } => {
+            if *out_port >= p_ports || *in_port >= p_ports {
+                return Err(Error::invalid(format!(
+                    "port index ({out_port}, {in_port}) out of range for {p_ports} ports"
+                )));
+            }
+            let f_idxs = match freq_index {
+                Some(fi) if *fi >= all_freqs.len() => {
+                    return Err(Error::invalid(format!(
+                        "freq_index {fi} out of range for {} frequencies",
+                        all_freqs.len()
+                    )));
+                }
+                Some(fi) => vec![*fi],
+                None => (0..all_freqs.len()).collect(),
+            };
+            (f_idxs, *in_port, vec![*out_port], Vec::new(), Some(*target))
+        }
+        SensitivityObjective::SplitterBalance { in_port, out_ports, freq_index, targets } => {
+            if *in_port >= p_ports || out_ports.iter().any(|&p| p >= p_ports) {
+                return Err(Error::invalid("splitter_balance port index out of range"));
+            }
+            let f_idxs = match freq_index {
+                Some(fi) if *fi >= all_freqs.len() => {
+                    return Err(Error::invalid("splitter_balance freq_index out of range"));
+                }
+                Some(fi) => vec![*fi],
+                None => (0..all_freqs.len()).collect(),
+            };
+            let eff = if targets.is_empty() {
+                vec![1.0 / (out_ports.len().max(1) as f64); out_ports.len()]
+            } else {
+                targets.clone()
+            };
+            (f_idxs, *in_port, out_ports.clone(), eff, None)
+        }
+        other => {
+            return Err(Error::Unsupported(format!(
+                "sms driven supports Transmission and SplitterBalance, got '{other:?}'"
+            )));
+        }
+    };
+
+    let nf = active_freqs.len().max(1) as f64;
+    let sqrt_z0: Vec<f64> = asm.z0_ports.iter().map(|&z| z.max(1e-30).sqrt()).collect();
+    let recv_hat: Vec<Vec<C>> = asm.b_recv_hat.as_ref().unwrap_or(&asm.b_drive_hat).clone();
+
+    let mut per_freq_sols: Vec<(usize, f64, Vec<Vec<C>>, Vec<Vec<C>>, Vec<Vec<C>>, Vec<Vec<C>>)> =
+        Vec::with_capacity(active_freqs.len());
+
+    for &fi in &active_freqs {
+        let omega = 2.0 * PI * all_freqs[fi];
+        let a_hat = asm.assemble_hat_at(omega);
+        let fac = DirectSolver::new(&a_hat, false).map_err(Error::from_kernel)?;
+        let x_hat_cols = fac.solve_many(&asm.b_drive_hat);
+        let z_hat_rows = if asm.b_recv_hat.is_none() {
+            x_hat_cols.clone()
+        } else {
+            let a_hat_t = transpose_ccsr(&a_hat);
+            let fac_t = DirectSolver::new(&a_hat_t, false).map_err(Error::from_kernel)?;
+            fac_t.solve_many(&recv_hat)
+        };
+        let x_cols: Vec<Vec<C>> =
+            x_hat_cols.into_iter().map(|xh| xh.into_iter().zip(&asm.d_ruiz).map(|(v, &d)| v * d).collect()).collect();
+        let z_rows: Vec<Vec<C>> =
+            z_hat_rows.into_iter().map(|zh| zh.into_iter().zip(&asm.d_ruiz).map(|(v, &d)| v * d).collect()).collect();
+
+        let mut y_k = vec![vec![c(0.0, 0.0); p_ports]; p_ports];
+        for p in 0..p_ports {
+            let br_p = asm.b_recv_unscaled.as_ref().map_or(&asm.b_drive_unscaled[p], |v| &v[p]);
+            for q in 0..p_ports {
+                let inner: C = br_p.iter().zip(&x_cols[q]).map(|(&b, &x)| b * x).sum();
+                y_k[p][q] = c(0.0, -omega) * (asm.k_pp[p][q] - inner);
+            }
+        }
+        let (s_out, _, _, _) = y_to_z_and_s_checked(&y_k, &asm.z0_ports);
+        let s_mat: Vec<Vec<C>> = s_out.iter().map(|row| row.iter().map(|&[r, i]| c(r, i)).collect()).collect();
+
+        let mut a_y = vec![vec![c(0.0, 0.0); p_ports]; p_ports];
+        for a in 0..p_ports {
+            a_y[a][a] = c(1.0, 0.0);
+            for b in 0..p_ports {
+                a_y[a][b] += y_k[a][b] * (sqrt_z0[a] * sqrt_z0[b]);
+            }
+        }
+        let u_mat = invert_small_c64(&a_y).map_err(|e| Error::Solver(e.to_string()))?;
+        per_freq_sols.push((fi, omega, x_cols, z_rows, s_mat, u_mat));
+    }
+
+    let mut aux_scalars = BTreeMap::new();
+    let mut port_weights = vec![0.0_f64; out_ports.len()];
+    let mut mean_mags = vec![0.0_f64; out_ports.len()];
+    for (_, _, _, _, s_mat, _) in &per_freq_sols {
+        for (mi, &p) in out_ports.iter().enumerate() {
+            mean_mags[mi] += s_mat[p][in_port].norm_sqr() / nf;
+        }
+    }
+
+    let objective = if let Some(target_opt) = single_target {
+        let m = mean_mags[0];
+        aux_scalars.insert("S_mag_sq".into(), m);
+        match target_opt {
+            None => {
+                port_weights[0] = 1.0 / nf;
+                m
+            }
+            Some(t) => {
+                port_weights[0] = (m - t) / nf;
+                0.5 * (m - t) * (m - t)
+            }
+        }
+    } else {
+        let mut obj = 0.0;
+        for (mi, &p) in out_ports.iter().enumerate() {
+            aux_scalars.insert(format!("S_{p}_{in_port}_mag_sq"), mean_mags[mi]);
+            let diff = mean_mags[mi] - effective_targets[mi];
+            obj += 0.5 * diff * diff;
+            port_weights[mi] = diff / nf;
+        }
+        obj
+    };
+
+    let adj_freqs: Vec<PiezoDrivenFreqAdjoint> = per_freq_sols
+        .into_iter()
+        .map(|(_, omega, x_cols, z_rows, s_mat, u_mat)| {
+            let mut gs_col = vec![c(0.0, 0.0); p_ports];
+            for (mi, &p) in out_ports.iter().enumerate() {
+                gs_col[p] += s_mat[p][in_port].conj() * (2.0 * port_weights[mi]);
+            }
+            let mut wy_mat = vec![vec![c(0.0, 0.0); p_ports]; p_ports];
+            for a in 0..p_ports {
+                let u_gs_a: C = (0..p_ports).map(|p| u_mat[p][a] * gs_col[p]).sum();
+                for b in 0..p_ports {
+                    wy_mat[a][b] = u_gs_a * u_mat[b][in_port] * (-2.0 * sqrt_z0[a] * sqrt_z0[b]);
+                }
+            }
+            PiezoDrivenFreqAdjoint { omega, x_cols, z_rows, wy_mat }
+        })
+        .collect();
+
+    let char_len = {
+        let (lo, hi) = simplex.bbox();
+        (0..simplex.dim).map(|a| hi[a] - lo[a]).fold(0.0f64, f64::max).max(1e-9)
+    };
+
+    let contract_driven = |asm_p: &PiezoDrivenAssembly, asm_m: &PiezoDrivenAssembly, inv_2h: C| -> f64 {
+        let mut total_g = 0.0;
+        for pf in &adj_freqs {
+            let a_p = asm_p.assemble_unscaled_at(pf.omega);
+            let a_m = asm_m.assemble_unscaled_at(pf.omega);
+            let da = CCsr::axpby(inv_2h, &a_p, -inv_2h, &a_m);
+            let dax_cols: Vec<Vec<C>> = (0..p_ports).map(|b| da.matvec(&pf.x_cols[b])).collect();
+            let scale_w = c(0.0, -pf.omega);
+            for a in 0..p_ports {
+                let br_p = asm_p.b_recv_unscaled.as_ref().map_or(&asm_p.b_drive_unscaled[a], |v| &v[a]);
+                let br_m = asm_m.b_recv_unscaled.as_ref().map_or(&asm_m.b_drive_unscaled[a], |v| &v[a]);
+                for b in 0..p_ports {
+                    let wt = pf.wy_mat[a][b] * scale_w;
+                    let dk_pp = (asm_p.k_pp[a][b] - asm_m.k_pp[a][b]) * inv_2h;
+                    let dbr_x: C =
+                        br_p.iter().zip(br_m).zip(&pf.x_cols[b]).map(|((&rp, &rm), &xb)| (rp - rm) * inv_2h * xb).sum();
+                    let z_dbd: C = pf.z_rows[a]
+                        .iter()
+                        .zip(asm_p.b_drive_unscaled[b].iter().zip(&asm_m.b_drive_unscaled[b]))
+                        .map(|(&za, (&dp, &dm))| za * (dp - dm) * inv_2h)
+                        .sum();
+                    let z_dax: C = pf.z_rows[a].iter().zip(&dax_cols[b]).map(|(&za, &dx)| za * dx).sum();
+                    total_g += (wt * (dk_pp - dbr_x - z_dbd + z_dax)).re;
+                }
+            }
+        }
+        total_g
+    };
+
+    let mut gradients = Vec::with_capacity(req.params.len());
+    let mut flat_gradient = Vec::new();
+    let mut param_names = Vec::with_capacity(req.params.len());
+
+    for param in &req.params {
+        param_names.push(param.label());
+        match param {
+            DesignParam::MaterialScalar { region, property, .. } => {
+                let doms = ctx.resolver.domains(region)?;
+                let (prob_p, prob_m, h) = perturb_piezo_material(base_problem, &doms, property)?;
+                let asm_p = assemble_piezo_driven(&simplex, &prob_p).map_err(Error::from_kernel)?;
+                let asm_m = assemble_piezo_driven(&simplex, &prob_m).map_err(Error::from_kernel)?;
+                let g = contract_driven(&asm_p, &asm_m, c(1.0 / (2.0 * h), 0.0));
+                gradients.push(vec![g]);
+                flat_gradient.push(g);
+            }
+            DesignParam::ParamVar { name, .. } => {
+                let Some(vel) = req.shape_velocities.get(name) else {
+                    return Err(Error::invalid(format!("missing precomputed shape velocity for parameter '{name}'")));
+                };
+                let h = vel.optimal_step(char_len, 1e-6);
+                let mp = displace_simplex_mesh(&simplex, h, vel).map_err(Error::from_kernel)?;
+                let mm = displace_simplex_mesh(&simplex, -h, vel).map_err(Error::from_kernel)?;
+                let asm_p = assemble_piezo_driven(&mp, base_problem).map_err(Error::from_kernel)?;
+                let asm_m = assemble_piezo_driven(&mm, base_problem).map_err(Error::from_kernel)?;
+                let g = contract_driven(&asm_p, &asm_m, c(1.0 / (2.0 * h), 0.0));
+                gradients.push(vec![g]);
+                flat_gradient.push(g);
+            }
+            DesignParam::TopologyDensity { .. } => unreachable!(),
+            DesignParam::EmeSegmentLength { .. } => {
+                return Err(Error::invalid("eme_segment_length applies only to ems 'eme' studies"));
+            }
+        }
+    }
+
+    let rep = SensitivityReport {
+        objective,
+        gradients,
+        flat_gradient,
+        param_names,
+        aux_scalars,
+        projected_densities: BTreeMap::new(),
+        volume_fractions: BTreeMap::new(),
+        volume_fraction_gradients: BTreeMap::new(),
+        mode_basis: None,
         log: Vec::new(),
     };
     rep.check_finite()?;

@@ -9,6 +9,7 @@
 
 use crate::meshing::{build_mesh_request, MeshedModel};
 use crate::project::Project;
+use femcore::adapt::dwr::{dwr_indicator_metrics_2d, dwr_indicator_metrics_3d};
 use femcore::adapt::electro::{
     electro_metrics_3d, electro_overlay_metrics_2d, project_indicators_to_overlay_2d, ElectroMetric2dOptions,
     ElectroMetric3dOptions,
@@ -18,11 +19,11 @@ use femcore::meshing::sheet3d::{build_sized_overlay_mesh_2d, extrude_overlay_2d_
 use femcore::meshing::sheet3d_amr::{
     adapt_overlay_2d, adapt_sheet_full_3d_with_plan, extract_overlay_sheet_features, sheet_rim_vertices_3d,
 };
-use femcore::meshing::{adapt_to_metrics, Adaptive};
+use femcore::meshing::{adapt_to_metrics, geometry_floor, Adaptive};
 use femcore::progress::Progress;
 use nyx_physics::{
-    AdaptPassRecord, CapacitanceMatrixData, ElectroAmrData, Error, ProblemSpec, Registry, Scalar, SolveResult, TlsMeta,
-    CAPACITANCE_KEY,
+    AdaptPassRecord, CapacitanceMatrixData, CellErrorIndicator, DrivenPortData, ElectroAmrData, Error, ProblemSpec,
+    Registry, Scalar, SolveResult, TlsMeta, CAPACITANCE_KEY,
 };
 use serde_json::Value;
 use std::sync::Arc;
@@ -75,7 +76,7 @@ pub fn project_has_electro_amr(project: &Project) -> bool {
     project.mesh.sweep.is_none() && project.spec("dfs").and_then(parse_electro_amr_params).is_some()
 }
 
-/// True when `project` and `targets` request multi-pass Maxwell residual AMR on `ems::cavity`.
+/// True when `project` and `targets` request multi-pass Maxwell residual or DWR AMR on `ems::cavity`.
 pub fn project_uses_ems_cavity_amr(project: &Project, targets: &[String]) -> bool {
     cfg!(feature = "ems")
         && project.mesh.sweep.is_none()
@@ -84,7 +85,17 @@ pub fn project_uses_ems_cavity_amr(project: &Project, targets: &[String]) -> boo
         && project.spec("ems").is_some_and(|s| s.study.kind == "cavity")
 }
 
-/// True when `project` and `targets` request multi-pass recovered-Hessian AMR on `sms`.
+/// True when `project` and `targets` request goal-oriented DWR AMR on 3D `ems::driven`.
+pub fn project_uses_ems_driven_amr(project: &Project, targets: &[String]) -> bool {
+    cfg!(feature = "ems")
+        && project.mesh.sweep.is_none()
+        && project.mesh.adapt_passes.unwrap_or(1) > 1
+        && project.mesh.adapt_goal.is_some()
+        && targets.iter().any(|t| t == "ems")
+        && project.spec("ems").is_some_and(|s| s.study.kind == "driven")
+}
+
+/// True when `project` and `targets` request multi-pass recovered-Hessian or DWR AMR on `sms`.
 pub fn project_uses_sms_amr(project: &Project, targets: &[String]) -> bool {
     cfg!(feature = "sms")
         && project.mesh.sweep.is_none()
@@ -97,6 +108,7 @@ pub fn project_uses_sms_amr(project: &Project, targets: &[String]) -> bool {
 pub fn project_uses_amr(project: &Project, targets: &[String]) -> bool {
     project_uses_electro_amr(project, targets)
         || project_uses_ems_cavity_amr(project, targets)
+        || project_uses_ems_driven_amr(project, targets)
         || project_uses_sms_amr(project, targets)
 }
 
@@ -488,7 +500,119 @@ impl femcore::adapt::maxwell::CurlField for CavityCurlMode<'_> {
     }
 }
 
-/// Runs multi-pass goal-oriented Maxwell residual AMR (`femcore::adapt::maxwell`) on 3D `ems::cavity` studies.
+fn mode_layer_fraction(res: &SolveResult, mode_idx: usize) -> f64 {
+    let key = format!("layer fraction {}", mode_idx + 1);
+    res.scalars
+        .iter()
+        .find_map(|(k, v)| match v {
+            Scalar::Num(x) if k == &key => Some(*x),
+            _ => None,
+        })
+        .unwrap_or(0.0)
+}
+
+fn rel_diff_opt(worst: &mut Option<f64>, a: f64, b: f64) {
+    if a.is_finite() && b.is_finite() {
+        let scale = a.abs().max(b.abs());
+        if scale > 1.0e-30 {
+            let d = (b - a).abs() / scale;
+            *worst = Some(worst.map_or(d, |w| w.max(d)));
+        }
+    }
+}
+
+fn max_rel_goal_delta(prev: &SolveResult, curr: &SolveResult, goal: Option<&str>) -> Option<f64> {
+    let mut worst = max_rel_result_delta(prev, curr);
+    let Some(goal_str) = goal else {
+        return worst;
+    };
+    let check_q = matches!(goal_str, "q_factor" | "anchor_loss")
+        || (goal_str == "auto"
+            && prev
+                .solutions
+                .iter()
+                .any(|s| s.eigenvalue.is_some_and(|[fr, fi]| fi.abs() > 1.0e-12 * fr.abs().max(1.0))));
+    if check_q {
+        let collect_phys = |res: &SolveResult| -> Vec<(f64, f64, f64)> {
+            let mut out = Vec::new();
+            for (j, sol) in res.solutions.iter().enumerate() {
+                let Some([fr, fi]) = sol.eigenvalue else { continue };
+                if !(fr.is_finite() && fi.is_finite() && fi.abs() > 1.0e-30 * fr.abs().max(1.0)) {
+                    continue;
+                }
+                if mode_layer_fraction(res, j) < 0.25 {
+                    out.push((fr, fi.abs(), fr.abs() / (2.0 * fi.abs())));
+                }
+            }
+            if out.is_empty() {
+                for sol in &res.solutions {
+                    if let Some([fr, fi]) = sol.eigenvalue {
+                        if fr.is_finite() && fi.is_finite() && fi.abs() > 1.0e-30 * fr.abs().max(1.0) {
+                            out.push((fr, fi.abs(), fr.abs() / (2.0 * fi.abs())));
+                        }
+                    }
+                }
+            }
+            out
+        };
+        let p_modes = collect_phys(prev);
+        let c_modes = collect_phys(curr);
+        for &(p_re, p_im, p_q) in &p_modes {
+            if let Some(&(_, c_im, c_q)) =
+                c_modes.iter().min_by(|a, b| (a.0 - p_re).abs().total_cmp(&(b.0 - p_re).abs()))
+            {
+                rel_diff_opt(&mut worst, p_im, c_im);
+                rel_diff_opt(&mut worst, p_q, c_q);
+            }
+        }
+    }
+    if goal_str == "s21" {
+        if let (Some(dp), Some(dc)) = (DrivenPortData::of(prev), DrivenPortData::of(curr)) {
+            for (fp, fc) in dp.s_matrix.iter().zip(&dc.s_matrix) {
+                if fp.len() >= 2 && fc.len() >= 2 && !fp[1].is_empty() && !fc[1].is_empty() {
+                    let s_p = fp[1][0][0].hypot(fp[1][0][1]);
+                    let s_c = fc[1][0][0].hypot(fc[1][0][1]);
+                    rel_diff_opt(&mut worst, s_p, s_c);
+                } else if !fp.is_empty() && !fc.is_empty() && !fp[0].is_empty() && !fc[0].is_empty() {
+                    let s_p = fp[0][0][0].hypot(fp[0][0][1]);
+                    let s_c = fc[0][0][0].hypot(fc[0][0][1]);
+                    rel_diff_opt(&mut worst, s_p, s_c);
+                }
+            }
+        }
+        let s21_p = prev.scalars.iter().find_map(|(k, v)| match v {
+            Scalar::Num(x) if k == "S21_min_dB" => Some(*x),
+            _ => None,
+        });
+        let s21_c = curr.scalars.iter().find_map(|(k, v)| match v {
+            Scalar::Num(x) if k == "S21_min_dB" => Some(*x),
+            _ => None,
+        });
+        if let (Some(a), Some(b)) = (s21_p, s21_c) {
+            rel_diff_opt(&mut worst, a, b);
+        }
+    }
+    worst
+}
+
+fn finalize_amr_indicators(
+    result: &mut SolveResult,
+    dwr_ind: Option<&CellErrorIndicator>,
+    retain: bool,
+) -> Result<(), Error> {
+    if retain {
+        if let Some(ind) = dwr_ind {
+            CellErrorIndicator::strip_from(result);
+            result.scalars.push(ind.try_scalar()?);
+        }
+    } else {
+        ElectroAmrData::strip_from(result);
+        CellErrorIndicator::strip_from(result);
+    }
+    Ok(())
+}
+
+/// Runs multi-pass goal-oriented Maxwell residual (`femcore::adapt::maxwell`) or DWR (`nyx_ems::dwr`) AMR on 3D `ems::cavity`.
 #[cfg(feature = "ems")]
 pub(crate) fn solve_ems_cavity_with_amr(
     registry: &Registry,
@@ -497,6 +621,7 @@ pub(crate) fn solve_ems_cavity_with_amr(
     library: &Arc<femcore::material::Library>,
     progress: &Arc<Progress>,
     done: &[(String, SolveResult)],
+    retain_amr_data: bool,
 ) -> Result<(Arc<MeshedModel>, SolveResult), Error> {
     use femcore::adapt::maxwell::{
         indicator_metrics, maxwell_indicators_with_sheets, EquidistributeOptions, MaxwellOptions,
@@ -505,13 +630,15 @@ pub(crate) fn solve_ems_cavity_with_amr(
     use std::collections::HashSet;
     use std::f64::consts::PI;
 
+    let effective_retain = retain_amr_data || project.mesh.retain_amr_data;
     let passes = project.mesh.adapt_passes.unwrap_or(1);
     if passes <= 1
         || project.mesh.sweep.is_some()
         || !initial_model.mesh().is_pure_simplex()
         || initial_model.mesh().dim() != 3
     {
-        let r = crate::solve::solve_one_single(registry, project, &initial_model, "ems", library, progress, done)?;
+        let mut r = crate::solve::solve_one_single(registry, project, &initial_model, "ems", library, progress, done)?;
+        finalize_amr_indicators(&mut r, None, effective_retain)?;
         return Ok((initial_model, r));
     }
 
@@ -527,6 +654,7 @@ pub(crate) fn solve_ems_cavity_with_amr(
     let max_cells_3d = max_cells_cap(project);
     let h_max = project.mesh.h;
     let geom_opts = geom_mesh_opts(project);
+    let adapt_goal = project.mesh.adapt_goal.clone();
 
     let mut current_model = initial_model;
     let mut prev_result: Option<SolveResult> = None;
@@ -555,79 +683,103 @@ pub(crate) fn solve_ems_cavity_with_amr(
         crate::solve::name_domains(&mut result, &current_model);
         crate::material_warnings::finalize(&mut result, p, spec, &ctx, project.strict_material_range, pre_audit)?;
 
-        let max_rel_delta = prev_result.as_ref().and_then(|prev| max_rel_result_delta(prev, &result));
-        let eps_r: Vec<f64> =
-            asm.eps_phys_re.iter().map(|t| ((t[0][0] + t[1][1] + t[2][2]) / 3.0).max(1.0e-12)).collect();
-        let mut pml_doms: HashSet<i32> = problem.materials.pml.keys().copied().collect();
-        for (c, &is_pml) in asm.pml_cells.iter().enumerate() {
-            if is_pml {
-                pml_doms.insert(sm_cur.cell_labels[c]);
-            }
-        }
-        let mut natural_labels: HashSet<i32> = problem.pmc.iter().copied().collect();
-        let mut skip_face_labels: HashSet<i32> = problem.pec.iter().copied().collect();
-        for s in &problem.surface_impedance {
-            skip_face_labels.extend(s.labels.iter().copied());
-        }
-        for s in &problem.sheet_2d {
-            skip_face_labels.extend(s.labels.iter().copied());
-        }
-        for lp in &problem.lumped_ports {
-            skip_face_labels.extend(lp.labels.iter().copied());
-        }
-        for jj in &problem.lumped_jj {
-            skip_face_labels.extend(jj.labels.iter().copied());
-        }
-        if let Ok((sym_pec, sym_pmc)) = nyx_ems::symmetry_facet_flags(&sm_cur, problem.symmetry) {
-            for (f, &is_pmc) in sym_pmc.iter().enumerate() {
-                if is_pmc {
-                    natural_labels.insert(sm_cur.facet_labels[f]);
-                }
-            }
-            for (f, &is_pec) in sym_pec.iter().enumerate() {
-                if is_pec {
-                    skip_face_labels.insert(sm_cur.facet_labels[f]);
-                }
-            }
-        }
+        let max_rel_delta =
+            prev_result.as_ref().and_then(|prev| max_rel_goal_delta(prev, &result, adapt_goal.as_deref()));
 
-        let mut combined_eta2 = vec![0.0_f64; n_cells];
-        let mut primary_total = 0.0_f64;
-        for (m_pos, &(freq, vec_idx)) in solved.freqs.iter().take(4).enumerate() {
-            let k0 = 2.0 * PI * freq.re.abs() / nyx_ems::C0;
-            if !(k0 > 0.0 && k0.is_finite()) {
-                continue;
-            }
-            let mode = CavityCurlMode {
-                mesh: &sm_cur,
-                ned: &asm.ned,
-                x: asm.red.expand(&solved.vectors[vec_idx]),
-                order: asm.order,
-            };
-            let skip_fn = |dom: i32| pml_doms.contains(&dom);
-            let nat_fn = |lab: i32| natural_labels.contains(&lab);
-            let skip_face_fn = |lab: i32| skip_face_labels.contains(&lab);
-            let opt =
-                MaxwellOptions { k0_sq: k0 * k0, eps_r: &eps_r, mu_r: &asm.mur_phys, skip: &skip_fn, natural: &nat_fn };
-            if let Ok(ind) = maxwell_indicators_with_sheets(&sm_cur, &mode, &opt, &skip_face_fn) {
-                if m_pos == 0 {
-                    primary_total = ind.total;
-                }
-                let denom = (ind.total * ind.total).max(1.0e-300);
-                for (acc, &e2) in combined_eta2.iter_mut().zip(&ind.eta2) {
-                    *acc += e2 / denom;
+        let (dwr_ind, eta_for_metrics, has_signal, log_line) = if let Some(goal_str) = adapt_goal.as_deref() {
+            let ind = nyx_ems::dwr::compute_ems_cavity_dwr_indicator(&sm_cur, &problem, &asm, &solved, goal_str)
+                .map_err(Error::from_kernel)?;
+            let total_eta: f64 = ind.eta.iter().sum();
+            let has_sig = ind.eta.iter().any(|&v| v > 0.0 && v.is_finite());
+            let delta_str = max_rel_delta.map_or(String::new(), |d| format!(", max_rel_delta = {d:.3e}"));
+            let line = format!(
+                "Maxwell cavity DWR AMR pass {pass_idx}/{passes}: cells = {n_cells}, dofs = {}, total_eta = {total_eta:.3e}, pml_share = {:.3}, est_error = {:.3e}{delta_str}",
+                result.dofs, ind.pml_share, ind.est_error
+            );
+            let eta_vec = ind.eta.clone();
+            (Some(ind), eta_vec, has_sig, line)
+        } else {
+            let eps_r: Vec<f64> =
+                asm.eps_phys_re.iter().map(|t| ((t[0][0] + t[1][1] + t[2][2]) / 3.0).max(1.0e-12)).collect();
+            let mut pml_doms: HashSet<i32> = problem.materials.pml.keys().copied().collect();
+            for (c, &is_pml) in asm.pml_cells.iter().enumerate() {
+                if is_pml {
+                    pml_doms.insert(sm_cur.cell_labels[c]);
                 }
             }
-        }
+            let mut natural_labels: HashSet<i32> = problem.pmc.iter().copied().collect();
+            let mut skip_face_labels: HashSet<i32> = problem.pec.iter().copied().collect();
+            for s in &problem.surface_impedance {
+                skip_face_labels.extend(s.labels.iter().copied());
+            }
+            for s in &problem.sheet_2d {
+                skip_face_labels.extend(s.labels.iter().copied());
+            }
+            for lp in &problem.lumped_ports {
+                skip_face_labels.extend(lp.labels.iter().copied());
+            }
+            for jj in &problem.lumped_jj {
+                skip_face_labels.extend(jj.labels.iter().copied());
+            }
+            if let Ok((sym_pec, sym_pmc)) = nyx_ems::symmetry_facet_flags(&sm_cur, problem.symmetry) {
+                for (f, &is_pmc) in sym_pmc.iter().enumerate() {
+                    if is_pmc {
+                        natural_labels.insert(sm_cur.facet_labels[f]);
+                    }
+                }
+                for (f, &is_pec) in sym_pec.iter().enumerate() {
+                    if is_pec {
+                        skip_face_labels.insert(sm_cur.facet_labels[f]);
+                    }
+                }
+            }
 
-        let delta_str = max_rel_delta.map_or(String::new(), |d| format!(", max_rel_delta = {d:.3e}"));
-        result.log.push(format!(
-            "Maxwell AMR pass {pass_idx}/{passes}: cells = {n_cells}, dofs = {}, total_eta = {primary_total:.3e}{delta_str}",
-            result.dofs
-        ));
+            let mut combined_eta2 = vec![0.0_f64; n_cells];
+            let mut primary_total = 0.0_f64;
+            for (m_pos, &(freq, vec_idx)) in solved.freqs.iter().take(4).enumerate() {
+                let k0 = 2.0 * PI * freq.re.abs() / nyx_ems::C0;
+                if !(k0 > 0.0 && k0.is_finite()) {
+                    continue;
+                }
+                let mode = CavityCurlMode {
+                    mesh: &sm_cur,
+                    ned: &asm.ned,
+                    x: asm.red.expand(&solved.vectors[vec_idx]),
+                    order: asm.order,
+                };
+                let skip_fn = |dom: i32| pml_doms.contains(&dom);
+                let nat_fn = |lab: i32| natural_labels.contains(&lab);
+                let skip_face_fn = |lab: i32| skip_face_labels.contains(&lab);
+                let opt = MaxwellOptions {
+                    k0_sq: k0 * k0,
+                    eps_r: &eps_r,
+                    mu_r: &asm.mur_phys,
+                    skip: &skip_fn,
+                    natural: &nat_fn,
+                };
+                if let Ok(ind) = maxwell_indicators_with_sheets(&sm_cur, &mode, &opt, &skip_face_fn) {
+                    if m_pos == 0 {
+                        primary_total = ind.total;
+                    }
+                    let denom = (ind.total * ind.total).max(1.0e-300);
+                    for (acc, &e2) in combined_eta2.iter_mut().zip(&ind.eta2) {
+                        *acc += e2 / denom;
+                    }
+                }
+            }
+            let delta_str = max_rel_delta.map_or(String::new(), |d| format!(", max_rel_delta = {d:.3e}"));
+            let line = format!(
+                "Maxwell AMR pass {pass_idx}/{passes}: cells = {n_cells}, dofs = {}, total_eta = {primary_total:.3e}{delta_str}",
+                result.dofs
+            );
+            let has_sig = combined_eta2.iter().any(|&v| v > 0.0 && v.is_finite());
+            (None, combined_eta2, has_sig, line)
+        };
 
-        let has_signal = combined_eta2.iter().any(|&v| v > 0.0 && v.is_finite());
+        result.log.push(log_line);
+
         if !has_signal || max_rel_delta.is_some_and(|d| d <= rel_tol) || pass_idx == passes {
+            finalize_amr_indicators(&mut result, dwr_ind.as_ref(), effective_retain)?;
             return Ok((current_model, result));
         }
 
@@ -641,8 +793,14 @@ pub(crate) fn solve_ems_cavity_with_amr(
             warnings: vec![],
         };
         let floor = geometry_floor3(&g_in, &geom_opts, &a3).map_err(Error::Invalid)?;
-        let eq_opt = EquidistributeOptions { order: asm.order, h_max, h_min_fraction: 1.0e-4, target_cells: target_3d };
-        let met3 = indicator_metrics(&sm_cur, &combined_eta2, &eq_opt, Some(&floor)).map_err(Error::Invalid)?;
+        let met3 = if dwr_ind.is_some() {
+            dwr_indicator_metrics_3d(&sm_cur, &eta_for_metrics, asm.order, h_max, 1.0e-4, target_3d, Some(&floor))
+                .map_err(Error::Invalid)?
+        } else {
+            let eq_opt =
+                EquidistributeOptions { order: asm.order, h_max, h_min_fraction: 1.0e-4, target_cells: target_3d };
+            indicator_metrics(&sm_cur, &eta_for_metrics, &eq_opt, Some(&floor)).map_err(Error::Invalid)?
+        };
         let (g_next, _) = adapt_to_metrics3(g_in, &met3, &a3).map_err(Error::Invalid)?;
         current_model = Arc::new(MeshedModel::new(g_next.mesh, g_next.eval, g_next.labels, false)?.with_amr_adapted());
         prev_result = Some(result);
@@ -659,12 +817,144 @@ pub(crate) fn solve_ems_cavity_with_amr(
     library: &Arc<femcore::material::Library>,
     progress: &Arc<Progress>,
     done: &[(String, SolveResult)],
+    retain_amr_data: bool,
 ) -> Result<(Arc<MeshedModel>, SolveResult), Error> {
-    let r = crate::solve::solve_one_single(registry, project, &initial_model, "ems", library, progress, done)?;
+    let mut r = crate::solve::solve_one_single(registry, project, &initial_model, "ems", library, progress, done)?;
+    finalize_amr_indicators(&mut r, None, retain_amr_data || project.mesh.retain_amr_data)?;
     Ok((initial_model, r))
 }
 
-/// Runs multi-pass recovered-Hessian AMR (`femcore::adapt::{estimate, estimate3}`) over `PlotFields` for `sms` studies.
+/// Runs multi-pass goal-oriented DWR AMR (`nyx_ems::dwr`) on 3D `ems::driven` studies including PML cells.
+#[cfg(feature = "ems")]
+pub(crate) fn solve_ems_driven_with_amr_opts(
+    registry: &Registry,
+    project: &Project,
+    initial_model: Arc<MeshedModel>,
+    library: &Arc<femcore::material::Library>,
+    progress: &Arc<Progress>,
+    done: &[(String, SolveResult)],
+    retain_amr_data: bool,
+) -> Result<(Arc<MeshedModel>, SolveResult), Error> {
+    use femcore::linalg::csr::C;
+    use femcore::linalg::driver::DirectSolver;
+    use femcore::meshing::adapt3d::{adapt_to_metrics3, geometry_floor3};
+    use std::f64::consts::PI;
+
+    let effective_retain = retain_amr_data || project.mesh.retain_amr_data;
+    let passes = project.mesh.adapt_passes.unwrap_or(1);
+    if passes <= 1
+        || project.mesh.sweep.is_some()
+        || !initial_model.mesh().is_pure_simplex()
+        || initial_model.mesh().dim() != 3
+    {
+        let mut r = crate::solve::solve_one_single(registry, project, &initial_model, "ems", library, progress, done)?;
+        finalize_amr_indicators(&mut r, None, effective_retain)?;
+        return Ok((initial_model, r));
+    }
+
+    let p = crate::physics_for(registry, "ems")?;
+    let spec = project
+        .spec("ems")
+        .ok_or_else(|| Error::invalid("the project has no problem for 'ems'; add the physics first"))?;
+    nyx_physics::validate_spec(p, spec)?;
+
+    let rel_tol = project.mesh.adapt_rel_tol.unwrap_or(1.0e-3);
+    let growth = project.mesh.adapt_growth.unwrap_or(1.5).max(1.05);
+    let grade = project.mesh.adapt_grade.unwrap_or(0.4);
+    let max_cells_3d = max_cells_cap(project);
+    let h_max = project.mesh.h;
+    let geom_opts = geom_mesh_opts(project);
+    let goal_str = project.mesh.adapt_goal.as_deref().unwrap_or("s21");
+
+    let mut current_model = initial_model;
+    let mut prev_result: Option<SolveResult> = None;
+
+    for pass_idx in 1..=passes {
+        if progress.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let sm_cur = current_model.solver_mesh();
+        let n_cells = sm_cur.n_cells();
+        let mut result = {
+            let _s = femcore::progress::stage(format!(
+                "Maxwell driven DWR AMR pass {pass_idx}/{passes}: solving on {n_cells} tetrahedra"
+            ));
+            crate::solve::solve_one_single(registry, project, &current_model, "ems", library, progress, done)?
+        };
+        let ctx = crate::solve::build_solve_ctx(registry, &current_model, p, spec, library, progress, done)?;
+        let problem = nyx_ems::decode(spec, &ctx)?;
+        let asm = nyx_ems::assemble_emw_driven(&sm_cur, &problem).map_err(Error::from_kernel)?;
+        let f_rep = problem.study.reference_freq();
+        let omega = 2.0 * PI * f_rep;
+        let a_hat = asm.assemble_matrix_at(omega);
+        let rhs_hat: Vec<C> = if let Some(port0) = asm.ports.first() {
+            let (_, g0, _, _) = port0.excitation_coeffs(omega, &asm.waveports, &asm.floquet_ports);
+            port0.drive_hat().into_iter().map(|b| g0 * b).collect()
+        } else {
+            vec![femcore::linalg::csr::c(0.0, 0.0); asm.nred]
+        };
+        let solver = DirectSolver::new_general_lu(&a_hat).map_err(Error::from_kernel)?;
+        let mut y_hat = solver.solve(&rhs_hat);
+        let ay = a_hat.matvec(&y_hat);
+        let res: Vec<C> = rhs_hat.iter().zip(&ay).map(|(&r, &v)| r - v).collect();
+        let dy = solver.solve(&res);
+        for (yi, &dyi) in y_hat.iter_mut().zip(&dy) {
+            *yi += dyi;
+        }
+        let x_red: Vec<C> = y_hat.iter().zip(&asm.d_ruiz).map(|(&yi, &di)| yi * di).collect();
+        let dwr_ind = nyx_ems::dwr::compute_ems_driven_dwr_indicator(&sm_cur, &problem, &asm, f_rep, &x_red, goal_str)
+            .map_err(Error::from_kernel)?;
+
+        let max_rel_delta = prev_result.as_ref().and_then(|prev| max_rel_goal_delta(prev, &result, Some(goal_str)));
+        let total_eta: f64 = dwr_ind.eta.iter().sum();
+        let delta_str = max_rel_delta.map_or(String::new(), |d| format!(", max_rel_delta = {d:.3e}"));
+        result.log.push(format!(
+            "Maxwell driven DWR AMR pass {pass_idx}/{passes}: cells = {n_cells}, dofs = {}, total_eta = {total_eta:.3e}, pml_share = {:.3}, est_error = {:.3e}{delta_str}",
+            result.dofs, dwr_ind.pml_share, dwr_ind.est_error
+        ));
+
+        let has_signal = dwr_ind.eta.iter().any(|&v| v > 0.0 && v.is_finite());
+        if !has_signal || max_rel_delta.is_some_and(|d| d <= rel_tol) || pass_idx == passes {
+            finalize_amr_indicators(&mut result, Some(&dwr_ind), effective_retain)?;
+            return Ok((current_model, result));
+        }
+
+        let target_3d = ((n_cells as f64) * growth).min(max_cells_3d as f64).max((n_cells as f64) + 8.0);
+        let a3 = Adaptive { scale: 1.0, grade, max_cells: Some(max_cells_3d) };
+        let g_in = MeshedGeom {
+            mesh: (*sm_cur).clone(),
+            cells: None,
+            labels: current_model.labels().clone(),
+            eval: current_model.evaluated().clone(),
+            warnings: vec![],
+        };
+        let floor = geometry_floor3(&g_in, &geom_opts, &a3).map_err(Error::Invalid)?;
+        let met3 = dwr_indicator_metrics_3d(&sm_cur, &dwr_ind.eta, asm.order, h_max, 1.0e-4, target_3d, Some(&floor))
+            .map_err(Error::Invalid)?;
+        let (g_next, _) = adapt_to_metrics3(g_in, &met3, &a3).map_err(Error::Invalid)?;
+        current_model = Arc::new(MeshedModel::new(g_next.mesh, g_next.eval, g_next.labels, false)?.with_amr_adapted());
+        prev_result = Some(result);
+    }
+
+    unreachable!("Maxwell driven DWR AMR loop returns on final pass")
+}
+
+#[cfg(not(feature = "ems"))]
+pub(crate) fn solve_ems_driven_with_amr_opts(
+    registry: &Registry,
+    project: &Project,
+    initial_model: Arc<MeshedModel>,
+    library: &Arc<femcore::material::Library>,
+    progress: &Arc<Progress>,
+    done: &[(String, SolveResult)],
+    retain_amr_data: bool,
+) -> Result<(Arc<MeshedModel>, SolveResult), Error> {
+    let mut r = crate::solve::solve_one_single(registry, project, &initial_model, "ems", library, progress, done)?;
+    finalize_amr_indicators(&mut r, None, retain_amr_data || project.mesh.retain_amr_data)?;
+    Ok((initial_model, r))
+}
+
+/// Runs multi-pass recovered-Hessian (`femcore::adapt::{estimate, estimate3}`) or goal-oriented DWR (`nyx_sms::dwr`) AMR for `sms`.
 pub(crate) fn solve_sms_with_amr(
     registry: &Registry,
     project: &Project,
@@ -672,21 +962,40 @@ pub(crate) fn solve_sms_with_amr(
     library: &Arc<femcore::material::Library>,
     progress: &Arc<Progress>,
     done: &[(String, SolveResult)],
+    retain_amr_data: bool,
 ) -> Result<(Arc<MeshedModel>, SolveResult), Error> {
     use femcore::adapt::estimate::{estimator_metrics as estimator_metrics_2d, Estimator};
     use femcore::adapt::estimate3::estimator_metrics as estimator_metrics_3d;
     use femcore::meshing::adapt3d::{adapt_to_metrics3, geometry_floor3};
 
+    let effective_retain = retain_amr_data || project.mesh.retain_amr_data;
     let passes = project.mesh.adapt_passes.unwrap_or(1);
     let sms_phys = crate::physics_for(registry, "sms")?;
     let has_upstream = !done.is_empty()
         && sms_phys.imports().iter().any(|imp| {
             done.iter().any(|(c, _)| registry.get(c).is_some_and(|q| q.exports().iter().any(|e| e.role == imp.role)))
         });
-    if passes <= 1 || has_upstream || project.mesh.sweep.is_some() || !initial_model.mesh().is_pure_simplex() {
-        let r = crate::solve::solve_one_single(registry, project, &initial_model, "sms", library, progress, done)?;
+    let spec = project
+        .spec("sms")
+        .ok_or_else(|| Error::invalid("the project has no problem for 'sms'; add the physics first"))?;
+    let is_dwr_study = matches!(spec.study.kind.as_str(), "axisymmetric_eigenfrequency" | "eigenfrequency" | "modes");
+    let use_dwr = cfg!(feature = "sms")
+        && is_dwr_study
+        && (project.mesh.adapt_goal.is_some()
+            || (spec.study.kind == "axisymmetric_eigenfrequency"
+                && !initial_model.evaluated().pml_regions().is_empty()));
+    let allow_structured_2d_dwr =
+        use_dwr && initial_model.mesh().dim() == 2 && !initial_model.evaluated().pml_regions().is_empty();
+    if passes <= 1
+        || has_upstream
+        || project.mesh.sweep.is_some()
+        || (!initial_model.mesh().is_pure_simplex() && !allow_structured_2d_dwr)
+    {
+        let mut r = crate::solve::solve_one_single(registry, project, &initial_model, "sms", library, progress, done)?;
+        finalize_amr_indicators(&mut r, None, effective_retain)?;
         return Ok((initial_model, r));
     }
+    let goal_str = project.mesh.adapt_goal.as_deref().unwrap_or("auto");
 
     let rel_tol = project.mesh.adapt_rel_tol.unwrap_or(1.0e-3);
     let growth = project.mesh.adapt_growth.unwrap_or(1.5).max(1.05);
@@ -709,34 +1018,43 @@ pub(crate) fn solve_sms_with_amr(
             ));
             crate::solve::solve_one_single(registry, project, &current_model, "sms", library, progress, done)?
         };
-        let max_rel_delta = prev_result.as_ref().and_then(|prev| max_rel_result_delta(prev, &result));
-        let delta_str = max_rel_delta.map_or(String::new(), |d| format!(", max_rel_delta = {d:.3e}"));
-        result
-            .log
-            .push(format!("SMS AMR pass {pass_idx}/{passes}: cells = {n_cells}, dofs = {}{delta_str}", result.dofs));
+        let sm_cur = current_model.solver_mesh();
+        #[cfg(feature = "sms")]
+        let dwr_ind = if use_dwr {
+            let ctx = crate::solve::build_solve_ctx(registry, &current_model, sms_phys, spec, library, progress, done)?;
+            let problem = nyx_sms::decode(spec, &ctx)?;
+            Some(
+                nyx_sms::dwr::compute_sms_dwr_indicator(&sm_cur, &problem, &result, goal_str)
+                    .map_err(Error::from_kernel)?,
+            )
+        } else {
+            None
+        };
+        #[cfg(not(feature = "sms"))]
+        let dwr_ind: Option<CellErrorIndicator> = None;
 
-        if max_rel_delta.is_some_and(|d| d <= rel_tol) || pass_idx == passes {
+        let max_rel_delta =
+            prev_result.as_ref().and_then(|prev| max_rel_goal_delta(prev, &result, use_dwr.then_some(goal_str)));
+        let delta_str = max_rel_delta.map_or(String::new(), |d| format!(", max_rel_delta = {d:.3e}"));
+        if let Some(ref ind) = dwr_ind {
+            let total_eta: f64 = ind.eta.iter().sum();
+            result.log.push(format!(
+                "SMS DWR AMR pass {pass_idx}/{passes}: cells = {n_cells}, dofs = {}, total_eta = {total_eta:.3e}, pml_share = {:.3}, est_error = {:.3e}{delta_str}",
+                result.dofs, ind.pml_share, ind.est_error
+            ));
+        } else {
+            result.log.push(format!(
+                "SMS AMR pass {pass_idx}/{passes}: cells = {n_cells}, dofs = {}{delta_str}",
+                result.dofs
+            ));
+        }
+
+        let has_dwr_signal = dwr_ind.as_ref().is_none_or(|ind| ind.eta.iter().any(|&v| v > 0.0 && v.is_finite()));
+        if !has_dwr_signal || max_rel_delta.is_some_and(|d| d <= rel_tol) || pass_idx == passes {
+            finalize_amr_indicators(&mut result, dwr_ind.as_ref(), effective_retain)?;
             return Ok((current_model, result));
         }
 
-        let est = if let Some(sol) = result.solutions.last() {
-            let has_field = |n: &str| sol.fields.iter().any(|f| f.name == n);
-            if has_field("von Mises") {
-                Estimator { fields: vec!["von Mises".into()], ..Estimator::default() }
-            } else {
-                let comps: Vec<String> =
-                    ["ux", "uy", "uz"].into_iter().filter(|n| has_field(n)).map(String::from).collect();
-                if comps.len() >= 2 {
-                    Estimator { fields: comps, combine: true, ..Estimator::default() }
-                } else {
-                    Estimator::default()
-                }
-            }
-        } else {
-            Estimator::default()
-        };
-
-        let sm_cur = current_model.solver_mesh();
         let g_in = MeshedGeom {
             mesh: (*sm_cur).clone(),
             cells: None,
@@ -747,22 +1065,91 @@ pub(crate) fn solve_sms_with_amr(
         let target_cells = ((n_cells as f64) * growth).min(max_cells_cap as f64).max((n_cells as f64) + 8.0);
         let adapt_cfg = Adaptive { scale: 1.0, grade, max_cells: Some(max_cells_cap) };
 
-        let next_geom = if sm_cur.dim == 2 {
-            let met2 = match estimator_metrics_2d(&g_in, &result, &est, &geom_opts, target_cells) {
-                Ok(m) => m,
-                Err(_) => return Ok((current_model, result)),
-            };
-            adapt_to_metrics(g_in, &met2, &adapt_cfg).map_err(Error::Invalid)?.0
+        current_model = if let Some(ref ind) = dwr_ind {
+            let order = (spec.order as usize).clamp(1, 2);
+            if sm_cur.dim == 2 && !current_model.mesh().is_pure_simplex() {
+                let met2_all = dwr_indicator_metrics_2d(&sm_cur, &ind.eta, order, h_max, 1.0e-4, target_cells, None)
+                    .map_err(Error::Invalid)?;
+                let (g_phys, phys_to_full) =
+                    femcore::meshing::pml_geom::extract_physical_simplex_2d(&g_in).map_err(Error::Invalid)?;
+                let floor2 = geometry_floor(&g_phys, &geom_opts, &adapt_cfg).map_err(Error::Invalid)?;
+                let met2_phys: Vec<femcore::adapt::metric::Sym<2>> = phys_to_full
+                    .iter()
+                    .enumerate()
+                    .map(|(pv, &fv)| femcore::adapt::metric::intersect(&met2_all[fv], &floor2[pv]))
+                    .collect();
+                let g_phys_next = adapt_to_metrics(g_phys, &met2_phys, &adapt_cfg).map_err(Error::Invalid)?.0;
+                match femcore::meshing::pml_geom::structured_pml_native_with_curved(g_phys_next, project.mesh.curved)
+                    .map_err(Error::Invalid)?
+                {
+                    femcore::meshing::pml_geom::Native::Cells(cells, _) => Arc::new(
+                        MeshedModel::from_exchange_swept(
+                            nyx_physics::Mesh::D2(cells),
+                            current_model.evaluated().clone(),
+                            current_model.labels().clone(),
+                            None,
+                        )?
+                        .with_amr_adapted(),
+                    ),
+                    femcore::meshing::pml_geom::Native::Unchanged(g_u, _) => {
+                        Arc::new(MeshedModel::new(g_u.mesh, g_u.eval, g_u.labels, false)?.with_amr_adapted())
+                    }
+                }
+            } else if sm_cur.dim == 2 {
+                let floor2 = geometry_floor(&g_in, &geom_opts, &adapt_cfg).map_err(Error::Invalid)?;
+                let met2 =
+                    dwr_indicator_metrics_2d(&sm_cur, &ind.eta, order, h_max, 1.0e-4, target_cells, Some(&floor2))
+                        .map_err(Error::Invalid)?;
+                let next_geom = adapt_to_metrics(g_in, &met2, &adapt_cfg).map_err(Error::Invalid)?.0;
+                Arc::new(MeshedModel::new(next_geom.mesh, next_geom.eval, next_geom.labels, false)?.with_amr_adapted())
+            } else {
+                let floor3 = geometry_floor3(&g_in, &geom_opts, &adapt_cfg).map_err(Error::Invalid)?;
+                let met3 =
+                    dwr_indicator_metrics_3d(&sm_cur, &ind.eta, order, h_max, 1.0e-4, target_cells, Some(&floor3))
+                        .map_err(Error::Invalid)?;
+                let next_geom = adapt_to_metrics3(g_in, &met3, &adapt_cfg).map_err(Error::Invalid)?.0;
+                Arc::new(MeshedModel::new(next_geom.mesh, next_geom.eval, next_geom.labels, false)?.with_amr_adapted())
+            }
         } else {
-            let floor = geometry_floor3(&g_in, &geom_opts, &adapt_cfg).map_err(Error::Invalid)?;
-            let met3 = match estimator_metrics_3d(&sm_cur, &result, &est, h_max, target_cells, Some(&floor)) {
-                Ok(m) => m,
-                Err(_) => return Ok((current_model, result)),
+            let est = if let Some(sol) = result.solutions.last() {
+                let has_field = |n: &str| sol.fields.iter().any(|f| f.name == n);
+                if has_field("von Mises") {
+                    Estimator { fields: vec!["von Mises".into()], ..Estimator::default() }
+                } else {
+                    let comps: Vec<String> =
+                        ["ux", "uy", "uz"].into_iter().filter(|n| has_field(n)).map(String::from).collect();
+                    if comps.len() >= 2 {
+                        Estimator { fields: comps, combine: true, ..Estimator::default() }
+                    } else {
+                        Estimator::default()
+                    }
+                }
+            } else {
+                Estimator::default()
             };
-            adapt_to_metrics3(g_in, &met3, &adapt_cfg).map_err(Error::Invalid)?.0
+
+            let next_geom = if sm_cur.dim == 2 {
+                let met2 = match estimator_metrics_2d(&g_in, &result, &est, &geom_opts, target_cells) {
+                    Ok(m) => m,
+                    Err(_) => {
+                        finalize_amr_indicators(&mut result, None, effective_retain)?;
+                        return Ok((current_model, result));
+                    }
+                };
+                adapt_to_metrics(g_in, &met2, &adapt_cfg).map_err(Error::Invalid)?.0
+            } else {
+                let floor = geometry_floor3(&g_in, &geom_opts, &adapt_cfg).map_err(Error::Invalid)?;
+                let met3 = match estimator_metrics_3d(&sm_cur, &result, &est, h_max, target_cells, Some(&floor)) {
+                    Ok(m) => m,
+                    Err(_) => {
+                        finalize_amr_indicators(&mut result, None, effective_retain)?;
+                        return Ok((current_model, result));
+                    }
+                };
+                adapt_to_metrics3(g_in, &met3, &adapt_cfg).map_err(Error::Invalid)?.0
+            };
+            Arc::new(MeshedModel::new(next_geom.mesh, next_geom.eval, next_geom.labels, false)?.with_amr_adapted())
         };
-        current_model =
-            Arc::new(MeshedModel::new(next_geom.mesh, next_geom.eval, next_geom.labels, false)?.with_amr_adapted());
         prev_result = Some(result);
     }
 

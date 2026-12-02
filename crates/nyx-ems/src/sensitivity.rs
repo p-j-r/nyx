@@ -19,23 +19,34 @@ use crate::cavity::{
     assemble_emw_eigen, assemble_maxwell_with_pml, basis3_keyed, safe_curved_jacobian, solve_emw_modes, Ned3,
 };
 use crate::driven::{assemble_emw_driven, DrivenAssembly};
+use crate::ibc::EPS0;
 use crate::mixed_ops::{simplex_cell_materials_3d, EmPmlTable};
 use crate::modes::C0;
 use crate::modes_complex::{
     assemble_modes_complex, assemble_modes_complex_quad_pml, assemble_modes_complex_with_bcs_and_symmetry_and_sheets,
     solve_mode_pairs_complex, ModeAssemblyC,
 };
+use crate::nonlinear::{
+    assemble_nonlinear_driven, assemble_nonlinear_modes, build_harmonic_drive_rhs, compute_port_outputs,
+    compute_stored_energy_3d, eval_chi2_residual_and_jacobian, eval_chi3_residual_and_jacobian,
+    eval_nonlinear_mode_bordered, solve_nonlinear_driven_system, solve_nonlinear_modes_continuation, Chi2CouplingMode,
+    NonlinearDrivenAssembly, NonlinearProcess,
+};
 use crate::problem::{decode, Problem, Study, Symmetry};
 use crate::Ems;
 use femcore::edge::{cell_data, edge_basis, tri_g};
 use femcore::fem::{geometry, quad_rule, quad_rule_collapsed, shape, CurvedTet};
-use femcore::linalg::csr::{c, CCsr, C};
+use femcore::linalg::csr::{c, CCsr, RCsr, C};
+use femcore::linalg::driver::DirectSolver;
 use femcore::linalg::equilibrate::scale_symmetric;
 use femcore::linalg::nep::NonlinearEigenProblem;
 use femcore::linalg::prom::{
     run_greedy_prom_sweep, solve_dense_complex_multi, ImageProm, PromLinearSolver, PromOperator, SparseDrivenSolver,
 };
-use femcore::linalg::sens::{eigenvalue_derivative, left_eigenvector, match_modes, nonlinear_eigenvalue_derivative};
+use femcore::linalg::sens::{
+    biorthogonalize_cluster, degenerate_eigenvalue_derivative, detect_degenerate_cluster, eigenvalue_derivative,
+    left_eigenvector, match_modes, nonlinear_eigenvalue_derivative, rotated_cluster_cell_derivatives,
+};
 use femcore::optical::{cell_materials, EpsC};
 use femcore::topology::{displace_simplex_mesh, optical_eps_interpolate, OpticalInterpMode};
 use nyx_physics::{
@@ -70,17 +81,16 @@ pub fn compute_sensitivity(
         Study::Bloch { .. } => bloch_sensitivity(mesh, ctx, &base_problem, req),
         Study::Driven { .. } => driven_sensitivity(mesh, ctx, &base_problem, req),
         Study::Eme { .. } => eme_sensitivity(mesh, ctx, &base_problem, req),
-        Study::AxisymmetricModes { .. }
-        | Study::NonlinearDriven(_)
-        | Study::NonlinearModes(_)
-        | Study::Dgtd(_)
-        | Study::Fdtd(..) => Err(Error::Unsupported(
-            "sensitivity is supported on linear modes, cavity, bloch, driven, and eme studies".into(),
+        Study::Fdtd(..) => crate::fdtd::adjoint::compute_fdtd_sensitivity(mesh, ctx, &base_problem, req),
+        Study::NonlinearDriven(_) => nonlinear_driven_sensitivity(mesh, ctx, &base_problem, req),
+        Study::NonlinearModes(_) => nonlinear_modes_sensitivity(mesh, ctx, &base_problem, req),
+        Study::AxisymmetricModes { .. } | Study::Dgtd(_) => Err(Error::Unsupported(
+            "sensitivity is supported on linear modes, cavity, bloch, driven, eme, and fdtd studies".into(),
         )),
     }
 }
 
-fn build_topology_states(
+pub(crate) fn build_topology_states(
     simplex: &Discretisation,
     ctx: &Ctx,
     req: &SensitivityRequest,
@@ -222,6 +232,26 @@ fn eval_freq_or_q_objective(obj: &SensitivityObjective, f_hz: C) -> Result<(f64,
             "ems cavity sensitivity supports Eigenfrequency and QualityFactor, got '{other:?}'"
         ))),
     }
+}
+
+fn select_degenerate_branch(
+    dir_dlam: &[C],
+    rank: usize,
+    dlam_to_val: C,
+    weight: C,
+    param_idx: usize,
+    aux_scalars: &mut BTreeMap<String, f64>,
+) -> f64 {
+    let mut g_sel = 0.0_f64;
+    for (k, &dlam) in dir_dlam.iter().enumerate() {
+        let val = dlam * dlam_to_val;
+        let gk = weight.re * val.re + weight.im * val.im;
+        aux_scalars.insert(format!("degenerate_split_{param_idx}_{k}"), gk);
+        if k == rank {
+            g_sel = gk;
+        }
+    }
+    g_sel
 }
 
 // ---------------------------------------------------------------------------
@@ -456,10 +486,22 @@ fn waveguide_sensitivity(
     let mut beta = neff * k0;
     let mut lambda = -(beta * beta);
 
-    // For complex-symmetric (`!asm.is_non_symmetric && asm.a1.is_none()`) pencils, `modes_complex`
+    let evals_pre: Vec<C> = neffs.iter().map(|&n| -((n * k0) * (n * k0))).collect();
+    let mut cluster = detect_degenerate_cluster(&evals_pre, mode_idx, 1e-5);
+    cluster.sort_by(|&a, &b| {
+        evals_pre[a]
+            .re
+            .total_cmp(&evals_pre[b].re)
+            .then_with(|| evals_pre[a].im.total_cmp(&evals_pre[b].im))
+            .then_with(|| a.cmp(&b))
+    });
+    let cluster_rank = cluster.iter().position(|&i| i == mode_idx).unwrap_or(0);
+    let is_degenerate = cluster.len() > 1 && asm.a1.is_none();
+
+    // For simple complex-symmetric (`!asm.is_non_symmetric && asm.a1.is_none()`) pencils, `modes_complex`
     // skips `left_eigenvector` (`y = conj(x)`), leaving Krylov eigenvector residual `~1e-6` (`~1e-12`
     // in Rayleigh quotient). Two inverse-iteration steps polish `(x, y)` to machine precision (`~1e-15`).
-    if asm.a1.is_none() && !asm.is_non_symmetric {
+    if !is_degenerate && asm.a1.is_none() && !asm.is_non_symmetric {
         if let Ok(y_pol) = left_eigenvector(&asm.a, Some(&asm.b), lambda, &y_vecs[mode_idx], 2) {
             let x_pol: Vec<C> = y_pol.iter().map(|z| z.conj()).collect();
             let mut xf_full = vec![c(0.0, 0.0); asm.n_tot];
@@ -523,11 +565,23 @@ fn waveguide_sensitivity(
     };
 
     let (objective, dneff_weight, mut aux_scalars) = eval_neff_or_q_objective(&req.objective, neff)?;
+    if is_degenerate {
+        aux_scalars.insert("degenerate_cluster_size".into(), cluster.len() as f64);
+    }
+    let x_cluster: Vec<Vec<C>> =
+        if is_degenerate { cluster.iter().map(|&i| x_vecs[i].clone()).collect() } else { Vec::new() };
+    let y_cluster: Vec<Vec<C>> =
+        if is_degenerate { cluster.iter().map(|&i| y_vecs[i].clone()).collect() } else { Vec::new() };
 
     // lambda = -(k0 * neff)^2 => dneff/dp = -dlambda/dp / (2 * k0^2 * neff)
     let dlam_to_dneff = c(-1.0, 0.0) / (neff * (2.0 * k0 * k0));
 
-    let eval_dneff_from_asm = |asm_p: &ModeAssemblyC, asm_m: &ModeAssemblyC, inv_2h: C| -> Result<C, Error> {
+    let eval_param_grad_from_asm = |param_idx: usize,
+                                    asm_p: &ModeAssemblyC,
+                                    asm_m: &ModeAssemblyC,
+                                    inv_2h: C,
+                                    aux: &mut BTreeMap<String, f64>|
+     -> Result<f64, Error> {
         let da = CCsr::axpby(inv_2h, &asm_p.a, -inv_2h, &asm_m.a);
         let db = CCsr::axpby(inv_2h, &asm_p.b, -inv_2h, &asm_m.b);
         if let Some((ref nep, ref y_nep)) = nep_coupled {
@@ -537,10 +591,23 @@ fn waveguide_sensitivity(
             let dja1 = CCsr::axpby(inv_2h * c(0.0, 1.0), a1p, -inv_2h * c(0.0, 1.0), a1m);
             let dt = NonlinearEigenProblem::polynomial(vec![da, dja1, db]).map_err(|e| Error::Solver(e.to_string()))?;
             let dbeta = nonlinear_eigenvalue_derivative(nep, &dt, beta, x_free, y_nep);
-            Ok(dbeta / k0)
+            let dneff = dbeta / k0;
+            Ok(dneff_weight.re * dneff.re + dneff_weight.im * dneff.im)
+        } else if is_degenerate {
+            let deg = degenerate_eigenvalue_derivative(lambda, &x_cluster, &y_cluster, Some(&asm.b), &da, Some(&db))
+                .map_err(|e| Error::Solver(e.to_string()))?;
+            Ok(select_degenerate_branch(
+                &deg.directional_derivatives,
+                cluster_rank,
+                dlam_to_dneff,
+                dneff_weight,
+                param_idx,
+                aux,
+            ))
         } else {
             let dlam = eigenvalue_derivative(lambda, x_free, y_free, Some(&asm.b), &da, Some(&db));
-            Ok(dlam * dlam_to_dneff)
+            let dneff = dlam * dlam_to_dneff;
+            Ok(dneff_weight.re * dneff.re + dneff_weight.im * dneff.im)
         }
     };
 
@@ -579,8 +646,7 @@ fn waveguide_sensitivity(
                     .map_err(Error::from_kernel)?;
                 let asm_m = assemble_2d_waveguide_for_sens(&simplex, &prob_m, freq, &eps_overrides)
                     .map_err(Error::from_kernel)?;
-                let dneff = eval_dneff_from_asm(&asm_p, &asm_m, c(1.0 / (2.0 * h), 0.0))?;
-                let g = dneff_weight.re * dneff.re + dneff_weight.im * dneff.im;
+                let g = eval_param_grad_from_asm(idx, &asm_p, &asm_m, c(1.0 / (2.0 * h), 0.0), &mut aux_scalars)?;
                 gradients.push(vec![g]);
                 flat_gradient.push(g);
             }
@@ -595,8 +661,7 @@ fn waveguide_sensitivity(
                     .map_err(Error::from_kernel)?;
                 let asm_m = assemble_2d_waveguide_for_sens(&mm, base_problem, freq, &eps_overrides)
                     .map_err(Error::from_kernel)?;
-                let dneff = eval_dneff_from_asm(&asm_p, &asm_m, c(1.0 / (2.0 * h), 0.0))?;
-                let g = dneff_weight.re * dneff.re + dneff_weight.im * dneff.im;
+                let g = eval_param_grad_from_asm(idx, &asm_p, &asm_m, c(1.0 / (2.0 * h), 0.0), &mut aux_scalars)?;
                 gradients.push(vec![g]);
                 flat_gradient.push(g);
             }
@@ -612,37 +677,138 @@ fn waveguide_sensitivity(
             } => {
                 let st = &topo_states[&idx];
                 let dcells = st.filter.design_cells();
-                let edots = cell_2d_waveguide_eps_dots(
-                    &simplex,
-                    base_problem.order,
-                    k0,
-                    lambda,
-                    &et_l[mode_idx],
-                    &phi_l[mode_idx],
-                    &et_r[mode_idx],
-                    &phi_r[mode_idx],
-                    dcells,
-                );
-                let dj_dbar: Vec<f64> = st
-                    .rho_bar
-                    .iter()
-                    .zip(&edots)
-                    .map(|(&rb, &edot)| {
-                        let (_, deps) = optical_interp_of_param(
-                            rb,
-                            *simp_penalty,
-                            *ramp_q,
-                            *val_min,
-                            *val_max,
-                            *val_min_im,
-                            *val_max_im,
-                            *plasmon_damping,
+                let dj_dbar: Vec<f64> = if is_degenerate {
+                    let (xb, yb) = biorthogonalize_cluster(&x_cluster, &y_cluster, Some(&asm.b))
+                        .map_err(|e| Error::Solver(e.to_string()))?;
+                    let mc = cluster.len();
+                    let unpack = |vf: &[C]| -> (Vec<C>, Vec<C>) {
+                        let mut full = vec![c(0.0, 0.0); asm.n_tot];
+                        for (a, &dof) in asm.free.iter().enumerate() {
+                            full[dof] = vf[a];
+                        }
+                        let et = full[..asm.net].to_vec();
+                        let ph = full[asm.net..].iter().map(|&v| v / k0).collect();
+                        (et, ph)
+                    };
+                    let rx: Vec<(Vec<C>, Vec<C>)> = xb.iter().map(|v| unpack(v)).collect();
+                    let ly: Vec<(Vec<C>, Vec<C>)> = yb.iter().map(|v| unpack(v)).collect();
+                    if mc <= 4 {
+                        let mut pair_dots = vec![vec![Vec::new(); mc]; mc];
+                        for a in 0..mc {
+                            for b in 0..mc {
+                                pair_dots[a][b] = cell_2d_waveguide_eps_dots(
+                                    &simplex,
+                                    base_problem.order,
+                                    k0,
+                                    lambda,
+                                    &ly[a].0,
+                                    &ly[a].1,
+                                    &rx[b].0,
+                                    &rx[b].1,
+                                    dcells,
+                                );
+                            }
+                        }
+                        let mut h_cells = Vec::with_capacity(dcells.len());
+                        for (slot, &rb) in st.rho_bar.iter().enumerate() {
+                            let (_, deps) = optical_interp_of_param(
+                                rb,
+                                *simp_penalty,
+                                *ramp_q,
+                                *val_min,
+                                *val_max,
+                                *val_min_im,
+                                *val_max_im,
+                                *plasmon_damping,
+                            );
+                            let mut h_cell = vec![vec![c(0.0, 0.0); mc]; mc];
+                            for a in 0..mc {
+                                for b in 0..mc {
+                                    h_cell[a][b] = pair_dots[a][b][slot] * deps;
+                                }
+                            }
+                            h_cells.push(h_cell);
+                        }
+                        let (dir_dlam, per_cell) = rotated_cluster_cell_derivatives(&h_cells, cluster_rank)
+                            .map_err(|e| Error::Solver(e.to_string()))?;
+                        let _ = select_degenerate_branch(
+                            &dir_dlam,
+                            cluster_rank,
+                            dlam_to_dneff,
+                            dneff_weight,
+                            idx,
+                            &mut aux_scalars,
                         );
-                        let dlam = (edot * deps) / denom_ybx;
-                        let dneff = dlam * dlam_to_dneff;
-                        dneff_weight.re * dneff.re + dneff_weight.im * dneff.im
-                    })
-                    .collect();
+                        per_cell
+                            .into_iter()
+                            .map(|dlam| {
+                                let dneff = dlam * dlam_to_dneff;
+                                dneff_weight.re * dneff.re + dneff_weight.im * dneff.im
+                            })
+                            .collect()
+                    } else {
+                        let edots = cell_2d_waveguide_eps_dots(
+                            &simplex,
+                            base_problem.order,
+                            k0,
+                            lambda,
+                            &ly[cluster_rank].0,
+                            &ly[cluster_rank].1,
+                            &rx[cluster_rank].0,
+                            &rx[cluster_rank].1,
+                            dcells,
+                        );
+                        st.rho_bar
+                            .iter()
+                            .zip(&edots)
+                            .map(|(&rb, &edot)| {
+                                let (_, deps) = optical_interp_of_param(
+                                    rb,
+                                    *simp_penalty,
+                                    *ramp_q,
+                                    *val_min,
+                                    *val_max,
+                                    *val_min_im,
+                                    *val_max_im,
+                                    *plasmon_damping,
+                                );
+                                let dneff = (edot * deps) * dlam_to_dneff;
+                                dneff_weight.re * dneff.re + dneff_weight.im * dneff.im
+                            })
+                            .collect()
+                    }
+                } else {
+                    let edots = cell_2d_waveguide_eps_dots(
+                        &simplex,
+                        base_problem.order,
+                        k0,
+                        lambda,
+                        &et_l[mode_idx],
+                        &phi_l[mode_idx],
+                        &et_r[mode_idx],
+                        &phi_r[mode_idx],
+                        dcells,
+                    );
+                    st.rho_bar
+                        .iter()
+                        .zip(&edots)
+                        .map(|(&rb, &edot)| {
+                            let (_, deps) = optical_interp_of_param(
+                                rb,
+                                *simp_penalty,
+                                *ramp_q,
+                                *val_min,
+                                *val_max,
+                                *val_min_im,
+                                *val_max_im,
+                                *plasmon_damping,
+                            );
+                            let dlam = (edot * deps) / denom_ybx;
+                            let dneff = dlam * dlam_to_dneff;
+                            dneff_weight.re * dneff.re + dneff_weight.im * dneff.im
+                        })
+                        .collect()
+                };
                 let g_rho = st.pullback(&dj_dbar)?;
                 let (vf, vf_grad) = st.volume_fraction_and_grad()?;
                 aux_scalars.insert(format!("volume_fraction_{idx}"), vf);
@@ -882,17 +1048,51 @@ fn cavity_sensitivity(
     let k0_eig = f_hz * (2.0 * PI / C0);
     let lambda = k0_eig * k0_eig;
     let x_red = &x_vecs[mode_idx];
-    let y_red = if !asm.is_non_symmetric && asm.kc.is_hermitian(1e-10) && asm.mc.is_hermitian(1e-10) {
-        x_red.clone()
-    } else if !asm.is_non_symmetric && asm.kc.is_symmetric(1e-10) && asm.mc.is_symmetric(1e-10) {
-        x_red.iter().map(|z| z.conj()).collect()
-    } else {
-        left_eigenvector(&asm.kc, Some(&asm.mc), lambda, x_red, 4).map_err(|e| Error::Solver(e.to_string()))?
+    let is_herm = !asm.is_non_symmetric && asm.kc.is_hermitian(1e-10) && asm.mc.is_hermitian(1e-10);
+    let is_sym = !asm.is_non_symmetric && asm.kc.is_symmetric(1e-10) && asm.mc.is_symmetric(1e-10);
+    let left_of = |lam_i: C, xv: &[C]| -> Result<Vec<C>, Error> {
+        if is_herm {
+            Ok(xv.to_vec())
+        } else if is_sym {
+            Ok(xv.iter().map(|z| z.conj()).collect())
+        } else {
+            left_eigenvector(&asm.kc, Some(&asm.mc), lam_i, xv, 4).map_err(|e| Error::Solver(e.to_string()))
+        }
     };
+    let y_red = left_of(lambda, x_red)?;
 
     let (objective, df_weight, mut aux_scalars) = eval_freq_or_q_objective(&req.objective, f_hz)?;
     // lambda = (2 pi f / c0)^2 => df/dp = (c0^2 / (8 pi^2 f)) * dlambda/dp
     let dlam_to_df = c(C0 * C0 / (8.0 * PI * PI), 0.0) / f_hz;
+
+    let evals_cav: Vec<C> = freqs
+        .iter()
+        .map(|&f| {
+            let k = f * (2.0 * PI / C0);
+            k * k
+        })
+        .collect();
+    let mut cluster = detect_degenerate_cluster(&evals_cav, mode_idx, 1e-5);
+    cluster.sort_by(|&a, &b| {
+        evals_cav[a]
+            .re
+            .total_cmp(&evals_cav[b].re)
+            .then_with(|| evals_cav[a].im.total_cmp(&evals_cav[b].im))
+            .then_with(|| a.cmp(&b))
+    });
+    let cluster_rank = cluster.iter().position(|&i| i == mode_idx).unwrap_or(0);
+    let is_degenerate = cluster.len() > 1;
+    let (x_cluster, y_cluster): (Vec<Vec<C>>, Vec<Vec<C>>) = if is_degenerate {
+        aux_scalars.insert("degenerate_cluster_size".into(), cluster.len() as f64);
+        let xs: Vec<Vec<C>> = cluster.iter().map(|&i| x_vecs[i].clone()).collect();
+        let mut ys = Vec::with_capacity(cluster.len());
+        for &i in &cluster {
+            ys.push(left_of(evals_cav[i], &x_vecs[i])?);
+        }
+        (xs, ys)
+    } else {
+        (Vec::new(), Vec::new())
+    };
 
     let mx_red = asm.mc.matvec(x_red);
     let denom_ymx: C = y_red.iter().zip(&mx_red).map(|(&yi, &mxi)| yi.conj() * mxi).sum();
@@ -935,9 +1135,23 @@ fn cavity_sensitivity(
                 let inv_2h = c(1.0 / (2.0 * h), 0.0);
                 let dk = CCsr::axpby(inv_2h, &asm_p.kc, -inv_2h, &asm_m.kc);
                 let dm = CCsr::axpby(inv_2h, &asm_p.mc, -inv_2h, &asm_m.mc);
-                let dlam = eigenvalue_derivative(lambda, x_red, &y_red, Some(&asm.mc), &dk, Some(&dm));
-                let df = dlam * dlam_to_df;
-                let g = df_weight.re * df.re + df_weight.im * df.im;
+                let g = if is_degenerate {
+                    let deg =
+                        degenerate_eigenvalue_derivative(lambda, &x_cluster, &y_cluster, Some(&asm.mc), &dk, Some(&dm))
+                            .map_err(|e| Error::Solver(e.to_string()))?;
+                    select_degenerate_branch(
+                        &deg.directional_derivatives,
+                        cluster_rank,
+                        dlam_to_df,
+                        df_weight,
+                        idx,
+                        &mut aux_scalars,
+                    )
+                } else {
+                    let dlam = eigenvalue_derivative(lambda, x_red, &y_red, Some(&asm.mc), &dk, Some(&dm));
+                    let df = dlam * dlam_to_df;
+                    df_weight.re * df.re + df_weight.im * df.im
+                };
                 gradients.push(vec![g]);
                 flat_gradient.push(g);
             }
@@ -953,9 +1167,23 @@ fn cavity_sensitivity(
                 let inv_2h = c(1.0 / (2.0 * h), 0.0);
                 let dk = CCsr::axpby(inv_2h, &asm_p.kc, -inv_2h, &asm_m.kc);
                 let dm = CCsr::axpby(inv_2h, &asm_p.mc, -inv_2h, &asm_m.mc);
-                let dlam = eigenvalue_derivative(lambda, x_red, &y_red, Some(&asm.mc), &dk, Some(&dm));
-                let df = dlam * dlam_to_df;
-                let g = df_weight.re * df.re + df_weight.im * df.im;
+                let g = if is_degenerate {
+                    let deg =
+                        degenerate_eigenvalue_derivative(lambda, &x_cluster, &y_cluster, Some(&asm.mc), &dk, Some(&dm))
+                            .map_err(|e| Error::Solver(e.to_string()))?;
+                    select_degenerate_branch(
+                        &deg.directional_derivatives,
+                        cluster_rank,
+                        dlam_to_df,
+                        df_weight,
+                        idx,
+                        &mut aux_scalars,
+                    )
+                } else {
+                    let dlam = eigenvalue_derivative(lambda, x_red, &y_red, Some(&asm.mc), &dk, Some(&dm));
+                    let df = dlam * dlam_to_df;
+                    df_weight.re * df.re + df_weight.im * df.im
+                };
                 gradients.push(vec![g]);
                 flat_gradient.push(g);
             }
@@ -971,28 +1199,110 @@ fn cavity_sensitivity(
             } => {
                 let st = &topo_states[&idx];
                 let dcells = st.filter.design_cells();
-                let mdots = cell_3d_nedelec_mass_dots(&simplex, &asm.ned, &y_full, &x_full, true, dcells);
-                let dj_dbar: Vec<f64> = st
-                    .rho_bar
-                    .iter()
-                    .zip(&mdots)
-                    .map(|(&rb, &mdot)| {
-                        let (_, deps) = optical_interp_of_param(
-                            rb,
-                            *simp_penalty,
-                            *ramp_q,
-                            *val_min,
-                            *val_max,
-                            *val_min_im,
-                            *val_max_im,
-                            *plasmon_damping,
+                let dj_dbar: Vec<f64> = if is_degenerate {
+                    let (xb, yb) = biorthogonalize_cluster(&x_cluster, &y_cluster, Some(&asm.mc))
+                        .map_err(|e| Error::Solver(e.to_string()))?;
+                    let mc = cluster.len();
+                    if mc <= 4 {
+                        let x_fulls: Vec<Vec<C>> = xb.iter().map(|v| asm.red.expand(v)).collect();
+                        let y_fulls: Vec<Vec<C>> = yb.iter().map(|v| asm.red.expand(v)).collect();
+                        let mut pair_dots = vec![vec![Vec::new(); mc]; mc];
+                        for a in 0..mc {
+                            for b in 0..mc {
+                                pair_dots[a][b] = cell_3d_nedelec_mass_dots(
+                                    &simplex,
+                                    &asm.ned,
+                                    &y_fulls[a],
+                                    &x_fulls[b],
+                                    true,
+                                    dcells,
+                                );
+                            }
+                        }
+                        let mut h_cells = Vec::with_capacity(dcells.len());
+                        for (slot, &rb) in st.rho_bar.iter().enumerate() {
+                            let (_, deps) = optical_interp_of_param(
+                                rb,
+                                *simp_penalty,
+                                *ramp_q,
+                                *val_min,
+                                *val_max,
+                                *val_min_im,
+                                *val_max_im,
+                                *plasmon_damping,
+                            );
+                            let mut h_cell = vec![vec![c(0.0, 0.0); mc]; mc];
+                            for a in 0..mc {
+                                for b in 0..mc {
+                                    h_cell[a][b] = -(lambda * deps * pair_dots[a][b][slot]);
+                                }
+                            }
+                            h_cells.push(h_cell);
+                        }
+                        let (dir_dlam, per_cell) = rotated_cluster_cell_derivatives(&h_cells, cluster_rank)
+                            .map_err(|e| Error::Solver(e.to_string()))?;
+                        let _ = select_degenerate_branch(
+                            &dir_dlam,
+                            cluster_rank,
+                            dlam_to_df,
+                            df_weight,
+                            idx,
+                            &mut aux_scalars,
                         );
-                        // dK/deps = 0, dM/deps = mdot => dlambda = -lambda * deps * mdot / denom_ymx
-                        let dlam = -(lambda * deps * mdot) / denom_ymx;
-                        let df = dlam * dlam_to_df;
-                        df_weight.re * df.re + df_weight.im * df.im
-                    })
-                    .collect();
+                        per_cell
+                            .into_iter()
+                            .map(|dlam| {
+                                let df = dlam * dlam_to_df;
+                                df_weight.re * df.re + df_weight.im * df.im
+                            })
+                            .collect()
+                    } else {
+                        let xf_r = asm.red.expand(&xb[cluster_rank]);
+                        let yf_r = asm.red.expand(&yb[cluster_rank]);
+                        let mdots = cell_3d_nedelec_mass_dots(&simplex, &asm.ned, &yf_r, &xf_r, true, dcells);
+                        st.rho_bar
+                            .iter()
+                            .zip(&mdots)
+                            .map(|(&rb, &mdot)| {
+                                let (_, deps) = optical_interp_of_param(
+                                    rb,
+                                    *simp_penalty,
+                                    *ramp_q,
+                                    *val_min,
+                                    *val_max,
+                                    *val_min_im,
+                                    *val_max_im,
+                                    *plasmon_damping,
+                                );
+                                let dlam = -(lambda * deps * mdot);
+                                let df = dlam * dlam_to_df;
+                                df_weight.re * df.re + df_weight.im * df.im
+                            })
+                            .collect()
+                    }
+                } else {
+                    let mdots = cell_3d_nedelec_mass_dots(&simplex, &asm.ned, &y_full, &x_full, true, dcells);
+                    st.rho_bar
+                        .iter()
+                        .zip(&mdots)
+                        .map(|(&rb, &mdot)| {
+                            let (_, deps) = optical_interp_of_param(
+                                rb,
+                                *simp_penalty,
+                                *ramp_q,
+                                *val_min,
+                                *val_max,
+                                *val_min_im,
+                                *val_max_im,
+                                *plasmon_damping,
+                            );
+                            // dK/deps = 0, dM/deps = mdot => dlambda = -lambda * deps * mdot / denom_ymx
+                            let dlam = -(lambda * deps * mdot) / denom_ymx;
+                            let df = dlam * dlam_to_df;
+                            df_weight.re * df.re + df_weight.im * df.im
+                        })
+                        .collect()
+                };
                 let g_rho = st.pullback(&dj_dbar)?;
                 let (vf, vf_grad) = st.volume_fraction_and_grad()?;
                 aux_scalars.insert(format!("volume_fraction_{idx}"), vf);
@@ -1906,6 +2216,693 @@ fn driven_sensitivity(
 #[inline]
 fn pair_unused_guard(pairs: &[DrivenFreqAdjointPair]) -> usize {
     pairs.iter().map(|p| p.freq_idx).sum()
+}
+
+// ---------------------------------------------------------------------------
+// 4b. 3D Nonlinear Driven (`nonlinear_driven`) & 2D Nonlinear Modes (`nonlinear_modes`)
+// ---------------------------------------------------------------------------
+
+fn ems_tensor_trace_avg(t: &femcore::material::Tensor) -> f64 {
+    let m = t.matrix();
+    (m[0][0] + m[1][1] + m[2][2]) / 3.0
+}
+
+fn ems_shift_tensor_diag(t: &femcore::material::Tensor, dh: f64) -> femcore::material::Tensor {
+    match *t {
+        femcore::material::Tensor::Uniaxial { perp, par } => {
+            femcore::material::Tensor::Uniaxial { perp: perp + dh, par: par + dh }
+        }
+        femcore::material::Tensor::Diagonal { x, y, z } => {
+            femcore::material::Tensor::Diagonal { x: x + dh, y: y + dh, z: z + dh }
+        }
+        femcore::material::Tensor::Symmetric { xx, yy, zz, xy, yz, xz } => {
+            femcore::material::Tensor::Symmetric { xx: xx + dh, yy: yy + dh, zz: zz + dh, xy, yz, xz }
+        }
+    }
+}
+
+fn perturb_ems_nonlinear_material(
+    base: &Problem,
+    doms: &[i32],
+    property: &str,
+) -> Result<(Problem, Problem, f64), Error> {
+    if doms.is_empty() {
+        return Err(Error::invalid("material sensitivity region has no domains"));
+    }
+    let d0 = doms[0];
+    let mut prob_p = base.clone();
+    let mut prob_m = base.clone();
+
+    match property {
+        "eps_r" => {
+            if let Some(an_eps) = base.materials.aniso.get(&d0).and_then(|a| a.permittivity.as_ref()) {
+                let p0 = ems_tensor_trace_avg(an_eps);
+                let h = 1e-4 * p0.abs().max(1.0);
+                for &d in doms {
+                    if let Some(ap) = prob_p.materials.aniso.get_mut(&d).and_then(|a| a.permittivity.as_mut()) {
+                        *ap = ems_shift_tensor_diag(ap, h);
+                    } else {
+                        let s = base.materials.get(d, "eps_r").unwrap_or(1.0);
+                        prob_p.materials.domains.entry(d).or_default().insert("eps_r".into(), s + h);
+                    }
+                    if let Some(am) = prob_m.materials.aniso.get_mut(&d).and_then(|a| a.permittivity.as_mut()) {
+                        *am = ems_shift_tensor_diag(am, -h);
+                    } else {
+                        let s = base.materials.get(d, "eps_r").unwrap_or(1.0);
+                        prob_m.materials.domains.entry(d).or_default().insert("eps_r".into(), s - h);
+                    }
+                }
+                Ok((prob_p, prob_m, h))
+            } else {
+                let p0 = base.materials.get(d0, "eps_r").unwrap_or(1.0);
+                let h = 1e-4 * p0.abs().max(1.0);
+                for &d in doms {
+                    prob_p.materials.domains.entry(d).or_default().insert("eps_r".into(), p0 + h);
+                    prob_m.materials.domains.entry(d).or_default().insert("eps_r".into(), p0 - h);
+                }
+                Ok((prob_p, prob_m, h))
+            }
+        }
+        "eps_r_im" => {
+            let p0 = base.materials.get(d0, "eps_r_im").unwrap_or(0.0);
+            let h = 1e-4 * p0.abs().max(1.0);
+            for &d in doms {
+                prob_p.materials.domains.entry(d).or_default().insert("eps_r_im".into(), p0 + h);
+                prob_m.materials.domains.entry(d).or_default().insert("eps_r_im".into(), p0 - h);
+            }
+            Ok((prob_p, prob_m, h))
+        }
+        "n_2" | "n2" | "chi3" | "chi3_xxxx" | "chi3_xxyy" | "chi3_xyxy" | "chi3_xyyx" | "beta_tpa" | "sigma_fca"
+        | "k_fcd" | "tau_c" => {
+            let c3 = base
+                .materials
+                .aniso
+                .get(&d0)
+                .and_then(|a| a.nonlinear.as_ref())
+                .and_then(|n| n.chi3.as_ref())
+                .ok_or_else(|| {
+                    Error::invalid(format!("domain {d0} has no chi3 nonlinear parameters for '{property}'"))
+                })?;
+            let get_val = |c: &femcore::material::Chi3| -> Option<(f64, &'static str)> {
+                match property {
+                    "n_2" | "n2" => c.n_2.map(|v| (v, "n2")),
+                    "chi3" => c.chi3_xxxx.map(|v| (v, "chi3_xxxx")).or_else(|| c.n_2.map(|v| (v, "n2"))),
+                    "chi3_xxxx" => c.chi3_xxxx.map(|v| (v, "chi3_xxxx")),
+                    "chi3_xxyy" => c.chi3_xxyy.map(|v| (v, "chi3_xxyy")),
+                    "chi3_xyxy" => c.chi3_xyxy.map(|v| (v, "chi3_xyxy")),
+                    "chi3_xyyx" => c.chi3_xyyx.map(|v| (v, "chi3_xyyx")),
+                    "beta_tpa" => c.beta_tpa.map(|v| (v, "beta_tpa")),
+                    "sigma_fca" => c.sigma_fca.map(|v| (v, "sigma_fca")),
+                    "k_fcd" => c.k_fcd.map(|v| (v, "k_fcd")),
+                    "tau_c" => c.tau_c.map(|v| (v, "tau_c")),
+                    _ => None,
+                }
+            };
+            let (p0, kind) = get_val(c3)
+                .ok_or_else(|| Error::invalid(format!("domain {d0} chi3 block does not specify '{property}'")))?;
+            let floor = match kind {
+                "beta_tpa" | "tau_c" => 1e-16,
+                "k_fcd" | "sigma_fca" => 1e-28,
+                _ => 1e-22,
+            };
+            let h = 1e-4 * p0.abs().max(floor);
+            for &d in doms {
+                for (prob, dh) in [(&mut prob_p, h), (&mut prob_m, -h)] {
+                    let c_mut = prob
+                        .materials
+                        .aniso
+                        .get_mut(&d)
+                        .and_then(|a| a.nonlinear.as_mut())
+                        .and_then(|n| n.chi3.as_mut())
+                        .ok_or_else(|| Error::invalid(format!("domain {d} missing chi3 block")))?;
+                    match kind {
+                        "n2" => c_mut.n_2 = Some(p0 + dh),
+                        "chi3_xxxx" => c_mut.chi3_xxxx = Some(p0 + dh),
+                        "chi3_xxyy" => c_mut.chi3_xxyy = Some(p0 + dh),
+                        "chi3_xyxy" => c_mut.chi3_xyxy = Some(p0 + dh),
+                        "chi3_xyyx" => c_mut.chi3_xyyx = Some(p0 + dh),
+                        "beta_tpa" => c_mut.beta_tpa = Some((p0 + dh).max(0.0)),
+                        "sigma_fca" => c_mut.sigma_fca = Some((p0 + dh).max(0.0)),
+                        "k_fcd" => c_mut.k_fcd = Some(p0 + dh),
+                        "tau_c" => c_mut.tau_c = Some((p0 + dh).max(0.0)),
+                        _ => {}
+                    }
+                }
+            }
+            Ok((prob_p, prob_m, h))
+        }
+        "d_eff" | "chi2" => {
+            let c2 = base
+                .materials
+                .aniso
+                .get(&d0)
+                .and_then(|a| a.nonlinear.as_ref())
+                .and_then(|n| n.chi2.as_ref())
+                .ok_or_else(|| {
+                    Error::invalid(format!("domain {d0} has no chi2 nonlinear parameters for '{property}'"))
+                })?;
+            let p0 = c2.d.iter().flatten().fold(0.0_f64, |m, &v| m.max(v.abs())).max(1e-15);
+            let h = 1e-4 * p0;
+            let sp = (p0 + h) / p0;
+            let sm = (p0 - h) / p0;
+            for &d in doms {
+                for (prob, s_fac) in [(&mut prob_p, sp), (&mut prob_m, sm)] {
+                    let c_mut = prob
+                        .materials
+                        .aniso
+                        .get_mut(&d)
+                        .and_then(|a| a.nonlinear.as_mut())
+                        .and_then(|n| n.chi2.as_mut())
+                        .ok_or_else(|| Error::invalid(format!("domain {d} missing chi2 block")))?;
+                    for row in &mut c_mut.d {
+                        for v in row {
+                            *v *= s_fac;
+                        }
+                    }
+                }
+            }
+            Ok((prob_p, prob_m, h))
+        }
+        other => {
+            let b = other.as_bytes();
+            if b.len() == 3 && b[0] == b'd' && (b'1'..=b'3').contains(&b[1]) && (b'1'..=b'6').contains(&b[2]) {
+                let ii = (b[1] - b'1') as usize;
+                let jj = (b[2] - b'1') as usize;
+                let c2 = base
+                    .materials
+                    .aniso
+                    .get(&d0)
+                    .and_then(|a| a.nonlinear.as_ref())
+                    .and_then(|n| n.chi2.as_ref())
+                    .ok_or_else(|| {
+                        Error::invalid(format!("domain {d0} has no chi2 nonlinear parameters for '{other}'"))
+                    })?;
+                let p0 = c2.d[ii][jj];
+                let h = 1e-4 * p0.abs().max(1e-15);
+                for &d in doms {
+                    for (prob, dh) in [(&mut prob_p, h), (&mut prob_m, -h)] {
+                        let c_mut = prob
+                            .materials
+                            .aniso
+                            .get_mut(&d)
+                            .and_then(|a| a.nonlinear.as_mut())
+                            .and_then(|n| n.chi2.as_mut())
+                            .ok_or_else(|| Error::invalid(format!("domain {d} missing chi2 block")))?;
+                        c_mut.d[ii][jj] += dh;
+                    }
+                }
+                Ok((prob_p, prob_m, h))
+            } else {
+                Err(Error::invalid(format!(
+                    "unsupported material sensitivity property '{other}' for ems nonlinear studies"
+                )))
+            }
+        }
+    }
+}
+
+fn solve_real_transpose_adjoint(jac: &RCsr, rhs: &[f64]) -> Result<Vec<f64>, Error> {
+    let n = jac.nrows();
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    let jac_t = jac.transpose();
+    let solver = DirectSolver::new_general_lu(&jac_t).map_err(Error::Solver)?;
+    let mut lam = solver.solve(rhs);
+    let ax = jac_t.matvec(&lam);
+    let residual: Vec<f64> = rhs.iter().zip(&ax).map(|(&r, &v)| r - v).collect();
+    let dlam = solver.solve(&residual);
+    for (l, &dl) in lam.iter_mut().zip(&dlam) {
+        *l += dl;
+    }
+    Ok(lam)
+}
+
+fn pack_nl_driven_y_real(asm: &NonlinearDrivenAssembly, x_reds: &[Vec<C>]) -> (Vec<usize>, Vec<f64>) {
+    let m_cnt = asm.harmonics.len();
+    let mut offsets = vec![0usize; m_cnt + 1];
+    for m in 0..m_cnt {
+        offsets[m + 1] = offsets[m] + 2 * asm.harmonics[m].nred;
+    }
+    let mut y_real = vec![0.0; offsets[m_cnt]];
+    for m in 0..m_cnt {
+        let base = offsets[m];
+        let d_ruiz = &asm.harmonics[m].d_ruiz;
+        for (r, (&xr, &d)) in x_reds[m].iter().zip(d_ruiz).enumerate() {
+            let yh = xr / d;
+            y_real[base + 2 * r] = yh.re;
+            y_real[base + 2 * r + 1] = yh.im;
+        }
+    }
+    (offsets, y_real)
+}
+
+fn eval_nl_driven_residual_and_jac(
+    asm: &NonlinearDrivenAssembly,
+    x_reds: &[Vec<C>],
+    port_p_in_w: &[Vec<f64>],
+    omegas: &[f64],
+    with_jac: bool,
+) -> Result<(Vec<f64>, Option<RCsr>), Error> {
+    let m_cnt = asm.harmonics.len();
+    let (offsets, y_real) = pack_nl_driven_y_real(asm, x_reds);
+    let n_tot_real = offsets[m_cnt];
+    let rhs_hats: Vec<Vec<C>> = (0..m_cnt)
+        .map(|m| {
+            build_harmonic_drive_rhs(&asm.harmonics[m], omegas[m], &port_p_in_w[m], &asm.spec.port_phases_rad, 1.0).0
+        })
+        .collect();
+    let pat = if m_cnt == 1 {
+        asm.single_pattern.as_ref().ok_or_else(|| Error::Solver("missing single_pattern".into()))?
+    } else {
+        asm.coupled_pattern.as_ref().ok_or_else(|| Error::Solver("missing coupled_pattern".into()))?
+    };
+    let mut res_hat = vec![0.0; n_tot_real];
+    let mut jv = with_jac.then(|| pat.zero_values());
+    if m_cnt == 1 {
+        eval_chi3_residual_and_jacobian(asm, &y_real, &rhs_hats[0], &mut res_hat, jv.as_deref_mut());
+    } else {
+        let include_backaction = asm.spec.coupling == Chi2CouplingMode::Depleted;
+        eval_chi2_residual_and_jacobian(asm, &y_real, &rhs_hats, include_backaction, &mut res_hat, jv.as_deref_mut());
+    }
+    let jac = jv.map(|v| pat.into_csr(v));
+    Ok((res_hat, jac))
+}
+
+fn nonlinear_driven_sensitivity(
+    mesh: &Mesh,
+    ctx: &Ctx,
+    base_problem: &Problem,
+    req: &SensitivityRequest,
+) -> Result<SensitivityReport, Error> {
+    if req.params.iter().any(|p| matches!(p, DesignParam::TopologyDensity { .. })) {
+        return Err(Error::Unsupported(
+            "topology_density on nonlinear_driven is not yet enabled; use MaterialScalar or ParamVar".into(),
+        ));
+    }
+    let disc = discretise(mesh)?;
+    let asm = assemble_nonlinear_driven(&disc, base_problem).map_err(Error::from_kernel)?;
+    let solved = solve_nonlinear_driven_system(&disc, &asm).map_err(Error::from_kernel)?;
+    let step = solved
+        .steps
+        .last()
+        .ok_or_else(|| Error::Solver("nonlinear_driven produced no solved continuation steps".into()))?;
+    let m_cnt = asm.harmonics.len();
+    let omegas: Vec<f64> = asm.harmonic_freqs_hz.iter().map(|&f| 2.0 * PI * f).collect();
+    let p_in_ref = step.port_p_in_w[0].iter().sum::<f64>().max(step.power_in_w).max(1e-30);
+    let x_reds = &step.x_red;
+    let (offsets, y_real_0) = pack_nl_driven_y_real(&asm, x_reds);
+    let n_tot_real = offsets[m_cnt];
+    let (_, jac_opt) = eval_nl_driven_residual_and_jac(&asm, x_reds, &step.port_p_in_w, &omegas, true)?;
+    let jac = jac_opt.ok_or_else(|| Error::Solver("missing Jacobian".into()))?;
+
+    let mut g_hat = vec![0.0_f64; n_tot_real];
+    let mut aux_scalars = BTreeMap::new();
+    let objective: f64;
+    let mut field_power_m_dom: Option<(CCsr, Vec<usize>)> = None;
+
+    let default_harm = if asm.resolved_process == NonlinearProcess::Shg && m_cnt == 2 { 1 } else { 0 };
+    match &req.objective {
+        SensitivityObjective::Transmission { out_port, in_port: _, freq_index, target } => {
+            let h_idx = freq_index.unwrap_or(default_harm);
+            if h_idx >= m_cnt {
+                return Err(Error::invalid(format!(
+                    "transmission freq_index={h_idx} out of range for {m_cnt} harmonic(s)"
+                )));
+            }
+            let h = &asm.harmonics[h_idx];
+            if *out_port >= h.ports.len() {
+                return Err(Error::invalid(format!(
+                    "transmission out_port={out_port} out of range (ports={})",
+                    h.ports.len()
+                )));
+            }
+            let w_h = omegas[h_idx];
+            let (_, a_in_0, _) =
+                build_harmonic_drive_rhs(h, w_h, &step.port_p_in_w[h_idx], &asm.spec.port_phases_rad, 1.0);
+            let y_hat_h: Vec<C> = x_reds[h_idx].iter().zip(&h.d_ruiz).map(|(&xr, &d)| xr / d).collect();
+            let (b_step, p_step) = compute_port_outputs(h, w_h, &y_hat_h, &a_in_0);
+            let (b_unit, _) = compute_port_outputs(h, w_h, &y_hat_h, &vec![c(0.0, 0.0); h.ports.len()]);
+            let t_val = p_step[*out_port] / p_in_ref;
+            let (obj_val, weight) = match target {
+                Some(t) => (0.5 * (t_val - t).powi(2), t_val - t),
+                None => (t_val, 1.0),
+            };
+            objective = obj_val;
+            aux_scalars.insert("transmission".into(), t_val);
+            aux_scalars.insert("power_in_w".into(), step.power_in_w);
+
+            let sym_p = if b_step[*out_port].norm_sqr() > 1e-30 {
+                p_step[*out_port] / b_step[*out_port].norm_sqr()
+            } else {
+                h.symmetry_factor
+            };
+            let rd0 = h.ports[*out_port].recv_dot(&y_hat_h);
+            let alpha_p = if rd0.norm() > 1e-30 {
+                b_unit[*out_port] / rd0
+            } else {
+                let (zw, _, _, _) = h.ports[*out_port].excitation_coeffs(w_h, &h.waveports, &h.floquet_ports);
+                c(1.0 / zw.max(1e-30).sqrt(), 0.0)
+            };
+            let pre = b_step[*out_port].conj() * alpha_p * (2.0 * sym_p * weight / p_in_ref);
+            let base = offsets[h_idx];
+            match &h.ports[*out_port].c_hat {
+                Some((_, recv_v)) => {
+                    for (r, &rk) in recv_v.iter().enumerate() {
+                        let g_c = pre * rk;
+                        g_hat[base + 2 * r] = g_c.re;
+                        g_hat[base + 2 * r + 1] = -g_c.im;
+                    }
+                }
+                None => {
+                    for (r, &bk) in h.ports[*out_port].b_hat.iter().enumerate() {
+                        let g_c = pre * bk;
+                        g_hat[base + 2 * r] = g_c.re;
+                        g_hat[base + 2 * r + 1] = -g_c.im;
+                    }
+                }
+            }
+        }
+        SensitivityObjective::FieldPower { domain, .. } => {
+            let h0 = &asm.harmonics[0];
+            let dom_cells: Vec<usize> = if domain == "*" || domain.eq_ignore_ascii_case("all") {
+                (0..disc.n_cells()).filter(|&ci| !h0.pml_cells[ci]).collect()
+            } else {
+                let doms = ctx.resolver.domains(domain)?;
+                (0..disc.n_cells()).filter(|&ci| !h0.pml_cells[ci] && doms.contains(&disc.cell_labels[ci])).collect()
+            };
+            let (base_eps, _) = simplex_cell_materials_3d(&disc, base_problem).map_err(Error::from_kernel)?;
+            let zero_c3: [[C; 3]; 3] = [[c(0.0, 0.0); 3]; 3];
+            let mut eps_re_c3 = vec![zero_c3; disc.n_cells()];
+            let zero_mui = vec![zero_c3; disc.n_cells()];
+            for &ci in &dom_cells {
+                for a in 0..3 {
+                    for b in 0..3 {
+                        eps_re_c3[ci][a][b] = c(base_eps[ci][a][b].re, 0.0);
+                    }
+                }
+            }
+            let (_, m_dom_full) = crate::cavity::assemble_maxwell_with_pml(&disc, &h0.ned, &eps_re_c3, &zero_mui, None);
+            let m_dom_red = femcore::periodic::congruence(&h0.red.prolong(), &m_dom_full);
+            let mx = m_dom_red.matvec(&x_reds[0]);
+            let quad_sum: f64 = x_reds[0].iter().zip(&mx).map(|(&xi, &mxi)| (xi.conj() * mxi).re).sum();
+            let scale_u = 0.5 * EPS0 * h0.symmetry_factor;
+            objective = scale_u * quad_sum;
+            aux_scalars.insert("stored_energy_j".into(), step.stored_energy_j);
+            aux_scalars.insert("field_power".into(), objective);
+            for (r, (&mxi, &d)) in mx.iter().zip(&h0.d_ruiz).enumerate() {
+                let grad_x = mxi * (2.0 * scale_u);
+                g_hat[2 * r] = grad_x.re * d;
+                g_hat[2 * r + 1] = grad_x.im * d;
+            }
+            field_power_m_dom = Some((m_dom_full, dom_cells));
+        }
+        other => {
+            return Err(Error::Unsupported(format!(
+                "ems nonlinear_driven sensitivity supports Transmission and FieldPower, got '{other:?}'"
+            )))
+        }
+    }
+    let _ = y_real_0;
+
+    let lam_hat = solve_real_transpose_adjoint(&jac, &g_hat)?;
+    let mut lam_phys = vec![0.0_f64; n_tot_real];
+    for m in 0..m_cnt {
+        let base = offsets[m];
+        let d_ruiz = &asm.harmonics[m].d_ruiz;
+        for (r, &d) in d_ruiz.iter().enumerate() {
+            lam_phys[base + 2 * r] = lam_hat[base + 2 * r] * d;
+            lam_phys[base + 2 * r + 1] = lam_hat[base + 2 * r + 1] * d;
+        }
+    }
+
+    let eval_explicit =
+        |d_cur: &Discretisation, prob_cur: &Problem, asm_cur: &NonlinearDrivenAssembly| -> Result<f64, Error> {
+            match &req.objective {
+                SensitivityObjective::Transmission { out_port, freq_index, target, .. } => {
+                    let h_idx = freq_index.unwrap_or(default_harm);
+                    let h = &asm_cur.harmonics[h_idx];
+                    let w_h = omegas[h_idx];
+                    let y_hat_h: Vec<C> = x_reds[h_idx].iter().zip(&h.d_ruiz).map(|(&xr, &d)| xr / d).collect();
+                    let (_, a_in_h, _) =
+                        build_harmonic_drive_rhs(h, w_h, &step.port_p_in_w[h_idx], &asm_cur.spec.port_phases_rad, 1.0);
+                    let (_, p_out) = compute_port_outputs(h, w_h, &y_hat_h, &a_in_h);
+                    let t_val = p_out[*out_port] / p_in_ref;
+                    Ok(match target {
+                        Some(t) => 0.5 * (t_val - t).powi(2),
+                        None => t_val,
+                    })
+                }
+                SensitivityObjective::FieldPower { .. } => {
+                    let Some((_, ref dom_cells)) = field_power_m_dom else {
+                        return Ok(0.0);
+                    };
+                    if dom_cells.len() == d_cur.n_cells()
+                        || d_cur.n_cells()
+                            == asm_cur.harmonics[0].pml_cells.iter().filter(|&&b| b).count() + dom_cells.len()
+                    {
+                        Ok(compute_stored_energy_3d(d_cur, &asm_cur.harmonics[0], &x_reds[0]))
+                    } else {
+                        let h0 = &asm_cur.harmonics[0];
+                        let (eps_cur, _) = simplex_cell_materials_3d(d_cur, prob_cur).map_err(Error::from_kernel)?;
+                        let zero_c3: [[C; 3]; 3] = [[c(0.0, 0.0); 3]; 3];
+                        let mut eps_re_c3 = vec![zero_c3; d_cur.n_cells()];
+                        let zero_mui = vec![zero_c3; d_cur.n_cells()];
+                        for &ci in dom_cells {
+                            for a in 0..3 {
+                                for b in 0..3 {
+                                    eps_re_c3[ci][a][b] = c(eps_cur[ci][a][b].re, 0.0);
+                                }
+                            }
+                        }
+                        let (_, m_dom) =
+                            crate::cavity::assemble_maxwell_with_pml(d_cur, &h0.ned, &eps_re_c3, &zero_mui, None);
+                        let m_red = femcore::periodic::congruence(&h0.red.prolong(), &m_dom);
+                        let mx = m_red.matvec(&x_reds[0]);
+                        let qsum: f64 = x_reds[0].iter().zip(&mx).map(|(&xi, &mxi)| (xi.conj() * mxi).re).sum();
+                        Ok(0.5 * EPS0 * h0.symmetry_factor * qsum)
+                    }
+                }
+                _ => unreachable!(),
+            }
+        };
+
+    let unscale_res = |asm_cur: &NonlinearDrivenAssembly, res_hat: &[f64]| -> Vec<f64> {
+        let mut out = vec![0.0; n_tot_real];
+        for m in 0..m_cnt {
+            let base = offsets[m];
+            let d_ruiz = &asm_cur.harmonics[m].d_ruiz;
+            for (r, &d) in d_ruiz.iter().enumerate() {
+                out[base + 2 * r] = res_hat[base + 2 * r] / d;
+                out[base + 2 * r + 1] = res_hat[base + 2 * r + 1] / d;
+            }
+        }
+        out
+    };
+
+    let char_len = {
+        let (lo, hi) = disc.bbox();
+        (0..disc.dim).map(|a| hi[a] - lo[a]).fold(0.0f64, f64::max).max(1e-9)
+    };
+
+    let mut gradients = Vec::with_capacity(req.params.len());
+    let mut flat_gradient = Vec::new();
+    let mut param_names = Vec::with_capacity(req.params.len());
+
+    for param in &req.params {
+        param_names.push(param.label());
+        let (d_p, p_p, asm_p, d_m, p_m, asm_m, h) = match param {
+            DesignParam::MaterialScalar { region, property, .. } => {
+                let doms = ctx.resolver.domains(region)?;
+                let (prob_p, prob_m, h) = perturb_ems_nonlinear_material(base_problem, &doms, property)?;
+                let asm_p = assemble_nonlinear_driven(&disc, &prob_p).map_err(Error::from_kernel)?;
+                let asm_m = assemble_nonlinear_driven(&disc, &prob_m).map_err(Error::from_kernel)?;
+                (disc.clone(), prob_p, asm_p, disc.clone(), prob_m, asm_m, h)
+            }
+            DesignParam::ParamVar { name, .. } => {
+                let Some(vel) = req.shape_velocities.get(name) else {
+                    return Err(Error::invalid(format!("missing precomputed shape velocity for parameter '{name}'")));
+                };
+                let h = vel.optimal_step(char_len, 1e-6);
+                let mp = displace_simplex_mesh(&disc, h, vel).map_err(Error::from_kernel)?;
+                let mm = displace_simplex_mesh(&disc, -h, vel).map_err(Error::from_kernel)?;
+                let asm_p = assemble_nonlinear_driven(&mp, base_problem).map_err(Error::from_kernel)?;
+                let asm_m = assemble_nonlinear_driven(&mm, base_problem).map_err(Error::from_kernel)?;
+                (mp, base_problem.clone(), asm_p, mm, base_problem.clone(), asm_m, h)
+            }
+            DesignParam::TopologyDensity { .. } => unreachable!(),
+            DesignParam::EmeSegmentLength { .. } => {
+                return Err(Error::invalid("eme_segment_length applies only to ems 'eme' studies"));
+            }
+        };
+
+        let inv_2h = 1.0 / (2.0 * h);
+        let j_exp_p = eval_explicit(&d_p, &p_p, &asm_p)?;
+        let j_exp_m = eval_explicit(&d_m, &p_m, &asm_m)?;
+        let dj_exp = (j_exp_p - j_exp_m) * inv_2h;
+
+        let (rp_hat, _) = eval_nl_driven_residual_and_jac(&asm_p, x_reds, &step.port_p_in_w, &omegas, false)?;
+        let (rm_hat, _) = eval_nl_driven_residual_and_jac(&asm_m, x_reds, &step.port_p_in_w, &omegas, false)?;
+        let rp = unscale_res(&asm_p, &rp_hat);
+        let rm = unscale_res(&asm_m, &rm_hat);
+        let adj: f64 =
+            lam_phys.iter().zip(rp.iter().zip(&rm)).map(|(&li, (&rpi, &rmi))| li * (rpi - rmi) * inv_2h).sum();
+        let g = dj_exp - adj;
+        gradients.push(vec![g]);
+        flat_gradient.push(g);
+    }
+
+    let rep = SensitivityReport {
+        objective,
+        gradients,
+        flat_gradient,
+        param_names,
+        aux_scalars,
+        projected_densities: BTreeMap::new(),
+        volume_fractions: BTreeMap::new(),
+        volume_fraction_gradients: BTreeMap::new(),
+        mode_basis: None,
+        log: Vec::new(),
+    };
+    rep.check_finite()?;
+    Ok(rep)
+}
+
+fn nonlinear_modes_sensitivity(
+    mesh: &Mesh,
+    ctx: &Ctx,
+    base_problem: &Problem,
+    req: &SensitivityRequest,
+) -> Result<SensitivityReport, Error> {
+    if req.params.iter().any(|p| matches!(p, DesignParam::TopologyDensity { .. })) {
+        return Err(Error::Unsupported(
+            "topology_density on nonlinear_modes is not yet enabled; use MaterialScalar or ParamVar".into(),
+        ));
+    }
+    let SensitivityObjective::EffectiveIndex { target_neff, .. } = &req.objective else {
+        return Err(Error::Unsupported(format!(
+            "ems nonlinear_modes sensitivity supports EffectiveIndex, got '{:?}'",
+            req.objective
+        )));
+    };
+    let disc = discretise(mesh)?;
+    let asm = assemble_nonlinear_modes(&disc, base_problem).map_err(Error::from_kernel)?;
+    let solved = solve_nonlinear_modes_continuation(&disc, &asm).map_err(Error::from_kernel)?;
+    let step = solved
+        .steps
+        .iter()
+        .rev()
+        .find(|s| s.power_w > 0.0)
+        .ok_or_else(|| Error::invalid("nonlinear_modes sensitivity requires at least one power_w > 0 step"))?;
+
+    let ma = &asm.mode_asm;
+    let k0 = ma.k0;
+    let n_free = ma.free.len();
+    let n_real = 2 * n_free;
+    let n_sys = n_real + 2;
+
+    let mut x_tot = vec![c(0.0, 0.0); ma.n_tot];
+    x_tot[..ma.net].copy_from_slice(&step.et);
+    for (p, &pv) in step.phi.iter().enumerate() {
+        x_tot[ma.net + p] = pv * k0;
+    }
+    let u_cur: Vec<C> = ma.free.iter().map(|&gd| x_tot[gd]).collect();
+    let beta_cur = step.neff * k0;
+    let u_norm = u_cur.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt().max(1e-30);
+    let u_ref_0: Vec<C> = u_cur.iter().map(|&z| z / u_norm).collect();
+    let au_scale_0 = ma.a.matvec(&u_cur).iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt().max(1.0);
+    let p_scale_0 = au_scale_0 / step.power_w.max(1e-30);
+
+    let pat = &asm.bordered_pattern;
+    let mut res_0 = vec![0.0; n_sys];
+    let mut jv = pat.zero_values();
+    eval_nonlinear_mode_bordered(
+        &disc,
+        &asm,
+        &u_cur,
+        beta_cur,
+        &u_ref_0,
+        step.power_w,
+        p_scale_0,
+        &mut res_0,
+        Some(&mut jv),
+    );
+    let j_bord = pat.into_csr(jv);
+
+    let (objective, weight) = match target_neff {
+        Some(t) => (0.5 * (step.neff.re - t).powi(2), step.neff.re - t),
+        None => (step.neff.re, 1.0),
+    };
+    let mut aux_scalars = BTreeMap::new();
+    aux_scalars.insert("neff_re".into(), step.neff.re);
+    aux_scalars.insert("neff_im".into(), step.neff.im);
+    aux_scalars.insert("power_w".into(), step.power_w);
+
+    let mut rhs_adj = vec![0.0_f64; n_sys];
+    rhs_adj[n_real] = weight / k0;
+    let lam_bord = solve_real_transpose_adjoint(&j_bord, &rhs_adj)?;
+
+    let char_len = {
+        let (lo, hi) = disc.bbox();
+        (0..disc.dim).map(|a| hi[a] - lo[a]).fold(0.0f64, f64::max).max(1e-9)
+    };
+
+    let mut gradients = Vec::with_capacity(req.params.len());
+    let mut flat_gradient = Vec::new();
+    let mut param_names = Vec::with_capacity(req.params.len());
+
+    for param in &req.params {
+        param_names.push(param.label());
+        let (d_p, asm_p, d_m, asm_m, h) = match param {
+            DesignParam::MaterialScalar { region, property, .. } => {
+                let doms = ctx.resolver.domains(region)?;
+                let (prob_p, prob_m, h) = perturb_ems_nonlinear_material(base_problem, &doms, property)?;
+                let asm_p = assemble_nonlinear_modes(&disc, &prob_p).map_err(Error::from_kernel)?;
+                let asm_m = assemble_nonlinear_modes(&disc, &prob_m).map_err(Error::from_kernel)?;
+                (disc.clone(), asm_p, disc.clone(), asm_m, h)
+            }
+            DesignParam::ParamVar { name, .. } => {
+                let Some(vel) = req.shape_velocities.get(name) else {
+                    return Err(Error::invalid(format!("missing precomputed shape velocity for parameter '{name}'")));
+                };
+                let h = vel.optimal_step(char_len, 1e-6);
+                let mp = displace_simplex_mesh(&disc, h, vel).map_err(Error::from_kernel)?;
+                let mm = displace_simplex_mesh(&disc, -h, vel).map_err(Error::from_kernel)?;
+                let asm_p = assemble_nonlinear_modes(&mp, base_problem).map_err(Error::from_kernel)?;
+                let asm_m = assemble_nonlinear_modes(&mm, base_problem).map_err(Error::from_kernel)?;
+                (mp, asm_p, mm, asm_m, h)
+            }
+            DesignParam::TopologyDensity { .. } => unreachable!(),
+            DesignParam::EmeSegmentLength { .. } => {
+                return Err(Error::invalid("eme_segment_length applies only to ems 'eme' studies"));
+            }
+        };
+
+        let mut rp = vec![0.0; n_sys];
+        let mut rm = vec![0.0; n_sys];
+        eval_nonlinear_mode_bordered(&d_p, &asm_p, &u_cur, beta_cur, &u_ref_0, step.power_w, p_scale_0, &mut rp, None);
+        eval_nonlinear_mode_bordered(&d_m, &asm_m, &u_cur, beta_cur, &u_ref_0, step.power_w, p_scale_0, &mut rm, None);
+        let inv_2h = 1.0 / (2.0 * h);
+        let g: f64 =
+            lam_bord.iter().zip(rp.iter().zip(&rm)).map(|(&li, (&rpi, &rmi))| -li * (rpi - rmi) * inv_2h).sum();
+        gradients.push(vec![g]);
+        flat_gradient.push(g);
+    }
+
+    let rep = SensitivityReport {
+        objective,
+        gradients,
+        flat_gradient,
+        param_names,
+        aux_scalars,
+        projected_densities: BTreeMap::new(),
+        volume_fractions: BTreeMap::new(),
+        volume_fraction_gradients: BTreeMap::new(),
+        mode_basis: None,
+        log: Vec::new(),
+    };
+    rep.check_finite()?;
+    Ok(rep)
 }
 
 // ---------------------------------------------------------------------------

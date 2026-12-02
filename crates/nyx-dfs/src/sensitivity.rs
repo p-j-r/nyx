@@ -10,6 +10,7 @@
 //!   cached Cholesky back-substitutions) for thermal compliance `f^T T`, domain-averaged temperature,
 //!   squared temperature tracking, and smooth `L_p` peak temperature.
 
+use crate::conduction::assemble_conduction;
 use crate::electro::{assemble_electrostatics, prepare_electro_mesh, EPS0};
 use crate::heat::assemble_heat;
 use crate::problem::{decode, BcKind, Problem, Study};
@@ -45,8 +46,9 @@ pub fn compute_sensitivity(
     match base_problem.study {
         Study::Electrostatic => electro_sensitivity(mesh, spec, ctx, &base_problem, req),
         Study::HeatStationary => heat_stationary_sensitivity(mesh, spec, ctx, &base_problem, req),
+        Study::Conduction => conduction_sensitivity(mesh, spec, ctx, &base_problem, req),
         ref other => Err(Error::Unsupported(format!(
-            "dfs study '{}' does not support adjoint sensitivities (supported: electrostatic, heat_stationary)",
+            "dfs study '{}' does not support adjoint sensitivities (supported: electrostatic, heat_stationary, conduction)",
             other.kind()
         ))),
     }
@@ -510,6 +512,221 @@ fn electro_sensitivity(
                         })
                         .collect()
                 };
+                let g_rho = st.pullback(&dj_dbar)?;
+                let (vf, vf_grad) = st.volume_fraction_and_grad()?;
+                aux_scalars.insert(format!("volume_fraction_{idx}"), vf);
+                projected_densities.insert(idx, st.rho_bar.clone());
+                volume_fractions.insert(idx, vf);
+                volume_fraction_gradients.insert(idx, vf_grad);
+                flat_gradient.extend_from_slice(&g_rho);
+                gradients.push(g_rho);
+            }
+            DesignParam::EmeSegmentLength { .. } => {
+                return Err(Error::invalid("eme_segment_length applies only to ems 'eme' studies"));
+            }
+        }
+    }
+
+    let rep = SensitivityReport {
+        objective,
+        gradients,
+        flat_gradient,
+        param_names,
+        aux_scalars,
+        projected_densities,
+        volume_fractions,
+        volume_fraction_gradients,
+        mode_basis: None,
+        log: Vec::new(),
+    };
+    rep.check_finite()?;
+    Ok(rep)
+}
+
+fn assemble_conduction_with_cell_overrides(
+    m_work: &Discretisation,
+    problem: &Problem,
+    sigma_override: Option<&[(usize, f64)]>,
+) -> Result<crate::conduction::ConductionAssembly, String> {
+    let mut asm = assemble_conduction(m_work, problem)?;
+    if let Some(ov) = sigma_override {
+        let base_cells: Vec<f64> = asm.sigma_tensor.iter().map(|t| t[0][0]).collect();
+        let mut delta_sig = vec![0.0; m_work.n_cells()];
+        for &(c, sval) in ov {
+            delta_sig[c] = sval - base_cells[c];
+            asm.sigma_tensor[c] = femcore::material::iso_tensor(sval);
+        }
+        let dk = femcore::fem::assemble_laplace(m_work, problem.order, &delta_sig);
+        asm.k = asm.k.add_scaled(&dk, 1.0);
+    }
+    Ok(asm)
+}
+
+fn conduction_sensitivity(
+    mesh: &Mesh,
+    _spec: &ProblemSpec,
+    ctx: &mut Ctx,
+    base_problem: &Problem,
+    req: &SensitivityRequest,
+) -> Result<SensitivityReport, Error> {
+    let SensitivityObjective::Compliance { target } = &req.objective else {
+        return Err(Error::Unsupported(format!(
+            "dfs conduction supports Compliance (Joule power) objective, got '{:?}'",
+            req.objective
+        )));
+    };
+    let simplex = discretise(mesh)?;
+    let order = base_problem.order;
+    let topo_states = build_topology_states(&simplex, ctx, req)?;
+
+    let mut sigma_overrides: Vec<(usize, f64)> = Vec::new();
+    for (idx, param) in req.params.iter().enumerate() {
+        if let DesignParam::TopologyDensity { simp_penalty, ramp_q, val_min, val_max, property, .. } = param {
+            if let Some(prop) = property.as_deref() {
+                if prop != "sigma" {
+                    return Err(Error::invalid(format!(
+                        "conduction TopologyDensity property must be 'sigma' (got '{prop}')"
+                    )));
+                }
+            }
+            let st = &topo_states[&idx];
+            for (&c, &rb) in st.filter.design_cells().iter().zip(&st.rho_bar) {
+                let (sval, _) = eval_scalar_interp(rb, *val_min, *val_max, *simp_penalty, *ramp_q);
+                sigma_overrides.push((c, sval));
+            }
+        }
+    }
+    let sig_ov_ref = (!sigma_overrides.is_empty()).then_some(sigma_overrides.as_slice());
+
+    let asm =
+        assemble_conduction_with_cell_overrides(&simplex, base_problem, sig_ov_ref).map_err(Error::from_kernel)?;
+    let n = asm.k.nrows();
+    let free = free_dofs(n, &asm.fixed);
+    let mut v_full = vec![0.0; n];
+    for (&d, &val) in asm.fixed.iter().zip(&asm.vals) {
+        v_full[d] = val;
+    }
+    let mut w_full = vec![0.0; n];
+
+    if !free.is_empty() {
+        let kff = asm.k.submatrix(&free, &free);
+        let kfx = asm.k.submatrix(&free, &asm.fixed);
+        let kx = kfx.matvec(&asm.vals);
+        let rhs: Vec<f64> = free.iter().enumerate().map(|(a, &gi)| asm.f[gi] - kx[a]).collect();
+        let solver = DirectSolver::new(&kff, true).map_err(Error::from_kernel)?;
+        let vf = solver.solve(&rhs);
+        for (a, &gi) in free.iter().enumerate() {
+            v_full[gi] = vf[a];
+        }
+        if free.iter().any(|&gi| asm.f[gi] != 0.0) {
+            let adj_rhs: Vec<f64> = free.iter().map(|&gi| 2.0 * asm.f[gi]).collect();
+            let wf = solver.solve(&adj_rhs);
+            for (a, &gi) in free.iter().enumerate() {
+                w_full[gi] = wf[a];
+            }
+        }
+    }
+
+    let kv = asm.k.matvec(&v_full);
+    let p_joule: f64 = v_full.iter().zip(&kv).map(|(&vi, &kvi)| vi * kvi).sum();
+    let mut aux_scalars = BTreeMap::new();
+    aux_scalars.insert("joule_power".into(), p_joule);
+    let (objective, chain_mult) = match target {
+        Some(t) => (0.5 * (p_joule - t).powi(2), p_joule - t),
+        None => (p_joule, 1.0),
+    };
+
+    let char_len = {
+        let (lo, hi) = simplex.bbox();
+        (0..simplex.dim).map(|a| hi[a] - lo[a]).fold(0.0f64, f64::max).max(1e-9)
+    };
+
+    let contract_cond = |asm_p: &crate::conduction::ConductionAssembly,
+                         asm_m: &crate::conduction::ConductionAssembly,
+                         inv_2h: f64|
+     -> f64 {
+        let dk = Csr::axpby(inv_2h, &asm_p.k, -inv_2h, &asm_m.k);
+        let dkv = dk.matvec(&v_full);
+        let dp_k: f64 = v_full.iter().zip(&dkv).map(|(&vi, &dkvi)| vi * dkvi).sum();
+        let dp_adj: f64 = (0..n)
+            .map(|i| {
+                let wi = w_full[i];
+                if wi == 0.0 {
+                    0.0
+                } else {
+                    let df_i = (asm_p.f[i] - asm_m.f[i]) * inv_2h;
+                    wi * (df_i - dkv[i])
+                }
+            })
+            .sum();
+        chain_mult * (dp_k + dp_adj)
+    };
+
+    let mut gradients = Vec::with_capacity(req.params.len());
+    let mut flat_gradient = Vec::new();
+    let mut param_names = Vec::with_capacity(req.params.len());
+    let mut projected_densities = BTreeMap::new();
+    let mut volume_fractions = BTreeMap::new();
+    let mut volume_fraction_gradients = BTreeMap::new();
+
+    for (idx, param) in req.params.iter().enumerate() {
+        param_names.push(param.label());
+        match param {
+            DesignParam::MaterialScalar { region, property, .. } => {
+                let doms = ctx.resolver.domains(region)?;
+                if doms.is_empty() {
+                    return Err(Error::invalid(format!("region '{region}' resolved to no mesh domains")));
+                }
+                let p0 = base_problem.materials.get(doms[0], property).unwrap_or(0.0);
+                let h = 1e-6 * p0.abs().max(1.0);
+                let mut prob_p = base_problem.clone();
+                let mut prob_m = base_problem.clone();
+                for &d in &doms {
+                    prob_p.materials.domains.entry(d).or_default().insert(property.clone(), p0 + h);
+                    prob_m.materials.domains.entry(d).or_default().insert(property.clone(), p0 - h);
+                }
+                let asm_p = assemble_conduction_with_cell_overrides(&simplex, &prob_p, sig_ov_ref)
+                    .map_err(Error::from_kernel)?;
+                let asm_m = assemble_conduction_with_cell_overrides(&simplex, &prob_m, sig_ov_ref)
+                    .map_err(Error::from_kernel)?;
+                let g = contract_cond(&asm_p, &asm_m, 1.0 / (2.0 * h));
+                gradients.push(vec![g]);
+                flat_gradient.push(g);
+            }
+            DesignParam::ParamVar { name, .. } => {
+                let Some(vel) = req.shape_velocities.get(name) else {
+                    return Err(Error::invalid(format!("missing precomputed shape velocity for parameter '{name}'")));
+                };
+                let h = vel.optimal_step(char_len, 1e-6);
+                let mp = displace_simplex_mesh(&simplex, h, vel).map_err(Error::from_kernel)?;
+                let mm = displace_simplex_mesh(&simplex, -h, vel).map_err(Error::from_kernel)?;
+                let asm_p = assemble_conduction_with_cell_overrides(&mp, base_problem, sig_ov_ref)
+                    .map_err(Error::from_kernel)?;
+                let asm_m = assemble_conduction_with_cell_overrides(&mm, base_problem, sig_ov_ref)
+                    .map_err(Error::from_kernel)?;
+                let g = contract_cond(&asm_p, &asm_m, 1.0 / (2.0 * h));
+                gradients.push(vec![g]);
+                flat_gradient.push(g);
+            }
+            DesignParam::TopologyDensity { simp_penalty, ramp_q, val_min, val_max, .. } => {
+                let st = &topo_states[&idx];
+                let dcells = st.filter.design_cells();
+                let gdots_vv = cell_grad_dots(&simplex, order, &v_full, &v_full, dcells);
+                let has_w = w_full.iter().any(|&w| w != 0.0);
+                let gdots_wv = if has_w {
+                    cell_grad_dots(&simplex, order, &w_full, &v_full, dcells)
+                } else {
+                    vec![0.0; dcells.len()]
+                };
+                let dj_dbar: Vec<f64> = st
+                    .rho_bar
+                    .iter()
+                    .enumerate()
+                    .map(|(k, &rb)| {
+                        let (_, d_sig) = eval_scalar_interp(rb, *val_min, *val_max, *simp_penalty, *ramp_q);
+                        chain_mult * d_sig * (gdots_vv[k] - gdots_wv[k])
+                    })
+                    .collect();
                 let g_rho = st.pullback(&dj_dbar)?;
                 let (vf, vf_grad) = st.volume_fraction_and_grad()?;
                 aux_scalars.insert(format!("volume_fraction_{idx}"), vf);

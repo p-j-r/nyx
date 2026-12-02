@@ -23,6 +23,7 @@ pub mod dgtd;
 pub mod dgtd_gpu;
 pub(crate) mod diag;
 pub mod driven;
+pub mod dwr;
 pub mod eme;
 pub mod excitation;
 pub mod fdm;

@@ -227,3 +227,5 @@ The file name carries the major version (`.v1.`). A breaking change adds `.v2.` 
 | physics_sms | `physics_sms.v1.json` | 1.11 | 2026-12-02 | additive (ADR 151, Phase 2): adds `prestress` boolean parameter on `eigenfrequency` and `residual_stress` tensor property |
 | engine_commands | `engine_commands.v1.json` | 1.48 | 2026-12-02 | additive (ADR 151, Phase 2): adds `"phononics-mems"` to `get_guide` topic enum and updates `get_guide` description |
 | mcp_tools | `mcp_tools.v3.json` | 3.2 | 2026-12-02 | additive (ADR 151, Phase 2): adds `"phononics-mems"` to `api` tool `topic` enum |
+| physics_api | `crates/nyx-physics/src/cqed.rs` | 1.15 | 2026-12-02 | additive (ADR 152, Phase 3): adds `CellErrorIndicator` (`CELL_ERROR_KEY = "cell_error_indicator"`, `eta`, `est_error`, `pml_share`, `includes_pml`, `validate_finite`) and `validate_cqed_scalar` coverage |
+| engine_commands | `engine_commands.v1.json` | 1.49 | 2026-12-02 | additive (ADR 152, Phase 3): adds optional `adapt_goal` (`"auto"`, `"q_factor"`, `"eigenfrequency"`, `"s21"`, `"compliance"`, `"energy"`, `null`) on `set_mesh` and regenerates `docs/api/{README,set_mesh}.md` |

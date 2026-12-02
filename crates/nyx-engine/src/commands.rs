@@ -473,7 +473,8 @@ impl Engine {
                     ("adapt_passes", json!({ "type": ["integer", "null"], "minimum": 1, "description": "number of outer goal-oriented AMR passes for ems::cavity (Maxwell residual) and sms (Hessian estimator); null or 1 disables AMR" })),
                     ("adapt_rel_tol", json!({ "type": ["number", "null"], "exclusiveMinimum": 0, "description": "relative quantity-of-interest tolerance between consecutive ems::cavity / sms AMR passes; null uses 1e-3" })),
                     ("adapt_growth", json!({ "type": ["number", "null"], "exclusiveMinimum": 1.0, "description": "target mesh cell growth multiplier per ems::cavity / sms AMR pass (> 1.0); null uses 1.5" })),
-                    ("retain_amr_data", boolean("retain transient cellwise ElectroAmrData indicators on SolveResult instead of stripping them after solve, default false")),
+                    ("retain_amr_data", boolean("retain transient cellwise ElectroAmrData / CellErrorIndicator data on SolveResult instead of stripping them after solve, default false")),
+                    ("adapt_goal", json!({ "type": ["string", "null"], "enum": ["auto", "q_factor", "eigenfrequency", "s21", "compliance", "energy", null], "description": "goal functional for Dual-Weighted Residual (DWR) AMR including PML domains: null keeps standard residual/Hessian AMR (except axisymmetric_eigenfrequency PML); \"auto\", \"q_factor\", \"eigenfrequency\", \"s21\", \"compliance\", or \"energy\" activates goal-oriented DWR AMR" })),
                     ("active_domains", json!({ "type": ["array", "null"], "items": { "type": "string" }, "description": "mesh only these regions (names or name* patterns); the other cells are dropped and the region names are kept, so fields still pair by region name across meshes; null meshes every region" })),
                     ("physics", text("edit the settings this physics is meshed with on its own (per-physics meshing; it starts from the project mesh settings); fields of physics on different meshes are transferred by region name")),
                     ("own", boolean("with physics: false drops the physics' own mesh settings so it uses the project mesh again")),
@@ -1611,6 +1612,24 @@ impl Engine {
                     s.retain_amr_data =
                         v.as_bool().ok_or_else(|| Error::invalid("`retain_amr_data` is true or false"))?
                 }
+                "adapt_goal" => {
+                    s.adapt_goal = if v.is_null() {
+                        None
+                    } else {
+                        let g = v.as_str().ok_or_else(|| {
+                            Error::invalid("`adapt_goal` must be a string or null")
+                        })?;
+                        if !matches!(
+                            g,
+                            "auto" | "q_factor" | "eigenfrequency" | "s21" | "compliance" | "energy"
+                        ) {
+                            return Err(Error::invalid(format!(
+                                "`adapt_goal` must be auto, q_factor, eigenfrequency, s21, compliance, or energy, got '{g}'"
+                            )));
+                        }
+                        Some(g.to_string())
+                    }
+                }
                 "sweep" => {
                     s.sweep = if v.is_null() {
                         None
@@ -1629,7 +1648,7 @@ impl Engine {
                 }
                 other => {
                     return Err(Error::invalid(format!(
-                        "set_mesh has no field '{other}' (h, adapt_scale, adapt_grade, adapt_max_cells, physics_sizing, points_per_wavelength, pml_mode, structured_pml, max_dev, curved, gap_cells, z_coarsen, max_cells, dz_min, max_z_slabs, z_growth_ratio, max_steiner_multiplier, strict_mesh, singular_edges, quarter_point_xi, corner_grading, target_tol, adapt_passes, adapt_rel_tol, adapt_growth, retain_amr_data, sweep, sweep_axis, active_domains, physics, own)"
+                        "set_mesh has no field '{other}' (h, adapt_scale, adapt_grade, adapt_max_cells, physics_sizing, points_per_wavelength, pml_mode, structured_pml, max_dev, curved, gap_cells, z_coarsen, max_cells, dz_min, max_z_slabs, z_growth_ratio, max_steiner_multiplier, strict_mesh, singular_edges, quarter_point_xi, corner_grading, target_tol, adapt_passes, adapt_rel_tol, adapt_growth, retain_amr_data, adapt_goal, sweep, sweep_axis, active_domains, physics, own)"
                     )))
                 }
             }

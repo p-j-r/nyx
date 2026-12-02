@@ -125,9 +125,12 @@ pub struct MeshSettings {
     /// cell growth factor per outer AMR pass for `ems::cavity` / `sms` (`> 1.0`)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adapt_growth: Option<f64>,
-    /// retain transient cellwise `ElectroAmrData` indicators on `SolveResult` instead of stripping them after solve
+    /// retain transient cellwise `ElectroAmrData` / `CellErrorIndicator` data on `SolveResult` instead of stripping them after solve
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub retain_amr_data: bool,
+    /// goal functional for Dual-Weighted Residual (DWR) AMR (`auto`, `q_factor`, `eigenfrequency`, `s21`, `compliance`, `energy`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapt_goal: Option<String>,
     /// mesh only the regions named here (region names or `name*` patterns of the geometry, ADR 135): the cells of the other regions are
     /// dropped after meshing, the labels and names of the model are kept, so a physics can mesh its own subset (the solid regions and their
     /// absorbing layers of a solid-mechanics problem) and still exchange fields by canonical region name. `None` meshes every region
@@ -166,6 +169,7 @@ impl Default for MeshSettings {
             adapt_rel_tol: None,
             adapt_growth: None,
             retain_amr_data: false,
+            adapt_goal: None,
             active_domains: None,
         }
     }
