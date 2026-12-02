@@ -25,7 +25,6 @@ mod lowrank;
 mod matfree;
 mod mixed;
 mod nep;
-#[cfg(feature = "extra-solvers")]
 mod nleigs;
 mod opt;
 mod ordering;

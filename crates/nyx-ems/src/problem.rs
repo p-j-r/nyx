@@ -719,6 +719,10 @@ pub struct Problem {
     pub cell_strain: Option<Vec<[f64; 6]>>,
     /// optional un-resampled cross-mesh source mechanical strain field (`ADR 135` / `ADR 140` / `ADR 141`) for 2D EME slice PE sampling
     pub transferred_strain: Option<ImportedTransfer>,
+    /// opt-in split-term dispersive Maxwell + rational-PML QNM solver config (`cavity` study, `ADR 0154`)
+    pub dispersive_qnm: Option<crate::qnm::DispersiveQnmConfig>,
+    /// per-domain analytic dispersion models (`DrudeLorentz`, `Sellmeier`, etc.) used by dispersive QNMs (`ADR 0154`)
+    pub domain_dispersions: BTreeMap<i32, crate::qnm::DomainDispersion>,
 }
 
 impl Problem {
@@ -754,6 +758,8 @@ impl Problem {
             strain_field: None,
             cell_strain: None,
             transferred_strain: None,
+            dispersive_qnm: None,
+            domain_dispersions: BTreeMap::new(),
         }
     }
 
@@ -1654,6 +1660,20 @@ impl Problem {
                 return Err("fallback temperature is NaN or infinite".into());
             }
         }
+        if let Some(ref dq) = self.dispersive_qnm {
+            if !dq.radius_frac.is_finite() || dq.radius_frac <= 0.0 || dq.radius_frac >= 0.95 {
+                return Err(format!("dispersive QNM radius_frac must lie in (0, 0.95), got {}", dq.radius_frac));
+            }
+            if dq.probe.is_some_and(|p| p.iter().any(|v| !v.is_finite())) {
+                return Err("dispersive QNM probe contains NaN or infinity".into());
+            }
+            if dq.dipole.is_some_and(|d| d.iter().any(|v| !v.is_finite())) {
+                return Err("dispersive QNM dipole contains NaN or infinity".into());
+            }
+            if !dq.nleigs_tol.is_finite() || dq.nleigs_tol <= 0.0 {
+                return Err("dispersive QNM nleigs_tol must be finite and positive".into());
+            }
+        }
         let text = format!(
             "{:?} {:?} {:?} {:?} {:?} {:?}",
             m.aniso, m.pml, self.periodic, self.tls_interfaces, self.excitations, self.diffraction_ports
@@ -2017,6 +2037,45 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
         Symmetry::None
     };
 
+    let dispersive_qnm = if sd.kind == "cavity" && sp.boolean("dispersive")? {
+        let radius_frac = sp.number("qnm_radius_frac")?;
+        if !(radius_frac > 0.0 && radius_frac < 0.95 && radius_frac.is_finite()) {
+            return Err(Error::invalid(format!(
+                "cavity study requires qnm_radius_frac in (0, 0.95) (got {radius_frac})"
+            )));
+        }
+        let probe = match sp.optional_numbers("qnm_probe")? {
+            Some(v) => {
+                if v.len() != 3 || v.iter().any(|x| !x.is_finite()) {
+                    return Err(Error::invalid("cavity study 'qnm_probe' must have 3 finite coordinates (x, y, z)"));
+                }
+                Some([v[0], v[1], v[2]])
+            }
+            None => None,
+        };
+        let dipole = match sp.optional_numbers("qnm_dipole")? {
+            Some(v) => {
+                if v.len() != 3 || v.iter().any(|x| !x.is_finite()) {
+                    return Err(Error::invalid("cavity study 'qnm_dipole' must have 3 finite components (ux, uy, uz)"));
+                }
+                let n2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+                if n2 <= 1e-30 {
+                    return Err(Error::invalid("cavity study 'qnm_dipole' vector must be non-zero"));
+                }
+                Some([v[0], v[1], v[2]])
+            }
+            None => None,
+        };
+        Some(crate::qnm::DispersiveQnmConfig {
+            radius_frac,
+            probe,
+            dipole,
+            ..crate::qnm::DispersiveQnmConfig::default()
+        })
+    } else {
+        None
+    };
+
     let f_ref = study.reference_freq();
     let derived_lambda = (f_ref > 0.0 && f_ref.is_finite()).then(|| crate::modes::C0 / f_ref);
     let mut ctx_eff = Ctx::new(ctx.resolver);
@@ -2034,6 +2093,7 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
     });
     let mut d_omega_eps: BTreeMap<i32, [[f64; 3]; 3]> = BTreeMap::new();
     let mut thermo_optic_domains: BTreeMap<i32, ThermoOpticDomain> = BTreeMap::new();
+    let mut domain_dispersions: BTreeMap<i32, crate::qnm::DomainDispersion> = BTreeMap::new();
     if let Some(lib) = ctx_eff.library.as_ref() {
         for (region, assign) in &spec.materials {
             let (name, euler) = match assign {
@@ -2043,6 +2103,13 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
             };
             let labels = ctx_eff.resolver.domains(region)?;
             let mat = lib.require(name).map_err(|e| Error::invalid(format!("region '{region}': {e}")))?;
+            if let Some(opt) = mat.optical.as_ref() {
+                if let Some(dd) = crate::qnm::DomainDispersion::from_optical(opt, euler) {
+                    for &l in &labels {
+                        domain_dispersions.insert(l, dd.clone());
+                    }
+                }
+            }
             if mat.optical.is_some() || mat.dielectric.is_some() {
                 let td = ThermoOpticDomain {
                     spec: std::sync::Arc::new(mat.clone()),
@@ -2775,6 +2842,8 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
         strain_field,
         cell_strain: None,
         transferred_strain: None,
+        dispersive_qnm,
+        domain_dispersions,
     })
 }
 

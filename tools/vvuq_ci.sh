@@ -81,6 +81,8 @@ run_tier1() {
       --test contracts
 
   run_step "nyx-script contract" cargo test --release -p nyx-script --test contract
+  run_step "Website site-prep validation (--check)" \
+    cargo run --release --manifest-path website/site-prep/Cargo.toml -- --check
 
   run_step "Telemetry dry-run smoke check" bash -c '
     if command -v python3 >/dev/null 2>&1; then
@@ -107,6 +109,12 @@ run_tier1() {
           cargo test --release -p "$pkg" --test "$target"
         fi
       done
+      cargo test --release -p femcore --test linalg -- nleigs
+      cargo test --release -p nyx-analysis --test macromodel_vf --test pce_sobol
+      cargo test --release -p nyx-dfs --test heat_bdf2_order --test conduction_adjoint
+      cargo test --release -p nyx-sms --test prestressed_modal --test degenerate_subgradient --test piezo_adjoints
+      cargo test --release -p nyx-ems --test degenerate_subgradient --test dispersive_qnm
+      cargo test --release -p nyx-engine --test dwr_amr --test phase4_macromodel_pce
     '
 }
 
@@ -138,6 +146,10 @@ run_tier3() {
       NYX_THREADS="$nt" cargo test --release -p nyx-ems --test pml_mixed_curvilinear
       NYX_THREADS="$nt" cargo test --release -p nyx-analysis --test figure3d --test uq_cqed --test circuit_vvuq
       NYX_THREADS="$nt" cargo test --release -p nyx-engine --test squadds_engine_smoke --test vvuq_phase4_uq
+      NYX_THREADS="$nt" cargo test --release -p nyx-analysis --test macromodel_vf --test pce_sobol
+      NYX_THREADS="$nt" cargo test --release -p nyx-sms --test prestressed_modal
+      NYX_THREADS="$nt" cargo test --release -p nyx-ems --test dispersive_qnm
+      NYX_THREADS="$nt" cargo test --release -p nyx-engine --test dwr_amr --test phase4_macromodel_pce
       for crate in nyx-dfs nyx-ems nyx-engine; do
         if [ -f "crates/${crate}/tests/determinism.rs" ]; then
           NYX_THREADS="$nt" cargo test --release -p "${crate}" --test determinism

@@ -162,3 +162,40 @@ fn dense_gevd_and_thin_svd_are_bitwise_independent_of_thread_count() {
         }
     }
 }
+
+#[test]
+fn toar_nleigs_is_bitwise_independent_of_thread_count() {
+    use femcore::linalg::contour::Ellipse;
+    use femcore::linalg::nep::{NepTerm, NonlinearEigenProblem};
+    use femcore::linalg::nleigs::{NleigsOptions, nleigs};
+
+    let n = 8_500usize;
+    let region = Ellipse { center: C64::new(1.3, -0.06), a: 0.2, b: 0.15 };
+    let run_once = || {
+        let l = common_lap(n);
+        let id = Csr::<C64>::identity(n);
+        let p = NonlinearEigenProblem::new(vec![
+            NepTerm { matrix: l, f: Box::new(|_| C64::ONE) },
+            NepTerm {
+                matrix: id,
+                f: Box::new(|z| -z * z + C64::new(1.0, 0.0) * z / (z + C64::new(0.0, 0.2))),
+            },
+        ])
+        .unwrap();
+        let mut opts = NleigsOptions::new(region, 6);
+        opts.singularities = vec![C64::new(0.0, -0.2)];
+        let r = nleigs(&p, &opts).unwrap();
+        let vals: Vec<(u64, u64)> = r.values.iter().map(|v| (v.re.to_bits(), v.im.to_bits())).collect();
+        let vecs: Vec<(u64, u64)> =
+            r.vectors.iter().flat_map(|v| v.iter().map(|z| (z.re.to_bits(), z.im.to_bits()))).collect();
+        let ress: Vec<u64> = r.residuals.iter().map(|x| x.to_bits()).collect();
+        (vals, vecs, ress, r.matvecs, r.basis_rank)
+    };
+    let one = in_pool(1, run_once);
+    let four = in_pool(4, run_once);
+    assert_eq!(one.3, four.3);
+    assert_eq!(one.4, four.4);
+    assert_eq!(one.0, four.0);
+    assert_eq!(one.1, four.1);
+    assert_eq!(one.2, four.2);
+}
