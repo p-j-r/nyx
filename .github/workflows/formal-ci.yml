@@ -1,4 +1,4 @@
-name: Formal Verification (Lean 4 Track C & Track A)
+name: Formal Verification (Lean 4 Track C, Track A & Math)
 
 on:
   pull_request:
@@ -10,9 +10,14 @@ on:
       - "crates/femcore/src/mesh/mixed.rs"
       - "crates/femcore/src/mesh/cells.rs"
       - "crates/femcore/src/meshing/curve3.rs"
+      - "crates/femcore/src/rt.rs"
+      - "crates/nyx-analysis/src/network.rs"
+      - "crates/nyx-analysis/src/hamiltonian.rs"
+      - "crates/nyx-ems/src/eme.rs"
       - "crates/nyx-storage/src/budget_core.rs"
       - "crates/nyx-storage/src/reader.rs"
       - ".github/workflows/formal-ci.yml"
+      - ".github/workflows/formal-release.yml"
   push:
     branches:
       - main
@@ -24,12 +29,18 @@ on:
       - "crates/femcore/src/mesh/mixed.rs"
       - "crates/femcore/src/mesh/cells.rs"
       - "crates/femcore/src/meshing/curve3.rs"
+      - "crates/femcore/src/rt.rs"
+      - "crates/nyx-analysis/src/network.rs"
+      - "crates/nyx-analysis/src/hamiltonian.rs"
+      - "crates/nyx-ems/src/eme.rs"
       - "crates/nyx-storage/src/budget_core.rs"
       - "crates/nyx-storage/src/reader.rs"
       - ".github/workflows/formal-ci.yml"
+      - ".github/workflows/formal-release.yml"
   schedule:
     - cron: "0 4 * * 0"
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
@@ -40,7 +51,7 @@ concurrency:
 
 jobs:
   formal_verify:
-    name: "Lean 4 Core (--paranoid) & AArch64 Binary Comparator"
+    name: "Lean 4 Core (--paranoid), AArch64 Binary & Mathlib Comparator"
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
@@ -72,32 +83,19 @@ jobs:
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
           "$HOME/.elan/bin/elan" show
 
-      - name: Verify deterministic AArch64 ELF provenance (Layer 5)
+      - name: Fetch precompiled Mathlib cache for formal/math
         run: |
           set -euo pipefail
-          unset RUSTFLAGS
-          check_harness() {
-            local dir="$1"
-            local elf="$2"
-            local bin="$3"
-            local expected actual rebuilt
-            expected=$(sed -n 's/^elf_sha256 = "\(.*\)"/\1/p' "$dir/translation.toml")
-            actual=$(sha256sum "$elf" | awk '{print $1}')
-            if [ "$expected" != "$actual" ]; then
-              echo "error: $dir/translation.toml elf_sha256 ($expected) != committed ELF ($actual)" >&2
-              exit 1
-            fi
-            (
-              cd "$dir"
-              cargo build --release --target aarch64-unknown-linux-musl
-            )
-            rebuilt=$(sha256sum "$dir/target/aarch64-unknown-linux-musl/release/$bin" | awk '{print $1}')
-            echo "$bin committed=$actual rebuilt=$rebuilt"
-          }
-          check_harness formal/harnesses/nyx-fv-mixed formal/binary/Elf/nyx_fv_mixed_cli.elf nyx-fv-mixed-cli
-          check_harness formal/harnesses/nyx-fv-storage formal/binary/Elf/nyx_fv_storage_cli.elf nyx-fv-storage-cli
+          export PATH="$HOME/.elan/bin:$PATH"
+          cd formal/math
+          lake exe cache get
 
-      - name: Verify Lean 4 Core & Binary suites (builds, comparators, TrustedClosure)
+      - name: Verify deterministic AArch64 ELF & .text digests (Layer 5)
+        run: |
+          set -euo pipefail
+          bash formal/scripts/check-elf-digests.sh --check --rebuild
+
+      - name: Verify Lean 4 Core, Binary & Math suites (builds, comparators, TrustedClosure)
         run: |
           set -euo pipefail
           ulimit -S -s 524288
@@ -111,4 +109,5 @@ jobs:
           path: |
             formal/core/.lake/trusted_closure/
             formal/binary/.lake/trusted_closure/
+            formal/math/.lake/trusted_closure/
           if-no-files-found: ignore

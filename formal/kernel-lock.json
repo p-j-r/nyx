@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "rust_toolchain": "1.99.1",
+  "target": "aarch64-unknown-linux-musl",
+  "lean_toolchain": "leanprover/lean4:v4.35.0",
+  "arm64_semantics_rev": "8c8d371f1962ac73435c8eb148678991f5c3470d",
+  "artifacts": [
+    {
+      "name": "nyx-fv-mixed",
+      "harness": "formal/harnesses/nyx-fv-mixed",
+      "bin_name": "nyx-fv-mixed-cli",
+      "elf": "formal/binary/Elf/nyx_fv_mixed_cli.elf",
+      "translation_toml": "formal/harnesses/nyx-fv-mixed/translation.toml",
+      "generated_dir": "formal/binary/NyxBinary/Generated",
+      "module_prefix": "NyxBinary.Generated",
+      "elf_sha256": "171f3ab6b14e29efa96f1f9ec8314cc7bf682d2edc3b387393e551558198e0dc",
+      "text_sha256": "e549f8027f45b575c49871ba927097404cb8a13dde2d83285da615b8d8f9aac2",
+      "text_bytes": 297240
+    },
+    {
+      "name": "nyx-fv-storage",
+      "harness": "formal/harnesses/nyx-fv-storage",
+      "bin_name": "nyx-fv-storage-cli",
+      "elf": "formal/binary/Elf/nyx_fv_storage_cli.elf",
+      "translation_toml": "formal/harnesses/nyx-fv-storage/translation.toml",
+      "generated_dir": "formal/binary/NyxBinary/GeneratedStorage",
+      "module_prefix": "NyxBinary.GeneratedStorage",
+      "elf_sha256": "f4750f09c4067ac8486ffdc5f3a4c4f0d5f56c81ab6a937df6b45db2c0c1406c",
+      "text_sha256": "98d9e3c30486c4333c7e1c1d436784ba2f82e642f0ede44aad89ddb0498ba0c1",
+      "text_bytes": 298152
+    },
+    {
+      "name": "nyx-fv-curve3fp",
+      "harness": "formal/harnesses/nyx-fv-curve3fp",
+      "bin_name": "nyx-fv-curve3fp-cli",
+      "elf": "formal/binary/Elf/nyx_fv_curve3fp_cli.elf",
+      "translation_toml": "formal/harnesses/nyx-fv-curve3fp/translation.toml",
+      "generated_dir": "formal/binary/NyxBinary/GeneratedCurve3Fp",
+      "module_prefix": "NyxBinary.GeneratedCurve3Fp",
+      "elf_sha256": "cac1d688034141bf259fc24ca6c44152a5db0eff443c979d9319cb41e376037b",
+      "text_sha256": "9fe6389d2caaf9dae75342bbac4bf71ed7757a1a915a4f92213ad5d9742a72d5",
+      "text_bytes": 296264
+    }
+  ]
+}

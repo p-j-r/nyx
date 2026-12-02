@@ -8,7 +8,7 @@ export PATH="$HOME/.elan/bin:$HOME/.cargo/bin:$PATH"
 ulimit -S -s 524288 || true
 
 echo "=== 1. Check zero .py files in formal/ (ADR 13) ==="
-PY_HITS=$(find "$FORMAL_DIR" -path '*/.vendor' -prune -o -name '*.py' -print)
+PY_HITS=$(find "$FORMAL_DIR" \( -path '*/.vendor' -o -path '*/.lake' \) -prune -o -name '*.py' -print)
 if [ -n "$PY_HITS" ]; then
   echo "error: forbidden Python files under formal/: $PY_HITS" >&2
   exit 1
@@ -21,6 +21,10 @@ BAD=$(grep -rnE '\b(sorry|sorryAx|admit|axiom|native_decide|bv_decide|unsafe|imp
   "$FORMAL_DIR/binary/NyxBinary/Proofs/" \
   "$FORMAL_DIR/binary/NyxBinary/Theorems/" \
   "$FORMAL_DIR/binary/NyxBinary/Tests/" \
+  "$FORMAL_DIR/math/NyxMath/Specs/" \
+  "$FORMAL_DIR/math/NyxMath/Proofs/" \
+  "$FORMAL_DIR/math/NyxMath/Theorems/" \
+  "$FORMAL_DIR/math/NyxMath/Tests/" \
   | grep -vE 'externs|Role: |with zero|zero `sorry`|Steps\.step|Step\.extern|bounds-check|ProofLib\.Disproof' || true)
 if [ -n "$BAD" ]; then
   echo "error: forbidden tokens found:" >&2
@@ -28,16 +32,21 @@ if [ -n "$BAD" ]; then
   exit 1
 fi
 
-echo "=== 3. Fetch/verify pinned arm64-semantics ==="
+echo "=== 3. Fetch/verify pinned arm64-semantics & ELF digests ==="
 bash "$SCRIPT_DIR/fetch-arm64-semantics.sh"
+bash "$SCRIPT_DIR/check-elf-digests.sh" --check
 
-echo "=== 4. Build formal workspace (NyxCore + NyxBinary + Challenges + Solutions) ==="
+echo "=== 4. Build formal workspace (NyxCore + NyxBinary + NyxMath + Challenges + Solutions) ==="
 (
   cd "$FORMAL_DIR"
   lake build NyxCore NyxCoreChallenge NyxCoreSolution NyxBinary NyxBinaryChallenge NyxBinarySolution
 )
+(
+  cd "$FORMAL_DIR/math"
+  lake build NyxMath NyxMathChallenge NyxMathSolution
+)
 
-echo "=== 5. Run lake comparator (6-kernel --paranoid on core, strict bwrap on binary) ==="
+echo "=== 5. Run lake comparator (6-kernel --paranoid Core, strict bwrap Binary, Math) ==="
 (
   cd "$FORMAL_DIR/core"
   lake comparator --paranoid --config=comparator.json
@@ -46,8 +55,12 @@ echo "=== 5. Run lake comparator (6-kernel --paranoid on core, strict bwrap on b
   cd "$FORMAL_DIR"
   lake comparator --config=binary/comparator.json
 )
+(
+  cd "$FORMAL_DIR/math"
+  lake comparator --config=comparator.json
+)
 
-echo "=== 6. Run TrustedClosure & Rule 5 audits ==="
+echo "=== 6. Run TrustedClosure & Rule 5 audits across Core, Binary & Math ==="
 bash "$SCRIPT_DIR/trusted-closure.sh"
 
 echo "=== 7. Run cross-ISA differential Rust vector harness ==="

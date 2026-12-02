@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run Rule 5 & TCB closure audits for both formal/core and formal/binary.
+# Run Rule 5 & TCB closure audits across formal/core, formal/binary, and formal/math.
 set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
@@ -16,5 +16,11 @@ echo "=== TrustedClosure Audit: NyxCore ==="
 echo "=== TrustedClosure Audit: NyxBinary ==="
 (
   cd "$FORMAL_DIR/binary"
+  lake env lean --run TrustedClosure.lean
+)
+
+echo "=== TrustedClosure Audit: NyxMath ==="
+(
+  cd "$FORMAL_DIR/math"
   lake env lean --run TrustedClosure.lean
 )

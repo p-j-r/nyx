@@ -41,7 +41,7 @@ Every source, test, example, data and doc file of the repository maps to the ADR
 | `docs/ux/*` | 88, 123 | colour tokens (`tokens.json`, compared with the app by a test) |
 | `docs/history/ux/*` | 88, 123 | archived UX review and plans |
 | `docs/vvuq/*` | 10, 19, 61, 91, 112, 120, 131, 149 | ASME VVUQ, AlphaProof Code reference/plan, and measured proof budget reports |
-| `formal/*` | 149 | standalone Lean 4 verification workspace (`core/` Track C math, `binary/` Track A4 AArch64 ELF, `harnesses/` excluded from `[workspace]`, POSIX `scripts/`) |
+| `formal/*` | 149 | standalone Lean 4 verification workspace (`core/` zero-Mathlib `C1`/`B1`/`A1`, `binary/` AArch64 ELF `A4`/`A1-pure`/`C1-FP`, `math/` Mathlib `C4a`/`C2`/`C4b`/`C3`, `harnesses/` excluded from `[workspace]`, `kernel-lock.json`, POSIX `scripts/`) |
 | `benchmarks/validation/*` | 133 | ASME V&V 20 versioned validation datasets (Park 2026, Palace/Q3D/SQuADDS, `scqubits`/TLS, photonics, MEMS/piezo, NAFEMS T1–T4) |
 | `docs/history/FRAME_UNIFICATION_STATUS.md` | 1 | |
 | `docs/history/KERNEL_PORT_STATUS.md` | 1, 9, 10, 12 | |
@@ -120,7 +120,7 @@ Every source, test, example, data and doc file of the repository maps to the ADR
 | `crates/femcore/src/meshing/mesher.rs` | 6, 2, 66, 110, 126, 131, 132 | 2D triangulation core; `extrude_y` with `Layer::fill`, slanted periodic wall splitting (R29), `extrude_y_with_remap`, `sweep_model_3d`, and cross-gap dielectric edge splitting |
 | `crates/femcore/src/meshing/mesher3d.rs` | 40, 55, 82, 83, 110, 131 | lattice (isosurface stuffing) tetrahedral mesher on `Domain3`, with parent->child periodic axis conformance |
 | `crates/femcore/src/meshing/refine3d.rs` | 40, 110 | Rivara longest-edge refinement of a `CellMesh<3>`, with synchronous parent->child periodic twin bisection |
-| `crates/femcore/src/meshing/curve3.rs` | 82, 110, 131, 132 | curved edges: mid-edge geometry nodes, 20-coeff Bernstein Jacobian certification (non-QP) vs interior `q8` (QP), periodic mid-edge sync |
+| `crates/femcore/src/meshing/curve3.rs` | 82, 110, 131, 132, 149 | curved edges: mid-edge geometry nodes, 20-coeff Bernstein Jacobian certification (non-QP) vs interior `q8` (QP), periodic mid-edge sync |
 | `crates/femcore/src/meshing/geomdrive3.rs` | 40, 2, 50, 52, 82, 83, 110, 132 | adapter: a 3D geom model as `Domain3` (classify, facet_project, curved crease projection R33, LabelMap, `PeriodicAxis3`), `mesh_geom_3d` |
 | `crates/femcore/src/meshing/pml3.rs` | 5, 7 | |
 | `crates/femcore/src/meshing/{pml_common,pml_geom,pml_geom3}.rs` | 52, 5, 131 | structured absorbing layers for a meshed 2D/3D geom model: shared `key_bits`/ray-invariance guard, physical window, `build_pml`, geom labels, tetrahedral cut |
@@ -176,7 +176,7 @@ Every source, test, example, data and doc file of the repository maps to the ADR
 | `crates/femcore/src/optical.rs` | 21, 9, 45, 136 | optical mode sets, field sampling and the full 3x3 complex material tensors (`EpsC`, `MuC`) |
 | `crates/femcore/src/fields.rs` | 9 | cell fields |
 | `crates/femcore/src/farfield.rs` | 120, 4 | asymptotic 2D/3D Robin and 3D symmetric Bayliss–Turkel Laplace–Beltrami far-field boundary assemblers |
-| `crates/femcore/src/rt.rs` | 120, 4 | $\mathrm{RT}_0/\mathrm{RT}_1$ $H(\mathrm{div})$ elements, sheet-split vertex-patch flux equilibration, and Prager–Synge Loewner bounds |
+| `crates/femcore/src/rt.rs` | 120, 4, 149 | $\mathrm{RT}_0/\mathrm{RT}_1$ $H(\mathrm{div})$ elements, sheet-split vertex-patch flux equilibration, and Prager–Synge Loewner bounds |
 | `crates/femcore/src/fem.rs` | 4, 8, 82, 120 | element basics, original stack |
 | `crates/femcore/src/{fem_mixed,edge_mixed}.rs` | 128, 4, 9 | native tensor-product Lagrange ($Q_1$, serendipity $Q_2'$, full $Q_2$, curved) and Nédélec ($N_1$, $N_2$) elements plus algebraic de Rham `AMS`/`AmsP2` operators |
 | `crates/femcore/src/lib.rs` | 12 | module map |
@@ -284,7 +284,7 @@ Every source, test, example, data and doc file of the repository maps to the ADR
 | `crates/nyx-ems/src/mixed_ops.rs` | 128, 45, 9, 132, 133, 136, 137, 139 | native mixed-cell Maxwell assemblers, Gauss-point curvilinear PML pullbacks, mixed ports/IBC/sheet2d/ROM, and `Ams`/`AmsP2` curl-curl drivers |
 | `crates/nyx-ems/tests/pml_mixed_curvilinear.rs` | 128, 45, 106 | native mixed-cell EM verification ($r=0$ spherical Bessel modes, $C_{4v}$ doublets, 2D Cartesian/Cylindrical reflection, `Ams`/`AmsP2`, driven `P_pml` PROM, Option B DOF & `LBL^H` speedup) |
 | `crates/nyx-ems/src/heat_source.rs` | 139, 45, 104, 106, 137, 138 | conservative non-PML volumetric dielectric/ohmic loss, `surface_impedance`, and `sheet_2d` sheet dissipation exported as `Q_opt` (`"heat_source"`) and `P_loss (W)` |
-| `crates/nyx-ems/src/eme.rs` | 140, 141, 142, 45, 9, 106, 128, 135, 136, 137 | 3-stage FEM-native eigenmode expansion (`Study::Eme`), BLAKE3 slice deduplication, cylindrical bend metric, cross-power overlaps, Redheffer star products & analytical tangent derivatives, `O(log N)` periodic sweeps, and cross-mesh `Heat`/`EO`/`PE -> EME` slice sampling |
+| `crates/nyx-ems/src/eme.rs` | 140, 141, 142, 45, 9, 106, 128, 135, 136, 137, 149 | 3-stage FEM-native eigenmode expansion (`Study::Eme`), BLAKE3 slice deduplication, cylindrical bend metric, cross-power overlaps, Redheffer star products & analytical tangent derivatives, `O(log N)` periodic sweeps, and cross-mesh `Heat`/`EO`/`PE -> EME` slice sampling |
 | `crates/nyx-ems/tests/fr37_eme.rs` | 140, 45, 106, 136 | FR-37 directional coupler `L_pi` & 3D `driven` parity, waveguide step & adiabatic taper vs 3D `driven`, 1,000-period DBR binary exponentiation vs Abeles TMM, bent waveguide, and gyrotropic biorthogonal EME tests |
 | `crates/nyx-ems/tests/finite_guard.rs` | 131, 45 | non-finite parameter, material, mesh, and BC guard tests for `nyx-ems` |
 | `crates/nyx-ems/tests/gyrotropic.rs` | 136, 45, 106 | Faraday rotation (`P2`), Ce:YIG/Si non-reciprocal phase shift `Delta beta_NR`, non-reciprocal 2-port driven isolator (`|S_21| != |S_12|`, `S^H S = I`), Bunge axial rotation, and thread determinism tests |
@@ -304,8 +304,8 @@ Every source, test, example, data and doc file of the repository maps to the ADR
 | `crates/nyx-analysis/tests/fr39_optomechanics.rs` | 141, 135, 56 | pure `nyx-analysis` cross-mesh and shared-mesh `optomechanics` verification against closed-form volume and surface integrals |
 | `crates/nyx-analysis/src/capacitance.rs` | 103, 115, 118, 120, 121, 125, 126 | `capacitance_matrix` (Schur elimination, `Xmon`/`TransmonPocket` reduction, 3D `metal_thickness_m` outer-die guard, Prager–Synge Loewner brackets, AC conductance/$Q$, 3-level Stieltjes–Padé AMR extrapolation) and `inductance_matrix` |
 | `crates/nyx-analysis/src/view3d.rs` | 111, 99 | un-averaged 8-subtet P2 3D slices, cutaways, marching-tets isosurfaces, mesh views, and Bloch phase tiling |
-| `crates/nyx-analysis/src/network.rs` | 118, 105, 106, 133 | unified `NetworkAnalysis` (`id: "network"`): companion QEP, ROM `Z/Y/S`, Schur BBQ, Taubin $S_{21}$ circle fit, Touchstone v1.1, §5.5 convergence/residual diagnostics |
-| `crates/nyx-analysis/src/{epr,hamiltonian,tls}.rs` | 105, 118, 121, 125, 127, 133 | `epr` KICQ analysis, `hamiltonian` (`normal_fock` / `craig_bampton`, `f_cav_Hz`/`g_matrix_Hz`/`kappa_cav_Hz`/`t1_purcell_s`, `sweep_port`, DC-SQUID), and BVH/TOML/hybrid quasi-electrostatic `tls_participation` with §5.5 diagnostics |
+| `crates/nyx-analysis/src/network.rs` | 118, 105, 106, 133, 149 | unified `NetworkAnalysis` (`id: "network"`): companion QEP, ROM `Z/Y/S`, Schur BBQ, Taubin $S_{21}$ circle fit, Touchstone v1.1, §5.5 convergence/residual diagnostics |
+| `crates/nyx-analysis/src/{epr,hamiltonian,tls}.rs` | 105, 118, 121, 125, 127, 133, 149 | `epr` KICQ analysis, `hamiltonian` (`normal_fock` / `craig_bampton`, `f_cav_Hz`/`g_matrix_Hz`/`kappa_cav_Hz`/`t1_purcell_s`, `sweep_port`, DC-SQUID), and BVH/TOML/hybrid quasi-electrostatic `tls_participation` with §5.5 diagnostics |
 | `crates/nyx-analysis/tests/wave1_cqed_analyses.rs` | 118, 105 | verification suite for `NetworkAnalysis`, `hamiltonian` SQUID/Purcell/CB, 3D `I_edge` thickness capacitance, and BVH/TOML TLS |
 | `crates/nyx-analysis/tests/capacitance_bounds.rs` | 120, 103, 115 | Prager–Synge Loewner bound propagation (`[E_C_low_Hz, E_C_up_Hz]`) and 3D transmon midpoint accuracy gain tests |
 | `crates/nyx-analysis/tests/tls_thick_sheet.rs` | 121, 105 | conformal thick-metal and substrate-trench 3D TLS sidewall classification without knife-edge double-counting |

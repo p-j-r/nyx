@@ -1,0 +1,13 @@
+name: Formal Verification Release Tag Gate
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  formal_release_gate:
+    uses: ./.github/workflows/formal-ci.yml
