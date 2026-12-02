@@ -17,6 +17,7 @@
 pub mod beam;
 pub mod canvas;
 pub mod capacitance;
+pub mod circuit;
 pub mod epr;
 pub mod farfield;
 pub mod figure;
@@ -42,6 +43,15 @@ pub use capacitance::{
     capacitance_matrix, capacitance_matrix_applies, capacitance_matrix_with_mesh_and_params,
     capacitance_matrix_with_params, extrapolate_open_box_maxwell, inductance_matrix, inductance_matrix_applies,
     CapacitanceMatrixAnalysis, InductanceMatrixAnalysis, OpenBoxExtrapolation,
+};
+pub use circuit::{
+    compute_coherence, export_circuit,
+    fem_bridge::{build_circuit_spec_from_fem, circuit_spec_from_rom, FemBridgeOptions, FemJunctionOverlay},
+    foster::{eval_foster_z_open, synthesize_foster_network, FosterMode, FosterNetwork, FosterOptions},
+    inspect_circuit, inspect_circuit_with_rom, quantize_circuit, sweep_circuit, CircuitHandleState,
+    CircuitInspectQuery, CircuitQuantizeReport, CircuitSweepAxis, CircuitSweepPoint, CircuitSweepReport,
+    CircuitSweepRequest, CoherenceReport, CoherenceRequest, InspectOperatorKind, NoiseChannelRate, PurcellPortInput,
+    TlsInterfaceInput,
 };
 pub use epr::{epr, epr_applies, epr_with_params, is_nonlinear_port, squid_effective_ej, EprAnalysis, EprReport};
 pub use farfield::{
@@ -72,8 +82,9 @@ pub use tls::{
     tls_r0_plateau_check, QuasiElectrostaticTlsMode, R0PlateauCheck, TlsParticipationAnalysis, TlsReport,
 };
 pub use uq::{
-    uq_cqed, uq_cqed_applies, uq_cqed_with_companion_and_params, uq_cqed_with_mesh_and_params, uq_cqed_with_params,
-    AleatoricEstimate, EpistemicInterval, PBoxEnvelope, UqCqedAnalysis, UqCqedReport, UqParameterSpec, UqQuantity,
+    ambegaokar_baratoff_ej_hz, uq_cqed, uq_cqed_applies, uq_cqed_with_companion_and_params,
+    uq_cqed_with_mesh_and_params, uq_cqed_with_params, AleatoricEstimate, EpistemicInterval, PBoxEnvelope,
+    UqCqedAnalysis, UqCqedReport, UqParameterSpec, UqQuantity,
 };
 
 use nyx_physics::{Error, Mesh, SolveResult};

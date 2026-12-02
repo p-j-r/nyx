@@ -1,6 +1,6 @@
 # Proof Budget & Gate Report (`ALPHAPROOF_NYX` Phases 0–3)
 
-- **Branch / Base:** `feat/alphaproof-formal-verification` (rebased onto `origin/main` `149863b` / `v0.3.1` `bbfe214`)
+- **Branch / Base:** `feat/alphaproof-formal-verification` (merged `origin/main` `68220a8` / `v0.3.1` `bbfe214`)
 - **Lean toolchain:** `leanprover/lean4:v4.35.0` (`elan 4.5.0`)
 - **Mathlib dependency (`formal/math/` only):** `leanprover-community/mathlib4` @ `56a005855ea17e0b0958f73ec801ae140b0a1679` (`v4.35.0`, `9031/9031` precompiled `.olean`s fetched via `lake exe cache get`)
 - **Rust toolchain:** `rustc 1.99.1` (`aarch64-unknown-linux-musl`, `lto = false`, `strip = "debuginfo"`)
@@ -26,7 +26,7 @@
 | **`G-06`** | Pure `NyxCore` (`40`) & Mathlib `NyxMath` (`32`) tracks proved | `NyxCore`: `C1 Bernstein3` (`10`), `C1-Mixed` (`9`), `B1 Linalg` (`11`), `A1-pure Storage` (`10`). `NyxMath`: `C4a Cayley` (`7`), `C2 Redheffer` (`11`), `C4b Craig–Bampton` (`7`), `C3 Prager–Synge` (`7`). | **PASS** |
 | **`G-07`** | `>= 1` kernel-checked non-vacuity witness per track | `11` non-vacuity witnesses passed comparator (`bernstein3_non_vacuity`, `mixed_non_vacuity`, `linalg_non_vacuity`, `storage_non_vacuity`, `nyxFvMixed_non_vacuity`, `nyxFvStorage_non_vacuity`, `nyxFvCurve3Fp_non_vacuity`, `cayley_non_vacuity`, `redheffer_non_vacuity`, `cb_non_vacuity`, `prager_synge_non_vacuity`). | **PASS** |
 | **`G-08`** | `>= 1` kernel-checked formal mutation disproof per track (`¬ Spec(Mutated)`) | `12` formal mutation refutations passed comparator (`bernstein3_mutation_disproof`, `mixed_mutation_disproof`, `rawCols_mutation_disproof`, `csr_mutation_disproof`, `storage_neg_tail_mutation_disproof`, `d3_apply_perm6_panic_disproof`, `packed_1d_clamped_mutation_disproof`, `curve3fp_nan_mutation_disproof`, `cayley_sign_mutation_disproof`, `redheffer_sign_mutation_disproof`, `cb_missing_schur_mutation_disproof`, `prager_synge_orthogonality_mutation_disproof`). | **PASS** |
-| **`G-09`** | Differential vectors, ELF/`.text` rebuild verification, ADR check, and Rust workspace checks pass | `check-elf-digests.sh --check --rebuild` exact match on all `3` ELFs; `nyx-fv-vectors` (`1/1`); `check_code_to_adr.sh` (`1679` files, `0` unmapped, `0` dead); `fmt --check` (`7` crates); `clippy -D warnings` (`22.50s`); `layering` (`3/3`); `femcore --lib` (`314/314`). | **PASS** |
+| **`G-09`** | Differential vectors, ELF/`.text` rebuild verification, ADR check, and Rust workspace checks pass | `check-elf-digests.sh --check --rebuild` exact match on all `3` ELFs; `nyx-fv-vectors` (`1/1`); `check_code_to_adr.sh` (`1715` files, `0` unmapped, `0` dead); `fmt --check` (`7` crates); `clippy -D warnings` (`20.94s`); `layering` (`3/3`); `femcore --lib` (`320/320`). | **PASS** |
 | **`G-10`** | CI workflows, ELF repair tooling, and release-tag gates active | `.github/workflows/formal-ci.yml` + `.github/workflows/formal-release.yml` (`tags: ["v*"]`) fetch `formal/math` cache, verify `check-elf-digests.sh --check --rebuild`, run `verify.sh`, and upload all 3 `trusted_closure/` reports; `vvuq-ci.yml` runs Kani `K1`–`K4`. | **PASS** |
 
 ---
@@ -87,8 +87,8 @@
 |---|---|
 | `NYX_FORMAL_VENDOR_SRC=~/nyx-fv-proto/.vendor/code-verification bash formal/scripts/verify.sh` | Clean exit `0` (`4:38.73` wall, `4,832,252 KB` max RSS): zero `.py`, zero forbidden tokens, `kernel-lock.json` ELF/`.text` checks, `NyxCore` 6-kernel `--paranoid` (`40`), `NyxBinary` strict `bwrap` (`33`), `NyxMath` comparator (`32`), `TrustedClosure` (`105` headlines, `0` violations), and `nyx-fv-vectors` (`1 passed; 0 failed`) |
 | `bash formal/scripts/check-elf-digests.sh --check --rebuild` | Clean exit `0`: exact full-ELF + `.text` rebuild match for all `3` harnesses (`nyx-fv-mixed`, `nyx-fv-storage`, `nyx-fv-curve3fp`) |
-| `bash docs/architecture/check_code_to_adr.sh` | Clean exit `0`: `1679 files checked, 0 without a row, 0 dead pattern(s), 441 patterns` |
+| `bash docs/architecture/check_code_to_adr.sh` | Clean exit `0`: `1715 files checked, 0 without a row, 0 dead pattern(s), 441 patterns` |
 | `cargo fmt --check -p geom -p nyx-physics -p nyx-dfs -p nyx-sms -p nyx-ems -p nyx-analysis -p nyx-engine` | Clean exit `0` |
-| `cargo clippy --release --workspace --all-targets --no-deps -- -D warnings` | Clean exit `0` (`22.50s`) |
+| `cargo clippy --release --workspace --all-targets --no-deps -- -D warnings` | Clean exit `0` (`20.94s`) |
 | `cargo test --release -p nyx-engine --test layering` | `3 passed; 0 failed` (`0.01s`) |
-| `cargo test --release -p femcore --lib` | `314 passed; 0 failed` (`2.74s`) |
+| `cargo test --release -p femcore --lib` | `320 passed; 0 failed` (`2.32s`) |

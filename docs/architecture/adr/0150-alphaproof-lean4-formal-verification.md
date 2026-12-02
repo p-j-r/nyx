@@ -1,10 +1,10 @@
-# 149. AlphaProof-Style Lean 4 Formal Verification (`formal/`)
+# 150. AlphaProof-Style Lean 4 Formal Verification (`formal/`)
 
 Date: 2026-12-01
 
 ## Status
 
-Accepted. Extends ADR 13, ADR 19, ADR 131, ADR 132, ADR 133, ADR 147, and ADR 148.
+Accepted. Extends ADR 13, ADR 19, ADR 131, ADR 132, ADR 133, ADR 147, ADR 148, and ADR 149.
 
 ## Context
 

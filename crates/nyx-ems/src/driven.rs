@@ -45,7 +45,7 @@ use femcore::fem_mixed::IsoparametricCell;
 use femcore::fields::{local_bary, node_average, CellFields};
 use femcore::linalg::ams::{assemble_shifted_curl_curl, AmsFgmresOptions, AmsFgmresSolver, AmsP2Topology};
 use femcore::linalg::csr::{c, CCsr, Coo, RCsr, C};
-use femcore::linalg::driver::{backward_residual_many, DirectSolveCheck};
+use femcore::linalg::driver::{backward_residual_many, dense_eigh, DirectSolveCheck};
 use femcore::linalg::equilibrate::{ruiz_symmetric_terms, scale_symmetric, scale_vec, RuizTerm, DEFAULT_RUIZ_PASSES};
 use femcore::linalg::prom::{
     run_greedy_prom_sweep, s_matrix_passivity_and_reciprocity, s_to_z_and_y_checked, ImageProm, PromLinearSolver,
@@ -53,8 +53,8 @@ use femcore::linalg::prom::{
 };
 use femcore::mesh::mixed::{FacetType, MixedDiscretisation, QUAD_EDGES, TRI_EDGES};
 use nyx_physics::{
-    cell_fields_of, DiagnosticSeverity, DiagnosticWarning, Discretisation, DrivenPortData, Field, FieldFrame, Mesh,
-    MixedToSimplexProjector, Scalar, Solution, SolveResult,
+    cell_fields_of, CircuitRom, DiagnosticSeverity, DiagnosticWarning, Discretisation, DrivenPortData, Field,
+    FieldFrame, Mesh, MixedToSimplexProjector, RomPort, Scalar, Solution, SolveResult,
 };
 use std::collections::BTreeSet;
 use std::f64::consts::PI;
@@ -1434,6 +1434,226 @@ struct DrivenSweepCoreOut {
     diag: crate::diag::EmsDiag,
     /// `exc_records[freq][excitation]` (FR-36).
     exc_records: Vec<Vec<ExcitationRecord>>,
+    /// Passive multi-port `CircuitRom` extracted from the final `ImageProm` band when eligible.
+    circuit_rom: Option<CircuitRom>,
+}
+
+fn symmetrize_flat(mat: &[f64], n: usize) -> Vec<f64> {
+    let mut out = vec![0.0; n * n];
+    for i in 0..n {
+        for j in i..n {
+            let v = 0.5 * (mat[i * n + j] + mat[j * n + i]);
+            out[i * n + j] = v;
+            out[j * n + i] = v;
+        }
+    }
+    out
+}
+
+fn project_basis_change(
+    mat: &[f64],
+    basis: &[Vec<f64>],
+    r_old: usize,
+    clamp_nonneg: bool,
+) -> Result<Vec<Vec<f64>>, String> {
+    let r_new = basis.len();
+    let mut flat = vec![0.0; r_new * r_new];
+    for (a, va) in basis.iter().enumerate() {
+        let mut mv = vec![0.0; r_old];
+        for i in 0..r_old {
+            let mut acc = 0.0;
+            for j in 0..r_old {
+                acc += mat[i * r_old + j] * va[j];
+            }
+            mv[i] = acc;
+        }
+        for (b, vb) in basis.iter().enumerate().skip(a) {
+            let val: f64 = vb.iter().zip(&mv).map(|(&x, &y)| x * y).sum();
+            flat[a * r_new + b] = val;
+            flat[b * r_new + a] = val;
+        }
+    }
+    if clamp_nonneg && r_new > 0 {
+        let (evals, evecs) = dense_eigh(&flat, r_new)?;
+        let lam_max = evals.iter().copied().fold(0.0_f64, f64::max);
+        let floor = -1e-12 * lam_max.max(1e-30);
+        if evals.iter().any(|&v| v < 0.0 && v >= floor) || evals.iter().any(|&v| v < 0.0) {
+            let mut out = vec![vec![0.0; r_new]; r_new];
+            for (k, &lam) in evals.iter().enumerate() {
+                let lam_pos = lam.max(0.0);
+                if lam_pos == 0.0 {
+                    continue;
+                }
+                let vk = &evecs[k];
+                for i in 0..r_new {
+                    for j in i..r_new {
+                        let add = lam_pos * vk[i] * vk[j];
+                        out[i][j] += add;
+                        if i != j {
+                            out[j][i] += add;
+                        }
+                    }
+                }
+            }
+            return Ok(out);
+        }
+    }
+    let mut out = vec![vec![0.0; r_new]; r_new];
+    for i in 0..r_new {
+        for j in 0..r_new {
+            out[i][j] = flat[i * r_new + j];
+        }
+    }
+    Ok(out)
+}
+
+/// Extracts a passive real `(K_r, C_r, M_r, B_r)` `CircuitRom` directly from the converged `ImageProm`
+/// congruence operators (`a_r[0..3]` and `b_r_drive`) on reciprocal driven lumped-port systems without PML/waveports.
+fn extract_driven_circuit_rom(asm: &DrivenAssembly, prom: &ImageProm<'_, DrivenAssembly>) -> Option<CircuitRom> {
+    let r = prom.dim();
+    if r == 0
+        || asm.is_non_symmetric
+        || asm.has_non_symmetric_sheets
+        || !asm.waveports.is_empty()
+        || !asm.floquet_ports.is_empty()
+        || asm.has_pml
+        || asm.ports.is_empty()
+        || prom.a_r.len() < 3
+        || asm.lumped_ports.len() != asm.ports.len()
+    {
+        return None;
+    }
+
+    let mut k_raw = symmetrize_flat(&prom.a_r[0].iter().map(|z| z.re).collect::<Vec<_>>(), r);
+    let mut c_raw = symmetrize_flat(&prom.a_r[1].iter().map(|z| z.re).collect::<Vec<_>>(), r);
+    let mut m_raw = symmetrize_flat(&prom.a_r[2].iter().map(|z| z.re).collect::<Vec<_>>(), r);
+
+    if asm.has_loss {
+        let k0_mid = 2.0 * PI * 0.5 * (asm.f_min + asm.f_max) / C0;
+        let m_im = &prom.a_r[2];
+        for i in 0..r {
+            for j in i..r {
+                let add = -k0_mid * 0.5 * (m_im[i * r + j].im + m_im[j * r + i].im);
+                c_raw[i * r + j] += add;
+                if i != j {
+                    c_raw[j * r + i] += add;
+                }
+            }
+        }
+    }
+
+    let n_jj = asm.jj_ports.len();
+    let n_lp = asm.lumped_ports.len();
+    let n_tot_ports = n_jj + n_lp;
+    let mut b_raw = vec![vec![0.0; n_tot_ports]; r];
+
+    if n_jj > 0 {
+        let q_unscaled: Vec<Vec<f64>> =
+            prom.q_cols.iter().map(|q| q.iter().zip(&asm.d_ruiz).map(|(&qi, &di)| qi * di).collect()).collect();
+        for (jp_idx, jp) in asm.jj_ports.iter().enumerate() {
+            for (a, qa) in q_unscaled.iter().enumerate() {
+                b_raw[a][jp_idx] = qa.iter().zip(&jp.b_red).map(|(&x, &y)| x * y).sum();
+            }
+            if jp.k_jj_red.nnz() > 0 {
+                let kq: Vec<Vec<f64>> = q_unscaled.iter().map(|q| jp.k_jj_red.matvec(q)).collect();
+                for a in 0..r {
+                    for b in a..r {
+                        let sub = 0.5
+                            * (q_unscaled[a].iter().zip(&kq[b]).map(|(&x, &y)| x * y).sum::<f64>()
+                                + q_unscaled[b].iter().zip(&kq[a]).map(|(&x, &y)| x * y).sum::<f64>());
+                        k_raw[a * r + b] -= sub;
+                        if a != b {
+                            k_raw[b * r + a] -= sub;
+                        }
+                    }
+                }
+            }
+            if jp.m_jj_red.nnz() > 0 {
+                let mq: Vec<Vec<f64>> = q_unscaled.iter().map(|q| jp.m_jj_red.matvec(q)).collect();
+                for a in 0..r {
+                    for b in a..r {
+                        let sub = 0.5
+                            * (q_unscaled[a].iter().zip(&mq[b]).map(|(&x, &y)| x * y).sum::<f64>()
+                                + q_unscaled[b].iter().zip(&mq[a]).map(|(&x, &y)| x * y).sum::<f64>());
+                        m_raw[a * r + b] -= sub;
+                        if a != b {
+                            m_raw[b * r + a] -= sub;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for (a, row) in b_raw.iter_mut().enumerate().take(r) {
+        for p in 0..n_lp {
+            row[n_jj + p] = prom.b_r_drive[a][p].re;
+        }
+    }
+
+    let (m_evals, m_evecs) = dense_eigh(&m_raw, r).ok()?;
+    let m_max = m_evals.iter().copied().fold(0.0_f64, f64::max);
+    if m_max <= 0.0 || !m_max.is_finite() {
+        return None;
+    }
+    let m_tol = 1e-12 * m_max;
+    let basis: Vec<Vec<f64>> =
+        m_evals.into_iter().zip(m_evecs).filter(|&(lam, _)| lam > m_tol).map(|(_, v)| v).collect();
+    if basis.is_empty() {
+        return None;
+    }
+
+    let r_keep = basis.len();
+    let m_r = project_basis_change(&m_raw, &basis, r, false).ok()?;
+    let k_r = project_basis_change(&k_raw, &basis, r, true).ok()?;
+    let c_r =
+        if c_raw.iter().any(|&v| v != 0.0) { project_basis_change(&c_raw, &basis, r, true).ok()? } else { Vec::new() };
+
+    let mut b_r = vec![vec![0.0; n_tot_ports]; r_keep];
+    for (a_new, va) in basis.iter().enumerate() {
+        for (p, dst) in b_r[a_new].iter_mut().enumerate().take(n_tot_ports) {
+            *dst = (0..r).map(|i| va[i] * b_raw[i][p]).sum();
+        }
+    }
+
+    let mut ports = Vec::with_capacity(n_tot_ports);
+    for jp in &asm.jj_ports {
+        let (l_j, e_j) = crate::ibc::resolve_jj_l_and_ej(jp.bc.l_j, jp.bc.e_j_hz);
+        ports.push(RomPort {
+            name: jp.bc.name.clone(),
+            kind: "lumped_jj".into(),
+            l_j_h: (l_j > 0.0).then_some(l_j),
+            e_j_hz: (e_j > 0.0).then_some(e_j),
+            c_j_f: jp.bc.c_j.max(0.0),
+            e_l_hz: (jp.bc.e_l_hz > 0.0).then_some(jp.bc.e_l_hz),
+            phi_ext_rad: jp.bc.phi_ext_rad,
+            n_g: jp.bc.n_g,
+            squid_asymmetry: jp.bc.squid_asymmetry,
+            z0_ohm: None,
+            direction: jp.d_hat,
+            formulation: jp.bc.formulation.clone(),
+            dc_shunted: None,
+        });
+    }
+    for lp in &asm.lumped_ports {
+        ports.push(RomPort {
+            name: lp.bc.name.clone(),
+            kind: "lumped_port".into(),
+            l_j_h: None,
+            e_j_hz: None,
+            c_j_f: 0.0,
+            e_l_hz: None,
+            phi_ext_rad: 0.0,
+            n_g: 0.0,
+            squid_asymmetry: None,
+            z0_ohm: Some(lp.bc.z0),
+            direction: lp.d_hat,
+            formulation: if lp.bc.mode == "cpw_even" { "cpw_even".into() } else { "rank1".into() },
+            dc_shunted: None,
+        });
+    }
+
+    Some(CircuitRom { ports, r_static: 0, r_dyn: r_keep, k_r, c_r, m_r, b_r, c_port_f: Vec::new(), modes: Vec::new() })
 }
 
 /// Outcome of one scattered-field excitation at one frequency (whole-structure powers, symmetry factor applied).
@@ -1603,6 +1823,7 @@ fn eval_driven_sweep_pass(
     let mut max_conv_pivot = 1.0_f64;
     let mut max_passivity = 0.0_f64;
     let mut max_reciprocity = 0.0_f64;
+    let mut circuit_rom: Option<CircuitRom> = None;
 
     let n_exc = asm.excitations.len();
     let field_freqs = excitation_field_freqs(freqs_hz, n_exc);
@@ -1690,6 +1911,9 @@ fn eval_driven_sweep_pass(
                 }
                 if let Some(kl) = band_best_local {
                     rep_x_red = prom.reconstruct_unscaled(&xr_band[kl][0]);
+                }
+                if band.end == n_points {
+                    circuit_rom = extract_driven_circuit_rom(asm, prom);
                 }
                 rom_sweep_seconds += t_post.elapsed().as_secs_f64();
                 Ok(())
@@ -1893,6 +2117,7 @@ fn eval_driven_sweep_pass(
         rep_x_red,
         diag,
         exc_records,
+        circuit_rom,
     })
 }
 
@@ -2097,6 +2322,9 @@ pub fn solve_driven_with_options(
     }
     if asm.has_sheets {
         scalars.push(build_tls_meta(mesh, problem).scalar());
+    }
+    if let Some(ref rom) = out.circuit_rom {
+        scalars.push(rom.scalar());
     }
     scalars.extend(scattering_scalars(&asm, &freqs_out, &out.exc_records));
     if !asm.floquet_ports.is_empty() {
@@ -2412,6 +2640,9 @@ pub fn solve_driven_mixed_with_options(
     }
     if asm.has_sheets {
         scalars.push(build_tls_meta(&simplex, problem).scalar());
+    }
+    if let Some(ref rom) = out.circuit_rom {
+        scalars.push(rom.scalar());
     }
 
     let log = vec![format!(

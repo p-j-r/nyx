@@ -4,8 +4,8 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
-const EXPECTED_COMMAND_COUNT: usize = 119;
-const EXPECTED_CATALOG_HASH: &str = "b3:61b740a153b2e5eee6b81519b2b2ae1c";
+const EXPECTED_COMMAND_COUNT: usize = 123;
+const EXPECTED_CATALOG_HASH: &str = "b3:171c0c1ba7f3ed3c77c45b0643446253";
 
 #[derive(Debug, Serialize)]
 pub struct ApiArgument {
@@ -324,7 +324,9 @@ fn categorize_command(name: &str) -> &'static str {
         | "set_problem"
         | "set_study" => "Physics & Materials",
 
-        "convergence_check"
+        "circuit_quantize"
+        | "circuit_sweep"
+        | "convergence_check"
         | "eme_sweep"
         | "optimize_run"
         | "sensitivity_run"
@@ -334,6 +336,8 @@ fn categorize_command(name: &str) -> &'static str {
         | "sweep_table" => "Solving & Sweeps",
 
         "analyse"
+        | "circuit_export"
+        | "circuit_inspect"
         | "confinement"
         | "extremum"
         | "field"

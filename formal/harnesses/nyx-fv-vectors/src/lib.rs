@@ -2,7 +2,7 @@
 // Copyright (C) 2026 p-j-r
 
 //! Differential test vector harness comparing `femcore` and `nyx-storage` Rust execution
-//! against `formal/vectors/phase1_vectors.json` (Tracks C1, A4, A1-pure, B1; ADR 149).
+//! against `formal/vectors/phase1_vectors.json` (Tracks C1, A4, A1-pure, B1; ADR 150).
 
 #[cfg(test)]
 mod tests {

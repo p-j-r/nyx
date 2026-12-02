@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Verify (and optionally rebuild or repair) AArch64 ELF and .text digests against
-# formal/kernel-lock.json and per-harness translation.toml (zero .py files, ADR 13/149).
+# formal/kernel-lock.json and per-harness translation.toml (zero .py files, ADR 13/150).
 set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)

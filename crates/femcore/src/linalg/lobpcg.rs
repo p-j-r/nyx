@@ -18,7 +18,7 @@
 use crate::linalg::csr::Csr;
 use crate::linalg::dense::{Dense, DenseError, hermitian_eig};
 use crate::linalg::faer_glue::FaerScalar;
-use crate::linalg::linop::Preconditioner;
+use crate::linalg::linop::{LinearOperator, Preconditioner};
 use crate::linalg::rng::random_vector;
 use crate::linalg::scalar::Scalar;
 use crate::linalg::vecops::{dotc, norm2};
@@ -149,17 +149,22 @@ fn orth_column<T: Scalar>(v: &mut [T], bv: &mut [T], against: &[&Vec<(Vec<T>, Ve
 /// necessarily orthonormal) to stay `B`-orthogonal to. `pc` approximates `(A − σB)⁻¹` for a shift below the wanted part of the
 /// spectrum (identity if `None`).
 pub fn lobpcg<T: FaerScalar>(
-    a: &Csr<T>,
+    a: &(impl LinearOperator<T> + ?Sized),
     b: Option<&Csr<T>>,
     pc: Option<&dyn Preconditioner<T>>,
     x0: Option<&[Vec<T>]>,
     constraints: &[Vec<T>],
     opts: &LobpcgOptions,
 ) -> Result<LobpcgResult<T>, LobpcgError> {
-    let n = a.nrows();
+    let n = a.dim();
     let m = opts.block.max(opts.nev);
-    if opts.nev == 0 || 3 * m + constraints.len() >= n || a.ncols() != n {
-        return Err(LobpcgError::InvalidArgument("need nev ≥ 1, a square matrix and 3·block + constraints < n"));
+    if opts.nev == 0 || 3 * m + constraints.len() >= n {
+        return Err(LobpcgError::InvalidArgument("need nev ≥ 1 and 3·block + constraints < n"));
+    }
+    if let Some(bm) = b {
+        if bm.nrows() != n || bm.ncols() != n {
+            return Err(LobpcgError::InvalidArgument("B dimensions must match A"));
+        }
     }
     let sign = if opts.which == LobpcgWhich::Lowest { 1.0 } else { -1.0 };
     // constraint basis (B-orthonormal)
@@ -191,7 +196,7 @@ pub fn lobpcg<T: FaerScalar>(
         .iter()
         .map(|(v, _)| {
             let mut y = vec![T::ZERO; n];
-            a.spmv(v, &mut y);
+            a.apply(v, &mut y);
             y
         })
         .collect();
@@ -261,7 +266,7 @@ pub fn lobpcg<T: FaerScalar>(
             let mut bw = apply_b(b, &wj);
             if orth_column(&mut wj, &mut bw, &[&cons, &x, &w_basis]) {
                 let mut aw = vec![T::ZERO; n];
-                a.spmv(&wj, &mut aw);
+                a.apply(&wj, &mut aw);
                 matvecs += 1;
                 w_basis.push((wj.clone(), bw.clone()));
                 w_dirs.push((wj, bw, aw));
@@ -275,7 +280,7 @@ pub fn lobpcg<T: FaerScalar>(
             let mut bv = apply_b(b, &v);
             if orth_column(&mut v, &mut bv, &[&cons, &x, &w_basis, &p_basis]) {
                 let mut av = vec![T::ZERO; n];
-                a.spmv(&v, &mut av);
+                a.apply(&v, &mut av);
                 matvecs += 1;
                 p_basis.push((v.clone(), bv.clone()));
                 p_new.push((v, bv, av));
@@ -376,5 +381,59 @@ fn rotate<T: Scalar>(x: &mut [(Vec<T>, Vec<T>)], ax: &mut [Vec<T>], q: &Dense<T>
     for c in 0..m {
         x[c] = (new_x[c].clone(), new_bx[c].clone());
         ax[c] = new_ax[c].clone();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::linalg::linop::FnOperator;
+    use crate::linalg::scalar::C64;
+
+    struct DiagPc(Vec<f64>);
+
+    impl Preconditioner<C64> for DiagPc {
+        fn apply(&self, r: &[C64], z: &mut [C64]) {
+            for ((zi, &ri), &di) in z.iter_mut().zip(r).zip(&self.0) {
+                *zi = ri.scale(1.0 / di.max(1e-6));
+            }
+        }
+    }
+
+    #[test]
+    fn lobpcg_runs_on_matrix_free_fn_operator_with_preconditioner() {
+        let n = 24usize;
+        // SPD Hermitian tridiagonal operator with distinct low eigenvalues and preconditioner
+        let diag: Vec<f64> = (0..n).map(|k| 1.0 + 2.0 * (k as f64) * (k as f64) + 3.0).collect();
+        let diag_pc = DiagPc(diag.clone());
+        let op = FnOperator::new(n, |x: &[C64], y: &mut [C64]| {
+            for i in 0..n {
+                let mut s = x[i].scale(diag[i]);
+                if i > 0 {
+                    s += x[i - 1] * C64::new(-0.3, 0.1);
+                }
+                if i + 1 < n {
+                    s += x[i + 1] * C64::new(-0.3, -0.1);
+                }
+                y[i] = s;
+            }
+        });
+        let opts = LobpcgOptions { nev: 3, block: 5, tol: 1e-11, max_it: 200, ..LobpcgOptions::new(3) };
+        let res = lobpcg(&op, None, Some(&diag_pc), None, &[], &opts).unwrap();
+        assert_eq!(res.reason, LobpcgReason::Converged);
+        assert!(res.residuals.iter().all(|&r| r <= 1e-11));
+
+        let mut h = Dense::<C64>::zeros(n, n);
+        for i in 0..n {
+            h[(i, i)] = C64::new(diag[i], 0.0);
+            if i + 1 < n {
+                h[(i, i + 1)] = C64::new(-0.3, -0.1);
+                h[(i + 1, i)] = C64::new(-0.3, 0.1);
+            }
+        }
+        let (evals, _) = hermitian_eig(&h).unwrap();
+        for k in 0..3 {
+            assert!((res.values[k] - evals[k]).abs() < 1e-10, "mode {k}: {} vs {}", res.values[k], evals[k]);
+        }
     }
 }

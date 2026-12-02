@@ -80,6 +80,8 @@ try {
                 }
             }
             Invoke-Checked "P0/P1 soundness, SSRF & proptest regressions" {
+                cargo test --release -p nyx-analysis --test circuit_vvuq
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
                 cargo test --release -p nyx-engine --lib material_fetch
                 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
                 cargo test --release -p geom --test props --test gds
@@ -143,7 +145,7 @@ try {
                     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
                     cargo test --release -p nyx-ems --test pml_mixed_curvilinear
                     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                    cargo test --release -p nyx-analysis --test figure3d --test uq_cqed
+                    cargo test --release -p nyx-analysis --test figure3d --test uq_cqed --test circuit_vvuq
                     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
                     cargo test --release -p nyx-engine --test squadds_engine_smoke --test vvuq_phase4_uq
                     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

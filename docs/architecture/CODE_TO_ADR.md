@@ -10,25 +10,26 @@ Every source, test, example, data and doc file of the repository maps to the ADR
 <!-- map:begin -->
 | Glob | ADRs | Note |
 |---|---|---|
-| `Cargo.toml` | 13, 20, 107, 147, 149 | workspace, profile choices (`strip = "debuginfo"`, `overflow-checks = false`), pure-Rust `hdf5-pure` + `zlib-rs` |
+| `Cargo.toml` | 13, 20, 107, 147, 150 | workspace, profile choices (`strip = "debuginfo"`, `overflow-checks = false`), pure-Rust `hdf5-pure` + `zlib-rs` |
 | `Cargo.lock` | 13, 107, 147 | |
 | `deny.toml` | 13, 147 | `cargo-deny` supply-chain policy: RustSec advisories, banned native C crypto/zstd crates, SPDX allowlists, crates.io-only sources |
 | `rust-toolchain.toml` | 13 | pinned compiler |
 | `CLAUDE.md` | 1, 10, 12, 13, 20 | conventions |
-| `AGENTS.md` | 1, 10, 12, 13, 20, 149 | agent-neutral repository guide |
+| `AGENTS.md` | 1, 10, 12, 13, 20, 150 | agent-neutral repository guide |
 | `.agents/skills/*` | 94, 97, 113, 120, 133 | project-level AI agent skills and machine-readable solver-selection catalog |
 | `README.md` | 13 | |
 | `LICENSE` | 100 | the AGPL-3.0 text |
-| `NOTICE` | 100, 149 | the dual licence and the parts that keep their own |
+| `NOTICE` | 100, 150 | the dual licence and the parts that keep their own |
 | `CONTRIBUTING.md` | 13, 19, 100 | contributor workflow, VVUQ checks, and inbound contribution licence |
 | `SECURITY.md` | 93, 100, 131 | vulnerability reporting policy and security boundaries |
 | `CITATION.cff` | 13, 100 | Citation File Format metadata for academic attribution |
 | `ACCESSIBILITY.md` | 88, 130, 134 | accessibility statement, implemented colour-vision/contrast/CLI provisions, known limits, and reporting |
-| `.gitignore` | 13, 20, 149 | `*.py` ignored on purpose; excludes `formal/.vendor/` and Lean `.lake/` caches |
-| `.gitattributes` | 149 | LF line endings for Lean 4 formal sources/scripts and binary attributes for verified `.elf`/`.bin` files |
-| `docs/architecture/adr/*` | 19, 147 | the ADRs themselves |
+| `.gitignore` | 13, 20, 150 | `*.py` ignored on purpose; excludes `formal/.vendor/` and Lean `.lake/` caches |
+| `.gitattributes` | 150 | LF line endings for Lean 4 formal sources/scripts and binary attributes for verified `.elf`/`.bin` files |
+| `docs/architecture/adr/*` | 19, 147, 149, 150 | the ADRs themselves |
 | `docs/architecture/contracts/*` | 19, 147 | exemplars and `VERSIONS.md` (`script_api` `1.6` per `SEC-29`) |
-| `docs/architecture/check_code_to_adr.sh` | 19, 20, 147, 149 | pure-Python brace-expansion ADR governance checker (zero `eval`) |
+| `docs/architecture/check_code_to_adr.sh` | 19, 20, 147, 150 | pure-Python brace-expansion ADR governance checker (zero `eval`) |
+| `docs/architecture/CIRCUIT_QUANTIZATION_PLAN_V2_EGM.md` | 149 | EGM-refined computer-aided superconducting circuit quantization & integration plan V2 |
 | `docs/architecture/*` | 19, 20, 147 | model, rough spots, indexes |
 | `docs/history/architecture/*` | 19, 20 | archived restructure plan, proposals and decision rounds |
 | `docs/history/README.md` | 20 | what the archive is |
@@ -40,9 +41,9 @@ Every source, test, example, data and doc file of the repository maps to the ADR
 | `docs/history/LATENCY_STATUS.md` | 97, 20 | handoff for the latency work L1 to L3 |
 | `docs/ux/*` | 88, 123 | colour tokens (`tokens.json`, compared with the app by a test) |
 | `docs/history/ux/*` | 88, 123 | archived UX review and plans |
-| `docs/vvuq/*` | 10, 19, 61, 91, 112, 120, 131, 149 | ASME VVUQ, AlphaProof Code reference/plan, and measured proof budget reports |
-| `formal/*` | 149 | standalone Lean 4 verification workspace (`core/` zero-Mathlib `C1`/`B1`/`A1`, `binary/` AArch64 ELF `A4`/`A1-pure`/`C1-FP`, `math/` Mathlib `C4a`/`C2`/`C4b`/`C3`, `harnesses/` excluded from `[workspace]`, `kernel-lock.json`, POSIX `scripts/`) |
-| `benchmarks/validation/*` | 133 | ASME V&V 20 versioned validation datasets (Park 2026, Palace/Q3D/SQuADDS, `scqubits`/TLS, photonics, MEMS/piezo, NAFEMS T1–T4) |
+| `docs/vvuq/*` | 10, 19, 61, 91, 112, 120, 131, 150 | ASME VVUQ, AlphaProof Code reference/plan, and measured proof budget reports |
+| `formal/*` | 150 | standalone Lean 4 verification workspace (`core/` zero-Mathlib `C1`/`B1`/`A1`, `binary/` AArch64 ELF `A4`/`A1-pure`/`C1-FP`, `math/` Mathlib `C4a`/`C2`/`C4b`/`C3`, `harnesses/` excluded from `[workspace]`, `kernel-lock.json`, POSIX `scripts/`) |
+| `benchmarks/validation/*` | 133, 149 | ASME V&V 20 versioned validation datasets (Park 2026, Palace/Q3D/SQuADDS, `scqubits`/TLS, Chitta 2022 circuit quantization, photonics, MEMS/piezo, NAFEMS T1–T4) |
 | `docs/history/FRAME_UNIFICATION_STATUS.md` | 1 | |
 | `docs/history/KERNEL_PORT_STATUS.md` | 1, 9, 10, 12 | |
 | `docs/history/GEOMETRY_ARCHITECTURE.md` | 2, 3, 18 | historical |
@@ -120,7 +121,7 @@ Every source, test, example, data and doc file of the repository maps to the ADR
 | `crates/femcore/src/meshing/mesher.rs` | 6, 2, 66, 110, 126, 131, 132 | 2D triangulation core; `extrude_y` with `Layer::fill`, slanted periodic wall splitting (R29), `extrude_y_with_remap`, `sweep_model_3d`, and cross-gap dielectric edge splitting |
 | `crates/femcore/src/meshing/mesher3d.rs` | 40, 55, 82, 83, 110, 131 | lattice (isosurface stuffing) tetrahedral mesher on `Domain3`, with parent->child periodic axis conformance |
 | `crates/femcore/src/meshing/refine3d.rs` | 40, 110 | Rivara longest-edge refinement of a `CellMesh<3>`, with synchronous parent->child periodic twin bisection |
-| `crates/femcore/src/meshing/curve3.rs` | 82, 110, 131, 132, 149 | curved edges: mid-edge geometry nodes, 20-coeff Bernstein Jacobian certification (non-QP) vs interior `q8` (QP), periodic mid-edge sync |
+| `crates/femcore/src/meshing/curve3.rs` | 82, 110, 131, 132, 150 | curved edges: mid-edge geometry nodes, 20-coeff Bernstein Jacobian certification (non-QP) vs interior `q8` (QP), periodic mid-edge sync |
 | `crates/femcore/src/meshing/geomdrive3.rs` | 40, 2, 50, 52, 82, 83, 110, 132 | adapter: a 3D geom model as `Domain3` (classify, facet_project, curved crease projection R33, LabelMap, `PeriodicAxis3`), `mesh_geom_3d` |
 | `crates/femcore/src/meshing/pml3.rs` | 5, 7 | |
 | `crates/femcore/src/meshing/{pml_common,pml_geom,pml_geom3}.rs` | 52, 5, 131 | structured absorbing layers for a meshed 2D/3D geom model: shared `key_bits`/ray-invariance guard, physical window, `build_pml`, geom labels, tetrahedral cut |
@@ -176,7 +177,7 @@ Every source, test, example, data and doc file of the repository maps to the ADR
 | `crates/femcore/src/optical.rs` | 21, 9, 45, 136 | optical mode sets, field sampling and the full 3x3 complex material tensors (`EpsC`, `MuC`) |
 | `crates/femcore/src/fields.rs` | 9 | cell fields |
 | `crates/femcore/src/farfield.rs` | 120, 4 | asymptotic 2D/3D Robin and 3D symmetric Bayliss–Turkel Laplace–Beltrami far-field boundary assemblers |
-| `crates/femcore/src/rt.rs` | 120, 4, 149 | $\mathrm{RT}_0/\mathrm{RT}_1$ $H(\mathrm{div})$ elements, sheet-split vertex-patch flux equilibration, and Prager–Synge Loewner bounds |
+| `crates/femcore/src/rt.rs` | 120, 4, 150 | $\mathrm{RT}_0/\mathrm{RT}_1$ $H(\mathrm{div})$ elements, sheet-split vertex-patch flux equilibration, and Prager–Synge Loewner bounds |
 | `crates/femcore/src/fem.rs` | 4, 8, 82, 120 | element basics, original stack |
 | `crates/femcore/src/{fem_mixed,edge_mixed}.rs` | 128, 4, 9 | native tensor-product Lagrange ($Q_1$, serendipity $Q_2'$, full $Q_2$, curved) and Nédélec ($N_1$, $N_2$) elements plus algebraic de Rham `AMS`/`AmsP2` operators |
 | `crates/femcore/src/lib.rs` | 12 | module map |
@@ -213,7 +214,7 @@ Every source, test, example, data and doc file of the repository maps to the ADR
 | `crates/femcore/examples/mesh_*.rs` | 7, 16 | mesher studies |
 | `crates/femcore/examples/*` | none | benchmarks and studies; the numbers are in the history |
 | `crates/femcore/Cargo.toml` | 13, 8, 11, 146 | features `portable-kernels`, opt-in `gpu`, and opt-in `extra-solvers` |
-| `crates/nyx-storage/*` | 107, 62, 99, 131, 133, 147, 149 | pure-Rust HDF5 storage engine (`hdf5-pure` + `zlib-rs`), zero-dep POD DTOs (`ResultsFileRecord`, `ResultsSummaryRecord`), unified v4 reader/writer (`I32(4)` version, `qp_edge_pairs`, `walk_group_checked` / `max_solutions` & byte budgets), zero-alloc formal budget core (`budget_core.rs`), packed 5D Shuffle+LZF layout, bounded unified XDMF (`NyxOnly`, `ParaViewStraight`, no external DTD), and atomic `SweepCheckpoint` with $O(1)$ NDJSON `skipped_jsonl` |
+| `crates/nyx-storage/*` | 107, 62, 99, 131, 133, 147, 150 | pure-Rust HDF5 storage engine (`hdf5-pure` + `zlib-rs`), zero-dep POD DTOs (`ResultsFileRecord`, `ResultsSummaryRecord`), unified v4 reader/writer (`I32(4)` version, `qp_edge_pairs`, `walk_group_checked` / `max_solutions` & byte budgets), zero-alloc formal budget core (`budget_core.rs`), packed 5D Shuffle+LZF layout, bounded unified XDMF (`NyxOnly`, `ParaViewStraight`, no external DTD), and atomic `SweepCheckpoint` with $O(1)$ NDJSON `skipped_jsonl` |
 | `crates/nyx-store/*` | 14, 39, 130, 131, 133, 147 | JSON specs, settings (`scale_mode`, `zoom`), `.nys`/`.xdmf` archive rules (single-handle extraction & exclusive staging), cluster-aware `WorkflowLock` (`HostIdentity` + MDS-probed TTL + `.reclaim`), `0o700`/`0o600` (`0o2770`/`0o660` shared-group) permissions, CSPRNG `random_token()`, `store_run` `1.1` (`BuildProvenance`, `RuntimeProvenance`, `RunDiagnosticsSummary`, optional `Convergence` GCI, `material_hashes`), and the card function (39) |
 | `crates/app/src/{tokens,theme,kit,menu,regions,activity,sweepui,cvd}.rs` | 88, 123, 124, 130, 133, 147 | colour tokens as data, the looks built from them (`weak_text_color`), the widgets, the one table of actions (palette and Win32 `IsWindow`-guarded native menu), the colour slots of regions (solid, hatched, grey), the busy chip, queue popover and stale band from the engine queue, the Sweep section of the Build page, the colour-vision simulation of the scripted shots |
 | `crates/app/src/console.rs` | 123, 122, 131 | the console of the command-line modes on Windows: the program is of the GUI subsystem, the command-line modes join the console of the terminal that started it unless the caller redirected the handles (`// SAFETY:` audited) |
@@ -227,7 +228,7 @@ Every source, test, example, data and doc file of the repository maps to the ADR
 | `crates/nyx-mcp/tests/{reset_session,multi_session}.rs` | 113, 94, 147 | `reset_session` REPL global reset and isolated concurrent multi-session (`session`) MCP tests |
 | `crates/nyx-mcp/*` | 94, 97, 15, 113, 131, 147 | the MCP server: four script tools (`script_run`, `script_wait`, `script_check`, `api`) over isolated `McpSession` kernels with bounded framing, `--read-only`, `MAX_BATCH_LEN`, cumulative `64 KiB` output cap, and locked worker isolation |
 | `crates/nyx-connect/*` | 15, 28, 19, 98, 147 | one copy of the Connect logic (R07 resolved), symlink/mode-`0o600`-clamped atomic host configs, and validated `NYX_MCP` binary resolution |
-| `.github/workflows/*` | 122, 131, 20, 133, 134, 147, 149 | 40-hex SHA-pinned 3-tier VVUQ CI (`vvuq-ci.yml` with `cargo-deny`/`cargo-audit`/`cargo-tree` bans, pinned `cargo-bolero`, 4/4 Kani), cross-OS GPU-enabled release packaging (`release.yml` with SemVer check & VVUQ tag gate), and least-privilege SHA-256 Zola Pages (`pages.yml`) |
+| `.github/workflows/*` | 122, 131, 20, 133, 134, 147, 150 | 40-hex SHA-pinned 3-tier VVUQ CI (`vvuq-ci.yml` with `cargo-deny`/`cargo-audit`/`cargo-tree` bans, pinned `cargo-bolero`, 4/4 Kani), cross-OS GPU-enabled release packaging (`release.yml` with SemVer check & VVUQ tag gate), and least-privilege SHA-256 Zola Pages (`pages.yml`) |
 | `.github/*` | 19, 100 | repository ownership (`CODEOWNERS`), issue forms (`ISSUE_TEMPLATE/*`), and PR checklist (`pull_request_template.md`) |
 | `tools/vvuq_ci.*` | 131, 20, 133 | local Linux/WSL and Windows PowerShell VVUQ 3-tier CI playbook runners |
 | `tools/vvuq_telemetry.py` | 133, 20 | best-of-N quiet-runner wall-time, peak RSS (`ru_maxrss`/`K32GetProcessMemoryInfo`), and ASME V&V 20 telemetry ledger |
@@ -239,6 +240,7 @@ Every source, test, example, data and doc file of the repository maps to the ADR
 | `crates/nyx-physics/src/cqed.rs` | 103, 104, 105, 106, 118, 120, 121 | typed cQED payloads (`CapacitanceMatrixData` bounds/loss/AMR history, `InductanceMatrixData`, `TlsMeta`, `CircuitRom`, `DrivenPortData`, `ElectroAmrData`) |
 | `crates/nyx-physics/tests/inline_tensor.rs` | 113, 25, 129 | inline diagonal, 6-component, 3x3 symmetric, and `3x6` piezoelectric tensor (`PropValue` / `PropsTensor` / `Oriented`) tests |
 | `crates/nyx-physics/src/sensitivity.rs` | 142, 25, 131 | pure-data adjoint sensitivity and optimization descriptors (`SensitivityObjective`, `DesignParam`, `SensitivityRequest`, `SensitivityReport`, `OptimizeSpec`, `EvaluatedTopologyParam`, `TrackedModeBasis`) |
+| `crates/nyx-physics/src/circuit.rs` | 149, 25 | pure-data superconducting circuit topology, basis, eigensolver, and hierarchical diagonalization descriptors (`CircuitSpec`, `CircuitBranch`, `SubsystemTree`, `validate_circuit_spec`) |
 | `crates/nyx-physics/*` | 25, 19, 113, 118, 120, 121, 129, 131, 133, 142 | the Physics trait (`Physics::sensitivity`), envelope, descriptors, registry, `check_mesh`, `SolveResult` diagnostics/error budgets (`2.1`), and `check_result_finite` |
 | `crates/nyx-dfs/tests/golden/*` | 10, 41, 132 | the dfs goldens, moved unchanged from femcore, plus Phase 2 `es3d_curved_coax` and `mag3d_mixed_loop` |
 | `crates/nyx-dfs/src/ac_loss.rs` | 121, 103 | quasi-electrostatic AC dielectric conductance $G_{ij}(\omega)$, $Q_{ij}$ matrix, and positive complex Schur $\Delta C^{(2)} > 0$ |
@@ -284,7 +286,7 @@ Every source, test, example, data and doc file of the repository maps to the ADR
 | `crates/nyx-ems/src/mixed_ops.rs` | 128, 45, 9, 132, 133, 136, 137, 139 | native mixed-cell Maxwell assemblers, Gauss-point curvilinear PML pullbacks, mixed ports/IBC/sheet2d/ROM, and `Ams`/`AmsP2` curl-curl drivers |
 | `crates/nyx-ems/tests/pml_mixed_curvilinear.rs` | 128, 45, 106 | native mixed-cell EM verification ($r=0$ spherical Bessel modes, $C_{4v}$ doublets, 2D Cartesian/Cylindrical reflection, `Ams`/`AmsP2`, driven `P_pml` PROM, Option B DOF & `LBL^H` speedup) |
 | `crates/nyx-ems/src/heat_source.rs` | 139, 45, 104, 106, 137, 138 | conservative non-PML volumetric dielectric/ohmic loss, `surface_impedance`, and `sheet_2d` sheet dissipation exported as `Q_opt` (`"heat_source"`) and `P_loss (W)` |
-| `crates/nyx-ems/src/eme.rs` | 140, 141, 142, 45, 9, 106, 128, 135, 136, 137, 149 | 3-stage FEM-native eigenmode expansion (`Study::Eme`), BLAKE3 slice deduplication, cylindrical bend metric, cross-power overlaps, Redheffer star products & analytical tangent derivatives, `O(log N)` periodic sweeps, and cross-mesh `Heat`/`EO`/`PE -> EME` slice sampling |
+| `crates/nyx-ems/src/eme.rs` | 140, 141, 142, 45, 9, 106, 128, 135, 136, 137, 150 | 3-stage FEM-native eigenmode expansion (`Study::Eme`), BLAKE3 slice deduplication, cylindrical bend metric, cross-power overlaps, Redheffer star products & analytical tangent derivatives, `O(log N)` periodic sweeps, and cross-mesh `Heat`/`EO`/`PE -> EME` slice sampling |
 | `crates/nyx-ems/tests/fr37_eme.rs` | 140, 45, 106, 136 | FR-37 directional coupler `L_pi` & 3D `driven` parity, waveguide step & adiabatic taper vs 3D `driven`, 1,000-period DBR binary exponentiation vs Abeles TMM, bent waveguide, and gyrotropic biorthogonal EME tests |
 | `crates/nyx-ems/tests/finite_guard.rs` | 131, 45 | non-finite parameter, material, mesh, and BC guard tests for `nyx-ems` |
 | `crates/nyx-ems/tests/gyrotropic.rs` | 136, 45, 106 | Faraday rotation (`P2`), Ce:YIG/Si non-reciprocal phase shift `Delta beta_NR`, non-reciprocal 2-port driven isolator (`|S_21| != |S_12|`, `S^H S = I`), Bunge axial rotation, and thread determinism tests |
@@ -304,8 +306,8 @@ Every source, test, example, data and doc file of the repository maps to the ADR
 | `crates/nyx-analysis/tests/fr39_optomechanics.rs` | 141, 135, 56 | pure `nyx-analysis` cross-mesh and shared-mesh `optomechanics` verification against closed-form volume and surface integrals |
 | `crates/nyx-analysis/src/capacitance.rs` | 103, 115, 118, 120, 121, 125, 126 | `capacitance_matrix` (Schur elimination, `Xmon`/`TransmonPocket` reduction, 3D `metal_thickness_m` outer-die guard, Prager–Synge Loewner brackets, AC conductance/$Q$, 3-level Stieltjes–Padé AMR extrapolation) and `inductance_matrix` |
 | `crates/nyx-analysis/src/view3d.rs` | 111, 99 | un-averaged 8-subtet P2 3D slices, cutaways, marching-tets isosurfaces, mesh views, and Bloch phase tiling |
-| `crates/nyx-analysis/src/network.rs` | 118, 105, 106, 133, 149 | unified `NetworkAnalysis` (`id: "network"`): companion QEP, ROM `Z/Y/S`, Schur BBQ, Taubin $S_{21}$ circle fit, Touchstone v1.1, §5.5 convergence/residual diagnostics |
-| `crates/nyx-analysis/src/{epr,hamiltonian,tls}.rs` | 105, 118, 121, 125, 127, 133, 149 | `epr` KICQ analysis, `hamiltonian` (`normal_fock` / `craig_bampton`, `f_cav_Hz`/`g_matrix_Hz`/`kappa_cav_Hz`/`t1_purcell_s`, `sweep_port`, DC-SQUID), and BVH/TOML/hybrid quasi-electrostatic `tls_participation` with §5.5 diagnostics |
+| `crates/nyx-analysis/src/network.rs` | 118, 105, 106, 133, 150 | unified `NetworkAnalysis` (`id: "network"`): companion QEP, ROM `Z/Y/S`, Schur BBQ, Taubin $S_{21}$ circle fit, Touchstone v1.1, §5.5 convergence/residual diagnostics |
+| `crates/nyx-analysis/src/{epr,hamiltonian,tls}.rs` | 105, 118, 121, 125, 127, 133, 150 | `epr` KICQ analysis, `hamiltonian` (`normal_fock` / `craig_bampton`, `f_cav_Hz`/`g_matrix_Hz`/`kappa_cav_Hz`/`t1_purcell_s`, `sweep_port`, DC-SQUID), and BVH/TOML/hybrid quasi-electrostatic `tls_participation` with §5.5 diagnostics |
 | `crates/nyx-analysis/tests/wave1_cqed_analyses.rs` | 118, 105 | verification suite for `NetworkAnalysis`, `hamiltonian` SQUID/Purcell/CB, 3D `I_edge` thickness capacitance, and BVH/TOML TLS |
 | `crates/nyx-analysis/tests/capacitance_bounds.rs` | 120, 103, 115 | Prager–Synge Loewner bound propagation (`[E_C_low_Hz, E_C_up_Hz]`) and 3D transmon midpoint accuracy gain tests |
 | `crates/nyx-analysis/tests/tls_thick_sheet.rs` | 121, 105 | conformal thick-metal and substrate-trench 3D TLS sidewall classification without knife-edge double-counting |
@@ -316,6 +318,8 @@ Every source, test, example, data and doc file of the repository maps to the ADR
 | `crates/nyx-analysis/src/piezo_resonator.rs` | 129, 118 | piezoelectric resonator mBVD 6-param fit, Schur-reduced multi-port admittance, phase-slope `Q_s`/`Q_p`, and IEEE `k_t^2`/`k_eff^2` |
 | `crates/nyx-analysis/src/{farfield,beam}.rs` | 138, 56, 25 | FR-36 Stratton-Chu NFFFT (`FarFieldAnalysis`, angular sphere, k-space, near-zone focal PSF/Strehl, stratified half-space) and vectorial beam / step-index LP fiber overlap (`BeamOverlapAnalysis`) |
 | `crates/nyx-analysis/tests/farfield_nffft.rs` | 138 | FR-36 Hertzian dipole NFFFT directivity/power, focusing aperture Airy PSF/Strehl, Gaussian and LP01 fiber mode overlaps, and `NYX_THREADS` bitwise determinism |
+| `crates/nyx-analysis/tests/circuit_vvuq.rs` | 149, 133 | ASME V&V 20 strict `AND` benchmark suite and Tier A `0-ULP` bitwise determinism verification (`NYX_THREADS={1,4}`) for generic circuit quantization, Foster/FEM bridge, and dressed-state coherence |
+| `crates/nyx-analysis/src/circuit/*` | 149, 105, 118 | generic lumped-element circuit quantization: exact HNF/SNF/LLL/irrotational 3-stage unimodular transform, Faddeev–Jackiw & Williamson canonical non-reciprocal gyrator reduction (`symplectic.rs`), Harmonic/`SincDvr`/`PoDvr`/`ZakModular` GKP & Charge bases, factorized monomial IR, matrix-free LOBPCG and Jacobi–Davidson, adaptive natural-orbital ML-MCTDH Hierarchical Diagonalization (`hd.rs`), Kato–Temple spectral bounds (`bounds.rs`), SVD polar Unitary Löwdin & Cederbaum–Schirmer–Meyer multi-block `H_eff`, Makhlin/Weyl two-qubit gate invariants, Shirley–Sambe–Breuer–Holthaus Floquet & MIST (`floquet.rs`), Chebyshev evolution & Fréchet–Krotov control with Jurdjevic–Sussmann Lie controllability (`dynamics.rs`), Yurke–Denker Bloch–Redfield/Davies open systems & Gardiner–Collett scattering (`open_system.rs`), Callan–Coleman 1-loop instantons & Kramers rates (`instanton.rs`), Deprit–Hori–Kamel Lie-transform normal forms (`deprit.rs`), Anderson–Vongpanitlerd KYP passivity, Youla spectral factorization & Brayton–Moser stability (`kyp.rs`), Bode–Fano broadband matching & Herglotz–Nevanlinna sum rules (`bode_fano.rs`), Hellmann–Feynman/SOS derivatives, multi-port Foster synthesis, `dfs`/`ems` bridge, and dressed-state $T_1/T_\phi/T_2$ decoherence |
 | `crates/nyx-analysis/*` | 56, 25, 21, 99, 103, 105, 111, 115, 127, 129, 131, 133 | analyses of results (polarization, capacitance/inductance, EPR, circuit Hamiltonian, TLS, piezo_resonator, zero-solve `uq_cqed` with ASME V&V 20 interval separation, 2D/3D mode figures, §5.5 diagnostics) |
 | `crates/nyx-engine/tests/layering.rs` | 26, 107 | the layering table |
 | `crates/nyx-engine/tests/jobs.rs` | 85 | every long operation is a job: cancel tests per kind, the dropped job of a replaced project, the window never blocks |
@@ -369,6 +373,7 @@ Every source, test, example, data and doc file of the repository maps to the ADR
 | `crates/nyx-engine/tests/phase4_integration.rs` | 146, 144, 145, 33, 11, 131, 133 | Phase 4 cross-FR integration verification: CPU 0-ULP `backend` parity and non-GPU diagnostic errors, `Csr64`/`SellCSigma`/Chebyshev `AmgF32`/`AmsF32` FEM solves, shared `wgpu` `GpuContext` across `Engine` `Study::Fdtd`, `Study::Dgtd`, and `GpuAmgF32` PCG on discrete GPU, and `NYX_THREADS=1` vs `8` determinism |
 | `crates/nyx-engine/src/optimize.rs` | 142, 140, 135, 8, 25, 93 | `Engine::sensitivity_run` and `Engine::optimize_run` wiring `lbfgs`, `nonlinear_cg`, and constrained `mma` across `param_var`, `material_scalar`, `eme_segment_length`, and `topology_density` with Helmholtz filter caching, Heaviside `beta` continuation, modal tracking, cross-mesh stationary upstream chains, and `checkpoint_path` |
 | `crates/nyx-engine/tests/fr40_optimize.rs` | 142, 8, 93, 133 | end-to-end L-BFGS waveguide shape optimization, 2D and 3D splitter MMA + Helmholtz + `beta`-continuation topology optimization, `path_guard` checkpointing, and `NYX_THREADS=1` vs `8` determinism tests |
+| `crates/nyx-engine/src/circuit.rs` | 149, 37, 85, 89, 93 | plain-dict `circuit_quantize`, `circuit_sweep` (`JobRunner`), `circuit_inspect`, `circuit_export` handlers, bounded LRU handle store, and SI unit-suffix normalization |
 | `crates/nyx-engine/*` | 37, 38, 25, 26, 62, 99, 102, 103, 104, 105, 107, 110, 111, 112, 113, 114, 115, 116, 118, 119, 120, 121, 127, 129, 130, 131, 132, 133, 135, 139, 140, 141, 142, 143, 144, 145, 146, 147 | `Project` (`mesh_by_physics`, `CoupledLoopConfig`), zero-git `build.rs` provenance metadata, commands (`set_mesh`, `set_coupled_loop`, `eme_sweep`, `sensitivity_run`, `optimize_run`), jobs, worker spawning & `--sandbox` Landlock containment (`process.rs`, `worker.rs`, `bin/nyx-worker.rs`), `material_warnings.rs`, `qmc.rs`, `provenance.rs` (material library BLAKE3 drift check), `vvuq_report.rs` (`vvuq_export`), store wiring, thin `h5io.rs` translator over `nyx-storage` (`results_file.rs` v4), Phase 3–5 tests (`vvuq_phase3.rs`, `vvuq_phase4_*.rs`, `vvuq_phase5_*.rs`, `validation_*.rs`, `common/mod.rs`), and geometry descriptors |
 | `crates/nyx-script/src/{lib,host,convert,stubs,local_pool}.rs` | 93, 94, 57, 113, 147 | scripts: pure-Rust synchronous subprocess `local_pool` (Win32 `JobObject` / Linux `PR_SET_PDEATHSIG` + `.env_clear()`), iterative bounded `convert` (`ConvertLimits`), BOM stripping, and catalog `stubs` |
 | `crates/nyx-script/src/lint.rs` | 93, 94, 113 | static AST lint pass over `nyx` script calls: unknown command/kwarg suggestions and string-literal enum validation |

@@ -1,4 +1,4 @@
-# Enforce LF line endings on Lean 4 formal verification sources & scripts (ADR 149)
+# Enforce LF line endings on Lean 4 formal verification sources & scripts (ADR 150)
 formal/*.lean text eol=lf
 formal/**/*.lean text eol=lf
 formal/**/*.sh text eol=lf

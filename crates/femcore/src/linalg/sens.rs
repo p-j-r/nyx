@@ -128,20 +128,30 @@ pub struct ModeMatch {
     pub uncertain: Vec<bool>,
 }
 
-/// Hungarian algorithm (Kuhn–Munkres, `O(n³)`) minimising the total cost of a square assignment.
-fn hungarian(cost: &[Vec<f64>]) -> Vec<usize> {
+/// Rectangular Hungarian algorithm (Kuhn–Munkres, `O(n_rows² * n_cols)`) minimising total cost
+/// when assigning each of `n_rows` rows to a distinct column (`n_rows <= n_cols`).
+/// Returns `assignment[row] = col`.
+pub fn hungarian_rectangular(cost: &[Vec<f64>]) -> Vec<usize> {
     let n = cost.len();
-    let (mut u, mut v) = (vec![0.0; n + 1], vec![0.0; n + 1]);
-    let (mut p, mut way) = (vec![0usize; n + 1], vec![0usize; n + 1]);
+    if n == 0 {
+        return Vec::new();
+    }
+    let m = cost[0].len();
+    assert!(n <= m, "hungarian_rectangular requires n_rows ({n}) <= n_cols ({m})");
+    for (r, row) in cost.iter().enumerate() {
+        assert_eq!(row.len(), m, "hungarian_rectangular cost row {r} has len {}, expected {m}", row.len());
+    }
+    let (mut u, mut v) = (vec![0.0; n + 1], vec![0.0; m + 1]);
+    let (mut p, mut way) = (vec![0usize; m + 1], vec![0usize; m + 1]);
     for i in 1..=n {
         p[0] = i;
         let mut j0 = 0;
-        let mut minv = vec![f64::INFINITY; n + 1];
-        let mut used = vec![false; n + 1];
+        let mut minv = vec![f64::INFINITY; m + 1];
+        let mut used = vec![false; m + 1];
         loop {
             used[j0] = true;
             let (i0, mut delta, mut j1) = (p[j0], f64::INFINITY, 0);
-            for j in 1..=n {
+            for j in 1..=m {
                 if !used[j] {
                     let cur = cost[i0 - 1][j - 1] - u[i0] - v[j];
                     if cur < minv[j] {
@@ -154,7 +164,7 @@ fn hungarian(cost: &[Vec<f64>]) -> Vec<usize> {
                     }
                 }
             }
-            for j in 0..=n {
+            for j in 0..=m {
                 if used[j] {
                     u[p[j]] += delta;
                     v[j] -= delta;
@@ -177,10 +187,17 @@ fn hungarian(cost: &[Vec<f64>]) -> Vec<usize> {
         }
     }
     let mut assignment = vec![0usize; n];
-    for j in 1..=n {
-        assignment[p[j] - 1] = j - 1;
+    for j in 1..=m {
+        if p[j] != 0 {
+            assignment[p[j] - 1] = j - 1;
+        }
     }
     assignment
+}
+
+/// Hungarian algorithm (Kuhn–Munkres, `O(n³)`) minimising the total cost of a square assignment.
+fn hungarian(cost: &[Vec<f64>]) -> Vec<usize> {
+    hungarian_rectangular(cost)
 }
 
 /// Matches `new` modes (columns of length `n`) to `old` modes by `B`-overlap (`b = None`: Euclidean).
@@ -257,5 +274,43 @@ impl Tracker {
         }
         self.prev = vectors.to_vec();
         mm
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hungarian_rectangular_empty_and_square() {
+        assert!(hungarian_rectangular(&[]).is_empty());
+        let cost = vec![
+            vec![0.9, 0.1, 0.8],
+            vec![0.8, 0.9, 0.05],
+            vec![0.02, 0.7, 0.9],
+        ];
+        assert_eq!(hungarian_rectangular(&cost), vec![1, 2, 0]);
+        assert_eq!(hungarian(&cost), vec![1, 2, 0]);
+    }
+
+    #[test]
+    fn hungarian_rectangular_wide_matrix_picks_global_optimum() {
+        // Row 0 prefers col 2 strongly unless greedy takes col 1 first.
+        // 3 targets across 8 eigenstates, mimicking avoided-crossing mode tracking.
+        let mut cost = vec![vec![0.99; 8]; 3];
+        cost[0][2] = 0.05;
+        cost[0][5] = 0.06;
+        cost[1][5] = 0.01;
+        cost[1][2] = 0.20;
+        cost[2][7] = 0.03;
+        // Greedy from row 0 might work here, so test a true trap where row 0's 1st choice steals row 1's only good match:
+        let trap = vec![
+            vec![0.9, 0.10, 0.12, 0.9, 0.9, 0.9, 0.9, 0.9],
+            vec![0.9, 0.01, 0.85, 0.9, 0.9, 0.9, 0.9, 0.9],
+            vec![0.9, 0.90, 0.90, 0.9, 0.9, 0.02, 0.9, 0.9],
+        ];
+        // Optimal: row 0 -> col 2 (0.12), row 1 -> col 1 (0.01), row 2 -> col 5 (0.02) => total 0.15 < greedy (0.10+0.85+0.02=0.97)
+        assert_eq!(hungarian_rectangular(&trap), vec![2, 1, 5]);
+        assert_eq!(hungarian_rectangular(&cost), vec![2, 5, 7]);
     }
 }

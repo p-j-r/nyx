@@ -360,10 +360,17 @@ pub fn extrapolate_open_box_maxwell(
             raw_offdiag_pos_ratio, projected_offdiag_pos_ratio
         )
     } else if raw_offdiag_pos_ratio > 0.05 {
-        format!(
-            "Raw dual-box 1/R extrapolation exceeded Stieltjes projection threshold (raw_offdiag_pos_ratio = {:.3e} > 0.05); prefer single-box far_field(order = 2) (AF-3).",
-            raw_offdiag_pos_ratio
-        )
+        if has_neg_row_sum {
+            format!(
+                "WARNING: Raw dual-box 1/R extrapolation exceeded Stieltjes projection threshold (raw_offdiag_pos_ratio = {:.3e} > 0.05) AND has negative Maxwell row-sum (passivity/dominance violation); Stieltjes projection skipped — prefer single-box far_field(order = 2) (AF-3).",
+                raw_offdiag_pos_ratio
+            )
+        } else {
+            format!(
+                "Raw dual-box 1/R extrapolation exceeded Stieltjes projection threshold (raw_offdiag_pos_ratio = {:.3e} > 0.05); prefer single-box far_field(order = 2) (AF-3).",
+                raw_offdiag_pos_ratio
+            )
+        }
     } else {
         "Raw dual-box 1/R extrapolation already satisfies Stieltjes M-matrix invariants; prefer single-box far_field(order = 2) (AF-3) to avoid dual-mesh solve overhead.".to_string()
     };
@@ -1054,8 +1061,8 @@ fn parse_qubits(
                 if k_idx == s || k_idx == b {
                     continue;
                 }
-                let c_sk = c_red[s][k_idx].abs();
-                let c_bk = c_red[b][k_idx].abs();
+                let c_sk = -c_red[s][k_idx];
+                let c_bk = -c_red[b][k_idx];
                 let c_eff_k = if denom > 1.0e-14 * sum_diag {
                     ((c_bb + c_sb) * c_sk - (c_ss + c_sb) * c_bk).abs() / denom
                 } else {
@@ -1708,5 +1715,52 @@ mod tests {
         assert!(extrapolate_open_box_maxwell(&c1_clean, r1, &c2_clean, r1).is_err());
         assert!(extrapolate_open_box_maxwell(&c1_clean, -r1, &c2_clean, r2).is_err());
         assert!(extrapolate_open_box_maxwell(&[], r1, &[], r2).is_err());
+    }
+
+    #[test]
+    fn fr31_large_overshoot_with_negative_row_sum_warns_without_hiding_passivity_violation() {
+        let r1 = 500.0e-6;
+        let r2 = 800.0e-6;
+        // Matrix with min_eig > 0, raw_offdiag_pos_ratio = 8/100 = 0.08 > 0.05, and row 0 sum = -5 < 0
+        let raw = vec![
+            vec![100.0e-15, -75.0e-15, -30.0e-15],
+            vec![-75.0e-15, 100.0e-15, 8.0e-15],
+            vec![-30.0e-15, 8.0e-15, 100.0e-15],
+        ];
+        let res = extrapolate_open_box_maxwell(&raw, r1, &raw, r2).unwrap();
+        assert!(!res.used_projection);
+        assert!(res.raw_offdiag_pos_ratio > 0.05);
+        assert!(res.note.contains("negative Maxwell row-sum"));
+    }
+
+    #[test]
+    fn differential_2pad_uses_signed_offdiagonals_without_abs_sign_flip() {
+        // Symmetric 2-pad qubit (pads 0, 1) coupled equally (C_02 = C_12 = -10 fF) -> net differential coupling is 0.
+        // Plus slight numerical sign flip on pad 0->3 (+0.5 fF vs -0.5 fF) to confirm signed formula is used.
+        let cap = CapacitanceMatrixData {
+            terminals: vec!["pad_a".into(), "pad_b".into(), "bus".into(), "ctrl".into()],
+            maxwell_matrix_f: vec![
+                vec![80.0e-15, -35.0e-15, -10.0e-15, 0.5e-15],
+                vec![-35.0e-15, 80.0e-15, -10.0e-15, -0.5e-15],
+                vec![-10.0e-15, -10.0e-15, 120.0e-15, -2.0e-15],
+                vec![0.5e-15, -0.5e-15, -2.0e-15, 60.0e-15],
+            ],
+            mutual_matrix_f: vec![],
+            ec_matrix_hz: vec![],
+            ..Default::default()
+        };
+        let res = SolveResult {
+            physics: "dfs".into(),
+            study: "electrostatic".into(),
+            scalars: vec![cap.scalar()],
+            ..Default::default()
+        };
+        let out =
+            capacitance_matrix_with_params(&res, &json!({ "qubits": [{ "name": "Q1", "pads": ["pad_a", "pad_b"] }] }))
+                .unwrap();
+        let q = &out["qubits"][0];
+        let c_ctrl = q["C_eff_F"]["ctrl"].as_f64().unwrap();
+        // With signed c_sk = -0.5 fF and c_bk = +0.5 fF and c_ss = c_bb: |0.5 - (-0.5)| / 2 = 0.5 fF (old .abs() gave 0.0!).
+        assert!((c_ctrl - 0.5e-15).abs() < 1e-28, "expected signed C_eff_F['ctrl'] = 0.5 fF, got {c_ctrl:e}");
     }
 }

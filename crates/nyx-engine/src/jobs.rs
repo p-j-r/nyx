@@ -51,6 +51,8 @@ pub enum JobOutput {
     Exported(Value),
     /// a streaming LHS/Sobol QMC parameter sweep finished with compact summary rows + skipped points
     QmcSweep(Value),
+    /// a superconducting circuit parameter sweep finished on the heavy lane
+    CircuitSweep(Value),
 }
 
 /// What a worker process measured of its own solve: the most memory it used, in bytes (the in-process job cannot know: the process is shared).

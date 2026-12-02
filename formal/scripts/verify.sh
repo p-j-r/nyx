@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# End-to-end verification gate for p-j-r/nyx Lean 4 formal verification (ADR 149).
+# End-to-end verification gate for p-j-r/nyx Lean 4 formal verification (ADR 150).
 set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)

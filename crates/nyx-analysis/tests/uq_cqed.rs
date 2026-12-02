@@ -78,6 +78,7 @@ fn make_transmon_resonator_rom(ej_hz: f64, squid_asymmetry: Option<f64>, c_q_f: 
                 z0_ohm: None,
                 direction: [0.0, 1.0, 0.0],
                 formulation: "rank1".into(),
+                dc_shunted: None,
             },
             RomPort {
                 name: "ro_port".into(),
@@ -92,6 +93,7 @@ fn make_transmon_resonator_rom(ej_hz: f64, squid_asymmetry: Option<f64>, c_q_f: 
                 z0_ohm: Some(50.0),
                 direction: [1.0, 0.0, 0.0],
                 formulation: "rank1".into(),
+                dc_shunted: None,
             },
         ],
         r_static: 0,
@@ -574,4 +576,38 @@ fn uq_cqed_joint_squid_asymmetry_and_flux_use_both_drawn_values() {
     assert!(f01.variance_contributions["squid_flux_phi0"] > 0.0);
     let sum_vc: f64 = f01.variance_contributions.values().sum();
     assert!((sum_vc - 1.0).abs() < 1e-12);
+}
+
+#[test]
+fn uq_tls_correlated_vs_uncorrelated_seeds() {
+    let (e_mesh, e_res) = solve_fast_2d_cpw_tls();
+    let rom_res = make_transmon_resonator_rom(16.0e9, None, 75.0e-15);
+    let base = json!({
+        "seed": 314,
+        "n_samples": 128,
+        "modal_voltages": [[1.0], [0.5]],
+        "modal_freqs_hz": [5.2e9, 6.8e9],
+        "include_companion_tls": true,
+        "uncertainties": {
+            "tan_delta_ms": { "rel_tol": 0.15 },
+            "tan_delta_ma": { "rel_tol": 0.10 }
+        }
+    });
+    let mut p_corr = base.clone();
+    p_corr["correlated_tls"] = json!(true);
+    let uq_corr = uq_cqed_with_companion_and_params(None, &rom_res, Some((&e_mesh, &e_res)), &p_corr).unwrap();
+    assert!(uq_corr.diagnostics.iter().any(|d| d.contains("correlated shared interface loss seeds")));
+
+    let m0_q = uq_corr.quantity("m0.loss_tan_total").unwrap();
+    let m1_q = uq_corr.quantity("m1.loss_tan_total").unwrap();
+    let rel_m0 = m0_q.aleatoric.as_ref().unwrap().rel_mc_sigma;
+    let rel_m1 = m1_q.aleatoric.as_ref().unwrap().rel_mc_sigma;
+    // Because both modes scale linearly with the exact same shared interface tan_delta draws,
+    // relative MC sigmas match identically under correlated seeds!
+    assert!((rel_m0 - rel_m1).abs() < 1e-12, "correlated rel_m0={rel_m0} rel_m1={rel_m1}");
+
+    let mut p_uncorr = base;
+    p_uncorr["correlated_tls"] = json!(false);
+    let uq_uncorr = uq_cqed_with_companion_and_params(None, &rom_res, Some((&e_mesh, &e_res)), &p_uncorr).unwrap();
+    assert!(!uq_uncorr.diagnostics.iter().any(|d| d.contains("correlated shared interface loss seeds")));
 }
