@@ -53,7 +53,15 @@ def headlines : Array Headline := #[
   ⟨"A1-9",  `NyxBinary.Theorems.check_shape_budget_subroutineOk, `NyxBinary.Theorems.Storage⟩,
   ⟨"A1-10", `NyxBinary.Theorems.storage_binary_spec_invariants, `NyxBinary.Theorems.Storage⟩,
   ⟨"A1-W",  `NyxBinary.Tests.nyxFvStorage_non_vacuity, `NyxBinary.Tests.StorageNonVacuity⟩,
-  ⟨"A1-M",  `NyxBinary.Tests.packed_1d_clamped_mutation_disproof, `NyxBinary.Tests.StorageMutationDisproof⟩
+  ⟨"A1-M",  `NyxBinary.Tests.packed_1d_clamped_mutation_disproof, `NyxBinary.Tests.StorageMutationDisproof⟩,
+  ⟨"C1FP-0", `NyxBinary.Theorems.nyxFvCurve3Fp_linkedIn, `NyxBinary.Theorems.Curve3Fp⟩,
+  ⟨"C1FP-1", `NyxBinary.Theorems.bernstein_is_finite_pos_det_subroutineOk, `NyxBinary.Theorems.Curve3Fp⟩,
+  ⟨"C1FP-2", `NyxBinary.Theorems.bernstein_margin_f64_subroutineOk, `NyxBinary.Theorems.Curve3Fp⟩,
+  ⟨"C1FP-3", `NyxBinary.Theorems.bernstein_scalar_guard_subroutineOk, `NyxBinary.Theorems.Curve3Fp⟩,
+  ⟨"C1FP-4", `NyxBinary.Theorems.curve3fp_nan_inf_never_certifies, `NyxBinary.Theorems.Curve3Fp⟩,
+  ⟨"C1FP-5", `NyxBinary.Theorems.curve3fp_certify_implies_strict_margin, `NyxBinary.Theorems.Curve3Fp⟩,
+  ⟨"C1FP-W", `NyxBinary.Tests.nyxFvCurve3Fp_non_vacuity, `NyxBinary.Tests.Curve3FpNonVacuity⟩,
+  ⟨"C1FP-M", `NyxBinary.Tests.curve3fp_nan_mutation_disproof, `NyxBinary.Tests.Curve3FpMutationDisproof⟩
 ]
 
 def std3 : Array Name := #[``propext, ``Quot.sound, ``Classical.choice]
@@ -68,7 +76,9 @@ def isForbiddenProofOrUntrustedMod (m : Name) : Bool :=
     s == "NyxBinary.Generated.NyxFvMixedPlacedWitness" ||
     s == "NyxBinary.Generated.NyxFvMixedElfFacts" ||
     s == "NyxBinary.GeneratedStorage.NyxFvStoragePlacedWitness" ||
-    s == "NyxBinary.GeneratedStorage.NyxFvStorageElfFacts"
+    s == "NyxBinary.GeneratedStorage.NyxFvStorageElfFacts" ||
+    s == "NyxBinary.GeneratedCurve3Fp.NyxFvCurve3FpPlacedWitness" ||
+    s == "NyxBinary.GeneratedCurve3Fp.NyxFvCurve3FpElfFacts"
 
 def isForbiddenGlobalMod (m : Name) : Bool :=
   let s := m.toString
@@ -86,6 +96,8 @@ def isAllowedSpecImport (m : Name) : Bool :=
     s == "NyxBinary.Generated.NyxFvMixedElfObj" ||
     s == "NyxBinary.GeneratedStorage.NyxFvStoragePlacedObj" ||
     s == "NyxBinary.GeneratedStorage.NyxFvStorageElfObj" ||
+    s == "NyxBinary.GeneratedCurve3Fp.NyxFvCurve3FpPlacedObj" ||
+    s == "NyxBinary.GeneratedCurve3Fp.NyxFvCurve3FpElfObj" ||
     s.startsWith "Init" || s.startsWith "Std" || s == "Lean"
 
 def isCodeLine (line : String) : Bool :=
@@ -204,8 +216,11 @@ def runAudit : MetaM UInt32 := do
   let thmPkgLines ← countCodeLines "NyxBinary/Theorems/Mixed.lean"
   let stgSpecLines ← countCodeLines "NyxBinary/Specs/Storage.lean"
   let stgThmLines ← countCodeLines "NyxBinary/Theorems/Storage.lean"
+  let c3fpSpecLines ← countCodeLines "NyxBinary/Specs/Curve3Fp.lean"
+  let c3fpThmLines ← countCodeLines "NyxBinary/Theorems/Curve3Fp.lean"
   md := md ++ s!"\n- A4 Mixed hand-authored repo TCB (`NyxBinary/Specs/Mixed.lean` {specPkgLines} + `NyxBinary/Theorems/Mixed.lean` {thmPkgLines}): {specPkgLines + thmPkgLines} code lines (budget <= 500)\n"
   md := md ++ s!"- A1-pure Storage hand-authored repo TCB (`NyxBinary/Specs/Storage.lean` {stgSpecLines} + `NyxBinary/Theorems/Storage.lean` {stgThmLines}): {stgSpecLines + stgThmLines} code lines (budget <= 500)\n"
+  md := md ++ s!"- C1-FP Curve3Fp hand-authored repo TCB (`NyxBinary/Specs/Curve3Fp.lean` {c3fpSpecLines} + `NyxBinary/Theorems/Curve3Fp.lean` {c3fpThmLines}): {c3fpSpecLines + c3fpThmLines} code lines (budget <= 500)\n"
   md := md ++ s!"- Transitive hand-authored TCB (incl. `NyxCore.Specs.*`): {a4TransLines} code lines\n"
   md := md ++ s!"- Rule 5 / axiom / hygiene violations: {violations.size}\n"
   for v in violations do md := md ++ s!"  - {v}\n"
@@ -218,6 +233,9 @@ def runAudit : MetaM UInt32 := do
     return 1
   if stgSpecLines + stgThmLines > 500 then
     IO.eprintln s!"FAIL: A1-pure repo TCB {stgSpecLines + stgThmLines} > 500"
+    return 1
+  if c3fpSpecLines + c3fpThmLines > 500 then
+    IO.eprintln s!"FAIL: C1-FP repo TCB {c3fpSpecLines + c3fpThmLines} > 500"
     return 1
   return if violations.isEmpty then 0 else 1
 

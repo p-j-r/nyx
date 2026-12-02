@@ -13,7 +13,10 @@ mod tests {
         canonical_quad_by_keys, d3_apply, d3_perm_for_keys, d4_apply, d4_dihedral_for_keys,
         sorted_tri_face,
     };
-    use femcore::meshing::curve3::certify_curved_tet_bernstein;
+    use femcore::meshing::curve3::{
+        bernstein_is_finite_pos_det, bernstein_margin_f64, bernstein_scalar_guard,
+        certify_curved_tet_bernstein,
+    };
     use nyx_storage::budget_core::{
         account_budget_bytes_core, capped_solution_capacity_core, check_shape_budget_core,
         packed_1d_slice_range_core, packed_5d_slice_bytes_core, packed_shape_from_tail_core,
@@ -24,9 +27,21 @@ mod tests {
     #[derive(Deserialize)]
     struct Phase1Vectors {
         c1_bernstein3: Vec<Bernstein3Vec>,
+        c1_fp_scalar_guard: Vec<Curve3FpVec>,
         a4_mixed: Vec<MixedVec>,
         a1_storage_budget: StorageVecs,
         b1_linalg_csr: Vec<CsrVec>,
+    }
+
+    #[derive(Deserialize)]
+    struct Curve3FpVec {
+        name: String,
+        b_min_hex: String,
+        b_max_abs_hex: String,
+        sample_min_hex: String,
+        threshold_hex: String,
+        expected_verdict: u8,
+        expected_lb_hex: String,
     }
 
     #[derive(Deserialize)]
@@ -145,6 +160,10 @@ mod tests {
         expected_spmv: Vec<f64>,
     }
 
+    fn f64_from_hex(h: &str) -> f64 {
+        f64::from_bits(u64::from_str_radix(h, 16).expect("valid hex"))
+    }
+
     fn err_code(e: BudgetErr) -> u8 {
         e as u8
     }
@@ -158,6 +177,24 @@ mod tests {
             let ct = CurvedTet::straight(v.vertices);
             let (ok, _) = certify_curved_tet_bernstein(&ct, v.threshold);
             assert_eq!(ok, v.expected_certified, "C1 vector {}", v.name);
+        }
+
+        assert!(bernstein_is_finite_pos_det(1.0) && !bernstein_is_finite_pos_det(f64::NAN));
+        assert_eq!(bernstein_margin_f64(0.5), 32.0 * f64::EPSILON);
+        for v in &vecs.c1_fp_scalar_guard {
+            let (verdict, lb) = bernstein_scalar_guard(
+                f64_from_hex(&v.b_min_hex),
+                f64_from_hex(&v.b_max_abs_hex),
+                f64_from_hex(&v.sample_min_hex),
+                f64_from_hex(&v.threshold_hex),
+            );
+            assert_eq!(verdict as u8, v.expected_verdict, "C1-FP verdict {}", v.name);
+            assert_eq!(
+                format!("{:016x}", lb.to_bits()),
+                v.expected_lb_hex,
+                "C1-FP lb bits {}",
+                v.name
+            );
         }
 
         for v in &vecs.a4_mixed {

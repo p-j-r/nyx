@@ -24,3 +24,13 @@ import NyxBinary.Proofs.StorageLoop
 import NyxBinary.Theorems.Storage
 import NyxBinary.Tests.StorageNonVacuity
 import NyxBinary.Tests.StorageMutationDisproof
+import NyxBinary.GeneratedCurve3Fp.NyxFvCurve3FpPlacedObj
+import NyxBinary.GeneratedCurve3Fp.NyxFvCurve3FpElfObj
+import NyxBinary.GeneratedCurve3Fp.NyxFvCurve3FpElfFacts
+import NyxBinary.GeneratedCurve3Fp.NyxFvCurve3FpPlacedWitness
+import NyxBinary.Specs.Curve3Fp
+import NyxBinary.Proofs.Curve3FpPlacedCode
+import NyxBinary.Proofs.Curve3Fp
+import NyxBinary.Theorems.Curve3Fp
+import NyxBinary.Tests.Curve3FpNonVacuity
+import NyxBinary.Tests.Curve3FpMutationDisproof

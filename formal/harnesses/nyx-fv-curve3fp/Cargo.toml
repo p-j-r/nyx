@@ -1,0 +1,28 @@
+[workspace]
+
+[package]
+name = "nyx-fv-curve3fp"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "nyx_fv_curve3fp"
+path = "src/lib.rs"
+crate-type = ["rlib", "staticlib"]
+
+[[bin]]
+name = "nyx-fv-curve3fp-cli"
+path = "src/main.rs"
+
+[dependencies]
+femcore = { path = "../../../crates/femcore" }
+
+[profile.release]
+opt-level = 2
+lto = false
+codegen-units = 1
+panic = "abort"
+debug = false
+strip = "debuginfo"
+overflow-checks = false

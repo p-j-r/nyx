@@ -3,3 +3,4 @@
 
 import NyxBinaryChallenge.Mixed
 import NyxBinaryChallenge.Storage
+import NyxBinaryChallenge.Curve3Fp

@@ -7,3 +7,6 @@ import NyxBinary.Tests.MutationDisproof
 import NyxBinary.Theorems.Storage
 import NyxBinary.Tests.StorageNonVacuity
 import NyxBinary.Tests.StorageMutationDisproof
+import NyxBinary.Theorems.Curve3Fp
+import NyxBinary.Tests.Curve3FpNonVacuity
+import NyxBinary.Tests.Curve3FpMutationDisproof

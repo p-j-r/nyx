@@ -26,7 +26,15 @@
     "NyxBinary.Theorems.check_shape_budget_subroutineOk",
     "NyxBinary.Theorems.storage_binary_spec_invariants",
     "NyxBinary.Tests.nyxFvStorage_non_vacuity",
-    "NyxBinary.Tests.packed_1d_clamped_mutation_disproof"
+    "NyxBinary.Tests.packed_1d_clamped_mutation_disproof",
+    "NyxBinary.Theorems.nyxFvCurve3Fp_linkedIn",
+    "NyxBinary.Theorems.bernstein_is_finite_pos_det_subroutineOk",
+    "NyxBinary.Theorems.bernstein_margin_f64_subroutineOk",
+    "NyxBinary.Theorems.bernstein_scalar_guard_subroutineOk",
+    "NyxBinary.Theorems.curve3fp_nan_inf_never_certifies",
+    "NyxBinary.Theorems.curve3fp_certify_implies_strict_margin",
+    "NyxBinary.Tests.nyxFvCurve3Fp_non_vacuity",
+    "NyxBinary.Tests.curve3fp_nan_mutation_disproof"
   ],
   "permitted_axioms": ["propext", "Quot.sound", "Classical.choice"]
 }
