@@ -1676,3 +1676,58 @@ fn driven_prom_emits_passive_circuit_rom_matching_z_matrix() {
         }
     }
 }
+
+#[test]
+fn driven_mixed_lu_and_monotonic_ams_gcrodr_match_direct() {
+    use nyx_ems::{solve_driven, Problem, Study, WavePortBc};
+
+    let mesh = femcore::testkit::block(22.86e-3, 30.0e-3, 10.16e-3, 4, 5, 2);
+    let freqs: Vec<f64> = (0..5).map(|k| 7.5e9 + 0.15e9 * k as f64).collect();
+
+    let run = |solver_name: &str| {
+        let mut prob = Problem::new(
+            Study::Driven {
+                f_min: freqs[0],
+                f_max: *freqs.last().unwrap(),
+                n_points: freqs.len(),
+                freqs_hz: Some(freqs.clone()),
+                prom_tol: None,
+                max_hdm_solves: 5,
+                strict_prom_tol: false,
+                seed_freqs_hz: Vec::new(),
+                solver: solver_name.into(),
+                blr_tol: 1e-6,
+            },
+            1,
+        );
+        prob.materials.set(1, "eps_r", 1.0);
+        prob.waveports = vec![
+            WavePortBc { labels: vec![2], name: "wp_in".into(), mode: 1, n_eff_guess: None, z0_ohm: None },
+            WavePortBc { labels: vec![5], name: "wp_out".into(), mode: 1, n_eff_guess: None, z0_ohm: None },
+        ];
+        solve_driven(&mesh, &prob).expect(solver_name)
+    };
+
+    let r_dir = run("direct");
+    let r_mix = run("mixed");
+    let r_ams = run("ams_fgmres");
+
+    assert_eq!(r_mix.scalar("symbolic_count"), Some(1.0));
+    assert_eq!(r_ams.scalar("symbolic_count"), Some(1.0));
+    assert_eq!(r_ams.diagnostics.as_ref().map(|d| d.solver_kind.as_str()), Some("AmsFgmres+GCRO-DR"));
+
+    let d_dir = DrivenPortData::of(&r_dir).unwrap();
+    let d_mix = DrivenPortData::of(&r_mix).unwrap();
+    let d_ams = DrivenPortData::of(&r_ams).unwrap();
+    for k in 0..freqs.len() {
+        for p in 0..2 {
+            for q in 0..2 {
+                let s0 = c(d_dir.s_matrix[k][p][q][0], d_dir.s_matrix[k][p][q][1]);
+                let sm = c(d_mix.s_matrix[k][p][q][0], d_mix.s_matrix[k][p][q][1]);
+                let sa = c(d_ams.s_matrix[k][p][q][0], d_ams.s_matrix[k][p][q][1]);
+                assert!((s0 - sm).norm() < 1e-10, "mixed S mismatch at k={k}: {s0:?} vs {sm:?}");
+                assert!((s0 - sa).norm() < 1e-5, "ams_gcrodr S mismatch at k={k}: {s0:?} vs {sa:?}");
+            }
+        }
+    }
+}

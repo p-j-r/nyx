@@ -21,7 +21,6 @@ mod bicgstab;
 mod cg;
 #[cfg(feature = "extra-solvers")]
 mod cocr;
-#[cfg(feature = "extra-solvers")]
 mod gcrodr;
 mod gmres;
 #[cfg(feature = "extra-solvers")]
@@ -36,7 +35,6 @@ pub use bicgstab::{Bicgstab, BicgstabOptions};
 pub use cg::{Cg, CgKind, CgNorm, CgOptions};
 #[cfg(feature = "extra-solvers")]
 pub use cocr::{Cocr, CocrOptions};
-#[cfg(feature = "extra-solvers")]
 pub use gcrodr::{GcroDr, GcroDrOptions, GcroDrStats};
 pub use gmres::{Gmres, GmresOptions, Orthogonalization, PcSide};
 #[cfg(feature = "extra-solvers")]

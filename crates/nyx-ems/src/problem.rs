@@ -342,7 +342,7 @@ impl Study {
 pub const IBC_MODE_CHOICES: [&str; 3] = ["direct", "perturbative", "auto"];
 
 /// Allowed values for `Study::Driven` `solver`.
-pub const DRIVEN_SOLVER_CHOICES: [&str; 5] = ["auto", "direct", "lblt", "blr", "ams_fgmres"];
+pub const DRIVEN_SOLVER_CHOICES: [&str; 6] = ["auto", "direct", "lblt", "blr", "mixed", "ams_fgmres"];
 
 /// Allowed values for `Study::Fdtd` and `Study::Dgtd` `backend` (`ADR 146`).
 pub const TD_BACKEND_CHOICES: [&str; 3] = ["auto", "cpu", "gpu"];

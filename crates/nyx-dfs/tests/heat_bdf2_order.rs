@@ -187,3 +187,135 @@ fn heat_bdf2_amg_time_varying_forcing_achieves_second_order_convergence() {
         rep_eb.asymptotic_slope, rep_eb.ols_slope
     );
 }
+
+#[test]
+fn adaptive_bdf_time_stepper_handles_linear_and_nonlinear_transient_heat() {
+    use nyx_dfs::heat::solve_heat_with_source;
+    use nyx_dfs::{solve_heat, solve_heat_mixed, SIGMA_SB};
+
+    // 1. Linear transient heat with time-varying forcing and Dirichlet via ts::bdf (max_order=2)
+    let mesh = rect_2d(1.0, 1.0, 20, 20);
+    let k_cond = 0.2;
+    let omega = 1.0;
+    let t_end = 1.0;
+    let g = |t: f64| 1.0 + 0.5 * (omega * t).sin() + 0.25 * t.powi(3);
+    let gp = |t: f64| 0.5 * omega * (omega * t).cos() + 0.75 * t * t;
+    let t_star = |x: f64, z: f64, t: f64| g(t) * (PI * x).sin() * (PI * z).sin();
+    let source = FnSource {
+        volume_rhs: |x: [f64; 2], t: f64, _dom: u32| -> [f64; 3] {
+            let rhs = (gp(t) + k_cond * 2.0 * PI * PI * g(t)) * (PI * x[0]).sin() * (PI * x[1]).sin();
+            [rhs, 0.0, 0.0]
+        },
+        dirichlet: |_x: [f64; 2], _t: f64, _bnd: u32| -> [f64; 3] { [0.0; 3] },
+        neumann_robin: |_x: [f64; 2], _n: [f64; 2], _t: f64, _bnd: u32| -> [f64; 3] { [0.0; 3] },
+    };
+
+    let mut spec = Problem::new(Study::HeatTransient { t_end, n_out: 4, t0: "sin(pi*x)*sin(pi*z)".into() }, 2)
+        .with_time_stepper("adaptive")
+        .with_tol(1e-6);
+    spec.materials.default.insert("k".into(), k_cond);
+    spec.materials.default.insert("rho".into(), 1.0);
+    spec.materials.default.insert("Cp".into(), 1.0);
+    spec.bcs = vec![Bc { labels: vec![1, 2, 3, 4], kind: BcKind::Temperature(0.0) }];
+
+    let res_lin = solve_heat_with_source::<2, _>(&mesh, &spec, &source).expect("adaptive linear transient");
+    assert_eq!(res_lin.diagnostics.as_ref().map(|d| d.solver_kind.as_str()), Some("ts_bdf_adaptive"));
+    let t_lin_final = &res_lin.solutions.last().unwrap().field("T").unwrap().values;
+    let err_lin = l2_error_2d(&mesh, 2, t_lin_final, |x, z| t_star(x, z, t_end));
+    assert!(err_lin < 5e-5, "adaptive linear ts::bdf error = {err_lin:.3e}");
+
+    // 2. Linear uniform transient heat on simplex AND mixed-cell meshes
+    let mut u_spec = Problem::new(Study::HeatTransient { t_end: 0.4, n_out: 4, t0: "sin(pi*x)*sin(pi*z)".into() }, 1)
+        .with_time_stepper("adaptive")
+        .with_tol(1e-6);
+    u_spec.materials.default.insert("k".into(), 0.25);
+    u_spec.materials.default.insert("rho".into(), 1.0);
+    u_spec.materials.default.insert("Cp".into(), 1.0);
+    u_spec.bcs = vec![Bc { labels: vec![1, 2, 3, 4], kind: BcKind::Temperature(0.0) }];
+    let res_fixed = solve_heat(&mesh, &u_spec.clone().with_time_stepper("fixed")).unwrap();
+    let res_adapt = solve_heat(&mesh, &u_spec).unwrap();
+    assert_eq!(res_adapt.diagnostics.as_ref().map(|d| d.solver_kind.as_str()), Some("ts_bdf_adaptive"));
+    let diff_u: f64 = res_fixed
+        .solutions
+        .last()
+        .unwrap()
+        .field("T")
+        .unwrap()
+        .values
+        .iter()
+        .zip(&res_adapt.solutions.last().unwrap().field("T").unwrap().values)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0, f64::max);
+    assert!(diff_u < 5e-4, "adaptive vs exact semi-discrete uniform diff = {diff_u:.3e}");
+
+    // 2b. Linear uniform transient heat on mixed-cell (Quad) mesh
+    {
+        use femcore::mesh::cells::{CellMesh, CellType};
+        use nyx_physics::Mesh;
+        let (nxq, nyq) = (12usize, 12usize);
+        let mut cm = CellMesh::<2>::new();
+        for j in 0..=nyq {
+            for i in 0..=nxq {
+                cm.points.push([i as f64 / nxq as f64, j as f64 / nyq as f64]);
+            }
+        }
+        let vid = |i: usize, j: usize| -> u32 { (j * (nxq + 1) + i) as u32 };
+        for j in 0..nyq {
+            for i in 0..nxq {
+                cm.push_cell(CellType::Quad, &[vid(i, j), vid(i + 1, j), vid(i + 1, j + 1), vid(i, j + 1)], 1);
+            }
+        }
+        for i in 0..nxq {
+            cm.push_facet(&[vid(i, 0), vid(i + 1, 0)], 1);
+            cm.push_facet(&[vid(i, nyq), vid(i + 1, nyq)], 3);
+        }
+        for j in 0..nyq {
+            cm.push_facet(&[vid(0, j), vid(0, j + 1)], 4);
+            cm.push_facet(&[vid(nxq, j), vid(nxq, j + 1)], 2);
+        }
+        let q_mesh = Mesh::D2(cm);
+        let res_mf = solve_heat_mixed(&q_mesh, &u_spec.clone().with_time_stepper("fixed")).unwrap();
+        let res_ma = solve_heat_mixed(&q_mesh, &u_spec).unwrap();
+        assert_eq!(res_ma.diagnostics.as_ref().map(|d| d.solver_kind.as_str()), Some("ts_bdf_adaptive"));
+        let diff_m: f64 = res_mf
+            .solutions
+            .last()
+            .unwrap()
+            .field("T")
+            .unwrap()
+            .values
+            .iter()
+            .zip(&res_ma.solutions.last().unwrap().field("T").unwrap().values)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f64::max);
+        assert!(diff_m < 5e-4, "mixed-cell adaptive vs fixed diff = {diff_m:.3e}");
+    }
+
+    // 3. Nonlinear adaptive radiative cooling (T^4) vs closed-form lumped ODE
+    let side = 1.0e-3;
+    let mesh3 = femcore::testkit::block(side, side, side, 2, 2, 2);
+    let mut all_outer = mesh3.facet_labels.clone();
+    all_outer.sort_unstable();
+    all_outer.dedup();
+    let (rho, cp0, t_init, t_amb, eps, t_cool) = (2000.0, 500.0, 600.0, 300.0, 1.0, 40.0);
+    let mut nl_spec = Problem::new(Study::HeatTransient { t_end: t_cool, n_out: 10, t0: format!("{t_init}") }, 1)
+        .with_time_stepper("adaptive");
+    nl_spec.materials.default.insert("k".into(), 500.0);
+    nl_spec.materials.default.insert("rho".into(), rho);
+    nl_spec.materials.default.insert("Cp".into(), cp0);
+    nl_spec.bcs.push(Bc {
+        labels: all_outer,
+        kind: BcKind::Radiation { emissivity: eps, t_ambient: t_amb, view_factor: 1.0 },
+    });
+    let res_nl = solve_heat(&mesh3, &nl_spec).expect("adaptive nonlinear radiative cooling");
+    assert_eq!(res_nl.diagnostics.as_ref().map(|d| d.solver_kind.as_str()), Some("snes_newton_bdf2_adaptive"));
+    let t_final_vals = &res_nl.solutions.last().unwrap().field("T").unwrap().values;
+    let t_final = t_final_vals.iter().sum::<f64>() / t_final_vals.len() as f64;
+    let vol = side * side * side;
+    let area = 6.0 * side * side;
+    let tau_coeff = (rho * cp0 * vol) / (4.0 * area * eps * SIGMA_SB * t_amb.powi(3));
+    let log_term = ((t_final + t_amb) * (t_init - t_amb) / ((t_final - t_amb) * (t_init + t_amb))).ln();
+    let atan_term = 2.0 * ((t_final / t_amb).atan() - (t_init / t_amb).atan());
+    let rel_time_err = (tau_coeff * (log_term + atan_term) - t_cool).abs() / t_cool;
+    assert!(rel_time_err < 1e-3, "adaptive nonlinear radiative cooling rel err = {rel_time_err:.3e}");
+}

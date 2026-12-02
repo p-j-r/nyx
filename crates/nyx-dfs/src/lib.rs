@@ -170,6 +170,13 @@ impl Physics for Dfs {
                         "293.15",
                         "an expression in x, y, z (m), giving kelvin",
                     ),
+                    ParamDesc::choice(
+                        "time_stepper",
+                        "Time stepper",
+                        &["fixed", "adaptive"],
+                        "fixed",
+                        "transient integrator: fixed BDF2 (default) or adaptive variable-order BDF(1-2)",
+                    ),
                 ],
             },
             StudyDesc {

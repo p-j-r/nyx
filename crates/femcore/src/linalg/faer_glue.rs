@@ -154,7 +154,11 @@ pub(crate) fn thin_svd_c64(data: &[C64], n: usize, cols: usize) -> Result<(Vec<f
         return Err(DenseError::NonFinite);
     }
     let m = Mat::<faer::c64>::from_fn(n, cols, |i, j| data[j * n + i]);
-    let par = dense_par(n * cols);
+    let par = if cols <= 128 || n <= crate::linalg::direct::PAR_FACTOR_MIN_N {
+        Par::Seq
+    } else {
+        dense_par(n * cols)
+    };
     let mut s_diag = faer::diag::Diag::<faer::c64>::zeros(cols);
     let mut u = Mat::<faer::c64>::zeros(n, cols);
     let mut mem = MemBuffer::new(svd_scratch::<faer::c64>(
@@ -201,7 +205,11 @@ pub(crate) fn thin_svd_uv_c64(data: &[C64], n: usize, cols: usize) -> Result<Svd
         return Err(DenseError::NonFinite);
     }
     let m = Mat::<faer::c64>::from_fn(n, cols, |i, j| data[j * n + i]);
-    let par = dense_par(n * cols);
+    let par = if cols <= 128 || n <= crate::linalg::direct::PAR_FACTOR_MIN_N {
+        Par::Seq
+    } else {
+        dense_par(n * cols)
+    };
     let mut s_diag = faer::diag::Diag::<faer::c64>::zeros(cols);
     let mut u = Mat::<faer::c64>::zeros(n, cols);
     let mut v = Mat::<faer::c64>::zeros(cols, cols);
@@ -256,19 +264,42 @@ pub fn generalized_eig_c64(a: &Dense<C64>, b: &Dense<C64>) -> Result<(Vec<C64>, 
         let lam = if b[(0, 0)].norm() == 0.0 { C64::new(f64::NAN, f64::NAN) } else { a[(0, 0)] / b[(0, 0)] };
         return Ok((vec![lam], Dense::identity(1)));
     }
-    let fa = Mat::<faer::c64>::from_fn(n, n, |i, j| a[(i, j)]);
-    let fb = Mat::<faer::c64>::from_fn(n, n, |i, j| b[(i, j)]);
-    let g = fa.generalized_eigen(&fb).map_err(|_| DenseError::NoConvergence);
+    use faer::dyn_stack::{MemBuffer, MemStack};
+    use faer::linalg::gevd::{ComputeEigenvectors, gevd_cplx, gevd_scratch};
+    use faer::diag::Diag;
+    let par = dense_par_dim(n);
+    let mut fa = Mat::<faer::c64>::from_fn(n, n, |i, j| a[(i, j)]);
+    let mut fb = Mat::<faer::c64>::from_fn(n, n, |i, j| b[(i, j)]);
+    let mut alpha = Diag::<faer::c64>::zeros(n);
+    let mut beta = Diag::<faer::c64>::zeros(n);
+    let mut ur = Mat::<faer::c64>::identity(n, n);
+    let mut mem = MemBuffer::new(gevd_scratch::<faer::c64>(
+        n,
+        ComputeEigenvectors::No,
+        ComputeEigenvectors::Yes,
+        par,
+        Default::default(),
+    ));
+    let res = gevd_cplx(
+        fa.as_mut(),
+        fb.as_mut(),
+        alpha.as_mut(),
+        beta.as_mut(),
+        None,
+        Some(ur.as_mut()),
+        par,
+        MemStack::new(&mut mem),
+        Default::default(),
+    );
     clear_upper_vector_state();
-    let g = g?;
-    let (sa, sb, u) = (g.S_a(), g.S_b(), g.U());
+    res.map_err(|_| DenseError::NoConvergence)?;
     let lam = (0..n)
         .map(|i| {
-            let (x, y) = (sa.column_vector()[i], sb.column_vector()[i]);
+            let (x, y) = (alpha[i], beta[i]);
             if y.norm() == 0.0 { C64::new(f64::NAN, f64::NAN) } else { x / y }
         })
         .collect();
-    Ok((lam, Dense::from_fn(n, n, |i, j| u[(i, j)])))
+    Ok((lam, Dense::from_fn(n, n, |i, j| ur[(i, j)])))
 }
 
 // ---- dense kernels of the low-rank multifrontal solver (`blr.rs`) ---------------------------------------
@@ -460,5 +491,63 @@ mod tests {
         let singular = vec![C64::ZERO; n * n];
         let mut rhs = vec![C64::ONE; n];
         assert!(!dense_lu_solve(&singular, n, &mut rhs, 1));
+    }
+
+    #[test]
+    fn svd_and_gevd_are_bit_identical_for_small_dims() {
+        let n = 48usize;
+        let cols = 16usize;
+        let a_col: Vec<C64> = (0..n * cols)
+            .map(|idx| {
+                let r = (idx % n) as f64;
+                let c = (idx / n) as f64;
+                C64::new(((r + 1.0) * (c + 0.5)).sin(), ((r - c) * 0.37).cos())
+            })
+            .collect();
+        let mat_a = Dense::from_fn(n, n, |i, j| {
+            let d = if i == j { 3.5 + 0.1 * i as f64 } else { 0.0 };
+            C64::new(
+                d + 0.05 * (((i * 17 + j * 31) as f64) * 0.13).sin(),
+                0.03 * (((i * 11 - j * 23) as f64) * 0.25).cos(),
+            )
+        });
+        let mat_b = Dense::from_fn(n, n, |i, j| {
+            let d = if i == j { 2.0 + 0.05 * i as f64 } else { 0.0 };
+            C64::new(
+                d + 0.02 * (((i * 19 + j * 7) as f64) * 0.17).cos(),
+                0.01 * (((i * 13 + j * 29) as f64) * 0.19).sin(),
+            )
+        });
+
+        let (s1, u1, v1) = thin_svd_uv_c64(&a_col, n, cols).unwrap();
+        let (l1, x1) = generalized_eig_c64(&mat_a, &mat_b).unwrap();
+        assert!(l1.iter().all(|v| v.is_finite()), "unexpected non-finite gevd eigenvalue: {l1:?}");
+
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        let ((s4, u4, v4), (l4, x4)) = pool.install(|| {
+            (thin_svd_uv_c64(&a_col, n, cols).unwrap(), generalized_eig_c64(&mat_a, &mat_b).unwrap())
+        });
+
+        for (a, b) in s1.iter().zip(&s4) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+        for (a, b) in u1.iter().zip(&u4) {
+            assert_eq!(a.re.to_bits(), b.re.to_bits());
+            assert_eq!(a.im.to_bits(), b.im.to_bits());
+        }
+        for (a, b) in v1.iter().zip(&v4) {
+            assert_eq!(a.re.to_bits(), b.re.to_bits());
+            assert_eq!(a.im.to_bits(), b.im.to_bits());
+        }
+        for (a, b) in l1.iter().zip(&l4) {
+            assert_eq!(a.re.to_bits(), b.re.to_bits());
+            assert_eq!(a.im.to_bits(), b.im.to_bits());
+        }
+        for i in 0..n {
+            for j in 0..n {
+                assert_eq!(x1[(i, j)].re.to_bits(), x4[(i, j)].re.to_bits());
+                assert_eq!(x1[(i, j)].im.to_bits(), x4[(i, j)].im.to_bits());
+            }
+        }
     }
 }

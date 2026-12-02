@@ -4846,12 +4846,13 @@
                   },
                   "solver": {
                     "default": "auto",
-                    "description": "Linear solver backend. sparse linear solver backend for driven frequency-domain solves ('auto', 'direct', 'lblt', 'blr', or 'ams_fgmres')",
+                    "description": "Linear solver backend. sparse linear solver backend for driven frequency-domain solves ('auto', 'direct', 'lblt', 'blr', 'mixed', or 'ams_fgmres')",
                     "enum": [
                       "auto",
                       "direct",
                       "lblt",
                       "blr",
+                      "mixed",
                       "ams_fgmres"
                     ],
                     "type": "string"
@@ -5998,7 +5999,7 @@
           "unit": "Hz"
         },
         {
-          "doc": "sparse linear solver backend for driven frequency-domain solves ('auto', 'direct', 'lblt', 'blr', or 'ams_fgmres')",
+          "doc": "sparse linear solver backend for driven frequency-domain solves ('auto', 'direct', 'lblt', 'blr', 'mixed', or 'ams_fgmres')",
           "kind": {
             "default": "auto",
             "options": [
@@ -6006,6 +6007,7 @@
               "direct",
               "lblt",
               "blr",
+              "mixed",
               "ams_fgmres"
             ],
             "type": "choice"

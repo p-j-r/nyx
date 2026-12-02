@@ -47,6 +47,7 @@ use femcore::linalg::ams::{assemble_shifted_curl_curl, AmsFgmresOptions, AmsFgmr
 use femcore::linalg::csr::{c, CCsr, Coo, RCsr, C};
 use femcore::linalg::driver::{backward_residual_many, dense_eigh, DirectSolveCheck};
 use femcore::linalg::equilibrate::{ruiz_symmetric_terms, scale_symmetric, scale_vec, RuizTerm, DEFAULT_RUIZ_PASSES};
+use femcore::linalg::ksp::{GcroDr, GcroDrOptions};
 use femcore::linalg::prom::{
     run_greedy_prom_sweep, s_matrix_passivity_and_reciprocity, s_to_z_and_y_checked, ImageProm, PromLinearSolver,
     PromOperator, SparseDrivenSolver,
@@ -617,7 +618,7 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
     is_non_symmetric = is_non_symmetric || has_non_symmetric_sheets;
     if (is_non_symmetric || !problem.diffraction_ports.is_empty()) && solver == "lblt" {
         return Err(
-            "driven solver 'lblt' cannot be used with non-symmetric or gyrotropic material tensors, Hall sheets, or Floquet diffraction ports (A != A^T); use 'auto', 'direct', 'blr', or 'ams_fgmres'"
+            "driven solver 'lblt' cannot be used with non-symmetric or gyrotropic material tensors, Hall sheets, or Floquet diffraction ports (A != A^T); use 'auto', 'direct', 'blr', 'mixed', or 'ams_fgmres'"
                 .into(),
         );
     }
@@ -991,11 +992,18 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
 
 /// Unified linear solver backend for 3D driven frequency-domain solves (FR-33).
 enum DrivenLinearSolver {
-    /// Sparse direct / LBLT / BLR multifrontal LU via shared `femcore::linalg::prom::SparseDrivenSolver`.
+    /// Sparse direct / LBLT / BLR / mixed-precision LU via shared `femcore::linalg::prom::SparseDrivenSolver`.
     Sparse(Box<SparseDrivenSolver>),
-    /// Auxiliary-space Maxwell (`Ams<C>` / `AmsP2<C>`) preconditioned deterministic FGMRES (`ams_fgmres`)
-    /// on the unscaled complex curl-curl operator (`order == 1` and `order == 2`).
-    AmsFgmres { solver: Box<AmsFgmresSolver<C>>, d_ruiz: Vec<f64>, unit_ruiz: bool, symbolic_count: usize },
+    /// Auxiliary-space Maxwell (`Ams<C>` / `AmsP2<C>`) preconditioned deterministic FGMRES or
+    /// recycled GCRO-DR (`ams_fgmres`) on the unscaled complex curl-curl operator (`order == 1` and `order == 2`).
+    AmsFgmres {
+        solver: Box<AmsFgmresSolver<C>>,
+        d_ruiz: Vec<f64>,
+        unit_ruiz: bool,
+        symbolic_count: usize,
+        gcrodr: Option<GcroDr<C>>,
+        last_omega: Option<f64>,
+    },
 }
 
 fn unscale_sym_c(mat: &CCsr, d_ruiz: &[f64]) -> CCsr {
@@ -1015,6 +1023,16 @@ fn unscale_sym_c(mat: &CCsr, d_ruiz: &[f64]) -> CCsr {
 
 impl DrivenLinearSolver {
     fn build_or_update(slot: &mut Option<Self>, asm: &DrivenAssembly, omega: f64, a_mat: &CCsr) -> Result<(), String> {
+        Self::build_or_update_with_recycle(slot, asm, omega, a_mat, false)
+    }
+
+    fn build_or_update_with_recycle(
+        slot: &mut Option<Self>,
+        asm: &DrivenAssembly,
+        omega: f64,
+        a_mat: &CCsr,
+        enable_recycle: bool,
+    ) -> Result<(), String> {
         match asm.solver.as_str() {
             "ams_fgmres" => {
                 let Some(ref ams_topo) = asm.ams_data else {
@@ -1062,11 +1080,28 @@ impl DrivenLinearSolver {
                 };
 
                 match slot.as_mut() {
-                    Some(Self::AmsFgmres { solver, .. }) => {
+                    Some(Self::AmsFgmres { solver, gcrodr, last_omega, .. }) => {
                         let (a_sys, a_pc) = assemble_shifted_curl_curl(k_eff_ref, c_unscaled_ref, m_unscaled_ref, k0);
                         solver
                             .update_matrix(&a_sys, Some(&a_pc))
                             .map_err(|e| format!("AMS+FGMRES preconditioner update failed: {e}"))?;
+                        if enable_recycle {
+                            if let Some(g) = gcrodr.as_mut() {
+                                if let Some(prev) = *last_omega {
+                                    if (omega - prev).abs() / prev.abs().max(1e-30) > 0.15 {
+                                        g.reset();
+                                    } else {
+                                        g.matrix_changed();
+                                    }
+                                }
+                            } else {
+                                *gcrodr = Some(GcroDr::new(GcroDrOptions { m: 30, k: 12, ..Default::default() }));
+                            }
+                            *last_omega = Some(omega);
+                        } else if let Some(g) = gcrodr.as_mut() {
+                            g.reset();
+                            *last_omega = Some(omega);
+                        }
                         Ok(())
                     }
                     _ => {
@@ -1108,6 +1143,9 @@ impl DrivenLinearSolver {
                             d_ruiz: asm.d_ruiz.clone(),
                             unit_ruiz,
                             symbolic_count: 1,
+                            gcrodr: enable_recycle
+                                .then(|| GcroDr::new(GcroDrOptions { m: 30, k: 12, ..Default::default() })),
+                            last_omega: Some(omega),
                         });
                         Ok(())
                     }
@@ -1119,7 +1157,7 @@ impl DrivenLinearSolver {
                     let non_sym = !PromOperator::is_symmetric(asm);
                     if non_sym && asm.solver == "lblt" {
                         return Err(
-                            "driven solver 'lblt' cannot be used with non-symmetric or gyrotropic material tensors, Hall sheets, or Floquet diffraction ports (A != A^T); use 'auto', 'direct', 'blr', or 'ams_fgmres'"
+                            "driven solver 'lblt' cannot be used with non-symmetric or gyrotropic material tensors, Hall sheets, or Floquet diffraction ports (A != A^T); use 'auto', 'direct', 'blr', 'mixed', or 'ams_fgmres'"
                                 .into(),
                         );
                     }
@@ -1143,6 +1181,7 @@ impl DrivenLinearSolver {
     fn backend_name(&self) -> String {
         match self {
             Self::Sparse(sp) => sp.backend_name(),
+            Self::AmsFgmres { gcrodr: Some(_), .. } => "AmsFgmres+GCRO-DR".to_string(),
             Self::AmsFgmres { .. } => "AmsFgmres".to_string(),
         }
     }
@@ -1179,8 +1218,8 @@ impl DrivenLinearSolver {
         }
     }
 
-    fn solve_many_checked(
-        &self,
+    fn solve_many_checked_mut(
+        &mut self,
         a_mat: &CCsr,
         rhs_cols: &[Vec<C>],
     ) -> Result<(Vec<Vec<C>>, DirectSolveCheck, Option<usize>), String> {
@@ -1189,9 +1228,16 @@ impl DrivenLinearSolver {
                 let (xs, chk) = sp.solve_many_checked(a_mat, rhs_cols)?;
                 Ok((xs, chk, None))
             }
-            Self::AmsFgmres { solver, d_ruiz, unit_ruiz, .. } => {
+            Self::AmsFgmres { solver, d_ruiz, unit_ruiz, gcrodr, .. } => {
+                let mut solve_vec = |rhs_in: &[Vec<C>]| {
+                    if let Some(g) = gcrodr.as_mut() {
+                        solver.solve_many_gcrodr(rhs_in, g)
+                    } else {
+                        solver.solve_many(rhs_in)
+                    }
+                };
                 let (out, st) = if *unit_ruiz {
-                    let (xs, st) = solver.solve_many(rhs_cols);
+                    let (xs, st) = solve_vec(rhs_cols);
                     if !st.all_converged {
                         return Err(format!(
                             "driven solver 'ams_fgmres' failed to converge after {} total iterations (max relative residual {:.3e})",
@@ -1202,9 +1248,9 @@ impl DrivenLinearSolver {
                 } else {
                     let rhs_unscaled: Vec<Vec<C>> = rhs_cols
                         .iter()
-                        .map(|b_hat| b_hat.iter().zip(d_ruiz).map(|(&bi, &di)| bi / di).collect())
+                        .map(|b_hat| b_hat.iter().zip(d_ruiz.iter()).map(|(&bi, &di)| bi / di).collect())
                         .collect();
-                    let (xs_unscaled, st) = solver.solve_many(&rhs_unscaled);
+                    let (xs_unscaled, st) = solve_vec(&rhs_unscaled);
                     if !st.all_converged {
                         return Err(format!(
                             "driven solver 'ams_fgmres' failed to converge after {} total iterations (max relative residual {:.3e})",
@@ -1213,7 +1259,7 @@ impl DrivenLinearSolver {
                     }
                     let out: Vec<Vec<C>> = xs_unscaled
                         .into_iter()
-                        .map(|x_unscaled| x_unscaled.into_iter().zip(d_ruiz).map(|(xi, &di)| xi / di).collect())
+                        .map(|x_unscaled| x_unscaled.into_iter().zip(d_ruiz.iter()).map(|(xi, &di)| xi / di).collect())
                         .collect();
                     (out, st)
                 };
@@ -1238,7 +1284,7 @@ impl DrivenLinearSolver {
                     diagnostics: Default::default(),
                     cholesky_fallbacks: 0,
                     pivot_growth: 1.0,
-                    solver_kind: "ams_fgmres",
+                    solver_kind: if gcrodr.is_some() { "ams_gcrodr" } else { "ams_fgmres" },
                 };
                 Ok((out, chk, Some(st.total_iterations)))
             }
@@ -1935,14 +1981,15 @@ fn eval_driven_sweep_pass(
         // Non-separable scattered-field right-hand sides are solved at full order on one factorization per frequency (FR-36).
         if let Some(m) = exc_mesh {
             let mut slot: Option<DrivenLinearSolver> = None;
+            let monotonic = omegas.windows(2).all(|w| w[1] >= w[0]) || omegas.windows(2).all(|w| w[1] <= w[0]);
             for (k, &w) in omegas.iter().enumerate() {
                 femcore::progress::check()?;
                 let a_mat = asm.assemble_matrix_at(w);
-                DrivenLinearSolver::build_or_update(&mut slot, asm, w, &a_mat)?;
+                DrivenLinearSolver::build_or_update_with_recycle(&mut slot, asm, w, &a_mat, monotonic)?;
                 let (preps, cols) = excitation_rhs_hat(m, asm, w)?;
                 let s_ref =
-                    slot.as_ref().ok_or_else(|| "driven linear solver missing after build_or_update".to_string())?;
-                let (y_cols, chk, _) = s_ref.solve_many_checked(&a_mat, &cols)?;
+                    slot.as_mut().ok_or_else(|| "driven linear solver missing after build_or_update".to_string())?;
+                let (y_cols, chk, _) = s_ref.solve_many_checked_mut(&a_mat, &cols)?;
                 diag.max_algebraic_residual = diag.max_algebraic_residual.max(chk.algebraic_residual);
                 exc_records.push(excitation_records(m, asm, w, &preps, &y_cols, field_freqs.contains(&k)));
             }
@@ -1951,15 +1998,16 @@ fn eval_driven_sweep_pass(
     } else {
         // Direct point-by-point HDM solve (prom_tol = None), reusing symbolic factorization across all frequencies
         let mut solver: Option<DrivenLinearSolver> = None;
+        let monotonic = omegas.windows(2).all(|w| w[1] >= w[0]) || omegas.windows(2).all(|w| w[1] <= w[0]);
         let mut min_s_metric = f64::INFINITY;
         let mut per_freq_res = Vec::with_capacity(n_points);
         let mut worst_bw = 0.0_f64;
         for (k, &w) in omegas.iter().enumerate() {
             femcore::progress::check()?;
             let a_mat = asm.assemble_matrix_at(w);
-            DrivenLinearSolver::build_or_update(&mut solver, asm, w, &a_mat)?;
+            DrivenLinearSolver::build_or_update_with_recycle(&mut solver, asm, w, &a_mat, monotonic)?;
             let s_ref =
-                solver.as_ref().ok_or_else(|| "driven linear solver missing after build_or_update".to_string())?;
+                solver.as_mut().ok_or_else(|| "driven linear solver missing after build_or_update".to_string())?;
             hdm_solves += 1;
             anchor_freqs_hz.push(freqs_hz[k]);
 
@@ -1984,7 +2032,7 @@ fn eval_driven_sweep_pass(
                 Vec::new()
             };
 
-            let (mut y_cols, chk, it_opt) = s_ref.solve_many_checked(&a_mat, &rhs_cols)?;
+            let (mut y_cols, chk, it_opt) = s_ref.solve_many_checked_mut(&a_mat, &rhs_cols)?;
             diag.absorb_direct(&chk);
             if let Some(its) = it_opt {
                 diag.iterations = Some(diag.iterations.map_or(its, |prev| prev + its));
@@ -2762,7 +2810,7 @@ pub fn assemble_emw_driven_mixed(
     let is_non_symmetric_mixed = mats.is_non_symmetric || has_non_symmetric_sheets;
     if is_non_symmetric_mixed && solver == "lblt" {
         return Err(
-            "driven solver 'lblt' cannot be used with non-symmetric or gyrotropic material tensors, Hall sheets, or Floquet diffraction ports (A != A^T); use 'auto', 'direct', 'blr', or 'ams_fgmres'"
+            "driven solver 'lblt' cannot be used with non-symmetric or gyrotropic material tensors, Hall sheets, or Floquet diffraction ports (A != A^T); use 'auto', 'direct', 'blr', 'mixed', or 'ams_fgmres'"
                 .into(),
         );
     }

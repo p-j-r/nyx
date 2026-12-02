@@ -6,6 +6,7 @@ use crate::linalg::direct::{Definiteness, ShiftedFactorization, ShiftedSolver};
 use crate::linalg::eps::{EpsError, EpsOptions, EpsReason, Kind, Which, krylov_schur};
 use crate::linalg::faer_glue::FaerScalar;
 use crate::linalg::linop::LinearOperator;
+use crate::linalg::mixed::{LowPrecision, MixedPrecisionLu};
 use crate::linalg::problem::Symmetry;
 use crate::linalg::scalar::{C64, Scalar};
 use crate::linalg::vecops::norm2;
@@ -77,6 +78,42 @@ pub fn eigs_near<T: FaerScalar>(
     eigs_near_capped(a, b, sigma, nev, sym, definiteness, opts, None, project)
 }
 
+/// Shift-and-invert Krylov–Schur using [`MixedPrecisionLu`] (`f32`/`c32` LU + GMRES-IR with automatic `f64`/`C64` fallback).
+#[allow(clippy::too_many_arguments)]
+pub fn eigs_near_mixed<T: LowPrecision>(
+    a: &Csr<T>,
+    b: &Csr<T>,
+    sigma: T,
+    nev: usize,
+    sym: Symmetry,
+    opts: &EigenOptions,
+    project: Option<Projector<'_, T>>,
+) -> Result<Pairs<T>, String> {
+    let n = a.nrows();
+    if nev == 0 || nev >= n {
+        return Err("number of eigenvalues must be between 1 and n-1".into());
+    }
+    if sym == Symmetry::General && !T::IS_COMPLEX {
+        return Err("a general pencil needs complex arithmetic (use eigs_real_general_near)".into());
+    }
+    progress::check()?;
+    let _stage = progress::stage(format!(
+        "mixed-precision shift-and-invert Krylov-Schur eigensolver ({nev} modes, {n} unknowns)"
+    ));
+    let mut fac = MixedPrecisionLu::new(a, Some(b))
+        .map_err(|e| format!("mixed-precision sparse factorisation failed: {e}"))?;
+    {
+        let kind = if T::IS_COMPLEX { "complex " } else { "" };
+        let _f = progress::stage(format!(
+            "factorising the {kind}shifted matrix ({n} unknowns, f32+IR); this cannot be interrupted"
+        ));
+        crate::par::on_factor_pool(|| fac.set_shift(sigma))
+            .map_err(|e| format!("mixed-precision sparse factorisation failed: {e}"))?;
+    }
+    progress::check()?;
+    eigs_near_with_solver(a, b, sigma, nev, sym, opts, None, project, &fac)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn eigs_near_capped<T: FaerScalar>(
     a: &Csr<T>,
@@ -109,6 +146,22 @@ fn eigs_near_capped<T: FaerScalar>(
     }
     let effective_sigma = fac.factor_sigma();
     progress::check()?;
+    eigs_near_with_solver(a, b, effective_sigma, nev, sym, opts, max_dim, project, &fac)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eigs_near_with_solver<T: FaerScalar>(
+    a: &Csr<T>,
+    b: &Csr<T>,
+    effective_sigma: T,
+    nev: usize,
+    sym: Symmetry,
+    opts: &EigenOptions,
+    max_dim: Option<usize>,
+    project: Option<Projector<'_, T>>,
+    fac: &(dyn ShiftedSolver<T> + Sync),
+) -> Result<Pairs<T>, String> {
+    let n = a.nrows();
     let block = if opts.block > 0 { opts.block } else { nev.min(8) };
     // a warm start (P5b): the modes of the previous solve of a sweep are the start block, all of them, so the block holds at least `nev` columns
     let ticket = crate::warm::begin("shift_invert", n, nev);
@@ -138,7 +191,7 @@ fn eigs_near_capped<T: FaerScalar>(
         }
     };
     let op = Guarded {
-        inner: ParShiftInvert { fac: &fac, b, min_n: opts.par_solve_min_n },
+        inner: ParShiftInvert { fac, b, min_n: opts.par_solve_min_n },
         project,
         _t: std::marker::PhantomData,
     };
@@ -512,7 +565,7 @@ pub fn lobpcg_guarded(
 /// `n >= min_n` (each thread runs faer's sequential triangular solve on its group of columns: independent solves against one shared
 /// factorisation). `min_n == 0` or a single column is the library operator unchanged.
 struct ParShiftInvert<'a, T: FaerScalar> {
-    fac: &'a ShiftedFactorization<T>,
+    fac: &'a (dyn ShiftedSolver<T> + Sync),
     b: &'a Csr<T>,
     min_n: usize,
 }

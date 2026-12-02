@@ -2102,6 +2102,15 @@
                     "description": "End time [s]",
                     "minimum": 2.2250738585072014e-308,
                     "type": "number"
+                  },
+                  "time_stepper": {
+                    "default": "fixed",
+                    "description": "Time stepper. transient integrator: fixed BDF2 (default) or adaptive variable-order BDF(1-2)",
+                    "enum": [
+                      "fixed",
+                      "adaptive"
+                    ],
+                    "type": "string"
                   }
                 },
                 "required": [
@@ -2375,6 +2384,21 @@
           },
           "label": "Initial temperature",
           "name": "t0",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "transient integrator: fixed BDF2 (default) or adaptive variable-order BDF(1-2)",
+          "kind": {
+            "default": "fixed",
+            "options": [
+              "fixed",
+              "adaptive"
+            ],
+            "type": "choice"
+          },
+          "label": "Time stepper",
+          "name": "time_stepper",
           "required": false,
           "unit": ""
         }

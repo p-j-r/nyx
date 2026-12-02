@@ -15,6 +15,7 @@
 //! index is a later analysis.
 
 pub mod beam;
+pub mod bode_fano_core;
 pub mod canvas;
 pub mod capacitance;
 pub mod circuit;
@@ -26,6 +27,7 @@ pub mod modes;
 pub mod modeview;
 pub mod network;
 pub mod optomechanics;
+pub mod passivity;
 pub mod piezo_resonator;
 pub mod polarization;
 pub mod raster;

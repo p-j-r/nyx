@@ -283,9 +283,9 @@ impl Physics for Ems {
                     ParamDesc::choice(
                         "solver",
                         "Linear solver backend",
-                        &["auto", "direct", "lblt", "blr", "ams_fgmres"],
+                        &["auto", "direct", "lblt", "blr", "mixed", "ams_fgmres"],
                         "auto",
-                        "sparse linear solver backend for driven frequency-domain solves ('auto', 'direct', 'lblt', 'blr', or 'ams_fgmres')",
+                        "sparse linear solver backend for driven frequency-domain solves ('auto', 'direct', 'lblt', 'blr', 'mixed', or 'ams_fgmres')",
                     ),
                     ParamDesc::number(
                         "blr_tol",
