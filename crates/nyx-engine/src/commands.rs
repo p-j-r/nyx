@@ -809,6 +809,32 @@ impl Engine {
                     ("path", text("output path (.json or .csv)")),
                     ("format", json!({ "type": "string", "enum": ["json", "csv"], "description": "export format (inferred from path extension if omitted)" }))
                 ], &["handle", "path"])),
+            cmd("macromodel_export", "Export passive SPICE/Verilog-A macromodel", "Fits a passive causal rational scattering macromodel via Relaxed Vector Fitting (e^{+j*omega*t}) with Hamiltonian passivity certification and KYP/Youla factorization on a solved CircuitRom or DrivenPortData result, and writes a SPICE3 `.subckt` and/or Verilog-A `.va` netlist.", Expensive,
+                schema(vec![
+                    ("path", text("output path (.sp/.cir for SPICE3 subcircuit or .va for Verilog-A; with format='both', writes <path> and sibling .va)")),
+                    ("physics", phys()),
+                    ("format", json!({ "type": "string", "enum": ["spice", "verilog_a", "both"], "description": "netlist format (inferred from .va extension if omitted, else spice; 'both' writes SPICE and sibling .va)" })),
+                    ("order", int("target Vector Fitting pole order (automatically bounded by frequency sample count, default 8)")),
+                    ("enforce_passivity", boolean("enforce global Hamiltonian passivity sigma_max(S) <= 1 + 1e-9 and KYP certification (default true)")),
+                    ("enforce_reciprocal", boolean("enforce reciprocal symmetry S = S^T (auto-detected from S when omitted)")),
+                    ("model_name", text("subcircuit or Verilog-A module name (default nyx_macromodel)")),
+                    ("network_params", object("optional network analysis parameters forwarded to network evaluation (e.g. freqs_hz, terminations_ohm)"))
+                ], &["path"])),
+            cmd("pce_surrogate", "Fit sparse PCE surrogate and Sobol indices", "Fits an orthonormal Legendre/Hermite Polynomial Chaos Expansion surrogate on QMC sweep samples or inline data, returning analytic Sobol sensitivity indices (sobol_first, sobol_total), moments, and isolated LOO error interval while enforcing Blatman-Sudret Q^2_LOO >= 0.99 when strict_guard is enabled.", Read,
+                schema(vec![
+                    ("sweep", int("completed QMC sweep id from sweep_run (provides marginals and samples)")),
+                    ("quantity", text("output scalar quantity key from sweep_table numbers or metrics (e.g. 'eigenvalue[0].re' or 'ems.eigenvalue[0].re')")),
+                    ("wait_s", number("seconds to wait if the sweep is still running (default 300)")),
+                    ("parameters", json!({ "type": "array", "description": "inline marginal definitions [{name, dist: {kind: 'uniform'|'normal', min/max or mean/sigma}}]" })),
+                    ("samples", json!({ "type": "array", "description": "inline N x D sample matrix matching parameters when not using a sweep" })),
+                    ("values", json!({ "type": "array", "description": "inline length-N scalar response vector matching samples" })),
+                    ("max_degree", int("maximum sparse hyperbolic PCE polynomial degree <= 16 (default 6)")),
+                    ("q_norm", number("hyperbolic truncation exponent q in (0, 1] (default 1.0)")),
+                    ("min_q2_loo", number("Blatman-Sudret leave-one-out Q^2 threshold below which strict_guard refuses certification (default 0.99)")),
+                    ("strict_guard", boolean("refuse surrogate certification when Q^2_LOO < min_q2_loo and isolate error as epistemic (default true)")),
+                    ("qoi_name", text("output quantity label recorded in UqQuantity (defaults to quantity or 'qoi')")),
+                    ("unit", text("physical unit label for the surrogate output"))
+                ], &[])),
             cmd("store_save", "Save into a workspace", "Binds the project to a workflow folder (created in `workspace` the first time) or stores a new version of it. Later solves are recorded in the run table.", Expensive,
                 schema(vec![("workspace", text("workspace folder, needed the first time"))], &[])),
             cmd("store_open", "Open a workflow", "Opens a workflow folder and makes its experiment the project.", Edit, schema(vec![("folder", text("workflow folder")), ("experiment", text("experiment id, default the first"))], &["folder"])),
@@ -1248,6 +1274,8 @@ impl Engine {
             "circuit_sweep" => self.cmd_circuit_sweep(args),
             "circuit_inspect" => self.cmd_circuit_inspect(args),
             "circuit_export" => self.cmd_circuit_export(args),
+            "macromodel_export" => self.cmd_macromodel_export(args),
+            "pce_surrogate" => self.cmd_pce_surrogate(args),
             "store_save" => self.save_to_workspace(opt_str(args, "workspace").map(Into::into)),
             "store_open" => {
                 let folder = get_str(args, "folder")?.to_string();

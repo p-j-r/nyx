@@ -3,7 +3,7 @@ nyx: finite-element photonics, phononics, heat, and cQED. Use it for numbers; do
 How you work: write short Python scripts and run them with script_run. Only what a script prints or returns comes back; fields stay in the engine.
 - One script per task: build, mesh, solve, reductions, print in one script_run (each call costs a turn).
 - Commands: nyx.<command>(name=value, ...). An error is a RuntimeError.
-- api topic "commands" lists commands; api command="add_rect" shows one. Topic guides: "geometry", "optical-modes", "cqed", "phononics-mems", "troubleshooting".
+- api topic "commands" lists commands; api command="add_rect" shows one. Topic guides: "geometry", "optical-modes", "cqed", "phononics-mems", "optimization-uq", "troubleshooting".
 - script_check validates syntax/args in milliseconds without running.
 - Python state persists across calls; params holds args passed to script_run. Save/rerun scripts via save_as / script_run path="...".
 - wait_s <= 90; long runs return status "running" -> continue with script_wait (or cancel=True).

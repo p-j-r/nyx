@@ -2672,6 +2672,7 @@
             "optical-modes",
             "cqed",
             "phononics-mems",
+            "optimization-uq",
             "troubleshooting"
           ],
           "type": "string"
@@ -5074,6 +5075,124 @@
       "type": "object"
     },
     "title": "Export quantized circuit results"
+  },
+  {
+    "access": "expensive",
+    "description": "Fits a passive causal rational scattering macromodel via Relaxed Vector Fitting (e^{+j*omega*t}) with Hamiltonian passivity certification and KYP/Youla factorization on a solved CircuitRom or DrivenPortData result, and writes a SPICE3 `.subckt` and/or Verilog-A `.va` netlist.",
+    "name": "macromodel_export",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "enforce_passivity": {
+          "description": "enforce global Hamiltonian passivity sigma_max(S) <= 1 + 1e-9 and KYP certification (default true)",
+          "type": "boolean"
+        },
+        "enforce_reciprocal": {
+          "description": "enforce reciprocal symmetry S = S^T (auto-detected from S when omitted)",
+          "type": "boolean"
+        },
+        "format": {
+          "description": "netlist format (inferred from .va extension if omitted, else spice; 'both' writes SPICE and sibling .va)",
+          "enum": [
+            "spice",
+            "verilog_a",
+            "both"
+          ],
+          "type": "string"
+        },
+        "model_name": {
+          "description": "subcircuit or Verilog-A module name (default nyx_macromodel)",
+          "type": "string"
+        },
+        "network_params": {
+          "description": "optional network analysis parameters forwarded to network evaluation (e.g. freqs_hz, terminations_ohm)",
+          "type": "object"
+        },
+        "order": {
+          "description": "target Vector Fitting pole order (automatically bounded by frequency sample count, default 8)",
+          "type": "integer"
+        },
+        "path": {
+          "description": "output path (.sp/.cir for SPICE3 subcircuit or .va for Verilog-A; with format='both', writes <path> and sibling .va)",
+          "type": "string"
+        },
+        "physics": {
+          "description": "the three-letter code of the physics",
+          "enum": [
+            "dfs",
+            "ems",
+            "sms"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "title": "Export passive SPICE/Verilog-A macromodel"
+  },
+  {
+    "access": "read",
+    "description": "Fits an orthonormal Legendre/Hermite Polynomial Chaos Expansion surrogate on QMC sweep samples or inline data, returning analytic Sobol sensitivity indices (sobol_first, sobol_total), moments, and isolated LOO error interval while enforcing Blatman-Sudret Q^2_LOO >= 0.99 when strict_guard is enabled.",
+    "name": "pce_surrogate",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "max_degree": {
+          "description": "maximum sparse hyperbolic PCE polynomial degree <= 16 (default 6)",
+          "type": "integer"
+        },
+        "min_q2_loo": {
+          "description": "Blatman-Sudret leave-one-out Q^2 threshold below which strict_guard refuses certification (default 0.99)",
+          "type": "number"
+        },
+        "parameters": {
+          "description": "inline marginal definitions [{name, dist: {kind: 'uniform'|'normal', min/max or mean/sigma}}]",
+          "type": "array"
+        },
+        "q_norm": {
+          "description": "hyperbolic truncation exponent q in (0, 1] (default 1.0)",
+          "type": "number"
+        },
+        "qoi_name": {
+          "description": "output quantity label recorded in UqQuantity (defaults to quantity or 'qoi')",
+          "type": "string"
+        },
+        "quantity": {
+          "description": "output scalar quantity key from sweep_table numbers or metrics (e.g. 'eigenvalue[0].re' or 'ems.eigenvalue[0].re')",
+          "type": "string"
+        },
+        "samples": {
+          "description": "inline N x D sample matrix matching parameters when not using a sweep",
+          "type": "array"
+        },
+        "strict_guard": {
+          "description": "refuse surrogate certification when Q^2_LOO < min_q2_loo and isolate error as epistemic (default true)",
+          "type": "boolean"
+        },
+        "sweep": {
+          "description": "completed QMC sweep id from sweep_run (provides marginals and samples)",
+          "type": "integer"
+        },
+        "unit": {
+          "description": "physical unit label for the surrogate output",
+          "type": "string"
+        },
+        "values": {
+          "description": "inline length-N scalar response vector matching samples",
+          "type": "array"
+        },
+        "wait_s": {
+          "description": "seconds to wait if the sweep is still running (default 300)",
+          "type": "number"
+        }
+      },
+      "required": [],
+      "type": "object"
+    },
+    "title": "Fit sparse PCE surrogate and Sobol indices"
   },
   {
     "access": "expensive",

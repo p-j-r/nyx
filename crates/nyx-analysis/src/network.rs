@@ -182,6 +182,7 @@ pub struct NetworkReport {
     pub wigner_smith: Option<WignerSmithReport>,
     pub bode_fano: Option<BodeFanoReport>,
     pub touchstone_snp: Option<String>,
+    pub macromodel: Option<crate::macromodel::MacromodelReport>,
     pub elapsed_s: f64,
 }
 
@@ -214,6 +215,11 @@ impl NetworkReport {
         }
         if let Some(ref snp) = self.touchstone_snp {
             obj["touchstone_snp"] = json!(snp);
+        }
+        if let Some(ref mm) = self.macromodel {
+            if let Ok(v) = serde_json::to_value(mm) {
+                obj["macromodel"] = v;
+            }
         }
         obj
     }
@@ -288,6 +294,7 @@ struct NetworkParams {
     touchstone_format: Option<TouchstoneFormat>,
     wigner_smith: bool,
     bode_fano: Option<BodeFanoRequest>,
+    macromodel: Option<crate::macromodel::MacromodelOptions>,
 }
 
 impl NetworkParams {
@@ -303,6 +310,7 @@ impl NetworkParams {
                 touchstone_format: None,
                 wigner_smith: false,
                 bode_fano: None,
+                macromodel: None,
             });
         }
         let map = params
@@ -420,6 +428,15 @@ impl NetworkParams {
             ),
             _ => return Err(Error::invalid("bode_fano must be a JSON object or boolean")),
         };
+        let macromodel = match map.get("macromodel") {
+            None | Some(Value::Null) | Some(Value::Bool(false)) => None,
+            Some(Value::Bool(true)) => Some(crate::macromodel::MacromodelOptions::default()),
+            Some(v @ Value::Object(_)) => Some(
+                serde_json::from_value(v.clone())
+                    .map_err(|e| Error::invalid(format!("invalid macromodel params: {e}")))?,
+            ),
+            _ => return Err(Error::invalid("macromodel must be a JSON object or boolean")),
+        };
 
         Ok(Self {
             terminations_ohm,
@@ -431,6 +448,7 @@ impl NetworkParams {
             touchstone_format,
             wigner_smith,
             bode_fano,
+            macromodel,
         })
     }
 }
@@ -2253,14 +2271,13 @@ pub fn network_with_params(result: &SolveResult, params: &Value) -> Result<Netwo
         None
     };
 
-    // Touchstone v1.1 (.sNp) formatting
-    let touchstone_snp = if !freqs_hz.is_empty() && !ports.is_empty() {
-        let fmt = net_params.touchstone_format.unwrap_or(TouchstoneFormat::Ri);
+    // Uniform-Z0 scattering representation shared by Touchstone (.sNp) and VF macromodel export
+    let uniform_z0_scattering: Option<(f64, Vec<Dense<C64>>)> = if !freqs_hz.is_empty() && !ports.is_empty() {
         let first_z0 = z0_grid_re.first().and_then(|r| r.first()).copied().unwrap_or(50.0);
         let uniform_z0 =
             z0_grid_re.iter().all(|row| row.iter().all(|&z| (z - first_z0).abs() <= 1.0e-9 * first_z0.max(1.0)));
         let r_ref = if uniform_z0 { first_z0 } else { 50.0 };
-        let s_for_snp: Vec<Dense<C64>> = if uniform_z0 {
+        let s_uniform: Vec<Dense<C64>> = if uniform_z0 {
             s_mats.clone()
         } else {
             let ref_vec = vec![r_ref; ports.len()];
@@ -2270,7 +2287,29 @@ pub fn network_with_params(result: &SolveResult, params: &Value) -> Result<Netwo
             }
             out
         };
-        Some(format_touchstone_snp(&ports, &freqs_hz, &s_for_snp, r_ref, fmt))
+        Some((r_ref, s_uniform))
+    } else {
+        None
+    };
+
+    // Touchstone v1.1 (.sNp) formatting
+    let touchstone_snp = uniform_z0_scattering.as_ref().map(|(r_ref, s_for_snp)| {
+        let fmt = net_params.touchstone_format.unwrap_or(TouchstoneFormat::Ri);
+        format_touchstone_snp(&ports, &freqs_hz, s_for_snp, *r_ref, fmt)
+    });
+
+    let macromodel = if let Some(ref mm_opts) = net_params.macromodel {
+        if ports.is_empty() || freqs_hz.len() < 2 {
+            return Err(Error::invalid("macromodel requires at least 1 port and 2 frequency points"));
+        }
+        let (r_ref, s_uniform) = uniform_z0_scattering
+            .as_ref()
+            .ok_or_else(|| Error::invalid("macromodel requires non-empty ports and frequencies"))?;
+        let mut opts = mm_opts.clone();
+        if opts.z0_ohm.is_none() {
+            opts.z0_ohm = Some(vec![*r_ref; ports.len()]);
+        }
+        Some(crate::macromodel::fit_s_macromodel(&ports, &freqs_hz, s_uniform, &opts)?)
     } else {
         None
     };
@@ -2315,6 +2354,7 @@ pub fn network_with_params(result: &SolveResult, params: &Value) -> Result<Netwo
         wigner_smith,
         bode_fano,
         touchstone_snp,
+        macromodel,
         elapsed_s: t0.elapsed().as_secs_f64(),
     })
 }

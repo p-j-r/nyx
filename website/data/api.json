@@ -1,6 +1,6 @@
 {
-  "command_count": 123,
-  "catalog_hash": "b3:ceefcdd0c83a6cb4fdee0a1c01dc228a",
+  "command_count": 125,
+  "catalog_hash": "b3:88919ff56bb8aa1339b325cb5b27b8e5",
   "categories": [
     "Analyses & Fields",
     "Discovery & Reference",
@@ -3421,11 +3421,11 @@
       "access": "read",
       "summary": "Read a nyx guide",
       "description": "Read a short guide. Call with topic nyx-instructions before using other nyx tools. Other topics: geometry, optical-modes (reading mode tables), cqed (superconducting qubit capacitance, inductance, EPR, Hamiltonian and TLS participation), phononics-mems (solid mechanics, prestressed modal, MEMS, piezoelectric, thermal coupling), troubleshooting (errors).",
-      "signature": "get_guide([topic: text: `nyx-instructions`, `geometry`, `optical-modes`, `cqed`, `phononics-mems`, `troubleshooting`])",
+      "signature": "get_guide([topic: text: `nyx-instructions`, `geometry`, `optical-modes`, `cqed`, `phononics-mems`, `optimization-uq`, `troubleshooting`])",
       "arguments": [
         {
           "name": "topic",
-          "type": "text: `nyx-instructions`, `geometry`, `optical-modes`, `cqed`, `phononics-mems`, `troubleshooting`",
+          "type": "text: `nyx-instructions`, `geometry`, `optical-modes`, `cqed`, `phononics-mems`, `optimization-uq`, `troubleshooting`",
           "required": false,
           "default": null,
           "description": "which card; omit for nyx-instructions"
@@ -3879,6 +3879,74 @@
       ],
       "example": "{\"cmd\":\"list_remote_materials\",\"args\":{}}",
       "doc_file": "docs/api/list_remote_materials.md"
+    },
+    {
+      "name": "macromodel_export",
+      "category": "Engine",
+      "access": "expensive",
+      "summary": "Export passive SPICE/Verilog-A macromodel",
+      "description": "Fits a passive causal rational scattering macromodel via Relaxed Vector Fitting (e^{+j*omega*t}) with Hamiltonian passivity certification and KYP/Youla factorization on a solved CircuitRom or DrivenPortData result, and writes a SPICE3 `.subckt` and/or Verilog-A `.va` netlist.",
+      "signature": "macromodel_export(path: text, [enforce_passivity: true or false], [enforce_reciprocal: true or false], [format: text: `spice`, `verilog_a`, `both`], [model_name: text], [network_params: object], [order: integer], [physics: text: `dfs`, `ems`, `sms`])",
+      "arguments": [
+        {
+          "name": "enforce_passivity",
+          "type": "true or false",
+          "required": false,
+          "default": null,
+          "description": "enforce global Hamiltonian passivity sigma_max(S) <= 1 + 1e-9 and KYP certification (default true)"
+        },
+        {
+          "name": "enforce_reciprocal",
+          "type": "true or false",
+          "required": false,
+          "default": null,
+          "description": "enforce reciprocal symmetry S = S^T (auto-detected from S when omitted)"
+        },
+        {
+          "name": "format",
+          "type": "text: `spice`, `verilog_a`, `both`",
+          "required": false,
+          "default": null,
+          "description": "netlist format (inferred from .va extension if omitted, else spice; 'both' writes SPICE and sibling .va)"
+        },
+        {
+          "name": "model_name",
+          "type": "text",
+          "required": false,
+          "default": null,
+          "description": "subcircuit or Verilog-A module name (default nyx_macromodel)"
+        },
+        {
+          "name": "network_params",
+          "type": "object",
+          "required": false,
+          "default": null,
+          "description": "optional network analysis parameters forwarded to network evaluation (e.g. freqs_hz, terminations_ohm)"
+        },
+        {
+          "name": "order",
+          "type": "integer",
+          "required": false,
+          "default": null,
+          "description": "target Vector Fitting pole order (automatically bounded by frequency sample count, default 8)"
+        },
+        {
+          "name": "path",
+          "type": "text",
+          "required": true,
+          "default": null,
+          "description": "output path (.sp/.cir for SPICE3 subcircuit or .va for Verilog-A; with format='both', writes <path> and sibling .va)"
+        },
+        {
+          "name": "physics",
+          "type": "text: `dfs`, `ems`, `sms`",
+          "required": false,
+          "default": null,
+          "description": "the three-letter code of the physics"
+        }
+      ],
+      "example": "{\"cmd\":\"macromodel_export\",\"args\":{\"path\":\"<path>\"}}",
+      "doc_file": "docs/api/macromodel_export.md"
     },
     {
       "name": "mesh_build",
@@ -4424,6 +4492,102 @@
       ],
       "example": "{\"cmd\":\"overlap\",\"args\":{\"a\":\"<a>\",\"b\":\"<b>\"}}",
       "doc_file": "docs/api/overlap.md"
+    },
+    {
+      "name": "pce_surrogate",
+      "category": "Engine",
+      "access": "read",
+      "summary": "Fit sparse PCE surrogate and Sobol indices",
+      "description": "Fits an orthonormal Legendre/Hermite Polynomial Chaos Expansion surrogate on QMC sweep samples or inline data, returning analytic Sobol sensitivity indices (sobol_first, sobol_total), moments, and isolated LOO error interval while enforcing Blatman-Sudret Q^2_LOO >= 0.99 when strict_guard is enabled.",
+      "signature": "pce_surrogate([max_degree: integer], [min_q2_loo: number], [parameters: list of any], [q_norm: number], [qoi_name: text], [quantity: text], [samples: list of any], [strict_guard: true or false], [sweep: integer], [unit: text], [values: list of any], [wait_s: number])",
+      "arguments": [
+        {
+          "name": "max_degree",
+          "type": "integer",
+          "required": false,
+          "default": null,
+          "description": "maximum sparse hyperbolic PCE polynomial degree <= 16 (default 6)"
+        },
+        {
+          "name": "min_q2_loo",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": "Blatman-Sudret leave-one-out Q^2 threshold below which strict_guard refuses certification (default 0.99)"
+        },
+        {
+          "name": "parameters",
+          "type": "list of any",
+          "required": false,
+          "default": null,
+          "description": "inline marginal definitions [{name, dist: {kind: 'uniform'\\"
+        },
+        {
+          "name": "q_norm",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": "hyperbolic truncation exponent q in (0, 1] (default 1.0)"
+        },
+        {
+          "name": "qoi_name",
+          "type": "text",
+          "required": false,
+          "default": null,
+          "description": "output quantity label recorded in UqQuantity (defaults to quantity or 'qoi')"
+        },
+        {
+          "name": "quantity",
+          "type": "text",
+          "required": false,
+          "default": null,
+          "description": "output scalar quantity key from sweep_table numbers or metrics (e.g. 'eigenvalue[0].re' or 'ems.eigenvalue[0].re')"
+        },
+        {
+          "name": "samples",
+          "type": "list of any",
+          "required": false,
+          "default": null,
+          "description": "inline N x D sample matrix matching parameters when not using a sweep"
+        },
+        {
+          "name": "strict_guard",
+          "type": "true or false",
+          "required": false,
+          "default": null,
+          "description": "refuse surrogate certification when Q^2_LOO < min_q2_loo and isolate error as epistemic (default true)"
+        },
+        {
+          "name": "sweep",
+          "type": "integer",
+          "required": false,
+          "default": null,
+          "description": "completed QMC sweep id from sweep_run (provides marginals and samples)"
+        },
+        {
+          "name": "unit",
+          "type": "text",
+          "required": false,
+          "default": null,
+          "description": "physical unit label for the surrogate output"
+        },
+        {
+          "name": "values",
+          "type": "list of any",
+          "required": false,
+          "default": null,
+          "description": "inline length-N scalar response vector matching samples"
+        },
+        {
+          "name": "wait_s",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": "seconds to wait if the sweep is still running (default 300)"
+        }
+      ],
+      "example": "{\"cmd\":\"pce_surrogate\",\"args\":{}}",
+      "doc_file": "docs/api/pce_surrogate.md"
     },
     {
       "name": "pml_diagnostics",

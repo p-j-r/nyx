@@ -4,7 +4,7 @@
 //! physics: how to build a geometry, assign materials, solve and read a result.
 
 pub const TOPICS: &[&str] =
-    &["nyx-instructions", "geometry", "optical-modes", "cqed", "phononics-mems", "troubleshooting"];
+    &["nyx-instructions", "geometry", "optical-modes", "cqed", "phononics-mems", "optimization-uq", "troubleshooting"];
 
 pub fn card(topic: &str) -> Option<&'static str> {
     match topic {
@@ -13,6 +13,7 @@ pub fn card(topic: &str) -> Option<&'static str> {
         "optical-modes" => Some(include_str!("../cards/optical-modes.md")),
         "cqed" => Some(include_str!("../cards/cqed.md")),
         "phononics-mems" => Some(include_str!("../cards/phononics-mems.md")),
+        "optimization-uq" => Some(include_str!("../cards/optimization-uq.md")),
         "troubleshooting" => Some(include_str!("../cards/troubleshooting.md")),
         _ => None,
     }

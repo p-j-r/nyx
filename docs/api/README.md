@@ -2,7 +2,7 @@
 
 Generated from `Engine::catalog()` by `nyx_engine::apiref` and checked by `crates/nyx-engine/tests/api_docs.rs`: **do not edit**. After a deliberate change of a command, rewrite with `NYX_WRITE_API=1 cargo test --release -p nyx-engine --test api_docs` (and the interface version, `engine_commands` in `docs/architecture/contracts/VERSIONS.md`, changes with it).
 
-Catalog hash: `b3:ceefcdd0c83a6cb4fdee0a1c01dc228a` · 123 commands. `nyx api list` and `nyx api show <command>` print the same text.
+Catalog hash: `b3:88919ff56bb8aa1339b325cb5b27b8e5` · 125 commands. `nyx api list` and `nyx api show <command>` print the same text.
 
 | Command | Access | What it does |
 |---|---|---|
@@ -73,10 +73,12 @@ Catalog hash: `b3:ceefcdd0c83a6cb4fdee0a1c01dc228a` · 123 commands. `nyx api li
 | [`list_operations`](list_operations.md) | read | List the geometry operations |
 | [`list_physics`](list_physics.md) | read | List the physics of this build |
 | [`list_remote_materials`](list_remote_materials.md) | read | List downloadable remote materials |
+| [`macromodel_export`](macromodel_export.md) | expensive | Export passive SPICE/Verilog-A macromodel |
 | [`mesh_build`](mesh_build.md) | expensive | Mesh the geometry |
 | [`open_results`](open_results.md) | edit | Open an HDF5 results file |
 | [`optimize_run`](optimize_run.md) | expensive | Run gradient-based shape, material, or topology optimization |
 | [`overlap`](overlap.md) | read | Overlap of two fields |
+| [`pce_surrogate`](pce_surrogate.md) | read | Fit sparse PCE surrogate and Sobol indices |
 | [`pml_diagnostics`](pml_diagnostics.md) | read | Absorbing-layer mesh and stability diagnostics |
 | [`poll_jobs`](poll_jobs.md) | read | Apply finished jobs |
 | [`probe`](probe.md) | read | Value of an expression at points |

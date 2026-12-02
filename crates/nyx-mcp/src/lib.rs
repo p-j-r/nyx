@@ -105,9 +105,9 @@ fn tools(max_wait: f64) -> Value {
         },
         {
             "name": "api", "title": "The nyx API",
-            "description": "Read this first. Without arguments: how to work with nyx. `topic` is a guide (nyx-instructions, geometry, optical-modes, cqed, phononics-mems, troubleshooting) or `commands` (every command with its title). `command` is one command with its Python signature, its documentation and its arguments.",
+            "description": "Read this first. Without arguments: how to work with nyx. `topic` is a guide (nyx-instructions, geometry, optical-modes, cqed, phononics-mems, optimization-uq, troubleshooting) or `commands` (every command with its title). `command` is one command with its Python signature, its documentation and its arguments.",
             "inputSchema": { "type": "object", "properties": {
-                "topic": { "type": "string", "enum": ["nyx-instructions", "geometry", "optical-modes", "cqed", "phononics-mems", "troubleshooting", "commands"], "description": "which guide; omit for nyx-instructions" },
+                "topic": { "type": "string", "enum": ["nyx-instructions", "geometry", "optical-modes", "cqed", "phononics-mems", "optimization-uq", "troubleshooting", "commands"], "description": "which guide; omit for nyx-instructions" },
                 "command": { "type": "string", "description": "a command name, e.g. add_rect" }
             } },
             "annotations": { "title": "The nyx API", "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
@@ -117,13 +117,19 @@ fn tools(max_wait: f64) -> Value {
 
 /// A short id for this process: the session a result belongs to.
 fn session_id() -> String {
-    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    format!("s_{:08x}", (t ^ ((std::process::id() as u128) << 20)) as u32)
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!(
+        "s_{:08x}",
+        (t ^ ((std::process::id() as u128) << 20)) as u32
+    )
 }
 
 const WINDOWS_RESERVED_NAMES: &[&str] = &[
-    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9", "lpt1", "lpt2",
-    "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
+    "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
 ];
 
 fn is_windows_reserved_stem(s: &str) -> bool {
@@ -171,7 +177,10 @@ fn write_script_atomic(target: &Path, content: &str) -> Result<(), String> {
     let mut created: Option<(PathBuf, std::fs::File)> = None;
     for _ in 0..64 {
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
         let mut h = RandomState::new().build_hasher();
         h.write_u32(pid);
         h.write_u64(seq);
@@ -221,14 +230,24 @@ fn write_script_atomic(target: &Path, content: &str) -> Result<(), String> {
 /// A saved script's file stem: letters, digits, `-` and `_`, with `.nys` allowed and dropped; nothing that names a folder, starts with `.`, or is a Windows reserved device name.
 fn script_stem(name: &str) -> Result<String, String> {
     if name.starts_with('.') {
-        return Err(format!("`{name}` is not a script name: cannot start with `.`"));
+        return Err(format!(
+            "`{name}` is not a script name: cannot start with `.`"
+        ));
     }
     let stem = name.strip_suffix(".nys").unwrap_or(name);
-    if stem.is_empty() || stem.starts_with('.') || stem.len() > 80 || !stem.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+    if stem.is_empty()
+        || stem.starts_with('.')
+        || stem.len() > 80
+        || !stem
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
         return Err(format!("`{name}` is not a script name: letters, digits, - and _ (the file is scripts/<name>.nys of the workspace)"));
     }
     if is_windows_reserved_stem(stem) {
-        return Err(format!("`{name}` is a reserved script name and cannot be used"));
+        return Err(format!(
+            "`{name}` is a reserved script name and cannot be used"
+        ));
     }
     Ok(stem.to_string())
 }
@@ -264,7 +283,10 @@ pub enum BoundedLine {
     TooLarge(usize),
 }
 
-pub fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> std::io::Result<BoundedLine> {
+pub fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<BoundedLine> {
     let mut buf_out = Vec::new();
     let mut oversized_len: Option<usize> = None;
     loop {
@@ -397,7 +419,12 @@ fn key_of(v: &Value) -> Option<String> {
 
 /// What `drive` starts with.
 enum Go {
-    Run { name: String, src: String, params: Option<Value>, allow: bool },
+    Run {
+        name: String,
+        src: String,
+        params: Option<Value>,
+        allow: bool,
+    },
     Wait,
 }
 
@@ -425,7 +452,9 @@ pub fn session_name(args: &Value) -> Result<String, String> {
         || s.contains("..")
         || s.contains('/')
         || s.contains('\\')
-        || !s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        || !s
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
         || is_windows_reserved_stem(s)
     {
         return Err(format!(
@@ -466,9 +495,13 @@ impl McpSession {
         engine.set_self_as_worker(true); // solves run in a child process: running out of memory fails the job, not the server (ADR 86)
         engine.lock_worker_isolation(); // refuse isolate=false, shared=false, and force=true from untrusted MCP scripts
         engine.set_history_file(&dir.join("solve_history.jsonl")); // what solves cost, for memory estimates
-        // one queue with the window: solves are run by the queue worker of that folder, in order, whoever asked (Q3, ADR 95)
+                                                                   // one queue with the window: solves are run by the queue worker of that folder, in order, whoever asked (Q3, ADR 95)
         engine.set_shared_queue(&queue, true);
-        let id = if name == "default" { base_id.to_string() } else { format!("{base_id}:{name}") };
+        let id = if name == "default" {
+            base_id.to_string()
+        } else {
+            format!("{base_id}:{name}")
+        };
         McpSession {
             name: name.to_string(),
             engine,
@@ -485,7 +518,8 @@ impl McpSession {
     }
 
     pub fn is_busy(&self) -> bool {
-        self.kernel.as_ref().is_some_and(|k| k.waiting().is_some()) || !self.engine.jobs().running().is_empty()
+        self.kernel.as_ref().is_some_and(|k| k.waiting().is_some())
+            || !self.engine.jobs().running().is_empty()
     }
 
     fn header(&self) -> Value {
@@ -501,11 +535,18 @@ impl McpSession {
     fn ensure_kernel(&mut self) -> Result<&mut Kernel, String> {
         if self.kernel.is_none() {
             // the path guard wants its folder to exist; the workspace is made here the first time a script needs it
-            for d in [&self.dir, &self.root].into_iter().chain(self.extra_roots.iter()) {
-                std::fs::create_dir_all(d).map_err(|e| format!("cannot create workspace directory: {e}"))?;
+            for d in [&self.dir, &self.root]
+                .into_iter()
+                .chain(self.extra_roots.iter())
+            {
+                std::fs::create_dir_all(d)
+                    .map_err(|e| format!("cannot create workspace directory: {e}"))?;
             }
             // what a script prints and returns is what costs a model's context: a smaller cap than a person's `nyx run`
-            let limits = Limits { output_bytes: MCP_OUTPUT_BYTES, ..Limits::default() };
+            let limits = Limits {
+                output_bytes: MCP_OUTPUT_BYTES,
+                ..Limits::default()
+            };
             let mut kernel = Kernel::new(&self.engine, limits, Options::new(self.root.clone()))?;
             if !self.extra_roots.is_empty() {
                 kernel.set_extra_roots(self.extra_roots.clone());
@@ -545,7 +586,13 @@ pub struct Server {
 }
 
 impl Server {
-    pub fn new(dir: PathBuf, root: PathBuf, queue: PathBuf, max_wait: f64, rx: mpsc::Receiver<Incoming>) -> Server {
+    pub fn new(
+        dir: PathBuf,
+        root: PathBuf,
+        queue: PathBuf,
+        max_wait: f64,
+        rx: mpsc::Receiver<Incoming>,
+    ) -> Server {
         Self::with_idle_ttl(dir, root, queue, max_wait, rx, SESSION_IDLE_TTL)
     }
 
@@ -558,7 +605,15 @@ impl Server {
         session_idle_ttl: Duration,
     ) -> Server {
         let root_explicit = root != dir;
-        Self::with_root_explicit(dir, root, root_explicit, queue, max_wait, rx, session_idle_ttl)
+        Self::with_root_explicit(
+            dir,
+            root,
+            root_explicit,
+            queue,
+            max_wait,
+            rx,
+            session_idle_ttl,
+        )
     }
 
     pub fn with_root_explicit(
@@ -580,7 +635,15 @@ impl Server {
         };
         sessions.insert(
             "default".to_string(),
-            McpSession::new("default", dir.clone(), root.clone(), default_extra_roots, queue, &base_session_id, now),
+            McpSession::new(
+                "default",
+                dir.clone(),
+                root.clone(),
+                default_extra_roots,
+                queue,
+                &base_session_id,
+                now,
+            ),
         );
         Server {
             sessions,
@@ -614,7 +677,9 @@ impl Server {
     pub fn reap_idle_sessions(&mut self, now: Instant) {
         let ttl = self.session_idle_ttl;
         self.sessions.retain(|name, sess| {
-            name == "default" || sess.is_busy() || now.saturating_duration_since(sess.last_used) < ttl
+            name == "default"
+                || sess.is_busy()
+                || now.saturating_duration_since(sess.last_used) < ttl
         });
     }
 
@@ -625,16 +690,32 @@ impl Server {
             if self.sessions.len() >= MAX_SESSIONS {
                 return Err((
                     -32002,
-                    format!("SESSION_LIMIT_EXCEEDED: maximum of {MAX_SESSIONS} active sessions reached"),
+                    format!(
+                        "SESSION_LIMIT_EXCEEDED: maximum of {MAX_SESSIONS} active sessions reached"
+                    ),
                 ));
             }
             let sessions_dir = self.dir.join("sessions");
-            reject_symlink_path(&sessions_dir, "sessions folder", Some(true)).map_err(|m| (-32602, m))?;
+            reject_symlink_path(&sessions_dir, "sessions folder", Some(true))
+                .map_err(|m| (-32602, m))?;
             let s_dir = sessions_dir.join(name);
-            reject_symlink_path(&s_dir, &format!("session `{name}` folder"), Some(true)).map_err(|m| (-32602, m))?;
-            let s_root = if self.root_explicit { self.root.clone() } else { s_dir.clone() };
+            reject_symlink_path(&s_dir, &format!("session `{name}` folder"), Some(true))
+                .map_err(|m| (-32602, m))?;
+            let s_root = if self.root_explicit {
+                self.root.clone()
+            } else {
+                s_dir.clone()
+            };
             let s_queue = s_dir.clone();
-            let sess = McpSession::new(name, s_dir, s_root, Vec::new(), s_queue, &self.base_session_id, now);
+            let sess = McpSession::new(
+                name,
+                s_dir,
+                s_root,
+                Vec::new(),
+                s_queue,
+                &self.base_session_id,
+                now,
+            );
             self.sessions.insert(name.to_string(), sess);
         }
         let sess = self.sessions.get_mut(name).expect("session inserted");
@@ -644,7 +725,10 @@ impl Server {
 
     fn session_mut(&mut self, name: &str) -> &mut McpSession {
         let now = Instant::now();
-        let sess = self.sessions.get_mut(name).expect("session must already exist");
+        let sess = self
+            .sessions
+            .get_mut(name)
+            .expect("session must already exist");
         sess.last_used = now;
         sess
     }
@@ -706,7 +790,11 @@ impl Server {
                     }
                 }
                 "notifications/cancelled" => {
-                    if let Some(k) = v.get("params").and_then(|p| p.get("requestId")).and_then(key_of) {
+                    if let Some(k) = v
+                        .get("params")
+                        .and_then(|p| p.get("requestId"))
+                        .and_then(key_of)
+                    {
                         if waiting == Some(k.as_str()) {
                             out.cancelled = true;
                         } else {
@@ -715,7 +803,11 @@ impl Server {
                     }
                 }
                 "tools/call" => {
-                    let tool = v.get("params").and_then(|p| p.get("name")).and_then(Value::as_str).unwrap_or("");
+                    let tool = v
+                        .get("params")
+                        .and_then(|p| p.get("name"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
                     if matches!(tool, "script_run" | "script_wait") {
                         let same_session = match waiting_session {
                             None => true,
@@ -754,7 +846,10 @@ impl Server {
                 },
             };
             if let Incoming::Msg(v) = &m {
-                if v.get("id").and_then(key_of).is_some_and(|k| self.cancelled.remove(&k)) {
+                if v.get("id")
+                    .and_then(key_of)
+                    .is_some_and(|k| self.cancelled.remove(&k))
+                {
                     continue;
                 }
             }
@@ -767,8 +862,15 @@ impl Server {
     }
 
     fn initialize(&mut self, params: &Value) -> Value {
-        let asked = params.get("protocolVersion").and_then(Value::as_str).unwrap_or("");
-        self.proto = PROTOCOLS.iter().copied().find(|p| *p == asked).unwrap_or(PROTOCOLS[0]);
+        let asked = params
+            .get("protocolVersion")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        self.proto = PROTOCOLS
+            .iter()
+            .copied()
+            .find(|p| *p == asked)
+            .unwrap_or(PROTOCOLS[0]);
         json!({
             "protocolVersion": self.proto,
             "capabilities": { "tools": { "listChanged": false } },
@@ -808,7 +910,8 @@ fn eq_host_path(a: &str, b: &str) -> bool {
     if cfg!(windows) {
         a.len() == b.len()
             && a.bytes().zip(b.bytes()).all(|(x, y)| {
-                x.eq_ignore_ascii_case(&y) || (matches!(x, b'/' | b'\\') && matches!(y, b'/' | b'\\'))
+                x.eq_ignore_ascii_case(&y)
+                    || (matches!(x, b'/' | b'\\') && matches!(y, b'/' | b'\\'))
             })
     } else {
         a == b
@@ -816,12 +919,41 @@ fn eq_host_path(a: &str, b: &str) -> bool {
 }
 
 fn is_boundary_before(s: &str, idx: usize) -> bool {
-    idx == 0 || matches!(s.as_bytes()[idx - 1], b' ' | b'"' | b'\'' | b'(' | b'[' | b'{' | b'=' | b':' | b',' | b';' | b'\n' | b'\r' | b'\t')
+    idx == 0
+        || matches!(
+            s.as_bytes()[idx - 1],
+            b' ' | b'"'
+                | b'\''
+                | b'('
+                | b'['
+                | b'{'
+                | b'='
+                | b':'
+                | b','
+                | b';'
+                | b'\n'
+                | b'\r'
+                | b'\t'
+        )
 }
 
 fn is_path_terminator(b: u8) -> bool {
     b.is_ascii_whitespace()
-        || matches!(b, b'"' | b'\'' | b'(' | b')' | b'[' | b']' | b'{' | b'}' | b'<' | b'>' | b',' | b';' | b'`')
+        || matches!(
+            b,
+            b'"' | b'\''
+                | b'('
+                | b')'
+                | b'['
+                | b']'
+                | b'{'
+                | b'}'
+                | b'<'
+                | b'>'
+                | b','
+                | b';'
+                | b'`'
+        )
 }
 
 fn scan_path_end(s: &str, start: usize, allow_drive_colon: bool) -> usize {
@@ -834,7 +966,10 @@ fn scan_path_end(s: &str, start: usize, allow_drive_colon: bool) -> usize {
         }
         if b == b':' {
             // Keep Windows drive colon (`C:\`) or verbatim colon if followed by slash
-            let is_drive = allow_drive_colon && j == start + 1 && bytes[start].is_ascii_alphabetic() && matches!(bytes.get(j + 1), Some(b'\\' | b'/'));
+            let is_drive = allow_drive_colon
+                && j == start + 1
+                && bytes[start].is_ascii_alphabetic()
+                && matches!(bytes.get(j + 1), Some(b'\\' | b'/'));
             if !is_drive {
                 break;
             }
@@ -865,7 +1000,10 @@ fn replace_allowed_prefix(msg: &str, prefix: &str) -> String {
                         i += plen + 1;
                         continue;
                     }
-                    if after.is_empty() || is_path_terminator(after.as_bytes()[0]) || after.starts_with(':') {
+                    if after.is_empty()
+                        || is_path_terminator(after.as_bytes()[0])
+                        || after.starts_with(':')
+                    {
                         out.push_str("<workspace>");
                         i += plen;
                         continue;
@@ -926,7 +1064,11 @@ fn redact_absolute_host_paths(msg: &str) -> String {
         let rest = &msg[i..];
         // Leave http:// and https:// URLs untouched
         if rest.starts_with("http://") || rest.starts_with("https://") {
-            let url_end = rest.find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '}' | '>' | ',' | ';')).unwrap_or(rest.len());
+            let url_end = rest
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '}' | '>' | ',' | ';')
+                })
+                .unwrap_or(rest.len());
             out.push_str(&rest[..url_end]);
             i += url_end;
             continue;
@@ -934,10 +1076,18 @@ fn redact_absolute_host_paths(msg: &str) -> String {
         if is_boundary_before(msg, i) {
             let bytes = rest.as_bytes();
             let is_win_verbatim = rest.starts_with(r"\\?\") || rest.starts_with(r"\\.\");
-            let is_win_unc = rest.starts_with(r"\\") && bytes.get(2).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'.');
-            let is_win_drive = bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && matches!(bytes[2], b'\\' | b'/');
+            let is_win_unc = rest.starts_with(r"\\")
+                && bytes
+                    .get(2)
+                    .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'.');
+            let is_win_drive = bytes.len() >= 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && matches!(bytes[2], b'\\' | b'/');
             let is_unix_abs = bytes.first() == Some(&b'/')
-                && bytes.get(1).is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'@' | b'-'));
+                && bytes.get(1).is_some_and(|b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'@' | b'-')
+                });
             if is_win_verbatim || is_win_unc || is_win_drive || is_unix_abs {
                 let end = scan_path_end(msg, i, is_win_drive || is_win_verbatim);
                 if end > i {
@@ -980,7 +1130,8 @@ fn validate_read_only_script(src: &str, engine: &Engine) -> Result<(), String> {
                     for alias in &imp.names {
                         let name = alias.name.as_str();
                         if name == "nyx" || name.starts_with("nyx.") || name.starts_with("_nyx") {
-                            self.err = Some(format!("read-only mode: importing `{name}` is not allowed"));
+                            self.err =
+                                Some(format!("read-only mode: importing `{name}` is not allowed"));
                             return;
                         }
                     }
@@ -989,7 +1140,9 @@ fn validate_read_only_script(src: &str, engine: &Engine) -> Result<(), String> {
                     if let Some(m) = &imp.module {
                         let name = m.as_str();
                         if name == "nyx" || name.starts_with("nyx.") || name.starts_with("_nyx") {
-                            self.err = Some(format!("read-only mode: importing from `{name}` is not allowed"));
+                            self.err = Some(format!(
+                                "read-only mode: importing from `{name}` is not allowed"
+                            ));
                             return;
                         }
                     }
@@ -1053,7 +1206,20 @@ fn validate_read_only_script(src: &str, engine: &Engine) -> Result<(), String> {
                     self.err = Some(format!("read-only mode: `{id}` is not allowed"));
                     return;
                 }
-                if matches!(id, "getattr" | "setattr" | "delattr" | "globals" | "locals" | "vars" | "eval" | "exec" | "__import__" | "compile" | "open") {
+                if matches!(
+                    id,
+                    "getattr"
+                        | "setattr"
+                        | "delattr"
+                        | "globals"
+                        | "locals"
+                        | "vars"
+                        | "eval"
+                        | "exec"
+                        | "__import__"
+                        | "compile"
+                        | "open"
+                ) {
                     self.err = Some(format!("read-only mode: `{id}` is not allowed"));
                     return;
                 }
@@ -1062,7 +1228,10 @@ fn validate_read_only_script(src: &str, engine: &Engine) -> Result<(), String> {
         }
     }
 
-    let mut checker = ReadOnlyChecker { allowed: &allowed, err: None };
+    let mut checker = ReadOnlyChecker {
+        allowed: &allowed,
+        err: None,
+    };
     for stmt in &parsed.syntax().body {
         checker.visit_stmt(stmt);
         if checker.err.is_some() {
@@ -1104,7 +1273,9 @@ pub fn append_bounded_printed(
                 }
             }
             *truncated = true;
-            dst.push(format!("[printed output truncated: exceeded {max_bytes} bytes]"));
+            dst.push(format!(
+                "[printed output truncated: exceeded {max_bytes} bytes]"
+            ));
             break;
         }
     }
@@ -1151,7 +1322,10 @@ impl Server {
     /// The script a call names: its text and the name its errors and its run records carry.
     fn script_of(&mut self, sname: &str, args: &Value) -> Result<(String, String), String> {
         let scripts_dir = self.session_mut(sname).scripts_dir();
-        match (args.get("source").and_then(Value::as_str), args.get("path").and_then(Value::as_str)) {
+        match (
+            args.get("source").and_then(Value::as_str),
+            args.get("path").and_then(Value::as_str),
+        ) {
             (Some(_), Some(_)) => Err("give `source` or `path`, not both".to_string()),
             (Some(src), None) => {
                 let src = src.strip_prefix('\u{feff}').unwrap_or(src);
@@ -1170,7 +1344,9 @@ impl Server {
                 let text = text.strip_prefix('\u{feff}').unwrap_or(&text).to_string();
                 Ok((text, format!("{stem}.nys")))
             }
-            (None, None) => Err("give `source` (the script text) or `path` (a saved script)".to_string()),
+            (None, None) => {
+                Err("give `source` (the script text) or `path` (a saved script)".to_string())
+            }
         }
     }
 
@@ -1189,13 +1365,21 @@ impl Server {
                         .map_err(|_| format!("`wait_s` ({w}) overflows Duration"))?;
                     Ok((dur, (w > self.max_wait).then_some(w)))
                 }
-                _ => Err(format!("`wait_s` is a number of seconds from 0 to {} (a longer wait is cut to it)", self.max_wait)),
+                _ => Err(format!(
+                    "`wait_s` is a number of seconds from 0 to {} (a longer wait is cut to it)",
+                    self.max_wait
+                )),
             },
         }
     }
 
     /// The answer of a call that may wait: the note of a wait that was cut or ended early goes with it.
-    fn answer_wait(&mut self, sname: &str, r: Result<Step, String>, cut: Option<f64>) -> (Value, bool) {
+    fn answer_wait(
+        &mut self,
+        sname: &str,
+        r: Result<Step, String>,
+        cut: Option<f64>,
+    ) -> (Value, bool) {
         let (mut v, is_error) = self.answer(sname, r);
         if let Some(asked) = cut {
             v["wait_s"] = json!({ "asked": asked, "used": self.max_wait, "note": "a wait is cut to the server's longest; script_wait continues" });
@@ -1215,13 +1399,20 @@ impl Server {
         let mut r = {
             let sess = self.session_mut(sname);
             sess.ensure_kernel()?;
-            if matches!(go, Go::Run { .. }) && sess.kernel.as_ref().is_none_or(|k| k.waiting().is_none()) {
+            if matches!(go, Go::Run { .. })
+                && sess.kernel.as_ref().is_none_or(|k| k.waiting().is_none())
+            {
                 sess.printed_bytes = 0;
                 sess.printed_truncated = false;
             }
             let (engine, kernel) = (&mut sess.engine, sess.kernel.as_mut().expect("made above"));
             match go {
-                Go::Run { name, src, params, allow } => kernel.run(engine, &name, &src, params.as_ref(), Some(slice), allow),
+                Go::Run {
+                    name,
+                    src,
+                    params,
+                    allow,
+                } => kernel.run(engine, &name, &src, params.as_ref(), Some(slice), allow),
                 Go::Wait => kernel.wait(engine, Some(slice)),
             }
         };
@@ -1261,7 +1452,12 @@ impl Server {
                     }
                     let slice = SLICE.min(deadline.saturating_duration_since(now));
                     let sess = self.session_mut(sname);
-                    let (engine, kernel) = (&mut sess.engine, sess.kernel.as_mut().expect("the kernel exists while a script waits"));
+                    let (engine, kernel) = (
+                        &mut sess.engine,
+                        sess.kernel
+                            .as_mut()
+                            .expect("the kernel exists while a script waits"),
+                    );
                     r = kernel.wait(engine, Some(slice));
                 }
                 Ok(Step::Done(mut o)) => {
@@ -1297,7 +1493,10 @@ impl Server {
                 if o.calls > 0 {
                     sess.revision += 1;
                 }
-                (json!({ "status": "done", "value": cap_value(o.value), "printed": o.printed, "calls": o.calls }), false)
+                (
+                    json!({ "status": "done", "value": cap_value(o.value), "printed": o.printed, "calls": o.calls }),
+                    false,
+                )
             }
             Ok(Step::Running(p)) => {
                 if p.calls > 0 {
@@ -1309,10 +1508,24 @@ impl Server {
                 }
                 // what the engine says of the job: its stage, how long it has run, how much of it is done and what such a solve took on this
                 // machine before (no number when nothing was learned): enough to decide between waiting and cancelling
-                let entry = sess.kernel.as_ref().and_then(Kernel::waiting_job).and_then(|id| sess.engine.queue_entry(id));
+                let entry = sess
+                    .kernel
+                    .as_ref()
+                    .and_then(Kernel::waiting_job)
+                    .and_then(|id| sess.engine.queue_entry(id));
                 if let Some(e) = entry {
                     let mut job = serde_json::Map::new();
-                    for k in ["id", "state", "stage", "stage_seconds", "seconds", "fraction", "position", "queued_seconds", "estimate"] {
+                    for k in [
+                        "id",
+                        "state",
+                        "stage",
+                        "stage_seconds",
+                        "seconds",
+                        "fraction",
+                        "position",
+                        "queued_seconds",
+                        "estimate",
+                    ] {
                         if let Some(x) = e.get(k).filter(|x| !x.is_null()) {
                             job.insert(k.to_string(), x.clone());
                         }
@@ -1321,7 +1534,10 @@ impl Server {
                 }
                 (v, false)
             }
-            Err(_) => (json!({ "status": "error", "message": sanitized_err.unwrap_or_default() }), true),
+            Err(_) => (
+                json!({ "status": "error", "message": sanitized_err.unwrap_or_default() }),
+                true,
+            ),
         };
         v["nyx"] = sess.header();
         (v, is_error)
@@ -1334,17 +1550,30 @@ impl Server {
         };
         if self.read_only {
             if args.get("save_as").is_some_and(|v| !v.is_null()) {
-                return self.answer(&sname, Err("read-only mode: `save_as` is disabled".to_string()));
+                return self.answer(
+                    &sname,
+                    Err("read-only mode: `save_as` is disabled".to_string()),
+                );
             }
             if args.get("allow_destructive").and_then(Value::as_bool) == Some(true) {
-                return self.answer(&sname, Err("read-only mode: `allow_destructive` is disabled".to_string()));
+                return self.answer(
+                    &sname,
+                    Err("read-only mode: `allow_destructive` is disabled".to_string()),
+                );
             }
         }
-        let reset = args.get("reset_session").and_then(Value::as_bool).unwrap_or(false);
+        let reset = args
+            .get("reset_session")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let has_src = args.get("source").is_some_and(|v| !v.is_null());
         let has_path = args.get("path").is_some_and(|v| !v.is_null());
         if reset && !has_src && !has_path {
-            let reset_res = self.session_mut(&sname).kernel.as_mut().map_or(Ok(()), Kernel::reset);
+            let reset_res = self
+                .session_mut(&sname)
+                .kernel
+                .as_mut()
+                .map_or(Ok(()), Kernel::reset);
             if let Err(m) = reset_res {
                 return self.answer(&sname, Err(m));
             }
@@ -1359,11 +1588,15 @@ impl Server {
                 validate_read_only_script(&src, engine)?;
             }
             let wait = self.wait_of(args)?;
-            if let (Some(_), Some(save)) = (args.get("source"), args.get("save_as").and_then(Value::as_str)) {
+            if let (Some(_), Some(save)) = (
+                args.get("source"),
+                args.get("save_as").and_then(Value::as_str),
+            ) {
                 let stem = script_stem(save)?;
                 let scripts_dir = self.session_mut(&sname).scripts_dir();
                 reject_symlink_path(&scripts_dir, "scripts folder", Some(true))?;
-                std::fs::create_dir_all(&scripts_dir).map_err(|e| format!("cannot create the scripts folder: {e}"))?;
+                std::fs::create_dir_all(&scripts_dir)
+                    .map_err(|e| format!("cannot create the scripts folder: {e}"))?;
                 reject_symlink_path(&scripts_dir, "scripts folder", Some(true))?;
                 let file = scripts_dir.join(format!("{stem}.nys"));
                 reject_symlink_path(&file, &format!("saved script `{stem}`"), Some(false))?;
@@ -1376,7 +1609,11 @@ impl Server {
             Err(m) => return self.answer(&sname, Err(m)),
         };
         if reset {
-            let reset_res = self.session_mut(&sname).kernel.as_mut().map_or(Ok(()), Kernel::reset);
+            let reset_res = self
+                .session_mut(&sname)
+                .kernel
+                .as_mut()
+                .map_or(Ok(()), Kernel::reset);
             if let Err(m) = reset_res {
                 return self.answer(&sname, Err(m));
             }
@@ -1385,8 +1622,20 @@ impl Server {
         if params.as_ref().is_some_and(|p| !p.is_object()) {
             return self.answer(&sname, Err("`params` is an object (a dict)".to_string()));
         }
-        let allow = args.get("allow_destructive").and_then(Value::as_bool).unwrap_or(false);
-        let r = self.drive(&sname, Go::Run { name, src, params, allow }, wait);
+        let allow = args
+            .get("allow_destructive")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let r = self.drive(
+            &sname,
+            Go::Run {
+                name,
+                src,
+                params,
+                allow,
+            },
+            wait,
+        );
         let (mut v, is_error) = self.answer_wait(&sname, r, cut);
         if reset && !is_error {
             v["reset_session"] = json!(true);
@@ -1400,7 +1649,10 @@ impl Server {
             Err(m) => return self.answer("default", Err(m)),
         };
         if self.read_only {
-            return self.answer(&sname, Err("read-only mode: `script_wait` is disabled".to_string()));
+            return self.answer(
+                &sname,
+                Err("read-only mode: `script_wait` is disabled".to_string()),
+            );
         }
         let (wait, cut) = match self.wait_of(args) {
             Ok(w) => w,
@@ -1408,7 +1660,9 @@ impl Server {
         };
         let cancel = args.get("cancel").and_then(Value::as_bool).unwrap_or(false);
         let sess = self.session_mut(&sname);
-        let Some(kernel) = sess.kernel.as_mut() else { return self.answer(&sname, Err("no script is running".to_string())) };
+        let Some(kernel) = sess.kernel.as_mut() else {
+            return self.answer(&sname, Err("no script is running".to_string()));
+        };
         if cancel {
             return match kernel.cancel(&mut sess.engine) {
                 Ok(()) => {
@@ -1440,7 +1694,8 @@ impl Server {
         let sess = self.session_mut(&sname);
         let r = match sess.ensure_kernel() {
             Ok(_) => {
-                let (engine, kernel) = (&mut sess.engine, sess.kernel.as_mut().expect("made above"));
+                let (engine, kernel) =
+                    (&mut sess.engine, sess.kernel.as_mut().expect("made above"));
                 kernel.check(engine, &name, &src)
             }
             Err(m) => Err(m),
@@ -1457,20 +1712,29 @@ impl Server {
 
     /// Plain text: a guide card, the list of commands, or one command.
     fn api(&self, args: &Value) -> Result<String, String> {
-        let engine = &self.sessions.get("default").expect("default session exists").engine;
+        let engine = &self
+            .sessions
+            .get("default")
+            .expect("default session exists")
+            .engine;
         if let Some(c) = args.get("command").and_then(Value::as_str) {
-            return stubs::command_stub(engine, c).ok_or_else(|| format!("no command `{c}` (api topic \"commands\" lists them)"));
+            return stubs::command_stub(engine, c)
+                .ok_or_else(|| format!("no command `{c}` (api topic \"commands\" lists them)"));
         }
         match args.get("topic").and_then(Value::as_str).unwrap_or("nyx-instructions") {
             "commands" => Ok(stubs::command_list(engine)),
             t => guide::card(t)
                 .map(str::to_string)
-                .ok_or_else(|| format!("no topic `{t}`: nyx-instructions, geometry, optical-modes, cqed, phononics-mems, troubleshooting, commands")),
+                .ok_or_else(|| format!("no topic `{t}`: nyx-instructions, geometry, optical-modes, cqed, phononics-mems, optimization-uq, troubleshooting, commands")),
         }
     }
 
     fn tools_call(&mut self, params: &Value) -> Result<Value, (i64, String)> {
-        let name = params.get("name").and_then(Value::as_str).ok_or((-32602, "tools/call needs a string 'name'".to_string()))?.to_string();
+        let name = params
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or((-32602, "tools/call needs a string 'name'".to_string()))?
+            .to_string();
         let args = match params.get("arguments") {
             None | Some(Value::Null) => json!({}),
             Some(a) => a.clone(),
@@ -1478,11 +1742,12 @@ impl Server {
         if !args.is_object() {
             return Err((-32602, "arguments is an object".to_string()));
         }
-        let target_session = if matches!(name.as_str(), "script_run" | "script_wait" | "script_check") {
-            session_name(&args).ok()
-        } else {
-            None
-        };
+        let target_session =
+            if matches!(name.as_str(), "script_run" | "script_wait" | "script_check") {
+                session_name(&args).ok()
+            } else {
+                None
+            };
         if let Some(sname) = target_session.as_deref() {
             self.ensure_session(sname)?;
         }
@@ -1537,11 +1802,19 @@ impl Server {
                     }));
                 }
                 let out: Vec<Value> = batch.iter().filter_map(|m| self.handle(m)).collect();
-                if out.is_empty() { None } else { Some(Value::Array(out)) }
+                if out.is_empty() {
+                    None
+                } else {
+                    Some(Value::Array(out))
+                }
             }
             Incoming::Msg(m) => self.handle(&m),
-            Incoming::Bad(e) => Some(json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": format!("parse error: {e}") } })),
-            Incoming::TooLarge(n) => Some(json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32600, "message": format!("request line exceeds maximum size of {MAX_LINE_BYTES} bytes (saw {n} bytes)") } })),
+            Incoming::Bad(e) => Some(
+                json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": format!("parse error: {e}") } }),
+            ),
+            Incoming::TooLarge(n) => Some(
+                json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32600, "message": format!("request line exceeds maximum size of {MAX_LINE_BYTES} bytes (saw {n} bytes)") } }),
+            ),
         }
     }
 
@@ -1561,7 +1834,10 @@ impl Server {
             "tools/call" => {
                 // the call being served: what a wait looks for in the host's messages, and what it reports progress to
                 self.current = key_of(&id);
-                self.token = params.get("_meta").and_then(|m| m.get("progressToken")).cloned();
+                self.token = params
+                    .get("_meta")
+                    .and_then(|m| m.get("progressToken"))
+                    .cloned();
                 self.suppress = false;
                 let r = self.tools_call(&params);
                 self.current = None;
@@ -1576,13 +1852,30 @@ impl Server {
         };
         Some(match r {
             Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-            Err((code, message)) => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } }),
+            Err((code, message)) => {
+                json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
+            }
         })
     }
 }
 
-fn serve(dir: PathBuf, root: PathBuf, root_explicit: bool, queue: PathBuf, max_wait: f64, read_only: bool) {
-    let mut s = Server::with_root_explicit(dir, root, root_explicit, queue, max_wait, spawn_reader(), SESSION_IDLE_TTL);
+fn serve(
+    dir: PathBuf,
+    root: PathBuf,
+    root_explicit: bool,
+    queue: PathBuf,
+    max_wait: f64,
+    read_only: bool,
+) {
+    let mut s = Server::with_root_explicit(
+        dir,
+        root,
+        root_explicit,
+        queue,
+        max_wait,
+        spawn_reader(),
+        SESSION_IDLE_TTL,
+    );
     s.set_read_only(read_only);
     eprintln!("{NAME} {VERSION} ready");
     while let Some(incoming) = s.next_message() {
@@ -1638,7 +1931,11 @@ pub fn cli_main() {
     let root_arg = take_opt(&mut args, "--root");
     let max_wait = match take_opt(&mut args, "--max-wait") {
         None => MAX_WAIT_S,
-        Some(v) => match v.to_str().and_then(|s| s.parse::<f64>().ok()).filter(|w| (1.0..=LIMIT_WAIT_S).contains(w)) {
+        Some(v) => match v
+            .to_str()
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|w| (1.0..=LIMIT_WAIT_S).contains(w))
+        {
             Some(w) => w,
             None => {
                 eprintln!("--max-wait is a number of seconds from 1 to {LIMIT_WAIT_S}");
@@ -1664,7 +1961,11 @@ pub fn cli_main() {
     match args.first().map(String::as_str) {
         None => {
             // the queue is the window's (`NYX_WORKSPACE`, else Documents/nyx) unless `--dir` or `--root` isolated the server's workspace
-            let queue = if dir_given || root_explicit { dir.clone() } else { nyx_engine::shared_queue::default_workspace() };
+            let queue = if dir_given || root_explicit {
+                dir.clone()
+            } else {
+                nyx_engine::shared_queue::default_workspace()
+            };
             serve(dir, root, root_explicit, queue, max_wait, read_only)
         }
         Some("--version") => println!("{NAME} {VERSION}"),
@@ -1698,7 +1999,10 @@ mod tests {
             BoundedLine::Line(line) => assert_eq!(line, "{\"id\":2}"),
             _ => panic!("expected next line to stay aligned"),
         }
-        assert!(matches!(read_bounded_line(&mut reader, MAX_LINE_BYTES).unwrap(), BoundedLine::Eof));
+        assert!(matches!(
+            read_bounded_line(&mut reader, MAX_LINE_BYTES).unwrap(),
+            BoundedLine::Eof
+        ));
     }
 
     #[test]
@@ -1709,10 +2013,15 @@ mod tests {
         }
         let (tx, rx) = mpsc::sync_channel(CHANNEL_CAP);
         let mut replies = Vec::new();
-        pump_reader(&mut Cursor::new(input.as_bytes()), &tx, MAX_LINE_BYTES, |reply| {
-            replies.push(reply.clone());
-            true
-        });
+        pump_reader(
+            &mut Cursor::new(input.as_bytes()),
+            &tx,
+            MAX_LINE_BYTES,
+            |reply| {
+                replies.push(reply.clone());
+                true
+            },
+        );
 
         assert_eq!(replies.len(), 3);
         for (idx, reply) in replies.iter().enumerate() {
@@ -1741,7 +2050,10 @@ mod tests {
         }
         assert_eq!(server.sessions.len(), MAX_SESSIONS);
 
-        let (code, msg) = server.ensure_session("overflow").err().expect("33rd session must fail");
+        let (code, msg) = server
+            .ensure_session("overflow")
+            .err()
+            .expect("33rd session must fail");
         assert_eq!(code, -32002);
         assert!(msg.contains("SESSION_LIMIT_EXCEEDED"), "{msg}");
 
@@ -1772,7 +2084,10 @@ mod tests {
         assert_ne!(dir.join("app_dir"), root);
         let alpha_root = server.ensure_session("alpha").unwrap().root.clone();
         let beta_root = server.ensure_session("beta").unwrap().root.clone();
-        assert_eq!(alpha_root, dir.join("app_dir").join("sessions").join("alpha"));
+        assert_eq!(
+            alpha_root,
+            dir.join("app_dir").join("sessions").join("alpha")
+        );
         assert_eq!(beta_root, dir.join("app_dir").join("sessions").join("beta"));
         assert_ne!(alpha_root, beta_root);
 
@@ -1784,7 +2099,10 @@ mod tests {
         })))
         .unwrap();
         let pumped = server.pump_for(Some("1"), Some("alpha"));
-        assert!(!pumped.newer, "session beta call must not preempt session alpha wait");
+        assert!(
+            !pumped.newer,
+            "session beta call must not preempt session alpha wait"
+        );
         assert_eq!(server.backlog.len(), 1);
 
         tx.send(Incoming::Msg(json!({
@@ -1838,7 +2156,10 @@ mod tests {
         let sanitized = server.sanitize_error("s1", &msg);
         assert!(sanitized.contains("model.nyx.json"), "{sanitized}");
         assert!(sanitized.contains("<workspace>"), "{sanitized}");
-        assert!(!sanitized.contains(s2_file.to_string_lossy().as_ref()), "{sanitized}");
+        assert!(
+            !sanitized.contains(s2_file.to_string_lossy().as_ref()),
+            "{sanitized}"
+        );
         assert!(!sanitized.contains("/etc/passwd"), "{sanitized}");
         assert!(sanitized.contains("<restricted>"), "{sanitized}");
         assert!(sanitized.contains("https://example.com/a/b"), "{sanitized}");
@@ -1849,7 +2170,11 @@ mod tests {
     #[test]
     fn validate_read_only_script_allows_reads_and_blocks_mutations_and_escapes() {
         let engine = Engine::new();
-        assert!(validate_read_only_script("1 + 1\nnyx.project_info()\nnyx.call('list_commands')", &engine).is_ok());
+        assert!(validate_read_only_script(
+            "1 + 1\nnyx.project_info()\nnyx.call('list_commands')",
+            &engine
+        )
+        .is_ok());
         for bad in [
             "nyx.set_param(name='w', value=1)",
             "nyx.project_new(dim=2)",
@@ -1863,7 +2188,10 @@ mod tests {
             "getattr(nyx, 'set_param')",
             "import nyx",
         ] {
-            assert!(validate_read_only_script(bad, &engine).is_err(), "must refuse: {bad}");
+            assert!(
+                validate_read_only_script(bad, &engine).is_err(),
+                "must refuse: {bad}"
+            );
         }
     }
 }
