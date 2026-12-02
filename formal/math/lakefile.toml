@@ -1,8 +1,8 @@
 name = "nyx-math"
 version = "0.1.0"
 defaultTargets = ["NyxMath", "NyxMathChallenge", "NyxMathSolution"]
-weakLeanArgs = ["-M", "12288"]
-moreGlobalServerArgs = ["-M", "12288"]
+weakLeanArgs = ["-M", "6144"]
+moreGlobalServerArgs = ["-M", "6144"]
 
 [leanOptions]
 warningAsError = true

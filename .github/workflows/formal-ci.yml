@@ -50,13 +50,14 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  formal_verify:
-    name: "Lean 4 Core (--paranoid), AArch64 Binary & Mathlib Comparator"
+  formal_core:
+    name: "Lean 4 Core (--paranoid) & Rust Vectors"
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 30
     env:
       ELAN_VERSION: "4.5.0"
-      LEAN_NUM_THREADS: "8"
+      LEAN_NUM_THREADS: "2"
+      NYX_LAKE_TASKSET: "0,1"
       CARGO_TERM_COLOR: always
     steps:
       - name: Checkout repository
@@ -67,6 +68,66 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends bubblewrap zstd xz-utils
+          if ! bwrap --ro-bind / / true 2>/dev/null; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          bwrap --ro-bind / / true
+
+      - name: Install pinned Rust toolchain (1.99.1)
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: 1.99.1
+
+      - name: Install pinned elan (${{ env.ELAN_VERSION }}) & Lean toolchain
+        run: |
+          set -euo pipefail
+          curl -fsSL https://raw.githubusercontent.com/leanprover/elan/v${ELAN_VERSION}/elan-init.sh -o /tmp/elan-init.sh
+          bash /tmp/elan-init.sh -y --no-modify-path --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          "$HOME/.elan/bin/elan" show
+
+      - name: Verify Lean 4 Core (--paranoid), TrustedClosure & Rust vectors
+        run: |
+          set -euo pipefail
+          ulimit -S -s 524288
+          bash formal/scripts/verify.sh --suite core
+
+      - name: Upload TrustedClosure report (Core)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: formal-trusted-closure-core
+          path: formal/core/.lake/trusted_closure/
+          if-no-files-found: ignore
+
+  formal_binary:
+    name: "AArch64 Binary Proofs (ELF Digests + arm64-semantics)"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      ELAN_VERSION: "4.5.0"
+      LEAN_NUM_THREADS: "2"
+      NYX_LAKE_TASKSET: "0,1"
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Reclaim unused runner disk space
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android || true
+          df -h /
+
+      - name: Install bubblewrap & system build prerequisites
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap zstd xz-utils
+          if ! bwrap --ro-bind / / true 2>/dev/null; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          bwrap --ro-bind / / true
 
       - name: Install pinned Rust toolchain (1.99.1 + musl + llvm-tools)
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -74,6 +135,69 @@ jobs:
           toolchain: 1.99.1
           targets: aarch64-unknown-linux-musl,aarch64-unknown-linux-gnu
           components: rust-src,llvm-tools
+
+      - name: Verify deterministic AArch64 ELF & .text digests (Layer 5)
+        run: |
+          set -euo pipefail
+          bash formal/scripts/check-elf-digests.sh --check --rebuild
+          rm -rf formal/harnesses/*/target
+          df -h /
+
+      - name: Install pinned elan (${{ env.ELAN_VERSION }}) & Lean toolchain
+        run: |
+          set -euo pipefail
+          curl -fsSL https://raw.githubusercontent.com/leanprover/elan/v${ELAN_VERSION}/elan-init.sh -o /tmp/elan-init.sh
+          bash /tmp/elan-init.sh -y --no-modify-path --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          "$HOME/.elan/bin/elan" show
+
+      - name: Cache pinned arm64-semantics build (8c8d371f)
+        uses: actions/cache@caa296126883cff596d75d8935842f9db880ef25 # v5.1.0
+        with:
+          path: formal/.vendor/code-verification
+          key: arm64-semantics-v1-8c8d371f1962ac73435c8eb148678991f5c3470d-${{ hashFiles('formal/lean-toolchain') }}
+
+      - name: Verify Lean 4 Binary proofs, comparator & TrustedClosure
+        run: |
+          set -euo pipefail
+          ulimit -S -s 524288
+          bash formal/scripts/verify.sh --suite binary
+
+      - name: Upload TrustedClosure report (Binary)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: formal-trusted-closure-binary
+          path: formal/binary/.lake/trusted_closure/
+          if-no-files-found: ignore
+
+  formal_math:
+    name: "Lean 4 Mathlib Tracks (Cayley, Redheffer, Craig-Bampton, Prager-Synge)"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      ELAN_VERSION: "4.5.0"
+      LEAN_NUM_THREADS: "2"
+      NYX_LAKE_TASKSET: "0,1"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Reclaim unused runner disk space
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android || true
+          df -h /
+
+      - name: Install bubblewrap & system build prerequisites
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap zstd xz-utils
+          if ! bwrap --ro-bind / / true 2>/dev/null; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          bwrap --ro-bind / / true
 
       - name: Install pinned elan (${{ env.ELAN_VERSION }}) & Lean toolchain
         run: |
@@ -87,27 +211,23 @@ jobs:
         run: |
           set -euo pipefail
           export PATH="$HOME/.elan/bin:$PATH"
-          cd formal/math
-          lake exe cache get
+          (
+            cd formal/math
+            lake exe cache get
+          )
+          rm -rf "$HOME/.cache/mathlib"
+          df -h /
 
-      - name: Verify deterministic AArch64 ELF & .text digests (Layer 5)
-        run: |
-          set -euo pipefail
-          bash formal/scripts/check-elf-digests.sh --check --rebuild
-
-      - name: Verify Lean 4 Core, Binary & Math suites (builds, comparators, TrustedClosure)
+      - name: Verify Lean 4 Math suite, comparator & TrustedClosure
         run: |
           set -euo pipefail
           ulimit -S -s 524288
-          bash formal/scripts/verify.sh
+          bash formal/scripts/verify.sh --suite math
 
-      - name: Upload TrustedClosure reports
+      - name: Upload TrustedClosure report (Math)
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: formal-trusted-closure-reports
-          path: |
-            formal/core/.lake/trusted_closure/
-            formal/binary/.lake/trusted_closure/
-            formal/math/.lake/trusted_closure/
+          name: formal-trusted-closure-math
+          path: formal/math/.lake/trusted_closure/
           if-no-files-found: ignore

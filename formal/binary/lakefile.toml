@@ -1,8 +1,8 @@
 name = "nyx-binary"
 version = "0.1.0"
 defaultTargets = ["NyxBinary", "NyxBinaryChallenge", "NyxBinarySolution"]
-weakLeanArgs = ["-M", "12288"]
-moreGlobalServerArgs = ["-M", "12288"]
+weakLeanArgs = ["-M", "8192"]
+moreGlobalServerArgs = ["-M", "8192"]
 
 [leanOptions]
 warningAsError = true

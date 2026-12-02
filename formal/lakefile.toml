@@ -1,7 +1,7 @@
 name = "nyx-formal"
 version = "0.1.0"
-weakLeanArgs = ["-M", "12288"]
-moreGlobalServerArgs = ["-M", "12288"]
+weakLeanArgs = ["-M", "8192"]
+moreGlobalServerArgs = ["-M", "8192"]
 
 [[require]]
 name = "nyx-core"
