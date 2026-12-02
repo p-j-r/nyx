@@ -43,6 +43,7 @@ pub mod prom;
 pub mod expm;
 pub mod faer_glue;
 pub mod gpu;
+pub mod hmat2d;
 pub mod ilu;
 pub mod jd;
 pub mod kernels;

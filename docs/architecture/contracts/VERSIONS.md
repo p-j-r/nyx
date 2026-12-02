@@ -224,3 +224,6 @@ The file name carries the major version (`.v1.`). A breaking change adds `.v2.` 
 | physics_ems | `physics_ems.v1.json` | 1.15 | 2026-12-02 | additive (ADR 150, Phase 1): `driven` `solver` adds `"mixed"` (`MixedPrecisionLu` with Carson–Higham GMRES-IR and low-factor drop on exact fallback) |
 | physics_dfs | `physics_dfs.v1.json` | 1.10 | 2026-12-02 | additive (ADR 150, Phase 1): `heat_transient` gains `time_stepper` (`"fixed"` \| `"adaptive"`) activating `ts::bdf` linear and Milne predictor-corrector BDF1–2 nonlinear time stepping |
 | engine_commands | `engine_commands.v1.json` | 1.47 | 2026-12-02 | additive (ADR 150, Phase 1): documents `wigner_smith` and `bode_fano` under `analyse` `network` params and updates `analyse` description |
+| physics_sms | `physics_sms.v1.json` | 1.11 | 2026-12-02 | additive (ADR 151, Phase 2): adds `prestress` boolean parameter on `eigenfrequency` and `residual_stress` tensor property |
+| engine_commands | `engine_commands.v1.json` | 1.48 | 2026-12-02 | additive (ADR 151, Phase 2): adds `"phononics-mems"` to `get_guide` topic enum and updates `get_guide` description |
+| mcp_tools | `mcp_tools.v3.json` | 3.2 | 2026-12-02 | additive (ADR 151, Phase 2): adds `"phononics-mems"` to `api` tool `topic` enum |

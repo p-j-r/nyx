@@ -30,7 +30,7 @@ pub use problem::{
     decode, Bc, BcKind, ConductorRole, IeProfile, InfiniteElement, PiezoMode, Plane, Problem, Study, ThermalExpansion,
     ThermalSource,
 };
-pub use solid::{solve_solid, solve_solid_mixed, Setup};
+pub use solid::{assemble_geometric_stiffness, solve_solid, solve_solid_mixed, Setup};
 
 use femcore::progress::{self, Progress};
 use nyx_physics::Mesh;
@@ -198,6 +198,12 @@ impl Physics for Sms {
                 params: vec![
                     ParamDesc::integer("n_modes", "Number of modes", 6, 1, ""),
                     ParamDesc::number("f_search", "Search around", "Hz", 0.0, "0 finds the lowest modes").range(Some(0.0), None),
+                    ParamDesc::boolean(
+                        "prestress",
+                        "Prestressed modal",
+                        false,
+                        "include static Cauchy stress and material residual_stress via geometric stiffness K_sigma in (K + K_sigma) phi = omega^2 M phi",
+                    ),
                 ],
             },
             StudyDesc {
@@ -397,6 +403,14 @@ impl Physics for Sms {
             PropDesc::new("alpha", "Thermal expansion", "1/K", Tensor, &["static"], Some(0.0)),
             PropDesc::new("eps_r", "Relative permittivity (clamped)", "", Tensor, &[], Some(1.0)),
             PropDesc::new("eta", "Mechanical viscosity", "Pa*s", Scalar, &["eigenfrequency"], Some(0.0)),
+            PropDesc::new(
+                "residual_stress",
+                "Initial / residual Cauchy stress tensor",
+                "Pa",
+                Tensor,
+                &["eigenfrequency"],
+                Some(0.0),
+            ),
             PropDesc::new("piezo_e", "Piezoelectric stress-charge tensor", "C/m^2", Matrix3x6, &[], None),
         ]
     }

@@ -25,6 +25,7 @@ pub(crate) mod diag;
 pub mod driven;
 pub mod eme;
 pub mod excitation;
+pub mod fdm;
 pub mod fdtd;
 pub mod floquet_port;
 pub mod heat_source;
@@ -70,6 +71,7 @@ pub use eme::{
     EmeSweepPoint, EmeSweepReport, EmeUniqueSliceSummary, EME_DATA_KEY, EME_GRID_KIND_CHOICES,
 };
 pub use excitation::{BeamModel, Excitation, ExcitationSpec, PreparedExcitation};
+pub use fdm::find_resonances_fdm;
 pub use fdtd::{
     assemble_fdtd, fdtd_fields, find_resonances_prony, run_fdtd, solve_fdtd, DispersiveDomainSpec, FdtdAssembly,
     FdtdBcFace, FdtdBoundaries, FdtdDim, FdtdMonitorData, FdtdMonitorSpec, FdtdSolve, FdtdSourceSpec, FdtdStudyConfig,

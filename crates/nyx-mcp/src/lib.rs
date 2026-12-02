@@ -105,9 +105,9 @@ fn tools(max_wait: f64) -> Value {
         },
         {
             "name": "api", "title": "The nyx API",
-            "description": "Read this first. Without arguments: how to work with nyx. `topic` is a guide (nyx-instructions, geometry, optical-modes, cqed, troubleshooting) or `commands` (every command with its title). `command` is one command with its Python signature, its documentation and its arguments.",
+            "description": "Read this first. Without arguments: how to work with nyx. `topic` is a guide (nyx-instructions, geometry, optical-modes, cqed, phononics-mems, troubleshooting) or `commands` (every command with its title). `command` is one command with its Python signature, its documentation and its arguments.",
             "inputSchema": { "type": "object", "properties": {
-                "topic": { "type": "string", "enum": ["nyx-instructions", "geometry", "optical-modes", "cqed", "troubleshooting", "commands"], "description": "which guide; omit for nyx-instructions" },
+                "topic": { "type": "string", "enum": ["nyx-instructions", "geometry", "optical-modes", "cqed", "phononics-mems", "troubleshooting", "commands"], "description": "which guide; omit for nyx-instructions" },
                 "command": { "type": "string", "description": "a command name, e.g. add_rect" }
             } },
             "annotations": { "title": "The nyx API", "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
@@ -1465,7 +1465,7 @@ impl Server {
             "commands" => Ok(stubs::command_list(engine)),
             t => guide::card(t)
                 .map(str::to_string)
-                .ok_or_else(|| format!("no topic `{t}`: nyx-instructions, geometry, optical-modes, cqed, troubleshooting, commands")),
+                .ok_or_else(|| format!("no topic `{t}`: nyx-instructions, geometry, optical-modes, cqed, phononics-mems, troubleshooting, commands")),
         }
     }
 

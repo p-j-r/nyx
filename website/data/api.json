@@ -1,6 +1,6 @@
 {
   "command_count": 123,
-  "catalog_hash": "b3:5726df91c904b4b5a16d7d41a0f8ed32",
+  "catalog_hash": "b3:22d343e26b6cbbdc54e4d117f42bf8e1",
   "categories": [
     "Analyses & Fields",
     "Discovery & Reference",
@@ -3420,12 +3420,12 @@
       "category": "Discovery & Reference",
       "access": "read",
       "summary": "Read a nyx guide",
-      "description": "Read a short guide. Call with topic nyx-instructions before using other nyx tools. Other topics: geometry, optical-modes (reading mode tables), cqed (superconducting qubit capacitance, inductance, EPR, Hamiltonian and TLS participation), troubleshooting (errors).",
-      "signature": "get_guide([topic: text: `nyx-instructions`, `geometry`, `optical-modes`, `cqed`, `troubleshooting`])",
+      "description": "Read a short guide. Call with topic nyx-instructions before using other nyx tools. Other topics: geometry, optical-modes (reading mode tables), cqed (superconducting qubit capacitance, inductance, EPR, Hamiltonian and TLS participation), phononics-mems (solid mechanics, prestressed modal, MEMS, piezoelectric, thermal coupling), troubleshooting (errors).",
+      "signature": "get_guide([topic: text: `nyx-instructions`, `geometry`, `optical-modes`, `cqed`, `phononics-mems`, `troubleshooting`])",
       "arguments": [
         {
           "name": "topic",
-          "type": "text: `nyx-instructions`, `geometry`, `optical-modes`, `cqed`, `troubleshooting`",
+          "type": "text: `nyx-instructions`, `geometry`, `optical-modes`, `cqed`, `phononics-mems`, `troubleshooting`",
           "required": false,
           "default": null,
           "description": "which card; omit for nyx-instructions"

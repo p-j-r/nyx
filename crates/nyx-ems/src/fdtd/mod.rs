@@ -276,6 +276,7 @@ pub struct PreparedTimeMonitor {
     pub sample_stride: usize,
     pub prony_freq_range_hz: Option<[f64; 2]>,
     pub prony_start_time_s: Option<f64>,
+    pub resonance_finder: Option<String>,
 }
 
 /// Stage 1 output of `Study::Fdtd` (`ADR 9`): assembled Yee grid, subpixel materials, ADE/CPML operators,
@@ -598,6 +599,7 @@ pub fn assemble_fdtd(mesh: &Mesh, problem: &Problem) -> Result<FdtdAssembly, Str
                 sample_stride,
                 prony_freq_range_hz,
                 prony_start_time_s,
+                resonance_finder,
             } => {
                 time_monitors.push(PreparedTimeMonitor {
                     name: name.clone(),
@@ -606,6 +608,7 @@ pub fn assemble_fdtd(mesh: &Mesh, problem: &Problem) -> Result<FdtdAssembly, Str
                     sample_stride: (*sample_stride).max(1),
                     prony_freq_range_hz: *prony_freq_range_hz,
                     prony_start_time_s: *prony_start_time_s,
+                    resonance_finder: resonance_finder.clone(),
                 });
             }
         }
@@ -757,7 +760,11 @@ pub fn solve_fdtd(asm: &FdtdAssembly) -> Result<FdtdSolve, String> {
             let start_idx = ts.iter().position(|&t| t >= t_start).unwrap_or(0);
             let dt_samp = asm.dt * (tm.sample_stride as f64);
             if vs.len() > start_idx + 16 {
-                find_resonances_prony(&vs[start_idx..], dt_samp, frange, 8)
+                if tm.resonance_finder.as_deref() == Some("fdm") {
+                    crate::fdm::find_resonances_fdm(&vs[start_idx..], dt_samp, frange, 8)
+                } else {
+                    find_resonances_prony(&vs[start_idx..], dt_samp, frange, 8)
+                }
             } else {
                 Vec::new()
             }

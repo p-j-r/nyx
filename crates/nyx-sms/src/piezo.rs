@@ -2053,6 +2053,9 @@ fn build_eigen_result(
 
 /// Solves a coupled piezoelectric static or eigenfrequency problem on [`SimplexMesh`] (`Discretisation`).
 pub fn solve_piezo(mesh: &Discretisation, spec: &Problem) -> Result<SolveResult, String> {
+    if spec.prestress {
+        return Err("unsupported: prestressed modal analysis with piezoelectric coupling is not supported".into());
+    }
     let t0 = Instant::now();
     let mut tl = t0;
     let order = spec.order;
@@ -2141,6 +2144,9 @@ pub fn solve_piezo(mesh: &Discretisation, spec: &Problem) -> Result<SolveResult,
 
 /// Solves a coupled piezoelectric static or eigenfrequency problem natively on [`MixedDiscretisation`].
 pub fn solve_piezo_mixed(raw_mesh: &Mesh, mixed: &MixedDiscretisation, spec: &Problem) -> Result<SolveResult, String> {
+    if spec.prestress {
+        return Err("unsupported: prestressed modal analysis with piezoelectric coupling is not supported".into());
+    }
     let t0 = Instant::now();
     let mut tl = t0;
     let order = spec.order;

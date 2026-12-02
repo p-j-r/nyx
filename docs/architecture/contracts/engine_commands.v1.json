@@ -2643,7 +2643,7 @@
   },
   {
     "access": "read",
-    "description": "Read a short guide. Call with topic nyx-instructions before using other nyx tools. Other topics: geometry, optical-modes (reading mode tables), cqed (superconducting qubit capacitance, inductance, EPR, Hamiltonian and TLS participation), troubleshooting (errors).",
+    "description": "Read a short guide. Call with topic nyx-instructions before using other nyx tools. Other topics: geometry, optical-modes (reading mode tables), cqed (superconducting qubit capacitance, inductance, EPR, Hamiltonian and TLS participation), phononics-mems (solid mechanics, prestressed modal, MEMS, piezoelectric, thermal coupling), troubleshooting (errors).",
     "name": "get_guide",
     "schema": {
       "additionalProperties": false,
@@ -2655,6 +2655,7 @@
             "geometry",
             "optical-modes",
             "cqed",
+            "phononics-mems",
             "troubleshooting"
           ],
           "type": "string"

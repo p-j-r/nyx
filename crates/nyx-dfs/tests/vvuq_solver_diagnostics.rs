@@ -80,7 +80,11 @@ fn planar_bem_and_algebraic_floor_exceeded_are_surfaced() {
     let d = r.diagnostics.as_ref().expect("planar_bem diagnostics");
     let b = r.error_budget.as_ref().expect("planar_bem budget");
     assert!(d.converged);
-    assert_eq!(d.solver_kind, "dense_eigh");
+    assert!(
+        matches!(d.solver_kind.as_str(), "dense_cholesky" | "hmat2d_cg" | "dense_eigh"),
+        "unexpected planar_bem solver_kind: {}",
+        d.solver_kind
+    );
     let sp = b.spatial_discretization.as_ref().expect("richardson 1->4 estimate");
     assert_eq!(sp.method, "richardson_1_to_4");
     assert!(sp.rel_bound >= 0.0 && sp.rel_bound.is_finite());

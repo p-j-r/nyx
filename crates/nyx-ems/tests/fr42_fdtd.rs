@@ -793,6 +793,7 @@ fn empty_tfsf_box_leakage_and_dipole_farfield_nffft() {
         sample_stride: 1,
         prony_freq_range_hz: None,
         prony_start_time_s: None,
+        resonance_finder: None,
     });
     for (nm, pos) in [
         ("sf_xp", [0.50e-6, 0.0, 0.0]),
@@ -807,6 +808,7 @@ fn empty_tfsf_box_leakage_and_dipole_farfield_nffft() {
             sample_stride: 1,
             prony_freq_range_hz: None,
             prony_start_time_s: None,
+            resonance_finder: None,
         });
     }
 
@@ -926,6 +928,7 @@ fn conformal_subpixel_dielectric_and_pec_convergence() {
             sample_stride: 1,
             prony_freq_range_hz: Some([0.85 * f_exact_pec, 1.15 * f_exact_pec]),
             prony_start_time_s: None,
+            resonance_finder: None,
         });
         let mut p = Problem::new(Study::Fdtd(Box::new(cfg)), 1);
         p.materials.set(1, "eps_r", 1.0);
@@ -985,6 +988,7 @@ fn conformal_subpixel_dielectric_and_pec_convergence() {
             sample_stride: 1,
             prony_freq_range_hz: Some([0.90e8, 1.75e8]),
             prony_start_time_s: None,
+            resonance_finder: None,
         });
         let mut p = Problem::new(Study::Fdtd(Box::new(cfg)), 1);
         p.materials.set(1, "eps_r", 1.0);
@@ -1081,6 +1085,7 @@ fn prony_resonance_finder_2d_and_3d_cavity_vs_ems_cavity() {
         sample_stride: 1,
         prony_freq_range_hz: Some([0.82 * f_fem_2d, 1.18 * f_fem_2d]),
         prony_start_time_s: None,
+        resonance_finder: None,
     });
     let mut p_fdtd_2d = Problem::new(Study::Fdtd(Box::new(cfg_2d)), 1);
     p_fdtd_2d.materials.set(1, "eps_r", 1.0);
@@ -1153,6 +1158,7 @@ fn prony_resonance_finder_2d_and_3d_cavity_vs_ems_cavity() {
         sample_stride: 1,
         prony_freq_range_hz: Some([0.82 * f_fem_3d, 1.18 * f_fem_3d]),
         prony_start_time_s: None,
+        resonance_finder: None,
     });
     let mut p_fdtd_3d = Problem::new(Study::Fdtd(Box::new(cfg_3d)), 1);
     p_fdtd_3d.materials.set(1, "eps_r", 1.0);
@@ -1264,6 +1270,7 @@ fn run_determinism_3d_workload() -> Vec<f64> {
         sample_stride: 1,
         prony_freq_range_hz: Some([0.5 * f0, 1.8 * f0]),
         prony_start_time_s: Some(0.0),
+        resonance_finder: None,
     });
     cfg.monitors.push(FdtdMonitorSpec::FieldMonitor { name: "det_vol".into(), lo: None, hi: None, freqs_hz: vec![f0] });
 

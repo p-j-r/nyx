@@ -192,11 +192,11 @@ pub(crate) fn thin_svd_c64(data: &[C64], n: usize, cols: usize) -> Result<(Vec<f
 }
 
 /// `(singular values, U, V)` of [`thin_svd_uv_c64`], matrices column-major.
-pub(crate) type SvdUv = (Vec<f64>, Vec<C64>, Vec<C64>);
+pub type SvdUv = (Vec<f64>, Vec<C64>, Vec<C64>);
 
 /// Thin SVD like [`thin_svd_c64`] but also returning the right singular vectors `V`
 /// (`cols × cols`, column-major), so that `A = U diag(s) Vᴴ`.
-pub(crate) fn thin_svd_uv_c64(data: &[C64], n: usize, cols: usize) -> Result<SvdUv, DenseError> {
+pub fn thin_svd_uv_c64(data: &[C64], n: usize, cols: usize) -> Result<SvdUv, DenseError> {
     use faer::dyn_stack::{MemBuffer, MemStack};
     use faer::linalg::svd::{ComputeSvdVectors, svd, svd_scratch};
 
