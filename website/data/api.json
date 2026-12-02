@@ -1,6 +1,6 @@
 {
-  "command_count": 119,
-  "catalog_hash": "b3:61b740a153b2e5eee6b81519b2b2ae1c",
+  "command_count": 123,
+  "catalog_hash": "b3:171c0c1ba7f3ed3c77c45b0643446253",
   "categories": [
     "Analyses & Fields",
     "Discovery & Reference",
@@ -1629,6 +1629,894 @@
       "arguments": [],
       "example": "{\"cmd\":\"check_project\",\"args\":{}}",
       "doc_file": "docs/api/check_project.md"
+    },
+    {
+      "name": "circuit_export",
+      "category": "Analyses & Fields",
+      "access": "expensive",
+      "summary": "Export quantized circuit results",
+      "description": "Writes full quantized circuit report, spectrum table, and effective Hamiltonian to JSON or CSV.",
+      "signature": "circuit_export(handle: text, path: text, [format: text: `json`, `csv`])",
+      "arguments": [
+        {
+          "name": "format",
+          "type": "text: `json`, `csv`",
+          "required": false,
+          "default": null,
+          "description": "export format (inferred from path extension if omitted)"
+        },
+        {
+          "name": "handle",
+          "type": "text",
+          "required": true,
+          "default": null,
+          "description": "handle returned by circuit_quantize"
+        },
+        {
+          "name": "path",
+          "type": "text",
+          "required": true,
+          "default": null,
+          "description": "output path (.json or .csv)"
+        }
+      ],
+      "example": "{\"cmd\":\"circuit_export\",\"args\":{\"handle\":\"<handle>\",\"path\":\"<path>\"}}",
+      "doc_file": "docs/api/circuit_export.md"
+    },
+    {
+      "name": "circuit_inspect",
+      "category": "Analyses & Fields",
+      "access": "read",
+      "summary": "Inspect a quantized circuit handle",
+      "description": "Queries full eigenenergies, labeled transitions, Lowdin h_eff, basis/truncation diagnostics, operator matrix elements (charge, flux, cos_phi, sin_phi), analytic Hellmann-Feynman/SOS derivatives, dressed-state T1/Tphi/T2 coherence, two-qubit Makhlin/Cartan Weyl-chamber gate invariants, Kato-Temple certified two-sided spectral bounds, Cederbaum-Schirmer-Meyer multi-block unitary block diagonalization, Shirley-Sambe-Breuer-Holthaus Floquet & MIST analysis, Bode-Fano broadband matching / Herglotz sum rules, Anderson KYP passive multi-port synthesis, Chebyshev matrix-free time evolution, Krotov optimal quantum control & Lie controllability, Yurke-Denker open-system Liouvillian & Gardiner-Collett scattering, 1-loop Callan-Coleman/Kramers instanton tunneling rates, or Deprit Lie-transform normal forms on a solved circuit handle.",
+      "signature": "circuit_inspect(handle: text, query: text: `levels`, `effective_hamiltonian`, `basis`, `matrix_element`, `derivative`, `coherence`, `gate_invariants`, `spectral_bounds`, `block_diagonalize`, `floquet`, `bode_fano`, `kyp_synthesis`, `time_evolve`, `krotov_optimize`, `open_system`, `instanton`, `deprit_normal_form`, [blocks: list of any], [bode_fano_params: object], [deprit_params: object], [em_slot: text], [floquet_params: object], [g_gyr_r: list of any], [gate_time_ns: number], [gate_time_s: number], [instanton_params: object], [junction: text], [krotov_params: object], [max_levels: integer], [mode: integer], [n_states: integer], [noise_params: object], [open_system_params: object], [operator: text: `charge`, `flux`, `cos_phi`, `sin_phi`], [param_key: text], [param_kind: text: `flux_phi0`, `ej_hz`, `offset_charge`], [time_evolve_params: object], [tls_slot: text])",
+      "arguments": [
+        {
+          "name": "blocks",
+          "type": "list of any",
+          "required": false,
+          "default": null,
+          "description": "manifold block definitions for block_diagonalize query: [{ label, bare_labels }]"
+        },
+        {
+          "name": "bode_fano_params",
+          "type": "object",
+          "required": false,
+          "default": null,
+          "description": "Bode-Fano broadband limit and Herglotz check parameters (port_index, center_freq_hz, bandwidth_hz, matching_order_n, load_r_ohm, load_c_f, load_l_series_h, target_reflection_db, qubit_freq_hz, jpa_target_gain_db)"
+        },
+        {
+          "name": "deprit_params",
+          "type": "object",
+          "required": false,
+          "default": null,
+          "description": "Deprit Lie-transform normal form parameters (lie_order, include_sextic, resonance_tol)"
+        },
+        {
+          "name": "em_slot",
+          "type": "text",
+          "required": false,
+          "default": null,
+          "description": "optional EM slot or physics name containing passive CircuitRom for Purcell admittance, bode_fano, or kyp_synthesis"
+        },
+        {
+          "name": "floquet_params",
+          "type": "object",
+          "required": false,
+          "default": null,
+          "description": "Floquet/MIST parameters (drive_freq_hz, drive_amplitudes_hz, drive_phase_rad, operator, mode, junction, n_harmonics, n_states, tracked_states, ramp_rate_hz_per_s)"
+        },
+        {
+          "name": "g_gyr_r",
+          "type": "list of any",
+          "required": false,
+          "default": null,
+          "description": "optional skew-symmetric reduced-basis gyrator conductance matrix G_gyr in Siemens for kyp_synthesis"
+        },
+        {
+          "name": "gate_time_ns",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": "optional gate duration in nanoseconds for gate_invariants query"
+        },
+        {
+          "name": "gate_time_s",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": "optional gate duration in seconds for gate_invariants query (auto-selected from h_eff coupling if omitted)"
+        },
+        {
+          "name": "handle",
+          "type": "text",
+          "required": true,
+          "default": null,
+          "description": "handle returned by circuit_quantize"
+        },
+        {
+          "name": "instanton_params",
+          "type": "object",
+          "required": false,
+          "default": null,
+          "description": "1-loop Callan-Coleman & Kramers instanton parameters (mode_index, temperature_k, damping_rad_s, n_fluc_grid)"
+        },
+        {
+          "name": "junction",
+          "type": "text",
+          "required": false,
+          "default": null,
+          "description": "junction branch name for cos_phi / sin_phi matrix_element"
+        },
+        {
+          "name": "krotov_params",
+          "type": "object",
+          "required": false,
+          "default": null,
+          "description": "Krotov optimal control parameters (duration_s, n_steps, max_iters, step_penalty, target_fidelity, initial_state, target_state, n_states, control_modes, target_gate_matrix)"
+        },
+        {
+          "name": "max_levels",
+          "type": "integer",
+          "required": false,
+          "default": null,
+          "description": "maximum number of lowest levels to certify in spectral_bounds query"
+        },
+        {
+          "name": "mode",
+          "type": "integer",
+          "required": false,
+          "default": null,
+          "description": "0-based transformed mode index for matrix_element"
+        },
+        {
+          "name": "n_states",
+          "type": "integer",
+          "required": false,
+          "default": null,
+          "description": "number of lowest eigenstates included in matrix_element"
+        },
+        {
+          "name": "noise_params",
+          "type": "object",
+          "required": false,
+          "default": null,
+          "description": "noise channel parameters for coherence query (state_i, state_j, temperature_k, q_cap, tan_delta_cap, tls_interfaces, q_ind, delta_bcs_ev, x_qp, purcell_ports, flux_line_m_h, charge_line_c_f, line_z0_ohm, a_flux_phi0, a_charge_2e, a_ic_rel, shot_noise_chi_hz, shot_noise_kappa_hz, shot_noise_f_cav_hz)"
+        },
+        {
+          "name": "open_system_params",
+          "type": "object",
+          "required": false,
+          "default": null,
+          "description": "Yurke-Denker open-system Liouvillian parameters (n_states, temp_k, port_re_y_s, coupling_hz, secular, duration_s, n_time_points, initial_state, operator, mode, junction, probe_freqs_hz, kappa_in_hz, kappa_out_hz, kappa_int_hz)"
+        },
+        {
+          "name": "operator",
+          "type": "text: `charge`, `flux`, `cos_phi`, `sin_phi`",
+          "required": false,
+          "default": null,
+          "description": "operator for matrix_element query"
+        },
+        {
+          "name": "param_key",
+          "type": "text",
+          "required": false,
+          "default": null,
+          "description": "loop, junction branch, or node key for derivative query"
+        },
+        {
+          "name": "param_kind",
+          "type": "text: `flux_phi0`, `ej_hz`, `offset_charge`",
+          "required": false,
+          "default": null,
+          "description": "parameter category for derivative query"
+        },
+        {
+          "name": "query",
+          "type": "text: `levels`, `effective_hamiltonian`, `basis`, `matrix_element`, `derivative`, `coherence`, `gate_invariants`, `spectral_bounds`, `block_diagonalize`, `floquet`, `bode_fano`, `kyp_synthesis`, `time_evolve`, `krotov_optimize`, `open_system`, `instanton`, `deprit_normal_form`",
+          "required": true,
+          "default": null,
+          "description": "inspection query kind"
+        },
+        {
+          "name": "time_evolve_params",
+          "type": "object",
+          "required": false,
+          "default": null,
+          "description": "Chebyshev time evolution parameters (duration_s, initial_dressed_amplitudes, initial_state, n_sample_steps)"
+        },
+        {
+          "name": "tls_slot",
+          "type": "text",
+          "required": false,
+          "default": null,
+          "description": "optional electrostatic/EM slot or physics name containing electric field for 3D FEM TLS participations"
+        }
+      ],
+      "example": "{\"cmd\":\"circuit_inspect\",\"args\":{\"handle\":\"<handle>\",\"query\":\"levels\"}}",
+      "doc_file": "docs/api/circuit_inspect.md"
+    },
+    {
+      "name": "circuit_quantize",
+      "category": "Solving & Sweeps",
+      "access": "expensive",
+      "summary": "Quantize a superconducting circuit",
+      "description": "Quantizes a lumped-element or 3D-FEM-bridged (`from_fem`) superconducting circuit via 3-stage unimodular LLL-reduced transform, Harmonic/SincDvr/PO-DVR/Charge spectral bases, Dense / matrix-free LOBPCG or Jacobi-Davidson, or Hierarchical Diagonalization, returning transition frequencies, anharmonicities, cross-Kerr chi, Unitary Lowdin effective Hamiltonian h_eff, and a session handle.",
+      "signature": "circuit_quantize([basis: object], [branches: list of object], [custom_z: list of any], [flux_grouping: text or object], [from_fem: object], [ground_node: text], [gyrators: list of object], [loop_flux_phi0: object], [mutual_inductances: list of object], [name: text], [offset_charges: object], [singular_policy: object])",
+      "arguments": [
+        {
+          "name": "basis",
+          "type": "object",
+          "required": false,
+          "default": null,
+          "description": "basis/eigensolver/HD options (n_charge_cut, n_ho_cut, n_dvr, n_po_dvr, n_zak_q, n_zak_p, extended_basis ['harmonic' \\"
+        },
+        {
+          "name": "branches",
+          "type": "list of object",
+          "required": false,
+          "default": null,
+          "description": "lumped-element circuit branches (SI units c_f, l_h, e_j_hz, c_j_f or c_fF, c_pF, e_c_GHz, l_nH, l_uH, e_j_GHz, c_j_fF, harmonics_GHz). each item: one two-terminal circuit element"
+        },
+        {
+          "name": "branches[].c_f",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": "capacitance in farads"
+        },
+        {
+          "name": "branches[].c_fF",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": "capacitance alias in femtofarads"
+        },
+        {
+          "name": "branches[].c_j_f",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": "parallel junction capacitance in farads"
+        },
+        {
+          "name": "branches[].c_j_fF",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": "parallel junction capacitance alias in femtofarads"
+        },
+        {
+          "name": "branches[].c_pF",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": "capacitance alias in picofarads"
+        },
+        {
+          "name": "branches[].e_c_GHz",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": "capacitor charging energy E_C = e^2/(2hC) alias in GHz"
+        },
+        {
+          "name": "branches[].e_j_GHz",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": "Josephson energy E_{J,1} alias in GHz"
+        },
+        {
+          "name": "branches[].e_j_hz",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": "Josephson energy E_{J,1} in hertz"
+        },
+        {
+          "name": "branches[].harmonics",
+          "type": "list of any",
+          "required": false,
+          "default": null,
+          "description": "higher Josephson harmonics [[m, E_{J,m}_Hz], ...] (signed)"
+        },
+        {
+          "name": "branches[].harmonics_GHz",
+          "type": "list of any",
+          "required": false,
+          "default": null,
+          "description": "higher Josephson harmonics alias [[m, E_{J,m}_GHz], ...]"
+        },
+        {
+          "name": "branches[].l_h",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": "inductance in henries"
+        },
+        {
+          "name": "branches[].l_nH",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": "inductance alias in nanohenries"
+        },
+        {
+          "name": "branches[].l_uH",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": "inductance alias in microhenries"
+        },
+        {
+          "name": "branches[].name",
+          "type": "text",
+          "required": true,
+          "default": null,
+          "description": "unique branch name"
+        },
+        {
+          "name": "branches[].node_a",
+          "type": "text",
+          "required": true,
+          "default": null,
+          "description": "first endpoint node name"
+        },
+        {
+          "name": "branches[].node_b",
+          "type": "text",
+          "required": true,
+          "default": null,
+          "description": "second endpoint node name"
+        },
+        {
+          "name": "branches[].type",
+          "type": "text: `capacitor`, `inductor`, `junction`",
+          "required": true,
+          "default": null,
+          "description": "branch element kind"
+        },
+        {
+          "name": "custom_z",
+          "type": "list of any",
+          "required": false,
+          "default": null,
+          "description": "optional custom unimodular integer coordinate transformation matrix Z"
+        },
+        {
+          "name": "flux_grouping",
+          "type": "text or object",
+          "required": false,
+          "default": null,
+          "description": "external flux grouping policy ('auto', 'irrotational', 'closure', or custom branch map)"
+        },
+        {
+          "name": "from_fem",
+          "type": "object",
+          "required": false,
+          "default": null,
+          "description": "synthesize CircuitSpec from solved/stashed 3D FEM results: { cap_slot?, ind_slot?, em_slot?, junctions?, c_j_included_in_fem?, max_modes?, f_min_ghz?, f_max_ghz?, terminal_nodes? }"
+        },
+        {
+          "name": "ground_node",
+          "type": "text",
+          "required": false,
+          "default": null,
+          "description": "reference ground node name (defaults to '0', 'gnd', or lexicographically first node)"
+        },
+        {
+          "name": "gyrators",
+          "type": "list of object",
+          "required": false,
+          "default": null,
+          "description": "non-reciprocal two-port gyrator couplings between pairs of terminal branches (Faddeev–Jackiw / Williamson). each item: gyrator coupling entry: { name, port1_a, port1_b, port2_a, port2_b, g_s \\"
+        },
+        {
+          "name": "gyrators[].g_mS",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": "gyration conductance G alias in millisiemens"
+        },
+        {
+          "name": "gyrators[].g_s",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": "gyration conductance G in Siemens"
+        },
+        {
+          "name": "gyrators[].name",
+          "type": "text",
+          "required": false,
+          "default": null,
+          "description": "gyrator identifier"
+        },
+        {
+          "name": "gyrators[].port1_a",
+          "type": "text",
+          "required": true,
+          "default": null,
+          "description": "first node of port 1"
+        },
+        {
+          "name": "gyrators[].port1_b",
+          "type": "text",
+          "required": true,
+          "default": null,
+          "description": "second node of port 1"
+        },
+        {
+          "name": "gyrators[].port2_a",
+          "type": "text",
+          "required": true,
+          "default": null,
+          "description": "first node of port 2"
+        },
+        {
+          "name": "gyrators[].port2_b",
+          "type": "text",
+          "required": true,
+          "default": null,
+          "description": "second node of port 2"
+        },
+        {
+          "name": "gyrators[].r_ohm",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": "gyration resistance R = 1/G alias in Ohms"
+        },
+        {
+          "name": "loop_flux_phi0",
+          "type": "object",
+          "required": false,
+          "default": null,
+          "description": "external magnetic flux biases in units of Phi_0 keyed by loop or closure branch name"
+        },
+        {
+          "name": "mutual_inductances",
+          "type": "list of object",
+          "required": false,
+          "default": null,
+          "description": "mutual inductance couplings between pairs of inductor branches. each item: mutual coupling entry"
+        },
+        {
+          "name": "mutual_inductances[].branch_a",
+          "type": "text",
+          "required": true,
+          "default": null,
+          "description": "first inductor branch name"
+        },
+        {
+          "name": "mutual_inductances[].branch_b",
+          "type": "text",
+          "required": true,
+          "default": null,
+          "description": "second inductor branch name"
+        },
+        {
+          "name": "mutual_inductances[].m_h",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": "mutual inductance M in henries"
+        },
+        {
+          "name": "mutual_inductances[].m_nH",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": "mutual inductance M alias in nanohenries"
+        },
+        {
+          "name": "mutual_inductances[].m_uH",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": "mutual inductance M alias in microhenries"
+        },
+        {
+          "name": "name",
+          "type": "text",
+          "required": false,
+          "default": null,
+          "description": "optional circuit identifier"
+        },
+        {
+          "name": "offset_charges",
+          "type": "object",
+          "required": false,
+          "default": null,
+          "description": "static gate offset charges n_g in units of 2e keyed by node or periodic mode index"
+        },
+        {
+          "name": "singular_policy",
+          "type": "object",
+          "required": false,
+          "default": null,
+          "description": "massless-node policy: { policy: 'reject' } or { policy: 'regularize_parasitic', c_p_f }"
+        }
+      ],
+      "example": "{\"cmd\":\"circuit_quantize\",\"args\":{}}",
+      "doc_file": "docs/api/circuit_quantize.md"
+    },
+    {
+      "name": "circuit_sweep",
+      "category": "Solving & Sweeps",
+      "access": "expensive",
+      "summary": "Sweep parameters of a superconducting circuit",
+      "description": "Runs a deterministic 1D or 2D parameter sweep over flux_phi0, offset_charge, ej_hz, c_f, or l_h (and optional analytic Hellmann-Feynman/SOS derivatives) on the heavy job lane from either a circuit_quantize handle or an inline circuit specification.",
+      "signature": "circuit_sweep(axis_a: object, [axis_b: object], [basis: object], [branches: list of object], [custom_z: list of any], [flux_grouping: text or object], [ground_node: text], [gyrators: list of object], [handle: text], [loop_flux_phi0: object], [mutual_inductances: list of object], [name: text], [offset_charges: object], [singular_policy: object], [wait: true or false], [with_derivative: true or false])",
+      "arguments": [
+        {
+          "name": "axis_a",
+          "type": "object",
+          "required": true,
+          "default": null,
+          "description": "primary sweep axis"
+        },
+        {
+          "name": "axis_a.param_key",
+          "type": "text",
+          "required": true,
+          "default": null,
+          "description": "inductive loop/branch name, junction branch name, or island node name"
+        },
+        {
+          "name": "axis_a.param_kind",
+          "type": "text: `flux_phi0`, `offset_charge`, `ej_hz`, `ej_GHz`, `c_f`, `c_fF`, `l_h`, `l_nH`",
+          "required": true,
+          "default": null,
+          "description": "parameter category to sweep"
+        },
+        {
+          "name": "axis_a.values",
+          "type": "list of number",
+          "required": true,
+          "default": null,
+          "description": "parameter grid values"
+        },
+        {
+          "name": "axis_b",
+          "type": "object",
+          "required": false,
+          "default": null,
+          "description": "optional secondary sweep axis for 2D grid sweeps"
+        },
+        {
+          "name": "axis_b.param_key",
+          "type": "text",
+          "required": true,
+          "default": null,
+          "description": "inductive loop/branch name, junction branch name, or island node name"
+        },
+        {
+          "name": "axis_b.param_kind",
+          "type": "text: `flux_phi0`, `offset_charge`, `ej_hz`, `ej_GHz`, `c_f`, `c_fF`, `l_h`, `l_nH`",
+          "required": true,
+          "default": null,
+          "description": "parameter category to sweep"
+        },
+        {
+          "name": "axis_b.values",
+          "type": "list of number",
+          "required": true,
+          "default": null,
+          "description": "parameter grid values"
+        },
+        {
+          "name": "basis",
+          "type": "object",
+          "required": false,
+          "default": null,
+          "description": "basis/eigensolver/HD options (n_charge_cut, n_ho_cut, n_dvr, n_po_dvr, n_zak_q, n_zak_p, extended_basis ['harmonic' \\"
+        },
+        {
+          "name": "branches",
+          "type": "list of object",
+          "required": false,
+          "default": null,
+          "description": "lumped-element circuit branches (SI units c_f, l_h, e_j_hz, c_j_f or c_fF, c_pF, e_c_GHz, l_nH, l_uH, e_j_GHz, c_j_fF, harmonics_GHz). each item: one two-terminal circuit element"
+        },
+        {
+          "name": "branches[].c_f",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": "capacitance in farads"
+        },
+        {
+          "name": "branches[].c_fF",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": "capacitance alias in femtofarads"
+        },
+        {
+          "name": "branches[].c_j_f",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": "parallel junction capacitance in farads"
+        },
+        {
+          "name": "branches[].c_j_fF",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": "parallel junction capacitance alias in femtofarads"
+        },
+        {
+          "name": "branches[].c_pF",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": "capacitance alias in picofarads"
+        },
+        {
+          "name": "branches[].e_c_GHz",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": "capacitor charging energy E_C = e^2/(2hC) alias in GHz"
+        },
+        {
+          "name": "branches[].e_j_GHz",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": "Josephson energy E_{J,1} alias in GHz"
+        },
+        {
+          "name": "branches[].e_j_hz",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": "Josephson energy E_{J,1} in hertz"
+        },
+        {
+          "name": "branches[].harmonics",
+          "type": "list of any",
+          "required": false,
+          "default": null,
+          "description": "higher Josephson harmonics [[m, E_{J,m}_Hz], ...] (signed)"
+        },
+        {
+          "name": "branches[].harmonics_GHz",
+          "type": "list of any",
+          "required": false,
+          "default": null,
+          "description": "higher Josephson harmonics alias [[m, E_{J,m}_GHz], ...]"
+        },
+        {
+          "name": "branches[].l_h",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": "inductance in henries"
+        },
+        {
+          "name": "branches[].l_nH",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": "inductance alias in nanohenries"
+        },
+        {
+          "name": "branches[].l_uH",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": "inductance alias in microhenries"
+        },
+        {
+          "name": "branches[].name",
+          "type": "text",
+          "required": true,
+          "default": null,
+          "description": "unique branch name"
+        },
+        {
+          "name": "branches[].node_a",
+          "type": "text",
+          "required": true,
+          "default": null,
+          "description": "first endpoint node name"
+        },
+        {
+          "name": "branches[].node_b",
+          "type": "text",
+          "required": true,
+          "default": null,
+          "description": "second endpoint node name"
+        },
+        {
+          "name": "branches[].type",
+          "type": "text: `capacitor`, `inductor`, `junction`",
+          "required": true,
+          "default": null,
+          "description": "branch element kind"
+        },
+        {
+          "name": "custom_z",
+          "type": "list of any",
+          "required": false,
+          "default": null,
+          "description": "optional custom unimodular integer coordinate transformation matrix Z"
+        },
+        {
+          "name": "flux_grouping",
+          "type": "text or object",
+          "required": false,
+          "default": null,
+          "description": "external flux grouping policy ('auto', 'irrotational', 'closure', or custom branch map)"
+        },
+        {
+          "name": "ground_node",
+          "type": "text",
+          "required": false,
+          "default": null,
+          "description": "reference ground node name (defaults to '0', 'gnd', or lexicographically first node)"
+        },
+        {
+          "name": "gyrators",
+          "type": "list of object",
+          "required": false,
+          "default": null,
+          "description": "non-reciprocal two-port gyrator couplings between pairs of terminal branches (Faddeev–Jackiw / Williamson). each item: gyrator coupling entry: { name, port1_a, port1_b, port2_a, port2_b, g_s \\"
+        },
+        {
+          "name": "gyrators[].g_mS",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": "gyration conductance G alias in millisiemens"
+        },
+        {
+          "name": "gyrators[].g_s",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": "gyration conductance G in Siemens"
+        },
+        {
+          "name": "gyrators[].name",
+          "type": "text",
+          "required": false,
+          "default": null,
+          "description": "gyrator identifier"
+        },
+        {
+          "name": "gyrators[].port1_a",
+          "type": "text",
+          "required": true,
+          "default": null,
+          "description": "first node of port 1"
+        },
+        {
+          "name": "gyrators[].port1_b",
+          "type": "text",
+          "required": true,
+          "default": null,
+          "description": "second node of port 1"
+        },
+        {
+          "name": "gyrators[].port2_a",
+          "type": "text",
+          "required": true,
+          "default": null,
+          "description": "first node of port 2"
+        },
+        {
+          "name": "gyrators[].port2_b",
+          "type": "text",
+          "required": true,
+          "default": null,
+          "description": "second node of port 2"
+        },
+        {
+          "name": "gyrators[].r_ohm",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": "gyration resistance R = 1/G alias in Ohms"
+        },
+        {
+          "name": "handle",
+          "type": "text",
+          "required": false,
+          "default": null,
+          "description": "existing circuit_quantize handle to sweep (alternative to inline branches)"
+        },
+        {
+          "name": "loop_flux_phi0",
+          "type": "object",
+          "required": false,
+          "default": null,
+          "description": "external magnetic flux biases in units of Phi_0 keyed by loop or closure branch name"
+        },
+        {
+          "name": "mutual_inductances",
+          "type": "list of object",
+          "required": false,
+          "default": null,
+          "description": "mutual inductance couplings between pairs of inductor branches. each item: mutual coupling entry"
+        },
+        {
+          "name": "mutual_inductances[].branch_a",
+          "type": "text",
+          "required": true,
+          "default": null,
+          "description": "first inductor branch name"
+        },
+        {
+          "name": "mutual_inductances[].branch_b",
+          "type": "text",
+          "required": true,
+          "default": null,
+          "description": "second inductor branch name"
+        },
+        {
+          "name": "mutual_inductances[].m_h",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": "mutual inductance M in henries"
+        },
+        {
+          "name": "mutual_inductances[].m_nH",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": "mutual inductance M alias in nanohenries"
+        },
+        {
+          "name": "mutual_inductances[].m_uH",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": "mutual inductance M alias in microhenries"
+        },
+        {
+          "name": "name",
+          "type": "text",
+          "required": false,
+          "default": null,
+          "description": "optional circuit identifier"
+        },
+        {
+          "name": "offset_charges",
+          "type": "object",
+          "required": false,
+          "default": null,
+          "description": "static gate offset charges n_g in units of 2e keyed by node or periodic mode index"
+        },
+        {
+          "name": "singular_policy",
+          "type": "object",
+          "required": false,
+          "default": null,
+          "description": "massless-node policy: { policy: 'reject' } or { policy: 'regularize_parasitic', c_p_f }"
+        },
+        {
+          "name": "wait",
+          "type": "true or false",
+          "required": false,
+          "default": null,
+          "description": "block until sweep completes (default true); when false, returns { job }"
+        },
+        {
+          "name": "with_derivative",
+          "type": "true or false",
+          "required": false,
+          "default": null,
+          "description": "compute analytic Hellmann-Feynman and SOS 2nd derivatives along axis_a, default false"
+        }
+      ],
+      "example": "{\"cmd\":\"circuit_sweep\",\"args\":{\"axis_a\":{\"param_key\":\"<param_key>\",\"param_kind\":\"flux_phi0\",\"values\":[0.0]}}}",
+      "doc_file": "docs/api/circuit_sweep.md"
     },
     {
       "name": "confinement",

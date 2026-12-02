@@ -3435,6 +3435,7 @@ dependencies = [
  "nyx-ems",
  "nyx-physics",
  "png",
+ "serde",
  "serde_json",
 ]
 

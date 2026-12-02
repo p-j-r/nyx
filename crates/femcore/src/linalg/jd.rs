@@ -124,8 +124,8 @@ pub struct JdResult {
 
 /// `Q_L (A − θB) Q_R` on the complement of the locked and current vectors.
 struct ProjectedOp<'a> {
-    a: &'a Csr<C64>,
-    b: Option<&'a Csr<C64>>,
+    a: &'a dyn LinearOperator<C64>,
+    b: Option<&'a dyn LinearOperator<C64>>,
     theta: C64,
     x: &'a Basis<C64>,
     bx: &'a Basis<C64>,
@@ -135,7 +135,7 @@ struct ProjectedOp<'a> {
 
 impl LinearOperator<C64> for ProjectedOp<'_> {
     fn dim(&self) -> usize {
-        self.a.nrows()
+        self.a.dim()
     }
     fn apply(&self, x: &[C64], y: &mut [C64]) {
         let n = x.len();
@@ -146,9 +146,9 @@ impl LinearOperator<C64> for ProjectedOp<'_> {
         self.bx.view().dots_block(self.k, x, 1, h, None);
         self.x.view().sub_combination(self.k, h, t);
         // y = (A − θB) t
-        self.a.spmv(t, y);
+        self.a.apply(t, y);
         match self.b {
-            Some(b) => b.spmv(t, bt),
+            Some(b) => b.apply(t, bt),
             None => bt.copy_from_slice(t),
         }
         for i in 0..n {
@@ -211,9 +211,24 @@ pub fn jacobi_davidson(
     start: Option<&[C64]>,
     opts: &JdOptions,
 ) -> Result<JdResult, JdError> {
-    let t_start = Instant::now();
     let n = a.nrows();
     if a.ncols() != n || b.is_some_and(|b| b.nrows() != n || b.ncols() != n) {
+        return Err(JdError::InvalidArgument("A and B must be square of the same size"));
+    }
+    jacobi_davidson_op(a, b.map(|m| m as &dyn LinearOperator<C64>), pc, start, opts)
+}
+
+/// Matrix-free Jacobi–Davidson interior eigensolver over arbitrary [`LinearOperator<C64>`] instances.
+pub fn jacobi_davidson_op(
+    a: &dyn LinearOperator<C64>,
+    b: Option<&dyn LinearOperator<C64>>,
+    pc: &dyn Preconditioner<C64>,
+    start: Option<&[C64]>,
+    opts: &JdOptions,
+) -> Result<JdResult, JdError> {
+    let t_start = Instant::now();
+    let n = a.dim();
+    if b.is_some_and(|b| b.dim() != n) {
         return Err(JdError::InvalidArgument("A and B must be square of the same size"));
     }
     if b.is_some() && !opts.hermitian {
@@ -244,7 +259,7 @@ pub fn jacobi_davidson(
     let mut history = Vec::new();
 
     let bmul = |x: &[C64], y: &mut [C64]| match b {
-        Some(b) => b.spmv(x, y),
+        Some(b) => b.apply(x, y),
         None => y.copy_from_slice(x),
     };
 
@@ -292,7 +307,7 @@ pub fn jacobi_davidson(
         v.col_mut(0).copy_from_slice(&t);
         bv.col_mut(0).copy_from_slice(&bt);
         let mut w = vec![C64::ZERO; n];
-        a.spmv(&t, &mut w);
+        a.apply(&t, &mut w);
         matvecs += 1;
         av.col_mut(0).copy_from_slice(&w);
         m = m.max(1);
@@ -317,7 +332,7 @@ pub fn jacobi_davidson(
             v.col_mut(0).copy_from_slice(&t);
             bv.col_mut(0).copy_from_slice(&bt);
             let mut w = vec![C64::ZERO; n];
-            a.spmv(&t, &mut w);
+            a.apply(&t, &mut w);
             matvecs += 1;
             if !opts.hermitian && !lam.is_empty() {
                 let mut h = vec![C64::ZERO; lam.len()];
@@ -505,7 +520,7 @@ pub fn jacobi_davidson(
         v.col_mut(m).copy_from_slice(&t);
         bv.col_mut(m).copy_from_slice(&bt);
         let mut w = vec![C64::ZERO; n];
-        a.spmv(&t, &mut w);
+        a.apply(&t, &mut w);
         matvecs += 1;
         if !opts.hermitian && k > 0 {
             // Schur deflation: A is applied on the complement of the locked vectors.
@@ -554,7 +569,7 @@ pub fn jacobi_davidson(
     let (mut ax, mut bx) = (vec![C64::ZERO; n], vec![C64::ZERO; n]);
     for (j, &l) in values.iter().enumerate() {
         let x = vectors.col(j);
-        a.spmv(x, &mut ax);
+        a.apply(x, &mut ax);
         bmul(x, &mut bx);
         let r2: f64 = ax.iter().zip(&bx).map(|(p, q)| (*p - l * *q).norm_sqr()).sum();
         residuals.push(r2.sqrt() / (l.norm().max(1e-300) * norm2(x)));
@@ -579,9 +594,9 @@ pub fn jacobi_davidson(
 
 /// `A u` without the Schur projection, for the triangular column (recomputed to keep `av`'s
 /// deflated form separate from the true product).
-fn au_unprojected(_au: &[C64], _xq: &Basis<C64>, _k: usize, a: &Csr<C64>, u: &[C64]) -> Vec<C64> {
+fn au_unprojected(_au: &[C64], _xq: &Basis<C64>, _k: usize, a: &dyn LinearOperator<C64>, u: &[C64]) -> Vec<C64> {
     let mut w = vec![C64::ZERO; u.len()];
-    a.spmv(u, &mut w);
+    a.apply(u, &mut w);
     w
 }
 
@@ -685,5 +700,93 @@ fn rebuild(
         gram_full(gaa, av, av, m);
         gram_full(gab, av, bv, m);
         gram_full(gbb, bv, bv, m);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::linalg::dense::hermitian_eig;
+    use crate::linalg::linop::FnOperator;
+
+    struct ComplexDiagTargetPc {
+        inv_diag: Vec<C64>,
+    }
+
+    impl Preconditioner<C64> for ComplexDiagTargetPc {
+        fn apply(&self, r: &[C64], z: &mut [C64]) {
+            for ((zi, &ri), &inv) in z.iter_mut().zip(r).zip(&self.inv_diag) {
+                *zi = inv * ri;
+            }
+        }
+    }
+
+    #[test]
+    fn jacobi_davidson_op_finds_interior_eigenpairs_of_fn_operator() {
+        let n = 48usize;
+        let diag: Vec<f64> = (0..n).map(|i| 1.0 + 0.35 * (i as f64) + 0.05 * ((i * 7) % 5) as f64).collect();
+        let off = C64::new(0.18, 0.07);
+        let op = FnOperator::new(n, |x: &[C64], y: &mut [C64]| {
+            for i in 0..n {
+                let mut acc = x[i].scale(diag[i]);
+                if i > 0 {
+                    acc += off.conj() * x[i - 1];
+                }
+                if i + 1 < n {
+                    acc += off * x[i + 1];
+                }
+                y[i] = acc;
+            }
+        });
+
+        let dense = Dense::from_fn(n, n, |r, c| {
+            if r == c {
+                C64::new(diag[r], 0.0)
+            } else if c == r + 1 {
+                off
+            } else if r == c + 1 {
+                off.conj()
+            } else {
+                C64::ZERO
+            }
+        });
+        let (exact_vals, _) = hermitian_eig(&dense).unwrap();
+        let tau = 0.5 * (exact_vals[19] + exact_vals[20]);
+
+        let inv_diag: Vec<C64> = diag
+            .iter()
+            .map(|&d| {
+                let delta = d - tau;
+                let gamma = 0.25_f64;
+                let denom = delta * delta + gamma * gamma;
+                C64::new(delta / denom, gamma / denom)
+            })
+            .collect();
+        let pc = ComplexDiagTargetPc { inv_diag };
+
+        let mut opts = JdOptions::new(6, C64::new(tau, 0.0), true);
+        opts.tol = 1.0e-10;
+        opts.m_min = 12;
+        opts.m_max = 24;
+        let res = jacobi_davidson_op(&op, None, &pc, None, &opts).unwrap();
+        assert!(res.converged, "JD did not converge cleanly");
+
+        let mut want: Vec<f64> = exact_vals.clone();
+        want.sort_by(|a, b| (a - tau).abs().total_cmp(&(b - tau).abs()));
+        want.truncate(4);
+        want.sort_by(|a, b| a.total_cmp(b));
+
+        // Verify all returned eigenvalues are exact eigenvalues, and the 4 closest to `tau` match `want`.
+        let mut got: Vec<f64> = res.values.iter().map(|v| v.re).collect();
+        for &g in &got {
+            let min_err = exact_vals.iter().map(|&e| (e - g).abs()).fold(f64::INFINITY, f64::min);
+            assert!(min_err < 1.0e-9, "returned spurious eigenvalue {g:.12}, min_err={min_err:.3e}");
+        }
+        got.sort_by(|a, b| (a - tau).abs().total_cmp(&(b - tau).abs()));
+        got.truncate(4);
+        got.sort_by(|a, b| a.total_cmp(b));
+        for (g, w) in got.iter().zip(&want) {
+            assert!((g - w).abs() < 1.0e-9, "got={g:.12} want={w:.12}");
+        }
     }
 }

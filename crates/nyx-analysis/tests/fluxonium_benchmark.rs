@@ -385,6 +385,7 @@ fn fluxonium_bare_spectrum_matches_independent_fd_table() {
             z0_ohm: None,
             direction: [1.0, 0.0, 0.0],
             formulation: "rank1".into(),
+            dc_shunted: None,
         }],
         r_static: 0,
         r_dyn: 2,

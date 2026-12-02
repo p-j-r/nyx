@@ -17,6 +17,7 @@
 pub use nyx_analysis as analysis;
 pub mod amr;
 pub mod analyse;
+pub mod circuit;
 pub mod commands;
 pub mod convergence;
 pub mod engine;

@@ -1540,3 +1540,139 @@ fn driven_pml_split_and_ams_fgmres_zero_ruiz_match_direct() {
         }
     }
 }
+
+#[test]
+fn driven_prom_emits_passive_circuit_rom_matching_z_matrix() {
+    use femcore::linalg::driver::dense_eigh;
+    use femcore::linalg::prom::solve_dense_complex_multi;
+    use nyx_ems::ibc::{jj_inv_l_tot, EPS0};
+    use nyx_ems::{solve_driven, LumpedJjBc, LumpedPortBc, Problem, Study};
+
+    let g = build_coupled_feedline_resonator_mesh();
+    let freqs: Vec<f64> = (0..5).map(|k| 5.0e9 + 0.5e9 * (k as f64)).collect();
+    let mut prob = Problem::new(
+        Study::Driven {
+            f_min: 5.0e9,
+            f_max: 7.0e9,
+            n_points: freqs.len(),
+            freqs_hz: Some(freqs.clone()),
+            prom_tol: Some(1e-4),
+            max_hdm_solves: 6,
+            strict_prom_tol: true,
+            seed_freqs_hz: Vec::new(),
+            solver: "direct".into(),
+            blr_tol: 1e-4,
+        },
+        1,
+    );
+    if let Some(d) = g.domain("si") {
+        prob.materials.set(d, "eps_r", 11.45);
+    }
+    if let Some(d) = g.domain("air") {
+        prob.materials.set(d, "eps_r", 1.0);
+    }
+    for sh in ["feed_trace", "res_pad1", "res_pad2"] {
+        prob.pec.extend(g.boundary(sh));
+    }
+    let l_j = 10.0e-9;
+    let (_, e_j_hz) = resolve_jj_l_and_ej(l_j, 0.0);
+    prob.lumped_jj = vec![LumpedJjBc {
+        labels: g.boundary("jj_sheet"),
+        name: "jj1".into(),
+        l_j,
+        e_j_hz,
+        c_j: 2.0e-15,
+        e_l_hz: 0.0,
+        phi_ext_rad: 0.0,
+        n_g: 0.0,
+        squid_asymmetry: None,
+        direction: [0.0, 1.0, 0.0],
+        formulation: "lumped".into(),
+    }];
+    prob.lumped_ports = vec![
+        LumpedPortBc {
+            name: "p1".into(),
+            labels: g.boundary("port1_sheet"),
+            z0: 50.0,
+            direction: [0.0, 1.0, 0.0],
+            complex_damping: false,
+            mode: "single".into(),
+        },
+        LumpedPortBc {
+            name: "p2".into(),
+            labels: g.boundary("port2_sheet"),
+            z0: 50.0,
+            direction: [0.0, 1.0, 0.0],
+            complex_damping: false,
+            mode: "single".into(),
+        },
+    ];
+
+    let res = solve_driven(&g.mesh, &prob).unwrap();
+    let dpd = DrivenPortData::of(&res).unwrap();
+    let rom = CircuitRom::of(&res).expect("driven PROM solve must emit passive CircuitRom");
+    assert_eq!(rom.ports.len(), 3);
+    assert_eq!(rom.ports[0].kind, "lumped_jj");
+    assert_eq!(rom.ports[1].kind, "lumped_port");
+    assert_eq!(rom.ports[2].kind, "lumped_port");
+
+    let r = rom.k_r.len();
+    assert!(r > 0 && rom.m_r.len() == r && rom.b_r.len() == r);
+
+    let to_flat = |mat: &[Vec<f64>]| -> Vec<f64> {
+        let mut flat = Vec::with_capacity(r * r);
+        for row in mat {
+            flat.extend_from_slice(row);
+        }
+        flat
+    };
+    let (m_eigs, _) = dense_eigh(&to_flat(&rom.m_r), r).unwrap();
+    let (k_eigs, _) = dense_eigh(&to_flat(&rom.k_r), r).unwrap();
+    assert!(m_eigs.iter().all(|&x| x > 0.0), "M_r must be strictly SPD: {m_eigs:?}");
+    let k_max = k_eigs.iter().copied().fold(0.0_f64, f64::max).max(1.0);
+    assert!(k_eigs.iter().all(|&x| x >= -1e-11 * k_max), "K_r must be PSD: {k_eigs:?}");
+    if !rom.c_r.is_empty() {
+        let (c_eigs, _) = dense_eigh(&to_flat(&rom.c_r), r).unwrap();
+        let c_max = c_eigs.iter().copied().fold(0.0_f64, f64::max).max(1.0);
+        assert!(c_eigs.iter().all(|&x| x >= -1e-11 * c_max), "C_r must be PSD: {c_eigs:?}");
+    }
+
+    // Reconstruct open-port impedance Z_open(omega) at [p1, p2] with linearized JJ restored and port load removed
+    let mut k_lin = to_flat(&rom.k_r);
+    let mut m_lin = to_flat(&rom.m_r);
+    let mut c_open = if rom.c_r.is_empty() { vec![0.0; r * r] } else { to_flat(&rom.c_r) };
+    let jj_inv_l = jj_inv_l_tot(l_j, 0.0);
+    for a in 0..r {
+        for b in 0..r {
+            let b0a = rom.b_r[a][0];
+            let b0b = rom.b_r[b][0];
+            k_lin[a * r + b] += MU0 * jj_inv_l * b0a * b0b;
+            m_lin[a * r + b] += (2.0e-15 / EPS0) * b0a * b0b;
+            for p in 1..3 {
+                let z0 = rom.ports[p].z0_ohm.unwrap();
+                c_open[a * r + b] -= (MU0 * C0 / z0) * rom.b_r[a][p] * rom.b_r[b][p];
+            }
+        }
+    }
+    let rhs_ports: Vec<Vec<C>> = (1..3).map(|p| (0..r).map(|a| c(rom.b_r[a][p], 0.0)).collect()).collect();
+
+    for (fi, &freq) in dpd.freqs_hz.iter().enumerate() {
+        let omega = 2.0 * PI * freq;
+        let k0 = omega / C0;
+        let a_mat: Vec<C> = (0..(r * r)).map(|idx| c(k_lin[idx] - k0 * k0 * m_lin[idx], k0 * c_open[idx])).collect();
+        let sol_cols = solve_dense_complex_multi(&a_mat, &rhs_ports, r).unwrap();
+        let pref = c(0.0, omega * MU0);
+        for p in 0..2 {
+            for (q, sol_q) in sol_cols.iter().enumerate().take(2) {
+                let b_dot: C = (0..r).map(|a| c(rom.b_r[a][1 + p], 0.0) * sol_q[a]).sum();
+                let z_rom = pref * b_dot;
+                let z_ref = c(dpd.z_matrix[fi][p][q][0], dpd.z_matrix[fi][p][q][1]);
+                let rel_err = (z_rom - z_ref).norm() / z_ref.norm().max(1.0);
+                assert!(
+                    rel_err < 1e-4,
+                    "freq {freq:.3e} Z[{p}][{q}] mismatch: rom={z_rom:?} ref={z_ref:?} rel={rel_err:.2e}"
+                );
+            }
+        }
+    }
+}

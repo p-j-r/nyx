@@ -860,6 +860,7 @@ mod tests {
                 z0_ohm: None,
                 direction: [0.0, 1.0, 0.0],
                 formulation: "rank1".into(),
+                dc_shunted: None,
             }],
             r_static: 1,
             r_dyn: 1,
@@ -940,6 +941,7 @@ mod tests {
             z0_ohm: Some(50.0),
             direction: [1.0, 0.0, 0.0],
             formulation: "rank1".into(),
+            dc_shunted: None,
         });
         rom.b_r[0].push(0.0);
         rom.b_r[1].push(b_feed);

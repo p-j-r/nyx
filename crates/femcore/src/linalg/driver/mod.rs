@@ -21,7 +21,7 @@ mod p2_ams;
 pub use crate::linalg::arnoldi_real::{EigOpts, EigPairs};
 pub use crate::linalg::direct::{FactorBackend, FactorDiagnostics, FactorStats, Used};
 pub use cancel::{cancel_point, catching_cancel};
-pub use dense::{dense_eigh, dense_gen_eigh, thin_svd_c64};
+pub use dense::{dense_eigh, dense_gen_eigh, pinv_f64, svd_c64_dense, thin_svd_c64, thin_svd_f64};
 pub use direct::{
     DirectSolveCheck, DirectSolver, backward_residual, backward_residual_many, backward_residual_with_fro,
 };
@@ -337,5 +337,109 @@ mod tests {
         let cp = eigs_complex_projected(&ac, &mc, C64::new(90.0, 0.0), 3, 1e-10, 12, None).unwrap();
         assert!(cp.converged);
         assert!(cp.dim <= 12, "expected dim <= 12, got {}", cp.dim);
+    }
+
+    #[test]
+    fn thin_svd_and_pinv_f64_handle_rank_deficient_rectangular_matrices() {
+        // 4 x 3 rank-2 matrix: col 2 == col 0 + 2 * col 1
+        let a = vec![
+            1.0, 0.0, 1.0,
+            0.0, 1.0, 2.0,
+            2.0, -1.0, 0.0,
+            1.0, 1.0, 3.0,
+        ];
+        let (s, u, vt) = thin_svd_f64(&a, 4, 3).unwrap();
+        assert_eq!(s.len(), 3);
+        assert!(s[0] >= s[1] && s[1] > 0.5 && s[2].abs() < 1e-13, "s={s:?}");
+        // Reconstruct U * diag(s) * V^T
+        for i in 0..4 {
+            for j in 0..3 {
+                let mut rec = 0.0;
+                for c in 0..3 {
+                    rec += u[i * 3 + c] * s[c] * vt[c * 3 + j];
+                }
+                assert!((rec - a[i * 3 + j]).abs() < 1e-13, "reconstruct({i},{j})");
+            }
+        }
+        let pinv = pinv_f64(&a, 4, 3, 1e-12).unwrap();
+        assert_eq!(pinv.len(), 12);
+        // Check Moore-Penrose A * A^+ * A == A
+        let mut aap = [0.0; 16];
+        for i in 0..4 {
+            for k in 0..4 {
+                aap[i * 4 + k] = (0..3).map(|j| a[i * 3 + j] * pinv[j * 4 + k]).sum();
+            }
+        }
+        for i in 0..4 {
+            for j in 0..3 {
+                let v: f64 = (0..4).map(|k| aap[i * 4 + k] * a[k * 3 + j]).sum();
+                assert!((v - a[i * 3 + j]).abs() < 1e-12, "A A^+ A mismatch at ({i},{j})");
+            }
+        }
+        // Determinism across repeated calls
+        assert_eq!(thin_svd_f64(&a, 4, 3).unwrap(), (s, u, vt));
+        assert_eq!(pinv_f64(&a, 4, 3, 1e-12).unwrap(), pinv);
+    }
+
+    #[test]
+    fn svd_c64_dense_reconstructs_and_is_unitary_for_complex_nonhermitian() {
+        use crate::linalg::dense::Dense;
+        // Complex non-Hermitian rectangular (4 x 3) and square (3 x 3) matrices.
+        let rect = Dense::from_fn(4, 3, |r, c| {
+            let rf = (r as f64) + 1.0;
+            let cf = (c as f64) + 0.5;
+            C64::new((rf * 0.7 - cf * 0.3).cos() + 0.4 * rf, (rf * cf * 0.9).sin() - 0.2 * cf)
+        });
+        let (u, s, v) = svd_c64_dense(&rect).unwrap();
+        assert_eq!(u.rows(), 4);
+        assert_eq!(u.cols(), 3);
+        assert_eq!(v.rows(), 3);
+        assert_eq!(v.cols(), 3);
+        assert_eq!(s.len(), 3);
+        assert!(s.windows(2).all(|w| w[0] >= w[1] && w[1] >= 0.0));
+
+        // U^H * U == I_3 and V^H * V == I_3
+        let uh_u = u.adjoint().matmul(&u);
+        let vh_v = v.adjoint().matmul(&v);
+        for i in 0..3 {
+            for j in 0..3 {
+                let target = if i == j { 1.0 } else { 0.0 };
+                assert!((uh_u[(i, j)] - C64::new(target, 0.0)).norm() < 1e-13, "U^H U ({i},{j})");
+                assert!((vh_v[(i, j)] - C64::new(target, 0.0)).norm() < 1e-13, "V^H V ({i},{j})");
+            }
+        }
+
+        // Reconstruction: U * diag(s) * V^H == A
+        let u_s = Dense::from_fn(4, 3, |r, c| u[(r, c)] * C64::new(s[c], 0.0));
+        let rec = u_s.matmul(&v.adjoint());
+        for r in 0..4 {
+            for c in 0..3 {
+                assert!((rec[(r, c)] - rect[(r, c)]).norm() < 1e-13, "rect reconstruct({r},{c})");
+            }
+        }
+
+        // Polar factor U_pol = V * U^H maximizes Re Tr(A * U_pol) on a invertible complex 3x3 matrix.
+        let sq = Dense::from_fn(3, 3, |r, c| {
+            C64::new(((r * 3 + c) as f64 + 1.0) * 0.25, ((r as f64) - (c as f64)) * 0.6)
+        });
+        let (usq, ssq, vsq) = svd_c64_dense(&sq).unwrap();
+        let polar = vsq.matmul(&usq.adjoint());
+        let prod = polar.adjoint().matmul(&polar);
+        for i in 0..3 {
+            for j in 0..3 {
+                let target = if i == j { 1.0 } else { 0.0 };
+                assert!((prod[(i, j)] - C64::new(target, 0.0)).norm() < 1e-13, "polar unitary ({i},{j})");
+            }
+        }
+        // S * polar == U diag(s) U^H is Hermitian positive-semidefinite with eigenvalues == singular values
+        let psd = sq.matmul(&polar);
+        for i in 0..3 {
+            for j in 0..3 {
+                assert!((psd[(i, j)] - psd[(j, i)].conj()).norm() < 1e-13, "S * F hermitian ({i},{j})");
+            }
+        }
+        let tr_re: f64 = (0..3).map(|i| psd[(i, i)].re).sum();
+        let s_sum: f64 = ssq.iter().sum();
+        assert!((tr_re - s_sum).abs() < 1e-12);
     }
 }

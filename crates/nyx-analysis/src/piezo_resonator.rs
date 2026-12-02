@@ -523,7 +523,7 @@ pub fn piezo_resonator_with_params(result: &SolveResult, params: &Value) -> Resu
         } else {
             Dense::zeros(drv.ports.len(), drv.ports.len())
         };
-        let y_red = schur_reduced_admittance(&y_mat, &z_mat, true, &[active_idx], &term_idx, &z_loads);
+        let y_red = schur_reduced_admittance(&y_mat, &z_mat, true, &[active_idx], &term_idx, &z_loads)?;
         pts.push((f, y_red[(0, 0)]));
     }
     pts.sort_by(|a, b| a.0.total_cmp(&b.0));

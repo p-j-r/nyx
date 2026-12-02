@@ -1,7 +1,106 @@
 {
-  "suite_count": 6,
+  "suite_count": 7,
   "target_count": 29,
   "suites": [
+    {
+      "id": "circuit_chitta2022",
+      "version": "1.0.0",
+      "citations": [
+        "S. P. Chitta, T. Zhao, Z. Huang, I. Mondragon-Shem, and J. Koch, New J. Phys. 24, 103020 (2022) — Computer-aided quantization and numerical analysis of superconducting circuits",
+        "T. Rajabzadeh et al., Quantum 7, 1118 (2023) — SQcircuit generalized eigendecoupling and hierarchical diagonalization",
+        "D. Willsch et al., Nat. Phys. 20, 815 (2024) — Higher-harmonic Josephson energy potentials in aluminum junctions",
+        "J. Bryon et al., Phys. Rev. Applied 19, 034031 (2023) & R. P. You, J. A. Sauls, and J. Koch, Phys. Rev. B 99, 174512 (2019) — Irrotational flux allocation",
+        "M. Rymarz and D. P. DiVincenzo, Phys. Rev. X 13, 021017 (2023) — Singular capacitance matrix regularization"
+      ],
+      "methodology": "",
+      "target_count": 0,
+      "cases": {
+        "cases": {
+          "dressed_coherence": {
+            "lc_rel_tol": 1e-6,
+            "q_cap": 1000000.0,
+            "qp_flux_selection_min_ratio": 100.0,
+            "sweet_spot_suppression_min_ratio": 10.0
+          },
+          "fem_foster_circuit_hd": {
+            "max_alpha_diff_hz": 5000000.0,
+            "max_f01_diff_hz": 5000000.0,
+            "max_fcav_diff_hz": 100000.0,
+            "max_foster_z_open_rel_err": 1e-10
+          },
+          "five_node_hd": {
+            "max_freq_diff_hz": 1000000.0,
+            "max_unitarity_err": 1e-12,
+            "n_cut": 10,
+            "n_ho_cut": 14,
+            "trunc_dim_2level": 18
+          },
+          "fluxonium_cross_basis": {
+            "ec_hz": 1000000000.0,
+            "ej_hz": 4000000000.0,
+            "el_hz": 500000000.0,
+            "flux_points_phi0": [
+              0.0,
+              0.5
+            ],
+            "max_rel_err": 1e-9,
+            "n_dvr": 121,
+            "n_ho_cut": 65
+          },
+          "irrotational_gauge": {
+            "flux_phi0": 0.31,
+            "max_irrotational_leakage": 1e-12,
+            "max_rel_diff": 1e-10
+          },
+          "kite_loop_hf": {
+            "flux_phi0": 0.17,
+            "max_deriv_rel_err": 1e-7
+          },
+          "seven_node_free_mutual": {
+            "expected_n_free": 1,
+            "max_boundary_occupation": 0.0001
+          },
+          "tier_a_determinism": {
+            "max_ulp_diff": 0
+          },
+          "transmon_mathieu": {
+            "c_j_f": 2e-15,
+            "c_s_f": 7e-14,
+            "e_j_hz": 15000000000.0,
+            "max_rel_err": 1e-11,
+            "n_charge_cut": 30,
+            "offset_charges_n_g": [
+              0.0,
+              0.27
+            ]
+          },
+          "willsch_harmonics": {
+            "c_f": 7e-14,
+            "e_j1_hz": 14000000000.0,
+            "e_j2_hz": -1200000000.0,
+            "e_j3_hz": 450000000.0,
+            "max_rel_err": 1e-11,
+            "n_g": 0.21
+          },
+          "zero_pi_four_node": {
+            "asymmetry_frac": 0.03,
+            "c_j_f": 2e-15,
+            "c_shunt_f": 4e-13,
+            "ej_hz": 6000000000.0,
+            "l_h": 8e-7,
+            "max_boundary_occupation": 0.0001,
+            "max_rel_err_sym_vs_asym_shift": 0.25
+          }
+        },
+        "schema_version": "1.0.0",
+        "standard": "ASME V&V 20-2009 (strict AND gates: accuracy AND residual AND boundary_occupation AND label_overlap)",
+        "strict_health_gate": {
+          "max_boundary_occupation": 0.0001,
+          "max_residual_hz_norm": 1e-9,
+          "min_label_overlap": 0.45
+        }
+      }
+    },
     {
       "id": "cqed_palace_q3d_squadds",
       "version": "1.0.0",
