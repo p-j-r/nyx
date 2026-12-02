@@ -101,7 +101,7 @@ solver_log = [
 
 ## One engine, four front-ends
 
-Every action in `nyx` calls the same versioned catalog of **119 JSON-Schema commands** (`nyx api list`), keeping results identical across four ways to run:
+Every action in `nyx` calls the same versioned catalog of **123 JSON-Schema commands** (`nyx api list`), keeping results identical across four ways to run:
 
 1. **The desktop window** (`nyx`, built on `eframe`/`egui` with `wgpu` rendering and live field probing).
 2. **Typed Monty scripts** (`*.nys`, Python syntax executed in an isolated `nyx-script-worker` sandbox).
