@@ -10,6 +10,10 @@
       0.25132741228718347
     ]
   ],
+  "facet_count": 6,
+  "edge3_count": 4,
+  "vertex_count": 4,
+  "total_facet_measure": 10.367255756846316,
   "names": [
     "conductor|dielectric",
     "inner.bottom",

@@ -1,17 +1,20 @@
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-nyx-Commercial
+// Copyright (C) 2026 p-j-r
 //! From a feature list to a *scene*: parameters evaluated, every profile instantiated (with transforms and pattern copies)
 //! into world-frame primitives, and one Boolean expression over primitives per overlay region (Cut and Pml already folded
 //! in). This is the Classify tier: it needs no arrangement. `Scene::classify` answers inside/outside with the painter rule.
 
+use crate::bvh::{AabbBvh3, Bbox3};
 use crate::error::{GeomError, GeomResult};
 use crate::expr::Env;
 use crate::math::*;
 use crate::model::*;
 use crate::prim::*;
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, OnceLock};
 
 /// Boolean expression over primitive indices.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Node {
     Empty,
     Prim(usize),
@@ -66,10 +69,33 @@ impl Node {
                     n => out.push(n),
                 }
             }
-            let mut uniq: Vec<Node> = vec![];
-            for n in out {
-                if !uniq.contains(&n) {
-                    uniq.push(n);
+            let mut uniq: Vec<Node> = Vec::with_capacity(out.len());
+            if out.len() <= 8 {
+                for n in out {
+                    if !uniq.contains(&n) {
+                        uniq.push(n);
+                    }
+                }
+            } else {
+                let mut seen_empty = false;
+                let mut seen_prims: BTreeSet<usize> = BTreeSet::new();
+                let mut seen_other: BTreeSet<Node> = BTreeSet::new();
+                for n in out {
+                    let is_new = match &n {
+                        Node::Empty => {
+                            let fresh = !seen_empty;
+                            seen_empty = true;
+                            fresh
+                        }
+                        Node::Prim(i) => seen_prims.insert(*i),
+                        other => !seen_other.contains(other) && {
+                            seen_other.insert(other.clone());
+                            true
+                        },
+                    };
+                    if is_new {
+                        uniq.push(n);
+                    }
                 }
             }
             uniq
@@ -234,6 +260,8 @@ pub struct Scene {
     pub auto_tags: Vec<(FeatureId, String, String)>,
     /// outward boundary-extruded absorbing layer specs to attach to the evaluated physical `Complex`
     pub outward_pmls: Vec<OutwardPmlSpec>,
+    /// Lazy 3D AABB BVH over `prims` (in `Scene`'s internal frame) for `O(log P)` point/margin queries.
+    pub bvh3: OnceLock<AabbBvh3>,
 }
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
@@ -248,7 +276,7 @@ pub struct Stats {
 #[derive(Default)]
 pub struct Cache {
     pub(crate) prims: HashMap<u64, Arc<Prim>>,
-    pub(crate) pairs: HashMap<(u64, u64, u64), Arc<crate::arrange::PairRes>>,
+    pub(crate) pairs: HashMap<(u64, u64), Arc<crate::arrange::PairRes>>,
     pub stats: Stats,
 }
 
@@ -263,11 +291,66 @@ impl Cache {
 }
 
 impl Scene {
+    /// Lazily builds and returns the deterministic 3D AABB BVH over `self.prims` in `Scene`'s internal frame.
+    pub fn prim_bvh(&self) -> &AabbBvh3 {
+        self.bvh3.get_or_init(|| {
+            let boxes: Vec<Bbox3> = self
+                .prims
+                .iter()
+                .map(|q| {
+                    let b = q.bbox3();
+                    if b.is_empty() {
+                        Bbox3::EMPTY
+                    } else if self.dim == 2 {
+                        Bbox3::new([b.lo[0], b.lo[1], 0.0], [b.hi[0], b.hi[1], 0.0])
+                    } else if !q.is_curved_solid() && q.poly.is_none() && q.z.0 == q.z.1 {
+                        // 2D sheet primitive in a 3D scene: `Prim::sdf3` ignores `p[2]` when `z.0 == z.1`.
+                        Bbox3::new([b.lo[0], b.lo[1], -1e100], [b.hi[0], b.hi[1], 1e100])
+                    } else {
+                        Bbox3::from_aabb(&b)
+                    }
+                })
+                .collect();
+            AabbBvh3::build(boxes)
+        })
+    }
+
     /// Region index of the point `p` (painter rule: the last region that contains it wins; holes and voids give `None`).
     pub fn classify(&self, p: V3) -> Option<usize> {
-        let bits: Vec<bool> = self.prims.iter().map(|q| q.sdf3(p, 0.0) < 0.0).collect();
-        self.region_of(&|i| bits[i])
+        if self.regions.is_empty() || self.prims.is_empty() {
+            return None;
+        }
+        let qp = if self.dim == 2 { [p[0], p[1], 0.0] } else { p };
+        let pad = 1e-9 * self.bounds.diagonal().max(1.0);
+        let mut inline_hits = [0usize; 32];
+        let mut n_hits = 0usize;
+        let mut spill_hits: Vec<usize> = Vec::new();
+        self.prim_bvh().query_point(qp, pad, |id| {
+            let idx = id as usize;
+            if self.prims[idx].sdf3(p, 0.0) < 0.0 {
+                if spill_hits.is_empty() {
+                    if n_hits < inline_hits.len() {
+                        inline_hits[n_hits] = idx;
+                        n_hits += 1;
+                    } else {
+                        spill_hits.reserve(64);
+                        spill_hits.extend_from_slice(&inline_hits);
+                        spill_hits.push(idx);
+                    }
+                } else {
+                    spill_hits.push(idx);
+                }
+            }
+        });
+        if spill_hits.is_empty() {
+            let active = &inline_hits[..n_hits];
+            self.region_of(&|i| active.contains(&i))
+        } else {
+            spill_hits.sort_unstable();
+            self.region_of(&|i| spill_hits.binary_search(&i).is_ok())
+        }
     }
+
     pub fn region_of(&self, bit: &dyn Fn(usize) -> bool) -> Option<usize> {
         for (i, r) in self.regions.iter().enumerate().rev() {
             if r.expr.eval(bit) {
@@ -276,21 +359,36 @@ impl Scene {
         }
         None
     }
+
     /// Smallest distance from `p` to any primitive boundary, capped at `margin`.
     pub fn sdf_bound(&self, p: V3, margin: f64) -> f64 {
-        self.prims.iter().filter(|q| !q.aux).map(|q| q.sdf3(p, margin).abs()).fold(margin, f64::min)
+        if margin <= 0.0 || self.prims.is_empty() {
+            return margin;
+        }
+        let qp = if self.dim == 2 { [p[0], p[1], 0.0] } else { p };
+        let pad = margin + 1e-9 * self.bounds.diagonal().max(1.0);
+        let mut best = margin;
+        self.prim_bvh().query_point(qp, pad, |id| {
+            let q = &self.prims[id as usize];
+            if !q.aux {
+                best = best.min(q.sdf3(p, best).abs());
+            }
+        });
+        best
     }
 }
 
-/// The sweep axis shared by all cylinders and extrusions of a model (z when there are none). A 2D model sweeps along y: the
-/// wafer frame has the cross-section in the x-z plane and the propagation direction y out of it.
+/// The sweep axis shared by all cylinders, cones, revolves, tori, and extrusions of a model (z when there are none). A 2D model
+/// sweeps along y: the wafer frame has the cross-section in the x-z plane and the propagation direction y out of it.
 pub fn stack_axis(list: &FeatureList) -> GeomResult<usize> {
     let mut found: Option<(usize, &str)> = None;
     for f in list.features.iter().filter(|f| !f.suppressed) {
         let a = match &f.op {
-            Op::Cylinder { axis, .. } | Op::Extrude { axis, .. } | Op::Cone { axis, .. } | Op::Revolve { axis, .. } => {
-                axis.index()
-            }
+            Op::Cylinder { axis, .. }
+            | Op::Extrude { axis, .. }
+            | Op::Cone { axis, .. }
+            | Op::Revolve { axis, .. }
+            | Op::Torus { axis, .. } => axis.index(),
             _ => continue,
         };
         match found {
@@ -751,9 +849,20 @@ impl Builder<'_> {
             }
             Op::Sphere { center, r } | Op::Torus { center, major: r, .. } => {
                 solid_only(self)?;
+                if let Op::Torus { axis, .. } = &f.op {
+                    if axis.index() != self.perm[2] {
+                        return Err(GeomError(format!(
+                            "Torus '{}' runs along {} while the model sweep axis is {}: curved solids in one model must share a sweep axis",
+                            f.name,
+                            axis.name(),
+                            ["x", "y", "z"][self.perm[2]]
+                        )));
+                    }
+                }
                 let c = self.ev3(center, f, "centre")?;
                 let k = xf.xy.scale();
-                let c = [xf.xy.apply([c[0], c[1]])[0], xf.xy.apply([c[0], c[1]])[1], xf.zs * c[2] + xf.zt];
+                let c_xy = xf.xy.apply([c[0], c[1]]);
+                let c = [c_xy[0], c_xy[1], xf.zs * c[2] + xf.zt];
                 let a = self.ev(r, f, if matches!(f.op, Op::Sphere { .. }) { "radius" } else { "major radius" })?;
                 pos("radius", a)?;
                 let body = if let Op::Torus { minor, .. } = &f.op {
@@ -1158,10 +1267,11 @@ pub fn build_scene(list: &FeatureList, cache: &mut Cache) -> GeomResult<Scene> {
         }
     }
     let model_box = |prims: &[Arc<Prim>]| prims.iter().filter(|p| !p.aux).fold(Aabb::EMPTY, |a, p| a.union(&p.bbox3()));
-    let diag = model_box(&b.prims).diagonal();
+    let mb = model_box(&b.prims);
+    let diag = mb.diagonal();
     let mut auto_tags = vec![];
     let after = list.features.iter().position(|f| f.id == overlay.id).unwrap_or(0);
-    let big_z = 4.0 * diag + 1.0;
+    let big_z = if diag > 0.0 { 10.0 * diag } else { 1.0 };
     // Cut: intersect every region with a half-space solid whose face `cut` lies on the plane (axis-aligned planes in 3D)
     for f in list.features[after..].iter().filter(|f| !f.suppressed) {
         let Op::Cut { normal, offset, keep } = &f.op else { continue };
@@ -1189,7 +1299,12 @@ pub fn build_scene(list: &FeatureList, cache: &mut Cache) -> GeomResult<Scene> {
             // z plane: a slab above or below `z = off / n_z`
             let zc = off / n[2];
             let keep_up = s * n[2] > 0.0;
-            let (z0, z1) = if keep_up { (zc, zc + big_z) } else { (zc - big_z, zc) };
+            let span_z = if mb.is_empty() {
+                4.0 * zc.abs() + 1.0
+            } else {
+                (10.0 * (diag + (mb.center()[2] - zc).abs())).max(1e-30)
+            };
+            let (z0, z1) = if keep_up { (zc, zc + span_z) } else { (zc - span_z, zc) };
             let lo = [scene_lo(&b.prims, 0) - big_z, scene_lo(&b.prims, 1) - big_z];
             let hi = [lo[0] + 3.0 * big_z + diag, lo[1] + 3.0 * big_z + diag];
             let mut p = Prim::new_styled(
@@ -1210,8 +1325,14 @@ pub fn build_scene(list: &FeatureList, cache: &mut Cache) -> GeomResult<Scene> {
             (p, true)
         } else {
             let (n2, off2) = ([n[0], n[1]], off);
-            let (q, d) = (mul2(n2, off2), perp(n2));
-            let big = 4.0 * diag + 4.0 * off2.abs() + 1.0;
+            let mc2 = if mb.is_empty() { [0.0, 0.0] } else { [mb.center()[0], mb.center()[1]] };
+            let q = sub2(mc2, mul2(n2, dot2(n2, mc2) - off2));
+            let d = perp(n2);
+            let big = if mb.is_empty() {
+                4.0 * off2.abs() + 1.0
+            } else {
+                (10.0 * (diag + (dot2(n2, mc2) - off2).abs())).max(1e-30)
+            };
             let sv = mul2(n2, s);
             let (p0, p1) = (sub2(q, mul2(d, big)), add2(q, mul2(d, big)));
             let pts = vec![p0, p1, add2(p1, mul2(sv, big)), add2(p0, mul2(sv, big))];
@@ -1740,6 +1861,7 @@ pub fn build_scene(list: &FeatureList, cache: &mut Cache) -> GeomResult<Scene> {
         axis,
         auto_tags,
         outward_pmls,
+        bvh3: OnceLock::new(),
     })
 }
 
@@ -1886,5 +2008,2407 @@ fn scene_lo(prims: &[Arc<Prim>], axis: usize) -> f64 {
         0.0
     } else {
         m.lo[axis]
+    }
+}
+
+// ============================================================================
+// World-Frame Posed 3D Scene (`Plc3Scene`), `needs_plc3`, & `build_plc3_scene`
+// ============================================================================
+
+/// World-frame 3D CSG scene over posed [`Prim3`] solids, [`RegionX`] painter layers,
+/// posed [`crate::plc3::SheetSpec`] sheets, half-space cuts, and [`OutwardPmlSpec`] absorbing specs.
+#[derive(Debug)]
+pub struct Plc3Scene {
+    pub dim: u8,
+    pub env: Env,
+    pub prims3: Vec<Prim3>,
+    pub prim_taper_rad: Vec<f64>,
+    pub regions: Vec<RegionX>,
+    pub sheets: Vec<crate::plc3::SheetSpec>,
+    pub cuts: Vec<([f64; 3], f64, Keep, FeatureId, String)>,
+    pub pins: Vec<LabelPin>,
+    pub bounds: Aabb,
+    pub warnings: Vec<String>,
+    pub naming: NameScheme,
+    pub axis: usize,
+    pub auto_tags: Vec<(FeatureId, String, String)>,
+    pub outward_pmls: Vec<OutwardPmlSpec>,
+    pub bvh3: OnceLock<AabbBvh3>,
+}
+
+impl Plc3Scene {
+    pub fn prim_bvh(&self) -> &AabbBvh3 {
+        self.bvh3.get_or_init(|| {
+            let boxes: Vec<Bbox3> = self
+                .prims3
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    if p.bbox.is_empty() {
+                        return Bbox3::EMPTY;
+                    }
+                    let taper = self.prim_taper_rad.get(i).copied().unwrap_or(0.0);
+                    if taper < 0.0 {
+                        if let SolidGeom::Prism { z, .. } = &p.solid {
+                            let flare = ((z.1 - z.0).abs() * (-taper).tan()) * p.pose.scale;
+                            return Bbox3::from_aabb(&p.bbox.pad(flare));
+                        }
+                    }
+                    Bbox3::from_aabb(&p.bbox)
+                })
+                .collect();
+            AabbBvh3::build(boxes)
+        })
+    }
+
+    fn prim_contains(&self, idx: usize, p_world: V3) -> bool {
+        let p = &self.prims3[idx];
+        let taper = self.prim_taper_rad.get(idx).copied().unwrap_or(0.0);
+        if taper != 0.0 {
+            if let SolidGeom::Prism { shape, xf, z, axis, .. } = &p.solid {
+                let q = p.pose.inv_apply(p_world);
+                let (zlo, zhi) = (z.0.min(z.1), z.0.max(z.1));
+                if q[2] < zlo || q[2] > zhi {
+                    return false;
+                }
+                let off_z = (q[2] - zlo) * taper.tan();
+                if let Ok(pr2) = Prim::new_styled(p.feature, String::new(), shape.clone(), *xf, true, Style::Plain, (0.0, 0.0), *axis) {
+                    return pr2.sdf([q[0], q[1]]) < -off_z;
+                }
+            }
+        }
+        p.sdf(p_world) < 0.0
+    }
+
+    pub fn region_of(&self, bit: &dyn Fn(usize) -> bool) -> Option<usize> {
+        for (i, r) in self.regions.iter().enumerate().rev() {
+            if r.expr.eval(bit) {
+                return if matches!(r.kind, RegionKind::Hole | RegionKind::Void) { None } else { Some(i) };
+            }
+        }
+        None
+    }
+
+    /// World-frame point classification (painter rule; holes, voids, and thick-sheet cavities return `None`).
+    pub fn classify(&self, p_world: V3) -> Option<usize> {
+        if self.regions.is_empty() || self.prims3.is_empty() {
+            return None;
+        }
+        let pad = 1e-9 * self.bounds.diagonal().max(1.0);
+        let mut hits: Vec<usize> = Vec::new();
+        self.prim_bvh().query_point(p_world, pad, |id| {
+            let idx = id as usize;
+            if self.prim_contains(idx, p_world) {
+                hits.push(idx);
+            }
+        });
+        hits.sort_unstable();
+        let reg = self.region_of(&|i| hits.binary_search(&i).is_ok())?;
+        // Check if `p_world` lies inside a finite-thickness sheet conductor cavity (`[z_local, z_local + thickness]`).
+        for sh in &self.sheets {
+            if sh.thickness <= 0.0 {
+                continue;
+            }
+            let q = sh.pose.inv_apply(p_world);
+            if q[2] > sh.z_local && q[2] < sh.z_local + sh.thickness {
+                let src: &[Prim3] = if sh.prims.is_empty() { &self.prims3 } else { &sh.prims };
+                let in_sh = sh.expr.eval(&|pidx| {
+                    let Some(lp) = src.get(pidx) else { return false };
+                    let SolidGeom::Prism { shape, xf, axis, .. } = &lp.solid else { return false };
+                    let ql = lp.pose.inv_apply(p_world);
+                    Prim::new_styled(lp.feature, String::new(), shape.clone(), *xf, true, Style::Plain, (0.0, 0.0), *axis)
+                        .is_ok_and(|pr2| pr2.sdf([ql[0], ql[1]]) < 0.0)
+                });
+                if in_sh {
+                    return None;
+                }
+            }
+        }
+        Some(reg)
+    }
+
+    /// Conservative world-frame unsigned distance bound capped at `margin`.
+    pub fn sdf_bound(&self, p_world: V3, margin: f64) -> f64 {
+        if margin <= 0.0 || self.prims3.is_empty() {
+            return margin;
+        }
+        let pad = margin + 1e-9 * self.bounds.diagonal().max(1.0);
+        let mut best = margin;
+        self.prim_bvh().query_point(p_world, pad, |id| {
+            let idx = id as usize;
+            let q = &self.prims3[idx];
+            if !q.aux {
+                let taper = self.prim_taper_rad.get(idx).copied().unwrap_or(0.0);
+                if taper != 0.0 {
+                    // Safe conservative bound for tapered curved/contour extrude: 0 inside/near wall.
+                    best = 0.0;
+                } else {
+                    best = best.min(q.sdf(p_world).abs());
+                }
+            }
+        });
+        best
+    }
+
+    /// Converts metadata and bounding boxes into a compatible world-frame `Scene` (`axis = 2`).
+    pub fn to_scene(&self) -> Scene {
+        let prims: Vec<Arc<Prim>> = self
+            .prims3
+            .iter()
+            .map(|p3| {
+                let b = if p3.bbox.is_empty() {
+                    Aabb::new([0.0, 0.0, 0.0], [1e-9, 1e-9, 1e-9])
+                } else {
+                    p3.bbox
+                };
+                let rings = plc3_rings_of_box(
+                    [b.lo[0], b.lo[1], b.lo[2]],
+                    [b.hi[0].max(b.lo[0] + 1e-15), b.hi[1].max(b.lo[1] + 1e-15), b.hi[2].max(b.lo[2] + 1e-15)],
+                );
+                Arc::new(Prim::new_poly(p3.feature, p3.name.clone(), Poly3::new(rings), p3.aux))
+            })
+            .collect();
+        Scene {
+            dim: self.dim,
+            env: self.env.clone(),
+            prims,
+            regions: self.regions.clone(),
+            sheets: Vec::new(),
+            pins: self.pins.clone(),
+            bounds: self.bounds,
+            warnings: self.warnings.clone(),
+            naming: self.naming,
+            axis: 2,
+            auto_tags: self.auto_tags.clone(),
+            outward_pmls: self.outward_pmls.clone(),
+            bvh3: OnceLock::new(),
+        }
+    }
+}
+
+fn axis_pose_3d(axis: usize) -> Pose3 {
+    let pm = axis_perm(axis);
+    let mut axes = [[0.0; 3]; 3];
+    for i in 0..3 {
+        axes[i][pm[i]] = 1.0;
+    }
+    Pose3 { origin: [0.0; 3], axes, scale: 1.0 }
+}
+
+fn plc3_rings_of_box(lo: V3, hi: V3) -> Vec<(Vec<V3>, String)> {
+    let c = |x: usize, y: usize, z: usize| [[lo[0], hi[0]][x], [lo[1], hi[1]][y], [lo[2], hi[2]][z]];
+    vec![
+        (vec![c(0, 0, 0), c(0, 1, 0), c(1, 1, 0), c(1, 0, 0)], "zmin".into()),
+        (vec![c(0, 0, 1), c(1, 0, 1), c(1, 1, 1), c(0, 1, 1)], "zmax".into()),
+        (vec![c(0, 0, 0), c(1, 0, 0), c(1, 0, 1), c(0, 0, 1)], "ymin".into()),
+        (vec![c(0, 1, 0), c(0, 1, 1), c(1, 1, 1), c(1, 1, 0)], "ymax".into()),
+        (vec![c(0, 0, 0), c(0, 0, 1), c(0, 1, 1), c(0, 1, 0)], "xmin".into()),
+        (vec![c(1, 0, 0), c(1, 1, 0), c(1, 1, 1), c(1, 0, 1)], "xmax".into()),
+    ]
+}
+
+fn node_bbox3(n: &Node, prims: &[Prim3]) -> Aabb {
+    match n {
+        Node::Empty => Aabb::EMPTY,
+        Node::Prim(i) => prims.get(*i).map_or(Aabb::EMPTY, |p| p.bbox),
+        Node::Union(v) => v.iter().fold(Aabb::EMPTY, |a, x| a.union(&node_bbox3(x, prims))),
+        Node::Inter(v) => {
+            let mut r: Option<Aabb> = None;
+            for x in v {
+                let b = node_bbox3(x, prims);
+                r = Some(match r {
+                    None => b,
+                    Some(a) => Aabb {
+                        lo: [0, 1, 2].map(|k| a.lo[k].max(b.lo[k])),
+                        hi: [0, 1, 2].map(|k| a.hi[k].min(b.hi[k])),
+                    },
+                });
+            }
+            r.unwrap_or(Aabb::EMPTY)
+        }
+        Node::Diff(a, _) => node_bbox3(a, prims),
+    }
+}
+
+/// Checks whether `stack::build` can evaluate `scene`'s curved bodies without hitting a LayerStack limitation.
+fn stack_can_place_curved_bodies(scene: &Scene) -> bool {
+    let diag = scene.bounds.diagonal();
+    if !diag.is_finite() || diag <= 0.0 {
+        return true;
+    }
+    let band = crate::arrange::GRAZE_K * 1e-9 * diag;
+    let prims = &scene.prims;
+
+    // 1. Check curved boolean clashes (`Diff(curved, flat)` or `Inter` mixing curved + flat or overlapping curved).
+    fn split_cf(n: &Node, prims: &[Arc<Prim>], curved: &mut Vec<usize>, flat: &mut Vec<usize>) {
+        let mut lv = Vec::new();
+        n.leaves(&mut lv);
+        for i in lv {
+            if prims[i].is_curved_solid() {
+                curved.push(i);
+            } else {
+                flat.push(i);
+            }
+        }
+    }
+    let clash_cf = |curved: &[usize], flat: &[usize]| -> bool {
+        curved.iter().any(|&c| {
+            let cb = prims[c].bbox3();
+            flat.iter().any(|&f| prims[f].bbox3().overlaps(&cb))
+        })
+    };
+    let clash_cc = |ca: &[usize], cb: &[usize]| -> bool {
+        ca.iter().any(|&a| {
+            cb.iter().any(|&b| {
+                if a == b {
+                    return false;
+                }
+                match (prims[a].body, prims[b].body) {
+                    (Some(Body::Sphere { c: c1, r: r1 }), Some(Body::Sphere { c: c2, r: r2 })) => {
+                        let d = norm3(sub3(c1, c2));
+                        !(d > r1 + r2 + band || d + r1.min(r2) < r1.max(r2) - band)
+                    }
+                    _ => prims[a].bbox3().pad(band).overlaps(&prims[b].bbox3()),
+                }
+            })
+        })
+    };
+    fn has_bad_bool(
+        n: &Node,
+        prims: &[Arc<Prim>],
+        clash_cf: &dyn Fn(&[usize], &[usize]) -> bool,
+        clash_cc: &dyn Fn(&[usize], &[usize]) -> bool,
+    ) -> bool {
+        match n {
+            Node::Empty | Node::Prim(_) => false,
+            Node::Union(v) => v.iter().any(|x| has_bad_bool(x, prims, clash_cf, clash_cc)),
+            Node::Diff(a, b) => {
+                let (mut ca, mut fa, mut cb, mut fb) = (vec![], vec![], vec![], vec![]);
+                split_cf(a, prims, &mut ca, &mut fa);
+                b.iter().for_each(|x| split_cf(x, prims, &mut cb, &mut fb));
+                if clash_cf(&ca, &fb) || clash_cc(&ca, &cb) {
+                    return true;
+                }
+                has_bad_bool(a, prims, clash_cf, clash_cc)
+                    || b.iter().any(|x| has_bad_bool(x, prims, clash_cf, clash_cc))
+            }
+            Node::Inter(v) => {
+                let parts: Vec<(Vec<usize>, Vec<usize>)> = v
+                    .iter()
+                    .map(|x| {
+                        let (mut c, mut f) = (vec![], vec![]);
+                        split_cf(x, prims, &mut c, &mut f);
+                        (c, f)
+                    })
+                    .collect();
+                for i in 0..parts.len() {
+                    for j in 0..parts.len() {
+                        if i != j && (clash_cf(&parts[i].0, &parts[j].1) || clash_cc(&parts[i].0, &parts[j].0)) {
+                            return true;
+                        }
+                    }
+                }
+                v.iter().any(|x| has_bad_bool(x, prims, clash_cf, clash_cc))
+            }
+        }
+    }
+    if scene.regions.iter().any(|r| has_bad_bool(&r.expr, prims, &clash_cf, &clash_cc)) {
+        return false;
+    }
+
+    // 2. Standalone non-sphere curved body without prismatic host (`raws.is_empty() && !has_sphere_host`).
+    let has_prismatic = prims.iter().any(|p| !p.is_curved_solid() && p.z.1 > p.z.0);
+    let has_sphere = prims.iter().any(|p| matches!(p.body, Some(Body::Sphere { .. })));
+    if !has_prismatic && !has_sphere {
+        return false;
+    }
+
+    // 3. Collect curved bodies and check pairwise clearance (`add_bodies`).
+    let curved_indices: Vec<usize> = (0..prims.len()).filter(|&i| prims[i].is_curved_solid()).collect();
+    for (ai, &ia) in curved_indices.iter().enumerate() {
+        let ba = prims[ia].bbox3();
+        for &ib in &curved_indices[ai + 1..] {
+            let bb = prims[ib].bbox3();
+            let ok = match (prims[ia].body, prims[ib].body) {
+                (Some(Body::Sphere { c: c1, r: r1 }), Some(Body::Sphere { c: c2, r: r2 })) => {
+                    let d = norm3(sub3(c1, c2));
+                    d > r1 + r2 + band || d + r1.min(r2) < r1.max(r2) - band
+                }
+                _ => !ba.pad(band).overlaps(&bb),
+            };
+            if !ok {
+                return false;
+            }
+        }
+    }
+
+    // 4. Check curved bodies against all non-curved primitives and sheets.
+    let corners_inside_sphere = |bb: Aabb, sc: V3, sr: f64| -> bool {
+        if sr <= band {
+            return false;
+        }
+        let mut d_max = 0.0_f64;
+        for &x in &[bb.lo[0], bb.hi[0]] {
+            for &y in &[bb.lo[1], bb.hi[1]] {
+                for &z in &[bb.lo[2], bb.hi[2]] {
+                    d_max = d_max.max(norm3(sub3([x, y, z], sc)));
+                }
+            }
+        }
+        d_max < sr - band
+    };
+
+    for &ia in &curved_indices {
+        let cp = &prims[ia];
+        let cb = cp.bbox3();
+        match cp.body {
+            Some(Body::Sphere { c, r }) => {
+                // Check sheets
+                for sh in &scene.sheets {
+                    let sb = sh.expr.bbox(prims);
+                    let sheet_bb = Aabb::new([sb.lo[0], sb.lo[1], sh.z - sh.etch_depth], [sb.hi[0], sb.hi[1], sh.z + sh.thickness]);
+                    if cb.pad(band).overlaps(&sheet_bb) && !corners_inside_sphere(sheet_bb, c, r) {
+                        return false;
+                    }
+                }
+                // Check non-curved prim caps and lateral walls
+                for (fi, fp) in prims.iter().enumerate() {
+                    if fi == ia || fp.is_curved_solid() {
+                        continue;
+                    }
+                    let fb = fp.bbox3();
+                    if !cb.pad(band).overlaps(&fb) {
+                        continue;
+                    }
+                    if corners_inside_sphere(fb, c, r) {
+                        continue;
+                    }
+                    // Sphere must lie strictly inside `fp` clear of its z-caps and lateral walls by `> band`.
+                    let (zlo, zhi) = (fp.z.0.min(fp.z.1), fp.z.0.max(fp.z.1));
+                    if c[2] - r <= zlo + band || c[2] + r >= zhi - band {
+                        return false;
+                    }
+                    if fp.sdf([c[0], c[1]]) >= -(r + band) {
+                        return false;
+                    }
+                }
+            }
+            _ => {
+                // Non-sphere curved solid (`Torus`, `Cone`, `Revolve`): `cb.pad(band)` must not touch any flat face or sheet.
+                for sh in &scene.sheets {
+                    let sb = sh.expr.bbox(prims);
+                    let sheet_bb = Aabb::new([sb.lo[0], sb.lo[1], sh.z - sh.etch_depth], [sb.hi[0], sb.hi[1], sh.z + sh.thickness]);
+                    if cb.pad(band).overlaps(&sheet_bb) {
+                        return false;
+                    }
+                }
+                for (fi, fp) in prims.iter().enumerate() {
+                    if fi == ia || fp.is_curved_solid() {
+                        continue;
+                    }
+                    let fb = fp.bbox3();
+                    if !cb.pad(band).overlaps(&fb) {
+                        continue;
+                    }
+                    let (zlo, zhi) = (fp.z.0.min(fp.z.1), fp.z.0.max(fp.z.1));
+                    if cb.lo[2] <= zlo + band || cb.hi[2] >= zhi - band {
+                        return false;
+                    }
+                    // All 4 XY bbox corners must lie strictly inside `fp` by `> band`, and no 2D edge of `fp` may overlap `cb`.
+                    for &qx in &[cb.lo[0], cb.hi[0]] {
+                        for &qy in &[cb.lo[1], cb.hi[1]] {
+                            if fp.sdf([qx, qy]) >= -band {
+                                return false;
+                            }
+                        }
+                    }
+                    let pad_xy = Aabb::new([cb.lo[0] - band, cb.lo[1] - band, 0.0], [cb.hi[0] + band, cb.hi[1] + band, 0.0]);
+                    let seg_hits_pad = |g: &DGeom| -> bool {
+                        let bb = match *g {
+                            DGeom::Line { p0, p1 } => {
+                                Aabb::new([p0[0].min(p1[0]), p0[1].min(p1[1]), 0.0], [p0[0].max(p1[0]), p0[1].max(p1[1]), 0.0])
+                            }
+                            DGeom::Arc { c, r, .. } => {
+                                Aabb::new([c[0] - r, c[1] - r, 0.0], [c[0] + r, c[1] + r, 0.0])
+                            }
+                            DGeom::Ell { c, a, b, .. } => {
+                                let rm = a.max(b);
+                                Aabb::new([c[0] - rm, c[1] - rm, 0.0], [c[0] + rm, c[1] + rm, 0.0])
+                            }
+                            DGeom::QuadBezier { p0, p1, p2 } => {
+                                let lo = [p0[0].min(p1[0]).min(p2[0]), p0[1].min(p1[1]).min(p2[1]), 0.0];
+                                let hi = [p0[0].max(p1[0]).max(p2[0]), p0[1].max(p1[1]).max(p2[1]), 0.0];
+                                Aabb::new(lo, hi)
+                            }
+                            DGeom::CubicBezier { p0, p1, p2, p3 } => {
+                                let lo = [
+                                    p0[0].min(p1[0]).min(p2[0]).min(p3[0]),
+                                    p0[1].min(p1[1]).min(p2[1]).min(p3[1]),
+                                    0.0,
+                                ];
+                                let hi = [
+                                    p0[0].max(p1[0]).max(p2[0]).max(p3[0]),
+                                    p0[1].max(p1[1]).max(p2[1]).max(p3[1]),
+                                    0.0,
+                                ];
+                                Aabb::new(lo, hi)
+                            }
+                        };
+                        bb.overlaps(&pad_xy)
+                    };
+                    if fp.segs.iter().any(|s| seg_hits_pad(&s.geom)) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+
+    true
+}
+
+/// Semantic classifier returning `true` when a 3D `FeatureList` requires the general Option 1.5
+/// `build_plc3_scene` + `plc3` pipeline rather than `LayerStack` or pure-polyhedral `planar`.
+pub fn needs_plc3(list: &FeatureList) -> bool {
+    if list.dim != 3 || list.validate().is_err() {
+        return false;
+    }
+    let mut env = Env::default();
+    for p in &list.params {
+        let Ok(v) = env.eval(&p.value, "") else {
+            return false;
+        };
+        if !v.is_finite() {
+            return false;
+        }
+        env.vars.push((p.name.clone(), v));
+    }
+
+    let Some(ov_pos) = list.features.iter().position(|f| !f.suppressed && matches!(f.op, Op::Overlay { .. })) else {
+        return false;
+    };
+    let Op::Overlay { regions, .. } = &list.features[ov_pos].op else {
+        return false;
+    };
+
+    // Collect reachable active features from Overlay regions, Sheets, and post-Overlay Pml windows.
+    let by_id: BTreeMap<FeatureId, &Feature> = list.features.iter().map(|f| (f.id, f)).collect();
+    let mut reachable: BTreeSet<FeatureId> = BTreeSet::new();
+    let mut stack: Vec<(FeatureId, usize)> = Vec::new();
+    for r in regions {
+        stack.push((r.input, 0));
+    }
+    let mut has_active_sheet = false;
+    let mut sheet_inputs: Vec<FeatureId> = Vec::new();
+    for f in list.features.iter().filter(|f| !f.suppressed) {
+        if let Op::Sheet { input, .. } = &f.op {
+            has_active_sheet = true;
+            sheet_inputs.push(*input);
+            stack.push((*input, 0));
+        }
+    }
+    for f in list.features[ov_pos + 1..].iter().filter(|f| !f.suppressed) {
+        if let Op::Pml { window: Some(w), .. } = &f.op {
+            if *w != 0 {
+                stack.push((*w, 0));
+            }
+        }
+    }
+    while let Some((id, depth)) = stack.pop() {
+        if depth > 256 || !reachable.insert(id) {
+            continue;
+        }
+        let Some(&f) = by_id.get(&id) else {
+            continue;
+        };
+        if f.suppressed {
+            continue;
+        }
+        for child in f.op.inputs() {
+            stack.push((child, depth + 1));
+        }
+    }
+
+    // Genuine validity errors (un-extruded 2D profile directly in Overlay, or 3D solid inside Sheet)
+    // stay false so `build_scene` / `planar::build_scene` reports their standard diagnostic.
+    fn is_3d_solid_tree(id: FeatureId, by_id: &BTreeMap<FeatureId, &Feature>, depth: usize) -> bool {
+        if depth > 256 {
+            return true;
+        }
+        let Some(&f) = by_id.get(&id) else {
+            return true;
+        };
+        if f.suppressed {
+            return true;
+        }
+        match &f.op {
+            Op::Rect { .. }
+            | Op::RoundedRect { .. }
+            | Op::Circle { .. }
+            | Op::Ellipse { .. }
+            | Op::Polygon { .. }
+            | Op::Polygons { .. } => false,
+            Op::Transform { input, .. } | Op::Pattern { input, .. } => is_3d_solid_tree(*input, by_id, depth + 1),
+            Op::Union { ids } | Op::Intersect { ids } => ids.iter().all(|&c| is_3d_solid_tree(c, by_id, depth + 1)),
+            Op::Difference { a, b } => {
+                is_3d_solid_tree(*a, by_id, depth + 1) && b.iter().all(|&c| is_3d_solid_tree(c, by_id, depth + 1))
+            }
+            _ => true,
+        }
+    }
+    for r in regions {
+        if !is_3d_solid_tree(r.input, &by_id, 0) {
+            return false;
+        }
+    }
+
+    // 0. General 3D Bishop sweeps and smooth C1/C2 lofts always use Option 1.5 plc3.
+    let has_sweep_or_loft = list
+        .features
+        .iter()
+        .filter(|f| !f.suppressed && reachable.contains(&f.id))
+        .any(|f| matches!(f.op, Op::Sweep { .. } | Op::Loft { .. }));
+    if has_sweep_or_loft {
+        return true;
+    }
+
+    // 1. Mixed sweep axes across reachable/active sweep features -> requires plc3!
+    let Ok(sweep_ax) = stack_axis(list) else {
+        return true;
+    };
+
+    // 2. Sheet with out-of-plane 3D transform (translate/mirror along sweep axis, or non-sweep rotate/polar).
+    let mut sheet_stack: Vec<(FeatureId, usize)> = sheet_inputs.iter().map(|&id| (id, 0)).collect();
+    let mut sheet_seen: BTreeSet<FeatureId> = BTreeSet::new();
+    while let Some((id, depth)) = sheet_stack.pop() {
+        if depth > 256 || !sheet_seen.insert(id) {
+            continue;
+        }
+        let Some(&f) = by_id.get(&id) else {
+            continue;
+        };
+        if f.suppressed {
+            continue;
+        }
+        match &f.op {
+            Op::Transform { input, steps } => {
+                for s in steps {
+                    match s {
+                        TStep::Translate(v) => {
+                            if env.eval(&v[sweep_ax], "").is_ok_and(|val| val.abs() > 1e-15) {
+                                return true;
+                            }
+                        }
+                        TStep::Mirror { axis, .. } if axis.index() == sweep_ax => return true,
+                        TStep::Rotate { axis, deg, .. }
+                            if axis.index() != sweep_ax
+                                && env.eval(deg, "").is_ok_and(|d| (d.rem_euclid(360.0)).abs() > 1e-9) =>
+                        {
+                            return true;
+                        }
+                        _ => {}
+                    }
+                }
+                sheet_stack.push((*input, depth + 1));
+            }
+            Op::Pattern { input, kind: PatternKind::Polar { axis, .. }, .. } if axis.index() != sweep_ax => {
+                return true;
+            }
+            _ => {
+                for c in f.op.inputs() {
+                    sheet_stack.push((c, depth + 1));
+                }
+            }
+        }
+    }
+
+    // 3. When `planar::needs_planar(list)` is true, check if any feature goes beyond pure-polyhedral `planar`.
+    if crate::planar::needs_planar(list) {
+        if has_active_sheet {
+            return true;
+        }
+        let has_non_planar_geom = list.features.iter().filter(|f| !f.suppressed && reachable.contains(&f.id)).any(|f| {
+            match &f.op {
+                Op::Cylinder { .. }
+                | Op::Sphere { .. }
+                | Op::Cone { .. }
+                | Op::Torus { .. }
+                | Op::Revolve { .. }
+                | Op::Circle { .. }
+                | Op::Ellipse { .. }
+                | Op::RoundedRect { .. }
+                | Op::Polygons { .. } => true,
+                Op::Extrude { profile, taper_deg: Some(t), .. } => {
+                    if env.eval(t, "").is_ok_and(|tv| tv.abs() > 0.0) {
+                        if let Some(&pf) = by_id.get(profile) {
+                            if let Op::Polygon { pts, .. } = &pf.op {
+                                let p2: Vec<V2> =
+                                    pts.iter().filter_map(|q| Some([env.eval(&q[0], "").ok()?, env.eval(&q[1], "").ok()?])).collect();
+                                if p2.len() == pts.len() && p2.len() >= 3 {
+                                    let (ccw, _) = ccw_polygon(&p2, &vec![String::new(); p2.len()]);
+                                    let n = ccw.len();
+                                    let convex = (0..n).all(|i| {
+                                        let e1 = sub2(ccw[(i + 1) % n], ccw[i]);
+                                        let e2 = sub2(ccw[(i + 2) % n], ccw[(i + 1) % n]);
+                                        cross2(e1, e2) >= -1e-12 * norm2(e1) * norm2(e2)
+                                    });
+                                    return !convex;
+                                }
+                            }
+                        }
+                    }
+                    false
+                }
+                _ => false,
+            }
+        });
+        if has_non_planar_geom {
+            return true;
+        }
+        return false;
+    }
+
+    // 4. Single-axis model with curved 3D bodies (`Sphere`, `Cone`, `Torus`, `Revolve`):
+    // keep `LayerStack` when all curved bodies sit clear of flat faces and booleans; route to `plc3` otherwise!
+    let has_curved_body = list
+        .features
+        .iter()
+        .filter(|f| !f.suppressed && reachable.contains(&f.id))
+        .any(|f| matches!(f.op, Op::Sphere { .. } | Op::Cone { .. } | Op::Torus { .. } | Op::Revolve { .. }));
+    if has_curved_body {
+        let mut tmp_cache = Cache::new();
+        let probe = if let Some(norm_list) = crate::planar::normalize_for_stack(list) {
+            build_scene(&norm_list, &mut tmp_cache)
+        } else {
+            build_scene(list, &mut tmp_cache)
+        };
+        if let Ok(sc) = probe {
+            if !stack_can_place_curved_bodies(&sc) {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+#[derive(Clone, Copy)]
+struct ExtrudeCtx {
+    axis: usize,
+    zlo: f64,
+    zhi: f64,
+    taper_rad: f64,
+}
+
+#[derive(Clone, Copy)]
+struct SheetCtx {
+    axis: usize,
+    z_local: f64,
+}
+
+type Plc3MemoKey = (FeatureId, u64, String, u64, u64, u64, u8);
+
+#[derive(Clone)]
+enum ProfileExpr2 {
+    Empty,
+    Leaf { fid: FeatureId, shape: LShape, xf: Xf2, tag: String },
+    Union(Vec<ProfileExpr2>),
+    Inter(Vec<ProfileExpr2>),
+    Diff(Box<ProfileExpr2>, Vec<ProfileExpr2>),
+}
+
+impl ProfileExpr2 {
+    fn into_single_leaf(self) -> Option<(LShape, Xf2)> {
+        match self {
+            ProfileExpr2::Leaf { shape, xf, .. } => Some((shape, xf)),
+            ProfileExpr2::Union(mut v) | ProfileExpr2::Inter(mut v) if v.len() == 1 => {
+                v.pop().and_then(Self::into_single_leaf)
+            }
+            _ => None,
+        }
+    }
+}
+
+struct Plc3Builder<'a> {
+    list: &'a FeatureList,
+    env: &'a Env,
+    prims3: Vec<Prim3>,
+    prim_taper_rad: Vec<f64>,
+    memo: BTreeMap<Plc3MemoKey, usize>,
+    index: BTreeMap<FeatureId, usize>,
+    depth: usize,
+    extrude: Option<ExtrudeCtx>,
+    sheet: Option<SheetCtx>,
+    polygon_pins: Vec<((FeatureId, u64, String), Vec<V2>)>,
+}
+
+impl Plc3Builder<'_> {
+    fn ev(&self, e: &crate::expr::Expr, feat: &Feature, what: &str) -> GeomResult<f64> {
+        self.env.eval(e, &format!("{what} of feature '{}'", feat.name))
+    }
+    fn ev2(&self, e: &[crate::expr::Expr; 2], f: &Feature, what: &str) -> GeomResult<V2> {
+        Ok([self.ev(&e[0], f, what)?, self.ev(&e[1], f, what)?])
+    }
+    fn ev3_world(&self, e: &[crate::expr::Expr; 3], f: &Feature, what: &str) -> GeomResult<V3> {
+        Ok([self.ev(&e[0], f, what)?, self.ev(&e[1], f, what)?, self.ev(&e[2], f, what)?])
+    }
+
+    fn pose_hash(pose: &Pose3) -> u64 {
+        let mut h = Hasher64::new();
+        let clean = |x: f64| if x == 0.0 { 0.0 } else { x };
+        h.f64(clean(pose.origin[0])).f64(clean(pose.origin[1])).f64(clean(pose.origin[2]));
+        for ax in &pose.axes {
+            h.f64(clean(ax[0])).f64(clean(ax[1])).f64(clean(ax[2]));
+        }
+        h.f64(clean(pose.scale));
+        h.finish()
+    }
+
+    fn step_pose(&self, s: &TStep, f: &Feature) -> GeomResult<Pose3> {
+        let axis_vec = |a: Axis| match a {
+            Axis::X => [1.0, 0.0, 0.0],
+            Axis::Y => [0.0, 1.0, 0.0],
+            Axis::Z => [0.0, 0.0, 1.0],
+        };
+        Ok(match s {
+            TStep::Translate(v) => Pose3 { origin: self.ev3_world(v, f, "translation")?, ..Pose3::ID },
+            TStep::Rotate { axis, deg, about } => {
+                let ang = self.ev(deg, f, "rotation angle")?.to_radians();
+                let c = self.ev3_world(about, f, "rotation centre")?;
+                let aff = Aff3::rotation(axis_vec(*axis), ang, c);
+                Pose3 {
+                    origin: aff.t,
+                    axes: [aff.apply_dir([1.0, 0.0, 0.0]), aff.apply_dir([0.0, 1.0, 0.0]), aff.apply_dir([0.0, 0.0, 1.0])],
+                    scale: 1.0,
+                }
+            }
+            TStep::Mirror { axis, at } => {
+                let pos = self.ev(at, f, "mirror position")?;
+                let k = axis.index();
+                let mut origin = [0.0; 3];
+                origin[k] = 2.0 * pos;
+                let mut axes = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+                axes[k][k] = -1.0;
+                Pose3 { origin, axes, scale: 1.0 }
+            }
+            TStep::Scale { factor, about } => {
+                let k = self.ev(factor, f, "scale factor")?;
+                if k <= 0.0 {
+                    return Err(GeomError(format!("Transform '{}' has scale factor {k}; it must be positive", f.name)));
+                }
+                let c = self.ev3_world(about, f, "scale centre")?;
+                Pose3 { origin: mul3(c, 1.0 - k), axes: Pose3::ID.axes, scale: k }
+            }
+        })
+    }
+
+    fn push_prim(&mut self, key: Plc3MemoKey, p3: Prim3, taper_rad: f64) -> Node {
+        if let Some(&idx) = self.memo.get(&key) {
+            return Node::Prim(idx);
+        }
+        let idx = self.prims3.len();
+        self.prims3.push(p3);
+        self.prim_taper_rad.push(taper_rad);
+        self.memo.insert(key, idx);
+        Node::Prim(idx)
+    }
+
+    fn profile_raw(&self, id: FeatureId) -> GeomResult<(Vec<V2>, Vec<String>)> {
+        let Some(&fi) = self.index.get(&id) else {
+            return Err(GeomError(format!("unknown feature id {id}")));
+        };
+        let f = &self.list.features[fi];
+        match &f.op {
+            Op::Rect { min, max } => {
+                let (a, b) = (self.ev2(min, f, "min corner")?, self.ev2(max, f, "max corner")?);
+                let (lo, hi) = ([a[0].min(b[0]), a[1].min(b[1])], [a[0].max(b[0]), a[1].max(b[1])]);
+                if hi[0] <= lo[0] || hi[1] <= lo[1] {
+                    return Err(GeomError(format!("Rect '{}' has zero or negative width or height", f.name)));
+                }
+                Ok((
+                    vec![lo, [hi[0], lo[1]], hi, [lo[0], hi[1]]],
+                    ["bottom", "right", "top", "left"].map(String::from).to_vec(),
+                ))
+            }
+            Op::Polygon { pts, names } => {
+                let p: Vec<V2> = pts.iter().map(|q| self.ev2(q, f, "point")).collect::<GeomResult<_>>()?;
+                let nm: Vec<String> =
+                    if names.is_empty() { (0..p.len()).map(|i| format!("e{i}")).collect() } else { names.clone() };
+                if p.len() < 3 || nm.len() != p.len() || polygon_area(&p).abs() <= 1e-300 {
+                    return Err(GeomError(format!(
+                        "Polygon '{}' needs 3 or more points, one name per edge, and an area",
+                        f.name
+                    )));
+                }
+                Ok(ccw_polygon(&p, &nm))
+            }
+            op => Err(GeomError(format!(
+                "{} '{}' cannot be revolved: only Rect and Polygon profiles can",
+                op.kind(),
+                f.name
+            ))),
+        }
+    }
+
+    fn tapered_poly_prim(
+        &self,
+        f: &Feature,
+        pts: &[V2],
+        roles: &[String],
+        (zlo, zhi, taper_rad, axis): (f64, f64, f64, usize),
+        pose: Pose3,
+        suffix: &str,
+    ) -> GeomResult<Prim3> {
+        let off = (zhi - zlo) * taper_rad.tan();
+        let n = pts.len();
+        let top: Vec<V2> = if off == 0.0 {
+            pts.to_vec()
+        } else {
+            let lines: Vec<(V2, V2)> = (0..n)
+                .map(|i| {
+                    let (a, b) = (pts[i], pts[(i + 1) % n]);
+                    let d = sub2(b, a);
+                    let nrm = mul2(perp(d), 1.0 / norm2(d).max(1e-30));
+                    (add2(a, mul2(nrm, off)), d)
+                })
+                .collect();
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                let (p, d) = lines[(i + n - 1) % n];
+                let (q, e) = lines[i];
+                let den = cross2(e, d);
+                if den.abs() < 1e-12 * norm2(d) * norm2(e) {
+                    return Err(GeomError(format!(
+                        "Extrude '{}': two neighbouring edges are parallel; a tapered extrusion needs corners",
+                        f.name
+                    )));
+                }
+                out.push(add2(q, mul2(e, cross2(sub2(p, q), d) / den)));
+            }
+            let area = polygon_area(&out);
+            let flipped = (0..n).any(|i| dot2(sub2(out[(i + 1) % n], out[i]), sub2(pts[(i + 1) % n], pts[i])) <= 0.0);
+            if area <= 1e-9 * polygon_area(pts) || flipped {
+                return Err(GeomError(format!(
+                    "Extrude '{}': the taper closes the profile before reaching the top; use a smaller angle or height",
+                    f.name
+                )));
+            }
+            out
+        };
+        let perm = axis_perm(axis);
+        let lift = |q: V2, z: f64| -> V3 {
+            let mut o = [0.0; 3];
+            o[perm[0]] = q[0];
+            o[perm[1]] = q[1];
+            o[perm[2]] = z;
+            o
+        };
+        let flip = axis_handedness(axis) < 0.0;
+        let orient_ring = |mut r: Vec<V3>| -> Vec<V3> {
+            if flip {
+                r.reverse();
+            }
+            r
+        };
+        let mut rings = vec![
+            (
+                orient_ring(pts.iter().rev().map(|&q| lift(q, zlo)).collect()),
+                cap_role(axis, false),
+            ),
+            (
+                orient_ring(top.iter().map(|&q| lift(q, zhi)).collect()),
+                cap_role(axis, true),
+            ),
+        ];
+        for i in 0..n {
+            let j = (i + 1) % n;
+            rings.push((
+                orient_ring(vec![lift(pts[i], zlo), lift(pts[j], zlo), lift(top[j], zhi), lift(top[i], zhi)]),
+                format!("side:{}", roles[i]),
+            ));
+        }
+        Ok(Prim3::new(f.id, format!("{}{suffix}", f.name), pose, SolidGeom::Poly(Poly3::new(rings)), false))
+    }
+
+    fn eval_basic_profile_shape(&self, f: &Feature) -> GeomResult<(LShape, Xf2)> {
+        let pos = |what: &str, v: f64| -> GeomResult<f64> {
+            if v > 0.0 && v.is_finite() {
+                Ok(v)
+            } else {
+                Err(GeomError(format!("{} '{}' has {what} {v}; it must be positive", f.op.kind(), f.name)))
+            }
+        };
+        match &f.op {
+            Op::Rect { min, max } | Op::RoundedRect { min, max, .. } => {
+                let (a, b) = (self.ev2(min, f, "min corner")?, self.ev2(max, f, "max corner")?);
+                let (lo, hi) = ([a[0].min(b[0]), a[1].min(b[1])], [a[0].max(b[0]), a[1].max(b[1])]);
+                pos("width", hi[0] - lo[0])?;
+                pos("height", hi[1] - lo[1])?;
+                let shape = if let Op::RoundedRect { r, .. } = &f.op {
+                    let rv = self.ev(r, f, "corner radius")?;
+                    if rv < 0.0 || rv > 0.5 * (hi[0] - lo[0]).min(hi[1] - lo[1]) {
+                        return Err(GeomError(format!(
+                            "RoundedRect '{}' has corner radius {rv}; it must lie between 0 and half the smaller side",
+                            f.name
+                        )));
+                    }
+                    if rv == 0.0 {
+                        LShape::Rect { lo, hi }
+                    } else {
+                        LShape::Rounded { lo, hi, r: rv }
+                    }
+                } else {
+                    LShape::Rect { lo, hi }
+                };
+                Ok((shape, Xf2::ID))
+            }
+            Op::Circle { center, r } => {
+                let (c, rv) = (self.ev2(center, f, "centre")?, self.ev(r, f, "radius")?);
+                pos("radius", rv)?;
+                Ok((LShape::Circle { c, r: rv }, Xf2::ID))
+            }
+            Op::Ellipse { center, radii, angle_deg } => {
+                let (c, ab, ang) =
+                    (self.ev2(center, f, "centre")?, self.ev2(radii, f, "radii")?, self.ev(angle_deg, f, "angle")?);
+                pos("semi-axis", ab[0])?;
+                pos("semi-axis", ab[1])?;
+                let rot = Xf2::translate(c).after(&Xf2::rotate(ang.to_radians()));
+                Ok((LShape::Ellipse { c: [0.0, 0.0], a: ab[0], b: ab[1] }, rot))
+            }
+            Op::Polygon { pts, names } => {
+                if pts.len() < 3 {
+                    return Err(GeomError(format!("Polygon '{}' needs at least 3 points", f.name)));
+                }
+                if !names.is_empty() && names.len() != pts.len() {
+                    return Err(GeomError(format!(
+                        "Polygon '{}' has {} points but {} edge names",
+                        f.name,
+                        pts.len(),
+                        names.len()
+                    )));
+                }
+                let p: Vec<V2> = pts.iter().map(|q| self.ev2(q, f, "point")).collect::<GeomResult<_>>()?;
+                let nm: Vec<String> =
+                    if names.is_empty() { (0..p.len()).map(|i| format!("e{i}")).collect() } else { names.clone() };
+                if (0..nm.len()).any(|i| nm[..i].contains(&nm[i])) {
+                    return Err(GeomError(format!("Polygon '{}' has repeated edge names", f.name)));
+                }
+                if polygon_area(&p).abs()
+                    <= 1e-12 * p.iter().map(|q| q[0].abs().max(q[1].abs())).fold(0.0, f64::max).powi(2)
+                {
+                    return Err(GeomError(format!("Polygon '{}' has zero area", f.name)));
+                }
+                let (pts_ccw, nm_ccw) = ccw_polygon(&p, &nm);
+                Ok((LShape::Poly { pts: pts_ccw, names: nm_ccw }, Xf2::ID))
+            }
+            op => Err(GeomError(format!("feature '{}' ({}) is not a basic 2D profile", f.name, op.kind()))),
+        }
+    }
+
+    fn eval_polygons_lshapes(&self, f: &Feature, scale: f64) -> GeomResult<(Vec<LShape>, Vec<LShape>)> {
+        let Op::Polygons { polygons, holes, simplify_tol, min_hole_area, arc_tol } = &f.op else {
+            return Err(GeomError(format!("feature '{}' is not Polygons", f.name)));
+        };
+        if polygons.is_empty() {
+            return Err(GeomError(format!("Polygons '{}' needs at least one outer polygon", f.name)));
+        }
+        let tol = self.ev(simplify_tol, f, "simplify_tol")?;
+        let min_hole = self.ev(min_hole_area, f, "min_hole_area")?;
+        let atol = self.ev(arc_tol, f, "arc_tol")?;
+        if atol < 0.0 || !atol.is_finite() {
+            return Err(GeomError(format!(
+                "Polygons '{}' has arc_tol ({atol}); it must be non-negative and finite",
+                f.name
+            )));
+        }
+        let mut raw_polys = Vec::with_capacity(polygons.len());
+        for ring in polygons {
+            raw_polys.push(ring.iter().map(|q| self.ev2(q, f, "point")).collect::<GeomResult<Vec<_>>>()?);
+        }
+        let mut raw_holes = Vec::with_capacity(holes.len());
+        for ring in holes {
+            raw_holes.push(ring.iter().map(|q| self.ev2(q, f, "hole point")).collect::<GeomResult<Vec<_>>>()?);
+        }
+        let sc = scale.max(1e-30);
+        let local_tol = tol / sc;
+        let local_min_hole = min_hole / (sc * sc);
+        let local_atol = atol / sc;
+        if local_atol > 0.0 {
+            let (outers, surviving_holes) =
+                crate::poly_batch::fit_rings_with_pins(&raw_polys, &raw_holes, &[], local_tol, local_min_hole, local_atol)?;
+            Ok((
+                outers.into_iter().map(|segs| LShape::Contour { segs }).collect(),
+                surviving_holes.into_iter().map(|segs| LShape::Contour { segs }).collect(),
+            ))
+        } else {
+            let (outers, surviving_holes) =
+                crate::poly_batch::simplify_rings_with_pins(&raw_polys, &raw_holes, &[], local_tol, local_min_hole)?;
+            let to_poly = |p: Vec<V2>| -> LShape {
+                let nm: Vec<String> = (0..p.len()).map(|i| format!("e{i}")).collect();
+                let (pts_ccw, nm_ccw) = ccw_polygon(&p, &nm);
+                LShape::Poly { pts: pts_ccw, names: nm_ccw }
+            };
+            Ok((outers.into_iter().map(to_poly).collect(), surviving_holes.into_iter().map(to_poly).collect()))
+        }
+    }
+
+    fn step_xf2(&self, s: &TStep, f: &Feature) -> GeomResult<Xf2> {
+        Ok(match s {
+            TStep::Translate(v) => {
+                let dx = self.ev(&v[0], f, "x translation")?;
+                let dy = self.ev(&v[1], f, "y translation")?;
+                let dz = self.ev(&v[2], f, "z translation")?;
+                if dz.abs() > 1e-12 {
+                    return Err(GeomError(format!(
+                        "2D Transform '{}' has non-zero z translation ({dz}); expected 0",
+                        f.name
+                    )));
+                }
+                Xf2::translate([dx, dy])
+            }
+            TStep::Rotate { axis, deg, about } => {
+                let a = self.ev(deg, f, "rotation angle")?;
+                let rem = a.rem_euclid(360.0);
+                if *axis != Axis::Z && rem.abs() > 1e-9 && (360.0 - rem).abs() > 1e-9 {
+                    return Err(GeomError(format!(
+                        "2D Transform '{}' rotates around {axis:?}; only Axis::Z is valid for 2D profiles",
+                        f.name
+                    )));
+                }
+                let c = [self.ev(&about[0], f, "rotation centre x")?, self.ev(&about[1], f, "rotation centre y")?];
+                Xf2::translate(c).after(&Xf2::rotate(a.to_radians())).after(&Xf2::translate([-c[0], -c[1]]))
+            }
+            TStep::Mirror { axis, at } => {
+                if *axis == Axis::Z {
+                    return Err(GeomError(format!(
+                        "2D Transform '{}' mirrors across Z; only X or Y is valid for 2D profiles",
+                        f.name
+                    )));
+                }
+                let p = self.ev(at, f, "mirror position")?;
+                Xf2::mirror(axis.index(), p)
+            }
+            TStep::Scale { factor, about } => {
+                let k = self.ev(factor, f, "scale factor")?;
+                if k <= 0.0 || !k.is_finite() {
+                    return Err(GeomError(format!("Transform '{}' has scale factor {k}; it must be positive", f.name)));
+                }
+                let c = [self.ev(&about[0], f, "scale centre x")?, self.ev(&about[1], f, "scale centre y")?];
+                Xf2::translate(c).after(&Xf2::scaling(k)).after(&Xf2::translate([-c[0], -c[1]]))
+            }
+        })
+    }
+
+    fn eval_profile_node(
+        &self,
+        id: FeatureId,
+        xf2: Xf2,
+        depth: usize,
+        scale: f64,
+        tag: &str,
+    ) -> GeomResult<ProfileExpr2> {
+        let Some(&fi) = self.index.get(&id) else {
+            return Err(GeomError(format!("unknown feature id {id}")));
+        };
+        let f = &self.list.features[fi];
+        if f.suppressed {
+            return Ok(ProfileExpr2::Empty);
+        }
+        if depth > 256 {
+            return Err(GeomError(format!("feature '{}' is nested more than 256 levels deep", f.name)));
+        }
+        match &f.op {
+            Op::Rect { .. } | Op::RoundedRect { .. } | Op::Circle { .. } | Op::Ellipse { .. } | Op::Polygon { .. } => {
+                let (shape, local_xf) = self.eval_basic_profile_shape(f)?;
+                Ok(ProfileExpr2::Leaf { fid: f.id, shape, xf: xf2.after(&local_xf), tag: tag.to_string() })
+            }
+            Op::Polygons { .. } => {
+                let (outers, holes) = self.eval_polygons_lshapes(f, scale)?;
+                let n_out = outers.len();
+                let n_holes = holes.len();
+                let mut outer_nodes = Vec::with_capacity(n_out);
+                for (pi, shape) in outers.into_iter().enumerate() {
+                    let sfx = if n_out == 1 && n_holes == 0 { tag.to_string() } else { format!("{tag}[{pi}]") };
+                    outer_nodes.push(ProfileExpr2::Leaf { fid: f.id, shape, xf: xf2, tag: sfx });
+                }
+                let outer = if outer_nodes.len() == 1 {
+                    outer_nodes.remove(0)
+                } else {
+                    ProfileExpr2::Union(outer_nodes)
+                };
+                if n_holes == 0 {
+                    Ok(outer)
+                } else {
+                    let hole_nodes = holes
+                        .into_iter()
+                        .enumerate()
+                        .map(|(hi, shape)| ProfileExpr2::Leaf {
+                            fid: f.id,
+                            shape,
+                            xf: xf2,
+                            tag: format!("{tag}[h{hi}]"),
+                        })
+                        .collect();
+                    Ok(ProfileExpr2::Diff(Box::new(outer), hole_nodes))
+                }
+            }
+            Op::Transform { input, steps } => {
+                let mut t = Xf2::ID;
+                for s in steps {
+                    t = self.step_xf2(s, f)?.after(&t);
+                }
+                self.eval_profile_node(*input, xf2.after(&t), depth + 1, scale, tag)
+            }
+            Op::Pattern { input, kind, n } => {
+                let nn = self.ev(n, f, "count")?;
+                if nn.fract() != 0.0 || !(1.0..=MAX_INSTANCES).contains(&nn) {
+                    return Err(GeomError(format!(
+                        "Pattern '{}' count {nn} must be a whole number between 1 and {MAX_INSTANCES}",
+                        f.name
+                    )));
+                }
+                let nn = nn as usize;
+                let mut out = Vec::with_capacity(nn);
+                for i in 0..nn {
+                    let step_xf = match kind {
+                        PatternKind::Linear { step } => {
+                            let sx = self.ev(&step[0], f, "step x")?;
+                            let sy = self.ev(&step[1], f, "step y")?;
+                            let sz = self.ev(&step[2], f, "step z")?;
+                            if sz.abs() > 1e-12 {
+                                return Err(GeomError(format!(
+                                    "2D Pattern '{}' has non-zero z step ({sz}); expected 0",
+                                    f.name
+                                )));
+                            }
+                            Xf2::translate([sx * (i as f64), sy * (i as f64)])
+                        }
+                        PatternKind::Polar { axis, center, total_deg } => {
+                            if *axis != Axis::Z {
+                                return Err(GeomError(format!(
+                                    "2D Pattern '{}' uses polar axis {axis:?}; only Axis::Z is valid in 2D profiles",
+                                    f.name
+                                )));
+                            }
+                            let cx = self.ev(&center[0], f, "centre x")?;
+                            let cy = self.ev(&center[1], f, "centre y")?;
+                            let tot = self.ev(total_deg, f, "angle")?;
+                            let ang = (tot * (i as f64) / (nn as f64)).to_radians();
+                            Xf2::translate([cx, cy]).after(&Xf2::rotate(ang)).after(&Xf2::translate([-cx, -cy]))
+                        }
+                    };
+                    out.push(self.eval_profile_node(
+                        *input,
+                        xf2.after(&step_xf),
+                        depth + 1,
+                        scale,
+                        &format!("{tag}[{i}]"),
+                    )?);
+                }
+                Ok(ProfileExpr2::Union(out))
+            }
+            Op::Union { ids } => {
+                let mut v = Vec::with_capacity(ids.len());
+                for &cid in ids {
+                    let n = self.eval_profile_node(cid, xf2, depth + 1, scale, tag)?;
+                    if !matches!(n, ProfileExpr2::Empty) {
+                        v.push(n);
+                    }
+                }
+                Ok(if v.is_empty() { ProfileExpr2::Empty } else { ProfileExpr2::Union(v) })
+            }
+            Op::Intersect { ids } => {
+                let mut v = Vec::with_capacity(ids.len());
+                for &cid in ids {
+                    let n = self.eval_profile_node(cid, xf2, depth + 1, scale, tag)?;
+                    if matches!(n, ProfileExpr2::Empty) {
+                        return Ok(ProfileExpr2::Empty);
+                    }
+                    v.push(n);
+                }
+                Ok(if v.is_empty() { ProfileExpr2::Empty } else { ProfileExpr2::Inter(v) })
+            }
+            Op::Difference { a, b } => {
+                let na = self.eval_profile_node(*a, xf2, depth + 1, scale, tag)?;
+                if matches!(na, ProfileExpr2::Empty) {
+                    return Ok(ProfileExpr2::Empty);
+                }
+                let mut nbs = Vec::with_capacity(b.len());
+                for &cid in b {
+                    let nb = self.eval_profile_node(cid, xf2, depth + 1, scale, tag)?;
+                    if !matches!(nb, ProfileExpr2::Empty) {
+                        nbs.push(nb);
+                    }
+                }
+                Ok(ProfileExpr2::Diff(Box::new(na), nbs))
+            }
+            op => Err(GeomError(format!(
+                "{} '{}' cannot be used as a 2D Sweep/Loft profile",
+                op.kind(),
+                f.name
+            ))),
+        }
+    }
+
+    fn eval_spine_segs(&self, f: &Feature, spine: &[SpineSeg]) -> GeomResult<Vec<crate::sweep_loft::SpineSeg3>> {
+        if spine.is_empty() {
+            return Err(GeomError(format!("Sweep '{}' needs at least one spine segment", f.name)));
+        }
+        let mut out = Vec::with_capacity(spine.len());
+        for seg in spine {
+            match seg {
+                SpineSeg::Line { p0, p1 } => {
+                    let a = self.ev3_world(p0, f, "spine line p0")?;
+                    let b = self.ev3_world(p1, f, "spine line p1")?;
+                    out.push(crate::sweep_loft::SpineSeg3::Line { p0: a, p1: b });
+                }
+                SpineSeg::Arc { center, start, axis, angle_deg } => {
+                    let c = self.ev3_world(center, f, "spine arc center")?;
+                    let s = self.ev3_world(start, f, "spine arc start")?;
+                    let ax = self.ev3_world(axis, f, "spine arc axis")?;
+                    let ang = self.ev(angle_deg, f, "spine arc angle_deg")?.to_radians();
+                    out.push(
+                        crate::sweep_loft::SpineSeg3::arc_from_points(c, s, ax, ang)
+                            .map_err(|e| GeomError(format!("Sweep '{}': {}", f.name, e.0)))?,
+                    );
+                }
+                SpineSeg::QuadBezier { p0, p1, p2 } => {
+                    let a = self.ev3_world(p0, f, "spine quad p0")?;
+                    let b = self.ev3_world(p1, f, "spine quad p1")?;
+                    let c = self.ev3_world(p2, f, "spine quad p2")?;
+                    out.push(crate::sweep_loft::SpineSeg3::QuadBezier { p0: a, p1: b, p2: c });
+                }
+                SpineSeg::CubicBezier { p0, p1, p2, p3 } => {
+                    let a = self.ev3_world(p0, f, "spine cubic p0")?;
+                    let b = self.ev3_world(p1, f, "spine cubic p1")?;
+                    let c = self.ev3_world(p2, f, "spine cubic p2")?;
+                    let d = self.ev3_world(p3, f, "spine cubic p3")?;
+                    out.push(crate::sweep_loft::SpineSeg3::CubicBezier { p0: a, p1: b, p2: c, p3: d });
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn profile_to_sweep_node(
+        &mut self,
+        f: &Feature,
+        expr: ProfileExpr2,
+        (spine, up, closed): (&[crate::sweep_loft::SpineSeg3], Option<V3>, bool),
+        pose: Pose3,
+        suffix: &str,
+    ) -> GeomResult<Node> {
+        match expr {
+            ProfileExpr2::Empty => Ok(Node::Empty),
+            ProfileExpr2::Leaf { fid, shape, xf, tag } => {
+                let solid_data = crate::sweep_loft::SweepSolid {
+                    spine: crate::sweep_loft::Spine3::Segs(spine.to_vec()),
+                    shape,
+                    xf,
+                    up,
+                    closed,
+                };
+                solid_data.validate().map_err(|e| GeomError(format!("Sweep '{}': {}", f.name, e.0)))?;
+                let solid = SolidGeom::Swept(solid_data);
+                let mut sh = Hasher64::new();
+                solid.key(&mut sh);
+                let s_hash = sh.finish();
+                let leaf_hash = Hasher64::new().u64(fid as u64).str(&tag).finish();
+                let key = (f.id, Self::pose_hash(&pose), suffix.to_string(), s_hash, leaf_hash, 0, 3);
+                let p3 = Prim3::new(f.id, format!("{}{suffix}{tag}", f.name), pose, solid, false);
+                Ok(self.push_prim(key, p3, 0.0))
+            }
+            ProfileExpr2::Union(vs) => {
+                let mut nodes = Vec::with_capacity(vs.len());
+                for v in vs {
+                    let n = self.profile_to_sweep_node(f, v, (spine, up, closed), pose, suffix)?;
+                    if n != Node::Empty {
+                        nodes.push(n);
+                    }
+                }
+                Ok(if nodes.is_empty() { Node::Empty } else { Node::Union(nodes) })
+            }
+            ProfileExpr2::Inter(vs) => {
+                let mut nodes = Vec::with_capacity(vs.len());
+                for v in vs {
+                    let n = self.profile_to_sweep_node(f, v, (spine, up, closed), pose, suffix)?;
+                    if n == Node::Empty {
+                        return Ok(Node::Empty);
+                    }
+                    nodes.push(n);
+                }
+                Ok(if nodes.is_empty() { Node::Empty } else { Node::Inter(nodes) })
+            }
+            ProfileExpr2::Diff(a, bs) => {
+                let na = self.profile_to_sweep_node(f, *a, (spine, up, closed), pose, suffix)?;
+                if na == Node::Empty {
+                    return Ok(Node::Empty);
+                }
+                let mut nbs = Vec::with_capacity(bs.len());
+                for b in bs {
+                    let nb = self.profile_to_sweep_node(f, b, (spine, up, closed), pose, suffix)?;
+                    if nb != Node::Empty {
+                        nbs.push(nb);
+                    }
+                }
+                Ok(Node::Diff(Box::new(na), nbs))
+            }
+        }
+    }
+
+    fn emit_profile(&mut self, f: &Feature, shape: LShape, xf2: Xf2, world_pose: Pose3, suffix: &str) -> GeomResult<Node> {
+        if let Some(ec) = self.extrude {
+            let leaf_pose = world_pose.after(&axis_pose_3d(ec.axis));
+            let z0_bits = if ec.zlo == 0.0 { 0 } else { ec.zlo.to_bits() };
+            let z1_bits = if ec.zhi == 0.0 { 0 } else { ec.zhi.to_bits() };
+            let tap_bits = if ec.taper_rad == 0.0 { 0 } else { ec.taper_rad.to_bits() };
+            let key = (f.id, Self::pose_hash(&leaf_pose) ^ Hasher64::new().f64(xf2.t[0]).f64(xf2.t[1]).finish(), suffix.to_string(), z0_bits, z1_bits, tap_bits, 1);
+
+            if ec.taper_rad != 0.0 {
+                let off = (ec.zhi - ec.zlo) * ec.taper_rad.tan();
+                match &shape {
+                    LShape::Circle { c, r } if !xf2.mirrored() => {
+                        let c2 = xf2.apply(*c);
+                        let r0 = *r * xf2.scale();
+                        let r1 = r0 - off;
+                        if r1 < 0.0 || r0 + r1 <= 0.0 {
+                            return Err(GeomError(format!(
+                                "Extrude '{}': the taper closes the profile before reaching the top; use a smaller angle or height",
+                                f.name
+                            )));
+                        }
+                        let pm = axis_perm(ec.axis);
+                        let mut base_w = [0.0; 3];
+                        base_w[pm[0]] = c2[0];
+                        base_w[pm[1]] = c2[1];
+                        base_w[pm[2]] = ec.zlo;
+                        let cpose = world_pose.after(&Pose3::from_axis(base_w, ec.axis));
+                        let p3 = Prim3::new(
+                            f.id,
+                            format!("{}{suffix}", f.name),
+                            cpose,
+                            SolidGeom::Body(Body::Cone { c: [0.0; 3], r0, r1, h: ec.zhi - ec.zlo }),
+                            false,
+                        );
+                        return Ok(self.push_prim(key, p3, 0.0));
+                    }
+                    LShape::Rect { lo, hi } if xf2 == Xf2::ID => {
+                        let pts = vec![*lo, [hi[0], lo[1]], *hi, [lo[0], hi[1]]];
+                        let roles = ["bottom", "right", "top", "left"].map(String::from).to_vec();
+                        let p3 = self.tapered_poly_prim(f, &pts, &roles, (ec.zlo, ec.zhi, ec.taper_rad, ec.axis), world_pose, suffix)?;
+                        return Ok(self.push_prim(key, p3, 0.0));
+                    }
+                    LShape::Poly { pts, names } if xf2 == Xf2::ID => {
+                        let p3 = self.tapered_poly_prim(f, pts, names, (ec.zlo, ec.zhi, ec.taper_rad, ec.axis), world_pose, suffix)?;
+                        return Ok(self.push_prim(key, p3, 0.0));
+                    }
+                    LShape::Rounded { lo, hi, r } => {
+                        let r_sc = *r * xf2.scale();
+                        let w_sc = (hi[0] - lo[0]) * xf2.scale();
+                        let h_sc = (hi[1] - lo[1]) * xf2.scale();
+                        if off >= r_sc || 2.0 * off >= w_sc.min(h_sc) {
+                            return Err(GeomError(format!(
+                                "Extrude '{}': the taper closes the profile before reaching the top; use a smaller angle or height",
+                                f.name
+                            )));
+                        }
+                    }
+                    LShape::Ellipse { a, b, .. } if off >= a.min(*b) * xf2.scale() => {
+                        return Err(GeomError(format!(
+                            "Extrude '{}': the taper closes the profile before reaching the top; use a smaller angle or height",
+                            f.name
+                        )));
+                    }
+                    _ => {}
+                }
+            }
+
+            let solid = SolidGeom::Prism {
+                shape,
+                xf: xf2,
+                z: (ec.zlo, ec.zhi),
+                axis: ec.axis,
+                style: Style::Extrude,
+            };
+            let p3 = Prim3::new(f.id, format!("{}{suffix}", f.name), leaf_pose, solid, false);
+            return Ok(self.push_prim(key, p3, ec.taper_rad));
+        }
+
+        if let Some(sc) = self.sheet {
+            let leaf_pose = world_pose.after(&axis_pose_3d(sc.axis));
+            let z_bits = if sc.z_local == 0.0 { 0 } else { sc.z_local.to_bits() };
+            let key = (f.id, Self::pose_hash(&leaf_pose), suffix.to_string(), z_bits, z_bits, 0, 2);
+            let solid = SolidGeom::Prism {
+                shape,
+                xf: xf2,
+                z: (sc.z_local, sc.z_local),
+                axis: sc.axis,
+                style: Style::Plain,
+            };
+            let p3 = Prim3::new(f.id, format!("{}{suffix}", f.name), leaf_pose, solid, true);
+            return Ok(self.push_prim(key, p3, 0.0));
+        }
+
+        Err(GeomError(format!(
+            "{} '{}' is a 2D profile: in a 3D model it must be the input of an Extrude or Sheet",
+            f.op.kind(),
+            f.name
+        )))
+    }
+
+    fn inst(&mut self, id: FeatureId, pose: Pose3, suffix: &str) -> GeomResult<Node> {
+        let Some(&fi) = self.index.get(&id) else {
+            return Err(GeomError(format!("unknown feature id {id}")));
+        };
+        let f = &self.list.features[fi];
+        if f.suppressed {
+            return Ok(Node::Empty);
+        }
+        self.depth += 1;
+        if self.depth > 256 {
+            return Err(GeomError(format!("feature '{}' is nested more than 256 levels deep", f.name)));
+        }
+        let r = self.inst_op(f, pose, suffix);
+        self.depth -= 1;
+        r
+    }
+
+    fn inst_op(&mut self, f: &Feature, pose: Pose3, suffix: &str) -> GeomResult<Node> {
+        let pos = |what: &str, v: f64| -> GeomResult<f64> {
+            if v > 0.0 && v.is_finite() {
+                Ok(v)
+            } else {
+                Err(GeomError(format!("{} '{}' has {what} {v}; it must be positive", f.op.kind(), f.name)))
+            }
+        };
+        let solid_only = |this: &Self| -> GeomResult<()> {
+            if this.sheet.is_some() {
+                Err(GeomError(format!(
+                    "{} '{}' is a 3D solid; a Sheet requires a 2D profile or 2D boolean",
+                    f.op.kind(),
+                    f.name
+                )))
+            } else if this.extrude.is_some() {
+                Err(GeomError(format!(
+                    "{} '{}' is a 3D solid; Extrude requires a 2D profile",
+                    f.op.kind(),
+                    f.name
+                )))
+            } else {
+                Ok(())
+            }
+        };
+
+        match &f.op {
+            Op::Rect { .. }
+            | Op::RoundedRect { .. }
+            | Op::Circle { .. }
+            | Op::Ellipse { .. }
+            | Op::Polygon { .. } => {
+                let (shape, xf2) = self.eval_basic_profile_shape(f)?;
+                self.emit_profile(f, shape, xf2, pose, suffix)
+            }
+            Op::Polygons { .. } => {
+                let _ = &self.polygon_pins;
+                let (outers, surviving_holes) = self.eval_polygons_lshapes(f, pose.scale)?;
+                let n_out = outers.len();
+                let n_holes = surviving_holes.len();
+                let mut outer_nodes = Vec::with_capacity(n_out);
+                for (pi, shape) in outers.into_iter().enumerate() {
+                    let sfx = if n_out == 1 && n_holes == 0 { suffix.to_string() } else { format!("{suffix}[{pi}]") };
+                    outer_nodes.push(self.emit_profile(f, shape, Xf2::ID, pose, &sfx)?);
+                }
+                let mut hole_nodes = Vec::with_capacity(n_holes);
+                for (hi, shape) in surviving_holes.into_iter().enumerate() {
+                    let sfx = format!("{suffix}[h{hi}]");
+                    hole_nodes.push(self.emit_profile(f, shape, Xf2::ID, pose, &sfx)?);
+                }
+                let outer = if outer_nodes.len() == 1 { outer_nodes.remove(0) } else { Node::Union(outer_nodes) };
+                if hole_nodes.is_empty() {
+                    Ok(outer)
+                } else {
+                    Ok(Node::Diff(Box::new(outer), hole_nodes))
+                }
+            }
+            Op::Box { min, max } => {
+                solid_only(self)?;
+                let (a, b) = (self.ev3_world(min, f, "min corner")?, self.ev3_world(max, f, "max corner")?);
+                let lo = [a[0].min(b[0]), a[1].min(b[1]), a[2].min(b[2])];
+                let hi = [a[0].max(b[0]), a[1].max(b[1]), a[2].max(b[2])];
+                pos("x extent", hi[0] - lo[0])?;
+                pos("y extent", hi[1] - lo[1])?;
+                pos("z extent", hi[2] - lo[2])?;
+                let key = (f.id, Self::pose_hash(&pose), suffix.to_string(), lo[2].to_bits(), hi[2].to_bits(), 0, 10);
+                let solid = SolidGeom::Prism {
+                    shape: LShape::Rect { lo: [lo[0], lo[1]], hi: [hi[0], hi[1]] },
+                    xf: Xf2::ID,
+                    z: (lo[2], hi[2]),
+                    axis: 2,
+                    style: Style::Box,
+                };
+                Ok(self.push_prim(key, Prim3::new(f.id, format!("{}{suffix}", f.name), pose, solid, false), 0.0))
+            }
+            Op::Cylinder { base, axis, r, h } => {
+                solid_only(self)?;
+                let (bw, rv, hv) = (self.ev3_world(base, f, "base")?, self.ev(r, f, "radius")?, self.ev(h, f, "height")?);
+                pos("radius", rv)?;
+                pos("height", hv.abs())?;
+                let ax = axis.index();
+                let pm = axis_perm(ax);
+                let c2 = [bw[pm[0]], bw[pm[1]]];
+                let zb = bw[pm[2]];
+                let zl = (zb.min(zb + hv), zb.max(zb + hv));
+                let cpose = pose.after(&axis_pose_3d(ax));
+                let key = (f.id, Self::pose_hash(&cpose), suffix.to_string(), zl.0.to_bits(), zl.1.to_bits(), 0, 11);
+                let solid = SolidGeom::Prism {
+                    shape: LShape::Circle { c: c2, r: rv },
+                    xf: Xf2::ID,
+                    z: zl,
+                    axis: ax,
+                    style: Style::Cylinder,
+                };
+                Ok(self.push_prim(key, Prim3::new(f.id, format!("{}{suffix}", f.name), cpose, solid, false), 0.0))
+            }
+            Op::Sphere { center, r } => {
+                solid_only(self)?;
+                let cw = self.ev3_world(center, f, "centre")?;
+                let rv = self.ev(r, f, "radius")?;
+                pos("radius", rv)?;
+                let key = (f.id, Self::pose_hash(&pose), suffix.to_string(), 0, 0, 0, 12);
+                let p3 = Prim3::new(f.id, format!("{}{suffix}", f.name), pose, SolidGeom::Body(Body::Sphere { c: cw, r: rv }), false);
+                Ok(self.push_prim(key, p3, 0.0))
+            }
+            Op::Torus { center, axis, major, minor } => {
+                solid_only(self)?;
+                let cw = self.ev3_world(center, f, "centre")?;
+                let big = self.ev(major, f, "major radius")?;
+                let small = self.ev(minor, f, "minor radius")?;
+                pos("major radius", big)?;
+                pos("minor radius", small)?;
+                if small >= big {
+                    return Err(GeomError(format!(
+                        "Torus '{}' has minor radius {small} not smaller than its major radius {big}",
+                        f.name
+                    )));
+                }
+                let tpose = pose.after(&Pose3::from_axis(cw, axis.index()));
+                let key = (f.id, Self::pose_hash(&tpose), suffix.to_string(), 0, 0, 0, 13);
+                let p3 = Prim3::new(f.id, format!("{}{suffix}", f.name), tpose, SolidGeom::Body(Body::Torus { c: [0.0; 3], big, small }), false);
+                Ok(self.push_prim(key, p3, 0.0))
+            }
+            Op::Cone { base, axis, r0, r1, h } => {
+                solid_only(self)?;
+                let bw = self.ev3_world(base, f, "base")?;
+                let (a, b, hh) = (
+                    self.ev(r0, f, "bottom radius")?,
+                    self.ev(r1, f, "top radius")?,
+                    self.ev(h, f, "height")?,
+                );
+                if a < 0.0 || b < 0.0 || a + b <= 0.0 {
+                    return Err(GeomError(format!("Cone '{}' needs non-negative radii, not both zero", f.name)));
+                }
+                pos("height", hh.abs())?;
+                let ax = axis.index();
+                let mut base_eff = bw;
+                let (ra, rb, h_eff) = if hh >= 0.0 {
+                    (a, b, hh)
+                } else {
+                    base_eff[ax] += hh;
+                    (b, a, -hh)
+                };
+                let cpose = pose.after(&Pose3::from_axis(base_eff, ax));
+                let key = (f.id, Self::pose_hash(&cpose), suffix.to_string(), 0, 0, 0, 14);
+                let p3 = Prim3::new(
+                    f.id,
+                    format!("{}{suffix}", f.name),
+                    cpose,
+                    SolidGeom::Body(Body::Cone { c: [0.0; 3], r0: ra, r1: rb, h: h_eff }),
+                    false,
+                );
+                Ok(self.push_prim(key, p3, 0.0))
+            }
+            Op::Revolve { profile, axis, center } => {
+                solid_only(self)?;
+                let cw = self.ev3_world(center, f, "centre")?;
+                let (pts, roles) = self.profile_raw(*profile)?;
+                if pts.iter().any(|p| p[0] < 0.0) {
+                    return Err(GeomError(format!(
+                        "Revolve '{}': the profile crosses the axis (a point has negative radius); keep the profile at x >= 0",
+                        f.name
+                    )));
+                }
+                let n = pts.len();
+                for i in 0..n {
+                    for j in i + 2..n {
+                        if i == 0 && j == n - 1 {
+                            continue;
+                        }
+                        let (a, b, c2, d) = (pts[i], pts[(i + 1) % n], pts[j], pts[(j + 1) % n]);
+                        let (d1, d2, d3, d4) = (
+                            cross2(sub2(b, a), sub2(c2, a)),
+                            cross2(sub2(b, a), sub2(d, a)),
+                            cross2(sub2(d, c2), sub2(a, c2)),
+                            cross2(sub2(d, c2), sub2(b, c2)),
+                        );
+                        if d1 * d2 < 0.0 && d3 * d4 < 0.0 {
+                            return Err(GeomError(format!(
+                                "Revolve '{}': the profile '{}' crosses itself",
+                                f.name, roles[i]
+                            )));
+                        }
+                    }
+                }
+                let rpose = pose.after(&Pose3::from_axis(cw, axis.index()));
+                let key = (f.id, Self::pose_hash(&rpose), suffix.to_string(), 0, 0, 0, 15);
+                let rev = Revolved { c: [0.0; 3], pts, roles };
+                let p3 = Prim3::new(f.id, format!("{}{suffix}", f.name), rpose, SolidGeom::Revolved(rev), false);
+                Ok(self.push_prim(key, p3, 0.0))
+            }
+            Op::Extrude { profile, axis, from: z0, to: z1, taper_deg } => {
+                solid_only(self)?;
+                let (a, b) = (self.ev(z0, f, "z0")?, self.ev(z1, f, "z1")?);
+                pos("height", (b - a).abs())?;
+                let taper_rad = match taper_deg {
+                    Some(t) => self.ev(t, f, "taper angle")?.to_radians(),
+                    None => 0.0,
+                };
+                let saved = self.extrude.replace(ExtrudeCtx {
+                    axis: axis.index(),
+                    zlo: a.min(b),
+                    zhi: a.max(b),
+                    taper_rad,
+                });
+                let r = self.inst(*profile, pose, suffix);
+                self.extrude = saved;
+                r
+            }
+            Op::Sweep { profile, spine, up, closed } => {
+                solid_only(self)?;
+                let segs = self.eval_spine_segs(f, spine)?;
+                let up_v = up.as_ref().map(|u| self.ev3_world(u, f, "sweep up vector")).transpose()?;
+                let pexpr = self.eval_profile_node(*profile, Xf2::ID, 0, pose.scale, "")?;
+                self.profile_to_sweep_node(f, pexpr, (&segs, up_v, *closed), pose, suffix)
+            }
+            Op::Loft { sections, axis, interp } => {
+                solid_only(self)?;
+                if sections.len() < 2 {
+                    return Err(GeomError(format!(
+                        "Loft '{}' needs at least 2 cross-section stations",
+                        f.name
+                    )));
+                }
+                let mut sec_data = Vec::with_capacity(sections.len());
+                for sec in sections {
+                    let pexpr = self.eval_profile_node(sec.profile, Xf2::ID, 0, pose.scale, "")?;
+                    let Some((shape, xf)) = pexpr.into_single_leaf() else {
+                        return Err(GeomError(format!(
+                            "Loft '{}' section profile must resolve to a single closed 2D contour",
+                            f.name
+                        )));
+                    };
+                    let origin = self.ev3_world(&sec.origin, f, "loft section origin")?;
+                    let normal = sec
+                        .normal
+                        .as_ref()
+                        .map(|n| self.ev3_world(n, f, "loft section normal"))
+                        .transpose()?;
+                    if let Some(nv) = normal {
+                        if !nv.iter().all(|c| c.is_finite()) || norm3(nv) <= 1e-15 {
+                            return Err(GeomError(format!(
+                                "Loft '{}' has a zero or non-finite section normal",
+                                f.name
+                            )));
+                        }
+                    }
+                    let up = sec
+                        .up
+                        .as_ref()
+                        .map(|u| self.ev3_world(u, f, "loft section up"))
+                        .transpose()?;
+                    if let Some(uv) = up {
+                        if !uv.iter().all(|c| c.is_finite()) || norm3(uv) <= 1e-15 {
+                            return Err(GeomError(format!(
+                                "Loft '{}' has a zero or non-finite section up vector",
+                                f.name
+                            )));
+                        }
+                    }
+                    sec_data.push(crate::sweep_loft::LoftSectionData { shape, xf, origin, normal, up });
+                }
+                let loft = crate::sweep_loft::LoftedSolid { sections: sec_data, axis: *axis, interp: *interp };
+                loft.validate().map_err(|e| GeomError(format!("Loft '{}': {}", f.name, e.0)))?;
+                let solid = SolidGeom::Lofted(loft);
+                let mut sh = Hasher64::new();
+                solid.key(&mut sh);
+                let s_hash = sh.finish();
+                let key = (f.id, Self::pose_hash(&pose), suffix.to_string(), s_hash, 0, 0, 4);
+                let p3 = Prim3::new(f.id, format!("{}{suffix}", f.name), pose, solid, false);
+                Ok(self.push_prim(key, p3, 0.0))
+            }
+            Op::Transform { input, steps } => {
+                let mut t = Pose3::ID;
+                for s in steps {
+                    t = self.step_pose(s, f)?.after(&t);
+                }
+                self.inst(*input, pose.after(&t), suffix)
+            }
+            Op::Pattern { input, kind, n } => {
+                let nn = self.ev(n, f, "count")?;
+                if nn.fract() != 0.0 || !(1.0..=MAX_INSTANCES).contains(&nn) {
+                    return Err(GeomError(format!(
+                        "Pattern '{}' count {nn} must be a whole number between 1 and {MAX_INSTANCES}",
+                        f.name
+                    )));
+                }
+                let nn = nn as usize;
+                let mut out = Vec::with_capacity(nn);
+                for i in 0..nn {
+                    let t = match kind {
+                        PatternKind::Linear { step } => {
+                            let s = self.ev3_world(step, f, "step")?;
+                            Pose3 { origin: mul3(s, i as f64), ..Pose3::ID }
+                        }
+                        PatternKind::Polar { axis, center, total_deg } => {
+                            let c = self.ev3_world(center, f, "centre")?;
+                            let tot = self.ev(total_deg, f, "angle")?;
+                            let ang = (tot * (i as f64) / (nn as f64)).to_radians();
+                            let av = match axis {
+                                Axis::X => [1.0, 0.0, 0.0],
+                                Axis::Y => [0.0, 1.0, 0.0],
+                                Axis::Z => [0.0, 0.0, 1.0],
+                            };
+                            let aff = Aff3::rotation(av, ang, c);
+                            Pose3 {
+                                origin: aff.t,
+                                axes: [
+                                    aff.apply_dir([1.0, 0.0, 0.0]),
+                                    aff.apply_dir([0.0, 1.0, 0.0]),
+                                    aff.apply_dir([0.0, 0.0, 1.0]),
+                                ],
+                                scale: 1.0,
+                            }
+                        }
+                    };
+                    out.push(self.inst(*input, pose.after(&t), &format!("{suffix}[{i}]"))?);
+                }
+                Ok(Node::Union(out))
+            }
+            Op::Union { ids } => {
+                let v = ids.iter().map(|i| self.inst(*i, pose, suffix)).collect::<GeomResult<Vec<_>>>()?;
+                Ok(Node::Union(v.into_iter().filter(|n| *n != Node::Empty).collect()))
+            }
+            Op::Intersect { ids } => {
+                let v = ids.iter().map(|i| self.inst(*i, pose, suffix)).collect::<GeomResult<Vec<_>>>()?;
+                let v: Vec<Node> = v.into_iter().filter(|n| *n != Node::Empty).collect();
+                Ok(if v.is_empty() { Node::Empty } else { Node::Inter(v) })
+            }
+            Op::Difference { a, b } => {
+                let a = self.inst(*a, pose, suffix)?;
+                if a == Node::Empty {
+                    return Ok(a);
+                }
+                let b = b.iter().map(|i| self.inst(*i, pose, suffix)).collect::<GeomResult<Vec<_>>>()?;
+                Ok(Node::Diff(Box::new(a), b.into_iter().filter(|n| *n != Node::Empty).collect()))
+            }
+            op => Err(GeomError(format!("feature '{}' ({}) cannot be used as a shape", f.name, op.kind()))),
+        }
+    }
+}
+
+/// Builds a world-frame posed 3D [`Plc3Scene`] from `list`.
+pub fn build_plc3_scene(list: &FeatureList, _cache: &mut Cache) -> GeomResult<Plc3Scene> {
+    list.validate()?;
+    if list.dim != 3 {
+        return Err(GeomError("build_plc3_scene requires a 3D FeatureList".into()));
+    }
+    let mut env = Env::default();
+    for p in &list.params {
+        let v = env.eval(&p.value, &format!("parameter '{}'", p.name))?;
+        env.vars.push((p.name.clone(), v));
+    }
+    let overlay = list
+        .features
+        .iter()
+        .find(|f| matches!(f.op, Op::Overlay { .. }) && !f.suppressed)
+        .ok_or_else(|| GeomError("the model has no Overlay feature; add one that lists the regions".into()))?;
+    let Op::Overlay { regions, pins, naming } = &overlay.op else { unreachable!() };
+    let index: BTreeMap<FeatureId, usize> = list.features.iter().enumerate().map(|(i, f)| (f.id, i)).collect();
+    let default_sheet_axis = stack_axis(list).unwrap_or(2);
+
+    let mut b = Plc3Builder {
+        list,
+        env: &env,
+        prims3: Vec::new(),
+        prim_taper_rad: Vec::new(),
+        memo: BTreeMap::new(),
+        index,
+        depth: 0,
+        extrude: None,
+        sheet: None,
+        polygon_pins: Vec::new(),
+    };
+
+    let mut rx: Vec<RegionX> = Vec::new();
+    let mut sheets: Vec<crate::plc3::SheetSpec> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+
+    for r in regions {
+        let expr = b.inst(r.input, Pose3::ID, "")?;
+        if expr == Node::Empty {
+            warnings.push(format!("region '{}' is built from a suppressed or empty feature", r.name));
+        }
+        rx.push(RegionX {
+            name: r.name.clone(),
+            kind: r.kind,
+            feature: r.input,
+            pinned_id: r.pinned_id,
+            expr,
+            parent: None,
+            pml: None,
+        });
+    }
+
+    for f in list.features.iter().filter(|f| !f.suppressed) {
+        let Op::Sheet { input, z, thickness, etch_depth } = &f.op else { continue };
+        let z0 = b.ev(z, f, "z")?;
+        let t_m = b.ev(thickness, f, "thickness")?;
+        let t_e = b.ev(etch_depth, f, "etch_depth")?;
+        if !t_m.is_finite() || t_m < 0.0 {
+            return Err(GeomError(format!("Sheet '{}' has thickness {t_m}; it must be non-negative", f.name)));
+        }
+        if !t_e.is_finite() || t_e < 0.0 {
+            return Err(GeomError(format!("Sheet '{}' has etch_depth {t_e}; it must be non-negative", f.name)));
+        }
+        if t_m > 0.0 && t_m < 1e-9 {
+            return Err(GeomError(format!(
+                "Sheet '{}' thickness {t_m:.3e} m is below the minimum 1.0e-9 m nanometer film tolerance",
+                f.name
+            )));
+        }
+        if t_e > 0.0 && t_e < 1e-9 {
+            return Err(GeomError(format!(
+                "Sheet '{}' etch_depth {t_e:.3e} m is below the minimum 1.0e-9 m nanometer trench tolerance",
+                f.name
+            )));
+        }
+        b.sheet = Some(SheetCtx { axis: default_sheet_axis, z_local: z0 });
+        let expr_res = b.inst(*input, Pose3::ID, "");
+        b.sheet = None;
+        let expr = expr_res?;
+        if expr == Node::Empty {
+            warnings.push(format!("sheet '{}' is built from a suppressed or empty feature", f.name));
+        } else {
+            let mut leaves = Vec::new();
+            expr.leaves(&mut leaves);
+            leaves.sort_unstable();
+            leaves.dedup();
+            let sh_pose = leaves
+                .first()
+                .and_then(|&li| b.prims3.get(li))
+                .map_or_else(|| axis_pose_3d(default_sheet_axis), |lp| lp.pose);
+            sheets.push(crate::plc3::SheetSpec {
+                name: f.name.clone(),
+                feature: f.id,
+                pose: sh_pose,
+                z_local: z0,
+                thickness: t_m,
+                etch_depth: t_e,
+                shape_prims: leaves,
+                prims: Vec::new(),
+                expr,
+            });
+        }
+    }
+
+    let model_box3 = |prims: &[Prim3]| prims.iter().filter(|p| !p.aux && !p.bbox.is_empty()).fold(Aabb::EMPTY, |a, p| a.union(&p.bbox));
+    let mb = model_box3(&b.prims3);
+    let diag = mb.diagonal().max(1.0);
+    let after = list.features.iter().position(|f| f.id == overlay.id).unwrap_or(0);
+
+    let mut cuts: Vec<([f64; 3], f64, Keep, FeatureId, String)> = Vec::new();
+    let mut auto_tags: Vec<(FeatureId, String, String)> = Vec::new();
+
+    // Fold post-Overlay Cuts directly into `b.prims3` + `rx` (and record in `cuts`).
+    for f in list.features[after..].iter().filter(|f| !f.suppressed) {
+        let Op::Cut { normal, offset, keep } = &f.op else { continue };
+        let n_raw = b.ev3_world(normal, f, "normal")?;
+        let off_raw = b.ev(offset, f, "offset")?;
+        let nl = norm3(n_raw);
+        if nl < 1e-12 {
+            return Err(GeomError(format!("Cut '{}' needs a nonzero normal", f.name)));
+        }
+        let n = mul3(n_raw, 1.0 / nl);
+        let off = off_raw / nl;
+        cuts.push((n, off, *keep, f.id, f.name.clone()));
+
+        let sgn = if *keep == Keep::Above { 1.0 } else { -1.0 };
+        let ref_a = if n[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+        let u = unit3(cross3(n, ref_a));
+        let v = cross3(n, u);
+        let mc = if mb.is_empty() { [0.0; 3] } else { mb.center() };
+        let dist_mc = (dot3(n, mc) - off).abs();
+        let big = if mb.is_empty() { 10.0 * off.abs().max(1.0) } else { (10.0 * (diag + dist_mc)).max(1e-6) };
+        let q = sub3(mc, mul3(n, dot3(n, mc) - off));
+        let corner = |x: f64, y: f64, z: f64| add3(add3(q, add3(mul3(u, x * big), mul3(v, y * big))), mul3(n, sgn * z * big));
+        let c = |i: usize, j: usize, k: usize| corner([-1.0, 1.0][i], [-1.0, 1.0][j], k as f64);
+        let rings = vec![
+            (vec![c(0, 0, 0), c(1, 0, 0), c(1, 1, 0), c(0, 1, 0)], "cut".to_string()),
+            (vec![c(0, 0, 1), c(1, 0, 1), c(1, 1, 1), c(0, 1, 1)], "far0".to_string()),
+            (vec![c(0, 0, 0), c(1, 0, 0), c(1, 0, 1), c(0, 0, 1)], "far1".to_string()),
+            (vec![c(0, 1, 0), c(1, 1, 0), c(1, 1, 1), c(0, 1, 1)], "far2".to_string()),
+            (vec![c(0, 0, 0), c(0, 1, 0), c(0, 1, 1), c(0, 0, 1)], "far3".to_string()),
+            (vec![c(1, 0, 0), c(1, 1, 0), c(1, 1, 1), c(1, 0, 1)], "far4".to_string()),
+        ];
+        let cut_idx = b.prims3.len();
+        b.prims3.push(Prim3::new(f.id, f.name.clone(), Pose3::ID, SolidGeom::Poly(Poly3::new(rings)), true));
+        b.prim_taper_rad.push(0.0);
+        let h = Node::Prim(cut_idx);
+        for r in &mut rx {
+            if r.expr != Node::Empty {
+                r.expr = Node::Inter(vec![std::mem::replace(&mut r.expr, Node::Empty), h.clone()]);
+            }
+        }
+        auto_tags.push((f.id, "cut".to_string(), "symmetry".to_string()));
+    }
+
+    // Fold post-Overlay Pml features (OutwardPmlSpec or Inward pieces in world frame `axis = 2`).
+    let mut outward_pmls: Vec<OutwardPmlSpec> = Vec::new();
+    for f in list.features[after..].iter().filter(|f| !f.suppressed) {
+        let Op::Pml {
+            window,
+            sides,
+            thickness,
+            layers,
+            grading,
+            regions: only,
+            mode,
+            coord,
+            center,
+            axis: pml_axis,
+            layer_grading,
+        } = &f.op
+        else {
+            continue;
+        };
+        let mark = b.prims3.len();
+        let mut target_leaves: Vec<usize> = Vec::new();
+        let win = match window.filter(|&w| w != 0) {
+            Some(win_id) => {
+                let wnode = b.inst(win_id, Pose3::ID, "")?;
+                wnode.leaves(&mut target_leaves);
+                node_bbox3(&wnode, &b.prims3)
+            }
+            None => {
+                if *mode == PmlGrowMode::Inward {
+                    return Err(GeomError(format!(
+                        "Pml '{}' in Inward mode requires a window feature (or set mode = Outward)",
+                        f.name
+                    )));
+                }
+                let mut bb = Aabb::EMPTY;
+                for r in &rx {
+                    let cand = r.pml.is_none()
+                        && r.parent.is_none()
+                        && matches!(r.kind, RegionKind::Material)
+                        && (only.is_empty() || only.contains(&r.name));
+                    if cand && r.expr != Node::Empty {
+                        bb = bb.union(&node_bbox3(&r.expr, &b.prims3));
+                        r.expr.leaves(&mut target_leaves);
+                    }
+                }
+                bb
+            }
+        };
+        target_leaves.sort_unstable();
+        target_leaves.dedup();
+        if win.is_empty() {
+            b.prims3.truncate(mark);
+            b.prim_taper_rad.truncate(mark);
+            b.memo.retain(|_, v| *v < mark);
+            return Err(GeomError(format!("Pml '{}' has an empty window", f.name)));
+        }
+
+        let tol = (1e-5 * win.diagonal()).max(1e-12);
+        // Detect Spherical / Cylindrical / Cartesian in world frame (`axis = 2`).
+        let mut det_coord = PmlCoordKind::Cartesian;
+        let mut det_center = win.center();
+        let mut det_axis = [0.0, 0.0, 1.0];
+        let mut det_r_in = 0.0;
+        let mut det_z_range = [win.lo[2], win.hi[2]];
+        let mut curved_outer = false;
+        for &li in &target_leaves {
+            if let Some(p3) = b.prims3.get(li) {
+                if p3.aux {
+                    continue;
+                }
+                if let SolidGeom::Body(Body::Sphere { c, r }) = p3.solid {
+                    let cw = p3.pose.apply(c);
+                    let rw = p3.pose.scale * r;
+                    let sb = Aabb::new(sub3(cw, [rw; 3]), add3(cw, [rw; 3]));
+                    if (0..3).all(|k| (sb.lo[k] - win.lo[k]).abs() <= tol && (sb.hi[k] - win.hi[k]).abs() <= tol) {
+                        det_coord = PmlCoordKind::Spherical;
+                        det_center = cw;
+                        det_r_in = rw;
+                        det_z_range = [cw[2] - rw, cw[2] + rw];
+                        curved_outer = true;
+                        break;
+                    }
+                } else if let SolidGeom::Prism { shape: LShape::Circle { c, r }, xf, z, .. } = &p3.solid {
+                    let ax_w = unit3(p3.pose.axes[2]);
+                    if (ax_w[2].abs() - 1.0).abs() <= 1e-9 {
+                        let cw = p3.pose.apply([xf.apply(*c)[0], xf.apply(*c)[1], 0.5 * (z.0 + z.1)]);
+                        let rw = p3.pose.scale * xf.scale() * (*r);
+                        if (cw[0] - rw - win.lo[0]).abs() <= tol
+                            && (cw[0] + rw - win.hi[0]).abs() <= tol
+                            && (cw[1] - rw - win.lo[1]).abs() <= tol
+                            && (cw[1] + rw - win.hi[1]).abs() <= tol
+                        {
+                            det_coord = PmlCoordKind::Cylindrical;
+                            det_center = cw;
+                            det_axis = [0.0, 0.0, 1.0];
+                            det_r_in = rw;
+                            det_z_range = [win.lo[2], win.hi[2]];
+                            curved_outer = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        b.prims3.truncate(mark);
+        b.prim_taper_rad.truncate(mark);
+        b.memo.retain(|_, v| *v < mark);
+
+        let resolved_coord = if *coord == PmlCoordKind::Auto { det_coord } else { *coord };
+        let pml_center = match center {
+            Some(ce) => b.ev3_world(ce, f, "center")?,
+            None => det_center,
+        };
+        let pml_axis_vec = match pml_axis {
+            Some(ax) => {
+                let mut w = [0.0; 3];
+                w[ax.index()] = 1.0;
+                w
+            }
+            None => det_axis,
+        };
+        let r_in = if resolved_coord == PmlCoordKind::Spherical && det_r_in <= 0.0 {
+            0.5 * (win.hi[0] - win.lo[0]).max(win.hi[1] - win.lo[1])
+        } else {
+            det_r_in
+        };
+        let z_range = det_z_range;
+
+        let is_auto_expr = |e: &crate::expr::Expr| -> bool {
+            match e {
+                crate::expr::Expr::Text(s) => s.trim().eq_ignore_ascii_case("auto") && b.env.get(s.trim()).is_none(),
+                crate::expr::Expr::Num(v) => *mode == PmlGrowMode::Outward && *v <= 0.0,
+            }
+        };
+        let char_span = if r_in > 0.0 {
+            2.0 * r_in
+        } else {
+            (win.hi[0] - win.lo[0]).max(win.hi[1] - win.lo[1]).max(win.hi[2] - win.lo[2])
+        };
+        let t = if is_auto_expr(thickness) { (0.1 * char_span).max(1e-6) } else { b.ev(thickness, f, "thickness")? };
+        let nl = if is_auto_expr(layers) { 6.0 } else { b.ev(layers, f, "layers")? };
+        let gr = if is_auto_expr(grading) { 2.0 } else { b.ev(grading, f, "grading")? };
+        let lg = match layer_grading {
+            Some(e) => {
+                if is_auto_expr(e) { 2.0 } else { b.ev(e, f, "layer_grading")? }
+            }
+            None => if *mode == PmlGrowMode::Outward { 2.0 } else { 1.0 },
+        };
+        if t <= 0.0 || nl < 1.0 || gr <= 0.0 || lg <= 0.0 {
+            return Err(GeomError(format!("Pml '{}' needs thickness > 0, layers >= 1 and grading > 0", f.name)));
+        }
+
+        let all = [Side::XMin, Side::XMax, Side::YMin, Side::YMax, Side::ZMin, Side::ZMax];
+        let sel: Vec<Side> = if sides.is_empty() { all.to_vec() } else { sides.clone() };
+
+        if *mode == PmlGrowMode::Outward {
+            outward_pmls.push(OutwardPmlSpec {
+                feature: f.id,
+                name: f.name.clone(),
+                sides: sel,
+                window: win,
+                thickness: t,
+                layers: nl,
+                grading: gr,
+                layer_grading: lg,
+                coord: resolved_coord,
+                center: pml_center,
+                axis: pml_axis_vec,
+                r_in,
+                z_range,
+                regions: only.clone(),
+                curved_outer,
+            });
+            continue;
+        }
+
+        // Inward PML pieces in world frame (`axis = 2`).
+        let mut pieces: Vec<(Node, [i8; 3], String, PmlRole)> = Vec::new();
+        if resolved_coord == PmlCoordKind::Spherical && r_in > 0.0 {
+            let in_idx = b.prims3.len();
+            b.prims3.push(Prim3::new(f.id, format!("{}[spherical_in]", f.name), Pose3::ID, SolidGeom::Body(Body::Sphere { c: pml_center, r: r_in }), true));
+            b.prim_taper_rad.push(0.0);
+            let out_idx = b.prims3.len();
+            b.prims3.push(Prim3::new(f.id, format!("{}[spherical_out]", f.name), Pose3::ID, SolidGeom::Body(Body::Sphere { c: pml_center, r: r_in + t }), true));
+            b.prim_taper_rad.push(0.0);
+            pieces.push((Node::Diff(Box::new(Node::Prim(out_idx)), vec![Node::Prim(in_idx)]), [1, 1, 1], "spherical".into(), PmlRole::SphericalShell));
+        } else {
+            let mut combos: Vec<[i8; 3]> = Vec::new();
+            for code in 0..27usize {
+                let mut c = [0i8; 3];
+                let mut k = code;
+                for ci in &mut c {
+                    *ci = (k % 3) as i8 - 1;
+                    k /= 3;
+                }
+                let ok = c != [0, 0, 0] && (0..3).all(|a| c[a] == 0 || sel.contains(&if c[a] < 0 { all[2 * a] } else { all[2 * a + 1] }));
+                if ok {
+                    combos.push(c);
+                }
+            }
+            combos.sort_by_key(|c| {
+                let n = c.iter().filter(|&&x| x != 0).count();
+                let single = (0..3).find(|&a| c[a] != 0).map_or(0, |a| 2 * a + (c[a] > 0) as usize);
+                (n, if n == 1 { single } else { 0 }, (0..3).rev().map(|a| c[a] + 1).collect::<Vec<_>>())
+            });
+            for c in &combos {
+                let rng = |k: usize| match c[k] {
+                    -1 => (win.lo[k] - t, win.lo[k]),
+                    0 => (win.lo[k], win.hi[k]),
+                    _ => (win.hi[k], win.hi[k] + t),
+                };
+                let mut toks: Vec<(usize, String)> = (0..3)
+                    .filter(|&a| c[a] != 0)
+                    .map(|a| (a, format!("{}{}", ["x", "y", "z"][a], if c[a] < 0 { "min" } else { "max" })))
+                    .collect();
+                toks.sort();
+                let piece = toks.into_iter().map(|x| x.1).collect::<Vec<_>>().join("_");
+                let (xr, yr, zr) = (rng(0), rng(1), rng(2));
+                let idx = b.prims3.len();
+                b.prims3.push(Prim3::new(
+                    f.id,
+                    format!("{}[{piece}]", f.name),
+                    Pose3::ID,
+                    SolidGeom::Prism {
+                        shape: LShape::Rect { lo: [xr.0, yr.0], hi: [xr.1, yr.1] },
+                        xf: Xf2::ID,
+                        z: zr,
+                        axis: 2,
+                        style: Style::Box,
+                    },
+                    true,
+                ));
+                b.prim_taper_rad.push(0.0);
+                let nz = c.iter().filter(|&&x| x != 0).count();
+                let role = match nz {
+                    1 => PmlRole::Face,
+                    2 => PmlRole::Edge,
+                    _ => PmlRole::Corner,
+                };
+                pieces.push((Node::Prim(idx), *c, piece, role));
+            }
+        }
+        let mut out_rx: Vec<RegionX> = Vec::new();
+        let pad_bb: Vec<Aabb> = pieces.iter().map(|(n, _, _, _)| node_bbox3(n, &b.prims3)).collect();
+        for r in &rx {
+            let cand = r.pml.is_none()
+                && r.parent.is_none()
+                && matches!(r.kind, RegionKind::Material)
+                && (only.is_empty() || only.contains(&r.name));
+            if !cand || r.expr == Node::Empty {
+                out_rx.push(r.clone());
+                continue;
+            }
+            let eb = node_bbox3(&r.expr, &b.prims3);
+            let all_pieces: Vec<Node> = pieces.iter().map(|p| p.0.clone()).collect();
+            let mut phys = r.clone();
+            phys.expr = Node::Diff(Box::new(r.expr.clone()), all_pieces);
+            out_rx.push(phys);
+            for ((node, c, piece, role), bb) in pieces.iter().zip(&pad_bb) {
+                if !eb.overlaps(bb) {
+                    continue;
+                }
+                out_rx.push(RegionX {
+                    name: format!("{}.pml_{piece}", r.name),
+                    kind: RegionKind::Pml,
+                    feature: r.feature,
+                    pinned_id: None,
+                    expr: Node::Inter(vec![r.expr.clone(), node.clone()]),
+                    parent: Some(r.name.clone()),
+                    pml: Some(PmlInfo {
+                        feature: f.id,
+                        sides: *c,
+                        window: win,
+                        thickness: t,
+                        layers: nl,
+                        grading: gr,
+                        coord: resolved_coord,
+                        mode: PmlGrowMode::Inward,
+                        center: pml_center,
+                        axis: pml_axis_vec,
+                        r_in,
+                        z_range,
+                        layer_grading: lg,
+                        role: *role,
+                    }),
+                });
+            }
+        }
+        rx = out_rx;
+    }
+
+    // Also add conductor-cavity Hole regions to `Plc3Scene.regions` for any finite-thickness sheets (`thickness > 0`)
+    // so `Plc3Scene::classify` returns `None` inside conductor cavities at `Tier::Classify` as well!
+    let Plc3Builder { prims3, prim_taper_rad, .. } = b;
+    let mut bounds = model_box3(&prims3);
+    for (i, p) in prims3.iter().enumerate() {
+        if !p.aux && prim_taper_rad[i] < 0.0 {
+            if let SolidGeom::Prism { z, .. } = &p.solid {
+                let flare = ((z.1 - z.0).abs() * (-prim_taper_rad[i]).tan()) * p.pose.scale;
+                bounds = bounds.union(&p.bbox.pad(flare));
+            }
+        }
+    }
+
+    Ok(Plc3Scene {
+        dim: 3,
+        env,
+        prims3,
+        prim_taper_rad,
+        regions: rx,
+        sheets,
+        cuts,
+        pins: pins.clone(),
+        bounds,
+        warnings,
+        naming: *naming,
+        axis: 2,
+        auto_tags,
+        outward_pmls,
+        bvh3: OnceLock::new(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::eval::Tier;
+
+    #[test]
+    fn simplify_large_union_deduplicates_deterministically() {
+        let mut prims = Vec::with_capacity(2_048);
+        for i in 0..2_048usize {
+            let x = i as f64;
+            prims.push(Arc::new(
+                Prim::new_styled(
+                    1,
+                    format!("p{i}"),
+                    LShape::Rect { lo: [x, 0.0], hi: [x + 0.5, 1.0] },
+                    Xf2::ID,
+                    false,
+                    Style::Plain,
+                    (0.0, 0.0),
+                    1,
+                )
+                .unwrap(),
+            ));
+        }
+        let mut children = Vec::with_capacity(4_096);
+        for i in 0..2_048 {
+            children.push(Node::Prim(2_047 - i));
+            children.push(Node::Prim(2_047 - i));
+        }
+        let simplified = Node::Union(children).simplify(&prims);
+        let expected: Vec<Node> = (0..2_048).map(|i| Node::Prim(2_047 - i)).collect();
+        assert_eq!(simplified, Node::Union(expected));
+    }
+
+    #[test]
+    fn torus_axis_participates_in_stack_axis_and_refuses_mixed_axes() {
+        let mut m = Model::new_3d();
+        let host = m.box_("host", (-4.0, -4.0, -4.0), (4.0, 4.0, 4.0));
+        let ring = m.push(
+            "ring_x",
+            Op::Torus {
+                center: [1.0.into(), 0.5.into(), (-0.5).into()],
+                axis: Axis::X,
+                major: 1.5.into(),
+                minor: 0.3.into(),
+            },
+        );
+        m.overlay(&[("host", host), ("ring", ring)]);
+        let ev = m.eval(Tier::Complex).unwrap();
+        assert_eq!(ev.scene().axis, 0);
+        // On ring_x (axis X, center (1.0, 0.5, -0.5)), point (1.0, 0.5 + 1.5, -0.5) is inside ring
+        assert_eq!(ev.classify([1.0, 2.0, -0.5]), Some(1));
+        assert_eq!(ev.classify([1.0, 0.5, -0.5]), Some(0));
+
+        // Adding a Z-cylinder alongside X-torus refuses single-axis `stack_axis`, while evaluating cleanly via `plc3`!
+        let mut mixed = Model::new_3d();
+        let h2 = mixed.box_("host", (-4.0, -4.0, -4.0), (4.0, 4.0, 4.0));
+        let rx = mixed.push(
+            "ring_x",
+            Op::Torus {
+                center: [0.0.into(), 0.0.into(), 0.0.into()],
+                axis: Axis::X,
+                major: 1.5.into(),
+                minor: 0.3.into(),
+            },
+        );
+        let cz = mixed.cylinder_along("cyl_z", Axis::Z, (2.5, 2.5, -1.0), 0.2, 2.0);
+        mixed.overlay(&[("host", h2), ("ring", rx), ("cyl", cz)]);
+        let err = stack_axis(&mixed.list).expect_err("stack_axis must refuse mixed X torus + Z cylinder").0;
+        assert!(err.contains("sweep axis"), "unexpected error: {err}");
+        assert!(needs_plc3(&mixed.list));
+        let ev_mixed = mixed.eval(Tier::Complex).expect("mixed X torus + Z cylinder evaluates via plc3");
+        ev_mixed.complex().check().unwrap();
+    }
+
+    #[test]
+    fn scene_bvh3_classify_and_sdf_bound_match_brute_force() {
+        let mut m = Model::new_3d();
+        let host = m.box_("host", (-5.0, -5.0, -5.0), (5.0, 5.0, 5.0));
+        let mut rods = Vec::new();
+        for ix in -2..=2 {
+            for iy in -2..=2 {
+                rods.push(m.cylinder(
+                    &format!("rod_{}_{}", ix + 2, iy + 2),
+                    (ix as f64 * 1.5, iy as f64 * 1.5, -2.0),
+                    0.35,
+                    4.0,
+                ));
+            }
+        }
+        let u = m.union("rods", &rods);
+        let pad = m.rect("pad_rect", (-1.0, -1.0), (1.0, 1.0));
+        m.sheet("pad", pad, 0.0);
+        m.overlay(&[("host", host), ("rods", u)]);
+        let ev = m.eval(Tier::Classify).unwrap();
+        let sc = ev.scene();
+
+        let mut seed = 0x1234_5678_9ABC_DEF0_u64;
+        let mut next_f = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 11) as f64) / ((1u64 << 53) as f64) * 12.0 - 6.0
+        };
+        for _ in 0..64 {
+            let p = [next_f(), next_f(), next_f()];
+            let brute_bits: Vec<bool> = sc.prims.iter().map(|q| q.sdf3(p, 0.0) < 0.0).collect();
+            let brute_cls = sc.region_of(&|i| brute_bits[i]);
+            assert_eq!(sc.classify(p), brute_cls, "classify mismatch at {p:?}");
+
+            let margin = 0.8;
+            let brute_sdf = sc.prims.iter().filter(|q| !q.aux).map(|q| q.sdf3(p, margin).abs()).fold(margin, f64::min);
+            assert!(
+                (sc.sdf_bound(p, margin) - brute_sdf).abs() <= 1e-12,
+                "sdf_bound mismatch at {p:?}: got {} vs {brute_sdf}",
+                sc.sdf_bound(p, margin)
+            );
+        }
     }
 }

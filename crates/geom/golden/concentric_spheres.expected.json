@@ -14,6 +14,10 @@
       4.1887902047863905
     ]
   ],
+  "facet_count": 8,
+  "edge3_count": 12,
+  "vertex_count": 8,
+  "total_facet_measure": 278.8318530717959,
   "names": [
     "core|dielectric",
     "dielectric|vacuum",

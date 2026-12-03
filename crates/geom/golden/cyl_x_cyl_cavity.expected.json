@@ -1,0 +1,28 @@
+{
+  "note": "orthogonal X-axis coax pin piercing Z-axis cylinder cavity (DLLP Cyl x Cyl SSI)",
+  "regions": [
+    [
+      "cavity",
+      5.893578636876894
+    ],
+    [
+      "pin",
+      0.5890486225480862
+    ]
+  ],
+  "rel_tol": 0.02,
+  "facet_count": 8,
+  "edge3_count": 12,
+  "vertex_count": 12,
+  "total_facet_measure": 23.532453983193435,
+  "expect_plc3": true,
+  "names": [
+    "cavity.bottom",
+    "cavity.side",
+    "cavity.top",
+    "cavity|pin",
+    "pin.side",
+    "pin.xmax",
+    "pin.xmin"
+  ]
+}

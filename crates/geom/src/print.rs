@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-nyx-Commercial
+// Copyright (C) 2026 p-j-r
+
 //! `FeatureList::to_rust`: prints the builder calls that recreate a list (the "Copy as Rust" of the GUI). One statement per feature,
 //! `let fN = m.method(...)` where `N` is the feature id; operations without a builder shorthand fall back to `m.push(name, Op::...)`
 //! in `Debug` form. Ids are assumed to be 1..n in order (as the builder assigns them).
@@ -32,6 +35,41 @@ fn opt(x: &Option<Expr>) -> String {
 fn strs(v: &[String]) -> String {
     v.iter().map(|s| format!("{s:?}")).collect::<Vec<_>>().join(", ")
 }
+fn spine_segs(v: &[SpineSeg]) -> String {
+    let parts: Vec<String> = v
+        .iter()
+        .map(|s| match s {
+            SpineSeg::Line { p0, p1 } => format!("SpineSeg::line({}, {})", t3(p0), t3(p1)),
+            SpineSeg::Arc { center, start, axis, angle_deg } => {
+                format!("SpineSeg::arc({}, {}, {}, {})", t3(center), t3(start), t3(axis), e(angle_deg))
+            }
+            SpineSeg::QuadBezier { p0, p1, p2 } => format!("SpineSeg::quad({}, {}, {})", t3(p0), t3(p1), t3(p2)),
+            SpineSeg::CubicBezier { p0, p1, p2, p3 } => {
+                format!("SpineSeg::cubic({}, {}, {}, {})", t3(p0), t3(p1), t3(p2), t3(p3))
+            }
+        })
+        .collect();
+    format!("vec![{}]", parts.join(", "))
+}
+fn loft_section(sec: &LoftSection) -> String {
+    let opt3 = |o: &Option<[Expr; 3]>| match o {
+        Some(v) => format!("Some([{}, {}, {}])", ex(&v[0]), ex(&v[1]), ex(&v[2])),
+        None => "None".into(),
+    };
+    if sec.normal.is_none() && sec.up.is_none() {
+        format!("LoftSection::at(f{}, {})", sec.profile, t3(&sec.origin))
+    } else {
+        format!(
+            "LoftSection {{ profile: f{}, origin: [{}, {}, {}], normal: {}, up: {} }}",
+            sec.profile,
+            ex(&sec.origin[0]),
+            ex(&sec.origin[1]),
+            ex(&sec.origin[2]),
+            opt3(&sec.normal),
+            opt3(&sec.up),
+        )
+    }
+}
 
 pub fn to_rust(l: &FeatureList) -> String {
     let mut s = String::new();
@@ -58,7 +96,10 @@ pub fn to_rust(l: &FeatureList) -> String {
                 format!("m.cone_along({n}, Axis::{axis:?}, {}, {}, {}, {})", t3(base), e(r0), e(r1), e(h))
             }
             Op::Sphere { center, r } => format!("m.sphere({n}, {}, {})", t3(center), e(r)),
-            Op::Torus { center, major, minor } => format!("m.torus({n}, {}, {}, {})", t3(center), e(major), e(minor)),
+            Op::Torus { center, axis: Axis::Z, major, minor } => format!("m.torus({n}, {}, {}, {})", t3(center), e(major), e(minor)),
+            Op::Torus { center, axis, major, minor } => {
+                format!("m.torus_along({n}, Axis::{axis:?}, {}, {}, {})", t3(center), e(major), e(minor))
+            }
             Op::Box { min, max } => format!("m.box_({n}, {}, {})", t3(min), t3(max)),
             Op::Cylinder { base, axis: Axis::Z, r, h } => format!("m.cylinder({n}, {}, {}, {})", t3(base), e(r), e(h)),
             Op::Extrude { profile, axis: Axis::Y, from: z0, to: z1, taper_deg: Some(t) } => {
@@ -72,6 +113,41 @@ pub fn to_rust(l: &FeatureList) -> String {
             }
             Op::Extrude { profile, axis: Axis::Y, from: z0, to: z1, taper_deg: None } => {
                 format!("m.extrude({n}, f{profile}, {}, {})", e(z0), e(z1))
+            }
+            Op::Sweep { profile, spine, up: None, closed: false } => {
+                format!("m.sweep({n}, f{profile}, {})", spine_segs(spine))
+            }
+            Op::Sweep { profile, spine, up: Some(u), closed: false } => {
+                format!("m.sweep_with_up({n}, f{profile}, {}, {})", spine_segs(spine), t3(u))
+            }
+            Op::Sweep { profile, spine, up, closed: true } => {
+                let up_s = match up {
+                    Some(u) => format!("Some({})", t3(u)),
+                    None => "None::<(f64, f64, f64)>".to_string(),
+                };
+                format!("m.sweep_closed({n}, f{profile}, {}, {up_s})", spine_segs(spine))
+            }
+            Op::Loft { sections, axis: Some(ax), interp }
+                if sections
+                    .iter()
+                    .all(|s| s.normal.is_none() && s.up.is_none() && (0..3).all(|j| j == ax.index() || s.origin[j] == Expr::Num(0.0))) =>
+            {
+                let st: Vec<String> = sections
+                    .iter()
+                    .map(|s| format!("(f{}, {})", s.profile, ex(&s.origin[ax.index()])))
+                    .collect();
+                format!("m.loft_along({n}, Axis::{ax:?}, &[{}], LoftInterp::{interp:?})", st.join(", "))
+            }
+            Op::Loft { sections, axis: None, interp } => {
+                let st: Vec<String> = sections.iter().map(loft_section).collect();
+                format!("m.loft({n}, vec![{}], LoftInterp::{interp:?})", st.join(", "))
+            }
+            Op::Loft { sections, axis: Some(ax), interp } => {
+                let st: Vec<String> = sections.iter().map(loft_section).collect();
+                format!(
+                    "m.push({n}, Op::Loft {{ sections: vec![{}], axis: Some(Axis::{ax:?}), interp: LoftInterp::{interp:?} }})",
+                    st.join(", ")
+                )
             }
             Op::Sheet { input, z, thickness, etch_depth } => {
                 if *thickness == Expr::Num(0.0) && *etch_depth == Expr::Num(0.0) {
@@ -137,6 +213,28 @@ pub fn to_rust(l: &FeatureList) -> String {
             } if regions.is_empty() => {
                 let sd: Vec<String> = sides.iter().map(|s| format!("Side::{s:?}")).collect();
                 format!("m.pml({n}, f{window}, &[{}], {}, {}, {})", sd.join(", "), e(thickness), e(layers), e(grading))
+            }
+            Op::Pml {
+                window: None,
+                sides,
+                thickness,
+                layers,
+                grading,
+                regions,
+                mode: PmlGrowMode::Outward,
+                coord,
+                center: None,
+                axis: None,
+                layer_grading: Some(lg),
+            } if regions.is_empty() && *grading == Expr::Num(2.0) => {
+                let sd: Vec<String> = sides.iter().map(|s| format!("Side::{s:?}")).collect();
+                format!(
+                    "m.pml_outward({n}, PmlCoordKind::{coord:?}, &[{}], {}, {}, {})",
+                    sd.join(", "),
+                    e(thickness),
+                    e(layers),
+                    e(lg),
+                )
             }
             Op::Cut { normal, offset, keep } if normal.iter().all(|x| matches!(x, Expr::Num(_))) => {
                 let c = |i: usize| e(&normal[i]);

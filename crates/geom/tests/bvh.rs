@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause
+﻿// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-nyx-Commercial
 // Copyright (C) 2026 p-j-r
 //! Property-based tests (`proptest`) verifying `AabbBvh2` and `ComplexBvh` against brute-force linear scans.
 

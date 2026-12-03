@@ -1,3 +1,5 @@
+﻿// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-nyx-Commercial
+// Copyright (C) 2026 p-j-r
 //! A tiny interpreter for the code `FeatureList::to_rust` prints (builder shorthand only), so the round trip
 //! `build(print(list)) == list` can be checked as pure data without compiling the printed code.
 #![allow(dead_code)]
@@ -200,6 +202,10 @@ pub fn build(code: &str) -> Model {
             "cone" => Some(m.cone(&st(&a[0]), e3(&a[1]), expr(&a[2]), expr(&a[3]), expr(&a[4]))),
             "sphere" => Some(m.sphere(&st(&a[0]), e3(&a[1]), expr(&a[2]))),
             "torus" => Some(m.torus(&st(&a[0]), e3(&a[1]), expr(&a[2]), expr(&a[3]))),
+            "torus_along" => {
+                let A::Path(k) = &a[1] else { panic!() };
+                Some(m.torus_along(&st(&a[0]), axis_of(k), e3(&a[2]), expr(&a[3]), expr(&a[4])))
+            }
             "box_" => Some(m.box_(&st(&a[0]), e3(&a[1]), e3(&a[2]))),
             "cylinder" => Some(m.cylinder(&st(&a[0]), e3(&a[1]), expr(&a[2]), expr(&a[3]))),
             "extrude_tapered" => {
@@ -214,6 +220,25 @@ pub fn build(code: &str) -> Model {
                 Some(m.extrude_along(&st(&a[0]), axis_of(k), fid(&a[2], &ids), expr(&a[3]), expr(&a[4])))
             }
             "extrude" => Some(m.extrude(&st(&a[0]), fid(&a[1], &ids), expr(&a[2]), expr(&a[3]))),
+            "sheet" => Some(m.sheet(&st(&a[0]), fid(&a[1], &ids), expr(&a[2]))),
+            "sheet_thick" => {
+                Some(m.sheet_thick(&st(&a[0]), fid(&a[1], &ids), expr(&a[2]), expr(&a[3]), expr(&a[4])))
+            }
+            "sweep" => Some(m.sweep(&st(&a[0]), fid(&a[1], &ids), spine_of(&a[2]))),
+            "sweep_with_up" => Some(m.sweep_with_up(&st(&a[0]), fid(&a[1], &ids), spine_of(&a[2]), e3(&a[3]))),
+            "loft_along" => {
+                let A::Path(k) = &a[1] else { panic!() };
+                let A::List(st_list) = &a[2] else { panic!() };
+                let stations: Vec<(FeatureId, Expr)> = st_list
+                    .iter()
+                    .map(|item| {
+                        let A::List(pair) = item else { panic!("loft station tuple expected: {item:?}") };
+                        (fid(&pair[0], &ids), expr(&pair[1]))
+                    })
+                    .collect();
+                let A::Path(ip) = &a[3] else { panic!() };
+                Some(m.loft_along(&st(&a[0]), axis_of(k), &stations, loft_interp_of(ip)))
+            }
             "ellipse" => Some(m.ellipse(&st(&a[0]), e2(&a[1]), e2(&a[2]), expr(&a[3]))),
             "polygon" | "polygon_named" => {
                 let A::List(pts) = &a[1] else { panic!() };
@@ -279,21 +304,14 @@ pub fn build(code: &str) -> Model {
             }
             "pml" => {
                 let A::List(sd) = &a[2] else { panic!() };
-                let sides: Vec<Side> = sd
-                    .iter()
-                    .map(|x| {
-                        let A::Path(p) = x else { panic!() };
-                        match p.as_str() {
-                            "Side::XMin" => Side::XMin,
-                            "Side::XMax" => Side::XMax,
-                            "Side::YMin" => Side::YMin,
-                            "Side::YMax" => Side::YMax,
-                            "Side::ZMin" => Side::ZMin,
-                            _ => Side::ZMax,
-                        }
-                    })
-                    .collect();
+                let sides = sides_of(sd);
                 Some(m.pml(&st(&a[0]), fid(&a[1], &ids), &sides, expr(&a[3]), expr(&a[4]), expr(&a[5])))
+            }
+            "pml_outward" => {
+                let A::Path(ck) = &a[1] else { panic!() };
+                let A::List(sd) = &a[2] else { panic!() };
+                let sides = sides_of(sd);
+                Some(m.pml_outward(&st(&a[0]), pml_coord_of(ck), &sides, expr(&a[3]), expr(&a[4]), expr(&a[5])))
             }
             "cut" => {
                 let A::List(nv) = &a[1] else { panic!() };
@@ -340,4 +358,54 @@ fn axis_of(p: &str) -> Axis {
         "Axis::Y" => Axis::Y,
         _ => Axis::Z,
     }
+}
+
+fn sides_of(sd: &[A]) -> Vec<Side> {
+    sd.iter()
+        .map(|x| {
+            let A::Path(p) = x else { panic!() };
+            match p.as_str() {
+                "Side::XMin" => Side::XMin,
+                "Side::XMax" => Side::XMax,
+                "Side::YMin" => Side::YMin,
+                "Side::YMax" => Side::YMax,
+                "Side::ZMin" => Side::ZMin,
+                _ => Side::ZMax,
+            }
+        })
+        .collect()
+}
+
+fn pml_coord_of(p: &str) -> PmlCoordKind {
+    match p {
+        "PmlCoordKind::Cartesian" => PmlCoordKind::Cartesian,
+        "PmlCoordKind::Cylindrical" => PmlCoordKind::Cylindrical,
+        "PmlCoordKind::Spherical" => PmlCoordKind::Spherical,
+        _ => PmlCoordKind::Auto,
+    }
+}
+
+fn loft_interp_of(p: &str) -> LoftInterp {
+    match p {
+        "LoftInterp::Linear" => LoftInterp::Linear,
+        "LoftInterp::CubicSplineC2" => LoftInterp::CubicSplineC2,
+        "LoftInterp::SmoothStepC2" => LoftInterp::SmoothStepC2,
+        _ => LoftInterp::CatmullRom,
+    }
+}
+
+fn spine_of(a: &A) -> Vec<SpineSeg> {
+    let A::List(v) = a else { panic!("spine list expected: {a:?}") };
+    v.iter()
+        .map(|seg| {
+            let A::Call(name, args) = seg else { panic!("SpineSeg call expected: {seg:?}") };
+            match name.as_str() {
+                "SpineSeg::line" => SpineSeg::line(e3(&args[0]), e3(&args[1])),
+                "SpineSeg::arc" => SpineSeg::arc(e3(&args[0]), e3(&args[1]), e3(&args[2]), expr(&args[3])),
+                "SpineSeg::quad" => SpineSeg::quad(e3(&args[0]), e3(&args[1]), e3(&args[2])),
+                "SpineSeg::cubic" => SpineSeg::cubic(e3(&args[0]), e3(&args[1]), e3(&args[2]), e3(&args[3])),
+                other => panic!("unsupported SpineSeg helper {other}"),
+            }
+        })
+        .collect()
 }

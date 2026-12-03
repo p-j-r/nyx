@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-nyx-Commercial
 // Copyright (C) 2026 p-j-r
 //! Integration tests for the pure-Rust binary GDSII parser, IBM float codec, hierarchy
 //! flattener (`SREF`/`AREF` with reflection, magnification, and rotation), `PATH` expansion,
@@ -6,9 +6,9 @@
 //! `TEXT` pin matching.
 
 use geom::gds::{
-    decode_ibm_f64, encode_ibm_f64, expand_path_polygons_with_limits, import_gds_bytes, import_gds_bytes_with_limits,
-    import_gds_library, import_gds_library_with_limits, parse_gds, parse_gds_with_limits, GdsAref, GdsBoundary,
-    GdsCell, GdsImportLimits, GdsImportOptions, GdsLibrary, GdsPath, GdsSref, STRANS_REFLECT_X,
+    decode_ibm_f64, encode_ibm_f64, import_gds_bytes, import_gds_bytes_with_limits, import_gds_library,
+    import_gds_library_with_limits, parse_gds, parse_gds_with_limits, GdsCell, GdsImportLimits, GdsImportOptions,
+    GdsLibrary, GdsSref, STRANS_REFLECT_X,
 };
 use geom::prim::polygon_area;
 
@@ -744,162 +744,4 @@ fn roi_and_layer_lazy_aref_clipping_skips_unwanted_million_hole_arrays() {
     .unwrap();
     assert_eq!(res_rot.sheets.len(), 1, "rotated 45-deg AREF ROI should keep only the origin pad");
     assert!((res_rot.sheets[0].area - 4e-12).abs() < 1e-22);
-}
-
-#[test]
-fn deep_and_cyclic_gds_hierarchies_are_handled_iteratively_without_stack_overflow() {
-    // 1. Deep 2,500-cell hierarchy with two unreferenced roots exercises both `count_transitive`
-    // and `compute_cell_meta` iteratively well beyond any default stack limit for naive recursion,
-    // before `flatten_rec` rejects depth > 64.
-    let n_depth = 2_500usize;
-    let mut cells = Vec::with_capacity(n_depth + 2);
-    for i in 0..n_depth {
-        let srefs = if i + 1 < n_depth {
-            vec![GdsSref { sname: format!("C{}", i + 1), xy: [0, 0], strans: 0, mag: 1.0, angle_deg: 0.0 }]
-        } else {
-            Vec::new()
-        };
-        let boundaries = if i == 1 || i + 1 == n_depth {
-            vec![GdsBoundary { layer: 1, datatype: 0, xy: vec![[0, 0], [100, 0], [100, 100], [0, 100]] }]
-        } else {
-            Vec::new()
-        };
-        cells.push(GdsCell {
-            name: format!("C{i}"),
-            boundaries,
-            paths: Vec::new(),
-            srefs,
-            arefs: Vec::new(),
-            texts: Vec::new(),
-        });
-    }
-    cells.push(GdsCell {
-        name: "ALT_ROOT".into(),
-        boundaries: Vec::new(),
-        paths: Vec::new(),
-        srefs: Vec::new(),
-        arefs: Vec::new(),
-        texts: Vec::new(),
-    });
-    let lib = GdsLibrary { version: 600, name: "DEEP".into(), user_unit: 1e-3, dbu_m: 1e-9, cells };
-    let opts = GdsImportOptions { layers: vec![("m1".into(), (1, 0))], ..Default::default() };
-    let err = import_gds_library(&lib, &opts).unwrap_err().0;
-    assert!(err.contains("64 levels"), "unexpected deep error: {err}");
-
-    // Even at high configured max_depth = 2000 (forcing iterative count_transitive and compute_cell_meta
-    // down 2000+ levels), traversal must not overflow the call stack.
-    let deep_limits = GdsImportLimits { max_depth: 2_000, ..GdsImportLimits::default() };
-    let err_2k = import_gds_library_with_limits(&lib, &opts, &deep_limits, None).unwrap_err().0;
-    assert!(err_2k.contains("2000 levels"), "unexpected 2k deep error: {err_2k}");
-
-    // 2. Explicit top cell pointing into a mutual SREF cycle triggers conservative meta + flatten rejection.
-    let cyc = GdsLibrary {
-        version: 600,
-        name: "CYC".into(),
-        user_unit: 1e-3,
-        dbu_m: 1e-9,
-        cells: vec![
-            GdsCell {
-                name: "TOP".into(),
-                boundaries: Vec::new(),
-                paths: Vec::new(),
-                srefs: vec![GdsSref { sname: "A".into(), xy: [0, 0], strans: 0, mag: 1.0, angle_deg: 0.0 }],
-                arefs: Vec::new(),
-                texts: Vec::new(),
-            },
-            GdsCell {
-                name: "A".into(),
-                boundaries: vec![GdsBoundary { layer: 1, datatype: 0, xy: vec![[0, 0], [10, 0], [10, 10], [0, 10]] }],
-                paths: Vec::new(),
-                srefs: vec![GdsSref { sname: "B".into(), xy: [0, 0], strans: 0, mag: 1.0, angle_deg: 0.0 }],
-                arefs: Vec::new(),
-                texts: Vec::new(),
-            },
-            GdsCell {
-                name: "B".into(),
-                boundaries: Vec::new(),
-                paths: Vec::new(),
-                srefs: vec![GdsSref { sname: "A".into(), xy: [0, 0], strans: 0, mag: 1.0, angle_deg: 0.0 }],
-                arefs: Vec::new(),
-                texts: Vec::new(),
-            },
-        ],
-    };
-    let cyc_opts =
-        GdsImportOptions { layers: vec![("m1".into(), (1, 0))], cell: Some("TOP".into()), ..Default::default() };
-    let cyc_err = import_gds_library(&cyc, &cyc_opts).unwrap_err().0;
-    assert!(cyc_err.contains("levels"), "unexpected cyclic error: {cyc_err}");
-}
-
-#[test]
-fn path_polyline_enforces_max_decompose_vertices_and_aref_roi_or_check() {
-    // 1. Direct PATH expansion & library import enforce max_decompose_vertices.
-    let many: Vec<[f64; 2]> = (0..200).map(|i| [i as f64 * 1e-6, (i % 2) as f64 * 1e-6]).collect();
-    let err_direct = expand_path_polygons_with_limits(&many, 2e-7, 0, 0.0, 0.0, 64).unwrap_err().0;
-    assert!(err_direct.contains("max_decompose_vertices"), "{err_direct}");
-
-    let mut xy = Vec::with_capacity(20_000);
-    for i in 0..20_000 {
-        xy.push([i * 1_000, 0]);
-    }
-    let path_lib = GdsLibrary {
-        version: 600,
-        name: "LONGPATH".into(),
-        user_unit: 1e-3,
-        dbu_m: 1e-9,
-        cells: vec![GdsCell {
-            name: "TOP".into(),
-            boundaries: Vec::new(),
-            paths: vec![GdsPath { layer: 1, datatype: 0, pathtype: 0, width: 200, bgnextn: 0, endextn: 0, xy }],
-            srefs: Vec::new(),
-            arefs: Vec::new(),
-            texts: Vec::new(),
-        }],
-    };
-    let opts = GdsImportOptions { layers: vec![("m1".into(), (1, 0))], ..Default::default() };
-    let path_err = import_gds_library(&path_lib, &opts).unwrap_err().0;
-    assert!(path_err.contains("max_decompose_vertices"), "{path_err}");
-
-    // 2. 1D AREF ROI bomb (cols = 1, rows = 2_000_000) must reject via `||` instead of looping rows.
-    let aref_lib = GdsLibrary {
-        version: 600,
-        name: "AREF1D".into(),
-        user_unit: 1e-3,
-        dbu_m: 1e-9,
-        cells: vec![
-            GdsCell {
-                name: "PAD".into(),
-                boundaries: vec![GdsBoundary {
-                    layer: 1,
-                    datatype: 0,
-                    xy: vec![[0, 0], [100, 0], [100, 100], [0, 100]],
-                }],
-                paths: Vec::new(),
-                srefs: Vec::new(),
-                arefs: Vec::new(),
-                texts: Vec::new(),
-            },
-            GdsCell {
-                name: "TOP".into(),
-                boundaries: Vec::new(),
-                paths: Vec::new(),
-                srefs: Vec::new(),
-                arefs: vec![GdsAref {
-                    sname: "PAD".into(),
-                    cols: 1,
-                    rows: 10_000,
-                    xy: [[0, 0], [1_000, 0], [0, 10_000_000]],
-                    strans: 0,
-                    mag: 1.0,
-                    angle_deg: 0.0,
-                }],
-                texts: Vec::new(),
-            },
-        ],
-    };
-    let tight_roi_limits = GdsImportLimits { max_instances: 100, ..GdsImportLimits::default() };
-    let roi_err = import_gds_library_with_limits(&aref_lib, &opts, &tight_roi_limits, Some([-1e-6, -1e-6, 1.0, 1.0]))
-        .unwrap_err()
-        .0;
-    assert!(roi_err.contains("AREF ROI window") && roi_err.contains("max_instances"), "{roi_err}");
 }

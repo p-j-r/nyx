@@ -1,3 +1,5 @@
+﻿// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-nyx-Commercial
+// Copyright (C) 2026 p-j-r
 //! Golden models shared by the tests and by the generator of `golden/*.json`.
 #![allow(dead_code)]
 
@@ -7,11 +9,33 @@ use geom::model::*;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct Expected {
     pub note: String,
-    /// region name and its closed-form area, in overlay order
+    /// region name and its closed-form area (2D) or volume (3D), in overlay order
     pub regions: Vec<(String, f64)>,
+    /// optional relative tolerance override for tessellated `plc3` curved-intersection models
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rel_tol: Option<f64>,
+    /// total facet count (2D edges or 3D faces)
+    #[serde(default)]
+    pub facet_count: usize,
+    /// 3D edge count (`edges3().len()`; 0 in 2D)
+    #[serde(default)]
+    pub edge3_count: usize,
+    /// vertex count (`vertices().len()`)
+    #[serde(default)]
+    pub vertex_count: usize,
+    /// sum of all facet measures (total boundary/interface length in 2D, area in 3D)
+    #[serde(default)]
+    pub total_facet_measure: f64,
+    /// when true, asserts `Complex3` and watertight `TaggedPlc` are populated
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub expect_plc3: bool,
     /// the set of boundary/interface auto-names
     pub names: Vec<String>,
 }
@@ -29,7 +53,28 @@ fn def(name: &str, input: FeatureId, pin: Option<i32>) -> RegionDef {
 fn exp(note: &str, regions: &[(&str, f64)], names: &[&str]) -> Expected {
     let mut n: Vec<String> = names.iter().map(|s| s.to_string()).collect();
     n.sort();
-    Expected { note: note.into(), regions: regions.iter().map(|(a, b)| (a.to_string(), *b)).collect(), names: n }
+    Expected {
+        note: note.into(),
+        regions: regions.iter().map(|(a, b)| (a.to_string(), *b)).collect(),
+        rel_tol: None,
+        facet_count: 0,
+        edge3_count: 0,
+        vertex_count: 0,
+        total_facet_measure: 0.0,
+        expect_plc3: false,
+        names: n,
+    }
+}
+
+fn simpson(f: impl Fn(f64) -> f64, a: f64, b: f64, n_even: usize) -> f64 {
+    let n = n_even.max(2) + (n_even % 2);
+    let h = (b - a) / n as f64;
+    let mut sum = f(a) + f(b);
+    for i in 1..n {
+        let x = a + (i as f64) * h;
+        sum += if i % 2 == 1 { 4.0 } else { 2.0 } * f(x);
+    }
+    sum * h / 3.0
 }
 
 /// SoiWire::default(): 500 x 300 nm silicon core on 2 um BOX, 1 um oxide margin; legacy domains BOX 1, Si 2, clad 3.
@@ -85,7 +130,6 @@ pub fn soi_rib_sloped() -> Golden {
         &[("clad", wide * (bt + t + mg) - wide * bt - si_area), ("BOX", wide * bt), ("Si", si_area)],
         &[
             "BOX|Si",
-            "BOX|clad",
             "Si|clad",
             "box.bottom",
             "box.left",
@@ -93,11 +137,10 @@ pub fn soi_rib_sloped() -> Golden {
             "clad.left",
             "clad.right",
             "clad.top",
+            "slab.left",
+            "slab.right",
         ],
     );
-    let mut e = e;
-    // the slab ends are named after the box/clad side pieces; keep the actual set as the reference after review
-    e.names = vec![];
     Golden { name: "soi_rib_sloped", model: m, expected: e }
 }
 
@@ -112,23 +155,23 @@ pub fn chip(name: &'static str, htot: f64, etch: f64, width: f64, xin: f64) -> G
         .param("hin", "2*um")
         .param("lp", "1*um")
         .param("ha", "1.2*um");
-    m.param("x", "xi+lp").param("ytop", "htot*um+ha");
-    let air = m.rect("air", ("-x", "-hin-lp"), ("x", "ytop+lp"));
+    m.param("x", "xi+lp").param("ztop", "htot*um+ha");
+    let air = m.rect("air", ("-x", "-hin-lp"), ("x", "ztop+lp"));
     let sap = m.rect("sapphire", ("-x", "-hin-lp"), ("x", 0.0));
     let slab = m.rect("slab", ("-x", 0.0), ("x", "hslab"));
     let rib = m.rect("rib", ("-w/2", "hslab"), ("w/2", "htot*um"));
-    let win = m.rect("window", ("-xi", "-hin"), ("xi", "ytop"));
+    let win = m.rect("window", ("-xi", "-hin"), ("xi", "ztop"));
     m.overlay(&[("air", air), ("sapphire", sap), ("slab", slab), ("rib", rib)]);
     m.pml("pml", win, &[], "lp", 4.0, 2.0);
     let (hslab, w, xi, hin, lp, ha) = ((htot - etch) * um, width * um, xin * um, 2.0 * um, um, 1.2 * um);
-    let ytop = htot * um + ha;
+    let ztop = htot * um + ha;
     let rib_a = w * (htot * um - hslab);
     let phys = |h: f64| 2.0 * xi * h;
-    let air_phys = phys(ytop + hin) - phys(hin) - phys(hslab) - rib_a;
+    let air_phys = phys(ztop + hin) - phys(hin) - phys(hslab) - rib_a;
     let regions: Vec<(&str, f64)> = vec![
         ("air", air_phys),
-        ("air.pml_xmin", lp * (ytop - hslab)),
-        ("air.pml_xmax", lp * (ytop - hslab)),
+        ("air.pml_xmin", lp * (ztop - hslab)),
+        ("air.pml_xmax", lp * (ztop - hslab)),
         ("air.pml_zmax", 2.0 * xi * lp),
         ("air.pml_xmin_zmax", lp * lp),
         ("air.pml_xmax_zmax", lp * lp),
@@ -256,8 +299,8 @@ pub fn all_2d() -> Vec<Golden> {
     v
 }
 
-/// One period of a Bragg grating in a 300 nm SOI wire (`usecases/bragg.rs`): two layers along z (teeth present, teeth absent),
-/// a Floquet pair on the end faces. `left`/`right` say which sides carry teeth.
+/// One period of a Bragg grating in a 300 nm SOI wire (`usecases/bragg.rs`) in the native wafer frame
+/// (x lateral, y propagation in `[0, period]`, z normal in `[-box_t, t + margin]`), with a Floquet pair on `y = 0` and `y = period`.
 pub fn bragg3(name: &'static str, left: bool, right: bool) -> Golden {
     let mut m = Model::new_3d();
     m.param("w", 500e-9)
@@ -268,24 +311,24 @@ pub fn bragg3(name: &'static str, left: bool, right: bool) -> Golden {
         .param("margin", 0.45e-6)
         .param("box_t", 2e-6);
     m.param("x", "w/2+tooth+margin");
-    let clad = m.box_("clad", ("-x", "-box_t", 0.0), ("x", "t+margin", "period"));
-    let bx = m.box_("box", ("-x", "-box_t", 0.0), ("x", 0.0, "period"));
-    let core = m.box_("core", ("-w/2", 0.0, 0.0), ("w/2", "t", "period"));
+    let clad = m.box_("clad", ("-x", 0.0, "-box_t"), ("x", "period", "t+margin"));
+    let bx = m.box_("box", ("-x", 0.0, "-box_t"), ("x", "period", 0.0));
+    let core = m.box_("core", ("-w/2", 0.0, 0.0), ("w/2", "period", "t"));
     let mut regs = vec![def("clad", clad, Some(3)), def("BOX", bx, Some(1)), def("Si", core, Some(2))];
     if left {
-        let lt = m.box_("left_tooth", ("-w/2-tooth", 0.0, 0.0), ("-w/2", "t", "duty*period"));
+        let lt = m.box_("left_tooth", ("-w/2-tooth", 0.0, 0.0), ("-w/2", "duty*period", "t"));
         regs.push(def("left_tooth", lt, Some(4)));
     }
     if right {
-        let rt = m.box_("right_tooth", ("w/2", 0.0, 0.0), ("w/2+tooth", "t", "duty*period"));
+        let rt = m.box_("right_tooth", ("w/2", 0.0, 0.0), ("w/2+tooth", "duty*period", "t"));
         regs.push(def("right_tooth", rt, Some(5)));
     }
     m.overlay_defs(regs, vec![]);
     m.periodic(
         "floquet",
-        geom::select::Selector::parse("plane(z = 0)").unwrap(),
-        geom::select::Selector::parse("plane(z = period)").unwrap(),
-        (0.0, 0.0, "period"),
+        geom::select::Selector::parse("plane(y = 0)").unwrap(),
+        geom::select::Selector::parse("plane(y = period)").unwrap(),
+        (0.0, "period", 0.0),
     );
     let (w, t, p, d, tooth, mg, bt) = (500e-9, 300e-9, 280e-9, 0.5, 80e-9, 0.45e-6, 2e-6);
     let teeth = (left as u8 + right as u8) as f64;
@@ -301,8 +344,11 @@ pub fn bragg3(name: &'static str, left: bool, right: bool) -> Golden {
     if right {
         regions.push(("right_tooth", tooth * t * d * p));
     }
-    let mut e =
-        exp("one Bragg period: layers with and without teeth, identical end faces, Floquet pair", &regions, &[]);
+    let mut e = exp(
+        "one Bragg period in wafer frame (x lateral, y propagation, z normal): Floquet pair on y = 0 and y = period",
+        &regions,
+        &[],
+    );
     e.names = vec![];
     Golden { name, model: m, expected: e }
 }
@@ -407,6 +453,183 @@ pub fn revolved_bell() -> Golden {
     Golden { name: "revolved_bell", model: m, expected: e }
 }
 
+/// Orthogonal X-cylinder coax pin piercing a Z-cylinder cavity (Option 1.5 DLLP `Cyl×Cyl` SSI).
+pub fn cyl_x_cyl_cavity() -> Golden {
+    let mut m = Model::new_3d();
+    let r1 = 1.0_f64;
+    let r2 = 0.25_f64;
+    let cz = m.cylinder("cavity", (0.0, 0.0, -1.0), r1, 2.0);
+    let cx = m.cylinder_along("pin", Axis::X, (-1.5, 0.0, 0.0), r2, 3.0);
+    m.overlay(&[("cavity", cz), ("pin", cx)]);
+    // Exact overlap via trig substitution y = r2 * sin(theta): C-infinity integrand on [0, pi/2].
+    let v_overlap = 8.0
+        * r2
+        * r2
+        * simpson(
+            |th| {
+                let s = th.sin();
+                let c = th.cos();
+                c * c * (r1 * r1 - r2 * r2 * s * s).sqrt()
+            },
+            0.0,
+            0.5 * PI,
+            200,
+        );
+    let v_cav = PI * r1 * r1 * 2.0 - v_overlap;
+    let v_pin = PI * r2 * r2 * 3.0;
+    let mut e = exp(
+        "orthogonal X-axis coax pin piercing Z-axis cylinder cavity (DLLP Cyl x Cyl SSI)",
+        &[("cavity", v_cav), ("pin", v_pin)],
+        &[],
+    );
+    e.rel_tol = Some(2e-2);
+    e.expect_plc3 = true;
+    Golden { name: "cyl_x_cyl_cavity", model: m, expected: e }
+}
+
+/// Vertical cylinder cut by a transverse oblique plane (`Op::Cut` on curved body via Option 1.5 `plc3`).
+pub fn slanted_cut_cylinder() -> Golden {
+    let mut m = Model::new_3d();
+    let c = m.cylinder("pin", (0.0, 0.0, 0.0), 0.5, 1.0);
+    m.overlay(&[("pin", c)]);
+    m.cut("slant", (0.4, 0.0, 1.0), 0.5, Keep::Below);
+    let mut e = exp(
+        "vertical cylinder bisected transversely by an oblique symmetry plane",
+        &[("pin", 0.5 * PI * 0.25 * 1.0)],
+        &[],
+    );
+    e.rel_tol = Some(1e-2);
+    e.expect_plc3 = true;
+    Golden { name: "slanted_cut_cylinder", model: m, expected: e }
+}
+
+/// WGM microtoroid intersecting a conical tapered pedestal transversely at the equator (`Torus x Cone` SSI).
+pub fn torus_on_pedestal() -> Golden {
+    let mut m = Model::new_3d();
+    let ped = m.cone("pedestal", (0.0, 0.0, -1.0), 0.5, 0.9, 1.0);
+    let ring = m.torus("ring", (0.0, 0.0, 0.0), 1.0, 0.25);
+    m.overlay(&[("pedestal", ped), ("ring", ring)]);
+    let v_ring = 2.0 * PI * PI * 1.0 * 0.0625;
+    let v_cone = PI * 1.0 * (0.25 + 0.5 * 0.9 + 0.81) / 3.0;
+    let z_star = -21.0 / 116.0;
+    let v_overlap = PI
+        * simpson(
+            |z| {
+                let rc = 0.9 + 0.4 * z;
+                let r_in = 1.0 - (0.0625 - z * z).sqrt();
+                (rc * rc - r_in * r_in).max(0.0)
+            },
+            z_star,
+            0.0,
+            400,
+        );
+    let mut e = exp(
+        "torus intersecting a tapered conical pedestal (Torus x Cone Tier-2 SSI)",
+        &[("pedestal", v_cone - v_overlap), ("ring", v_ring)],
+        &[],
+    );
+    e.rel_tol = Some(2.5e-2);
+    e.expect_plc3 = true;
+    Golden { name: "torus_on_pedestal", model: m, expected: e }
+}
+
+/// C1 semicircular arched rectangular sweep via Bishop frame (Pappus volume).
+pub fn arched_sweep() -> Golden {
+    let mut m = Model::new_3d();
+    let deck = m.rect("deck", (-0.1, -0.05), (0.1, 0.05));
+    let arch = m.sweep_with_up(
+        "arch",
+        deck,
+        vec![
+            SpineSeg::line((0.0, 0.0, 0.0), (0.0, 0.0, 0.5)),
+            SpineSeg::arc((0.5, 0.0, 0.5), (0.0, 0.0, 0.5), (0.0, 1.0, 0.0), 180.0),
+            SpineSeg::line((1.0, 0.0, 0.5), (1.0, 0.0, 0.0)),
+        ],
+        (0.0, 1.0, 0.0),
+    );
+    m.overlay(&[("arch", arch)]);
+    let v_arch = 0.02 * (0.5 + PI * 0.5 + 0.5);
+    let mut e = exp("C1 semicircular arched sweep with rectangular deck (Pappus volume)", &[("arch", v_arch)], &[]);
+    e.rel_tol = Some(2e-2);
+    e.expect_plc3 = true;
+    Golden { name: "arched_sweep", model: m, expected: e }
+}
+
+/// Linear loft of two square profiles along y (exact frustum volume via `Op::Loft`).
+pub fn tapered_loft() -> Golden {
+    let mut m = Model::new_3d();
+    let bot = m.rect("bot", (-1.0, -1.0), (1.0, 1.0));
+    let top = m.rect("top", (-0.5, -0.5), (0.5, 0.5));
+    let taper = m.loft_along("taper", Axis::Y, &[(bot, 0.0), (top, 2.0)], LoftInterp::Linear);
+    m.overlay(&[("taper", taper)]);
+    let v_frustum = 2.0 * (4.0 + 2.0 + 1.0) / 3.0;
+    let mut e = exp("linear square-to-square loft along y (exact frustum volume)", &[("taper", v_frustum)], &[]);
+    e.expect_plc3 = true;
+    Golden { name: "tapered_loft", model: m, expected: e }
+}
+
+/// Wafer-frame finite-thickness CPW conductor sheets (`sheet_thick`) with etch trenches and upper bridge.
+pub fn cpw_thick_sheet_stack() -> Golden {
+    let mut m = Model::new_3d();
+    let die_w = 400e-6;
+    let die_l = 400e-6;
+    let h_sub = 100e-6;
+    let h_vac = 100e-6;
+    let t_m = 150e-9;
+    let t_e = 80e-9;
+
+    let sub = m.box_("Si", (-200e-6, -200e-6, -h_sub), (200e-6, 200e-6, 0.0));
+    let vac = m.box_("VacTop", (-200e-6, -200e-6, 0.0), (200e-6, 200e-6, h_vac));
+    let p0 = m.rect("p0", (-60e-6, -40e-6), (-10e-6, 40e-6));
+    let p1 = m.rect("p1", (10e-6, -40e-6), (60e-6, 40e-6));
+    let p_bridge = m.rect("p_bridge", (-60e-6, 0.0), (-10e-6, 40e-6));
+    m.sheet_thick("c0", p0, 0.0, t_m, t_e);
+    m.sheet_thick("c1", p1, 0.0, t_m, t_e);
+    m.sheet("bridge", p_bridge, 25e-6);
+    m.overlay(&[("Si", sub), ("VacTop", vac)]);
+
+    let a_die = die_w * die_l;
+    let a_masked = 2.0 * (50e-6 * 80e-6);
+    let a_unmasked = a_die - a_masked;
+    let v_si = a_die * h_sub - a_unmasked * t_e;
+    let v_vac = a_die * h_vac + a_unmasked * t_e - a_masked * t_m;
+    let e = exp(
+        "conformal finite-thickness CPW sheets + substrate etch trenches + zero-thickness upper bridge",
+        &[("Si", v_si), ("VacTop", v_vac)],
+        &[],
+    );
+    Golden { name: "cpw_thick_sheet_stack", model: m, expected: e }
+}
+
+/// Layered cylindrical wafer with modern outward cylindrical absorbing layer (`absorbing_layer`).
+pub fn wafer_cyl_pml() -> Golden {
+    let mut m = Model::new_3d();
+    let sub = m.cylinder("sub", (0.0, 0.0, -2.0), 4.0, 2.0);
+    let air = m.cylinder("air", (0.0, 0.0, 0.0), 4.0, 2.0);
+    let disk = m.cylinder("disk", (0.0, 0.0, 0.0), 1.5, 0.3);
+    m.overlay(&[("sub", sub), ("air", air), ("disk", disk)]);
+    m.absorbing_layer("pml", PmlCoordKind::Auto, 0.5, 6.0);
+    let v_sub = PI * 16.0 * 2.0;
+    let v_disk = PI * 2.25 * 0.3;
+    let v_air = PI * 16.0 * 2.0 - v_disk;
+    let e = exp(
+        "layered cylindrical wafer with outward cylindrical PML (virtual PML shells carry measure 0 in CAD)",
+        &[
+            ("sub", v_sub),
+            ("air", v_air),
+            ("disk", v_disk),
+            ("sub.pml_radial", 0.0),
+            ("sub.pml_zmin", 0.0),
+            ("sub.pml_radial_zmin", 0.0),
+            ("air.pml_radial", 0.0),
+            ("air.pml_zmax", 0.0),
+            ("air.pml_radial_zmax", 0.0),
+        ],
+        &[],
+    );
+    Golden { name: "wafer_cyl_pml", model: m, expected: e }
+}
+
 pub fn all_3d() -> Vec<Golden> {
     vec![
         bragg3("bragg_symmetric", true, true),
@@ -420,6 +643,13 @@ pub fn all_3d() -> Vec<Golden> {
         slanted_cut_box(),
         tapered_frustum(),
         revolved_bell(),
+        cyl_x_cyl_cavity(),
+        slanted_cut_cylinder(),
+        torus_on_pedestal(),
+        arched_sweep(),
+        tapered_loft(),
+        cpw_thick_sheet_stack(),
+        wafer_cyl_pml(),
     ]
 }
 

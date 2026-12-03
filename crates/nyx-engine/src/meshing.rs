@@ -286,6 +286,9 @@ impl LabelResolver for MeshedModel {
         match r.set.kind {
             EntityKind::Regions => Ok(r.set.ids.iter().map(|&i| self.labels.domains[i as usize].id).collect()),
             EntityKind::Vertices => Err(Error::invalid(format!("'{s}' selects vertices, which carry no condition"))),
+            EntityKind::Edges if self.eval.complex().dim == 3 => {
+                Err(Error::invalid(format!("'{s}' selects 3D edges, which carry no boundary face condition")))
+            }
             _ => {
                 let mut v: Vec<i32> = r.set.ids.iter().filter_map(|&e| self.labels.label_of_edge(e)).collect();
                 v.sort_unstable();
@@ -783,7 +786,8 @@ impl MeshedModel {
         if ids.is_empty() {
             return vec![];
         }
-        let set = geom::select::EntitySet::new(EntityKind::Edges, ids);
+        let kind = if self.eval.complex().dim == 3 { EntityKind::Faces } else { EntityKind::Edges };
+        let set = geom::select::EntitySet::new(kind, ids);
         let mut out: Vec<String> = self.eval.suggest(&set).iter().map(|s| s.to_string()).collect();
         out.dedup();
         out.truncate(6);

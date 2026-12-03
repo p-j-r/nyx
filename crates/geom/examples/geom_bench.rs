@@ -1,3 +1,5 @@
+﻿// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-nyx-Commercial
+// Copyright (C) 2026 p-j-r
 //! Timings for the targets of the brief (section 10): a ~50-feature model, selector resolution over ~500 facets, a parameter sweep
 //! showing cache hits, and a 200-hole pattern. `cargo run --release --example geom_bench`.
 
@@ -95,7 +97,8 @@ fn main() {
     let hs = m.linear_pattern("holes", h, (1.0, 0.0, 0.0), 200.0);
     let d = m.difference("pd", plate, &[hs]);
     m.overlay(&[("plate", d)]);
-    let e = Evaluator::new().eval(&m.list, Tier::Complex).unwrap();
+    let list_200_hole_plate = m.list.clone();
+    let e = Evaluator::new().eval(&list_200_hole_plate, Tier::Complex).unwrap();
     println!("200-hole pattern: {} edges", e.edges().len());
     let _ = cold;
 
@@ -125,5 +128,27 @@ fn main() {
     );
     time("evaluate the 100-hole photonic-crystal slab (3D)", 5, || Evaluator::new().eval(&pc, Tier::Complex).unwrap());
     time("tessellate it (max_dev 1e-3)", 5, || e.tessellate(1e-3));
-    time("evaluate the 200-hole plate (cold)", 10, || Evaluator::new().eval(&m.list, Tier::Complex).unwrap());
+    time("evaluate the 200-hole plate (cold)", 10, || Evaluator::new().eval(&list_200_hole_plate, Tier::Complex).unwrap());
+
+    // 128 crossing bars across disjoint z layers (stresses per-slab scaling vs O(n^3.6) global overlay)
+    let mut mb = Model::new_3d();
+    let mut bar_regs = Vec::with_capacity(128);
+    for k in 0..128 {
+        let z0 = (k as f64) * 2.0;
+        let z1 = z0 + 1.0;
+        let id = if k % 2 == 0 {
+            let x = (k / 2) as f64 * 1.5;
+            mb.box_(&format!("b{k}"), (x, -5.0, z0), (x + 1.0, 105.0, z1))
+        } else {
+            let y = (k / 2) as f64 * 1.5;
+            mb.box_(&format!("b{k}"), (-5.0, y, z0), (105.0, y + 1.0, z1))
+        };
+        bar_regs.push((format!("r{k}"), id));
+    }
+    let bar_refs: Vec<(&str, FeatureId)> = bar_regs.iter().map(|(n, id)| (n.as_str(), *id)).collect();
+    mb.overlay(&bar_refs);
+    let bars_list = mb.list.clone();
+    let e_bars = Evaluator::new().eval(&bars_list, Tier::Complex).unwrap();
+    println!("128 crossing bars: {} faces, {} edges3", e_bars.faces().len(), e_bars.edges3().len());
+    time("evaluate 128 crossing bars (3D, cold)", 5, || Evaluator::new().eval(&bars_list, Tier::Complex).unwrap());
 }

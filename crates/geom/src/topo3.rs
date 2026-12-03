@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-nyx-Commercial
+// Copyright (C) 2026 p-j-r
+
 //! Edges and vertices of a 3D (layer stack) model, derived from its face fragments so that the topology is closed and checkable.
 //!
 //! Rules (all on fragments, matching how faces are defined):
@@ -266,36 +269,55 @@ impl Complex {
             }
         }
 
-        if self.stack.is_none() {
-            let mut planar_segs: Vec<Vec<(V3, V3, V3, f64)>> = vec![vec![]; self.faces.len()];
-            for (fi, f) in self.faces.iter().enumerate() {
-                let FaceGeom::Planar { plane, cell } = f.geom else {
+        // Per face: planar cells (polyhedral models, and the slab path of a layer stack) match their edges against the lifted
+        // boundary segments of the cell; lateral, cap and quadric faces against the overlay of the layer stack. A complex may
+        // mix both (a layer stack whose faces are planar cells), so the check is chosen face by face.
+        let mut planar_segs: Vec<Vec<(V3, V3, V3, f64)>> = vec![vec![]; self.faces.len()];
+        for (fi, f) in self.faces.iter().enumerate() {
+            let FaceGeom::Planar { plane, cell } = f.geom else {
+                if self.stack.is_none() {
                     return Err(format!("face '{}' is non-planar without a layer stack", f.name));
-                };
-                let pd = &self.planar[plane as usize];
-                let lift = |q: V2| add3(pd.o, add3(mul3(pd.u, q[0]), mul3(pd.v, q[1])));
-                for &li in &pd.cx.regions[cell as usize].loops {
-                    for &(e2, fwd2) in &pd.cx.loops[li as usize].edges {
-                        let ed = &pd.cx.edges[e2 as usize];
-                        let c = &pd.cx.curves[ed.curve as usize];
-                        let (q0, q1) =
-                            if fwd2 { (c.eval(ed.t0), c.eval(ed.t1)) } else { (c.eval(ed.t1), c.eval(ed.t0)) };
-                        let (p0, p1) = (lift(q0), lift(q1));
-                        let d = sub3(p1, p0);
-                        let len = norm3(d);
-                        if len > 0.0 {
-                            planar_segs[fi].push((p0, mul3(d, 1.0 / len), p1, len));
+                }
+                continue;
+            };
+            let pd = &self.planar[plane as usize];
+            let lift = |q: V2| add3(pd.o, add3(mul3(pd.u, q[0]), mul3(pd.v, q[1])));
+            for &li in &pd.cx.regions[cell as usize].loops {
+                for &(e2, fwd2) in &pd.cx.loops[li as usize].edges {
+                    let ed = &pd.cx.edges[e2 as usize];
+                    let c = &pd.cx.curves[ed.curve as usize];
+                    let (q0, q1) = if fwd2 { (c.eval(ed.t0), c.eval(ed.t1)) } else { (c.eval(ed.t1), c.eval(ed.t0)) };
+                    let (p0, p1) = (lift(q0), lift(q1));
+                    let d = sub3(p1, p0);
+                    let len = norm3(d);
+                    if len > 0.0 {
+                        planar_segs[fi].push((p0, mul3(d, 1.0 / len), p1, len));
+                    }
+                }
+            }
+        }
+        let ov = self.stack.as_ref().map(|st| &st.overlay);
+        let mut cap_dir: Vec<BTreeMap<u32, bool>> = vec![BTreeMap::new(); self.faces.len()];
+        if let Some(ov) = ov {
+            for (fi, f) in self.faces.iter().enumerate() {
+                if let FaceGeom::Cap { cell, .. } = f.geom {
+                    for &li in &ov.regions[cell as usize].loops {
+                        for &(e2, fwd2) in &ov.loops[li as usize].edges {
+                            cap_dir[fi].insert(e2, fwd2);
                         }
                     }
                 }
             }
-            for (ei, e) in self.edges3.iter().enumerate() {
-                let EdgeGeom::Segment { a, b } = e.geom else {
-                    return Err(format!("edge '{}' is not a segment in a polyhedral complex", e.name));
-                };
-                let de = unit3(sub3(b, a));
-                let mid = mul3(add3(a, b), 0.5);
-                for &fi in &e.faces {
+        }
+        for (ei, e) in self.edges3.iter().enumerate() {
+            for &fi in &e.faces {
+                let f = &self.faces[fi as usize];
+                let fwd = if matches!(f.geom, FaceGeom::Planar { .. }) {
+                    let EdgeGeom::Segment { a, b } = e.geom else {
+                        return Err(format!("edge '{}' is not a segment but bounds the planar face '{}'", e.name, f.name));
+                    };
+                    let de = unit3(sub3(b, a));
+                    let mid = mul3(add3(a, b), 0.5);
                     let mut matched: Option<bool> = None;
                     for &(p0, dir2, _, len2) in &planar_segs[fi as usize] {
                         let rel = sub3(mid, p0);
@@ -309,42 +331,22 @@ impl Complex {
                             if matched.is_some() {
                                 return Err(format!(
                                     "edge '{}' matches multiple boundary edges on face '{}'",
-                                    e.name, self.faces[fi as usize].name
+                                    e.name, f.name
                                 ));
                             }
                             matched = Some(par > 0.0);
                         }
                     }
                     let Some(fwd) = matched else {
-                        return Err(format!(
-                            "edge '{}' does not lie on a boundary edge of face '{}'",
-                            e.name, self.faces[fi as usize].name
-                        ));
+                        return Err(format!("edge '{}' does not lie on a boundary edge of face '{}'", e.name, f.name));
                     };
-                    face_half_edges[fi as usize].push((ei as u32, fwd));
-                    edge_face_dir[ei].push((fi, if fwd { 1 } else { -1 }));
-                }
-            }
-        } else {
-            let st = self.stack.as_ref().ok_or("no layer stack")?;
-            let ov = &st.overlay;
-            let mut cap_dir: Vec<BTreeMap<u32, bool>> = vec![BTreeMap::new(); self.faces.len()];
-            for (fi, f) in self.faces.iter().enumerate() {
-                if let FaceGeom::Cap { cell, .. } = f.geom {
-                    for &li in &ov.regions[cell as usize].loops {
-                        for &(e2, fwd2) in &ov.loops[li as usize].edges {
-                            cap_dir[fi].insert(e2, fwd2);
-                        }
-                    }
-                }
-            }
-            for (ei, e) in self.edges3.iter().enumerate() {
-                for &fi in &e.faces {
-                    let f = &self.faces[fi as usize];
-                    let fwd = match (&f.geom, &e.geom) {
-                        (FaceGeom::Lateral { edge: fe, z0, z1 }, EdgeGeom::Horizontal { edge: ee, z })
-                            if *ee == *fe =>
-                        {
+                    fwd
+                } else {
+                    let Some(ov) = ov else {
+                        return Err(format!("face '{}' is non-planar without a layer stack", f.name));
+                    };
+                    match (&f.geom, &e.geom) {
+                        (FaceGeom::Lateral { edge: fe, z0, z1 }, EdgeGeom::Horizontal { edge: ee, z }) if *ee == *fe => {
                             if (*z - *z0).abs() <= tol_s {
                                 true
                             } else if (*z - *z1).abs() <= tol_s {
@@ -375,9 +377,7 @@ impl Complex {
                                 ));
                             }
                         }
-                        (FaceGeom::Cap { z, .. }, EdgeGeom::Horizontal { edge: ee, z: ez })
-                            if (*ez - *z).abs() <= tol_s =>
-                        {
+                        (FaceGeom::Cap { z, .. }, EdgeGeom::Horizontal { edge: ee, z: ez }) if (*ez - *z).abs() <= tol_s => {
                             let Some(&fwd2) = cap_dir[fi as usize].get(ee) else {
                                 return Err(format!(
                                     "horizontal edge '{}' is not part of cap face '{}'",
@@ -415,10 +415,7 @@ impl Complex {
                                 }
                             }
                             crate::prim::Body::CylSide { c, r, h, inward } => {
-                                if (ec[0] - c[0]).abs() > tol_s
-                                    || (ec[1] - c[1]).abs() > tol_s
-                                    || (*er - r).abs() > tol_s
-                                {
+                                if (ec[0] - c[0]).abs() > tol_s || (ec[1] - c[1]).abs() > tol_s || (*er - r).abs() > tol_s {
                                     return Err(format!(
                                         "circle edge '{}' does not match cylinder side '{}'",
                                         e.name, f.name
@@ -463,10 +460,10 @@ impl Complex {
                         _ => {
                             return Err(format!("edge '{}' has incompatible geometry for face '{}'", e.name, f.name));
                         }
-                    };
-                    face_half_edges[fi as usize].push((ei as u32, fwd));
-                    edge_face_dir[ei].push((fi, if fwd { 1 } else { -1 }));
-                }
+                    }
+                };
+                face_half_edges[fi as usize].push((ei as u32, fwd));
+                edge_face_dir[ei].push((fi, if fwd { 1 } else { -1 }));
             }
         }
 
@@ -519,9 +516,8 @@ impl Complex {
             }
         }
 
-        // Verify 2-manifold shell edge pairing: per shell (Option<u32>), every undirected edge is used by
-        // balanced opposite-orientation half-edge pairs (`2k` half-edges summing to `0`; `k = 1` normally, `k > 1` at
-        // pinched CSG edges where two closed lobes meet along a shared 1D edge). Zero-thickness interior sheets with
+        // Verify 2-manifold shell edge pairing: per shell (Option<u32>), every undirected edge is shared by
+        // exactly two half-edges of opposite orientation (+1 and -1). Zero-thickness interior sheets with
         // `first == second` are two-sided internal baffles embedded inside one region and do not bound a 3D shell.
         for (ei, dirs) in edge_face_dir.iter().enumerate() {
             let mut per_shell: BTreeMap<Option<u32>, Vec<i8>> = BTreeMap::new();
@@ -534,8 +530,7 @@ impl Complex {
                 per_shell.entry(f.second).or_default().push(-dir_on_face);
             }
             for (shell, hs) in per_shell {
-                let net: i32 = hs.iter().map(|&d| i32::from(d)).sum();
-                if hs.len() < 2 || !hs.len().is_multiple_of(2) || net != 0 {
+                if hs.len() != 2 || hs[0] + hs[1] != 0 {
                     let sname = shell.map_or_else(|| "void".to_string(), |r| self.regions[r as usize].name.clone());
                     return Err(format!(
                         "edge '{}' is non-manifold or misoriented on shell '{sname}': half-edge orientations {hs:?}",

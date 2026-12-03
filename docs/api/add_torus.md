@@ -2,12 +2,13 @@
 
 **Torus** · access `edit`: changes the project
 
-A torus with axis z (3D). One face, `surface`. [shape; dimensions [3]]
+A torus along `axis` (default z, 3D). One face, `surface`. [shape; dimensions [3]]
 
 ## Arguments
 
 | Argument | Type | Required | Default | What it is |
 |---|---|---|---|---|
+| `axis` | text: `X`, `Y`, `Z` | no | `Z` | symmetry axis |
 | `center` | list of 3 (number or text) | yes |  | centre. each item: a number in metres (or the unit of the field) or an expression over the model parameters |
 | `major` | number or text | yes |  | major radius. a number in metres (or the unit of the field) or an expression over the model parameters |
 | `minor` | number or text | yes |  | minor radius. a number in metres (or the unit of the field) or an expression over the model parameters |
