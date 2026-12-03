@@ -116,11 +116,7 @@ fn check_curved_booleans(scene: &Scene) -> GeomResult<()> {
         })
     };
     type ClashFn<'a> = dyn Fn(&[usize], &[usize]) -> Option<(usize, usize)> + 'a;
-    fn walk(
-        n: &Node,
-        prims: &[Arc<crate::prim::Prim>],
-        clash: &ClashFn<'_>,
-    ) -> Option<(&'static str, usize, usize)> {
+    fn walk(n: &Node, prims: &[Arc<crate::prim::Prim>], clash: &ClashFn<'_>) -> Option<(&'static str, usize, usize)> {
         match n {
             Node::Empty | Node::Prim(_) => None,
             Node::Union(v) => v.iter().find_map(|x| walk(x, prims, clash)),
@@ -267,7 +263,8 @@ pub(crate) fn interior_point(cx: &Complex, region: u32) -> Option<V2> {
         }
     }
     // last resort: the verified grid point nearest the middle of the cell's box
-    if bb.is_empty() || !(bb.lo[0].is_finite() && bb.hi[0].is_finite() && bb.lo[1].is_finite() && bb.hi[1].is_finite()) {
+    if bb.is_empty() || !(bb.lo[0].is_finite() && bb.hi[0].is_finite() && bb.lo[1].is_finite() && bb.hi[1].is_finite())
+    {
         return None;
     }
     let mid = [0.5 * (bb.lo[0] + bb.hi[0]), 0.5 * (bb.lo[1] + bb.hi[1])];
@@ -312,7 +309,10 @@ fn slab_path_applies(scene: &Scene, raws: &[Raw]) -> bool {
         return false;
     }
     if scene.outward_pmls.iter().any(|p| p.coord != crate::model::PmlCoordKind::Cartesian)
-        || scene.regions.iter().any(|r| r.pml.as_ref().is_some_and(|p| p.coord != crate::model::PmlCoordKind::Cartesian))
+        || scene
+            .regions
+            .iter()
+            .any(|r| r.pml.as_ref().is_some_and(|p| p.coord != crate::model::PmlCoordKind::Cartesian))
     {
         return false;
     }
@@ -348,27 +348,29 @@ fn make_rect_plane(p0: V2, p1: V2, z0: f64, z1: f64, tol: f64) -> PlaneData {
         Vertex { p: [len, h, 0.0], name: String::new(), edges: vec![1, 2] },
         Vertex { p: [0.0, h, 0.0], name: String::new(), edges: vec![2, 3] },
     ];
-    let mk_edge = |curve: u32, t0: f64, t1: f64, v0: u32, v1: u32, left: Option<u32>, right: Option<u32>, a: V2, b: V2| Edge {
-        name: String::new(),
-        curve,
-        t0,
-        t1,
-        v0,
-        v1,
-        left,
-        right,
-        prov: vec![],
-        owner_prims: vec![],
-        length: t1 - t0,
-        bbox: Aabb::new([a[0].min(b[0]), a[1].min(b[1]), 0.0], [a[0].max(b[0]), a[1].max(b[1]), 0.0]),
-    };
+    let mk_edge =
+        |curve: u32, t0: f64, t1: f64, v0: u32, v1: u32, left: Option<u32>, right: Option<u32>, a: V2, b: V2| Edge {
+            name: String::new(),
+            curve,
+            t0,
+            t1,
+            v0,
+            v1,
+            left,
+            right,
+            prov: vec![],
+            owner_prims: vec![],
+            length: t1 - t0,
+            bbox: Aabb::new([a[0].min(b[0]), a[1].min(b[1]), 0.0], [a[0].max(b[0]), a[1].max(b[1]), 0.0]),
+        };
     let edges = vec![
         mk_edge(0, 0.0, len, 0, 1, Some(0), None, [0.0, 0.0], [len, 0.0]),
         mk_edge(1, 0.0, h, 1, 2, Some(0), None, [len, 0.0], [len, h]),
         mk_edge(2, 0.0, len, 3, 2, None, Some(0), [0.0, h], [len, h]),
         mk_edge(3, 0.0, h, 0, 3, None, Some(0), [0.0, 0.0], [0.0, h]),
     ];
-    let loops = vec![Loop { region: 0, edges: vec![(0, true), (1, true), (2, false), (3, false)], area: len * h, outer: None }];
+    let loops =
+        vec![Loop { region: 0, edges: vec![(0, true), (1, true), (2, false), (3, false)], area: len * h, outer: None }];
     let regions = vec![Region {
         name: "wall".to_string(),
         kind: RegionKind::Material,
@@ -574,7 +576,11 @@ fn build_slab_edges3(faces: &[Face], planar: &[PlaneData], levels: &[f64], tol: 
             let i = uniq.partition_point(|&u| u < t);
             let a = i.saturating_sub(1);
             let b = i.min(uniq.len() - 1);
-            if (uniq[a] - t).abs() <= (uniq[b] - t).abs() { a } else { b }
+            if (uniq[a] - t).abs() <= (uniq[b] - t).abs() {
+                a
+            } else {
+                b
+            }
         };
         let mut add_ev: Vec<Vec<u32>> = vec![vec![]; uniq.len()];
         let mut rem_ev: Vec<Vec<u32>> = vec![vec![]; uniq.len()];
@@ -608,8 +614,12 @@ fn build_slab_edges3(faces: &[Face], planar: &[PlaneData], levels: &[f64], tol: 
     }
 
     // deterministic edge order before assigning vertex ids
-    let q3 = |p: V3| -> [i64; 3] { [(p[0] / t_snap).round() as i64, (p[1] / t_snap).round() as i64, (p[2] / t_snap).round() as i64] };
-    raw_edges.sort_by(|a, b| a.faces.cmp(&b.faces).then_with(|| q3(a.pa).cmp(&q3(b.pa))).then_with(|| q3(a.pb).cmp(&q3(b.pb))));
+    let q3 = |p: V3| -> [i64; 3] {
+        [(p[0] / t_snap).round() as i64, (p[1] / t_snap).round() as i64, (p[2] / t_snap).round() as i64]
+    };
+    raw_edges.sort_by(|a, b| {
+        a.faces.cmp(&b.faces).then_with(|| q3(a.pa).cmp(&q3(b.pa))).then_with(|| q3(a.pb).cmp(&q3(b.pb)))
+    });
 
     // 3D spatial grid vertex deduplication
     let mut vertices: Vec<Vertex> = vec![];
@@ -624,7 +634,8 @@ fn build_slab_edges3(faces: &[Face], planar: &[PlaneData], levels: &[f64], tol: 
                 for dz in -1..=1 {
                     if let Some(bucket) = v_grid.get(&(gx + dx, gy + dy, gz + dz)) {
                         for &vid in bucket {
-                            if norm3(sub3(vertices[vid as usize].p, p)) <= v_tol && found.is_none_or(|prev| vid < prev) {
+                            if norm3(sub3(vertices[vid as usize].p, p)) <= v_tol && found.is_none_or(|prev| vid < prev)
+                            {
                                 found = Some(vid);
                             }
                         }
@@ -706,7 +717,11 @@ fn build_slabs(
         let i = levels.partition_point(|&lz| lz < z);
         let a = i.saturating_sub(1);
         let b = i.min(levels.len() - 1);
-        if (levels[a] - z).abs() <= (levels[b] - z).abs() { a } else { b }
+        if (levels[a] - z).abs() <= (levels[b] - z).abs() {
+            a
+        } else {
+            b
+        }
     };
     let mut prims_at_z0: Vec<Vec<usize>> = vec![vec![]; levels.len()];
     let mut prims_at_z1: Vec<Vec<usize>> = vec![vec![]; levels.len()];
@@ -900,7 +915,9 @@ fn build_slabs(
                     (cx2, pairs)
                 }
                 (Some(b), Some(a)) => {
-                    if raws[b].live == raws[a].live && raws[b].live.iter().all(|&i| raws[b].exprs[i] == raws[a].exprs[i]) {
+                    if raws[b].live == raws[a].live
+                        && raws[b].live.iter().all(|&i| raws[b].exprs[i] == raws[a].exprs[i])
+                    {
                         continue;
                     }
                     let mut lv = vec![];
@@ -925,7 +942,9 @@ fn build_slabs(
                                 Node::Prim(i) => Node::Prim(m[i]),
                                 Node::Union(v) => Node::Union(v.iter().map(|x| go(x, m)).collect()),
                                 Node::Inter(v) => Node::Inter(v.iter().map(|x| go(x, m)).collect()),
-                                Node::Diff(a, b) => Node::Diff(Box::new(go(a, m)), b.iter().map(|x| go(x, m)).collect()),
+                                Node::Diff(a, b) => {
+                                    Node::Diff(Box::new(go(a, m)), b.iter().map(|x| go(x, m)).collect())
+                                }
                             }
                         }
                         go(n, &lmap)
@@ -1623,8 +1642,7 @@ pub fn build(scene: &Scene, cache: &mut Cache) -> GeomResult<Complex> {
             let c = cu as usize;
             let rb = layers[k_below].region_of[c];
             let ra = layers[k_above].region_of[c];
-            (rb.is_some() || ra.is_some())
-                && cell_sheets[c][sl].is_some_and(|si| scene.sheets[si].thickness == 0.0)
+            (rb.is_some() || ra.is_some()) && cell_sheets[c][sl].is_some_and(|si| scene.sheets[si].thickness == 0.0)
         })
     };
     let mut lats: Vec<Lat> = vec![];
@@ -1651,9 +1669,13 @@ pub fn build(scene: &Scene, cache: &mut Cache) -> GeomResult<Complex> {
             let le = &l.partition.edges[li as usize];
             let lc = &l.partition.curves[le.curve as usize];
             let ltg = lc.tangent(lc.closest(mid).0);
-            let (a, b) = (le.left.and_then(|r| l.region_ids[r as usize]), le.right.and_then(|r| l.region_ids[r as usize]));
+            let (a, b) =
+                (le.left.and_then(|r| l.region_ids[r as usize]), le.right.and_then(|r| l.region_ids[r as usize]));
             let (first, second) = if dot2(ltg, tg) >= 0.0 { (a, b) } else { (b, a) };
-            push_lat(&mut lats, Lat { edge: ei, k0: k, k1: k, name: le.name.clone(), first, second, prov: le.prov.clone() });
+            push_lat(
+                &mut lats,
+                Lat { edge: ei, k0: k, k1: k, name: le.name.clone(), first, second, prov: le.prov.clone() },
+            );
         }
     } else {
         for (ei, oe) in overlay.edges.iter().enumerate() {
@@ -1679,7 +1701,8 @@ pub fn build(scene: &Scene, cache: &mut Cache) -> GeomResult<Complex> {
                             if p > q {
                                 std::mem::swap(&mut p, &mut q);
                             }
-                            let prov = best.map_or_else(Vec::new, |(_, li)| l.partition.edges[li as usize].prov.clone());
+                            let prov =
+                                best.map_or_else(Vec::new, |(_, li)| l.partition.edges[li as usize].prov.clone());
                             (format!("{p}|{q}"), prov)
                         }
                         (_, _, Some((_, li))) => {
@@ -2253,7 +2276,12 @@ fn add_bodies(scene: &Scene, cx: &mut Complex, band: f64) -> GeomResult<BodyCirc
                             | crate::curve::Curve::QuadraticBezier { .. }
                             | crate::curve::Curve::CubicBezier { .. } => {
                                 let b = ed.bbox;
-                                pts.extend([[b.lo[0], b.lo[1]], [b.lo[0], b.hi[1]], [b.hi[0], b.lo[1]], [b.hi[0], b.hi[1]]]);
+                                pts.extend([
+                                    [b.lo[0], b.lo[1]],
+                                    [b.lo[0], b.hi[1]],
+                                    [b.hi[0], b.lo[1]],
+                                    [b.hi[0], b.hi[1]],
+                                ]);
                             }
                         }
                         for p in pts {
@@ -2276,7 +2304,10 @@ fn add_bodies(scene: &Scene, cx: &mut Complex, band: f64) -> GeomResult<BodyCirc
                         .iter()
                         .filter(|&&(_, sc, sr)| {
                             let dzm = (l.z0 - sc[2]).abs().max((l.z1 - sc[2]).abs());
-                            if cb.lo[0] < sc[0] - sr || cb.hi[0] > sc[0] + sr || cb.lo[1] < sc[1] - sr || cb.hi[1] > sc[1] + sr
+                            if cb.lo[0] < sc[0] - sr
+                                || cb.hi[0] > sc[0] + sr
+                                || cb.lo[1] < sc[1] - sr
+                                || cb.hi[1] > sc[1] + sr
                             {
                                 return false;
                             }
@@ -2601,7 +2632,10 @@ mod tests {
             m.difference("cut_ball", s, &[b])
         });
         let e = stack_refused(&m1);
-        assert!(e.contains("'part'") && e.contains("Difference") && e.contains("'ball'") && e.contains("'notch'"), "{e}");
+        assert!(
+            e.contains("'part'") && e.contains("Difference") && e.contains("'ball'") && e.contains("'notch'"),
+            "{e}"
+        );
         assert!(e.contains("Phase 2A"), "{e}");
         let ev1 = m1.eval(Tier::Complex).unwrap();
         ev1.complex().check().unwrap();
@@ -2661,7 +2695,8 @@ mod tests {
         let cx = crate::arrange::arrange(&scene, &mut cache).unwrap();
         assert_eq!(cx.regions.len(), 4);
         for r in 0..cx.regions.len() as u32 {
-            let p = super::interior_point(&cx, r).unwrap_or_else(|| panic!("no interior point in '{}'", cx.regions[r as usize].name));
+            let p = super::interior_point(&cx, r)
+                .unwrap_or_else(|| panic!("no interior point in '{}'", cx.regions[r as usize].name));
             assert!(super::region_contains(&cx, r, p), "{p:?} not in '{}'", cx.regions[r as usize].name);
             assert_eq!(cx.locate(p), Some(r));
         }
@@ -2803,10 +2838,7 @@ mod tests {
             let z1 = z0 + 1.0;
             // rotated diamond polygon (slanted 2D edges) touching z-interfaces with shifted sizes
             let r = 1.2 + 0.1 * ((i % 3) as f64);
-            let p = mr.polygon(
-                &format!("dia{i}"),
-                &[(r, 0.0), (0.0, r), (-r, 0.0), (0.0, -r)],
-            );
+            let p = mr.polygon(&format!("dia{i}"), &[(r, 0.0), (0.0, r), (-r, 0.0), (0.0, -r)]);
             let ex = mr.extrude_along(&format!("ex{i}"), Axis::Z, p, z0, z1);
             if i % 2 == 0 {
                 slabs_a.push(ex);

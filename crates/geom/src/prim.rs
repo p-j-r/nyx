@@ -1473,12 +1473,9 @@ impl DGeom {
             DGeom::QuadBezier { p0, p1, p2 } => {
                 DGeom::QuadBezier { p0: xf.apply(*p0), p1: xf.apply(*p1), p2: xf.apply(*p2) }
             }
-            DGeom::CubicBezier { p0, p1, p2, p3 } => DGeom::CubicBezier {
-                p0: xf.apply(*p0),
-                p1: xf.apply(*p1),
-                p2: xf.apply(*p2),
-                p3: xf.apply(*p3),
-            },
+            DGeom::CubicBezier { p0, p1, p2, p3 } => {
+                DGeom::CubicBezier { p0: xf.apply(*p0), p1: xf.apply(*p1), p2: xf.apply(*p2), p3: xf.apply(*p3) }
+            }
         }
     }
 }
@@ -1781,13 +1778,7 @@ impl Prim2 {
 /// Clean 3D solid geometry variants decoupled from 2D primitives.
 #[derive(Clone, Debug)]
 pub enum SolidGeom {
-    Prism {
-        shape: LShape,
-        xf: Xf2,
-        z: (f64, f64),
-        axis: usize,
-        style: Style,
-    },
+    Prism { shape: LShape, xf: Xf2, z: (f64, f64), axis: usize, style: Style },
     Body(Body),
     Revolved(Revolved),
     Poly(Poly3),
@@ -2055,7 +2046,8 @@ mod tests {
         assert!((d_above - 5.0_f64.sqrt()).abs() < 1e-12, "got {d_above}");
 
         // U-shaped notched prism: [0,6]x[0,4] with notch [2,4]x[1,4], z in [0,1]
-        let u_pts = vec![[0.0, 0.0], [6.0, 0.0], [6.0, 4.0], [4.0, 4.0], [4.0, 1.0], [2.0, 1.0], [2.0, 4.0], [0.0, 4.0]];
+        let u_pts =
+            vec![[0.0, 0.0], [6.0, 0.0], [6.0, 4.0], [4.0, 4.0], [4.0, 1.0], [2.0, 1.0], [2.0, 4.0], [0.0, 4.0]];
         let u_poly = extruded_poly(&u_pts, 0.0, 1.0);
         // Inside slot (3.0, 2.5, 0.5): outside solid, distance 1.0 to x=2 or x=4 wall
         assert!((u_poly.sdf([3.0, 2.5, 0.5]) - 1.0).abs() < 1e-12);
@@ -2070,10 +2062,8 @@ mod tests {
         // Tapered pyramidal frustum: base [-2,2]^2 at z=0, top [-1,1]^2 at z=2
         let b0 = [[-2.0, -2.0, 0.0], [2.0, -2.0, 0.0], [2.0, 2.0, 0.0], [-2.0, 2.0, 0.0]];
         let t0 = [[-1.0, -1.0, 2.0], [1.0, -1.0, 2.0], [1.0, 1.0, 2.0], [-1.0, 1.0, 2.0]];
-        let mut rings = vec![
-            (vec![b0[0], b0[3], b0[2], b0[1]], "bottom".into()),
-            (vec![t0[0], t0[1], t0[2], t0[3]], "top".into()),
-        ];
+        let mut rings =
+            vec![(vec![b0[0], b0[3], b0[2], b0[1]], "bottom".into()), (vec![t0[0], t0[1], t0[2], t0[3]], "top".into())];
         for i in 0..4 {
             let j = (i + 1) % 4;
             rings.push((vec![b0[i], b0[j], t0[j], t0[i]], format!("side{i}")));
@@ -2089,8 +2079,14 @@ mod tests {
 
     #[test]
     fn prim2_roundtrip_and_sdf() {
-        let p = Prim::new(7, "pad".into(), LShape::Rect { lo: [0.0, 0.0], hi: [2.0, 4.0] }, Xf2::translate([1.0, -1.0]), false)
-            .unwrap();
+        let p = Prim::new(
+            7,
+            "pad".into(),
+            LShape::Rect { lo: [0.0, 0.0], hi: [2.0, 4.0] },
+            Xf2::translate([1.0, -1.0]),
+            false,
+        )
+        .unwrap();
         let p2 = Prim2::from_prim(&p).expect("2D prim converts to Prim2");
         assert_eq!(p2.feature, 7);
         assert_eq!(p2.name, "pad");
@@ -2165,12 +2161,7 @@ mod tests {
                     role: "qarch".into(),
                 },
                 DSeg {
-                    geom: DGeom::CubicBezier {
-                        p0: [2.0, 2.0],
-                        p1: [1.5, 2.8],
-                        p2: [0.5, 1.4],
-                        p3: [0.0, 2.0],
-                    },
+                    geom: DGeom::CubicBezier { p0: [2.0, 2.0], p1: [1.5, 2.8], p2: [0.5, 1.4], p3: [0.0, 2.0] },
                     role: "cwave".into(),
                 },
                 DSeg { geom: DGeom::Line { p0: [0.0, 2.0], p1: [0.0, 0.0] }, role: "left".into() },

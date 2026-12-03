@@ -314,7 +314,10 @@ impl Complex {
                 let f = &self.faces[fi as usize];
                 let fwd = if matches!(f.geom, FaceGeom::Planar { .. }) {
                     let EdgeGeom::Segment { a, b } = e.geom else {
-                        return Err(format!("edge '{}' is not a segment but bounds the planar face '{}'", e.name, f.name));
+                        return Err(format!(
+                            "edge '{}' is not a segment but bounds the planar face '{}'",
+                            e.name, f.name
+                        ));
                     };
                     let de = unit3(sub3(b, a));
                     let mid = mul3(add3(a, b), 0.5);
@@ -346,7 +349,9 @@ impl Complex {
                         return Err(format!("face '{}' is non-planar without a layer stack", f.name));
                     };
                     match (&f.geom, &e.geom) {
-                        (FaceGeom::Lateral { edge: fe, z0, z1 }, EdgeGeom::Horizontal { edge: ee, z }) if *ee == *fe => {
+                        (FaceGeom::Lateral { edge: fe, z0, z1 }, EdgeGeom::Horizontal { edge: ee, z })
+                            if *ee == *fe =>
+                        {
                             if (*z - *z0).abs() <= tol_s {
                                 true
                             } else if (*z - *z1).abs() <= tol_s {
@@ -377,7 +382,9 @@ impl Complex {
                                 ));
                             }
                         }
-                        (FaceGeom::Cap { z, .. }, EdgeGeom::Horizontal { edge: ee, z: ez }) if (*ez - *z).abs() <= tol_s => {
+                        (FaceGeom::Cap { z, .. }, EdgeGeom::Horizontal { edge: ee, z: ez })
+                            if (*ez - *z).abs() <= tol_s =>
+                        {
                             let Some(&fwd2) = cap_dir[fi as usize].get(ee) else {
                                 return Err(format!(
                                     "horizontal edge '{}' is not part of cap face '{}'",
@@ -415,7 +422,10 @@ impl Complex {
                                 }
                             }
                             crate::prim::Body::CylSide { c, r, h, inward } => {
-                                if (ec[0] - c[0]).abs() > tol_s || (ec[1] - c[1]).abs() > tol_s || (*er - r).abs() > tol_s {
+                                if (ec[0] - c[0]).abs() > tol_s
+                                    || (ec[1] - c[1]).abs() > tol_s
+                                    || (*er - r).abs() > tol_s
+                                {
                                     return Err(format!(
                                         "circle edge '{}' does not match cylinder side '{}'",
                                         e.name, f.name

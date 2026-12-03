@@ -57,11 +57,8 @@ fn soi_library(hierarchical: bool) -> GdsLibrary {
     ];
     let via_sq = rect_xy(-500, -500, 500, 500);
     let metal = rect_xy(5_000, 2_000, 15_000, 8_000);
-    let pins = vec![
-        txt(10, 0, [0, 0], "WG_CORE"),
-        txt(10, 0, [10_000, 3_000], "PAD1"),
-        txt(10, 0, [6_500, 3_000], "V1"),
-    ];
+    let pins =
+        vec![txt(10, 0, [0, 0], "WG_CORE"), txt(10, 0, [10_000, 3_000], "PAD1"), txt(10, 0, [6_500, 3_000], "V1")];
     if hierarchical {
         let wg = GdsCell {
             name: "WG".into(),
@@ -108,7 +105,13 @@ fn soi_stack_opts(metal_thickness: f64) -> GdsStackImportOptions {
         base: GdsImportOptions { pin_layer: Some((10, 0)), ..Default::default() },
         layers: vec![
             GdsStackLayer { gds_layer: (1, 0), name: "si".into(), z0: 0.0, z1: 0.22 * UM, kind: GdsLayerKind::Solid },
-            GdsStackLayer { gds_layer: (2, 0), name: "via".into(), z0: 0.22 * UM, z1: 1.0 * UM, kind: GdsLayerKind::Solid },
+            GdsStackLayer {
+                gds_layer: (2, 0),
+                name: "via".into(),
+                z0: 0.22 * UM,
+                z1: 1.0 * UM,
+                kind: GdsLayerKind::Solid,
+            },
             GdsStackLayer {
                 gds_layer: (3, 0),
                 name: "metal".into(),
@@ -263,7 +266,13 @@ fn roundtrip_library() -> GdsLibrary {
             endextn: 300,
             xy: vec![[0, 20_000], [5_000, 20_000]],
         }],
-        srefs: vec![GdsSref { sname: "UNIT".into(), strans: STRANS_REFLECT_X, mag: 2.0, angle_deg: 90.0, xy: [10_000, 0] }],
+        srefs: vec![GdsSref {
+            sname: "UNIT".into(),
+            strans: STRANS_REFLECT_X,
+            mag: 2.0,
+            angle_deg: 90.0,
+            xy: [10_000, 0],
+        }],
         arefs: vec![GdsAref {
             sname: "UNIT".into(),
             strans: 0,
@@ -327,9 +336,15 @@ fn write_gds_parse_gds_import_roundtrip_is_exact() {
     // m3: pathtype-4 path with explicit extensions: (5000 + 100 + 300) x 500 DBU.
     assert_eq!(n_of("m3"), 1);
     assert!(rel_close(area_of("m3"), 2.7e-12, 1e-12));
-    for (got, want) in from_bytes.sheets.iter().find(|s| s.layer_key == "m3").unwrap().bbox.iter().zip([
-        -0.1e-6, 19.75e-6, 5.3e-6, 20.25e-6,
-    ]) {
+    for (got, want) in from_bytes
+        .sheets
+        .iter()
+        .find(|s| s.layer_key == "m3")
+        .unwrap()
+        .bbox
+        .iter()
+        .zip([-0.1e-6, 19.75e-6, 5.3e-6, 20.25e-6])
+    {
         assert!((got - want).abs() < 1e-18, "m3 bbox {got:e} vs {want:e}");
     }
 }
@@ -370,7 +385,13 @@ fn region_export_roundtrips_names_holes_and_areas() {
     assert_eq!(sb.holes.len(), 2, "keyhole cutlines must decompose back into 2 holes");
     assert!(rel_close(sb.area, (400.0 - 25.0 - 24.0) * UM * UM, 1e-12), "B {:e}", sb.area);
     for (s, r) in [(sa, 0usize), (sb, 1)] {
-        assert!(rel_close(s.area, ev.regions()[r].measure, 1e-12), "{}: {:e} vs {:e}", s.name, s.area, ev.regions()[r].measure);
+        assert!(
+            rel_close(s.area, ev.regions()[r].measure, 1e-12),
+            "{}: {:e} vs {:e}",
+            s.name,
+            s.area,
+            ev.regions()[r].measure
+        );
     }
     // The circle is discretised with sagitta <= dbu / 4 (plus DBU rounding).
     let exact_c = std::f64::consts::PI * 25.0 * UM * UM;
@@ -425,7 +446,8 @@ fn writer_and_exporter_reject_overflow_and_malformed_input() {
 fn thousand_pins_on_thousand_polygons_match_fast_and_bit_exactly() {
     // 40 x 25 AREF of 4 x 4 um pads at 10 um pitch, plus one TEXT pin per pad center (labels in shuffled order).
     let (cols, rows) = (40i32, 25i32);
-    let pad = GdsCell { name: "PAD".into(), boundaries: vec![bnd(1, 0, rect_xy(0, 0, 4_000, 4_000))], ..Default::default() };
+    let pad =
+        GdsCell { name: "PAD".into(), boundaries: vec![bnd(1, 0, rect_xy(0, 0, 4_000, 4_000))], ..Default::default() };
     let mut texts = Vec::with_capacity((cols * rows) as usize);
     for k in 0..cols * rows {
         let j = (k * 7919) % (cols * rows); // deterministic permutation of the emission order
@@ -473,8 +495,18 @@ fn thousand_pins_on_thousand_polygons_match_fast_and_bit_exactly() {
             assert!(rel_close(s.area, 16.0 * UM * UM, 1e-12));
             let j: i32 = s.name[1..].parse().unwrap();
             let (ic, ir) = (j % cols, j / cols);
-            assert!((s.centroid[0] - (ic as f64 * 10.0 + 2.0) * UM).abs() < 1e-15, "{} centroid {:?}", s.name, s.centroid);
-            assert!((s.centroid[1] - (ir as f64 * 10.0 + 2.0) * UM).abs() < 1e-15, "{} centroid {:?}", s.name, s.centroid);
+            assert!(
+                (s.centroid[0] - (ic as f64 * 10.0 + 2.0) * UM).abs() < 1e-15,
+                "{} centroid {:?}",
+                s.name,
+                s.centroid
+            );
+            assert!(
+                (s.centroid[1] - (ir as f64 * 10.0 + 2.0) * UM).abs() < 1e-15,
+                "{} centroid {:?}",
+                s.name,
+                s.centroid
+            );
         }
     }
 }

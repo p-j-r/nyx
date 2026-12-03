@@ -120,20 +120,7 @@ pub fn build_prims3(
     delta: Option<f64>,
     cache: &mut Cache,
 ) -> GeomResult<Complex> {
-    build_prims3_with_taper(
-        prims,
-        &[],
-        regions,
-        sheets,
-        cuts,
-        outward_pmls,
-        naming,
-        bounds,
-        axis,
-        env,
-        delta,
-        cache,
-    )
+    build_prims3_with_taper(prims, &[], regions, sheets, cuts, outward_pmls, naming, bounds, axis, env, delta, cache)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -359,10 +346,7 @@ pub(crate) fn build_prims3_with_taper(
                 &mut init_tris,
             )?;
         }
-        sheet_eval_data.push(SheetEvalData {
-            use_main_prims: sh.prims.is_empty(),
-            leaf_solid_ids,
-        });
+        sheet_eval_data.push(SheetEvalData { use_main_prims: sh.prims.is_empty(), leaf_solid_ids });
     }
 
     // Recompute tighter minimum initial edge length to ensure weld_tol never collapses distinct initial vertices.
@@ -423,13 +407,7 @@ pub(crate) fn build_prims3_with_taper(
     }
 
     // 4. Exact-predicate 3D triangle-triangle arrangement (coplanar groups + transverse splits + global edge sync).
-    let arranged_tris = arrange_triangles_exact(
-        &init_tris,
-        &mut weld,
-        plane_eps,
-        coplanar_tol,
-        diag,
-    )?;
+    let arranged_tris = arrange_triangles_exact(&init_tris, &mut weld, plane_eps, coplanar_tol, diag)?;
 
     // 5. Reverse-painter cell classification with combinatorial owner flips + exact mesh point-in-solid.
     let mut kept_tris = classify_arranged_triangles(
@@ -450,15 +428,7 @@ pub(crate) fn build_prims3_with_taper(
     cleanup_slivers(&mut weld.verts, &mut kept_tris, &surfaces, &empty_corners, diag);
 
     // 7. Analytic vertex snapping (1-surface Surface3, 2-surface Tier-1 Curve3 / Newton, 3-surface corner Newton).
-    let corner_map = snap_vertices_analytic(
-        &mut weld.verts,
-        &kept_tris,
-        &surfaces,
-        &ssi_curves,
-        delta_eff,
-        tol,
-        diag,
-    );
+    let corner_map = snap_vertices_analytic(&mut weld.verts, &kept_tris, &surfaces, &ssi_curves, delta_eff, tol, diag);
 
     // 7b. Snap outer OutwardPml / boundary window vertices onto exact analytic Plane3 / Cylinder3 / Sphere3 (< 1e-12).
     if !outward_pmls.is_empty() {
@@ -849,13 +819,10 @@ fn build_cut_prim(n: V3, off: f64, keep: Keep, feature: FeatureId, name: &str, m
     let v = cross3(n, u);
     let mc = if mb.is_empty() { [0.0; 3] } else { mb.center() };
     let dist_mc = (dot3(n, mc) - off).abs();
-    let big = if mb.is_empty() {
-        10.0 * off.abs().max(1.0)
-    } else {
-        (10.0 * (diag + dist_mc)).max(1e-6)
-    };
+    let big = if mb.is_empty() { 10.0 * off.abs().max(1.0) } else { (10.0 * (diag + dist_mc)).max(1e-6) };
     let q = sub3(mc, mul3(n, dot3(n, mc) - off));
-    let corner = |x: f64, y: f64, z: f64| add3(add3(q, add3(mul3(u, x * big), mul3(v, y * big))), mul3(n, sgn * z * big));
+    let corner =
+        |x: f64, y: f64, z: f64| add3(add3(q, add3(mul3(u, x * big), mul3(v, y * big))), mul3(n, sgn * z * big));
     let c = |i: usize, j: usize, k: usize| corner([-1.0, 1.0][i], [-1.0, 1.0][j], k as f64);
     let rings = vec![
         (vec![c(0, 0, 0), c(1, 0, 0), c(1, 1, 0), c(0, 1, 0)], "cut".to_string()),
@@ -925,12 +892,9 @@ fn shape_world_segs_2d(shape: &LShape, xf: &Xf2, style: Style, axis: usize) -> V
             DGeom::QuadBezier { p0, p1, p2 } => {
                 DGeom::QuadBezier { p0: xf.apply(*p0), p1: xf.apply(*p1), p2: xf.apply(*p2) }
             }
-            DGeom::CubicBezier { p0, p1, p2, p3 } => DGeom::CubicBezier {
-                p0: xf.apply(*p0),
-                p1: xf.apply(*p1),
-                p2: xf.apply(*p2),
-                p3: xf.apply(*p3),
-            },
+            DGeom::CubicBezier { p0, p1, p2, p3 } => {
+                DGeom::CubicBezier { p0: xf.apply(*p0), p1: xf.apply(*p1), p2: xf.apply(*p2), p3: xf.apply(*p3) }
+            }
         }
     };
 
@@ -1078,15 +1042,22 @@ fn decompose_prim3(
                 }
                 let start_idx = perim_2d.len();
                 for (k, &pt) in pts.iter().enumerate() {
-                    if k == 0 && !perim_2d.is_empty() && dist2(*perim_2d.last().unwrap(), pt) <= 1e-11 * delta_loc.max(1.0) {
+                    if k == 0
+                        && !perim_2d.is_empty()
+                        && dist2(*perim_2d.last().unwrap(), pt) <= 1e-11 * delta_loc.max(1.0)
+                    {
                         continue;
                     }
-                    if k + 1 == pts.len() && !perim_2d.is_empty() && dist2(perim_2d[0], pt) <= 1e-11 * delta_loc.max(1.0) {
+                    if k + 1 == pts.len()
+                        && !perim_2d.is_empty()
+                        && dist2(perim_2d[0], pt) <= 1e-11 * delta_loc.max(1.0)
+                    {
                         continue;
                     }
                     perim_2d.push(pt);
                 }
-                let seg_start = if start_idx > 0 && dist2(perim_2d[start_idx - 1], pts[0]) <= 1e-11 * delta_loc.max(1.0) {
+                let seg_start = if start_idx > 0 && dist2(perim_2d[start_idx - 1], pts[0]) <= 1e-11 * delta_loc.max(1.0)
+                {
                     start_idx - 1
                 } else {
                     start_idx
@@ -1143,7 +1114,8 @@ fn decompose_prim3(
                 out
             };
 
-            let bot_vids: Vec<u32> = perim_2d.iter().map(|&pt| weld.insert(p.pose.apply([pt[0], pt[1], zlo]))).collect();
+            let bot_vids: Vec<u32> =
+                perim_2d.iter().map(|&pt| weld.insert(p.pose.apply([pt[0], pt[1], zlo]))).collect();
             let top_vids: Vec<u32> = top_2d.iter().map(|&pt| weld.insert(p.pose.apply([pt[0], pt[1], zhi]))).collect();
 
             // Emit lateral faces with exact Surface3 carriers.
@@ -1211,12 +1183,7 @@ fn decompose_prim3(
                             let e1 = cross3(e2, e0);
                             let flip_y = dot3(e1, p.pose.axes[1]) < 0.0;
                             let map_pt = |q: V2| if flip_y { [q[0], -q[1]] } else { q };
-                            let wall = ExtrudeWall2d::Ell2 {
-                                c: map_pt(c),
-                                a,
-                                b,
-                                phi: if flip_y { -phi } else { phi },
-                            };
+                            let wall = ExtrudeWall2d::Ell2 { c: map_pt(c), a, b, phi: if flip_y { -phi } else { phi } };
                             let ext_pose = Pose3 { origin: p.pose.origin, axes: [e0, e1, e2], scale: p.pose.scale };
                             Arc::new(Extrude3::new(ext_pose, wall, zlo, zhi, taper_rad, flip_y))
                         }
@@ -1372,13 +1339,8 @@ fn decompose_body(
         Body::Sphere { c, r } => {
             let cw = p.pose.apply(c);
             let rw = p.pose.scale * r;
-            let sid = register_surface(
-                Arc::new(Sphere3::new(cw, rw, false)),
-                solid_idx,
-                surfaces,
-                surf_solid,
-                surf_bbox,
-            );
+            let sid =
+                register_surface(Arc::new(Sphere3::new(cw, rw, false)), solid_idx, surfaces, surf_solid, surf_bbox);
             let prov = Prov { feature: p.feature, instance: p.name.clone(), role: "surface".into() };
             // Choose icosphere subdivision level so edge chord sagitta <= delta (clamped 2..=4 for speed).
             let mut level = 2usize;
@@ -1393,7 +1355,15 @@ fn decompose_body(
             let (ico_pts, ico_tris) = build_icosphere(cw, rw, level);
             let vids: Vec<u32> = ico_pts.into_iter().map(|q| weld.insert(q)).collect();
             for [a, b, c_i] in ico_tris {
-                emit_tri([vids[a], vids[b], vids[c_i]], false, solid_idx, sid, None, &prov, (weld, surf_bbox, init_tris));
+                emit_tri(
+                    [vids[a], vids[b], vids[c_i]],
+                    false,
+                    solid_idx,
+                    sid,
+                    None,
+                    &prov,
+                    (weld, surf_bbox, init_tris),
+                );
             }
         }
         Body::Cone { c, r0, r1, h } => {
@@ -1486,7 +1456,15 @@ fn decompose_body(
                 let vc = weld.insert(cpose.apply([0.0, 0.0, 0.0]));
                 for k in 0..n {
                     let kn = (k + 1) % n;
-                    emit_tri([vc, bot_ring[kn], bot_ring[k]], false, solid_idx, sid_bot, None, &prov_bot, (weld, surf_bbox, init_tris));
+                    emit_tri(
+                        [vc, bot_ring[kn], bot_ring[k]],
+                        false,
+                        solid_idx,
+                        sid_bot,
+                        None,
+                        &prov_bot,
+                        (weld, surf_bbox, init_tris),
+                    );
                 }
             }
             if r1 > 0.0 {
@@ -1501,7 +1479,15 @@ fn decompose_body(
                 let vc = weld.insert(cpose.apply([0.0, 0.0, h]));
                 for k in 0..n {
                     let kn = (k + 1) % n;
-                    emit_tri([vc, top_ring[k], top_ring[kn]], false, solid_idx, sid_top, None, &prov_top, (weld, surf_bbox, init_tris));
+                    emit_tri(
+                        [vc, top_ring[k], top_ring[kn]],
+                        false,
+                        solid_idx,
+                        sid_top,
+                        None,
+                        &prov_top,
+                        (weld, surf_bbox, init_tris),
+                    );
                 }
             }
         }
@@ -1599,14 +1585,10 @@ fn decompose_body(
         Body::Disk { c, r, up } => {
             let cpose = right_handed_axis_pose(&p.pose, p.pose.apply(c));
             let n_w = mul3(cpose.axes[2], if up { 1.0 } else { -1.0 });
-            let sid = register_surface(
-                Arc::new(Plane3::new(cpose.origin, n_w)),
-                solid_idx,
-                surfaces,
-                surf_solid,
-                surf_bbox,
-            );
-            let prov = Prov { feature: p.feature, instance: p.name.clone(), role: if up { "top" } else { "bottom" }.into() };
+            let sid =
+                register_surface(Arc::new(Plane3::new(cpose.origin, n_w)), solid_idx, surfaces, surf_solid, surf_bbox);
+            let prov =
+                Prov { feature: p.feature, instance: p.name.clone(), role: if up { "top" } else { "bottom" }.into() };
             let n = angular_steps_for_chord(p.pose.scale * r, TAU, delta, 24, 192);
             let vc = weld.insert(cpose.origin);
             let ring: Vec<u32> = (0..n)
@@ -1623,13 +1605,8 @@ fn decompose_body(
         Body::Annulus { c, r_in, r_out, up } => {
             let cpose = right_handed_axis_pose(&p.pose, p.pose.apply(c));
             let n_w = mul3(cpose.axes[2], if up { 1.0 } else { -1.0 });
-            let sid = register_surface(
-                Arc::new(Plane3::new(cpose.origin, n_w)),
-                solid_idx,
-                surfaces,
-                surf_solid,
-                surf_bbox,
-            );
+            let sid =
+                register_surface(Arc::new(Plane3::new(cpose.origin, n_w)), solid_idx, surfaces, surf_solid, surf_bbox);
             let prov = Prov { feature: p.feature, instance: p.name.clone(), role: "annulus".into() };
             let n = angular_steps_for_chord(p.pose.scale * r_out, TAU, delta, 24, 192);
             let rin: Vec<u32> = (0..n)
@@ -2363,7 +2340,8 @@ fn cdt_2d(
             let t0 = tris[t0_i];
             let t1 = tris[t1_i];
             // Find directed (u -> v) in t0 with opposite c, and (v -> u) in t1 with opposite d.
-            let (Some((u, v, c)), Some((u2, v2, d))) = (find_dir_in_tri(t0, ea, eb), find_dir_in_tri(t1, ea, eb)) else {
+            let (Some((u, v, c)), Some((u2, v2, d))) = (find_dir_in_tri(t0, ea, eb), find_dir_in_tri(t1, ea, eb))
+            else {
                 continue;
             };
             if !(u2 == v && v2 == u) || c == d {
@@ -2741,24 +2719,14 @@ fn arrange_triangles_exact(
             let line_dir = mul3(cross_n, 1.0 / sin_ang);
             let line_orig = a;
 
-            let Some(((t1_lo, p1_lo, v1_lo), (t1_hi, p1_hi, v1_hi))) = tri_plane_interval(
-                t2.v,
-                &weld.verts,
-                [sp, sq, sr],
-                [op, oq, or_],
-                line_orig,
-                line_dir,
-            ) else {
+            let Some(((t1_lo, p1_lo, v1_lo), (t1_hi, p1_hi, v1_hi))) =
+                tri_plane_interval(t2.v, &weld.verts, [sp, sq, sr], [op, oq, or_], line_orig, line_dir)
+            else {
                 continue;
             };
-            let Some(((t2_lo, p2_lo, v2_lo), (t2_hi, p2_hi, v2_hi))) = tri_plane_interval(
-                t1.v,
-                &weld.verts,
-                [sa, sb, sc],
-                [oa, ob, oc],
-                line_orig,
-                line_dir,
-            ) else {
+            let Some(((t2_lo, p2_lo, v2_lo), (t2_hi, p2_hi, v2_hi))) =
+                tri_plane_interval(t1.v, &weld.verts, [sa, sb, sc], [oa, ob, oc], line_orig, line_dir)
+            else {
                 continue;
             };
 
@@ -2865,7 +2833,10 @@ fn arrange_triangles_exact(
 
     let mut edge_splits: BTreeMap<(u32, u32), BTreeSet<u32>> = BTreeMap::new();
     let split_tol = 2.0 * weld.tol;
-    let register_splits_from = |ti: usize, verts_src: &BTreeSet<u32>, verts_pos: &[V3], edge_splits: &mut BTreeMap<(u32, u32), BTreeSet<u32>>| {
+    let register_splits_from = |ti: usize,
+                                verts_src: &BTreeSet<u32>,
+                                verts_pos: &[V3],
+                                edge_splits: &mut BTreeMap<(u32, u32), BTreeSet<u32>>| {
         let t = &init_tris[ti];
         for (a, b) in [(t.v[0], t.v[1]), (t.v[1], t.v[2]), (t.v[2], t.v[0])] {
             let key = canon(a, b);
@@ -3073,10 +3044,7 @@ fn arrange_triangles_exact(
         let span = dist2(pts2[0], pts2[1]).max(dist2(pts2[1], pts2[2])).max(dist2(pts2[2], pts2[0])).max(1e-12);
         let sub = cdt_2d(&pts2, vec![[0, 1, 2]], &boundary_chains, &interior_verts, &c_edges, span);
         for [a, b, c] in sub {
-            out_tris.push(ArrangedTri {
-                v: [local_ids[a], local_ids[b], local_ids[c]],
-                owners: vec![owner.clone()],
-            });
+            out_tris.push(ArrangedTri { v: [local_ids[a], local_ids[b], local_ids[c]], owners: vec![owner.clone()] });
         }
     }
 
@@ -3154,10 +3122,7 @@ fn arrange_triangles_exact(
             if la < 3 || lb < 3 || lc < 3 {
                 continue; // super-triangle exterior
             }
-            let c2 = [
-                (pts2[la][0] + pts2[lb][0] + pts2[lc][0]) / 3.0,
-                (pts2[la][1] + pts2[lb][1] + pts2[lc][1]) / 3.0,
-            ];
+            let c2 = [(pts2[la][0] + pts2[lb][0] + pts2[lc][0]) / 3.0, (pts2[la][1] + pts2[lb][1] + pts2[lc][1]) / 3.0];
             let mut owners: Vec<TriOwner> = Vec::new();
             for p2d in &parents {
                 if point_strictly_in_tri_2d(c2, p2d.a, p2d.b, p2d.c) {
@@ -3172,10 +3137,7 @@ fn arrange_triangles_exact(
                 }
             }
             if !owners.is_empty() {
-                out_tris.push(ArrangedTri {
-                    v: [local_ids[la], local_ids[lb], local_ids[lc]],
-                    owners,
-                });
+                out_tris.push(ArrangedTri { v: [local_ids[la], local_ids[lb], local_ids[lc]], owners });
             }
         }
     }
@@ -3216,8 +3178,7 @@ fn tris_overlap_2d(a0: V2, a1: V2, a2: V2, b0: V2, b1: V2, b2: V2, tol: f64) -> 
             let o2 = orient2d(p, q, s);
             let o3 = orient2d(r, s, p);
             let o4 = orient2d(r, s, q);
-            if ((o1 > 0.0 && o2 < 0.0) || (o1 < 0.0 && o2 > 0.0))
-                && ((o3 > 0.0 && o4 < 0.0) || (o3 < 0.0 && o4 > 0.0))
+            if ((o1 > 0.0 && o2 < 0.0) || (o1 < 0.0 && o2 > 0.0)) && ((o3 > 0.0 && o4 < 0.0) || (o3 < 0.0 && o4 > 0.0))
             {
                 return true;
             }
@@ -3449,13 +3410,13 @@ fn classify_arranged_triangles(
 
         // Emit plain volumetric boundary triangle if sides differ, at least one side is material,
         // and no coplanar interface sheet already replaced it.
-        if !emitted_interface_sheet && !vol_owners.is_empty() && reg_neg != reg_pos && (reg_neg.is_some() || reg_pos.is_some()) {
+        if !emitted_interface_sheet
+            && !vol_owners.is_empty()
+            && reg_neg != reg_pos
+            && (reg_neg.is_some() || reg_pos.is_some())
+        {
             // Choose deterministic canonical primary volumetric owner.
-            let primary = vol_owners
-                .iter()
-                .min_by_key(|o| (o.solid_idx, o.surface_id))
-                .copied()
-                .unwrap();
+            let primary = vol_owners.iter().min_by_key(|o| (o.solid_idx, o.surface_id)).copied().unwrap();
             // Triangle normal already points from `reg_neg` (`first`) toward `reg_pos` (`second`)!
             kept.push(KeptTri {
                 v: tri.v,
@@ -3556,12 +3517,10 @@ fn snap_vertices_analytic(
                 Some((hit.p, false))
             }
             2 => {
-                let (s0, s1) = if distinct[0] < distinct[1] { (distinct[0], distinct[1]) } else { (distinct[1], distinct[0]) };
+                let (s0, s1) =
+                    if distinct[0] < distinct[1] { (distinct[0], distinct[1]) } else { (distinct[1], distinct[0]) };
                 if let Some(curves) = ssi_curves.get(&(s0, s1)) {
-                    let best = curves
-                        .iter()
-                        .map(|c| c.project(p_old))
-                        .min_by(|a, b| a.dist.total_cmp(&b.dist));
+                    let best = curves.iter().map(|c| c.project(p_old)).min_by(|a, b| a.dist.total_cmp(&b.dist));
                     best.map(|h| (h.p, false))
                 } else {
                     let sa = surfaces[s0.0 as usize].as_ref();
@@ -3759,7 +3718,11 @@ fn cleanup_slivers(
                 let d1 = sub3(verts[p as usize], verts[apex as usize]);
                 let d2 = sub3(verts[q as usize], verts[apex as usize]);
                 let den = norm3(d1) * norm3(d2);
-                if den > 0.0 { dot3(d1, d2) / den } else { 1.0 }
+                if den > 0.0 {
+                    dot3(d1, d2) / den
+                } else {
+                    1.0
+                }
             };
             let is_plane = surfaces[t0.surface_id.0 as usize].kind_name() == "plane";
             let min_cos_before = cos_angle(c, u, v).min(cos_angle(d, u, v));
@@ -3767,8 +3730,10 @@ fn cleanup_slivers(
             if min_cos_before > cos_thresh {
                 continue;
             }
-            let cr0_old = cross3(sub3(verts[v as usize], verts[u as usize]), sub3(verts[c as usize], verts[u as usize]));
-            let cr1_old = cross3(sub3(verts[u as usize], verts[v as usize]), sub3(verts[d as usize], verts[v as usize]));
+            let cr0_old =
+                cross3(sub3(verts[v as usize], verts[u as usize]), sub3(verts[c as usize], verts[u as usize]));
+            let cr1_old =
+                cross3(sub3(verts[u as usize], verts[v as usize]), sub3(verts[d as usize], verts[v as usize]));
             let a0_old = norm3(cr0_old);
             let a1_old = norm3(cr1_old);
             let n_ref = if a0_old >= a1_old { unit3(cr0_old) } else { unit3(cr1_old) };
@@ -3995,18 +3960,11 @@ fn build_crease_geom_for_chain(
 
     let match_tol = (8.0 * delta).max(1e-5 * diag);
     if distinct.len() == 2 {
-        let (s0, s1) = if distinct[0] < distinct[1] {
-            (distinct[0], distinct[1])
-        } else {
-            (distinct[1], distinct[0])
-        };
+        let (s0, s1) = if distinct[0] < distinct[1] { (distinct[0], distinct[1]) } else { (distinct[1], distinct[0]) };
         if let Some(cands) = ssi_curves.get(&(s0, s1)) {
             let mut best_cand: Option<(f64, &CreaseGeom)> = None;
             for cand in cands {
-                let worst = pts_init
-                    .iter()
-                    .map(|&pt| cand.project(pt).dist)
-                    .fold(0.0_f64, f64::max);
+                let worst = pts_init.iter().map(|&pt| cand.project(pt).dist).fold(0.0_f64, f64::max);
                 if worst <= match_tol && best_cand.is_none_or(|b| worst < b.0) {
                     best_cand = Some((worst, cand));
                 }
@@ -4039,11 +3997,8 @@ fn build_crease_geom_for_chain(
                         }
                     }
                 } else {
-                    let tr = if kind == "line" {
-                        (-1e12 * diag.max(1.0), 1e12 * diag.max(1.0))
-                    } else {
-                        (*c_t0, *c_t1)
-                    };
+                    let tr =
+                        if kind == "line" { (-1e12 * diag.max(1.0), 1e12 * diag.max(1.0)) } else { (*c_t0, *c_t1) };
                     let ta = curve.project(pts_init[0], tr).t;
                     let tb = curve.project(*pts_init.last().unwrap(), tr).t;
                     if ta <= tb {
@@ -4482,11 +4437,8 @@ fn build_complex_from_plc(
                     break;
                 };
                 visited_raw[nx_ri] = true;
-                let nx_v = if raw_creases[nx_ri].0 .0 == cur {
-                    raw_creases[nx_ri].0 .1
-                } else {
-                    raw_creases[nx_ri].0 .0
-                };
+                let nx_v =
+                    if raw_creases[nx_ri].0 .0 == cur { raw_creases[nx_ri].0 .1 } else { raw_creases[nx_ri].0 .0 };
                 chain_verts.push(nx_v);
                 cur = nx_v;
             }
@@ -4509,11 +4461,7 @@ fn build_complex_from_plc(
                 break;
             };
             visited_raw[nx_ri] = true;
-            let nx_v = if raw_creases[nx_ri].0 .0 == cur {
-                raw_creases[nx_ri].0 .1
-            } else {
-                raw_creases[nx_ri].0 .0
-            };
+            let nx_v = if raw_creases[nx_ri].0 .0 == cur { raw_creases[nx_ri].0 .1 } else { raw_creases[nx_ri].0 .0 };
             loop_verts.push(nx_v);
             cur = nx_v;
         }
@@ -4626,12 +4574,7 @@ fn build_complex_from_plc(
         v.name = names.join("/");
     }
 
-    let tagged_plc = TaggedPlc {
-        verts: plc_verts,
-        tris: plc_tris,
-        creases: plc_creases,
-        corners: plc_corners,
-    };
+    let tagged_plc = TaggedPlc { verts: plc_verts, tris: plc_tris, creases: plc_creases, corners: plc_corners };
     tagged_plc.watertight_check()?;
 
     let c0 = regions.first().map_or([0.0, 0.0], |r| [r.bbox.center()[0], r.bbox.center()[1]]);
@@ -4689,13 +4632,8 @@ mod tests {
     }
 
     fn make_cyl_prim(feature: u32, name: &str, c: V2, r: f64, z: (f64, f64), pose: Pose3) -> Prim3 {
-        let solid = SolidGeom::Prism {
-            shape: LShape::Circle { c, r },
-            xf: Xf2::ID,
-            z,
-            axis: 2,
-            style: Style::Cylinder,
-        };
+        let solid =
+            SolidGeom::Prism { shape: LShape::Circle { c, r }, xf: Xf2::ID, z, axis: 2, style: Style::Cylinder };
         Prim3::new(feature, name.to_string(), pose, solid, false)
     }
 
@@ -4785,13 +4723,8 @@ mod tests {
         let (r0, r1, h) = (1.0, 0.4, 2.0);
         let v_exact = 0.5 * (PI * h * (r0 * r0 + r0 * r1 + r1 * r1) / 3.0);
 
-        let cone = Prim3::new(
-            1,
-            "cone".into(),
-            Pose3::ID,
-            SolidGeom::Body(Body::Cone { c: [0.0; 3], r0, r1, h }),
-            false,
-        );
+        let cone =
+            Prim3::new(1, "cone".into(), Pose3::ID, SolidGeom::Body(Body::Cone { c: [0.0; 3], r0, r1, h }), false);
         let bx = make_box_prim(2, "bx", [0.0, -3.0, -1.0], [3.0, 3.0, 3.0], Pose3::ID);
         let regions = vec![reg_x("half_cone", 3, Node::Diff(Box::new(Node::Prim(0)), vec![Node::Prim(1)]))];
 
@@ -4827,13 +4760,8 @@ mod tests {
         let (big, small) = (2.0, 0.5);
         let v_exact = PI * PI * big * small * small;
 
-        let tor = Prim3::new(
-            1,
-            "torus".into(),
-            Pose3::ID,
-            SolidGeom::Body(Body::Torus { c: [0.0; 3], big, small }),
-            false,
-        );
+        let tor =
+            Prim3::new(1, "torus".into(), Pose3::ID, SolidGeom::Body(Body::Torus { c: [0.0; 3], big, small }), false);
         let bx = make_box_prim(2, "bx", [0.0, -4.0, -2.0], [4.0, 4.0, 2.0], Pose3::ID);
         let regions = vec![reg_x("half_torus", 3, Node::Diff(Box::new(Node::Prim(0)), vec![Node::Prim(1)]))];
 
@@ -5103,10 +5031,7 @@ mod tests {
             })
             .sum();
         let want_area = 9.0 - PI * 0.6_f64.powi(2);
-        assert!(
-            (sheet_area - want_area).abs() < 2e-2,
-            "sheet area got {sheet_area:.6}, expected {want_area:.6}"
-        );
+        assert!((sheet_area - want_area).abs() < 2e-2, "sheet area got {sheet_area:.6}, expected {want_area:.6}");
         assert!(cx.has_sheets(), "Complex::has_sheets() must be true");
     }
 
@@ -5251,7 +5176,9 @@ mod tests {
         let r_cr = ev.resolve(&Selector::parse("creases(outer)").unwrap()).unwrap();
         assert_eq!(r_cr.set.kind, EntityKind::Edges);
         assert_eq!(r_cr.set.ids.len(), cx.edges3.len());
-        let r_ib = ev.resolve(&Selector::parse("in_box([0.4, -1.0, -1.0], [0.6, 1.0, 1.0]) & creases(outer)").unwrap()).unwrap();
+        let r_ib = ev
+            .resolve(&Selector::parse("in_box([0.4, -1.0, -1.0], [0.6, 1.0, 1.0]) & creases(outer)").unwrap())
+            .unwrap();
         assert_eq!(r_ib.set.ids.len(), cx.edges3.len());
 
         // 2. OutwardPml on a plc3 model preserves Complex3.tagged_plc & snaps outer box vertices to < 1e-12.

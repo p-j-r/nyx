@@ -668,9 +668,7 @@ impl Evaluated {
                     let r_slice = (r_in * r_in - dz * dz).max(0.0).sqrt();
                     let d_max = [sb.lo[0], sb.hi[0]]
                         .into_iter()
-                        .flat_map(|x| {
-                            [sb.lo[1], sb.hi[1]].into_iter().map(move |y| (x - c_int[0]).hypot(y - c_int[1]))
-                        })
+                        .flat_map(|x| [sb.lo[1], sb.hi[1]].into_iter().map(move |y| (x - c_int[0]).hypot(y - c_int[1])))
                         .fold(0.0_f64, f64::max);
                     d_max >= r_slice - tol
                 });

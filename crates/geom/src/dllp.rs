@@ -625,12 +625,7 @@ impl Trig2 {
     }
 
     fn max_coef(&self) -> f64 {
-        self.c0
-            .abs()
-            .max(self.c1.abs())
-            .max(self.s1.abs())
-            .max(self.c2.abs())
-            .max(self.s2.abs())
+        self.c0.abs().max(self.c1.abs()).max(self.s1.abs()).max(self.c2.abs()).max(self.s2.abs())
     }
 
     fn shift(&self, theta_ref: f64) -> Self {
@@ -728,23 +723,11 @@ impl AxialSpec {
     fn from_cylinder(cyl: &Cylinder3, bounds: Aabb, tol: f64) -> Self {
         let (zlo_raw, zhi_raw) = if cyl.z0 <= cyl.z1 { (cyl.z0, cyl.z1) } else { (cyl.z1, cyl.z0) };
         let (zlo, zhi) = resolve_finite_z_interval(&cyl.pose, zlo_raw, zhi_raw, bounds, tol);
-        Self {
-            origin: cyl.pose.origin,
-            dir: unit3(cyl.pose.axes[2]),
-            scale: cyl.pose.scale,
-            zlo,
-            zhi,
-        }
+        Self { origin: cyl.pose.origin, dir: unit3(cyl.pose.axes[2]), scale: cyl.pose.scale, zlo, zhi }
     }
 
     fn from_cone(cone: &Cone3) -> Self {
-        Self {
-            origin: cone.pose.origin,
-            dir: unit3(cone.pose.axes[2]),
-            scale: cone.pose.scale,
-            zlo: 0.0,
-            zhi: cone.h,
-        }
+        Self { origin: cone.pose.origin, dir: unit3(cone.pose.axes[2]), scale: cone.pose.scale, zlo: 0.0, zhi: cone.h }
     }
 
     #[inline]
@@ -886,18 +869,7 @@ fn clip_plane_conics_to_other(
 
         if let Some(ell) = any.downcast_ref::<Ellipse3>() {
             clip_ellipse_or_circle_to_axial(
-                &curve,
-                ell.center,
-                ell.u,
-                ell.v,
-                ell.a,
-                ell.b,
-                t0,
-                t1,
-                other,
-                bounds,
-                tol,
-                out,
+                &curve, ell.center, ell.u, ell.v, ell.a, ell.b, t0, t1, other, bounds, tol, out,
             )?;
             continue;
         }
@@ -1212,9 +1184,7 @@ fn intersect_cyl_cyl(
     if (x_hi - x_lo).abs() <= tol_n {
         let x_kiss = 0.5 * (x_lo + x_hi);
         if point_in_both_z_and_bounds(x_kiss, 0.0, 0.0) {
-            return Err(GeomError(
-                "undecidable grazing tangency between crossing cylinders within tolerance".into(),
-            ));
+            return Err(GeomError("undecidable grazing tangency between crossing cylinders within tolerance".into()));
         }
         return Ok(SsiResult::Disjoint);
     }
@@ -1270,17 +1240,13 @@ fn intersect_cyl_cyl(
                 sin_alpha: s_a_sin,
                 s_b,
             });
-            let ivs = clip_cyl_cyl_contained_intervals(
-                &branch, (za_lo, za_hi), (zb_lo, zb_hi), bounds, tol, tol_n,
-            )?;
+            let ivs = clip_cyl_cyl_contained_intervals(&branch, (za_lo, za_hi), (zb_lo, zb_hi), bounds, tol, tol_n)?;
             for (t0, t1) in ivs {
                 let is_closed = (t1 - t0 - TAU).abs() <= 1e-11;
                 push_branch_curve(&mut out, sa_ref, sb_ref, branch.clone(), t0, t1, is_closed);
             }
         }
-    } else if (x1_lo > x2_lo - tol_n && x1_hi < x2_hi + tol_n)
-        || (x2_lo > x1_lo - tol_n && x2_hi < x1_hi + tol_n)
-    {
+    } else if (x1_lo > x2_lo - tol_n && x1_hi < x2_hi + tol_n) || (x2_lo > x1_lo - tol_n && x2_hi < x1_hi + tol_n) {
         // One-sided pinch with pinch point clipped outside finite heights -> 2 half-angle smooth branches on (0, TAU)
         let swap = x2_lo > x1_lo - tol_n && x2_hi < x1_hi + tol_n && !(x1_lo > x2_lo - tol_n && x1_hi < x2_hi + tol_n);
         let (sa_ref, sb_ref, a_loc, d_a, w_a, r_a, x_a, za_lo, za_hi, x_b, r_b, zb_lo, zb_hi, s_a_sin) = if !swap {
@@ -1404,9 +1370,7 @@ fn intersect_parallel_cyls(
         if d <= mach && (r1_w - r2_w).abs() <= mach {
             return Ok(SsiResult::Coincident);
         }
-        return Err(GeomError(
-            "undecidable nearly coincident parallel cylinders within tolerance".into(),
-        ));
+        return Err(GeomError("undecidable nearly coincident parallel cylinders within tolerance".into()));
     }
 
     let sum_r = r1_w + r2_w;
@@ -1419,11 +1383,7 @@ fn intersect_parallel_cyls(
     let u_y = cross3(d1, u_x);
 
     if (d - sum_r).abs() <= tol || (d - diff_r).abs() <= tol {
-        let x_kiss = if (d - sum_r).abs() <= tol || r1_w >= r2_w {
-            r1_w
-        } else {
-            -r1_w
-        };
+        let x_kiss = if (d - sum_r).abs() <= tol || r1_w >= r2_w { r1_w } else { -r1_w };
         let z_mid = 0.5 * (ov_lo + ov_hi);
         let p_mid = add3(ax1.origin, add3(mul3(u_x, x_kiss), mul3(d1, z_mid)));
         let p_lo = add3(ax1.origin, add3(mul3(u_x, x_kiss), mul3(d1, ov_lo)));
@@ -1457,11 +1417,7 @@ fn intersect_parallel_cyls(
     let mut curves = Vec::with_capacity(2);
     for sg in [-1.0_f64, 1.0_f64] {
         let p0 = add3(ax1.origin, add3(mul3(u_x, x_hit), add3(mul3(u_y, sg * h_hit), mul3(d1, ov_lo))));
-        curves.push(CreaseGeom::Analytic {
-            curve: Arc::new(Line3 { p0, dir: d1 }),
-            t0: 0.0,
-            t1: len,
-        });
+        curves.push(CreaseGeom::Analytic { curve: Arc::new(Line3 { p0, dir: d1 }), t0: 0.0, t1: len });
     }
     Ok(SsiResult::Curves(curves))
 }
@@ -1701,11 +1657,7 @@ impl CylCylPinchedBranch {
         let w1 = self.r1 * st;
         let x = self.x_a + dx;
         let half_s = (0.5 * t).sin();
-        let rem = if self.pinch_hi {
-            (x - self.x_other_bound).max(0.0)
-        } else {
-            (self.x_other_bound - x).max(0.0)
-        };
+        let rem = if self.pinch_hi { (x - self.x_other_bound).max(0.0) } else { (self.x_other_bound - x).max(0.0) };
         let w2 = self.s_b * half_s * (2.0 * self.r1 * rem).sqrt();
         let z1 = (w2 - w1 * self.cos_alpha) / self.sin_alpha;
         let z2 = (w2 * self.cos_alpha - w1) / self.sin_alpha;
@@ -1787,11 +1739,8 @@ fn clip_cyl_cyl_general_branch<F: Fn(f64) -> (V3, f64, f64)>(
     };
 
     for use_z1 in [true, false] {
-        let (vals, zlo, zhi, olo, ohi) = if use_z1 {
-            (&z1s, z1_lo, z1_hi, z2_lo, z2_hi)
-        } else {
-            (&z2s, z2_lo, z2_hi, z1_lo, z1_hi)
-        };
+        let (vals, zlo, zhi, olo, ohi) =
+            if use_z1 { (&z1s, z1_lo, z1_hi, z2_lo, z2_hi) } else { (&z2s, z2_lo, z2_hi, z1_lo, z1_hi) };
         for i in 0..N {
             for &cap in &[zlo, zhi] {
                 let d0 = vals[i] - cap;
@@ -1813,7 +1762,11 @@ fn clip_cyl_cyl_general_branch<F: Fn(f64) -> (V3, f64, f64)>(
                     let f_obj = |t: f64| {
                         let (_, z1, z2) = eval(t);
                         let z = if use_z1 { z1 } else { z2 };
-                        if find_min { z } else { -z }
+                        if find_min {
+                            z
+                        } else {
+                            -z
+                        }
                     };
                     let mut c = a + INV_PHI2 * (b - a);
                     let mut d = a + INV_PHI * (b - a);
@@ -1865,11 +1818,7 @@ fn clip_cyl_cyl_general_branch<F: Fn(f64) -> (V3, f64, f64)>(
             valid.push((w[0], w[1]));
         }
     }
-    Ok(if periodic {
-        merge_periodic_intervals(valid)
-    } else {
-        merge_contiguous_intervals(valid)
-    })
+    Ok(if periodic { merge_periodic_intervals(valid) } else { merge_contiguous_intervals(valid) })
 }
 
 // ============================================================================
@@ -2001,15 +1950,7 @@ fn intersect_cyl_sphere(
                 (if s_z > 0.0 { z_lo } else { -z_hi }) / z_max_mag,
                 (if s_z > 0.0 { z_hi } else { -z_lo }) / z_max_mag,
             );
-            let branch = Arc::new(CylSphereVivianiHalfBranch {
-                curv: curv_data.clone(),
-                e_u,
-                e_v,
-                e_z,
-                rc,
-                az,
-                s_z,
-            });
+            let branch = Arc::new(CylSphereVivianiHalfBranch { curv: curv_data.clone(), e_u, e_v, e_z, rc, az, s_z });
             for (h0, h1) in ivs {
                 // Only keep theta in (-PI, PI) so we stay away from clipped self-crossing point PI.
                 let th0 = (2.0 * h0).max(-PI + 1e-11);
@@ -2042,15 +1983,7 @@ fn intersect_cyl_sphere(
         check_ext(az, 0.0)?;
         check_ext(-az, PI)?;
 
-        let branch = Arc::new(CylSphereSaddleBranch {
-            curv: curv_data,
-            e_u,
-            e_v,
-            e_z,
-            rc,
-            sin_half0,
-            az,
-        });
+        let branch = Arc::new(CylSphereSaddleBranch { curv: curv_data, e_u, e_v, e_z, rc, sin_half0, az });
         for (p0, p1) in clip_cosine_intervals(z_lo / az, z_hi / az) {
             let is_closed = (p1 - p0 - TAU).abs() <= 1e-11;
             push_branch_curve(&mut out, sa, sb, branch.clone(), p0, p1, is_closed);
@@ -2062,16 +1995,8 @@ fn intersect_cyl_sphere(
         let dz_min = (a_coef - b_coef).max(0.0).sqrt();
         let dz_max = (a_coef + b_coef).max(0.0).sqrt();
         for s_z in [1.0_f64, -1.0_f64] {
-            let branch = Arc::new(CylSphereLoopBranch {
-                curv: curv_data.clone(),
-                e_u,
-                e_v,
-                e_z,
-                rc,
-                a_coef,
-                b_coef,
-                s_z,
-            });
+            let branch =
+                Arc::new(CylSphereLoopBranch { curv: curv_data.clone(), e_u, e_v, e_z, rc, a_coef, b_coef, s_z });
             for (ang, dz_ext) in [(0.0, dz_max), (PI, dz_min)] {
                 let ze = s_z * dz_ext;
                 let pe = frame.to_world(add3(mul3(e_u, rc * ang.cos()), mul3(e_z, ze)));
@@ -2292,19 +2217,7 @@ fn intersect_cone_cyl(
         return run_reducible_planes(planes, sa.as_ref(), &ax_cone, sb.as_ref(), &ax_cyl, bounds, tol);
     }
 
-    solve_cone_ray_quadric(
-        sa,
-        &cc,
-        &ax_cone,
-        sb,
-        &q_cone,
-        &q_cyl,
-        &ax_cyl,
-        None,
-        &frame,
-        bounds,
-        tol,
-    )
+    solve_cone_ray_quadric(sa, &cc, &ax_cone, sb, &q_cone, &q_cyl, &ax_cyl, None, &frame, bounds, tol)
 }
 
 fn intersect_cone_cone(
@@ -2345,9 +2258,7 @@ fn intersect_cone_cone(
         (Some(cc1), Some(cc2)) => {
             let ax1 = AxialSpec::from_cone(k1);
             let ax2 = AxialSpec::from_cone(k2);
-            let r_scale = (k1.pose.scale * k1.r0.max(k1.r1))
-                .max(k2.pose.scale * k2.r0.max(k2.r1))
-                .max(1e-30);
+            let r_scale = (k1.pose.scale * k1.r0.max(k1.r1)).max(k2.pose.scale * k2.r0.max(k2.r1)).max(1e-30);
             let c_origin = if bounds.is_empty() {
                 mul3(add3(k1.pose.apply([0.0, 0.0, 0.5 * k1.h]), k2.pose.apply([0.0, 0.0, 0.5 * k2.h])), 0.5)
             } else {
@@ -2361,19 +2272,7 @@ fn intersect_cone_cone(
                 return run_reducible_planes(planes, sa.as_ref(), &ax1, sb.as_ref(), &ax2, bounds, tol);
             }
 
-            solve_cone_ray_quadric(
-                sa,
-                &cc1,
-                &ax1,
-                sb,
-                &q1,
-                &q2,
-                &ax2,
-                Some(&cc2),
-                &frame,
-                bounds,
-                tol,
-            )
+            solve_cone_ray_quadric(sa, &cc1, &ax1, sb, &q1, &q2, &ax2, Some(&cc2), &frame, bounds, tol)
         }
     }
 }
@@ -2407,9 +2306,7 @@ fn solve_cone_ray_quadric(
         && ax2.contains(cc.apex_w, tol)
         && in_bounds_pad(bounds, cc.apex_w, tol)
     {
-        return Err(GeomError(
-            "undecidable grazing contact at sharp cone apex within tolerance".into(),
-        ));
+        return Err(GeomError("undecidable grazing contact at sharp cone apex within tolerance".into()));
     }
     if let Some(cc2) = cc2_opt {
         if cc2.has_sharp_apex
@@ -2417,9 +2314,7 @@ fn solve_cone_ray_quadric(
             && ax1.contains(cc2.apex_w, tol)
             && in_bounds_pad(bounds, cc2.apex_w, tol)
         {
-            return Err(GeomError(
-                "undecidable grazing contact at sharp cone apex within tolerance".into(),
-            ));
+            return Err(GeomError("undecidable grazing contact at sharp cone apex within tolerance".into()));
         }
         // Co-apical cones (v1 == v2 within tol_n): intersection is up to 4 straight rays along alpha(th) == 0.
         if norm3(sub3(cc.apex_w, cc2.apex_w)) <= tol {
@@ -2459,7 +2354,9 @@ fn solve_cone_ray_quadric(
     if alpha_t.c1.abs() + alpha_t.s1.abs() + alpha_t.c2.abs() + alpha_t.s2.abs() <= 1e-12
         && beta_t.c1.abs() + beta_t.s1.abs() <= 1e-12
     {
-        return solve_constant_cone_quadric(cc, alpha_t.c0, beta_t.c0, gamma0, zeta_lo, zeta_hi, sb, ax2, frame, bounds, tol);
+        return solve_constant_cone_quadric(
+            cc, alpha_t.c0, beta_t.c0, gamma0, zeta_lo, zeta_hi, sb, ax2, frame, bounds, tol,
+        );
     }
 
     let curv_data = Arc::new(QuadCurvData { frame: *frame, q1: *q1, q2: *q2 });
@@ -2476,7 +2373,9 @@ fn solve_cone_ray_quadric(
             let g = eval_g(th);
             let z_mid = 0.5 * (zeta_lo + zeta_hi);
             let p_mid_w = frame.to_world(add3(apex1, mul3(g, z_mid)));
-            if sb.signed_distance(p_mid_w).abs() <= tol && ax2.contains(p_mid_w, tol) && in_bounds_pad(bounds, p_mid_w, tol)
+            if sb.signed_distance(p_mid_w).abs() <= tol
+                && ax2.contains(p_mid_w, tol)
+                && in_bounds_pad(bounds, p_mid_w, tol)
             {
                 let na = sa.normal(p_mid_w);
                 let nb = sb.normal(p_mid_w);
@@ -2514,9 +2413,7 @@ fn solve_cone_ray_quadric(
                 && in_bounds_pad(bounds, pm_w, tol)
                 && sb.signed_distance(pm_w).abs() <= tol
             {
-                return Err(GeomError(
-                    "undecidable grazing tangency between cone and quadric within tolerance".into(),
-                ));
+                return Err(GeomError("undecidable grazing tangency between cone and quadric within tolerance".into()));
             }
         } else if b_v.abs() <= 1e-9 {
             let zm = 0.5 * (zeta_lo + zeta_hi);
@@ -2771,16 +2668,10 @@ fn solve_cone_ray_quadric(
                 let (end_pos, end_neg) = if pieces[i].sign > 0 { (other_i, other_j) } else { (other_j, other_i) };
                 let th_fold = fold_i;
                 // Rebase ends monotonically relative to th_fold so both lie within (-PI, PI) of th_mid.
-                let d_pos = if above_i {
-                    (end_pos - th_fold).rem_euclid(TAU)
-                } else {
-                    -((th_fold - end_pos).rem_euclid(TAU))
-                };
-                let d_neg = if above_i {
-                    (end_neg - th_fold).rem_euclid(TAU)
-                } else {
-                    -((th_fold - end_neg).rem_euclid(TAU))
-                };
+                let d_pos =
+                    if above_i { (end_pos - th_fold).rem_euclid(TAU) } else { -((th_fold - end_pos).rem_euclid(TAU)) };
+                let d_neg =
+                    if above_i { (end_neg - th_fold).rem_euclid(TAU) } else { -((th_fold - end_neg).rem_euclid(TAU)) };
                 let th_a = th_fold + d_pos.min(d_neg).min(0.0);
                 let th_b = th_fold + d_pos.max(d_neg).max(0.0);
                 let th_span = th_b - th_a;
@@ -2924,7 +2815,8 @@ fn solve_cone_apex_on_q2(
     }
     let ivs = merge_periodic_intervals(valid);
     let _ = (bounds, tol, tol_n);
-    let branch = Arc::new(ConeApexRationalBranch { curv: curv.clone(), apex1, g0, gc, gs, alpha_t: *alpha_t, beta_t: *beta_t });
+    let branch =
+        Arc::new(ConeApexRationalBranch { curv: curv.clone(), apex1, g0, gc, gs, alpha_t: *alpha_t, beta_t: *beta_t });
     let mut out = Vec::new();
     for (t0, t1) in ivs {
         let is_closed = (t1 - t0 - TAU).abs() <= 1e-11;
@@ -2974,9 +2866,7 @@ fn solve_coapical_cones(
             && in_bounds_pad(bounds, p_mid, tol)
         {
             let _ = dir;
-            return Err(GeomError(
-                "undecidable co-apical tangent generatrix between cones within tolerance".into(),
-            ));
+            return Err(GeomError("undecidable co-apical tangent generatrix between cones within tolerance".into()));
         }
     }
     let mut out = Vec::new();
@@ -2997,11 +2887,7 @@ fn solve_coapical_cones(
         let lo = t_a0.max(t_b0.min(t_b1));
         let hi = t_a1.min(t_b0.max(t_b1));
         if hi > lo + 1e-13 * frame.scale {
-            out.push(CreaseGeom::Analytic {
-                curve: Arc::new(Line3 { p0: apex_w, dir }),
-                t0: lo,
-                t1: hi,
-            });
+            out.push(CreaseGeom::Analytic { curve: Arc::new(Line3 { p0: apex_w, dir }), t0: lo, t1: hi });
         }
     }
     Ok(if out.is_empty() { SsiResult::Disjoint } else { SsiResult::Curves(out) })
@@ -3084,11 +2970,8 @@ fn solve_zeta_and_deriv(
     prefer_citardauq_pos: bool,
 ) -> (f64, f64) {
     // Computes z = (-b + signed_sqrt_delta) / a and dz/dt without 0/0 cancellation near a = 0 or D = 0.
-    let use_cit = if prefer_citardauq_pos {
-        signed_sqrt_delta * b >= 0.0
-    } else {
-        b * b > 0.0 && signed_sqrt_delta * b >= 0.0
-    };
+    let use_cit =
+        if prefer_citardauq_pos { signed_sqrt_delta * b >= 0.0 } else { b * b > 0.0 && signed_sqrt_delta * b >= 0.0 };
     if use_cit {
         let denom = b + signed_sqrt_delta;
         if denom.abs() > 1e-30 {
@@ -3113,12 +2996,7 @@ fn solve_zeta_and_deriv(
     }
 }
 
-fn eval_cone_theta_coeffs(
-    alpha_t: &Trig2,
-    beta_t: &Trig1,
-    th: f64,
-    dth_dt: f64,
-) -> (f64, f64, f64, f64) {
+fn eval_cone_theta_coeffs(alpha_t: &Trig2, beta_t: &Trig1, th: f64, dth_dt: f64) -> (f64, f64, f64, f64) {
     let a = alpha_t.eval(th);
     let da = alpha_t.deriv_val(th) * dth_dt;
     let b = beta_t.eval(th);

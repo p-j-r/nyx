@@ -44,10 +44,7 @@ fn verify_evaluated_plc(ev: &Evaluated, min_tris: usize) {
     for t in &plc.tris {
         let surf = &cx3.surfaces[t.surface_id.0 as usize];
         let mid = mul3(
-            add3(
-                add3(plc.verts[t.v[0] as usize], plc.verts[t.v[1] as usize]),
-                plc.verts[t.v[2] as usize],
-            ),
+            add3(add3(plc.verts[t.v[0] as usize], plc.verts[t.v[1] as usize]), plc.verts[t.v[2] as usize]),
             1.0 / 3.0,
         );
         let h1 = surf.project(mid);
@@ -63,10 +60,7 @@ fn verify_evaluated_plc(ev: &Evaluated, min_tris: usize) {
             }
         }
     }
-    assert!(
-        worst_idemp <= 1e-12 * diag,
-        "idempotent surface project residual {worst_idemp:.3e} > 1e-12 * diag"
-    );
+    assert!(worst_idemp <= 1e-12 * diag, "idempotent surface project residual {worst_idemp:.3e} > 1e-12 * diag");
     assert!(
         vert_inc_exact * 100 >= vert_inc_total * 90,
         "unexpectedly high vertex rollback rate: {vert_inc_exact}/{vert_inc_total} exact"
@@ -90,9 +84,8 @@ fn verify_unit_ssi_branches(
     scale_ref: f64,
     check_curvature: bool,
 ) -> Vec<CreaseGeom> {
-    let res = intersect_surface_pair(sa, sb, bounds, tol)
-        .expect("SSI must succeed")
-        .expect("DLLP must handle quadric pair");
+    let res =
+        intersect_surface_pair(sa, sb, bounds, tol).expect("SSI must succeed").expect("DLLP must handle quadric pair");
     let SsiResult::Curves(curves) = res else {
         panic!("expected SsiResult::Curves, got {res:?}");
     };
@@ -144,11 +137,7 @@ fn verify_unit_ssi_branches(
                     eprintln!("DEBUG project opt={opt:.3e} on {} {} branch={ci} u={u} t={} p={p:?} hit.p={:?} dist={:.3e} probe_dist={:.3e}",
                         sa.kind_name(), sb.kind_name(), hit.t, hit.p, hit.dist, norm3(sub3(probe, p)));
                 }
-                assert!(
-                    opt <= 1e-11 * scale_ref,
-                    "project optimality residual too large: {:.3e}",
-                    opt
-                );
+                assert!(opt <= 1e-11 * scale_ref, "project optimality residual too large: {:.3e}", opt);
             }
         }
 
@@ -221,11 +210,7 @@ fn test1_cqed_cylindrical_cavity_and_equal_radius_x_coax_t_junction() {
         let surf = &cx3.surfaces[t.surface_id.0 as usize];
         for &vi in &t.v {
             let d = surf.project(plc.verts[vi as usize]).dist;
-            assert!(
-                d <= 1e-12 * diag,
-                "vertex {vi} off {} by {d:.3e} (> 1e-12 * diag)",
-                surf.kind_name()
-            );
+            assert!(d <= 1e-12 * diag, "vertex {vi} off {} by {d:.3e} (> 1e-12 * diag)", surf.kind_name());
         }
     }
 
@@ -235,10 +220,7 @@ fn test1_cqed_cylindrical_cavity_and_equal_radius_x_coax_t_junction() {
         .iter()
         .filter(|c| matches!(c, CreaseGeom::Analytic { curve, .. } if curve.kind_name() == "ellipse"))
         .count();
-    assert!(
-        ellipse_count >= 2,
-        "expected >= 2 Analytic ellipse creases on r1 == r2 T-junction, got {ellipse_count}"
-    );
+    assert!(ellipse_count >= 2, "expected >= 2 Analytic ellipse creases on r1 == r2 T-junction, got {ellipse_count}");
 
     // Every seam vertex shared between two distinct cylinder surfaces must project < 1e-12 * diag on BOTH.
     let mut vert_surfs: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); plc.verts.len()];
@@ -254,11 +236,7 @@ fn test1_cqed_cylindrical_cavity_and_equal_radius_x_coax_t_junction() {
             for &sid in sids {
                 let surf = &cx3.surfaces[sid as usize];
                 let d = surf.project(p).dist;
-                assert!(
-                    d <= 1e-12 * diag,
-                    "seam vertex {vi} off {} by {d:.3e} (> 1e-12 * diag)",
-                    surf.kind_name()
-                );
+                assert!(d <= 1e-12 * diag, "seam vertex {vi} off {} by {d:.3e} (> 1e-12 * diag)", surf.kind_name());
             }
             checked_seam += 1;
         }
@@ -290,13 +268,8 @@ fn test2_unit_ssi_booleans_and_grazing_refusals() {
         Arc::new(Cylinder3::circular(Pose3::from_axis([0.0, 0.35, 0.2], 0), 0.7, -4.0, 4.0, false));
     verify_unit_ssi_branches(&cyl_z, &cyl_x_small, bounds, 1e-9, 1.5, true);
 
-    let cyl_x_inter: Arc<dyn Surface3> = Arc::new(Cylinder3::circular(
-        rotated_pose([0.0, 1.1, 0.0], [1.0, 0.0, 0.0], 1.1, 1.0),
-        1.1,
-        -4.0,
-        4.0,
-        false,
-    ));
+    let cyl_x_inter: Arc<dyn Surface3> =
+        Arc::new(Cylinder3::circular(rotated_pose([0.0, 1.1, 0.0], [1.0, 0.0, 0.0], 1.1, 1.0), 1.1, -4.0, 4.0, false));
     verify_unit_ssi_branches(&cyl_z, &cyl_x_inter, bounds, 1e-9, 1.5, true);
 
     // 2. Unit SSI: Nanoscale (100 nm) tilted Cyl x Cyl conditioned equally well.
@@ -353,24 +326,13 @@ fn test2_unit_ssi_booleans_and_grazing_refusals() {
     verify_unit_ssi_branches(&cone_asym, &cyl_one_fold, bounds, 1e-9, 1.5, true);
 
     // 5. Unit SSI: Non-coaxial Cone x Cone (crossing tilted frustums AND congruent reducible cones).
-    let cone_x: Arc<dyn Surface3> =
-        Arc::new(Cone3::new(Pose3::from_axis([-1.5, 0.25, 1.4], 0), 1.0, 0.4, 3.2, false));
+    let cone_x: Arc<dyn Surface3> = Arc::new(Cone3::new(Pose3::from_axis([-1.5, 0.25, 1.4], 0), 1.0, 0.4, 3.2, false));
     verify_unit_ssi_branches(&cone_z, &cone_x, bounds, 1e-9, 2.2, true);
 
-    let cone_sym_z: Arc<dyn Surface3> = Arc::new(Cone3::new(
-        Pose3 { origin: [0.0, 0.0, -1.5], ..Pose3::ID },
-        1.4,
-        0.5,
-        3.0,
-        false,
-    ));
-    let cone_sym_x: Arc<dyn Surface3> = Arc::new(Cone3::new(
-        Pose3::from_axis([-1.5, 0.0, 0.0], 0),
-        1.4,
-        0.5,
-        3.0,
-        false,
-    ));
+    let cone_sym_z: Arc<dyn Surface3> =
+        Arc::new(Cone3::new(Pose3 { origin: [0.0, 0.0, -1.5], ..Pose3::ID }, 1.4, 0.5, 3.0, false));
+    let cone_sym_x: Arc<dyn Surface3> =
+        Arc::new(Cone3::new(Pose3::from_axis([-1.5, 0.0, 0.0], 0), 1.4, 0.5, 3.0, false));
     verify_unit_ssi_branches(&cone_sym_z, &cone_sym_x, bounds, 1e-9, 1.4, true);
 
     // 6. Grazing refusal checks (ToleranceOrGraze) when grazing lies inside bounds.pad(tol).
@@ -382,13 +344,8 @@ fn test2_unit_ssi_booleans_and_grazing_refusals() {
     assert_eq!(err_par.kind(), GeomErrorKind::ToleranceOrGraze);
 
     // 6b. Crossing external kissing cylinders: d_axes = r1 + r2 - 0.2e-9
-    let c_cross_tan: Arc<dyn Surface3> = Arc::new(Cylinder3::circular(
-        Pose3::from_axis([2.2 - 0.2e-9, -3.0, 0.0], 1),
-        1.2,
-        0.0,
-        6.0,
-        false,
-    ));
+    let c_cross_tan: Arc<dyn Surface3> =
+        Arc::new(Cylinder3::circular(Pose3::from_axis([2.2 - 0.2e-9, -3.0, 0.0], 1), 1.2, 0.0, 6.0, false));
     let err_cross = intersect_surface_pair(&c_tan_a, &c_cross_tan, bounds, 1e-9).unwrap_err();
     assert_eq!(err_cross.kind(), GeomErrorKind::ToleranceOrGraze);
 
@@ -401,7 +358,8 @@ fn test2_unit_ssi_booleans_and_grazing_refusals() {
     let c_short: Arc<dyn Surface3> = Arc::new(Cylinder3::circular(Pose3::ID, 1.0, 1.0, 3.0, false));
     let far_bounds = Aabb::new([-3.0, -3.0, 0.8], [3.0, 3.0, 3.2]);
     // At z = 0 (OUTSIDE [1.0, 3.0] and OUTSIDE far_bounds), sph_viv would self-touch; inside [1, 3] it's Disjoint or cleanly cut!
-    let res_far = intersect_quadrics(&c_short, &sph_viv, far_bounds, 1e-9).expect("must NOT false-reject outside bounds");
+    let res_far =
+        intersect_quadrics(&c_short, &sph_viv, far_bounds, 1e-9).expect("must NOT false-reject outside bounds");
     assert!(matches!(res_far, Some(SsiResult::Curves(_)) | Some(SsiResult::Disjoint)));
 
     // 6e. Non-circular elliptic cylinder falls through cleanly as Ok(None).
@@ -480,7 +438,9 @@ fn test3_randomized_tilted_crossing_quadric_fuzz_and_zero_ulp_determinism() {
         let b_raw = match idx % 4 {
             0 => m.cylinder_along("qb_raw", Axis::X, (-2.0, dy, dz), rng.f64_range(0.45, 0.95), 4.0),
             1 => m.sphere("qb_raw", (dx + 0.6, dy, dz), rng.f64_range(0.85, 1.4)),
-            2 => m.cone_along("qb_raw", Axis::X, (-1.8, dy, dz), rng.f64_range(0.8, 1.2), rng.f64_range(0.35, 0.7), 3.6),
+            2 => {
+                m.cone_along("qb_raw", Axis::X, (-1.8, dy, dz), rng.f64_range(0.8, 1.2), rng.f64_range(0.35, 0.7), 3.6)
+            }
             _ => m.cylinder_along("qb_raw", Axis::Y, (dx, -2.0, dz), rng.f64_range(0.5, 1.1), 4.0),
         };
         let b_tilted = m.transform(

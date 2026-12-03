@@ -231,30 +231,13 @@ pub enum Keep {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum SpineSeg {
     /// Straight segment from `p0` to `p1`.
-    Line {
-        p0: [Expr; 3],
-        p1: [Expr; 3],
-    },
+    Line { p0: [Expr; 3], p1: [Expr; 3] },
     /// Circular arc centered at `center`, starting at `start`, sweeping `angle_deg` degrees about `axis`.
-    Arc {
-        center: [Expr; 3],
-        start: [Expr; 3],
-        axis: [Expr; 3],
-        angle_deg: Expr,
-    },
+    Arc { center: [Expr; 3], start: [Expr; 3], axis: [Expr; 3], angle_deg: Expr },
     /// Quadratic Bézier segment with control points `(p0, p1, p2)`.
-    QuadBezier {
-        p0: [Expr; 3],
-        p1: [Expr; 3],
-        p2: [Expr; 3],
-    },
+    QuadBezier { p0: [Expr; 3], p1: [Expr; 3], p2: [Expr; 3] },
     /// Cubic Bézier segment with control points `(p0, p1, p2, p3)`.
-    CubicBezier {
-        p0: [Expr; 3],
-        p1: [Expr; 3],
-        p2: [Expr; 3],
-        p3: [Expr; 3],
-    },
+    CubicBezier { p0: [Expr; 3], p1: [Expr; 3], p2: [Expr; 3], p3: [Expr; 3] },
 }
 
 impl SpineSeg {

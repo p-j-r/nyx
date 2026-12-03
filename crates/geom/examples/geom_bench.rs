@@ -1,4 +1,4 @@
-﻿// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-nyx-Commercial
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-nyx-Commercial
 // Copyright (C) 2026 p-j-r
 //! Timings for the targets of the brief (section 10): a ~50-feature model, selector resolution over ~500 facets, a parameter sweep
 //! showing cache hits, and a 200-hole pattern. `cargo run --release --example geom_bench`.
@@ -128,7 +128,9 @@ fn main() {
     );
     time("evaluate the 100-hole photonic-crystal slab (3D)", 5, || Evaluator::new().eval(&pc, Tier::Complex).unwrap());
     time("tessellate it (max_dev 1e-3)", 5, || e.tessellate(1e-3));
-    time("evaluate the 200-hole plate (cold)", 10, || Evaluator::new().eval(&list_200_hole_plate, Tier::Complex).unwrap());
+    time("evaluate the 200-hole plate (cold)", 10, || {
+        Evaluator::new().eval(&list_200_hole_plate, Tier::Complex).unwrap()
+    });
 
     // 128 crossing bars across disjoint z layers (stresses per-slab scaling vs O(n^3.6) global overlay)
     let mut mb = Model::new_3d();

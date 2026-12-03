@@ -2112,11 +2112,7 @@ impl SnapConfig {
                 }
             }
         }
-        let local_scale = if min_local_extent.is_finite() && min_local_extent > 0.0 {
-            min_local_extent
-        } else {
-            diag
-        };
+        let local_scale = if min_local_extent.is_finite() && min_local_extent > 0.0 { min_local_extent } else { diag };
         let dbu = if dbu_m.is_finite() && dbu_m > 0.0 { dbu_m } else { 0.0 };
         let mut snap_tol = 1e-9 * local_scale.max(dbu);
         if dbu > 0.0 {
@@ -2556,8 +2552,7 @@ impl<'a> BoxGrid<'a> {
         let w = [q[0] - pad, q[1] - pad, q[2] + pad, q[3] + pad];
         let overlaps = |i: u32| {
             let b = &self.boxes[i as usize];
-            !(b.iter().all(|v| v.is_finite()))
-                || (b[0] <= w[2] && w[0] <= b[2] && b[1] <= w[3] && w[1] <= b[3])
+            !(b.iter().all(|v| v.is_finite())) || (b[0] <= w[2] && w[0] <= b[2] && b[1] <= w[3] && w[1] <= b[3])
         };
         let (x0, y0) = self.key([w[0], w[1]]);
         let (x1, y1) = self.key([w[2], w[3]]);
@@ -2776,10 +2771,8 @@ pub fn import_gds_library_with_limits(
     // (padded by `pin_tol`) contain it. Rings are borrowed in place; per-island match lists are
     // filled in ascending (sorted) pin order, so results are identical to an exhaustive scan.
     let island_matches: Vec<Vec<u32>> = {
-        let flat: Vec<(&[V2], &[Vec<V2>])> = raw_layers
-            .iter()
-            .flat_map(|l| l.islands.iter().map(|(o, hs)| (o.as_slice(), hs.as_slice())))
-            .collect();
+        let flat: Vec<(&[V2], &[Vec<V2>])> =
+            raw_layers.iter().flat_map(|l| l.islands.iter().map(|(o, hs)| (o.as_slice(), hs.as_slice()))).collect();
         let mut matches: Vec<Vec<u32>> = vec![Vec::new(); flat.len()];
         if !world.pins.is_empty() && !flat.is_empty() {
             let boxes: Vec<[f64; 4]> = flat.iter().map(|(o, _)| ring_bbox(o)).collect();
@@ -3570,7 +3563,8 @@ fn build_sheet_profile(
 ) -> FeatureId {
     let pts = |r: &[V2]| -> Vec<(f64, f64)> { r.iter().map(|p| (p[0], p[1])).collect() };
     if arc_tol > 0.0 {
-        let ex = |r: &Vec<V2>| -> Vec<[crate::expr::Expr; 2]> { r.iter().map(|p| [p[0].into(), p[1].into()]).collect() };
+        let ex =
+            |r: &Vec<V2>| -> Vec<[crate::expr::Expr; 2]> { r.iter().map(|p| [p[0].into(), p[1].into()]).collect() };
         let outers: Vec<_> = sh.islands.iter().map(|(o, _)| ex(o)).collect();
         let holes: Vec<_> = sh.islands.iter().flat_map(|(_, hs)| hs.iter().map(ex)).collect();
         let name = unique_sheet_name(base, used);

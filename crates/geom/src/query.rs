@@ -652,10 +652,7 @@ impl Evaluated {
                 }
                 let raw = ov.discretize_edge(
                     edge,
-                    DiscretizeOpts {
-                        max_dev: o.max_dev.max(1e-15 * ed.length.max(1.0)),
-                        max_len,
-                    },
+                    DiscretizeOpts { max_dev: o.max_dev.max(1e-15 * ed.length.max(1.0)), max_len },
                 );
                 let dt = ed.t1 - ed.t0;
                 let last = raw.len().saturating_sub(1);
@@ -945,7 +942,11 @@ fn crease_closest_u01(cr: &crate::curve3::CreaseGeom, p: V3) -> (V3, f64) {
     let u = match cr {
         crate::curve3::CreaseGeom::Analytic { t0, t1, .. } => {
             let dt = t1 - t0;
-            if dt.abs() > 1e-30 { ((hit.t - t0) / dt).clamp(0.0, 1.0) } else { 0.0 }
+            if dt.abs() > 1e-30 {
+                ((hit.t - t0) / dt).clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
         }
         _ => hit.t.clamp(0.0, 1.0),
     };
@@ -1047,9 +1048,20 @@ mod tests {
                 let disc = ev.discretize_edge(e, opts);
                 let poly: Vec<_> = disc.iter().map(|x| x.1).collect();
                 let fdev = ev.facet_deviation(e, &poly);
-                assert!(len.is_finite() && k.is_finite() && ct.is_finite() && cdev.is_finite() && mt.is_finite() && fdev.is_finite());
+                assert!(
+                    len.is_finite()
+                        && k.is_finite()
+                        && ct.is_finite()
+                        && cdev.is_finite()
+                        && mt.is_finite()
+                        && fdev.is_finite()
+                );
                 assert!(p.iter().all(|v| v.is_finite()) && tg.iter().all(|v| v.is_finite()));
-                assert!(cp.iter().all(|v| v.is_finite()) && mp.iter().all(|v| v.is_finite()) && pm.iter().all(|v| v.is_finite()));
+                assert!(
+                    cp.iter().all(|v| v.is_finite())
+                        && mp.iter().all(|v| v.is_finite())
+                        && pm.iter().all(|v| v.is_finite())
+                );
                 assert!(rmin > 0.0);
                 if (e as usize) >= ev.edges3().len() {
                     assert_eq!(len, 0.0);
@@ -1112,7 +1124,8 @@ mod tests {
         let ev = ms.eval(Tier::Complex).unwrap();
         let ov = &ev.layer_stack().unwrap().overlay;
 
-        let (mut saw_vert, mut saw_hline, mut saw_hcirc, mut saw_hell, mut saw_circ3) = (false, false, false, false, false);
+        let (mut saw_vert, mut saw_hline, mut saw_hcirc, mut saw_hell, mut saw_circ3) =
+            (false, false, false, false, false);
         let opts = DiscretizeOpts { max_dev: 1e-3, max_len: 0.5 };
 
         for (ei, ed3) in ev.edges3().iter().enumerate() {

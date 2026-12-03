@@ -691,8 +691,7 @@ pub fn orient3d(a: [f64; 3], b: [f64; 3], c: [f64; 3], d: [f64; 3]) -> f64 {
         + (cdxady.abs() + adxcdy.abs()) * bdz.abs()
         + (adxbdy.abs() + bdxady.abs()) * cdz.abs();
 
-    let (max_abs, min_nz) =
-        coord_bounds(&[a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2], d[0], d[1], d[2]]);
+    let (max_abs, min_nz) = coord_bounds(&[a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2], d[0], d[1], d[2]]);
     if max_abs == 0.0 {
         return 0.0;
     }
@@ -877,13 +876,7 @@ fn incircle_adapt(pa: [f64; 2], pb: [f64; 2], pc: [f64; 2], pd: [f64; 2], perman
     let bdytail = two_diff_tail(pb[1], pd[1], bdy);
     let cdxtail = two_diff_tail(pc[0], pd[0], cdx);
     let cdytail = two_diff_tail(pc[1], pd[1], cdy);
-    if adxtail == 0.0
-        && bdxtail == 0.0
-        && cdxtail == 0.0
-        && adytail == 0.0
-        && bdytail == 0.0
-        && cdytail == 0.0
-    {
+    if adxtail == 0.0 && bdxtail == 0.0 && cdxtail == 0.0 && adytail == 0.0 && bdytail == 0.0 && cdytail == 0.0 {
         return det;
     }
 

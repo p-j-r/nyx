@@ -86,8 +86,7 @@ impl DualAff3 {
 
     pub fn det(&self) -> Dual {
         let m = &self.m;
-        m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
-            - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+        m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
             + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
     }
 
@@ -353,11 +352,7 @@ impl SurfaceVelocity {
                 }
                 let dr = rho - major;
                 let f = dr * dr + q[2] * q[2] - minor * minor;
-                let g_loc = [
-                    2.0 * dr.val * (q[0].val / rho.val),
-                    2.0 * dr.val * (q[1].val / rho.val),
-                    2.0 * q[2].val,
-                ];
+                let g_loc = [2.0 * dr.val * (q[0].val / rho.val), 2.0 * dr.val * (q[1].val / rho.val), 2.0 * q[2].val];
                 let inv_p = inv_pose.primal_aff3();
                 let g_w = world_grad_from_inv_aff(&inv_p, g_loc);
                 let gl = norm3(g_w);
@@ -650,8 +645,7 @@ impl<'a> DualSurfaceCollector<'a> {
         let inst_name = format!("{}{suffix}", f.name);
         match &f.op {
             Op::Box { min, max } => {
-                let (Ok(a), Ok(b)) =
-                    (self.denv.eval3_dual(min, "min corner"), self.denv.eval3_dual(max, "max corner"))
+                let (Ok(a), Ok(b)) = (self.denv.eval3_dual(min, "min corner"), self.denv.eval3_dual(max, "max corner"))
                 else {
                     return;
                 };
@@ -689,7 +683,11 @@ impl<'a> DualSurfaceCollector<'a> {
                 let cyl_aff = leaf_aff.after(&DualAff3::translate([c2[0], c2[1], Dual::constant(0.0)]));
                 let owners = vec![(f.id, inst_name)];
                 if let Some(inv_pose) = cyl_aff.inverse() {
-                    self.push(owners.clone(), "side".to_string(), SurfaceVelocity::Cylinder { inv_pose, rx: rv, ry: rv });
+                    self.push(
+                        owners.clone(),
+                        "side".to_string(),
+                        SurfaceVelocity::Cylinder { inv_pose, rx: rv, ry: rv },
+                    );
                 }
                 self.push(
                     owners.clone(),
@@ -825,20 +823,13 @@ impl<'a> DualSurfaceCollector<'a> {
                         );
                     } else if dr.val.abs() <= 1e-13 * seg_len && dr.deriv.abs() <= 1e-15 {
                         if let Some(inv_pose) = r_aff.inverse() {
-                            self.push(
-                                owners.clone(),
-                                role,
-                                SurfaceVelocity::Cylinder { inv_pose, rx: a[0], ry: a[0] },
-                            );
+                            self.push(owners.clone(), role, SurfaceVelocity::Cylinder { inv_pose, rx: a[0], ry: a[0] });
                         }
                     } else {
                         let (r0_s, r1_s, z0_s, h_s) =
                             if dz.val >= 0.0 { (a[0], b[0], a[1], dz) } else { (b[0], a[0], b[1], -dz) };
-                        let seg_aff = r_aff.after(&DualAff3::translate([
-                            Dual::constant(0.0),
-                            Dual::constant(0.0),
-                            z0_s,
-                        ]));
+                        let seg_aff =
+                            r_aff.after(&DualAff3::translate([Dual::constant(0.0), Dual::constant(0.0), z0_s]));
                         if let Some(inv_pose) = seg_aff.inverse() {
                             self.push(
                                 owners.clone(),
@@ -941,8 +932,7 @@ impl<'a> DualSurfaceCollector<'a> {
                 let Some((axis, zlo, zhi, taper_rad, role_override)) = self.active_profile_span() else {
                     return;
                 };
-                let (Ok(c), Ok(rv)) = (self.denv.eval2_dual(center, "centre"), self.denv.eval_dual(r, "radius"))
-                else {
+                let (Ok(c), Ok(rv)) = (self.denv.eval2_dual(center, "centre"), self.denv.eval_dual(r, "radius")) else {
                     return;
                 };
                 let leaf_aff = aff.after(&DualAff3::from_axis_perm(axis));
@@ -1040,14 +1030,24 @@ impl<'a> DualSurfaceCollector<'a> {
                 if raw_pts.len() < 3 {
                     return;
                 }
-                let nm: Vec<String> =
-                    if names.is_empty() { (0..raw_pts.len()).map(|i| format!("e{i}")).collect() } else { names.clone() };
+                let nm: Vec<String> = if names.is_empty() {
+                    (0..raw_pts.len()).map(|i| format!("e{i}")).collect()
+                } else {
+                    names.clone()
+                };
                 if nm.len() != raw_pts.len() {
                     return;
                 }
                 let (pts_ccw, roles_ccw) = ccw_dual_polygon(&raw_pts, &nm);
                 let owners = self.emit_profile_owners(f, suffix);
-                self.emit_tapered_polygon(&owners, &pts_ccw, &roles_ccw, (zlo, zhi, taper_rad, axis), aff, role_override);
+                self.emit_tapered_polygon(
+                    &owners,
+                    &pts_ccw,
+                    &roles_ccw,
+                    (zlo, zhi, taper_rad, axis),
+                    aff,
+                    role_override,
+                );
             }
             Op::Polygons { polygons, holes, .. } => {
                 let Some((axis, zlo, zhi, taper_rad, role_override)) = self.active_profile_span() else {
@@ -1104,10 +1104,9 @@ impl<'a> DualSurfaceCollector<'a> {
                             DualAff3::translate([s[0] * k, s[1] * k, s[2] * k])
                         }
                         PatternKind::Polar { axis, center, total_deg } => {
-                            let (Ok(c), Ok(tot)) = (
-                                self.denv.eval3_dual(center, "centre"),
-                                self.denv.eval_dual(total_deg, "angle"),
-                            ) else {
+                            let (Ok(c), Ok(tot)) =
+                                (self.denv.eval3_dual(center, "centre"), self.denv.eval_dual(total_deg, "angle"))
+                            else {
                                 return;
                             };
                             let ang = (tot * Dual::constant((i as f64) / (nn as f64))).to_radians();
@@ -1204,11 +1203,9 @@ fn collect_dual_surfaces(list: &FeatureList, denv: &DualParamEnv) -> Vec<DualSur
     let default_sheet_axis = stack_axis(list).unwrap_or(2);
     for f in list.features.iter().filter(|f| !f.suppressed) {
         let Op::Sheet { input, z, thickness, etch_depth } = &f.op else { continue };
-        let (Ok(z0), Ok(t_m), Ok(t_e)) = (
-            denv.eval_dual(z, "z"),
-            denv.eval_dual(thickness, "thickness"),
-            denv.eval_dual(etch_depth, "etch_depth"),
-        ) else {
+        let (Ok(z0), Ok(t_m), Ok(t_e)) =
+            (denv.eval_dual(z, "z"), denv.eval_dual(thickness, "thickness"), denv.eval_dual(etch_depth, "etch_depth"))
+        else {
             continue;
         };
         let sheet_aff = DualAff3::from_axis_perm(default_sheet_axis);
@@ -1250,9 +1247,7 @@ fn collect_dual_surfaces(list: &FeatureList, denv: &DualParamEnv) -> Vec<DualSur
 
     for f in list.features[ov_pos + 1..].iter().filter(|f| !f.suppressed) {
         let Op::Cut { normal, offset, .. } = &f.op else { continue };
-        let (Ok(n_raw), Ok(off_raw)) =
-            (denv.eval3_dual(normal, "normal"), denv.eval_dual(offset, "offset"))
-        else {
+        let (Ok(n_raw), Ok(off_raw)) = (denv.eval3_dual(normal, "normal"), denv.eval_dual(offset, "offset")) else {
             continue;
         };
         let nl = dual_norm3(n_raw);
@@ -1545,8 +1540,9 @@ fn integrate_face_vn(cx: &Complex, fi: u32, law: &SurfaceVelocity) -> f64 {
         }
         FaceGeom::Cap { cell, z } if cx.stack.is_some() => {
             let ov = &cx.stack.as_ref().unwrap().overlay;
-            let q2 = complex_region_centroid_2d(ov, cell)
-                .unwrap_or_else(|| [ov.regions[cell as usize].bbox.center()[0], ov.regions[cell as usize].bbox.center()[1]]);
+            let q2 = complex_region_centroid_2d(ov, cell).unwrap_or_else(|| {
+                [ov.regions[cell as usize].bbox.center()[0], ov.regions[cell as usize].bbox.center()[1]]
+            });
             let p = cx.wv([q2[0], q2[1], z]);
             if let Some(n_out) = face_outward_normal_at(cx, fi, p) {
                 return law.normal_velocity_along(p, n_out);
@@ -1560,8 +1556,9 @@ fn integrate_face_vn(cx: &Complex, fi: u32, law: &SurfaceVelocity) -> f64 {
             let z_nodes = [z_mid - z_half / 3.0_f64.sqrt(), z_mid + z_half / 3.0_f64.sqrt()];
             let mut sum_vn = 0.0;
             let mut sum_w = 0.0;
-            let is_full_periodic = matches!(c, crate::curve::Curve::Circle { .. } | crate::curve::Curve::Ellipse { .. })
-                && ((t1 - t0).abs() - TAU).abs() <= 1e-10;
+            let is_full_periodic =
+                matches!(c, crate::curve::Curve::Circle { .. } | crate::curve::Curve::Ellipse { .. })
+                    && ((t1 - t0).abs() - TAU).abs() <= 1e-10;
             if is_full_periodic {
                 const N_PER: usize = 32;
                 for k in 0..N_PER {
@@ -1765,11 +1762,8 @@ fn solve_vertex_velocity(constraints: &[(V3, f64)]) -> V3 {
     }
     if best_p1 <= RANK_EPS {
         // Rank 1: smooth single surface (or parallel coplanar faces).
-        let avg_v: f64 = rows
-            .iter()
-            .map(|&(n, b)| if dot3(n, q0) >= 0.0 { b } else { -b })
-            .sum::<f64>()
-            / (rows.len() as f64);
+        let avg_v: f64 =
+            rows.iter().map(|&(n, b)| if dot3(n, q0) >= 0.0 { b } else { -b }).sum::<f64>() / (rows.len() as f64);
         return mul3(q0, avg_v);
     }
 
@@ -1937,9 +1931,7 @@ pub fn compute_design_velocities(ev: &Evaluated, param: &str) -> DesignVelocityF
         let mut constraints: Vec<(V3, f64)> = Vec::with_capacity(vert_faces[vi].len());
         for &fi in &vert_faces[vi] {
             if let Some(n_out) = face_outward_normal_at(cx, fi, p) {
-                let vn = face_laws
-                    .get(&fi)
-                    .map_or(face_vn[fi as usize], |law| law.normal_velocity_along(p, n_out));
+                let vn = face_laws.get(&fi).map_or(face_vn[fi as usize], |law| law.normal_velocity_along(p, n_out));
                 constraints.push((n_out, vn));
             }
         }

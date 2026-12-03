@@ -43,10 +43,7 @@ fn in_tri(p: &[V3], t: [u32; 3], q: u32) -> bool {
 
 #[inline]
 fn in_tri_pts(ta: V3, tb: V3, tc: V3, pq: V3) -> bool {
-    if (ta[0] == pq[0] && ta[1] == pq[1])
-        || (tb[0] == pq[0] && tb[1] == pq[1])
-        || (tc[0] == pq[0] && tc[1] == pq[1])
-    {
+    if (ta[0] == pq[0] && ta[1] == pq[1]) || (tb[0] == pq[0] && tb[1] == pq[1]) || (tc[0] == pq[0] && tc[1] == pq[1]) {
         return false;
     }
     area2_pts(ta, tb, pq) >= 0.0 && area2_pts(tb, tc, pq) >= 0.0 && area2_pts(tc, ta, pq) >= 0.0
@@ -72,7 +69,8 @@ pub(crate) fn triangulate(p: &[V3], outer: Vec<u32>, mut holes: Vec<Vec<u32>>) -
         let n_est: usize = poly.len() + holes.iter().map(|h| h.len() + 2).sum::<usize>();
         let nb = if holes.len() >= 4 { (n_est / 4).clamp(16, 256) } else { 0 };
         let dy_span = (y_hi - y_lo).max(1e-300);
-        let y_bin = |y: f64| -> usize { (((y - y_lo) / dy_span) * nb as f64).floor().clamp(0.0, (nb - 1) as f64) as usize };
+        let y_bin =
+            |y: f64| -> usize { (((y - y_lo) / dy_span) * nb as f64).floor().clamp(0.0, (nb - 1) as f64) as usize };
 
         // Linked-ring representation of `poly` (slots hold vertex ids into `p` and ring links), so
         // splicing holes never shifts earlier edge indices and updates `edge_bins` in O(|h|) instead of O(|poly|).
@@ -222,11 +220,7 @@ pub(crate) fn triangulate(p: &[V3], outer: Vec<u32>, mut holes: Vec<Vec<u32>>) -
         return Vec::new();
     }
     if n0 == 3 {
-        return if area2(p, poly[0], poly[1], poly[2]) > 0.0 {
-            vec![[poly[0], poly[1], poly[2]]]
-        } else {
-            Vec::new()
-        };
+        return if area2(p, poly[0], poly[1], poly[2]) > 0.0 { vec![[poly[0], poly[1], poly[2]]] } else { Vec::new() };
     }
 
     // Circular doubly-linked list + reflex-only AABB ear test with optional 2D spatial grid on large rings
@@ -255,10 +249,7 @@ pub(crate) fn triangulate(p: &[V3], outer: Vec<u32>, mut holes: Vec<Vec<u32>>) -
             g_hi[1] = g_hi[1].max(pt[1]);
         }
         g_side = ((n0 as f64 / 4.0).sqrt().round() as usize).clamp(8, 32);
-        g_scale = [
-            g_side as f64 / (g_hi[0] - g_lo[0]).max(1e-300),
-            g_side as f64 / (g_hi[1] - g_lo[1]).max(1e-300),
-        ];
+        g_scale = [g_side as f64 / (g_hi[0] - g_lo[0]).max(1e-300), g_side as f64 / (g_hi[1] - g_lo[1]).max(1e-300)];
         g_head = vec![usize::MAX; g_side * g_side];
         g_next = vec![usize::MAX; n0];
         g_in = vec![false; n0];
@@ -723,12 +714,7 @@ mod tests {
         let mut holes = Vec::new();
         for ix in 0..4 {
             for iy in 0..4 {
-                holes.push(m.cylinder(
-                    &format!("h_{ix}_{iy}"),
-                    (0.75 + ix as f64, 0.75 + iy as f64, 0.0),
-                    0.25,
-                    0.25,
-                ));
+                holes.push(m.cylinder(&format!("h_{ix}_{iy}"), (0.75 + ix as f64, 0.75 + iy as f64, 0.0), 0.25, 0.25));
             }
         }
         let perf = m.difference("perf", slab, &holes);
