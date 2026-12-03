@@ -27,3 +27,6 @@ gpu = ["femcore/gpu", "dep:wgpu", "dep:pollster", "dep:bytemuck"]
 [dev-dependencies]
 geom = { path = "../geom" }
 nyx-analysis = { path = "../nyx-analysis" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

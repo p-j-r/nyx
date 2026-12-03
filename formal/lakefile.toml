@@ -1,0 +1,12 @@
+name = "nyx-formal"
+version = "0.1.0"
+weakLeanArgs = ["-M", "8192"]
+moreGlobalServerArgs = ["-M", "8192"]
+
+[[require]]
+name = "nyx-core"
+path = "core"
+
+[[require]]
+name = "nyx-binary"
+path = "binary"

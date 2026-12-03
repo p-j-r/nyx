@@ -1,0 +1,18 @@
+crates = ["nyx-fv-curve3fp", "femcore"]
+target = "aarch64-unknown-linux-musl"
+obj_name = "nyxFvCurve3Fp"
+obj_file = "GeneratedCurve3Fp/NyxFvCurve3FpObj.lean"
+namespace_prefix = "NyxBinary"
+page_separate_data = true
+
+[placed]
+placed_only = true
+multi = true
+exports = [
+    "fv_bernstein_is_finite_pos_det",
+    "fv_bernstein_margin_f64",
+    "fv_bernstein_scalar_guard",
+]
+elf = "../../binary/Elf/nyx_fv_curve3fp_cli.elf"
+elf_sha256 = "cac1d688034141bf259fc24ca6c44152a5db0eff443c979d9319cb41e376037b"
+linked = true

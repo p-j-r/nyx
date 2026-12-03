@@ -1,0 +1,28 @@
+[workspace]
+
+[package]
+name = "nyx-fv-storage"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "nyx_fv_storage"
+path = "src/lib.rs"
+crate-type = ["rlib", "staticlib"]
+
+[[bin]]
+name = "nyx-fv-storage-cli"
+path = "src/main.rs"
+
+[dependencies]
+nyx-storage = { path = "../../../crates/nyx-storage" }
+
+[profile.release]
+opt-level = 2
+lto = false
+codegen-units = 1
+panic = "abort"
+debug = false
+strip = "debuginfo"
+overflow-checks = false

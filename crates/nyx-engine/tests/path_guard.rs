@@ -195,6 +195,8 @@ fn hostile_filenames_ads_reserved_stems_dangling_links_and_sidecar_escapes_are_r
         "file.h5:stream",
         "sub/data.h5:hidden",
         "bad\x07name.json",
+        "bad\x7fname.json",
+        "sub/del\x7f.json",
         "trailing.",
         "trailing ",
     ] {

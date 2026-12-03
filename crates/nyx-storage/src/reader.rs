@@ -831,15 +831,15 @@ impl NyxReader {
 }
 
 pub(crate) fn check_shape_budget(shape: &[u64], elem_bytes: u64, max_dataset_bytes: u64) -> Result<u64> {
-    let elems = shape
-        .iter()
-        .try_fold(1u64, |acc, &d| acc.checked_mul(d))
-        .ok_or_else(|| anyhow!("dataset shape overflow: {:?}", shape))?;
-    let bytes = elems.checked_mul(elem_bytes).ok_or_else(|| anyhow!("dataset byte size overflow"))?;
-    if bytes > max_dataset_bytes {
-        bail!("dataset size {} B exceeds configured read budget {} B", bytes, max_dataset_bytes);
-    }
-    Ok(elems)
+    crate::budget_core::check_shape_budget_core(shape, elem_bytes, max_dataset_bytes).map_err(|e| match e {
+        crate::budget_core::BudgetErr::Overflow => anyhow!("dataset shape/byte size overflow: {:?}", shape),
+        crate::budget_core::BudgetErr::ExceedsBudget => {
+            let elems = shape.iter().try_fold(1u64, |acc, &d| acc.checked_mul(d)).unwrap_or(u64::MAX);
+            let bytes = elems.saturating_mul(elem_bytes);
+            anyhow!("dataset size {} B exceeds configured read budget {} B", bytes, max_dataset_bytes)
+        }
+        _ => anyhow!("invalid dataset shape budget: {:?}", shape),
+    })
 }
 
 pub(crate) fn account_budget_bytes(
@@ -848,16 +848,19 @@ pub(crate) fn account_budget_bytes(
     max_total_result_bytes: u64,
     context: &str,
 ) -> Result<()> {
-    let next = total_bytes
-        .checked_add(add_bytes)
-        .ok_or_else(|| anyhow!("cumulative result byte count overflow at {context}"))?;
-    if next > max_total_result_bytes {
-        bail!(
-            "cumulative result size {} B exceeds configured total read budget {} B at {context}",
-            next,
-            max_total_result_bytes
-        );
-    }
+    let next = crate::budget_core::account_budget_bytes_core(*total_bytes, add_bytes, max_total_result_bytes)
+        .map_err(|e| match e {
+            crate::budget_core::BudgetErr::Overflow => anyhow!("cumulative result byte count overflow at {context}"),
+            crate::budget_core::BudgetErr::ExceedsBudget => {
+                let over = total_bytes.saturating_add(add_bytes);
+                anyhow!(
+                    "cumulative result size {} B exceeds configured total read budget {} B at {context}",
+                    over,
+                    max_total_result_bytes
+                )
+            }
+            _ => anyhow!("cumulative result budget error at {context}"),
+        })?;
     *total_bytes = next;
     Ok(())
 }
@@ -869,37 +872,36 @@ fn validate_solution_count(
     file_bytes: u64,
     context: &str,
 ) -> Result<usize> {
-    if raw_n < 0 {
-        bail!("negative n_solutions {} at {}", raw_n, context);
-    }
-    let n_solutions = usize::try_from(raw_n)
-        .map_err(|_| anyhow!("n_solutions {} overflows usize at {}", raw_n, context))?;
-    if n_solutions > max_solutions {
-        bail!(
-            "n_solutions {} exceeds configured max_solutions budget {} at {}",
-            n_solutions,
-            max_solutions,
-            context
-        );
-    }
-    if min_bytes_per_solution > 0 {
-        let min_needed = (n_solutions as u64).saturating_mul(min_bytes_per_solution);
-        if min_needed > file_bytes {
-            bail!(
-                "declared n_solutions {} requires at least {} B, exceeding file size {} B at {}",
-                n_solutions,
-                min_needed,
-                file_bytes,
-                context
-            );
+    let n_u64 = crate::budget_core::validate_solution_count_core(
+        raw_n,
+        min_bytes_per_solution,
+        max_solutions as u64,
+        file_bytes,
+    )
+    .map_err(|e| match e {
+        crate::budget_core::BudgetErr::NegativeDimension => anyhow!("negative n_solutions {} at {}", raw_n, context),
+        crate::budget_core::BudgetErr::ExceedsBudget => {
+            let n = raw_n.max(0) as u64;
+            if n > max_solutions as u64 {
+                anyhow!("n_solutions {} exceeds configured max_solutions budget {} at {}", n, max_solutions, context)
+            } else {
+                let min_needed = n.saturating_mul(min_bytes_per_solution);
+                anyhow!(
+                    "declared n_solutions {} requires at least {} B, exceeding file size {} B at {}",
+                    n,
+                    min_needed,
+                    file_bytes,
+                    context
+                )
+            }
         }
-    }
-    Ok(n_solutions)
+        _ => anyhow!("invalid n_solutions {} at {}", raw_n, context),
+    })?;
+    usize::try_from(n_u64).map_err(|_| anyhow!("n_solutions {} overflows usize at {}", raw_n, context))
 }
 
 fn capped_solution_capacity_for(n_solutions: usize, max_solutions: usize, file_bytes: u64) -> usize {
-    let file_cap = (file_bytes / 16).min(usize::MAX as u64) as usize;
-    n_solutions.min(max_solutions).min(4096).min(file_cap)
+    crate::budget_core::capped_solution_capacity_core(n_solutions as u64, max_solutions as u64, file_bytes) as usize
 }
 
 fn shape_2d(shape: &[u64], label: &str) -> Result<[usize; 2]> {
@@ -927,43 +929,47 @@ fn shape_5d(shape: &[u64]) -> Result<[usize; 5]> {
 }
 
 fn packed_shape_from_tail(flat_len: u64, tail: &[i64]) -> Result<([usize; 5], bool)> {
-    if tail.len() != 4 {
-        bail!("invalid logical_shape_tail length {}: expected 4", tail.len());
-    }
-    let c = usize::try_from(tail[0].max(0)).map_err(|_| anyhow!("logical_shape_tail[0] overflows usize"))?;
-    let n_c = usize::try_from(tail[1].max(0)).map_err(|_| anyhow!("logical_shape_tail[1] overflows usize"))?;
-    let n_v = usize::try_from(tail[2].max(0)).map_err(|_| anyhow!("logical_shape_tail[2] overflows usize"))?;
-    let ri = usize::try_from(tail[3].max(0)).map_err(|_| anyhow!("logical_shape_tail[3] overflows usize"))?;
-    let mode_elems = c
-        .checked_mul(n_c)
-        .and_then(|x| x.checked_mul(n_v))
-        .and_then(|x| x.checked_mul(ri))
-        .ok_or_else(|| anyhow!("logical_shape_tail overflow"))?;
-    let flat_usize = usize::try_from(flat_len).map_err(|_| anyhow!("packed flat_len overflows usize"))?;
-    if let Some(m) = flat_usize.checked_div(mode_elems) {
-        Ok(([m, c, n_c, n_v, ri], false))
-    } else {
-        Ok(([0, c, n_c, n_v, ri], true))
-    }
+    let tail4: [i64; 4] = tail
+        .try_into()
+        .map_err(|_| anyhow!("invalid logical_shape_tail length {}: expected 4", tail.len()))?;
+    let _ = usize::try_from(flat_len).map_err(|_| anyhow!("packed flat_len overflows usize"))?;
+    let (dims, needs_nsol) = crate::budget_core::packed_shape_from_tail_core(flat_len, tail4).map_err(|e| match e {
+        crate::budget_core::BudgetErr::NegativeDimension => {
+            anyhow!("negative logical_shape_tail dimension: {:?}", tail)
+        }
+        crate::budget_core::BudgetErr::Overflow => anyhow!("logical_shape_tail overflow"),
+        _ => anyhow!("invalid logical_shape_tail: {:?}", tail),
+    })?;
+    Ok((
+        [
+            usize::try_from(dims[0]).map_err(|_| anyhow!("packed mode count overflows usize"))?,
+            usize::try_from(dims[1]).map_err(|_| anyhow!("logical_shape_tail[0] overflows usize"))?,
+            usize::try_from(dims[2]).map_err(|_| anyhow!("logical_shape_tail[1] overflows usize"))?,
+            usize::try_from(dims[3]).map_err(|_| anyhow!("logical_shape_tail[2] overflows usize"))?,
+            usize::try_from(dims[4]).map_err(|_| anyhow!("logical_shape_tail[3] overflows usize"))?,
+        ],
+        needs_nsol,
+    ))
 }
 
 fn packed_5d_slice_bytes(shape: &[u64], mode_idx: usize, max_dataset_bytes: u64) -> Result<(u64, u64)> {
-    if shape.len() != 5 {
-        bail!("expected 5D shape, got {:?}", shape);
-    }
+    let shape5: [u64; 5] = shape.try_into().map_err(|_| anyhow!("expected 5D shape, got {:?}", shape))?;
     let mode_u64 = u64::try_from(mode_idx).map_err(|_| anyhow!("mode_idx overflows u64"))?;
-    if mode_u64 >= shape[0] {
-        bail!("mode_idx {} out of bounds for shape {:?}", mode_idx, shape);
-    }
-    let row_elems = shape[1..]
-        .iter()
-        .try_fold(1u64, |acc, &d| acc.checked_mul(d))
-        .ok_or_else(|| anyhow!("row shape overflow: {:?}", shape))?;
-    let row_bytes = row_elems.checked_mul(8).ok_or_else(|| anyhow!("row byte size overflow"))?;
-    if row_bytes > max_dataset_bytes {
-        bail!("single mode slice ({} B) exceeds read budget {} B", row_bytes, max_dataset_bytes);
-    }
-    Ok((row_elems, row_bytes))
+    crate::budget_core::packed_5d_slice_bytes_core(shape5, mode_u64, max_dataset_bytes).map_err(|e| match e {
+        crate::budget_core::BudgetErr::ModeOutOfBounds => {
+            anyhow!("mode_idx {} out of bounds for shape {:?}", mode_idx, shape)
+        }
+        crate::budget_core::BudgetErr::Overflow => anyhow!("row shape/byte size overflow: {:?}", shape),
+        crate::budget_core::BudgetErr::ExceedsBudget => {
+            let row_bytes = shape5[1..]
+                .iter()
+                .try_fold(1u64, |acc, &d| acc.checked_mul(d))
+                .and_then(|n| n.checked_mul(8))
+                .unwrap_or(u64::MAX);
+            anyhow!("single mode slice ({} B) exceeds read budget {} B", row_bytes, max_dataset_bytes)
+        }
+        _ => anyhow!("invalid 5D slice shape {:?}", shape),
+    })
 }
 
 fn packed_1d_slice_range(
@@ -972,27 +978,23 @@ fn packed_1d_slice_range(
     mode_idx: usize,
     max_dataset_bytes: u64,
 ) -> Result<(u64, u64, u64)> {
-    if tail.len() != 4 {
-        bail!("invalid logical_shape_tail length {}: expected 4", tail.len());
-    }
-    let mode_elems = tail
-        .iter()
-        .try_fold(1u64, |acc, &d| acc.checked_mul(d.max(0) as u64))
-        .ok_or_else(|| anyhow!("mode_elems overflow"))?;
-    let mode_bytes = mode_elems.checked_mul(8).ok_or_else(|| anyhow!("mode_bytes overflow"))?;
-    if mode_bytes > max_dataset_bytes {
-        bail!("single mode slice ({} B) exceeds read budget {} B", mode_bytes, max_dataset_bytes);
-    }
-    if mode_elems == 0 {
-        return Ok((0, mode_bytes, 0));
-    }
+    let tail4: [i64; 4] = tail
+        .try_into()
+        .map_err(|_| anyhow!("invalid logical_shape_tail length {}: expected 4", tail.len()))?;
     let mode_u64 = u64::try_from(mode_idx).map_err(|_| anyhow!("mode_idx overflows u64"))?;
-    let start = mode_u64.checked_mul(mode_elems).ok_or_else(|| anyhow!("mode slice start offset overflow"))?;
-    let end = start.checked_add(mode_elems).ok_or_else(|| anyhow!("mode slice end offset overflow"))?;
-    if end > flat_len {
-        bail!("mode_idx {} (elems {}..{}) out of bounds for len {}", mode_idx, start, end, flat_len);
-    }
-    Ok((mode_elems, mode_bytes, start))
+    crate::budget_core::packed_1d_slice_range_core(flat_len, tail4, mode_u64, max_dataset_bytes).map_err(|e| match e {
+        crate::budget_core::BudgetErr::NegativeDimension => {
+            anyhow!("negative logical_shape_tail dimension: {:?}", tail)
+        }
+        crate::budget_core::BudgetErr::Overflow => anyhow!("mode slice offset/size overflow"),
+        crate::budget_core::BudgetErr::ExceedsBudget => {
+            anyhow!("single mode slice exceeds read budget {} B", max_dataset_bytes)
+        }
+        crate::budget_core::BudgetErr::ModeOutOfBounds => {
+            anyhow!("mode_idx {} out of bounds for len {}", mode_idx, flat_len)
+        }
+        _ => anyhow!("invalid 1D slice range"),
+    })
 }
 
 fn attr_approx_bytes(attrs: &HashMap<String, AttrValue>) -> u64 {

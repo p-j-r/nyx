@@ -75,7 +75,7 @@ pub fn check_name(name: &str) -> Result<(), String> {
         if part.len() > 120 || part.ends_with('.') || part.ends_with(' ') {
             return bad("component too long or ends with a dot or space");
         }
-        let stem = part.split('.').next().unwrap_or("").to_lowercase();
+        let stem = part.split('.').next().unwrap_or("").trim_end_matches(' ').to_lowercase();
         if RESERVED.contains(&stem.as_str()) {
             return bad("reserved name");
         }
@@ -1128,6 +1128,8 @@ mod tests {
             let err = try_open(&bytes, &Limits::default()).err().unwrap_or_else(|| panic!("{bad} was accepted"));
             assert!(err.contains("unsafe") || err.contains("not a file") || err.contains("not opened"), "{bad}: {err}");
         }
+        assert!(check_name("con .txt").is_err(), "con .txt must be refused");
+        assert!(check_name("NUL   .json").is_err(), "NUL   .json must be refused");
         assert!(check_name("e1/runs/r0001_abc/log.txt").is_ok());
         // names that are fine as paths but not part of a workflow are refused too
         for odd in ["evil.exe", "e1/evil.dll", "specs/../x.nyx.json", "e1/runs/r1_a/x.exe", "workflow.json.bak", "analysis/run.bat"] {

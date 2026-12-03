@@ -43,3 +43,10 @@ Thumbs.db
 # static project website build outputs
 /website/public/
 /website/site-prep/target/
+
+# Lean 4 formal verification build artifacts and vendored arm64-semantics cache (ADR 155)
+/formal/.lake/
+/formal/**/.lake/
+/formal/.vendor/
+/formal/**/.GeneratedLean/
+/formal/harnesses/*/target/

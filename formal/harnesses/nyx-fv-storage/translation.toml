@@ -1,0 +1,22 @@
+crates = ["nyx-fv-storage", "nyx-storage"]
+target = "aarch64-unknown-linux-musl"
+obj_name = "nyxFvStorage"
+obj_file = "GeneratedStorage/NyxFvStorageObj.lean"
+namespace_prefix = "NyxBinary"
+page_separate_data = true
+
+[placed]
+placed_only = true
+multi = true
+exports = [
+    "nyx_fv_account_budget_bytes",
+    "nyx_fv_validate_solution_count",
+    "nyx_fv_capped_solution_capacity",
+    "nyx_fv_packed_5d_slice_bytes",
+    "nyx_fv_packed_1d_slice_range",
+    "nyx_fv_packed_shape_from_tail",
+    "nyx_fv_check_shape_budget",
+]
+elf = "../../binary/Elf/nyx_fv_storage_cli.elf"
+elf_sha256 = "f4750f09c4067ac8486ffdc5f3a4c4f0d5f56c81ab6a937df6b45db2c0c1406c"
+linked = true

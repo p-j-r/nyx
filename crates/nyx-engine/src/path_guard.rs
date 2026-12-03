@@ -45,7 +45,7 @@ fn validate_component(component: &std::ffi::OsStr) -> Result<(), String> {
     if s.is_empty() || s == "." || s == ".." {
         return Err(format!("invalid path component '{s}'"));
     }
-    if s.bytes().any(|b| b < 0x20) {
+    if s.bytes().any(|b| b.is_ascii_control()) {
         return Err("path component contains an ASCII control character".into());
     }
     if s.contains(['/', '\\', ':', '\0']) {
@@ -113,7 +113,7 @@ pub fn confine(root: &Path, requested: &str) -> Result<PathBuf, String> {
     if requested.is_empty() || requested.contains('\0') {
         return Err("the path is empty or holds a NUL character".into());
     }
-    if requested.bytes().any(|b| b < 0x20) {
+    if requested.bytes().any(|b| b.is_ascii_control()) {
         return Err("the path contains an ASCII control character".into());
     }
     let real_root = root.canonicalize().map_err(|e| format!("{}: {e}", root.display()))?;

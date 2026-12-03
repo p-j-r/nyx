@@ -1,6 +1,6 @@
 # nyx architecture
 
-Written 2026-11-03; brought up to date at the end of the restructure (phase 9, 2026-11-13). Since then the ADRs (now up to 146) and `CODE_TO_ADR.md` have been kept current; `workspace.dsl`, `diagrams.md` and the C4 spec predate the installer crate `nyx-install` (ADR 122), which they do not model yet. The ADRs of the early days describe the structure before the restructure; those that no longer hold say so in their Status line and point to the one that replaced them (ADR 65).
+Written 2026-11-03; brought up to date at the end of the restructure (phase 9, 2026-11-13). Since then the ADRs (now up to 150) and `CODE_TO_ADR.md` have been kept current; `workspace.dsl`, `diagrams.md` and the C4 spec predate the installer crate `nyx-install` (ADR 122), which they do not model yet. The ADRs of the early days describe the structure before the restructure; those that no longer hold say so in their Status line and point to the one that replaced them (ADR 65).
 
 **Validated** on 2026-11-13 with the Structurizr CLI (the release zip, run with Java: `java -cp "<cli>/lib/*" com.structurizr.cli.StructurizrCliApplication validate -workspace workspace.dsl`; it exits 0 and prints nothing when the DSL is valid, and names the line of an error otherwise). The export to Mermaid (`-format mermaid`) writes the six views. `diagrams.md` stays hand-written, because the export has no colour classes or notes; keep the two in step.
 
@@ -9,7 +9,7 @@ Written 2026-11-03; brought up to date at the end of the restructure (phase 9, 2
 | **Full C4 set**: context, containers, components and code pages per component, exports and a browser viewer, read from the Rust source. The spec, model fragments and tools are tracked; the generated pages are not (see its README) | [`c4/`](c4/README.md) |
 | Master Structurizr model (people, systems, containers, container relationships, two dynamic views; includes the generated components of `c4/`) as Structurizr DSL | [`workspace.dsl`](workspace.dsl) |
 | Rough spots the model showed on 2026-11-03 (a snapshot against the old layout, partly overtaken; ids cited in code comments as `R<n>`) | [`ROUGH_SPOTS.md`](ROUGH_SPOTS.md) |
-| Decisions found in the history, docs and code (132 ADRs, Nygard format, numbered up to 146 with some numbers reserved; the first 23 were written retrospectively) | [`adr/`](adr/), index in [`ADR_INDEX.md`](ADR_INDEX.md) |
+| Decisions found in the history, docs and code (132 ADRs, Nygard format, numbered up to 150 with some numbers reserved; the first 23 were written retrospectively) | [`adr/`](adr/), index in [`ADR_INDEX.md`](ADR_INDEX.md) |
 | Every file of the repository mapped to the ADRs that cover it | [`CODE_TO_ADR.md`](CODE_TO_ADR.md), checked by `check_code_to_adr.sh` |
 | Interface contracts: exemplar files and the tests that pin them | [`contracts/`](contracts/README.md) |
 | Mermaid diagrams of the final structure (hand-written, render on GitHub or mermaid.live) | [`diagrams.md`](diagrams.md) |

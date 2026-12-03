@@ -445,11 +445,63 @@ fn bernstein_subtet_coeffs(ct: &CurvedTet, det_s: f64, verts: &[[f64; 4]; 4]) ->
     Some((b, sample_min))
 }
 
+/// Result of the pure scalar floating-point gate in `check_bernstein_subtet`.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BernsteinGuardVerdict {
+    /// Non-finite input or `sample_min <= threshold`: cell fails certification immediately.
+    Reject = 0,
+    /// `b_min - margin > threshold` for finite inputs: cell is certified everywhere.
+    Certify = 1,
+    /// Borderline sub-tetrahedron (`b_min - margin <= threshold < sample_min`): subdivide 1->8.
+    Subdivide = 2,
+}
+
+/// Returns `true` iff `det_s` is finite and strictly positive.
+#[inline]
+pub fn bernstein_is_finite_pos_det(det_s: f64) -> bool {
+    det_s.is_finite() && det_s > 0.0
+}
+
+/// Conservative IEEE-754 safety margin `(32 * f64::EPSILON) * max(b_max_abs, 1.0)`.
+#[inline]
+pub fn bernstein_margin_f64(b_max_abs: f64) -> f64 {
+    (32.0 * f64::EPSILON) * b_max_abs.max(1.0)
+}
+
+/// Pure scalar IEEE-754 `f64` decision gate for 20-coefficient tetrahedral Bernstein certification.
+#[inline]
+pub fn bernstein_scalar_guard(
+    b_min: f64,
+    b_max_abs: f64,
+    sample_min: f64,
+    threshold: f64,
+) -> (BernsteinGuardVerdict, f64) {
+    if !threshold.is_finite()
+        || !b_min.is_finite()
+        || !b_max_abs.is_finite()
+        || !sample_min.is_finite()
+    {
+        return (BernsteinGuardVerdict::Reject, 0.0);
+    }
+    // Fast reject: an actual evaluated point inside the sub-tet falls <= threshold
+    if sample_min <= threshold {
+        return (BernsteinGuardVerdict::Reject, sample_min);
+    }
+    // Fast certify: convex-hull bound minus IEEE-754 safety margin proves p(lam) >= b_min - margin > threshold everywhere
+    let safe_lb = b_min - bernstein_margin_f64(b_max_abs);
+    if safe_lb > threshold {
+        (BernsteinGuardVerdict::Certify, safe_lb)
+    } else {
+        (BernsteinGuardVerdict::Subdivide, b_min.min(sample_min))
+    }
+}
+
 /// Computes the exact 20-coefficient tetrahedral Bernstein expansion of cubic `det J(lam) / det_s` on the
 /// reference tetrahedron (vertex control points `0..4`, edge control points `4..16`, face-center control
 /// points `16..20`). Returns `None` if `det_s <= 0` or non-finite.
 pub fn bernstein_cubic_coeffs(ct: &CurvedTet, det_s: f64) -> Option<[f64; 20]> {
-    if !det_s.is_finite() || det_s <= 0.0 {
+    if !bernstein_is_finite_pos_det(det_s) {
         return None;
     }
     bernstein_subtet_coeffs(ct, det_s, &REF_SIMPLEX_VERTS).map(|(b, _)| b)
@@ -466,24 +518,23 @@ fn check_bernstein_subtet(
     threshold: f64,
     depth_rem: u8,
 ) -> (bool, f64) {
+    if !threshold.is_finite() {
+        return (false, 0.0);
+    }
     let Some((b, sample_min)) = bernstein_subtet_coeffs(ct, det_s, verts) else {
         return (false, 0.0);
     };
     let b_min = b.iter().copied().fold(f64::INFINITY, f64::min);
-    if !b_min.is_finite() || !sample_min.is_finite() {
-        return (false, 0.0);
-    }
-    // Fast reject: an actual evaluated point inside the sub-tet falls <= threshold
-    if sample_min <= threshold {
-        return (false, sample_min);
-    }
-    // Fast certify: convex-hull bound proves p(lam) >= b_min > threshold everywhere on the sub-tet
-    if b_min > threshold {
-        return (true, b_min);
-    }
-    // Borderline (`b_min <= threshold < sample_min`): subdivide 1 -> 8 ONLY on this sub-tet
-    if depth_rem == 0 {
-        return (false, b_min.min(sample_min));
+    let b_max_abs = b.iter().copied().fold(0.0_f64, |m, v| m.max(v.abs()));
+    match bernstein_scalar_guard(b_min, b_max_abs, sample_min, threshold) {
+        (BernsteinGuardVerdict::Reject, lb) => return (false, lb),
+        (BernsteinGuardVerdict::Certify, lb) => return (true, lb),
+        (BernsteinGuardVerdict::Subdivide, lb) => {
+            // Borderline (`b_min - margin <= threshold < sample_min`): subdivide 1 -> 8 ONLY on this sub-tet
+            if depth_rem == 0 {
+                return (false, lb);
+            }
+        }
     }
     let [v0, v1, v2, v3] = *verts;
     let m01 = mid_bary(v0, v1);
@@ -517,9 +568,12 @@ fn check_bernstein_subtet(
 /// sub-tetrahedra where `min_i b_i <= threshold` while sampled values exceed `threshold`) that
 /// `det J(lam) / det_s > threshold` everywhere on `ct`. Returns `(certified, bound)`.
 pub fn certify_curved_tet_bernstein(ct: &CurvedTet, threshold: f64) -> (bool, f64) {
+    if !threshold.is_finite() {
+        return (false, 0.0);
+    }
     let v = [ct.x[0], ct.x[1], ct.x[2], ct.x[3]];
     let det_s = CurvedTet::straight(v).jacobian(&[0.25; 4]).1;
-    if !det_s.is_finite() || det_s <= 0.0 {
+    if !bernstein_is_finite_pos_det(det_s) {
         return (false, 0.0);
     }
     check_bernstein_subtet(ct, det_s, &REF_SIMPLEX_VERTS, threshold, MAX_BERNSTEIN_DEPTH)
@@ -530,7 +584,7 @@ pub fn certify_curved_tet_bernstein(ct: &CurvedTet, threshold: f64) -> (bool, f6
 pub fn scaled_jacobian_min_tet(ct: &CurvedTet) -> f64 {
     let v = [ct.x[0], ct.x[1], ct.x[2], ct.x[3]];
     let det_s = CurvedTet::straight(v).jacobian(&[0.25; 4]).1;
-    if !det_s.is_finite() || det_s <= 0.0 {
+    if !bernstein_is_finite_pos_det(det_s) {
         return 0.0;
     }
     let (ok_min, lb_min) = check_bernstein_subtet(ct, det_s, &REF_SIMPLEX_VERTS, MIN_SCALED_JACOBIAN, MAX_BERNSTEIN_DEPTH);
@@ -1012,5 +1066,55 @@ mod tests {
         let ct_qp = CurvedTet::new(x_qp);
         let (cert_qp, _) = certify_curved_tet_bernstein(&ct_qp, 0.0);
         assert!(!cert_qp, "Barsoum QP tet must have det J = 0 at singular vertex and fail Bernstein");
+
+        // 5. Non-finite threshold returns immediately without traversing 37,449 sub-tets.
+        assert_eq!(certify_curved_tet_bernstein(&ct_ok, f64::NAN), (false, 0.0));
+        assert_eq!(certify_curved_tet_bernstein(&ct_ok, f64::INFINITY), (false, 0.0));
+
+        // 6. Far translation invariance with shifted dx_dlam.
+        let shift = [1.0e6, -2.0e6, 3.0e6];
+        let mut x_shifted = ct_ok.x;
+        for pt in &mut x_shifted {
+            for k in 0..3 {
+                pt[k] += shift[k];
+            }
+        }
+        let ct_shifted = CurvedTet::new(x_shifted);
+        let sj_orig = scaled_jacobian_min_tet(&ct_ok);
+        let sj_shifted = scaled_jacobian_min_tet(&ct_shifted);
+        assert!((sj_orig - sj_shifted).abs() < 1e-8, "orig={sj_orig} shifted={sj_shifted}");
+    }
+
+    #[test]
+    fn bernstein_scalar_guard_handles_non_finite_and_thresholds() {
+        assert!(!bernstein_is_finite_pos_det(f64::NAN));
+        assert!(!bernstein_is_finite_pos_det(f64::INFINITY));
+        assert!(!bernstein_is_finite_pos_det(0.0));
+        assert!(!bernstein_is_finite_pos_det(-0.0));
+        assert!(!bernstein_is_finite_pos_det(-1.0));
+        assert!(bernstein_is_finite_pos_det(1.0e-12));
+
+        // Non-finite inputs always reject with 0.0
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(bernstein_scalar_guard(bad, 1.0, 1.0, 0.1), (BernsteinGuardVerdict::Reject, 0.0));
+            assert_eq!(bernstein_scalar_guard(0.5, bad, 1.0, 0.1), (BernsteinGuardVerdict::Reject, 0.0));
+            assert_eq!(bernstein_scalar_guard(0.5, 1.0, bad, 0.1), (BernsteinGuardVerdict::Reject, 0.0));
+            assert_eq!(bernstein_scalar_guard(0.5, 1.0, 1.0, bad), (BernsteinGuardVerdict::Reject, 0.0));
+        }
+
+        // Fast reject when sample_min <= threshold
+        assert_eq!(
+            bernstein_scalar_guard(0.8, 1.0, 0.1, 0.1),
+            (BernsteinGuardVerdict::Reject, 0.1)
+        );
+        // Fast certify when b_min - margin > threshold
+        let (v_cert, lb_cert) = bernstein_scalar_guard(0.5, 1.0, 0.6, 0.1);
+        assert_eq!(v_cert, BernsteinGuardVerdict::Certify);
+        assert_eq!(lb_cert, 0.5 - bernstein_margin_f64(1.0));
+        // Borderline when b_min - margin <= threshold < sample_min
+        assert_eq!(
+            bernstein_scalar_guard(0.1, 1.0, 0.2, 0.1),
+            (BernsteinGuardVerdict::Subdivide, 0.1)
+        );
     }
 }

@@ -1,0 +1,28 @@
+[workspace]
+
+[package]
+name = "nyx-fv-mixed"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "nyx_fv_mixed"
+path = "src/lib.rs"
+crate-type = ["rlib", "staticlib"]
+
+[[bin]]
+name = "nyx-fv-mixed-cli"
+path = "src/main.rs"
+
+[dependencies]
+femcore = { path = "../../../crates/femcore" }
+
+[profile.release]
+opt-level = 2
+lto = false
+codegen-units = 1
+panic = "abort"
+debug = false
+strip = "debuginfo"
+overflow-checks = false

@@ -1,0 +1,18 @@
+name = "nyx-core"
+version = "0.1.0"
+defaultTargets = ["NyxCore", "NyxCoreChallenge", "NyxCoreSolution"]
+
+[leanOptions]
+warningAsError = true
+autoImplicit = false
+relaxedAutoImplicit = false
+
+[[lean_lib]]
+name = "NyxCore"
+
+[[lean_lib]]
+name = "NyxCoreChallenge"
+leanOptions = { warningAsError = false, autoImplicit = false, relaxedAutoImplicit = false }
+
+[[lean_lib]]
+name = "NyxCoreSolution"

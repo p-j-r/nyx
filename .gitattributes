@@ -1,0 +1,10 @@
+# Enforce LF line endings on Lean 4 formal verification sources & scripts (ADR 155)
+formal/*.lean text eol=lf
+formal/**/*.lean text eol=lf
+formal/**/*.sh text eol=lf
+formal/**/*.toml text eol=lf
+formal/**/*.json text eol=lf
+formal/lean-toolchain text eol=lf
+formal/**/lean-toolchain text eol=lf
+*.elf binary
+*.bin binary

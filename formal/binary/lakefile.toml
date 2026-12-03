@@ -1,0 +1,28 @@
+name = "nyx-binary"
+version = "0.1.0"
+defaultTargets = ["NyxBinary", "NyxBinaryChallenge", "NyxBinarySolution"]
+weakLeanArgs = ["-M", "8192"]
+moreGlobalServerArgs = ["-M", "8192"]
+
+[leanOptions]
+warningAsError = true
+autoImplicit = false
+relaxedAutoImplicit = false
+
+[[require]]
+name = "nyx-core"
+path = "../core"
+
+[[require]]
+name = "prooflib"
+path = "../.vendor/code-verification/arm64-semantics/ProofLib"
+
+[[lean_lib]]
+name = "NyxBinary"
+
+[[lean_lib]]
+name = "NyxBinaryChallenge"
+leanOptions = { warningAsError = false, autoImplicit = false, relaxedAutoImplicit = false }
+
+[[lean_lib]]
+name = "NyxBinarySolution"

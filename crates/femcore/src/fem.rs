@@ -310,18 +310,20 @@ impl CurvedTet {
     /// the node position times the derivative of its shape function with respect to `lambda_b`.
     pub fn dx_dlam(&self, lam: &[f64; 4]) -> [[f64; 3]; 4] {
         let mut d = [[0.0; 3]; 4];
-        for a in 0..4 {
+        let origin = self.x[0];
+        for a in 1..4 {
             // vertex function l_a (2 l_a - 1): derivative (4 l_a - 1) with respect to l_a
             let s = 4.0 * lam[a] - 1.0;
             for k in 0..3 {
-                d[a][k] += s * self.x[a][k];
+                d[a][k] += s * (self.x[a][k] - origin[k]);
             }
         }
         for (e, &(i, j)) in TET_EDGES.iter().enumerate() {
             // edge function 4 l_i l_j
             for k in 0..3 {
-                d[i][k] += 4.0 * lam[j] * self.x[4 + e][k];
-                d[j][k] += 4.0 * lam[i] * self.x[4 + e][k];
+                let x_rel = self.x[4 + e][k] - origin[k];
+                d[i][k] += 4.0 * lam[j] * x_rel;
+                d[j][k] += 4.0 * lam[i] * x_rel;
             }
         }
         d
@@ -1384,5 +1386,40 @@ mod tests {
         let u = solve_dirichlet(&k, &f, &fixed, &vals).unwrap();
         let err = u.iter().zip(&exact).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
         assert!(err < 1e-11, "{err}");
+    }
+
+    #[test]
+    fn curved_tet_jacobian_is_translation_invariant_far_from_origin() {
+        let base_v = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let mut x0 = CurvedTet::straight(base_v).x;
+        x0[4] = [0.5, 0.08, -0.03];
+        x0[7] = [0.52, 0.48, 0.04];
+        let ct0 = CurvedTet::new(x0);
+
+        let shift = [1.0e6, -2.0e6, 3.0e6];
+        let mut x1 = x0;
+        for pt in &mut x1 {
+            for k in 0..3 {
+                pt[k] += shift[k];
+            }
+        }
+        let ct1 = CurvedTet::new(x1);
+
+        let lam = [0.21, 0.34, 0.27, 0.18];
+        let j0 = ct0.jacobian_matrix(&lam);
+        let j1 = ct1.jacobian_matrix(&lam);
+        for i in 0..3 {
+            for k in 0..3 {
+                assert!((j0[i][k] - j1[i][k]).abs() < 1e-9, "J[{i}][{k}]: {} vs {}", j0[i][k], j1[i][k]);
+            }
+        }
+        let (g0, det0) = ct0.jacobian(&lam);
+        let (g1, det1) = ct1.jacobian(&lam);
+        assert!((det0 - det1).abs() < 1e-9, "det: {det0} vs {det1}");
+        for a in 0..4 {
+            for k in 0..3 {
+                assert!((g0[a][k] - g1[a][k]).abs() < 1e-9);
+            }
+        }
     }
 }
