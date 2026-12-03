@@ -50,6 +50,26 @@ fn main() -> eframe::Result {
     if console::wants_console(&args) {
         console::attach_parent();
     }
+    let verbose_version = matches!(args.first().map(String::as_str), Some("-VV"))
+        || (matches!(args.first().map(String::as_str), Some("--version" | "-V"))
+            && args.get(1).map(String::as_str) == Some("--verbose"));
+    if verbose_version {
+        let prov = nyx_engine::provenance::build_provenance();
+        let (exe_opt, origin) = shell::current_binary_origin();
+        let exe = exe_opt
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "unknown".into());
+        let (ws_root, ws_src) =
+            nyx_engine::facade::store::workspace::resolve_workspace_root_with_source();
+        let dirty = if prov.git_dirty { " (dirty)" } else { "" };
+        println!("nyx {}", env!("CARGO_PKG_VERSION"));
+        println!("commit: {}{}", prov.git_commit, dirty);
+        println!("target: {} ({})", prov.target_triple, prov.profile);
+        println!("executable: {exe}");
+        println!("origin: {}", origin.label());
+        println!("workspace: {} (source: {})", ws_root.display(), ws_src.as_str());
+        return Ok(());
+    }
     if matches!(args.first().map(String::as_str), Some("--version" | "-V")) {
         println!("nyx {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
@@ -58,14 +78,14 @@ fn main() -> eframe::Result {
         println!(
             "nyx {} — finite-element photonics, phononics & electromagnetics\n\n\
              Usage:\n\
-               nyx [FILE]                          Open the desktop application (optionally loading .nyx.json, .nyx, .nys, .h5)\n\
+               nyx [FILE] [--workspace DIR]        Open the desktop application (optionally loading .nyx.json, .nyx, .nys, .h5)\n\
                nyx --batch FILE [--physics LIST]   Mesh and solve without a window\n\
                nyx check FILE [--json]             Validate a command list or .nys script without running\n\
                nyx run FILE [OPTIONS]              Execute a command list or .nys script headlessly\n\
                nyx api <list|show COMMAND>         Print the engine command catalog reference\n\
                nyx material <SUBCOMMAND>           Inspect, evaluate, or import materials\n\
                nyx queue <SUBCOMMAND>              Manage the shared workspace solver queue\n\
-               nyx --version | --help              Print version or this help message",
+               nyx --version | -VV | --help        Print version, verbose binary/workspace info, or this help message",
             env!("CARGO_PKG_VERSION")
         );
         return Ok(());
@@ -126,10 +146,37 @@ fn main() -> eframe::Result {
             args.drain(i..i + 2);
         }
     }
+    let mut workspace_override: Option<std::path::PathBuf> = None;
+    let mut arg_i = 0usize;
+    while arg_i < args.len() {
+        if args[arg_i] == "--workspace" && arg_i + 1 < args.len() {
+            let p = std::path::PathBuf::from(&args[arg_i + 1]);
+            workspace_override = Some(if p.is_relative() {
+                std::env::current_dir().map(|c| c.join(&p)).unwrap_or(p)
+            } else {
+                p
+            });
+            args.drain(arg_i..arg_i + 2);
+            continue;
+        }
+        if let Some(val) = args[arg_i].strip_prefix("--workspace=") {
+            if !val.is_empty() {
+                let p = std::path::PathBuf::from(val);
+                workspace_override = Some(if p.is_relative() {
+                    std::env::current_dir().map(|c| c.join(&p)).unwrap_or(p)
+                } else {
+                    p
+                });
+                args.remove(arg_i);
+                continue;
+            }
+        }
+        arg_i += 1;
+    }
     let arg = args.first().cloned();
-    let workspace_root = std::env::var_os("NYX_WORKSPACE")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(nyx_engine::facade::store::workspace::default_root);
+    let workspace_root = workspace_override
+        .unwrap_or_else(nyx_engine::facade::store::workspace::resolve_workspace_root);
+    let init_workspace = workspace_root.clone();
     let _gui_lock = if script.is_none() && !new_window {
         match acquire_workspace_lock(&workspace_root, arg.as_deref()) {
             LockResult::Acquired(guard) => Some(guard),
@@ -145,10 +192,16 @@ fn main() -> eframe::Result {
     let script_has_scale = script
         .as_ref()
         .is_some_and(|s| s.split(';').any(|c| c.trim().starts_with("scale ")));
+    let (_, exe_origin) = shell::current_binary_origin();
+    let window_title = match exe_origin {
+        nyx_connect::installs::BinaryOrigin::CargoBuildTree => "nyx (local build)",
+        nyx_connect::installs::BinaryOrigin::CargoInstall => "nyx (cargo)",
+        _ => "nyx",
+    };
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_inner_size(size)
         .with_min_inner_size([900.0, 600.0])
-        .with_title("nyx")
+        .with_title(window_title)
         .with_drag_and_drop(true)
         .with_visible(true)
         .with_active(true)
@@ -175,7 +228,7 @@ fn main() -> eframe::Result {
         "nyx",
         options,
         Box::new(move |cc| {
-            let mut a = app::App::new(cc);
+            let mut a = app::App::new_in_workspace(cc, init_workspace);
             if !script_has_scale {
                 apply_startup_window_geometry(cc, size, a.shell.last_zoom, script.is_none());
             } else {
@@ -359,18 +412,33 @@ fn validate_lock_file_path(lock_path: &std::path::Path) -> Result<(), String> {
     }
 }
 
-fn write_open_request(workspace: &std::path::Path, raw_arg: &str) -> std::io::Result<()> {
-    let p = std::path::PathBuf::from(raw_arg);
-    let abs = if p.is_relative() {
-        std::env::current_dir().map(|cwd| cwd.join(&p)).unwrap_or(p)
-    } else {
-        p
-    };
-    let payload = serde_json::json!({
-        "path": abs.to_string_lossy(),
-        "pid": std::process::id(),
-        "ts": unix_secs(),
-    });
+fn write_open_request(
+    workspace: &std::path::Path,
+    raw_arg: Option<&str>,
+    mismatch_exe: Option<&str>,
+) -> std::io::Result<()> {
+    let mut obj = serde_json::Map::new();
+    if let Some(arg) = raw_arg {
+        let p = std::path::PathBuf::from(arg);
+        let abs = if p.is_relative() {
+            std::env::current_dir().map(|cwd| cwd.join(&p)).unwrap_or(p)
+        } else {
+            p
+        };
+        obj.insert(
+            "path".into(),
+            serde_json::Value::String(abs.to_string_lossy().into_owned()),
+        );
+    }
+    if let Some(other) = mismatch_exe {
+        obj.insert(
+            "mismatch_exe".into(),
+            serde_json::Value::String(other.to_string()),
+        );
+    }
+    obj.insert("pid".into(), serde_json::json!(std::process::id()));
+    obj.insert("ts".into(), serde_json::json!(unix_secs()));
+    let payload = serde_json::Value::Object(obj);
     let bytes = serde_json::to_vec(&payload).unwrap_or_default();
     let dst = workspace.join("open-request.json");
     if let Ok(meta) = std::fs::symlink_metadata(&dst) {
@@ -394,6 +462,68 @@ fn write_open_request(workspace: &std::path::Path, raw_arg: &str) -> std::io::Re
     nyx_engine::path_guard::write_private_atomic(&dst, &bytes)
 }
 
+fn write_lock_lease(file: &mut std::fs::File) {
+    use std::io::{Seek, SeekFrom, Write};
+    let exe = std::env::current_exe()
+        .ok()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    let lease = serde_json::json!({
+        "pid": std::process::id(),
+        "exe": exe,
+        "version": env!("CARGO_PKG_VERSION"),
+        "ts": unix_secs(),
+    });
+    let _ = file.set_len(0);
+    let _ = file.seek(SeekFrom::Start(0));
+    let _ = file.write_all(lease.to_string().as_bytes());
+    let _ = file.flush();
+}
+
+fn norm_exe_cmp(p: &std::path::Path) -> String {
+    let can = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let s = can.to_string_lossy();
+    let trimmed = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    if cfg!(windows) {
+        trimmed.to_ascii_lowercase()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn check_lock_exe_mismatch(lock_path: &std::path::Path) -> Option<(String, String)> {
+    let bytes = nyx_engine::path_guard::read_verified_private_file(lock_path, 64 * 1024).ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let holder = v.get("exe").and_then(|s| s.as_str()).filter(|s| !s.is_empty())?;
+    let current = std::env::current_exe().ok()?;
+    if norm_exe_cmp(std::path::Path::new(holder)) != norm_exe_cmp(&current) {
+        Some((holder.to_string(), current.display().to_string()))
+    } else {
+        None
+    }
+}
+
+fn handle_already_running(
+    workspace: &std::path::Path,
+    lock_path: &std::path::Path,
+    open_arg: Option<&str>,
+) {
+    let mismatch = check_lock_exe_mismatch(lock_path);
+    if let Some((ref holder, ref current)) = mismatch {
+        eprintln!(
+            "nyx: warning: workspace '{}' is already held by a different binary ({holder}); refusing to compete from {current}.",
+            workspace.display()
+        );
+    }
+    if open_arg.is_some() || mismatch.is_some() {
+        let _ = write_open_request(
+            workspace,
+            open_arg,
+            mismatch.as_ref().map(|(_, cur)| cur.as_str()),
+        );
+    }
+}
+
 #[cfg(windows)]
 fn acquire_workspace_lock(workspace: &std::path::Path, open_arg: Option<&str>) -> LockResult {
     use std::os::windows::fs::OpenOptionsExt;
@@ -404,12 +534,14 @@ fn acquire_workspace_lock(workspace: &std::path::Path, open_arg: Option<&str>) -
     if let Err(e) = validate_lock_file_path(&lock_path) {
         return LockResult::Failed(e);
     }
-    match std::fs::OpenOptions::new().write(true).create(true).truncate(false).share_mode(0).open(&lock_path) {
-        Ok(file) => LockResult::Acquired(WorkspaceLockGuard { _file: file }),
+    // `FILE_SHARE_READ` (1) blocks another exclusive writer (os error 32) while letting a second binary read holder metadata.
+    match std::fs::OpenOptions::new().write(true).create(true).truncate(false).share_mode(1).open(&lock_path) {
+        Ok(mut file) => {
+            write_lock_lease(&mut file);
+            LockResult::Acquired(WorkspaceLockGuard { _file: file })
+        }
         Err(e) if e.raw_os_error() == Some(32) => {
-            if let Some(arg) = open_arg {
-                let _ = write_open_request(workspace, arg);
-            }
+            handle_already_running(workspace, &lock_path, open_arg);
             focus_existing_nyx_window();
             LockResult::AlreadyRunning
         }
@@ -538,7 +670,6 @@ fn unix_pid_alive(pid: u32) -> bool {
 
 #[cfg(unix)]
 fn acquire_workspace_lock(workspace: &std::path::Path, open_arg: Option<&str>) -> LockResult {
-    use std::io::{Seek, SeekFrom, Write};
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
     if let Err(e) = ensure_lock_workspace(workspace) {
@@ -572,18 +703,12 @@ fn acquire_workspace_lock(workspace: &std::path::Path, open_arg: Option<&str>) -
     // SAFETY: `file.as_raw_fd()` is an open file descriptor owned by `file`.
     let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     if rc == 0 {
-        let lease = serde_json::json!({ "pid": std::process::id(), "ts": unix_secs() });
-        let _ = file.set_len(0);
-        let _ = file.seek(SeekFrom::Start(0));
-        let _ = file.write_all(lease.to_string().as_bytes());
-        let _ = file.flush();
+        write_lock_lease(&mut file);
         return LockResult::Acquired(WorkspaceLockGuard { _file: file });
     }
     let err = std::io::Error::last_os_error();
     if matches!(err.raw_os_error(), Some(code) if code == libc::EWOULDBLOCK || code == libc::EAGAIN) {
-        if let Some(arg) = open_arg {
-            let _ = write_open_request(workspace, arg);
-        }
+        handle_already_running(workspace, &lock_path, open_arg);
         return LockResult::AlreadyRunning;
     }
     LockResult::Failed(format!("{}: {err}", lock_path.display()))
@@ -656,8 +781,62 @@ mod tests {
                 .unwrap();
             assert!(st.status.success(), "mklink failed: {}", String::from_utf8_lossy(&st.stdout));
         }
-        assert!(write_open_request(&dir, "demo.nyx").is_err());
+        assert!(write_open_request(&dir, Some("demo.nyx"), None).is_err());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_lock_exe_mismatch_detects_different_binary_and_ignores_same() {
+        let dir = nyx_engine::path_guard::create_private_temp_dir("nyx-lock-mismatch").unwrap();
+        let lock_path = dir.join("nyx-gui.lock");
+        let cur = std::env::current_exe().unwrap();
+        nyx_engine::path_guard::write_private_atomic(
+            &lock_path,
+            serde_json::json!({ "pid": 123, "exe": cur.display().to_string(), "ts": 1 })
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+        assert!(check_lock_exe_mismatch(&lock_path).is_none());
+
+        let other = dir.join("other_build").join("nyx.exe");
+        nyx_engine::path_guard::write_private_atomic(
+            &lock_path,
+            serde_json::json!({ "pid": 123, "exe": other.display().to_string(), "ts": 1 })
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+        let m = check_lock_exe_mismatch(&lock_path).expect("must detect different exe");
+        assert_eq!(m.0, other.display().to_string());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_lock_share_mode_read_allows_metadata_probe_while_blocking_second_writer() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = nyx_engine::path_guard::create_private_temp_dir("nyx-lock-winshare").unwrap();
+        let lock_path = dir.join("nyx-gui.lock");
+        let _first = acquire_workspace_lock(&dir, None);
+        assert!(matches!(_first, LockResult::Acquired(_)));
+
+        let second_write = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(1)
+            .open(&lock_path)
+            .expect_err("second writer must fail with sharing violation");
+        assert_eq!(second_write.raw_os_error(), Some(32));
+
+        let read_json = std::fs::read_to_string(&lock_path).expect("FILE_SHARE_READ must permit read");
+        let parsed: serde_json::Value = serde_json::from_str(&read_json).expect("valid lock JSON");
+        assert_eq!(parsed["pid"].as_u64(), Some(std::process::id() as u64));
+        assert!(parsed["exe"].as_str().is_some_and(|s| !s.is_empty()));
+
+        drop(_first);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

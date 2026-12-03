@@ -222,6 +222,43 @@ pub fn quote_command_exe(exe: &Path, args: &str) -> String {
     }
 }
 
+/// Expands `%VAR%` environment tokens in-memory for PATH scanning without mutating stored registry values.
+pub fn expand_windows_env_vars(raw: &str, paths: &HostPaths) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        if let Some(end) = after.find('%') {
+            let name = &after[..end];
+            if !name.is_empty() {
+                let replacement = match name.to_ascii_uppercase().as_str() {
+                    "USERPROFILE" | "HOME" => paths.home.as_ref().map(|p| p.display().to_string()),
+                    "APPDATA" => paths.appdata.as_ref().map(|p| p.display().to_string()),
+                    "LOCALAPPDATA" => paths.local_appdata.as_ref().map(|p| p.display().to_string()),
+                    "PROGRAMFILES" => paths.program_files.as_ref().map(|p| p.display().to_string()),
+                    "PROGRAMDATA" => paths.program_data.as_ref().map(|p| p.display().to_string()),
+                    _ => None,
+                }
+                .or_else(|| std::env::var(name).ok().filter(|v| !v.is_empty()));
+                if let Some(val) = replacement {
+                    out.push_str(&val);
+                } else {
+                    out.push('%');
+                    out.push_str(name);
+                    out.push('%');
+                }
+                rest = &after[end + 1..];
+                continue;
+            }
+        }
+        out.push('%');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
 pub struct WindowsBackend;
 
 impl PlatformBackend for WindowsBackend {
@@ -472,6 +509,52 @@ impl PlatformBackend for WindowsBackend {
         }
         checks
     }
+
+    fn discover_registry_install_roots(&self, _paths: &HostPaths) -> Vec<(InstallScope, PathBuf)> {
+        let mut out = Vec::new();
+        #[cfg(windows)]
+        {
+            for (use_hklm, scope) in [
+                (false, InstallScope::User),
+                (true, InstallScope::System),
+            ] {
+                if let Ok(Some((_, loc))) =
+                    win32::query_registry_value(use_hklm, ARP_SUBKEY, "InstallLocation")
+                {
+                    let trimmed = loc.trim();
+                    if !trimmed.is_empty() {
+                        out.push((scope, PathBuf::from(trimmed)));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn read_split_system_user_paths(&self, _paths: &HostPaths) -> Option<(String, String)> {
+        #[cfg(windows)]
+        {
+            let hklm = win32::query_registry_value(
+                true,
+                "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment",
+                "Path",
+            )
+            .ok()
+            .flatten()
+            .map(|(_, s)| s)
+            .unwrap_or_default();
+            let hkcu = win32::query_registry_value(false, "Environment", "Path")
+                .ok()
+                .flatten()
+                .map(|(_, s)| s)
+                .unwrap_or_default();
+            Some((hklm, hkcu))
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
 }
 
 pub fn attach_parent_console_if_needed() {
@@ -678,16 +761,22 @@ pub fn is_safe_reap_root(install_root: &Path) -> bool {
         return false;
     }
 
+    let resolved_ws = nyx_store::workspace::resolve_workspace_root();
+    if norm_win_path(&resolved_ws.to_string_lossy()) == trimmed {
+        return false;
+    }
+
     #[cfg(windows)]
     {
         let paths = HostPaths::detect();
-        if crate::safety::validate_install_root(
+        if crate::safety::validate_install_root_with_workspace(
             Path::new(trimmed),
             TargetOs::Windows,
             InstallScope::Custom,
             paths.home.as_deref(),
             paths.local_appdata.as_deref(),
             paths.program_files.as_deref(),
+            paths.documents_dir.as_deref().or(Some(&resolved_ws)),
             true,
         )
         .is_err()
@@ -1634,9 +1723,10 @@ pub mod win32 {
 
         if opts.desktop && opts.testing_reg_root.is_none() {
             let working_dir = paths
-                .home
-                .as_ref()
-                .map(|h| h.join("Documents"))
+                .documents_dir
+                .clone()
+                .filter(|d| d.is_dir())
+                .or_else(|| paths.home.as_ref().map(|h| h.join("Documents")))
                 .unwrap_or_else(|| PathBuf::from(&manifest.install_root));
             let start_programs = if use_hklm {
                 paths

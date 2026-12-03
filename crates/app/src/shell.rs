@@ -268,6 +268,8 @@ pub struct Shell {
     pub tabbar_bottom_y: f32,
     pub last_lock_heartbeat: Instant,
     pub last_open_req_poll: Instant,
+    pub workspace_changed_notice: Option<String>,
+    pub workspace_error: Option<String>,
 }
 
 impl Shell {
@@ -322,6 +324,8 @@ impl Shell {
             tabbar_bottom_y: 78.0,
             last_lock_heartbeat: Instant::now(),
             last_open_req_poll: Instant::now() - Duration::from_secs(5),
+            workspace_changed_notice: None,
+            workspace_error: None,
         }
     }
 
@@ -441,17 +445,58 @@ pub fn compute_startup_window_size(
     }
 }
 
-pub(crate) fn consume_open_request(root: &std::path::Path) -> Option<PathBuf> {
+pub(crate) fn current_binary_origin() -> (Option<PathBuf>, nyx_connect::installs::BinaryOrigin) {
+    let exe = std::env::current_exe().ok();
+    let home = if cfg!(windows) {
+        std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
+    } else {
+        std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+    }
+    .filter(|v| !v.is_empty())
+    .map(PathBuf::from);
+    let cargo_home = std::env::var_os("CARGO_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let origin = exe
+        .as_deref()
+        .map(|p| {
+            nyx_connect::installs::classify_current_exe(p, home.as_deref(), cargo_home.as_deref())
+        })
+        .unwrap_or(nyx_connect::installs::BinaryOrigin::Other);
+    (exe, origin)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IncomingOpenRequest {
+    pub path: Option<PathBuf>,
+    pub mismatch_exe: Option<String>,
+}
+
+pub(crate) fn consume_incoming_request(root: &std::path::Path) -> Option<IncomingOpenRequest> {
     let req_path = root.join("open-request.json");
     let bytes = nyx_engine::path_guard::read_verified_private_file(&req_path, 64 * 1024).ok()?;
     let text = String::from_utf8(bytes).ok()?;
     let _ = std::fs::remove_file(&req_path);
     let v: serde_json::Value = serde_json::from_str(&text).ok()?;
-    let p = v.get("path").and_then(|s| s.as_str()).filter(|s| !s.is_empty())?;
-    if p.bytes().any(|b| b < 0x20 || b == 0x7f) {
+    let path = v
+        .get("path")
+        .and_then(|s| s.as_str())
+        .filter(|s| !s.is_empty() && !s.bytes().any(|b| b < 0x20 || b == 0x7f))
+        .map(PathBuf::from);
+    let mismatch_exe = v
+        .get("mismatch_exe")
+        .and_then(|s| s.as_str())
+        .filter(|s| !s.is_empty() && !s.bytes().any(|b| b < 0x20 || b == 0x7f))
+        .map(str::to_string);
+    if path.is_none() && mismatch_exe.is_none() {
         return None;
     }
-    Some(PathBuf::from(p))
+    Some(IncomingOpenRequest { path, mismatch_exe })
+}
+
+#[allow(dead_code)]
+pub(crate) fn consume_open_request(root: &std::path::Path) -> Option<PathBuf> {
+    consume_incoming_request(root).and_then(|r| r.path)
 }
 
 impl App {
@@ -1726,8 +1771,19 @@ impl App {
             return;
         }
         self.shell.last_open_req_poll = Instant::now();
-        if let Some(p) = consume_open_request(&root) {
-            self.open_path(p);
+        if let Some(req) = consume_incoming_request(&root) {
+            if let Some(p) = req.path {
+                self.open_path(p);
+            }
+            if let Some(other) = req.mismatch_exe {
+                let current = std::env::current_exe()
+                    .ok()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "this binary".into());
+                self.shell.notice = Some(format!(
+                    "Another nyx executable ({other}) tried to open this workspace while this instance ({current}) holds it. Check Settings -> Installation / Binary or `nyx-setup status`."
+                ));
+            }
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
     }
@@ -2501,6 +2557,20 @@ mod tests {
 
         nyx_engine::path_guard::write_private_atomic(&req, br#"{"path":"C:/work/demo.nyx"}"#).unwrap();
         assert_eq!(consume_open_request(&dir), Some(PathBuf::from("C:/work/demo.nyx")));
+        assert!(!req.exists());
+
+        nyx_engine::path_guard::write_private_atomic(
+            &req,
+            br#"{"mismatch_exe":"D:/cargo/bin/nyx.exe"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            consume_incoming_request(&dir),
+            Some(IncomingOpenRequest {
+                path: None,
+                mismatch_exe: Some("D:/cargo/bin/nyx.exe".into()),
+            })
+        );
         assert!(!req.exists());
 
         let _ = std::fs::remove_dir_all(&dir);

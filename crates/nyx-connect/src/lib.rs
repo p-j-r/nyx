@@ -17,6 +17,7 @@
 pub mod config;
 pub mod env;
 pub mod hosts;
+pub mod installs;
 pub mod report;
 pub mod server;
 

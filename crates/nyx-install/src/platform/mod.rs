@@ -24,6 +24,10 @@ pub struct HostPaths {
     pub program_files: Option<PathBuf>,
     pub program_data: Option<PathBuf>,
     pub xdg_data_home: Option<PathBuf>,
+    pub xdg_config_home: Option<PathBuf>,
+    pub cargo_home: Option<PathBuf>,
+    pub path_env: Option<std::ffi::OsString>,
+    pub no_user_config: bool,
     pub shell: Option<String>,
     pub display: Option<String>,
     pub wayland_display: Option<String>,
@@ -39,16 +43,27 @@ impl HostPaths {
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from)
         };
-        let home = env_path("HOME").or_else(|| env_path("USERPROFILE"));
-        Self {
+        let home = if cfg!(target_os = "windows") {
+            env_path("USERPROFILE").or_else(|| env_path("HOME"))
+        } else {
+            env_path("HOME").or_else(|| env_path("USERPROFILE"))
+        };
+        let nyx_ws = env_path("NYX_WORKSPACE");
+        let no_user_config = std::env::var("NYX_NO_USER_CONFIG")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty() && v.trim() != "0");
+        let mut out = Self {
             desktop_dir: home.as_ref().map(|h| h.join("Desktop")),
-            documents_dir: env_path("NYX_WORKSPACE")
-                .or_else(|| home.as_ref().map(|h| h.join("Documents").join("nyx"))),
+            documents_dir: None,
             appdata: env_path("APPDATA"),
             local_appdata: env_path("LOCALAPPDATA"),
             program_files: env_path("ProgramFiles"),
             program_data: env_path("ProgramData"),
             xdg_data_home: env_path("XDG_DATA_HOME"),
+            xdg_config_home: env_path("XDG_CONFIG_HOME"),
+            cargo_home: env_path("CARGO_HOME"),
+            path_env: std::env::var_os("PATH").filter(|v| !v.is_empty()),
+            no_user_config,
             home,
             shell: std::env::var("SHELL").ok().filter(|s| !s.is_empty()),
             display: std::env::var("DISPLAY").ok().filter(|s| !s.is_empty()),
@@ -56,7 +71,14 @@ impl HostPaths {
                 .ok()
                 .filter(|s| !s.is_empty()),
             temp_dir: std::env::temp_dir(),
+        };
+        let mut cfg_env = out.workspace_config_env(TargetOs::current());
+        cfg_env.nyx_workspace_env = nyx_ws.clone();
+        let configured = nyx_store::workspace::read_configured_workspace_with(&cfg_env);
+        if nyx_ws.is_some() || configured.is_some() || out.home.is_some() {
+            out.documents_dir = Some(nyx_store::workspace::resolve_workspace_root_with(&cfg_env).0);
         }
+        out
     }
 
     pub fn sandboxed(root: &Path, os: TargetOs) -> Self {
@@ -68,6 +90,10 @@ impl HostPaths {
             program_files: Some(root.join("ProgramFiles")),
             program_data: Some(root.join("ProgramData")),
             xdg_data_home: Some(home.join(".local/share")),
+            xdg_config_home: Some(home.join(".config")),
+            cargo_home: Some(home.join(".cargo")),
+            path_env: Some(std::ffi::OsString::new()),
+            no_user_config: false,
             shell: Some(
                 if os == TargetOs::Macos {
                     "/bin/zsh"
@@ -81,6 +107,24 @@ impl HostPaths {
             desktop_dir: Some(home.join("Desktop")),
             documents_dir: Some(home.join("Documents").join("nyx")),
             temp_dir: root.join("tmp"),
+        }
+    }
+
+    /// Maps `HostPaths` into a [`nyx_store::workspace::WorkspaceConfigEnv`] without touching ambient process env vars.
+    pub fn workspace_config_env(&self, os: TargetOs) -> nyx_store::workspace::WorkspaceConfigEnv {
+        nyx_store::workspace::WorkspaceConfigEnv {
+            is_windows: os == TargetOs::Windows,
+            is_macos: os == TargetOs::Macos,
+            home: self.home.clone(),
+            appdata: self.appdata.clone(),
+            local_appdata: self.local_appdata.clone(),
+            program_files: self.program_files.clone(),
+            program_data: self.program_data.clone(),
+            system_root: None,
+            xdg_config_home: self.xdg_config_home.clone(),
+            temp_dir: Some(self.temp_dir.clone()),
+            nyx_workspace_env: None,
+            no_user_config: self.no_user_config,
         }
     }
 
@@ -212,6 +256,17 @@ pub trait PlatformBackend {
         manifest: Option<&InstallManifest>,
         paths: &HostPaths,
     ) -> Vec<DoctorCheck>;
+
+    /// Returns candidate `(InstallScope, PathBuf)` install roots discovered via OS metadata
+    /// (such as Windows Add/Remove Programs `InstallLocation` in HKCU and HKLM).
+    fn discover_registry_install_roots(&self, _paths: &HostPaths) -> Vec<(InstallScope, PathBuf)> {
+        vec![]
+    }
+
+    /// On Windows, returns `(hklm_path_raw, hkcu_path_raw)` for PATH hive-precedence diagnostics.
+    fn read_split_system_user_paths(&self, _paths: &HostPaths) -> Option<(String, String)> {
+        None
+    }
 }
 
 pub fn native_backend() -> Box<dyn PlatformBackend> {
@@ -287,18 +342,26 @@ pub fn create_symlink_atomic(
                 let looks_like_nyx = existing_target.to_string_lossy().contains("nyx")
                     || existing_target.to_string_lossy().contains("Nyx.app");
                 if !looks_like_nyx && !force {
-                    anyhow::bail!(
-                        "refusing to overwrite existing foreign symlink '{}' -> '{}' without --force",
-                        link_path.display(),
-                        existing_target.display()
-                    );
+                    return Err(anyhow::Error::new(crate::tx::ExitError::with_kind(
+                        1,
+                        crate::tx::TxFailureKind::ForeignSymlink(link_path.to_path_buf()),
+                        format!(
+                            "refusing to overwrite existing foreign symlink '{}' -> '{}' without --force",
+                            link_path.display(),
+                            existing_target.display()
+                        ),
+                    )));
                 }
             }
         } else if !force {
-            anyhow::bail!(
-                "refusing to overwrite existing non-nyx file '{}' without --force",
-                link_path.display()
-            );
+            return Err(anyhow::Error::new(crate::tx::ExitError::with_kind(
+                1,
+                crate::tx::TxFailureKind::ForeignSymlink(link_path.to_path_buf()),
+                format!(
+                    "refusing to overwrite existing non-nyx file '{}' without --force",
+                    link_path.display()
+                ),
+            )));
         }
     }
     if dry_run {
@@ -823,5 +886,47 @@ impl PlatformBackend for FakePlatformBackend {
             status: "ok".into(),
             detail: format!("simulated {} backend ready", self.target_os.as_str()),
         }]
+    }
+
+    fn discover_registry_install_roots(&self, _paths: &HostPaths) -> Vec<(InstallScope, PathBuf)> {
+        if self.target_os != TargetOs::Windows {
+            return vec![];
+        }
+        let st = self.state.lock().unwrap();
+        let mut out = Vec::new();
+        for (key, scope) in [
+            (
+                "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\nyx\\InstallLocation",
+                InstallScope::User,
+            ),
+            (
+                "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\nyx\\InstallLocation",
+                InstallScope::System,
+            ),
+        ] {
+            if let Some((_, val)) = st.win_reg.get(key) {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    out.push((scope, PathBuf::from(trimmed)));
+                }
+            }
+        }
+        out
+    }
+
+    fn read_split_system_user_paths(&self, _paths: &HostPaths) -> Option<(String, String)> {
+        if self.target_os != TargetOs::Windows {
+            return None;
+        }
+        let st = self.state.lock().unwrap();
+        let sys_key = "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment\\Path";
+        let usr_key = "HKCU\\Environment\\Path";
+        if st.win_reg.contains_key(sys_key) || st.win_reg.contains_key(usr_key) {
+            let sys_v = st.win_reg.get(sys_key).map(|(_, s)| s.clone()).unwrap_or_default();
+            let usr_v = st.win_reg.get(usr_key).map(|(_, s)| s.clone()).unwrap_or_default();
+            Some((sys_v, usr_v))
+        } else {
+            None
+        }
     }
 }

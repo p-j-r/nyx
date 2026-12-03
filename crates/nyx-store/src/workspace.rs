@@ -12,7 +12,10 @@ use crate::runs::RunStatus;
 use crate::util::*;
 use crate::flow::WorkflowDir;
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+
+pub const USER_CONFIG_FORMAT: u32 = 1;
+const MAX_USER_CONFIG_BYTES: u64 = 64 * 1024;
 
 fn default_scale_mode() -> String {
     "auto".into()
@@ -124,6 +127,500 @@ pub struct Workspace {
 /// `Documents\nyx` of the user (the current folder when there is no home).
 pub fn default_root() -> PathBuf {
     std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).map(|h| PathBuf::from(h).join("Documents").join("nyx")).unwrap_or_else(|_| PathBuf::from("nyx"))
+}
+
+/// Where [`resolve_workspace_root_with`] found the active workspace path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkspaceSource {
+    Env,
+    Config,
+    Default,
+}
+
+impl WorkspaceSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WorkspaceSource::Env => "env",
+            WorkspaceSource::Config => "config",
+            WorkspaceSource::Default => "default",
+        }
+    }
+}
+
+/// Injectable host environment inputs for hermetic user workspace configuration (`config.json`).
+#[derive(Clone, Debug, Default)]
+pub struct WorkspaceConfigEnv {
+    pub is_windows: bool,
+    pub is_macos: bool,
+    pub home: Option<PathBuf>,
+    pub appdata: Option<PathBuf>,
+    pub local_appdata: Option<PathBuf>,
+    pub program_files: Option<PathBuf>,
+    pub program_data: Option<PathBuf>,
+    pub system_root: Option<PathBuf>,
+    pub xdg_config_home: Option<PathBuf>,
+    pub temp_dir: Option<PathBuf>,
+    pub nyx_workspace_env: Option<PathBuf>,
+    pub no_user_config: bool,
+}
+
+impl WorkspaceConfigEnv {
+    pub fn detect() -> Self {
+        let env_path = |k: &str| {
+            std::env::var_os(k)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        };
+        let home = if cfg!(target_os = "windows") {
+            env_path("USERPROFILE").or_else(|| env_path("HOME"))
+        } else {
+            env_path("HOME").or_else(|| env_path("USERPROFILE"))
+        };
+        let no_user_config = std::env::var("NYX_NO_USER_CONFIG")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty() && v.trim() != "0");
+        Self {
+            is_windows: cfg!(target_os = "windows"),
+            is_macos: cfg!(target_os = "macos"),
+            home,
+            appdata: env_path("APPDATA"),
+            local_appdata: env_path("LOCALAPPDATA"),
+            program_files: env_path("ProgramFiles"),
+            program_data: env_path("ProgramData"),
+            system_root: env_path("SystemRoot"),
+            xdg_config_home: env_path("XDG_CONFIG_HOME"),
+            temp_dir: Some(std::env::temp_dir()),
+            nyx_workspace_env: env_path("NYX_WORKSPACE"),
+            no_user_config,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct UserConfig {
+    pub format: u32,
+    #[serde(default)]
+    pub workspace_dir: Option<String>,
+}
+
+fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(unix)]
+fn current_euid() -> u32 {
+    extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: `geteuid` takes no arguments and returns the caller's effective UID.
+    unsafe { geteuid() }
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    let stripped = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    };
+    let mut out = PathBuf::new();
+    for comp in stripped.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !matches!(
+                    out.components().next_back(),
+                    Some(Component::RootDir | Component::Prefix(_)) | None
+                ) {
+                    out.pop();
+                }
+            }
+            Component::Normal(s) => out.push(s),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
+    }
+}
+
+fn path_key(is_windows: bool, p: &Path) -> String {
+    let norm = normalize_lexical(p);
+    let s = norm.to_string_lossy().replace('\\', "/");
+    let trimmed = if s.len() > 1 && !(is_windows && s.len() == 3 && s.ends_with(":/")) {
+        s.trim_end_matches('/')
+    } else {
+        s.as_str()
+    };
+    if is_windows {
+        trimmed.to_ascii_lowercase()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn build_poison_roots(env: &WorkspaceConfigEnv) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(h) = &env.home {
+        out.push(h.clone());
+        for sub in [
+            "Documents",
+            "Desktop",
+            "Downloads",
+            ".local",
+            "Applications",
+            "Library",
+            "AppData",
+        ] {
+            out.push(h.join(sub));
+        }
+        out.push(h.join(".local").join("share"));
+        out.push(h.join("Library").join("Application Support"));
+        out.push(h.join("AppData").join("Local"));
+        out.push(h.join("AppData").join("Local").join("Programs"));
+        out.push(h.join("AppData").join("Roaming"));
+    }
+    if let Some(p) = &env.appdata {
+        out.push(p.clone());
+    }
+    if let Some(p) = &env.local_appdata {
+        out.push(p.clone());
+        out.push(p.join("Programs"));
+    }
+    if let Some(p) = &env.program_files {
+        out.push(p.clone());
+    }
+    if let Some(p) = &env.program_data {
+        out.push(p.clone());
+    }
+    if let Some(p) = &env.system_root {
+        out.push(p.clone());
+        out.push(p.join("System32"));
+    }
+    if let Some(p) = &env.xdg_config_home {
+        out.push(p.clone());
+    }
+    if let Some(tmp) = &env.temp_dir {
+        out.push(tmp.clone());
+        if let Ok(canon) = std::fs::canonicalize(tmp) {
+            out.push(canon);
+        }
+    }
+    for fixed in [
+        "/usr",
+        "/usr/local",
+        "/usr/local/lib",
+        "/bin",
+        "/sbin",
+        "/lib",
+        "/etc",
+        "/var",
+        "/var/tmp",
+        "/opt",
+        "/Applications",
+        "/Library",
+        "/System",
+        "/tmp",
+        "/private/tmp",
+        "/dev/shm",
+    ] {
+        out.push(PathBuf::from(fixed));
+    }
+    out
+}
+
+fn is_absolute_for_env(p: &Path, is_windows: bool) -> bool {
+    if is_windows {
+        if p.is_absolute() {
+            return true;
+        }
+        let s = p.to_string_lossy();
+        let b = s.as_bytes();
+        (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/'))
+            || s.starts_with(r"\\")
+    } else {
+        p.to_string_lossy().starts_with('/')
+    }
+}
+
+/// Returns the user-level `config.json` path (`%APPDATA%\nyx\config.json` on Windows,
+/// `~/Library/Application Support/nyx/config.json` on macOS, `${XDG_CONFIG_HOME:-~/.config}/nyx/config.json` on Linux).
+pub fn user_config_path_with(env: &WorkspaceConfigEnv) -> Option<PathBuf> {
+    if env.is_windows {
+        env.appdata
+            .clone()
+            .or_else(|| env.home.as_ref().map(|h| h.join("AppData").join("Roaming")))
+            .map(|d| d.join("nyx").join("config.json"))
+    } else if env.is_macos {
+        env.home
+            .as_ref()
+            .map(|h| h.join("Library").join("Application Support").join("nyx").join("config.json"))
+    } else {
+        let base = env
+            .xdg_config_home
+            .as_ref()
+            .filter(|p| is_absolute_for_env(p, false))
+            .cloned()
+            .or_else(|| env.home.as_ref().map(|h| h.join(".config")));
+        base.map(|d| d.join("nyx").join("config.json"))
+    }
+}
+
+/// Convenience wrapper for [`user_config_path_with`] using [`WorkspaceConfigEnv::detect`].
+pub fn user_config_path() -> Option<PathBuf> {
+    user_config_path_with(&WorkspaceConfigEnv::detect())
+}
+
+/// Validates that `dir` is safe as a nyx workspace folder (absolute, non-root, non-poison, not a symlink/reparse point,
+/// owned by the current user on Unix, and not an installed nyx binary tree).
+pub fn validate_workspace_dir_with(dir: &Path, env: &WorkspaceConfigEnv) -> Result<PathBuf, String> {
+    let raw = dir.to_string_lossy();
+    if dir.as_os_str().is_empty() || raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("workspace path is empty or contains invalid control characters".into());
+    }
+    if !dir.is_absolute() {
+        return Err(format!("workspace path must be absolute: {}", dir.display()));
+    }
+    let norm = normalize_lexical(dir);
+    let key = path_key(env.is_windows, &norm);
+    if norm.parent().is_none() {
+        return Err(format!("refusing filesystem root as workspace: {}", norm.display()));
+    }
+    if env.is_windows {
+        let b = key.as_bytes();
+        if b.len() <= 3 && b.get(1) == Some(&b':') {
+            return Err(format!("refusing drive root as workspace: {}", norm.display()));
+        }
+    }
+
+    let poison = build_poison_roots(env);
+    for p in &poison {
+        if path_key(env.is_windows, p) == key {
+            return Err(format!(
+                "refusing protected folder '{}' as workspace; choose a dedicated subfolder such as '{}'",
+                norm.display(),
+                p.join("nyx").display()
+            ));
+        }
+    }
+
+    match std::fs::symlink_metadata(&norm) {
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) {
+                return Err(format!("refusing symbolic link or reparse point as workspace: {}", norm.display()));
+            }
+            if !meta.is_dir() {
+                return Err(format!("workspace path exists and is not a folder: {}", norm.display()));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                let mode = meta.permissions().mode();
+                if (mode & 0o002) != 0 {
+                    return Err(format!("refusing world-writable folder as workspace: {}", norm.display()));
+                }
+                let euid = current_euid();
+                if meta.uid() != euid {
+                    return Err(format!("refusing folder owned by another user as workspace: {}", norm.display()));
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(io_err(&norm, e)),
+    }
+
+    // Resolve deepest existing ancestor to ensure symlinks don't redirect into a poison directory.
+    let mut deepest = norm.clone();
+    let mut tail_parts: Vec<std::ffi::OsString> = Vec::new();
+    while std::fs::symlink_metadata(&deepest).is_err() {
+        let Some(name) = deepest.file_name().map(std::ffi::OsStr::to_os_string) else {
+            break;
+        };
+        tail_parts.push(name);
+        match deepest.parent() {
+            Some(p) => deepest = p.to_path_buf(),
+            None => break,
+        }
+    }
+    if let Ok(canon_base) = std::fs::canonicalize(&deepest) {
+        let mut resolved = normalize_lexical(&canon_base);
+        for seg in tail_parts.iter().rev() {
+            resolved.push(seg);
+        }
+        let rkey = path_key(env.is_windows, &resolved);
+        for p in &poison {
+            if path_key(env.is_windows, p) == rkey {
+                return Err(format!(
+                    "refusing workspace path '{}' resolving to protected folder '{}'",
+                    norm.display(),
+                    resolved.display()
+                ));
+            }
+        }
+    }
+
+    if norm.join("install-manifest.json").is_file()
+        || norm.join("bin").join("nyx").is_file()
+        || norm.join("bin").join("nyx.exe").is_file()
+        || norm.join("Contents").join("MacOS").join("nyx").is_file()
+    {
+        return Err(format!(
+            "refusing nyx program directory '{}' as workspace; pick a separate folder for your projects",
+            norm.display()
+        ));
+    }
+
+    Ok(norm)
+}
+
+/// Validates `dir` using [`WorkspaceConfigEnv::detect`].
+pub fn validate_workspace_dir(dir: &Path) -> Result<PathBuf, String> {
+    validate_workspace_dir_with(dir, &WorkspaceConfigEnv::detect())
+}
+
+/// Reads and validates the configured workspace folder from user `config.json`, failing closed to `None` on invalid/untrusted input.
+pub fn read_configured_workspace_with(env: &WorkspaceConfigEnv) -> Option<PathBuf> {
+    if env.no_user_config {
+        return None;
+    }
+    let cfg_path = user_config_path_with(env)?;
+    let parent = cfg_path.parent()?;
+    if let Ok(pmeta) = std::fs::symlink_metadata(parent) {
+        if is_symlink_or_reparse(&pmeta) || !pmeta.is_dir() {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            if (pmeta.permissions().mode() & 0o002) != 0 || pmeta.uid() != current_euid() {
+                return None;
+            }
+        }
+    }
+    let meta = std::fs::symlink_metadata(&cfg_path).ok()?;
+    if is_symlink_or_reparse(&meta) || !meta.is_file() || meta.len() > MAX_USER_CONFIG_BYTES {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if (meta.permissions().mode() & 0o002) != 0 || meta.uid() != current_euid() {
+            return None;
+        }
+    }
+    let text = std::fs::read_to_string(&cfg_path).ok()?;
+    let cfg: UserConfig = serde_json::from_str(&text).ok()?;
+    if cfg.format != USER_CONFIG_FORMAT {
+        return None;
+    }
+    let raw_dir = cfg.workspace_dir.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
+    validate_workspace_dir_with(Path::new(raw_dir), env).ok()
+}
+
+/// Validates and atomically writes (or clears, when `None`) the user's configured workspace directory in `config.json`.
+pub fn write_configured_workspace_with(
+    env: &WorkspaceConfigEnv,
+    workspace_dir: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let cfg_path = user_config_path_with(env)
+        .ok_or_else(|| "could not determine user configuration directory".to_string())?;
+    let parent = cfg_path
+        .parent()
+        .ok_or_else(|| "invalid user configuration path".to_string())?;
+    if let Ok(pmeta) = std::fs::symlink_metadata(parent) {
+        if is_symlink_or_reparse(&pmeta) || !pmeta.is_dir() {
+            return Err(format!(
+                "refusing symbolic link or non-directory at config folder {}",
+                parent.display()
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            if (pmeta.permissions().mode() & 0o002) != 0 || pmeta.uid() != current_euid() {
+                return Err(format!(
+                    "refusing untrusted permissions on config folder {}",
+                    parent.display()
+                ));
+            }
+        }
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(&cfg_path) {
+        if is_symlink_or_reparse(&meta) || !meta.is_file() {
+            return Err(format!(
+                "refusing symbolic link or non-file at {}",
+                cfg_path.display()
+            ));
+        }
+    }
+    let Some(dir) = workspace_dir else {
+        if std::fs::symlink_metadata(&cfg_path).is_ok() {
+            std::fs::remove_file(&cfg_path).map_err(|e| io_err(&cfg_path, e))?;
+        }
+        return Ok(cfg_path);
+    };
+    let validated = validate_workspace_dir_with(dir, env)?;
+    create_private_dir_all(parent).map_err(|e| io_err(parent, e))?;
+    let payload = UserConfig {
+        format: USER_CONFIG_FORMAT,
+        workspace_dir: Some(validated.to_string_lossy().into_owned()),
+    };
+    let mut json_text = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
+    json_text.push('\n');
+    write_atomic(&cfg_path, json_text.as_bytes()).map_err(|e| io_err(&cfg_path, e))?;
+    Ok(cfg_path)
+}
+
+/// Convenience wrapper for [`write_configured_workspace_with`] using [`WorkspaceConfigEnv::detect`].
+pub fn write_configured_workspace(workspace_dir: Option<&Path>) -> Result<PathBuf, String> {
+    write_configured_workspace_with(&WorkspaceConfigEnv::detect(), workspace_dir)
+}
+
+/// Resolves the workspace root with strict precedence (`NYX_WORKSPACE` -> `config.json` -> `~/Documents/nyx`)
+/// alongside which source won.
+pub fn resolve_workspace_root_with(env: &WorkspaceConfigEnv) -> (PathBuf, WorkspaceSource) {
+    if let Some(p) = env
+        .nyx_workspace_env
+        .as_ref()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        return (p.clone(), WorkspaceSource::Env);
+    }
+    if let Some(p) = read_configured_workspace_with(env) {
+        return (p, WorkspaceSource::Config);
+    }
+    let fallback = env
+        .home
+        .as_ref()
+        .map(|h| h.join("Documents").join("nyx"))
+        .unwrap_or_else(|| PathBuf::from("nyx"));
+    (fallback, WorkspaceSource::Default)
+}
+
+/// Resolves the active workspace folder using [`WorkspaceConfigEnv::detect`].
+pub fn resolve_workspace_root() -> PathBuf {
+    resolve_workspace_root_with(&WorkspaceConfigEnv::detect()).0
+}
+
+/// Resolves the active workspace folder and its source using [`WorkspaceConfigEnv::detect`].
+pub fn resolve_workspace_root_with_source() -> (PathBuf, WorkspaceSource) {
+    resolve_workspace_root_with(&WorkspaceConfigEnv::detect())
 }
 
 impl Workspace {
@@ -371,5 +868,183 @@ mod tests {
         assert_eq!(std::fs::metadata(shared.join("workspace.json")).unwrap().permissions().mode() & 0o7777, 0o660);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn sandbox_env(root: &Path) -> WorkspaceConfigEnv {
+        let home = root.join("home");
+        WorkspaceConfigEnv {
+            is_windows: cfg!(target_os = "windows"),
+            is_macos: cfg!(target_os = "macos"),
+            home: Some(home.clone()),
+            appdata: Some(home.join("AppData").join("Roaming")),
+            local_appdata: Some(home.join("AppData").join("Local")),
+            program_files: Some(root.join("ProgramFiles")),
+            program_data: Some(root.join("ProgramData")),
+            system_root: Some(root.join("Windows")),
+            xdg_config_home: Some(home.join(".config")),
+            temp_dir: Some(root.join("tmp")),
+            nyx_workspace_env: None,
+            no_user_config: false,
+        }
+    }
+
+    #[test]
+    fn user_config_path_follows_os_conventions_and_xdg_absoluteness() {
+        let slash = |p: Option<PathBuf>| p.map(|x| x.to_string_lossy().replace('\\', "/"));
+        let win = WorkspaceConfigEnv {
+            is_windows: true,
+            appdata: Some(PathBuf::from("C:/Users/alice/AppData/Roaming")),
+            home: Some(PathBuf::from("C:/Users/alice")),
+            ..Default::default()
+        };
+        assert_eq!(
+            slash(user_config_path_with(&win)),
+            Some("C:/Users/alice/AppData/Roaming/nyx/config.json".to_string())
+        );
+
+        let mac = WorkspaceConfigEnv {
+            is_macos: true,
+            home: Some(PathBuf::from("/Users/alice")),
+            ..Default::default()
+        };
+        assert_eq!(
+            slash(user_config_path_with(&mac)),
+            Some("/Users/alice/Library/Application Support/nyx/config.json".to_string())
+        );
+
+        let lin_abs_xdg = WorkspaceConfigEnv {
+            home: Some(PathBuf::from("/home/alice")),
+            xdg_config_home: Some(PathBuf::from("/custom/xdg")),
+            ..Default::default()
+        };
+        assert_eq!(
+            slash(user_config_path_with(&lin_abs_xdg)),
+            Some("/custom/xdg/nyx/config.json".to_string())
+        );
+
+        let lin_rel_xdg = WorkspaceConfigEnv {
+            home: Some(PathBuf::from("/home/alice")),
+            xdg_config_home: Some(PathBuf::from("relative/xdg")),
+            ..Default::default()
+        };
+        assert_eq!(
+            slash(user_config_path_with(&lin_rel_xdg)),
+            Some("/home/alice/.config/nyx/config.json".to_string())
+        );
+    }
+
+    #[test]
+    fn workspace_resolution_precedence_config_roundtrip_and_no_user_config() {
+        let root = tmp("cfg_prec");
+        let mut env = sandbox_env(&root);
+        let default_ws = env.home.as_ref().unwrap().join("Documents").join("nyx");
+        assert_eq!(resolve_workspace_root_with(&env), (default_ws.clone(), WorkspaceSource::Default));
+
+        let custom = root.join("projects").join("photonics");
+        let cfg_p = write_configured_workspace_with(&env, Some(&custom)).unwrap();
+        assert!(cfg_p.is_file());
+        assert_eq!(resolve_workspace_root_with(&env), (custom.clone(), WorkspaceSource::Config));
+
+        // Forward compatibility: extra fields in config.json are tolerated.
+        std::fs::write(
+            &cfg_p,
+            serde_json::json!({
+                "format": 1,
+                "workspace_dir": custom.to_string_lossy(),
+                "future_setting": 42
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(resolve_workspace_root_with(&env), (custom.clone(), WorkspaceSource::Config));
+
+        // NYX_NO_USER_CONFIG disables config.json.
+        env.no_user_config = true;
+        assert_eq!(resolve_workspace_root_with(&env), (default_ws.clone(), WorkspaceSource::Default));
+        env.no_user_config = false;
+
+        // Empty NYX_WORKSPACE is ignored; non-empty overrides config.json.
+        env.nyx_workspace_env = Some(PathBuf::new());
+        assert_eq!(resolve_workspace_root_with(&env), (custom, WorkspaceSource::Config));
+        let override_ws = root.join("env_ws");
+        env.nyx_workspace_env = Some(override_ws.clone());
+        assert_eq!(resolve_workspace_root_with(&env), (override_ws, WorkspaceSource::Env));
+        env.nyx_workspace_env = None;
+
+        // Clearing config reverts to Default.
+        write_configured_workspace_with(&env, None).unwrap();
+        assert!(!cfg_p.exists());
+        assert_eq!(resolve_workspace_root_with(&env), (default_ws, WorkspaceSource::Default));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn workspace_config_rejects_poison_install_and_symlink_paths_on_write_and_read() {
+        let root = tmp("cfg_poison");
+        let env = sandbox_env(&root);
+        let home = env.home.as_ref().unwrap();
+        std::fs::create_dir_all(home.join("Documents")).unwrap();
+        std::fs::create_dir_all(env.temp_dir.as_ref().unwrap()).unwrap();
+
+        for bad in [
+            PathBuf::from("relative/ws"),
+            home.clone(),
+            home.join("Documents"),
+            env.appdata.clone().unwrap(),
+            env.local_appdata.clone().unwrap(),
+            env.program_files.clone().unwrap(),
+            env.temp_dir.clone().unwrap(),
+        ] {
+            assert!(
+                validate_workspace_dir_with(&bad, &env).is_err(),
+                "should reject poison path {}",
+                bad.display()
+            );
+            assert!(write_configured_workspace_with(&env, Some(&bad)).is_err());
+        }
+
+        // Reject existing nyx install root.
+        let inst = root.join("nyx_inst");
+        std::fs::create_dir_all(&inst).unwrap();
+        std::fs::write(inst.join("install-manifest.json"), "{}").unwrap();
+        assert!(validate_workspace_dir_with(&inst, &env).is_err());
+
+        // Symlinked workspace target must be rejected on both write and read (fail closed).
+        let target = root.join("real_target");
+        std::fs::create_dir_all(&target).unwrap();
+        let link = root.join("sym_ws");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        #[cfg(windows)]
+        {
+            let st = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link)
+                .arg(&target)
+                .output()
+                .unwrap();
+            assert!(st.status.success(), "mklink failed: {}", String::from_utf8_lossy(&st.stdout));
+        }
+        assert!(validate_workspace_dir_with(&link, &env).is_err());
+
+        let cfg_p = user_config_path_with(&env).unwrap();
+        std::fs::create_dir_all(cfg_p.parent().unwrap()).unwrap();
+        std::fs::write(
+            &cfg_p,
+            serde_json::json!({ "format": 1, "workspace_dir": link.to_string_lossy() }).to_string(),
+        )
+        .unwrap();
+        assert_eq!(read_configured_workspace_with(&env), None, "tampered config must fail closed");
+
+        // Wrong format version must also fail closed.
+        std::fs::write(
+            &cfg_p,
+            serde_json::json!({ "format": 99, "workspace_dir": target.to_string_lossy() }).to_string(),
+        )
+        .unwrap();
+        assert_eq!(read_configured_workspace_with(&env), None);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

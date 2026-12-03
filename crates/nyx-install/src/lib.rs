@@ -19,6 +19,7 @@
 pub mod bundle;
 pub mod cli;
 pub mod connect_hook;
+pub mod discovery;
 pub mod manifest;
 pub mod notices;
 pub mod platform;

@@ -39,7 +39,8 @@ const ALLOWED: &[(&str, &[&str])] = &[
         ],
     ),
     ("nyx-connect", &[]),
-    ("nyx-install", &["nyx-connect"]),
+    // nyx-install depends on leaf nyx-store so user workspace config (`config.json`) validation and resolution stay single-sourced.
+    ("nyx-install", &["nyx-connect", "nyx-store"]),
     ("nyx-mcp", &["nyx-engine", "nyx-script"]), // the script tools (S7, ADR 94)
     ("nyx-script", &["nyx-engine"]),            // a third front-end (S4): scripts over Engine::call
     ("nyx", &["nyx-engine", "nyx-connect", "nyx-script"]), // crates/app

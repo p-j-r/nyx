@@ -5,6 +5,7 @@
 
 use crate::bundle::{exe_filename, IntegrityVerifier, PayloadSource};
 use crate::connect_hook::{self, ConnectPolicy};
+use crate::discovery::{analyze_path_conflicts, discover_all_installations};
 use crate::manifest::{
     discover_manifest_from_root, file_abs_path, new_install_id, utc_now_iso, DesktopEntry,
     FileAssociation, FileBase, FileRole, InstallLayout, InstallManifest, InstallScope,
@@ -12,12 +13,13 @@ use crate::manifest::{
 };
 use crate::platform::windows::{is_inside_dir, prepare_self_delete_sync_reaper_for_scope};
 use crate::platform::{HostPaths, LayoutPaths, PlatformBackend, PlatformOpts};
-use crate::process::{purge_cache_and_history, ProcessInspector};
+use crate::process::{purge_cache_and_history, ProcessInspector, RunningProc};
 use crate::report::{DoctorCheck, HostOutcome, InstallReport};
 use crate::safety::{
     create_dir_exclusive, create_private_temp_file, file_blake3_hex, is_symlink_or_reparse,
     open_exclusive_file, safe_remove_manifest_files, validate_install_root,
-    validate_or_create_secure_dir, validate_rel_path, verify_dir_no_symlinks_and_aligned,
+    validate_install_root_with_workspace, validate_or_create_secure_dir, validate_rel_path,
+    verify_dir_no_symlinks_and_aligned,
 };
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -26,10 +28,35 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 
+/// Typed classification of transaction failures used for GUI recovery and CLI exit codes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TxFailureKind {
+    RunningProcesses(Vec<RunningProc>),
+    BusySharedQueue {
+        workspace: PathBuf,
+        open_items: usize,
+        active_runner: bool,
+    },
+    AnotherInstallerRunning {
+        pid: u32,
+        lock_path: PathBuf,
+    },
+    ElevationRequired,
+    NonEmptyTargetDir(PathBuf),
+    ForeignSymlink(PathBuf),
+    WorkspaceOverlap {
+        install_root: PathBuf,
+        workspace: PathBuf,
+    },
+    Integrity,
+    Other,
+}
+
 /// Structured error carrying an installer CLI exit code (`0` ok, `1` error, `2` usage, `3` elevation, `4` busy, `5` integrity).
 #[derive(Debug)]
 pub struct ExitError {
     pub code: i32,
+    pub kind: TxFailureKind,
     pub msg: String,
 }
 
@@ -37,6 +64,15 @@ impl ExitError {
     pub fn new(code: i32, msg: impl Into<String>) -> Self {
         Self {
             code,
+            kind: TxFailureKind::Other,
+            msg: msg.into(),
+        }
+    }
+
+    pub fn with_kind(code: i32, kind: TxFailureKind, msg: impl Into<String>) -> Self {
+        Self {
+            code,
+            kind,
             msg: msg.into(),
         }
     }
@@ -57,7 +93,11 @@ pub fn exit_code_of(err: &anyhow::Error) -> i32 {
     let s = err.to_string().to_ascii_lowercase();
     if s.contains("administrator") || s.contains("root privileges") || s.contains("elevation") {
         3
-    } else if s.contains("currently running") || s.contains("shared solve queue") {
+    } else if s.contains("currently running")
+        || s.contains("running nyx process")
+        || s.contains("shared workspace queue")
+        || s.contains("shared solve queue")
+    {
         4
     } else if s.contains("blake3")
         || s.contains("corrupted")
@@ -70,10 +110,24 @@ pub fn exit_code_of(err: &anyhow::Error) -> i32 {
     }
 }
 
+pub fn failure_kind_of(err: &anyhow::Error) -> TxFailureKind {
+    if let Some(e) = err.downcast_ref::<ExitError>() {
+        if e.kind != TxFailureKind::Other {
+            return e.kind.clone();
+        }
+    }
+    match exit_code_of(err) {
+        3 => TxFailureKind::ElevationRequired,
+        5 => TxFailureKind::Integrity,
+        _ => TxFailureKind::Other,
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct TxOptions {
     pub scope: InstallScope,
     pub prefix: Option<PathBuf>,
+    pub workspace_dir: Option<PathBuf>,
     pub add_path: bool,
     pub desktop: bool,
     pub desktop_explicit: bool,
@@ -82,6 +136,10 @@ pub struct TxOptions {
     pub connect_policy: ConnectPolicy,
     pub dry_run: bool,
     pub force: bool,
+    pub force_terminate_procs: bool,
+    pub force_pause_queue: bool,
+    pub force_non_empty_target: bool,
+    pub force_foreign_symlinks: bool,
     pub allow_root_user: bool,
     pub purge_cache: bool,
     pub run_mcp_smoke: bool,
@@ -94,6 +152,7 @@ impl TxOptions {
         Self {
             scope: InstallScope::User,
             prefix: None,
+            workspace_dir: None,
             add_path: true,
             desktop: true,
             desktop_explicit: false,
@@ -102,12 +161,32 @@ impl TxOptions {
             connect_policy: ConnectPolicy::Detected,
             dry_run: false,
             force: false,
+            force_terminate_procs: false,
+            force_pause_queue: false,
+            force_non_empty_target: false,
+            force_foreign_symlinks: false,
             allow_root_user: false,
             purge_cache: false,
             run_mcp_smoke: true,
             uninstaller_stub: None,
             testing_reg_root: None,
         }
+    }
+
+    pub fn allow_terminate_procs(&self) -> bool {
+        self.force || self.force_terminate_procs
+    }
+
+    pub fn allow_pause_queue(&self) -> bool {
+        self.force || self.force_pause_queue
+    }
+
+    pub fn allow_non_empty_target(&self) -> bool {
+        self.force || self.force_non_empty_target
+    }
+
+    pub fn allow_foreign_symlinks(&self) -> bool {
+        self.force || self.force_foreign_symlinks
     }
 
     pub fn effective_scope(&self) -> InstallScope {
@@ -128,7 +207,7 @@ impl TxOptions {
             desktop_explicit: self.desktop_explicit,
             desktop_shortcut: self.desktop_shortcut,
             file_assoc: self.file_assoc,
-            force: self.force,
+            force: self.allow_foreign_symlinks(),
             allow_root_user: self.allow_root_user,
             dry_run: self.dry_run,
             testing_reg_root: self.testing_reg_root.clone(),
@@ -156,6 +235,7 @@ enum JournalOp {
     CreatedDesktop { entries: Vec<DesktopEntry> },
     EditedFileAssoc { assocs: Vec<FileAssociation> },
     ConnectedHosts { mcp_exe: String, ids: Vec<String> },
+    EditedWorkspaceConfig { path: String, previous_bytes: Option<Vec<u8>> },
 }
 
 struct Journal {
@@ -217,8 +297,12 @@ impl AdvisoryLock {
                         .and_then(|l| l.trim().parse::<u32>().ok())
                     {
                         if pid != std::process::id() && pid_is_alive(pid) {
-                            bail!(ExitError::new(
+                            bail!(ExitError::with_kind(
                                 4,
+                                TxFailureKind::AnotherInstallerRunning {
+                                    pid,
+                                    lock_path: path.clone(),
+                                },
                                 format!(
                                     "another nyx installer process (pid {pid}) holds {}",
                                     path.display()
@@ -294,6 +378,27 @@ fn replay_rollback_ops(
     let connect_env = paths.connect_env(backend.os());
     for op in ops.iter().rev() {
         match op {
+            JournalOp::EditedWorkspaceConfig {
+                path,
+                previous_bytes,
+            } => {
+                let p = Path::new(path);
+                if let Some(prev) = previous_bytes {
+                    if let Some(parent) = p.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let _ = nyx_store::util::write_atomic(p, prev);
+                } else {
+                    if std::fs::symlink_metadata(p)
+                        .is_ok_and(|m| !is_symlink_or_reparse(&m) && m.is_file())
+                    {
+                        let _ = std::fs::remove_file(p);
+                    }
+                    if let Some(parent) = p.parent() {
+                        let _ = std::fs::remove_dir(parent);
+                    }
+                }
+            }
             JournalOp::ConnectedHosts { mcp_exe, ids } => {
                 if let Some(env) = &connect_env {
                     for id in ids {
@@ -473,20 +578,22 @@ fn check_processes_and_queue(
     roots: &[&Path],
     inspector: &dyn ProcessInspector,
     workspace: Option<&Path>,
-    force: bool,
+    allow_terminate_procs: bool,
+    allow_pause_queue: bool,
     dry_run: bool,
 ) -> Result<(bool, Vec<String>)> {
     let mut warnings = Vec::new();
     for root in roots {
         let procs = inspector.running_in_root(root);
         if !procs.is_empty() {
-            if !force {
+            if !allow_terminate_procs {
                 let list: Vec<String> = procs
                     .iter()
                     .map(|p| format!("{} (pid {})", p.name, p.pid))
                     .collect();
-                bail!(ExitError::new(
+                bail!(ExitError::with_kind(
                     4,
+                    TxFailureKind::RunningProcesses(procs),
                     format!(
                         "running nyx process(es) in {}: {}. Close them first or re-run with --force.",
                         root.display(),
@@ -510,9 +617,14 @@ fn check_processes_and_queue(
     if let Some(ws) = workspace {
         let qs = inspector.shared_queue_status(ws);
         if qs.active_runner || qs.open_items > 0 {
-            if !force {
-                bail!(ExitError::new(
+            if !allow_pause_queue {
+                bail!(ExitError::with_kind(
                     4,
+                    TxFailureKind::BusySharedQueue {
+                        workspace: ws.to_path_buf(),
+                        open_items: qs.open_items,
+                        active_runner: qs.active_runner,
+                    },
                     format!(
                         "shared workspace queue at {} has {} open solve item(s){}. Wait for jobs or pass --force.",
                         ws.display(),
@@ -639,6 +751,32 @@ fn sweep_old_renamed_files(dir: &Path) {
     }
 }
 
+pub fn collect_shadow_warnings(
+    target_bin_dir: &Path,
+    target_scope: InstallScope,
+    backend: &dyn PlatformBackend,
+    paths: &HostPaths,
+) -> (crate::discovery::ShadowReport, Vec<String>) {
+    let current_exe = std::env::current_exe().ok();
+    let installs = discover_all_installations(None, current_exe.as_deref(), backend, paths);
+    let shadow = analyze_path_conflicts(target_bin_dir, target_scope, &installs, backend, paths);
+    let mut warnings = Vec::new();
+    for b in &shadow.shadowing {
+        warnings.push(format!(
+            "Another nyx binary precedes {} on PATH: {} ({})",
+            target_bin_dir.display(),
+            b.path.display(),
+            b.origin.label()
+        ));
+    }
+    if shadow.shadowed_by_system_hive {
+        warnings.push(
+            "A Windows system-wide PATH entry (HKLM) takes precedence over per-user PATH (HKCU); uninstall the system-wide nyx or install with --system if needed.".into(),
+        );
+    }
+    (shadow, warnings)
+}
+
 /// Executes Phase 1-7 atomic `install`, `upgrade`, or `repair` transaction.
 pub fn run_install_or_upgrade(
     action: &str,
@@ -653,6 +791,13 @@ pub fn run_install_or_upgrade(
     let effective_scope = opts.effective_scope();
     backend.check_elevation(effective_scope, opts.allow_root_user)?;
 
+    if effective_scope == InstallScope::System && opts.workspace_dir.is_some() {
+        bail!(ExitError::new(
+            2,
+            "--workspace cannot be combined with --system; configure a per-user workspace in nyx Settings or with a per-user install"
+        ));
+    }
+
     let install_root = match opts.prefix.clone() {
         Some(p) => {
             if backend.os() == TargetOs::Macos
@@ -666,14 +811,25 @@ pub fn run_install_or_upgrade(
         None => backend.default_install_root(effective_scope, paths)?,
     };
 
-    validate_install_root(
+    let cfg_env = paths.workspace_config_env(backend.os());
+    let validated_ws = if let Some(ref ws) = opts.workspace_dir {
+        let v = nyx_store::workspace::validate_workspace_dir_with(ws, &cfg_env)
+            .map_err(|e| anyhow::Error::new(ExitError::new(2, e)))?;
+        Some(v)
+    } else {
+        None
+    };
+    let active_workspace = validated_ws.clone().or_else(|| paths.documents_dir.clone());
+
+    validate_install_root_with_workspace(
         &install_root,
         backend.os(),
         effective_scope,
         paths.home.as_deref(),
         paths.local_appdata.as_deref(),
         paths.program_files.as_deref(),
-        opts.force,
+        active_workspace.as_deref(),
+        opts.allow_non_empty_target(),
     )?;
 
     let layout = backend.resolve_layout(&install_root, effective_scope, paths);
@@ -728,6 +884,10 @@ pub fn run_install_or_upgrade(
         );
         report.ai_hosts = host_outcomes;
         report.warnings.extend(w);
+        if opts.add_path {
+            let (_, sw) = collect_shadow_warnings(&layout.bin_dir, effective_scope, backend, paths);
+            report.warnings.extend(sw);
+        }
         report.next_steps.extend(next);
         emit_progress(on_progress, 7, 1.0, "Dry run complete");
         return Ok(report);
@@ -770,8 +930,9 @@ pub fn run_install_or_upgrade(
     let (paused_queue, proc_warnings) = check_processes_and_queue(
         &check_roots,
         inspector,
-        paths.documents_dir.as_deref(),
-        opts.force,
+        active_workspace.as_deref(),
+        opts.allow_terminate_procs(),
+        opts.allow_pause_queue(),
         opts.dry_run,
     )?;
     report.warnings.extend(proc_warnings);
@@ -961,7 +1122,7 @@ pub fn run_install_or_upgrade(
             &layout.bin_dir,
             layout.link_dir.as_deref(),
             &bin_names,
-            opts.force,
+            opts.allow_foreign_symlinks(),
             false,
         )?;
         if !symlinks.is_empty() {
@@ -1077,6 +1238,28 @@ pub fn run_install_or_upgrade(
         report.warnings.extend(c_warn);
         report.next_steps.extend(c_next);
 
+        if let Some(ref ws) = validated_ws {
+            if effective_scope != InstallScope::System {
+                if let Some(cfg_path) = nyx_store::workspace::user_config_path_with(&cfg_env) {
+                    let prev_bytes = std::fs::symlink_metadata(&cfg_path)
+                        .ok()
+                        .filter(|m| !is_symlink_or_reparse(m) && m.is_file())
+                        .and_then(|_| std::fs::read(&cfg_path).ok());
+                    nyx_store::workspace::write_configured_workspace_with(&cfg_env, Some(ws))
+                        .map_err(anyhow::Error::msg)?;
+                    journal.record(JournalOp::EditedWorkspaceConfig {
+                        path: cfg_path.display().to_string(),
+                        previous_bytes: prev_bytes,
+                    })?;
+                }
+            }
+        }
+
+        if opts.add_path {
+            let (_, sw) = collect_shadow_warnings(&layout.bin_dir, effective_scope, backend, paths);
+            report.warnings.extend(sw);
+        }
+
         // Phase 6: Write Manifest & MCP Smoke
         emit_progress(
             on_progress,
@@ -1144,7 +1327,7 @@ pub fn run_install_or_upgrade(
     })();
 
     if paused_queue {
-        if let Some(ws) = paths.documents_dir.as_deref() {
+        if let Some(ws) = active_workspace.as_deref() {
             let _ = inspector.resume_shared_queue(ws);
         }
     }
@@ -1247,7 +1430,8 @@ pub fn run_uninstall(
         &[install_root.as_path()],
         inspector,
         paths.documents_dir.as_deref(),
-        opts.force,
+        opts.allow_terminate_procs(),
+        opts.allow_pause_queue(),
         false,
     )?;
     report.warnings.extend(proc_warnings);
@@ -1375,6 +1559,13 @@ pub fn run_status(
             });
         }
     }
+    let (_, sw) = collect_shadow_warnings(
+        Path::new(&manifest.bin_dir),
+        manifest.scope,
+        backend,
+        paths,
+    );
+    report.warnings.extend(sw);
     Ok(report)
 }
 
@@ -1472,6 +1663,32 @@ pub fn run_doctor(
         }
     }
     report.doctor_checks.extend(plat_checks);
+
+    if let Some(m) = manifest_ref {
+        let (shadow, sw) =
+            collect_shadow_warnings(Path::new(&m.bin_dir), m.scope, backend, paths);
+        report.warnings.extend(sw);
+        report.doctor_checks.push(DoctorCheck {
+            name: "path_shadowing".into(),
+            tier: "optional".into(),
+            status: if shadow.shadowing.is_empty() {
+                "ok"
+            } else {
+                "warn"
+            }
+            .into(),
+            detail: if shadow.shadowing.is_empty() {
+                format!("no shadowing nyx binaries precede {}", m.bin_dir)
+            } else {
+                shadow
+                    .shadowing
+                    .iter()
+                    .map(|b| format!("{} ({})", b.path.display(), b.origin.label()))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            },
+        });
+    }
 
     // Check which hosts currently see nyx.
     if let (Some(env), Some(m)) = (paths.connect_env(backend.os()), manifest_ref) {

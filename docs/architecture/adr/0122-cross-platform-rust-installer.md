@@ -42,4 +42,16 @@ Several runtime assumptions in existing crates also assumed a flat developer dir
 
 ## Code
 
-`crates/nyx-install/*`, `tools/package_dist.sh`, `crates/nyx-engine/src/{materials,material_fetch}.rs`, `crates/nyx-script/src/lib.rs`, `crates/nyx-connect/src/{config,lib,server}.rs`, `crates/app/src/{main,app,examples,theme,shell,sheets,runfile}.rs`, `docs/architecture/contracts/install_{manifest,report}.v1.*`.
+`crates/nyx-install/*`, `crates/nyx-store/src/workspace.rs`, `crates/nyx-engine/src/shared_queue.rs`, `tools/package_dist.sh`, `crates/nyx-engine/src/{materials,material_fetch}.rs`, `crates/nyx-script/src/lib.rs`, `crates/nyx-connect/src/{config,lib,server,installs}.rs`, `crates/app/src/{main,app,console,examples,theme,shell,sheets,runfile}.rs`, `docs/architecture/contracts/install_{manifest,report}.v1.*`.
+
+## Amendment (2026-12-03)
+
+* **Configurable per-user workspace (`nyx-store::workspace`):**
+  * Persists an explicit `workspace_dir` preference in per-user `config.json` (`%APPDATA%\nyx\config.json` on Windows, `${XDG_CONFIG_HOME:-~/.config}/nyx/config.json` on Linux, `~/Library/Application Support/nyx/config.json` on macOS), validated against poison roots, symlinks/reparse points, and install trees on both write and read (`NYX_NO_USER_CONFIG=1` opts out for hermetic/test runs).
+  * Resolution precedence across desktop app (`nyx --workspace DIR`), engine shared-queue defaults, and installer diagnostics/UI is `CLI --workspace` > `NYX_WORKSPACE` > `config.json` > `~/Documents/nyx`. Installer dialogs and CLI help/prompts resolve the active workspace dynamically rather than hardcoding `"Documents/nyx"` or displaying a blanket preservation banner on fresh installs.
+  * `Settings -> WHERE THINGS LIVE` in `nyx` displays the workspace source and lets users update or reset `config.json` with a restart prompt (disabled when `NYX_WORKSPACE` overrides it).
+
+* **Multi-scope discovery, recovery UX, and binary identity (`nyx-install::discovery`, `nyx-connect::installs`, `crates/app`):**
+  * `discover_all_installations` locates existing installs across `--prefix`, `current_exe`, default User and System roots, and Windows Add/Remove Programs (`InstallLocation`), letting the wizard inspect versions, switch cleanly to uninstall before reinstalling, and recover from typed `TxFailureKind` failures (`Back`, close running `nyx`, pause shared queue, switch to User scope, copyable elevation commands, replace conflicting symlinks, or change non-empty/overlapping folders) while preserving frozen `install_manifest.v1` and `install_report.v1` schemas.
+  * `scan_path_binaries` and `analyze_path_conflicts` detect competing `nyx` binaries on `PATH` (including Windows `HKLM`-before-`HKCU` order) and `$CARGO_HOME/bin`, surfacing warnings in the wizard, `nyx-setup status`, and `doctor` (`path_shadowing` optional check).
+  * `nyx -VV` (`--version --verbose`), `Settings -> INSTALLATION / BINARY`, and window titles (`"nyx (local build)"` / `"nyx (cargo)"`) identify the running build, and `nyx-gui.lock` (`FILE_SHARE_READ` on Windows, JSON lease `{pid, exe, version, ts}`) enables `open-request.json` `mismatch_exe` warnings in the running window when another binary targets the same workspace.
