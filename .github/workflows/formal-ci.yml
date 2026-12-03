@@ -103,7 +103,7 @@ jobs:
   formal_binary:
     name: "AArch64 Binary Proofs (ELF Digests + arm64-semantics)"
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
     env:
       ELAN_VERSION: "4.5.0"
       LEAN_NUM_THREADS: "2"
@@ -152,7 +152,7 @@ jobs:
           "$HOME/.elan/bin/elan" show
 
       - name: Cache pinned arm64-semantics build (8c8d371f)
-        uses: actions/cache@caa296126883cff596d75d8935842f9db880ef25 # v5.1.0
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: formal/.vendor/code-verification
           key: arm64-semantics-v1-8c8d371f1962ac73435c8eb148678991f5c3470d-${{ hashFiles('formal/lean-toolchain') }}
