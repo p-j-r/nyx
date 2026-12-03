@@ -39,6 +39,16 @@ const MAGIC: &[u8; 4] = b"FMSH";
 const VERSION_V2: u8 = 2;
 const VERSION_V3: u8 = 3;
 
+/// Hard upper bound on a single decompressed block (`512 MiB`) to prevent OOM DoS on crafted inputs.
+const MAX_BLOCK_RAW_BYTES: usize = 512 * 1024 * 1024;
+/// Initial pre-allocation cap before stream payloads are verified.
+const SAFE_PREALLOC_CAP: usize = 65_536;
+
+#[inline]
+fn max_decomp_bytes(rem: usize) -> usize {
+    rem.saturating_mul(1 << 14).saturating_add(64).min(MAX_BLOCK_RAW_BYTES)
+}
+
 fn put_varint(out: &mut Vec<u8>, mut v: u64) {
     while v >= 0x80 {
         out.push((v as u8 & 0x7F) | 0x80);
@@ -73,16 +83,26 @@ struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
+    #[inline]
+    fn remaining(&self) -> usize {
+        self.b.len().saturating_sub(self.i)
+    }
+
     fn byte(&mut self) -> Result<u8, String> {
         let v = *self.b.get(self.i).ok_or("unexpected end of data")?;
         self.i += 1;
         Ok(v)
     }
+
     fn varint(&mut self) -> Result<u64, String> {
-        let (mut v, mut shift) = (0u64, 0);
+        let (mut v, mut shift) = (0u64, 0u32);
         loop {
             let b = self.byte()?;
-            v |= ((b & 0x7F) as u64) << shift;
+            let payload = (b & 0x7F) as u64;
+            if shift == 63 && payload > 1 {
+                return Err("varint overflow".into());
+            }
+            v |= payload << shift;
             if b & 0x80 == 0 {
                 return Ok(v);
             }
@@ -92,9 +112,15 @@ impl<'a> Reader<'a> {
             }
         }
     }
+
+    fn varint_usize(&mut self) -> Result<usize, String> {
+        usize::try_from(self.varint()?).map_err(|_| "varint overflows usize".into())
+    }
+
     fn bytes(&mut self, n: usize) -> Result<&'a [u8], String> {
-        let s = self.b.get(self.i..self.i + n).ok_or("unexpected end of data")?;
-        self.i += n;
+        let end = self.i.checked_add(n).ok_or("slice length overflow")?;
+        let s = self.b.get(self.i..end).ok_or("unexpected end of data")?;
+        self.i = end;
         Ok(s)
     }
 }
@@ -155,19 +181,31 @@ fn put_block(out: &mut Vec<u8>, data: &[u8]) {
     }
 }
 
-fn get_block(r: &mut Reader) -> Result<Vec<u8>, String> {
+fn get_block_bounded(r: &mut Reader, max_raw: usize) -> Result<Vec<u8>, String> {
+    let cap = max_raw.min(MAX_BLOCK_RAW_BYTES);
     let tag = r.byte()?;
-    let raw_len = r.varint()? as usize;
+    let raw_len = r.varint_usize()?;
+    if raw_len > cap {
+        return Err("block length exceeds bound".into());
+    }
     match tag {
         0 => Ok(r.bytes(raw_len)?.to_vec()),
         1 | 2 => {
-            let cl = r.varint()? as usize;
+            let cl = r.varint_usize()?;
             let body = r.bytes(cl)?;
-            // the coder cannot produce more than 8 bytes per byte of input; bound the allocation
-            if raw_len > cl.saturating_mul(1 << 14).saturating_add(64) {
+            // Range coder expansion bound + caller bound before allocating `raw_len` bytes.
+            let coder_limit = cl
+                .checked_mul(1 << 14)
+                .and_then(|x| x.checked_add(64))
+                .unwrap_or(usize::MAX);
+            if raw_len > coder_limit {
                 return Err("implausible block length".into());
             }
-            Ok(entropy::decompress(body, raw_len, if tag == 1 { Model::Order0 } else { Model::Order1 }))
+            Ok(entropy::decompress(
+                body,
+                raw_len,
+                if tag == 1 { Model::Order0 } else { Model::Order1 },
+            ))
         }
         t => Err(format!("unknown block tag {t}")),
     }
@@ -175,7 +213,8 @@ fn get_block(r: &mut Reader) -> Result<Vec<u8>, String> {
 
 fn planes(bits: &[u64]) -> Vec<u8> {
     let n = bits.len();
-    let mut out = vec![0u8; n * 8];
+    let total = n.checked_mul(8).expect("plane buffer size overflow");
+    let mut out = vec![0u8; total];
     for (i, b) in bits.iter().enumerate() {
         for (j, byte) in b.to_le_bytes().into_iter().enumerate() {
             out[j * n + i] = byte;
@@ -185,7 +224,8 @@ fn planes(bits: &[u64]) -> Vec<u8> {
 }
 
 fn unplane(bytes: &[u8], n: usize) -> Result<Vec<u64>, String> {
-    if bytes.len() != n * 8 {
+    let expected = n.checked_mul(8).ok_or("byte-plane length overflow")?;
+    if bytes.len() != expected {
         return Err("byte-plane length mismatch".into());
     }
     Ok((0..n).map(|i| u64::from_le_bytes(std::array::from_fn(|j| bytes[j * n + i]))).collect())
@@ -243,9 +283,19 @@ fn put_f64s(out: &mut Vec<u8>, vals: &[f64]) {
 
 fn get_f64s(r: &mut Reader, n: usize) -> Result<Vec<f64>, String> {
     match r.byte()? {
-        0 => Ok(unplane(&get_block(r)?, n)?.into_iter().map(f64::from_bits).collect()),
+        0 => {
+            let byte_len = n.checked_mul(8).ok_or("f64 byte-plane size overflow")?;
+            Ok(unplane(&get_block_bounded(r, byte_len)?, n)?
+                .into_iter()
+                .map(f64::from_bits)
+                .collect())
+        }
         1 => {
-            let stream = get_block(r)?;
+            let max_stream = n.saturating_mul(9).max(64);
+            let stream = get_block_bounded(r, max_stream)?;
+            if stream.len() < n {
+                return Err("unexpected end of coordinate stream".into());
+            }
             let mut s = Reader { b: &stream, i: 0 };
             let mut out = Vec::with_capacity(n);
             let mut prev = 0u64;
@@ -272,17 +322,27 @@ fn get_f64s(r: &mut Reader, n: usize) -> Result<Vec<f64>, String> {
             Ok(out)
         }
         2 => {
-            let nt = r.varint()? as usize;
+            let nt = r.varint_usize()?;
             if nt > n {
                 return Err("dictionary larger than array".into());
             }
-            let table = unplane(&get_block(r)?, nt)?;
-            let stream = get_block(r)?;
+            if n > 0 && nt == 0 {
+                return Err("empty dictionary for non-empty array".into());
+            }
+            let table_bytes = nt.checked_mul(8).ok_or("dictionary byte-plane size overflow")?;
+            let table = unplane(&get_block_bounded(r, table_bytes)?, nt)?;
+            let stream = get_block_bounded(r, n.saturating_mul(10).max(64))?;
+            if stream.len() < n {
+                return Err("unexpected end of dictionary stream".into());
+            }
             let mut s = Reader { b: &stream, i: 0 };
             let mut out = Vec::with_capacity(n);
             for _ in 0..n {
-                let k = s.varint()? as usize;
+                let k = s.varint_usize()?;
                 out.push(f64::from_bits(*table.get(k).ok_or("dictionary index out of range")?));
+            }
+            if s.i != stream.len() {
+                return Err("trailing bytes in dictionary stream".into());
             }
             Ok(out)
         }
@@ -308,14 +368,19 @@ fn put_runs(out: &mut Vec<u8>, vals: impl Iterator<Item = i64>) {
 }
 
 fn get_runs(r: &mut Reader, n: usize) -> Result<Vec<i64>, String> {
-    let stream = get_block(r)?;
+    let max_stream = n.saturating_mul(20).saturating_add(16);
+    let stream = get_block_bounded(r, max_stream)?;
     let mut s = Reader { b: &stream, i: 0 };
-    let nr = s.varint()? as usize;
-    let mut out = Vec::with_capacity(n);
+    let nr = s.varint_usize()?;
+    if nr > s.remaining() / 2 {
+        return Err("implausible run count".into());
+    }
+    let mut out = Vec::with_capacity(n.min(SAFE_PREALLOC_CAP));
     for _ in 0..nr {
         let v = unzigzag(s.varint()?);
-        let c = s.varint()? as usize;
-        if out.len() + c > n {
+        let c = s.varint_usize()?;
+        let new_len = out.len().checked_add(c).ok_or("run-length overflow")?;
+        if new_len > n {
             return Err("run-length overflow".into());
         }
         out.extend(std::iter::repeat_n(v, c));
@@ -342,34 +407,58 @@ fn put_conn(out: &mut Vec<u8>, conn: &[u32], offsets: &[u32]) {
 }
 
 fn get_conn(r: &mut Reader, sizes: &[usize], n_points: usize) -> Result<Vec<u32>, String> {
-    let stream = get_block(r)?;
+    let total_conn = sizes
+        .iter()
+        .try_fold(0usize, |acc, &sz| acc.checked_add(sz))
+        .ok_or("connectivity length overflow")?;
+    let _ = u32::try_from(total_conn).map_err(|_| "connectivity exceeds u32 offsets")?;
+    let stream = get_block_bounded(r, total_conn.saturating_mul(10).max(64))?;
+    if stream.len() < total_conn {
+        return Err("unexpected end of connectivity stream".into());
+    }
     let mut s = Reader { b: &stream, i: 0 };
-    let mut conn = Vec::with_capacity(sizes.iter().sum());
+    let mut conn = Vec::with_capacity(total_conn);
     let mut prev_first = 0i64;
     for &sz in sizes {
-        let first = prev_first + unzigzag(s.varint()?);
+        if sz == 0 {
+            return Err("empty connectivity entry".into());
+        }
+        let first = prev_first
+            .checked_add(unzigzag(s.varint()?))
+            .ok_or("connectivity delta overflow")?;
         prev_first = first;
-        conn.push(first as u32);
+        let first_u32 = u32::try_from(first).map_err(|_| "vertex id out of range")?;
+        if first_u32 as usize >= n_points {
+            return Err("vertex id out of range".into());
+        }
+        conn.push(first_u32);
         for _ in 1..sz {
-            conn.push((first + unzigzag(s.varint()?)) as u32);
+            let v_i64 = first
+                .checked_add(unzigzag(s.varint()?))
+                .ok_or("connectivity delta overflow")?;
+            let v_u32 = u32::try_from(v_i64).map_err(|_| "vertex id out of range")?;
+            if v_u32 as usize >= n_points {
+                return Err("vertex id out of range".into());
+            }
+            conn.push(v_u32);
         }
     }
     if s.i != stream.len() {
         return Err("trailing bytes in connectivity".into());
     }
-    if conn.iter().any(|&v| v as usize >= n_points) {
-        return Err("vertex id out of range".into());
-    }
     Ok(conn)
 }
 
-fn offsets_of(sizes: &[usize]) -> Vec<u32> {
-    std::iter::once(0)
-        .chain(sizes.iter().scan(0u32, |s, &n| {
-            *s += n as u32;
-            Some(*s)
-        }))
-        .collect()
+fn offsets_of(sizes: &[usize]) -> Result<Vec<u32>, String> {
+    let mut out = Vec::with_capacity(sizes.len().checked_add(1).ok_or("offset table overflow")?);
+    let mut acc = 0u32;
+    out.push(0);
+    for &n in sizes {
+        let step = u32::try_from(n).map_err(|_| "offset step overflow")?;
+        acc = acc.checked_add(step).ok_or("offset sum overflow")?;
+        out.push(acc);
+    }
+    Ok(out)
 }
 
 /// Encode a mesh without results.
@@ -406,7 +495,7 @@ pub fn encode_steps<const D: usize>(m: &CellMesh<D>, steps: &[Step]) -> Vec<u8> 
             for &(pr, _) in &m.edge_nodes {
                 en_conn.extend_from_slice(&pr);
             }
-            let en_off = offsets_of(&vec![2; m.edge_nodes.len()]);
+            let en_off = offsets_of(&vec![2; m.edge_nodes.len()]).expect("edge_nodes offsets");
             put_conn(&mut o, &en_conn, &en_off);
             for a in 0..D {
                 let col: Vec<f64> = m.edge_nodes.iter().map(|&(_, p)| p[a]).collect();
@@ -419,7 +508,7 @@ pub fn encode_steps<const D: usize>(m: &CellMesh<D>, steps: &[Step]) -> Vec<u8> 
             for &pr in &m.qp_edges {
                 qp_conn.extend_from_slice(&pr);
             }
-            let qp_off = offsets_of(&vec![2; m.qp_edges.len()]);
+            let qp_off = offsets_of(&vec![2; m.qp_edges.len()]).expect("qp_edges offsets");
             put_conn(&mut o, &qp_conn, &qp_off);
         }
         put_varint(&mut o, m.quad_face_nodes.len() as u64);
@@ -428,7 +517,7 @@ pub fn encode_steps<const D: usize>(m: &CellMesh<D>, steps: &[Step]) -> Vec<u8> 
             for &(q, _) in &m.quad_face_nodes {
                 qf_conn.extend_from_slice(&q);
             }
-            let qf_off = offsets_of(&vec![4; m.quad_face_nodes.len()]);
+            let qf_off = offsets_of(&vec![4; m.quad_face_nodes.len()]).expect("quad_face_nodes offsets");
             put_conn(&mut o, &qf_conn, &qf_off);
             for a in 0..D {
                 let col: Vec<f64> = m.quad_face_nodes.iter().map(|&(_, p)| p[a]).collect();
@@ -441,7 +530,8 @@ pub fn encode_steps<const D: usize>(m: &CellMesh<D>, steps: &[Step]) -> Vec<u8> 
         put_varint(&mut o, s.fields.len() as u64);
         for f in &s.fields {
             let count = if f.location == Location::Point { m.n_points() } else { m.n_cells() };
-            assert_eq!(f.data.len(), count * f.components, "field {:?} has the wrong length", f.name);
+            let expected = count.checked_mul(f.components).expect("field length overflow");
+            assert_eq!(f.data.len(), expected, "field {:?} has the wrong length", f.name);
             assert!((1..=255).contains(&f.components));
             put_varint(&mut o, f.name.len() as u64);
             o.extend_from_slice(f.name.as_bytes());
@@ -462,6 +552,9 @@ pub fn decode<const D: usize>(bytes: &[u8]) -> Result<CellMesh<D>, String> {
 
 /// Decode a mesh and its result steps, verifying the checksum.
 pub fn decode_dataset<const D: usize>(bytes: &[u8]) -> Result<Dataset<D>, String> {
+    if D != 2 && D != 3 {
+        return Err(format!("unsupported mesh dimension {D}"));
+    }
     if bytes.len() < 4 + 2 + 4 {
         return Err("too short".into());
     }
@@ -480,24 +573,59 @@ pub fn decode_dataset<const D: usize>(bytes: &[u8]) -> Result<Dataset<D>, String
     if r.byte()? as usize != D {
         return Err("dimension mismatch".into());
     }
-    let (np, nc, nf, ns) = (r.varint()? as usize, r.varint()? as usize, r.varint()? as usize, r.varint()? as usize);
+    let (np, nc, nf, ns) = (
+        r.varint_usize()?,
+        r.varint_usize()?,
+        r.varint_usize()?,
+        r.varint_usize()?,
+    );
+    // Validate entity counts against remaining compressed bytes BEFORE allocating mesh/step arrays.
+    let max_entities = max_decomp_bytes(r.remaining());
+    if np > max_entities
+        || nc > max_entities / 3
+        || nf > max_entities
+        || ns > r.remaining() / 9
+    {
+        return Err("implausible header entity count".into());
+    }
     let axes: Vec<Vec<f64>> = (0..D).map(|_| get_f64s(&mut r, np)).collect::<Result<_, _>>()?;
     let mut m = CellMesh::<D>::new();
     m.points = (0..np).map(|i| std::array::from_fn(|a| axes[a][i])).collect();
     m.types = get_runs(&mut r, nc)?
-        .iter()
-        .map(|&c| CellType::from_code(c as u8).filter(|t| t.dim() == D).ok_or("bad cell type".to_string()))
+        .into_iter()
+        .map(|c| {
+            u8::try_from(c)
+                .ok()
+                .and_then(CellType::from_code)
+                .filter(|t| t.dim() == D)
+                .ok_or_else(|| "bad cell type".to_string())
+        })
         .collect::<Result<_, _>>()?;
     let sizes: Vec<usize> = m.types.iter().map(|t| t.nv()).collect();
     m.conn = get_conn(&mut r, &sizes, np)?;
-    m.offsets = offsets_of(&sizes);
-    m.label = get_runs(&mut r, nc)?.into_iter().map(|v| v as i32).collect();
-    let fsizes: Vec<usize> = get_runs(&mut r, nf)?.into_iter().map(|v| v as usize).collect();
+    m.offsets = offsets_of(&sizes)?;
+    m.label = get_runs(&mut r, nc)?
+        .into_iter()
+        .map(|v| i32::try_from(v).map_err(|_| "cell label out of i32 range".to_string()))
+        .collect::<Result<_, _>>()?;
+    let fsizes: Vec<usize> = get_runs(&mut r, nf)?
+        .into_iter()
+        .map(|v| {
+            let sz = usize::try_from(v).map_err(|_| "negative or overflowing facet node count".to_string())?;
+            if !(1..=16).contains(&sz) {
+                return Err(format!("invalid facet node count {sz}"));
+            }
+            Ok(sz)
+        })
+        .collect::<Result<_, _>>()?;
     m.facet_conn = get_conn(&mut r, &fsizes, np)?;
-    m.facet_offsets = offsets_of(&fsizes);
-    m.facet_label = get_runs(&mut r, nf)?.into_iter().map(|v| v as i32).collect();
+    m.facet_offsets = offsets_of(&fsizes)?;
+    m.facet_label = get_runs(&mut r, nf)?
+        .into_iter()
+        .map(|v| i32::try_from(v).map_err(|_| "facet label out of i32 range".to_string()))
+        .collect::<Result<_, _>>()?;
     if version == VERSION_V3 {
-        let n_en = r.varint()? as usize;
+        let n_en = r.varint_usize()?;
         if n_en > 0 {
             let en_conn = get_conn(&mut r, &vec![2; n_en], np)?;
             let en_axes: Vec<Vec<f64>> = (0..D).map(|_| get_f64s(&mut r, n_en)).collect::<Result<_, _>>()?;
@@ -509,7 +637,7 @@ pub fn decode_dataset<const D: usize>(bytes: &[u8]) -> Result<Dataset<D>, String
                 })
                 .collect();
         }
-        let n_qp = r.varint()? as usize;
+        let n_qp = r.varint_usize()?;
         if n_qp > 0 {
             let qp_conn = get_conn(&mut r, &vec![2; n_qp], np)?;
             m.qp_edges = (0..n_qp)
@@ -520,7 +648,7 @@ pub fn decode_dataset<const D: usize>(bytes: &[u8]) -> Result<Dataset<D>, String
                 })
                 .collect();
         }
-        let n_qf = r.varint()? as usize;
+        let n_qf = r.varint_usize()?;
         if n_qf > 0 {
             let qf_conn = get_conn(&mut r, &vec![4; n_qf], np)?;
             let qf_axes: Vec<Vec<f64>> = (0..D).map(|_| get_f64s(&mut r, n_qf)).collect::<Result<_, _>>()?;
@@ -537,13 +665,16 @@ pub fn decode_dataset<const D: usize>(bytes: &[u8]) -> Result<Dataset<D>, String
                 .collect();
         }
     }
-    let mut steps = Vec::new();
+    let mut steps = Vec::with_capacity(ns.min(SAFE_PREALLOC_CAP));
     for _ in 0..ns {
         let value = f64::from_bits(u64::from_le_bytes(r.bytes(8)?.try_into().unwrap()));
-        let nfld = r.varint()? as usize;
-        let mut fields = Vec::new();
+        let nfld = r.varint_usize()?;
+        if nfld > r.remaining() / 6 {
+            return Err("implausible field count in step".into());
+        }
+        let mut fields = Vec::with_capacity(nfld.min(SAFE_PREALLOC_CAP));
         for _ in 0..nfld {
-            let nl = r.varint()? as usize;
+            let nl = r.varint_usize()?;
             let name = String::from_utf8(r.bytes(nl)?.to_vec()).map_err(|_| "field name is not UTF-8")?;
             let location = match r.byte()? {
                 0 => Location::Point,
@@ -551,8 +682,14 @@ pub fn decode_dataset<const D: usize>(bytes: &[u8]) -> Result<Dataset<D>, String
                 _ => return Err("bad field location".into()),
             };
             let components = r.byte()? as usize;
+            if components == 0 {
+                return Err("field components must be non-zero".into());
+            }
             let count = if location == Location::Point { np } else { nc };
-            let data = get_f64s(&mut r, count * components)?;
+            let total_vals = count
+                .checked_mul(components)
+                .ok_or("field element count overflow")?;
+            let data = get_f64s(&mut r, total_vals)?;
             fields.push(Field { name, location, components, data });
         }
         steps.push(Step { value, fields });
@@ -662,6 +799,106 @@ mod tests {
         assert!(decode::<2>(&bad).is_err());
         assert!(decode::<2>(&e[..e.len() - 7]).is_err());
         assert!(decode::<3>(&e).is_err());
+    }
+
+    fn with_crc(mut body: Vec<u8>) -> Vec<u8> {
+        let crc = crc32(&body);
+        body.extend_from_slice(&crc.to_le_bytes());
+        body
+    }
+
+    #[test]
+    fn rejects_malicious_huge_counts_and_overflows_without_panic_or_oom() {
+        // 1. Reader::bytes overflow (`self.i + usize::MAX`)
+        let mut rd = Reader { b: &[1, 2, 3], i: 2 };
+        assert!(rd.bytes(usize::MAX).is_err());
+
+        // 2. Overlong / overflowing 10-byte LEB128 varint (`0xFF * 9, 0x7F`)
+        let mut bad_vi = vec![0xFFu8; 9];
+        bad_vi.push(0x7F);
+        assert!(Reader { b: &bad_vi, i: 0 }.varint().is_err());
+
+        // 3. Valid CRC header claiming `n_points = u64::MAX` / `1_000_000_000`
+        for &(np, nc, nf, ns) in &[
+            (u64::MAX, 1u64, 0u64, 0u64),
+            (1_000_000_000, 1, 0, 0),
+            (3, 1_000_000_000, 0, 0),
+            (3, 1, 1_000_000_000, 0),
+            (3, 1, 0, 1_000_000_000),
+        ] {
+            let mut pkt = Vec::new();
+            pkt.extend_from_slice(MAGIC);
+            pkt.push(VERSION_V2);
+            pkt.push(2);
+            put_varint(&mut pkt, np);
+            put_varint(&mut pkt, nc);
+            put_varint(&mut pkt, nf);
+            put_varint(&mut pkt, ns);
+            let framed = with_crc(pkt);
+            assert!(decode_dataset::<2>(&framed).is_err());
+        }
+
+        // 4. Valid CRC header with small `np = 1`, `nc = 0`, `nf = 0`, `ns = 0`, but coordinate
+        //    block claiming huge `raw_len` (tag 0 raw and tag 1 compressed)
+        for tag in [0u8, 1u8] {
+            let mut pkt = Vec::new();
+            pkt.extend_from_slice(MAGIC);
+            pkt.push(VERSION_V2);
+            pkt.push(2);
+            put_varint(&mut pkt, 1); // np
+            put_varint(&mut pkt, 0); // nc
+            put_varint(&mut pkt, 0); // nf
+            put_varint(&mut pkt, 0); // ns
+            pkt.push(1); // f64 Gorilla XOR flag
+            pkt.push(tag);
+            put_varint(&mut pkt, (1u64 << 40) + 7); // huge raw_len
+            if tag == 1 {
+                put_varint(&mut pkt, 2); // tiny comp_len
+                pkt.extend_from_slice(&[0, 0]);
+            }
+            let framed = with_crc(pkt);
+            assert!(decode_dataset::<2>(&framed).is_err());
+        }
+
+        // 5. Negative facet size (`-1`) in `fsizes` and negative connectivity delta (`-5`)
+        {
+            let mut pkt = Vec::new();
+            pkt.extend_from_slice(MAGIC);
+            pkt.push(VERSION_V2);
+            pkt.push(2);
+            put_varint(&mut pkt, 3); // np
+            put_varint(&mut pkt, 1); // nc
+            put_varint(&mut pkt, 1); // nf
+            put_varint(&mut pkt, 0); // ns
+            for _ in 0..2 {
+                put_f64s(&mut pkt, &[0.0, 1.0, 0.0]);
+            }
+            put_runs(&mut pkt, [0i64].into_iter()); // Tri
+            put_conn(&mut pkt, &[0, 1, 2], &[0, 3]);
+            put_runs(&mut pkt, [1i64].into_iter());
+            // Malicious negative facet node count `-1`
+            put_runs(&mut pkt, [-1i64].into_iter());
+            put_block(&mut pkt, &[0]);
+            put_runs(&mut pkt, [1i64].into_iter());
+            let framed = with_crc(pkt);
+            assert!(decode_dataset::<2>(&framed).is_err());
+        }
+
+        // 6. Step with huge `nfld` or `nl` string length overflow
+        {
+            let mut m = CellMesh::<2>::new();
+            m.points = vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
+            m.push_cell(CellType::Tri, &[0, 1, 2], 1);
+            let mut raw = encode(&m);
+            // Strip CRC and rewrite `ns = 0` -> `ns = 1` with huge `nfld`
+            raw.truncate(raw.len() - 4);
+            // Replace header's `ns = 0` (byte at index 9: MAGIC(4)+VER(1)+D(1)+np(1)+nc(1)+nf(1)=9)
+            raw[9] = 1;
+            raw.extend_from_slice(&0.0f64.to_bits().to_le_bytes());
+            put_varint(&mut raw, 1_000_000); // nfld = 1M in 0 remaining bytes
+            let framed = with_crc(raw);
+            assert!(decode_dataset::<2>(&framed).is_err());
+        }
     }
 
     fn lcg(seed: &mut u64) -> u64 {

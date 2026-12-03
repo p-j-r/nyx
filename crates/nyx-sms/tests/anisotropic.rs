@@ -72,7 +72,7 @@ fn cubic_plate_stiffness_depends_on_orientation_like_the_compliance_formula() {
         );
         spec.bcs = vec![
             Bc { labels: vec![1], kind: fixed([true, false, false]) },
-            Bc { labels: vec![2], kind: fixed([false, true, false]) },
+            Bc { labels: vec![2], kind: fixed([false, false, true]) },
             Bc { labels: vec![4], kind: BcKind::Load([sigma, 0.0, 0.0]) },
         ];
         let r = solve_solid(&mesh, &spec).unwrap();

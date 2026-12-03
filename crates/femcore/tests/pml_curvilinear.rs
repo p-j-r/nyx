@@ -38,11 +38,11 @@ fn verify_pml_sdist_bounds<const D: usize>(
     let mut scratch_n = Vec::with_capacity(27);
     let mut scratch_dn = Vec::with_capacity(27);
 
-    for ci in 0..cm.n_cells() {
-        let Some(spec) = pml_map.get(&cm.label[ci]) else {
+    for (ci, &label) in cm.label.iter().enumerate().take(cm.n_cells()) {
+        let Some(spec) = pml_map.get(&label) else {
             continue;
         };
-        assert!(spec.is_active(), "PML domain {} must be active", cm.label[ci]);
+        assert!(spec.is_active(), "PML domain {label} must be active");
         let iso = IsoparametricCell::from_mesh(md, ci);
         let qrule = quad_rule_mixed(iso.cell_type, 2);
         for xi in &qrule.pts {
@@ -452,8 +452,8 @@ fn topology_7_3d_spherical_thin_curved_prism_shells_preserve_ids_and_jacobian() 
         "3D curved spherical shells at h_R/R_in = 0.01 must have min_pml_scaled_jacobian > 0.3, got {min_sj}"
     );
     // Physical vertices and cells must keep exact IDs 0..np and 0..nc!
-    for v in 0..np {
-        assert_eq!(cells.points[v], phys.mesh.point(v), "physical vertex {v} shifted");
+    for (v, &cpt) in cells.points.iter().enumerate().take(np) {
+        assert_eq!(cpt, phys.mesh.point(v), "physical vertex {v} shifted");
     }
     for c in 0..nc {
         assert_eq!(cells.cell(c), phys.mesh.cell(c), "physical cell {c} connectivity changed");
@@ -584,8 +584,11 @@ fn ray_invariance_guard_rejects_spherical_on_layered_wafer_and_cylindrical_on_pi
     let air = m.box_("air", (-2.0, -2.0, 0.0), (2.0, 2.0, 2.0));
     m.overlay(&[("sub", sub), ("air", air)]);
     m.absorbing_layer("pml", PmlCoordKind::Spherical, 0.5, 6.0);
-    let ev = m.eval(Tier::Complex).unwrap();
-    let err = validate_pml_ray_invariance(&ev).expect_err("Spherical PML on layered wafer must fail");
+    let err = m
+        .eval(Tier::Complex)
+        .map_err(|e| e.to_string())
+        .and_then(|ev| validate_pml_ray_invariance(&ev))
+        .expect_err("Spherical PML on layered wafer must fail");
     assert!(
         err.contains("Spherical PML") && err.contains("Cylindrical") && err.contains("Cartesian"),
         "unexpected error: {err}"
@@ -599,8 +602,11 @@ fn ray_invariance_guard_rejects_spherical_on_layered_wafer_and_cylindrical_on_pi
     m.overlay(&[("air", air), ("sub", sub)]);
     m.cut("axis", (1.0, 0.0, 0.0), 0.0, Keep::Above);
     m.absorbing_layer_auto("pml");
-    let ev = m.eval(Tier::Complex).unwrap();
-    let err = validate_pml_ray_invariance(&ev).expect_err("2D-axi Spherical PML across horizontal layer must fail");
+    let err = m
+        .eval(Tier::Complex)
+        .map_err(|e| e.to_string())
+        .and_then(|ev| validate_pml_ray_invariance(&ev))
+        .expect_err("2D-axi Spherical PML across horizontal layer must fail");
     assert!(err.contains("Spherical PML") && err.contains("Cylindrical"), "unexpected error: {err}");
 
     // 3. 3D Cylindrical PML with an extruded waveguide piercing the barrel wall r = R_in (d_r eps != 0) -> rejected
@@ -611,8 +617,11 @@ fn ray_invariance_guard_rejects_spherical_on_layered_wafer_and_cylindrical_on_pi
     let wg = m.intersect("wg", &[air, wg_box]);
     m.overlay(&[("sub", sub), ("air", air), ("wg", wg)]);
     m.absorbing_layer_auto("pml");
-    let ev = m.eval(Tier::Complex).unwrap();
-    let err = validate_pml_ray_invariance(&ev).expect_err("Cylindrical PML with piercing waveguide must fail");
+    let err = m
+        .eval(Tier::Complex)
+        .map_err(|e| e.to_string())
+        .and_then(|ev| validate_pml_ray_invariance(&ev))
+        .expect_err("Cylindrical PML with piercing waveguide must fail");
     assert!(err.contains("Cylindrical PML") && err.contains("Cartesian"), "unexpected error: {err}");
 
     // 4. 3D Cylindrical PML with a conductive Op::Sheet CPW trace piercing the barrel wall -> rejected
@@ -623,7 +632,10 @@ fn ray_invariance_guard_rejects_spherical_on_layered_wafer_and_cylindrical_on_pi
     m.sheet("cpw_trace", trace_p, 0.0);
     m.overlay(&[("sub", sub), ("air", air)]);
     m.absorbing_layer_auto("pml");
-    let ev = m.eval(Tier::Complex).unwrap();
-    let err = validate_pml_ray_invariance(&ev).expect_err("Cylindrical PML with piercing Sheet must fail");
+    let err = m
+        .eval(Tier::Complex)
+        .map_err(|e| e.to_string())
+        .and_then(|ev| validate_pml_ray_invariance(&ev))
+        .expect_err("Cylindrical PML with piercing Sheet must fail");
     assert!(err.contains("Cylindrical PML") && err.contains("Sheet 'cpw_trace'"), "unexpected error: {err}");
 }

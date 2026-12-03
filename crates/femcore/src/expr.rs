@@ -1,8 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-nyx-Commercial
 // Copyright (C) 2026 p-j-r
 //! A small, safe expression evaluator for user input such as `293.15 + 50*exp(-((x-0.5)^2)/0.01)` (initial temperature
-//! fields, for example). Numbers, `+ - * / ^`, parentheses, the functions `sin cos tan exp log ln log10 sqrt abs sinh cosh tanh atan min max step`
+//! fields, for example). Numbers, `+ - * / ^` (and `**`), parentheses, the functions
+//! `sin cos tan exp log ln log10 sqrt abs sinh cosh tanh atan arctan min max step`
 //! and the names `x y z pi e`; nothing else, so no input can run code.
+//!
+//! ## Lockstep Contract with `geom::expr` (Track 3B / `tests/expr_grammar.rs`)
+//! `femcore::expr` and `geom::expr` share an identical grammar, operator precedence (`^`/`**` right-associative,
+//! unary `-`/`+` lower precedence than `^` so `-2^2 == -4`), whitespace skipping (`is_ascii_whitespace`), and
+//! built-in function table (enforced by `crates/femcore/tests/expr_grammar.rs`). Any future Track 3B extension
+//! (such as adding `atan2` or `Dual` automatic differentiation) MUST update both `geom::expr` and `femcore::expr`
+//! in lockstep so the parity test suite never diverges.
 
 #[derive(Clone, Debug)]
 enum Node {
@@ -45,7 +53,7 @@ struct P<'a> {
 
 impl<'a> P<'a> {
     fn ws(&mut self) {
-        while self.i < self.s.len() && (self.s[self.i] as char).is_whitespace() {
+        while self.i < self.s.len() && self.s[self.i].is_ascii_whitespace() {
             self.i += 1;
         }
     }
@@ -211,6 +219,27 @@ impl Expr {
         Ok(Expr { root, source: text.to_string() })
     }
 
+    /// Parses `text` with contextual error wrapping matching `geom::expr::eval_text` diagnostics.
+    pub fn parse_checked(text: &str) -> Result<Expr, String> {
+        Expr::parse(text).map_err(|e| format!("in expression '{text}': {e}"))
+    }
+
+    /// Evaluates the expression at 3D point `p = [x, y, z]`.
+    pub fn eval_point(&self, p: [f64; 3]) -> f64 {
+        self.eval(p[0], p[1], p[2])
+    }
+
+    /// Evaluates the expression at `(x, y, z)` and returns `Err` when the result is non-finite (`NaN`/`Inf`),
+    /// matching `geom::expr::eval_text` finiteness guarantees.
+    pub fn eval_checked(&self, x: f64, y: f64, z: f64) -> Result<f64, String> {
+        let v = self.eval(x, y, z);
+        if v.is_finite() {
+            Ok(v)
+        } else {
+            Err(format!("in expression '{}': evaluates to non-finite value ({v})", self.source))
+        }
+    }
+
     pub fn eval(&self, x: f64, y: f64, z: f64) -> f64 {
         fn ev(n: &Node, v: [f64; 3]) -> f64 {
             match n {
@@ -251,16 +280,11 @@ impl Expr {
         }
         ev(&self.root, [x, y, z])
     }
+}
 
-    /// Evaluates the expression at `(x, y, z)`, rejecting `NaN` or `±Inf` results.
-    pub fn eval_checked(&self, x: f64, y: f64, z: f64) -> Result<f64, String> {
-        let v = self.eval(x, y, z);
-        if v.is_finite() {
-            Ok(v)
-        } else {
-            Err(format!("expression '{}' evaluated to non-finite value ({v}) at ({x}, {y}, {z})", self.source))
-        }
-    }
+/// Parses `text` with `geom::expr`-compatible contextual error wrapping.
+pub fn parse_checked(text: &str) -> Result<Expr, String> {
+    Expr::parse_checked(text)
 }
 
 /// Evaluates `text` at dof coordinates (flat, `dim` per point) in the wafer axes: `x`, `y`, `z`. On a 2D cross-section the mesh is the x-z
@@ -295,5 +319,21 @@ mod tests {
         }
         assert!(eval_at("1/x", &[0.0, 0.0], 2).is_err());
         assert!(eval_at("sqrt(x)", &[-1.0, 0.0], 2).is_err());
+    }
+
+    #[test]
+    fn seam_a4_checked_eval_and_grammar_lockstep() {
+        let e = parse_checked("atan(x) + arctan(y) + ln(e) + step(z)").unwrap();
+        let v = e.eval_checked(1.0, 1.0, 0.0).unwrap();
+        assert!((v - (std::f64::consts::FRAC_PI_2 + 2.0)).abs() < 1e-14);
+        assert!((e.eval_point([1.0, 1.0, 0.0]) - v).abs() < 1e-15);
+        // Non-finite evaluation is cleanly rejected by eval_checked.
+        let div_zero = parse_checked("1 / x").unwrap();
+        assert!(div_zero.eval_checked(0.0, 0.0, 0.0).is_err());
+        let neg_sqrt = parse_checked("sqrt(x)").unwrap();
+        assert!(neg_sqrt.eval_checked(-1.0, 0.0, 0.0).is_err());
+        // Contextual parse error includes the source expression.
+        let err = parse_checked("1 +").unwrap_err();
+        assert!(err.contains("1 +"), "expected contextual parse error, got: {err}");
     }
 }

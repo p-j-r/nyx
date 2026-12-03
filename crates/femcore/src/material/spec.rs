@@ -1010,6 +1010,7 @@ impl MaterialSpec {
                 .as_ref()
                 .or(self.electrical.conductivity.as_ref())
                 .map(TensorProp::to_legacy),
+            electrical_conductivity: self.electrical.conductivity.as_ref().map(TensorProp::to_legacy),
             permittivity: perm_cryst.map(|m| m3_to_tensor(&m)),
             expansion: self.thermal.expansion.as_ref().map(TensorProp::to_legacy),
             euler_deg,

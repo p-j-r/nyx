@@ -6,7 +6,7 @@
 //! and global `C^0` DOF numbering (`MixedLagrangeDofMap`).
 
 use crate::fem::{assemble_parallel, quad_rule, quad_rule_collapsed};
-use crate::linalg::csr::RCsr as Csr;
+use crate::linalg::csr::{Coo, RCsr as Csr};
 use crate::mesh::cells::CellType;
 use crate::mesh::mixed::{
     cell_local_edges, cell_local_quad_faces, FacetType, MixedDiscretisation, HEX_EDGES, HEX_QUAD_FACES,
@@ -40,7 +40,7 @@ pub fn gauss_legendre_1d(n: usize) -> Vec<(f64, f64)> {
         let w = 2.0 / ((1.0 - x * x) * dp * dp);
         out.push((x, w));
     }
-    out.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    out.sort_by(|a, b| a.0.total_cmp(&b.0));
     out
 }
 
@@ -152,6 +152,18 @@ pub fn quad_rule_mixed(cell_type: CellType, degree: usize) -> MixedQuadRule {
             MixedQuadRule { cell_type, pts, w }
         }
     }
+}
+
+/// Precomputes [`MixedQuadRule`] for all five [`CellType`] variants (`index = cell_type.code() as usize`)
+/// so inner element assembly loops never re-run Gauss–Legendre root finding or allocate quadrature vectors.
+pub fn quad_rules_mixed_table(degree: usize) -> [MixedQuadRule; 5] {
+    [
+        quad_rule_mixed(CellType::Tri, degree),
+        quad_rule_mixed(CellType::Quad, degree),
+        quad_rule_mixed(CellType::Tet, degree),
+        quad_rule_mixed(CellType::Prism, degree),
+        quad_rule_mixed(CellType::Hex, degree),
+    ]
 }
 
 /// Quadrature rule on a boundary or sheet facet (`Edge2`, `Tri3`, `Quad4`).
@@ -615,22 +627,44 @@ pub fn lagrange_shape_into(
             }
         }
         (CellType::Hex, LagrangeSpace::Order2Tensor) => {
+            const HEX27_TENSOR_IDX: [(usize, usize, usize); 27] = [
+                // 8 corners
+                (0, 0, 0),
+                (2, 0, 0),
+                (2, 2, 0),
+                (0, 2, 0),
+                (0, 0, 2),
+                (2, 0, 2),
+                (2, 2, 2),
+                (0, 2, 2),
+                // 12 mid-edges in HEX_EDGES order
+                (1, 0, 0),
+                (2, 1, 0),
+                (1, 2, 0),
+                (0, 1, 0),
+                (1, 0, 2),
+                (2, 1, 2),
+                (1, 2, 2),
+                (0, 1, 2),
+                (0, 0, 1),
+                (2, 0, 1),
+                (2, 2, 1),
+                (0, 2, 1),
+                // 6 quad-face centers in HEX_QUAD_FACES order
+                (1, 1, 0),
+                (1, 1, 2),
+                (1, 0, 1),
+                (2, 1, 1),
+                (1, 2, 1),
+                (0, 1, 1),
+                // 1 volume center
+                (1, 1, 1),
+            ];
             let (u, v, w) = (xi[0], xi[1], xi[2]);
             let (lu, dlu) = l1d_q2(u);
             let (lv, dlv) = l1d_q2(v);
             let (lw, dlw) = l1d_q2(w);
-            let idx = |coord: f64| -> usize {
-                if coord < -0.5 {
-                    0
-                } else if coord > 0.5 {
-                    2
-                } else {
-                    1
-                }
-            };
-            let nodes = lagrange_ref_nodes(CellType::Hex, LagrangeSpace::Order2Tensor);
-            for p in &nodes {
-                let (iu, iv, iw) = (idx(p[0]), idx(p[1]), idx(p[2]));
+            for &(iu, iv, iw) in &HEX27_TENSOR_IDX {
                 vals.push(lu[iu] * lv[iv] * lw[iw]);
                 dxi.push([
                     dlu[iu] * lv[iv] * lw[iw],
@@ -1412,6 +1446,58 @@ impl MixedLagrangeDofMap {
 
 // ------------------------------------------------------------------ scalar matrix assemblers
 
+/// Deterministic parallel dual-matrix assembler matching [`crate::fem::assemble_parallel`]'s exact
+/// fixed-partition and sub-range CSR reduction order (`0 ULP` identical across `NYX_THREADS`).
+pub fn assemble_pair_parallel<F>(nc: usize, nrows: usize, ncols: usize, f: F) -> (Csr, Csr)
+where
+    F: Fn(std::ops::Range<usize>, &mut Coo, &mut Coo) + Sync,
+{
+    let nt = crate::par::threads_up_to(16);
+    let nparts = if nc < 2000 { 1 } else { nc.div_ceil(2048).min(16) };
+    let chunk = nc.div_ceil(nparts).max(1);
+    let _stage = crate::progress::stage(format!(
+        "assembling paired element matrices ({nc} cells, {nt} threads)"
+    ));
+    let mut tl = std::time::Instant::now();
+    let build_part = |t: usize| -> (Csr, Csr) {
+        let (c0, c1) = ((t * chunk).min(nc), ((t + 1) * chunk).min(nc));
+        if c0 >= c1 {
+            return (Csr::zeros(nrows, ncols), Csr::zeros(nrows, ncols));
+        }
+        let sub = (c1 - c0).div_ceil(8).max(1024);
+        let mut acc: Option<(Csr, Csr)> = None;
+        let mut s0 = c0;
+        loop {
+            let s1 = (s0 + sub).min(c1);
+            let mut coo_a = Coo::new(nrows, ncols);
+            let mut coo_b = Coo::new(nrows, ncols);
+            f(s0..s1, &mut coo_a, &mut coo_b);
+            let part_a = coo_a.to_csr();
+            let part_b = coo_b.to_csr();
+            acc = Some(match acc {
+                None => (part_a, part_b),
+                Some((aa, bb)) => (aa.add_scaled(&part_a, 1.0), bb.add_scaled(&part_b, 1.0)),
+            });
+            if s1 >= c1 {
+                break;
+            }
+            s0 = s1;
+        }
+        acc.unwrap()
+    };
+    let parts: Vec<(Csr, Csr)> = crate::par::chunk_map(nparts, nt > 1 && nparts > 1, build_part);
+    crate::progress::lap_since(&mut tl, "    assembly: fused element loops and per-thread CSR");
+    let mut parts_a = Vec::with_capacity(parts.len());
+    let mut parts_b = Vec::with_capacity(parts.len());
+    for (pa, pb) in parts {
+        parts_a.push(pa);
+        parts_b.push(pb);
+    }
+    let out = (Csr::sum_all(parts_a), Csr::sum_all(parts_b));
+    crate::progress::lap_since(&mut tl, "    assembly: merge");
+    out
+}
+
 /// Assembles `K_{ij} = \int_\Omega coeff(c) \nabla\phi_i \cdot \nabla\phi_j \, dx` over a [`MixedDiscretisation`].
 pub fn assemble_laplace_mixed(
     mesh: &MixedDiscretisation,
@@ -1421,6 +1507,8 @@ pub fn assemble_laplace_mixed(
     let d = mesh.dim;
     let n = dof_map.n_dofs;
     let base_deg = 2 * dof_map.space.order();
+    let straight_rules = quad_rules_mixed_table(base_deg);
+    let curved_rules = (mesh.has_curved() && base_deg < 6).then(|| quad_rules_mixed_table(6));
     assemble_parallel(mesh.n_cells(), n, n, |range, coo| {
         let mut vals = Vec::new();
         let mut dxi = Vec::new();
@@ -1431,8 +1519,14 @@ pub fn assemble_laplace_mixed(
         for c in range {
             let ct = mesh.cell_type(c);
             let iso = IsoparametricCell::from_mesh(mesh, c);
-            let deg = if iso.curved { base_deg.max(6) } else { base_deg };
-            let rule = quad_rule_mixed(ct, deg);
+            let rule = if iso.curved {
+                match &curved_rules {
+                    Some(tbl) => &tbl[ct.code() as usize],
+                    None => &straight_rules[ct.code() as usize],
+                }
+            } else {
+                &straight_rules[ct.code() as usize]
+            };
             let dofs = dof_map.cell_dofs(c);
             let nloc = dofs.len();
             ke.clear();
@@ -1470,6 +1564,8 @@ pub fn assemble_laplace_tensor_mixed(
     let d = mesh.dim;
     let n = dof_map.n_dofs;
     let base_deg = 2 * dof_map.space.order();
+    let straight_rules = quad_rules_mixed_table(base_deg);
+    let curved_rules = (mesh.has_curved() && base_deg < 6).then(|| quad_rules_mixed_table(6));
     assemble_parallel(mesh.n_cells(), n, n, |range, coo| {
         let mut vals = Vec::new();
         let mut dxi = Vec::new();
@@ -1480,8 +1576,14 @@ pub fn assemble_laplace_tensor_mixed(
         for c in range {
             let ct = mesh.cell_type(c);
             let iso = IsoparametricCell::from_mesh(mesh, c);
-            let deg = if iso.curved { base_deg.max(6) } else { base_deg };
-            let rule = quad_rule_mixed(ct, deg);
+            let rule = if iso.curved {
+                match &curved_rules {
+                    Some(tbl) => &tbl[ct.code() as usize],
+                    None => &straight_rules[ct.code() as usize],
+                }
+            } else {
+                &straight_rules[ct.code() as usize]
+            };
             let dofs = dof_map.cell_dofs(c);
             let nloc = dofs.len();
             ke.clear();
@@ -1524,6 +1626,8 @@ pub fn assemble_mass_mixed(
 ) -> Csr {
     let n = dof_map.n_dofs;
     let base_deg = 2 * dof_map.space.order() + 2;
+    let straight_rules = quad_rules_mixed_table(base_deg);
+    let curved_rules = (mesh.has_curved() && base_deg < 6).then(|| quad_rules_mixed_table(6));
     assemble_parallel(mesh.n_cells(), n, n, |range, coo| {
         let mut vals = Vec::new();
         let mut dxi = Vec::new();
@@ -1533,8 +1637,14 @@ pub fn assemble_mass_mixed(
         for c in range {
             let ct = mesh.cell_type(c);
             let iso = IsoparametricCell::from_mesh(mesh, c);
-            let deg = if iso.curved { base_deg.max(6) } else { base_deg };
-            let rule = quad_rule_mixed(ct, deg);
+            let rule = if iso.curved {
+                match &curved_rules {
+                    Some(tbl) => &tbl[ct.code() as usize],
+                    None => &straight_rules[ct.code() as usize],
+                }
+            } else {
+                &straight_rules[ct.code() as usize]
+            };
             let dofs = dof_map.cell_dofs(c);
             let nloc = dofs.len();
             ke.clear();
@@ -1552,6 +1662,147 @@ pub fn assemble_mass_mixed(
                 }
             }
             coo.push_block(dofs, dofs, &ke);
+        }
+    })
+}
+
+/// Fused single-pass scalar stiffness `K` and mass `M` assembler over a [`MixedDiscretisation`],
+/// sharing `IsoparametricCell`, geometric Jacobians, and shape function / gradient evaluations.
+pub fn assemble_laplace_and_mass_mixed(
+    mesh: &MixedDiscretisation,
+    dof_map: &MixedLagrangeDofMap,
+    k_coeff: &[f64],
+    m_coeff: &[f64],
+) -> (Csr, Csr) {
+    let d = mesh.dim;
+    let n = dof_map.n_dofs;
+    let base_deg = 2 * dof_map.space.order() + 2;
+    let straight_rules = quad_rules_mixed_table(base_deg);
+    let curved_rules = (mesh.has_curved() && base_deg < 6).then(|| quad_rules_mixed_table(6));
+    assemble_pair_parallel(mesh.n_cells(), n, n, |range, coo_k, coo_m| {
+        let mut vals = Vec::new();
+        let mut dxi = Vec::new();
+        let mut sn = Vec::new();
+        let mut sdn = Vec::new();
+        let mut grads: Vec<[f64; 3]> = Vec::new();
+        let mut ke = Vec::new();
+        let mut me = Vec::new();
+        for c in range {
+            let ct = mesh.cell_type(c);
+            let iso = IsoparametricCell::from_mesh(mesh, c);
+            let rule = if iso.curved {
+                match &curved_rules {
+                    Some(tbl) => &tbl[ct.code() as usize],
+                    None => &straight_rules[ct.code() as usize],
+                }
+            } else {
+                &straight_rules[ct.code() as usize]
+            };
+            let dofs = dof_map.cell_dofs(c);
+            let nloc = dofs.len();
+            ke.clear();
+            ke.resize(nloc * nloc, 0.0);
+            me.clear();
+            me.resize(nloc * nloc, 0.0);
+            let kc = k_coeff[c];
+            let mc = m_coeff[c];
+            for (xi, &wq) in rule.pts.iter().zip(&rule.w) {
+                let jac = iso.eval_into(xi, &mut sn, &mut sdn);
+                lagrange_shape_into(ct, dof_map.space, xi, &mut vals, &mut dxi);
+                grads.clear();
+                for a in 0..nloc {
+                    grads.push(jac.map_grad(dxi[a]));
+                }
+                let det_w = wq * jac.det.abs();
+                let wk = det_w * kc;
+                let wm = det_w * mc;
+                for a in 0..nloc {
+                    let wma = wm * vals[a];
+                    for b in 0..nloc {
+                        let mut dot = 0.0;
+                        for k in 0..d {
+                            dot += grads[a][k] * grads[b][k];
+                        }
+                        ke[a * nloc + b] += wk * dot;
+                        me[a * nloc + b] += wma * vals[b];
+                    }
+                }
+            }
+            coo_k.push_block(dofs, dofs, &ke);
+            coo_m.push_block(dofs, dofs, &me);
+        }
+    })
+}
+
+/// Fused single-pass anisotropic tensor stiffness `K` and scalar mass `M` assembler over a [`MixedDiscretisation`],
+/// sharing `IsoparametricCell`, geometric Jacobians, and shape function / gradient evaluations.
+pub fn assemble_laplace_tensor_and_mass_mixed(
+    mesh: &MixedDiscretisation,
+    dof_map: &MixedLagrangeDofMap,
+    k_tensor: &[[[f64; 3]; 3]],
+    m_coeff: &[f64],
+) -> (Csr, Csr) {
+    let d = mesh.dim;
+    let n = dof_map.n_dofs;
+    let base_deg = 2 * dof_map.space.order() + 2;
+    let straight_rules = quad_rules_mixed_table(base_deg);
+    let curved_rules = (mesh.has_curved() && base_deg < 6).then(|| quad_rules_mixed_table(6));
+    assemble_pair_parallel(mesh.n_cells(), n, n, |range, coo_k, coo_m| {
+        let mut vals = Vec::new();
+        let mut dxi = Vec::new();
+        let mut sn = Vec::new();
+        let mut sdn = Vec::new();
+        let mut grads: Vec<[f64; 3]> = Vec::new();
+        let mut ke = Vec::new();
+        let mut me = Vec::new();
+        for c in range {
+            let ct = mesh.cell_type(c);
+            let iso = IsoparametricCell::from_mesh(mesh, c);
+            let rule = if iso.curved {
+                match &curved_rules {
+                    Some(tbl) => &tbl[ct.code() as usize],
+                    None => &straight_rules[ct.code() as usize],
+                }
+            } else {
+                &straight_rules[ct.code() as usize]
+            };
+            let dofs = dof_map.cell_dofs(c);
+            let nloc = dofs.len();
+            ke.clear();
+            ke.resize(nloc * nloc, 0.0);
+            me.clear();
+            me.resize(nloc * nloc, 0.0);
+            let kc = &k_tensor[c];
+            let mc = m_coeff[c];
+            for (xi, &wq) in rule.pts.iter().zip(&rule.w) {
+                let jac = iso.eval_into(xi, &mut sn, &mut sdn);
+                lagrange_shape_into(ct, dof_map.space, xi, &mut vals, &mut dxi);
+                grads.clear();
+                for a in 0..nloc {
+                    grads.push(jac.map_grad(dxi[a]));
+                }
+                let det_w = wq * jac.det.abs();
+                let wm = det_w * mc;
+                for a in 0..nloc {
+                    let mut kg = [0.0; 3];
+                    for i in 0..d {
+                        for j in 0..d {
+                            kg[i] += kc[i][j] * grads[a][j];
+                        }
+                    }
+                    let wma = wm * vals[a];
+                    for b in 0..nloc {
+                        let mut dot = 0.0;
+                        for i in 0..d {
+                            dot += kg[i] * grads[b][i];
+                        }
+                        ke[a * nloc + b] += det_w * dot;
+                        me[a * nloc + b] += wma * vals[b];
+                    }
+                }
+            }
+            coo_k.push_block(dofs, dofs, &ke);
+            coo_m.push_block(dofs, dofs, &me);
         }
     })
 }
@@ -1800,5 +2051,61 @@ mod tests {
             assert!(jac.det > 0.0, "CurvedPrism inverted at {pt:?}: det = {}", jac.det);
         }
         assert!(cp.measure() > 0.0);
+    }
+
+    #[test]
+    fn fused_laplace_and_mass_mixed_matches_separate_assembly() {
+        use crate::adapt::work::simplex_to_adapt;
+        use crate::meshing::pml_box::{build_pml, PmlSpec};
+
+        let block = crate::meshing::geomdrive::block(1.0, 0.9, 0.8, 0.45, 3).unwrap().mesh;
+        let phys = simplex_to_adapt::<3>(&block).unwrap();
+        let mut cm = build_pml(&phys, &PmlSpec { outer_label: Some(1), ..PmlSpec::<3>::uniform(0.3, 2) })
+            .unwrap()
+            .mesh;
+        let md_tmp = MixedDiscretisation::from_cell_mesh(&cm).unwrap();
+        let mut en = Vec::new();
+        for (eid, &(a, b)) in md_tmp.edges.iter().enumerate() {
+            if eid % 9 == 0 {
+                let (pa, pb) = (cm.points[a as usize], cm.points[b as usize]);
+                en.push(([a, b], [0.5 * (pa[0] + pb[0]) + 0.002, 0.5 * (pa[1] + pb[1]), 0.5 * (pa[2] + pb[2])]));
+            }
+        }
+        cm.set_edge_nodes(en);
+        let md = MixedDiscretisation::from_cell_mesh(&cm).unwrap();
+
+        let nc = md.n_cells();
+        let kc: Vec<f64> = (0..nc).map(|c| 1.2 + 0.1 * ((c % 5) as f64)).collect();
+        let mc: Vec<f64> = (0..nc).map(|c| 2.3 + 0.2 * ((c % 3) as f64)).collect();
+        let kt: Vec<[[f64; 3]; 3]> = (0..nc)
+            .map(|c| {
+                let s = kc[c];
+                [[s, 0.05 * s, 0.0], [0.05 * s, 1.1 * s, -0.02 * s], [0.0, -0.02 * s, 0.9 * s]]
+            })
+            .collect();
+
+        for sp in [LagrangeSpace::Order1, LagrangeSpace::Order2Serendipity, LagrangeSpace::Order2Tensor] {
+            let dm = MixedLagrangeDofMap::new(&md, sp);
+            let k_sep = assemble_laplace_mixed(&md, &dm, &kc);
+            let m_sep = assemble_mass_mixed(&md, &dm, &mc);
+            let (k_fus, m_fus) = assemble_laplace_and_mass_mixed(&md, &dm, &kc, &mc);
+            assert_eq!(m_fus.values().len(), m_sep.values().len());
+            assert!(
+                m_fus.values().iter().zip(m_sep.values()).all(|(a, b)| a.to_bits() == b.to_bits()),
+                "fused mass must be 0 ULP bit-identical to separate mass ({sp:?})"
+            );
+            let k_diff = (0..k_sep.nrows())
+                .map(|r| k_sep.add_scaled(&k_fus, -1.0).row(r).1.iter().map(|v| v.abs()).sum::<f64>())
+                .fold(0.0_f64, f64::max);
+            assert!(k_diff < 1e-12, "{sp:?} fused scalar K diff = {k_diff:e}");
+
+            let kt_sep = assemble_laplace_tensor_mixed(&md, &dm, &kt);
+            let (kt_fus, mt_fus) = assemble_laplace_tensor_and_mass_mixed(&md, &dm, &kt, &mc);
+            assert!(mt_fus.values().iter().zip(m_sep.values()).all(|(a, b)| a.to_bits() == b.to_bits()));
+            let kt_diff = (0..kt_sep.nrows())
+                .map(|r| kt_sep.add_scaled(&kt_fus, -1.0).row(r).1.iter().map(|v| v.abs()).sum::<f64>())
+                .fold(0.0_f64, f64::max);
+            assert!(kt_diff < 1e-12, "{sp:?} fused tensor K diff = {kt_diff:e}");
+        }
     }
 }

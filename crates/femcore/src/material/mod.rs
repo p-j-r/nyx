@@ -204,6 +204,9 @@ impl Tensor {
 pub struct Anisotropy {
     pub stiffness: Option<Stiffness>,
     pub conductivity: Option<Tensor>,
+    /// Electrical conductivity tensor sigma in S/m (crystal frame), distinct from thermal `conductivity` (`k`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub electrical_conductivity: Option<Tensor>,
     pub permittivity: Option<Tensor>,
     pub expansion: Option<Tensor>,
     /// Bunge Z-X-Z angles of the crystal axes in degrees
@@ -559,5 +562,25 @@ mod tests {
                 assert!((e0[i][j] - e_rot[i][j]).abs() < 1e-14, "{i}{j}: {} vs {}", e0[i][j], e_rot[i][j]);
             }
         }
+    }
+
+    #[test]
+    fn anisotropy_electrical_conductivity_is_additive_and_backward_compatible() {
+        let legacy_json = r#"{"stiffness":null,"conductivity":{"Uniaxial":{"perp":23.0,"par":25.0}},"permittivity":null,"expansion":null,"euler_deg":[0.0,0.0,0.0]}"#;
+        let dec: Anisotropy = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(dec.conductivity, Some(Tensor::Uniaxial { perp: 23.0, par: 25.0 }));
+        assert_eq!(dec.electrical_conductivity, None);
+        let re_enc = serde_json::to_string(&dec).unwrap();
+        assert!(!re_enc.contains("electrical_conductivity"), "None must be omitted: {re_enc}");
+
+        let both = Anisotropy {
+            conductivity: Some(Tensor::Uniaxial { perp: 23.0, par: 25.0 }),
+            electrical_conductivity: Some(Tensor::Diagonal { x: 1e-4, y: 1e-4, z: 3e-4 }),
+            ..Default::default()
+        };
+        let enc_both = serde_json::to_string(&both).unwrap();
+        assert!(enc_both.contains("electrical_conductivity"));
+        let round: Anisotropy = serde_json::from_str(&enc_both).unwrap();
+        assert_eq!(round, both);
     }
 }

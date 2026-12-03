@@ -419,7 +419,6 @@ pub(crate) fn summarise_native_mesh(
 
     let mut warnings = base_warnings.to_vec();
     if dim == 3 {
-        let has_sheets = eval.complex().has_sheets();
         for rule in eval.size_rules() {
             let name = eval
                 .list
@@ -427,22 +426,17 @@ pub(crate) fn summarise_native_mesh(
                 .iter()
                 .find(|f| f.id == rule.feature)
                 .map_or(String::new(), |f| f.name.clone());
-            let what = match rule.entities.kind {
-                geom::select::EntityKind::Edges if !has_sheets => Some("crease edges"),
-                geom::select::EntityKind::Vertices => Some("vertices"),
-                _ => None,
-            };
-            if let Some(w) = what {
-                warnings.push(format!(
-                    "size rule '{name}' selects {w}, which a 3D mesh has no size for: it is ignored (select regions or faces)"
-                ));
-            } else if rule.min_layers.is_some() {
+            if rule.min_layers.is_some() {
                 warnings.push(format!(
                     "size rule '{name}': min_layers has no effect in the 3D lattice mesher and is ignored"
                 ));
-            } else if rule.entities.kind == geom::select::EntityKind::Regions && rule.max_dev.is_some() {
+            } else if matches!(
+                rule.entities.kind,
+                geom::select::EntityKind::Regions | geom::select::EntityKind::Vertices
+            ) && rule.max_dev.is_some()
+            {
                 warnings.push(format!(
-                    "size rule '{name}': max_deviation applies to curved faces, not to regions, and is ignored here (select the faces)"
+                    "size rule '{name}': max_deviation applies to curved faces or edges, not to regions or vertices, and is ignored here"
                 ));
             }
         }

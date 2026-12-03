@@ -363,7 +363,7 @@ fn lumped_jj_rank1_equipartition_physical_fields_and_circuit_rom() {
     let quad = femcore::fem::quad_rule(3, 4);
     let nloc = 10;
     let mut u_mag_integrated = 0.0;
-    for ci in 0..g.mesh.n_cells() {
+    for (ci, &vol_c) in geo.vol.iter().enumerate().take(g.mesh.n_cells()) {
         for q in 0..quad.w.len() {
             let (sh, _) = femcore::fem::shape(&quad.lam[q], 2);
             let (mut hx_re, mut hx_im) = (0.0, 0.0);
@@ -379,7 +379,7 @@ fn lumped_jj_rank1_equipartition_physical_fields_and_circuit_rom() {
                 hz_im += na * hz_cf.im[idx];
             }
             let h2 = hx_re * hx_re + hx_im * hx_im + hy_re * hy_re + hy_im * hy_im + hz_re * hz_re + hz_im * hz_im;
-            u_mag_integrated += 0.25 * MU0 * quad.w[q] * geo.vol[ci] * h2;
+            u_mag_integrated += 0.25 * MU0 * quad.w[q] * vol_c * h2;
         }
     }
     let rel_h_err = (u_mag_integrated - rom.modes[0].u_mag_vol_j).abs() / rom.modes[0].u_mag_vol_j.max(1e-30);

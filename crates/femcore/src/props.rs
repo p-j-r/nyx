@@ -109,6 +109,143 @@ fn default_clamp_outer() -> bool {
     true
 }
 
+fn is_zero_f64(v: &f64) -> bool {
+    *v == 0.0
+}
+
+/// Compact O(1) domain-indexed constitutive property table.
+///
+/// Eliminates repeated `BTreeMap`/`HashMap` lookups in inner element loops and avoids duplicating
+/// large constitutive tensors (`M6`, `M3`) per cell when meshes have millions of elements over a
+/// handful of physical/PML domains.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DomainTable<T> {
+    /// Fast path when every active domain in the mesh carries the exact same value `T`.
+    Uniform(T),
+    /// Direct O(1) array lookup indexed by non-negative domain ID (`values[domain as usize]`).
+    ByDomain(Vec<T>),
+    /// Fallback when negative or very large sparse domain IDs are present.
+    Sparse {
+        map: BTreeMap<i32, T>,
+        fallback: T,
+    },
+}
+
+const MAX_DENSE_DOMAIN_ID: i32 = 65_536;
+
+impl<T: Clone + PartialEq> DomainTable<T> {
+    /// Builds a uniform table returning `value` for every domain.
+    pub fn uniform(value: T) -> Self {
+        DomainTable::Uniform(value)
+    }
+
+    /// Builds a `DomainTable<T>` from an explicit `(domain_id, value)` map over active domains.
+    /// Automatically collapses to [`DomainTable::Uniform`] when all domains share the same value,
+    /// or [`DomainTable::ByDomain`] when domain IDs lie in `0..=65_536`.
+    pub fn from_map(by_domain: BTreeMap<i32, T>, empty_fallback: T) -> Self {
+        let Some((&first_dom, first_val)) = by_domain.iter().next() else {
+            return DomainTable::Uniform(empty_fallback);
+        };
+        let first_cloned = first_val.clone();
+        if by_domain.values().all(|v| *v == first_cloned) {
+            return DomainTable::Uniform(first_cloned);
+        }
+        let min_dom = first_dom;
+        let max_dom = *by_domain.keys().next_back().unwrap_or(&first_dom);
+        if min_dom >= 0 && max_dom <= MAX_DENSE_DOMAIN_ID {
+            let mut dense = vec![first_cloned; max_dom as usize + 1];
+            for (d, v) in by_domain {
+                dense[d as usize] = v;
+            }
+            DomainTable::ByDomain(dense)
+        } else {
+            DomainTable::Sparse {
+                map: by_domain,
+                fallback: first_cloned,
+            }
+        }
+    }
+
+    /// Evaluates `eval(domain)` once per distinct domain ID in `cell_labels` and packs the result
+    /// into a [`DomainTable<T>`].
+    pub fn try_from_cell_labels<F>(
+        cell_labels: &[i32],
+        empty_fallback: T,
+        mut eval: F,
+    ) -> Result<Self, String>
+    where
+        F: FnMut(i32) -> Result<T, String>,
+    {
+        let mut unique = std::collections::BTreeSet::new();
+        for &l in cell_labels {
+            unique.insert(l);
+        }
+        let mut by_domain = BTreeMap::new();
+        for d in unique {
+            by_domain.insert(d, eval(d)?);
+        }
+        Ok(Self::from_map(by_domain, empty_fallback))
+    }
+}
+
+impl<T> DomainTable<T> {
+    /// True if all active domains share a single uniform value.
+    #[inline]
+    pub fn is_uniform(&self) -> bool {
+        matches!(self, DomainTable::Uniform(_))
+    }
+
+    /// Returns `Some(&val)` when this table is [`DomainTable::Uniform`].
+    #[inline]
+    pub fn as_uniform(&self) -> Option<&T> {
+        match self {
+            DomainTable::Uniform(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// Direct O(1) lookup by 1-based (or general `i32`) domain ID.
+    #[inline]
+    pub fn get(&self, domain: i32) -> &T {
+        match self {
+            DomainTable::Uniform(v) => v,
+            DomainTable::ByDomain(vec) => {
+                let idx = domain.max(0) as usize;
+                vec.get(idx).unwrap_or(&vec[0])
+            }
+            DomainTable::Sparse { map, fallback } => map.get(&domain).unwrap_or(fallback),
+        }
+    }
+
+    /// Direct O(1) lookup for cell `cell` given `cell_labels`.
+    #[inline]
+    pub fn get_cell(&self, cell_labels: &[i32], cell: usize) -> &T {
+        match self {
+            DomainTable::Uniform(v) => v,
+            _ => self.get(cell_labels[cell]),
+        }
+    }
+
+    /// Materializes a legacy per-cell `Vec<T>` from this domain table.
+    pub fn to_cell_vec(&self, cell_labels: &[i32]) -> Vec<T>
+    where
+        T: Clone,
+    {
+        match self {
+            DomainTable::Uniform(v) => vec![v.clone(); cell_labels.len()],
+            _ => cell_labels.iter().map(|&l| self.get(l).clone()).collect(),
+        }
+    }
+}
+
+impl<T> std::ops::Index<i32> for DomainTable<T> {
+    type Output = T;
+    #[inline]
+    fn index(&self, domain: i32) -> &Self::Output {
+        self.get(domain)
+    }
+}
+
 /// A perfectly matched layer by coordinate stretching. Along each active axis `t` runs from `0` at
 /// the physical interface to `1` at the outer termination wall. Legacy fields (`x`, `y`, `z`,
 /// `strength`, `order`, `re`) remain fully compatible; curvilinear coordinates, explicit slab
@@ -145,6 +282,13 @@ pub struct Pml {
     /// Whether exterior PML termination walls are clamped (`u = 0` Dirichlet) in `nyx-sms`.
     #[serde(default = "default_clamp_outer")]
     pub clamp_outer: bool,
+    /// Dimensionless Complex Frequency-Shifted PML (CFS-PML) parameter `\bar{\alpha}_{max} = \alpha_{max} / (\omega \varepsilon_0) >= 0`.
+    /// Defaults to `0.0` so existing standard PML (`s = \kappa - i \psi`) goldens stay `0 ULP` bit-identical.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub cfs_alpha: f64,
+    /// Polynomial taper order `m_\alpha >= 0` for `\alpha(t) = \alpha_{max} (1 - t)^{m_\alpha}` (`0.0` = constant `\alpha_{max}`).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub cfs_alpha_order: f64,
 }
 
 impl Default for Pml {
@@ -163,6 +307,8 @@ impl Default for Pml {
             target_reflection: default_target_reflection(),
             stabilization: PmlStabilization::Auto,
             clamp_outer: default_clamp_outer(),
+            cfs_alpha: 0.0,
+            cfs_alpha_order: 0.0,
         }
     }
 }
@@ -389,19 +535,11 @@ impl Materials {
         self.aniso.values().any(|a| a.piezo_e.is_some())
     }
 
-    /// Stiffness matrix (solver Voigt order) of every cell: crystal data where defined, else
-    /// isotropic from E and nu.
-    pub fn cell_stiffness(&self, mesh: &SimplexMesh) -> Result<Vec<M6>, String> {
-        self.cell_stiffness_skipping(mesh, &[])
-    }
-
-    /// Stiffness of every cell; domains in `skip` (not part of this physics) get a zero matrix.
-    pub fn cell_stiffness_skipping(&self, mesh: &SimplexMesh, skip: &[i32]) -> Result<Vec<M6>, String> {
-        let mut by_domain: BTreeMap<i32, M6> = BTreeMap::new();
-        for d in mesh.domain_labels() {
+    /// Compact O(1) domain stiffness table (`Uniform` or `ByDomain`), working with any `cell_labels` slice.
+    pub fn domain_stiffness(&self, cell_labels: &[i32], skip: &[i32]) -> Result<DomainTable<M6>, String> {
+        DomainTable::try_from_cell_labels(cell_labels, [[0.0; 6]; 6], |d| {
             if skip.contains(&d) {
-                by_domain.insert(d, [[0.0; 6]; 6]);
-                continue;
+                return Ok([[0.0; 6]; 6]);
             }
             let c = if let Some(st) = self.aniso.get(&d).and_then(|a| a.stiffness.as_ref()) {
                 material::stiffness_global(st, self.aniso[&d].euler_deg)
@@ -419,9 +557,34 @@ impl Materials {
             if !material::is_positive_definite(&c) {
                 return Err(format!("the stiffness of domain {d} is not positive definite (check the constants)"));
             }
-            by_domain.insert(d, c);
-        }
-        Ok(mesh.cell_labels.iter().map(|l| by_domain[l]).collect())
+            Ok(c)
+        })
+    }
+
+    /// Stiffness matrix (solver Voigt order) of every cell: crystal data where defined, else
+    /// isotropic from E and nu.
+    pub fn cell_stiffness(&self, mesh: &SimplexMesh) -> Result<Vec<M6>, String> {
+        self.cell_stiffness_skipping(mesh, &[])
+    }
+
+    /// Stiffness of every cell; domains in `skip` (not part of this physics) get a zero matrix.
+    pub fn cell_stiffness_skipping(&self, mesh: &SimplexMesh, skip: &[i32]) -> Result<Vec<M6>, String> {
+        Ok(self.domain_stiffness(&mesh.cell_labels, skip)?.to_cell_vec(&mesh.cell_labels))
+    }
+
+    /// Compact O(1) domain piezoelectric `3x6` stress-charge table (`Uniform` or `ByDomain`).
+    pub fn domain_piezo_e(&self, cell_labels: &[i32], skip: &[i32]) -> DomainTable<[[f64; 6]; 3]> {
+        DomainTable::try_from_cell_labels(cell_labels, [[0.0; 6]; 3], |d| {
+            let e = if skip.contains(&d) {
+                [[0.0; 6]; 3]
+            } else if let Some(e_tb) = self.aniso.get(&d).and_then(|a| a.piezo_e.as_ref()) {
+                material::piezo_e_global(e_tb, self.aniso[&d].euler_deg)
+            } else {
+                [[0.0; 6]; 3]
+            };
+            Ok(e)
+        })
+        .expect("infallible piezo_e evaluation")
     }
 
     /// Global-frame `3x6` piezoelectric stress-charge matrix `e` (solver Voigt order, `C/m^2`) of every cell.
@@ -432,18 +595,34 @@ impl Materials {
     /// Global-frame `3x6` piezoelectric stress-charge matrix `e` (solver Voigt order, `C/m^2`) of every cell;
     /// domains in `skip` or without `[piezoelectric]` get a zero matrix.
     pub fn cell_piezo_e_skipping(&self, mesh: &SimplexMesh, skip: &[i32]) -> Vec<[[f64; 6]; 3]> {
-        let mut by_domain: BTreeMap<i32, [[f64; 6]; 3]> = BTreeMap::new();
-        for d in mesh.domain_labels() {
-            let e = if skip.contains(&d) {
-                [[0.0; 6]; 3]
-            } else if let Some(e_tb) = self.aniso.get(&d).and_then(|a| a.piezo_e.as_ref()) {
-                material::piezo_e_global(e_tb, self.aniso[&d].euler_deg)
-            } else {
-                [[0.0; 6]; 3]
+        self.domain_piezo_e(&mesh.cell_labels, skip).to_cell_vec(&mesh.cell_labels)
+    }
+
+    /// Compact O(1) domain symmetric `3x3` tensor table (`Uniform` or `ByDomain`).
+    pub fn domain_tensor(
+        &self,
+        cell_labels: &[i32],
+        kind: TensorKind,
+        fallback: Option<f64>,
+        skip: &[i32],
+    ) -> Result<DomainTable<M3>, String> {
+        DomainTable::try_from_cell_labels(cell_labels, [[0.0; 3]; 3], |d| {
+            if skip.contains(&d) {
+                return Ok([[0.0; 3]; 3]);
+            }
+            let t = match self.aniso.get(&d).and_then(|a| kind.pick(a)) {
+                Some(t) => material::tensor_global(t, self.aniso[&d].euler_deg),
+                None => {
+                    let name = kind.scalar_name();
+                    let v = self
+                        .get(d, name)
+                        .or(fallback)
+                        .ok_or_else(|| format!("domain {d} has no value for '{name}'"))?;
+                    material::iso_tensor(v)
+                }
             };
-            by_domain.insert(d, e);
-        }
-        mesh.cell_labels.iter().map(|l| by_domain[l]).collect()
+            Ok(t)
+        })
     }
 
     /// Symmetric tensor property of every cell (global frame): tensor data where defined,
@@ -461,23 +640,25 @@ impl Materials {
         fallback: Option<f64>,
         skip: &[i32],
     ) -> Result<Vec<M3>, String> {
-        let mut by_domain: BTreeMap<i32, M3> = BTreeMap::new();
-        for d in mesh.domain_labels() {
-            if skip.contains(&d) {
-                by_domain.insert(d, [[0.0; 3]; 3]);
-                continue;
-            }
-            let t = match self.aniso.get(&d).and_then(|a| kind.pick(a)) {
-                Some(t) => material::tensor_global(t, self.aniso[&d].euler_deg),
-                None => {
-                    let name = kind.scalar_name();
-                    let v = self.get(d, name).or(fallback).ok_or_else(|| format!("domain {d} has no value for '{name}'"))?;
-                    material::iso_tensor(v)
-                }
-            };
-            by_domain.insert(d, t);
-        }
-        Ok(mesh.cell_labels.iter().map(|l| by_domain[l]).collect())
+        Ok(self
+            .domain_tensor(&mesh.cell_labels, kind, fallback, skip)?
+            .to_cell_vec(&mesh.cell_labels))
+    }
+
+    /// Compact O(1) domain `(eps_re, eps_im_loss)` permittivity table (`Uniform` or `ByDomain`).
+    pub fn domain_complex_permittivity(
+        &self,
+        cell_labels: &[i32],
+        fallback_re: Option<f64>,
+        skip: &[i32],
+    ) -> Result<DomainTable<(M3, M3)>, String> {
+        let re_tbl = self.domain_tensor(cell_labels, TensorKind::Permittivity, fallback_re, skip)?;
+        let im_tbl = self.domain_tensor(cell_labels, TensorKind::PermittivityIm, Some(0.0), skip)?;
+        DomainTable::try_from_cell_labels(
+            cell_labels,
+            ([[0.0; 3]; 3], [[0.0; 3]; 3]),
+            |d| Ok((*re_tbl.get(d), *im_tbl.get(d))),
+        )
     }
 
     /// Global-frame `(eps_re, eps_im_loss)` permittivity pair of every cell.
@@ -493,9 +674,9 @@ impl Materials {
         fallback_re: Option<f64>,
         skip: &[i32],
     ) -> Result<Vec<(M3, M3)>, String> {
-        let re = self.cell_tensor_skipping(mesh, TensorKind::Permittivity, fallback_re, skip)?;
-        let im = self.cell_tensor_skipping(mesh, TensorKind::PermittivityIm, Some(0.0), skip)?;
-        Ok(re.into_iter().zip(im).collect())
+        Ok(self
+            .domain_complex_permittivity(&mesh.cell_labels, fallback_re, skip)?
+            .to_cell_vec(&mesh.cell_labels))
     }
 
     /// Evaluates the full 9-entry complex relative permittivity tensor $\boldsymbol{\varepsilon} = \boldsymbol{\varepsilon}_{\text{sym}} + i \mathbf{G}_\times$
@@ -634,19 +815,11 @@ impl Materials {
         Ok(mesh.cell_labels.iter().map(|l| by_domain[l]).collect())
     }
 
-    /// Global-frame `6x6` dynamic viscosity tensor `eta` (solver Voigt order, `Pa*s`) of every cell.
-    pub fn cell_viscosity(&self, mesh: &SimplexMesh) -> Result<Vec<M6>, String> {
-        self.cell_viscosity_skipping(mesh, &[])
-    }
-
-    /// Global-frame `6x6` dynamic viscosity tensor `eta` (solver Voigt order, `Pa*s`) of every cell;
-    /// domains in `skip` or without viscosity get a zero matrix.
-    pub fn cell_viscosity_skipping(&self, mesh: &SimplexMesh, skip: &[i32]) -> Result<Vec<M6>, String> {
-        let mut by_domain: BTreeMap<i32, M6> = BTreeMap::new();
-        for d in mesh.domain_labels() {
+    /// Compact O(1) domain `6x6` dynamic viscosity table (`Uniform` or `ByDomain`).
+    pub fn domain_viscosity(&self, cell_labels: &[i32], skip: &[i32]) -> Result<DomainTable<M6>, String> {
+        DomainTable::try_from_cell_labels(cell_labels, [[0.0; 6]; 6], |d| {
             if skip.contains(&d) {
-                by_domain.insert(d, [[0.0; 6]; 6]);
-                continue;
+                return Ok([[0.0; 6]; 6]);
             }
             let eta = if let Some(v) = self.aniso.get(&d).and_then(|a| a.viscosity.as_ref()) {
                 material::rotate_m6_global(v, self.aniso[&d].euler_deg)
@@ -662,22 +835,40 @@ impl Materials {
             } else {
                 [[0.0; 6]; 6]
             };
-            by_domain.insert(d, eta);
-        }
-        Ok(mesh.cell_labels.iter().map(|l| by_domain[l]).collect())
+            Ok(eta)
+        })
+    }
+
+    /// Global-frame `6x6` dynamic viscosity tensor `eta` (solver Voigt order, `Pa*s`) of every cell.
+    pub fn cell_viscosity(&self, mesh: &SimplexMesh) -> Result<Vec<M6>, String> {
+        self.cell_viscosity_skipping(mesh, &[])
+    }
+
+    /// Global-frame `6x6` dynamic viscosity tensor `eta` (solver Voigt order, `Pa*s`) of every cell;
+    /// domains in `skip` or without viscosity get a zero matrix.
+    pub fn cell_viscosity_skipping(&self, mesh: &SimplexMesh, skip: &[i32]) -> Result<Vec<M6>, String> {
+        Ok(self.domain_viscosity(&mesh.cell_labels, skip)?.to_cell_vec(&mesh.cell_labels))
+    }
+
+    /// Compact O(1) domain scalar property table (`Uniform` or `ByDomain`).
+    pub fn domain_values(
+        &self,
+        cell_labels: &[i32],
+        name: &str,
+        fallback: Option<f64>,
+    ) -> Result<DomainTable<f64>, String> {
+        DomainTable::try_from_cell_labels(cell_labels, fallback.unwrap_or(0.0), |d| {
+            self.get(d, name)
+                .or(fallback)
+                .ok_or_else(|| format!("domain {d} has no value for '{name}'"))
+        })
     }
 
     /// One value of `name` per cell. Without a `fallback`, a domain lacking the property is an error.
     pub fn cell_values(&self, mesh: &SimplexMesh, name: &str, fallback: Option<f64>) -> Result<Vec<f64>, String> {
-        let mut by_domain: BTreeMap<i32, f64> = BTreeMap::new();
-        for d in mesh.domain_labels() {
-            let v = self
-                .get(d, name)
-                .or(fallback)
-                .ok_or_else(|| format!("domain {d} has no value for '{name}'"))?;
-            by_domain.insert(d, v);
-        }
-        Ok(mesh.cell_labels.iter().map(|l| by_domain[l]).collect())
+        Ok(self
+            .domain_values(&mesh.cell_labels, name, fallback)?
+            .to_cell_vec(&mesh.cell_labels))
     }
 }
 
@@ -796,6 +987,32 @@ mod tests {
                 assert!((pz[ci][2][2] - 1.55).abs() < 1e-14);
             }
         }
+    }
+
+    #[test]
+    fn domain_table_collapses_uniform_and_indexes_by_domain_in_o1() {
+        let mut m = Materials::default();
+        m.set(1, "eps_r", 4.2);
+        m.set(2, "eps_r", 4.2);
+        let labels = vec![1, 2, 1, 2, 1];
+        let tbl_uni = m.domain_values(&labels, "eps_r", None).unwrap();
+        assert!(tbl_uni.is_uniform(), "identical values across domains must use Uniform fast path");
+        assert_eq!(tbl_uni.as_uniform(), Some(&4.2));
+        assert_eq!(tbl_uni[1], 4.2);
+        assert_eq!(tbl_uni[2], 4.2);
+
+        m.set(2, "eps_r", 11.7);
+        let tbl_by = m.domain_values(&labels, "eps_r", None).unwrap();
+        assert!(matches!(tbl_by, DomainTable::ByDomain(_)));
+        assert_eq!(tbl_by[1], 4.2);
+        assert_eq!(tbl_by[2], 11.7);
+        assert_eq!(tbl_by.to_cell_vec(&labels), vec![4.2, 11.7, 4.2, 11.7, 4.2]);
+
+        // Negative domain IDs fall back gracefully to Sparse without panicking.
+        m.set(-3, "eps_r", 2.1);
+        let tbl_sp = m.domain_values(&[-3, 2], "eps_r", None).unwrap();
+        assert_eq!(tbl_sp[-3], 2.1);
+        assert_eq!(tbl_sp[2], 11.7);
     }
 }
 

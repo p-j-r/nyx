@@ -251,7 +251,7 @@ fn quads_become_triangles_and_solve_exactly() {
     spec.materials.default.insert("nu".into(), 0.0);
     spec.bcs = vec![
         Bc { labels: vec![1], kind: BcKind::Fixed { fixed: [true, false, false], values: [0.0; 3] } },
-        Bc { labels: vec![2], kind: BcKind::Fixed { fixed: [false, true, false], values: [0.0; 3] } },
+        Bc { labels: vec![2], kind: BcKind::Fixed { fixed: [false, false, true], values: [0.0; 3] } },
         Bc { labels: vec![4], kind: BcKind::Load([1e6, 0.0, 0.0]) },
     ];
     let r = solve_solid(&m, &spec).unwrap();
