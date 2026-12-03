@@ -258,21 +258,46 @@ impl App {
                 }
             }
         }
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Script").strong().size(15.0));
-            ui.label(kit::muted(ui, ".nys"));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("✕").on_hover_text("Close the script (Esc or Ctrl+Shift+R)").clicked() {
-                    self.nys.open = false;
-                }
-                let toggle_label = if self.nys.expanded { "Dock" } else { "Full view" };
-                if ui.small_button(toggle_label).on_hover_text("Toggle between docked and expanded script editor").clicked() {
-                    self.nys.expanded = !self.nys.expanded;
-                }
-                ui.label(kit::muted(ui, "Ctrl+Shift+R · Esc").size(11.5));
+        let mut close_dock = false;
+        let mut toggle_expanded = false;
+        let pal = theme::section_palette(&ctx, theme::SectionTone::Physics);
+        let hdr = egui::Frame::new()
+            .fill(pal.header_bg)
+            .stroke(egui::Stroke::new(1.0, pal.outline))
+            .corner_radius(egui::CornerRadius::same(10))
+            .inner_margin(egui::Margin { left: 12, right: 8, top: 6, bottom: 6 })
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Script").strong().size(14.0).color(pal.title_fg));
+                    ui.label(RichText::new(".nys").monospace().size(12.5).color(pal.badge_fg));
+                    kit::badge(ui, pal.badge_bg, pal.badge_fg, "Live Model Truth");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("✕").on_hover_text("Close the script (Esc or Ctrl+Shift+R)").clicked() {
+                            close_dock = true;
+                        }
+                        let toggle_label = if self.nys.expanded { "Dock" } else { "Full view" };
+                        if ui.small_button(toggle_label).on_hover_text("Toggle between docked and expanded script editor").clicked() {
+                            toggle_expanded = true;
+                        }
+                        ui.label(kit::muted(ui, "Ctrl+Shift+R · Esc").size(11.0));
+                    });
+                });
             });
-        });
-        ui.label(kit::muted(ui, "Python syntax, run on the open setup by nyx-script-worker. What it changes shows in the model at once.").size(12.5));
+        let hr = hdr.response.rect;
+        ui.painter().rect_filled(
+            egui::Rect::from_min_max(hr.min, egui::pos2(hr.left() + 3.5, hr.bottom())),
+            egui::CornerRadius { nw: 9, sw: 9, ne: 0, se: 0 },
+            pal.bar,
+        );
+        if close_dock {
+            self.nys.open = false;
+        }
+        if toggle_expanded {
+            self.nys.expanded = !self.nys.expanded;
+        }
+        ui.add_space(4.0);
+        ui.label(kit::muted(ui, "Python syntax, run on the open setup by nyx-script-worker. What it changes shows in the model at once.").size(12.0));
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
             let can_run = !self.nys.running && self.busy.is_none();
@@ -317,19 +342,14 @@ impl App {
             ui.add_space(6.0);
             let mut replace = false;
             let mut cancel = false;
-            kit::card(ui, theme::raised(&ctx), theme::accent(&ctx), 10, |ui| {
-                ui.set_width(ui.available_width());
+            kit::shaded_section(ui, theme::SectionTone::Physics, "Model Sync Diff", Some("- editor / + model"), |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Preview model fill").strong());
-                    ui.label(kit::muted(ui, "(- editor, + current model)").size(12.0));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Cancel").clicked() {
-                            cancel = true;
-                        }
-                        if kit::primary(ui, "Replace editor with model").clicked() {
-                            replace = true;
-                        }
-                    });
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                    if kit::primary(ui, "Replace editor with model").clicked() {
+                        replace = true;
+                    }
                 });
                 ui.add_space(4.0);
                 let diff = lcs_line_diff(&self.nys.code, &pending);
@@ -2661,6 +2681,10 @@ fn action_matches_query(it: &crate::menu::Item, q_raw: &str) -> bool {
         crate::menu::Act::BuildMesh => "mesh remesh elements cells triangulation",
         crate::menu::Act::CheckConvergence => "convergence refine accuracy check error",
         crate::menu::Act::Compute => "compute solve run f5 start simulation",
+        crate::menu::Act::ToggleOverview => "overview ledger readiness brief summary card",
+        crate::menu::Act::ToggleDrawerTuck => "tuck hide collapse expand drawer sidebar edge tab",
+        crate::menu::Act::ToggleSplitResults => "split dispersion plot side by side results",
+        crate::menu::Act::ToggleTheme => "theme dark light editorial mode appearance",
         _ => "",
     };
     q.split_whitespace().all(|tok| hay.contains(tok) || extra.contains(tok))

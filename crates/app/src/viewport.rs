@@ -14,6 +14,14 @@ use rayon::prelude::*;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewPreset {
+    Iso,
+    Top,
+    Front,
+    Right,
+}
+
 #[derive(Clone, Debug)]
 pub struct Camera {
     pub yaw: f32,
@@ -95,6 +103,29 @@ impl Camera {
     pub(crate) fn view_normal_z(&self, a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> f32 {
         self.signed_view_normal_z(a, b, c).abs()
     }
+
+    pub fn set_preset(&mut self, preset: ViewPreset) {
+        match preset {
+            ViewPreset::Iso => {
+                self.yaw = -0.7;
+                self.pitch = 0.5;
+            }
+            ViewPreset::Top => {
+                self.yaw = 0.0;
+                self.pitch = std::f32::consts::FRAC_PI_2 - 0.001;
+            }
+            ViewPreset::Front => {
+                self.yaw = 0.0;
+                self.pitch = 0.0;
+            }
+            ViewPreset::Right => {
+                self.yaw = -std::f32::consts::FRAC_PI_2;
+                self.pitch = 0.0;
+            }
+        }
+        self.pan = Vec2::ZERO;
+        self.zoom = 1.0;
+    }
 }
 
 /// What to draw.
@@ -130,6 +161,9 @@ pub struct ViewOutput {
     pub probe: Option<String>,
     /// where the plot was drawn (overlays that belong to it are placed from here)
     pub rect: eframe::egui::Rect,
+    pub response: egui::Response,
+    pub secondary_clicked: bool,
+    pub is3d: bool,
 }
 
 pub struct Viewport {
@@ -184,6 +218,8 @@ pub struct Viewport {
     pub meshing_active: bool,
     /// accumulated pointer drag distance for distinguishing click from orbit
     drag_dist: f32,
+    /// accumulated secondary-button drag distance for distinguishing right-click from right-drag pan
+    pub(crate) secondary_drag_dist: f32,
     /// 3D pick-through cycling state
     pick_cycle_pos: Option<Pos2>,
     pick_cycle_idx: usize,
@@ -238,6 +274,7 @@ impl Default for Viewport {
             preview_stale: false,
             meshing_active: false,
             drag_dist: 0.0,
+            secondary_drag_dist: 0.0,
             pick_cycle_pos: None,
             pick_cycle_idx: 0,
             clip_cache_key: 0,
@@ -319,6 +356,16 @@ fn edge_limit(is3d: bool) -> usize {
 }
 
 impl Viewport {
+    pub fn set_view_preset(&mut self, preset: ViewPreset) {
+        if self.cam.is3d {
+            self.cam.set_preset(preset);
+        }
+    }
+
+    pub fn zoom_by(&mut self, factor: f32) {
+        self.cam.zoom = (self.cam.zoom * factor).clamp(0.02, 1e5);
+    }
+
     fn clip_plane_params(&self, bbox: ([f32; 3], [f32; 3]), is3d: bool) -> Option<(usize, f32, bool, f32)> {
         if !is3d {
             return None;
@@ -341,7 +388,25 @@ impl Viewport {
         let (resp, painter) = ui.allocate_painter(size, Sense::click_and_drag());
         let rect = resp.rect;
         painter.rect_filled(rect, 0.0, ink.bg);
-        let mut out = ViewOutput { picked: None, probe: None, rect };
+        let (bbox, is3d, has_content) = match &content {
+            Content::Mesh { view, .. } | Content::Field { view, .. } => (view.bbox, view.dim == 3, true),
+            Content::Empty => (([0.0; 3], [1.0; 3]), false, false),
+        };
+        if ui.input(|i| i.pointer.secondary_pressed()) {
+            self.secondary_drag_dist = 0.0;
+        }
+        if resp.dragged_by(egui::PointerButton::Secondary) {
+            self.secondary_drag_dist += resp.drag_delta().length();
+        }
+        let secondary_clicked = resp.secondary_clicked() && self.secondary_drag_dist <= 4.0;
+        let mut out = ViewOutput {
+            picked: None,
+            probe: None,
+            rect,
+            response: resp.clone(),
+            secondary_clicked,
+            is3d,
+        };
         self.hover_domain = None;
         self.hover_boundary = None;
         self.clicked_domain = None;
@@ -349,10 +414,6 @@ impl Viewport {
             self.pick_cycle_pos = None;
             self.pick_cycle_idx = 0;
         }
-        let (bbox, is3d, has_content) = match &content {
-            Content::Mesh { view, .. } | Content::Field { view, .. } => (view.bbox, view.dim == 3, true),
-            Content::Empty => (([0.0; 3], [1.0; 3]), false, false),
-        };
         if !has_content {
             let msg = if self.meshing_active { "Meshing…" } else { "Build a geometry or open a file (File > Open, or drop it here)" };
             let col = if self.meshing_active { ink.text } else { ink.muted };
@@ -983,7 +1044,14 @@ impl Viewport {
                 painter.galley(r.min + Vec2::new(5.0, 3.0), galley, ink.text);
             }
         }
-        painter.text(rect.left_bottom() + Vec2::new(8.0, -6.0), Align2::LEFT_BOTTOM, if is3d { "drag: rotate   right/middle drag: pan   wheel: zoom   double-click: reset" } else { "drag: pan   wheel: zoom   double-click: reset" }, FontId::proportional(11.0), ink.muted);
+        if rect.width() >= 1120.0 {
+            let hint = if is3d {
+                "drag: rotate · right-drag: pan · right-click: menu · wheel: zoom · dbl-click: fit"
+            } else {
+                "drag: pan · right-click: menu · wheel: zoom · dbl-click: fit"
+            };
+            painter.text(rect.left_bottom() + Vec2::new(8.0, -6.0), Align2::LEFT_BOTTOM, hint, FontId::proportional(11.0), ink.muted);
+        }
         out
     }
 
@@ -2011,5 +2079,26 @@ mod region_tests {
         assert!(hits.windows(2).all(|w| w[0].2 <= w[1].2));
         assert_eq!(v3.tri_label[hits[0].0], b.zmax[0]);
         assert_eq!(v3.tri_label[hits.last().unwrap().0], b.zmin[0]);
+    }
+
+    #[test]
+    fn camera_presets_and_zoom_work() {
+        let mut vp = Viewport::default();
+        vp.cam.is3d = true;
+        vp.set_view_preset(ViewPreset::Iso);
+        let iso = (vp.cam.yaw, vp.cam.pitch);
+        vp.set_view_preset(ViewPreset::Top);
+        let top = (vp.cam.yaw, vp.cam.pitch);
+        vp.set_view_preset(ViewPreset::Front);
+        let front = (vp.cam.yaw, vp.cam.pitch);
+        vp.set_view_preset(ViewPreset::Right);
+        let right = (vp.cam.yaw, vp.cam.pitch);
+        assert_ne!(iso, top);
+        assert_ne!(top, front);
+        assert_ne!(front, right);
+        vp.zoom_by(2.0);
+        assert!((vp.cam.zoom - 2.0).abs() < 1e-5);
+        vp.zoom_by(1e9);
+        assert!((vp.cam.zoom - 1e5).abs() < 1e-2);
     }
 }

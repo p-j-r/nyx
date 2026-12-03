@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-nyx-Commercial
 // Copyright (C) 2026 p-j-r
 //! The Geometry tab's model editor: named parameters, the ordered feature list with one generated form per feature kind, the names the
-//! model gives its regions and boundaries, and the same model as builder code. It edits `geom::model::FeatureList` and nothing else, so
-//! what the forms can make the Rust builder can make and the reverse. The list is evaluated when it changes (about a millisecond for a
-//! typical model); meshing stays behind the Build button.
+//! model gives its regions and boundaries, and the same model as `.nys` commands. It edits `geom::model::FeatureList` and nothing else;
+//! the list is evaluated when it changes (about a millisecond for a typical model); meshing stays behind the Build button.
 
 use eframe::egui::{self, ComboBox, RichText, Stroke, TextEdit, Ui};
 use nyx_engine::facade::ViewMesh;
@@ -22,27 +21,24 @@ pub enum ViewAsTab {
     #[default]
     Names,
     Nys,
-    Rust,
     Json,
 }
 
 impl ViewAsTab {
-    const LABELS: [&'static str; 4] = ["Names", "Code (.nys)", "Code (Rust)", "JSON"];
+    const LABELS: [&'static str; 3] = ["Names", "Code (.nys)", "JSON"];
 
     fn index(self) -> usize {
         match self {
             ViewAsTab::Names => 0,
             ViewAsTab::Nys => 1,
-            ViewAsTab::Rust => 2,
-            ViewAsTab::Json => 3,
+            ViewAsTab::Json => 2,
         }
     }
 
     fn from_index(i: usize) -> Self {
         match i {
             1 => ViewAsTab::Nys,
-            2 => ViewAsTab::Rust,
-            3 => ViewAsTab::Json,
+            2 => ViewAsTab::Json,
             _ => ViewAsTab::Names,
         }
     }
@@ -59,8 +55,6 @@ pub struct State {
     eval_env: Env,
     domains: Vec<(String, i32, RegionKind)>,
     boundaries: Vec<(String, i32)>,
-    code: String,
-    code_dirty: bool,
     nys_code: String,
     nys_dirty: bool,
     json: Option<String>,
@@ -112,7 +106,6 @@ impl State {
             return;
         }
         self.checked = Some(list.clone());
-        self.code_dirty = true;
         self.nys_dirty = true;
         let mut env = Env::default();
         self.values = list
@@ -177,15 +170,6 @@ impl State {
     #[allow(dead_code)]
     pub fn last_removed_feature(&self) -> Option<&Feature> {
         self.undo_removed.as_ref().map(|(_, f)| f)
-    }
-
-    /// Lazily generates and returns the Rust builder code for `list`.
-    pub fn rust_code(&mut self, list: &FeatureList) -> &str {
-        if self.code_dirty || self.code.is_empty() {
-            self.code = list.to_rust();
-            self.code_dirty = false;
-        }
-        &self.code
     }
 
     /// Lazily generates and returns `.nys` Python script commands for `list`.
@@ -1360,7 +1344,7 @@ fn op_form(
                         if ui.add_enabled(k + 1 < n, egui::Button::new("↓").small()).clicked() {
                             swap = Some(k + 1);
                         }
-                        if ui.small_button("✕").clicked() {
+                        if n > 1 && ui.small_button("✕").clicked() {
                             rm = Some(k);
                         }
                     });
@@ -2150,6 +2134,27 @@ fn kind_matches_search(kind: &str, query: &str) -> bool {
 }
 
 /// The model editor. `list` is edited in place; the return value says whether it changed.
+/// Duplicates feature `k` right after itself with a unique `_copy` name and returns the new feature ID.
+pub(crate) fn duplicate_feature(list: &mut FeatureList, k: usize) -> Option<FeatureId> {
+    let src = list.features.get(k)?.clone();
+    if matches!(src.op, Op::Overlay { .. }) {
+        return None;
+    }
+    let new_id = list.features.iter().map(|f| f.id).max().map_or(1, |m| m + 1);
+    let mut name = format!("{}_copy", src.name);
+    let mut idx = 2usize;
+    while list.features.iter().any(|f| f.name == name) {
+        name = format!("{}_copy_{idx}", src.name);
+        idx += 1;
+    }
+    let mut copy = src;
+    copy.id = new_id;
+    copy.name = name;
+    copy.origin = Origin::Gui;
+    list.features.insert(k + 1, copy);
+    Some(new_id)
+}
+
 pub fn show(ui: &mut Ui, st: &mut State, list: &mut FeatureList) -> bool {
     let before = list.clone();
     st.refresh(list);
@@ -2302,6 +2307,8 @@ pub fn show(ui: &mut Ui, st: &mut State, list: &mut FeatureList) -> bool {
 
     let mut remove = None;
     let mut move_by: Option<(usize, isize)> = None;
+    let mut duplicate: Option<usize> = None;
+    let mut toggle_suppress: Option<usize> = None;
     let mut add_to_overlay: Option<(FeatureId, String)> = None;
     let mut replace_overlay_region: Option<(usize, FeatureId)> = None;
     let n_features = list.features.len();
@@ -2320,6 +2327,7 @@ pub fn show(ui: &mut Ui, st: &mut State, list: &mut FeatureList) -> bool {
         let f_id = f.id;
         let f_name = f.name.clone();
         let f_suppressed = f.suppressed;
+        let f_is_overlay = matches!(f.op, Op::Overlay { .. });
         let f_is_post = is_post_op(&f.op);
         let missing_op = needs_operand(&f.op, &prior_ids);
         let feat_err = st.error.as_deref().filter(|e| e.contains(&format!("'{f_name}'"))).map(str::to_string);
@@ -2401,6 +2409,35 @@ pub fn show(ui: &mut Ui, st: &mut State, list: &mut FeatureList) -> bool {
                             if ui.checkbox(&mut on, "").on_hover_text("Active / suppressed").changed() {
                                 f.suppressed = !on;
                             }
+                            ui.menu_button("⋯", |ui| {
+                                if ui.add_enabled(!f_is_overlay, egui::Button::new("Duplicate feature")).clicked() {
+                                    duplicate = Some(k);
+                                    ui.close();
+                                }
+                                if ui.button(if f_suppressed { "Enable feature" } else { "Suppress feature" }).clicked() {
+                                    toggle_suppress = Some(k);
+                                    ui.close();
+                                }
+                                if ui.add_enabled(k > 0, egui::Button::new("Move up")).clicked() {
+                                    move_by = Some((k, -1));
+                                    ui.close();
+                                }
+                                if ui.add_enabled(k + 1 < n_features, egui::Button::new("Move down")).clicked() {
+                                    move_by = Some((k, 1));
+                                    ui.close();
+                                }
+                                if ui.button("Copy feature name").clicked() {
+                                    ui.ctx().copy_text(f_name.clone());
+                                    ui.close();
+                                }
+                                ui.separator();
+                                if ui.button("Remove feature").clicked() {
+                                    remove = Some(k);
+                                    ui.close();
+                                }
+                            })
+                            .response
+                            .on_hover_text("Feature actions");
                         });
                     })
                     .response;
@@ -2506,6 +2543,34 @@ pub fn show(ui: &mut Ui, st: &mut State, list: &mut FeatureList) -> bool {
                 });
             });
 
+        frame_resp.response.container_context_menu(|ui| {
+            if ui.add_enabled(!f_is_overlay, egui::Button::new("Duplicate feature")).clicked() {
+                duplicate = Some(k);
+                ui.close();
+            }
+            if ui.button(if f_suppressed { "Enable feature" } else { "Suppress feature" }).clicked() {
+                toggle_suppress = Some(k);
+                ui.close();
+            }
+            if ui.add_enabled(k > 0, egui::Button::new("Move up")).clicked() {
+                move_by = Some((k, -1));
+                ui.close();
+            }
+            if ui.add_enabled(k + 1 < n_features, egui::Button::new("Move down")).clicked() {
+                move_by = Some((k, 1));
+                ui.close();
+            }
+            if ui.button("Copy feature name").clicked() {
+                ui.ctx().copy_text(f_name.clone());
+                ui.close();
+            }
+            ui.separator();
+            if ui.button("Remove feature").clicked() {
+                remove = Some(k);
+                ui.close();
+            }
+        });
+
         if ui.rect_contains_pointer(frame_resp.response.rect) {
             st.hovered_feature = Some(f_id);
         }
@@ -2531,6 +2596,19 @@ pub fn show(ui: &mut Ui, st: &mut State, list: &mut FeatureList) -> bool {
     }
 
     let mut notice_set = false;
+    if let Some(k) = toggle_suppress {
+        if let Some(f) = list.features.get_mut(k) {
+            f.suppressed = !f.suppressed;
+        }
+    }
+    if let Some(k) = duplicate {
+        if let Some(new_id) = duplicate_feature(list, k) {
+            st.last_added = Some(new_id);
+            st.just_added = Some(new_id);
+            st.expand_next = Some(new_id);
+            st.selected_feature = Some(new_id);
+        }
+    }
     if let Some(k) = remove {
         let id = list.features[k].id;
         if used.contains(&id) {
@@ -2736,20 +2814,6 @@ pub fn show(ui: &mut Ui, st: &mut State, list: &mut FeatureList) -> bool {
                 let rows = nys.lines().count().clamp(6, 24);
                 ui.add(TextEdit::multiline(&mut nys).code_editor().desired_rows(rows).desired_width(f32::INFINITY).interactive(false));
             }
-            ViewAsTab::Rust => {
-                ui.horizontal_wrapped(|ui| {
-                    ui.weak("The same model as Rust builder code; running it gives this feature list back.");
-                    let copy_label = if copied_recently { "Copied" } else { "Copy" };
-                    if ui.small_button(copy_label).clicked() {
-                        let code = st.rust_code(list).to_string();
-                        ui.ctx().copy_text(code);
-                        st.copied_at = Some(Instant::now());
-                    }
-                });
-                let mut code = st.rust_code(list).to_string();
-                let rows = code.lines().count().clamp(6, 24);
-                ui.add(TextEdit::multiline(&mut code).code_editor().desired_rows(rows).desired_width(f32::INFINITY).interactive(false));
-            }
             ViewAsTab::Json => {
                 let text = st.json.get_or_insert_with(|| serde_json::to_string_pretty(&*list).unwrap_or_default());
                 let rows = text.lines().count().clamp(8, 28);
@@ -2815,7 +2879,6 @@ mod tests {
             }
             list.validate().unwrap_or_else(|e| panic!("{dim}D: {e}"));
             draw(&mut list, &mut st);
-            assert!(st.rust_code(&list).contains("let mut m"));
             assert!(st.nys_code(&list).contains("nyx.project_new"));
         }
     }
@@ -2995,7 +3058,7 @@ mod tests {
         m.overlay(&[("Si", r)]);
         let mut st = State::default();
         st.refresh(&m.list);
-        assert!(st.code.is_empty(), "to_rust should be generated lazily");
+        assert!(st.nys_code.is_empty(), "nys_code should be generated lazily");
         let c = default_op("Circle", &m.list, st.ev.as_ref()).unwrap();
         if let Op::Circle { r, .. } = c {
             let rv = match r {
