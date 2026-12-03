@@ -26,6 +26,7 @@ use femcore::linalg::csr::RCsr as Csr;
 use femcore::linalg::direct::Definiteness;
 use femcore::linalg::driver::{backward_residual, backward_residual_many, dense_gen_eigh as gen_eigh, DirectSolver};
 use femcore::linalg::snes::{newton, LineSearch, NewtonOptions};
+use femcore::linalg::ts::bdf::{bdf_solve, BdfOptions};
 use femcore::material::M3;
 use femcore::mesh::mixed::MixedDiscretisation;
 use femcore::props::{LinearSolver, TensorKind};
@@ -76,6 +77,375 @@ impl Default for TransientHeatOptions {
     fn default() -> Self {
         Self { bdf2_substeps: 8, force_bdf2: false }
     }
+}
+
+fn lagrange3_eval(tq: f64, t0: f64, t1: f64, t2: f64, y0: f64, y1: f64, y2: f64) -> f64 {
+    let l0 = ((tq - t1) * (tq - t2)) / ((t0 - t1) * (t0 - t2));
+    let l1 = ((tq - t0) * (tq - t2)) / ((t1 - t0) * (t1 - t2));
+    let l2 = ((tq - t0) * (tq - t1)) / ((t2 - t0) * (t2 - t1));
+    l0 * y0 + l1 * y1 + l2 * y2
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_linear_heat_adaptive_bdf_uniform(
+    n: usize,
+    free: &[usize],
+    fixed: &[usize],
+    vals: &[f64],
+    kff: &Csr,
+    mff: &Csr,
+    kfx: &Csr,
+    f: &[f64],
+    y0: &[f64],
+    times: &[f64],
+    t_end: f64,
+    tol_opt: f64,
+    kind_label: &str,
+) -> Result<(HeatStates, DfsDiag), String> {
+    let kx = if fixed.is_empty() { vec![0.0; free.len()] } else { kfx.matvec(vals) };
+    let rhs0: Vec<f64> = free.iter().enumerate().map(|(a, &i)| f[i] - kx[a]).collect();
+    let s0 = DirectSolver::new(kff, true)?;
+    let (ts, chk0) = s0.solve_checked(kff, &rhs0);
+    let y0f: Vec<f64> = free.iter().enumerate().map(|(a, &i)| y0[i] - ts[a]).collect();
+
+    let rtol = if tol_opt > 0.0 && tol_opt < 1e-4 { tol_opt.max(1e-6) } else { 1e-4 };
+    let mut bdf_opts = BdfOptions::new(rtol, (rtol * 1e-4).min(1e-8));
+    bdf_opts.max_order = 2;
+    bdf_opts.definiteness = Definiteness::PositiveDefinite;
+
+    let sol = bdf_solve(mff, kff, &mut |_, fv| fv.fill(0.0), 0.0, t_end, &y0f, times, &bdf_opts)
+        .map_err(|e| format!("adaptive BDF heat solver failed: {e}"))?;
+
+    let mut out = vec![vec![0.0; n]; times.len()];
+    for (j, y_free) in sol.y.iter().enumerate() {
+        for (&i, &v) in fixed.iter().zip(vals) {
+            out[j][i] = v;
+        }
+        for (a, &i) in free.iter().enumerate() {
+            out[j][i] = ts[a] + y_free[a];
+        }
+    }
+    let mut diag = DfsDiag::new("ts_bdf_adaptive");
+    diag.absorb_direct(&chk0);
+    diag.solver_kind = "ts_bdf_adaptive".into();
+    diag.converged = true;
+    diag.iterations = Some(sol.stats.steps);
+    let log = vec![format!(
+        "adaptive BDF(1-2), {} steps ({} rejected, {} factorizations, {} symbolic; {} free{kind_label} dofs)",
+        sol.stats.steps,
+        sol.stats.rejected,
+        sol.stats.factorizations,
+        sol.stats.symbolic_analyses,
+        free.len(),
+    )];
+    Ok((HeatStates { times: times.to_vec(), temps: out, log }, diag))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_linear_heat_adaptive_bdf_forcing(
+    n: usize,
+    free: &[usize],
+    fixed: &[usize],
+    kff: &Csr,
+    mff: &Csr,
+    kfx: &Csr,
+    mfx: &Csr,
+    y0: &[f64],
+    times: &[f64],
+    t_end: f64,
+    tol_opt: f64,
+    forcing_at: &mut dyn FnMut(f64) -> Result<(Vec<f64>, Vec<f64>), String>,
+) -> Result<(HeatStates, DfsDiag), String> {
+    let y0f: Vec<f64> = free.iter().map(|&i| y0[i]).collect();
+    let rtol = if tol_opt > 0.0 && tol_opt < 1e-4 { tol_opt.max(1e-6) } else { 1e-4 };
+    let mut bdf_opts = BdfOptions::new(rtol, (rtol * 1e-4).min(1e-8));
+    bdf_opts.max_order = 2;
+    bdf_opts.definiteness = Definiteness::PositiveDefinite;
+
+    let mut cb_err: Option<String> = None;
+    let delta = (1e-6 * t_end).max(1e-12);
+    let sol = {
+        let mut force_cb = |t: f64, fv: &mut [f64]| {
+            if cb_err.is_some() {
+                fv.fill(0.0);
+                return;
+            }
+            match forcing_at(t) {
+                Ok((fs, d_t)) => {
+                    let kx = if fixed.is_empty() { vec![0.0; free.len()] } else { kfx.matvec(&d_t) };
+                    let mxd = if fixed.is_empty() {
+                        vec![0.0; free.len()]
+                    } else {
+                        let (tp, tm, denom) = if t <= delta {
+                            (t + delta, t, delta)
+                        } else if t + delta >= t_end {
+                            (t, t - delta, delta)
+                        } else {
+                            (t + delta, t - delta, 2.0 * delta)
+                        };
+                        match (forcing_at(tp), forcing_at(tm)) {
+                            (Ok((_, dp)), Ok((_, dm))) => {
+                                let ddot: Vec<f64> = dp.iter().zip(&dm).map(|(p, m)| (p - m) / denom).collect();
+                                mfx.matvec(&ddot)
+                            }
+                            (Err(e), _) | (_, Err(e)) => {
+                                cb_err = Some(e);
+                                vec![0.0; free.len()]
+                            }
+                        }
+                    };
+                    for (a, &i) in free.iter().enumerate() {
+                        fv[a] = fs[i] - kx[a] - mxd[a];
+                    }
+                }
+                Err(e) => {
+                    cb_err = Some(e);
+                    fv.fill(0.0);
+                }
+            }
+        };
+        bdf_solve(mff, kff, &mut force_cb, 0.0, t_end, &y0f, times, &bdf_opts)
+            .map_err(|e| format!("adaptive BDF heat solver failed: {e}"))?
+    };
+    if let Some(err) = cb_err {
+        return Err(err);
+    }
+
+    let mut out = vec![vec![0.0; n]; times.len()];
+    for (j, (&tj, y_free)) in times.iter().zip(&sol.y).enumerate() {
+        if !fixed.is_empty() {
+            let (_, d_t) = forcing_at(tj)?;
+            for (&i, &v) in fixed.iter().zip(&d_t) {
+                out[j][i] = v;
+            }
+        }
+        for (a, &i) in free.iter().enumerate() {
+            out[j][i] = y_free[a];
+        }
+    }
+    let mut diag = DfsDiag::new("ts_bdf_adaptive");
+    diag.solver_kind = "ts_bdf_adaptive".into();
+    diag.converged = true;
+    diag.iterations = Some(sol.stats.steps);
+    let log = vec![format!(
+        "adaptive BDF(1-2), {} steps ({} rejected, {} factorizations, {} symbolic; {} free dofs)",
+        sol.stats.steps,
+        sol.stats.rejected,
+        sol.stats.factorizations,
+        sol.stats.symbolic_analyses,
+        free.len()
+    )];
+    Ok((HeatStates { times: times.to_vec(), temps: out, log }, diag))
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn solve_nonlinear_heat_adaptive_bdf(
+    times: &[f64],
+    n: usize,
+    free: &[usize],
+    fixed: &[usize],
+    t0_full: &[f64],
+    d_init: &[f64],
+    has_rad: bool,
+    rtol: f64,
+    atol: f64,
+    dirichlet_at: &mut dyn FnMut(f64) -> Result<Vec<f64>, String>,
+    step_solver: &mut dyn FnMut(
+        f64,
+        f64,
+        f64,
+        &[f64],
+        &[f64],
+        &[f64],
+        &[f64],
+    ) -> Result<(Option<Vec<f64>>, usize, f64), String>,
+) -> Result<(Vec<Vec<f64>>, usize, usize, usize, f64), String> {
+    let t_end = *times.last().unwrap();
+    let n_free = free.len();
+    let mut out = vec![vec![0.0; n]; times.len()];
+    out[0].copy_from_slice(t0_full);
+
+    let mut total_iters = 0usize;
+    let mut accepted_steps = 0usize;
+    let mut rejected_steps = 0usize;
+    let mut max_rel_res = 0.0_f64;
+
+    let min_dt = 1e-12 * t_end;
+    let max_steps = 10_000usize;
+    let n_out = (times.len() - 1).max(1);
+    let mut dt = (t_end / ((n_out * 4).max(16) as f64)).min(t_end);
+
+    let u0: Vec<f64> = free.iter().map(|&gd| t0_full[gd]).collect();
+    let d0 = d_init.to_vec();
+
+    // History points ordered oldest -> newest (up to 3 accepted points)
+    let mut hist: Vec<(f64, Vec<f64>, Vec<f64>)> = vec![(0.0, u0.clone(), d0.clone())];
+    let mut next_out = 1usize;
+
+    let emit_outputs = |t_curr: f64,
+                        hist: &[(f64, Vec<f64>, Vec<f64>)],
+                        next_out: &mut usize,
+                        out: &mut [Vec<f64>],
+                        dirichlet_at: &mut dyn FnMut(f64) -> Result<Vec<f64>, String>|
+     -> Result<(), String> {
+        while *next_out < times.len() && times[*next_out] <= t_curr + 1e-12 * t_end {
+            let tq = times[*next_out].min(t_curr);
+            let dq = dirichlet_at(tq)?;
+            for (&gd, &v) in fixed.iter().zip(&dq) {
+                out[*next_out][gd] = v;
+            }
+            let len = hist.len();
+            if len >= 3 {
+                let (ta, ua, _) = &hist[len - 3];
+                let (tb, ub, _) = &hist[len - 2];
+                let (tc, uc, _) = &hist[len - 1];
+                for (r, &gd) in free.iter().enumerate() {
+                    let mut val = lagrange3_eval(tq, *ta, *tb, *tc, ua[r], ub[r], uc[r]);
+                    if has_rad && val <= 0.0 {
+                        let s = (tq - *tb) / (*tc - *tb).max(1e-30);
+                        val = (1.0 - s) * ub[r] + s * uc[r];
+                    }
+                    out[*next_out][gd] = val;
+                }
+            } else {
+                let (tb, ub, _) = &hist[len - 2];
+                let (tc, uc, _) = &hist[len - 1];
+                let s = (tq - *tb) / (*tc - *tb).max(1e-30);
+                for (r, &gd) in free.iter().enumerate() {
+                    out[*next_out][gd] = (1.0 - s) * ub[r] + s * uc[r];
+                }
+            }
+            *next_out += 1;
+        }
+        Ok(())
+    };
+
+    // Step 1: initial step selection by Richardson BDF1 step-doubling
+    loop {
+        femcore::progress::check()?;
+        if dt < min_dt {
+            return Err("adaptive nonlinear heat step size underflow at t = 0".into());
+        }
+        let h_half = 0.5 * dt;
+        let d1_full = dirichlet_at(dt)?;
+        let d_h = dirichlet_at(h_half)?;
+        let (u_full_opt, it_f, res_f) = step_solver(dt, dt, 1.0, &u0, &d1_full, &d0, &u0)?;
+        let (u_h1_opt, it_h1, res_h1) = step_solver(h_half, h_half, 1.0, &u0, &d_h, &d0, &u0)?;
+        total_iters += it_f + it_h1;
+        let Some(u_full) = u_full_opt else {
+            rejected_steps += 1;
+            dt *= 0.5;
+            continue;
+        };
+        let Some(u_h1) = u_h1_opt else {
+            rejected_steps += 1;
+            dt *= 0.5;
+            continue;
+        };
+        let (u_h2_opt, it_h2, res_h2) = step_solver(dt, h_half, 1.0, &u_h1, &d1_full, &d_h, &u_h1)?;
+        total_iters += it_h2;
+        let Some(u_h2) = u_h2_opt else {
+            rejected_steps += 1;
+            dt *= 0.5;
+            continue;
+        };
+        let mut s2 = 0.0_f64;
+        for i in 0..n_free {
+            let sc = atol + rtol * u_h2[i].abs().max(u0[i].abs()).max(1.0);
+            let d = (u_h2[i] - u_full[i]) / sc;
+            s2 += d * d;
+        }
+        let err = (s2 / n_free.max(1) as f64).sqrt();
+        if err > 1.0 && h_half > min_dt {
+            rejected_steps += 1;
+            dt *= (0.9 / err.sqrt()).clamp(0.2, 0.5);
+            continue;
+        }
+        max_rel_res = max_rel_res.max(res_f).max(res_h1).max(res_h2);
+        hist.push((h_half, u_h1, d_h));
+        hist.push((dt, u_h2, d1_full));
+        accepted_steps += 2;
+        emit_outputs(dt, &hist, &mut next_out, &mut out, dirichlet_at)?;
+        let grow = if err > 1e-12 { (0.9 / err.sqrt()).clamp(0.5, 2.0) } else { 1.5 };
+        dt = (h_half * grow).max(min_dt);
+        break;
+    }
+
+    let mut t_cur = hist.last().unwrap().0;
+    let mut dt_prev = hist[2].0 - hist[1].0;
+    let mut total_attempts = 2usize;
+
+    while t_cur < t_end && next_out < times.len() {
+        femcore::progress::check()?;
+        total_attempts += 1;
+        if total_attempts > max_steps {
+            return Err(format!("adaptive nonlinear heat step limit ({max_steps}) reached at t = {t_cur:.3e}"));
+        }
+        if t_cur + dt > t_end || t_end - (t_cur + dt) < 1e-12 * t_end {
+            dt = t_end - t_cur;
+        }
+        if dt < min_dt {
+            return Err(format!("adaptive nonlinear heat step size underflow at t = {t_cur:.3e}"));
+        }
+        let t_next = t_cur + dt;
+        let len = hist.len();
+        let (_, ref u_cur, ref d_cur) = hist[len - 1];
+        let (_, ref u_prev, ref d_prev) = hist[len - 2];
+
+        let r = dt / dt_prev.max(min_dt);
+        let alpha_0 = (1.0 + 2.0 * r) / (1.0 + r);
+        let alpha_1 = 1.0 + r;
+        let alpha_2 = (r * r) / (1.0 + r);
+        let u_hist: Vec<f64> = (0..n_free).map(|i| alpha_1 * u_cur[i] - alpha_2 * u_prev[i]).collect();
+        let d_hist: Vec<f64> = (0..fixed.len()).map(|i| alpha_1 * d_cur[i] - alpha_2 * d_prev[i]).collect();
+        let d_next = dirichlet_at(t_next)?;
+
+        let (ta, ua, _) = &hist[len - 3];
+        let (tb, ub, _) = &hist[len - 2];
+        let (tc, uc, _) = &hist[len - 1];
+        let u_pred: Vec<f64> =
+            (0..n_free).map(|i| lagrange3_eval(t_next, *ta, *tb, *tc, ua[i], ub[i], uc[i])).collect();
+        let u_guess: Vec<f64> = if has_rad {
+            u_pred.iter().enumerate().map(|(i, &p)| if p > 0.0 { p } else { uc[i].max(1.0) }).collect()
+        } else {
+            u_pred.clone()
+        };
+
+        let (u_opt, it_s, res_s) = step_solver(t_next, dt, alpha_0, &u_hist, &d_next, &d_hist, &u_guess)?;
+        total_iters += it_s;
+        let Some(u_new) = u_opt else {
+            rejected_steps += 1;
+            dt *= 0.5;
+            continue;
+        };
+
+        let mut s2 = 0.0_f64;
+        for i in 0..n_free {
+            let sc = atol + rtol * u_new[i].abs().max(u_cur[i].abs()).max(1.0);
+            let d = (2.0 / 9.0) * (u_new[i] - u_pred[i]) / sc;
+            s2 += d * d;
+        }
+        let err = (s2 / n_free.max(1) as f64).sqrt();
+        if err > 1.0 && dt > min_dt * 2.0 {
+            rejected_steps += 1;
+            dt *= (0.9 * err.powf(-1.0 / 3.0)).clamp(0.2, 0.5);
+            continue;
+        }
+
+        max_rel_res = max_rel_res.max(res_s);
+        accepted_steps += 1;
+        hist.push((t_next, u_new, d_next));
+        if hist.len() > 3 {
+            hist.remove(0);
+        }
+        emit_outputs(t_next, &hist, &mut next_out, &mut out, dirichlet_at)?;
+        t_cur = t_next;
+        dt_prev = dt;
+        let grow = if err > 1e-12 { (0.9 * err.powf(-1.0 / 3.0)).clamp(0.5, 2.0) } else { 2.0 };
+        dt = (dt * grow).max(min_dt);
+    }
+
+    Ok((out, total_iters, accepted_steps, rejected_steps, max_rel_res))
 }
 
 /// Stage 1 of heat transfer: conductivity matrix, load, Dirichlet dofs and the conductivity tensors (for the flux).
@@ -1072,6 +1442,249 @@ fn solve_nonlinear_heat_states_simplex<const D: usize, S: SourceField<D>>(
 
             let def = if has_k_curve || has_cp_curve { Definiteness::General } else { Definiteness::PositiveDefinite };
 
+            if spec.time_stepper == "adaptive" {
+                let rad_on = spec.has_radiation();
+                let mut dirichlet_at = |t_time: f64| -> Result<Vec<f64>, String> {
+                    if source.is_uniform() {
+                        Ok(sys.vals.clone())
+                    } else if dirichlet_labels.is_empty() {
+                        Ok(vec![])
+                    } else {
+                        Ok(dirichlet_constraints_field::<D, S>(mesh, &dirichlet_labels, order, source, t_time).1)
+                    }
+                };
+                let mut step_solver = |t_time: f64,
+                                       dt_s: f64,
+                                       alpha_0: f64,
+                                       u_hist_free: &[f64],
+                                       d_next: &[f64],
+                                       d_hist: &[f64],
+                                       u_guess: &[f64]|
+                 -> Result<(Option<Vec<f64>>, usize, f64), String> {
+                    let f_step = if source.is_uniform() {
+                        sys.f.clone()
+                    } else {
+                        let (mut fs, _) = assemble_heat_forcing_and_dirichlet_at::<D, S>(
+                            mesh,
+                            spec,
+                            source,
+                            t_time,
+                            &dirichlet_labels,
+                        )?;
+                        if let Some(ref cv) = spec.heat_source_cell_nodes {
+                            let f_imp = assemble_imported_cell_heat_source_simplex(mesh, order, cv)?;
+                            for (fi, &bi) in fs.iter_mut().zip(&f_imp) {
+                                *fi += bi;
+                            }
+                        } else if let Some(ref hs) = spec.heat_source {
+                            let f_imp = assemble_imported_heat_source_simplex(mesh, order, hs)?;
+                            for (fi, &bi) in fs.iter_mut().zip(&f_imp) {
+                                *fi += bi;
+                            }
+                        }
+                        fs
+                    };
+                    let mut t_hist_full = vec![0.0; n];
+                    for (k_i, &gd) in sys.fixed.iter().enumerate() {
+                        t_hist_full[gd] = d_hist[k_i];
+                    }
+                    for (r, &gd) in free.iter().enumerate() {
+                        t_hist_full[gd] = u_hist_free[r];
+                    }
+                    let d_bdf: Vec<f64> =
+                        (0..sys.fixed.len()).map(|k_i| (alpha_0 * d_next[k_i] - d_hist[k_i]) / dt_s).collect();
+
+                    let mut step_res = |u: &[f64], fx: &mut [f64]| {
+                        eval_stat_res(u, d_next, &f_step, fx);
+                        if fx.first().is_some_and(|v| !v.is_finite()) {
+                            return;
+                        }
+                        if let (Some(mff), Some(mfx)) = (&m_const_ff, &m_const_fx) {
+                            let du: Vec<f64> =
+                                u.iter().zip(u_hist_free).map(|(&ui, &uhi)| (alpha_0 * ui - uhi) / dt_s).collect();
+                            let m_du = mff.matvec(&du);
+                            let m_dd = if sys.fixed.is_empty() { vec![0.0; n_free] } else { mfx.matvec(&d_bdf) };
+                            for r in 0..n_free {
+                                fx[r] += m_du[r] + m_dd[r];
+                            }
+                        } else {
+                            let mut t_full = vec![0.0; n];
+                            for (&gd, &v) in sys.fixed.iter().zip(d_next) {
+                                t_full[gd] = v;
+                            }
+                            for (r, &gd) in free.iter().enumerate() {
+                                t_full[gd] = u[r];
+                            }
+                            let chunks: Vec<usize> = (0..mesh.n_cells()).collect();
+                            let parts = femcore::par::map_chunks(&chunks, 256, |slice| {
+                                let mut loc = vec![0.0; n_free];
+                                let mut dofs = Vec::new();
+                                for &c in slice {
+                                    mesh.cell_dofs(c, order, &mut dofs);
+                                    let dom = mesh.cell_labels[c];
+                                    let rho_c = rho[c];
+                                    for q in 0..re.w.len() {
+                                        let mut tq = 0.0;
+                                        let mut thq = 0.0;
+                                        for a in 0..re.nloc {
+                                            let na = re.n[q][a];
+                                            tq += t_full[dofs[a]] * na;
+                                            thq += t_hist_full[dofs[a]] * na;
+                                        }
+                                        let cp_q = spec.cp_curves.get(&dom).map_or(cp_const[c], |cv| cv.eval(tq));
+                                        let rate = (alpha_0 * tq - thq) / dt_s;
+                                        let wq = re.w[q] * geo.vol[c] * rho_c * cp_q * rate;
+                                        for a in 0..re.nloc {
+                                            let ra = inv_free[dofs[a]];
+                                            if ra != usize::MAX {
+                                                loc[ra] += wq * re.n[q][a];
+                                            }
+                                        }
+                                    }
+                                }
+                                loc
+                            });
+                            for part in parts {
+                                for r in 0..n_free {
+                                    fx[r] += part[r];
+                                }
+                            }
+                        }
+                    };
+                    let mut step_jac = |u: &[f64]| -> Csr {
+                        let mut values = vec![0.0; indptr[n_free]];
+                        eval_stat_jac_values(u, d_next, &mut values);
+                        if let Some(mff) = &m_const_ff {
+                            let scale_m = alpha_0 / dt_s;
+                            for r in 0..mff.nrows() {
+                                let (cols, vals) = mff.row(r);
+                                let range = indptr[r]..indptr[r + 1];
+                                for (&c_col, &v) in cols.iter().zip(vals) {
+                                    if v != 0.0 {
+                                        if let Ok(pos) = indices[range.clone()].binary_search(&c_col) {
+                                            values[range.start + pos] += scale_m * v;
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            let mut t_full = vec![0.0; n];
+                            for (&gd, &v) in sys.fixed.iter().zip(d_next) {
+                                t_full[gd] = v;
+                            }
+                            for (r, &gd) in free.iter().enumerate() {
+                                t_full[gd] = u[r];
+                            }
+                            let nloc = re.nloc;
+                            let chunks: Vec<usize> = (0..mesh.n_cells()).collect();
+                            let parts = femcore::par::map_chunks(&chunks, 256, |slice| {
+                                let mut triplets = Vec::with_capacity(slice.len() * nloc * nloc);
+                                let mut dofs = Vec::new();
+                                let mut me = vec![0.0; nloc * nloc];
+                                for &c in slice {
+                                    me.fill(0.0);
+                                    mesh.cell_dofs(c, order, &mut dofs);
+                                    let dom = mesh.cell_labels[c];
+                                    let rho_c = rho[c];
+                                    for q in 0..re.w.len() {
+                                        let mut tq = 0.0;
+                                        let mut thq = 0.0;
+                                        for a in 0..nloc {
+                                            let na = re.n[q][a];
+                                            tq += t_full[dofs[a]] * na;
+                                            thq += t_hist_full[dofs[a]] * na;
+                                        }
+                                        let (cp_q, dcp_q) = spec
+                                            .cp_curves
+                                            .get(&dom)
+                                            .map_or((cp_const[c], 0.0), |cv| (cv.eval(tq), cv.eval_deriv(tq)));
+                                        let coeff = (rho_c / dt_s) * (alpha_0 * cp_q + dcp_q * (alpha_0 * tq - thq));
+                                        let wq = re.w[q] * geo.vol[c] * coeff;
+                                        for a in 0..nloc {
+                                            let na = re.n[q][a];
+                                            for b in 0..nloc {
+                                                me[a * nloc + b] += wq * na * re.n[q][b];
+                                            }
+                                        }
+                                    }
+                                    for a in 0..nloc {
+                                        let ra = inv_free[dofs[a]];
+                                        if ra == usize::MAX {
+                                            continue;
+                                        }
+                                        for b in 0..nloc {
+                                            let rb = inv_free[dofs[b]];
+                                            if rb != usize::MAX {
+                                                triplets.push((ra, rb, me[a * nloc + b]));
+                                            }
+                                        }
+                                    }
+                                }
+                                triplets
+                            });
+                            for part in parts {
+                                for (ra, rb, v) in part {
+                                    add_to_csr_template(&indptr, &indices, &mut values, ra, rb, v);
+                                }
+                            }
+                        }
+                        Csr::try_new(n_free, n_free, indptr.clone(), indices.clone(), values)
+                            .expect("fixed-pattern nonlinear transient Jacobian CSR")
+                    };
+
+                    let ref_norm = u_guess.iter().map(|x| x * x).sum::<f64>().sqrt().max(1.0);
+                    let diag_ku_scale: f64 =
+                        k_lin_ff.diagonal().iter().zip(u_guess).map(|(d, u)| (d * u).powi(2)).sum::<f64>().sqrt();
+                    let res_scale = (ref_norm / dt_s.max(1e-12)).max(diag_ku_scale);
+                    let n_opts = NewtonOptions {
+                        rtol: 1e-11,
+                        atol: 1e-12 * res_scale,
+                        stol: 1e-14,
+                        max_it: 30,
+                        line_search: LineSearch::Backtracking { c: 1e-4, alpha_min: 1e-8 },
+                        definiteness: def,
+                        jacobian_lag: 1,
+                    };
+                    match newton(&mut step_res, &mut step_jac, u_guess, &n_opts) {
+                        Ok(nl) if nl.reason.is_converged() => {
+                            let valid = nl.x.iter().all(|&v| v.is_finite() && (!rad_on || v > 0.0));
+                            if !valid {
+                                return Ok((None, nl.iterations, 0.0));
+                            }
+                            let last_norm = nl.residual_norms.last().copied().unwrap_or(0.0);
+                            let f0 = nl.residual_norms.first().copied().unwrap_or(1.0).max(res_scale);
+                            Ok((Some(nl.x), nl.iterations, last_norm / f0))
+                        }
+                        Ok(nl) => Ok((None, nl.iterations, 0.0)),
+                        Err(_) => Ok((None, 0, 0.0)),
+                    }
+                };
+
+                let rtol = if spec.tol > 0.0 && spec.tol < 1e-4 { spec.tol.max(1e-6) } else { 1e-4 };
+                let (adapt_out, total_iters, acc_steps, rej_steps, max_rel) = solve_nonlinear_heat_adaptive_bdf(
+                    &times,
+                    n,
+                    &free,
+                    &sys.fixed,
+                    &t0_vec,
+                    &ud_prev,
+                    rad_on,
+                    rtol,
+                    (rtol * 1e-2).min(1e-6),
+                    &mut dirichlet_at,
+                    &mut step_solver,
+                )?;
+                let mut diag = DfsDiag::new("snes_newton_bdf2_adaptive");
+                diag.iterations = Some(total_iters);
+                diag.converged = true;
+                diag.max_algebraic_residual = max_rel;
+                log.push(format!(
+                    "adaptive nonlinear BDF(1-2), {} steps ({} rejected, {} free dofs, {} total Newton iterations)",
+                    acc_steps, rej_steps, n_free, total_iters
+                ));
+                return Ok((HeatStates { times, temps: adapt_out, log }, diag));
+            }
+
             let run_bdf_chain = |sub_steps: usize,
                                  mut record_out: Option<&mut Vec<Vec<f64>>>|
              -> Result<(Vec<f64>, usize, f64), String> {
@@ -1468,6 +2081,60 @@ pub(crate) fn solve_heat_states_with_source_checked<const D: usize, S: SourceFie
             let mff = m.submatrix(&free, &free);
             let kfx = sys.k.submatrix(&free, &sys.fixed);
             let force_bdf2 = opts.is_some_and(|o| o.force_bdf2) || !source.is_uniform();
+            if spec.time_stepper == "adaptive" && free.len() <= 50_000 {
+                let mut dirichlet_labels = BTreeSet::new();
+                for bc in &spec.bcs {
+                    if matches!(bc.kind, BcKind::Temperature(_)) {
+                        dirichlet_labels.extend(bc.labels.iter().copied());
+                    }
+                }
+                let coords = mesh.dof_coordinates(order);
+                let mut y0 = eval_at(t0_expr, &coords, mesh.dim).map_err(|e| format!("initial temperature: {e}"))?;
+                if source.is_uniform() {
+                    for (&i, &v) in sys.fixed.iter().zip(&sys.vals) {
+                        y0[i] = v;
+                    }
+                    let (mut hs, diag) = solve_linear_heat_adaptive_bdf_uniform(
+                        n, &free, &sys.fixed, &sys.vals, &kff, &mff, &kfx, &sys.f, &y0, &times, *t_end, spec.tol, "",
+                    )?;
+                    log.append(&mut hs.log);
+                    return Ok((HeatStates { times: hs.times, temps: hs.temps, log }, diag));
+                } else {
+                    let (_, ud0) = if dirichlet_labels.is_empty() {
+                        (vec![], vec![])
+                    } else {
+                        dirichlet_constraints_field::<D, S>(mesh, &dirichlet_labels, order, source, 0.0)
+                    };
+                    for (&i, &v) in sys.fixed.iter().zip(&ud0) {
+                        y0[i] = v;
+                    }
+                    let mfx = m.submatrix(&free, &sys.fixed);
+                    let mut forcing_at = |t_eval: f64| -> Result<(Vec<f64>, Vec<f64>), String> {
+                        assemble_heat_forcing_and_dirichlet_at::<D, S>(mesh, spec, source, t_eval, &dirichlet_labels)
+                    };
+                    let (mut hs, diag) = solve_linear_heat_adaptive_bdf_forcing(
+                        n,
+                        &free,
+                        &sys.fixed,
+                        &kff,
+                        &mff,
+                        &kfx,
+                        &mfx,
+                        &y0,
+                        &times,
+                        *t_end,
+                        spec.tol,
+                        &mut forcing_at,
+                    )?;
+                    log.append(&mut hs.log);
+                    return Ok((HeatStates { times: hs.times, temps: hs.temps, log }, diag));
+                }
+            } else if spec.time_stepper == "adaptive" && free.len() > 50_000 {
+                log.push(format!(
+                    "adaptive time_stepper requested for {} free dofs (> 50000); using fixed BDF2 AMG-CG",
+                    free.len()
+                ));
+            }
             let dense_limit = 2500;
             let use_amg = match spec.solver {
                 LinearSolver::Direct => false,
@@ -2283,109 +2950,136 @@ pub fn solve_heat_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult, Stri
             let kff = k.submatrix(&free, &free);
             let mff = m.submatrix(&free, &free);
             let kfx = k.submatrix(&free, &fixed);
-            let kx = if fixed.is_empty() { vec![0.0; free.len()] } else { kfx.matvec(&vals) };
-            let rhs0: Vec<f64> = free.iter().enumerate().map(|(a, &i)| f[i] - kx[a]).collect();
-            let s0 = DirectSolver::new(&kff, true)?;
-            let (ts, chk0) = s0.solve_checked(&kff, &rhs0);
-            diag.absorb_direct(&chk0);
             let coords = dof_map.dof_coordinates(&mixed);
             let mut y0 = eval_at(t0_expr, &coords, mixed.dim).map_err(|e| format!("initial temperature: {e}"))?;
             for (&i, &v) in fixed.iter().zip(&vals) {
                 y0[i] = v;
             }
-            let y0f: Vec<f64> = free.iter().enumerate().map(|(a, &i)| y0[i] - ts[a]).collect();
-            let mut out = vec![vec![0.0; n]; times.len()];
-            for row in out.iter_mut() {
-                for (&i, &v) in fixed.iter().zip(&vals) {
-                    row[i] = v;
-                }
-            }
-            let dense_limit = 2500;
-            if free.len() <= dense_limit {
-                diag.solver_kind = "dense_eigh".into();
-                let (lam, vecs) = gen_eigh(&kff.to_dense(), &mff.to_dense(), free.len())?;
-                for (k_i, (vk, &lk)) in vecs.iter().zip(&lam).enumerate() {
-                    let kv = kff.matvec(vk);
-                    let mv = mff.matvec(vk);
-                    let kv_n = kv.iter().map(|x| x * x).sum::<f64>().sqrt();
-                    let mv_n = mv.iter().map(|x| x * x).sum::<f64>().sqrt();
-                    let r2: f64 = kv.iter().zip(&mv).map(|(&a, &b)| (a - lk * b).powi(2)).sum();
-                    let res = r2.sqrt() / (kv_n + lk.abs() * mv_n + 1e-30);
-                    if k_i == 0 {
-                        diag.per_mode_residuals.push(res);
-                    }
-                    diag.max_algebraic_residual = diag.max_algebraic_residual.max(res);
-                }
-                let myf = mff.matvec(&y0f);
-                let c: Vec<f64> = vecs.iter().map(|v| v.iter().zip(&myf).map(|(a, b)| a * b).sum()).collect();
-                for (j, &t) in times.iter().enumerate() {
-                    for (a, &i) in free.iter().enumerate() {
-                        out[j][i] = ts[a];
-                    }
-                    for (idx, v) in vecs.iter().enumerate() {
-                        let w = (-lam[idx] * t).exp() * c[idx];
-                        for (a, &i) in free.iter().enumerate() {
-                            out[j][i] += w * v[a];
-                        }
-                    }
-                }
-                log.push(format!(
-                    "exact semi-discrete solution (dense eigendecomposition, {} free mixed-cell dofs)",
-                    free.len()
-                ));
+            if spec.time_stepper == "adaptive" && free.len() <= 50_000 {
+                let (mut hs, d_adapt) = solve_linear_heat_adaptive_bdf_uniform(
+                    n,
+                    &free,
+                    &fixed,
+                    &vals,
+                    &kff,
+                    &mff,
+                    &kfx,
+                    &f,
+                    &y0,
+                    &times,
+                    *t_end,
+                    spec.tol,
+                    " mixed-cell",
+                )?;
+                diag = d_adapt;
+                log.append(&mut hs.log);
+                (hs.times, hs.temps)
             } else {
-                let sub = 8usize;
-                let dt = times[1] / sub as f64;
-                let a1 = mff.scaled(1.0 / dt).add_scaled(&kff, 1.0);
-                let a2 = mff.scaled(1.5 / dt).add_scaled(&kff, 1.0);
-                let s1 = DirectSolver::new(&a1, true)?;
-                let s2 = DirectSolver::new(&a2, true)?;
-                let mut yprev = y0f.clone();
-                let my0 = mff.matvec(&y0f);
-                let rhs1: Vec<f64> = my0.iter().map(|v| v / dt).collect();
-                let (mut y, chk1) = s1.solve_checked(&a1, &rhs1);
-                diag.absorb_direct(&chk1);
-                for (a, &i) in free.iter().enumerate() {
-                    out[0][i] = ts[a] + y0f[a];
+                if spec.time_stepper == "adaptive" && free.len() > 50_000 {
+                    log.push(format!(
+                        "adaptive time_stepper requested for {} free mixed-cell dofs (> 50000); using fixed BDF2",
+                        free.len()
+                    ));
                 }
-                for s in 1..=sub * n_out {
-                    if s > 1 {
-                        let my = mff.matvec(&y);
-                        let mp = mff.matvec(&yprev);
-                        let rhs: Vec<f64> = my.iter().zip(&mp).map(|(a, b)| (2.0 * a - 0.5 * b) / dt).collect();
-                        let (ynew, chks) = s2.solve_checked(&a2, &rhs);
-                        diag.absorb_direct(&chks);
-                        yprev = std::mem::replace(&mut y, ynew);
+                let kx = if fixed.is_empty() { vec![0.0; free.len()] } else { kfx.matvec(&vals) };
+                let rhs0: Vec<f64> = free.iter().enumerate().map(|(a, &i)| f[i] - kx[a]).collect();
+                let s0 = DirectSolver::new(&kff, true)?;
+                let (ts, chk0) = s0.solve_checked(&kff, &rhs0);
+                diag.absorb_direct(&chk0);
+                let y0f: Vec<f64> = free.iter().enumerate().map(|(a, &i)| y0[i] - ts[a]).collect();
+                let mut out = vec![vec![0.0; n]; times.len()];
+                for row in out.iter_mut() {
+                    for (&i, &v) in fixed.iter().zip(&vals) {
+                        row[i] = v;
                     }
-                    if s % sub == 0 {
+                }
+                let dense_limit = 2500;
+                if free.len() <= dense_limit {
+                    diag.solver_kind = "dense_eigh".into();
+                    let (lam, vecs) = gen_eigh(&kff.to_dense(), &mff.to_dense(), free.len())?;
+                    for (k_i, (vk, &lk)) in vecs.iter().zip(&lam).enumerate() {
+                        let kv = kff.matvec(vk);
+                        let mv = mff.matvec(vk);
+                        let kv_n = kv.iter().map(|x| x * x).sum::<f64>().sqrt();
+                        let mv_n = mv.iter().map(|x| x * x).sum::<f64>().sqrt();
+                        let r2: f64 = kv.iter().zip(&mv).map(|(&a, &b)| (a - lk * b).powi(2)).sum();
+                        let res = r2.sqrt() / (kv_n + lk.abs() * mv_n + 1e-30);
+                        if k_i == 0 {
+                            diag.per_mode_residuals.push(res);
+                        }
+                        diag.max_algebraic_residual = diag.max_algebraic_residual.max(res);
+                    }
+                    let myf = mff.matvec(&y0f);
+                    let c: Vec<f64> = vecs.iter().map(|v| v.iter().zip(&myf).map(|(a, b)| a * b).sum()).collect();
+                    for (j, &t) in times.iter().enumerate() {
                         for (a, &i) in free.iter().enumerate() {
-                            out[s / sub][i] = ts[a] + y[a];
+                            out[j][i] = ts[a];
+                        }
+                        for (idx, v) in vecs.iter().enumerate() {
+                            let w = (-lam[idx] * t).exp() * c[idx];
+                            for (a, &i) in free.iter().enumerate() {
+                                out[j][i] += w * v[a];
+                            }
                         }
                     }
-                }
-                if free.len() <= 25_000 {
-                    let sub_h = 2 * sub;
-                    let dt_h = dt * 0.5;
-                    let a1h = mff.scaled(1.0 / dt_h).add_scaled(&kff, 1.0);
-                    let a2h = mff.scaled(1.5 / dt_h).add_scaled(&kff, 1.0);
-                    let s1h = DirectSolver::new(&a1h, true)?;
-                    let s2h = DirectSolver::new(&a2h, true)?;
-                    let mut yp_h = y0f.clone();
-                    let mut y_h = s1h.solve(&my0.iter().map(|v| v / dt_h).collect::<Vec<_>>());
-                    for _ in 2..=sub_h * n_out {
-                        let my = mff.matvec(&y_h);
-                        let mp = mff.matvec(&yp_h);
-                        let rhs: Vec<f64> = my.iter().zip(&mp).map(|(a, b)| (2.0 * a - 0.5 * b) / dt_h).collect();
-                        let ynew = s2h.solve(&rhs);
-                        yp_h = std::mem::replace(&mut y_h, ynew);
+                    log.push(format!(
+                        "exact semi-discrete solution (dense eigendecomposition, {} free mixed-cell dofs)",
+                        free.len()
+                    ));
+                } else {
+                    let sub = 8usize;
+                    let dt = times[1] / sub as f64;
+                    let a1 = mff.scaled(1.0 / dt).add_scaled(&kff, 1.0);
+                    let a2 = mff.scaled(1.5 / dt).add_scaled(&kff, 1.0);
+                    let s1 = DirectSolver::new(&a1, true)?;
+                    let s2 = DirectSolver::new(&a2, true)?;
+                    let mut yprev = y0f.clone();
+                    let my0 = mff.matvec(&y0f);
+                    let rhs1: Vec<f64> = my0.iter().map(|v| v / dt).collect();
+                    let (mut y, chk1) = s1.solve_checked(&a1, &rhs1);
+                    diag.absorb_direct(&chk1);
+                    for (a, &i) in free.iter().enumerate() {
+                        out[0][i] = ts[a] + y0f[a];
                     }
-                    let diff_sq: f64 = y_h.iter().zip(&y).map(|(a, b)| (a - b).powi(2)).sum();
-                    let norm_h = (0..free.len()).map(|a| (ts[a] + y_h[a]).powi(2)).sum::<f64>().sqrt();
-                    diag.set_temporal_rel(diff_sq.sqrt() / (3.0 * norm_h.max(1e-30)));
+                    for s in 1..=sub * n_out {
+                        if s > 1 {
+                            let my = mff.matvec(&y);
+                            let mp = mff.matvec(&yprev);
+                            let rhs: Vec<f64> = my.iter().zip(&mp).map(|(a, b)| (2.0 * a - 0.5 * b) / dt).collect();
+                            let (ynew, chks) = s2.solve_checked(&a2, &rhs);
+                            diag.absorb_direct(&chks);
+                            yprev = std::mem::replace(&mut y, ynew);
+                        }
+                        if s % sub == 0 {
+                            for (a, &i) in free.iter().enumerate() {
+                                out[s / sub][i] = ts[a] + y[a];
+                            }
+                        }
+                    }
+                    if free.len() <= 25_000 {
+                        let sub_h = 2 * sub;
+                        let dt_h = dt * 0.5;
+                        let a1h = mff.scaled(1.0 / dt_h).add_scaled(&kff, 1.0);
+                        let a2h = mff.scaled(1.5 / dt_h).add_scaled(&kff, 1.0);
+                        let s1h = DirectSolver::new(&a1h, true)?;
+                        let s2h = DirectSolver::new(&a2h, true)?;
+                        let mut yp_h = y0f.clone();
+                        let mut y_h = s1h.solve(&my0.iter().map(|v| v / dt_h).collect::<Vec<_>>());
+                        for _ in 2..=sub_h * n_out {
+                            let my = mff.matvec(&y_h);
+                            let mp = mff.matvec(&yp_h);
+                            let rhs: Vec<f64> = my.iter().zip(&mp).map(|(a, b)| (2.0 * a - 0.5 * b) / dt_h).collect();
+                            let ynew = s2h.solve(&rhs);
+                            yp_h = std::mem::replace(&mut y_h, ynew);
+                        }
+                        let diff_sq: f64 = y_h.iter().zip(&y).map(|(a, b)| (a - b).powi(2)).sum();
+                        let norm_h = (0..free.len()).map(|a| (ts[a] + y_h[a]).powi(2)).sum::<f64>().sqrt();
+                        diag.set_temporal_rel(diff_sq.sqrt() / (3.0 * norm_h.max(1e-30)));
+                    }
+                    log.push(format!("BDF2, {} steps ({} free mixed-cell dofs)", sub * n_out, free.len()));
                 }
-                log.push(format!("BDF2, {} steps ({} free mixed-cell dofs)", sub * n_out, free.len()));
+                (times, out)
             }
-            (times, out)
         }
         Study::Electrostatic | Study::Conduction | Study::Magnetostatic { .. } => {
             return Err("heat transfer supports the stationary and transient studies".into());
@@ -2891,31 +3585,18 @@ fn solve_nonlinear_heat_mixed_impl(
             }
             let mut out = vec![vec![0.0; n]; times.len()];
             out[0].copy_from_slice(&y0);
-            let mut u_prev: Vec<f64> = free.iter().map(|&gd| y0[gd]).collect();
-            let mut u_cur = u_prev.clone();
             let def = if has_k_curve || has_cp_curve { Definiteness::General } else { Definiteness::PositiveDefinite };
-            let mut total_iters = 0usize;
-            let mut max_res = 0.0_f64;
-            for step in 1..=sub * n_out {
-                femcore::progress::check()?;
-                let alpha_0 = if step == 1 { 1.0 } else { 1.5 };
-                let u_hist: Vec<f64> = if step == 1 {
-                    u_cur.clone()
-                } else {
-                    (0..n_free).map(|r| 2.0 * u_cur[r] - 0.5 * u_prev[r]).collect()
-                };
+            let rad_on = spec.has_radiation();
+            type MixedNlStepResult = (Option<Vec<f64>>, usize, f64, String);
+            let run_mixed_nl_step = |dt_s: f64,
+                                     alpha_0: f64,
+                                     u_hist: &[f64],
+                                     d_hist: &[f64],
+                                     u_guess: &[f64]|
+             -> Result<MixedNlStepResult, String> {
                 let mut t_hist_full = vec![0.0; n];
-                for (&gd, &v) in fixed.iter().zip(vals) {
-                    t_hist_full[gd] = (alpha_0 - 1.0) * v + (2.0 - alpha_0) * v;
-                }
-                if step == 1 {
-                    for (&gd, &v) in fixed.iter().zip(vals) {
-                        t_hist_full[gd] = v;
-                    }
-                } else {
-                    for (&gd, &v) in fixed.iter().zip(vals) {
-                        t_hist_full[gd] = 1.5 * v;
-                    }
+                for (k_i, &gd) in fixed.iter().enumerate() {
+                    t_hist_full[gd] = d_hist[k_i];
                 }
                 for (r, &gd) in free.iter().enumerate() {
                     t_hist_full[gd] = u_hist[r];
@@ -2926,7 +3607,8 @@ fn solve_nonlinear_heat_mixed_impl(
                         return;
                     }
                     if !has_cp_curve {
-                        let du: Vec<f64> = u.iter().zip(&u_hist).map(|(&ui, &uhi)| (alpha_0 * ui - uhi) / dt).collect();
+                        let du: Vec<f64> =
+                            u.iter().zip(u_hist).map(|(&ui, &uhi)| (alpha_0 * ui - uhi) / dt_s).collect();
                         let m_du = mff.matvec(&du);
                         for r in 0..n_free {
                             fx[r] += m_du[r];
@@ -2960,7 +3642,7 @@ fn solve_nonlinear_heat_mixed_impl(
                                     thq += t_hist_full[gd] * vals_s[a];
                                 }
                                 let cp_q = spec.cp_curves.get(&dom).map_or(cp_const[c], |cv| cv.eval(tq));
-                                let wq = wq_ref * jac.det.abs() * rho_c * cp_q * (alpha_0 * tq - thq) / dt;
+                                let wq = wq_ref * jac.det.abs() * rho_c * cp_q * (alpha_0 * tq - thq) / dt_s;
                                 for (a, &gd) in cdofs.iter().enumerate() {
                                     let ra = inv_free[gd];
                                     if ra != usize::MAX {
@@ -2975,7 +3657,7 @@ fn solve_nonlinear_heat_mixed_impl(
                     let mut values = vec![0.0; indptr[n_free]];
                     eval_mixed_stat_jac(u, &mut values);
                     if !has_cp_curve {
-                        let sm = alpha_0 / dt;
+                        let sm = alpha_0 / dt_s;
                         for r in 0..mff.nrows() {
                             let (cols, vs) = mff.row(r);
                             let range = indptr[r]..indptr[r + 1];
@@ -3021,7 +3703,7 @@ fn solve_nonlinear_heat_mixed_impl(
                                     .map_or((cp_const[c], 0.0), |cv| (cv.eval(tq), cv.eval_deriv(tq)));
                                 let wq = wq_ref
                                     * jac.det.abs()
-                                    * (rho_c / dt)
+                                    * (rho_c / dt_s)
                                     * (alpha_0 * cp_q + dcp_q * (alpha_0 * tq - thq));
                                 for (a, &ga) in cdofs.iter().enumerate() {
                                     let ra = inv_free[ga];
@@ -3048,10 +3730,10 @@ fn solve_nonlinear_heat_mixed_impl(
                     Csr::try_new(n_free, n_free, indptr.clone(), indices.clone(), values)
                         .expect("fixed-pattern mixed transient Jacobian CSR")
                 };
-                let ref_norm = u_cur.iter().map(|x| x * x).sum::<f64>().sqrt().max(1.0);
+                let ref_norm = u_guess.iter().map(|x| x * x).sum::<f64>().sqrt().max(1.0);
                 let diag_ku_scale: f64 =
-                    k_lin_ff.diagonal().iter().zip(&u_cur).map(|(d, u)| (d * u).powi(2)).sum::<f64>().sqrt();
-                let res_scale = (ref_norm / dt.max(1e-12)).max(diag_ku_scale);
+                    k_lin_ff.diagonal().iter().zip(u_guess).map(|(d, u)| (d * u).powi(2)).sum::<f64>().sqrt();
+                let res_scale = (ref_norm / dt_s.max(1e-12)).max(diag_ku_scale);
                 let n_opts = NewtonOptions {
                     rtol: 1e-11,
                     atol: 1e-12 * res_scale,
@@ -3061,34 +3743,106 @@ fn solve_nonlinear_heat_mixed_impl(
                     definiteness: def,
                     jacobian_lag: 1,
                 };
-                let nl = newton(&mut step_res, &mut step_jac, &u_cur, &n_opts)
-                    .map_err(|e| format!("nonlinear mixed transient Newton step {step} failed: {e}"))?;
-                let last_norm = nl.residual_norms.last().copied().unwrap_or(f64::NAN);
-                if !nl.reason.is_converged() {
-                    return Err(format!(
-                        "nonlinear mixed transient Newton step {step} failed to converge ({:?})",
-                        nl.reason
-                    ));
-                }
-                total_iters += nl.iterations;
-                max_res = max_res.max(last_norm / nl.residual_norms.first().copied().unwrap_or(1.0).max(res_scale));
-                u_prev = std::mem::replace(&mut u_cur, nl.x);
-                if step % sub == 0 {
-                    let idx = step / sub;
-                    for (&gd, &v) in fixed.iter().zip(vals) {
-                        out[idx][gd] = v;
+                match newton(&mut step_res, &mut step_jac, u_guess, &n_opts) {
+                    Ok(nl) if nl.reason.is_converged() => {
+                        let valid = nl.x.iter().all(|&v| v.is_finite() && (!rad_on || v > 0.0));
+                        let last_norm = nl.residual_norms.last().copied().unwrap_or(0.0);
+                        let f0 = nl.residual_norms.first().copied().unwrap_or(1.0).max(res_scale);
+                        if valid {
+                            Ok((Some(nl.x), nl.iterations, last_norm / f0, String::new()))
+                        } else {
+                            Ok((None, nl.iterations, 0.0, format!("{:?}", nl.reason)))
+                        }
                     }
-                    for (r, &gd) in free.iter().enumerate() {
-                        out[idx][gd] = u_cur[r];
+                    Ok(nl) => Ok((None, nl.iterations, 0.0, format!("{:?}", nl.reason))),
+                    Err(e) => Err(e.to_string()),
+                }
+            };
+
+            if spec.time_stepper == "adaptive" {
+                let mut dirichlet_at = |_t: f64| -> Result<Vec<f64>, String> { Ok(vals.to_vec()) };
+                let mut step_solver = |_t_time: f64,
+                                       dt_s: f64,
+                                       alpha_0: f64,
+                                       u_hist: &[f64],
+                                       _d_next: &[f64],
+                                       d_hist: &[f64],
+                                       u_guess: &[f64]|
+                 -> Result<(Option<Vec<f64>>, usize, f64), String> {
+                    match run_mixed_nl_step(dt_s, alpha_0, u_hist, d_hist, u_guess) {
+                        Ok((u_opt, its, rel, _)) => Ok((u_opt, its, rel)),
+                        Err(_) => Ok((None, 0, 0.0)),
+                    }
+                };
+                let rtol = if spec.tol > 0.0 && spec.tol < 1e-4 { spec.tol.max(1e-6) } else { 1e-4 };
+                let (adapt_out, total_iters, acc_steps, rej_steps, max_rel) = solve_nonlinear_heat_adaptive_bdf(
+                    &times,
+                    n,
+                    &free,
+                    fixed,
+                    &y0,
+                    vals,
+                    rad_on,
+                    rtol,
+                    (rtol * 1e-2).min(1e-6),
+                    &mut dirichlet_at,
+                    &mut step_solver,
+                )?;
+                diag.solver_kind = "snes_newton_bdf2_adaptive".into();
+                diag.iterations = Some(total_iters);
+                diag.converged = true;
+                diag.max_algebraic_residual = max_rel;
+                log.push(format!(
+                    "adaptive nonlinear mixed BDF(1-2), {} steps ({} rejected, {} total Newton iterations)",
+                    acc_steps, rej_steps, total_iters
+                ));
+                (times, adapt_out)
+            } else {
+                let mut u_prev: Vec<f64> = free.iter().map(|&gd| y0[gd]).collect();
+                let mut u_cur = u_prev.clone();
+                let mut total_iters = 0usize;
+                let mut max_res = 0.0_f64;
+                for step in 1..=sub * n_out {
+                    femcore::progress::check()?;
+                    let alpha_0 = if step == 1 { 1.0 } else { 1.5 };
+                    let u_hist: Vec<f64> = if step == 1 {
+                        u_cur.clone()
+                    } else {
+                        (0..n_free).map(|r| 2.0 * u_cur[r] - 0.5 * u_prev[r]).collect()
+                    };
+                    let d_hist: Vec<f64> =
+                        if step == 1 { vals.to_vec() } else { vals.iter().map(|&v| 1.5 * v).collect() };
+                    let (u_opt, its, rel, reason) = run_mixed_nl_step(dt, alpha_0, &u_hist, &d_hist, &u_cur)
+                        .map_err(|e| format!("nonlinear mixed transient Newton step {step} failed: {e}"))?;
+                    let Some(x_new) = u_opt else {
+                        return Err(format!(
+                            "nonlinear mixed transient Newton step {step} failed to converge ({reason})"
+                        ));
+                    };
+                    total_iters += its;
+                    max_res = max_res.max(rel);
+                    u_prev = std::mem::replace(&mut u_cur, x_new);
+                    if step % sub == 0 {
+                        let idx = step / sub;
+                        for (&gd, &v) in fixed.iter().zip(vals) {
+                            out[idx][gd] = v;
+                        }
+                        for (r, &gd) in free.iter().enumerate() {
+                            out[idx][gd] = u_cur[r];
+                        }
                     }
                 }
+                diag.solver_kind = "snes_newton_bdf2".into();
+                diag.iterations = Some(total_iters);
+                diag.converged = true;
+                diag.max_algebraic_residual = max_res;
+                log.push(format!(
+                    "nonlinear mixed BDF2, {} steps ({} total Newton iterations)",
+                    sub * n_out,
+                    total_iters
+                ));
+                (times, out)
             }
-            diag.solver_kind = "snes_newton_bdf2".into();
-            diag.iterations = Some(total_iters);
-            diag.converged = true;
-            diag.max_algebraic_residual = max_res;
-            log.push(format!("nonlinear mixed BDF2, {} steps ({} total Newton iterations)", sub * n_out, total_iters));
-            (times, out)
         }
         Study::Electrostatic | Study::Conduction | Study::Magnetostatic { .. } => {
             return Err("heat transfer supports the stationary and transient studies".into());

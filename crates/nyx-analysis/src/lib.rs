@@ -15,6 +15,7 @@
 //! index is a later analysis.
 
 pub mod beam;
+pub mod bode_fano_core;
 pub mod canvas;
 pub mod capacitance;
 pub mod circuit;
@@ -22,10 +23,13 @@ pub mod epr;
 pub mod farfield;
 pub mod figure;
 pub mod hamiltonian;
+pub mod macromodel;
 pub mod modes;
 pub mod modeview;
 pub mod network;
 pub mod optomechanics;
+pub mod passivity;
+pub mod pce;
 pub mod piezo_resonator;
 pub mod polarization;
 pub mod raster;
@@ -33,6 +37,7 @@ pub mod samples;
 pub mod section;
 pub mod tls;
 pub mod uq;
+pub mod uq_core;
 pub mod view3d;
 
 pub use beam::{
@@ -63,6 +68,10 @@ pub use hamiltonian::{
     hamiltonian, hamiltonian_applies, hamiltonian_with_params, resolve_sweep_port, FluxSweepPoint, HamiltonianAnalysis,
     HamiltonianReport,
 };
+pub use macromodel::{
+    emit_spice_subcircuit, emit_verilog_a, eval_macromodel_s, fit_s_macromodel, verify_spice_subcircuit_s_matrix,
+    MacromodelOptions, MacromodelReport, PassivityReport, PoleResidue,
+};
 pub use modes::{analyze_modes, AnalysisOptions, GroupReport, ModeAnalysis, ModeInput, ModeRow, ResolveAxis, Resolved};
 pub use network::{
     network, network_applies, network_with_params, BbqMode, NetworkAnalysis, NetworkReport, QepMode, S21CircleFit,
@@ -72,6 +81,7 @@ pub use optomechanics::{
     OptomechanicsAnalysis, OptomechanicsDomainMat, OptomechanicsOptions, OptomechanicsReport, ScatteringDirection,
     HBAR,
 };
+pub use pce::{eval_pce, fit_pce, PceDistribution, PceOptions, PceParamSpec, PceReport};
 pub use piezo_resonator::{
     mbvd_admittance, piezo_resonator_applies, piezo_resonator_with_params, PiezoModeMetrics, PiezoResonatorAnalysis,
     PiezoResonatorReport,
@@ -83,9 +93,9 @@ pub use tls::{
 };
 pub use uq::{
     ambegaokar_baratoff_ej_hz, uq_cqed, uq_cqed_applies, uq_cqed_with_companion_and_params,
-    uq_cqed_with_mesh_and_params, uq_cqed_with_params, AleatoricEstimate, EpistemicInterval, PBoxEnvelope,
-    UqCqedAnalysis, UqCqedReport, UqParameterSpec, UqQuantity,
+    uq_cqed_with_mesh_and_params, uq_cqed_with_params, UqCqedAnalysis, UqCqedReport,
 };
+pub use uq_core::{outer_pbox, AleatoricEstimate, EpistemicInterval, PBoxEnvelope, UqParameterSpec, UqQuantity};
 
 use nyx_physics::{Error, Mesh, SolveResult};
 use serde_json::{json, Value};

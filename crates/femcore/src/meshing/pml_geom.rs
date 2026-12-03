@@ -4,7 +4,6 @@
 //! shared mixed-cell PML scaled-Jacobian quality evaluator across Cartesian, Cylindrical, and
 //! Axisymmetric Spherical topologies (both `Outward` and legacy `Inward` modes).
 
-use crate::meshing::pml_common::{facet_key, validate_pml_ray_invariance};
 use crate::adapt::work::simplex_to_adapt;
 use crate::fem_mixed::{quad_rule_mixed, IsoparametricCell, LagrangeSpace};
 use crate::mesh::cells::{CellMesh, CellType};
@@ -12,6 +11,7 @@ use crate::mesh::mixed::MixedDiscretisation;
 use crate::mesh::{Mesh, SimplexMesh};
 use crate::meshing::geomdrive::MeshedGeom;
 use crate::meshing::pml_box::{build_pml, PmlSpec};
+use crate::meshing::pml_common::{facet_key, validate_pml_ray_invariance};
 use crate::meshing::pml_cyl::{build_pml_annulus_2d, CylPmlSpec2d};
 use crate::meshing::pml_sphere::{build_pml_semicircle_2d, SpherePmlSpec2d};
 use geom::model::{PmlCoordKind, PmlGrowMode, PmlRole, RegionKind};
@@ -111,7 +111,8 @@ pub fn mixed_cell_scaled_jacobian_min<const D: usize>(
             }
             CellType::Hex => {
                 let col_norm = |k: usize| {
-                    (je.j[0][k] * je.j[0][k] + je.j[1][k] * je.j[1][k] + je.j[2][k] * je.j[2][k]).sqrt()
+                    (je.j[0][k] * je.j[0][k] + je.j[1][k] * je.j[1][k] + je.j[2][k] * je.j[2][k])
+                        .sqrt()
                 };
                 let denom = col_norm(0) * col_norm(1) * col_norm(2);
                 if denom > 1e-300 {
@@ -188,7 +189,10 @@ pub fn structured_pml(g: MeshedGeom) -> Result<(MeshedGeom, PmlReport), String> 
 }
 
 /// Like [`structured_pml`], with explicit `curved` control for concentric curvilinear shells.
-pub fn structured_pml_with_curved(g: MeshedGeom, curved: bool) -> Result<(MeshedGeom, PmlReport), String> {
+pub fn structured_pml_with_curved(
+    g: MeshedGeom,
+    curved: bool,
+) -> Result<(MeshedGeom, PmlReport), String> {
     if g.mesh.dim == 3 {
         return crate::meshing::pml_geom3::structured_pml_3d_with_curved(g, curved);
     }
@@ -250,7 +254,10 @@ pub fn structured_pml_native_with_curved(g: MeshedGeom, curved: bool) -> Result<
         }
         v
     };
-    let pml_domains: BTreeSet<i32> = pieces.iter().map(|p| domain_of_region[p.region as usize]).collect();
+    let pml_domains: BTreeSet<i32> = pieces
+        .iter()
+        .map(|p| domain_of_region[p.region as usize])
+        .collect();
     let (phys, facet_label, phys_edge_nodes) = physical_part(&g.mesh, &pml_domains);
     if phys.n_cells() == 0 {
         return Err("nothing is left of the model outside its absorbing layers".into());
@@ -262,7 +269,10 @@ pub fn structured_pml_native_with_curved(g: MeshedGeom, curved: bool) -> Result<
     let mut parent_of_pml: BTreeMap<i32, i32> = BTreeMap::new();
     for p in pieces {
         if let Some(par) = p.parent {
-            parent_of_pml.insert(domain_of_region[p.region as usize], domain_of_region[par as usize]);
+            parent_of_pml.insert(
+                domain_of_region[p.region as usize],
+                domain_of_region[par as usize],
+            );
         }
     }
 
@@ -270,8 +280,10 @@ pub fn structured_pml_native_with_curved(g: MeshedGeom, curved: bool) -> Result<
         if phys_nodes.is_empty() {
             return;
         }
-        let mut map: std::collections::BTreeMap<[u32; 2], [f64; 2]> =
-            phys_nodes.iter().map(|&([a, b], p)| ([a.min(b), a.max(b)], p)).collect();
+        let mut map: std::collections::BTreeMap<[u32; 2], [f64; 2]> = phys_nodes
+            .iter()
+            .map(|&([a, b], p)| ([a.min(b), a.max(b)], p))
+            .collect();
         for &(pr, p) in &cm.edge_nodes {
             map.insert([pr[0].min(pr[1]), pr[0].max(pr[1])], p);
         }
@@ -280,9 +292,12 @@ pub fn structured_pml_native_with_curved(g: MeshedGeom, curved: bool) -> Result<
 
     let is_spherical_2d = pieces.iter().any(|p| p.coord == PmlCoordKind::Spherical);
     let is_cyl_annulus_2d = !is_spherical_2d
-        && pieces
-            .iter()
-            .any(|p| p.coord == PmlCoordKind::Cylindrical && p.role == PmlRole::RadialShell && p.axis[1].abs() > 0.9 && p.r_in > 0.0);
+        && pieces.iter().any(|p| {
+            p.coord == PmlCoordKind::Cylindrical
+                && p.role == PmlRole::RadialShell
+                && p.axis[1].abs() > 0.9
+                && p.r_in > 0.0
+        });
 
     // ------------------------------------------------------------------ 1. 2D Axisymmetric Spherical Semicircle
     if is_spherical_2d {
@@ -292,7 +307,10 @@ pub fn structured_pml_native_with_curved(g: MeshedGeom, curved: bool) -> Result<
         let mut piece_of_mat: BTreeMap<i32, i32> = BTreeMap::new();
         for p in pieces {
             if let Some(par) = p.parent {
-                piece_of_mat.insert(domain_of_region[par as usize], domain_of_region[p.region as usize]);
+                piece_of_mat.insert(
+                    domain_of_region[par as usize],
+                    domain_of_region[p.region as usize],
+                );
             }
         }
         let mut sp = SpherePmlSpec2d::new(p0.center[2], p0.r_in, p0.thickness, n_layers);
@@ -302,15 +320,18 @@ pub fn structured_pml_native_with_curved(g: MeshedGeom, curved: bool) -> Result<
         sp.label_stride = stride;
         sp.tol = 5e-3;
 
-        let mut built = build_pml_semicircle_2d(&work, &sp).map_err(|e| format!("structured spherical absorbing layers: {e}"))?;
+        let mut built = build_pml_semicircle_2d(&work, &sp)
+            .map_err(|e| format!("structured spherical absorbing layers: {e}"))?;
         merge_phys_edges_2d(&mut built.mesh, &phys_edge_nodes);
         let (n_phys_cells, n_phys_points) = (built.n_physical_cells, built.n_physical_points);
         let mut layer_quads = 0usize;
         for c in n_phys_cells..built.mesh.n_cells() {
-            let mat = built
-                .spec
-                .decode(built.mesh.label[c])
-                .ok_or_else(|| format!("layer cell {c} carries physical label {}", built.mesh.label[c]))?;
+            let mat = built.spec.decode(built.mesh.label[c]).ok_or_else(|| {
+                format!(
+                    "layer cell {c} carries physical label {}",
+                    built.mesh.label[c]
+                )
+            })?;
             let id = piece_of_mat.get(&mat).copied().ok_or_else(|| {
                 format!(
                     "geom has no spherical absorbing piece for region '{}'",
@@ -355,7 +376,14 @@ pub fn structured_pml_native_with_curved(g: MeshedGeom, curved: bool) -> Result<
                     if let Some(&l) = facet_label.get(&sorted_pair(f[0], f[1])) {
                         l
                     } else {
-                        nearest_outer_label(&ev, &g, &outer_edges, built.mesh.label[owner], [0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1])], None)?
+                        nearest_outer_label(
+                            &ev,
+                            &g,
+                            &outer_edges,
+                            built.mesh.label[owner],
+                            [0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1])],
+                            None,
+                        )?
                     }
                 } else if on_axis {
                     let zm = 0.5 * (pa[1] + pb[1]);
@@ -398,25 +426,36 @@ pub fn structured_pml_native_with_curved(g: MeshedGeom, curved: bool) -> Result<
         let mut piece_of_mat: BTreeMap<i32, i32> = BTreeMap::new();
         for p in pieces {
             if let Some(par) = p.parent {
-                piece_of_mat.insert(domain_of_region[par as usize], domain_of_region[p.region as usize]);
+                piece_of_mat.insert(
+                    domain_of_region[par as usize],
+                    domain_of_region[p.region as usize],
+                );
             }
         }
-        let mut cs = CylPmlSpec2d::new([p0.center[0], p0.center[2]], p0.r_in, p0.thickness, n_layers);
+        let mut cs = CylPmlSpec2d::new(
+            [p0.center[0], p0.center[2]],
+            p0.r_in,
+            p0.thickness,
+            n_layers,
+        );
         cs.grading = p0.layer_grading.max(1e-6);
         cs.curved = curved;
         cs.label_base = stride;
         cs.label_stride = stride;
         cs.tol = 5e-3;
 
-        let mut built = build_pml_annulus_2d(&work, &cs).map_err(|e| format!("structured cylindrical absorbing layers: {e}"))?;
+        let mut built = build_pml_annulus_2d(&work, &cs)
+            .map_err(|e| format!("structured cylindrical absorbing layers: {e}"))?;
         merge_phys_edges_2d(&mut built.mesh, &phys_edge_nodes);
         let (n_phys_cells, n_phys_points) = (built.n_physical_cells, built.n_physical_points);
         let mut layer_quads = 0usize;
         for c in n_phys_cells..built.mesh.n_cells() {
-            let mat = built
-                .spec
-                .decode(built.mesh.label[c])
-                .ok_or_else(|| format!("layer cell {c} carries physical label {}", built.mesh.label[c]))?;
+            let mat = built.spec.decode(built.mesh.label[c]).ok_or_else(|| {
+                format!(
+                    "layer cell {c} carries physical label {}",
+                    built.mesh.label[c]
+                )
+            })?;
             let id = piece_of_mat.get(&mat).copied().ok_or_else(|| {
                 format!(
                     "geom has no cylindrical absorbing piece for region '{}'",
@@ -438,7 +477,10 @@ pub fn structured_pml_native_with_curved(g: MeshedGeom, curved: bool) -> Result<
                 let pa = built.mesh.points[f[0] as usize];
                 let pb = built.mesh.points[f[1] as usize];
                 let physical = f.iter().all(|&v| (v as usize) < n_phys_points);
-                let lab = match physical.then(|| facet_label.get(&sorted_pair(f[0], f[1]))).flatten() {
+                let lab = match physical
+                    .then(|| facet_label.get(&sorted_pair(f[0], f[1])))
+                    .flatten()
+                {
                     Some(&l) => l,
                     None => nearest_outer_label(
                         &ev,
@@ -492,7 +534,10 @@ pub fn structured_pml_native_with_curved(g: MeshedGeom, curved: bool) -> Result<
             }
         }
         let n = (p.layers.round() as usize).max(1);
-        if spec.layers[a][s] != 0 && (spec.layers[a][s] != n || (spec.thickness[a][s] - p.thickness).abs() > 1e-9 * p.thickness) {
+        if spec.layers[a][s] != 0
+            && (spec.layers[a][s] != n
+                || (spec.thickness[a][s] - p.thickness).abs() > 1e-9 * p.thickness)
+        {
             return Err(format!(
                 "the absorbing pieces on side {s} of axis {a} disagree in thickness or number of layers; the structured layers need one"
             ));
@@ -506,8 +551,16 @@ pub fn structured_pml_native_with_curved(g: MeshedGeom, curved: bool) -> Result<
     spec.interface_box = Some(std::array::from_fn(|a| {
         let ga = GEOM_AXIS[a];
         [
-            if spec.layers[a][0] > 0 { win.lo[ga] } else { phys_bb[a][0] },
-            if spec.layers[a][1] > 0 { win.hi[ga] } else { phys_bb[a][1] },
+            if spec.layers[a][0] > 0 {
+                win.lo[ga]
+            } else {
+                phys_bb[a][0]
+            },
+            if spec.layers[a][1] > 0 {
+                win.hi[ga]
+            } else {
+                phys_bb[a][1]
+            },
         ]
     }));
 
@@ -526,16 +579,19 @@ pub fn structured_pml_native_with_curved(g: MeshedGeom, curved: bool) -> Result<
         }
     }
 
-    let mut built = build_pml(&work, &spec).map_err(|e| format!("structured absorbing layers: {e}"))?;
+    let mut built =
+        build_pml(&work, &spec).map_err(|e| format!("structured absorbing layers: {e}"))?;
     merge_phys_edges_2d(&mut built.mesh, &phys_edge_nodes);
     let (n_phys_cells, n_phys_points) = (built.n_physical_cells, built.n_physical_points);
 
     let mut layer_quads = 0;
     for c in n_phys_cells..built.mesh.n_cells() {
-        let (code, material) = built
-            .spec
-            .decode(built.mesh.label[c])
-            .ok_or_else(|| format!("layer cell {c} carries the physical label {}", built.mesh.label[c]))?;
+        let (code, material) = built.spec.decode(built.mesh.label[c]).ok_or_else(|| {
+            format!(
+                "layer cell {c} carries the physical label {}",
+                built.mesh.label[c]
+            )
+        })?;
         let id = piece_of.get(&(code, material)).copied().ok_or_else(|| {
             format!(
                 "geom has no absorbing piece of {} for the stretch {:?}; the physical cell next to that layer is a different region than the piece was cut from",
@@ -556,12 +612,17 @@ pub fn structured_pml_native_with_curved(g: MeshedGeom, curved: bool) -> Result<
         let key = facet_key(&f);
         let owner = owners[&key] as usize;
         let physical = f.iter().all(|&v| (v as usize) < n_phys_points);
-        let label = match physical.then(|| facet_label.get(&sorted_pair(f[0], f[1]))).flatten() {
+        let label = match physical
+            .then(|| facet_label.get(&sorted_pair(f[0], f[1])))
+            .flatten()
+        {
             Some(&l) => l,
             None => {
                 let mid = [
-                    0.5 * (built.mesh.points[f[0] as usize][0] + built.mesh.points[f[1] as usize][0]),
-                    0.5 * (built.mesh.points[f[0] as usize][1] + built.mesh.points[f[1] as usize][1]),
+                    0.5 * (built.mesh.points[f[0] as usize][0]
+                        + built.mesh.points[f[1] as usize][0]),
+                    0.5 * (built.mesh.points[f[0] as usize][1]
+                        + built.mesh.points[f[1] as usize][1]),
                 ];
                 let owner_dom = built.mesh.label[owner];
                 let lookup_dom = if outer_edges.contains_key(&owner_dom) {
@@ -634,7 +695,9 @@ fn collect_outer_geom_edges(
         for (r, other) in [(e.left, e.right), (e.right, e.left)] {
             if let Some(r) = r {
                 if outside(other) && domain_of_region[r as usize] != i32::MIN {
-                    m.entry(domain_of_region[r as usize]).or_default().push(i as u32);
+                    m.entry(domain_of_region[r as usize])
+                        .or_default()
+                        .push(i as u32);
                 }
             }
         }
@@ -704,10 +767,140 @@ type PhysPart2d = (
     Vec<([u32; 2], [f64; 2])>,
 );
 
-/// The mesh without the cells of `drop`, vertices renumbered in order (`unchanged` when `drop` removes 0 cells),
-/// surviving facet labels by sorted vertex pair, and surviving curved 2D `edge_nodes`.
+/// Extracts the physical 2D simplex interior (`!pml_domains`) from a `MeshedGeom`, preserving
+/// surviving interior facets and restoring boundary labels on newly exposed physical-PML interfaces,
+/// and returns `(physical_geom, phys_to_full_vertex_map)`.
+pub fn extract_physical_simplex_2d(g: &MeshedGeom) -> Result<(MeshedGeom, Vec<usize>), String> {
+    if g.mesh.dim != 2 {
+        return Err("extract_physical_simplex_2d requires a 2D mesh".into());
+    }
+    let pieces = g.eval.pml_regions();
+    let n_pts = g.mesh.n_points();
+    if pieces.is_empty() {
+        return Ok((
+            MeshedGeom {
+                mesh: g.mesh.clone(),
+                cells: None,
+                labels: g.labels.clone(),
+                eval: g.eval.clone(),
+                warnings: g.warnings.clone(),
+            },
+            (0..n_pts).collect(),
+        ));
+    }
+    let domain_of_region: Vec<i32> = {
+        let mut v = vec![i32::MIN; g.eval.regions().len()];
+        for d in &g.labels.domains {
+            v[d.region as usize] = d.id;
+        }
+        v
+    };
+    let pml_domains: BTreeSet<i32> = pieces
+        .iter()
+        .map(|p| domain_of_region[p.region as usize])
+        .collect();
+    let ((mut phys, by_pair, remapped_en), phys_to_full) =
+        physical_part_with_map(&g.mesh, &pml_domains);
+    if phys.n_cells() == 0 {
+        return Err("nothing is left of the model outside its absorbing layers".into());
+    }
+    if phys.n_cells() == g.mesh.n_cells() {
+        return Ok((
+            MeshedGeom {
+                mesh: phys,
+                cells: None,
+                labels: g.labels.clone(),
+                eval: g.eval.clone(),
+                warnings: g.warnings.clone(),
+            },
+            phys_to_full,
+        ));
+    }
+
+    let outer_edges = collect_outer_geom_edges(&g.eval, g, &domain_of_region);
+    let mut edge_use: BTreeMap<(u32, u32), (usize, usize, u32, u32)> = BTreeMap::new();
+    for ci in 0..phys.n_cells() {
+        let v = phys.cell(ci);
+        for k in 0..3 {
+            let (a, b) = (v[k], v[(k + 1) % 3]);
+            let key = sorted_pair(a, b);
+            edge_use
+                .entry(key)
+                .and_modify(|e| e.0 += 1)
+                .or_insert((1, ci, a, b));
+        }
+    }
+    let mut facets = phys.facets.clone();
+    let mut facet_labels = phys.facet_labels.clone();
+    for (pair, (count, owner, a, b)) in edge_use {
+        if count != 1 || by_pair.contains_key(&pair) {
+            continue;
+        }
+        let pa = phys.point(a as usize);
+        let pb = phys.point(b as usize);
+        let mid = [0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1])];
+        let v = phys.cell(owner);
+        let mut cen = [0.0; 2];
+        for &vi in v {
+            let p = phys.point(vi as usize);
+            cen[0] += p[0] / 3.0;
+            cen[1] += p[1] / 3.0;
+        }
+        let dx = pb[0] - pa[0];
+        let dz = pb[1] - pa[1];
+        let len = dx.hypot(dz).max(1e-300);
+        let mut n_out = [dz / len, -dx / len];
+        if n_out[0] * (mid[0] - cen[0]) + n_out[1] * (mid[1] - cen[1]) < 0.0 {
+            n_out = [-n_out[0], -n_out[1]];
+        }
+        let lab = nearest_outer_label(
+            &g.eval,
+            g,
+            &outer_edges,
+            phys.cell_labels[owner],
+            mid,
+            Some(n_out),
+        )?;
+        facets.extend_from_slice(&[a, b]);
+        facet_labels.push(lab);
+    }
+    phys = SimplexMesh::new(
+        2,
+        phys.points,
+        phys.cells,
+        phys.cell_labels,
+        facets,
+        facet_labels,
+    );
+    if !remapped_en.is_empty() {
+        let en3: Vec<([u32; 2], [f64; 3])> = remapped_en
+            .iter()
+            .map(|&(pr, p)| (pr, [p[0], p[1], 0.0]))
+            .collect();
+        phys.set_edge_nodes(&en3);
+    }
+    Ok((
+        MeshedGeom {
+            mesh: phys,
+            cells: None,
+            labels: g.labels.clone(),
+            eval: g.eval.clone(),
+            warnings: g.warnings.clone(),
+        },
+        phys_to_full,
+    ))
+}
+
 fn physical_part(m: &SimplexMesh, drop: &BTreeSet<i32>) -> PhysPart2d {
-    let keep: Vec<usize> = (0..m.n_cells()).filter(|&c| !drop.contains(&m.cell_labels[c])).collect();
+    physical_part_with_map(m, drop).0
+}
+
+/// The mesh without the cells of `drop`, vertices renumbered in order (`unchanged` when `drop` removes 0 cells),
+/// surviving facet labels by sorted vertex pair, surviving curved 2D `edge_nodes`, and `phys_to_full` map.
+fn physical_part_with_map(m: &SimplexMesh, drop: &BTreeSet<i32>) -> (PhysPart2d, Vec<usize>) {
+    let keep: Vec<usize> = (0..m.n_cells())
+        .filter(|&c| !drop.contains(&m.cell_labels[c]))
+        .collect();
     if keep.len() == m.n_cells() {
         let mut by_pair = BTreeMap::new();
         for f in 0..m.n_facets() {
@@ -719,7 +912,8 @@ fn physical_part(m: &SimplexMesh, drop: &BTreeSet<i32>) -> PhysPart2d {
             .into_iter()
             .map(|(pr, p)| (pr, [p[0], p[1]]))
             .collect();
-        return (m.clone(), by_pair, en);
+        let phys_to_full: Vec<usize> = (0..m.n_points()).collect();
+        return ((m.clone(), by_pair, en), phys_to_full);
     }
     let mut used = vec![false; m.n_points()];
     for &c in &keep {
@@ -730,11 +924,13 @@ fn physical_part(m: &SimplexMesh, drop: &BTreeSet<i32>) -> PhysPart2d {
     let mut new_id = vec![u32::MAX; m.n_points()];
     let mut n = 0u32;
     let mut points = vec![];
+    let mut phys_to_full = vec![];
     for v in 0..m.n_points() {
         if used[v] {
             new_id[v] = n;
             n += 1;
             points.extend_from_slice(m.point(v));
+            phys_to_full.push(v);
         }
     }
     let mut cells = vec![];
@@ -776,5 +972,5 @@ fn physical_part(m: &SimplexMesh, drop: &BTreeSet<i32>) -> PhysPart2d {
             .collect();
         phys.set_edge_nodes(&en3);
     }
-    (phys, by_pair, remapped_en)
+    ((phys, by_pair, remapped_en), phys_to_full)
 }

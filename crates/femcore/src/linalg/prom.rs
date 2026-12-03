@@ -477,7 +477,7 @@ pub trait PromLinearSolver {
     fn solve_same_factor(&self, rhs_cols: &[Vec<C>]) -> Result<Vec<Vec<C>>, String>;
 }
 
-/// Shared sparse direct / LBLT / BLR LU solver wrapper for both `nyx-ems` and `nyx-sms` driven solves.
+/// Shared sparse direct / LBLT / BLR / mixed-precision LU solver wrapper for both `nyx-ems` and `nyx-sms` driven solves.
 pub enum SparseDrivenSolver {
     Direct {
         solver: Option<Box<DirectSolver<C>>>,
@@ -487,6 +487,9 @@ pub enum SparseDrivenSolver {
     Blr {
         solver: Option<Box<ShiftedBlrLu<C>>>,
         tol: f64,
+    },
+    Mixed {
+        solver: Option<Box<DirectSolver<C>>>,
     },
 }
 
@@ -499,6 +502,8 @@ impl SparseDrivenSolver {
     pub fn new_with_symmetry(requested: &str, blr_tol: f64, is_non_symmetric: bool) -> Self {
         if requested == "blr" {
             Self::Blr { solver: None, tol: blr_tol }
+        } else if requested == "mixed" {
+            Self::Mixed { solver: None }
         } else {
             Self::Direct {
                 solver: None,
@@ -539,12 +544,20 @@ impl SparseDrivenSolver {
                     Ok(())
                 }
             },
+            Self::Mixed { solver } => match solver.as_mut() {
+                Some(s) => s.update_matrix(a_mat),
+                None => {
+                    let ds = DirectSolver::new_mixed(a_mat)?;
+                    *solver = Some(Box::new(ds));
+                    Ok(())
+                }
+            },
         }
     }
 
     pub fn solve_many(&self, rhs_cols: &[Vec<C>]) -> Result<Vec<Vec<C>>, String> {
         match self {
-            Self::Direct { solver, .. } => {
+            Self::Direct { solver, .. } | Self::Mixed { solver } => {
                 let s = solver.as_ref().ok_or("Direct solver has not been factorized yet")?;
                 Ok(s.solve_many(rhs_cols))
             }
@@ -569,7 +582,7 @@ impl SparseDrivenSolver {
     /// Multi-RHS solve checking the relative backward residual against `a_mat` and dynamic `rcond`.
     pub fn solve_many_checked(&self, a_mat: &CCsr, rhs_cols: &[Vec<C>]) -> Result<(Vec<Vec<C>>, DirectSolveCheck), String> {
         match self {
-            Self::Direct { solver, .. } => {
+            Self::Direct { solver, .. } | Self::Mixed { solver } => {
                 let s = solver.as_ref().ok_or("Direct solver has not been factorized yet")?;
                 Ok(s.solve_many_checked(a_mat, rhs_cols))
             }
@@ -595,7 +608,7 @@ impl SparseDrivenSolver {
 
     pub fn symbolic_count(&self) -> usize {
         match self {
-            Self::Direct { solver, .. } => solver.as_ref().map_or(0, |s| s.stats().symbolic_count),
+            Self::Direct { solver, .. } | Self::Mixed { solver } => solver.as_ref().map_or(0, |s| s.stats().symbolic_count),
             Self::Blr { solver, .. } => solver.as_ref().map_or(0, |s| s.stats().symbolic_count),
         }
     }
@@ -613,6 +626,13 @@ impl SparseDrivenSolver {
                     format!("{b} (fallback from lblt)")
                 } else {
                     b.to_string()
+                }
+            }
+            Self::Mixed { solver } => {
+                if solver.is_some() {
+                    "Mixed-Precision LU (f32+GMRES-IR)".to_string()
+                } else {
+                    "None".to_string()
                 }
             }
             Self::Blr { solver, .. } => solver

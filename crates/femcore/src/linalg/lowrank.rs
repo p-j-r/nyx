@@ -25,9 +25,7 @@ use crate::linalg::csr::Csr;
 #[cfg(feature = "extra-solvers")]
 use crate::linalg::linop::{LinearOperator, Preconditioner};
 use crate::linalg::scalar::Scalar;
-#[cfg(feature = "extra-solvers")]
-use crate::linalg::vecops::norm2;
-use crate::linalg::vecops::{axpy, dotc};
+use crate::linalg::vecops::{axpy, dotc, norm2};
 
 /// `A ≈ U Vᴴ` with `U: m × r`, `V: n × r` (column-major).
 #[derive(Debug, Clone)]
@@ -91,7 +89,6 @@ impl<T: Scalar> LowRank<T> {
 /// Adaptive cross approximation with **partial pivoting** (Bebendorf): the block `A[0..m, 0..n]` is given
 /// only through `entry(i, j)`. Returns the factors with relative Frobenius accuracy about `tol` (heuristic, as
 /// for every ACA), at most `max_rank` terms.
-#[cfg(feature = "extra-solvers")]
 pub fn aca_partial<T: Scalar>(
     m: usize,
     n: usize,
@@ -111,6 +108,9 @@ pub fn aca_partial<T: Scalar>(
     let mut i = 0usize;
     let mut zero_rows = 0usize;
     while us.len() < max_rank {
+        if crate::progress::is_cancelled() {
+            break;
+        }
         row_used[i] = true;
         // residual row i
         let mut row: Vec<T> = (0..n).map(|j| entry(i, j)).collect();

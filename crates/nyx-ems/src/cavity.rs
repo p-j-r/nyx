@@ -1222,12 +1222,126 @@ pub(crate) fn ned_relations(
 /// Eigenfrequencies of the cavity for a `Cavity` study: the three stages in order. The result carries the complex field of every mode and
 /// its frame, which is what the polarization analysis reads (`nyx-analysis`).
 pub fn solve_cavity(mesh: &Discretisation, problem: &Problem) -> Result<SolveResult, String> {
+    if problem.dispersive_qnm.is_some() {
+        return crate::qnm::solve_dispersive_qnm(mesh, problem);
+    }
     let t0 = Instant::now();
     let asm = assemble_emw_eigen(mesh, problem)?;
     let solved = solve_emw_modes(&asm)?;
     let mut r = emw_eigen_fields(mesh, problem, &asm, &solved)?;
     r.seconds = t0.elapsed().as_secs_f64();
     Ok(r)
+}
+
+/// Reduced curl-curl gradient nullspace system `(g_red, g_h, periodic_node_relations)` shared between
+/// standard linear `cavity` solves and dispersive QNM `nleigs` solves.
+pub(crate) fn build_cavity_gradient_system(
+    mesh: &Discretisation,
+    problem: &Problem,
+    ned: &Ned3,
+    red: &femcore::periodic::Reduction,
+    matches: &[femcore::periodic::Match],
+    ext_pec_vertex: &std::collections::BTreeSet<usize>,
+    cond_vertices: &std::collections::BTreeSet<usize>,
+    cond_dsu_edges: &[(usize, usize)],
+    pec_edge: &std::collections::BTreeSet<usize>,
+) -> Result<(CCsr, CCsr, Vec<(usize, usize, C)>), String> {
+    let order = ned.order;
+    let nv = mesh.n_points();
+    let n_nodes = if order == 2 { nv + mesh.n_edges() } else { nv };
+    let mut periodic_node_relations = vec![];
+    for (p, mt) in problem.periodic.iter().zip(matches) {
+        periodic_node_relations.extend(femcore::periodic::nodal_relations(mesh, order, 1, mt, p.phase)?);
+    }
+    let mut node_rel = periodic_node_relations.clone();
+    let mut pec_vertex = ext_pec_vertex.clone();
+    if !cond_vertices.is_empty() {
+        let mut parent: Vec<usize> = (0..nv).collect();
+        let find = |p: &mut [usize], mut i: usize| -> usize {
+            while p[i] != i {
+                p[i] = p[p[i]];
+                i = p[i];
+            }
+            i
+        };
+        for &(a, b) in cond_dsu_edges {
+            let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
+            if ra != rb {
+                let (lo, hi) = (ra.min(rb), ra.max(rb));
+                parent[hi] = lo;
+            }
+        }
+        let mut comp_touches_ext = std::collections::BTreeSet::new();
+        for &v in cond_vertices {
+            if ext_pec_vertex.contains(&v) {
+                comp_touches_ext.insert(find(&mut parent, v));
+            }
+        }
+        for &v in cond_vertices {
+            let root = find(&mut parent, v);
+            if comp_touches_ext.contains(&root) {
+                pec_vertex.insert(v);
+            } else if v != root {
+                node_rel.push((v, root, c(1.0, 0.0)));
+            }
+        }
+    }
+    let mut node_fixed: Vec<usize> = pec_vertex.iter().copied().collect();
+    if order == 2 {
+        node_fixed.extend(pec_edge.iter().map(|&e| nv + e));
+    }
+    if pec_vertex.is_empty()
+        && nv > 0
+        && problem.periodic.iter().all(|p| (femcore::periodic::phase_factor(p.phase) - c(1.0, 0.0)).norm() < 1e-9)
+    {
+        let mut comp_dsu: Vec<usize> = (0..nv).collect();
+        let find_c = |p: &mut [usize], mut i: usize| -> usize {
+            while p[i] != i {
+                p[i] = p[p[i]];
+                i = p[i];
+            }
+            i
+        };
+        for &(a, b) in mesh.edges() {
+            let (ra, rb) = (find_c(&mut comp_dsu, a as usize), find_c(&mut comp_dsu, b as usize));
+            if ra != rb {
+                comp_dsu[ra.max(rb)] = ra.min(rb);
+            }
+        }
+        for &(d, s, _) in &node_rel {
+            if d < nv && s < nv {
+                let (rd, rs) = (find_c(&mut comp_dsu, d), find_c(&mut comp_dsu, s));
+                if rd != rs {
+                    comp_dsu[rd.max(rs)] = rd.min(rs);
+                }
+            }
+        }
+        let mut pinned_roots = std::collections::BTreeSet::new();
+        for v in 0..nv {
+            let r = find_c(&mut comp_dsu, v);
+            if pinned_roots.insert(r) && !node_fixed.contains(&v) {
+                node_fixed.push(v);
+            }
+        }
+        node_fixed.sort_unstable();
+        node_fixed.dedup();
+    }
+    let nred_nodes = femcore::periodic::Reduction::build(n_nodes, &node_rel, &node_fixed);
+    let g_full = to_complex(&gradient_full(mesh, ned));
+    let g_nodes = femcore::periodic::ccsr_mul(&g_full, &nred_nodes.prolong());
+    let g_red = {
+        let (mut indptr, mut indices, mut data) = (vec![0usize], vec![], vec![]);
+        for &r in &red.roots {
+            for q in g_nodes.indptr()[r]..g_nodes.indptr()[r + 1] {
+                indices.push(g_nodes.indices()[q] as usize);
+                data.push(g_nodes.values()[q]);
+            }
+            indptr.push(indices.len());
+        }
+        CCsr::from_raw(red.n_reduced(), nred_nodes.n_reduced(), indptr, indices, data)
+    };
+    let g_h = femcore::periodic::ccsr_adjoint(&g_red);
+    Ok((g_red, g_h, periodic_node_relations))
 }
 
 /// Stage 1 of the 3D EM eigenfrequency kernel: Nedelec numbering, `K` and `M` (PML stretch, anisotropy, IBC, JJ) reduced by the PEC
@@ -1657,106 +1771,17 @@ pub fn assemble_emw_eigen(mesh: &Discretisation, problem: &Problem) -> Result<Em
             )
         };
 
-    // null space of the curl-curl operator: gradients of the interior (non-PEC, non-IBC, non-JJ) nodal functions with the same periodic structure,
-    // plus one common-mode constant-potential vector `1_{G_m}` per completely floating galvanic component `G_m` (not touching exterior PEC).
-    let nv = mesh.n_points();
-    let n_nodes = if order == 2 { nv + mesh.n_edges() } else { nv };
-    let mut periodic_node_relations = vec![];
-    for (p, mt) in problem.periodic.iter().zip(&matches) {
-        periodic_node_relations.extend(femcore::periodic::nodal_relations(mesh, order, 1, mt, p.phase)?);
-    }
-    let mut node_rel = periodic_node_relations.clone();
-    let mut pec_vertex = ext_pec_vertex.clone();
-    if !cond_vertices.is_empty() {
-        let mut parent: Vec<usize> = (0..nv).collect();
-        let find = |p: &mut [usize], mut i: usize| -> usize {
-            while p[i] != i {
-                p[i] = p[p[i]];
-                i = p[i];
-            }
-            i
-        };
-        for &(a, b) in &cond_dsu_edges {
-            let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
-            if ra != rb {
-                let (lo, hi) = (ra.min(rb), ra.max(rb));
-                parent[hi] = lo;
-            }
-        }
-        let mut comp_touches_ext = std::collections::BTreeSet::new();
-        for &v in &cond_vertices {
-            if ext_pec_vertex.contains(&v) {
-                comp_touches_ext.insert(find(&mut parent, v));
-            }
-        }
-        for &v in &cond_vertices {
-            let root = find(&mut parent, v);
-            if comp_touches_ext.contains(&root) {
-                pec_vertex.insert(v);
-            } else if v != root {
-                node_rel.push((v, root, c(1.0, 0.0)));
-            }
-        }
-    }
-    let mut node_fixed: Vec<usize> = pec_vertex.iter().copied().collect();
-    if order == 2 {
-        node_fixed.extend(pec_edge.iter().map(|&e| nv + e));
-    }
-    // When there are no PEC vertices and all periodic Floquet phases are 0 mod 2*pi (e.g., all-PMC walls or Gamma-point periodic cell),
-    // the constant scalar potential 1_comp lies in ker(G); pin 1 vertex per connected component so G^H M G is non-singular without altering Range(G).
-    if pec_vertex.is_empty()
-        && nv > 0
-        && problem.periodic.iter().all(|p| (femcore::periodic::phase_factor(p.phase) - c(1.0, 0.0)).norm() < 1e-9)
-    {
-        let mut comp_dsu: Vec<usize> = (0..nv).collect();
-        let find_c = |p: &mut [usize], mut i: usize| -> usize {
-            while p[i] != i {
-                p[i] = p[p[i]];
-                i = p[i];
-            }
-            i
-        };
-        for &(a, b) in mesh.edges() {
-            let (ra, rb) = (find_c(&mut comp_dsu, a as usize), find_c(&mut comp_dsu, b as usize));
-            if ra != rb {
-                comp_dsu[ra.max(rb)] = ra.min(rb);
-            }
-        }
-        for &(d, s, _) in &node_rel {
-            if d < nv && s < nv {
-                let (rd, rs) = (find_c(&mut comp_dsu, d), find_c(&mut comp_dsu, s));
-                if rd != rs {
-                    comp_dsu[rd.max(rs)] = rd.min(rs);
-                }
-            }
-        }
-        let mut pinned_roots = std::collections::BTreeSet::new();
-        for v in 0..nv {
-            let r = find_c(&mut comp_dsu, v);
-            if pinned_roots.insert(r) && !node_fixed.contains(&v) {
-                node_fixed.push(v);
-            }
-        }
-        node_fixed.sort_unstable();
-        node_fixed.dedup();
-    }
-    // nodal_relations numbers nodes as vertices then edge midpoints, as `gradient_full` does
-    let nred_nodes = femcore::periodic::Reduction::build(n_nodes, &node_rel, &node_fixed);
-    let g_full = to_complex(&gradient_full(mesh, &ned));
-    let g_nodes = femcore::periodic::ccsr_mul(&g_full, &nred_nodes.prolong());
-    // rows of the reduced dofs: x_full = P x_red has x_red equal to the root dofs
-    let g_red = {
-        let (mut indptr, mut indices, mut data) = (vec![0usize], vec![], vec![]);
-        for &r in &red.roots {
-            for q in g_nodes.indptr()[r]..g_nodes.indptr()[r + 1] {
-                indices.push(g_nodes.indices()[q] as usize);
-                data.push(g_nodes.values()[q]);
-            }
-            indptr.push(indices.len());
-        }
-        CCsr::from_raw(nred, nred_nodes.n_reduced(), indptr, indices, data)
-    };
-    let g_h = femcore::periodic::ccsr_adjoint(&g_red);
+    let (g_red, g_h, periodic_node_relations) = build_cavity_gradient_system(
+        mesh,
+        problem,
+        &ned,
+        &red,
+        &matches,
+        &ext_pec_vertex,
+        &cond_vertices,
+        &cond_dsu_edges,
+        &pec_edge,
+    )?;
     if g_h.nrows() > 0 {
         let check_orth = |name: &str, b_red: &[f64]| -> Result<(), String> {
             let bnorm = b_red.iter().map(|&v| v * v).sum::<f64>().sqrt();

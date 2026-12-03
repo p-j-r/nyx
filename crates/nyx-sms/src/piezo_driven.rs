@@ -93,6 +93,9 @@ pub struct PiezoDrivenAssembly {
     pub port_names: Vec<String>,
     pub z0_ports: Vec<f64>,
     pub d_ruiz: Vec<f64>,
+    pub k_ii_red: CCsr,
+    pub c_ii_red: CCsr,
+    pub m_ii_red: CCsr,
     pub terms_hat: Vec<CCsr>,
     pub k_pp: Vec<Vec<C>>,
     pub k_pp_neg_sub: CCsr,
@@ -243,6 +246,9 @@ impl PiezoDrivenAssembly {
             port_names,
             z0_ports,
             d_ruiz,
+            k_ii_red,
+            c_ii_red,
+            m_ii_red,
             terms_hat,
             k_pp,
             k_pp_neg_sub,
@@ -342,18 +348,38 @@ impl PromOperator for PiezoDrivenAssembly {
     }
 }
 
-struct SweepCoreResult {
-    driven_data: DrivenPortData,
-    c0_matrix: Vec<Vec<f64>>,
-    symbolic_count: usize,
-    backend_name: String,
-    rom_sweep_seconds: f64,
-    f_rep_hz: f64,
-    rep_x_red: Vec<C>,
-    diag: crate::diag::SmsDiag,
+pub(crate) struct SweepCoreResult {
+    pub driven_data: DrivenPortData,
+    pub c0_matrix: Vec<Vec<f64>>,
+    pub symbolic_count: usize,
+    pub backend_name: String,
+    pub rom_sweep_seconds: f64,
+    pub f_rep_hz: f64,
+    pub rep_x_red: Vec<C>,
+    pub diag: crate::diag::SmsDiag,
 }
 
-fn run_piezo_driven_core(asm: &PiezoDrivenAssembly) -> Result<SweepCoreResult, String> {
+impl PiezoDrivenAssembly {
+    /// Assembles the unscaled reduced interior operator `A_II(omega) = K_II + j*omega*C_II - omega^2*M_II`.
+    pub(crate) fn assemble_unscaled_at(&self, omega: f64) -> CCsr {
+        let mut a = CCsr::axpby(c(1.0, 0.0), &self.k_ii_red, c(-omega * omega, 0.0), &self.m_ii_red);
+        if self.c_ii_red.nnz() > 0 {
+            a = CCsr::axpby(c(1.0, 0.0), &a, c(0.0, omega), &self.c_ii_red);
+        }
+        a
+    }
+
+    /// Assembles the Ruiz-equilibrated reduced interior operator `A_hat(omega) = D A_II(omega) D`.
+    pub(crate) fn assemble_hat_at(&self, omega: f64) -> CCsr {
+        let mut a = CCsr::axpby(c(1.0, 0.0), &self.terms_hat[0], c(-omega * omega, 0.0), &self.terms_hat[2]);
+        if self.terms_hat[1].nnz() > 0 {
+            a = CCsr::axpby(c(1.0, 0.0), &a, c(0.0, omega), &self.terms_hat[1]);
+        }
+        a
+    }
+}
+
+pub(crate) fn run_piezo_driven_core(asm: &PiezoDrivenAssembly) -> Result<SweepCoreResult, String> {
     let freqs_hz: Vec<f64> = if let Some(fs) = asm.freqs_hz.as_ref().filter(|v| !v.is_empty()) {
         fs.to_vec()
     } else {
@@ -712,11 +738,16 @@ fn finish_driven_result(
     }
 }
 
+/// Assembles the coupled piezoelectric driven frequency-domain system on a `SimplexMesh`.
+pub(crate) fn assemble_piezo_driven(mesh: &SimplexMesh, spec: &Problem) -> Result<PiezoDrivenAssembly, String> {
+    let full = assemble_piezo_driven_simplex(mesh, spec)?;
+    PiezoDrivenAssembly::from_full(full, spec)
+}
+
 /// Solves a coupled piezoelectric `Study::Driven` frequency sweep on [`SimplexMesh`].
 pub fn solve_piezo_driven(mesh: &SimplexMesh, spec: &Problem) -> Result<SolveResult, String> {
     let t0 = Instant::now();
-    let full = assemble_piezo_driven_simplex(mesh, spec)?;
-    let asm = PiezoDrivenAssembly::from_full(full, spec)?;
+    let asm = assemble_piezo_driven(mesh, spec)?;
     let out = run_piezo_driven_core(&asm)?;
 
     let x_full = asm.constraints.red_all.expand_with(&out.rep_x_red, &asm.constraints.terminal_lifts[0]);

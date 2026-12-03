@@ -193,6 +193,51 @@ fn eval_profile_1d(spec: &Pml, t: f64) -> (C, C, f64) {
     }
 }
 
+/// Evaluates `(s(t), \int_0^t s(\xi) d\xi, psi_c(t))` with complex frequency scaling `freq_scale = \omega_0 / \omega`.
+#[inline]
+fn eval_profile_1d_scaled(spec: &Pml, t: f64, freq_scale: C) -> (C, C, C) {
+    let t = t.clamp(0.0, 1.0);
+    let m = spec.order.max(0.0);
+    let tm = if spec.order == 0.0 { 1.0 } else { t.powf(m) };
+    let minus_j = c(0.0, -1.0);
+    match spec.profile {
+        PmlProfile::KappaPolynomial { kappa_max } => {
+            let psi_r = spec.strength * tm;
+            let s_re = if (kappa_max - 1.0).abs() == 0.0 {
+                spec.re
+            } else {
+                1.0 + (kappa_max - 1.0) * tm
+            };
+            let int_tm = if spec.order == 0.0 { t } else { t.powf(m + 1.0) / (m + 1.0) };
+            let int_re = if (kappa_max - 1.0).abs() == 0.0 {
+                spec.re * t
+            } else {
+                t + (kappa_max - 1.0) * int_tm
+            };
+            let psi_c = freq_scale * psi_r;
+            let int_psi_c = freq_scale * (spec.strength * int_tm);
+            (c(s_re, 0.0) + minus_j * psi_c, c(int_re, 0.0) + minus_j * int_psi_c, psi_c)
+        }
+        PmlProfile::Rational { curvature } => {
+            let c_rat = curvature.clamp(0.0, MAX_RATIONAL_CURVATURE);
+            let denom = 1.0 - c_rat * t;
+            let inv_d2 = 1.0 / (denom * denom);
+            let psi_r = spec.strength * tm * inv_d2;
+            let s_re = inv_d2;
+            let int_re = t / denom;
+            let int_psi_r = if t == 0.0 {
+                0.0
+            } else {
+                let t_pow = if spec.order == 0.0 { t } else { t.powf(m + 1.0) };
+                spec.strength * t_pow * rational_moment_integral(m, c_rat * t)
+            };
+            let psi_c = freq_scale * psi_r;
+            let int_psi_c = freq_scale * int_psi_r;
+            (c(s_re, 0.0) + minus_j * psi_c, c(int_re, 0.0) + minus_j * int_psi_c, psi_c)
+        }
+    }
+}
+
 /// Adiabatic mechanical stiffness loss factor `1 + i * eta_max * s_dist^2` for `PmlStabilization::Adiabatic`
 /// (`1 + 0i` for all other stabilization modes). Multiplying elastic stiffness `C` by `(1 + i * eta)`
 /// damps outgoing waves strictly by the sign of group velocity `v_{g,n} > 0` under `exp(+i omega t)`.
@@ -242,7 +287,7 @@ fn evaluate_curvilinear_jacobian(
     x: [f64; 3],
     dim: usize,
     axisym: bool,
-    ray_map: impl Fn(f64, f64) -> (C, C, f64),
+    ray_map: impl Fn(f64, f64) -> (C, C, C),
 ) -> PmlJacobian {
     let one = c(1.0, 0.0);
     let zero = c(0.0, 0.0);
@@ -261,7 +306,7 @@ fn evaluate_curvilinear_jacobian(
             };
 
             let mut s_prim = [one; 3];
-            let mut psi_axis = [0.0_f64; 3];
+            let mut psi_axis = [zero; 3];
             let mut t_axis = [0.0_f64; 3];
             let mut delta_x0 = zero;
 
@@ -284,17 +329,18 @@ fn evaluate_curvilinear_jacobian(
             let s_dist = t_axis[0].max(t_axis[1]).max(t_axis[2]);
             let mut s_diag = s_prim;
             if mpml_ratio != 0.0 {
+                let mj = c(0.0, -mpml_ratio);
                 if dim == 2 {
                     // Tangential coupling between wafer x (0) and wafer z (2)
-                    s_diag[0] += c(0.0, -mpml_ratio * psi_axis[2]);
-                    s_diag[2] += c(0.0, -mpml_ratio * psi_axis[0]);
+                    s_diag[0] += mj * psi_axis[2];
+                    s_diag[2] += mj * psi_axis[0];
                     if axisym {
-                        s_diag[1] += c(0.0, -mpml_ratio * (psi_axis[0] + psi_axis[2]));
+                        s_diag[1] += mj * (psi_axis[0] + psi_axis[2]);
                     }
                 } else {
                     let psi_sum = psi_axis[0] + psi_axis[1] + psi_axis[2];
                     for a in 0..3 {
-                        s_diag[a] += c(0.0, -mpml_ratio * (psi_sum - psi_axis[a]));
+                        s_diag[a] += mj * (psi_sum - psi_axis[a]);
                     }
                 }
             }
@@ -315,7 +361,7 @@ fn evaluate_curvilinear_jacobian(
                     } else {
                         s_prim[0]
                     };
-                    s_diag[1] = s_th_prim + c(0.0, -mpml_ratio * (psi_axis[0] + psi_axis[2]));
+                    s_diag[1] = s_th_prim + c(0.0, -mpml_ratio) * (psi_axis[0] + psi_axis[2]);
                 }
                 s_theta = s_diag[1];
             }
@@ -367,7 +413,7 @@ fn evaluate_curvilinear_jacobian(
             ];
             let r = (r_vec[0] * r_vec[0] + r_vec[1] * r_vec[1] + r_vec[2] * r_vec[2]).sqrt();
 
-            let (mut s_r, mut s_phi, mut psi_r, mut t_r) = (one, one, 0.0_f64, 0.0_f64);
+            let (mut s_r, mut s_phi, mut psi_r, mut t_r) = (one, one, zero, 0.0_f64);
             if radial_on && r_thickness > 0.0 && r >= r_in {
                 t_r = ((r - r_in) / r_thickness).clamp(0.0, 1.0);
                 let (sr_val, delta_r, psi_val) = ray_map(t_r, r_thickness);
@@ -381,7 +427,7 @@ fn evaluate_curvilinear_jacobian(
                 };
             }
 
-            let (mut s_zeta, mut psi_z, mut t_z) = (one, 0.0_f64, 0.0_f64);
+            let (mut s_zeta, mut psi_z, mut t_z) = (one, zero, 0.0_f64);
             if axial != PmlDir::Off && z_thickness > 0.0 {
                 let raw_tz = match axial {
                     PmlDir::Plus => (zeta - z_in) / z_thickness,
@@ -397,13 +443,14 @@ fn evaluate_curvilinear_jacobian(
             }
 
             if mpml_ratio != 0.0 {
+                let mj = c(0.0, -mpml_ratio);
                 if dim == 2 && !axisym {
                     // 2D planar annular ring: axis is out-of-plane `y` (keep `s_zeta = 1`), damp in-plane `phi`.
-                    s_phi += c(0.0, -mpml_ratio * psi_r);
+                    s_phi += mj * psi_r;
                 } else {
-                    s_r += c(0.0, -mpml_ratio * psi_z);
-                    s_zeta += c(0.0, -mpml_ratio * psi_r);
-                    s_phi += c(0.0, -mpml_ratio * (psi_r + psi_z));
+                    s_r += mj * psi_z;
+                    s_zeta += mj * psi_r;
+                    s_phi += mj * (psi_r + psi_z);
                 }
             }
 
@@ -473,7 +520,7 @@ fn evaluate_curvilinear_jacobian(
                 s_big_r
             };
             if mpml_ratio != 0.0 && big_r > r_in {
-                s_omega += c(0.0, -mpml_ratio * psi_r);
+                s_omega += c(0.0, -mpml_ratio) * psi_r;
             }
 
             let inv_sr = one / s_big_r;
@@ -551,6 +598,36 @@ pub fn pml_jacobian(
         axisym,
         |t, length| {
             let (s_val, int_s, psi) = eval_profile_1d(spec, t);
+            (s_val, int_s * length, c(psi, 0.0))
+        },
+    )
+}
+
+/// Like [`pml_jacobian`], scaling the imaginary stretching strength by `freq_scale` (`\omega_0 / \omega`)
+/// for complex-frequency rational PML assembly in dispersive quasinormal-mode solves.
+pub fn pml_jacobian_scaled(
+    spec: &Pml,
+    fallback_bounds: Option<([f64; 3], [f64; 3])>,
+    x: [f64; 3],
+    dim: usize,
+    axisym: bool,
+    freq_scale: C,
+) -> PmlJacobian {
+    let mpml_ratio = match spec.stabilization {
+        PmlStabilization::Mpml { ratio } => ratio,
+        _ => 0.0,
+    };
+    let bounds = spec.bounds.or(fallback_bounds);
+    evaluate_curvilinear_jacobian(
+        spec.coord,
+        [spec.x, spec.y, spec.z],
+        bounds,
+        mpml_ratio,
+        x,
+        dim,
+        axisym,
+        |t, length| {
+            let (s_val, int_s, psi) = eval_profile_1d_scaled(spec, t, freq_scale);
             (s_val, int_s * length, psi)
         },
     )
@@ -714,7 +791,7 @@ pub fn ie_rational_jacobian(
         axisym,
         |t, length| {
             let (s_u, du) = ie_rational_stretch_1d(t, length, d_pole);
-            (c(s_u, 0.0), c(du, 0.0), 0.0)
+            (c(s_u, 0.0), c(du, 0.0), c(0.0, 0.0))
         },
     )
 }
@@ -761,7 +838,7 @@ pub fn ie_exponential_jacobian(
         axisym,
         |t, length| {
             let (s_u, du) = ie_exponential_stretch_1d(t, length, chi);
-            (c(s_u, 0.0), c(du, 0.0), 0.0)
+            (c(s_u, 0.0), c(du, 0.0), c(0.0, 0.0))
         },
     )
 }

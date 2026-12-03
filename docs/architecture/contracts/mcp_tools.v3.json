@@ -19,6 +19,8 @@
             "geometry",
             "optical-modes",
             "cqed",
+            "phononics-mems",
+            "optimization-uq",
             "troubleshooting",
             "commands"
           ],

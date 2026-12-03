@@ -303,6 +303,8 @@ pub struct Problem {
     pub freq: f64,
     /// far-field ambient temperature `T_inf` (K) for `heat_stationary` `far_field` / `infinite_element` BCs (default `293.15`)
     pub farfield_t_inf: f64,
+    /// transient heat time stepper (`"fixed" | "adaptive"`, default `"fixed"`)
+    pub time_stepper: String,
     /// optional 1-based boundary label -> physical metal film thickness `t_m` (m) from `LabelMap`
     pub sheet_thickness_m: BTreeMap<i32, f64>,
     /// optional 1-based boundary label -> substrate over-etch trench depth `t_e` (m) from `LabelMap`
@@ -347,6 +349,7 @@ impl Problem {
             flux_bounds: "none".into(),
             freq: 0.0,
             farfield_t_inf: 293.15,
+            time_stepper: "fixed".into(),
             sheet_thickness_m: BTreeMap::new(),
             sheet_etch_depth_m: BTreeMap::new(),
             k_curves: BTreeMap::new(),
@@ -357,6 +360,12 @@ impl Problem {
             temperature_field: None,
             temperature_cell_nodes: None,
         }
+    }
+
+    /// Builder helper to select `"fixed"` or `"adaptive"` transient heat time integration.
+    pub fn with_time_stepper(mut self, stepper: impl Into<String>) -> Self {
+        self.time_stepper = stepper.into();
+        self
     }
 
     /// True if any condition is a non-zero Stefan-Boltzmann `Radiation` boundary condition.
@@ -697,6 +706,7 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
     let mut flux_bounds = "none".to_string();
     let mut freq = 0.0_f64;
     let mut farfield_t_inf = 293.15_f64;
+    let mut time_stepper = "fixed".to_string();
     let study = match sd.kind.as_str() {
         "electrostatic" => {
             formulation = sp.text("formulation")?;
@@ -733,11 +743,21 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
         }
         "conduction" => Study::Conduction,
         "heat_stationary" => Study::HeatStationary,
-        "heat_transient" => Study::HeatTransient {
-            t_end: sp.number("t_end")?,
-            n_out: sp.integer("n_out")?.max(0) as usize,
-            t0: sp.text("t0")?,
-        },
+        "heat_transient" => {
+            if sp.has("time_stepper") {
+                time_stepper = sp.text("time_stepper")?.trim().to_ascii_lowercase();
+                if !matches!(time_stepper.as_str(), "fixed" | "adaptive") {
+                    return Err(Error::invalid(format!(
+                        "study 'heat_transient': unknown time_stepper '{time_stepper}' (expected 'fixed' or 'adaptive')"
+                    )));
+                }
+            }
+            Study::HeatTransient {
+                t_end: sp.number("t_end")?,
+                n_out: sp.integer("n_out")?.max(0) as usize,
+                t0: sp.text("t0")?,
+            }
+        }
         "magnetostatic" => Study::Magnetostatic { formulation: sp.text("formulation")? },
         other => return Err(Error::Unsupported(format!("dfs has no study '{other}'"))),
     };
@@ -1112,6 +1132,7 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
         flux_bounds,
         freq,
         farfield_t_inf,
+        time_stepper,
         sheet_thickness_m: ctx.resolver.sheet_thickness_m(),
         sheet_etch_depth_m: ctx.resolver.sheet_etch_depth_m(),
         k_curves,

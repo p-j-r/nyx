@@ -197,6 +197,14 @@ pub struct CpmlAxis1d {
     pub c_h: Vec<f64>,
     /// True where `i` lies inside the `-` or `+` CPML strip for H updates.
     pub active_h: Vec<bool>,
+    /// Compact active slot index in `0..n_active_e` at primal vertices `0..=n` (`usize::MAX` if inactive).
+    pub e_map: Vec<usize>,
+    /// Number of active primal-vertex CPML planes along this axis.
+    pub n_active_e: usize,
+    /// Compact active slot index in `0..n_active_h` at dual centers `0..n` (`usize::MAX` if inactive).
+    pub h_map: Vec<usize>,
+    /// Number of active dual-center CPML planes along this axis.
+    pub n_active_h: usize,
     /// Optional matched adiabatic conductivity profile `sigma_e[i]` (S/m) at primal vertices `0..=n`.
     pub absorber_sigma_e: Vec<f64>,
     /// Optional matched adiabatic magnetic loss `sigma_m[i] / mu_0` (S/F = 1/(s*eps_0)) at dual centers `0..n`.
@@ -215,6 +223,10 @@ impl CpmlAxis1d {
             b_h: vec![0.0; n],
             c_h: vec![0.0; n],
             active_h: vec![false; n],
+            e_map: vec![usize::MAX; n + 1],
+            n_active_e: 0,
+            h_map: vec![usize::MAX; n],
+            n_active_h: 0,
             absorber_sigma_e: vec![0.0; n + 1],
             absorber_sigma_m_over_mu0: vec![0.0; n],
         };
@@ -297,11 +309,27 @@ impl CpmlAxis1d {
 
         apply_side(&mut out, bc_minus, true);
         apply_side(&mut out, bc_plus, false);
+        let mut n_ae = 0usize;
+        for i in 0..=n {
+            if out.active_e[i] {
+                out.e_map[i] = n_ae;
+                n_ae += 1;
+            }
+        }
+        out.n_active_e = n_ae;
+        let mut n_ah = 0usize;
+        for i in 0..n {
+            if out.active_h[i] {
+                out.h_map[i] = n_ah;
+                n_ah += 1;
+            }
+        }
+        out.n_active_h = n_ah;
         out
     }
 
     pub fn has_cpml(&self) -> bool {
-        self.active_e.iter().any(|&a| a) || self.active_h.iter().any(|&a| a)
+        self.n_active_e > 0 || self.n_active_h > 0
     }
 
     pub fn has_absorber(&self) -> bool {
@@ -309,26 +337,86 @@ impl CpmlAxis1d {
     }
 }
 
+/// Compact CPML convolutional memory strip allocated strictly over active boundary layers along `axis` (ADR 0152).
+///
+/// Layout keeps inner `(iz)` sweeps stride-1 when stretching along X (`(slot * ny_dim + iy) * nz_dim + iz`),
+/// Y (`(ix * n_active + slot) * nz_dim + iz`), or Z (`(ix * ny_dim + iy) * n_active + slot`).
+#[derive(Clone, Debug)]
+pub struct CpmlStrip {
+    pub axis: usize,
+    pub n_active: usize,
+    pub ny_dim: usize,
+    pub nz_dim: usize,
+    pub data: Vec<f64>,
+}
+
+impl CpmlStrip {
+    pub fn new(axis: usize, n_active: usize, nx_dim: usize, ny_dim: usize, nz_dim: usize) -> Self {
+        let len = if n_active == 0 {
+            0
+        } else {
+            match axis {
+                0 => n_active * ny_dim * nz_dim,
+                1 => nx_dim * n_active * nz_dim,
+                _ => nx_dim * ny_dim * n_active,
+            }
+        };
+        Self { axis, n_active, ny_dim, nz_dim, data: vec![0.0; len] }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.data.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.data.is_empty()
+    }
+
+    #[inline]
+    pub fn memory_bytes(&self) -> usize {
+        self.data.len() * std::mem::size_of::<f64>()
+    }
+
+    #[inline(always)]
+    pub fn idx(&self, ix: usize, iy: usize, iz: usize, slot: usize) -> usize {
+        match self.axis {
+            0 => (slot * self.ny_dim + iy) * self.nz_dim + iz,
+            1 => (ix * self.n_active + slot) * self.nz_dim + iz,
+            _ => (ix * self.ny_dim + iy) * self.n_active + slot,
+        }
+    }
+
+    #[inline(always)]
+    pub fn update(&mut self, ix: usize, iy: usize, iz: usize, slot: usize, b: f64, c_val: f64, d_raw: f64) -> f64 {
+        let k = self.idx(ix, iy, iz, slot);
+        let p = b * self.data[k] + c_val * d_raw;
+        self.data[k] = p;
+        p
+    }
+}
+
 /// Auxiliary CPML convolutional memory arrays (`psi_{E_a, b}` and `psi_{H_a, b}`).
 ///
-/// Allocated cleanly so `Step` updates remain cache-aligned and zero-overhead when an axis has no CPML.
+/// Allocated cleanly on compact active boundary strips (`CpmlStrip`) with zero allocation in the domain interior.
 #[derive(Clone, Debug)]
 pub struct CpmlState {
     pub x: CpmlAxis1d,
     pub y: CpmlAxis1d,
     pub z: CpmlAxis1d,
-    pub psi_ey_x: Vec<f64>,
-    pub psi_ez_x: Vec<f64>,
-    pub psi_ex_y: Vec<f64>,
-    pub psi_ez_y: Vec<f64>,
-    pub psi_ex_z: Vec<f64>,
-    pub psi_ey_z: Vec<f64>,
-    pub psi_hy_x: Vec<f64>,
-    pub psi_hz_x: Vec<f64>,
-    pub psi_hx_y: Vec<f64>,
-    pub psi_hz_y: Vec<f64>,
-    pub psi_hx_z: Vec<f64>,
-    pub psi_hy_z: Vec<f64>,
+    pub psi_ey_x: CpmlStrip,
+    pub psi_ez_x: CpmlStrip,
+    pub psi_ex_y: CpmlStrip,
+    pub psi_ez_y: CpmlStrip,
+    pub psi_ex_z: CpmlStrip,
+    pub psi_ey_z: CpmlStrip,
+    pub psi_hy_x: CpmlStrip,
+    pub psi_hz_x: CpmlStrip,
+    pub psi_hx_y: CpmlStrip,
+    pub psi_hz_y: CpmlStrip,
+    pub psi_hx_z: CpmlStrip,
+    pub psi_hy_z: CpmlStrip,
 }
 
 impl CpmlState {
@@ -337,25 +425,42 @@ impl CpmlState {
         let x = CpmlAxis1d::build(&grid.vx, &grid.cx, &bcs.faces[0], &bcs.faces[1], dt, true);
         let y = CpmlAxis1d::build(&grid.vy, &grid.cy, &bcs.faces[2], &bcs.faces[3], dt, !is_2d);
         let z = CpmlAxis1d::build(&grid.vz, &grid.cz, &bcs.faces[4], &bcs.faces[5], dt, true);
-        let n = grid.slab_len();
-        let alloc = |on: bool| if on { vec![0.0; n] } else { Vec::new() };
+        let nx_dim = grid.nx + 1;
+        let ny_dim = if is_2d { 1 } else { grid.ny + 1 };
+        let nz_dim = grid.nz + 1;
         Self {
-            psi_ey_x: alloc(x.has_cpml()),
-            psi_ez_x: alloc(x.has_cpml()),
-            psi_hy_x: alloc(x.has_cpml()),
-            psi_hz_x: alloc(x.has_cpml()),
-            psi_ex_y: alloc(y.has_cpml()),
-            psi_ez_y: alloc(y.has_cpml()),
-            psi_hx_y: alloc(y.has_cpml()),
-            psi_hz_y: alloc(y.has_cpml()),
-            psi_ex_z: alloc(z.has_cpml()),
-            psi_ey_z: alloc(z.has_cpml()),
-            psi_hx_z: alloc(z.has_cpml()),
-            psi_hy_z: alloc(z.has_cpml()),
+            psi_ey_x: CpmlStrip::new(0, x.n_active_e, nx_dim, ny_dim, nz_dim),
+            psi_ez_x: CpmlStrip::new(0, x.n_active_e, nx_dim, ny_dim, nz_dim),
+            psi_hy_x: CpmlStrip::new(0, x.n_active_h, nx_dim, ny_dim, nz_dim),
+            psi_hz_x: CpmlStrip::new(0, x.n_active_h, nx_dim, ny_dim, nz_dim),
+            psi_ex_y: CpmlStrip::new(1, y.n_active_e, nx_dim, ny_dim, nz_dim),
+            psi_ez_y: CpmlStrip::new(1, y.n_active_e, nx_dim, ny_dim, nz_dim),
+            psi_hx_y: CpmlStrip::new(1, y.n_active_h, nx_dim, ny_dim, nz_dim),
+            psi_hz_y: CpmlStrip::new(1, y.n_active_h, nx_dim, ny_dim, nz_dim),
+            psi_ex_z: CpmlStrip::new(2, z.n_active_e, nx_dim, ny_dim, nz_dim),
+            psi_ey_z: CpmlStrip::new(2, z.n_active_e, nx_dim, ny_dim, nz_dim),
+            psi_hx_z: CpmlStrip::new(2, z.n_active_h, nx_dim, ny_dim, nz_dim),
+            psi_hy_z: CpmlStrip::new(2, z.n_active_h, nx_dim, ny_dim, nz_dim),
             x,
             y,
             z,
         }
+    }
+
+    /// Total heap bytes held by all 12 compact CPML auxiliary strips.
+    pub fn memory_bytes(&self) -> usize {
+        self.psi_ey_x.memory_bytes()
+            + self.psi_ez_x.memory_bytes()
+            + self.psi_ex_y.memory_bytes()
+            + self.psi_ez_y.memory_bytes()
+            + self.psi_ex_z.memory_bytes()
+            + self.psi_ey_z.memory_bytes()
+            + self.psi_hy_x.memory_bytes()
+            + self.psi_hz_x.memory_bytes()
+            + self.psi_hx_y.memory_bytes()
+            + self.psi_hz_y.memory_bytes()
+            + self.psi_hx_z.memory_bytes()
+            + self.psi_hy_z.memory_bytes()
     }
 }
 
@@ -1007,5 +1112,32 @@ pub fn apply_ade_correction(bank: &mut ComponentAdeBank, e_slab: &mut [f64], e_o
                 bank.s1[m] = k_d * bank.s1[m] + beta_d * (e_np1 + e_n);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_cpml_strips_reduce_memory_without_interior_alloc() {
+        let vx: Vec<f64> = (0..=40).map(|i| (i as f64) * 1e-6).collect();
+        let vy: Vec<f64> = (0..=40).map(|i| (i as f64) * 1e-6).collect();
+        let vz: Vec<f64> = (0..=40).map(|i| (i as f64) * 1e-6).collect();
+        let grid = YeeGrid::from_vertices(FdtdDim::ThreeD, vx, vy, vz, [false; 3]).unwrap();
+        let bcs = FdtdBoundaries { faces: std::array::from_fn(|_| FdtdBcFace::default_cpml(6)) };
+        let cpml = CpmlState::new(&grid, &bcs, 1e-15);
+        let full_12_bytes = 12 * grid.slab_len() * std::mem::size_of::<f64>();
+        assert!(
+            cpml.memory_bytes() < full_12_bytes / 2,
+            "expected compact CPML memory ({} B) < half of full 12-slab allocation ({} B)",
+            cpml.memory_bytes(),
+            full_12_bytes
+        );
+        assert!(cpml.x.n_active_e > 0 && cpml.x.n_active_e < 41);
+        assert!(cpml.x.n_active_h > 0 && cpml.x.n_active_h < 40);
+
+        let cpml_pec = CpmlState::new(&grid, &FdtdBoundaries::all_pec(), 1e-15);
+        assert_eq!(cpml_pec.memory_bytes(), 0);
     }
 }

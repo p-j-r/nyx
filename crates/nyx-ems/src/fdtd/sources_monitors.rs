@@ -1040,6 +1040,9 @@ pub enum FdtdMonitorSpec {
         /// Optional start time (s) for ringdown fitting (`None` automatically starts after all finite source pulses end!).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         prony_start_time_s: Option<f64>,
+        /// Optional resonance extractor (`None` or `"prony"` uses Matrix-Pencil Prony; `"fdm"` uses Mandelshtam–Taylor Filter Diagonalization).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resonance_finder: Option<String>,
     },
 }
 
@@ -1103,7 +1106,14 @@ impl FdtdMonitorSpec {
                     return Err("DiffractionMonitor parameters must be finite and valid".into());
                 }
             }
-            Self::FieldTimeMonitor { position, component, prony_freq_range_hz, prony_start_time_s, .. } => {
+            Self::FieldTimeMonitor {
+                position,
+                component,
+                prony_freq_range_hz,
+                prony_start_time_s,
+                resonance_finder,
+                ..
+            } => {
                 if *component > 5
                     || position.iter().any(|v| !v.is_finite())
                     || prony_freq_range_hz
@@ -1111,6 +1121,13 @@ impl FdtdMonitorSpec {
                     || prony_start_time_s.is_some_and(|t| !t.is_finite() || t < 0.0)
                 {
                     return Err("FieldTimeMonitor parameters must be finite and valid".into());
+                }
+                if let Some(kind) = resonance_finder.as_deref() {
+                    if !matches!(kind, "prony" | "fdm") {
+                        return Err(format!(
+                            "FieldTimeMonitor resonance_finder must be 'prony' or 'fdm', got '{kind}'"
+                        ));
+                    }
                 }
             }
         }
@@ -2305,7 +2322,7 @@ fn real_matrix_eigenvalues(a_in: &[f64], n: usize) -> Vec<C> {
 }
 
 /// Solves overdetermined real linear least squares `min_x ||A x - b||_2` (`m x n`, `m >= n`) via Householder QR with Tikhonov floor.
-fn householder_lstsq(a_in: &[f64], b_in: &[f64], m: usize, n: usize) -> Vec<f64> {
+pub(crate) fn householder_lstsq(a_in: &[f64], b_in: &[f64], m: usize, n: usize) -> Vec<f64> {
     if n == 0 || m == 0 {
         return Vec::new();
     }

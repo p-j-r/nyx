@@ -19,7 +19,9 @@
 #![allow(clippy::needless_range_loop, clippy::neg_cmp_op_on_partial_ord)] // index loops over several vectors; `!(x > 0.0)` is deliberate (rejects NaN)
 
 pub mod bdf;
+#[cfg(feature = "extra-solvers")]
 pub mod newmark;
+#[cfg(feature = "extra-solvers")]
 pub mod rosenbrock;
 pub mod theta;
 

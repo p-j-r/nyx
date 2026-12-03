@@ -245,6 +245,9 @@ pub struct Anisotropy {
     /// Second- and third-order optical nonlinearities (`[nonlinear]`: `chi2`, `chi3`, `qpm`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nonlinear: Option<Nonlinear>,
+    /// Built-in residual / initial Cauchy stress tensor in the crystal frame (`Pa`, symmetric).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub residual_stress: Option<Tensor>,
 }
 
 impl Anisotropy {

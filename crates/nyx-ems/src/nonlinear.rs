@@ -1166,7 +1166,7 @@ pub fn eval_chi3_residual_and_jacobian(
 
 /// Builds the reference peak-phasor equilibrated RHS $\hat{\mathbf{b}}_{\text{ref}}$ and port incident power-waves $a_{\text{in},p}$ ($\text{W}^{1/2}$)
 /// for a given total scale `power_scale` (so incident port powers equal `base_port_powers * power_scale`).
-fn build_harmonic_drive_rhs(
+pub(crate) fn build_harmonic_drive_rhs(
     h: &DrivenAssembly,
     omega: f64,
     base_port_powers_w: &[f64],
@@ -1199,7 +1199,7 @@ fn build_harmonic_drive_rhs(
 
 /// Computes outgoing complex power-wave amplitudes $b_{\text{out},p}$ ($\text{W}^{1/2}$) and powers $P_{\text{out},p} = |b_{\text{out},p}|^2$ (W)
 /// from an equilibrated solution vector `y_hat` and incident amplitudes `a_in` ($\text{W}^{1/2}$).
-fn compute_port_outputs(h: &DrivenAssembly, omega: f64, y_hat: &[C], a_in: &[C]) -> (Vec<C>, Vec<f64>) {
+pub(crate) fn compute_port_outputs(h: &DrivenAssembly, omega: f64, y_hat: &[C], a_in: &[C]) -> (Vec<C>, Vec<f64>) {
     let n_ports = h.ports.len();
     let mut b_out = Vec::with_capacity(n_ports);
     let mut p_out = Vec::with_capacity(n_ports);
@@ -1215,7 +1215,7 @@ fn compute_port_outputs(h: &DrivenAssembly, omega: f64, y_hat: &[C], a_in: &[C])
 
 /// Computes time-averaged stored electric-mode energy $U \approx \frac{1}{2}\int_{\Omega\setminus\text{PML}} \varepsilon_0 \mathbf{E}^* \cdot \operatorname{Re}(\boldsymbol{\varepsilon}_r)\mathbf{E}\,\mathrm{d}V$ (Joules)
 /// for peak-phasor unscaled reduced field `x_red` ($\text{V/m}$).
-fn compute_stored_energy_3d(mesh: &Discretisation, h: &DrivenAssembly, x_red: &[C]) -> f64 {
+pub(crate) fn compute_stored_energy_3d(mesh: &Discretisation, h: &DrivenAssembly, x_red: &[C]) -> f64 {
     let x_full = h.red.expand(x_red);
     let geo = geometry(mesh);
     let quad = quad_rule(3, 4);
@@ -3226,7 +3226,7 @@ fn eval_2d_poynting_power_and_grad(
 }
 
 /// Evaluates the 2D nonlinear waveguide mode residual and bordered Jacobian on `(Re u, Im u, Re beta, Im beta)`!
-fn eval_nonlinear_mode_bordered(
+pub(crate) fn eval_nonlinear_mode_bordered(
     mesh: &Discretisation,
     asm: &NonlinearModesAssembly,
     u_free: &[C],

@@ -149,6 +149,7 @@ pub(crate) fn cell_tensor_mixed(
             TensorKind::Permeability => ("mu_r", |a| a.permeability.as_ref()),
             TensorKind::PermeabilityIm => ("mu_r_im", |a| a.permeability_im.as_ref()),
             TensorKind::Expansion => ("alpha", |a| a.expansion.as_ref()),
+            TensorKind::ResidualStress => ("residual_stress", |a| a.residual_stress.as_ref()),
         };
     let mut by_domain: BTreeMap<i32, M3> = BTreeMap::new();
     for d in mesh.domain_labels() {

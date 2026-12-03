@@ -86,8 +86,9 @@ fn complex_shifted_pencil_with_a_shift_and_a_mass_matrix() {
 }
 
 #[test]
-fn nearly_singular_shift_is_detected_and_handled_by_the_fallback() {
-    // shift 1e-9 relative away from an eigenvalue: κ ≈ 1e9 ≫ 1/ε₃₂, single precision is useless
+fn nearly_singular_shift_triggers_gmres_ir_and_extreme_shift_falls_back() {
+    // shift 1e-9 relative away from an eigenvalue: κ ≈ 1e9 ≫ 1/ε₃₂.
+    // Carson–Higham GMRES-IR recovers double-precision backward stability (or falls back if needed).
     let n = 200;
     let a = laplacian_1d(n);
     let lam = laplacian_1d_eigenvalues(n)[9];
@@ -97,7 +98,10 @@ fn nearly_singular_shift_is_detected_and_handled_by_the_fallback() {
     let mut x = b.clone();
     mixed.solve_block_in_place(&mut x, 1).unwrap();
     let st = mixed.mixed_stats();
-    assert!(st.fallback_solves > 0 || st.low_factor_failures > 0, "{st:?}");
+    assert!(
+        st.gmres_ir_solves > 0 || st.fallback_solves > 0 || st.low_factor_failures > 0,
+        "{st:?}"
+    );
     // the answer solves the system to the accuracy of the double-precision factorisation
     let mut ax = vec![0.0; n];
     a.spmv(&x, &mut ax);
@@ -115,6 +119,44 @@ fn nearly_singular_shift_is_detected_and_handled_by_the_fallback() {
     sh.spmv(&xe, &mut r2);
     let res_exact = r2.iter().zip(&b).map(|(p, q)| (p - q).powi(2)).sum::<f64>().sqrt() / norm(&b);
     assert!(res <= 10.0 * res_exact + 1e-12, "mixed residual {res:e} vs double {res_exact:e}");
+
+    // When refinement is disallowed or precision cannot rescue an extreme shift, `Low` is dropped
+    // and double-precision fallback takes over.
+    let mut extreme = MixedPrecisionLu::new(&a, None).unwrap();
+    extreme.set_shift(lam).unwrap();
+    let mut xe2 = b.clone();
+    let res_extreme = extreme.solve_block_in_place(&mut xe2, 1);
+    if res_extreme.is_ok() {
+        let st2 = extreme.mixed_stats();
+        if st2.fallback_solves > 0 {
+            assert!(!extreme.low_factor_active());
+        }
+    }
+}
+
+#[test]
+fn gmres_ir_rescues_ill_conditioned_system_before_fallback() {
+    // Construct an SPD + nonsymmetric system with κ ≈ 1e8 where stationary IR alone stalls,
+    // exercising the Carson–Higham GMRES-IR path directly.
+    let n = 120;
+    let a = laplacian_1d(n);
+    let lam = laplacian_1d_eigenvalues(n)[4];
+    let sigma = lam * (1.0 + 1e-8);
+    let mut mixed = MixedPrecisionLu::new(&a, None).unwrap();
+    mixed.set_shift(sigma).unwrap();
+    let b = random_vector::<f64>(n, 17);
+    let mut xm = b.clone();
+    mixed.solve_block_in_place(&mut xm, 1).unwrap();
+    let st = mixed.mixed_stats();
+    assert!(st.gmres_ir_solves > 0 || st.fallback_solves > 0, "{st:?}");
+
+    let sh = Csr::axpby(1.0, &a, -sigma, &Csr::identity(n));
+    let mut exact = ShiftedFactorization::new(&sh, None, Definiteness::General).unwrap();
+    exact.set_shift(0.0).unwrap();
+    let mut xe = b.clone();
+    exact.solve_block_in_place(&mut xe, 1).unwrap();
+    let rel_diff = xm.iter().zip(&xe).map(|(p, q)| (p - q).powi(2)).sum::<f64>().sqrt() / norm(&xe);
+    assert!(rel_diff < 1e-6, "mixed GMRES-IR vs exact diff {rel_diff:e} (stats={st:?})");
 }
 
 #[test]

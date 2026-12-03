@@ -322,6 +322,9 @@ pub fn bdf_solve<T: FaerScalar>(
     let mut steps_taken = 0usize;
 
     while t < t_end {
+        if crate::progress::is_cancelled() {
+            return Err(TsError::Solver(crate::linalg::direct::SolverError::Cancelled));
+        }
         steps_taken += 1;
         if steps_taken > opts.max_steps {
             return Err(TsError::TooManySteps(t));
@@ -506,5 +509,42 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn bdf_default_tier_integrates_stiff_heat_problem() {
+        let n = 40;
+        let m = Csr::<f64>::identity(n);
+        let k = crate::linalg::csr::laplacian_1d(n);
+        let lam1 = 2.0 - 2.0 * (std::f64::consts::PI / (n as f64 + 1.0)).cos();
+        let lamk = 2.0 - 2.0 * (15.0 * std::f64::consts::PI / (n as f64 + 1.0)).cos();
+        let y0: Vec<f64> = (1..=n)
+            .map(|j| {
+                let x = std::f64::consts::PI * j as f64 / (n as f64 + 1.0);
+                x.sin() + (15.0 * x).sin()
+            })
+            .collect();
+        let t_eval = [0.2, 0.5, 1.0];
+        let mut opts = BdfOptions::new(1e-5, 1e-9);
+        opts.max_order = 2;
+        let sol = bdf_solve(&m, &k, &mut |_, f| f.fill(0.0), 0.0, 1.0, &y0, &t_eval, &opts).unwrap();
+        assert_eq!(sol.y.len(), t_eval.len());
+        assert!(sol.stats.symbolic_analyses <= 2);
+        let max_err = sol
+            .t
+            .iter()
+            .zip(&sol.y)
+            .map(|(&t, y)| {
+                y.iter()
+                    .enumerate()
+                    .map(|(idx, &yv)| {
+                        let x = std::f64::consts::PI * (idx + 1) as f64 / (n as f64 + 1.0);
+                        let exact = (-lam1 * t).exp() * x.sin() + (-lamk * t).exp() * (15.0 * x).sin();
+                        (yv - exact).abs()
+                    })
+                    .fold(0.0_f64, f64::max)
+            })
+            .fold(0.0_f64, f64::max);
+        assert!(max_err < 1e-4, "max_err = {max_err:e}");
     }
 }

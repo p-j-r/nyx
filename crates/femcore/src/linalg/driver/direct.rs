@@ -1,6 +1,7 @@
 use crate::linalg::csr::Csr;
 use crate::linalg::direct::{Definiteness, FactorBackend, FactorDiagnostics, FactorStats, ShiftedFactorization, ShiftedSolver, Used};
 use crate::linalg::faer_glue::FaerScalar;
+use crate::linalg::mixed::{LowPrecision, MixedPrecisionLu};
 use crate::linalg::scalar::Scalar;
 use crate::linalg::vecops::norm2;
 use crate::progress;
@@ -116,11 +117,38 @@ pub(super) fn fill_ordering(_n: usize) -> crate::linalg::ordering::FillOrdering 
     }
 }
 
+trait MixedBackendOps<T: FaerScalar>: ShiftedSolver<T> + Send + Sync {
+    fn replace_a(&mut self, a: &Csr<T>) -> Result<(), String>;
+    fn used_fallback(&self) -> bool;
+}
+
+impl<T: LowPrecision> MixedBackendOps<T> for MixedPrecisionLu<T> {
+    fn replace_a(&mut self, a: &Csr<T>) -> Result<(), String> {
+        self.replace_matrices(a, None)
+            .map_err(|e| format!("mixed matrix update failed: {e}"))?;
+        crate::par::on_factor_pool(|| self.set_shift(T::ZERO))
+            .map_err(|e| format!("mixed factorisation failed (singular matrix?): {e}"))?;
+        Ok(())
+    }
+
+    fn used_fallback(&self) -> bool {
+        !self.low_factor_active()
+    }
+}
+
+enum DirectBackend<T: FaerScalar> {
+    Exact(Box<ShiftedFactorization<T>>),
+    Mixed {
+        solver: Box<dyn MixedBackendOps<T>>,
+        shift_invert: bool,
+    },
+}
+
 /// A sparse matrix factorised once, then solved for any number of right-hand sides: Cholesky when the matrix is symmetric (Hermitian)
 /// positive definite and `spd` says so, sparse LU otherwise (and as the fallback when Cholesky finds the matrix not positive definite).
 /// The factorisation runs on the factorisation pool and cannot be interrupted (the stage line says so).
 pub struct DirectSolver<T: FaerScalar> {
-    fac: ShiftedFactorization<T>,
+    backend: DirectBackend<T>,
     n: usize,
 }
 
@@ -146,7 +174,7 @@ impl<T: FaerScalar> DirectSolver<T> {
         fac.ordering = fill_ordering(n);
         crate::par::on_factor_pool(|| fac.set_shift(T::ZERO))
             .map_err(|e| format!("sparse factorisation failed (singular matrix?): {e}"))?;
-        Ok(DirectSolver { fac, n })
+        Ok(DirectSolver { backend: DirectBackend::Exact(Box::new(fac)), n })
     }
 
     /// Factorises a non-symmetric sparse matrix directly with general COLAMD `LU` (`FR-34`),
@@ -168,7 +196,36 @@ impl<T: FaerScalar> DirectSolver<T> {
         fac.force_general_lu = true;
         crate::par::on_factor_pool(|| fac.set_shift(T::ZERO))
             .map_err(|e| format!("sparse factorisation failed (singular matrix?): {e}"))?;
-        Ok(DirectSolver { fac, n })
+        Ok(DirectSolver { backend: DirectBackend::Exact(Box::new(fac)), n })
+    }
+
+    /// Factorises a sparse matrix using single-precision `LU` with double-precision Carson–Higham GMRES-IR refinement,
+    /// automatically falling back to double-precision `ShiftedFactorization` when single precision stagnates.
+    pub fn new_mixed(a: &Csr<T>) -> Result<Self, String>
+    where
+        T: LowPrecision,
+    {
+        let n = a.nrows();
+        if n == 0 || a.ncols() != n {
+            return Err("the matrix to factorise must be square and not empty".into());
+        }
+        progress::check()?;
+        let kind = if T::IS_COMPLEX { "complex " } else { "" };
+        let _stage = progress::stage(format!(
+            "factorising a sparse {kind}matrix ({n} unknowns, {} non-zeros) with mixed-precision LU + GMRES-IR; this cannot be interrupted",
+            a.nnz()
+        ));
+        let mut fac = MixedPrecisionLu::new(a, None)
+            .map_err(|e| format!("mixed-precision sparse factorisation failed: {e}"))?;
+        crate::par::on_factor_pool(|| fac.set_shift(T::ZERO))
+            .map_err(|e| format!("mixed-precision factorisation failed (singular matrix?): {e}"))?;
+        Ok(DirectSolver {
+            backend: DirectBackend::Mixed {
+                solver: Box::new(fac),
+                shift_invert: false,
+            },
+            n,
+        })
     }
 
     pub fn n(&self) -> usize {
@@ -178,7 +235,10 @@ impl<T: FaerScalar> DirectSolver<T> {
     /// Marks whether this factorization represents a shift-and-invert spectral pencil `(A - sigma B)`,
     /// skipping dynamic `rcond` estimation (where proximity to an eigenvalue makes near-singularity intentional).
     pub fn set_shift_invert_pencil(&mut self, is_pencil: bool) {
-        self.fac.set_shift_invert_pencil(is_pencil);
+        match &mut self.backend {
+            DirectBackend::Exact(fac) => fac.set_shift_invert_pencil(is_pencil),
+            DirectBackend::Mixed { shift_invert, .. } => *shift_invert = is_pencil,
+        }
     }
 
     /// Replaces the numeric values of `a` while reusing the cached symbolic analysis
@@ -188,28 +248,41 @@ impl<T: FaerScalar> DirectSolver<T> {
             return Err("updated matrix dimension does not match the solver dimension".into());
         }
         progress::check()?;
-        self.fac
-            .replace_matrices(a, None)
-            .map_err(|e| format!("sparse matrix update failed: {e}"))?;
-        crate::par::on_factor_pool(|| self.fac.set_shift(T::ZERO))
-            .map_err(|e| format!("sparse factorisation failed (singular matrix?): {e}"))?;
-        Ok(())
+        match &mut self.backend {
+            DirectBackend::Exact(fac) => {
+                fac.replace_matrices(a, None)
+                    .map_err(|e| format!("sparse matrix update failed: {e}"))?;
+                crate::par::on_factor_pool(|| fac.set_shift(T::ZERO))
+                    .map_err(|e| format!("sparse factorisation failed (singular matrix?): {e}"))?;
+                Ok(())
+            }
+            DirectBackend::Mixed { solver, .. } => solver.replace_a(a),
+        }
     }
 
     /// Factorisation statistics (including `symbolic_count` and `numeric_count`).
     pub fn stats(&self) -> FactorStats {
-        self.fac.stats()
+        match &self.backend {
+            DirectBackend::Exact(fac) => fac.stats(),
+            DirectBackend::Mixed { solver, .. } => solver.stats(),
+        }
     }
 
     /// Snapshot of pivot, inertia, growth ratio, and singular-recovery diagnostics.
     pub fn diagnostics(&self) -> FactorDiagnostics {
-        self.fac.diagnostics()
+        match &self.backend {
+            DirectBackend::Exact(fac) => fac.diagnostics(),
+            DirectBackend::Mixed { .. } => FactorDiagnostics::default(),
+        }
     }
 
     /// Estimates the 1-norm reciprocal condition number via 2-step Hager-Higham (returns `None` on
-    /// shift-and-invert pencils or Krylov fallback).
+    /// shift-and-invert pencils, mixed-precision, or Krylov fallback).
     pub fn rcond_estimate(&self) -> Option<f64> {
-        self.fac.estimate_rcond_1norm()
+        match &self.backend {
+            DirectBackend::Exact(fac) => fac.estimate_rcond_1norm(),
+            DirectBackend::Mixed { .. } => None,
+        }
     }
 
     /// Solves `A x = b` without computing a backward-residual check.
@@ -217,9 +290,11 @@ impl<T: FaerScalar> DirectSolver<T> {
     pub fn solve(&self, b: &[T]) -> Vec<T> {
         assert_eq!(b.len(), self.n);
         let mut x = b.to_vec();
-        self.fac
-            .solve_block_in_place(&mut x, 1)
-            .expect("DirectSolver must be factored via set_shift before solving");
+        match &self.backend {
+            DirectBackend::Exact(fac) => fac.solve_block_in_place(&mut x, 1),
+            DirectBackend::Mixed { solver, .. } => solver.solve_block_in_place(&mut x, 1),
+        }
+        .expect("DirectSolver must be factored via set_shift before solving");
         x
     }
 
@@ -255,21 +330,28 @@ impl<T: FaerScalar> DirectSolver<T> {
     }
 
     fn build_check(&self, eps_alg: f64) -> DirectSolveCheck {
-        let stats = self.fac.stats();
-        let diagnostics = self.fac.diagnostics();
-        let trigger_rcond = !self.fac.is_shift_invert_pencil()
-            && (diagnostics.is_anomalous_pivot_growth() || !eps_alg.is_finite() || eps_alg > 1e-8);
-        let rcond_estimate = if trigger_rcond {
-            self.fac.estimate_rcond_1norm()
-        } else {
-            None
+        let stats = self.stats();
+        let diagnostics = self.diagnostics();
+        let (is_shift_invert, mixed_kind) = match &self.backend {
+            DirectBackend::Exact(fac) => (fac.is_shift_invert_pencil(), None),
+            DirectBackend::Mixed { solver, shift_invert } => (
+                *shift_invert,
+                Some(if solver.used_fallback() {
+                    "mixed_lu_fallback"
+                } else {
+                    "mixed_lu"
+                }),
+            ),
         };
+        let trigger_rcond = !is_shift_invert
+            && (diagnostics.is_anomalous_pivot_growth() || !eps_alg.is_finite() || eps_alg > 1e-8);
+        let rcond_estimate = if trigger_rcond { self.rcond_estimate() } else { None };
         DirectSolveCheck {
             algebraic_residual: eps_alg,
             rcond_estimate,
             cholesky_fallbacks: stats.cholesky_fallbacks,
             pivot_growth: diagnostics.pivot_growth,
-            solver_kind: direct_solver_kind(&stats, &diagnostics),
+            solver_kind: mixed_kind.unwrap_or_else(|| direct_solver_kind(&stats, &diagnostics)),
             stats,
             diagnostics,
         }

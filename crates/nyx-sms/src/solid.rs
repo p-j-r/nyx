@@ -26,7 +26,7 @@ use femcore::fem_mixed::{
 };
 use femcore::fields::{gradients_at_nodes, node_average, CellFields};
 use femcore::linalg::csr::{c, Coo, RCsr as Csr, C};
-use femcore::linalg::driver::{eigs_sym, EigOpts};
+use femcore::linalg::driver::{eigs_sym, eigs_sym_indefinite, EigOpts};
 use femcore::material::{self, M3, M6};
 use femcore::mesh::cells::{canonical_quad_face, CellType};
 use femcore::mesh::mixed::{
@@ -189,6 +189,7 @@ pub(crate) fn mixed_cell_tensor(
         TensorKind::Permeability => ("mu_r", |a| a.permeability.as_ref()),
         TensorKind::PermeabilityIm => ("mu_r_im", |a| a.permeability_im.as_ref()),
         TensorKind::Expansion => ("alpha", |a| a.expansion.as_ref()),
+        TensorKind::ResidualStress => ("residual_stress", |a| a.residual_stress.as_ref()),
     };
     let mut by_domain: BTreeMap<i32, M3> = BTreeMap::new();
     for d in mixed_domain_labels(mixed) {
@@ -955,6 +956,485 @@ fn assemble_solid_mixed_with_ie(
         }
     }
     k_vol
+}
+
+/// Evaluates local total Cauchy stress `(voigt6, spatial_mat3, von_mises)` at one quadrature point from
+/// displacement gradient `grad_u[i*d + k] = d u_i / d x_k`, thermal strain `eth`, and solver-frame `sigma_res`.
+#[inline]
+fn cauchy_stress_at_qp(
+    grad_u: &[f64],
+    d: usize,
+    c6_cell: &M6,
+    dm_stress: Option<&[f64]>,
+    eth: &[f64; 6],
+    sigma_res: &M3,
+) -> ([f64; 6], M3, f64) {
+    let mut e = [0.0; 6];
+    for i in 0..d {
+        e[i] = grad_u[i * d + i];
+    }
+    e[3] = grad_u[1] + grad_u[d];
+    if d == 3 {
+        e[4] = grad_u[3 + 2] + grad_u[3 * 2 + 1];
+        e[5] = grad_u[2] + grad_u[3 * 2];
+    }
+    let mut m = [0.0; 6];
+    for i in 0..6 {
+        m[i] = e[i] - eth[i];
+    }
+    let mut s = [0.0; 6];
+    match dm_stress {
+        None => {
+            for i in 0..6 {
+                s[i] = (0..6).map(|j| c6_cell[i][j] * m[j]).sum();
+            }
+        }
+        Some(dm) => {
+            for (ai, &i) in INPLANE.iter().enumerate() {
+                s[i] = (0..3).map(|bj| dm[ai * 3 + bj] * m[INPLANE[bj]]).sum();
+            }
+        }
+    }
+    s[0] += sigma_res[0][0];
+    s[1] += sigma_res[1][1];
+    s[2] += sigma_res[2][2];
+    s[3] += sigma_res[0][1];
+    s[4] += sigma_res[1][2];
+    s[5] += sigma_res[0][2];
+
+    let sig_mat = if d == 2 {
+        [[s[0], s[3], 0.0], [s[3], s[1], 0.0], [0.0, 0.0, 0.0]]
+    } else {
+        [[s[0], s[3], s[5]], [s[3], s[1], s[4]], [s[5], s[4], s[2]]]
+    };
+    let vm = von_mises(&s);
+    (s, sig_mat, vm)
+}
+
+#[inline]
+fn accum_geo_stiff_qp(grad_shape: &[f64], nloc: usize, d: usize, sig_mat: &M3, w_eff: f64, k1_e: &mut [f64]) {
+    for a in 0..nloc {
+        let mut sg = [0.0; 3];
+        for k in 0..d {
+            let mut acc = 0.0;
+            for l in 0..d {
+                acc += sig_mat[k][l] * grad_shape[a * d + l];
+            }
+            sg[k] = acc;
+        }
+        for b in 0..nloc {
+            let dot: f64 = (0..d).map(|k| grad_shape[b * d + k] * sg[k]).sum();
+            k1_e[a * nloc + b] += w_eff * dot;
+        }
+    }
+}
+
+/// Evaluates `grad_u[i * d + k] = sum_a u[i * n1 + cell_dofs[a]] * grad_shape[a * d + k]`.
+#[inline]
+fn eval_grad_u_qp(u: &[f64], n1: usize, cell_dofs: &[usize], grad_shape: &[f64], d: usize, out: &mut [f64]) {
+    out[..d * d].fill(0.0);
+    for (a, &gd) in cell_dofs.iter().enumerate() {
+        let gp = &grad_shape[a * d..a * d + d];
+        for i in 0..d {
+            let ui = u[i * n1 + gd];
+            for k in 0..d {
+                out[i * d + k] += ui * gp[k];
+            }
+        }
+    }
+}
+
+#[inline]
+fn res_stress_voigt(sr: &M3, d: usize) -> [f64; 6] {
+    if d == 2 {
+        [sr[0][0], sr[1][1], sr[0][1], 0.0, 0.0, 0.0]
+    } else {
+        [sr[0][0], sr[1][1], sr[2][2], sr[0][1], sr[1][2], sr[0][2]]
+    }
+}
+
+/// Assembles the geometric stiffness matrix `K_sigma` (`(d*n1) x (d*n1)`) on a simplex mesh for a
+/// per-cell symmetric stress tensor `sigma0` (expressed in solver axes: `(x, z)` in 2D, `(x, y, z)` in 3D).
+pub fn assemble_geometric_stiffness(mesh: &Discretisation, order: usize, sigma0: &[M3], thickness: f64) -> Csr {
+    let d = mesh.dim;
+    let re = RefElement::new(d, order, if order > 1 { 2 * (order - 1) } else { 1 });
+    let geo = geometry(mesh);
+    let nloc = re.nloc;
+    let n1 = mesh.n_dofs(order);
+    let thk = if d == 2 { thickness } else { 1.0 };
+    let k1 = assemble_parallel(mesh.n_cells(), n1, n1, |range, coo| {
+        let mut dofs = Vec::new();
+        let mut grad = vec![0.0; nloc * d];
+        let mut ke = vec![0.0; nloc * nloc];
+        for c in range {
+            ke.fill(0.0);
+            let s = &sigma0[c];
+            for q in 0..re.w.len() {
+                shape_gradients(&re, &geo, c, q, &mut grad);
+                accum_geo_stiff_qp(&grad, nloc, d, s, re.w[q], &mut ke);
+            }
+            let sc = geo.vol[c] * thk;
+            ke.iter_mut().for_each(|x| *x *= sc);
+            mesh.cell_dofs(c, order, &mut dofs);
+            coo.push_block(&dofs, &dofs, &ke);
+        }
+    });
+    let blocks: Vec<&Csr> = (0..d).map(|_| &k1).collect();
+    Csr::block_diag(&blocks)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_geometric_stiffness_from_state(
+    mesh: &Discretisation,
+    order: usize,
+    st: &Setup,
+    thermal: Option<&Thermal>,
+    sigma_res: &[M3],
+    u0: &[f64],
+    plane: Plane,
+    thickness: f64,
+    inactive: &[i32],
+) -> (Csr, f64) {
+    let d = mesh.dim;
+    let deg = if order == 1 { 1 } else { 3 * order - 2 };
+    let re = RefElement::new(d, order, deg);
+    let geo = geometry(mesh);
+    let nloc = re.nloc;
+    let n1 = st.n1;
+    let thk = if d == 2 { thickness } else { 1.0 };
+    let nc = mesh.n_cells();
+
+    let mut cell_vm = vec![0.0_f64; nc];
+    const GS_CHUNK: usize = 256;
+    let nchunks = nc.div_ceil(GS_CHUNK).max(1);
+    let par = nc >= 1000 && femcore::par::threads() > 1;
+    let k1 = assemble_parallel(nc, n1, n1, |range, coo| {
+        let mut dofs = Vec::new();
+        let mut grad = vec![0.0; nloc * d];
+        let mut grad_u = vec![0.0; d * d];
+        let mut ke = vec![0.0; nloc * nloc];
+        for c in range {
+            if inactive.contains(&mesh.cell_labels[c]) {
+                continue;
+            }
+            ke.fill(0.0);
+            mesh.cell_dofs(c, order, &mut dofs);
+            let dm = (d == 2 && plane == Plane::Stress).then(|| d_matrix(&st.c6[c], 2, Plane::Stress));
+            for q in 0..re.w.len() {
+                shape_gradients(&re, &geo, c, q, &mut grad);
+                eval_grad_u_qp(u0, n1, &dofs, &grad, d, &mut grad_u);
+                let eth = match thermal {
+                    Some(th) => {
+                        let tq: f64 = (0..nloc).map(|a| re.n[q][a] * th.t[dofs[a]]).sum();
+                        thermal_strain(&th.alpha[c], tq - th.tref)
+                    }
+                    None => [0.0; 6],
+                };
+                let (_, sig_mat, _) = cauchy_stress_at_qp(&grad_u, d, &st.c6[c], dm.as_deref(), &eth, &sigma_res[c]);
+                accum_geo_stiff_qp(&grad, nloc, d, &sig_mat, re.w[q], &mut ke);
+            }
+            let sc = geo.vol[c] * thk;
+            ke.iter_mut().for_each(|x| *x *= sc);
+            coo.push_block(&dofs, &dofs, &ke);
+        }
+    });
+
+    // Deterministic max von Mises across cell quadrature points.
+    let vms: Vec<(usize, Vec<f64>)> = femcore::par::chunk_map(nchunks, par, |cid| {
+        let c0 = cid * GS_CHUNK;
+        let c1 = (c0 + GS_CHUNK).min(nc);
+        let mut out = Vec::with_capacity(c1 - c0);
+        let mut dofs = Vec::new();
+        let mut grad = vec![0.0; nloc * d];
+        let mut grad_u = vec![0.0; d * d];
+        for c in c0..c1 {
+            if inactive.contains(&mesh.cell_labels[c]) {
+                out.push(0.0);
+                continue;
+            }
+            mesh.cell_dofs(c, order, &mut dofs);
+            let dm = (d == 2 && plane == Plane::Stress).then(|| d_matrix(&st.c6[c], 2, Plane::Stress));
+            let mut mx = 0.0_f64;
+            for q in 0..re.w.len() {
+                shape_gradients(&re, &geo, c, q, &mut grad);
+                eval_grad_u_qp(u0, n1, &dofs, &grad, d, &mut grad_u);
+                let eth = match thermal {
+                    Some(th) => {
+                        let tq: f64 = (0..nloc).map(|a| re.n[q][a] * th.t[dofs[a]]).sum();
+                        thermal_strain(&th.alpha[c], tq - th.tref)
+                    }
+                    None => [0.0; 6],
+                };
+                let (_, _, vm) = cauchy_stress_at_qp(&grad_u, d, &st.c6[c], dm.as_deref(), &eth, &sigma_res[c]);
+                mx = mx.max(vm);
+            }
+            out.push(mx);
+        }
+        (c0, out)
+    });
+    for (c0, slice) in vms {
+        cell_vm[c0..c0 + slice.len()].copy_from_slice(&slice);
+    }
+    let max_vm = cell_vm.into_iter().fold(0.0_f64, f64::max);
+    let blocks: Vec<&Csr> = (0..d).map(|_| &k1).collect();
+    (Csr::block_diag(&blocks), max_vm)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_geometric_stiffness_mixed_from_state(
+    mixed: &MixedDiscretisation,
+    dof_map: &MixedLagrangeDofMap,
+    st: &Setup,
+    thermal: Option<&Thermal>,
+    sigma_res: &[M3],
+    u0: &[f64],
+    plane: Plane,
+    thickness: f64,
+    inactive: &[i32],
+) -> (Csr, f64) {
+    let d = mixed.dim;
+    let space = dof_map.space;
+    let order = space.order();
+    let n1 = st.n1;
+    let thk = if d == 2 { thickness } else { 1.0 };
+    let nc = mixed.n_cells();
+
+    let k1 = assemble_parallel(nc, n1, n1, |range, coo| {
+        let mut vals = Vec::new();
+        let mut dxi = Vec::new();
+        let mut sn = Vec::new();
+        let mut sdn = Vec::new();
+        let mut grad = Vec::new();
+        let mut grad_u = vec![0.0; d * d];
+        let mut ke = Vec::new();
+        for ci in range {
+            if inactive.contains(&mixed.cell_labels[ci]) {
+                continue;
+            }
+            let ct = mixed.cell_type(ci);
+            let iso = IsoparametricCell::from_mesh(mixed, ci);
+            let deg = if iso.curved { 2 * order + 4 } else { 2 * order + 2 };
+            let rule = quad_rule_mixed(ct, deg);
+            let cdofs = dof_map.cell_dofs(ci);
+            let nloc = cdofs.len();
+            let dm = (d == 2 && plane == Plane::Stress).then(|| d_matrix(&st.c6[ci], 2, Plane::Stress));
+            grad.resize(nloc * d, 0.0);
+            ke.clear();
+            ke.resize(nloc * nloc, 0.0);
+            for (xi, &wq) in rule.pts.iter().zip(&rule.w) {
+                let jg = iso.eval_into(xi, &mut sn, &mut sdn);
+                lagrange_shape_into(ct, space, xi, &mut vals, &mut dxi);
+                for a in 0..nloc {
+                    let gp = jg.map_grad(dxi[a]);
+                    grad[a * d..a * d + d].copy_from_slice(&gp[..d]);
+                }
+                eval_grad_u_qp(u0, n1, cdofs, &grad, d, &mut grad_u);
+                let eth = match thermal {
+                    Some(th) => {
+                        let tq: f64 = (0..nloc).map(|a| vals[a] * th.t[cdofs[a]]).sum();
+                        thermal_strain(&th.alpha[ci], tq - th.tref)
+                    }
+                    None => [0.0; 6],
+                };
+                let (_, sig_mat, _) = cauchy_stress_at_qp(&grad_u, d, &st.c6[ci], dm.as_deref(), &eth, &sigma_res[ci]);
+                accum_geo_stiff_qp(&grad, nloc, d, &sig_mat, wq * jg.det.abs() * thk, &mut ke);
+            }
+            coo.push_block(cdofs, cdofs, &ke);
+        }
+    });
+
+    const GS_MIXED_CHUNK: usize = 256;
+    let nchunks = nc.div_ceil(GS_MIXED_CHUNK).max(1);
+    let par = nc >= 1000 && femcore::par::threads() > 1;
+    let mut cell_vm = vec![0.0_f64; nc];
+    let vms: Vec<(usize, Vec<f64>)> = femcore::par::chunk_map(nchunks, par, |cid| {
+        let c0 = cid * GS_MIXED_CHUNK;
+        let c1 = (c0 + GS_MIXED_CHUNK).min(nc);
+        let mut out = Vec::with_capacity(c1 - c0);
+        let (mut vals, mut dxi, mut sn, mut sdn) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut grad = Vec::new();
+        let mut grad_u = vec![0.0; d * d];
+        for ci in c0..c1 {
+            if inactive.contains(&mixed.cell_labels[ci]) {
+                out.push(0.0);
+                continue;
+            }
+            let ct = mixed.cell_type(ci);
+            let iso = IsoparametricCell::from_mesh(mixed, ci);
+            let deg = if iso.curved { 2 * order + 4 } else { 2 * order + 2 };
+            let rule = quad_rule_mixed(ct, deg);
+            let cdofs = dof_map.cell_dofs(ci);
+            let nloc = cdofs.len();
+            let dm = (d == 2 && plane == Plane::Stress).then(|| d_matrix(&st.c6[ci], 2, Plane::Stress));
+            grad.resize(nloc * d, 0.0);
+            let mut mx = 0.0_f64;
+            for (xi, _) in rule.pts.iter().zip(&rule.w) {
+                let jg = iso.eval_into(xi, &mut sn, &mut sdn);
+                lagrange_shape_into(ct, space, xi, &mut vals, &mut dxi);
+                for a in 0..nloc {
+                    let gp = jg.map_grad(dxi[a]);
+                    grad[a * d..a * d + d].copy_from_slice(&gp[..d]);
+                }
+                eval_grad_u_qp(u0, n1, cdofs, &grad, d, &mut grad_u);
+                let eth = match thermal {
+                    Some(th) => {
+                        let tq: f64 = (0..nloc).map(|a| vals[a] * th.t[cdofs[a]]).sum();
+                        thermal_strain(&th.alpha[ci], tq - th.tref)
+                    }
+                    None => [0.0; 6],
+                };
+                let (_, _, vm) = cauchy_stress_at_qp(&grad_u, d, &st.c6[ci], dm.as_deref(), &eth, &sigma_res[ci]);
+                mx = mx.max(vm);
+            }
+            out.push(mx);
+        }
+        (c0, out)
+    });
+    for (c0, slice) in vms {
+        cell_vm[c0..c0 + slice.len()].copy_from_slice(&slice);
+    }
+    let max_vm = cell_vm.into_iter().fold(0.0_f64, f64::max);
+    let blocks: Vec<&Csr> = (0..d).map(|_| &k1).collect();
+    (Csr::block_diag(&blocks), max_vm)
+}
+
+/// Residual-stress load contribution `-int B^T sigma_res h dOmega` (negated for static equilibrium RHS).
+fn residual_stress_load(
+    mesh: &Discretisation,
+    sigma_res: &[M3],
+    order: usize,
+    thickness: f64,
+    inactive: &[i32],
+) -> Vec<f64> {
+    let d = mesh.dim;
+    let re = RefElement::new(d, order, if order > 1 { 2 * (order - 1) } else { 1 });
+    let geo = geometry(mesh);
+    let nloc = re.nloc;
+    let nd = d * nloc;
+    let ns = if d == 2 { 3 } else { 6 };
+    let n1 = mesh.n_dofs(order);
+    let nc = mesh.n_cells();
+    const CHUNK: usize = 512;
+    let nchunks = nc.div_ceil(CHUNK).max(1);
+    let par = nc >= 4000 && femcore::par::threads() > 1;
+    let (re, geo) = (&re, &geo);
+    let parts: Vec<(Vec<usize>, Vec<f64>)> = femcore::par::chunk_map(nchunks, par, |cid| {
+        let c0 = cid * CHUNK;
+        let c1 = (c0 + CHUNK).min(nc);
+        let mut dofs_out = Vec::new();
+        let mut vals_out = Vec::new();
+        let (mut scratch, mut full) = (Vec::new(), Vec::new());
+        let mut grad = vec![0.0; nloc * d];
+        let mut b = vec![0.0; ns * nd];
+        let mut fe = vec![0.0; nd];
+        for c in c0..c1 {
+            if inactive.contains(&mesh.cell_labels[c]) {
+                continue;
+            }
+            let sig = res_stress_voigt(&sigma_res[c], d);
+            if sig[..ns].iter().all(|&v| v == 0.0) {
+                continue;
+            }
+            fe.fill(0.0);
+            for q in 0..re.w.len() {
+                shape_gradients(re, geo, c, q, &mut grad);
+                b_matrix(&grad, nloc, d, &mut b);
+                for i in 0..nd {
+                    let acc: f64 = (0..ns).map(|s| b[s * nd + i] * sig[s]).sum();
+                    fe[i] -= re.w[q] * acc;
+                }
+            }
+            let sc = geo.vol[c] * if d == 2 { thickness } else { 1.0 };
+            dof_layout(mesh, order, c, &mut scratch, &mut full);
+            for (i, &dof) in full.iter().enumerate() {
+                dofs_out.push(dof);
+                vals_out.push(fe[i] * sc);
+            }
+        }
+        (dofs_out, vals_out)
+    });
+    let mut f = vec![0.0; d * n1];
+    for (dc, vc) in parts {
+        for (&dof, &val) in dc.iter().zip(&vc) {
+            f[dof] += val;
+        }
+    }
+    f
+}
+
+fn residual_stress_load_mixed(
+    mixed: &MixedDiscretisation,
+    dof_map: &MixedLagrangeDofMap,
+    sigma_res: &[M3],
+    thickness: f64,
+    inactive: &[i32],
+) -> Vec<f64> {
+    let d = mixed.dim;
+    let space = dof_map.space;
+    let order = space.order();
+    let n1 = dof_map.n_dofs;
+    let nc = mixed.n_cells();
+    let ns = if d == 2 { 3 } else { 6 };
+    let thk = if d == 2 { thickness } else { 1.0 };
+    const CHUNK: usize = 256;
+    let nchunks = nc.div_ceil(CHUNK).max(1);
+    let par = nc >= 2000 && femcore::par::threads() > 1;
+    let parts: Vec<(Vec<usize>, Vec<f64>)> = femcore::par::chunk_map(nchunks, par, |cid| {
+        let c0 = cid * CHUNK;
+        let c1 = (c0 + CHUNK).min(nc);
+        let mut dofs_out = Vec::new();
+        let mut vals_out = Vec::new();
+        let (mut vals, mut dxi, mut sn, mut sdn) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut grad = Vec::new();
+        let mut b = Vec::new();
+        for ci in c0..c1 {
+            if inactive.contains(&mixed.cell_labels[ci]) {
+                continue;
+            }
+            let sig = res_stress_voigt(&sigma_res[ci], d);
+            if sig[..ns].iter().all(|&v| v == 0.0) {
+                continue;
+            }
+            let ct = mixed.cell_type(ci);
+            let iso = IsoparametricCell::from_mesh(mixed, ci);
+            let deg = if iso.curved { 2 * order + 4 } else { 2 * order + 2 };
+            let rule = quad_rule_mixed(ct, deg);
+            let cdofs = dof_map.cell_dofs(ci);
+            let nloc = cdofs.len();
+            let nd = d * nloc;
+            grad.resize(nloc * d, 0.0);
+            b.resize(ns * nd, 0.0);
+            let mut fe = vec![0.0; nd];
+            for (xi, &wq) in rule.pts.iter().zip(&rule.w) {
+                let jg = iso.eval_into(xi, &mut sn, &mut sdn);
+                lagrange_shape_into(ct, space, xi, &mut vals, &mut dxi);
+                for a in 0..nloc {
+                    let gp = jg.map_grad(dxi[a]);
+                    grad[a * d..a * d + d].copy_from_slice(&gp[..d]);
+                }
+                b_matrix(&grad, nloc, d, &mut b);
+                let w_eff = wq * jg.det.abs() * thk;
+                for i in 0..nd {
+                    let acc: f64 = (0..ns).map(|s| b[s * nd + i] * sig[s]).sum();
+                    fe[i] -= w_eff * acc;
+                }
+            }
+            for k in 0..d {
+                for (a, &gd) in cdofs.iter().enumerate() {
+                    dofs_out.push(k * n1 + gd);
+                    vals_out.push(fe[k * nloc + a]);
+                }
+            }
+        }
+        (dofs_out, vals_out)
+    });
+    let mut f = vec![0.0; d * n1];
+    for (dc, vc) in parts {
+        for (&dof, &val) in dc.iter().zip(&vc) {
+            f[dof] += val;
+        }
+    }
+    f
 }
 
 /// Load vector of the thermal strain `alpha (T - Tref)`; `t` is the temperature at the scalar
@@ -1799,8 +2279,15 @@ pub fn solve_real_modes(
     };
     let want_amg = match spec.solver {
         LinearSolver::Direct => false,
-        LinearSolver::Iterative => sigma <= 0.0,
-        LinearSolver::Auto => sigma <= 0.0 && big,
+        LinearSolver::Iterative => sigma <= 0.0 && !spec.prestress,
+        LinearSolver::Auto => sigma <= 0.0 && !spec.prestress && big,
+    };
+    let eig_solve = |kff: &Csr, mff: &Csr| -> Result<femcore::linalg::driver::EigPairs, String> {
+        if spec.prestress {
+            eigs_sym_indefinite(kff, mff, sigma, nm, &EigOpts::default(), None)
+        } else {
+            eigs_sym(kff, mff, sigma, nm, &EigOpts::default(), None)
+        }
     };
     let pairs = if want_amg {
         // no factorisation: block preconditioned CG (LOBPCG) with one multigrid cycle as preconditioner
@@ -1839,17 +2326,17 @@ pub fn solve_real_modes(
                 }
                 Err(e) if e.starts_with(femcore::linalg::driver::STALLED) => {
                     eig_note = Some(format!("{e}; used a sparse factorisation instead"));
-                    eigs_sym(&kff, &mff, sigma, nm, &EigOpts::default(), None)?
+                    eig_solve(&kff, &mff)?
                 }
-                _ => eigs_sym(&kff, &mff, sigma, nm, &EigOpts::default(), None)?,
+                _ => eig_solve(&kff, &mff)?,
             }
         } else {
             eig_note =
                 Some(format!("multigrid converges slowly here (factor {factor:.2}), used a sparse factorisation"));
-            eigs_sym(&kff, &mff, sigma, nm, &EigOpts::default(), None)?
+            eig_solve(&kff, &mff)?
         }
     } else {
-        eigs_sym(&kff, &mff, sigma, nm, &EigOpts::default(), None)?
+        eig_solve(&kff, &mff)?
     };
     Ok((pairs, eig_note))
 }
@@ -2766,6 +3253,9 @@ fn solve_variant_mixed_with_source<const D: usize, S: SourceField<D>>(
 ) -> Result<SolveResult, String> {
     let order = spec.order;
     if spec.materials.has_pml() {
+        if spec.prestress {
+            return Err("unsupported: prestressed modal analysis with PML is not supported".into());
+        }
         return match spec.study {
             Study::Eigenfrequency { .. } => crate::pml::solve_solid_pml_mixed(raw_mesh, mixed, spec),
             Study::AxisymmetricEigenfrequency { .. } => {
@@ -2856,6 +3346,57 @@ fn solve_variant_mixed_with_source<const D: usize, S: SourceField<D>>(
             })
         }
         Study::Eigenfrequency { n_modes, f_search } => {
+            let (simplex, proj) = MixedToSimplexProjector::from_mesh(raw_mesh, mixed).map_err(|e| e.to_string())?;
+            let mut k = k;
+            let mut prestress_vm: Option<f64> = None;
+            if spec.prestress {
+                let sigma_res: Vec<M3> =
+                    mixed_cell_tensor(&spec.materials, mixed, TensorKind::ResidualStress, Some(0.0))?
+                        .iter()
+                        .map(|s| femcore::section::plane_tensor(s, d))
+                        .collect();
+                let has_load = spec.bcs.iter().any(|b| matches!(b.kind, BcKind::Load(_)));
+                let has_thermal = spec.thermal.is_some();
+                let has_nonzero_dirichlet = st.vals.iter().any(|&v| v != 0.0);
+                let has_res = sigma_res.iter().any(|m| m.iter().flatten().any(|&v| v != 0.0));
+                let (u0, thermal0) =
+                    if has_load || has_thermal || has_nonzero_dirichlet || (has_res && !st.fixed.is_empty()) {
+                        let mut asm0 = assemble_static_mixed_with_source::<D, S>(
+                            mixed,
+                            &dof_map,
+                            &simplex,
+                            spec,
+                            &st,
+                            &ie_domains,
+                            k.clone(),
+                            source,
+                        )?;
+                        if has_res {
+                            let f_res = residual_stress_load_mixed(mixed, &dof_map, &sigma_res, thk, &spec.inactive);
+                            asm0.f.iter_mut().zip(&f_res).for_each(|(a, b)| *a += b);
+                        }
+                        let mut direct_spec = spec.clone();
+                        direct_spec.solver = LinearSolver::Direct;
+                        let (u0, _, _) = solve_static_mixed(mixed, &dof_map, &direct_spec, &st, &ie_domains, &asm0)?;
+                        (u0, asm0.thermal)
+                    } else {
+                        (vec![0.0; n], None)
+                    };
+                let (k_sigma, vm_max) = assemble_geometric_stiffness_mixed_from_state(
+                    mixed,
+                    &dof_map,
+                    &st,
+                    thermal0.as_ref(),
+                    &sigma_res,
+                    &u0,
+                    spec.plane,
+                    thk,
+                    &spec.inactive,
+                );
+                k = k.add_scaled(&k_sigma, 1.0);
+                prestress_vm = Some(vm_max);
+                lap(tl, "geometric stiffness K_sigma");
+            }
             let rho = mixed_cell_rho(&spec.materials, mixed, &spec.inactive)?;
             let rho_t: Vec<f64> = rho.iter().map(|r| r * if d == 2 { thk } else { 1.0 }).collect();
             let m1 = assemble_mass_mixed(mixed, &dof_map, &rho_t);
@@ -2897,9 +3438,12 @@ fn solve_variant_mixed_with_source<const D: usize, S: SourceField<D>>(
             let kff = k.submatrix(&free, &free);
             let mff = m.submatrix(&free, &free);
             let sigma = if *f_search > 0.0 { (2.0 * std::f64::consts::PI * *f_search).powi(2) } else { -1.0 };
-            let pairs = eigs_sym(&kff, &mff, sigma, nm, &EigOpts::default(), None)?;
+            let pairs = if spec.prestress {
+                eigs_sym_indefinite(&kff, &mff, sigma, nm, &EigOpts::default(), None)?
+            } else {
+                eigs_sym(&kff, &mff, sigma, nm, &EigOpts::default(), None)?
+            };
 
-            let (simplex, proj) = MixedToSimplexProjector::from_mesh(raw_mesh, mixed).map_err(|e| e.to_string())?;
             let mut order_idx: Vec<usize> = (0..pairs.values.len()).collect();
             order_idx.sort_by(|&a, &b| pairs.values[a].partial_cmp(&pairs.values[b]).unwrap());
             let mut solutions = Vec::new();
@@ -2961,7 +3505,22 @@ fn solve_variant_mixed_with_source<const D: usize, S: SourceField<D>>(
                     "no fixed boundary: the first six (3D) or three (2D) modes are rigid-body motions at ~0 Hz".into(),
                 );
             }
-            let (diagnostics, error_budget) = crate::diag::SmsDiag::from_eig_pairs(solver_kind, &pairs).finish();
+            let mut diag = crate::diag::SmsDiag::from_eig_pairs(solver_kind, &pairs);
+            if let Some(vm_max) = prestress_vm {
+                scalars.push(("max prestress von Mises (Pa)".into(), Scalar::Num(vm_max)));
+                let max_abs = pairs.values.iter().map(|v| v.abs()).fold(0.0_f64, f64::max).max(1.0);
+                let tol = if st.fixed.is_empty() { -1e-6 * max_abs } else { 0.0 };
+                let buckled = order_idx.iter().filter(|&&i| pairs.values[i] <= tol).count();
+                if buckled > 0 {
+                    let msg = format!(
+                        "prestressed buckling detected: {buckled} mode(s) with non-positive eigenvalue lambda <= 0 (reported at f = 0 Hz)"
+                    );
+                    scalars.push(("buckled_modes".into(), Scalar::Num(buckled as f64)));
+                    diag.push_warning("prestressed_buckling", nyx_physics::DiagnosticSeverity::Warning, &msg);
+                    log.push(msg);
+                }
+            }
+            let (diagnostics, error_budget) = diag.finish();
             Ok(SolveResult {
                 order: order as u8,
                 dim: d as u8,
@@ -2989,6 +3548,9 @@ fn solve_variant_with_source<const D: usize, S: SourceField<D>>(
 ) -> Result<SolveResult, String> {
     let order = spec.order;
     if spec.materials.has_pml() {
+        if spec.prestress {
+            return Err("unsupported: prestressed modal analysis with PML is not supported".into());
+        }
         return match spec.study {
             Study::Eigenfrequency { .. } => crate::pml::solve_solid_pml(mesh, spec),
             Study::AxisymmetricEigenfrequency { .. } => crate::cross_section::solve_axisymmetric(mesh, spec),
@@ -3047,6 +3609,48 @@ fn solve_variant_with_source<const D: usize, S: SourceField<D>>(
             })
         }
         Study::Eigenfrequency { n_modes, f_search } => {
+            let mut k = k;
+            let mut prestress_vm: Option<f64> = None;
+            if spec.prestress {
+                let sigma_res: Vec<M3> = spec
+                    .materials
+                    .cell_tensor_skipping(mesh, TensorKind::ResidualStress, Some(0.0), &spec.inactive)?
+                    .iter()
+                    .map(|s| femcore::section::plane_tensor(s, d))
+                    .collect();
+                let has_load = spec.bcs.iter().any(|b| matches!(b.kind, BcKind::Load(_)));
+                let has_thermal = spec.thermal.is_some();
+                let has_nonzero_dirichlet = st.vals.iter().any(|&v| v != 0.0);
+                let has_res = sigma_res.iter().any(|m| m.iter().flatten().any(|&v| v != 0.0));
+                let (u0, thermal0) =
+                    if has_load || has_thermal || has_nonzero_dirichlet || (has_res && !st.fixed.is_empty()) {
+                        let mut asm0 = assemble_static_with_source::<D, S>(mesh, spec, &st, k.clone(), source)?;
+                        if has_res {
+                            let f_res = residual_stress_load(mesh, &sigma_res, order, thk, &spec.inactive);
+                            asm0.f.iter_mut().zip(&f_res).for_each(|(a, b)| *a += b);
+                        }
+                        let mut direct_spec = spec.clone();
+                        direct_spec.solver = LinearSolver::Direct;
+                        let (u0, _, _) = solve_static_checked(mesh, &direct_spec, &st, &asm0)?;
+                        (u0, asm0.thermal)
+                    } else {
+                        (vec![0.0; n], None)
+                    };
+                let (k_sigma, vm_max) = assemble_geometric_stiffness_from_state(
+                    mesh,
+                    order,
+                    &st,
+                    thermal0.as_ref(),
+                    &sigma_res,
+                    &u0,
+                    spec.plane,
+                    thk,
+                    &spec.inactive,
+                );
+                k = k.add_scaled(&k_sigma, 1.0);
+                prestress_vm = Some(vm_max);
+                lap(tl, "geometric stiffness K_sigma");
+            }
             let rho = cell_rho(&spec.materials, mesh, &spec.inactive)?;
             let rho_t: Vec<f64> = rho.iter().map(|r| r * if d == 2 { thk } else { 1.0 }).collect();
             let m1 = assemble_mass(mesh, order, &rho_t);
@@ -3122,7 +3726,22 @@ fn solve_variant_with_source<const D: usize, S: SourceField<D>>(
                     "no fixed boundary: the first six (3D) or three (2D) modes are rigid-body motions at ~0 Hz".into(),
                 );
             }
-            let (diagnostics, error_budget) = crate::diag::SmsDiag::from_eig_pairs(solver_kind, &pairs).finish();
+            let mut diag = crate::diag::SmsDiag::from_eig_pairs(solver_kind, &pairs);
+            if let Some(vm_max) = prestress_vm {
+                scalars.push(("max prestress von Mises (Pa)".into(), Scalar::Num(vm_max)));
+                let max_abs = pairs.values.iter().map(|v| v.abs()).fold(0.0_f64, f64::max).max(1.0);
+                let tol = if st.fixed.is_empty() { -1e-6 * max_abs } else { 0.0 };
+                let buckled = order_idx.iter().filter(|&&i| pairs.values[i] <= tol).count();
+                if buckled > 0 {
+                    let msg = format!(
+                        "prestressed buckling detected: {buckled} mode(s) with non-positive eigenvalue lambda <= 0 (reported at f = 0 Hz)"
+                    );
+                    scalars.push(("buckled_modes".into(), Scalar::Num(buckled as f64)));
+                    diag.push_warning("prestressed_buckling", nyx_physics::DiagnosticSeverity::Warning, &msg);
+                    log.push(msg);
+                }
+            }
+            let (diagnostics, error_budget) = diag.finish();
             Ok(SolveResult {
                 order: order as u8,
                 dim: d as u8,

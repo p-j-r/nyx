@@ -5,7 +5,7 @@
 
 use crate::circuit::ir::HamiltonianIr;
 use crate::circuit::kron_op::{DiagShiftPreconditioner, DiagTargetPreconditioner, KronSumOperator};
-use femcore::linalg::dense::{hermitian_eig, Dense};
+use femcore::linalg::dense::Dense;
 use femcore::linalg::jd::{jacobi_davidson_op, JdOptions};
 use femcore::linalg::linop::LinearOperator;
 use femcore::linalg::lobpcg::{lobpcg, LobpcgOptions, LobpcgReason, LobpcgWhich};
@@ -29,36 +29,7 @@ pub struct SpectrumSolution {
     pub max_residual: f64,
 }
 
-/// Power-of-2 scale factor so `hermitian_eig` operates strictly on O(1) normalized entries without rounding.
-pub(crate) fn pow2_scale_dense(m: &Dense<C64>) -> f64 {
-    let mut max_abs = 0.0_f64;
-    for r in 0..m.rows() {
-        for c in 0..m.cols() {
-            max_abs = max_abs.max(m[(r, c)].norm());
-        }
-    }
-    if max_abs > 0.0 && max_abs.is_finite() {
-        2.0_f64.powi(max_abs.log2().ceil() as i32)
-    } else {
-        1.0
-    }
-}
-
-/// Calls `hermitian_eig` after exact IEEE-754 power-of-2 normalization to O(1), preventing `faer`
-/// divide-and-conquer / QR threshold degradation on ~1e11 Hz or ~1e-15 F scales.
-pub fn scaled_hermitian_eig(m: &Dense<C64>) -> Result<(Vec<f64>, Dense<C64>), Error> {
-    let scale = pow2_scale_dense(m);
-    if scale == 1.0 {
-        return hermitian_eig(m).map_err(|e| Error::from_kernel(e.to_string()));
-    }
-    let inv = 1.0 / scale;
-    let m_norm = Dense::from_fn(m.rows(), m.cols(), |r, c| m[(r, c)].scale(inv));
-    let (mut evals, evecs) = hermitian_eig(&m_norm).map_err(|e| Error::from_kernel(e.to_string()))?;
-    for e in &mut evals {
-        *e *= scale;
-    }
-    Ok((evals, evecs))
-}
+pub use crate::passivity::scaled_hermitian_eig;
 
 /// Materializes `HamiltonianIr` into a dense Hermitian `d_tot x d_tot` matrix (`Par::Seq`-friendly size).
 pub fn ir_to_dense(ir: &HamiltonianIr) -> Dense<C64> {

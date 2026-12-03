@@ -714,6 +714,8 @@ fn run_chain_core(
                 if !retain_amr_data {
                     nyx_physics::ElectroAmrData::strip_from(&mut out.source_result);
                     nyx_physics::ElectroAmrData::strip_from(&mut out.heat_result);
+                    nyx_physics::CellErrorIndicator::strip_from(&mut out.source_result);
+                    nyx_physics::CellErrorIndicator::strip_from(&mut out.heat_result);
                 }
                 if !is_aux {
                     models.insert(src_spec.physics.clone(), src_model);
@@ -775,6 +777,7 @@ fn run_chain_core(
             let _chain = install_chain_models(models.clone());
             let use_electro_amr = amr && crate::amr::project_uses_electro_amr(view, targets);
             let use_ems_amr = amr && crate::amr::project_uses_ems_cavity_amr(view, targets);
+            let use_ems_driven_amr = amr && crate::amr::project_uses_ems_driven_amr(view, targets);
             let use_sms_amr = amr && crate::amr::project_uses_sms_amr(view, targets);
             if id == "dfs" && use_electro_amr {
                 crate::amr::solve_dfs_with_amr_opts(
@@ -787,13 +790,40 @@ fn run_chain_core(
                     retain_amr_data,
                 )
             } else if id == "ems" && use_ems_amr {
-                crate::amr::solve_ems_cavity_with_amr(registry, view, target.clone(), library, &progress, &done)
+                crate::amr::solve_ems_cavity_with_amr(
+                    registry,
+                    view,
+                    target.clone(),
+                    library,
+                    &progress,
+                    &done,
+                    retain_amr_data,
+                )
+            } else if id == "ems" && use_ems_driven_amr {
+                crate::amr::solve_ems_driven_with_amr_opts(
+                    registry,
+                    view,
+                    target.clone(),
+                    library,
+                    &progress,
+                    &done,
+                    retain_amr_data,
+                )
             } else if id == "sms" && use_sms_amr {
-                crate::amr::solve_sms_with_amr(registry, view, target.clone(), library, &progress, &done)
+                crate::amr::solve_sms_with_amr(
+                    registry,
+                    view,
+                    target.clone(),
+                    library,
+                    &progress,
+                    &done,
+                    retain_amr_data,
+                )
             } else {
                 solve_one_single(registry, view, &target, &id, library, &progress, &done).map(|mut r| {
                     if !retain_amr_data {
                         nyx_physics::ElectroAmrData::strip_from(&mut r);
+                        nyx_physics::CellErrorIndicator::strip_from(&mut r);
                     }
                     (target.clone(), r)
                 })

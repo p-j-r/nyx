@@ -1,6 +1,6 @@
 {
-  "command_count": 123,
-  "catalog_hash": "b3:171c0c1ba7f3ed3c77c45b0643446253",
+  "command_count": 125,
+  "catalog_hash": "b3:88919ff56bb8aa1339b325cb5b27b8e5",
   "categories": [
     "Analyses & Fields",
     "Discovery & Reference",
@@ -1474,7 +1474,7 @@
       "category": "Analyses & Fields",
       "access": "read",
       "summary": "Analyse a result",
-      "description": "Runs an analysis on the latest result of a physics: polarization, capacitance_matrix, inductance_matrix, epr, hamiltonian, tls_participation, network, piezo_resonator, uq_cqed, far_field, beam_overlap, or optomechanics. For `capacitance_matrix`, optional `params` perform ground projection or floating Schur elimination (`ground`, `eliminate: \"drop\" | \"floating_schur\"`), grounded/differential lumped qubit reduction (`qubits: [{ name, pads, E_J_Hz? }]`), resonator ZPF / dispersive coupling extraction (`resonators: [{ name, terminal, f_r_Hz, Z0_ohm?, resonator_type?, C_r_F? }]`), and matched-asymptotic finite-metal-thickness correction (`metal_thickness_m`, `edge_cutoff_m`). For `hamiltonian`, outputs include `f_cav_Hz`, `g_matrix_Hz`, `kappa_cav_Hz`, and `t1_purcell_s`, and `params` accept `sweep_port` (0-based index or port name), `squid_asymmetry`, `squid_flux_sweep`, and `ej_hz_sweep`. For `tls_participation`, interface thicknesses/permittivities/loss tangents auto-load from the material TOML `[interfaces.{ma,ms,sa}]`, `params` accept `trench_depth_m` (substrate over-etch depth in metres), and passing `electrostatic_physics` (e.g. `\"dfs\"`, with optional `port_terminals`, `modal_voltages`, `modal_freqs_hz`) evaluates hybrid quasi-electrostatic modal TLS participation and `T1_TLS_s` on the fine electrostatic mesh. For `network`, extracts damped companion-QEP modes, ROM-synthesized Z/Y/S matrices, Schur-complement Black-Box Quantization (`bbq_modes`), Taubin algebraic circle-fit resonator parameters (`s21_fit`), and Touchstone v1.1 (`.sNp`) text from either `CircuitRom` or `DrivenPortData`. For `piezo_resonator`, extracts series/parallel resonance frequencies (`f_s_Hz`, `f_p_Hz`), IEEE coupling factors (`k_t2`, `k_eff2`), unwrapped phase-slope quality factors (`Q_s`, `Q_p`), and bounded 6-parameter mBVD equivalent circuit (`C_0`, `R_0`, `R_s`, `C_m`, `L_m`, `R_m`) from `DrivenPortData`. For `uq_cqed`, propagates fabrication and constitutive 1-sigma `uncertainties` (plus `seed`, `n_samples`, `electrostatic_physics` companion bounds) through zero-solve EPR/Hamiltonian/Capacitance/TLS post-processing while keeping ASME V&V 20 epistemic brackets strictly separated from aleatoric variances. For `optomechanics`, evaluates photoelastic (`g_pe_hz`), moving-boundary (`g_mb_hz`), total vacuum optomechanical coupling (`g_0_hz`, `m_eff_kg`, `x_zpf_m`), and stimulated Brillouin scattering gain (`sbs_gain_w_inv_m_inv`) across shared or independent optical (`optical_physics`, `optical_slot`, `stokes_slot`) and mechanical (`mechanical_physics`, `mechanical_slot`) meshes, supporting forward and backward (`scattering: \"backward\"`) Brillouin scattering in 2D waveguides and 2D axisymmetric whispering-gallery disks/rings with $2\\pi r$ weighting and azimuthal phase-matching ($m_p - m_s = M$) (ADR 141, ADR 148). The reply carries `stale`, `age_s`, and `validated` of the result it was run on.",
+      "description": "Runs an analysis on the latest result of a physics: polarization, capacitance_matrix, inductance_matrix, epr, hamiltonian, tls_participation, network, piezo_resonator, uq_cqed, far_field, beam_overlap, or optomechanics. For `capacitance_matrix`, optional `params` perform ground projection or floating Schur elimination (`ground`, `eliminate: \"drop\" | \"floating_schur\"`), grounded/differential lumped qubit reduction (`qubits: [{ name, pads, E_J_Hz? }]`), resonator ZPF / dispersive coupling extraction (`resonators: [{ name, terminal, f_r_Hz, Z0_ohm?, resonator_type?, C_r_F? }]`), and matched-asymptotic finite-metal-thickness correction (`metal_thickness_m`, `edge_cutoff_m`). For `hamiltonian`, outputs include `f_cav_Hz`, `g_matrix_Hz`, `kappa_cav_Hz`, and `t1_purcell_s`, and `params` accept `sweep_port` (0-based index or port name), `squid_asymmetry`, `squid_flux_sweep`, and `ej_hz_sweep`. For `tls_participation`, interface thicknesses/permittivities/loss tangents auto-load from the material TOML `[interfaces.{ma,ms,sa}]`, `params` accept `trench_depth_m` (substrate over-etch depth in metres), and passing `electrostatic_physics` (e.g. `\"dfs\"`, with optional `port_terminals`, `modal_voltages`, `modal_freqs_hz`) evaluates hybrid quasi-electrostatic modal TLS participation and `T1_TLS_s` on the fine electrostatic mesh. For `network`, extracts damped companion-QEP modes, ROM-synthesized Z/Y/S matrices, Schur-complement Black-Box Quantization (`bbq_modes`), Taubin algebraic circle-fit resonator parameters (`s21_fit`), Wigner–Smith time-delay matrices (`wigner_smith`), Bode–Fano broadband matching bounds (`bode_fano`), and Touchstone v1.1 (`.sNp`) text from either `CircuitRom` or `DrivenPortData`. For `piezo_resonator`, extracts series/parallel resonance frequencies (`f_s_Hz`, `f_p_Hz`), IEEE coupling factors (`k_t2`, `k_eff2`), unwrapped phase-slope quality factors (`Q_s`, `Q_p`), and bounded 6-parameter mBVD equivalent circuit (`C_0`, `R_0`, `R_s`, `C_m`, `L_m`, `R_m`) from `DrivenPortData`. For `uq_cqed`, propagates fabrication and constitutive 1-sigma `uncertainties` (plus `seed`, `n_samples`, `electrostatic_physics` companion bounds) through zero-solve EPR/Hamiltonian/Capacitance/TLS post-processing while keeping ASME V&V 20 epistemic brackets strictly separated from aleatoric variances. For `optomechanics`, evaluates photoelastic (`g_pe_hz`), moving-boundary (`g_mb_hz`), total vacuum optomechanical coupling (`g_0_hz`, `m_eff_kg`, `x_zpf_m`), and stimulated Brillouin scattering gain (`sbs_gain_w_inv_m_inv`) across shared or independent optical (`optical_physics`, `optical_slot`, `stokes_slot`) and mechanical (`mechanical_physics`, `mechanical_slot`) meshes, supporting forward and backward (`scattering: \"backward\"`) Brillouin scattering in 2D waveguides and 2D axisymmetric whispering-gallery disks/rings with $2\\pi r$ weighting and azimuthal phase-matching ($m_p - m_s = M$) (ADR 141, ADR 148). The reply carries `stale`, `age_s`, and `validated` of the result it was run on.",
       "signature": "analyse(analysis: text, physics: text: `dfs`, `ems`, `sms`, [params: object])",
       "arguments": [
         {
@@ -1489,7 +1489,7 @@
           "type": "object",
           "required": false,
           "default": null,
-          "description": "optional analysis parameters (capacitance_matrix: ground, eliminate, qubits, resonators, metal_thickness_m, edge_cutoff_m; hamiltonian: basis, fock_trunc, sweep_port, flux_sweep, squid_asymmetry, squid_flux_sweep, ej_hz_sweep; tls_participation: trench_depth_m, t_ma/t_ms/t_sa, electrostatic_physics, port_terminals, modal_voltages, modal_freqs_hz; network: freqs_hz, terminations_ohm, active_ports, s21_ports, resonator_branch, touchstone_format; piezo_resonator: port, terminations, f_window_hz, z_ref_ohm, fix_r_s_ohm; uq_cqed: seed, n_samples, basis, uncertainties, electrostatic_physics, qubits, resonators, metal_thickness_m; optomechanics: optical_physics, mechanical_physics, optical_slot, stokes_slot, mechanical_slot, optical_mode, stokes_mode, mechanical_mode, scattering, axisymmetric, wavevector, check_phase_matching, q_mech, core_domains, interface_boundaries, acoustic_q; far_field/beam_overlap/epr options)"
+          "description": "optional analysis parameters (capacitance_matrix: ground, eliminate, qubits, resonators, metal_thickness_m, edge_cutoff_m; hamiltonian: basis, fock_trunc, sweep_port, flux_sweep, squid_asymmetry, squid_flux_sweep, ej_hz_sweep; tls_participation: trench_depth_m, t_ma/t_ms/t_sa, electrostatic_physics, port_terminals, modal_voltages, modal_freqs_hz; network: freqs_hz, terminations_ohm, active_ports, s21_ports, resonator_branch, touchstone_format, wigner_smith, bode_fano; piezo_resonator: port, terminations, f_window_hz, z_ref_ohm, fix_r_s_ohm; uq_cqed: seed, n_samples, basis, uncertainties, electrostatic_physics, qubits, resonators, metal_thickness_m; optomechanics: optical_physics, mechanical_physics, optical_slot, stokes_slot, mechanical_slot, optical_mode, stokes_mode, mechanical_mode, scattering, axisymmetric, wavevector, check_phase_matching, q_mech, core_domains, interface_boundaries, acoustic_q; far_field/beam_overlap/epr options)"
         },
         {
           "name": "physics",
@@ -3420,12 +3420,12 @@
       "category": "Discovery & Reference",
       "access": "read",
       "summary": "Read a nyx guide",
-      "description": "Read a short guide. Call with topic nyx-instructions before using other nyx tools. Other topics: geometry, optical-modes (reading mode tables), cqed (superconducting qubit capacitance, inductance, EPR, Hamiltonian and TLS participation), troubleshooting (errors).",
-      "signature": "get_guide([topic: text: `nyx-instructions`, `geometry`, `optical-modes`, `cqed`, `troubleshooting`])",
+      "description": "Read a short guide. Call with topic nyx-instructions before using other nyx tools. Other topics: geometry, optical-modes (reading mode tables), cqed (superconducting qubit capacitance, inductance, EPR, Hamiltonian and TLS participation), phononics-mems (solid mechanics, prestressed modal, MEMS, piezoelectric, thermal coupling), troubleshooting (errors).",
+      "signature": "get_guide([topic: text: `nyx-instructions`, `geometry`, `optical-modes`, `cqed`, `phononics-mems`, `optimization-uq`, `troubleshooting`])",
       "arguments": [
         {
           "name": "topic",
-          "type": "text: `nyx-instructions`, `geometry`, `optical-modes`, `cqed`, `troubleshooting`",
+          "type": "text: `nyx-instructions`, `geometry`, `optical-modes`, `cqed`, `phononics-mems`, `optimization-uq`, `troubleshooting`",
           "required": false,
           "default": null,
           "description": "which card; omit for nyx-instructions"
@@ -3879,6 +3879,74 @@
       ],
       "example": "{\"cmd\":\"list_remote_materials\",\"args\":{}}",
       "doc_file": "docs/api/list_remote_materials.md"
+    },
+    {
+      "name": "macromodel_export",
+      "category": "Engine",
+      "access": "expensive",
+      "summary": "Export passive SPICE/Verilog-A macromodel",
+      "description": "Fits a passive causal rational scattering macromodel via Relaxed Vector Fitting (e^{+j*omega*t}) with Hamiltonian passivity certification and KYP/Youla factorization on a solved CircuitRom or DrivenPortData result, and writes a SPICE3 `.subckt` and/or Verilog-A `.va` netlist.",
+      "signature": "macromodel_export(path: text, [enforce_passivity: true or false], [enforce_reciprocal: true or false], [format: text: `spice`, `verilog_a`, `both`], [model_name: text], [network_params: object], [order: integer], [physics: text: `dfs`, `ems`, `sms`])",
+      "arguments": [
+        {
+          "name": "enforce_passivity",
+          "type": "true or false",
+          "required": false,
+          "default": null,
+          "description": "enforce global Hamiltonian passivity sigma_max(S) <= 1 + 1e-9 and KYP certification (default true)"
+        },
+        {
+          "name": "enforce_reciprocal",
+          "type": "true or false",
+          "required": false,
+          "default": null,
+          "description": "enforce reciprocal symmetry S = S^T (auto-detected from S when omitted)"
+        },
+        {
+          "name": "format",
+          "type": "text: `spice`, `verilog_a`, `both`",
+          "required": false,
+          "default": null,
+          "description": "netlist format (inferred from .va extension if omitted, else spice; 'both' writes SPICE and sibling .va)"
+        },
+        {
+          "name": "model_name",
+          "type": "text",
+          "required": false,
+          "default": null,
+          "description": "subcircuit or Verilog-A module name (default nyx_macromodel)"
+        },
+        {
+          "name": "network_params",
+          "type": "object",
+          "required": false,
+          "default": null,
+          "description": "optional network analysis parameters forwarded to network evaluation (e.g. freqs_hz, terminations_ohm)"
+        },
+        {
+          "name": "order",
+          "type": "integer",
+          "required": false,
+          "default": null,
+          "description": "target Vector Fitting pole order (automatically bounded by frequency sample count, default 8)"
+        },
+        {
+          "name": "path",
+          "type": "text",
+          "required": true,
+          "default": null,
+          "description": "output path (.sp/.cir for SPICE3 subcircuit or .va for Verilog-A; with format='both', writes <path> and sibling .va)"
+        },
+        {
+          "name": "physics",
+          "type": "text: `dfs`, `ems`, `sms`",
+          "required": false,
+          "default": null,
+          "description": "the three-letter code of the physics"
+        }
+      ],
+      "example": "{\"cmd\":\"macromodel_export\",\"args\":{\"path\":\"<path>\"}}",
+      "doc_file": "docs/api/macromodel_export.md"
     },
     {
       "name": "mesh_build",
@@ -4424,6 +4492,102 @@
       ],
       "example": "{\"cmd\":\"overlap\",\"args\":{\"a\":\"<a>\",\"b\":\"<b>\"}}",
       "doc_file": "docs/api/overlap.md"
+    },
+    {
+      "name": "pce_surrogate",
+      "category": "Engine",
+      "access": "read",
+      "summary": "Fit sparse PCE surrogate and Sobol indices",
+      "description": "Fits an orthonormal Legendre/Hermite Polynomial Chaos Expansion surrogate on QMC sweep samples or inline data, returning analytic Sobol sensitivity indices (sobol_first, sobol_total), moments, and isolated LOO error interval while enforcing Blatman-Sudret Q^2_LOO >= 0.99 when strict_guard is enabled.",
+      "signature": "pce_surrogate([max_degree: integer], [min_q2_loo: number], [parameters: list of any], [q_norm: number], [qoi_name: text], [quantity: text], [samples: list of any], [strict_guard: true or false], [sweep: integer], [unit: text], [values: list of any], [wait_s: number])",
+      "arguments": [
+        {
+          "name": "max_degree",
+          "type": "integer",
+          "required": false,
+          "default": null,
+          "description": "maximum sparse hyperbolic PCE polynomial degree <= 16 (default 6)"
+        },
+        {
+          "name": "min_q2_loo",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": "Blatman-Sudret leave-one-out Q^2 threshold below which strict_guard refuses certification (default 0.99)"
+        },
+        {
+          "name": "parameters",
+          "type": "list of any",
+          "required": false,
+          "default": null,
+          "description": "inline marginal definitions [{name, dist: {kind: 'uniform'\\"
+        },
+        {
+          "name": "q_norm",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": "hyperbolic truncation exponent q in (0, 1] (default 1.0)"
+        },
+        {
+          "name": "qoi_name",
+          "type": "text",
+          "required": false,
+          "default": null,
+          "description": "output quantity label recorded in UqQuantity (defaults to quantity or 'qoi')"
+        },
+        {
+          "name": "quantity",
+          "type": "text",
+          "required": false,
+          "default": null,
+          "description": "output scalar quantity key from sweep_table numbers or metrics (e.g. 'eigenvalue[0].re' or 'ems.eigenvalue[0].re')"
+        },
+        {
+          "name": "samples",
+          "type": "list of any",
+          "required": false,
+          "default": null,
+          "description": "inline N x D sample matrix matching parameters when not using a sweep"
+        },
+        {
+          "name": "strict_guard",
+          "type": "true or false",
+          "required": false,
+          "default": null,
+          "description": "refuse surrogate certification when Q^2_LOO < min_q2_loo and isolate error as epistemic (default true)"
+        },
+        {
+          "name": "sweep",
+          "type": "integer",
+          "required": false,
+          "default": null,
+          "description": "completed QMC sweep id from sweep_run (provides marginals and samples)"
+        },
+        {
+          "name": "unit",
+          "type": "text",
+          "required": false,
+          "default": null,
+          "description": "physical unit label for the surrogate output"
+        },
+        {
+          "name": "values",
+          "type": "list of any",
+          "required": false,
+          "default": null,
+          "description": "inline length-N scalar response vector matching samples"
+        },
+        {
+          "name": "wait_s",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": "seconds to wait if the sweep is still running (default 300)"
+        }
+      ],
+      "example": "{\"cmd\":\"pce_surrogate\",\"args\":{}}",
+      "doc_file": "docs/api/pce_surrogate.md"
     },
     {
       "name": "pml_diagnostics",
@@ -5733,7 +5897,7 @@
       "access": "edit",
       "summary": "Set the mesh settings",
       "description": "Give only what changes. `adapt_scale`, `adapt_grade`, `adapt_max_cells`, `gap_cells`, `max_cells`, `dz_min`, `max_z_slabs`, `z_growth_ratio`, `max_steiner_multiplier`, `singular_edges`, `quarter_point_xi`, `pml_mode`, `structured_pml`, `sweep`, or `sweep_axis` set to null return to their defaults. `sweep` extrudes a 2D cross-section or a 3D geometry model along `sweep_axis` (default \"Y\") through layered intervals with optional `fill` or per-layer `regions` remap. With `physics` the settings that physics is meshed with on its own are edited instead (per-physics meshing, ADR 135), and `active_domains` keeps only some regions of a mesh.",
-      "signature": "set_mesh([active_domains: list of text or null], [adapt_grade: number or null], [adapt_growth: number or null], [adapt_max_cells: integer or null], [adapt_passes: integer or null], [adapt_rel_tol: number or null], [adapt_scale: number or null], [corner_grading: true or false], [curved: true or false], [dz_min: number or null], [gap_cells: number or null], [h: number], [max_cells: integer or null], [max_dev: number or null], [max_steiner_multiplier: integer or null], [max_z_slabs: integer or null], [own: true or false], [physics: text], [physics_sizing: true or false], [pml_mode: text or null: `auto`, `structured`, `inline`, `null`], [points_per_wavelength: number or null], [quarter_point_xi: number or null], [retain_amr_data: true or false], [singular_edges: text or null: `none`, `quarter_point`, `null`], [strict_mesh: true or false], [structured_pml: true or false or null], [sweep: list of object or null], [sweep_axis: text or null: `X`, `Y`, `Z`, `x`, `y`, `z`, `null`], [target_tol: number or null], [z_coarsen: true or false], [z_growth_ratio: number or null])",
+      "signature": "set_mesh([active_domains: list of text or null], [adapt_goal: text or null: `auto`, `q_factor`, `eigenfrequency`, `s21`, `compliance`, `energy`, `null`], [adapt_grade: number or null], [adapt_growth: number or null], [adapt_max_cells: integer or null], [adapt_passes: integer or null], [adapt_rel_tol: number or null], [adapt_scale: number or null], [corner_grading: true or false], [curved: true or false], [dz_min: number or null], [gap_cells: number or null], [h: number], [max_cells: integer or null], [max_dev: number or null], [max_steiner_multiplier: integer or null], [max_z_slabs: integer or null], [own: true or false], [physics: text], [physics_sizing: true or false], [pml_mode: text or null: `auto`, `structured`, `inline`, `null`], [points_per_wavelength: number or null], [quarter_point_xi: number or null], [retain_amr_data: true or false], [singular_edges: text or null: `none`, `quarter_point`, `null`], [strict_mesh: true or false], [structured_pml: true or false or null], [sweep: list of object or null], [sweep_axis: text or null: `X`, `Y`, `Z`, `x`, `y`, `z`, `null`], [target_tol: number or null], [z_coarsen: true or false], [z_growth_ratio: number or null])",
       "arguments": [
         {
           "name": "active_domains",
@@ -5741,6 +5905,13 @@
           "required": false,
           "default": null,
           "description": "mesh only these regions (names or name* patterns); the other cells are dropped and the region names are kept, so fields still pair by region name across meshes; null meshes every region"
+        },
+        {
+          "name": "adapt_goal",
+          "type": "text or null: `auto`, `q_factor`, `eigenfrequency`, `s21`, `compliance`, `energy`, `null`",
+          "required": false,
+          "default": null,
+          "description": "goal functional for Dual-Weighted Residual (DWR) AMR including PML domains: null keeps standard residual/Hessian AMR (except axisymmetric_eigenfrequency PML); \"auto\", \"q_factor\", \"eigenfrequency\", \"s21\", \"compliance\", or \"energy\" activates goal-oriented DWR AMR"
         },
         {
           "name": "adapt_grade",
@@ -5894,7 +6065,7 @@
           "type": "true or false",
           "required": false,
           "default": null,
-          "description": "retain transient cellwise ElectroAmrData indicators on SolveResult instead of stripping them after solve, default false"
+          "description": "retain transient cellwise ElectroAmrData / CellErrorIndicator data on SolveResult instead of stripping them after solve, default false"
         },
         {
           "name": "singular_edges",

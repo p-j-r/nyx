@@ -49,7 +49,7 @@ use femcore::mesh::mixed::{
 };
 use femcore::mesh::SimplexMesh;
 use femcore::periodic::phase_factor;
-use femcore::pml::{auto_scale_params, pml_jacobian, pullback_maxwell, PmlJacobian};
+use femcore::pml::{auto_scale_params, pml_jacobian, pml_jacobian_scaled, pullback_maxwell, PmlJacobian};
 use femcore::props::{Materials, Periodic, Pml, PmlCoord, PmlDir, PmlProfile};
 use femcore::section::wafer_point;
 use nyx_physics::Discretisation;
@@ -325,6 +325,23 @@ impl EmPmlTable {
             }
             None => (eps_0, mu_inv_0),
         }
+    }
+
+    /// Evaluates pulled-back `(eps_tilde, mu_inv_tilde)` at `x_wafer` with frequency-scaled stretching
+    /// `freq_scale = \omega_0 / \omega` for complex-frequency rational PML assembly.
+    #[inline]
+    pub fn eval_3d_scaled(&self, ci: usize, eps_0: C3, mu_inv_0: C3, x_wafer: [f64; 3], freq_scale: C) -> (C3, C3) {
+        match &self.cell_pml[ci] {
+            Some(rp) => {
+                let jac = pml_jacobian_scaled(&rp.spec, Some(rp.fallback_bounds), x_wafer, 3, false, freq_scale);
+                pullback_maxwell(eps_0, mu_inv_0, &jac)
+            }
+            None => (eps_0, mu_inv_0),
+        }
+    }
+
+    pub(crate) fn resolved_domains(&self) -> &BTreeMap<i32, ResolvedDomainPml> {
+        &self.domains
     }
 
     /// Evaluates `(eps_tilde, mu_inv_tilde, jac)` in 2D cross-section/axisymmetric local axes `(x/r, z, y/theta)`

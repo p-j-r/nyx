@@ -15,7 +15,6 @@ mod determinism;
 mod eps;
 mod expm;
 mod fr16;
-#[cfg(feature = "extra-solvers")]
 mod gcrodr;
 mod ilu;
 mod jd;
@@ -24,10 +23,8 @@ mod lobpcg;
 #[cfg(feature = "extra-solvers")]
 mod lowrank;
 mod matfree;
-#[cfg(feature = "extra-solvers")]
 mod mixed;
 mod nep;
-#[cfg(feature = "extra-solvers")]
 mod nleigs;
 mod opt;
 mod ordering;

@@ -196,6 +196,7 @@ pub enum TensorKind {
     Permeability,
     PermeabilityIm,
     Expansion,
+    ResidualStress,
 }
 
 impl TensorKind {
@@ -207,6 +208,7 @@ impl TensorKind {
             TensorKind::Permeability => "mu_r",
             TensorKind::PermeabilityIm => "mu_r_im",
             TensorKind::Expansion => "alpha",
+            TensorKind::ResidualStress => "residual_stress",
         }
     }
     fn pick(self, a: &Anisotropy) -> Option<&material::Tensor> {
@@ -217,6 +219,7 @@ impl TensorKind {
             TensorKind::Permeability => a.permeability.as_ref(),
             TensorKind::PermeabilityIm => a.permeability_im.as_ref(),
             TensorKind::Expansion => a.expansion.as_ref(),
+            TensorKind::ResidualStress => a.residual_stress.as_ref(),
         }
     }
 }

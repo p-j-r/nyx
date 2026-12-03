@@ -1282,6 +1282,16 @@
       "unit": "Pa*s"
     },
     {
+      "default": 0.0,
+      "kind": "tensor",
+      "label": "Initial / residual Cauchy stress tensor",
+      "name": "residual_stress",
+      "needed_by": [
+        "eigenfrequency"
+      ],
+      "unit": "Pa"
+    },
+    {
       "default": null,
       "kind": "matrix3x6",
       "label": "Piezoelectric stress-charge tensor",
@@ -2163,6 +2173,43 @@
                   "minItems": 3,
                   "type": "array"
                 },
+                "residual_stress": {
+                  "description": "Initial / residual Cauchy stress tensor [Pa]",
+                  "oneOf": [
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "items": {
+                        "type": "number"
+                      },
+                      "maxItems": 3,
+                      "minItems": 3,
+                      "type": "array"
+                    },
+                    {
+                      "items": {
+                        "type": "number"
+                      },
+                      "maxItems": 6,
+                      "minItems": 6,
+                      "type": "array"
+                    },
+                    {
+                      "items": {
+                        "items": {
+                          "type": "number"
+                        },
+                        "maxItems": 3,
+                        "minItems": 3,
+                        "type": "array"
+                      },
+                      "maxItems": 3,
+                      "minItems": 3,
+                      "type": "array"
+                    }
+                  ]
+                },
                 "rho": {
                   "description": "Density [kg/m^3]",
                   "type": "number"
@@ -2327,6 +2374,11 @@
                     "description": "Number of modes",
                     "minimum": 1,
                     "type": "integer"
+                  },
+                  "prestress": {
+                    "default": false,
+                    "description": "Prestressed modal. include static Cauchy stress and material residual_stress via geometric stiffness K_sigma in (K + K_sigma) phi = omega^2 M phi",
+                    "type": "boolean"
                   }
                 },
                 "required": [],
@@ -2553,6 +2605,17 @@
           "name": "f_search",
           "required": false,
           "unit": "Hz"
+        },
+        {
+          "doc": "include static Cauchy stress and material residual_stress via geometric stiffness K_sigma in (K + K_sigma) phi = omega^2 M phi",
+          "kind": {
+            "default": false,
+            "type": "bool"
+          },
+          "label": "Prestressed modal",
+          "name": "prestress",
+          "required": false,
+          "unit": ""
         }
       ]
     },

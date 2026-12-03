@@ -1046,6 +1046,7 @@ impl MaterialSpec {
                 .and_then(|d| d.mu_gyrotropy_im)
                 .or(self.electrical.mu_gyrotropy_im),
             nonlinear: self.nonlinear.clone(),
+            residual_stress: self.residual_stress.as_ref().map(TensorProp::to_legacy),
         }
     }
 

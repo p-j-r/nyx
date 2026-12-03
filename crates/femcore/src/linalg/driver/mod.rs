@@ -27,7 +27,7 @@ pub use direct::{
 };
 pub use eigs::{
     CEigPairs, EigenOptions, Pairs, Projector, STALLED, eigs_complex, eigs_complex_projected, eigs_general, eigs_near,
-    eigs_real_general_near, eigs_sym, eigs_sym_indefinite, eigs_quadratic_complex, lobpcg_guarded,
+    eigs_near_mixed, eigs_real_general_near, eigs_sym, eigs_sym_indefinite, eigs_quadratic_complex, lobpcg_guarded,
 };
 pub use p2_ams::{
     AmsP2, AmsP2Options, AmsP2Topology, IterativeCurlCurlOptions, IterativeShiftInvertP2, IterativeSolveReport,

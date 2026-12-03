@@ -32,6 +32,9 @@ use femcore::fields::{local_bary, node_average, CellFields};
 use femcore::linalg::ams::{solve_ams_fgmres_many, AmsFgmresOptions};
 use femcore::linalg::csr::{Coo, RCsr as Csr};
 use femcore::linalg::driver::{backward_residual_many, dense_eigh, DirectSolver};
+use femcore::linalg::hmat2d::{dense_cholesky_solve_many, DiagPreconditioner, HMatrix2d, HMatrix2dOptions};
+use femcore::linalg::ksp::{Cg, CgNorm, CgOptions, ConvergedReason, Tolerances};
+use femcore::linalg::linop::LinearOperator;
 use femcore::mesh::mixed::MixedDiscretisation;
 use femcore::props::LinearSolver;
 use femcore::vvuq::{SourceField, UniformSource};
@@ -135,10 +138,11 @@ fn push_inductance_scalars(
     formulation: &str,
 ) {
     let n = excitations.len();
+    let unit = if formulation == "cross_section" { "H/m" } else { "H" };
     for i in 0..n {
         for j in 0..n {
-            let name_key = format!("L_{}_{} (H)", excitations[i].name, excitations[j].name);
-            let idx_key = format!("L_{i}_{j} (H)");
+            let name_key = format!("L_{}_{} ({unit})", excitations[i].name, excitations[j].name);
+            let idx_key = format!("L_{i}_{j} ({unit})");
             scalars.push((name_key.clone(), Scalar::Num(l_mat[i][j])));
             if idx_key != name_key {
                 scalars.push((idx_key, Scalar::Num(l_mat[i][j])));
@@ -418,7 +422,123 @@ fn triangle_potential_at(p: [f64; 2], tri: [[f64; 2]; 3]) -> f64 {
     acc
 }
 
+const PLANAR_STREAM_HMAT_THRESHOLD: usize = 512;
+
+struct PlanarStreamSystem {
+    n: usize,
+    nc: usize,
+    nq: usize,
+    nloc: usize,
+    k_kin: Option<Csr>,
+    all_dofs: Vec<usize>,
+    q_w: Vec<f64>,
+    q_grad: Vec<[f64; 2]>,
+    kernel_avg: Vec<f64>,
+}
+
+impl PlanarStreamSystem {
+    fn eval_full(&self, apply_v: &dyn Fn(&[f64], &mut [f64]), x_full: &[f64]) -> Vec<f64> {
+        let mq = self.nc * self.nq;
+        let mut ux = vec![0.0_f64; mq];
+        let mut uy = vec![0.0_f64; mq];
+        for c in 0..self.nc {
+            let dofs_c = &self.all_dofs[c * self.nloc..(c + 1) * self.nloc];
+            for q in 0..self.nq {
+                let p = c * self.nq + q;
+                let wq = self.q_w[p];
+                let g = &self.q_grad[p * self.nloc..(p + 1) * self.nloc];
+                let (mut sx, mut sy) = (0.0_f64, 0.0_f64);
+                for a in 0..self.nloc {
+                    let xa = x_full[dofs_c[a]];
+                    sx += g[a][0] * xa;
+                    sy += g[a][1] * xa;
+                }
+                ux[p] = wq * sx;
+                uy[p] = wq * sy;
+            }
+        }
+        let mut vx = vec![0.0_f64; mq];
+        let mut vy = vec![0.0_f64; mq];
+        apply_v(&ux, &mut vx);
+        apply_v(&uy, &mut vy);
+
+        let mut y = if let Some(ref kk) = self.k_kin { kk.matvec(x_full) } else { vec![0.0_f64; self.n] };
+        for c in 0..self.nc {
+            let dofs_c = &self.all_dofs[c * self.nloc..(c + 1) * self.nloc];
+            for q in 0..self.nq {
+                let p = c * self.nq + q;
+                let wq = self.q_w[p];
+                let vxp = wq * vx[p];
+                let vyp = wq * vy[p];
+                let g = &self.q_grad[p * self.nloc..(p + 1) * self.nloc];
+                for a in 0..self.nloc {
+                    y[dofs_c[a]] += g[a][0] * vxp + g[a][1] * vyp;
+                }
+            }
+        }
+        y
+    }
+
+    fn diagonal_approx(&self, l_k_sq: f64) -> Vec<f64> {
+        let mut diag = vec![0.0_f64; self.n];
+        for c in 0..self.nc {
+            let dofs_c = &self.all_dofs[c * self.nloc..(c + 1) * self.nloc];
+            let kv = self.kernel_avg[c];
+            for q in 0..self.nq {
+                let p = c * self.nq + q;
+                let wq = self.q_w[p];
+                let gq = &self.q_grad[p * self.nloc..(p + 1) * self.nloc];
+                if l_k_sq > 0.0 {
+                    for a in 0..self.nloc {
+                        diag[dofs_c[a]] += wq * l_k_sq * (gq[a][0] * gq[a][0] + gq[a][1] * gq[a][1]);
+                    }
+                }
+                for qp in 0..self.nq {
+                    let pp = c * self.nq + qp;
+                    let w_pair = wq * self.q_w[pp] * kv;
+                    let gqp = &self.q_grad[pp * self.nloc..(pp + 1) * self.nloc];
+                    for a in 0..self.nloc {
+                        diag[dofs_c[a]] += w_pair * (gq[a][0] * gqp[a][0] + gq[a][1] * gqp[a][1]);
+                    }
+                }
+            }
+        }
+        diag
+    }
+}
+
+struct PlanarStreamOp<'a> {
+    sys: &'a PlanarStreamSystem,
+    hmat_v: &'a HMatrix2d,
+    free: &'a [usize],
+}
+
+impl LinearOperator<f64> for PlanarStreamOp<'_> {
+    fn dim(&self) -> usize {
+        self.free.len()
+    }
+
+    fn apply(&self, x: &[f64], y: &mut [f64]) {
+        let mut x_full = vec![0.0_f64; self.sys.n];
+        for (&gi, &xv) in self.free.iter().zip(x) {
+            x_full[gi] = xv;
+        }
+        let y_full = self.sys.eval_full(&|u, out| self.hmat_v.apply(u, out), &x_full);
+        for (yi, &gi) in y.iter_mut().zip(self.free) {
+            *yi = y_full[gi];
+        }
+    }
+}
+
 fn solve_planar_stream(mesh: &Discretisation, spec: &Problem) -> Result<SolveResult, String> {
+    solve_planar_stream_with_threshold(mesh, spec, PLANAR_STREAM_HMAT_THRESHOLD)
+}
+
+fn solve_planar_stream_with_threshold(
+    mesh: &Discretisation,
+    spec: &Problem,
+    hmat_threshold: usize,
+) -> Result<SolveResult, String> {
     reject_curved_simplex(mesh)?;
     let t0 = Instant::now();
     if mesh.dim != 2 {
@@ -513,76 +633,21 @@ fn solve_planar_stream(mesh: &Discretisation, spec: &Problem) -> Result<SolveRes
         }
     }
 
-    // Start with kinetic inductance matrix K_kin = int_{Gamma_SC} L_k,sq grad g . grad psi dA
-    let mut k_dense = vec![0.0_f64; n * n];
-    if l_k_sq > 0.0 {
-        let k_kin = assemble_laplace(mesh, order, &vec![l_k_sq; nc]);
-        k_dense = k_kin.to_dense();
-    }
-
-    // Add symmetric 2D Biot-Savart geometric matrix:
-    // K_BS(i, j) = (mu_0 / 4 pi) int int (curl(phi_i z) . curl(phi_j z)) / |r - r'| dA dA'
-    //            = (mu_0 / 4 pi) int int (grad phi_i(r) . grad phi_j(r')) / |r - r'| dA dA'
+    // Assemble kinetic sheet inductance matrix and factored Biot-Savart geometric self/cross kernel
+    let k_kin = (l_k_sq > 0.0).then(|| assemble_laplace(mesh, order, &vec![l_k_sq; nc]));
     let bs_pref = MU0 / (4.0 * PI);
     let h_soft2 = {
         let min_vol = geo.vol.iter().copied().fold(f64::INFINITY, f64::min);
         1e-6 * min_vol.max(1e-30)
     };
-
+    let mut kernel_avg = Vec::with_capacity(nc);
     for c in 0..nc {
-        let dofs_c = &all_dofs[c * nloc..(c + 1) * nloc];
-        // Self-cell term (c == c') using exact analytical polar inner integral over cell_tris[c]
         let mut pot_self = 0.0;
         for q in 0..nq {
             pot_self += q_w[c * nq + q] * triangle_potential_at(q_pts[c * nq + q], cell_tris[c]);
         }
         let area_c = geo.vol[c].max(1e-30);
-        let kernel_avg = bs_pref * (pot_self / (area_c * area_c));
-        for q in 0..nq {
-            let wq = q_w[c * nq + q];
-            let gc = &q_grad[(c * nq + q) * nloc..(c * nq + q + 1) * nloc];
-            for qp in 0..nq {
-                let wqp = q_w[c * nq + qp];
-                let gcp = &q_grad[(c * nq + qp) * nloc..(c * nq + qp + 1) * nloc];
-                let w_pair = wq * wqp * kernel_avg;
-                for a in 0..nloc {
-                    let da = dofs_c[a];
-                    for b in 0..nloc {
-                        let db = dofs_c[b];
-                        let dot = gc[a][0] * gcp[b][0] + gc[a][1] * gcp[b][1];
-                        k_dense[da * n + db] += w_pair * dot;
-                    }
-                }
-            }
-        }
-
-        // Distinct cell pairs (cp > c)
-        for cp in (c + 1)..nc {
-            let dofs_cp = &all_dofs[cp * nloc..(cp + 1) * nloc];
-            for q in 0..nq {
-                let rq = q_pts[c * nq + q];
-                let wq = q_w[c * nq + q];
-                let gc = &q_grad[(c * nq + q) * nloc..(c * nq + q + 1) * nloc];
-                for qp in 0..nq {
-                    let rqp = q_pts[cp * nq + qp];
-                    let wqp = q_w[cp * nq + qp];
-                    let dx = rq[0] - rqp[0];
-                    let dy = rq[1] - rqp[1];
-                    let dist = (dx * dx + dy * dy + h_soft2).sqrt();
-                    let w_pair = bs_pref * wq * wqp / dist;
-                    let gcp = &q_grad[(cp * nq + qp) * nloc..(cp * nq + qp + 1) * nloc];
-                    for a in 0..nloc {
-                        let da = dofs_c[a];
-                        for b in 0..nloc {
-                            let db = dofs_cp[b];
-                            let val = w_pair * (gc[a][0] * gcp[b][0] + gc[a][1] * gcp[b][1]);
-                            k_dense[da * n + db] += val;
-                            k_dense[db * n + da] += val;
-                        }
-                    }
-                }
-            }
-        }
+        kernel_avg.push(bs_pref * (pot_self / (area_c * area_c)));
     }
 
     let n_exc = excitations.len();
@@ -608,65 +673,190 @@ fn solve_planar_stream(mesh: &Discretisation, spec: &Problem) -> Result<SolveRes
         }
     }
 
-    let worst_dense_res = if n_free > 0 {
-        let mut kff = vec![0.0; n_free * n_free];
-        for (a, &i) in free.iter().enumerate() {
-            for (b, &j) in free.iter().enumerate() {
-                kff[a * n_free + b] = 0.5 * (k_dense[i * n + j] + k_dense[j * n + i]);
-            }
-        }
-        let (eigs, vecs) = dense_eigh(&kff, n_free)?;
-        let lam_max = eigs.iter().copied().fold(0.0_f64, f64::max).max(1e-30);
-        let kff_fro = kff.iter().map(|v| v * v).sum::<f64>().sqrt();
-        let mut worst_dense_res = 0.0_f64;
-        for p in 0..n_exc {
-            let mut rhs = vec![0.0; n_free];
-            for (a, &i) in free.iter().enumerate() {
-                let mut s = 0.0;
-                for &d in &fixed {
-                    s += k_dense[i * n + d] * g_all[p][d];
-                }
-                rhs[a] = -s;
-            }
-            let mut sol = vec![0.0; n_free];
-            for k in 0..n_free {
-                if eigs[k] > 1e-13 * lam_max {
-                    let dot: f64 = vecs[k].iter().zip(&rhs).map(|(u, r)| u * r).sum();
-                    let c = dot / eigs[k];
-                    for a in 0..n_free {
-                        sol[a] += c * vecs[k][a];
+    let (kg_all, worst_res, solver_tag, factor_desc) = if n_free <= hmat_threshold {
+        let mut k_dense = k_kin.as_ref().map_or_else(|| vec![0.0_f64; n * n], |kk| kk.to_dense());
+        for c in 0..nc {
+            let dofs_c = &all_dofs[c * nloc..(c + 1) * nloc];
+            let kavg = kernel_avg[c];
+            for q in 0..nq {
+                let wq = q_w[c * nq + q];
+                let gc = &q_grad[(c * nq + q) * nloc..(c * nq + q + 1) * nloc];
+                for qp in 0..nq {
+                    let wqp = q_w[c * nq + qp];
+                    let gcp = &q_grad[(c * nq + qp) * nloc..(c * nq + qp + 1) * nloc];
+                    let w_pair = wq * wqp * kavg;
+                    for a in 0..nloc {
+                        let da = dofs_c[a];
+                        for b in 0..nloc {
+                            let db = dofs_c[b];
+                            let dot = gc[a][0] * gcp[b][0] + gc[a][1] * gcp[b][1];
+                            k_dense[da * n + db] += w_pair * dot;
+                        }
                     }
                 }
             }
-            let sol_norm = sol.iter().map(|v| v * v).sum::<f64>().sqrt();
-            let rhs_norm = rhs.iter().map(|v| v * v).sum::<f64>().sqrt();
-            let mut r2 = 0.0_f64;
-            for a in 0..n_free {
-                let row = &kff[a * n_free..(a + 1) * n_free];
-                let ax: f64 = row.iter().zip(&sol).map(|(m, s)| m * s).sum();
-                let d = ax - rhs[a];
-                r2 += d * d;
-            }
-            worst_dense_res = worst_dense_res.max(r2.sqrt() / (kff_fro * sol_norm + rhs_norm + 1e-30));
-            for (a, &i) in free.iter().enumerate() {
-                g_all[p][i] = sol[a];
+            for cp in (c + 1)..nc {
+                let dofs_cp = &all_dofs[cp * nloc..(cp + 1) * nloc];
+                for q in 0..nq {
+                    let rq = q_pts[c * nq + q];
+                    let wq = q_w[c * nq + q];
+                    let gc = &q_grad[(c * nq + q) * nloc..(c * nq + q + 1) * nloc];
+                    for qp in 0..nq {
+                        let rqp = q_pts[cp * nq + qp];
+                        let wqp = q_w[cp * nq + qp];
+                        let dx = rq[0] - rqp[0];
+                        let dy = rq[1] - rqp[1];
+                        let dist = (dx * dx + dy * dy + h_soft2).sqrt();
+                        let w_pair = bs_pref * wq * wqp / dist;
+                        let gcp = &q_grad[(cp * nq + qp) * nloc..(cp * nq + qp + 1) * nloc];
+                        for a in 0..nloc {
+                            let da = dofs_c[a];
+                            for b in 0..nloc {
+                                let db = dofs_cp[b];
+                                let val = w_pair * (gc[a][0] * gcp[b][0] + gc[a][1] * gcp[b][1]);
+                                k_dense[da * n + db] += val;
+                                k_dense[db * n + da] += val;
+                            }
+                        }
+                    }
+                }
             }
         }
-        worst_dense_res
-    } else {
-        0.0
-    };
 
-    let mut kg_all = vec![vec![0.0; n]; n_exc];
-    for p in 0..n_exc {
-        for i in 0..n {
-            let mut s = 0.0;
-            for j in 0..n {
-                s += k_dense[i * n + j] * g_all[p][j];
+        let (worst_res, tag) = if n_free > 0 {
+            let mut kff = vec![0.0; n_free * n_free];
+            for (a, &i) in free.iter().enumerate() {
+                for (b, &j) in free.iter().enumerate() {
+                    kff[a * n_free + b] = 0.5 * (k_dense[i * n + j] + k_dense[j * n + i]);
+                }
             }
-            kg_all[p][i] = s;
+            let rhs_cols: Vec<Vec<f64>> = (0..n_exc)
+                .map(|p| {
+                    free.iter()
+                        .map(|&i| -fixed.iter().map(|&d| k_dense[i * n + d] * g_all[p][d]).sum::<f64>())
+                        .collect()
+                })
+                .collect();
+            let kff_fro = kff.iter().map(|v| v * v).sum::<f64>().sqrt();
+            let (sol_cols, used_tag) = if let Ok(sols) = dense_cholesky_solve_many(&kff, n_free, &rhs_cols) {
+                (sols, "dense_cholesky")
+            } else {
+                let (eigs, vecs) = dense_eigh(&kff, n_free)?;
+                let lam_max = eigs.iter().copied().fold(0.0_f64, f64::max).max(1e-30);
+                let mut sols = vec![vec![0.0; n_free]; n_exc];
+                for p in 0..n_exc {
+                    for k in 0..n_free {
+                        if eigs[k] > 1e-13 * lam_max {
+                            let dot: f64 = vecs[k].iter().zip(&rhs_cols[p]).map(|(u, r)| u * r).sum();
+                            let c = dot / eigs[k];
+                            for a in 0..n_free {
+                                sols[p][a] += c * vecs[k][a];
+                            }
+                        }
+                    }
+                }
+                (sols, "dense_eigh")
+            };
+            let mut worst_dense_res = 0.0_f64;
+            for p in 0..n_exc {
+                let sol = &sol_cols[p];
+                let rhs = &rhs_cols[p];
+                let sol_norm = sol.iter().map(|v| v * v).sum::<f64>().sqrt();
+                let rhs_norm = rhs.iter().map(|v| v * v).sum::<f64>().sqrt();
+                let mut r2 = 0.0_f64;
+                for a in 0..n_free {
+                    let row = &kff[a * n_free..(a + 1) * n_free];
+                    let ax: f64 = row.iter().zip(sol).map(|(m, s)| m * s).sum();
+                    let d = ax - rhs[a];
+                    r2 += d * d;
+                }
+                worst_dense_res = worst_dense_res.max(r2.sqrt() / (kff_fro * sol_norm + rhs_norm + 1e-30));
+                for (a, &i) in free.iter().enumerate() {
+                    g_all[p][i] = sol[a];
+                }
+            }
+            (worst_dense_res, used_tag)
+        } else {
+            (0.0, "dense_cholesky")
+        };
+
+        let mut kg_all = vec![vec![0.0; n]; n_exc];
+        for p in 0..n_exc {
+            for i in 0..n {
+                let mut s = 0.0;
+                for j in 0..n {
+                    s += k_dense[i * n + j] * g_all[p][j];
+                }
+                kg_all[p][i] = s;
+            }
         }
-    }
+        (kg_all, worst_res, tag, "1 dense Cholesky solve")
+    } else {
+        let sys = PlanarStreamSystem { n, nc, nq, nloc, k_kin, all_dofs, q_w, q_grad, kernel_avg };
+        let q_boxes: Vec<([f64; 2], [f64; 2])> = q_pts.iter().map(|&p| (p, p)).collect();
+        let hmat_v = HMatrix2d::build(
+            &q_boxes,
+            &|p1, p2| {
+                let c1 = p1 / nq;
+                let c2 = p2 / nq;
+                if c1 == c2 {
+                    sys.kernel_avg[c1]
+                } else {
+                    let dx = q_pts[p1][0] - q_pts[p2][0];
+                    let dy = q_pts[p1][1] - q_pts[p2][1];
+                    bs_pref / (dx * dx + dy * dy + h_soft2).sqrt()
+                }
+            },
+            HMatrix2dOptions::default(),
+        )?;
+        let v_apply = |u: &[f64], out: &mut [f64]| hmat_v.apply(u, out);
+        let op = PlanarStreamOp { sys: &sys, hmat_v: &hmat_v, free: &free };
+        let diag_full = sys.diagonal_approx(l_k_sq);
+        let dmax = free.iter().map(|&i| diag_full[i].abs()).fold(0.0_f64, f64::max).max(1e-30);
+        let pc_diag: Vec<f64> = free
+            .iter()
+            .map(|&i| if diag_full[i].abs() > 1e-14 * dmax { 1.0 / diag_full[i] } else { 1.0 / dmax })
+            .collect();
+        let pc = DiagPreconditioner(pc_diag);
+
+        let mut worst_cg_res = 0.0_f64;
+        if n_free > 0 {
+            let mut cg = Cg::new(CgOptions {
+                tol: Tolerances { rtol: spec.tol.min(1.0e-10), atol: 1e-30, dtol: 1e6, max_it: 1000.max(4 * n_free) },
+                norm: CgNorm::Unpreconditioned,
+                ..CgOptions::default()
+            });
+            for p in 0..n_exc {
+                let mut g_fixed = vec![0.0_f64; n];
+                for &d in &fixed {
+                    g_fixed[d] = g_all[p][d];
+                }
+                let kg_fixed = sys.eval_full(&v_apply, &g_fixed);
+                let rhs: Vec<f64> = free.iter().map(|&i| -kg_fixed[i]).collect();
+                let mut sol = vec![0.0_f64; n_free];
+                let info = cg.solve(&op, &pc, &rhs, &mut sol);
+                if matches!(
+                    info.reason,
+                    ConvergedReason::DivergedBreakdown
+                        | ConvergedReason::DivergedIndefiniteMat
+                        | ConvergedReason::DivergedNanOrInf
+                ) {
+                    return Err(format!("planar_stream factored HMatrix2d+CG diverged ({:?})", info.reason));
+                }
+                let mut ax = vec![0.0_f64; n_free];
+                op.apply(&sol, &mut ax);
+                let ax_norm = ax.iter().map(|v| v * v).sum::<f64>().sqrt();
+                let rhs_norm = rhs.iter().map(|v| v * v).sum::<f64>().sqrt();
+                let res_norm = ax.iter().zip(&rhs).map(|(a, b)| (a - b) * (a - b)).sum::<f64>().sqrt();
+                worst_cg_res = worst_cg_res.max(res_norm / (ax_norm + rhs_norm + 1e-30));
+                for (a, &i) in free.iter().enumerate() {
+                    g_all[p][i] = sol[a];
+                }
+            }
+        }
+        let kg_all: Vec<Vec<f64>> = (0..n_exc).map(|p| sys.eval_full(&v_apply, &g_all[p])).collect();
+        (kg_all, worst_cg_res, "hmat2d_cg", "factored HMatrix2d+CG solve")
+    };
 
     let mut l_mat = vec![vec![0.0; n_exc]; n_exc];
     for i in 0..n_exc {
@@ -701,10 +891,10 @@ fn solve_planar_stream(mesh: &Discretisation, spec: &Problem) -> Result<SolveRes
 
     push_inductance_scalars(&mut scalars, &excitations, &l_mat, "planar_stream");
     let log = vec![format!(
-        "2D planar_stream Brandt-Clem magnetostatics: 1 eigendecomposition ({n_free} free dofs, {nc} sheet triangles) served {n_exc} excitation(s)"
+        "2D planar_stream Brandt-Clem magnetostatics: {factor_desc} ({n_free} free dofs, {nc} sheet triangles) served {n_exc} excitation(s)"
     )];
-    let mut diag = DfsDiag::new("dense_eigh");
-    diag.max_algebraic_residual = worst_dense_res;
+    let mut diag = DfsDiag::new(solver_tag);
+    diag.max_algebraic_residual = worst_res;
     let (diagnostics, error_budget) = diag.finish();
 
     Ok(SolveResult {
@@ -2707,5 +2897,48 @@ pub fn solve_magnetostatics_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveRe
         other => Err(format!(
             "unknown magnetostatic formulation '{other}' (expected 'auto', 'cross_section', 'planar_stream', or 'mixed_3d')"
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::problem::Bc;
+
+    #[test]
+    fn planar_stream_factored_hmat2d_cg_matches_dense_cholesky_and_cross_section_uses_hm_unit() {
+        let mesh = femcore::testkit::rect(40.0e-6, 12.0e-6, 10, 4);
+        let mut p_ps = Problem::new(Study::Magnetostatic { formulation: "planar_stream".into() }, 1);
+        p_ps.bcs = vec![
+            Bc { labels: vec![2], kind: BcKind::Ground },
+            Bc {
+                labels: vec![3],
+                kind: BcKind::CurrentTerminal { name: "strip".into(), current: 1.0, direction: [1.0, 0.0, 0.0] },
+            },
+            Bc { labels: vec![1, 2, 3, 4], kind: BcKind::LondonSheet { l_k_sq: 1.5e-12 } },
+        ];
+        let res_chol = solve_planar_stream_with_threshold(&mesh, &p_ps, 512).unwrap();
+        let res_hmat = solve_planar_stream_with_threshold(&mesh, &p_ps, 8).unwrap();
+        assert_eq!(res_chol.diagnostics.as_ref().map(|d| d.solver_kind.as_str()), Some("dense_cholesky"));
+        assert_eq!(res_hmat.diagnostics.as_ref().map(|d| d.solver_kind.as_str()), Some("hmat2d_cg"));
+        assert!(res_hmat.scalar("L_strip_strip (H)").is_some());
+        let l_c = InductanceMatrixData::of(&res_chol).unwrap().inductance_matrix_h[0][0];
+        let l_h = InductanceMatrixData::of(&res_hmat).unwrap().inductance_matrix_h[0][0];
+        let rel = (l_h - l_c).abs() / l_c.abs().max(1e-30);
+        assert!(rel < 1.0e-6, "planar_stream HMatrix2d+CG vs Cholesky rel err = {rel:.3e}");
+
+        // cross_section must emit per-unit-length (H/m)
+        let mut p_cs = Problem::new(Study::Magnetostatic { formulation: "cross_section".into() }, 1);
+        p_cs.bcs = vec![
+            Bc { labels: vec![2], kind: BcKind::Ground },
+            Bc {
+                labels: vec![3],
+                kind: BcKind::CurrentTerminal { name: "sig".into(), current: 1.0, direction: [0.0, 1.0, 0.0] },
+            },
+        ];
+        let res_cs = solve_cross_section(&mesh, &p_cs).unwrap();
+        assert!(res_cs.scalar("L_sig_sig (H/m)").is_some());
+        assert!(res_cs.scalar("L_0_0 (H/m)").is_some());
+        assert!(res_cs.scalar("L_sig_sig (H)").is_none());
     }
 }

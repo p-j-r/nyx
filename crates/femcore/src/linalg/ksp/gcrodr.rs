@@ -31,7 +31,7 @@
 //! harmonic Ritz vectors (the paper's `GCRO-DR(m,k)` with harmonic vectors is the robust default).
 
 use super::{ConvTest, ConvergedReason, SolveInfo, Tolerances};
-use crate::linalg::dense::{Dense, schur, triangular_eigenvector};
+use crate::linalg::dense::Dense;
 use crate::linalg::linop::{LinearOperator, Preconditioner};
 use crate::linalg::scalar::{C64, Scalar};
 use crate::linalg::vecops::{axpy, dotc, norm2, scale_real};
@@ -258,7 +258,11 @@ impl<T: Scalar> GcroDr<T> {
         }
 
         let mut its = 0usize;
-        'cycles: loop {
+            'cycles: loop {
+            if crate::progress::is_cancelled() {
+                info.reason = ConvergedReason::DivergedBreakdown;
+                break;
+            }
             self.stats.cycles += 1;
             // ---- project r onto the complement of C ---------------------------------------------
             let kc = self.c.len();
@@ -534,74 +538,93 @@ impl<T: Scalar> GcroDr<T> {
 }
 
 /// The `want` harmonic Ritz vectors (coefficient vectors `P`, each of length `Ḡ.cols()`, already real for real
-/// `T`) with smallest harmonic Ritz values `θ`: `ḠᴴḠ g = θ Ḡᴴ F g`. Returns `None` if the dense problem is
-/// numerically singular or the Schur iteration fails.
+/// `T`) with smallest harmonic Ritz values `θ`: `ḠᴴḠ g = θ Ḡᴴ F g`. Solved via 2-pass MGS thin QR `Ḡ = Q_G R_G`
+/// (linear in `κ(Ḡ)`) and QZ generalized eigendecomposition `(Q_Gᴴ F) g = μ R_G g` (`μ = 1/θ`) instead of
+/// normal-equations Cholesky so `κ(Ḡ) > 10⁷` never squares condition numbers. Returns `None` if `Ḡ` has no
+/// linearly independent columns or QZ fails.
 fn harmonic_ritz_coefficients<T: Scalar>(g: &Dense<C64>, f: &Dense<C64>, want: usize) -> Option<Vec<Vec<T>>> {
+    let nr = g.rows();
     let nc = g.cols();
-    let gh = g.adjoint();
-    let a1 = gh.matmul(g);
-    let b1 = gh.matmul(f);
-    // Cholesky a1 = L Lᴴ
-    let mut l = Dense::<C64>::zeros(nc, nc);
-    let scale = a1.frobenius().max(f64::MIN_POSITIVE);
-    for j in 0..nc {
-        let mut d = a1[(j, j)].re;
-        for k in 0..j {
-            d -= l[(j, k)].norm_sqr();
-        }
-        if d <= 1e-14 * scale || !d.is_finite() {
-            return None;
-        }
-        let d = d.sqrt();
-        l[(j, j)] = C64::new(d, 0.0);
-        for i in j + 1..nc {
-            let mut s = a1[(i, j)];
-            for k in 0..j {
-                s -= l[(i, k)] * l[(j, k)].conj();
-            }
-            l[(i, j)] = s / d;
-        }
+    if nr == 0 || nc == 0 || want == 0 {
+        return None;
     }
-    // Cm = L⁻¹ B1 L⁻ᴴ
-    let mut x = b1.clone(); // solve L X = B1 (forward substitution, column by column)
+    // Thin QR of Ḡ by two-pass Modified Gram–Schmidt, filtering numerically dependent columns.
+    let mut q_cols: Vec<Vec<C64>> = Vec::with_capacity(nc);
+    let mut active: Vec<usize> = Vec::with_capacity(nc);
+    let mut r_cols: Vec<Vec<C64>> = Vec::with_capacity(nc);
+    let mut g_scale = 0.0_f64;
     for col in 0..nc {
-        for i in 0..nc {
-            let mut s = x[(i, col)];
-            for k in 0..i {
-                s -= l[(i, k)] * x[(k, col)];
+        let col_norm2: f64 = (0..nr).map(|i| g[(i, col)].norm_sqr()).sum();
+        g_scale = g_scale.max(col_norm2.sqrt());
+    }
+    if g_scale == 0.0 || !g_scale.is_finite() {
+        return None;
+    }
+    for col in 0..nc {
+        let mut w: Vec<C64> = (0..nr).map(|i| g[(i, col)]).collect();
+        let w0 = norm2(&w);
+        if w0 <= 1e-13 * g_scale || !w0.is_finite() {
+            continue;
+        }
+        let mut rcol = vec![C64::ZERO; q_cols.len() + 1];
+        for _ in 0..2 {
+            for (qi, qv) in q_cols.iter().enumerate() {
+                let h = dotc(qv, &w);
+                axpy(-h, qv, &mut w);
+                rcol[qi] += h;
             }
-            x[(i, col)] = s / l[(i, i)];
+        }
+        let nrm = norm2(&w);
+        if nrm <= 1e-13 * w0.max(g_scale) || !nrm.is_finite() {
+            continue;
+        }
+        rcol[q_cols.len()] = C64::new(nrm, 0.0);
+        scale_real(1.0 / nrm, &mut w);
+        q_cols.push(w);
+        r_cols.push(rcol);
+        active.push(col);
+    }
+    let m = active.len();
+    if m == 0 {
+        return None;
+    }
+    let mut r_mat = Dense::<C64>::zeros(m, m);
+    for (j, rcol) in r_cols.iter().enumerate() {
+        for (i, &val) in rcol.iter().enumerate() {
+            r_mat[(i, j)] = val;
         }
     }
-    // Cm = X L⁻ᴴ  ⇔  Cm Lᴴ = X, solve row by row (Lᴴ upper triangular)
-    let mut cm = x;
-    for row in 0..nc {
-        for j in 0..nc {
-            let mut s = cm[(row, j)];
-            for k in 0..j {
-                s -= cm[(row, k)] * l[(j, k)].conj();
+    let mut qhf = Dense::<C64>::zeros(m, m);
+    for (j, &col) in active.iter().enumerate() {
+        for (i, qv) in q_cols.iter().enumerate() {
+            let mut s = C64::ZERO;
+            for r in 0..nr {
+                s += qv[r].conj() * f[(r, col)];
             }
-            cm[(row, j)] = s / l[(j, j)].conj();
+            qhf[(i, j)] = s;
         }
     }
-    let (t, z) = schur(&cm).ok()?;
-    // eigenpairs μ_i = T_ii, y_i = Z · (triangular eigenvector); θ_i = 1/μ_i
-    let mut order: Vec<usize> = (0..nc).collect();
-    order.sort_by(|&i, &j| t[(j, j)].norm().total_cmp(&t[(i, i)].norm())); // largest |μ| (smallest |θ|) first
-    let mut vecs: Vec<(C64, Vec<C64>)> = Vec::new();
-    for &i in order.iter().take(want.max(2) + 2) {
-        let yt = triangular_eigenvector(&t, nc, i);
-        let y: Vec<C64> = (0..nc).map(|r| (0..nc).fold(C64::ZERO, |s, k| s + z[(r, k)] * yt[k])).collect();
-        // g = L⁻ᴴ y (backward substitution with Lᴴ)
-        let mut gv = y;
-        for r in (0..nc).rev() {
-            let mut s = gv[r];
-            for k in r + 1..nc {
-                s -= l[(k, r)].conj() * gv[k];
-            }
-            gv[r] = s / l[(r, r)];
+    // (Q_G^H F) g = μ R_G g, μ = 1/θ ⇒ smallest |θ| corresponds to largest finite |μ|.
+    let (mu, xr) = crate::linalg::faer_glue::generalized_eig_c64(&qhf, &r_mat).ok()?;
+    let mut order: Vec<usize> = (0..m).filter(|&i| mu[i].is_finite()).collect();
+    if order.is_empty() {
+        return None;
+    }
+    order.sort_by(|&i, &j| mu[j].norm().total_cmp(&mu[i].norm()));
+    let mut vecs: Vec<(C64, Vec<C64>)> = Vec::with_capacity(order.len());
+    for &i in order.iter().take(want.max(2) + 4) {
+        let mut gv = vec![C64::ZERO; nc];
+        for (r, &orig_col) in active.iter().enumerate() {
+            gv[orig_col] = xr[(r, i)];
         }
-        vecs.push((t[(i, i)], gv));
+        let nrm = norm2(&gv);
+        if nrm > 0.0 && nrm.is_finite() {
+            scale_real(1.0 / nrm, &mut gv);
+            vecs.push((mu[i], gv));
+        }
+    }
+    if vecs.is_empty() {
+        return None;
     }
     let mut out: Vec<Vec<T>> = Vec::new();
     if T::IS_COMPLEX {

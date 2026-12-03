@@ -72,6 +72,9 @@ try {
             Invoke-Checked "nyx-script contract" {
                 cargo test --release -p nyx-script --test contract
             }
+            Invoke-Checked "Website site-prep validation (--check)" {
+                cargo run --release --manifest-path website/site-prep/Cargo.toml -- --check
+            }
             Invoke-Checked "Telemetry dry-run smoke check" {
                 $py = Get-Command python -ErrorAction SilentlyContinue
                 if (-not $py) { $py = Get-Command python3 -ErrorAction SilentlyContinue }
@@ -102,6 +105,18 @@ try {
                         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
                     }
                 }
+                cargo test --release -p femcore --test linalg -- nleigs
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                cargo test --release -p nyx-analysis --test macromodel_vf --test pce_sobol
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                cargo test --release -p nyx-dfs --test heat_bdf2_order --test conduction_adjoint
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                cargo test --release -p nyx-sms --test prestressed_modal --test degenerate_subgradient --test piezo_adjoints
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                cargo test --release -p nyx-ems --test degenerate_subgradient --test dispersive_qnm
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                cargo test --release -p nyx-engine --test dwr_amr --test phase4_macromodel_pce
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             }
         }
         2 {
@@ -148,6 +163,14 @@ try {
                     cargo test --release -p nyx-analysis --test figure3d --test uq_cqed --test circuit_vvuq
                     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
                     cargo test --release -p nyx-engine --test squadds_engine_smoke --test vvuq_phase4_uq
+                    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                    cargo test --release -p nyx-analysis --test macromodel_vf --test pce_sobol
+                    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                    cargo test --release -p nyx-sms --test prestressed_modal
+                    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                    cargo test --release -p nyx-ems --test dispersive_qnm
+                    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                    cargo test --release -p nyx-engine --test dwr_amr --test phase4_macromodel_pce
                     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
                     foreach ($crate in @("nyx-dfs", "nyx-ems", "nyx-engine")) {
                         if (Test-Path "crates/$crate/tests/determinism.rs") {

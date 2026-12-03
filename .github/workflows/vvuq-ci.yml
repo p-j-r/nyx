@@ -76,6 +76,8 @@ jobs:
               - '.github/workflows/vvuq-ci.yml'
               - 'docs/architecture/ADR_INDEX.md'
               - 'docs/architecture/CODE_TO_ADR.md'
+              - 'website/site-prep/**'
+              - 'website/data/api.json'
 
       - name: Install pinned Rust toolchain (1.99.1)
         if: github.event_name != 'pull_request' || steps.changes.outputs.rust == 'true'
@@ -163,6 +165,7 @@ jobs:
           cargo test --release -p femcore --test contracts --test linalg_contract --test material_contract
           cargo test --release -p geom -p nyx-physics -p nyx-dfs -p nyx-sms -p nyx-ems -p nyx-store -p nyx-mcp -p nyx-connect -p nyx-install --test contracts
           cargo test --release -p nyx-script --test contract
+          cargo run --release --manifest-path website/site-prep/Cargo.toml -- --check
 
       - name: Soundness, SSRF, finite_guard, telemetry dry-run & deterministic proptest/bolero regressions
         if: github.event_name != 'pull_request' || steps.changes.outputs.rust == 'true'
@@ -187,6 +190,12 @@ jobs:
               fi
             fi
           done
+          cargo test --release -p femcore --test linalg -- nleigs
+          cargo test --release -p nyx-analysis --test macromodel_vf --test pce_sobol
+          cargo test --release -p nyx-dfs --test heat_bdf2_order --test conduction_adjoint
+          cargo test --release -p nyx-sms --test prestressed_modal --test degenerate_subgradient --test piezo_adjoints
+          cargo test --release -p nyx-ems --test degenerate_subgradient --test dispersive_qnm
+          cargo test --release -p nyx-engine --test dwr_amr --test phase4_macromodel_pce
 
   tier2_pr_merge:
     name: "Tier 2: Workspace & Parity (${{ matrix.os }}, ${{ matrix.shard }})"
@@ -300,6 +309,10 @@ jobs:
             NYX_THREADS="$nt" cargo test --release -p nyx-ems --test pml_mixed_curvilinear
             NYX_THREADS="$nt" cargo test --release -p nyx-analysis --test figure3d --test uq_cqed --test circuit_vvuq
             NYX_THREADS="$nt" cargo test --release -p nyx-engine --test squadds_engine_smoke --test vvuq_phase4_uq
+            NYX_THREADS="$nt" cargo test --release -p nyx-analysis --test macromodel_vf --test pce_sobol
+            NYX_THREADS="$nt" cargo test --release -p nyx-sms --test prestressed_modal
+            NYX_THREADS="$nt" cargo test --release -p nyx-ems --test dispersive_qnm
+            NYX_THREADS="$nt" cargo test --release -p nyx-engine --test dwr_amr --test phase4_macromodel_pce
             for crate in nyx-dfs nyx-ems nyx-engine; do
               if [ -f "crates/${crate}/tests/determinism.rs" ]; then
                 NYX_THREADS="$nt" cargo test --release -p "${crate}" --test determinism

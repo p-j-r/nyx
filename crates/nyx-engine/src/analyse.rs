@@ -5,10 +5,11 @@
 
 use crate::engine::Engine;
 use nyx_analysis::{
-    optomechanics_with_stokes_meshes, tls_participation_quasi_electrostatic, uq_cqed_with_companion_and_params,
-    Analysis, BeamOverlapAnalysis, CapacitanceMatrixAnalysis, EprAnalysis, FarFieldAnalysis, HamiltonianAnalysis,
-    InductanceMatrixAnalysis, ModeAnalysis, NetworkAnalysis, OptomechanicsAnalysis, OptomechanicsDomainMat,
-    OptomechanicsOptions, PiezoResonatorAnalysis, PolarizationAnalysis, TlsParticipationAnalysis, UqCqedAnalysis,
+    fit_pce, network_with_params, optomechanics_with_stokes_meshes, tls_participation_quasi_electrostatic,
+    uq_cqed_with_companion_and_params, Analysis, BeamOverlapAnalysis, CapacitanceMatrixAnalysis, EprAnalysis,
+    FarFieldAnalysis, HamiltonianAnalysis, InductanceMatrixAnalysis, ModeAnalysis, NetworkAnalysis,
+    OptomechanicsAnalysis, OptomechanicsDomainMat, OptomechanicsOptions, PceDistribution, PceOptions, PceParamSpec,
+    PiezoResonatorAnalysis, PolarizationAnalysis, TlsParticipationAnalysis, UqCqedAnalysis,
 };
 use nyx_physics::{CapacitanceMatrixData, CircuitRom, Ctx, Error};
 use serde_json::{json, Value};
@@ -787,4 +788,307 @@ impl Engine {
         }
         Ok(v)
     }
+
+    pub(crate) fn cmd_macromodel_export(&self, args: &Value) -> Result<Value, Error> {
+        let path_str = args.get("path").and_then(Value::as_str).ok_or_else(|| Error::invalid("`path` is required"))?;
+        let req_phys = match args.get("physics") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.as_str()),
+            Some(_) => return Err(Error::invalid("`physics` must be a string")),
+        };
+        let physics: &str = match req_phys {
+            Some(p) => {
+                let st =
+                    self.results.get(p).ok_or_else(|| Error::invalid(format!("no solved result for physics '{p}'")))?;
+                if !nyx_analysis::network_applies(&st.result) {
+                    return Err(Error::invalid(format!("physics '{p}' carries neither CircuitRom nor DrivenPortData")));
+                }
+                p
+            }
+            None => {
+                if self.results.get("ems").is_some_and(|st| nyx_analysis::network_applies(&st.result)) {
+                    "ems"
+                } else {
+                    let matching: Vec<&str> = self
+                        .results
+                        .iter()
+                        .filter(|(_, st)| nyx_analysis::network_applies(&st.result))
+                        .map(|(k, _)| k.as_str())
+                        .collect();
+                    match matching.as_slice() {
+                        [only] => only,
+                        [] => {
+                            return Err(Error::invalid(
+                                "no solved CircuitRom or DrivenPortData result is available for macromodel_export",
+                            ))
+                        }
+                        _ => return Err(Error::invalid("multiple network results exist; pass `physics` explicitly")),
+                    }
+                }
+            }
+        };
+
+        let format = match args.get("format") {
+            None | Some(Value::Null) => {
+                if std::path::Path::new(path_str)
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("va"))
+                {
+                    "verilog_a"
+                } else {
+                    "spice"
+                }
+            }
+            Some(Value::String(s)) => match s.as_str() {
+                "spice" | "verilog_a" | "both" => s.as_str(),
+                other => {
+                    return Err(Error::invalid(format!(
+                        "`format` must be 'spice', 'verilog_a', or 'both', not '{other}'"
+                    )))
+                }
+            },
+            Some(_) => return Err(Error::invalid("`format` must be a string")),
+        };
+
+        let mut mm_opts = serde_json::Map::new();
+        if let Some(v) = args.get("order").filter(|v| !v.is_null()) {
+            let ord = v.as_u64().ok_or_else(|| Error::invalid("`order` must be a positive integer"))?;
+            mm_opts.insert("order".into(), json!(ord));
+        }
+        if let Some(v) = args.get("enforce_passivity").filter(|v| !v.is_null()) {
+            let b = v.as_bool().ok_or_else(|| Error::invalid("`enforce_passivity` must be a boolean"))?;
+            mm_opts.insert("enforce_passivity".into(), json!(b));
+        }
+        if let Some(v) = args.get("enforce_reciprocal").filter(|v| !v.is_null()) {
+            let b = v.as_bool().ok_or_else(|| Error::invalid("`enforce_reciprocal` must be a boolean"))?;
+            mm_opts.insert("enforce_reciprocal".into(), json!(b));
+        }
+        if let Some(v) = args.get("model_name").filter(|v| !v.is_null()) {
+            let s = v.as_str().ok_or_else(|| Error::invalid("`model_name` must be a string"))?;
+            mm_opts.insert("model_name".into(), json!(s));
+        }
+
+        let mut net_params_obj = match args.get("network_params") {
+            None | Some(Value::Null) => serde_json::Map::new(),
+            Some(Value::Object(m)) => m.clone(),
+            Some(_) => return Err(Error::invalid("`network_params` must be an object")),
+        };
+        net_params_obj.insert("macromodel".into(), Value::Object(mm_opts));
+
+        let st = &self.results[physics];
+        let report = network_with_params(&st.result, &Value::Object(net_params_obj))?;
+        let mm = report.macromodel.ok_or_else(|| Error::invalid("network analysis did not produce a macromodel"))?;
+
+        let write_netlist = |dest: &std::path::Path, text: &str| -> Result<(), Error> {
+            crate::path_guard::write_atomic_exclusive(dest, text.as_bytes())
+                .map_err(|e| Error::invalid(format!("write macromodel '{}': {e}", dest.display())))
+        };
+        let main_path = std::path::Path::new(path_str);
+        let verilog_a_path: Option<String> = match format {
+            "spice" => {
+                write_netlist(main_path, &mm.spice_subckt)?;
+                None
+            }
+            "verilog_a" => {
+                write_netlist(main_path, &mm.verilog_a)?;
+                None
+            }
+            "both" => {
+                let va_buf = main_path.with_extension("va");
+                let va_str =
+                    va_buf.to_str().ok_or_else(|| Error::invalid("non-UTF8 Verilog-A sibling path"))?.to_string();
+                let checked_va = if !self.path_roots.is_empty() {
+                    crate::path_guard::check_path(&self.path_roots, "macromodel_export", "path", &va_str)?
+                } else {
+                    va_buf
+                };
+                write_netlist(main_path, &mm.spice_subckt)?;
+                write_netlist(&checked_va, &mm.verilog_a)?;
+                Some(checked_va.to_string_lossy().into_owned())
+            }
+            _ => unreachable!(),
+        };
+
+        let mut out = json!({
+            "path": path_str,
+            "format": format,
+            "physics": physics,
+            "model_name": mm.model_name,
+            "ports": mm.port_names,
+            "z0_ohm": mm.z0_ohm,
+            "order": mm.order,
+            "is_reciprocal": mm.is_reciprocal,
+            "vf_iters": mm.vf_iters,
+            "vf_rms_err": mm.vf_rms_err,
+            "final_rms_err": mm.final_rms_err,
+            "max_rel_err": mm.max_rel_err,
+            "passivity": mm.passivity,
+        });
+        if let Some(vp) = verilog_a_path {
+            out["verilog_a_path"] = json!(vp);
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn cmd_pce_surrogate(&mut self, args: &Value) -> Result<Value, Error> {
+        let has_sweep = args.get("sweep").is_some_and(|v| !v.is_null());
+        let has_inline = args.get("parameters").is_some_and(|v| !v.is_null())
+            || args.get("samples").is_some_and(|v| !v.is_null())
+            || args.get("values").is_some_and(|v| !v.is_null());
+
+        if has_sweep && has_inline {
+            return Err(Error::invalid(
+                "pass either `sweep` + `quantity` or inline `parameters`/`samples`/`values`, not both",
+            ));
+        }
+        if !has_sweep && !has_inline {
+            return Err(Error::invalid("pass either `sweep` + `quantity` or inline `parameters`, `samples`, `values`"));
+        }
+
+        let mut opts = PceOptions::default();
+        if let Some(v) = args.get("max_degree").filter(|v| !v.is_null()) {
+            let deg = v.as_u64().ok_or_else(|| Error::invalid("`max_degree` must be an integer"))?;
+            if deg > 16 {
+                return Err(Error::invalid("`max_degree` must be <= 16"));
+            }
+            opts.max_degree = deg as usize;
+        }
+        if let Some(v) = args.get("q_norm").filter(|v| !v.is_null()) {
+            opts.q_norm = v.as_f64().ok_or_else(|| Error::invalid("`q_norm` must be a number"))?;
+        }
+        if let Some(v) = args.get("min_q2_loo").filter(|v| !v.is_null()) {
+            opts.min_q2_loo = v.as_f64().ok_or_else(|| Error::invalid("`min_q2_loo` must be a number"))?;
+        }
+        if let Some(v) = args.get("strict_guard").filter(|v| !v.is_null()) {
+            opts.strict_guard = v.as_bool().ok_or_else(|| Error::invalid("`strict_guard` must be a boolean"))?;
+        }
+        if let Some(v) = args.get("unit").filter(|v| !v.is_null()) {
+            opts.unit = v.as_str().ok_or_else(|| Error::invalid("`unit` must be a string"))?.to_string();
+        }
+
+        let (params, samples, values): (Vec<PceParamSpec>, Vec<Vec<f64>>, Vec<f64>) = if has_sweep {
+            let id = args
+                .get("sweep")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| Error::invalid("`sweep` must be a whole number id"))?;
+            let quantity = args
+                .get("quantity")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| Error::invalid("`quantity` is required when fitting PCE from a sweep"))?;
+            opts.qoi_name = args.get("qoi_name").and_then(Value::as_str).unwrap_or(quantity).to_string();
+
+            let wait_s = args.get("wait_s").and_then(Value::as_f64).unwrap_or(300.0);
+            let tbl = self.sweep_table(&json!({ "sweep": id, "wait_s": wait_s }))?;
+            if tbl.get("complete").and_then(Value::as_bool) != Some(true) {
+                return Err(Error::invalid(format!(
+                    "sweep {id} is not complete yet; increase `wait_s` or wait for completion"
+                )));
+            }
+            let dims = self
+                .sweeps
+                .get(&id)
+                .and_then(|sw| sw.qmc_dims.as_ref())
+                .ok_or_else(|| {
+                    Error::invalid(format!(
+                        "sweep {id} does not carry QMC sampling marginals; launch with `sampling` or pass inline parameters/samples/values"
+                    ))
+                })?
+                .clone();
+
+            let p_specs: Vec<PceParamSpec> = dims
+                .iter()
+                .map(|d| PceParamSpec {
+                    name: d.col_name.clone(),
+                    dist: match d.distribution {
+                        crate::qmc::MarginDistribution::Uniform { min, max } => PceDistribution::Uniform { min, max },
+                        crate::qmc::MarginDistribution::Normal { mean, sigma, .. } => {
+                            PceDistribution::Normal { mean, sigma }
+                        }
+                    },
+                })
+                .collect();
+
+            let rows = tbl
+                .get("points")
+                .and_then(Value::as_array)
+                .ok_or_else(|| Error::invalid("sweep_table missing `points` array"))?;
+            let mut xs = Vec::new();
+            let mut ys = Vec::new();
+            for row in rows {
+                if row.get("state").and_then(Value::as_str) != Some("done") {
+                    continue;
+                }
+                let coords: Vec<f64> = row
+                    .get("params")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| Error::invalid("QMC sweep row missing `params` array"))?
+                    .iter()
+                    .map(|v| v.as_f64().ok_or_else(|| Error::invalid("non-numeric QMC param value")))
+                    .collect::<Result<Vec<_>, _>>()?;
+                if coords.len() != p_specs.len() {
+                    return Err(Error::invalid("QMC row parameter count mismatch"));
+                }
+                let y = extract_sweep_row_quantity(row, quantity)?;
+                xs.push(coords);
+                ys.push(y);
+            }
+            if ys.is_empty() {
+                return Err(Error::invalid(format!("sweep {id} has no completed (`done`) samples")));
+            }
+            (p_specs, xs, ys)
+        } else {
+            let p_val =
+                args.get("parameters").ok_or_else(|| Error::invalid("`parameters` is required in inline mode"))?;
+            let s_val = args.get("samples").ok_or_else(|| Error::invalid("`samples` is required in inline mode"))?;
+            let v_val = args.get("values").ok_or_else(|| Error::invalid("`values` is required in inline mode"))?;
+            if let Some(qoi) = args.get("qoi_name").and_then(Value::as_str) {
+                opts.qoi_name = qoi.to_string();
+            }
+            let p_specs: Vec<PceParamSpec> = serde_json::from_value(p_val.clone())
+                .map_err(|e| Error::invalid(format!("invalid `parameters`: {e}")))?;
+            let xs: Vec<Vec<f64>> =
+                serde_json::from_value(s_val.clone()).map_err(|e| Error::invalid(format!("invalid `samples`: {e}")))?;
+            let ys: Vec<f64> =
+                serde_json::from_value(v_val.clone()).map_err(|e| Error::invalid(format!("invalid `values`: {e}")))?;
+            (p_specs, xs, ys)
+        };
+
+        let report = fit_pce(&params, &samples, &values, &opts)?;
+        serde_json::to_value(&report).map_err(|e| Error::invalid(format!("serialize PceReport: {e}")))
+    }
+}
+
+fn extract_sweep_row_quantity(row: &Value, quantity: &str) -> Result<f64, Error> {
+    if let Some(numbers) = row.get("numbers").and_then(Value::as_object) {
+        if let Some((phys, key)) = quantity.split_once('.') {
+            if let Some(val) = numbers.get(phys).and_then(Value::as_object).and_then(|o| o.get(key)) {
+                return val
+                    .as_f64()
+                    .ok_or_else(|| Error::invalid(format!("quantity '{quantity}' is not a finite scalar")));
+            }
+        }
+        let mut found: Option<(&str, f64)> = None;
+        for (phys, map_val) in numbers {
+            if let Some(val) = map_val.as_object().and_then(|o| o.get(quantity)) {
+                let f = val
+                    .as_f64()
+                    .ok_or_else(|| Error::invalid(format!("quantity '{quantity}' in '{phys}' is not a scalar")))?;
+                if found.is_some() {
+                    return Err(Error::invalid(format!(
+                        "quantity '{quantity}' is ambiguous across physics; qualify as '<physics>.{quantity}'"
+                    )));
+                }
+                found = Some((phys.as_str(), f));
+            }
+        }
+        if let Some((_, f)) = found {
+            return Ok(f);
+        }
+    }
+    if let Some(val) = row.get("metrics").and_then(Value::as_object).and_then(|m| m.get(quantity)) {
+        return val.as_f64().ok_or_else(|| Error::invalid(format!("metric '{quantity}' is not a finite scalar")));
+    }
+    Err(Error::invalid(format!("quantity '{quantity}' not found in sweep row")))
 }

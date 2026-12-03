@@ -566,6 +566,28 @@ pub struct DgtdTimeSeries {
     pub cell_index: usize,
     pub e_t: Vec<[f64; 3]>,
     pub h_t: Vec<[f64; 3]>,
+    /// Extracted cavity resonances `(f_0, Q)` when FDM analysis is requested.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resonances: Vec<crate::fdtd::PronyResonance>,
+}
+
+impl DgtdTimeSeries {
+    /// Extracts damped resonances `(f_0, Q)` from a recorded field component (`0..=2` -> `Ex..Ez`,
+    /// `3..=5` -> `Hx..Hz`) sampled at uniform step `dt_s` via Mandelshtam–Taylor FDM.
+    pub fn extract_resonances_fdm(
+        &self,
+        dt_s: f64,
+        component: usize,
+        freq_range_hz: [f64; 2],
+        max_modes: usize,
+    ) -> Vec<crate::fdtd::PronyResonance> {
+        let trace: Vec<f64> = if component < 3 {
+            self.e_t.iter().map(|v| v[component]).collect()
+        } else {
+            self.h_t.iter().map(|v| v[(component - 3).min(2)]).collect()
+        };
+        crate::fdm::find_resonances_fdm(&trace, dt_s, freq_range_hz, max_modes)
+    }
 }
 
 /// Serialized time-domain diagnostics, LTS work statistics, energy history, and monitor outputs of `Study::Dgtd`.
@@ -4925,6 +4947,7 @@ pub fn dgtd_fields(mesh: &Mesh, asm: &DgtdAssembly, sol: &DgtdSolve) -> Result<S
             cell_index: pr.cell_index,
             e_t: sol.probe_e[pi].clone(),
             h_t: sol.probe_h[pi].clone(),
+            resonances: Vec::new(),
         })
         .collect();
 

@@ -13,6 +13,8 @@ use crate::electro::EPS0;
 use crate::problem::{BcKind, Problem};
 use femcore::fem::check_boundary_labels;
 use femcore::linalg::driver::dense_eigh;
+use femcore::linalg::hmat2d::{dense_cholesky_solve_many, HMatrix2d, HMatrix2dOptions};
+use femcore::linalg::linop::LinearOperator;
 use femcore::material;
 use nyx_physics::{
     CapacitanceMatrixData, Discretisation, Scalar, Solution, SolveResult, SpatialErrorEstimate, TlsMeta,
@@ -383,77 +385,179 @@ fn bem_dense_residual_real(p_flat: &[f64], panels: &[Panel], q_cols: &[Vec<f64>]
     worst
 }
 
-/// Assembles the symmetric `n x n` BEM elastance matrix `P`, factors it via `dense_eigh`, and
-/// returns `(maxwell_matrix_f, panel_charges_per_terminal, max_backward_residual)`.
-fn assemble_and_solve_bem(
+const DENSE_CHOLESKY_MAX_N: usize = 512;
+
+fn bem_c_and_res_from_q(panels: &[Panel], n_term: usize, q_cols: &[Vec<f64>]) -> Matrix {
+    let mut c_mat = vec![vec![0.0_f64; n_term]; n_term];
+    for a in 0..n_term {
+        for (i, pan) in panels.iter().enumerate() {
+            if let Some(b) = pan.terminal {
+                c_mat[b][a] += q_cols[a][i];
+            }
+        }
+    }
+    for i in 0..n_term {
+        for j in (i + 1)..n_term {
+            let s = 0.5 * (c_mat[i][j] + c_mat[j][i]);
+            c_mat[i][j] = s;
+            c_mat[j][i] = s;
+        }
+    }
+    c_mat
+}
+
+fn bem_op_residual_real(op: &dyn Fn(&[f64], &mut [f64]), panels: &[Panel], q_cols: &[Vec<f64>]) -> f64 {
+    let n = panels.len();
+    let mut pq = vec![0.0_f64; n];
+    let mut worst = 0.0_f64;
+    for (t, q) in q_cols.iter().enumerate() {
+        op(q, &mut pq);
+        let q_norm = q.iter().map(|v| v * v).sum::<f64>().sqrt();
+        let mut r2 = 0.0_f64;
+        let mut b2 = 0.0_f64;
+        let mut pq_norm2 = 0.0_f64;
+        for i in 0..n {
+            let rhs_i = if panels[i].terminal == Some(t) { 1.0 } else { 0.0 };
+            b2 += rhs_i * rhs_i;
+            pq_norm2 += pq[i] * pq[i];
+            let d = pq[i] - rhs_i;
+            r2 += d * d;
+        }
+        let denom = (pq_norm2.sqrt() + b2.sqrt() + q_norm).max(1e-30);
+        worst = worst.max(r2.sqrt() / denom);
+    }
+    worst
+}
+
+/// Assembles and solves the symmetric `n x n` BEM elastance system `P q_t = e_t`, using
+/// `faer` dense Cholesky (`LL^T`) for `n <= hmat_threshold` and strong-admissibility `HMatrix2d`
+/// + Jacobi-preconditioned `ksp::Cg` above it.
+fn assemble_and_solve_bem_with_threshold(
     panels: &[Panel],
     n_term: usize,
     stack: &LayeredStack,
-) -> Result<(Matrix, Matrix, f64), String> {
+    hmat_threshold: usize,
+) -> Result<(Matrix, Matrix, f64, &'static str), String> {
+    femcore::progress::check()?;
     let n = panels.len();
     if n == 0 {
         return Err("planar_bem found zero conductor sheet triangles".into());
     }
+    if n_term == 0 {
+        return Ok((Vec::new(), Vec::new(), 0.0, "dense_cholesky"));
+    }
     let c0 = 1.0 / (4.0 * PI * EPS0 * stack.eps_eff());
     let images = stack.images();
 
-    // Assemble upper triangle of symmetric P deterministically in row chunks on the shared pool
-    let par = n >= 48 && femcore::par::threads() > 1;
-    let rows: Vec<Vec<f64>> = femcore::linalg::par::chunk_map(n, par, |i| {
-        let mut row_upper = Vec::with_capacity(n - i);
-        for j in i..n {
-            row_upper.push(panel_pair_elastance(&panels[i], &panels[j], c0, &images, i == j));
-        }
-        row_upper
-    });
-
-    let mut p_flat = vec![0.0; n * n];
-    for i in 0..n {
-        for (off, &v) in rows[i].iter().enumerate() {
-            let j = i + off;
-            p_flat[i * n + j] = v;
-            p_flat[j * n + i] = v;
-        }
-    }
-
-    let (eigs, vecs) = dense_eigh(&p_flat, n)?;
-    let lam_max = eigs.iter().copied().fold(0.0_f64, f64::max);
-    if lam_max <= 0.0 {
-        return Err("planar_bem elastance matrix P is not positive definite".into());
-    }
-
-    // Compute gamma[r][t] = u_r^T K_{:, t} and C = K^T P^-1 K
-    let mut c_mat = vec![vec![0.0; n_term]; n_term];
-    let mut q_cols = vec![vec![0.0; n]; n_term];
-    for r in 0..n {
-        if eigs[r] > 1e-13 * lam_max {
-            let inv_l = 1.0 / eigs[r];
-            let ur = &vecs[r];
-            let mut gamma = vec![0.0; n_term];
-            for (i, pan) in panels.iter().enumerate() {
-                if let Some(t) = pan.terminal {
-                    gamma[t] += ur[i];
-                }
-            }
-            for a in 0..n_term {
-                let sc_a = inv_l * gamma[a];
-                if sc_a != 0.0 {
-                    for i in 0..n {
-                        q_cols[a][i] += sc_a * ur[i];
-                    }
-                }
-                for b in a..n_term {
-                    let v = sc_a * gamma[b];
-                    c_mat[a][b] += v;
-                    if a != b {
-                        c_mat[b][a] += v;
-                    }
-                }
+    let mut rhs_cols = vec![vec![0.0_f64; n]; n_term];
+    for (i, pan) in panels.iter().enumerate() {
+        if let Some(t) = pan.terminal {
+            if t < n_term {
+                rhs_cols[t][i] = 1.0;
             }
         }
     }
-    let rel_res = bem_dense_residual_real(&p_flat, panels, &q_cols);
-    Ok((c_mat, q_cols, rel_res))
+
+    if n <= hmat_threshold {
+        // Assemble upper triangle of symmetric P deterministically in row chunks on the shared pool
+        let par = n >= 48 && femcore::par::threads() > 1;
+        let rows: Vec<Vec<f64>> = femcore::linalg::par::chunk_map(n, par, |i| {
+            let mut row_upper = Vec::with_capacity(n - i);
+            for j in i..n {
+                row_upper.push(panel_pair_elastance(&panels[i], &panels[j], c0, &images, i == j));
+            }
+            row_upper
+        });
+        femcore::progress::check()?;
+
+        let mut p_flat = vec![0.0; n * n];
+        for i in 0..n {
+            for (off, &v) in rows[i].iter().enumerate() {
+                let j = i + off;
+                p_flat[i * n + j] = v;
+                p_flat[j * n + i] = v;
+            }
+        }
+
+        if let Ok(q_cols) = dense_cholesky_solve_many(&p_flat, n, &rhs_cols) {
+            let c_mat = bem_c_and_res_from_q(panels, n_term, &q_cols);
+            let rel_res = bem_dense_residual_real(&p_flat, panels, &q_cols);
+            return Ok((c_mat, q_cols, rel_res, "dense_cholesky"));
+        }
+
+        // Fallback if tiny near-singular geometry fails strict SPD Cholesky
+        let (eigs, vecs) = dense_eigh(&p_flat, n)?;
+        let lam_max = eigs.iter().copied().fold(0.0_f64, f64::max);
+        if lam_max <= 0.0 {
+            return Err("planar_bem elastance matrix P is not positive definite".into());
+        }
+        let mut c_mat = vec![vec![0.0; n_term]; n_term];
+        let mut q_cols = vec![vec![0.0; n]; n_term];
+        for r in 0..n {
+            if eigs[r] > 1e-13 * lam_max {
+                let inv_l = 1.0 / eigs[r];
+                let ur = &vecs[r];
+                let mut gamma = vec![0.0; n_term];
+                for (i, pan) in panels.iter().enumerate() {
+                    if let Some(t) = pan.terminal {
+                        gamma[t] += ur[i];
+                    }
+                }
+                for a in 0..n_term {
+                    let sc_a = inv_l * gamma[a];
+                    if sc_a != 0.0 {
+                        for i in 0..n {
+                            q_cols[a][i] += sc_a * ur[i];
+                        }
+                    }
+                    for b in a..n_term {
+                        let v = sc_a * gamma[b];
+                        c_mat[a][b] += v;
+                        if a != b {
+                            c_mat[b][a] += v;
+                        }
+                    }
+                }
+            }
+        }
+        let rel_res = bem_dense_residual_real(&p_flat, panels, &q_cols);
+        return Ok((c_mat, q_cols, rel_res, "dense_eigh"));
+    }
+
+    let boxes: Vec<([f64; 2], [f64; 2])> = panels
+        .iter()
+        .map(|p| {
+            let [v0, v1, v2] = p.v;
+            (
+                [v0[0].min(v1[0]).min(v2[0]), v0[1].min(v1[1]).min(v2[1])],
+                [v0[0].max(v1[0]).max(v2[0]), v0[1].max(v1[1]).max(v2[1])],
+            )
+        })
+        .collect();
+    let hmat = HMatrix2d::build(
+        &boxes,
+        &|i, j| panel_pair_elastance(&panels[i], &panels[j], c0, &images, i == j),
+        HMatrix2dOptions::default(),
+    )?;
+    let mut q_cols = Vec::with_capacity(n_term);
+    let max_it = (4 * n).max(1000);
+    for rhs in &rhs_cols {
+        let (sol, _, _) = hmat.solve_cg(rhs, 1.0e-10, max_it)?;
+        q_cols.push(sol);
+    }
+    let c_mat = bem_c_and_res_from_q(panels, n_term, &q_cols);
+    let rel_res = bem_op_residual_real(&|x, y| hmat.apply(x, y), panels, &q_cols);
+    Ok((c_mat, q_cols, rel_res, "hmat2d_cg"))
+}
+
+/// Assembles the symmetric `n x n` BEM elastance matrix `P`, solves `P q_t = e_t`, and
+/// returns `(maxwell_matrix_f, panel_charges_per_terminal, max_backward_residual, solver_kind)`.
+fn assemble_and_solve_bem(
+    panels: &[Panel],
+    n_term: usize,
+    stack: &LayeredStack,
+) -> Result<(Matrix, Matrix, f64, &'static str), String> {
+    assemble_and_solve_bem_with_threshold(panels, n_term, stack, DENSE_CHOLESKY_MAX_N)
 }
 
 /// Applies log-space SPD Richardson extrapolation (`r = 2`, `w_1 = 2.0`) to coarse (`c0`) and
@@ -1408,14 +1512,15 @@ pub fn solve_planar_bem_with_stack(
     let n_term = terminals.len();
     let n_panels = panels.len();
 
-    let (c_coarse, _q_coarse, coarse_res) = assemble_and_solve_bem(&panels, n_term, &stack)?;
-    let mut diag = DfsDiag::new("dense_eigh");
+    let (c_coarse, _q_coarse, coarse_res, solver_tag) = assemble_and_solve_bem(&panels, n_term, &stack)?;
+    let mut diag = DfsDiag::new(solver_tag);
     diag.max_algebraic_residual = coarse_res;
     let mut log = Vec::new();
     let fine_panels_opt = spec.richardson.then(|| subdivide_panels_1_to_4(&panels));
     let mut maxwell_matrix_f = if let Some(ref fine_panels) = fine_panels_opt {
         let n_fine = fine_panels.len();
-        let (c_fine, _, fine_res) = assemble_and_solve_bem(fine_panels, n_term, &stack)?;
+        let (c_fine, _, fine_res, fine_tag) = assemble_and_solve_bem(fine_panels, n_term, &stack)?;
+        diag.solver_kind = fine_tag.into();
         diag.max_algebraic_residual = diag.max_algebraic_residual.max(fine_res);
         let c_ext = extrapolate_spd_log_space(&c_coarse, &c_fine, 2.0)?;
         let mut max_delta = 0.0_f64;
@@ -1619,5 +1724,44 @@ mod tests {
         assert!(res.scalar("max |E| (V/m)").is_none());
         assert!(res.solutions[0].fields.is_empty());
         assert!(res.solutions[0].cell_fields.is_empty());
+    }
+
+    #[test]
+    fn planar_bem_hmat2d_cg_matches_dense_cholesky_within_1e6() {
+        let mut panels = Vec::with_capacity(64);
+        let add_pad = |panels: &mut Vec<Panel>, x0: f64, y0: f64, size: f64, n: usize, term: usize| {
+            let h = size / n as f64;
+            for iy in 0..n {
+                for ix in 0..n {
+                    let xa = x0 + ix as f64 * h;
+                    let xb = x0 + (ix + 1) as f64 * h;
+                    let ya = y0 + iy as f64 * h;
+                    let yb = y0 + (iy + 1) as f64 * h;
+                    let rim = ix == 0 || ix + 1 == n || iy == 0 || iy + 1 == n;
+                    if let Some(p0) = Panel::new([[xa, ya], [xb, ya], [xb, yb]], Some(term), rim) {
+                        panels.push(p0);
+                    }
+                    if let Some(p1) = Panel::new([[xa, ya], [xb, yb], [xa, yb]], Some(term), rim) {
+                        panels.push(p1);
+                    }
+                }
+            }
+        };
+        add_pad(&mut panels, 0.0, 0.0, 80e-6, 4, 0);
+        add_pad(&mut panels, 120e-6, 0.0, 80e-6, 4, 1);
+        assert_eq!(panels.len(), 64);
+        let stack =
+            LayeredStack { eps_top: 1.0, eps_sub: 11.45, eps_bot: 1.0, t_sub: 500e-6, grounded_backplane: true };
+        let (c_chol, _, res_chol, tag_chol) = assemble_and_solve_bem_with_threshold(&panels, 2, &stack, 512).unwrap();
+        let (c_hmat, _, res_hmat, tag_hmat) = assemble_and_solve_bem_with_threshold(&panels, 2, &stack, 16).unwrap();
+        assert_eq!(tag_chol, "dense_cholesky");
+        assert_eq!(tag_hmat, "hmat2d_cg");
+        assert!(res_chol < 1e-11 && res_hmat < 1e-8);
+        for i in 0..2 {
+            for j in 0..2 {
+                let rel = (c_hmat[i][j] - c_chol[i][j]).abs() / c_chol[i][j].abs().max(1e-30);
+                assert!(rel < 1.0e-6, "C[{i},{j}] HMatrix2d vs Cholesky rel err = {rel:.3e}");
+            }
+        }
     }
 }

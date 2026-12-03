@@ -4672,7 +4672,7 @@
           },
           {
             "additionalProperties": false,
-            "description": "Resonant frequencies of a 3D cavity or one period of a Floquet cell.",
+            "description": "Resonant frequencies of a 3D cavity or one period of a Floquet cell (set dispersive = true for split-term Drude/Lorentz/Sellmeier + rational-PML TOAR-NLEIGS quasinormal modes and Sauvan/Lalanne V_eff / Purcell F_P).",
             "properties": {
               "kind": {
                 "const": "cavity"
@@ -4680,6 +4680,11 @@
               "params": {
                 "additionalProperties": false,
                 "properties": {
+                  "dispersive": {
+                    "default": false,
+                    "description": "Dispersive QNM solver. solve split-term frequency-dependent Drude/Lorentz/Sellmeier and rational-PML Maxwell nonlinear eigenproblem via TOAR-NLEIGS with unconjugated Sauvan/Lalanne QNM normalization",
+                    "type": "boolean"
+                  },
                   "f_search": {
                     "default": 10000000000.0,
                     "description": "Search around [Hz]",
@@ -4691,6 +4696,29 @@
                     "description": "Number of modes",
                     "minimum": 1,
                     "type": "integer"
+                  },
+                  "qnm_dipole": {
+                    "default": [],
+                    "description": "QNM dipole orientation. optional dipole orientation [ux, uy, uz] at qnm_probe",
+                    "items": {
+                      "type": "number"
+                    },
+                    "type": "array"
+                  },
+                  "qnm_probe": {
+                    "default": [],
+                    "description": "QNM probe position [m]. optional [x, y, z] probe location in m for complex mode volume V_eff and Purcell factor F_P",
+                    "items": {
+                      "type": "number"
+                    },
+                    "type": "array"
+                  },
+                  "qnm_radius_frac": {
+                    "default": 0.25,
+                    "description": "QNM search radius fraction. fractional search radius Delta_omega / omega_0 in (0, 0.95) for TOAR-NLEIGS when dispersive = true",
+                    "maximum": 0.94,
+                    "minimum": 0.01,
+                    "type": "number"
                   },
                   "symmetry": {
                     "default": "none",
@@ -4846,12 +4874,13 @@
                   },
                   "solver": {
                     "default": "auto",
-                    "description": "Linear solver backend. sparse linear solver backend for driven frequency-domain solves ('auto', 'direct', 'lblt', 'blr', or 'ams_fgmres')",
+                    "description": "Linear solver backend. sparse linear solver backend for driven frequency-domain solves ('auto', 'direct', 'lblt', 'blr', 'mixed', or 'ams_fgmres')",
                     "enum": [
                       "auto",
                       "direct",
                       "lblt",
                       "blr",
+                      "mixed",
                       "ams_fgmres"
                     ],
                     "type": "string"
@@ -5757,7 +5786,7 @@
     },
     {
       "dims": "three",
-      "doc": "Resonant frequencies of a 3D cavity or one period of a Floquet cell.",
+      "doc": "Resonant frequencies of a 3D cavity or one period of a Floquet cell (set dispersive = true for split-term Drude/Lorentz/Sellmeier + rational-PML TOAR-NLEIGS quasinormal modes and Sauvan/Lalanne V_eff / Purcell F_P).",
       "kind": "cavity",
       "name": "Cavity eigenfrequencies",
       "params": [
@@ -5786,6 +5815,52 @@
           "name": "f_search",
           "required": true,
           "unit": "Hz"
+        },
+        {
+          "doc": "solve split-term frequency-dependent Drude/Lorentz/Sellmeier and rational-PML Maxwell nonlinear eigenproblem via TOAR-NLEIGS with unconjugated Sauvan/Lalanne QNM normalization",
+          "kind": {
+            "default": false,
+            "type": "bool"
+          },
+          "label": "Dispersive QNM solver",
+          "name": "dispersive",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "fractional search radius Delta_omega / omega_0 in (0, 0.95) for TOAR-NLEIGS when dispersive = true",
+          "kind": {
+            "default": 0.25,
+            "max": 0.94,
+            "min": 0.01,
+            "type": "number"
+          },
+          "label": "QNM search radius fraction",
+          "name": "qnm_radius_frac",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "optional [x, y, z] probe location in m for complex mode volume V_eff and Purcell factor F_P",
+          "kind": {
+            "default": [],
+            "type": "numbers"
+          },
+          "label": "QNM probe position",
+          "name": "qnm_probe",
+          "required": false,
+          "unit": "m"
+        },
+        {
+          "doc": "optional dipole orientation [ux, uy, uz] at qnm_probe",
+          "kind": {
+            "default": [],
+            "type": "numbers"
+          },
+          "label": "QNM dipole orientation",
+          "name": "qnm_dipole",
+          "required": false,
+          "unit": ""
         },
         {
           "doc": "auto-detect exterior facets on x = 0 and/or z = 0 and apply PEC or PMC symmetry (on x >= 0, z >= 0: TE0 is pec_x_pmc_z, TM0 is pmc_x_pec_z)",
@@ -5998,7 +6073,7 @@
           "unit": "Hz"
         },
         {
-          "doc": "sparse linear solver backend for driven frequency-domain solves ('auto', 'direct', 'lblt', 'blr', or 'ams_fgmres')",
+          "doc": "sparse linear solver backend for driven frequency-domain solves ('auto', 'direct', 'lblt', 'blr', 'mixed', or 'ams_fgmres')",
           "kind": {
             "default": "auto",
             "options": [
@@ -6006,6 +6081,7 @@
               "direct",
               "lblt",
               "blr",
+              "mixed",
               "ams_fgmres"
             ],
             "type": "choice"

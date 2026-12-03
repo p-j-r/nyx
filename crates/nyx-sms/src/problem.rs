@@ -279,6 +279,9 @@ pub struct Problem {
     pub infinite_elements: BTreeMap<i32, InfiniteElement>,
     /// Coupled piezoelectric activation mode (`Auto`, `On`, or `Off`)
     pub piezoelectric: PiezoMode,
+    /// When `true` on `Study::Eigenfrequency`, computes initial static Cauchy stress (from loads,
+    /// thermal expansion, prescribed displacements, and `residual_stress`) and solves `(K + K_sigma) phi = omega^2 M phi`.
+    pub prestress: bool,
 }
 
 impl Problem {
@@ -297,7 +300,14 @@ impl Problem {
             periodic: vec![],
             infinite_elements: BTreeMap::new(),
             piezoelectric: PiezoMode::Auto,
+            prestress: false,
         }
+    }
+
+    /// Enables or disables linearized prestressed modal analysis (`(K + K_sigma) phi = omega^2 M phi`) on `Study::Eigenfrequency`.
+    pub fn with_prestress(mut self, prestress: bool) -> Self {
+        self.prestress = prestress;
+        self
     }
 
     /// True if any domain carries an active static Infinite Element.
@@ -845,6 +855,7 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
     };
     let eigen = study.is_eigen();
     let driven = study.is_driven();
+    let prestress = if sd.kind == "eigenfrequency" { sp.boolean("prestress")? } else { false };
     let params = sms.params();
     let pp = Params::new(&spec.params, &params);
     let plane = if pp.text("plane")? == "stress" { Plane::Stress } else { Plane::Strain };
@@ -912,7 +923,7 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                 bcs.push(Bc { labels: r.labels, kind: BcKind::Fixed { fixed, values } });
             }
             "load" => {
-                if eigen || driven {
+                if !(matches!(study, Study::Static) || prestress) {
                     return Err(Error::invalid("a boundary load belongs to the static study"));
                 }
                 let t = p.vector("traction")?;
@@ -1053,6 +1064,7 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
         periodic,
         infinite_elements,
         piezoelectric,
+        prestress,
     };
     problem.check_study_open_domains()?;
     problem.check_electrical()?;
