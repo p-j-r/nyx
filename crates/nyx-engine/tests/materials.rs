@@ -411,10 +411,7 @@ fn library_resilient_and_save_material_toml_work() {
     assert_eq!(saved_path, save_dir.join("saved_custom.toml"));
     assert!(saved_path.is_file());
 
-    let bad_err = e
-        .save_material_toml("bad_save", "format = 2\ndensity = 42\n", &save_dir)
-        .unwrap_err()
-        .to_string();
+    let bad_err = e.save_material_toml("bad_save", "format = 2\ndensity = 42\n", &save_dir).unwrap_err().to_string();
     assert!(bad_err.contains("no unit"), "{bad_err}");
     assert!(!save_dir.join("bad_save.toml").exists());
 
