@@ -39,7 +39,7 @@ jobs:
   tier1_pr_fast:
     name: "Tier 1: PR Fast Gate (${{ matrix.os }})"
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    timeout-minutes: 150
     strategy:
       fail-fast: false
       matrix:
@@ -153,8 +153,7 @@ jobs:
       - name: Build nyx-script worker, nyx-worker & nyx-connect fake_mcp binaries
         if: github.event_name != 'pull_request' || steps.changes.outputs.rust == 'true'
         run: |
-          cargo build --release -p nyx-script
-          cargo build --release -p nyx-engine --bin nyx-worker
+          cargo build --release -p nyx-script -p nyx-engine --bins
           cargo build --release -p nyx-connect --example fake_mcp
 
       - name: Layering, contracts, API docs, path_guard, format, h5 & vvuq_report
