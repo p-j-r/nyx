@@ -22,7 +22,7 @@ use super::units::Dim;
 use super::{rotate_tensor, rotation, Anisotropy, Stiffness, Tensor, M3, M6};
 use num_complex::Complex64;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 /// Current primary version of the material file format (`format = 2`).
@@ -1164,10 +1164,34 @@ fn nearest<'a>(name: &str, names: impl Iterator<Item = &'a String>) -> Vec<&'a S
 impl Library {
     /// Loads every `*.toml` file of the folder (not its subfolders). All files with problems are reported together.
     pub fn load_dir(dir: &Path) -> Result<Library, Vec<MaterialError>> {
-        let entries = std::fs::read_dir(dir).map_err(|e| {
-            vec![MaterialError { material: dir.display().to_string(), path: String::new(), message: format!("cannot read the material folder: {e}") }]
-        })?;
-        let mut files: Vec<_> = entries.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().and_then(|x| x.to_str()) == Some("toml")).collect();
+        let (lib, errors) = Self::load_dir_lossy(dir);
+        if errors.is_empty() {
+            Ok(lib)
+        } else {
+            Err(errors)
+        }
+    }
+
+    /// Loads every valid `*.toml` file of the folder (not its subfolders), keeping valid materials even when other files fail.
+    pub fn load_dir_lossy(dir: &Path) -> (Library, Vec<MaterialError>) {
+        let entries = match std::fs::read_dir(dir) {
+            Ok(e) => e,
+            Err(e) => {
+                return (
+                    Library::default(),
+                    vec![MaterialError {
+                        material: dir.display().to_string(),
+                        path: String::new(),
+                        message: format!("cannot read the material folder: {e}"),
+                    }],
+                );
+            }
+        };
+        let mut files: Vec<_> = entries
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("toml"))
+            .collect();
         files.sort();
         let (mut raw, mut errors) = (BTreeMap::new(), Vec::new());
         for f in files {
@@ -1188,33 +1212,8 @@ impl Library {
             }
         }
         let (mut materials, mut tables) = (BTreeMap::new(), BTreeMap::new());
-        for key in raw.keys().cloned().collect::<Vec<_>>() {
-            let stem = raw[&key].0.clone();
-            let merged = resolve(&key, &raw, &mut Vec::new(), &mut tables);
-            let result = merged.and_then(|t| {
-                let extends = raw[&key].1.get("extends").and_then(|v| v.as_str()).map(str::to_string);
-                MaterialSpec::from_table(&t, &stem).map_err(|mut e| {
-                    if let Some(b) = extends {
-                        e.message.push_str(&format!(" (this material extends \"{b}\"; the combined result is checked)"));
-                    }
-                    if e.material != stem {
-                        e.material = format!("{} (file {stem}.toml)", e.material);
-                    }
-                    e
-                })
-            });
-            match result {
-                Ok(m) => {
-                    materials.insert(key, m);
-                }
-                Err(e) => errors.push(e),
-            }
-        }
-        if errors.is_empty() {
-            Ok(Library { materials, tables })
-        } else {
-            Err(errors)
-        }
+        resolve_raw_into(&raw, None, &mut materials, &mut tables, &mut errors, true);
+        (Library { materials, tables }, errors)
     }
 
     /// Reads material text that may use `extends`, looking the base up in this library (for a file outside the library folder,
@@ -1223,26 +1222,37 @@ impl Library {
         self.read_table(text, fallback_name).map(|(m, _)| m)
     }
 
-    /// A copy of the library with more materials given as TOML text by name (the materials a project carries). A text may extend a material
-    /// of the library or one given before it (in name order). All texts with problems are reported together.
+    /// A copy of the library with more materials given as TOML text by name (user overlays or project materials).
+    /// `extends` dependencies among `texts` and into `self` are resolved regardless of filename/key order.
+    /// All texts with problems are reported together.
     pub fn with_texts(&self, texts: &BTreeMap<String, String>) -> Result<Library, Vec<MaterialError>> {
-        let mut lib = self.clone();
-        let mut errors = Vec::new();
-        for (name, text) in texts {
-            match lib.read_table(text, name) {
-                Ok((m, t)) => {
-                    let key = name.to_ascii_lowercase();
-                    lib.materials.insert(key.clone(), m);
-                    lib.tables.insert(key, t);
-                }
-                Err(e) => errors.push(e),
-            }
-        }
+        let (lib, errors) = self.with_texts_lossy(texts);
         if errors.is_empty() {
             Ok(lib)
         } else {
             Err(errors)
         }
+    }
+
+    /// Like `with_texts`, but keeps `self` and all valid entries from `texts` even when some entries fail to parse or validate.
+    pub fn with_texts_lossy(&self, texts: &BTreeMap<String, String>) -> (Library, Vec<MaterialError>) {
+        let mut lib = self.clone();
+        let (mut raw, mut errors) = (BTreeMap::new(), Vec::new());
+        for (name, text) in texts {
+            let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+            match text.parse::<toml::Table>() {
+                Ok(t) => {
+                    raw.insert(name.to_ascii_lowercase(), (name.clone(), t));
+                }
+                Err(e) => errors.push(MaterialError {
+                    material: name.clone(),
+                    path: String::new(),
+                    message: format!("the file is not valid TOML: {e}"),
+                }),
+            }
+        }
+        resolve_raw_into(&raw, Some(&self.tables), &mut lib.materials, &mut lib.tables, &mut errors, false);
+        (lib, errors)
     }
 
     /// `read`, with the table after `extends` was resolved.
@@ -1301,8 +1311,50 @@ fn missing_base<'a>(who: &str, base: &str, names: impl Iterator<Item = &'a Strin
     }
 }
 
-/// The table of `key` with its `extends` chain resolved. `stack` is the chain being resolved, to detect loops.
-fn resolve(key: &str, raw: &BTreeMap<String, (String, toml::Table)>, stack: &mut Vec<String>, done: &mut BTreeMap<String, toml::Table>) -> Result<toml::Table, MaterialError> {
+fn resolve_raw_into(
+    raw: &BTreeMap<String, (String, toml::Table)>,
+    base_tables: Option<&BTreeMap<String, toml::Table>>,
+    materials: &mut BTreeMap<String, MaterialSpec>,
+    tables: &mut BTreeMap<String, toml::Table>,
+    errors: &mut Vec<MaterialError>,
+    from_files: bool,
+) {
+    let mut resolved_cache = BTreeMap::new();
+    for key in raw.keys() {
+        let stem = &raw[key].0;
+        let merged = resolve_entry(key, raw, base_tables, &mut Vec::new(), &mut resolved_cache);
+        let result = merged.and_then(|t| {
+            let extends = raw[key].1.get("extends").and_then(|v| v.as_str()).map(str::to_string);
+            let spec = MaterialSpec::from_table(&t, stem).map_err(|mut e| {
+                if let Some(b) = extends {
+                    e.message.push_str(&format!(" (this material extends \"{b}\"; the combined result is checked)"));
+                }
+                if from_files && e.material != *stem {
+                    e.material = format!("{} (file {stem}.toml)", e.material);
+                }
+                e
+            })?;
+            Ok((spec, t))
+        });
+        match result {
+            Ok((m, t)) => {
+                materials.insert(key.clone(), m);
+                tables.insert(key.clone(), t);
+            }
+            Err(e) => errors.push(e),
+        }
+    }
+}
+
+/// The table of `key` with its `extends` chain resolved against `raw` (and optional already-resolved `base_tables`).
+/// `stack` is the chain being resolved inside `raw`, to detect loops.
+fn resolve_entry(
+    key: &str,
+    raw: &BTreeMap<String, (String, toml::Table)>,
+    base_tables: Option<&BTreeMap<String, toml::Table>>,
+    stack: &mut Vec<String>,
+    done: &mut BTreeMap<String, toml::Table>,
+) -> Result<toml::Table, MaterialError> {
     if let Some(t) = done.get(key) {
         return Ok(t.clone());
     }
@@ -1314,20 +1366,34 @@ fn resolve(key: &str, raw: &BTreeMap<String, (String, toml::Table)>, stack: &mut
     let err = |m: String| MaterialError { material: stem.clone(), path: "extends".into(), message: m };
     let base = base.as_str().ok_or_else(|| err("must be the name of a library material in quotes".into()))?;
     let bkey = base.to_ascii_lowercase();
-    stack.push(key.to_string());
-    if stack.contains(&bkey) {
-        let mut chain: Vec<String> = stack.iter().map(|k| raw[k].0.clone()).collect();
-        chain.push(raw[&bkey].0.clone());
-        stack.pop();
-        return Err(err(format!("the extends chain forms a loop: {}. A material cannot start from itself, directly or through others", chain.join(" -> "))));
-    }
-    if !raw.contains_key(&bkey) {
-        stack.pop();
-        return Err(missing_base(stem, base, raw.keys()));
-    }
-    let base_table = resolve(&bkey, raw, stack, done);
-    stack.pop();
-    let base_table = base_table.map_err(|e| err(format!("its base \"{base}\" has a problem: {}", e.message)))?;
+
+    let base_table = if bkey == key && base_tables.is_some_and(|bt| bt.contains_key(&bkey)) {
+        // An overlay entry with the same name as a base library material can extend that base entry.
+        base_tables.unwrap()[&bkey].clone()
+    } else {
+        stack.push(key.to_string());
+        if stack.contains(&bkey) {
+            let mut chain: Vec<String> = stack.iter().map(|k| raw[k].0.clone()).collect();
+            chain.push(raw[&bkey].0.clone());
+            stack.pop();
+            return Err(err(format!("the extends chain forms a loop: {}. A material cannot start from itself, directly or through others", chain.join(" -> "))));
+        }
+        if raw.contains_key(&bkey) {
+            let res = resolve_entry(&bkey, raw, base_tables, stack, done);
+            stack.pop();
+            res.map_err(|e| err(format!("its base \"{base}\" has a problem: {}", e.message)))?
+        } else if let Some(bt) = base_tables.and_then(|m| m.get(&bkey)) {
+            stack.pop();
+            bt.clone()
+        } else {
+            stack.pop();
+            let mut all_names: BTreeSet<String> = raw.keys().cloned().collect();
+            if let Some(bt) = base_tables {
+                all_names.extend(bt.keys().cloned());
+            }
+            return Err(missing_base(stem, base, all_names.iter()));
+        }
+    };
     let merged = merge_over(&base_table, table);
     done.insert(key.to_string(), merged.clone());
     Ok(merged)

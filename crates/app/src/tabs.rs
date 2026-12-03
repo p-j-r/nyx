@@ -1102,6 +1102,33 @@ impl App {
         }
     }
 
+    fn material_library_bar(&mut self, ui: &mut Ui, project_errors: &[String]) {
+        ui.horizontal_wrapped(|ui| {
+            if let Some(dir) = nyx_engine::materials::user_materials_dir() {
+                ui.label(kit::muted(ui, "Custom .toml folder:"));
+                ui.label(kit::mono(dir.display().to_string()).small())
+                    .on_hover_text("Put custom .toml material files here (or set NYX_MATERIALS); they overlay bundled materials without hiding them.");
+            }
+            if ui.small_button("Reload").on_hover_text("Re-read bundled, NYX_MATERIALS, and user material folders from disk").clicked() {
+                self.engine.reload_library();
+            }
+        });
+        let total_issues = self.engine.library_notes.len() + project_errors.len();
+        if total_issues > 0 {
+            let badge = format!("{total_issues}");
+            kit::shaded_section(ui, theme::SectionTone::Warning, "Material Library Issues", Some(&badge), |ui| {
+                ui.label(kit::muted(ui, "Valid materials remain loaded."));
+                for msg in self.engine.library_notes.iter().chain(project_errors.iter()).take(6) {
+                    ui.small(msg);
+                }
+                if total_issues > 6 {
+                    ui.weak(format!("…and {} more issue(s)", total_issues - 6));
+                }
+            });
+            ui.add_space(6.0);
+        }
+    }
+
     fn tab_materials(&mut self, ui: &mut Ui) {
         let Some(active) = self.active() else {
             ui.heading("Materials");
@@ -1115,6 +1142,8 @@ impl App {
         let mut spec = spec0.clone();
         self.tab_heading(ui, "Materials");
         ui.label(format!("What each region of the model is made of, for {pname}."));
+        let (raw_val, proj_mat_errs) = self.engine.list_materials_resilient();
+        self.material_library_bar(ui, &proj_mat_errs);
         let all_domains = self.all_domain_entries();
         let regions = self.material_regions();
         if regions.is_empty() {
@@ -1191,8 +1220,8 @@ impl App {
             ui.add_space(6.0);
         }
 
-        // Build searchable grouped catalog from engine.list_materials()
-        let raw_list = self.engine.list_materials().ok().and_then(|v| v.as_array().cloned()).unwrap_or_default();
+        // Build searchable grouped catalog from engine.list_materials_resilient()
+        let raw_list = raw_val.as_array().cloned().unwrap_or_default();
         struct MatEntry {
             name: String,
             display_name: String,
@@ -1212,8 +1241,8 @@ impl App {
             })
             .collect();
         if entries.is_empty() {
-            let lib_names: Vec<String> = self.engine.library().map(|l| l.names()).unwrap_or_default();
-            for name in lib_names {
+            let (lib, _) = self.engine.library_resilient();
+            for name in lib.names() {
                 entries.push(MatEntry {
                     display_name: friendly_material_name(&name),
                     name,
@@ -1224,7 +1253,10 @@ impl App {
             }
         }
         if entries.is_empty() {
-            ui.colored_label(theme::activity_text(ui.ctx()), "No material files were found (set NYX_MATERIALS, or keep a `materials` folder next to the program).");
+            ui.colored_label(
+                theme::activity_text(ui.ctx()),
+                "No valid material files were found (put .toml files in your custom materials folder above, set NYX_MATERIALS, or fix any issues listed above).",
+            );
         }
 
         let recent_id = egui::Id::unique("recent_materials");
@@ -1783,14 +1815,17 @@ impl App {
                     Ok((nm, toml_text, save_dir)) => match self.engine.add_material(&nm, &toml_text) {
                         Ok(_) => {
                             let mut note = format!("Added '{nm}' to project.");
+                            let mut is_err = false;
                             if let Some(dir) = save_dir {
-                                let _ = std::fs::create_dir_all(&dir);
-                                let path = dir.join(format!("{nm}.toml"));
-                                if std::fs::write(&path, &toml_text).is_ok() {
-                                    note = format!("Added '{nm}' to project and saved {}.", path.display());
+                                match self.engine.save_material_toml(&nm, &toml_text, &dir) {
+                                    Ok(path) => note = format!("Added '{nm}' to project and saved {}.", path.display()),
+                                    Err(e) => {
+                                        note = format!("Added '{nm}' to project, but saving to {} failed: {e}", dir.display());
+                                        is_err = true;
+                                    }
                                 }
                             }
-                            self.mat_fetch.is_error = false;
+                            self.mat_fetch.is_error = is_err;
                             self.mat_fetch.message = Some(note);
                         }
                         Err(e) => {
@@ -1828,7 +1863,7 @@ impl App {
         self.poll_material_fetch();
         let is_busy = self.mat_fetch.pending.is_some();
         let catalog = nyx_engine::material_fetch::remote_catalog();
-        let formats = ["rii", "aflow", "mp", "numbat"];
+        let formats = ["rii", "aflow", "mp", "numbat", "toml"];
         let opt_trim = |s: &str| {
             let t = s.trim();
             (!t.is_empty()).then(|| t.to_string())
@@ -1942,7 +1977,10 @@ impl App {
                 ui.end_row();
             });
             ui.horizontal(|ui| {
-                ui.checkbox(&mut self.mat_fetch.save_to_library, "save to materials/ folder");
+                let save_hint = nyx_engine::material_fetch::default_materials_folder()
+                    .map(|p| format!("Saves <name>.toml into {}", p.display()))
+                    .unwrap_or_else(|| "No writable materials/ folder found".into());
+                ui.checkbox(&mut self.mat_fetch.save_to_library, "save to materials/ folder").on_hover_text(save_hint);
                 if ui.add_enabled(!is_busy, egui::Button::new("Download custom")).clicked() {
                     let src = self.mat_fetch.source.trim().to_string();
                     let tgt = opt_trim(&self.mat_fetch.target);
@@ -1988,20 +2026,48 @@ impl App {
                     let desc = opt_trim(&self.mat_fetch.description);
                     let raw = self.mat_fetch.raw.clone();
                     let save_dir = self.mat_fetch.save_to_library.then(nyx_engine::material_fetch::default_materials_folder).flatten();
-                    match self.engine.import_material(&nm, formats[self.mat_fetch.format], &raw, desc.as_deref(), ext.as_deref(), true, save_dir.as_deref()) {
-                        Ok(v) => {
-                            let added = v["name"].as_str().unwrap_or(&nm);
-                            self.mat_fetch.is_error = false;
-                            self.mat_fetch.message = Some(format!("Imported '{added}' into project."));
+                    if formats[self.mat_fetch.format] == "toml" {
+                        match self.engine.add_material(&nm, &raw) {
+                            Ok(_) => {
+                                let mut note = format!("Imported '{nm}' into project.");
+                                let mut is_err = false;
+                                if let Some(dir) = save_dir.as_deref() {
+                                    match self.engine.save_material_toml(&nm, &raw, dir) {
+                                        Ok(path) => note = format!("Imported '{nm}' into project and saved {}.", path.display()),
+                                        Err(e) => {
+                                            note = format!("Imported '{nm}' into project, but saving to {} failed: {e}", dir.display());
+                                            is_err = true;
+                                        }
+                                    }
+                                }
+                                self.mat_fetch.is_error = is_err;
+                                self.mat_fetch.message = Some(note);
+                            }
+                            Err(e) => {
+                                self.mat_fetch.is_error = true;
+                                self.mat_fetch.message = Some(e.to_string());
+                            }
                         }
-                        Err(e) => {
-                            self.mat_fetch.is_error = true;
-                            self.mat_fetch.message = Some(e.to_string());
+                    } else {
+                        match self.engine.import_material(&nm, formats[self.mat_fetch.format], &raw, desc.as_deref(), ext.as_deref(), true, save_dir.as_deref()) {
+                            Ok(v) => {
+                                let added = v["name"].as_str().unwrap_or(&nm);
+                                let mut note = format!("Imported '{added}' into project.");
+                                if let Some(saved) = v["saved_path"].as_str() {
+                                    note = format!("Imported '{added}' into project and saved {saved}.");
+                                }
+                                self.mat_fetch.is_error = false;
+                                self.mat_fetch.message = Some(note);
+                            }
+                            Err(e) => {
+                                self.mat_fetch.is_error = true;
+                                self.mat_fetch.message = Some(e.to_string());
+                            }
                         }
                     }
                 }
             });
-            ui.add(egui::TextEdit::multiline(&mut self.mat_fetch.raw).desired_rows(4).hint_text("Paste YAML (rii), JSON (aflow/mp), or JSONC (numbat)...").font(egui::TextStyle::Monospace).desired_width(f32::INFINITY));
+            ui.add(egui::TextEdit::multiline(&mut self.mat_fetch.raw).desired_rows(4).hint_text("Paste nyx TOML (toml), YAML (rii), JSON (aflow/mp), or JSONC (numbat)...").font(egui::TextStyle::Monospace).desired_width(f32::INFINITY));
             if let Some(msg) = &self.mat_fetch.message {
                 if self.mat_fetch.is_error {
                     ui.colored_label(crate::theme::danger(ui.ctx()), msg);
