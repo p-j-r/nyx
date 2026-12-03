@@ -1791,7 +1791,11 @@ where
                 let start_idx = ts.iter().position(|&t| t >= t_start).unwrap_or(0);
                 let dt_samp = asm.dt * (stride as f64);
                 if vs.len() > start_idx + 16 {
-                    find_resonances_prony(&vs[start_idx..], dt_samp, frange, 8)
+                    if tm.resonance_finder.as_deref() == Some("fdm") {
+                        crate::fdm::find_resonances_fdm(&vs[start_idx..], dt_samp, frange, 8)
+                    } else {
+                        find_resonances_prony(&vs[start_idx..], dt_samp, frange, 8)
+                    }
                 } else {
                     Vec::new()
                 }

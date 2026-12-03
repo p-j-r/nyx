@@ -9,6 +9,7 @@ Give only what changes. `adapt_scale`, `adapt_grade`, `adapt_max_cells`, `gap_ce
 | Argument | Type | Required | Default | What it is |
 |---|---|---|---|---|
 | `active_domains` | list of text or null | no |  | mesh only these regions (names or name* patterns); the other cells are dropped and the region names are kept, so fields still pair by region name across meshes; null meshes every region |
+| `adapt_goal` | text or null: `auto`, `q_factor`, `eigenfrequency`, `s21`, `compliance`, `energy`, `null` | no |  | goal functional for Dual-Weighted Residual (DWR) AMR including PML domains: null keeps standard residual/Hessian AMR (except axisymmetric_eigenfrequency PML); "auto", "q_factor", "eigenfrequency", "s21", "compliance", or "energy" activates goal-oriented DWR AMR |
 | `adapt_grade` | number or null | no |  | adaptive / AMR metric gradation slope (> 0); null uses 0.4 |
 | `adapt_growth` | number or null | no |  | target mesh cell growth multiplier per ems::cavity / sms AMR pass (> 1.0); null uses 1.5 |
 | `adapt_max_cells` | integer or null | no |  | adaptive / AMR maximum cell count (>= 1); null uses 2000000 |
@@ -30,7 +31,7 @@ Give only what changes. `adapt_scale`, `adapt_grade`, `adapt_max_cells`, `gap_ce
 | `pml_mode` | text or null: `auto`, `structured`, `inline`, `null` | no |  | how absorbing layers are meshed: "auto" (default, structured native Quad/Prism/Hex layers when PML regions exist), "structured", or "inline" (legacy unstructured simplices) |
 | `points_per_wavelength` | number or null | no |  | points per shortest wavelength when physics_sizing is on; null: 12 for order 1, 6 for order 2 |
 | `quarter_point_xi` | number or null | no |  | 3D sheet stack: Barsoum quarter-point mid-edge parameter xi_QP in [0.25, 0.50]; null uses 0.25 |
-| `retain_amr_data` | true or false | no |  | retain transient cellwise ElectroAmrData indicators on SolveResult instead of stripping them after solve, default false |
+| `retain_amr_data` | true or false | no |  | retain transient cellwise ElectroAmrData / CellErrorIndicator data on SolveResult instead of stripping them after solve, default false |
 | `singular_edges` | text or null: `none`, `quarter_point`, `null` | no |  | 3D sheet stack: edge singularity enrichment on zero-thickness conductor rims ("none" or "quarter_point"); null uses study defaults |
 | `strict_mesh` | true or false | no |  | fail meshing if 2D Ruppert refinement terminates early before completion or drops unhealed collinear sliver triangles, default true |
 | `structured_pml` | true or false or null | no |  | legacy boolean alias for pml_mode (true -> "structured", false -> "inline") |

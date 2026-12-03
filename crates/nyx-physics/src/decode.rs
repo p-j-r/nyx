@@ -1348,6 +1348,7 @@ fn set_inline_tensor(
             "mu_r_im" => an.permeability_im = Some(tensor.clone()),
             "k" | "sigma" => an.conductivity = Some(tensor.clone()),
             "alpha" => an.expansion = Some(tensor.clone()),
+            "residual_stress" => an.residual_stress = Some(tensor.clone()),
             _ => {
                 return Err(Error::invalid(format!(
                     "region '{region}': property '{name}' must be a scalar number, not a tensor"
@@ -1498,6 +1499,9 @@ fn named(
         None
     };
     an.expansion = if wants("alpha") { keep(&an.expansion, legacy.get("alpha").copied()) } else { None };
+    if !wants("residual_stress") {
+        an.residual_stress = None;
+    }
     an.permittivity = if wants("eps_r") { keep(&an.permittivity, legacy.get("eps_r").copied()) } else { None };
     if !wants("E") {
         an.stiffness = None;
@@ -1630,6 +1634,7 @@ fn named(
         || an.permeability.is_some()
         || an.permeability_im.is_some()
         || an.expansion.is_some()
+        || an.residual_stress.is_some()
         || an.nonlinear.is_some()
         || an.is_non_symmetric()
     {

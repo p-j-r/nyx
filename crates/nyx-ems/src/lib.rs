@@ -23,8 +23,10 @@ pub mod dgtd;
 pub mod dgtd_gpu;
 pub(crate) mod diag;
 pub mod driven;
+pub mod dwr;
 pub mod eme;
 pub mod excitation;
+pub mod fdm;
 pub mod fdtd;
 pub mod floquet_port;
 pub mod heat_source;
@@ -36,6 +38,7 @@ pub mod nonlinear;
 pub mod optical;
 pub mod ports;
 pub mod problem;
+pub mod qnm;
 pub mod rom;
 pub mod sensitivity;
 
@@ -70,6 +73,7 @@ pub use eme::{
     EmeSweepPoint, EmeSweepReport, EmeUniqueSliceSummary, EME_DATA_KEY, EME_GRID_KIND_CHOICES,
 };
 pub use excitation::{BeamModel, Excitation, ExcitationSpec, PreparedExcitation};
+pub use fdm::find_resonances_fdm;
 pub use fdtd::{
     assemble_fdtd, fdtd_fields, find_resonances_prony, run_fdtd, solve_fdtd, DispersiveDomainSpec, FdtdAssembly,
     FdtdBcFace, FdtdBoundaries, FdtdDim, FdtdMonitorData, FdtdMonitorSpec, FdtdSolve, FdtdSourceSpec, FdtdStudyConfig,
@@ -105,6 +109,10 @@ pub use problem::{
     decode, symmetry_facet_flags, DiffractionPortBc, LumpedJjBc, LumpedPortBc, Problem, Sheet2dBc, Study,
     SurfaceImpedanceBc, Symmetry, TdBackend, TdPrecision, ThermoOpticDomain, WavePortBc, DRIVEN_SOLVER_CHOICES,
     IBC_MODE_CHOICES, SYMMETRY_CHOICES, TD_BACKEND_CHOICES, TD_PRECISION_CHOICES,
+};
+pub use qnm::{
+    assemble_dispersive_qnm, solve_dispersive_qnm, solve_dispersive_qnm_modes, DispersiveQnmAssembly,
+    DispersiveQnmConfig, DispersiveQnmSolve, DomainDispersion, QnmModeMetrics,
 };
 pub use rom::{rom_complex_eigenfrequencies, rom_eigenfrequencies};
 
@@ -238,11 +246,15 @@ impl Physics for Ems {
             StudyDesc {
                 kind: "cavity".into(),
                 name: "Cavity eigenfrequencies".into(),
-                doc: "Resonant frequencies of a 3D cavity or one period of a Floquet cell.".into(),
+                doc: "Resonant frequencies of a 3D cavity or one period of a Floquet cell (set dispersive = true for split-term Drude/Lorentz/Sellmeier + rational-PML TOAR-NLEIGS quasinormal modes and Sauvan/Lalanne V_eff / Purcell F_P).".into(),
                 dims: Dims::Three,
                 params: vec![
                     ParamDesc::integer("n_modes", "Number of modes", 6, 1, ""),
                     ParamDesc::number("f_search", "Search around", "Hz", 10e9, "").required().range(Some(f64::MIN_POSITIVE), None),
+                    ParamDesc::boolean("dispersive", "Dispersive QNM solver", false, "solve split-term frequency-dependent Drude/Lorentz/Sellmeier and rational-PML Maxwell nonlinear eigenproblem via TOAR-NLEIGS with unconjugated Sauvan/Lalanne QNM normalization"),
+                    ParamDesc::number("qnm_radius_frac", "QNM search radius fraction", "", 0.25, "fractional search radius Delta_omega / omega_0 in (0, 0.95) for TOAR-NLEIGS when dispersive = true").range(Some(0.01), Some(0.94)),
+                    ParamDesc::numbers("qnm_probe", "QNM probe position", "m", "optional [x, y, z] probe location in m for complex mode volume V_eff and Purcell factor F_P"),
+                    ParamDesc::numbers("qnm_dipole", "QNM dipole orientation", "", "optional dipole orientation [ux, uy, uz] at qnm_probe"),
                     sym_param(),
                 ],
             },
@@ -283,9 +295,9 @@ impl Physics for Ems {
                     ParamDesc::choice(
                         "solver",
                         "Linear solver backend",
-                        &["auto", "direct", "lblt", "blr", "ams_fgmres"],
+                        &["auto", "direct", "lblt", "blr", "mixed", "ams_fgmres"],
                         "auto",
-                        "sparse linear solver backend for driven frequency-domain solves ('auto', 'direct', 'lblt', 'blr', or 'ams_fgmres')",
+                        "sparse linear solver backend for driven frequency-domain solves ('auto', 'direct', 'lblt', 'blr', 'mixed', or 'ams_fgmres')",
                     ),
                     ParamDesc::number(
                         "blr_tol",
@@ -1385,7 +1397,15 @@ pub fn run(mesh: &Mesh, problem: &Problem, progress: &Arc<Progress>) -> Result<S
             match problem.study {
                 Study::Modes { .. } => solve_waveguide_mixed(mesh, &mixed, problem),
                 Study::AxisymmetricModes { .. } => solve_axisymmetric_mixed(mesh, &mixed, problem),
-                Study::Cavity { .. } => solve_cavity_mixed(mesh, &mixed, problem),
+                Study::Cavity { .. } => {
+                    if problem.dispersive_qnm.is_some() {
+                        let d = discretise(mesh)?;
+                        validate_port_contacts_3d(&d, problem).map_err(Error::invalid)?;
+                        solve_dispersive_qnm(&d, problem)
+                    } else {
+                        solve_cavity_mixed(mesh, &mixed, problem)
+                    }
+                }
                 Study::Bloch { .. } => solve_bloch_mixed(mesh, &mixed, problem),
                 Study::Driven { .. } => solve_driven_mixed(mesh, &mixed, problem),
                 Study::Eme { .. } => solve_eme(mesh, problem),

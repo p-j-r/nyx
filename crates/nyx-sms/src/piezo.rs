@@ -511,6 +511,7 @@ pub(crate) fn solve_piezo_complex_schur(input: &PiezoComplexEigenInput<'_>) -> R
 
 pub(crate) struct PiezoModeSolved {
     pub freqs: Vec<C>,
+    pub reduced_vecs: Vec<Vec<C>>,
     pub full_vecs: Vec<Vec<C>>,
     pub residuals: Vec<f64>,
     pub restarts: usize,
@@ -520,7 +521,7 @@ pub(crate) struct PiezoModeSolved {
     pub backend: FactorBackend,
 }
 
-fn solve_piezo_eigen_modes(asm: &PiezoEigenAssembly) -> Result<PiezoModeSolved, String> {
+pub(crate) fn solve_piezo_eigen_modes(asm: &PiezoEigenAssembly) -> Result<PiezoModeSolved, String> {
     let n_u = asm.constraints.n_u_red;
     let n_tot = asm.constraints.red_all.n_reduced();
     let nev = asm.n_modes;
@@ -594,6 +595,7 @@ fn solve_piezo_eigen_modes(asm: &PiezoEigenAssembly) -> Result<PiezoModeSolved, 
         let mut ku_buf = vec![0.0; n_tot];
         let mut mu_buf = vec![0.0; n_u];
         let mut residuals = Vec::with_capacity(modes.len());
+        let mut reduced_vecs = Vec::with_capacity(modes.len());
         let mut full_vecs = Vec::with_capacity(modes.len());
         for ((&(f_val, _), u), p) in modes.iter().zip(u_vecs).zip(p_vecs) {
             let lam = (2.0 * PI * f_val).powi(2);
@@ -609,14 +611,14 @@ fn solve_piezo_eigen_modes(asm: &PiezoEigenAssembly) -> Result<PiezoModeSolved, 
                 + k_diag_scale * u_norm * 1e-4
                 + 1e-300;
             residuals.push(r_norm / denom);
-            let full = asm
-                .constraints
-                .red_all
-                .expand_with(&xr.into_iter().map(|v| c(v, 0.0)).collect::<Vec<_>>(), &asm.constraints.g_all);
+            let xr_c: Vec<C> = xr.into_iter().map(|v| c(v, 0.0)).collect();
+            let full = asm.constraints.red_all.expand_with(&xr_c, &asm.constraints.g_all);
+            reduced_vecs.push(xr_c);
             full_vecs.push(full);
         }
         return Ok(PiezoModeSolved {
             freqs: modes.into_iter().map(|(f, _)| c(f, 0.0)).collect(),
+            reduced_vecs,
             full_vecs,
             residuals,
             restarts: res.iterations,
@@ -646,6 +648,7 @@ fn solve_piezo_eigen_modes(asm: &PiezoEigenAssembly) -> Result<PiezoModeSolved, 
         solved.reduced_vecs.iter().map(|xr| asm.constraints.red_all.expand_with(xr, &asm.constraints.g_all)).collect();
     Ok(PiezoModeSolved {
         freqs: solved.freqs,
+        reduced_vecs: solved.reduced_vecs,
         full_vecs,
         residuals: solved.residuals,
         restarts: solved.restarts,
@@ -1647,6 +1650,49 @@ fn solve_static_equilibrated_checked(
     Ok((x_full, solver.stats().backend, chk))
 }
 
+/// Solves forward `K_red x_red = rhs_red` and adjoint `K_red^T lam_red = adj_rhs_red` with a single
+/// equilibrated factorization, returning `(x_red, x_full, lam_red)`.
+pub(crate) fn solve_static_with_adjoint_rhs(
+    asm: &PiezoStaticAssembly,
+    adj_rhs_red: &[f64],
+) -> Result<(Vec<f64>, Vec<f64>, Vec<f64>), String> {
+    let g_real: Vec<f64> = asm.constraints.g_all.iter().map(|z| z.re).collect();
+    if asm.k_red.nrows() == 0 {
+        return Ok((Vec::new(), g_real, Vec::new()));
+    }
+    let (k_hat, rhs_hat, d_scale) = equilibrate_real(&asm.k_red, &asm.rhs_red, asm.constraints.n_u_red);
+    let adj_hat: Vec<f64> = adj_rhs_red.iter().zip(&d_scale).map(|(&r, &d)| d * r).collect();
+    let solver = DirectSolver::new_general_lu(&k_hat)?;
+    let refine = |rhs: &[f64]| -> Vec<f64> {
+        let mut sol = solver.solve(rhs);
+        let ax = k_hat.matvec(&sol);
+        let res: Vec<f64> = rhs.iter().zip(&ax).map(|(&r, &v)| r - v).collect();
+        let dx = solver.solve(&res);
+        for (s, &d) in sol.iter_mut().zip(&dx) {
+            *s += d;
+        }
+        sol
+    };
+    let x_hat = refine(&rhs_hat);
+    let lam_hat = refine(&adj_hat);
+    let x_red = unscale_solution(&x_hat, &d_scale);
+    let lam_red = unscale_solution(&lam_hat, &d_scale);
+    let x_full = asm.constraints.red_all.expand_with(&x_red, &g_real);
+    Ok((x_red, x_full, lam_red))
+}
+
+/// Solves complex-symmetric/Hermitian equilibrated left eigenvector and generalized eigenproblem
+/// linear system for Floquet piezoelectric clusters.
+pub(crate) fn piezo_complex_equilibrated_scaling(
+    n_tot: usize,
+    n_u: usize,
+    k_red: &CCsr,
+    m_full: &CCsr,
+    sigma_abs: f64,
+) -> Vec<f64> {
+    compute_piezo_complex_scaling(n_tot, n_u, k_red, &[(k_red, 1.0), (m_full, sigma_abs.max(1.0))])
+}
+
 /// Solves a 3D simplex static coupled system with Right-FGMRES + [`PiezoSchurPc`].
 /// Returns `Ok(None)` when `spec.solver == LinearSolver::Auto` should fall back to direct
 /// (non-convergence or AMG setup issue), always propagating cancellation.
@@ -2053,6 +2099,9 @@ fn build_eigen_result(
 
 /// Solves a coupled piezoelectric static or eigenfrequency problem on [`SimplexMesh`] (`Discretisation`).
 pub fn solve_piezo(mesh: &Discretisation, spec: &Problem) -> Result<SolveResult, String> {
+    if spec.prestress {
+        return Err("unsupported: prestressed modal analysis with piezoelectric coupling is not supported".into());
+    }
     let t0 = Instant::now();
     let mut tl = t0;
     let order = spec.order;
@@ -2141,6 +2190,9 @@ pub fn solve_piezo(mesh: &Discretisation, spec: &Problem) -> Result<SolveResult,
 
 /// Solves a coupled piezoelectric static or eigenfrequency problem natively on [`MixedDiscretisation`].
 pub fn solve_piezo_mixed(raw_mesh: &Mesh, mixed: &MixedDiscretisation, spec: &Problem) -> Result<SolveResult, String> {
+    if spec.prestress {
+        return Err("unsupported: prestressed modal analysis with piezoelectric coupling is not supported".into());
+    }
     let t0 = Instant::now();
     let mut tl = t0;
     let order = spec.order;

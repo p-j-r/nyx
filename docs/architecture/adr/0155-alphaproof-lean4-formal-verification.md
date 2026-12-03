@@ -1,4 +1,4 @@
-# 150. AlphaProof-Style Lean 4 Formal Verification (`formal/`)
+# 155. AlphaProof-Style Lean 4 Formal Verification (`formal/`)
 
 Date: 2026-12-01
 

@@ -895,6 +895,22 @@
             "null"
           ]
         },
+        "adapt_goal": {
+          "description": "goal functional for Dual-Weighted Residual (DWR) AMR including PML domains: null keeps standard residual/Hessian AMR (except axisymmetric_eigenfrequency PML); \"auto\", \"q_factor\", \"eigenfrequency\", \"s21\", \"compliance\", or \"energy\" activates goal-oriented DWR AMR",
+          "enum": [
+            "auto",
+            "q_factor",
+            "eigenfrequency",
+            "s21",
+            "compliance",
+            "energy",
+            null
+          ],
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "adapt_grade": {
           "description": "adaptive / AMR metric gradation slope (> 0); null uses 0.4",
           "type": [
@@ -1041,7 +1057,7 @@
           ]
         },
         "retain_amr_data": {
-          "description": "retain transient cellwise ElectroAmrData indicators on SolveResult instead of stripping them after solve, default false",
+          "description": "retain transient cellwise ElectroAmrData / CellErrorIndicator data on SolveResult instead of stripping them after solve, default false",
           "type": "boolean"
         },
         "singular_edges": {
@@ -2643,7 +2659,7 @@
   },
   {
     "access": "read",
-    "description": "Read a short guide. Call with topic nyx-instructions before using other nyx tools. Other topics: geometry, optical-modes (reading mode tables), cqed (superconducting qubit capacitance, inductance, EPR, Hamiltonian and TLS participation), troubleshooting (errors).",
+    "description": "Read a short guide. Call with topic nyx-instructions before using other nyx tools. Other topics: geometry, optical-modes (reading mode tables), cqed (superconducting qubit capacitance, inductance, EPR, Hamiltonian and TLS participation), phononics-mems (solid mechanics, prestressed modal, MEMS, piezoelectric, thermal coupling), troubleshooting (errors).",
     "name": "get_guide",
     "schema": {
       "additionalProperties": false,
@@ -2655,6 +2671,8 @@
             "geometry",
             "optical-modes",
             "cqed",
+            "phononics-mems",
+            "optimization-uq",
             "troubleshooting"
           ],
           "type": "string"
@@ -4106,7 +4124,7 @@
   },
   {
     "access": "read",
-    "description": "Runs an analysis on the latest result of a physics: polarization, capacitance_matrix, inductance_matrix, epr, hamiltonian, tls_participation, network, piezo_resonator, uq_cqed, far_field, beam_overlap, or optomechanics. For `capacitance_matrix`, optional `params` perform ground projection or floating Schur elimination (`ground`, `eliminate: \"drop\" | \"floating_schur\"`), grounded/differential lumped qubit reduction (`qubits: [{ name, pads, E_J_Hz? }]`), resonator ZPF / dispersive coupling extraction (`resonators: [{ name, terminal, f_r_Hz, Z0_ohm?, resonator_type?, C_r_F? }]`), and matched-asymptotic finite-metal-thickness correction (`metal_thickness_m`, `edge_cutoff_m`). For `hamiltonian`, outputs include `f_cav_Hz`, `g_matrix_Hz`, `kappa_cav_Hz`, and `t1_purcell_s`, and `params` accept `sweep_port` (0-based index or port name), `squid_asymmetry`, `squid_flux_sweep`, and `ej_hz_sweep`. For `tls_participation`, interface thicknesses/permittivities/loss tangents auto-load from the material TOML `[interfaces.{ma,ms,sa}]`, `params` accept `trench_depth_m` (substrate over-etch depth in metres), and passing `electrostatic_physics` (e.g. `\"dfs\"`, with optional `port_terminals`, `modal_voltages`, `modal_freqs_hz`) evaluates hybrid quasi-electrostatic modal TLS participation and `T1_TLS_s` on the fine electrostatic mesh. For `network`, extracts damped companion-QEP modes, ROM-synthesized Z/Y/S matrices, Schur-complement Black-Box Quantization (`bbq_modes`), Taubin algebraic circle-fit resonator parameters (`s21_fit`), and Touchstone v1.1 (`.sNp`) text from either `CircuitRom` or `DrivenPortData`. For `piezo_resonator`, extracts series/parallel resonance frequencies (`f_s_Hz`, `f_p_Hz`), IEEE coupling factors (`k_t2`, `k_eff2`), unwrapped phase-slope quality factors (`Q_s`, `Q_p`), and bounded 6-parameter mBVD equivalent circuit (`C_0`, `R_0`, `R_s`, `C_m`, `L_m`, `R_m`) from `DrivenPortData`. For `uq_cqed`, propagates fabrication and constitutive 1-sigma `uncertainties` (plus `seed`, `n_samples`, `electrostatic_physics` companion bounds) through zero-solve EPR/Hamiltonian/Capacitance/TLS post-processing while keeping ASME V&V 20 epistemic brackets strictly separated from aleatoric variances. For `optomechanics`, evaluates photoelastic (`g_pe_hz`), moving-boundary (`g_mb_hz`), total vacuum optomechanical coupling (`g_0_hz`, `m_eff_kg`, `x_zpf_m`), and stimulated Brillouin scattering gain (`sbs_gain_w_inv_m_inv`) across shared or independent optical (`optical_physics`, `optical_slot`, `stokes_slot`) and mechanical (`mechanical_physics`, `mechanical_slot`) meshes, supporting forward and backward (`scattering: \"backward\"`) Brillouin scattering in 2D waveguides and 2D axisymmetric whispering-gallery disks/rings with $2\\pi r$ weighting and azimuthal phase-matching ($m_p - m_s = M$) (ADR 141, ADR 148). The reply carries `stale`, `age_s`, and `validated` of the result it was run on.",
+    "description": "Runs an analysis on the latest result of a physics: polarization, capacitance_matrix, inductance_matrix, epr, hamiltonian, tls_participation, network, piezo_resonator, uq_cqed, far_field, beam_overlap, or optomechanics. For `capacitance_matrix`, optional `params` perform ground projection or floating Schur elimination (`ground`, `eliminate: \"drop\" | \"floating_schur\"`), grounded/differential lumped qubit reduction (`qubits: [{ name, pads, E_J_Hz? }]`), resonator ZPF / dispersive coupling extraction (`resonators: [{ name, terminal, f_r_Hz, Z0_ohm?, resonator_type?, C_r_F? }]`), and matched-asymptotic finite-metal-thickness correction (`metal_thickness_m`, `edge_cutoff_m`). For `hamiltonian`, outputs include `f_cav_Hz`, `g_matrix_Hz`, `kappa_cav_Hz`, and `t1_purcell_s`, and `params` accept `sweep_port` (0-based index or port name), `squid_asymmetry`, `squid_flux_sweep`, and `ej_hz_sweep`. For `tls_participation`, interface thicknesses/permittivities/loss tangents auto-load from the material TOML `[interfaces.{ma,ms,sa}]`, `params` accept `trench_depth_m` (substrate over-etch depth in metres), and passing `electrostatic_physics` (e.g. `\"dfs\"`, with optional `port_terminals`, `modal_voltages`, `modal_freqs_hz`) evaluates hybrid quasi-electrostatic modal TLS participation and `T1_TLS_s` on the fine electrostatic mesh. For `network`, extracts damped companion-QEP modes, ROM-synthesized Z/Y/S matrices, Schur-complement Black-Box Quantization (`bbq_modes`), Taubin algebraic circle-fit resonator parameters (`s21_fit`), Wigner–Smith time-delay matrices (`wigner_smith`), Bode–Fano broadband matching bounds (`bode_fano`), and Touchstone v1.1 (`.sNp`) text from either `CircuitRom` or `DrivenPortData`. For `piezo_resonator`, extracts series/parallel resonance frequencies (`f_s_Hz`, `f_p_Hz`), IEEE coupling factors (`k_t2`, `k_eff2`), unwrapped phase-slope quality factors (`Q_s`, `Q_p`), and bounded 6-parameter mBVD equivalent circuit (`C_0`, `R_0`, `R_s`, `C_m`, `L_m`, `R_m`) from `DrivenPortData`. For `uq_cqed`, propagates fabrication and constitutive 1-sigma `uncertainties` (plus `seed`, `n_samples`, `electrostatic_physics` companion bounds) through zero-solve EPR/Hamiltonian/Capacitance/TLS post-processing while keeping ASME V&V 20 epistemic brackets strictly separated from aleatoric variances. For `optomechanics`, evaluates photoelastic (`g_pe_hz`), moving-boundary (`g_mb_hz`), total vacuum optomechanical coupling (`g_0_hz`, `m_eff_kg`, `x_zpf_m`), and stimulated Brillouin scattering gain (`sbs_gain_w_inv_m_inv`) across shared or independent optical (`optical_physics`, `optical_slot`, `stokes_slot`) and mechanical (`mechanical_physics`, `mechanical_slot`) meshes, supporting forward and backward (`scattering: \"backward\"`) Brillouin scattering in 2D waveguides and 2D axisymmetric whispering-gallery disks/rings with $2\\pi r$ weighting and azimuthal phase-matching ($m_p - m_s = M$) (ADR 141, ADR 148). The reply carries `stale`, `age_s`, and `validated` of the result it was run on.",
     "name": "analyse",
     "schema": {
       "additionalProperties": false,
@@ -4116,7 +4134,7 @@
           "type": "string"
         },
         "params": {
-          "description": "optional analysis parameters (capacitance_matrix: ground, eliminate, qubits, resonators, metal_thickness_m, edge_cutoff_m; hamiltonian: basis, fock_trunc, sweep_port, flux_sweep, squid_asymmetry, squid_flux_sweep, ej_hz_sweep; tls_participation: trench_depth_m, t_ma/t_ms/t_sa, electrostatic_physics, port_terminals, modal_voltages, modal_freqs_hz; network: freqs_hz, terminations_ohm, active_ports, s21_ports, resonator_branch, touchstone_format; piezo_resonator: port, terminations, f_window_hz, z_ref_ohm, fix_r_s_ohm; uq_cqed: seed, n_samples, basis, uncertainties, electrostatic_physics, qubits, resonators, metal_thickness_m; optomechanics: optical_physics, mechanical_physics, optical_slot, stokes_slot, mechanical_slot, optical_mode, stokes_mode, mechanical_mode, scattering, axisymmetric, wavevector, check_phase_matching, q_mech, core_domains, interface_boundaries, acoustic_q; far_field/beam_overlap/epr options)",
+          "description": "optional analysis parameters (capacitance_matrix: ground, eliminate, qubits, resonators, metal_thickness_m, edge_cutoff_m; hamiltonian: basis, fock_trunc, sweep_port, flux_sweep, squid_asymmetry, squid_flux_sweep, ej_hz_sweep; tls_participation: trench_depth_m, t_ma/t_ms/t_sa, electrostatic_physics, port_terminals, modal_voltages, modal_freqs_hz; network: freqs_hz, terminations_ohm, active_ports, s21_ports, resonator_branch, touchstone_format, wigner_smith, bode_fano; piezo_resonator: port, terminations, f_window_hz, z_ref_ohm, fix_r_s_ohm; uq_cqed: seed, n_samples, basis, uncertainties, electrostatic_physics, qubits, resonators, metal_thickness_m; optomechanics: optical_physics, mechanical_physics, optical_slot, stokes_slot, mechanical_slot, optical_mode, stokes_mode, mechanical_mode, scattering, axisymmetric, wavevector, check_phase_matching, q_mech, core_domains, interface_boundaries, acoustic_q; far_field/beam_overlap/epr options)",
           "type": "object"
         },
         "physics": {
@@ -5057,6 +5075,124 @@
       "type": "object"
     },
     "title": "Export quantized circuit results"
+  },
+  {
+    "access": "expensive",
+    "description": "Fits a passive causal rational scattering macromodel via Relaxed Vector Fitting (e^{+j*omega*t}) with Hamiltonian passivity certification and KYP/Youla factorization on a solved CircuitRom or DrivenPortData result, and writes a SPICE3 `.subckt` and/or Verilog-A `.va` netlist.",
+    "name": "macromodel_export",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "enforce_passivity": {
+          "description": "enforce global Hamiltonian passivity sigma_max(S) <= 1 + 1e-9 and KYP certification (default true)",
+          "type": "boolean"
+        },
+        "enforce_reciprocal": {
+          "description": "enforce reciprocal symmetry S = S^T (auto-detected from S when omitted)",
+          "type": "boolean"
+        },
+        "format": {
+          "description": "netlist format (inferred from .va extension if omitted, else spice; 'both' writes SPICE and sibling .va)",
+          "enum": [
+            "spice",
+            "verilog_a",
+            "both"
+          ],
+          "type": "string"
+        },
+        "model_name": {
+          "description": "subcircuit or Verilog-A module name (default nyx_macromodel)",
+          "type": "string"
+        },
+        "network_params": {
+          "description": "optional network analysis parameters forwarded to network evaluation (e.g. freqs_hz, terminations_ohm)",
+          "type": "object"
+        },
+        "order": {
+          "description": "target Vector Fitting pole order (automatically bounded by frequency sample count, default 8)",
+          "type": "integer"
+        },
+        "path": {
+          "description": "output path (.sp/.cir for SPICE3 subcircuit or .va for Verilog-A; with format='both', writes <path> and sibling .va)",
+          "type": "string"
+        },
+        "physics": {
+          "description": "the three-letter code of the physics",
+          "enum": [
+            "dfs",
+            "ems",
+            "sms"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "title": "Export passive SPICE/Verilog-A macromodel"
+  },
+  {
+    "access": "read",
+    "description": "Fits an orthonormal Legendre/Hermite Polynomial Chaos Expansion surrogate on QMC sweep samples or inline data, returning analytic Sobol sensitivity indices (sobol_first, sobol_total), moments, and isolated LOO error interval while enforcing Blatman-Sudret Q^2_LOO >= 0.99 when strict_guard is enabled.",
+    "name": "pce_surrogate",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "max_degree": {
+          "description": "maximum sparse hyperbolic PCE polynomial degree <= 16 (default 6)",
+          "type": "integer"
+        },
+        "min_q2_loo": {
+          "description": "Blatman-Sudret leave-one-out Q^2 threshold below which strict_guard refuses certification (default 0.99)",
+          "type": "number"
+        },
+        "parameters": {
+          "description": "inline marginal definitions [{name, dist: {kind: 'uniform'|'normal', min/max or mean/sigma}}]",
+          "type": "array"
+        },
+        "q_norm": {
+          "description": "hyperbolic truncation exponent q in (0, 1] (default 1.0)",
+          "type": "number"
+        },
+        "qoi_name": {
+          "description": "output quantity label recorded in UqQuantity (defaults to quantity or 'qoi')",
+          "type": "string"
+        },
+        "quantity": {
+          "description": "output scalar quantity key from sweep_table numbers or metrics (e.g. 'eigenvalue[0].re' or 'ems.eigenvalue[0].re')",
+          "type": "string"
+        },
+        "samples": {
+          "description": "inline N x D sample matrix matching parameters when not using a sweep",
+          "type": "array"
+        },
+        "strict_guard": {
+          "description": "refuse surrogate certification when Q^2_LOO < min_q2_loo and isolate error as epistemic (default true)",
+          "type": "boolean"
+        },
+        "sweep": {
+          "description": "completed QMC sweep id from sweep_run (provides marginals and samples)",
+          "type": "integer"
+        },
+        "unit": {
+          "description": "physical unit label for the surrogate output",
+          "type": "string"
+        },
+        "values": {
+          "description": "inline length-N scalar response vector matching samples",
+          "type": "array"
+        },
+        "wait_s": {
+          "description": "seconds to wait if the sweep is still running (default 300)",
+          "type": "number"
+        }
+      },
+      "required": [],
+      "type": "object"
+    },
+    "title": "Fit sparse PCE surrogate and Sobol indices"
   },
   {
     "access": "expensive",

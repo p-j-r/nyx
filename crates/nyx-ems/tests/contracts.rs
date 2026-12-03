@@ -196,6 +196,7 @@ fn kernel_stage_api_is_public() {
     let _ = (nyx_ems::assemble_modes_complex, nyx_ems::solve_mode_pairs_complex, nyx_ems::mode_fields_complex_cells);
     let _ = (nyx_ems::assemble_axisym, nyx_ems::solve_axisym_pairs, nyx_ems::axisym_fields_cells);
     let _ = (nyx_ems::assemble_emw_eigen, nyx_ems::solve_emw_modes, nyx_ems::emw_eigen_fields);
+    let _ = (nyx_ems::assemble_dispersive_qnm, nyx_ems::solve_dispersive_qnm_modes, nyx_ems::solve_dispersive_qnm);
     let _ = (nyx_ems::assemble_bloch, nyx_ems::solve_bloch_eigen, nyx_ems::bloch_fields_cells);
     let _ = (nyx_ems::assemble_eme, nyx_ems::solve_eme_cascade, nyx_ems::eme_fields);
     let _ = (nyx_ems::eme_length_sweep, nyx_ems::eme_periodicity_sweep, nyx_ems::eme_mode_sweep);

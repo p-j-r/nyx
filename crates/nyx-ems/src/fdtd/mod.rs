@@ -17,6 +17,7 @@
 //!    `nyx-analysis::farfield` NFFFT).
 
 pub mod ade_pml;
+pub mod adjoint;
 #[cfg(feature = "gpu")]
 pub mod gpu;
 pub mod grid;
@@ -276,6 +277,7 @@ pub struct PreparedTimeMonitor {
     pub sample_stride: usize,
     pub prony_freq_range_hz: Option<[f64; 2]>,
     pub prony_start_time_s: Option<f64>,
+    pub resonance_finder: Option<String>,
 }
 
 /// Stage 1 output of `Study::Fdtd` (`ADR 9`): assembled Yee grid, subpixel materials, ADE/CPML operators,
@@ -598,6 +600,7 @@ pub fn assemble_fdtd(mesh: &Mesh, problem: &Problem) -> Result<FdtdAssembly, Str
                 sample_stride,
                 prony_freq_range_hz,
                 prony_start_time_s,
+                resonance_finder,
             } => {
                 time_monitors.push(PreparedTimeMonitor {
                     name: name.clone(),
@@ -606,6 +609,7 @@ pub fn assemble_fdtd(mesh: &Mesh, problem: &Problem) -> Result<FdtdAssembly, Str
                     sample_stride: (*sample_stride).max(1),
                     prony_freq_range_hz: *prony_freq_range_hz,
                     prony_start_time_s: *prony_start_time_s,
+                    resonance_finder: resonance_finder.clone(),
                 });
             }
         }
@@ -757,7 +761,11 @@ pub fn solve_fdtd(asm: &FdtdAssembly) -> Result<FdtdSolve, String> {
             let start_idx = ts.iter().position(|&t| t >= t_start).unwrap_or(0);
             let dt_samp = asm.dt * (tm.sample_stride as f64);
             if vs.len() > start_idx + 16 {
-                find_resonances_prony(&vs[start_idx..], dt_samp, frange, 8)
+                if tm.resonance_finder.as_deref() == Some("fdm") {
+                    crate::fdm::find_resonances_fdm(&vs[start_idx..], dt_samp, frange, 8)
+                } else {
+                    find_resonances_prony(&vs[start_idx..], dt_samp, frange, 8)
+                }
             } else {
                 Vec::new()
             }
@@ -1135,6 +1143,58 @@ pub fn run_fdtd(mesh: &Mesh, problem: &Problem) -> Result<SolveResult, String> {
     let asm = assemble_fdtd(mesh, problem)?;
     let sol = solve_fdtd(&asm)?;
     fdtd_fields(&asm, &sol)
+}
+
+/// Re-evaluates Yee constitutive material slabs and Ampere/Faraday update coefficients on an existing
+/// fixed `YeeGrid` for perturbed problem materials or perturbed simplex mesh (`ADR 0152`).
+pub(crate) fn rebuild_fdtd_materials_and_coeffs_on_grid(
+    mesh: &Mesh,
+    problem: &Problem,
+    grid: &YeeGrid,
+    dt: f64,
+    cpml: &CpmlState,
+    disp_override: &BTreeMap<i32, DispersiveDomainSpec>,
+    base_cfg: &FdtdStudyConfig,
+) -> Result<(YeeMaterialCoeffs, AdeAndAmpereCoeffs), String> {
+    let d_simplex = discretise(mesh).map_err(|e| e.to_string())?;
+    let mut cfg = base_cfg.clone();
+    inherit_problem_bcs_and_ports(&d_simplex, problem, &mut cfg)?;
+    let (media, disp_map, _) = resolve_fdtd_media(&d_simplex, problem, &cfg)?;
+    let default_medium = media.get(&0).copied().unwrap_or_default();
+    let periodic = cfg.boundaries.periodic_axes();
+    let pec_dom_set: BTreeSet<i32> = cfg.pec_domains.iter().copied().collect();
+    let pec_facet_set: BTreeSet<i32> = problem.pec.iter().copied().collect();
+    let oracle = if let Some(ref flist) = cfg.geom_feature_list {
+        let ev = Arc::new(Evaluator::new().eval(flist, Tier::Complex).map_err(|e| e.to_string())?);
+        let labels = femcore::geom::labels::compile(&ev).map_err(|e| e.to_string())?;
+        FdtdGeometryOracle::from_geom(ev, &labels, pec_dom_set, cfg.outside_is_pec, periodic, grid.bounds())
+    } else {
+        FdtdGeometryOracle::from_simplex(
+            &d_simplex,
+            pec_dom_set,
+            &pec_facet_set,
+            cfg.outside_is_pec,
+            periodic,
+            grid.bounds(),
+        )
+    };
+    let mut disp_all = disp_map;
+    for (&k, v) in disp_override {
+        disp_all.entry(k).or_insert_with(|| v.clone());
+    }
+    let disp_dom_set: BTreeSet<i32> = disp_all.keys().copied().collect();
+    let mats = subpixel::assemble_yee_materials(
+        grid,
+        &oracle,
+        &media,
+        default_medium,
+        &disp_dom_set,
+        cfg.subpixel,
+        cfg.conformal_pec,
+        cfg.dm_min_edge_frac,
+    );
+    let coeffs = AdeAndAmpereCoeffs::build(grid, &mats, cpml, &disp_all, dt);
+    Ok((mats, coeffs))
 }
 
 // ------------------------------------------------------------------ Helpers: Media, Ports, Broadband Mode Interpolation, Periodic E
@@ -1677,19 +1737,25 @@ pub(super) fn apply_periodic_e_updates(
 
     let stretch_psi = |ax: &ade_pml::CpmlAxis1d,
                        idx: usize,
-                       psi_re: &mut [f64],
-                       psi_im: Option<&mut [f64]>,
-                       g: usize,
+                       ix: usize,
+                       iy: usize,
+                       iz: usize,
+                       psi_re: &mut ade_pml::CpmlStrip,
+                       psi_im: Option<&mut ade_pml::CpmlStrip>,
                        d_raw: C|
      -> C {
-        if !ax.has_cpml() || !ax.active_e[idx] {
+        if !ax.has_cpml() {
             return d_raw;
         }
-        psi_re[g] = ax.b_e[idx] * psi_re[g] + ax.c_e[idx] * d_raw.re;
-        let re = ax.inv_kappa_e[idx] * d_raw.re + psi_re[g];
+        let slot = ax.e_map[idx];
+        if slot == usize::MAX {
+            return d_raw;
+        }
+        let pr = psi_re.update(ix, iy, iz, slot, ax.b_e[idx], ax.c_e[idx], d_raw.re);
+        let re = ax.inv_kappa_e[idx] * d_raw.re + pr;
         let im = if let Some(pi) = psi_im {
-            pi[g] = ax.b_e[idx] * pi[g] + ax.c_e[idx] * d_raw.im;
-            ax.inv_kappa_e[idx] * d_raw.im + pi[g]
+            let p_i = pi.update(ix, iy, iz, slot, ax.b_e[idx], ax.c_e[idx], d_raw.im);
+            ax.inv_kappa_e[idx] * d_raw.im + p_i
         } else {
             d_raw.im
         };
@@ -1801,9 +1867,11 @@ pub(super) fn apply_periodic_e_updates(
                     let dhx_dz = stretch_psi(
                         &cpml_re.z,
                         iz,
+                        0,
+                        iy,
+                        iz,
                         &mut cpml_re.psi_ey_z,
-                        cpml_im.as_deref_mut().map(|cp| &mut cp.psi_ey_z[..]),
-                        g0,
+                        cpml_im.as_deref_mut().map(|cp| &mut cp.psi_ey_z),
                         dhx_raw,
                     );
                     let hz_hi = read_h(2, 0, iy as isize, iz as isize, f_re, f_im.as_deref());
@@ -1834,9 +1902,11 @@ pub(super) fn apply_periodic_e_updates(
                         stretch_psi(
                             &cpml_re.y,
                             iy,
+                            0,
+                            iy,
+                            iz,
                             &mut cpml_re.psi_ez_y,
-                            cpml_im.as_deref_mut().map(|cp| &mut cp.psi_ez_y[..]),
-                            g0,
+                            cpml_im.as_deref_mut().map(|cp| &mut cp.psi_ez_y),
                             dhx_raw,
                         )
                     };
@@ -1873,9 +1943,11 @@ pub(super) fn apply_periodic_e_updates(
                     let dhy_dz = stretch_psi(
                         &cpml_re.z,
                         iz,
+                        ix,
+                        0,
+                        iz,
                         &mut cpml_re.psi_ex_z,
-                        cpml_im.as_deref_mut().map(|cp| &mut cp.psi_ex_z[..]),
-                        g0,
+                        cpml_im.as_deref_mut().map(|cp| &mut cp.psi_ex_z),
                         dhy_raw,
                     );
                     let curl = (hz_hi - hz_lo) * inv_ddy - dhy_dz;
@@ -1897,9 +1969,11 @@ pub(super) fn apply_periodic_e_updates(
                     let dhy_dx = stretch_psi(
                         &cpml_re.x,
                         ix,
+                        ix,
+                        0,
+                        iz,
                         &mut cpml_re.psi_ez_x,
-                        cpml_im.as_deref_mut().map(|cp| &mut cp.psi_ez_x[..]),
-                        g0,
+                        cpml_im.as_deref_mut().map(|cp| &mut cp.psi_ez_x),
                         dhy_raw,
                     );
                     let hx_hi = read_h(0, ix as isize, 0, iz as isize, f_re, f_im.as_deref());
@@ -1957,9 +2031,11 @@ pub(super) fn apply_periodic_e_updates(
                         stretch_psi(
                             &cpml_re.y,
                             iy,
+                            ix,
+                            iy,
+                            0,
                             &mut cpml_re.psi_ex_y,
-                            cpml_im.as_deref_mut().map(|cp| &mut cp.psi_ex_y[..]),
-                            g0,
+                            cpml_im.as_deref_mut().map(|cp| &mut cp.psi_ex_y),
                             dhz_raw,
                         )
                     };
@@ -1989,9 +2065,11 @@ pub(super) fn apply_periodic_e_updates(
                     let dhz_dx = stretch_psi(
                         &cpml_re.x,
                         ix,
+                        ix,
+                        iy,
+                        0,
                         &mut cpml_re.psi_ey_x,
-                        cpml_im.as_deref_mut().map(|cp| &mut cp.psi_ey_x[..]),
-                        g0,
+                        cpml_im.as_deref_mut().map(|cp| &mut cp.psi_ey_x),
                         dhz_raw,
                     );
                     let curl = (hx_hi - hx_lo) * inv_ddz - dhz_dx;

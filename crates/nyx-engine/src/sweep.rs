@@ -40,6 +40,7 @@ pub(crate) struct Sweep {
     pub points: Vec<Point>,
     pub qmc_job: Option<JobId>,
     pub qmc_summary: Option<Value>,
+    pub qmc_dims: Option<Vec<QmcParamDim>>,
 }
 
 #[derive(Clone, Debug)]
@@ -560,8 +561,10 @@ impl Engine {
             let seconds = per_point["solve"]["seconds"].as_f64().map(|s| s * listed.len() as f64);
             json!({ "per_point": per_point, "points": listed.len(), "seconds_estimate": seconds })
         });
-        self.sweeps
-            .insert(id, Sweep { name: name.clone(), targets: resolved, points, qmc_job: None, qmc_summary: None });
+        self.sweeps.insert(
+            id,
+            Sweep { name: name.clone(), targets: resolved, points, qmc_job: None, qmc_summary: None, qmc_dims: None },
+        );
         Ok(json!({
             "sweep": id, "name": name, "points": listed, "cost": cost,
             "note": "the points are queued at their priority and run one at a time; sweep_table shows them as they finish, and the current project and results are not touched",
@@ -645,7 +648,14 @@ impl Engine {
 
         self.sweeps.insert(
             id,
-            Sweep { name: name.clone(), targets: resolved_targets, points, qmc_job: Some(job_id), qmc_summary: None },
+            Sweep {
+                name: name.clone(),
+                targets: resolved_targets,
+                points,
+                qmc_job: Some(job_id),
+                qmc_summary: None,
+                qmc_dims: Some(qmc.dims.clone()),
+            },
         );
 
         let dim_meta: Vec<Value> =
@@ -688,7 +698,7 @@ impl Engine {
         }
     }
 
-    fn sweep_table(&mut self, args: &Value) -> Result<Value, Error> {
+    pub(crate) fn sweep_table(&mut self, args: &Value) -> Result<Value, Error> {
         let Some(id) = args.get("sweep").filter(|v| !v.is_null()) else {
             return Ok(json!(self
                 .sweeps

@@ -40,9 +40,9 @@ pub use circuit::{
     ExtendedBasis, FluxGrouping, GyratorCoupling, MutualInductance, SingularPolicy, SubsystemTree,
 };
 pub use cqed::{
-    AdaptPassRecord, CapacitanceMatrixData, CircuitRom, DrivenPortData, ElectroAmrData, InductanceMatrixData,
-    ModeEnergyRow, RomPort, TlsInterfaceSpec, TlsInterfaces, TlsMeta, CAPACITANCE_KEY, CIRCUIT_ROM_KEY,
-    DRIVEN_PORT_KEY, ELECTRO_AMR_KEY, INDUCTANCE_KEY, TLS_META_KEY,
+    AdaptPassRecord, CapacitanceMatrixData, CellErrorIndicator, CircuitRom, DrivenPortData, ElectroAmrData,
+    InductanceMatrixData, ModeEnergyRow, RomPort, TlsInterfaceSpec, TlsInterfaces, TlsMeta, CAPACITANCE_KEY,
+    CELL_ERROR_KEY, CIRCUIT_ROM_KEY, DRIVEN_PORT_KEY, ELECTRO_AMR_KEY, INDUCTANCE_KEY, TLS_META_KEY,
 };
 pub use decode::{
     audit_active_materials, materials_by_label_checked, tls_interface_from_material_name, tls_interfaces_from_spec,

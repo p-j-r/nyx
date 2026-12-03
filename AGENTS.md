@@ -22,7 +22,7 @@ Desktop and headless multiphysics simulation workbench for photonics, phononics,
 | `docs/` | `HOW_IT_WORKS.md`, `MATERIALS.md`, `HOST_SETUP.md`, generated command reference `api/`, `architecture/`, `vvuq/`, `scripting-samples/`, reports; `history/` holds earlier plans, proposals, and status logs (read-only archive) |
 | `docs/architecture/` | C4 model (`workspace.dsl`, matches the crate layering test) and C4 set in `c4/`, the ADRs (`adr/`, up to ADR 146, index `ADR_INDEX.md`), `CODE_TO_ADR.md` (every tracked file has a row), interface `contracts/`. Read `README.md` there first |
 | `website/` | Zola static project hub and standalone `website/site-prep` extractor generating sanitized JSON data and theme tokens from repo sources (ADR 134); `website/public/` and `website/site-prep/target/` are git-ignored |
-| `formal/` | Lean 4 formal verification suite (`core/` zero-Mathlib `C1`/`B1`/`A1`, `binary/` AArch64 ELF `A4`/`A1-pure`/`C1-FP`, `math/` Mathlib `C4a`/`C2`/`C4b`/`C3`, `harnesses/` excluded from `[workspace]`, `kernel-lock.json`, POSIX `scripts/`; ADR 150) |
+| `formal/` | Lean 4 formal verification suite (`core/` zero-Mathlib `C1`/`B1`/`A1`, `binary/` AArch64 ELF `A4`/`A1-pure`/`C1-FP`, `math/` Mathlib `C4a`/`C2`/`C4b`/`C3`, `harnesses/` excluded from `[workspace]`, `kernel-lock.json`, POSIX `scripts/`; ADR 155) |
 | `tools/` | `vvuq_ci.sh` / `vvuq_ci.ps1` (CI tiers), `vvuq_telemetry.py` (CI telemetry, the one tracked Python file), `package_dist.sh`, `bench_mesh3d.sh`, `ux-shots.sh`, `gen_site_figures.{ps1,sh}`, `workflows/` |
 | `.github/workflows/` | `vvuq-ci.yml` (Tier 1 on PRs with Rust path filter so website/docs PRs run fast ADR checks, Tier 2/3 on `main`, tags, and nightly), `pages.yml` (Zola hub check + GitHub Pages deploy), and `release.yml` (binaries for Windows, Linux, and macOS on `v*` tags) |
 | `runs/`, `dist/`, `release-out/` | local outputs, git-ignored; never commit results |
@@ -39,7 +39,7 @@ cargo clippy --release --workspace --all-targets --no-deps -- -D warnings   # wo
 cargo fmt -p geom -p nyx-physics -p nyx-dfs -p nyx-sms -p nyx-ems -p nyx-analysis -p nyx-engine   # only these crates are rustfmt-formatted (settings as geom); the others are left as written (ADR 65)
 cargo test --release -p femcore -p geom -p nyx-store -p nyx-mcp -p nyx-physics -p nyx-dfs -p nyx-sms -p nyx-ems -p nyx-engine --test contracts --test layering   # interface contracts (ADR 19)
 bash docs/architecture/check_code_to_adr.sh                 # every tracked file has an ADR row
-bash formal/scripts/verify.sh                                 # Lean 4 Core (--paranoid), AArch64 Binary, Mathlib, ELF digests & vector checks (ADR 150)
+bash formal/scripts/verify.sh                                 # Lean 4 Core (--paranoid), AArch64 Binary, Mathlib, ELF digests & vector checks (ADR 155)
 cargo test --release -p nyx-engine --test h5                 # results files (no external HDF5 library needed, ADR 107; NYX_REQUIRE_H5PY=1 makes h5py cross-check mandatory)
 cargo run --manifest-path website/site-prep/Cargo.toml -- --repo . --out website --check   # website data extraction & confidentiality check (ADR 134)
 zola --root website check && zola --root website build      # static site link & build verification

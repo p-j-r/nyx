@@ -2,7 +2,7 @@
 // Copyright (C) 2026 p-j-r
 
 //! Thin monomorphization harness exporting `femcore::meshing::curve3` pure scalar
-//! IEEE-754 Bernstein guard routines for AArch64 ELF formal verification (Track C1-FP, ADR 150).
+//! IEEE-754 Bernstein guard routines for AArch64 ELF formal verification (Track C1-FP, ADR 155).
 
 use femcore::meshing::curve3::{
     bernstein_is_finite_pos_det, bernstein_margin_f64, bernstein_scalar_guard,

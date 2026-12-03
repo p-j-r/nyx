@@ -182,3 +182,37 @@ fn spd_laplacian_zero_rhs_and_nonzero_initial_guess() {
     let err = x.iter().zip(&exact).map(|(p, q)| (p - q).abs()).fold(0.0, f64::max);
     assert!(err < 1e-6, "{err}");
 }
+
+#[test]
+fn ill_conditioned_system_uses_qr_harmonic_ritz_without_cholesky_breakdown() {
+    // Spectrum spanning ~1e8 triggers normal-equations Cholesky failure in old G^H G;
+    // MGS thin-QR + QZ generalized eigensolver stays stable and converges monotonically.
+    let n = 80;
+    let mut triplets = Vec::new();
+    for i in 0..n {
+        let d = if i < 4 {
+            1e-8 * (i + 1) as f64
+        } else {
+            1.0 + (i as f64) * 1e-2
+        };
+        triplets.push((i, i, C64::new(d, 0.05 * ((i as f64).sin()))));
+        if i + 1 < n {
+            let c = C64::new(0.02, -0.01);
+            triplets.push((i, i + 1, c));
+            triplets.push((i + 1, i, -c * 0.5));
+        }
+    }
+    let a = Csr::from_triplets(n, n, &triplets).unwrap();
+    let b = random_vector::<C64>(n, 42);
+    let mut x = vec![C64::ZERO; n];
+    let mut solver = GcroDr::new(GcroDrOptions {
+        tol: tol(1e-8, 2000),
+        m: 20,
+        k: 8,
+        ..Default::default()
+    });
+    let info = solver.solve(&a, &Identity, &b, &mut x);
+    assert!(info.reason.is_converged(), "{:?} after {} its (cycles {})", info.reason, info.iterations, solver.stats().cycles);
+    assert!(rel_residual(&a, &x, &b) < 1e-6, "residual {}", rel_residual(&a, &x, &b));
+    assert!(solver.recycled_dim() > 0);
+}

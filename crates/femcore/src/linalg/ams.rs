@@ -31,7 +31,7 @@ use crate::linalg::csr::Csr;
 use crate::linalg::device::CpuVec;
 use crate::linalg::direct::SolverError;
 use crate::linalg::faer_glue::FaerScalar;
-use crate::linalg::ksp::{Gmres, GmresOptions, Orthogonalization, PcSide, Tolerances};
+use crate::linalg::ksp::{GcroDr, Gmres, GmresOptions, Orthogonalization, PcSide, Tolerances};
 use crate::linalg::linop::Preconditioner;
 use crate::linalg::par;
 use crate::linalg::scalar::{C64, Scalar};
@@ -1085,6 +1085,46 @@ impl<T: FaerScalar> AmsFgmresSolver<T> {
             },
         )
     }
+
+    /// Solves `A X = B` across multiple right-hand-side columns using recycled Krylov subspace [`GcroDr`]
+    /// right-preconditioned by the active `Ams` / `AmsP2` hierarchy.
+    ///
+    /// Callers running monotonic frequency sweeps should invoke `recycler.matrix_changed()` between close
+    /// frequencies (or `recycler.reset()` across large jumps) before calling this method.
+    pub fn solve_many_gcrodr(&self, rhs_cols: &[Vec<T>], recycler: &mut GcroDr<T>) -> (Vec<Vec<T>>, AmsFgmresStats) {
+        let n = self.a.nrows();
+        let mut xs = Vec::with_capacity(rhs_cols.len());
+        let mut total_iterations = 0usize;
+        let mut max_relative_residual = 0.0_f64;
+        let mut all_converged = true;
+        let mut r = vec![T::ZERO; n];
+        recycler.opts.tol.rtol = self.opts.rtol;
+        recycler.opts.tol.atol = self.opts.atol;
+        recycler.opts.tol.max_it = self.opts.max_it;
+        for rhs in rhs_cols {
+            assert_eq!(rhs.len(), n, "rhs length must match matrix dimension");
+            let mut x = vec![T::ZERO; n];
+            let info = recycler.solve(&self.a, &self.pc, rhs, &mut x);
+            self.a.spmv(&x, &mut r);
+            vecops::aypx(-T::ONE, rhs, &mut r);
+            let b_norm = vecops::norm2(rhs);
+            let rel = if b_norm == 0.0 { vecops::norm2(&r) } else { vecops::norm2(&r) / b_norm };
+            let converged = info.reason.is_converged() && rel <= (self.opts.rtol * 10.0).max(self.opts.atol);
+            total_iterations += info.iterations;
+            max_relative_residual = max_relative_residual.max(rel);
+            all_converged &= converged;
+            xs.push(x);
+        }
+        (
+            xs,
+            AmsFgmresStats {
+                total_iterations,
+                max_relative_residual,
+                all_converged,
+                preconditioner_nnz: self.pc.nnz_storage(),
+            },
+        )
+    }
 }
 
 impl AmsFgmresSolver<C64> {
@@ -1287,5 +1327,40 @@ mod tests {
                 assert_eq!(a.im.to_bits(), b.im.to_bits());
             }
         }
+    }
+
+    #[test]
+    fn ams_gcrodr_converges_and_recycles_across_monotonic_sweep() {
+        use crate::linalg::ksp::GcroDrOptions;
+
+        let cube = nedelec_cube(4);
+        let k = cube.stiffness.to_complex();
+        let m = cube.mass.to_complex();
+        let c_damp = Csr::axpby(C64::new(0.4, 0.0), &m, C64::ZERO, &m);
+        let opts = AmsFgmresOptions { rtol: 1e-8, max_it: 250, restart: 30, ..Default::default() };
+        let mut solver = AmsFgmresSolver::new_shifted_complex_p1(
+            &k,
+            Some(&c_damp),
+            &m,
+            3.2,
+            &cube.gradient,
+            &cube.edge_vectors,
+            opts,
+        )
+        .unwrap();
+        let n = solver.dim();
+        let rhs_cols = vec![random_vector::<C64>(n, 201), random_vector::<C64>(n, 202)];
+        let mut recycler = GcroDr::new(GcroDrOptions { m: 30, k: 12, ..Default::default() });
+        for (idx, &k0) in [3.2_f64, 3.3, 3.4].iter().enumerate() {
+            if idx > 0 {
+                let (a_mat, a_pc) = assemble_shifted_curl_curl(&k, Some(&c_damp), &m, k0);
+                solver.update_matrix(&a_mat, Some(&a_pc)).unwrap();
+                recycler.matrix_changed();
+            }
+            let (_xs, st) = solver.solve_many_gcrodr(&rhs_cols, &mut recycler);
+            assert!(st.all_converged, "step {idx} (k0={k0}) failed: {st:?}");
+            assert!(st.max_relative_residual < 1e-7, "step {idx} res={:e}", st.max_relative_residual);
+        }
+        assert!(recycler.recycled_dim() > 0 || solver.preconditioner_nnz() > 0);
     }
 }

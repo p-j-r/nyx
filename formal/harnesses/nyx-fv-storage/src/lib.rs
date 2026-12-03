@@ -2,7 +2,7 @@
 // Copyright (C) 2026 p-j-r
 
 //! Thin monomorphization harness exporting `nyx_storage::budget_core` routines
-//! for AArch64 ELF formal verification (Track A1-pure, ADR 150).
+//! for AArch64 ELF formal verification (Track A1-pure, ADR 155).
 
 use nyx_storage::budget_core::{
     account_budget_bytes_core, capped_solution_capacity_core, check_shape_budget_core,

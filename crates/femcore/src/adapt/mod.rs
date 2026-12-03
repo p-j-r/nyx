@@ -2,7 +2,10 @@
 
 pub mod drive;
 pub mod drive3;
+pub mod dwr;
 pub mod electro;
+pub mod estimate;
+pub mod estimate3;
 pub mod field;
 pub mod field3;
 pub mod geom;
@@ -11,11 +14,9 @@ pub mod maxwell;
 pub mod metric;
 pub mod ops;
 pub mod ops3;
+pub mod timer;
 pub mod topo;
 pub mod topo3;
-pub mod estimate;
-pub mod estimate3;
-pub mod timer;
 pub mod work;
 
 /// What the estimators read of a result: the plot fields of every solution as `(flat name, values per dof)`. Implemented for the result

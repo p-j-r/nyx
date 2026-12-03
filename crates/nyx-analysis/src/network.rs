@@ -19,7 +19,10 @@
 //! - **Touchstone v1.1 (`.sNp`)**: Formats multi-port scattering parameters in `"RI"`, `"MA"`, or `"DB"` format.
 #![allow(clippy::needless_range_loop)]
 
+use crate::bode_fano_core::{bode_fano_from_driven_port, BodeFanoReport, BodeFanoRequest};
+use crate::circuit::bode_fano::compute_bode_fano_bounds;
 use crate::epr::{assemble_rom_damping, is_nonlinear_port, jj_inv_l_tot, resolve_ports_with_overrides, C0, EPS0, MU0};
+use crate::passivity::scaled_hermitian_eig;
 use crate::Analysis;
 use femcore::linalg::dense::{schur, solve_small, Dense};
 use femcore::linalg::driver::{dense_eigh, dense_gen_eigh};
@@ -27,7 +30,7 @@ use femcore::linalg::scalar::{Scalar, C64};
 use nyx_physics::{CircuitRom, DrivenPortData, Error, Mesh, RomPort, SolveResult};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::f64::consts::PI;
+use std::f64::consts::{FRAC_PI_4, PI};
 use std::fmt::Write as _;
 use std::time::Instant;
 
@@ -134,6 +137,35 @@ impl S21CircleFit {
     }
 }
 
+/// Wigner–Smith time-delay analysis report (`Q_WS(omega) = +j S^H dS/domega`, seconds).
+#[derive(Clone, Debug, PartialEq)]
+pub struct WignerSmithReport {
+    pub freqs_hz: Vec<f64>,
+    pub eigen_delays_s: Vec<Vec<f64>>,
+    pub trace_s: Vec<f64>,
+    pub max_non_hermiticity_defect: f64,
+    pub unitarity_defects: Vec<f64>,
+    pub derivative_method: String,
+    pub phase_jump_warning: Option<String>,
+}
+
+impl WignerSmithReport {
+    pub fn to_json(&self) -> Value {
+        let mut obj = json!({
+            "freqs_Hz": self.freqs_hz,
+            "eigen_delays_s": self.eigen_delays_s,
+            "trace_s": self.trace_s,
+            "max_non_hermiticity_defect": self.max_non_hermiticity_defect,
+            "unitarity_defects": self.unitarity_defects,
+            "derivative_method": self.derivative_method,
+        });
+        if let Some(ref warn) = self.phase_jump_warning {
+            obj["phase_jump_warning"] = json!(warn);
+        }
+        obj
+    }
+}
+
 /// Typed output of [`network`] and [`network_with_params`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct NetworkReport {
@@ -147,7 +179,10 @@ pub struct NetworkReport {
     pub bbq_modes: Vec<BbqMode>,
     pub max_foster_zero_residual_s: Option<f64>,
     pub s21_fit: Option<S21CircleFit>,
+    pub wigner_smith: Option<WignerSmithReport>,
+    pub bode_fano: Option<BodeFanoReport>,
     pub touchstone_snp: Option<String>,
+    pub macromodel: Option<crate::macromodel::MacromodelReport>,
     pub elapsed_s: f64,
 }
 
@@ -170,8 +205,21 @@ impl NetworkReport {
         if let Some(ref fit) = self.s21_fit {
             obj["s21_fit"] = fit.to_json();
         }
+        if let Some(ref ws) = self.wigner_smith {
+            obj["wigner_smith"] = ws.to_json();
+        }
+        if let Some(ref bf) = self.bode_fano {
+            if let Ok(v) = serde_json::to_value(bf) {
+                obj["bode_fano"] = v;
+            }
+        }
         if let Some(ref snp) = self.touchstone_snp {
             obj["touchstone_snp"] = json!(snp);
+        }
+        if let Some(ref mm) = self.macromodel {
+            if let Ok(v) = serde_json::to_value(mm) {
+                obj["macromodel"] = v;
+            }
         }
         obj
     }
@@ -244,6 +292,9 @@ struct NetworkParams {
     has_explicit_branch: bool,
     freqs_hz: Option<Vec<f64>>,
     touchstone_format: Option<TouchstoneFormat>,
+    wigner_smith: bool,
+    bode_fano: Option<BodeFanoRequest>,
+    macromodel: Option<crate::macromodel::MacromodelOptions>,
 }
 
 impl NetworkParams {
@@ -257,6 +308,9 @@ impl NetworkParams {
                 has_explicit_branch: false,
                 freqs_hz: None,
                 touchstone_format: None,
+                wigner_smith: false,
+                bode_fano: None,
+                macromodel: None,
             });
         }
         let map = params
@@ -358,6 +412,32 @@ impl NetworkParams {
             _ => return Err(Error::invalid("touchstone_format must be 'RI', 'MA', or 'DB'")),
         };
 
+        let wigner_smith = match map.get("wigner_smith") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            _ => return Err(Error::invalid("wigner_smith must be a boolean")),
+        };
+
+        let bode_fano: Option<BodeFanoRequest> = match map.get("bode_fano") {
+            None | Some(Value::Null) => None,
+            Some(Value::Bool(true)) => Some(BodeFanoRequest::default()),
+            Some(Value::Bool(false)) => None,
+            Some(v @ Value::Object(_)) => Some(
+                serde_json::from_value(v.clone())
+                    .map_err(|e| Error::invalid(format!("invalid bode_fano params: {e}")))?,
+            ),
+            _ => return Err(Error::invalid("bode_fano must be a JSON object or boolean")),
+        };
+        let macromodel = match map.get("macromodel") {
+            None | Some(Value::Null) | Some(Value::Bool(false)) => None,
+            Some(Value::Bool(true)) => Some(crate::macromodel::MacromodelOptions::default()),
+            Some(v @ Value::Object(_)) => Some(
+                serde_json::from_value(v.clone())
+                    .map_err(|e| Error::invalid(format!("invalid macromodel params: {e}")))?,
+            ),
+            _ => return Err(Error::invalid("macromodel must be a JSON object or boolean")),
+        };
+
         Ok(Self {
             terminations_ohm,
             active_ports,
@@ -366,6 +446,9 @@ impl NetworkParams {
             has_explicit_branch,
             freqs_hz,
             touchstone_format,
+            wigner_smith,
+            bode_fano,
+            macromodel,
         })
     }
 }
@@ -561,11 +644,12 @@ fn invert_complex_matrix(a: &Dense<C64>) -> Result<Dense<C64>, Error> {
     Err(Error::invalid("complex matrix is numerically singular"))
 }
 
-/// Converts a `p x p` impedance matrix `Z` and positive reference impedances `z0_ports` into `S = (Z_n - I)(Z_n + I)^-1`.
-fn z_to_s_matrix(z_mat: &Dense<C64>, z0_ports: &[f64]) -> Result<Dense<C64>, Error> {
+/// Converts a `p x p` impedance matrix `Z` and positive reference impedances `z0_ports` into
+/// `(S, (Z_n + I)^{-1})` where `S = (Z_n - I)(Z_n + I)^{-1}`.
+fn z_to_s_with_inv(z_mat: &Dense<C64>, z0_ports: &[f64]) -> Result<(Dense<C64>, Dense<C64>), Error> {
     let p = z_mat.rows();
     if p == 0 {
-        return Ok(Dense::zeros(0, 0));
+        return Ok((Dense::zeros(0, 0), Dense::zeros(0, 0)));
     }
     let inv_sqrt_z0: Vec<f64> = z0_ports.iter().map(|&z| 1.0 / z.max(1.0e-30).sqrt()).collect();
     let mut zn_minus = Dense::<C64>::zeros(p, p);
@@ -579,18 +663,50 @@ fn z_to_s_matrix(z_mat: &Dense<C64>, z0_ports: &[f64]) -> Result<Dense<C64>, Err
         }
     }
     let zn_plus_inv = invert_complex_matrix(&zn_plus)?;
-    Ok(zn_minus.matmul(&zn_plus_inv))
+    Ok((zn_minus.matmul(&zn_plus_inv), zn_plus_inv))
 }
 
-/// Evaluates the open-circuit impedance `Z(omega)` (`P x P`) and short-circuit admittance `Y(omega)` (`P x P`)
-/// of `rom` at angular frequency `omega` (rad/s) using passive internal loss `c_internal` (excluding external port loads).
-fn eval_rom_zy_at_omega(
+/// Converts a `p x p` impedance matrix `Z` and positive reference impedances `z0_ports` into `S = (Z_n - I)(Z_n + I)^-1`.
+fn z_to_s_matrix(z_mat: &Dense<C64>, z0_ports: &[f64]) -> Result<Dense<C64>, Error> {
+    z_to_s_with_inv(z_mat, z0_ports).map(|(s, _)| s)
+}
+
+/// Evaluates `dS/domega = 2 (Z_n + I)^{-1} (dZ_n/domega) (Z_n + I)^{-1}` for constant real `z0_ports`.
+fn ds_domega_from_dz(dz_domega: &Dense<C64>, z0_ports: &[f64], zn_plus_inv: &Dense<C64>) -> Dense<C64> {
+    let p = dz_domega.rows();
+    if p == 0 {
+        return Dense::zeros(0, 0);
+    }
+    let inv_sqrt_z0: Vec<f64> = z0_ports.iter().map(|&z| 1.0 / z.max(1.0e-30).sqrt()).collect();
+    let dzn = Dense::from_fn(p, p, |i, j| dz_domega[(i, j)].scale(inv_sqrt_z0[i] * inv_sqrt_z0[j]));
+    let prod = zn_plus_inv.matmul(&dzn).matmul(zn_plus_inv);
+    Dense::from_fn(p, p, |i, j| prod[(i, j)].scale(2.0))
+}
+
+fn solve_rom_system_col(a_mat: &Dense<C64>, rhs: &[C64]) -> Option<Vec<C64>> {
+    if let Some(s) = solve_small(a_mat, rhs) {
+        return Some(s);
+    }
+    let r = a_mat.rows();
+    let mut reg = a_mat.clone();
+    let sc = reg.frobenius().max(1.0e-30);
+    for d in 0..r {
+        reg[(d, d)] += C64::new(0.0, 1.0e-14 * sc);
+    }
+    solve_small(&reg, rhs)
+}
+
+type RomZyDz = (Dense<C64>, Dense<C64>, Option<Dense<C64>>);
+
+/// Evaluates the open-circuit `Z(omega)`, `Y(omega)`, and optionally analytical `dZ/domega`.
+fn eval_rom_zy_core(
     rom: &CircuitRom,
     k_tot: &[Vec<f64>],
     m_tot: &[Vec<f64>],
     c_internal: &[Vec<f64>],
     omega: f64,
-) -> Option<(Dense<C64>, Dense<C64>)> {
+    need_dz: bool,
+) -> Option<RomZyDz> {
     let r = rom.k_r.len();
     let p_ports = rom.ports.len();
     if r == 0 || p_ports == 0 {
@@ -606,38 +722,215 @@ fn eval_rom_zy_at_omega(
         }
     }
 
-    let mut z_mat = Dense::<C64>::zeros(p_ports, p_ports);
     let mut x_cols: Vec<Vec<C64>> = Vec::with_capacity(p_ports);
     for q in 0..p_ports {
         let rhs: Vec<C64> = (0..r).map(|i| C64::new(rom.b_r[i].get(q).copied().unwrap_or(0.0), 0.0)).collect();
-        let sol = if let Some(s) = solve_small(&a_mat, &rhs) {
-            s
-        } else {
-            let mut reg = a_mat.clone();
-            let sc = reg.frobenius().max(1.0e-30);
-            for d in 0..r {
-                reg[(d, d)] += C64::new(0.0, 1.0e-14 * sc);
-            }
-            solve_small(&reg, &rhs)?
-        };
-        x_cols.push(sol);
+        x_cols.push(solve_rom_system_col(&a_mat, &rhs)?);
     }
 
-    let pref = C64::new(0.0, omega * MU0);
-    for p in 0..p_ports {
-        for q in 0..p_ports {
-            let mut acc = C64::ZERO;
+    let bt_mul = |cols: &[Vec<C64>], scale: C64| -> Dense<C64> {
+        let mut out = Dense::<C64>::zeros(p_ports, p_ports);
+        for p in 0..p_ports {
+            for q in 0..p_ports {
+                let mut acc = C64::ZERO;
+                for i in 0..r {
+                    let bp = rom.b_r[i].get(p).copied().unwrap_or(0.0);
+                    if bp != 0.0 {
+                        acc += cols[q][i].scale(bp);
+                    }
+                }
+                out[(p, q)] = scale * acc;
+            }
+        }
+        out
+    };
+
+    let z_mat = bt_mul(&x_cols, C64::new(0.0, omega * MU0));
+    let y_mat = invert_complex_matrix(&z_mat).ok()?;
+
+    let dz_opt = if need_dz {
+        let inv_c0 = 1.0 / C0;
+        let mut dx_cols = Vec::with_capacity(p_ports);
+        for xq in &x_cols {
+            let mut rhs = vec![C64::ZERO; r];
             for i in 0..r {
-                let bp = rom.b_r[i].get(p).copied().unwrap_or(0.0);
-                if bp != 0.0 {
-                    acc += x_cols[q][i].scale(bp);
+                let mut acc = C64::ZERO;
+                for j in 0..r {
+                    let da_re = -2.0 * k0 * inv_c0 * m_tot[i][j];
+                    let da_im = if c_internal.len() == r { inv_c0 * c_internal[i][j] } else { 0.0 };
+                    acc -= C64::new(da_re, da_im) * xq[j];
+                }
+                rhs[i] = acc;
+            }
+            dx_cols.push(solve_rom_system_col(&a_mat, &rhs)?);
+        }
+        let dz_a = bt_mul(&x_cols, C64::new(0.0, MU0));
+        let dz_b = bt_mul(&dx_cols, C64::new(0.0, omega * MU0));
+        let dz = Dense::from_fn(p_ports, p_ports, |i, j| dz_a[(i, j)] + dz_b[(i, j)]);
+        Some(dz)
+    } else {
+        None
+    };
+
+    Some((z_mat, y_mat, dz_opt))
+}
+
+/// Evaluates the open-circuit impedance `Z(omega)` (`P x P`) and short-circuit admittance `Y(omega)` (`P x P`)
+/// of `rom` at angular frequency `omega` (rad/s) using passive internal loss `c_internal` (excluding external port loads).
+fn eval_rom_zy_at_omega(
+    rom: &CircuitRom,
+    k_tot: &[Vec<f64>],
+    m_tot: &[Vec<f64>],
+    c_internal: &[Vec<f64>],
+    omega: f64,
+) -> Option<(Dense<C64>, Dense<C64>)> {
+    eval_rom_zy_core(rom, k_tot, m_tot, c_internal, omega, false).map(|(z, y, _)| (z, y))
+}
+
+fn ds_domega_finite_diff(freqs_hz: &[f64], s_mats: &[Dense<C64>]) -> Vec<Dense<C64>> {
+    let n = freqs_hz.len();
+    let p = s_mats.first().map_or(0, Dense::rows);
+    let mut derivs = Vec::with_capacity(n);
+    if n == 2 {
+        let dw = 2.0 * PI * (freqs_hz[1] - freqs_hz[0]);
+        let ds = Dense::from_fn(p, p, |r, c| (s_mats[1][(r, c)] - s_mats[0][(r, c)]).scale(1.0 / dw));
+        derivs.push(ds.clone());
+        derivs.push(ds);
+        return derivs;
+    }
+    for k in 0..n {
+        let (ia, ib, ic, mode) = if k == 0 {
+            (0, 1, 2, 0u8)
+        } else if k + 1 == n {
+            (n - 3, n - 2, n - 1, 2u8)
+        } else {
+            (k - 1, k, k + 1, 1u8)
+        };
+        let h1 = 2.0 * PI * (freqs_hz[ib] - freqs_hz[ia]);
+        let h2 = 2.0 * PI * (freqs_hz[ic] - freqs_hz[ib]);
+        let sum = h1 + h2;
+        let (ca, cb, cc) = match mode {
+            0 => (-(2.0 * h1 + h2) / (h1 * sum), sum / (h1 * h2), -h1 / (h2 * sum)),
+            1 => (-h2 / (h1 * sum), (h2 - h1) / (h1 * h2), h1 / (h2 * sum)),
+            _ => (h2 / (h1 * sum), -sum / (h1 * h2), (h1 + 2.0 * h2) / (h2 * sum)),
+        };
+        derivs.push(Dense::from_fn(p, p, |r, c| {
+            s_mats[ia][(r, c)].scale(ca) + s_mats[ib][(r, c)].scale(cb) + s_mats[ic][(r, c)].scale(cc)
+        }));
+    }
+    derivs
+}
+
+/// Evaluates the Wigner–Smith time-delay matrix `Q_WS(omega) = +j S^H dS/domega` (`e^{+j*omega*t}` phasor).
+fn compute_wigner_smith(
+    freqs_hz: &[f64],
+    s_mats: &[Dense<C64>],
+    analytic_ds: Option<&[Dense<C64>]>,
+) -> Result<WignerSmithReport, Error> {
+    let n = freqs_hz.len();
+    let p = s_mats.first().map_or(0, Dense::rows);
+    if n == 0 || s_mats.len() != n || p == 0 {
+        return Err(Error::invalid("wigner_smith requires non-empty ports and frequency grid"));
+    }
+    if analytic_ds.is_none() && n < 2 {
+        return Err(Error::invalid("wigner_smith requires at least 2 frequencies for finite-difference derivative"));
+    }
+
+    let mut max_phase_jump = 0.0_f64;
+    for k in 0..n.saturating_sub(1) {
+        let s0 = &s_mats[k];
+        let s1 = &s_mats[k + 1];
+        for r in 0..p {
+            for c in 0..p {
+                let a = s0[(r, c)];
+                let b = s1[(r, c)];
+                if a.norm() > 1.0e-2 && b.norm() > 1.0e-2 {
+                    max_phase_jump = max_phase_jump.max((b * a.conj()).arg().abs());
                 }
             }
-            z_mat[(p, q)] = pref * acc;
         }
     }
-    let y_mat = invert_complex_matrix(&z_mat).ok()?;
-    Some((z_mat, y_mat))
+    let phase_jump_warning = if max_phase_jump > FRAC_PI_4 {
+        Some(format!(
+            "consecutive S-matrix phase step reached {max_phase_jump:.3} rad (> pi/4); refine freqs_hz to avoid under-resolved group delay"
+        ))
+    } else {
+        None
+    };
+
+    let fd_holder: Vec<Dense<C64>>;
+    let (ds_slice, derivative_method) = match analytic_ds {
+        Some(ds) if ds.len() == n => (ds, "analytic_rom".to_string()),
+        _ => {
+            fd_holder = ds_domega_finite_diff(freqs_hz, s_mats);
+            (fd_holder.as_slice(), "lagrange_2nd_order_fd".to_string())
+        }
+    };
+
+    let mut eigen_delays_s = Vec::with_capacity(n);
+    let mut trace_s = Vec::with_capacity(n);
+    let mut unitarity_defects = Vec::with_capacity(n);
+    let mut max_non_hermiticity_defect = 0.0_f64;
+    let imag_j = C64::new(0.0, 1.0);
+
+    for k in 0..n {
+        let s = &s_mats[k];
+        let ds = &ds_slice[k];
+
+        // Q_WS = +j S^H (dS/domega)
+        let mut q_ws = Dense::<C64>::zeros(p, p);
+        let mut shs = Dense::<C64>::zeros(p, p);
+        for i in 0..p {
+            for m in 0..p {
+                let mut acc_q = C64::ZERO;
+                let mut acc_u = C64::ZERO;
+                for r in 0..p {
+                    let sri_conj = s[(r, i)].conj();
+                    acc_q += sri_conj * ds[(r, m)];
+                    acc_u += sri_conj * s[(r, m)];
+                }
+                q_ws[(i, m)] = imag_j * acc_q;
+                shs[(i, m)] = acc_u;
+            }
+        }
+
+        let mut u_sq = 0.0_f64;
+        for i in 0..p {
+            for j in 0..p {
+                let target = if i == j { C64::ONE } else { C64::ZERO };
+                u_sq += (target - shs[(i, j)]).norm_sqr();
+            }
+        }
+        unitarity_defects.push(u_sq.sqrt());
+
+        let mut nh_sq = 0.0_f64;
+        let mut q_sym = Dense::<C64>::zeros(p, p);
+        for i in 0..p {
+            for j in 0..p {
+                let diff = q_ws[(i, j)] - q_ws[(j, i)].conj();
+                nh_sq += diff.norm_sqr();
+                q_sym[(i, j)] = (q_ws[(i, j)] + q_ws[(j, i)].conj()).scale(0.5);
+            }
+        }
+        let q_norm = q_ws.frobenius().max(1.0e-30);
+        max_non_hermiticity_defect = max_non_hermiticity_defect.max(nh_sq.sqrt() / q_norm);
+
+        let (mut evals, _) = scaled_hermitian_eig(&q_sym)?;
+        evals.sort_by(|a, b| a.total_cmp(b));
+        let tr: f64 = (0..p).map(|i| q_ws[(i, i)].re).sum();
+        eigen_delays_s.push(evals);
+        trace_s.push(tr);
+    }
+
+    Ok(WignerSmithReport {
+        freqs_hz: freqs_hz.to_vec(),
+        eigen_delays_s,
+        trace_s,
+        max_non_hermiticity_defect,
+        unitarity_defects,
+        derivative_method,
+        phase_jump_warning,
+    })
 }
 
 fn dense_to_pairs(m: &Dense<C64>) -> Vec<Vec<[f64; 2]>> {
@@ -1723,7 +2016,7 @@ pub fn network_with_params(result: &SolveResult, params: &Value) -> Result<Netwo
         return Err(Error::invalid("missing DrivenPortData and CircuitRom sources"));
     };
 
-    let (ports, freqs_hz, z0_ohm, z_mats, y_mats, s_mats) = match source {
+    let (ports, freqs_hz, z0_ohm, z_mats, y_mats, s_mats, analytic_ds) = match source {
         NetworkSource::Driven(drv) => {
             for k in net_params.terminations_ohm.keys() {
                 if !drv.ports.iter().any(|p| p == k) {
@@ -1774,18 +2067,19 @@ pub fn network_with_params(result: &SolveResult, params: &Value) -> Result<Netwo
                 y_list.push(y_dense);
                 s_list.push(s_dense);
             }
-            (drv.ports.clone(), drv.freqs_hz.clone(), z0_out, z_list, y_list, s_list)
+            (drv.ports.clone(), drv.freqs_hz.clone(), z0_out, z_list, y_list, s_list, None)
         }
         NetworkSource::Rom { rom, rports } => {
             let port_names: Vec<String> = rports.iter().map(|p| p.name.clone()).collect();
             let p = port_names.len();
 
-            // Synthesize on explicit `freqs_hz`, or auto-grid around QEP modes if BBQ / S21 / Touchstone was requested
+            // Synthesize on explicit `freqs_hz`, or auto-grid around QEP modes if BBQ / S21 / Touchstone / Wigner-Smith was requested
             let grid: Vec<f64> = if let Some(ref f_user) = net_params.freqs_hz {
                 f_user.clone()
             } else if net_params.active_ports.is_some()
                 || net_params.s21_ports.is_some()
                 || net_params.touchstone_format.is_some()
+                || net_params.wigner_smith
             {
                 if let (Some(first), Some(last)) = (qep_modes.first(), qep_modes.last()) {
                     let f_lo = 0.6 * first.f_re_hz;
@@ -1817,18 +2111,24 @@ pub fn network_with_params(result: &SolveResult, params: &Value) -> Result<Netwo
             let mut y_list = Vec::with_capacity(grid.len());
             let mut s_list = Vec::with_capacity(grid.len());
             let mut z0_out = Vec::with_capacity(grid.len());
+            let mut ds_list = if net_params.wigner_smith { Vec::with_capacity(grid.len()) } else { Vec::new() };
 
             for &f_hz in &grid {
                 let omega = 2.0 * PI * f_hz;
-                let (z_m, y_m) = eval_rom_zy_at_omega(rom, &k_tot_rom, &m_tot_rom, &c_internal_rom, omega)
-                    .ok_or_else(|| Error::invalid(format!("CircuitRom Z/Y synthesis is singular at {f_hz} Hz")))?;
-                let s_m = z_to_s_matrix(&z_m, &z0_re)?;
+                let (z_m, y_m, dz_opt) =
+                    eval_rom_zy_core(rom, &k_tot_rom, &m_tot_rom, &c_internal_rom, omega, net_params.wigner_smith)
+                        .ok_or_else(|| Error::invalid(format!("CircuitRom Z/Y synthesis is singular at {f_hz} Hz")))?;
+                let (s_m, zn_inv) = z_to_s_with_inv(&z_m, &z0_re)?;
+                if let Some(dz_m) = dz_opt {
+                    ds_list.push(ds_domega_from_dz(&dz_m, &z0_re, &zn_inv));
+                }
                 z0_out.push(z0_pairs_single.clone());
                 z_list.push(z_m);
                 y_list.push(y_m);
                 s_list.push(s_m);
             }
-            (port_names, grid, z0_out, z_list, y_list, s_list)
+            let analytic = if net_params.wigner_smith { Some(ds_list) } else { None };
+            (port_names, grid, z0_out, z_list, y_list, s_list, analytic)
         }
     };
 
@@ -1971,14 +2271,13 @@ pub fn network_with_params(result: &SolveResult, params: &Value) -> Result<Netwo
         None
     };
 
-    // Touchstone v1.1 (.sNp) formatting
-    let touchstone_snp = if !freqs_hz.is_empty() && !ports.is_empty() {
-        let fmt = net_params.touchstone_format.unwrap_or(TouchstoneFormat::Ri);
+    // Uniform-Z0 scattering representation shared by Touchstone (.sNp) and VF macromodel export
+    let uniform_z0_scattering: Option<(f64, Vec<Dense<C64>>)> = if !freqs_hz.is_empty() && !ports.is_empty() {
         let first_z0 = z0_grid_re.first().and_then(|r| r.first()).copied().unwrap_or(50.0);
         let uniform_z0 =
             z0_grid_re.iter().all(|row| row.iter().all(|&z| (z - first_z0).abs() <= 1.0e-9 * first_z0.max(1.0)));
         let r_ref = if uniform_z0 { first_z0 } else { 50.0 };
-        let s_for_snp: Vec<Dense<C64>> = if uniform_z0 {
+        let s_uniform: Vec<Dense<C64>> = if uniform_z0 {
             s_mats.clone()
         } else {
             let ref_vec = vec![r_ref; ports.len()];
@@ -1988,7 +2287,29 @@ pub fn network_with_params(result: &SolveResult, params: &Value) -> Result<Netwo
             }
             out
         };
-        Some(format_touchstone_snp(&ports, &freqs_hz, &s_for_snp, r_ref, fmt))
+        Some((r_ref, s_uniform))
+    } else {
+        None
+    };
+
+    // Touchstone v1.1 (.sNp) formatting
+    let touchstone_snp = uniform_z0_scattering.as_ref().map(|(r_ref, s_for_snp)| {
+        let fmt = net_params.touchstone_format.unwrap_or(TouchstoneFormat::Ri);
+        format_touchstone_snp(&ports, &freqs_hz, s_for_snp, *r_ref, fmt)
+    });
+
+    let macromodel = if let Some(ref mm_opts) = net_params.macromodel {
+        if ports.is_empty() || freqs_hz.len() < 2 {
+            return Err(Error::invalid("macromodel requires at least 1 port and 2 frequency points"));
+        }
+        let (r_ref, s_uniform) = uniform_z0_scattering
+            .as_ref()
+            .ok_or_else(|| Error::invalid("macromodel requires non-empty ports and frequencies"))?;
+        let mut opts = mm_opts.clone();
+        if opts.z0_ohm.is_none() {
+            opts.z0_ohm = Some(vec![*r_ref; ports.len()]);
+        }
+        Some(crate::macromodel::fit_s_macromodel(&ports, &freqs_hz, s_uniform, &opts)?)
     } else {
         None
     };
@@ -1997,6 +2318,22 @@ pub fn network_with_params(result: &SolveResult, params: &Value) -> Result<Netwo
         None
     } else {
         Some(bbq_modes.iter().map(|m| m.foster_zero_residual_s).fold(0.0_f64, f64::max))
+    };
+
+    let wigner_smith = if net_params.wigner_smith {
+        Some(compute_wigner_smith(&freqs_hz, &s_mats, analytic_ds.as_deref())?)
+    } else {
+        None
+    };
+
+    let bode_fano = if let Some(ref bf_req) = net_params.bode_fano {
+        let rep = match source {
+            NetworkSource::Rom { rom, .. } => compute_bode_fano_bounds(Some(rom), bf_req)?,
+            NetworkSource::Driven(drv) => bode_fano_from_driven_port(drv, bf_req)?,
+        };
+        Some(rep)
+    } else {
+        None
     };
 
     let s_matrix = s_mats.iter().map(dense_to_pairs).collect();
@@ -2014,7 +2351,10 @@ pub fn network_with_params(result: &SolveResult, params: &Value) -> Result<Netwo
         bbq_modes,
         max_foster_zero_residual_s,
         s21_fit,
+        wigner_smith,
+        bode_fano,
         touchstone_snp,
+        macromodel,
         elapsed_s: t0.elapsed().as_secs_f64(),
     })
 }
@@ -2524,5 +2864,232 @@ mod tests {
         // Singular zero matrix must return Err instead of silently returning zeros
         let zero = Dense::<C64>::zeros(2, 2);
         assert!(invert_complex_matrix(&zero).is_err());
+    }
+
+    #[test]
+    fn wigner_smith_delay_line_and_coarse_phase_warning() {
+        let tau = 2.5e-9_f64;
+        let freqs = vec![5.0e9, 5.002e9, 5.005e9, 5.007e9, 5.01e9];
+        let s_matrix: Vec<Vec<Vec<[f64; 2]>>> = freqs
+            .iter()
+            .map(|&f| {
+                let phase = -2.0 * PI * f * tau;
+                let s = C64::new(phase.cos(), phase.sin());
+                vec![vec![[s.re, s.im]]]
+            })
+            .collect();
+        let dpd = DrivenPortData {
+            freqs_hz: freqs.clone(),
+            ports: vec!["p0".into()],
+            z0_ohm: vec![vec![[50.0, 0.0]]; freqs.len()],
+            s_matrix,
+            z_matrix: vec![vec![vec![[50.0, 0.0]]]; freqs.len()],
+            y_matrix: vec![vec![vec![[0.02, 0.0]]]; freqs.len()],
+            hdm_solves: freqs.len(),
+            rom_dim: 0,
+            anchor_freqs_hz: Vec::new(),
+            max_residual: 0.0,
+        };
+        let res = SolveResult { scalars: vec![dpd.scalar()], ..Default::default() };
+
+        let rep = network_with_params(&res, &json!({ "wigner_smith": true })).unwrap();
+        let ws = rep.wigner_smith.as_ref().expect("wigner_smith report must be populated");
+        assert_eq!(ws.derivative_method, "lagrange_2nd_order_fd");
+        assert!(ws.phase_jump_warning.is_none());
+        assert!(
+            ws.max_non_hermiticity_defect < 5.0e-3,
+            "FD non-Hermiticity defect = {:.3e}",
+            ws.max_non_hermiticity_defect
+        );
+        // Positive delay +tau proves +j S^H dS/domega under exp(+j omega t) phasor
+        for &tr in &ws.trace_s {
+            assert!((tr - tau).abs() / tau < 5.0e-3, "delay={tr:.6e} vs tau={tau:.6e}");
+        }
+        assert!(ws.unitarity_defects.iter().all(|&d| d < 1.0e-12));
+
+        // Coarse grid with > pi/4 jump must emit phase_jump_warning
+        let coarse_freqs = vec![1.0e9, 1.1e9, 1.2e9];
+        let s_coarse: Vec<Vec<Vec<[f64; 2]>>> = coarse_freqs
+            .iter()
+            .map(|&f| {
+                let ph = -2.0 * PI * f * tau;
+                vec![vec![[ph.cos(), ph.sin()]]]
+            })
+            .collect();
+        let dpd_coarse = DrivenPortData {
+            freqs_hz: coarse_freqs.clone(),
+            ports: vec!["p0".into()],
+            z0_ohm: vec![vec![[50.0, 0.0]]; coarse_freqs.len()],
+            s_matrix: s_coarse,
+            z_matrix: vec![vec![vec![[50.0, 0.0]]]; coarse_freqs.len()],
+            y_matrix: vec![vec![vec![[0.02, 0.0]]]; coarse_freqs.len()],
+            hdm_solves: 3,
+            rom_dim: 0,
+            anchor_freqs_hz: Vec::new(),
+            max_residual: 0.0,
+        };
+        let res_c = SolveResult { scalars: vec![dpd_coarse.scalar()], ..Default::default() };
+        let rep_c = network_with_params(&res_c, &json!({ "wigner_smith": true })).unwrap();
+        assert!(rep_c.wigner_smith.as_ref().unwrap().phase_jump_warning.is_some());
+    }
+
+    #[test]
+    fn wigner_smith_fabry_perot_and_rom_analytic_match_and_bode_fano_runs() {
+        // 2-port symmetric lossless resonator under e^{+j omega t}:
+        // S_11 = S_22 = j*(w-w0)/(k/2 + j*(w-w0)), S_12 = S_21 = (k/2)/(k/2 + j*(w-w0))
+        // At w = w0, Q_WS = (2/k) * [[1, -1], [-1, 1]], eigenvalues [0, 4*Q/w0]
+        let f0 = 6.0e9_f64;
+        let q_f = 500.0_f64;
+        let w0 = 2.0 * PI * f0;
+        let kappa = w0 / q_f;
+        let half_k = 0.5 * kappa;
+        let freqs = vec![f0 - 1.0e5, f0, f0 + 1.0e5];
+        let mut s_matrix = Vec::new();
+        for &f in &freqs {
+            let d = 2.0 * PI * f - w0;
+            let den = C64::new(half_k, d);
+            let r = C64::new(0.0, d) / den;
+            let t = C64::new(half_k, 0.0) / den;
+            s_matrix.push(vec![vec![[r.re, r.im], [t.re, t.im]], vec![[t.re, t.im], [r.re, r.im]]]);
+        }
+        let dpd = DrivenPortData {
+            freqs_hz: freqs.clone(),
+            ports: vec!["p0".into(), "p1".into()],
+            z0_ohm: vec![vec![[50.0, 0.0], [50.0, 0.0]]; freqs.len()],
+            s_matrix,
+            z_matrix: vec![vec![vec![[50.0, 0.0]; 2]; 2]; freqs.len()],
+            y_matrix: vec![vec![vec![[0.02, 0.0]; 2]; 2]; freqs.len()],
+            hdm_solves: 3,
+            rom_dim: 0,
+            anchor_freqs_hz: Vec::new(),
+            max_residual: 0.0,
+        };
+        let res = SolveResult { scalars: vec![dpd.scalar()], ..Default::default() };
+        let rep = network_with_params(
+            &res,
+            &json!({
+                "wigner_smith": true,
+                "bode_fano": { "center_freq_hz": f0, "bandwidth_hz": 200.0e6, "load_r_ohm": 50.0, "load_c_f": 100.0e-15 }
+            }),
+        )
+        .unwrap();
+        let ws = rep.wigner_smith.as_ref().unwrap();
+        assert!(
+            ws.max_non_hermiticity_defect < 5.0e-3,
+            "FD Fabry-Perot non-Hermiticity defect = {:.3e}",
+            ws.max_non_hermiticity_defect
+        );
+        let expected_peak = 4.0 * q_f / w0;
+        let mid_eigs = &ws.eigen_delays_s[1];
+        assert!(mid_eigs[0].abs() < 1.0e-4 * expected_peak, "antisymmetric channel delay={:.3e}", mid_eigs[0]);
+        assert!((mid_eigs[1] - expected_peak).abs() / expected_peak < 1.0e-3);
+        assert!((ws.trace_s[1] - expected_peak).abs() / expected_peak < 1.0e-3);
+        assert!(rep.bode_fano.is_some());
+
+        // Analytic CircuitRom dS/domega matches central FD on a lossless full-rank 2-port, 2-mode cavity
+        let w_m1 = 2.0 * PI * 6.2e9;
+        let w_m2 = 2.0 * PI * 6.8e9;
+        let rom = CircuitRom {
+            ports: vec![
+                RomPort {
+                    name: "p0".into(),
+                    kind: "waveport".into(),
+                    l_j_h: None,
+                    e_j_hz: None,
+                    c_j_f: 0.0,
+                    e_l_hz: None,
+                    phi_ext_rad: 0.0,
+                    n_g: 0.0,
+                    squid_asymmetry: None,
+                    z0_ohm: Some(50.0),
+                    direction: [0.0, 0.0, 1.0],
+                    formulation: "rank1".into(),
+                    dc_shunted: None,
+                },
+                RomPort {
+                    name: "p1".into(),
+                    kind: "waveport".into(),
+                    l_j_h: None,
+                    e_j_hz: None,
+                    c_j_f: 0.0,
+                    e_l_hz: None,
+                    phi_ext_rad: 0.0,
+                    n_g: 0.0,
+                    squid_asymmetry: None,
+                    z0_ohm: Some(50.0),
+                    direction: [0.0, 0.0, 1.0],
+                    formulation: "rank1".into(),
+                    dc_shunted: None,
+                },
+            ],
+            r_static: 0,
+            r_dyn: 2,
+            k_r: vec![vec![w_m1 * w_m1 * MU0, 0.0], vec![0.0, w_m2 * w_m2 * MU0]],
+            c_r: Vec::new(),
+            m_r: vec![vec![1.0 / EPS0, 0.0], vec![0.0, 1.0 / EPS0]],
+            b_r: vec![
+                vec![1.0 / (50.0e-15_f64).sqrt(), 0.25 / (60.0e-15_f64).sqrt()],
+                vec![-0.25 / (50.0e-15_f64).sqrt(), 1.0 / (60.0e-15_f64).sqrt()],
+            ],
+            c_port_f: vec![vec![50.0e-15, 0.0], vec![0.0, 60.0e-15]],
+            modes: vec![
+                nyx_physics::ModeEnergyRow {
+                    freq_hz: 6.2e9,
+                    q_factor: None,
+                    u_elec_j: 1.0,
+                    u_mag_vol_j: 1.0,
+                    u_kin_ibc_j: 0.0,
+                    u_ind_jj_j: Vec::new(),
+                    v_mj: Vec::new(),
+                    i_mj: Vec::new(),
+                },
+                nyx_physics::ModeEnergyRow {
+                    freq_hz: 6.8e9,
+                    q_factor: None,
+                    u_elec_j: 1.0,
+                    u_mag_vol_j: 1.0,
+                    u_kin_ibc_j: 0.0,
+                    u_ind_jj_j: Vec::new(),
+                    v_mj: Vec::new(),
+                    i_mj: Vec::new(),
+                },
+            ],
+        };
+        let rom_res = SolveResult { scalars: vec![rom.scalar()], ..Default::default() };
+        let probe_fs = vec![6.48e9, 6.49e9, 6.51e9];
+        let rep_rom =
+            network_with_params(&rom_res, &json!({ "freqs_hz": probe_fs, "wigner_smith": true, "bode_fano": true }))
+                .unwrap();
+        let ws_rom = rep_rom.wigner_smith.as_ref().unwrap();
+        assert_eq!(ws_rom.derivative_method, "analytic_rom");
+        assert!(ws_rom.max_non_hermiticity_defect < 1.0e-12);
+        assert!(ws_rom.unitarity_defects.iter().all(|&d| d < 1.0e-12));
+        assert!(rep_rom.bode_fano.as_ref().unwrap().herglotz.is_some());
+
+        // Compare analytic vs central FD at f = 6.49e9 Hz
+        let (rports, _) = resolve_ports_with_overrides(&rom.ports, &Value::Null).unwrap();
+        let (_, c_int, _) = assemble_rom_damping(&rom, &rports, None);
+        let (k_tot, m_tot) = assemble_rom_km(&rom, &rports);
+        let omega = 2.0 * PI * 6.49e9;
+        let dw = 2.0 * PI * 1.0e5;
+        let z0s = vec![50.0, 50.0];
+        let (zm, _, dz_opt) = eval_rom_zy_core(&rom, &k_tot, &m_tot, &c_int, omega, true).unwrap();
+        let (_, zn_inv) = z_to_s_with_inv(&zm, &z0s).unwrap();
+        let ds_an = ds_domega_from_dz(&dz_opt.unwrap(), &z0s, &zn_inv);
+        let (zp, _) = eval_rom_zy_at_omega(&rom, &k_tot, &m_tot, &c_int, omega + dw).unwrap();
+        let (zn, _) = eval_rom_zy_at_omega(&rom, &k_tot, &m_tot, &c_int, omega - dw).unwrap();
+        let sp = z_to_s_matrix(&zp, &z0s).unwrap();
+        let sn = z_to_s_matrix(&zn, &z0s).unwrap();
+        let mut diff_sq = 0.0_f64;
+        let mut ref_sq = 0.0_f64;
+        for i in 0..2 {
+            for j in 0..2 {
+                let ds_fd = (sp[(i, j)] - sn[(i, j)]).scale(0.5 / dw);
+                diff_sq += (ds_an[(i, j)] - ds_fd).norm_sqr();
+                ref_sq += ds_an[(i, j)].norm_sqr();
+            }
+        }
+        let rel_ds = diff_sq.sqrt() / ref_sq.sqrt();
+        assert!(rel_ds < 1.0e-6, "analytic vs central FD rel err = {rel_ds:.3e}");
     }
 }

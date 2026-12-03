@@ -5,7 +5,7 @@
 //! each module comes from is in `docs/ports/solvers/PROVENANCE.md`, the notices in `docs/ports/NOTICES.md`).
 //!
 //! * eigen: thick-restart block Krylov-Schur (`eps`), Jacobi-Davidson (`jd`), LOBPCG (`lobpcg`),
-//!   nonlinear problems (`nep`; with `extra-solvers`: `chebfsi`, `contour`, `nleigs`), eigenvalue
+//!   nonlinear problems (`nep`, `contour::Ellipse`, `nleigs`; with `extra-solvers`: `chebfsi`, `contour`), eigenvalue
 //!   derivatives and mode tracking (`sens`); shift-and-invert with symbolic factorisation reuse (`direct`, `problem`)
 //! * linear: Krylov methods (`ksp`: CG, COCG, GMRES, FGMRES; with `extra-solvers`: MINRES, BiCGStab, COCR, IDR(s), QMR, GCRO-DR),
 //!   preconditioners (`pc`, `ilu`, `amg`, `ams`; with `extra-solvers`: `schwarz`, `ads`, `mixed`), block low-rank
@@ -43,6 +43,7 @@ pub mod prom;
 pub mod expm;
 pub mod faer_glue;
 pub mod gpu;
+pub mod hmat2d;
 pub mod ilu;
 pub mod jd;
 pub mod kernels;
@@ -53,10 +54,8 @@ pub mod lowrank;
 pub mod matfree;
 #[doc(hidden)]
 pub mod maxwell;
-#[cfg(feature = "extra-solvers")]
 pub mod mixed;
 pub mod nep;
-#[cfg(feature = "extra-solvers")]
 pub mod nleigs;
 pub mod opt;
 pub mod ordering;
@@ -69,7 +68,6 @@ pub mod scalar;
 pub mod schwarz;
 pub mod sens;
 pub mod snes;
-#[cfg(feature = "extra-solvers")]
 pub mod ts;
 pub mod vecops;
 

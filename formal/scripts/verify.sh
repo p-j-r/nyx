@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# End-to-end verification gate for p-j-r/nyx Lean 4 formal verification (ADR 150).
+# End-to-end verification gate for p-j-r/nyx Lean 4 formal verification (ADR 155).
 set -euo pipefail
 
 SUITE="all"

@@ -364,6 +364,22 @@ impl FdtdGeometryOracle {
             Self::Simplex3d { bvh, .. } => bvh.segment_hits_pec(a, b),
         }
     }
+
+    /// Returns the containing simplex cell index `(0..n_cells)` for simplex-backed FDTD models.
+    #[inline]
+    pub fn locate_cell(&self, p: [f64; 3]) -> Option<(usize, i32)> {
+        match self {
+            Self::Geom { .. } => None,
+            Self::Simplex2d { bvh, periodic, bounds, outside_is_pec, .. } => {
+                let q = Self::map_query_point(p, *periodic, *bounds, !*outside_is_pec);
+                bvh.locate_cell([q[0], q[2]])
+            }
+            Self::Simplex3d { bvh, periodic, bounds, outside_is_pec, .. } => {
+                let q = Self::map_query_point(p, *periodic, *bounds, !*outside_is_pec);
+                bvh.locate_cell(q)
+            }
+        }
+    }
 }
 
 /// Assembles all Yee dielectric (`PolarizedAveraging` / `Volumetric` / `Staircased`) and Dey–Mittra `PECConformal`
@@ -1061,6 +1077,10 @@ impl MeshGridLocator2d {
     }
 
     pub fn locate_domain(&self, q: [f64; 2]) -> Option<i32> {
+        self.locate_cell(q).map(|(_, lab)| lab)
+    }
+
+    pub fn locate_cell(&self, q: [f64; 2]) -> Option<(usize, i32)> {
         let ix = ((q[0] - self.lo[0]) / self.size[0]).floor() as isize;
         let iz = ((q[1] - self.lo[1]) / self.size[1]).floor() as isize;
         if ix < 0 || iz < 0 || ix >= self.dims[0] as isize || iz >= self.dims[1] as isize {
@@ -1076,7 +1096,7 @@ impl MeshGridLocator2d {
             let l2 = ((p1[0] - p0[0]) * (q[1] - p0[1]) - (q[0] - p0[0]) * (p1[1] - p0[1])) / det;
             let l0 = 1.0 - l1 - l2;
             if l0 >= -1e-9 && l1 >= -1e-9 && l2 >= -1e-9 {
-                return Some(lab);
+                return Some((ci as usize, lab));
             }
         }
         None
@@ -1224,6 +1244,10 @@ impl MeshGridLocator3d {
     }
 
     pub fn locate_domain(&self, q: [f64; 3]) -> Option<i32> {
+        self.locate_cell(q).map(|(_, lab)| lab)
+    }
+
+    pub fn locate_cell(&self, q: [f64; 3]) -> Option<(usize, i32)> {
         let ix = ((q[0] - self.lo[0]) / self.size[0]).floor() as isize;
         let iy = ((q[1] - self.lo[1]) / self.size[1]).floor() as isize;
         let iz = ((q[2] - self.lo[2]) / self.size[2]).floor() as isize;
@@ -1241,11 +1265,11 @@ impl MeshGridLocator3d {
             let (p0, p1, p2, p3, ref curved, lab) = self.tets[ci as usize];
             if let Some(ct) = curved {
                 if point_in_curved_tet(ct, p0, p1, p2, p3, q) {
-                    return Some(lab);
+                    return Some((ci as usize, lab));
                 }
             } else if let Some(lam) = tet_bary(p0, p1, p2, p3, q) {
                 if lam.iter().all(|&l| l >= -1e-9) {
-                    return Some(lab);
+                    return Some((ci as usize, lab));
                 }
             }
         }
