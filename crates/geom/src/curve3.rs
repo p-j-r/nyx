@@ -65,7 +65,11 @@ impl Curve3 for Line3 {
 
     fn tangent(&self, _t: f64) -> V3 {
         let n = norm3(self.dir);
-        if n > 0.0 { mul3(self.dir, 1.0 / n) } else { [1.0, 0.0, 0.0] }
+        if n > 0.0 {
+            mul3(self.dir, 1.0 / n)
+        } else {
+            [1.0, 0.0, 0.0]
+        }
     }
 
     fn curvature(&self, _t: f64) -> f64 {
@@ -126,12 +130,20 @@ impl Curve3 for Circle3 {
         let (s, c) = t.sin_cos();
         let d = add3(mul3(self.u, -s), mul3(self.v, c));
         let n = norm3(d);
-        if n > 0.0 { mul3(d, 1.0 / n) } else { self.v }
+        if n > 0.0 {
+            mul3(d, 1.0 / n)
+        } else {
+            self.v
+        }
     }
 
     fn curvature(&self, _t: f64) -> f64 {
         let ra = self.r.abs();
-        if ra > 0.0 { 1.0 / ra } else { 0.0 }
+        if ra > 0.0 {
+            1.0 / ra
+        } else {
+            0.0
+        }
     }
 
     fn project(&self, p: V3, t_range: (f64, f64)) -> CurveHit3 {
@@ -160,13 +172,7 @@ impl Curve3 for Circle3 {
             best_t
         };
         let q = self.eval(t);
-        CurveHit3 {
-            p: q,
-            tangent: self.tangent(t),
-            curvature: self.curvature(t),
-            t,
-            dist: norm3(sub3(p, q)),
-        }
+        CurveHit3 { p: q, tangent: self.tangent(t), curvature: self.curvature(t), t, dist: norm3(sub3(p, q)) }
     }
 
     fn chord_deviation(&self, ta: f64, tb: f64) -> f64 {
@@ -273,13 +279,21 @@ impl Curve3 for Ellipse3 {
     fn tangent(&self, t: f64) -> V3 {
         let d = self.deriv(t);
         let n = norm3(d);
-        if n > 0.0 { mul3(d, 1.0 / n) } else { self.v }
+        if n > 0.0 {
+            mul3(d, 1.0 / n)
+        } else {
+            self.v
+        }
     }
 
     fn curvature(&self, t: f64) -> f64 {
         let (s, c) = t.sin_cos();
         let q = self.a * self.a * s * s + self.b * self.b * c * c;
-        if q <= 1e-60 { 0.0 } else { (self.a * self.b).abs() / (q * q.sqrt()) }
+        if q <= 1e-60 {
+            0.0
+        } else {
+            (self.a * self.b).abs() / (q * q.sqrt())
+        }
     }
 
     fn project(&self, p: V3, t_range: (f64, f64)) -> CurveHit3 {
@@ -334,13 +348,7 @@ impl Curve3 for Ellipse3 {
             }
         };
         let q = self.eval(t);
-        CurveHit3 {
-            p: q,
-            tangent: self.tangent(t),
-            curvature: self.curvature(t),
-            t,
-            dist: norm3(sub3(p, q)),
-        }
+        CurveHit3 { p: q, tangent: self.tangent(t), curvature: self.curvature(t), t, dist: norm3(sub3(p, q)) }
     }
 
     fn chord_deviation(&self, ta: f64, tb: f64) -> f64 {
@@ -379,7 +387,11 @@ impl Parabola3 {
     fn arc_antideriv(&self, t: f64) -> f64 {
         let s = t.abs();
         let val = self.focal.abs() * (s * (1.0 + s * s).sqrt() + s.asinh());
-        if t < 0.0 { -val } else { val }
+        if t < 0.0 {
+            -val
+        } else {
+            val
+        }
     }
 }
 
@@ -389,16 +401,17 @@ impl Curve3 for Parabola3 {
     }
 
     fn eval(&self, t: f64) -> V3 {
-        add3(
-            self.vertex,
-            add3(mul3(self.u, self.focal * t * t), mul3(self.v, 2.0 * self.focal * t)),
-        )
+        add3(self.vertex, add3(mul3(self.u, self.focal * t * t), mul3(self.v, 2.0 * self.focal * t)))
     }
 
     fn tangent(&self, t: f64) -> V3 {
         let d = self.deriv(t);
         let n = norm3(d);
-        if n > 0.0 { mul3(d, 1.0 / n) } else { self.v }
+        if n > 0.0 {
+            mul3(d, 1.0 / n)
+        } else {
+            self.v
+        }
     }
 
     fn curvature(&self, t: f64) -> f64 {
@@ -509,10 +522,7 @@ pub struct Hyperbola3 {
 
 impl Hyperbola3 {
     fn deriv(&self, t: f64) -> V3 {
-        add3(
-            mul3(self.u, self.branch * self.a * t.sinh()),
-            mul3(self.v, self.b * t.cosh()),
-        )
+        add3(mul3(self.u, self.branch * self.a * t.sinh()), mul3(self.v, self.b * t.cosh()))
     }
 }
 
@@ -522,16 +532,17 @@ impl Curve3 for Hyperbola3 {
     }
 
     fn eval(&self, t: f64) -> V3 {
-        add3(
-            self.center,
-            add3(mul3(self.u, self.branch * self.a * t.cosh()), mul3(self.v, self.b * t.sinh())),
-        )
+        add3(self.center, add3(mul3(self.u, self.branch * self.a * t.cosh()), mul3(self.v, self.b * t.sinh())))
     }
 
     fn tangent(&self, t: f64) -> V3 {
         let d = self.deriv(t);
         let n = norm3(d);
-        if n > 0.0 { mul3(d, 1.0 / n) } else { self.v }
+        if n > 0.0 {
+            mul3(d, 1.0 / n)
+        } else {
+            self.v
+        }
     }
 
     fn curvature(&self, t: f64) -> f64 {
@@ -652,11 +663,7 @@ impl QuadricCurve3 {
         let (p0, dp0) = self.branch.eval_and_deriv(t);
         let scale = self.branch.scale().max(1e-30);
         let dp_norm = norm3(dp0);
-        let tan_hint = if dp_norm > 1e-30 * scale {
-            mul3(dp0, 1.0 / dp_norm)
-        } else {
-            [1.0, 0.0, 0.0]
-        };
+        let tan_hint = if dp_norm > 1e-30 * scale { mul3(dp0, 1.0 / dp_norm) } else { [1.0, 0.0, 0.0] };
         let target_tol = (1e-15 * scale).max(1e-300);
         if let Some((q, tg)) =
             snap_to_surface_pair_scaled(self.surf_a.as_ref(), self.surf_b.as_ref(), p0, tan_hint, target_tol)
@@ -706,11 +713,7 @@ impl QuadricCurve3 {
                     t1 = t;
                     f1 = ft;
                 }
-                let sec = if (ft - prev_f).abs() > 1e-300 {
-                    t - ft * (t - prev_t) / (ft - prev_f)
-                } else {
-                    f64::NAN
-                };
+                let sec = if (ft - prev_f).abs() > 1e-300 { t - ft * (t - prev_t) / (ft - prev_f) } else { f64::NAN };
                 prev_t = t;
                 prev_f = ft;
                 let _ = (f0, f1);
@@ -747,7 +750,9 @@ impl QuadricCurve3 {
         }
         let mid = 0.5 * (x0 + x1);
         let dm = f_val(mid).1;
-        if dm < best_d2 { best_t = mid; }
+        if dm < best_d2 {
+            best_t = mid;
+        }
         best_t
     }
 }
@@ -920,16 +925,8 @@ impl Curve3 for QuadricCurve3 {
 /// or polyline fallback).
 #[derive(Clone, Debug)]
 pub enum CreaseGeom {
-    Analytic {
-        curve: Arc<dyn Curve3>,
-        t0: f64,
-        t1: f64,
-    },
-    TransversePair {
-        surf_a: Arc<dyn Surface3>,
-        surf_b: Arc<dyn Surface3>,
-        polyline: Vec<V3>,
-    },
+    Analytic { curve: Arc<dyn Curve3>, t0: f64, t1: f64 },
+    TransversePair { surf_a: Arc<dyn Surface3>, surf_b: Arc<dyn Surface3>, polyline: Vec<V3> },
     Polyline(Vec<V3>),
 }
 
@@ -958,8 +955,7 @@ impl CreaseGeom {
                 if polyline.len() < 2 {
                     return seed;
                 }
-                snap_to_surface_pair(surf_a.as_ref(), surf_b.as_ref(), seed, tan_hint)
-                    .map_or(seed, |(q, _)| q)
+                snap_to_surface_pair(surf_a.as_ref(), surf_b.as_ref(), seed, tan_hint).map_or(seed, |(q, _)| q)
             }
             CreaseGeom::Polyline(pts) => eval_and_tan_polyline(pts, u).0,
         }
@@ -972,15 +968,18 @@ impl CreaseGeom {
             CreaseGeom::Analytic { curve, t0, t1 } => {
                 let t = if u == 1.0 { *t1 } else { *t0 + u * (*t1 - *t0) };
                 let tg = curve.tangent(t);
-                if *t1 < *t0 { mul3(tg, -1.0) } else { tg }
+                if *t1 < *t0 {
+                    mul3(tg, -1.0)
+                } else {
+                    tg
+                }
             }
             CreaseGeom::TransversePair { surf_a, surf_b, polyline } => {
                 let (seed, tan_hint) = eval_and_tan_polyline(polyline, u);
                 if polyline.len() < 2 {
                     return tan_hint;
                 }
-                snap_to_surface_pair(surf_a.as_ref(), surf_b.as_ref(), seed, tan_hint)
-                    .map_or(tan_hint, |(_, tg)| tg)
+                snap_to_surface_pair(surf_a.as_ref(), surf_b.as_ref(), seed, tan_hint).map_or(tan_hint, |(_, tg)| tg)
             }
             CreaseGeom::Polyline(pts) => eval_and_tan_polyline(pts, u).1,
         }
@@ -1029,7 +1028,11 @@ impl CreaseGeom {
                 for i in 0..=32 {
                     max_k = max_k.max(self.curvature((i as f64) / 32.0));
                 }
-                if max_k > 1e-30 { 1.0 / max_k } else { f64::INFINITY }
+                if max_k > 1e-30 {
+                    1.0 / max_k
+                } else {
+                    f64::INFINITY
+                }
             }
             CreaseGeom::Polyline(pts) => {
                 if pts.len() < 3 {
@@ -1039,7 +1042,11 @@ impl CreaseGeom {
                 for w in pts.windows(3) {
                     max_k = max_k.max(circumcircle_curvature(w[0], w[1], w[2]));
                 }
-                if max_k > 1e-30 { 1.0 / max_k } else { f64::INFINITY }
+                if max_k > 1e-30 {
+                    1.0 / max_k
+                } else {
+                    f64::INFINITY
+                }
             }
         }
     }
@@ -1080,9 +1087,7 @@ impl CreaseGeom {
         let eff_len = if max_len > 0.0 && max_len.is_finite() { max_len } else { f64::INFINITY };
         let eff_dev = if max_dev > 0.0 && max_dev.is_finite() { max_dev } else { f64::INFINITY };
         match self {
-            CreaseGeom::Analytic { curve, t0, t1 } => {
-                discretize_analytic(curve.as_ref(), *t0, *t1, eff_dev, eff_len)
-            }
+            CreaseGeom::Analytic { curve, t0, t1 } => discretize_analytic(curve.as_ref(), *t0, *t1, eff_dev, eff_len),
             CreaseGeom::TransversePair { polyline, .. } => {
                 if polyline.is_empty() {
                     return Vec::new();
@@ -1125,22 +1130,14 @@ impl CreaseGeom {
                 out.push((0.0, pts[0]));
                 for i in 0..(pts.len() - 1) {
                     let seg = norm3(sub3(pts[i + 1], pts[i]));
-                    let n = if eff_len.is_finite() {
-                        (seg / eff_len).ceil().clamp(1.0, 10_000.0) as usize
-                    } else {
-                        1
-                    };
+                    let n = if eff_len.is_finite() { (seg / eff_len).ceil().clamp(1.0, 10_000.0) as usize } else { 1 };
                     let u0 = fracs[i];
                     let u1 = fracs[i + 1];
                     for s in 1..=n {
                         let a = (s as f64) / (n as f64);
                         let is_last = i + 1 == pts.len() - 1 && s == n;
                         let u = if is_last { 1.0 } else { u0 + a * (u1 - u0) };
-                        let p = if s == n {
-                            pts[i + 1]
-                        } else {
-                            add3(pts[i], mul3(sub3(pts[i + 1], pts[i]), a))
-                        };
+                        let p = if s == n { pts[i + 1] } else { add3(pts[i], mul3(sub3(pts[i + 1], pts[i]), a)) };
                         out.push((u, p));
                     }
                 }
@@ -1176,12 +1173,7 @@ impl CreaseGeom {
 }
 
 /// Projects `p` onto the transverse intersection of `surf_a` and `surf_b`, seeded from `polyline`.
-pub fn project_transverse_pair(
-    surf_a: &dyn Surface3,
-    surf_b: &dyn Surface3,
-    polyline: &[V3],
-    p: V3,
-) -> CurveHit3 {
+pub fn project_transverse_pair(surf_a: &dyn Surface3, surf_b: &dyn Surface3, polyline: &[V3], p: V3) -> CurveHit3 {
     let poly_hit = project_polyline(polyline, p);
     if polyline.len() < 2 {
         return poly_hit;
@@ -1191,8 +1183,8 @@ pub fn project_transverse_pair(
     };
 
     let total_len = polyline_length(polyline);
-    let closed = total_len > 0.0
-        && norm3(sub3(*polyline.first().unwrap(), *polyline.last().unwrap())) <= 1e-9 * total_len;
+    let closed =
+        total_len > 0.0 && norm3(sub3(*polyline.first().unwrap(), *polyline.last().unwrap())) <= 1e-9 * total_len;
     let is_interior = closed || (poly_hit.t > 1e-9 && poly_hit.t < 1.0 - 1e-9);
 
     // Slide along the exact intersection tangent to minimize ||p - q|| on the curve.
@@ -1257,9 +1249,7 @@ pub fn snap_three_surface_corner(
     let max_disp = tol_eff * 1e7; // generous factor beyond tol*1e6 to accept coarse mesh seeds while blocking runaway divergence
 
     let mut x = seed;
-    let eval_res = |pt: V3| -> [f64; 3] {
-        [sa.signed_distance(pt), sb.signed_distance(pt), sc.signed_distance(pt)]
-    };
+    let eval_res = |pt: V3| -> [f64; 3] { [sa.signed_distance(pt), sb.signed_distance(pt), sc.signed_distance(pt)] };
 
     for _ in 0..16 {
         let r = eval_res(x);
@@ -1312,12 +1302,7 @@ pub fn snap_three_surface_corner(
 // ---- Internal Helpers -------------------------------------------------------------------------------------
 
 /// Coupled 2-surface Newton step enforcing `dot(na, dx) = -sda`, `dot(nb, dx) = -sdb`, `dot(tg, dx) = 0`.
-fn snap_to_surface_pair(
-    surf_a: &dyn Surface3,
-    surf_b: &dyn Surface3,
-    seed: V3,
-    tan_hint: V3,
-) -> Option<(V3, V3)> {
+fn snap_to_surface_pair(surf_a: &dyn Surface3, surf_b: &dyn Surface3, seed: V3, tan_hint: V3) -> Option<(V3, V3)> {
     snap_to_surface_pair_scaled(surf_a, surf_b, seed, tan_hint, 1e-13)
 }
 
@@ -1395,14 +1380,7 @@ fn snap_to_surface_pair_scaled(
     None
 }
 
-fn pair_curvature_at(
-    surf_a: &dyn Surface3,
-    surf_b: &dyn Surface3,
-    q: V3,
-    tg: V3,
-    total_len: f64,
-    u01: f64,
-) -> f64 {
+fn pair_curvature_at(surf_a: &dyn Surface3, surf_b: &dyn Surface3, q: V3, tg: V3, total_len: f64, u01: f64) -> f64 {
     let h = (1e-5 * total_len.max(1.0)).clamp(1e-7, 1e-3);
     let (p_a, p_b) = if u01 < 0.01 {
         (q, add3(q, mul3(tg, h)))
@@ -1411,14 +1389,17 @@ fn pair_curvature_at(
     } else {
         (sub3(q, mul3(tg, h)), add3(q, mul3(tg, h)))
     };
-    let (Some((qa, tga)), Some((qb, tgb))) = (
-        snap_to_surface_pair(surf_a, surf_b, p_a, tg),
-        snap_to_surface_pair(surf_a, surf_b, p_b, tg),
-    ) else {
+    let (Some((qa, tga)), Some((qb, tgb))) =
+        (snap_to_surface_pair(surf_a, surf_b, p_a, tg), snap_to_surface_pair(surf_a, surf_b, p_b, tg))
+    else {
         return 0.0;
     };
     let ds = norm3(sub3(qb, qa));
-    if ds <= 1e-15 { 0.0 } else { norm3(sub3(tgb, tga)) / ds }
+    if ds <= 1e-15 {
+        0.0
+    } else {
+        norm3(sub3(tgb, tga)) / ds
+    }
 }
 
 /// Solves a 3x3 linear system `a * x = b` via Gaussian elimination with partial pivoting.
@@ -1468,7 +1449,11 @@ pub(crate) fn solve_3x3(mut a: [[f64; 3]; 3], mut b: [f64; 3]) -> Option<[f64; 3
 
 #[inline]
 fn sorted_range(r: (f64, f64)) -> (f64, f64) {
-    if r.0 <= r.1 { (r.0, r.1) } else { (r.1, r.0) }
+    if r.0 <= r.1 {
+        (r.0, r.1)
+    } else {
+        (r.1, r.0)
+    }
 }
 
 #[inline]
@@ -1548,11 +1533,7 @@ fn solve_depressed_cubic(p: f64, q: f64) -> [Option<f64>; 3] {
         let denom = (-p3) * (-p3).sqrt();
         let cos_phi = if denom > 0.0 { (-q2 / denom).clamp(-1.0, 1.0) } else { 0.0 };
         let phi = cos_phi.acos();
-        [
-            Some(r * (phi / 3.0).cos()),
-            Some(r * ((phi + TAU) / 3.0).cos()),
-            Some(r * ((phi + 2.0 * TAU) / 3.0).cos()),
-        ]
+        [Some(r * (phi / 3.0).cos()), Some(r * ((phi + TAU) / 3.0).cos()), Some(r * ((phi + 2.0 * TAU) / 3.0).cos())]
     }
 }
 
@@ -1612,17 +1593,17 @@ fn analytic_min_radius(curve: &dyn Curve3, t0: f64, t1: f64) -> f64 {
             max_k = max_k.max(curve.curvature(t).abs());
         }
     }
-    if max_k > 1e-30 { 1.0 / max_k } else { f64::INFINITY }
+    if max_k > 1e-30 {
+        1.0 / max_k
+    } else {
+        f64::INFINITY
+    }
 }
 
 fn discretize_analytic(curve: &dyn Curve3, t0: f64, t1: f64, max_dev: f64, max_len: f64) -> Vec<(f64, V3)> {
     let len = curve.length((t0, t1));
     let span = (t1 - t0).abs();
-    let mut n = if max_len.is_finite() && len > 0.0 {
-        (len / max_len).ceil().clamp(1.0, 50_000.0) as usize
-    } else {
-        1
-    };
+    let mut n = if max_len.is_finite() && len > 0.0 { (len / max_len).ceil().clamp(1.0, 50_000.0) as usize } else { 1 };
     if let Some(c) = curve.as_any().downcast_ref::<Circle3>() {
         let ra = c.r.abs();
         if ra > 0.0 && max_dev.is_finite() {
@@ -1654,9 +1635,7 @@ fn discretize_analytic(curve: &dyn Curve3, t0: f64, t1: f64, max_dev: f64, max_l
         n = n.max(8);
     }
     n = n.min(50_000);
-    let mut us: Vec<f64> = (0..=n)
-        .map(|i| if i == n { 1.0 } else { (i as f64) / (n as f64) })
-        .collect();
+    let mut us: Vec<f64> = (0..=n).map(|i| if i == n { 1.0 } else { (i as f64) / (n as f64) }).collect();
     let mut k = 0usize;
     while k + 1 < us.len() && us.len() < 50_000 {
         let ta = t0 + us[k] * (t1 - t0);
@@ -1862,12 +1841,7 @@ mod tests {
 
     #[test]
     fn parabola3_and_hyperbola3_exact_closest_and_length() {
-        let pb = Parabola3 {
-            vertex: [0.0, 1.0, -1.0],
-            u: [0.0, 0.0, 1.0],
-            v: [1.0, 0.0, 0.0],
-            focal: 0.5,
-        };
+        let pb = Parabola3 { vertex: [0.0, 1.0, -1.0], u: [0.0, 0.0, 1.0], v: [1.0, 0.0, 0.0], focal: 0.5 };
         assert_eq!(pb.kind_name(), "parabola");
         assert!((pb.curvature(0.0) - 1.0).abs() < 1e-14);
         // Point inside evolute along axis: multiple real roots in depressed cubic; verify global min < 1e-13.
@@ -1881,14 +1855,8 @@ mod tests {
         let l_sum = pb.length((-1.5, 0.0)) + pb.length((0.0, 2.0));
         assert!((l_full - l_sum).abs() < 1e-13);
 
-        let hb = Hyperbola3 {
-            center: [1.0, 2.0, 0.0],
-            u: [1.0, 0.0, 0.0],
-            v: [0.0, 1.0, 0.0],
-            a: 2.0,
-            b: 1.5,
-            branch: 1.0,
-        };
+        let hb =
+            Hyperbola3 { center: [1.0, 2.0, 0.0], u: [1.0, 0.0, 0.0], v: [0.0, 1.0, 0.0], a: 2.0, b: 1.5, branch: 1.0 };
         assert_eq!(hb.kind_name(), "hyperbola");
         assert!((hb.curvature(0.0) - (2.0 / 2.25)).abs() < 1e-14);
         for &t_true in &[-1.2, 0.0, 0.85] {
@@ -1917,11 +1885,7 @@ mod tests {
                 [x, y, x]
             })
             .collect();
-        let cg = CreaseGeom::TransversePair {
-            surf_a: cy_z.clone(),
-            surf_b: cy_x.clone(),
-            polyline: poly,
-        };
+        let cg = CreaseGeom::TransversePair { surf_a: cy_z.clone(), surf_b: cy_x.clone(), polyline: poly };
         let p_test = [0.8, 0.35, 0.85];
         let hit = cg.project(p_test);
         assert!(cy_z.signed_distance(hit.p).abs() < 1e-13);

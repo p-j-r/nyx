@@ -130,10 +130,8 @@ fn bug04_submicron_soi_taper_and_concave_notch_in_planar() {
     let mut m = Model::new_3d();
     m.param("t", 220e-9);
     // 500 x 220 nm SOI waveguide taper rotated cleanly into planar path
-    let prof = m.polygon(
-        "taper",
-        &[(-250e-9, 0.0), (250e-9, 0.0), (150e-9, 220e-9), (-50e-9, 110e-9), (-150e-9, 220e-9)],
-    );
+    let prof =
+        m.polygon("taper", &[(-250e-9, 0.0), (250e-9, 0.0), (150e-9, 220e-9), (-50e-9, 110e-9), (-150e-9, 220e-9)]);
     let ex = m.extrude_along("wg", Axis::Y, prof, 0.0, 1e-6);
     let rot_wg = m.transform(
         "wg_rot",
@@ -194,14 +192,21 @@ fn bug05_bug09_bug10_bug13_labels_signature_and_facet_radius() {
     let e2: Vec<_> = a2.edges3().iter().map(|e| (&e.name, e.v0, e.v1, &e.faces)).collect();
     assert_eq!(e1, e2, "edges3 differ");
     let fg = |e: &geom::eval::Evaluated| -> Vec<_> {
-        e.faces().iter().map(|f| match f.geom {
-            geom::complex::FaceGeom::Planar { plane, cell } => (plane, cell),
-            _ => (u32::MAX, 0),
-        }).collect()
+        e.faces()
+            .iter()
+            .map(|f| match f.geom {
+                geom::complex::FaceGeom::Planar { plane, cell } => (plane, cell),
+                _ => (u32::MAX, 0),
+            })
+            .collect()
     };
     assert_eq!(fg(&a1), fg(&a2), "FaceGeom::Planar (plane, cell) differs");
     let ps = |e: &geom::eval::Evaluated| -> Vec<_> {
-        e.complex().planar.iter().map(|pd| (pd.cx.regions.len(), pd.cx.edges.len(), pd.cx.vertices.len(), pd.cx.loops.len())).collect()
+        e.complex()
+            .planar
+            .iter()
+            .map(|pd| (pd.cx.regions.len(), pd.cx.edges.len(), pd.cx.vertices.len(), pd.cx.loops.len()))
+            .collect()
     };
     assert_eq!(ps(&a1), ps(&a2), "planar summary differs");
     for (pi, (p1, p2)) in a1.complex().planar.iter().zip(&a2.complex().planar).enumerate() {
@@ -234,13 +239,28 @@ fn bug05_bug09_bug10_bug13_labels_signature_and_facet_radius() {
     mf.overlay(&[("h", host), ("tor", tor), ("sph", sph), ("cone", cone), ("ellex", ellex)]);
     let evf = mf.eval(Tier::Complex).unwrap();
     let cx = evf.complex();
-    let has_prov = |f: &geom::complex::Face, inst: &str, role: &str| {
-        f.prov.iter().any(|p| p.instance == inst && p.role == role)
-    };
-    assert!(cx.faces.iter().enumerate().any(|(i, f)| f.name == "h|tor" && has_prov(f, "tor", "surface") && cx.facet_radius(i as u32) == Some(0.4)));
-    assert!(cx.faces.iter().enumerate().any(|(i, f)| f.name == "h|sph" && has_prov(f, "sph", "surface") && cx.facet_radius(i as u32) == Some(1.25)));
-    assert!(cx.faces.iter().enumerate().any(|(i, f)| f.name == "cone|h" && has_prov(f, "cone", "side") && cx.facet_radius(i as u32).is_some()));
-    assert!(cx.faces.iter().enumerate().any(|(i, f)| f.name == "cone|h" && has_prov(f, "cone", "top") && cx.facet_radius(i as u32).is_none()));
+    let has_prov =
+        |f: &geom::complex::Face, inst: &str, role: &str| f.prov.iter().any(|p| p.instance == inst && p.role == role);
+    assert!(cx
+        .faces
+        .iter()
+        .enumerate()
+        .any(|(i, f)| f.name == "h|tor" && has_prov(f, "tor", "surface") && cx.facet_radius(i as u32) == Some(0.4)));
+    assert!(cx
+        .faces
+        .iter()
+        .enumerate()
+        .any(|(i, f)| f.name == "h|sph" && has_prov(f, "sph", "surface") && cx.facet_radius(i as u32) == Some(1.25)));
+    assert!(cx
+        .faces
+        .iter()
+        .enumerate()
+        .any(|(i, f)| f.name == "cone|h" && has_prov(f, "cone", "side") && cx.facet_radius(i as u32).is_some()));
+    assert!(cx
+        .faces
+        .iter()
+        .enumerate()
+        .any(|(i, f)| f.name == "cone|h" && has_prov(f, "cone", "top") && cx.facet_radius(i as u32).is_none()));
     assert!(cx.faces.iter().enumerate().any(|(i, f)| {
         f.name == "ell.side:edge"
             && cx.facet_kind(i as u32) == "elliptic cylinder"
@@ -333,7 +353,12 @@ fn extra_3d_coverage_cone_sheet_pml_periodic_non_z_and_check_topo_fast() {
     let pad = m.rect("pad", (-0.5, -0.5), (0.5, 0.5));
     let _sh = m.sheet("gnd", pad, 0.0);
     m.overlay(&[("clad", clad), ("taper_c", c)]);
-    m.periodic("px", Selector::parse("name(clad.zmin)").unwrap(), Selector::parse("name(clad.zmax)").unwrap(), (0.0, 0.0, 4.0));
+    m.periodic(
+        "px",
+        Selector::parse("name(clad.zmin)").unwrap(),
+        Selector::parse("name(clad.zmax)").unwrap(),
+        (0.0, 0.0, 4.0),
+    );
     m.pml_outward("pml_x", PmlCoordKind::Cartesian, &[Side::XMin, Side::XMax], 0.5, 2, 2.0);
     let ev = m.eval(Tier::Complex).unwrap();
     ev.complex().check().unwrap();

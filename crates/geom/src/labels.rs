@@ -212,11 +212,7 @@ pub fn compile(ev: &Evaluated) -> GeomResult<LabelMap> {
     for t in tags {
         let sel = Selector::Tag(t.clone());
         if let Ok(r) = ev.resolve_inner(&sel, true) {
-            let is_facet = if cx.dim == 3 {
-                r.set.kind == EntityKind::Faces
-            } else {
-                r.set.kind == EntityKind::Edges
-            };
+            let is_facet = if cx.dim == 3 { r.set.kind == EntityKind::Faces } else { r.set.kind == EntityKind::Edges };
             if is_facet {
                 groups.push(Group { name: t, rule: sel.to_string(), labels: labels_of(&r.set.ids) });
             }

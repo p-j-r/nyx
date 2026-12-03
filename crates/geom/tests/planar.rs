@@ -174,8 +174,7 @@ fn what_the_polyhedral_path_refuses() {
     };
     let planar_err = |m: &Model| -> String {
         let mut cache = geom::scene::Cache::default();
-        let res = geom::planar::build_scene(&m.list, &mut cache)
-            .and_then(|sc| geom::planar::build(&sc, &mut cache));
+        let res = geom::planar::build_scene(&m.list, &mut cache).and_then(|sc| geom::planar::build(&sc, &mut cache));
         res.expect_err("expected a polyhedral path refusal").0
     };
 

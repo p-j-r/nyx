@@ -28,11 +28,7 @@ fn verify_plc_and_projection(ev: &Evaluated, min_tris: usize, expected_kind: &st
 
     let plc = ev.tagged_plc().expect("Sweep/Loft model must produce TaggedPlc");
     plc.watertight_check().expect("TaggedPlc::watertight_check failed");
-    assert!(
-        plc.tris.len() >= min_tris,
-        "expected >= {min_tris} PLC triangles, got {}",
-        plc.tris.len()
-    );
+    assert!(plc.tris.len() >= min_tris, "expected >= {min_tris} PLC triangles, got {}", plc.tris.len());
 
     let diag = ev.bounds().diagonal().max(1e-9);
     let mut worst_proj = 0.0_f64;
@@ -75,12 +71,7 @@ fn build_cpw_airbridge_model_with_transform(rotated_xform: bool) -> Model {
     let arch = m.sweep_with_up(
         "bridge_raw",
         xs,
-        vec![SpineSeg::cubic(
-            (-36e-6, 0.0, -3e-6),
-            (-36e-6, 0.0, 28e-6),
-            (36e-6, 0.0, 28e-6),
-            (36e-6, 0.0, -3e-6),
-        )],
+        vec![SpineSeg::cubic((-36e-6, 0.0, -3e-6), (-36e-6, 0.0, 28e-6), (36e-6, 0.0, 28e-6), (36e-6, 0.0, -3e-6))],
         (0.0, 1.0, 0.0),
     );
     let bridge = if rotated_xform {
@@ -109,12 +100,7 @@ fn build_wirebond_model() -> Model {
     let wire = m.sweep(
         "wirebond",
         wire_xs,
-        vec![SpineSeg::cubic(
-            (0.0, 0.0, -5e-6),
-            (0.0, 0.0, 65e-6),
-            (130e-6, 45e-6, 80e-6),
-            (130e-6, 45e-6, -5e-6),
-        )],
+        vec![SpineSeg::cubic((0.0, 0.0, -5e-6), (0.0, 0.0, 65e-6), (130e-6, 45e-6, 80e-6), (130e-6, 45e-6, -5e-6))],
     );
 
     let si = m.difference("si", sub, &[wire]);
@@ -152,12 +138,8 @@ fn build_rib_to_strip_taper_model(interp: LoftInterp) -> Model {
     let s3 = m.rounded_rect("rib_mid3", (-0.32e-6, 0.0), (0.32e-6, 0.22e-6), 0.025e-6);
     let s4 = m.rect("strip_end", (-0.25e-6, 0.0), (0.25e-6, 0.22e-6));
 
-    let taper = m.loft_along(
-        "taper",
-        Axis::Y,
-        &[(s0, 0.0), (s1, 3.0e-6), (s2, 6.0e-6), (s3, 9.0e-6), (s4, 12.0e-6)],
-        interp,
-    );
+    let taper =
+        m.loft_along("taper", Axis::Y, &[(s0, 0.0), (s1, 3.0e-6), (s2, 6.0e-6), (s3, 9.0e-6), (s4, 12.0e-6)], interp);
     let in_rib = m.extrude_along("in_rib", Axis::Y, s0, -1.5e-6, 0.0);
     let out_strip = m.extrude_along("out_strip", Axis::Y, s4, 12.0e-6, 13.5e-6);
     let core = m.union("core", &[in_rib, taper, out_strip]);
@@ -174,9 +156,7 @@ fn cpw_airbridge_curved_sweep_over_substrate_and_sheets() {
 
     let cx3 = ev.complex3().expect("Complex3 expected");
     assert!(
-        cx3.creases
-            .iter()
-            .any(|cr| matches!(cr, CreaseGeom::TransversePair { .. })),
+        cx3.creases.iter().any(|cr| matches!(cr, CreaseGeom::TransversePair { .. })),
         "expected TransversePair creases where Sweep intersects flat substrate/sheet planes"
     );
 }

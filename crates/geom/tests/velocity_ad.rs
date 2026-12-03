@@ -6,7 +6,9 @@
 
 use geom::diff::{diff, param_affects_feature, param_sensitivities, ChangeKind};
 use geom::eval::{Evaluated, Evaluator, Tier};
-use geom::expr::{ast_cache_hits, cached_ast_count, eval_text, eval_text_dual, free_vars, is_ast_cached, Dual, Env, Expr};
+use geom::expr::{
+    ast_cache_hits, cached_ast_count, eval_text, eval_text_dual, free_vars, is_ast_cached, Dual, Env, Expr,
+};
 use geom::math::{norm3, sub3, V3};
 use geom::model::{Axis, FeatureList, Keep, Model, Op, TStep};
 use geom::velocity::{compute_design_velocities, eval_surface_velocity_map};
@@ -34,10 +36,7 @@ fn fd_vertex_velocities(list: &FeatureList, param: &str, theta: f64, h: f64) -> 
     assert_eq!(verts0.len(), vm.len(), "vertex count changed under -h perturbation");
 
     let nearest = |p: V3, cand: &[geom::complex::Vertex]| -> V3 {
-        cand.iter()
-            .min_by(|a, b| norm3(sub3(a.p, p)).total_cmp(&norm3(sub3(b.p, p))))
-            .expect("non-empty vertices")
-            .p
+        cand.iter().min_by(|a, b| norm3(sub3(a.p, p)).total_cmp(&norm3(sub3(b.p, p)))).expect("non-empty vertices").p
     };
 
     let fd: Vec<V3> = verts0
@@ -59,12 +58,7 @@ fn fd_region_volume_deriv(list: &FeatureList, param: &str, theta: f64, h: f64, r
     (vp - vm) / (2.0 * h)
 }
 
-fn assert_all_vertices_match_fd(
-    label: &str,
-    dp_ad: &[V3],
-    dp_fd: &[V3],
-    tol: f64,
-) -> f64 {
+fn assert_all_vertices_match_fd(label: &str, dp_ad: &[V3], dp_fd: &[V3], tol: f64) -> f64 {
     assert_eq!(dp_ad.len(), dp_fd.len(), "{label}: vertex count mismatch");
     let mut max_rel = 0.0_f64;
     for (i, (&ad, &fd)) in dp_ad.iter().zip(dp_fd).enumerate() {
@@ -72,24 +66,14 @@ fn assert_all_vertices_match_fd(
         let scale = norm3(fd).max(1.0);
         let rel = diff_norm / scale;
         max_rel = max_rel.max(rel);
-        assert!(
-            rel < tol,
-            "{label} vertex {i}: ad={ad:?}, fd={fd:?}, rel_err={rel:.3e} >= {tol:.1e}"
-        );
+        assert!(rel < tol, "{label} vertex {i}: ad={ad:?}, fd={fd:?}, rel_err={rel:.3e} >= {tol:.1e}");
     }
     max_rel
 }
 
 #[test]
 fn expr_extended_functions_conditionals_cache_and_dual_vs_fd() {
-    let env = Env {
-        vars: vec![
-            ("x".into(), 0.45),
-            ("y".into(), 0.72),
-            ("z".into(), 2.35),
-            ("flag".into(), 1.0),
-        ],
-    };
+    let env = Env { vars: vec![("x".into(), 0.45), ("y".into(), 0.72), ("z".into(), 2.35), ("flag".into(), 1.0)] };
 
     // Extended math functions
     let f = |s: &str| env.eval(&Expr::Text(s.into()), "expr").unwrap();
@@ -128,7 +112,8 @@ fn expr_extended_functions_conditionals_cache_and_dual_vs_fd() {
     }
 
     // AST caching check: evaluating a unique formula many times inserts it once and serves hits without re-parsing.
-    let sweep_expr = "if(x < y && flag != 0, hypot(x, y) * sin(atan2(y, x)) + asin(x) - acos(y) + floor(z) + ceil(z), 0)";
+    let sweep_expr =
+        "if(x < y && flag != 0, hypot(x, y) * sin(atan2(y, x)) + asin(x) - acos(y) + floor(z) + ceil(z), 0)";
     assert!(!is_ast_cached(sweep_expr));
     let _ = eval_text(sweep_expr, &|n| env.get(n)).unwrap();
     assert!(is_ast_cached(sweep_expr));
@@ -136,9 +121,7 @@ fn expr_extended_functions_conditionals_cache_and_dual_vs_fd() {
     let hits_before = ast_cache_hits();
     for k in 0..200 {
         let xv = 0.2 + 0.002 * (k as f64);
-        let e_k = Env {
-            vars: vec![("x".into(), xv), ("y".into(), 0.72), ("z".into(), 2.35), ("flag".into(), 1.0)],
-        };
+        let e_k = Env { vars: vec![("x".into(), xv), ("y".into(), 0.72), ("z".into(), 2.35), ("flag".into(), 1.0)] };
         let d = e_k.eval_dual(&Expr::Text(sweep_expr.into()), "x", "sweep").unwrap();
         assert!(d.is_finite());
     }
@@ -194,11 +177,7 @@ fn expr_extended_functions_conditionals_cache_and_dual_vs_fd() {
 #[test]
 fn velocity_parametric_box_with_chained_and_conditional_params() {
     let mut m = Model::new_3d();
-    m.param("w", 2.0)
-        .param("mode", 1.0)
-        .param("half_w", "if(mode > 0, w / 2, 1.0)")
-        .param("h", 1.5)
-        .param("d", 3.0);
+    m.param("w", 2.0).param("mode", 1.0).param("half_w", "if(mode > 0, w / 2, 1.0)").param("h", 1.5).param("d", 3.0);
     let b = m.box_("bx", ("-half_w", 0.0, 0.0), ("half_w", "d", "h"));
     m.overlay(&[("bx", b)]);
 
@@ -223,9 +202,7 @@ fn velocity_parametric_box_with_chained_and_conditional_params() {
 #[test]
 fn velocity_translated_rotated_and_scaled_box() {
     let mut m = Model::new_3d();
-    m.param("ang", 25.0)
-        .param("tx", 0.5)
-        .param("sc", 1.2);
+    m.param("ang", 25.0).param("tx", 0.5).param("sc", 1.2);
     let b0 = m.box_("b0", (0.0, 0.0, 0.0), (2.0, 1.0, 1.5));
     let b1 = m.push(
         "xform",
@@ -287,11 +264,8 @@ fn velocity_cylinder_radius_height_and_position() {
     assert!(vel_cx.region_volume_sensitivity(&ev_pos, 0).abs() < 1e-12);
     assert!(vel_cy.region_volume_sensitivity(&ev_pos, 0).abs() < 1e-12);
 
-    let side_fi = ev_pos
-        .faces()
-        .iter()
-        .position(|f| f.prov.iter().any(|p| p.role == "side"))
-        .expect("cylinder side face") as u32;
+    let side_fi =
+        ev_pos.faces().iter().position(|f| f.prov.iter().any(|p| p.role == "side")).expect("cylinder side face") as u32;
     for k in 0..8 {
         let ang = (k as f64) * std::f64::consts::TAU / 8.0;
         let p = [0.3 + 0.8 * ang.cos(), -0.2 + 0.8 * ang.sin(), 1.25];
@@ -330,11 +304,8 @@ fn velocity_sphere_radius_and_center() {
     // Center translation: spatially varying v_n on sphere surface = n_x (up to interface orientation sign)
     let vel_cx = compute_design_velocities(&ev, "cx");
     assert!(vel_cx.region_volume_sensitivity(&ev, sp_reg).abs() < 1e-12);
-    let sp_fi = ev
-        .faces()
-        .iter()
-        .position(|f| f.prov.iter().any(|p| p.role == "surface"))
-        .expect("sphere surface face") as u32;
+    let sp_fi =
+        ev.faces().iter().position(|f| f.prov.iter().any(|p| p.role == "surface")).expect("sphere surface face") as u32;
     let p_xp = [0.25 + 1.1, 0.0, 0.0];
     let p_xm = [0.25 - 1.1, 0.0, 0.0];
     let v_xp = vel_cx.face_normal_velocity(&ev, sp_fi, p_xp);
@@ -490,11 +461,9 @@ fn velocity_multi_region_planar_stack_and_option15_with_diff_integration() {
 
     // Exact normal velocity on oblique cut face: v_n = 1 / sqrt(0.3^2 + 1^2)
     let expected_cut_vn = 1.0 / (0.3_f64.hypot(1.0));
-    let cut_fi = ev_p3
-        .faces()
-        .iter()
-        .position(|f| f.prov.iter().any(|p| p.role == "cut"))
-        .expect("plc3 oblique cut face") as u32;
+    let cut_fi =
+        ev_p3.faces().iter().position(|f| f.prov.iter().any(|p| p.role == "cut")).expect("plc3 oblique cut face")
+            as u32;
     let vn_cut = vel_off.face_normal_velocity(&ev_p3, cut_fi, [0.8, 0.8, 1.6 - 0.3 * 0.8]);
     assert!((vn_cut - expected_cut_vn).abs() < 1e-12, "plc3 cut v_n={vn_cut} vs {expected_cut_vn}");
 
@@ -503,11 +472,7 @@ fn velocity_multi_region_planar_stack_and_option15_with_diff_integration() {
     for (vi, v) in ev_p3.vertices().iter().enumerate() {
         if (v.p[0].abs() - 1.0).abs() < 1e-6 && (v.p[1].abs() - 1.0).abs() < 1e-6 && v.p[2] > 0.5 {
             let dp = vel_off.vertex_dp[vi];
-            assert!(
-                norm3(sub3(dp, [0.0, 0.0, 1.0])) < 1e-12,
-                "plc3 cut corner {vi} at {:?}: dp={dp:?}",
-                v.p
-            );
+            assert!(norm3(sub3(dp, [0.0, 0.0, 1.0])) < 1e-12, "plc3 cut corner {vi} at {:?}: dp={dp:?}", v.p);
             checked_corners += 1;
         }
     }

@@ -161,9 +161,7 @@ impl Curve {
                 let (ca, sb) = (-a * t.cos(), -b * t.sin());
                 [ca * e1[0] + sb * e2[0], ca * e1[1] + sb * e2[1]]
             }
-            Curve::QuadraticBezier { p0, p1, p2 } => {
-                mul2(sub2(sub2(*p2, *p1), sub2(*p1, *p0)), 2.0)
-            }
+            Curve::QuadraticBezier { p0, p1, p2 } => mul2(sub2(sub2(*p2, *p1), sub2(*p1, *p0)), 2.0),
             Curve::CubicBezier { p0, p1, p2, p3 } => {
                 let a0 = sub2(sub2(*p2, *p1), sub2(*p1, *p0));
                 let a1 = sub2(sub2(*p3, *p2), sub2(*p2, *p1));
@@ -189,7 +187,11 @@ impl Curve {
                 } else {
                     let ch = sub2(*p2, *p0);
                     let nc = norm2(ch);
-                    if nc > 0.0 { mul2(ch, 1.0 / nc) } else { [1.0, 0.0] }
+                    if nc > 0.0 {
+                        mul2(ch, 1.0 / nc)
+                    } else {
+                        [1.0, 0.0]
+                    }
                 }
             }
             Curve::CubicBezier { p0, p1, p2, p3 } => {
@@ -206,7 +208,11 @@ impl Curve {
                 } else {
                     let ch = sub2(*p3, *p0);
                     let nc = norm2(ch);
-                    if nc > 0.0 { mul2(ch, 1.0 / nc) } else { [1.0, 0.0] }
+                    if nc > 0.0 {
+                        mul2(ch, 1.0 / nc)
+                    } else {
+                        [1.0, 0.0]
+                    }
                 }
             }
             _ => [1.0, 0.0],
@@ -441,15 +447,7 @@ impl Curve {
                 h.u64(4).f64(p0[0]).f64(p0[1]).f64(p1[0]).f64(p1[1]).f64(p2[0]).f64(p2[1]);
             }
             Curve::CubicBezier { p0, p1, p2, p3 } => {
-                h.u64(5)
-                    .f64(p0[0])
-                    .f64(p0[1])
-                    .f64(p1[0])
-                    .f64(p1[1])
-                    .f64(p2[0])
-                    .f64(p2[1])
-                    .f64(p3[0])
-                    .f64(p3[1]);
+                h.u64(5).f64(p0[0]).f64(p0[1]).f64(p1[0]).f64(p1[1]).f64(p2[0]).f64(p2[1]).f64(p3[0]).f64(p3[1]);
             }
         }
     }
@@ -548,10 +546,17 @@ fn closest_quad_bezier(p0: V2, p1: V2, p2: V2, p: V2) -> f64 {
         dot2(a[2], d[1]),
     ];
     let mut roots = Vec::with_capacity(4);
-    isolate_bernstein_roots(&bern, 0.0, 1.0, &|t| dot2(sub2(cv.eval(t), p), cv.deriv(t)), &|t| {
-        let v = cv.deriv(t);
-        dot2(v, v) + dot2(sub2(cv.eval(t), p), cv.deriv2(t))
-    }, &mut roots);
+    isolate_bernstein_roots(
+        &bern,
+        0.0,
+        1.0,
+        &|t| dot2(sub2(cv.eval(t), p), cv.deriv(t)),
+        &|t| {
+            let v = cv.deriv(t);
+            dot2(v, v) + dot2(sub2(cv.eval(t), p), cv.deriv2(t))
+        },
+        &mut roots,
+    );
     let mut best_t = 0.0;
     let mut best_d2 = dot2(a[0], a[0]);
     let d2_end = dot2(a[2], a[2]);
@@ -587,10 +592,17 @@ fn closest_cubic_bezier(p0: V2, p1: V2, p2: V2, p3: V2, p: V2) -> f64 {
         dot2(a[3], d[2]),
     ];
     let mut roots = Vec::with_capacity(6);
-    isolate_bernstein_roots(&bern, 0.0, 1.0, &|t| dot2(sub2(cv.eval(t), p), cv.deriv(t)), &|t| {
-        let v = cv.deriv(t);
-        dot2(v, v) + dot2(sub2(cv.eval(t), p), cv.deriv2(t))
-    }, &mut roots);
+    isolate_bernstein_roots(
+        &bern,
+        0.0,
+        1.0,
+        &|t| dot2(sub2(cv.eval(t), p), cv.deriv(t)),
+        &|t| {
+            let v = cv.deriv(t);
+            dot2(v, v) + dot2(sub2(cv.eval(t), p), cv.deriv2(t))
+        },
+        &mut roots,
+    );
     let mut best_t = 0.0;
     let mut best_d2 = dot2(a[0], a[0]);
     let d2_end = dot2(a[3], a[3]);
@@ -1025,16 +1037,10 @@ pub fn intersect(ca: &Curve, cb: &Curve, ra: (f64, f64), rb: (f64, f64), tol: f6
         (Curve::QuadraticBezier { .. } | Curve::CubicBezier { .. }, Curve::Line { o, d }) => {
             intersect_line_bezier(*o, *d, rb, ca, ra, ca, cb, true, band, &mut out);
         }
-        (
-            Curve::Circle { .. } | Curve::Ellipse { .. },
-            Curve::QuadraticBezier { .. } | Curve::CubicBezier { .. },
-        ) => {
+        (Curve::Circle { .. } | Curve::Ellipse { .. }, Curve::QuadraticBezier { .. } | Curve::CubicBezier { .. }) => {
             intersect_conic_bezier(ca, cb, rb, ca, cb, false, band, &mut out);
         }
-        (
-            Curve::QuadraticBezier { .. } | Curve::CubicBezier { .. },
-            Curve::Circle { .. } | Curve::Ellipse { .. },
-        ) => {
+        (Curve::QuadraticBezier { .. } | Curve::CubicBezier { .. }, Curve::Circle { .. } | Curve::Ellipse { .. }) => {
             intersect_conic_bezier(cb, ca, ra, ca, cb, true, band, &mut out);
         }
         (
@@ -1050,17 +1056,7 @@ pub fn intersect(ca: &Curve, cb: &Curve, ra: (f64, f64), rb: (f64, f64), tol: f6
 /// Exact closed-form `Line × Ellipse` intersection using the ellipse support function `h_ell = hypot(a*dy, b*dx)`
 /// and cancellation-free factored chord half-width `(h_ell - |h_line|) * (h_ell + |h_line|)`.
 #[allow(clippy::too_many_arguments)]
-fn intersect_line_ellipse(
-    o: V2,
-    d: V2,
-    c: V2,
-    a: f64,
-    b: f64,
-    phi: f64,
-    swapped: bool,
-    band: f64,
-    out: &mut Inter,
-) {
+fn intersect_line_ellipse(o: V2, d: V2, c: V2, a: f64, b: f64, phi: f64, swapped: bool, band: f64, out: &mut Inter) {
     let s0 = dot2(sub2(c, o), d);
     let p_base = add2(o, mul2(d, s0));
     let (e1, e2) = ell_axes(phi);
@@ -1139,11 +1135,8 @@ fn intersect_ellipse_ellipse(
 
     // Parameterize E_param and test against normalized implicit E_imp (pick larger min-axis as E_imp for best conditioning)
     let swap = a1.min(b1) > a2.min(b2);
-    let ((cp, ap, bp, phip), (ci, ai, bi, phii)) = if swap {
-        ((c2, a2, b2, p2), (c1, a1, b1, p1))
-    } else {
-        ((c1, a1, b1, p1), (c2, a2, b2, p2))
-    };
+    let ((cp, ap, bp, phip), (ci, ai, bi, phii)) =
+        if swap { ((c2, a2, b2, p2), (c1, a1, b1, p1)) } else { ((c1, a1, b1, p1), (c2, a2, b2, p2)) };
     let c_param = Curve::Ellipse { c: cp, a: ap, b: bp, phi: phip };
     let c_imp = Curve::Ellipse { c: ci, a: ai, b: bi, phi: phii };
     let scale = rmax1.max(rmax2).max(1e-30);
@@ -1341,11 +1334,7 @@ fn intersect_ellipse_ellipse(
             continue;
         }
         let p_seed = c_param.eval(t_init);
-        let (mut ta, mut tb) = if swap {
-            (c_imp.closest(p_seed).0, t_init)
-        } else {
-            (t_init, c_imp.closest(p_seed).0)
-        };
+        let (mut ta, mut tb) = if swap { (c_imp.closest(p_seed).0, t_init) } else { (t_init, c_imp.closest(p_seed).0) };
         let p = polish_coupled_2d(ca, cb, &mut ta, &mut tb, scale);
         if ca.periodic() {
             ta = ta.rem_euclid(TAU);
@@ -1383,9 +1372,7 @@ fn intersect_ellipse_ellipse(
 
     // If zero hits and zero grazes, check global max distance in case curves are concentric within band
     if out.hits.is_empty() && out.graze.is_empty() {
-        let max_sdf = (0..16)
-            .map(|i| sdf_at(TAU * i as f64 / 16.0).abs())
-            .fold(0.0_f64, f64::max);
+        let max_sdf = (0..16).map(|i| sdf_at(TAU * i as f64 / 16.0).abs()).fold(0.0_f64, f64::max);
         if max_sdf <= band {
             out.near = true;
         }
@@ -1805,15 +1792,17 @@ fn intersect_bezier_bezier(ca: &Curve, ra: (f64, f64), cb: &Curve, rb: (f64, f64
         } else {
             let (p_lo, p_hi) = (c.eval(lo), c.eval(hi));
             let (d_lo, d_hi) = (dist2(p, p_lo), dist2(p, p_hi));
-            if d_lo <= d_hi { (lo, d_lo) } else { (hi, d_hi) }
+            if d_lo <= d_hi {
+                (lo, d_lo)
+            } else {
+                (hi, d_hi)
+            }
         }
     };
-    let a_on_b_max = (0..=12)
-        .map(|i| dist_to_sub(cb, b0, b1, ca.eval(a0 + (a1 - a0) * i as f64 / 12.0)).1)
-        .fold(0.0_f64, f64::max);
-    let b_on_a_max = (0..=12)
-        .map(|i| dist_to_sub(ca, a0, a1, cb.eval(b0 + (b1 - b0) * i as f64 / 12.0)).1)
-        .fold(0.0_f64, f64::max);
+    let a_on_b_max =
+        (0..=12).map(|i| dist_to_sub(cb, b0, b1, ca.eval(a0 + (a1 - a0) * i as f64 / 12.0)).1).fold(0.0_f64, f64::max);
+    let b_on_a_max =
+        (0..=12).map(|i| dist_to_sub(ca, a0, a1, cb.eval(b0 + (b1 - b0) * i as f64 / 12.0)).1).fold(0.0_f64, f64::max);
     if a_on_b_max <= band || b_on_a_max <= band {
         out.near = true;
         return;
@@ -1907,10 +1896,22 @@ fn intersect_bezier_bezier(ca: &Curve, ra: (f64, f64), cb: &Curve, rb: (f64, f64
             // Check if curves cross transversely deeper than `band` or merely kiss tangentially
             let probe = 1e-3 * (a1 - a0);
             let nb = perp(tgb);
-            let side_lo = dot2(nb, sub2(ca.eval((ta_c - probe).max(a0)), cb.eval(dist_to_sub(cb, b0, b1, ca.eval((ta_c - probe).max(a0))).0)));
-            let side_hi = dot2(nb, sub2(ca.eval((ta_c + probe).min(a1)), cb.eval(dist_to_sub(cb, b0, b1, ca.eval((ta_c + probe).min(a1))).0)));
-            let is_tangent_graze = sin_ang <= 1e-7
-                && ((side_lo < 0.0) == (side_hi < 0.0) || side_lo.abs().min(side_hi.abs()) <= band);
+            let side_lo = dot2(
+                nb,
+                sub2(
+                    ca.eval((ta_c - probe).max(a0)),
+                    cb.eval(dist_to_sub(cb, b0, b1, ca.eval((ta_c - probe).max(a0))).0),
+                ),
+            );
+            let side_hi = dot2(
+                nb,
+                sub2(
+                    ca.eval((ta_c + probe).min(a1)),
+                    cb.eval(dist_to_sub(cb, b0, b1, ca.eval((ta_c + probe).min(a1))).0),
+                ),
+            );
+            let is_tangent_graze =
+                sin_ang <= 1e-7 && ((side_lo < 0.0) == (side_hi < 0.0) || side_lo.abs().min(side_hi.abs()) <= band);
 
             if is_tangent_graze {
                 let merge_r = (4.0 * band).max(1e-11 * scale);
@@ -1946,8 +1947,20 @@ fn intersect_bezier_bezier(ca: &Curve, ra: (f64, f64), cb: &Curve, rb: (f64, f64
             // Check whether it crosses transversely (e.g. inflection crossing where Jacobian vanished at seed)
             let probe = 1e-3 * (a1 - a0);
             let nb = perp(cb.tangent(tb_min));
-            let s_lo = dot2(nb, sub2(ca.eval((ta_min - probe).max(a0)), cb.eval(dist_to_sub(cb, b0, b1, ca.eval((ta_min - probe).max(a0))).0)));
-            let s_hi = dot2(nb, sub2(ca.eval((ta_min + probe).min(a1)), cb.eval(dist_to_sub(cb, b0, b1, ca.eval((ta_min + probe).min(a1))).0)));
+            let s_lo = dot2(
+                nb,
+                sub2(
+                    ca.eval((ta_min - probe).max(a0)),
+                    cb.eval(dist_to_sub(cb, b0, b1, ca.eval((ta_min - probe).max(a0))).0),
+                ),
+            );
+            let s_hi = dot2(
+                nb,
+                sub2(
+                    ca.eval((ta_min + probe).min(a1)),
+                    cb.eval(dist_to_sub(cb, b0, b1, ca.eval((ta_min + probe).min(a1))).0),
+                ),
+            );
             if (s_lo < 0.0) != (s_hi < 0.0) && s_lo.abs() > band && s_hi.abs() > band {
                 if out.hits.iter().all(|h| dist2(h.p, pm) > 1e-10 * scale) {
                     out.hits.push(Hit { p: pm, ta: ta_min, tb: tb_min });
@@ -2210,12 +2223,7 @@ mod tests {
         assert!((bb_q.hi[1] - 0.5).abs() < 1e-15);
 
         // Cubic Bezier arch: x(t) = t, y(t) = 3t(1-t)^2 + 3t^2(1-t) = 3t(1-t), integral_0^1 3t(1-t) dt = 3 * (1/2 - 1/3) = 0.5
-        let cb = Curve::CubicBezier {
-            p0: [0.0, 0.0],
-            p1: [1.0 / 3.0, 1.0],
-            p2: [2.0 / 3.0, 1.0],
-            p3: [1.0, 0.0],
-        };
+        let cb = Curve::CubicBezier { p0: [0.0, 0.0], p1: [1.0 / 3.0, 1.0], p2: [2.0 / 3.0, 1.0], p3: [1.0, 0.0] };
         let area_c = 0.5 * (bot.green(0.0, 1.0, o) + cb.green(1.0, 0.0, o));
         assert!((area_c - 0.5).abs() < 1e-15, "cubic bezier area {area_c} vs 0.5");
 

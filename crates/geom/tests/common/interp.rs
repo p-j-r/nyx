@@ -1,4 +1,4 @@
-﻿// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-nyx-Commercial
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-nyx-Commercial
 // Copyright (C) 2026 p-j-r
 //! A tiny interpreter for the code `FeatureList::to_rust` prints (builder shorthand only), so the round trip
 //! `build(print(list)) == list` can be checked as pure data without compiling the printed code.
@@ -221,9 +221,7 @@ pub fn build(code: &str) -> Model {
             }
             "extrude" => Some(m.extrude(&st(&a[0]), fid(&a[1], &ids), expr(&a[2]), expr(&a[3]))),
             "sheet" => Some(m.sheet(&st(&a[0]), fid(&a[1], &ids), expr(&a[2]))),
-            "sheet_thick" => {
-                Some(m.sheet_thick(&st(&a[0]), fid(&a[1], &ids), expr(&a[2]), expr(&a[3]), expr(&a[4])))
-            }
+            "sheet_thick" => Some(m.sheet_thick(&st(&a[0]), fid(&a[1], &ids), expr(&a[2]), expr(&a[3]), expr(&a[4]))),
             "sweep" => Some(m.sweep(&st(&a[0]), fid(&a[1], &ids), spine_of(&a[2]))),
             "sweep_with_up" => Some(m.sweep_with_up(&st(&a[0]), fid(&a[1], &ids), spine_of(&a[2]), e3(&a[3]))),
             "loft_along" => {

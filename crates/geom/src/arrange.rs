@@ -134,10 +134,7 @@ impl Curves {
                                         continue;
                                     }
                                     if let Curve::Ellipse { c: c1, a: a1, b: b1, .. } = &self.list[id as usize] {
-                                        if dist2(*c1, *c2) <= tol
-                                            && (a1 - r2).abs() <= tol
-                                            && (b1 - r2).abs() <= tol
-                                        {
+                                        if dist2(*c1, *c2) <= tol && (a1 - r2).abs() <= tol && (b1 - r2).abs() <= tol {
                                             best = Some(id);
                                         }
                                     }
@@ -668,12 +665,13 @@ pub fn arrange_with(
         return Err(GeomError("the model has no extent: no region has any area".into()));
     }
     let (tol, band) = (1e-9 * diag, GRAZE_K * 1e-9 * diag);
-    let max_coord = scene
-        .bounds
-        .lo
-        .iter()
-        .chain(&scene.bounds.hi)
-        .fold(0.0_f64, |m, v| if v.is_finite() { m.max(v.abs()) } else { m });
+    let max_coord =
+        scene
+            .bounds
+            .lo
+            .iter()
+            .chain(&scene.bounds.hi)
+            .fold(0.0_f64, |m, v| if v.is_finite() { m.max(v.abs()) } else { m });
     let coord_eps = (64.0 * f64::EPSILON * max_coord).max(1e-300);
     // Minimum geometrically resolvable segment/feature floor given global vertex snap `tol` and IEEE-754 representation.
     let min_feature_floor = (2.0 * tol).max(coord_eps);
@@ -1530,8 +1528,7 @@ fn finish(
                                 let o = &k.owners[0];
                                 format!(
                                     "{}.{}",
-                                    prims[o.prim as usize].name,
-                                    prims[o.prim as usize].segs[o.role as usize].role
+                                    prims[o.prim as usize].name, prims[o.prim as usize].segs[o.role as usize].role
                                 )
                             };
                             return Err(GeomError(format!(
@@ -2199,8 +2196,9 @@ mod tests {
         // Region 1: cubic Bezier lens bounded below by y = 0 and above by y(t) = x^3-like inflection curve at (0, 0)
         // where p0=(0,0), p1=(0.4, 0.0), p2=(0.8, 0.0), p3=(1, 0.6) => tangent at (0,0) is [1, 0] AND curvature(0) == 0.0!
         // Exercises exact orient2d secondary tie-breaker when BOTH outgoing half-edges at (0,0) have k_out == 0!
-        let p_box =
-            Arc::new(Prim::new(1, "box".into(), LShape::Rect { lo: [0.0, 0.0], hi: [1.0, 1.0] }, Xf2::ID, false).unwrap());
+        let p_box = Arc::new(
+            Prim::new(1, "box".into(), LShape::Rect { lo: [0.0, 0.0], hi: [1.0, 1.0] }, Xf2::ID, false).unwrap(),
+        );
         let p_wedge = Arc::new(
             Prim::new(
                 2,
@@ -2210,12 +2208,7 @@ mod tests {
                         DSeg { geom: DGeom::Line { p0: [0.0, 0.0], p1: [1.0, 0.0] }, role: "bot".into() },
                         DSeg { geom: DGeom::Line { p0: [1.0, 0.0], p1: [1.0, 0.6] }, role: "right".into() },
                         DSeg {
-                            geom: DGeom::CubicBezier {
-                                p0: [1.0, 0.6],
-                                p1: [0.8, 0.0],
-                                p2: [0.4, 0.0],
-                                p3: [0.0, 0.0],
-                            },
+                            geom: DGeom::CubicBezier { p0: [1.0, 0.6], p1: [0.8, 0.0], p2: [0.4, 0.0], p3: [0.0, 0.0] },
                             role: "arch".into(),
                         },
                     ],
@@ -2271,15 +2264,10 @@ mod tests {
         use crate::error::GeomErrorKind;
         use crate::expr::Expr;
 
-        let pts: Vec<(Expr, Expr)> = [
-            (0.0, -1.0),
-            (1e-9, 0.0),
-            (0.0, -3.5),
-            (-0.11077179166435318, -4.0),
-        ]
-        .into_iter()
-        .map(|(x, y)| (Expr::from(x), Expr::from(y)))
-        .collect();
+        let pts: Vec<(Expr, Expr)> = [(0.0, -1.0), (1e-9, 0.0), (0.0, -3.5), (-0.11077179166435318, -4.0)]
+            .into_iter()
+            .map(|(x, y)| (Expr::from(x), Expr::from(y)))
+            .collect();
 
         let mut m_single = Model::new_2d();
         let a = m_single.polygon("a", &pts);

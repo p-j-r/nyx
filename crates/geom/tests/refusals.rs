@@ -178,11 +178,7 @@ fn unsupported_3d_content_is_refused_with_the_remedy() {
         "tilt",
         Op::Transform {
             input: a,
-            steps: vec![TStep::Rotate {
-                axis: Axis::X,
-                deg: 10.0.into(),
-                about: [0.0.into(), 0.0.into(), 0.0.into()],
-            }],
+            steps: vec![TStep::Rotate { axis: Axis::X, deg: 10.0.into(), about: [0.0.into(), 0.0.into(), 0.0.into()] }],
         },
     );
     m.overlay(&[("a", t)]);

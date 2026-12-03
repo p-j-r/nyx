@@ -100,10 +100,7 @@ impl SpineSeg3 {
             Self::CubicBezier { p0, p1, p2, p3 } => {
                 let u = 1.0 - t;
                 let (u2, t2) = (u * u, t * t);
-                add3(
-                    add3(mul3(p0, u2 * u), mul3(p1, 3.0 * u2 * t)),
-                    add3(mul3(p2, 3.0 * u * t2), mul3(p3, t2 * t)),
-                )
+                add3(add3(mul3(p0, u2 * u), mul3(p1, 3.0 * u2 * t)), add3(mul3(p2, 3.0 * u * t2), mul3(p3, t2 * t)))
             }
         }
     }
@@ -124,10 +121,7 @@ impl SpineSeg3 {
             Self::CubicBezier { p0, p1, p2, p3 } => {
                 let u = 1.0 - t;
                 let (a0, a1, a2) = (3.0 * u * u, 6.0 * u * t, 3.0 * t * t);
-                add3(
-                    add3(mul3(sub3(p1, p0), a0), mul3(sub3(p2, p1), a1)),
-                    mul3(sub3(p3, p2), a2),
-                )
+                add3(add3(mul3(sub3(p1, p0), a0), mul3(sub3(p2, p1), a1)), mul3(sub3(p3, p2), a2))
             }
         }
     }
@@ -168,7 +162,11 @@ impl SpineSeg3 {
                 } else {
                     let ch = sub3(p2, p0);
                     let nc = norm3(ch);
-                    if nc > 0.0 { mul3(ch, 1.0 / nc) } else { [1.0, 0.0, 0.0] }
+                    if nc > 0.0 {
+                        mul3(ch, 1.0 / nc)
+                    } else {
+                        [1.0, 0.0, 0.0]
+                    }
                 }
             }
             Self::CubicBezier { p0, p1, p2, p3 } => {
@@ -185,7 +183,11 @@ impl SpineSeg3 {
                 } else {
                     let ch = sub3(p3, p0);
                     let nc = norm3(ch);
-                    if nc > 0.0 { mul3(ch, 1.0 / nc) } else { [1.0, 0.0, 0.0] }
+                    if nc > 0.0 {
+                        mul3(ch, 1.0 / nc)
+                    } else {
+                        [1.0, 0.0, 0.0]
+                    }
                 }
             }
             _ => [1.0, 0.0, 0.0],
@@ -212,7 +214,7 @@ impl SpineSeg3 {
         }
     }
 
-#[allow(dead_code)]
+    #[allow(dead_code)]
     fn key(&self, h: &mut Hasher64) {
         match *self {
             Self::Line { p0, p1 } => {
@@ -361,32 +363,9 @@ pub struct BishopFrame {
 
 #[derive(Clone, Debug)]
 enum SegEvaluator {
-    Line {
-        p0: V3,
-        p1: V3,
-        u0: V3,
-        v0: V3,
-        t: V3,
-        len: f64,
-    },
-    Arc {
-        center: V3,
-        r_vec: V3,
-        v_arc: V3,
-        axis: V3,
-        r: f64,
-        sweep: f64,
-        u0: V3,
-        v0: V3,
-        len: f64,
-    },
-    Bezier {
-        seg: SpineSeg3,
-        s_lut: Vec<f64>,
-        rmf_t: Vec<V3>,
-        rmf_u: Vec<V3>,
-        len: f64,
-    },
+    Line { p0: V3, p1: V3, u0: V3, v0: V3, t: V3, len: f64 },
+    Arc { center: V3, r_vec: V3, v_arc: V3, axis: V3, r: f64, sweep: f64, u0: V3, v0: V3, len: f64 },
+    Bezier { seg: SpineSeg3, s_lut: Vec<f64>, rmf_t: Vec<V3>, rmf_u: Vec<V3>, len: f64 },
 }
 
 impl SegEvaluator {
@@ -457,10 +436,7 @@ impl SegEvaluator {
                     let k2 = rhs(tk + 0.5 * dt_step, add3(r_cur, mul3(k1, 0.5 * dt_step)));
                     let k3 = rhs(tk + 0.5 * dt_step, add3(r_cur, mul3(k2, 0.5 * dt_step)));
                     let k4 = rhs(tk + dt_step, add3(r_cur, mul3(k3, dt_step)));
-                    let incr = mul3(
-                        add3(add3(k1, k4), mul3(add3(k2, k3), 2.0)),
-                        dt_step / 6.0,
-                    );
+                    let incr = mul3(add3(add3(k1, k4), mul3(add3(k2, k3), 2.0)), dt_step / 6.0);
                     let t_next = seg.tangent(tk + dt_step);
                     let mut r_next = add3(r_cur, incr);
                     r_next = unit3(sub3(r_next, mul3(t_next, dot3(r_next, t_next))));
@@ -763,30 +739,11 @@ fn split_spine_smooth_spans(segs: &[SpineSeg3]) -> Vec<Vec<SpineSeg3>> {
 /// Parametric 2D cross-section boundary segment over `v in [0, 1]`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ProfileSeg2 {
-    Line {
-        p0: V2,
-        p1: V2,
-    },
-    Arc {
-        c: V2,
-        r: f64,
-        a0: f64,
-        sweep: f64,
-    },
-    EllArc {
-        c: V2,
-        a: f64,
-        b: f64,
-        phi: f64,
-        t0: f64,
-        t1: f64,
-    },
-    QuadBezier {
-        p: [V2; 3],
-    },
-    CubicBezier {
-        p: [V2; 4],
-    },
+    Line { p0: V2, p1: V2 },
+    Arc { c: V2, r: f64, a0: f64, sweep: f64 },
+    EllArc { c: V2, a: f64, b: f64, phi: f64, t0: f64, t1: f64 },
+    QuadBezier { p: [V2; 3] },
+    CubicBezier { p: [V2; 4] },
 }
 
 impl ProfileSeg2 {
@@ -895,10 +852,9 @@ impl ProfileSeg2 {
                 let (lx, ly) = (-a * dt2 * ct, -b * dt2 * st);
                 [cp * lx - sp * ly, sp * lx + cp * ly]
             }
-            Self::QuadBezier { p } => [
-                2.0 * (p[2][0] - 2.0 * p[1][0] + p[0][0]),
-                2.0 * (p[2][1] - 2.0 * p[1][1] + p[0][1]),
-            ],
+            Self::QuadBezier { p } => {
+                [2.0 * (p[2][0] - 2.0 * p[1][0] + p[0][0]), 2.0 * (p[2][1] - 2.0 * p[1][1] + p[0][1])]
+            }
             Self::CubicBezier { p } => {
                 let u = 1.0 - v;
                 [
@@ -958,12 +914,9 @@ impl ProfileSeg2 {
     pub fn mirror_x_ccw(self) -> Self {
         match self {
             Self::Line { p0, p1 } => Self::Line { p0: [-p1[0], p1[1]], p1: [-p0[0], p0[1]] },
-            Self::Arc { c, r, a0, sweep } => Self::Arc {
-                c: [-c[0], c[1]],
-                r,
-                a0: std::f64::consts::PI - (a0 + sweep),
-                sweep,
-            },
+            Self::Arc { c, r, a0, sweep } => {
+                Self::Arc { c: [-c[0], c[1]], r, a0: std::f64::consts::PI - (a0 + sweep), sweep }
+            }
             Self::EllArc { c, a, b, phi, t0, t1 } => Self::EllArc {
                 c: [-c[0], c[1]],
                 a,
@@ -972,16 +925,11 @@ impl ProfileSeg2 {
                 t0: std::f64::consts::PI - t1,
                 t1: std::f64::consts::PI - t0,
             },
-            Self::QuadBezier { p } => Self::QuadBezier {
-                p: [[-p[2][0], p[2][1]], [-p[1][0], p[1][1]], [-p[0][0], p[0][1]]],
-            },
+            Self::QuadBezier { p } => {
+                Self::QuadBezier { p: [[-p[2][0], p[2][1]], [-p[1][0], p[1][1]], [-p[0][0], p[0][1]]] }
+            }
             Self::CubicBezier { p } => Self::CubicBezier {
-                p: [
-                    [-p[3][0], p[3][1]],
-                    [-p[2][0], p[2][1]],
-                    [-p[1][0], p[1][1]],
-                    [-p[0][0], p[0][1]],
-                ],
+                p: [[-p[3][0], p[3][1]], [-p[2][0], p[2][1]], [-p[1][0], p[1][1]], [-p[0][0], p[0][1]]],
             },
         }
     }
@@ -992,9 +940,7 @@ impl ProfileSeg2 {
         let f1 = f1.clamp(0.0, 1.0);
         match self {
             Self::Line { .. } => Self::Line { p0: self.eval(f0), p1: self.eval(f1) },
-            Self::Arc { c, r, a0, sweep } => {
-                Self::Arc { c, r, a0: a0 + f0 * sweep, sweep: (f1 - f0) * sweep }
-            }
+            Self::Arc { c, r, a0, sweep } => Self::Arc { c, r, a0: a0 + f0 * sweep, sweep: (f1 - f0) * sweep },
             Self::EllArc { c, a, b, phi, t0, t1 } => {
                 let dt = t1 - t0;
                 Self::EllArc { c, a, b, phi, t0: t0 + f0 * dt, t1: t0 + f1 * dt }
@@ -1069,7 +1015,11 @@ impl ProfileSeg2 {
                     return (v, self.eval(v));
                 }
                 let (p0, p1) = (self.eval(0.0), self.eval(1.0));
-                if dist2(q, p0) <= dist2(q, p1) { (0.0, p0) } else { (1.0, p1) }
+                if dist2(q, p0) <= dist2(q, p1) {
+                    (0.0, p0)
+                } else {
+                    (1.0, p1)
+                }
             }
             _ => {
                 let periodic = self.is_periodic();
@@ -1152,7 +1102,7 @@ impl ProfileSeg2 {
         }
     }
 
-#[allow(dead_code)]
+    #[allow(dead_code)]
     fn key(&self, h: &mut Hasher64) {
         match *self {
             Self::Line { p0, p1 } => {
@@ -1181,11 +1131,8 @@ impl ProfileSeg2 {
 }
 
 pub(crate) fn shape_to_ccw_segs(shape: &LShape, xf: &Xf2) -> Vec<(ProfileSeg2, String)> {
-    let mut segs: Vec<(ProfileSeg2, String)> = shape
-        .local_segs()
-        .into_iter()
-        .map(|(g, role)| (ProfileSeg2::from_dgeom(&g.map(xf)), role))
-        .collect();
+    let mut segs: Vec<(ProfileSeg2, String)> =
+        shape.local_segs().into_iter().map(|(g, role)| (ProfileSeg2::from_dgeom(&g.map(xf)), role)).collect();
     if xf.mirrored() {
         for (s, _) in &mut segs {
             *s = s.reversed();
@@ -1202,11 +1149,7 @@ fn ear_clip_2d_exact(poly: &[V2]) -> Vec<[usize; 3]> {
         return Vec::new();
     }
     if n0 == 3 {
-        return if orient2d(poly[0], poly[1], poly[2]) > 0.0 {
-            vec![[0, 1, 2]]
-        } else {
-            vec![[0, 2, 1]]
-        };
+        return if orient2d(poly[0], poly[1], poly[2]) > 0.0 { vec![[0, 1, 2]] } else { vec![[0, 2, 1]] };
     }
     let area2: f64 = (0..n0).map(|i| cross2(poly[i], poly[(i + 1) % n0])).sum();
     let ref_area = {
@@ -1365,8 +1308,7 @@ fn project_uv_newton(
         let ju = norm3(ev.su).max(1e-30);
         let jv = norm3(ev.sv).max(1e-30);
         let lock_u = (u <= u_bounds.0 + 1e-15 && gu >= 0.0) || (u >= u_bounds.1 - 1e-15 && gu <= 0.0);
-        let lock_v = !periodic_v
-            && ((v <= v_bounds.0 + 1e-15 && gv >= 0.0) || (v >= v_bounds.1 - 1e-15 && gv <= 0.0));
+        let lock_v = !periodic_v && ((v <= v_bounds.0 + 1e-15 && gv >= 0.0) || (v >= v_bounds.1 - 1e-15 && gv <= 0.0));
         let eff_gu = if lock_u { 0.0 } else { gu / (ju * scale) };
         let eff_gv = if lock_v { 0.0 } else { gv / (jv * scale) };
         (gu, gv, ju, jv, lock_u, lock_v, eff_gu * eff_gu + eff_gv * eff_gv)
@@ -1408,13 +1350,9 @@ fn project_uv_newton(
                 ((-gu / denom).clamp(-0.5, 0.5), 0.0)
             } else {
                 let pd = h00 > 0.0 && (h00 * h11 - h01 * h01) > 1e-6 * h00 * h11;
-                let step = if pd {
-                    solve_2x2(h00, h01, h11, -gu, -gv)
-                } else {
-                    None
-                }
-                .or_else(|| solve_2x2(g00, g01, g11, -gu, -gv))
-                .unwrap_or([-gu / g00, -gv / g11]);
+                let step = if pd { solve_2x2(h00, h01, h11, -gu, -gv) } else { None }
+                    .or_else(|| solve_2x2(g00, g01, g11, -gu, -gv))
+                    .unwrap_or([-gu / g00, -gv / g11]);
                 (step[0].clamp(-0.5, 0.5), step[1].clamp(-0.5, 0.5))
             };
 
@@ -1463,14 +1401,7 @@ fn project_uv_newton(
     (best_u, best_v, best_ev)
 }
 
-fn curvatures_from_fundamental_forms(
-    su: V3,
-    sv: V3,
-    suu: V3,
-    suv: V3,
-    svv: V3,
-    n: V3,
-) -> (f64, f64) {
+fn curvatures_from_fundamental_forms(su: V3, sv: V3, suu: V3, suv: V3, svv: V3, n: V3) -> (f64, f64) {
     let e = dot3(su, su);
     let f = dot3(su, sv);
     let g = dot3(sv, sv);
@@ -1508,7 +1439,13 @@ impl Sweep3 {
         Ok(Self { spine, seg, up, inward, bishop })
     }
 
-    pub(crate) fn from_bishop(spine: Spine3, bishop: BishopSpine, seg: ProfileSeg2, up: Option<V3>, inward: bool) -> Self {
+    pub(crate) fn from_bishop(
+        spine: Spine3,
+        bishop: BishopSpine,
+        seg: ProfileSeg2,
+        up: Option<V3>,
+        inward: bool,
+    ) -> Self {
         Self { spine, seg, up, inward, bishop }
     }
 
@@ -1533,11 +1470,7 @@ impl Sweep3 {
         let svv = add3(mul3(f.u, ddc2[0]), mul3(f.v, ddc2[1]));
 
         let len_dc = norm2(dc2);
-        let n2 = if len_dc > 1e-24 {
-            [dc2[1] / len_dc, -dc2[0] / len_dc]
-        } else {
-            [1.0, 0.0]
-        };
+        let n2 = if len_dc > 1e-24 { [dc2[1] / len_dc, -dc2[0] / len_dc] } else { [1.0, 0.0] };
         let sgn = if self.inward { -1.0 } else { 1.0 };
         let n = unit3(add3(mul3(f.u, sgn * n2[0]), mul3(f.v, sgn * n2[1])));
         let (k1, k2) = curvatures_from_fundamental_forms(su, sv, suu, suv, svv, n);
@@ -1560,8 +1493,8 @@ impl Sweep3 {
         // Keep top global sample plus all local minima along u.
         let mut selected: Vec<(f64, f64, f64)> = Vec::new();
         for i in 0..cands.len() {
-            let is_min = (i == 0 || cands[i].0 <= cands[i - 1].0)
-                && (i + 1 == cands.len() || cands[i].0 <= cands[i + 1].0);
+            let is_min =
+                (i == 0 || cands[i].0 <= cands[i - 1].0) && (i + 1 == cands.len() || cands[i].0 <= cands[i + 1].0);
             if is_min {
                 selected.push(cands[i]);
             }
@@ -1596,44 +1529,31 @@ impl Surface3 for Sweep3 {
             }
         }
         let thresh = 1e-12 / self.bishop.total_len.max(1e-12);
-        if max_k > thresh { Some(1.0 / max_k) } else { None }
+        if max_k > thresh {
+            Some(1.0 / max_k)
+        } else {
+            None
+        }
     }
 
     fn signed_distance(&self, p: [f64; 3]) -> f64 {
         let seeds = self.seed_candidates(p);
         let ref_s = self.bishop.total_len.max(self.seg.arc_length()).max(1e-12);
-        let (_, _, ev) = project_uv_newton(
-            p,
-            &seeds,
-            (-0.25, 1.25),
-            (-0.5, 1.5),
-            self.seg.is_periodic(),
-            ref_s,
-            &|u, v| self.eval_deriv(u, v, true),
-        );
+        let (_, _, ev) =
+            project_uv_newton(p, &seeds, (-0.25, 1.25), (-0.5, 1.5), self.seg.is_periodic(), ref_s, &|u, v| {
+                self.eval_deriv(u, v, true)
+            });
         dot3(sub3(p, ev.p), ev.n)
     }
 
     fn project(&self, p: [f64; 3]) -> SurfHit3 {
         let seeds = self.seed_candidates(p);
         let ref_s = self.bishop.total_len.max(self.seg.arc_length()).max(1e-12);
-        let (u, v, ev) = project_uv_newton(
-            p,
-            &seeds,
-            (0.0, 1.0),
-            (0.0, 1.0),
-            self.seg.is_periodic(),
-            ref_s,
-            &|u, v| self.eval_deriv(u, v, false),
-        );
-        SurfHit3 {
-            p: ev.p,
-            n: ev.n,
-            uv: [u, v],
-            k1: ev.k1,
-            k2: ev.k2,
-            dist: norm3(sub3(p, ev.p)),
-        }
+        let (u, v, ev) =
+            project_uv_newton(p, &seeds, (0.0, 1.0), (0.0, 1.0), self.seg.is_periodic(), ref_s, &|u, v| {
+                self.eval_deriv(u, v, false)
+            });
+        SurfHit3 { p: ev.p, n: ev.n, uv: [u, v], k1: ev.k1, k2: ev.k2, dist: norm3(sub3(p, ev.p)) }
     }
 
     fn eval(&self, uv: [f64; 2]) -> [f64; 3] {
@@ -1643,15 +1563,10 @@ impl Surface3 for Sweep3 {
     fn normal(&self, p: [f64; 3]) -> [f64; 3] {
         let seeds = self.seed_candidates(p);
         let ref_s = self.bishop.total_len.max(self.seg.arc_length()).max(1e-12);
-        let (_, _, ev) = project_uv_newton(
-            p,
-            &seeds,
-            (-0.25, 1.25),
-            (-0.5, 1.5),
-            self.seg.is_periodic(),
-            ref_s,
-            &|u, v| self.eval_deriv(u, v, true),
-        );
+        let (_, _, ev) =
+            project_uv_newton(p, &seeds, (-0.25, 1.25), (-0.5, 1.5), self.seg.is_periodic(), ref_s, &|u, v| {
+                self.eval_deriv(u, v, true)
+            });
         ev.n
     }
 
@@ -2040,14 +1955,9 @@ impl Loft3 {
                 let st = &self.stations[j];
                 let (c2, dc2, ddc2) = eval_st_v(st);
                 let w_p = st.frame.apply([c2[0], c2[1], 0.0]);
-                let w_dv = mul3(
-                    add3(mul3(st.frame.axes[0], dc2[0]), mul3(st.frame.axes[1], dc2[1])),
-                    st.frame.scale,
-                );
-                let w_ddv = mul3(
-                    add3(mul3(st.frame.axes[0], ddc2[0]), mul3(st.frame.axes[1], ddc2[1])),
-                    st.frame.scale,
-                );
+                let w_dv = mul3(add3(mul3(st.frame.axes[0], dc2[0]), mul3(st.frame.axes[1], dc2[1])), st.frame.scale);
+                let w_ddv =
+                    mul3(add3(mul3(st.frame.axes[0], ddc2[0]), mul3(st.frame.axes[1], ddc2[1])), st.frame.scale);
 
                 p = add3(p, mul3(w_p, phi_x[j]));
                 su = add3(su, mul3(w_p, dphi_x[j]));
@@ -2072,15 +1982,16 @@ impl Loft3 {
                 let st = &self.stations[j];
                 let (c2, dc2, _) = eval_st_v(st);
                 let w_p = st.frame.apply([c2[0], c2[1], 0.0]);
-                let w_dv = mul3(
-                    add3(mul3(st.frame.axes[0], dc2[0]), mul3(st.frame.axes[1], dc2[1])),
-                    st.frame.scale,
-                );
+                let w_dv = mul3(add3(mul3(st.frame.axes[0], dc2[0]), mul3(st.frame.axes[1], dc2[1])), st.frame.scale);
                 su_p = add3(su_p, mul3(w_p, dpp[j]));
                 sv_p = add3(sv_p, mul3(w_dv, pp[j]));
             }
             let crp = cross3(sv_p, su_p);
-            if norm3(crp) > 1e-30 { unit3(crp) } else { self.stations[0].frame.axes[0] }
+            if norm3(crp) > 1e-30 {
+                unit3(crp)
+            } else {
+                self.stations[0].frame.axes[0]
+            }
         };
         if self.inward {
             n = mul3(n, -1.0);
@@ -2137,42 +2048,29 @@ impl Surface3 for Loft3 {
             }
         }
         let thresh = 1e-12 / self.ref_scale;
-        if max_k > thresh { Some(1.0 / max_k) } else { None }
+        if max_k > thresh {
+            Some(1.0 / max_k)
+        } else {
+            None
+        }
     }
 
     fn signed_distance(&self, p: [f64; 3]) -> f64 {
         let seeds = self.seed_candidates(p);
-        let (_, _, ev) = project_uv_newton(
-            p,
-            &seeds,
-            (-0.25, 1.25),
-            (-0.5, 1.5),
-            self.is_periodic_v(),
-            self.ref_scale,
-            &|u, v| self.eval_deriv(u, v, true),
-        );
+        let (_, _, ev) =
+            project_uv_newton(p, &seeds, (-0.25, 1.25), (-0.5, 1.5), self.is_periodic_v(), self.ref_scale, &|u, v| {
+                self.eval_deriv(u, v, true)
+            });
         dot3(sub3(p, ev.p), ev.n)
     }
 
     fn project(&self, p: [f64; 3]) -> SurfHit3 {
         let seeds = self.seed_candidates(p);
-        let (u, v, ev) = project_uv_newton(
-            p,
-            &seeds,
-            (0.0, 1.0),
-            (0.0, 1.0),
-            self.is_periodic_v(),
-            self.ref_scale,
-            &|u, v| self.eval_deriv(u, v, false),
-        );
-        SurfHit3 {
-            p: ev.p,
-            n: ev.n,
-            uv: [u, v],
-            k1: ev.k1,
-            k2: ev.k2,
-            dist: norm3(sub3(p, ev.p)),
-        }
+        let (u, v, ev) =
+            project_uv_newton(p, &seeds, (0.0, 1.0), (0.0, 1.0), self.is_periodic_v(), self.ref_scale, &|u, v| {
+                self.eval_deriv(u, v, false)
+            });
+        SurfHit3 { p: ev.p, n: ev.n, uv: [u, v], k1: ev.k1, k2: ev.k2, dist: norm3(sub3(p, ev.p)) }
     }
 
     fn eval(&self, uv: [f64; 2]) -> [f64; 3] {
@@ -2181,15 +2079,10 @@ impl Surface3 for Loft3 {
 
     fn normal(&self, p: [f64; 3]) -> [f64; 3] {
         let seeds = self.seed_candidates(p);
-        let (_, _, ev) = project_uv_newton(
-            p,
-            &seeds,
-            (-0.25, 1.25),
-            (-0.5, 1.5),
-            self.is_periodic_v(),
-            self.ref_scale,
-            &|u, v| self.eval_deriv(u, v, true),
-        );
+        let (_, _, ev) =
+            project_uv_newton(p, &seeds, (-0.25, 1.25), (-0.5, 1.5), self.is_periodic_v(), self.ref_scale, &|u, v| {
+                self.eval_deriv(u, v, true)
+            });
         ev.n
     }
 
@@ -2271,7 +2164,11 @@ impl SweepSolid {
                 r_xs = r_xs.max(norm2(s.eval((k as f64) * 0.125)));
             }
         }
-        if r_xs > 0.0 { Some(r_xs) } else { None }
+        if r_xs > 0.0 {
+            Some(r_xs)
+        } else {
+            None
+        }
     }
 
     pub fn local_bbox(&self) -> Aabb {
@@ -2297,7 +2194,11 @@ impl SweepSolid {
             }
         }
         let pad = 1e-3 * bishop.total_len.max(1e-12);
-        if bb.is_empty() { bb } else { bb.pad(pad) }
+        if bb.is_empty() {
+            bb
+        } else {
+            bb.pad(pad)
+        }
     }
 
     pub fn local_sdf(&self, p: V3) -> f64 {
@@ -2402,11 +2303,9 @@ impl SweepSolid {
                     r: r * pose.scale,
                     sweep: if mirrored { -sweep } else { sweep },
                 },
-                SpineSeg3::QuadBezier { p0, p1, p2 } => SpineSeg3::QuadBezier {
-                    p0: pose.apply(p0),
-                    p1: pose.apply(p1),
-                    p2: pose.apply(p2),
-                },
+                SpineSeg3::QuadBezier { p0, p1, p2 } => {
+                    SpineSeg3::QuadBezier { p0: pose.apply(p0), p1: pose.apply(p1), p2: pose.apply(p2) }
+                }
                 SpineSeg3::CubicBezier { p0, p1, p2, p3 } => SpineSeg3::CubicBezier {
                     p0: pose.apply(p0),
                     p1: pose.apply(p1),
@@ -2644,11 +2543,7 @@ impl SweepSolid {
                     tris.push([a0, a1, b1]);
                     tris.push([a0, b1, b0]);
                 }
-                patches.push(DiscretizedPatch {
-                    surface: surf,
-                    role: format!("side:{role}_{si}"),
-                    tris,
-                });
+                patches.push(DiscretizedPatch { surface: surf, role: format!("side:{role}_{si}"), tris });
             }
             let _ = t_leg;
         }
@@ -2686,12 +2581,10 @@ fn scale_profile_seg(s: ProfileSeg2, k: f64) -> ProfileSeg2 {
         ProfileSeg2::EllArc { c, a, b, phi, t0, t1 } => {
             ProfileSeg2::EllArc { c: mul2(c, k), a: a * k, b: b * k, phi, t0, t1 }
         }
-        ProfileSeg2::QuadBezier { p } => {
-            ProfileSeg2::QuadBezier { p: [mul2(p[0], k), mul2(p[1], k), mul2(p[2], k)] }
+        ProfileSeg2::QuadBezier { p } => ProfileSeg2::QuadBezier { p: [mul2(p[0], k), mul2(p[1], k), mul2(p[2], k)] },
+        ProfileSeg2::CubicBezier { p } => {
+            ProfileSeg2::CubicBezier { p: [mul2(p[0], k), mul2(p[1], k), mul2(p[2], k), mul2(p[3], k)] }
         }
-        ProfileSeg2::CubicBezier { p } => ProfileSeg2::CubicBezier {
-            p: [mul2(p[0], k), mul2(p[1], k), mul2(p[2], k), mul2(p[3], k)],
-        },
     }
 }
 
@@ -2743,7 +2636,11 @@ impl LoftedSolid {
                 }
             }
         }
-        if r_xs > 0.0 { Some(r_xs) } else { None }
+        if r_xs > 0.0 {
+            Some(r_xs)
+        } else {
+            None
+        }
     }
 
     fn resolve_frames_and_segs(&self, pose: &Pose3) -> GeomResult<LoftFramesAndSegs> {
@@ -2785,18 +2682,10 @@ impl LoftedSolid {
             let p1_w = unit3(pose.apply_dir(e_p1));
             let t_w = mul3(e_ax_w, dir_sgn);
             let right_handed_p0_p1 = dot3(cross3(p0_w, p1_w), t_w) >= 0.0;
-            let (e0_rh, e1_rh) = if right_handed_p0_p1 {
-                (p0_w, p1_w)
-            } else {
-                (unit3(cross3(p1_w, t_w)), p1_w)
-            };
+            let (e0_rh, e1_rh) = if right_handed_p0_p1 { (p0_w, p1_w) } else { (unit3(cross3(p1_w, t_w)), p1_w) };
 
             for (&origin, sec) in origins_w.iter().zip(&self.sections) {
-                let st_frame = Pose3 {
-                    origin,
-                    axes: [e0_rh, e1_rh, t_w],
-                    scale: 1.0,
-                };
+                let st_frame = Pose3 { origin, axes: [e0_rh, e1_rh, t_w], scale: 1.0 };
                 frames.push(st_frame);
                 let raw = shape_to_ccw_segs(&sec.shape, &sec.xf);
                 let mut segs: Vec<(ProfileSeg2, String)> = raw
@@ -2817,7 +2706,11 @@ impl LoftedSolid {
             for i in 0..k {
                 let t = if let Some(n) = self.sections[i].normal {
                     let nw = pose.apply_dir(n);
-                    if norm3(nw) > 1e-15 { unit3(nw) } else { [0.0, 0.0, 1.0] }
+                    if norm3(nw) > 1e-15 {
+                        unit3(nw)
+                    } else {
+                        [0.0, 0.0, 1.0]
+                    }
                 } else if i == 0 {
                     unit3(sub3(origins_w[1], origins_w[0]))
                 } else if i + 1 == k {
@@ -2905,11 +2798,7 @@ impl LoftedSolid {
             return (0..m)
                 .map(|ei| {
                     let stations: Vec<LoftPatchStation> = (0..k)
-                        .map(|si| LoftPatchStation {
-                            frame: frames[si],
-                            seg: aligned[si][ei].0,
-                            u: us[si],
-                        })
+                        .map(|si| LoftPatchStation { frame: frames[si], seg: aligned[si][ei].0, u: us[si] })
                         .collect();
                     (stations, aligned[0][ei].1.clone())
                 })
@@ -2927,7 +2816,11 @@ impl LoftedSolid {
                     cnt += 1;
                 }
             }
-            if cnt > 0 { mul2(sum, 1.0 / (cnt as f64)) } else { [0.0, 0.0] }
+            if cnt > 0 {
+                mul2(sum, 1.0 / (cnt as f64))
+            } else {
+                [0.0, 0.0]
+            }
         };
 
         let c0 = centroid_of(&section_segs[0]);
@@ -2935,7 +2828,11 @@ impl LoftedSolid {
         let d0 = {
             let v = sub2(p0_0, c0);
             let l = norm2(v);
-            if l > 1e-30 { mul2(v, 1.0 / l) } else { [1.0, 0.0] }
+            if l > 1e-30 {
+                mul2(v, 1.0 / l)
+            } else {
+                [1.0, 0.0]
+            }
         };
 
         // Re-anchor each section k at its segment/point best aligned with `d0`
@@ -3060,7 +2957,11 @@ impl LoftedSolid {
             }
         }
         let diag = bb.diagonal();
-        if bb.is_empty() { bb } else { bb.pad(1e-3 * diag.max(1e-12)) }
+        if bb.is_empty() {
+            bb
+        } else {
+            bb.pad(1e-3 * diag.max(1e-12))
+        }
     }
 
     pub fn local_sdf(&self, p: V3) -> f64 {
@@ -3342,7 +3243,11 @@ fn poly2_sdf(p: V2, poly: &[V2]) -> f64 {
             inside = !inside;
         }
     }
-    if inside { -min_d2.sqrt() } else { min_d2.sqrt() }
+    if inside {
+        -min_d2.sqrt()
+    } else {
+        min_d2.sqrt()
+    }
 }
 
 // ============================================================================

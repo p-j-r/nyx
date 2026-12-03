@@ -299,16 +299,9 @@ impl Dual {
             };
             return Self { val, deriv };
         }
-        let term1 = if self.deriv == 0.0 || exp.val == 0.0 {
-            0.0
-        } else {
-            exp.val * self.val.powf(exp.val - 1.0) * self.deriv
-        };
-        let term2 = if val == 0.0 && self.val == 0.0 && exp.val > 0.0 {
-            0.0
-        } else {
-            val * self.val.ln() * exp.deriv
-        };
+        let term1 =
+            if self.deriv == 0.0 || exp.val == 0.0 { 0.0 } else { exp.val * self.val.powf(exp.val - 1.0) * self.deriv };
+        let term2 = if val == 0.0 && self.val == 0.0 && exp.val > 0.0 { 0.0 } else { val * self.val.ln() * exp.deriv };
         Self { val, deriv: term1 + term2 }
     }
 
@@ -373,11 +366,8 @@ impl Mul for Dual {
     type Output = Self;
     #[inline]
     fn mul(self, rhs: Self) -> Self {
-        let deriv = if self.deriv == 0.0 && rhs.deriv == 0.0 {
-            0.0
-        } else {
-            self.deriv * rhs.val + self.val * rhs.deriv
-        };
+        let deriv =
+            if self.deriv == 0.0 && rhs.deriv == 0.0 { 0.0 } else { self.deriv * rhs.val + self.val * rhs.deriv };
         Self { val: self.val * rhs.val, deriv }
     }
 }
@@ -1045,10 +1035,10 @@ impl Env {
         match e {
             Expr::Num(v) if v.is_finite() => Ok(Dual::constant(*v)),
             Expr::Num(v) => Err(GeomError(format!("{what} is not a finite number ({v})"))),
-            Expr::Text(s) => eval_text_dual(s, &|n| {
-                self.get(n).map(|val| Dual::new(val, if n == param { 1.0 } else { 0.0 }))
-            })
-            .map_err(|m| GeomError(format!("{what}: {m}"))),
+            Expr::Text(s) => {
+                eval_text_dual(s, &|n| self.get(n).map(|val| Dual::new(val, if n == param { 1.0 } else { 0.0 })))
+                    .map_err(|m| GeomError(format!("{what}: {m}")))
+            }
         }
     }
 
@@ -1057,10 +1047,10 @@ impl Env {
         match e {
             Expr::Num(v) if v.is_finite() => Ok(Dual::constant(*v)),
             Expr::Num(v) => Err(GeomError(format!("{what} is not a finite number ({v})"))),
-            Expr::Text(s) => eval_text_dual(s, &|n| {
-                self.get(n).map(|val| Dual::new(val, derivs.get(n).copied().unwrap_or(0.0)))
-            })
-            .map_err(|m| GeomError(format!("{what}: {m}"))),
+            Expr::Text(s) => {
+                eval_text_dual(s, &|n| self.get(n).map(|val| Dual::new(val, derivs.get(n).copied().unwrap_or(0.0))))
+                    .map_err(|m| GeomError(format!("{what}: {m}")))
+            }
         }
     }
 }

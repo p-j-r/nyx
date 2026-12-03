@@ -25,8 +25,7 @@ fn prim_spec() -> impl Strategy<Value = PrimSpec> {
     prop_oneof![
         (coord(), coord(), coord(), 0.5f64..3.0, 0.5f64..3.0, 0.4f64..2.5)
             .prop_map(|(x, y, z, dx, dy, dz)| PrimSpec::Box(x, y, z, dx, dy, dz)),
-        (coord(), coord(), coord(), 0.3f64..1.8, 0.4f64..2.5)
-            .prop_map(|(x, y, z, r, h)| PrimSpec::Cyl(x, y, z, r, h)),
+        (coord(), coord(), coord(), 0.3f64..1.8, 0.4f64..2.5).prop_map(|(x, y, z, r, h)| PrimSpec::Cyl(x, y, z, r, h)),
         (coord(), coord(), 0.4f64..2.0, 0.3f64..1.5, coord(), 0.4f64..2.0)
             .prop_map(|(x, y, rx, ry, z, h)| PrimSpec::Ellipse(x, y, rx, ry, z, h)),
         (coord(), coord(), 0.8f64..2.5, 0.8f64..2.5, 0.1f64..0.35, coord(), 0.4f64..2.0)

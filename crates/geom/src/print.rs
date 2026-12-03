@@ -96,7 +96,9 @@ pub fn to_rust(l: &FeatureList) -> String {
                 format!("m.cone_along({n}, Axis::{axis:?}, {}, {}, {}, {})", t3(base), e(r0), e(r1), e(h))
             }
             Op::Sphere { center, r } => format!("m.sphere({n}, {}, {})", t3(center), e(r)),
-            Op::Torus { center, axis: Axis::Z, major, minor } => format!("m.torus({n}, {}, {}, {})", t3(center), e(major), e(minor)),
+            Op::Torus { center, axis: Axis::Z, major, minor } => {
+                format!("m.torus({n}, {}, {}, {})", t3(center), e(major), e(minor))
+            }
             Op::Torus { center, axis, major, minor } => {
                 format!("m.torus_along({n}, Axis::{axis:?}, {}, {}, {})", t3(center), e(major), e(minor))
             }
@@ -128,14 +130,14 @@ pub fn to_rust(l: &FeatureList) -> String {
                 format!("m.sweep_closed({n}, f{profile}, {}, {up_s})", spine_segs(spine))
             }
             Op::Loft { sections, axis: Some(ax), interp }
-                if sections
-                    .iter()
-                    .all(|s| s.normal.is_none() && s.up.is_none() && (0..3).all(|j| j == ax.index() || s.origin[j] == Expr::Num(0.0))) =>
+                if sections.iter().all(|s| {
+                    s.normal.is_none()
+                        && s.up.is_none()
+                        && (0..3).all(|j| j == ax.index() || s.origin[j] == Expr::Num(0.0))
+                }) =>
             {
-                let st: Vec<String> = sections
-                    .iter()
-                    .map(|s| format!("(f{}, {})", s.profile, ex(&s.origin[ax.index()])))
-                    .collect();
+                let st: Vec<String> =
+                    sections.iter().map(|s| format!("(f{}, {})", s.profile, ex(&s.origin[ax.index()]))).collect();
                 format!("m.loft_along({n}, Axis::{ax:?}, &[{}], LoftInterp::{interp:?})", st.join(", "))
             }
             Op::Loft { sections, axis: None, interp } => {

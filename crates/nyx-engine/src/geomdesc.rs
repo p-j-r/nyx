@@ -528,13 +528,10 @@ fn convert(list: &FeatureList, f: &FieldDesc, v: &Value, kind: &str) -> GeomResu
         Ty::LoftSections => {
             let mut out = vec![];
             for sec in items(v)? {
-                let mut o = sec
-                    .as_object()
-                    .cloned()
-                    .ok_or_else(|| inv(format!("{what}: each section is an object {{profile, origin, normal?, up?}}")))?;
-                let profile = o
-                    .get("profile")
-                    .ok_or_else(|| inv(format!("{what}: each section needs `profile`")))?;
+                let mut o = sec.as_object().cloned().ok_or_else(|| {
+                    inv(format!("{what}: each section is an object {{profile, origin, normal?, up?}}"))
+                })?;
+                let profile = o.get("profile").ok_or_else(|| inv(format!("{what}: each section needs `profile`")))?;
                 let id = feature_ref(list, profile, &what)?;
                 o.insert("profile".into(), id);
                 out.push(Value::Object(o));

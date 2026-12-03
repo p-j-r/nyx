@@ -14,8 +14,8 @@ use crate::curve3::{Circle3, CreaseGeom, Ellipse3, Line3};
 use crate::math::*;
 use crate::model::{FeatureId, RegionKind};
 use crate::surface3::{
-    Cone3, CreaseId, Cylinder3, Extrude3, ExtrudeWall2d, FaceId, Plane3, Sphere3, SurfHit3, Surface3,
-    SurfaceId, TaggedPlc, Torus3,
+    Cone3, CreaseId, Cylinder3, Extrude3, ExtrudeWall2d, FaceId, Plane3, Sphere3, SurfHit3, Surface3, SurfaceId,
+    TaggedPlc, Torus3,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
@@ -659,11 +659,7 @@ impl Complex {
                         let cw = self.wv([c[0], c[1], z]);
                         let u = self.wv([1.0, 0.0, 0.0]);
                         let v = self.wv([0.0, 1.0, 0.0]);
-                        Some(CreaseGeom::Analytic {
-                            curve: Arc::new(Circle3::new(cw, u, v, r)),
-                            t0: ed.t0,
-                            t1: ed.t1,
-                        })
+                        Some(CreaseGeom::Analytic { curve: Arc::new(Circle3::new(cw, u, v, r)), t0: ed.t0, t1: ed.t1 })
                     }
                     Curve::Ellipse { c, a, b, phi } => {
                         let (sp, cp) = phi.sin_cos();
@@ -801,12 +797,7 @@ impl Complex {
             let mut reg_shell_ids: Vec<u32> = Vec::new();
             for (ci, (cfaces, _)) in comp_shells.into_iter().enumerate() {
                 let sid = shells.len() as u32;
-                shells.push(Shell {
-                    region: rid,
-                    faces: cfaces,
-                    is_outer: Some(ci) == outer_idx,
-                    is_sheet: false,
-                });
+                shells.push(Shell { region: rid, faces: cfaces, is_outer: Some(ci) == outer_idx, is_sheet: false });
                 reg_shell_ids.push(sid);
             }
             if !sheet_faces.is_empty() {
@@ -855,9 +846,8 @@ impl Complex {
                     let v_start = e0.v0;
                     let mut cur = e0.v1;
                     while cur != v_start {
-                        let next_opt = v_to_edges.get(&cur).and_then(|cand| {
-                            cand.iter().copied().find(|ei| !used.contains(ei))
-                        });
+                        let next_opt =
+                            v_to_edges.get(&cur).and_then(|cand| cand.iter().copied().find(|ei| !used.contains(ei)));
                         let Some(next_ei) = next_opt else {
                             break;
                         };
@@ -877,11 +867,7 @@ impl Complex {
                 .max_by(|a, b| a.1 .1.total_cmp(&b.1 .1).then_with(|| b.0.cmp(&a.0)))
                 .map(|(i, _)| i);
             for (li, (chain, _)) in face_loops.into_iter().enumerate() {
-                loops3.push(Loop3 {
-                    face: FaceId(fi as u32),
-                    edges: chain,
-                    is_outer: Some(li) == outer_l,
-                });
+                loops3.push(Loop3 { face: FaceId(fi as u32), edges: chain, is_outer: Some(li) == outer_l });
             }
         }
 
@@ -1054,17 +1040,9 @@ impl Complex {
         }
     }
 
-    fn clamp_plc_surface_projection(
-        &self,
-        cx3: &Complex3,
-        plc: &TaggedPlc,
-        i: u32,
-        p_world: V3,
-        hit_world: V3,
-    ) -> V3 {
-        let bdy_edges: Vec<u32> = (0..self.edges3.len() as u32)
-            .filter(|&ei| self.edges3[ei as usize].faces.contains(&i))
-            .collect();
+    fn clamp_plc_surface_projection(&self, cx3: &Complex3, plc: &TaggedPlc, i: u32, p_world: V3, hit_world: V3) -> V3 {
+        let bdy_edges: Vec<u32> =
+            (0..self.edges3.len() as u32).filter(|&ei| self.edges3[ei as usize].faces.contains(&i)).collect();
         if bdy_edges.is_empty() {
             return hit_world;
         }
@@ -1142,9 +1120,8 @@ impl Complex {
         let is_plane = cx3.surface_of(i).is_some_and(|s| s.kind_name() == "plane");
         if is_plane {
             // Only keep `hit_world` if it lies inside a curved boundary arc crescent (between chord and arc).
-            let any_curved_bdy = bdy_edges
-                .iter()
-                .any(|&ei| cx3.crease(ei).is_some_and(|c| c.min_radius_of_curvature().is_finite()));
+            let any_curved_bdy =
+                bdy_edges.iter().any(|&ei| cx3.crease(ei).is_some_and(|c| c.min_radius_of_curvature().is_finite()));
             if !any_curved_bdy || d_tris > 0.1 * max_edge {
                 return q_bdy;
             }
@@ -1324,7 +1301,11 @@ impl Complex {
                         let cen = mul3(add3(add3(p0, p1), p2), 1.0 / 3.0);
                         let n_f2s = if let Some(s) = surf {
                             let sn = s.normal(cen);
-                            if dot3(sn, tri_n) >= 0.0 { sn } else { mul3(sn, -1.0) }
+                            if dot3(sn, tri_n) >= 0.0 {
+                                sn
+                            } else {
+                                mul3(sn, -1.0)
+                            }
                         } else {
                             tri_n
                         };
@@ -2299,7 +2280,11 @@ mod tests {
 
         // Every region has at least one outer shell
         for r in &cx3.regions {
-            assert!(r.shells.iter().any(|&sid| cx3.shells[sid as usize].is_outer), "region '{}' missing outer shell", r.name);
+            assert!(
+                r.shells.iter().any(|&sid| cx3.shells[sid as usize].is_outer),
+                "region '{}' missing outer shell",
+                r.name
+            );
         }
 
         // Every face has a Surface3 whose kind_name matches facet_kind and whose projection agrees on face samples

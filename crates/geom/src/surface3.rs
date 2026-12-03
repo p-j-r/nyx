@@ -129,10 +129,7 @@ impl TaggedPlc {
                 )));
             }
             if e.v[0] == e.v[1] {
-                return Err(GeomError(format!(
-                    "topology check failed: crease edge {i} is degenerate ({:?})",
-                    e.v
-                )));
+                return Err(GeomError(format!("topology check failed: crease edge {i} is degenerate ({:?})", e.v)));
             }
         }
         for (i, c) in self.corners.iter().enumerate() {
@@ -216,13 +213,7 @@ impl Plane3 {
 
     pub fn from_pose(pose: Pose3) -> Self {
         let nu = unit3(pose.axes[2]);
-        Self {
-            n: nu,
-            d: dot3(nu, pose.origin),
-            origin: pose.origin,
-            u: unit3(pose.axes[0]),
-            v: unit3(pose.axes[1]),
-        }
+        Self { n: nu, d: dot3(nu, pose.origin), origin: pose.origin, u: unit3(pose.axes[0]), v: unit3(pose.axes[1]) }
     }
 }
 
@@ -432,14 +423,7 @@ impl Surface3 for Cylinder3 {
         let sign = if self.inward { -1.0 } else { 1.0 };
         let n = self.pose.apply_dir([sign * n2[0], sign * n2[1], 0.0]);
         let k1 = sign * k_loc / self.pose.scale;
-        SurfHit3 {
-            p: hit_p,
-            n,
-            uv: [theta, z_loc],
-            k1,
-            k2: 0.0,
-            dist: norm3(sub3(p, hit_p)),
-        }
+        SurfHit3 { p: hit_p, n, uv: [theta, z_loc], k1, k2: 0.0, dist: norm3(sub3(p, hit_p)) }
     }
 
     fn eval(&self, uv: [f64; 2]) -> [f64; 3] {
@@ -477,11 +461,7 @@ impl Surface3 for Cone3 {
     }
 
     fn min_radius_of_curvature(&self) -> Option<f64> {
-        let r_eff = if self.r0 > 0.0 && self.r1 > 0.0 {
-            self.r0.min(self.r1)
-        } else {
-            self.r0.max(self.r1)
-        };
+        let r_eff = if self.r0 > 0.0 && self.r1 > 0.0 { self.r0.min(self.r1) } else { self.r0.max(self.r1) };
         if r_eff > 0.0 && self.h > 0.0 {
             Some(self.pose.scale * r_eff * self.h.hypot(self.r0 - self.r1) / self.h)
         } else {
@@ -526,14 +506,7 @@ impl Surface3 for Cone3 {
         let cos_alpha = if s > 0.0 { self.h / s } else { 1.0 };
         let k2 = if world_rho > 1e-15 { sign * cos_alpha / world_rho } else { 0.0 };
 
-        SurfHit3 {
-            p: hit_p,
-            n,
-            uv: [u, v],
-            k1: 0.0,
-            k2,
-            dist: norm3(sub3(p, hit_p)),
-        }
+        SurfHit3 { p: hit_p, n, uv: [u, v], k1: 0.0, k2, dist: norm3(sub3(p, hit_p)) }
     }
 
     fn eval(&self, uv: [f64; 2]) -> [f64; 3] {
@@ -596,14 +569,7 @@ impl Surface3 for Sphere3 {
         let u = dir[1].atan2(dir[0]).rem_euclid(TAU);
         let v = (-dir[2]).clamp(-1.0, 1.0).acos();
         let k = if self.r > 0.0 { sign / self.r } else { 0.0 };
-        SurfHit3 {
-            p: hit_p,
-            n,
-            uv: [u, v],
-            k1: k,
-            k2: k,
-            dist: (len - self.r).abs(),
-        }
+        SurfHit3 { p: hit_p, n, uv: [u, v], k1: k, k2: k, dist: (len - self.r).abs() }
     }
 
     fn eval(&self, uv: [f64; 2]) -> [f64; 3] {
@@ -679,14 +645,7 @@ impl Surface3 for Torus3 {
         let n = self.pose.apply_dir([sign * cv * ux, sign * cv * uy, sign * sv]);
         let k1 = if self.minor > 0.0 { sign / (self.pose.scale * self.minor) } else { 0.0 };
         let k2 = if rho_hit.abs() > 1e-15 { sign * cv / (self.pose.scale * rho_hit) } else { 0.0 };
-        SurfHit3 {
-            p: hit_p,
-            n,
-            uv: [u, v],
-            k1,
-            k2,
-            dist: norm3(sub3(p, hit_p)),
-        }
+        SurfHit3 { p: hit_p, n, uv: [u, v], k1, k2, dist: norm3(sub3(p, hit_p)) }
     }
 
     fn eval(&self, uv: [f64; 2]) -> [f64; 3] {
@@ -788,9 +747,7 @@ impl Surface3 for Revolve3 {
             let mut ins = false;
             for i in 0..n {
                 let (a, b) = (self.pts[i], self.pts[(i + 1) % n]);
-                if (a[1] > q2[1]) != (b[1] > q2[1])
-                    && q2[0] < (b[0] - a[0]) * (q2[1] - a[1]) / (b[1] - a[1]) + a[0]
-                {
+                if (a[1] > q2[1]) != (b[1] > q2[1]) && q2[0] < (b[0] - a[0]) * (q2[1] - a[1]) / (b[1] - a[1]) + a[0] {
                     ins = !ins;
                 }
             }
@@ -851,14 +808,7 @@ impl Surface3 for Revolve3 {
         let world_rho = best_pt[0] * self.pose.scale;
         let k2 = if world_rho > 1e-15 { n2d[0] / world_rho } else { 0.0 };
         let v = (best_idx as f64) + 0.25 + 0.5 * best_t;
-        SurfHit3 {
-            p: hit_p,
-            n,
-            uv: [u, v],
-            k1: 0.0,
-            k2,
-            dist: norm3(sub3(p, hit_p)),
-        }
+        SurfHit3 { p: hit_p, n, uv: [u, v], k1: 0.0, k2, dist: norm3(sub3(p, hit_p)) }
     }
 
     fn eval(&self, uv: [f64; 2]) -> [f64; 3] {
@@ -974,10 +924,9 @@ impl ExtrudeWall2d {
                 let ly = -b * st;
                 [cp * lx - sp * ly, sp * lx + cp * ly]
             }
-            ExtrudeWall2d::Quad2 { p } => [
-                2.0 * (p[2][0] - 2.0 * p[1][0] + p[0][0]),
-                2.0 * (p[2][1] - 2.0 * p[1][1] + p[0][1]),
-            ],
+            ExtrudeWall2d::Quad2 { p } => {
+                [2.0 * (p[2][0] - 2.0 * p[1][0] + p[0][0]), 2.0 * (p[2][1] - 2.0 * p[1][1] + p[0][1])]
+            }
             ExtrudeWall2d::Cubic2 { p } => {
                 let u = 1.0 - t;
                 [
@@ -1249,20 +1198,9 @@ impl Surface3 for Extrude3 {
         let n = self.pose.apply_dir(n_loc);
 
         let denom = 1.0 - (z_loc - self.z0) * tau * kappa2;
-        let k2 = if denom.abs() > 1e-15 {
-            sign * (cos_a * kappa2 / denom) / self.pose.scale
-        } else {
-            0.0
-        };
+        let k2 = if denom.abs() > 1e-15 { sign * (cos_a * kappa2 / denom) / self.pose.scale } else { 0.0 };
 
-        SurfHit3 {
-            p: hit_p,
-            n,
-            uv: [t, z_loc],
-            k1: 0.0,
-            k2,
-            dist: norm3(sub3(p, hit_p)),
-        }
+        SurfHit3 { p: hit_p, n, uv: [t, z_loc], k1: 0.0, k2, dist: norm3(sub3(p, hit_p)) }
     }
 
     fn eval(&self, uv: [f64; 2]) -> [f64; 3] {
@@ -1304,7 +1242,13 @@ mod tests {
         // Normal perturbation along +offset * n projects back to p0 with signed_distance == offset
         let p_off = add3(p0, mul3(h0.n, offset));
         let h_off = surf.project(p_off);
-        assert!((h_off.dist - offset.abs()).abs() < 1e-9, "{} offset dist {} vs {}", surf.kind_name(), h_off.dist, offset.abs());
+        assert!(
+            (h_off.dist - offset.abs()).abs() < 1e-9,
+            "{} offset dist {} vs {}",
+            surf.kind_name(),
+            h_off.dist,
+            offset.abs()
+        );
         assert!(norm3(sub3(h_off.p, p0)) < 1e-9, "{} offset projection", surf.kind_name());
         assert!(
             (surf.signed_distance(p_off) - offset).abs() < 1e-9,

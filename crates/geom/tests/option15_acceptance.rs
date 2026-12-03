@@ -34,10 +34,7 @@ fn verify_option15_plc(ev: &Evaluated, min_expected_tris: usize) {
     // Analytic surface projection residual on vertex/centroid points of every tagged triangle < 1e-12 * diag.
     let mut worst_proj = 0.0_f64;
     for t in &plc.tris {
-        let surf = cx3
-            .surfaces
-            .get(t.surface_id.0 as usize)
-            .expect("PlcTri references valid SurfaceId");
+        let surf = cx3.surfaces.get(t.surface_id.0 as usize).expect("PlcTri references valid SurfaceId");
         let mid = [
             (plc.verts[t.v[0] as usize][0] + plc.verts[t.v[1] as usize][0] + plc.verts[t.v[2] as usize][0]) / 3.0,
             (plc.verts[t.v[0] as usize][1] + plc.verts[t.v[1] as usize][1] + plc.verts[t.v[2] as usize][1]) / 3.0,
@@ -46,10 +43,9 @@ fn verify_option15_plc(ev: &Evaluated, min_expected_tris: usize) {
         // Project mid onto the exact analytic surface, then verify idempotent second projection < 1e-12 * diag.
         let hit1 = surf.project(mid);
         let hit2 = surf.project(hit1.p);
-        let resid = ((hit2.p[0] - hit1.p[0]).powi(2)
-            + (hit2.p[1] - hit1.p[1]).powi(2)
-            + (hit2.p[2] - hit1.p[2]).powi(2))
-        .sqrt();
+        let resid =
+            ((hit2.p[0] - hit1.p[0]).powi(2) + (hit2.p[1] - hit1.p[1]).powi(2) + (hit2.p[2] - hit1.p[2]).powi(2))
+                .sqrt();
         worst_proj = worst_proj.max(resid);
         for &vi in &t.v {
             let p = plc.verts[vi as usize];
@@ -87,11 +83,7 @@ fn cpw_airbridge_45deg_with_substrate_and_sheet_planes() {
     let leg_l = m.box_("leg_l", (-40e-6, -12e-6, 0.0), (-25e-6, 12e-6, 18e-6));
     let leg_r = m.box_("leg_r", (25e-6, -12e-6, 0.0), (40e-6, 12e-6, 18e-6));
     let span_raw = m.box_("span", (-32e-6, -12e-6, 16e-6), (32e-6, 12e-6, 26e-6));
-    let span_tilted = m.transform(
-        "span_tilted",
-        span_raw,
-        vec![rot(Axis::Y, 12.0, [0.0, 0.0, 21e-6])],
-    );
+    let span_tilted = m.transform("span_tilted", span_raw, vec![rot(Axis::Y, 12.0, [0.0, 0.0, 21e-6])]);
     let bridge_raw = m.union("bridge_raw", &[leg_l, leg_r, span_tilted]);
     let bridge_45 = m.transform("bridge_45", bridge_raw, vec![rot(Axis::Z, 45.0, [0.0, 0.0, 0.0])]);
 

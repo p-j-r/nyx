@@ -24,11 +24,7 @@ pub enum SsiResult {
 
 /// Generates chord-bounded world-frame seed points along a [`CreaseGeom`] (endpoints included).
 pub fn seed_crease_points(crease: &CreaseGeom, delta: f64) -> Vec<V3> {
-    let dev = if delta > 0.0 && delta.is_finite() {
-        delta
-    } else {
-        (1e-4 * crease.length()).max(1e-12)
-    };
+    let dev = if delta > 0.0 && delta.is_finite() { delta } else { (1e-4 * crease.length()).max(1e-12) };
     crease.discretize(dev, f64::INFINITY).into_iter().map(|(_, p)| p).collect()
 }
 
@@ -86,7 +82,8 @@ pub fn intersect_surface_pair(
 
     if let Some((orig_a, dir_a)) = axisymmetric_frame(any_a) {
         if let Some((orig_b, dir_b)) = axisymmetric_frame(any_b) {
-            if let Some(res) = intersect_coaxial_pair((any_a, orig_a, dir_a), (any_b, orig_b, dir_b), bounds, tol_eff)? {
+            if let Some(res) = intersect_coaxial_pair((any_a, orig_a, dir_a), (any_b, orig_b, dir_b), bounds, tol_eff)?
+            {
                 return Ok(Some(res));
             }
         }
@@ -140,11 +137,7 @@ fn intersect_plane_plane(p1: &Plane3, p2: &Plane3, bounds: Aabb, tol: f64) -> Ss
         return SsiResult::Disjoint;
     }
     let p0 = add3(p_line, mul3(dir, t0));
-    SsiResult::Curves(vec![CreaseGeom::Analytic {
-        curve: Arc::new(Line3 { p0, dir }),
-        t0: 0.0,
-        t1: t1 - t0,
-    }])
+    SsiResult::Curves(vec![CreaseGeom::Analytic { curve: Arc::new(Line3 { p0, dir }), t0: 0.0, t1: t1 - t0 }])
 }
 
 fn clip_line_aabb(p0: V3, dir: V3, b: Aabb) -> Option<(f64, f64)> {
@@ -169,7 +162,11 @@ fn clip_line_aabb(p0: V3, dir: V3, b: Aabb) -> Option<(f64, f64)> {
             }
         }
     }
-    if t_min.is_finite() && t_max.is_finite() { Some((t_min, t_max)) } else { None }
+    if t_min.is_finite() && t_max.is_finite() {
+        Some((t_min, t_max))
+    } else {
+        None
+    }
 }
 
 // ---- 2. Plane x Sphere ------------------------------------------------------------------------------------
@@ -197,11 +194,7 @@ fn intersect_plane_sphere(p: &Plane3, s: &Sphere3, tol: f64) -> GeomResult<SsiRe
     let center = sub3(s.center, mul3(n, sd));
     let r = ((s.r - d) * (s.r + d)).max(0.0).sqrt();
     let (u, v) = ortho_basis(n);
-    Ok(SsiResult::Curves(vec![CreaseGeom::Analytic {
-        curve: Arc::new(Circle3 { center, u, v, r }),
-        t0: 0.0,
-        t1: TAU,
-    }]))
+    Ok(SsiResult::Curves(vec![CreaseGeom::Analytic { curve: Arc::new(Circle3 { center, u, v, r }), t0: 0.0, t1: TAU }]))
 }
 
 // ---- 3. Plane x Cylinder (circular & elliptic) ------------------------------------------------------------
@@ -306,14 +299,10 @@ pub(crate) fn intersect_plane_cylinder_with_guard(
         let p_ext_max = cyl.pose.apply([cyl.rx * th_max.cos(), cyl.ry * th_max.sin(), z_max]);
         let graze_lo = zlo.is_finite()
             && (((z_min - zlo).abs() <= tol_loc && in_bounds_pad(bounds, p_ext_min, tol) && allow_graze(p_ext_min))
-                || ((z_max - zlo).abs() <= tol_loc
-                    && in_bounds_pad(bounds, p_ext_max, tol)
-                    && allow_graze(p_ext_max)));
+                || ((z_max - zlo).abs() <= tol_loc && in_bounds_pad(bounds, p_ext_max, tol) && allow_graze(p_ext_max)));
         let graze_hi = zhi.is_finite()
             && (((z_min - zhi).abs() <= tol_loc && in_bounds_pad(bounds, p_ext_min, tol) && allow_graze(p_ext_min))
-                || ((z_max - zhi).abs() <= tol_loc
-                    && in_bounds_pad(bounds, p_ext_max, tol)
-                    && allow_graze(p_ext_max)));
+                || ((z_max - zhi).abs() <= tol_loc && in_bounds_pad(bounds, p_ext_max, tol) && allow_graze(p_ext_max)));
         if graze_lo || graze_hi {
             return Err(GeomError(
                 "undecidable grazing tangency between tilted plane and cylinder end rim within tolerance".into(),
@@ -448,9 +437,7 @@ pub(crate) fn intersect_plane_cone_with_guard(
     if (sd_plus0.abs().max(sd_plush.abs()) <= tol && check_gen(1.0))
         || (sd_minus0.abs().max(sd_minush.abs()) <= tol && check_gen(-1.0))
     {
-        return Err(GeomError(
-            "undecidable almost tangent plane along cone slant generatrix within tolerance".into(),
-        ));
+        return Err(GeomError("undecidable almost tangent plane along cone slant generatrix within tolerance".into()));
     }
 
     let disc_a = m * m * k * k - c * c;
@@ -489,10 +476,8 @@ pub(crate) fn intersect_plane_cone_with_guard(
         let mut lines = Vec::with_capacity(2);
         for sg in [-1.0_f64, 1.0_f64] {
             let p0_loc = add3(mul3(e_x, -(c / m) * zeta0), mul3(e_y, sg * y_coef * zeta0.abs()));
-            let p1_loc = add3(
-                add3(mul3(e_x, -(c / m) * zeta1), mul3(e_y, sg * y_coef * zeta1.abs())),
-                mul3(e_z, cone.h),
-            );
+            let p1_loc =
+                add3(add3(mul3(e_x, -(c / m) * zeta1), mul3(e_y, sg * y_coef * zeta1.abs())), mul3(e_z, cone.h));
             let p0_w = cone.pose.apply(p0_loc);
             let p1_w = cone.pose.apply(p1_loc);
             let delta = sub3(p1_w, p0_w);
@@ -510,9 +495,7 @@ pub(crate) fn intersect_plane_cone_with_guard(
 
     // Sharp apex near-tip grazing when non-zero d_apex falls inside tol at a sharp apex.
     if d_apex.abs() <= tol_loc && (cone.r0 <= tol_loc || cone.r1 <= tol_loc) && allow_graze(sharp_pt_w()) {
-        return Err(GeomError(
-            "undecidable grazing tangency near sharp cone apex within tolerance".into(),
-        ));
+        return Err(GeomError("undecidable grazing tangency near sharp cone apex within tolerance".into()));
     }
 
     // Parabola regime: |disc_a| <= 1e-10 * (1 + k^2)
@@ -593,9 +576,8 @@ pub(crate) fn intersect_plane_cone_with_guard(
         if z_max < -tol_loc || z_min > cone.h + tol_loc {
             return Ok(SsiResult::Disjoint);
         }
-        let cone_ext_w = |z_ext: f64| -> V3 {
-            cone.pose.apply(add3(mul3(e_x, (d_loc - c * z_ext) / m), mul3(e_z, z_ext)))
-        };
+        let cone_ext_w =
+            |z_ext: f64| -> V3 { cone.pose.apply(add3(mul3(e_x, (d_loc - c * z_ext) / m), mul3(e_z, z_ext))) };
         let ell_graze_min = ((z_min - 0.0).abs() <= tol_loc || (z_min - cone.h).abs() <= tol_loc)
             && in_bounds_pad(bounds, cone_ext_w(z_min), tol)
             && allow_graze(cone_ext_w(z_min));
@@ -727,11 +709,7 @@ fn intersect_sphere_sphere(s1: &Sphere3, s2: &Sphere3, tol: f64) -> GeomResult<S
     let center = add3(s1.center, mul3(axis, x));
     let r = ((s1.r - x) * (s1.r + x)).max(0.0).sqrt();
     let (u, v) = ortho_basis(axis);
-    Ok(SsiResult::Curves(vec![CreaseGeom::Analytic {
-        curve: Arc::new(Circle3 { center, u, v, r }),
-        t0: 0.0,
-        t1: TAU,
-    }]))
+    Ok(SsiResult::Curves(vec![CreaseGeom::Analytic { curve: Arc::new(Circle3 { center, u, v, r }), t0: 0.0, t1: TAU }]))
 }
 
 // ---- 6. Coaxial {Cylinder3, Cone3, Torus3, Revolve3} Pairs -----------------------------------------------
@@ -854,11 +832,16 @@ fn intersect_coaxial_pair(
                 | (GenPrim::Circle { rc, zc, r }, GenPrim::Seg(a0, a1)) => {
                     intersect_gen_seg_circle(a0, a1, [rc, zc], r, tol, &mut crossings)?;
                 }
-                (
-                    GenPrim::Circle { rc: rc1, zc: zc1, r: r1 },
-                    GenPrim::Circle { rc: rc2, zc: zc2, r: r2 },
-                ) => {
-                    intersect_gen_circle_circle([rc1, zc1], r1, [rc2, zc2], r2, tol, &mut crossings, &mut has_coincident)?;
+                (GenPrim::Circle { rc: rc1, zc: zc1, r: r1 }, GenPrim::Circle { rc: rc2, zc: zc2, r: r2 }) => {
+                    intersect_gen_circle_circle(
+                        [rc1, zc1],
+                        r1,
+                        [rc2, zc2],
+                        r2,
+                        tol,
+                        &mut crossings,
+                        &mut has_coincident,
+                    )?;
                 }
             }
         }
@@ -939,30 +922,33 @@ fn intersect_gen_seg_seg(
     let d0 = sub2(b0, a0);
     let s = cross2(d0, db) / det;
     let u = cross2(d0, da) / det;
-    let ds_out = if s < 0.0 { -s * la } else if s > 1.0 { (s - 1.0) * la } else { 0.0 };
-    let du_out = if u < 0.0 { -u * lb } else if u > 1.0 { (u - 1.0) * lb } else { 0.0 };
+    let ds_out = if s < 0.0 {
+        -s * la
+    } else if s > 1.0 {
+        (s - 1.0) * la
+    } else {
+        0.0
+    };
+    let du_out = if u < 0.0 {
+        -u * lb
+    } else if u > 1.0 {
+        (u - 1.0) * lb
+    } else {
+        0.0
+    };
 
     if ds_out > tol || du_out > tol {
         return Ok(());
     }
     // Near-miss tip grazing: projected intersection lies just outside a segment end within (mach, tol].
     if (ds_out > mach && ds_out <= tol) || (du_out > mach && du_out <= tol) {
-        return Err(GeomError(
-            "undecidable grazing coaxial segment endpoint within tolerance".into(),
-        ));
+        return Err(GeomError("undecidable grazing coaxial segment endpoint within tolerance".into()));
     }
     out.push(add2(a0, mul2(da, s.clamp(0.0, 1.0))));
     Ok(())
 }
 
-fn intersect_gen_seg_circle(
-    a0: V2,
-    a1: V2,
-    c: V2,
-    r: f64,
-    tol: f64,
-    out: &mut Vec<V2>,
-) -> GeomResult<()> {
+fn intersect_gen_seg_circle(a0: V2, a1: V2, c: V2, r: f64, tol: f64, out: &mut Vec<V2>) -> GeomResult<()> {
     let da = sub2(a1, a0);
     let la = norm2(da);
     if la <= 0.0 || r <= 0.0 {
@@ -985,14 +971,18 @@ fn intersect_gen_seg_circle(
 
     let h = ((r - d_perp) * (r + d_perp)).max(0.0).sqrt();
     for t in [t_closest - h, t_closest + h] {
-        let out_dist = if t < 0.0 { -t } else if t > la { t - la } else { 0.0 };
+        let out_dist = if t < 0.0 {
+            -t
+        } else if t > la {
+            t - la
+        } else {
+            0.0
+        };
         if out_dist > tol {
             continue;
         }
         if out_dist > mach && out_dist <= tol {
-            return Err(GeomError(
-                "undecidable grazing coaxial endpoint against torus within tolerance".into(),
-            ));
+            return Err(GeomError("undecidable grazing coaxial endpoint against torus within tolerance".into()));
         }
         out.push(add2(a0, mul2(ua, t.clamp(0.0, la))));
     }
@@ -1018,14 +1008,10 @@ fn intersect_gen_circle_circle(
             *has_coincident = true;
             return Ok(());
         }
-        return Err(GeomError(
-            "undecidable nearly coincident coaxial tori within tolerance".into(),
-        ));
+        return Err(GeomError("undecidable nearly coincident coaxial tori within tolerance".into()));
     }
     if (d - sum_r).abs() <= tol || (d - diff_r).abs() <= tol {
-        return Err(GeomError(
-            "undecidable grazing tangency between coaxial tori within tolerance".into(),
-        ));
+        return Err(GeomError("undecidable grazing tangency between coaxial tori within tolerance".into()));
     }
     if d > sum_r + tol || d < diff_r - tol {
         return Ok(());
@@ -1082,17 +1068,9 @@ fn build_ellipse_or_circle_crease(
     t1: f64,
 ) -> CreaseGeom {
     if is_circle {
-        CreaseGeom::Analytic {
-            curve: Arc::new(Circle3 { center, u, v, r: 0.5 * (a + b) }),
-            t0,
-            t1,
-        }
+        CreaseGeom::Analytic { curve: Arc::new(Circle3 { center, u, v, r: 0.5 * (a + b) }), t0, t1 }
     } else {
-        CreaseGeom::Analytic {
-            curve: Arc::new(Ellipse3 { center, u, v, a, b }),
-            t0,
-            t1,
-        }
+        CreaseGeom::Analytic { curve: Arc::new(Ellipse3 { center, u, v, a, b }), t0, t1 }
     }
 }
 
@@ -1154,12 +1132,7 @@ mod tests {
         }
     }
 
-    fn verify_curves_on_both_surfaces(
-        sa: &dyn Surface3,
-        sb: &dyn Surface3,
-        curves: &[CreaseGeom],
-        tol: f64,
-    ) {
+    fn verify_curves_on_both_surfaces(sa: &dyn Surface3, sb: &dyn Surface3, curves: &[CreaseGeom], tol: f64) {
         assert!(!curves.is_empty());
         for c in curves {
             for k in 0..=8 {
@@ -1187,17 +1160,11 @@ mod tests {
         let bounds = Aabb::new([-5.0; 3], [5.0; 3]);
         let p1: Arc<dyn Surface3> = Arc::new(Plane3::new([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]));
         let p_coinc: Arc<dyn Surface3> = Arc::new(Plane3::new([1.0, 2.0, 0.5e-10], [0.0, 0.0, -1.0]));
-        assert!(matches!(
-            intersect_surface_pair(&p1, &p_coinc, bounds, 1e-9).unwrap().unwrap(),
-            SsiResult::Coincident
-        ));
+        assert!(matches!(intersect_surface_pair(&p1, &p_coinc, bounds, 1e-9).unwrap().unwrap(), SsiResult::Coincident));
 
         // 1 nm thin film at tol = 1e-11 (100*tol) must be cleanly Disjoint, NEVER false-rejected!
         let p_film: Arc<dyn Surface3> = Arc::new(Plane3::new([0.0, 0.0, 1e-9], [0.0, 0.0, 1.0]));
-        assert!(matches!(
-            intersect_surface_pair(&p1, &p_film, bounds, 1e-11).unwrap().unwrap(),
-            SsiResult::Disjoint
-        ));
+        assert!(matches!(intersect_surface_pair(&p1, &p_film, bounds, 1e-11).unwrap().unwrap(), SsiResult::Disjoint));
 
         let p_tilted: Arc<dyn Surface3> = Arc::new(Plane3::new([1.0, 0.0, 0.0], unit3([1.0, 0.0, 1.0])));
         let SsiResult::Curves(cs) = intersect_surface_pair(&p1, &p_tilted, bounds, 1e-9).unwrap().unwrap() else {
@@ -1208,10 +1175,7 @@ mod tests {
 
         // Transverse line outside padded bounds -> Disjoint
         let small = Aabb::new([10.0, 10.0, 10.0], [11.0, 11.0, 11.0]);
-        assert!(matches!(
-            intersect_surface_pair(&p1, &p_tilted, small, 1e-9).unwrap().unwrap(),
-            SsiResult::Disjoint
-        ));
+        assert!(matches!(intersect_surface_pair(&p1, &p_tilted, small, 1e-9).unwrap().unwrap(), SsiResult::Disjoint));
     }
 
     #[test]
@@ -1246,10 +1210,7 @@ mod tests {
             GeomErrorKind::ToleranceOrGraze
         );
         let sp_same: Arc<dyn Surface3> = Arc::new(Sphere3::new([0.0; 3], 2.0, true));
-        assert!(matches!(
-            intersect_surface_pair(&sp, &sp_same, bounds, 1e-9).unwrap().unwrap(),
-            SsiResult::Coincident
-        ));
+        assert!(matches!(intersect_surface_pair(&sp, &sp_same, bounds, 1e-9).unwrap().unwrap(), SsiResult::Coincident));
     }
 
     #[test]
@@ -1270,12 +1231,9 @@ mod tests {
         assert!(seeds.len() >= 8);
 
         // 2. Tilted plane clipped across bottom end z = -3 -> 1 open arc
-        let pl_clip: Arc<dyn Surface3> = Arc::new(Plane3::new(
-            pose.apply([0.0, 0.0, -2.8]),
-            unit3(pose.apply_dir([0.5, 0.0, 0.5])),
-        ));
-        let SsiResult::Curves(cs_clip) =
-            intersect_surface_pair(&pl_clip, &ell_cyl, bounds, 1e-9).unwrap().unwrap()
+        let pl_clip: Arc<dyn Surface3> =
+            Arc::new(Plane3::new(pose.apply([0.0, 0.0, -2.8]), unit3(pose.apply_dir([0.5, 0.0, 0.5]))));
+        let SsiResult::Curves(cs_clip) = intersect_surface_pair(&pl_clip, &ell_cyl, bounds, 1e-9).unwrap().unwrap()
         else {
             panic!("expected clipped ellipse arc");
         };
@@ -1283,10 +1241,8 @@ mod tests {
         verify_curves_on_both_surfaces(pl_clip.as_ref(), ell_cyl.as_ref(), &cs_clip, 1e-12);
 
         // 3. Axial plane -> 2 Line3s
-        let pl_ax: Arc<dyn Surface3> = Arc::new(Plane3::new(
-            pose.apply([0.5, 0.0, 0.0]),
-            unit3(pose.apply_dir([1.0, 0.4, 0.0])),
-        ));
+        let pl_ax: Arc<dyn Surface3> =
+            Arc::new(Plane3::new(pose.apply([0.5, 0.0, 0.0]), unit3(pose.apply_dir([1.0, 0.4, 0.0]))));
         let SsiResult::Curves(cs_ax) = intersect_surface_pair(&pl_ax, &ell_cyl, bounds, 1e-9).unwrap().unwrap() else {
             panic!("expected 2 axial lines");
         };
@@ -1294,10 +1250,8 @@ mod tests {
         verify_curves_on_both_surfaces(pl_ax.as_ref(), ell_cyl.as_ref(), &cs_ax, 1e-12);
 
         // 4. Axial plane grazing elliptic cylinder -> ToleranceOrGraze
-        let pl_ax_gr: Arc<dyn Surface3> = Arc::new(Plane3::new(
-            pose.apply([2.0 - 0.3e-9, 0.0, 0.0]),
-            unit3(pose.apply_dir([1.0, 0.0, 0.0])),
-        ));
+        let pl_ax_gr: Arc<dyn Surface3> =
+            Arc::new(Plane3::new(pose.apply([2.0 - 0.3e-9, 0.0, 0.0]), unit3(pose.apply_dir([1.0, 0.0, 0.0]))));
         assert_eq!(
             intersect_surface_pair(&pl_ax_gr, &ell_cyl, bounds, 1e-9).unwrap_err().kind(),
             GeomErrorKind::ToleranceOrGraze
@@ -1305,10 +1259,8 @@ mod tests {
 
         // 5. Tilted plane grazing cylinder bottom rim -> ToleranceOrGraze
         // z_mid = -1.0, R_z = 2.0 -> z_min = -3.0 right on z0 = -3.0!
-        let pl_rim_gr: Arc<dyn Surface3> = Arc::new(Plane3::new(
-            pose.apply([0.0, 0.0, -1.0]),
-            unit3(pose.apply_dir([1.0, 0.0, 1.0])),
-        ));
+        let pl_rim_gr: Arc<dyn Surface3> =
+            Arc::new(Plane3::new(pose.apply([0.0, 0.0, -1.0]), unit3(pose.apply_dir([1.0, 0.0, 1.0]))));
         assert_eq!(
             intersect_surface_pair(&pl_rim_gr, &ell_cyl, bounds, 1e-9).unwrap_err().kind(),
             GeomErrorKind::ToleranceOrGraze
@@ -1388,16 +1340,10 @@ mod tests {
         let pose = rotated_pose([0.0, 1.0, -1.0], [1.0, 1.0, 0.0], 0.4, 1.0);
         let cyl: Arc<dyn Surface3> = Arc::new(Cylinder3::circular(pose, 1.5, -2.0, 5.0, false));
         let cone: Arc<dyn Surface3> = Arc::new(Cone3::new(pose, 0.5, 2.5, 4.0, false));
-        let tor: Arc<dyn Surface3> = Arc::new(Torus3::new(
-            Pose3 { origin: pose.apply([0.0, 0.0, 2.0]), ..pose },
-            1.5,
-            0.5,
-            false,
-        ));
-        let rev: Arc<dyn Surface3> = Arc::new(Revolve3::new(
-            pose,
-            vec![[0.0, 0.0], [2.5, 0.0], [2.5, 1.5], [1.0, 3.0], [0.0, 3.0]],
-        ));
+        let tor: Arc<dyn Surface3> =
+            Arc::new(Torus3::new(Pose3 { origin: pose.apply([0.0, 0.0, 2.0]), ..pose }, 1.5, 0.5, false));
+        let rev: Arc<dyn Surface3> =
+            Arc::new(Revolve3::new(pose, vec![[0.0, 0.0], [2.5, 0.0], [2.5, 1.5], [1.0, 3.0], [0.0, 3.0]]));
 
         // 1. Cylinder x Cone: r_cone(z) = 0.5 + 0.5*z == 1.5 at z = 2.0
         let SsiResult::Curves(c_ck) = intersect_surface_pair(&cyl, &cone, bounds, 1e-9).unwrap().unwrap() else {
@@ -1445,12 +1391,8 @@ mod tests {
         assert!(intersect_surface_pair(&cyl, &tor_off, bounds, 1e-9).unwrap().is_none());
 
         // 7. Torus x Torus coaxial crossing (opposite-shifted along shared axis)
-        let tor2: Arc<dyn Surface3> = Arc::new(Torus3::new(
-            Pose3 { origin: pose.apply([0.0, 0.0, 2.6]), ..pose },
-            1.5,
-            0.5,
-            false,
-        ));
+        let tor2: Arc<dyn Surface3> =
+            Arc::new(Torus3::new(Pose3 { origin: pose.apply([0.0, 0.0, 2.6]), ..pose }, 1.5, 0.5, false));
         let SsiResult::Curves(c_tt) = intersect_surface_pair(&tor, &tor2, bounds, 1e-9).unwrap().unwrap() else {
             panic!();
         };
@@ -1499,16 +1441,14 @@ mod tests {
         // Inverted cone frustum (r0=2 > r1=0.5) parabolic + hyperbolic cuts
         let cone_inv: Arc<dyn Surface3> = Arc::new(Cone3::new(Pose3::ID, 2.0, 0.5, 1.5, false));
         let p_inv_par: Arc<dyn Surface3> = Arc::new(Plane3::new([0.0, 0.0, 0.8], unit3([1.0, 0.0, 1.0])));
-        let SsiResult::Curves(c_ip) =
-            intersect_surface_pair(&p_inv_par, &cone_inv, bounds, 1e-9).unwrap().unwrap()
+        let SsiResult::Curves(c_ip) = intersect_surface_pair(&p_inv_par, &cone_inv, bounds, 1e-9).unwrap().unwrap()
         else {
             panic!("expected parabola on inverted cone");
         };
         verify_curves_on_both_surfaces(p_inv_par.as_ref(), cone_inv.as_ref(), &c_ip, 1e-12);
 
         let p_inv_hyp: Arc<dyn Surface3> = Arc::new(Plane3::new([0.8, 0.0, 0.5], unit3([1.0, 0.0, 0.0])));
-        let SsiResult::Curves(c_ih) =
-            intersect_surface_pair(&p_inv_hyp, &cone_inv, bounds, 1e-9).unwrap().unwrap()
+        let SsiResult::Curves(c_ih) = intersect_surface_pair(&p_inv_hyp, &cone_inv, bounds, 1e-9).unwrap().unwrap()
         else {
             panic!("expected hyperbola on inverted cone");
         };

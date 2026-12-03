@@ -382,10 +382,7 @@ impl Parser<'_> {
                 } else {
                     need(1, 2)?;
                     let (ax, val) = args[0].split_once('=').ok_or_else(|| {
-                        GeomError(format!(
-                            "plane(...) needs 'axis = value' or '[nx, ny, nz], d', found '{}'",
-                            args[0]
-                        ))
+                        GeomError(format!("plane(...) needs 'axis = value' or '[nx, ny, nz], d', found '{}'", args[0]))
                     })?;
                     Selector::Plane(axis_of(ax)?, parse_expr(val), args.get(1).map(|a| parse_expr(a)))
                 }
@@ -733,7 +730,9 @@ impl Ctx<'_> {
             }
             Selector::Creases(inner) => {
                 if self.ev.list.dim != 3 {
-                    return bad("selector creases(...) is only defined for 3D models; in 2D use boundary(...) to select edges");
+                    return bad(
+                        "selector creases(...) is only defined for 3D models; in 2D use boundary(...) to select edges",
+                    );
                 }
                 let r = self.go(inner, None)?;
                 if r.kind != EntityKind::Faces {
@@ -747,7 +746,9 @@ impl Ctx<'_> {
                     }
                 }
                 let ids: Vec<u32> = (0..cx.edges3.len() as u32)
-                    .filter(|&ei| cx.edges3[ei as usize].faces.iter().any(|&fi| (fi as usize) < nf && in_faces[fi as usize]))
+                    .filter(|&ei| {
+                        cx.edges3[ei as usize].faces.iter().any(|&fi| (fi as usize) < nf && in_faces[fi as usize])
+                    })
                     .collect();
                 self.empty_warn(s, EntitySet::new(EntityKind::Edges, ids))
             }
@@ -897,7 +898,8 @@ impl Ctx<'_> {
                             return None;
                         }
                         if hi_d - lo_d <= t
-                            || (facet_is_curved(cx, i) && curved_extreme_normal_align(cx, i, dir, best, t) >= 1.0 - 1e-4)
+                            || (facet_is_curved(cx, i)
+                                && curved_extreme_normal_align(cx, i, dir, best, t) >= 1.0 - 1e-4)
                         {
                             Some(i)
                         } else {
@@ -1714,29 +1716,14 @@ mod tests {
         m.overlay(&[("r00", b00), ("r10", b10), ("r01", b01), ("r11", b11)]);
         let ev = m.eval(Tier::Complex).unwrap();
 
-        let top00 = ev
-            .resolve(&Selector::parse("boundary(region(r00)) & plane(z = 1)").unwrap())
-            .unwrap()
-            .set;
-        let top11 = ev
-            .resolve(&Selector::parse("boundary(region(r11)) & plane(z = 1)").unwrap())
-            .unwrap()
-            .set;
-        let top10 = ev
-            .resolve(&Selector::parse("boundary(region(r10)) & plane(z = 1)").unwrap())
-            .unwrap()
-            .set;
-        let top01 = ev
-            .resolve(&Selector::parse("boundary(region(r01)) & plane(z = 1)").unwrap())
-            .unwrap()
-            .set;
+        let top00 = ev.resolve(&Selector::parse("boundary(region(r00)) & plane(z = 1)").unwrap()).unwrap().set;
+        let top11 = ev.resolve(&Selector::parse("boundary(region(r11)) & plane(z = 1)").unwrap()).unwrap().set;
+        let top10 = ev.resolve(&Selector::parse("boundary(region(r10)) & plane(z = 1)").unwrap()).unwrap().set;
+        let top01 = ev.resolve(&Selector::parse("boundary(region(r01)) & plane(z = 1)").unwrap()).unwrap().set;
         assert_eq!(top00.ids.len(), 1);
         assert_eq!(top11.ids.len(), 1);
 
-        let adj = ev
-            .resolve(&Selector::parse("adjacent(boundary(region(r00)) & plane(z = 1))").unwrap())
-            .unwrap()
-            .set;
+        let adj = ev.resolve(&Selector::parse("adjacent(boundary(region(r00)) & plane(z = 1))").unwrap()).unwrap().set;
         assert_eq!(adj.kind, EntityKind::Faces);
         assert!(adj.ids.contains(&top10.ids[0]) && adj.ids.contains(&top01.ids[0]));
         assert!(
@@ -1870,14 +1857,7 @@ mod tests {
         let ep = m.ellipse("ep", (0.0, 8.0), (2.2, 0.9), 30.0);
         let ell = m.extrude_along("ell", Axis::Z, ep, 0.0, 2.5);
         let cone = m.cone("cone", (8.0, 8.0, 0.0), 1.5, 0.5, 2.0);
-        m.overlay(&[
-            ("host", host),
-            ("sph", sph),
-            ("tor", tor),
-            ("cyl", cyl),
-            ("ell", ell),
-            ("cone", cone),
-        ]);
+        m.overlay(&[("host", host), ("sph", sph), ("tor", tor), ("cyl", cyl), ("ell", ell), ("cone", cone)]);
         let ev = m.eval(Tier::Complex).unwrap();
 
         // Sphere: extreme(+z) and extreme(-x) both select its closed spherical face

@@ -420,11 +420,8 @@ impl Default for Pose3 {
 }
 
 impl Pose3 {
-    pub const ID: Pose3 = Pose3 {
-        origin: [0.0; 3],
-        axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
-        scale: 1.0,
-    };
+    pub const ID: Pose3 =
+        Pose3 { origin: [0.0; 3], axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], scale: 1.0 };
 
     /// Right-handed orthonormal frame at `origin` whose local Z axis (`axes[2]`) is world axis `axis % 3`.
     pub fn from_axis(origin: V3, axis: usize) -> Pose3 {

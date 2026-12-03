@@ -118,11 +118,9 @@ pub fn needs_planar(list: &FeatureList) -> bool {
     // Check active post-Overlay Cut features semantically using evaluated normal components.
     for f in list.features[ov_pos + 1..].iter().filter(|f| !f.suppressed) {
         if let Op::Cut { normal, .. } = &f.op {
-            if let (Ok(nx), Ok(ny), Ok(nz)) = (
-                env.eval(&normal[0], ""),
-                env.eval(&normal[1], ""),
-                env.eval(&normal[2], ""),
-            ) {
+            if let (Ok(nx), Ok(ny), Ok(nz)) =
+                (env.eval(&normal[0], ""), env.eval(&normal[1], ""), env.eval(&normal[2], ""))
+            {
                 let n = [nx, ny, nz];
                 let nl = norm3(n);
                 if nl >= 1e-12 {
@@ -261,9 +259,9 @@ pub(crate) fn normalize_for_stack(list: &FeatureList) -> Option<FeatureList> {
                         let a1 = [dot3(img1, e_u0), dot3(img1, e_u1)];
                         let xy_mirror = a0[0] * a1[1] - a0[1] * a1[0] < 0.0;
                         let z_mirror = dot3(img2, e_u2) < 0.0;
-                        let theta_deg =
-                            crate::scene::axis_handedness(sweep) * a0[1].atan2(a0[0]).to_degrees();
-                        let zero3 = || [crate::expr::Expr::Num(0.0), crate::expr::Expr::Num(0.0), crate::expr::Expr::Num(0.0)];
+                        let theta_deg = crate::scene::axis_handedness(sweep) * a0[1].atan2(a0[0]).to_degrees();
+                        let zero3 =
+                            || [crate::expr::Expr::Num(0.0), crate::expr::Expr::Num(0.0), crate::expr::Expr::Num(0.0)];
                         let mut decomposed = Vec::with_capacity(5);
                         if (scale - 1.0).abs() > 1e-15 {
                             decomposed.push(TStep::Scale { factor: crate::expr::Expr::Num(scale), about: zero3() });
@@ -677,11 +675,7 @@ pub fn build_scene(list: &FeatureList, cache: &mut Cache) -> GeomResult<Scene> {
                 let v = cross3(n, u);
                 let mc = if mb.is_empty() { [0.0; 3] } else { mb.center() };
                 let dist_mc = (dot3(n, mc) - off).abs();
-                let big = if mb.is_empty() {
-                    10.0 * off.abs().max(1.0)
-                } else {
-                    (10.0 * (diag + dist_mc)).max(1e-30)
-                };
+                let big = if mb.is_empty() { 10.0 * off.abs().max(1.0) } else { (10.0 * (diag + dist_mc)).max(1e-30) };
                 let q = sub3(mc, mul3(n, dot3(n, mc) - off));
                 let corner = |x: f64, y: f64, z: f64| {
                     add3(add3(q, add3(mul3(u, x * big), mul3(v, y * big))), mul3(n, sgn * z * big))
@@ -994,22 +988,15 @@ struct Plane {
 /// `cx2.loops[..].region`, `cx2.edges[..].{left, right}`, and `cx2.bvh` so every connected planar
 /// component becomes its own addressable cell with independent interior-point provenance.
 fn split_disjoint_region_components(cx2: &mut Complex) {
-    let needs_split = cx2
-        .regions
-        .iter()
-        .any(|r| r.loops.iter().filter(|&&li| cx2.loops[li as usize].area > 0.0).count() > 1);
+    let needs_split =
+        cx2.regions.iter().any(|r| r.loops.iter().filter(|&&li| cx2.loops[li as usize].area > 0.0).count() > 1);
     if !needs_split {
         return;
     }
     let old_regions = std::mem::take(&mut cx2.regions);
     let mut new_regions: Vec<Region> = Vec::with_capacity(old_regions.len() + 4);
     for reg in old_regions {
-        let outers: Vec<u32> = reg
-            .loops
-            .iter()
-            .copied()
-            .filter(|&li| cx2.loops[li as usize].area > 0.0)
-            .collect();
+        let outers: Vec<u32> = reg.loops.iter().copied().filter(|&li| cx2.loops[li as usize].area > 0.0).collect();
         if outers.len() <= 1 {
             let new_rid = new_regions.len() as u32;
             for &li in &reg.loops {
@@ -1097,13 +1084,25 @@ fn planar_cell_interior_point(cx2: &Complex, cell: u32) -> V2 {
         let tris = crate::tess::triangulate(&pts3, outer, holes);
         if let Some(best_t) = tris.into_iter().max_by(|t1, t2| {
             let a1 = cross2(
-                sub2([pts3[t1[1] as usize][0], pts3[t1[1] as usize][1]], [pts3[t1[0] as usize][0], pts3[t1[0] as usize][1]]),
-                sub2([pts3[t1[2] as usize][0], pts3[t1[2] as usize][1]], [pts3[t1[0] as usize][0], pts3[t1[0] as usize][1]]),
+                sub2(
+                    [pts3[t1[1] as usize][0], pts3[t1[1] as usize][1]],
+                    [pts3[t1[0] as usize][0], pts3[t1[0] as usize][1]],
+                ),
+                sub2(
+                    [pts3[t1[2] as usize][0], pts3[t1[2] as usize][1]],
+                    [pts3[t1[0] as usize][0], pts3[t1[0] as usize][1]],
+                ),
             )
             .abs();
             let a2 = cross2(
-                sub2([pts3[t2[1] as usize][0], pts3[t2[1] as usize][1]], [pts3[t2[0] as usize][0], pts3[t2[0] as usize][1]]),
-                sub2([pts3[t2[2] as usize][0], pts3[t2[2] as usize][1]], [pts3[t2[0] as usize][0], pts3[t2[0] as usize][1]]),
+                sub2(
+                    [pts3[t2[1] as usize][0], pts3[t2[1] as usize][1]],
+                    [pts3[t2[0] as usize][0], pts3[t2[0] as usize][1]],
+                ),
+                sub2(
+                    [pts3[t2[2] as usize][0], pts3[t2[2] as usize][1]],
+                    [pts3[t2[0] as usize][0], pts3[t2[0] as usize][1]],
+                ),
             )
             .abs();
             a1.total_cmp(&a2)
@@ -1309,8 +1308,7 @@ pub fn build(scene: &Scene, cache: &mut Cache) -> GeomResult<Complex> {
             None
         };
         type ClassPair = (Option<usize>, Option<usize>);
-        let classes: RefCell<(Vec<ClassPair>, BTreeMap<ClassPair, usize>)> =
-            RefCell::new((vec![], BTreeMap::new()));
+        let classes: RefCell<(Vec<ClassPair>, BTreeMap<ClassPair, usize>)> = RefCell::new((vec![], BTreeMap::new()));
         let classify = |bit: &dyn Fn(usize) -> bool| -> Option<usize> {
             let above = painter(&|j| bit(j) && interior_side[j] >= 0.0);
             let below = painter(&|j| bit(j) && interior_side[j] <= 0.0);
@@ -1532,11 +1530,8 @@ pub fn build(scene: &Scene, cache: &mut Cache) -> GeomResult<Complex> {
                     return;
                 }
                 let (si, sj) = (&raw_segs[i], &raw_segs[j]);
-                let (ref_p, ref_d, o1, o2) = if si.len >= sj.len {
-                    (si.p, si.d, sj.p, sj.q)
-                } else {
-                    (sj.p, sj.d, si.p, si.q)
-                };
+                let (ref_p, ref_d, o1, o2) =
+                    if si.len >= sj.len { (si.p, si.d, sj.p, sj.q) } else { (sj.p, sj.d, si.p, si.q) };
                 if norm3(cross3(ref_d, sub3(o1, ref_p))) <= 2.5 * tol
                     && norm3(cross3(ref_d, sub3(o2, ref_p))) <= 2.5 * tol
                 {
@@ -1562,10 +1557,8 @@ pub fn build(scene: &Scene, cache: &mut Cache) -> GeomResult<Complex> {
     }
     let mut lines: Vec<Line> = Vec::with_capacity(comp_members.len());
     for members in comp_members {
-        let best_i = *members
-            .iter()
-            .max_by(|&&a, &&b| raw_segs[a].len.total_cmp(&raw_segs[b].len).then(b.cmp(&a)))
-            .unwrap();
+        let best_i =
+            *members.iter().max_by(|&&a, &&b| raw_segs[a].len.total_cmp(&raw_segs[b].len).then(b.cmp(&a))).unwrap();
         let ref_seg = &raw_segs[best_i];
         let flip = (0..3).find(|&k| ref_seg.d[k].abs() > 1e-9).is_some_and(|k| ref_seg.d[k] < 0.0);
         let ld = if flip { mul3(ref_seg.d, -1.0) } else { ref_seg.d };
@@ -1770,11 +1763,8 @@ mod tests {
         // 500 x 220 nm SOI waveguide polygon tapered over 2 um (< 1 um^2 cross-section)
         let (w0, h0, len, deg) = (500e-9_f64, 220e-9_f64, 2.0e-6_f64, 2.0_f64);
         let mut m = Model::new_3d();
-        let prof = m.polygon_named(
-            "soi_wg",
-            &[(0.0, 0.0), (w0, 0.0), (w0, h0), (0.0, h0)],
-            &["bot", "right", "top", "left"],
-        );
+        let prof =
+            m.polygon_named("soi_wg", &[(0.0, 0.0), (w0, 0.0), (w0, h0), (0.0, h0)], &["bot", "right", "top", "left"]);
         let taper = m.extrude_tapered("taper", prof, 0.0, len, deg);
         m.overlay(&[("si", taper)]);
         let ev = m.eval(Tier::Complex).expect("sub-um^2 SOI polygon taper must evaluate");
