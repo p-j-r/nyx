@@ -43,13 +43,13 @@
         "Box": {
           "min": [
             "-x",
-            "-box_t",
-            0.0
+            0.0,
+            "-box_t"
           ],
           "max": [
             "x",
-            "t+margin",
-            "period"
+            "period",
+            "t+margin"
           ]
         }
       },
@@ -64,13 +64,13 @@
         "Box": {
           "min": [
             "-x",
-            "-box_t",
-            0.0
+            0.0,
+            "-box_t"
           ],
           "max": [
             "x",
-            0.0,
-            "period"
+            "period",
+            0.0
           ]
         }
       },
@@ -90,8 +90,8 @@
           ],
           "max": [
             "w/2",
-            "t",
-            "period"
+            "period",
+            "t"
           ]
         }
       },
@@ -139,22 +139,22 @@
         "Periodic": {
           "sel_a": {
             "Plane": [
-              "Z",
+              "Y",
               0.0,
               null
             ]
           },
           "sel_b": {
             "Plane": [
-              "Z",
+              "Y",
               "period",
               null
             ]
           },
           "translation": [
             0.0,
-            0.0,
-            "period"
+            "period",
+            0.0
           ]
         }
       },

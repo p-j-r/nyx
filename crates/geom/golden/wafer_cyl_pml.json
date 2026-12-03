@@ -1,0 +1,115 @@
+{
+  "format": 1,
+  "dim": 3,
+  "params": [],
+  "features": [
+    {
+      "id": 1,
+      "name": "sub",
+      "op": {
+        "Cylinder": {
+          "base": [
+            0.0,
+            0.0,
+            -2.0
+          ],
+          "axis": "Z",
+          "r": 4.0,
+          "h": 2.0
+        }
+      },
+      "suppressed": false,
+      "origin": "Code",
+      "tags": []
+    },
+    {
+      "id": 2,
+      "name": "air",
+      "op": {
+        "Cylinder": {
+          "base": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "axis": "Z",
+          "r": 4.0,
+          "h": 2.0
+        }
+      },
+      "suppressed": false,
+      "origin": "Code",
+      "tags": []
+    },
+    {
+      "id": 3,
+      "name": "disk",
+      "op": {
+        "Cylinder": {
+          "base": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "axis": "Z",
+          "r": 1.5,
+          "h": 0.3
+        }
+      },
+      "suppressed": false,
+      "origin": "Code",
+      "tags": []
+    },
+    {
+      "id": 4,
+      "name": "overlay",
+      "op": {
+        "Overlay": {
+          "regions": [
+            {
+              "name": "sub",
+              "input": 1,
+              "kind": "Material",
+              "pinned_id": null
+            },
+            {
+              "name": "air",
+              "input": 2,
+              "kind": "Material",
+              "pinned_id": null
+            },
+            {
+              "name": "disk",
+              "input": 3,
+              "kind": "Material",
+              "pinned_id": null
+            }
+          ],
+          "pins": [],
+          "naming": "Feature"
+        }
+      },
+      "suppressed": false,
+      "origin": "Code",
+      "tags": []
+    },
+    {
+      "id": 5,
+      "name": "pml",
+      "op": {
+        "Pml": {
+          "sides": [],
+          "thickness": 0.5,
+          "layers": 6.0,
+          "grading": 2.0,
+          "regions": [],
+          "mode": "Outward",
+          "layer_grading": 2.0
+        }
+      },
+      "suppressed": false,
+      "origin": "Code",
+      "tags": []
+    }
+  ]
+}

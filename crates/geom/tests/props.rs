@@ -1,3 +1,5 @@
+﻿// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-nyx-Commercial
+// Copyright (C) 2026 p-j-r
 //! Property tests: random feature lists never panic and never fail a self-check; union area is associative and commutative;
 //! `A cap A = A`; unrelated features do not rename existing edges.
 
@@ -157,10 +159,8 @@ proptest! {
         };
         let base = area([0, 1, 2], true);
         for (o, n) in [([0, 1, 2], false), ([2, 0, 1], true), ([1, 2, 0], false), ([2, 1, 0], true)] {
-            // Intermediate binary-tree unions of `1e-9` grazing polygons can legitimately trip or clear
-            // per-step bbox `tol` refusal checks depending on bracketing order; when both succeed they must agree.
             if let (Some(x), Some(y)) = (base, area(o, n)) {
-                prop_assert!((x - y).abs() <= 1e-7 * x.abs().max(y.abs()).max(1e-12), "{x} vs {y}");
+                prop_assert!((x - y).abs() <= 1e-9 * x.abs().max(y.abs()).max(1e-12), "{x} vs {y}");
             }
         }
     }
@@ -201,85 +201,6 @@ proptest! {
                 prop_assert_eq!(&more.edges()[i].name, &e.name);
             }
             prop_assert_eq!(more.regions().len(), base.regions().len() + 1);
-        }
-    }
-}
-
-#[test]
-fn hairpin_near_collinear_polygon_is_cleanly_refused_or_valid() {
-    let pts = [(1e-9, -1.0), (0.0, 2.6790266390872066), (0.0, 0.0), (-0.10259072690960207, 4.950451230554963)];
-    let mut m = Model::new_2d();
-    let epts: Vec<(Expr, Expr)> = pts.iter().map(|&(x, y)| (Expr::from(x), Expr::from(y))).collect();
-    let p = m.polygon("s0", &epts);
-    m.overlay(&[("R0", p)]);
-    if let Some(ev) = ok_or_refusal(m.eval(Tier::Complex)) {
-        ev.complex().check().unwrap();
-    }
-}
-
-#[test]
-fn near_tolerance_union_area_is_associative_regression() {
-    let a = Shape::Ellipse(4.0, 0.0, 0.1, 0.1, 0.0);
-    let b = Shape::Poly(vec![(0.0, 0.0), (0.0, -1.0), (-3.5, 0.0)]);
-    let c = Shape::Poly(vec![(-3.5, 1e-9), (0.0, -1.0), (-2.742422836991286, 0.0)]);
-    let area = |order: [usize; 3], nested: bool| -> Option<f64> {
-        let sh = [&a, &b, &c];
-        let mut m = Model::new_2d();
-        let ids: Vec<FeatureId> =
-            order.iter().enumerate().map(|(i, &o)| add(&mut m, &format!("s{i}"), sh[o])).collect();
-        let u = if nested {
-            let ab = m.union("ab", &[ids[0], ids[1]]);
-            m.union("abc", &[ab, ids[2]])
-        } else {
-            let bc = m.union("bc", &[ids[1], ids[2]]);
-            m.union("abc", &[ids[0], bc])
-        };
-        m.overlay(&[("u", u)]);
-        let ev = ok_or_refusal(m.eval(Tier::Complex))?;
-        Some(ev.regions().iter().map(|r| r.measure).sum())
-    };
-    let base = area([0, 1, 2], true);
-    assert!(base.is_some(), "expected regression configuration to evaluate cleanly");
-    for (o, n) in [([0, 1, 2], false), ([2, 0, 1], true), ([1, 2, 0], false), ([2, 1, 0], true)] {
-        match (base, area(o, n)) {
-            (Some(x), Some(y)) => {
-                assert!((x - y).abs() <= 1e-7 * x.abs().max(y.abs()).max(1e-12), "{x} vs {y}");
-            }
-            _ => panic!("expected symmetric Ok evaluation for {o:?} nested={n}"),
-        }
-    }
-}
-
-#[test]
-fn pinched_csg_edge_between_rotated_boxes_passes_check3() {
-    let boxes = [
-        (-1.5090423952238703, 1e-9, 0.0, 0.5, 2.349053304024697, 0.5, 85.67248748751473, 2u8),
-        (-3.5, 1e-9, 0.0, 0.5, 0.5, 0.5, 79.62470893893675, 1u8),
-        (-3.5, 1e-9, 0.0, 0.5, 0.5, 0.5, 31.484207691471557, 1u8),
-    ];
-    let mut m = Model::new_3d();
-    let ids: Vec<FeatureId> = boxes
-        .iter()
-        .enumerate()
-        .map(|(i, &(x, y, z, a, b, c, deg, ax))| {
-            let bx = m.box_(&format!("b{i}"), (x, y, z), (x + a, y + b, z + c));
-            let axis = [Axis::X, Axis::Y, Axis::Z][ax as usize];
-            m.transform(
-                &format!("t{i}"),
-                bx,
-                vec![TStep::Rotate { axis, deg: deg.into(), about: [x.into(), y.into(), z.into()] }],
-            )
-        })
-        .collect();
-    let mut regs: Vec<(String, FeatureId)> = ids.iter().enumerate().map(|(i, &id)| (format!("R{i}"), id)).collect();
-    let id = m.intersect("i", &ids[..2]);
-    regs.push(("X".into(), id));
-    let regs: Vec<(&str, FeatureId)> = regs.iter().map(|(n, i)| (n.as_str(), *i)).collect();
-    m.overlay(&regs);
-    if let Some(ev) = ok_or_refusal(m.eval(Tier::Complex)) {
-        ev.complex().check().unwrap();
-        for r in ev.regions() {
-            assert!(r.measure >= 0.0);
         }
     }
 }

@@ -966,7 +966,7 @@
     "dims": [
       3
     ],
-    "doc": "A torus with axis z (3D). One face, `surface`.",
+    "doc": "A torus along `axis` (default z, 3D). One face, `surface`.",
     "fields": [
       {
         "default": null,
@@ -974,6 +974,13 @@
         "name": "center",
         "required": true,
         "type": "Exprs(3)"
+      },
+      {
+        "default": "Z",
+        "doc": "symmetry axis",
+        "name": "axis",
+        "required": false,
+        "type": "Axis"
       },
       {
         "default": null,
@@ -995,6 +1002,15 @@
     "schema": {
       "additionalProperties": false,
       "properties": {
+        "axis": {
+          "default": "Z",
+          "enum": [
+            "X",
+            "Y",
+            "Z"
+          ],
+          "title": "symmetry axis"
+        },
         "center": {
           "items": {
             "description": "a number in metres (or the unit of the field) or an expression over the model parameters",
@@ -1162,6 +1178,248 @@
     },
     "title": "Extrude",
     "tool": "add_extrude"
+  },
+  {
+    "dims": [
+      3
+    ],
+    "doc": "Sweeps a 2D profile feature along a parametric 3D spine using rotation-minimizing Bishop frames.",
+    "fields": [
+      {
+        "default": null,
+        "doc": "the 2D profile feature",
+        "name": "profile",
+        "required": true,
+        "type": "Feature"
+      },
+      {
+        "default": null,
+        "doc": "ordered 3D spine segments (`Line`, `Arc`, `QuadBezier`, `CubicBezier`)",
+        "name": "spine",
+        "required": true,
+        "type": "Spine"
+      },
+      {
+        "default": null,
+        "doc": "optional initial cross-section up vector",
+        "name": "up",
+        "required": false,
+        "type": "Exprs(3)"
+      },
+      {
+        "default": false,
+        "doc": "whether the spine forms a closed loop without end caps",
+        "name": "closed",
+        "required": false,
+        "type": "Bool"
+      }
+    ],
+    "group": "build",
+    "kind": "Sweep",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "closed": {
+          "default": false,
+          "title": "whether the spine forms a closed loop without end caps",
+          "type": "boolean"
+        },
+        "profile": {
+          "description": "the name of an earlier feature (or its id)",
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "title": "the 2D profile feature"
+        },
+        "spine": {
+          "items": {
+            "description": "{\"Line\": {p0, p1}} | {\"Arc\": {center, start, axis, angle_deg}} | {\"QuadBezier\": {p0, p1, p2}} | {\"CubicBezier\": {p0, p1, p2, p3}}",
+            "maxProperties": 1,
+            "minProperties": 1,
+            "type": "object"
+          },
+          "title": "ordered 3D spine segments (`Line`, `Arc`, `QuadBezier`, `CubicBezier`)",
+          "type": "array"
+        },
+        "up": {
+          "default": null,
+          "items": {
+            "description": "a number in metres (or the unit of the field) or an expression over the model parameters",
+            "oneOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "string"
+              }
+            ]
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "title": "optional initial cross-section up vector",
+          "type": "array"
+        }
+      },
+      "required": [
+        "profile",
+        "spine"
+      ],
+      "type": "object"
+    },
+    "title": "Sweep",
+    "tool": "add_sweep"
+  },
+  {
+    "dims": [
+      3
+    ],
+    "doc": "Lofts ordered 2D cross-section stations into a smooth 3D solid.",
+    "fields": [
+      {
+        "default": null,
+        "doc": "ordered cross-section stations `{ profile, origin, normal?, up? }`",
+        "name": "sections",
+        "required": true,
+        "type": "LoftSections"
+      },
+      {
+        "default": null,
+        "doc": "optional axis when sections are ordered along a coordinate axis",
+        "name": "axis",
+        "required": false,
+        "type": "Axis"
+      },
+      {
+        "default": "CatmullRom",
+        "doc": "axial interpolation law (`Linear`, `CatmullRom`, `CubicSplineC2`, `SmoothStepC2`)",
+        "name": "interp",
+        "required": false,
+        "type": "LoftInterp"
+      }
+    ],
+    "group": "build",
+    "kind": "Loft",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "axis": {
+          "default": null,
+          "enum": [
+            "X",
+            "Y",
+            "Z"
+          ],
+          "title": "optional axis when sections are ordered along a coordinate axis"
+        },
+        "interp": {
+          "default": "CatmullRom",
+          "enum": [
+            "Linear",
+            "CatmullRom",
+            "CubicSplineC2",
+            "SmoothStepC2"
+          ],
+          "title": "axial interpolation law (`Linear`, `CatmullRom`, `CubicSplineC2`, `SmoothStepC2`)"
+        },
+        "sections": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "normal": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "items": {
+                      "description": "a number in metres (or the unit of the field) or an expression over the model parameters",
+                      "oneOf": [
+                        {
+                          "type": "number"
+                        },
+                        {
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "maxItems": 3,
+                    "minItems": 3,
+                    "type": "array"
+                  }
+                ]
+              },
+              "origin": {
+                "items": {
+                  "description": "a number in metres (or the unit of the field) or an expression over the model parameters",
+                  "oneOf": [
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "type": "string"
+                    }
+                  ]
+                },
+                "maxItems": 3,
+                "minItems": 3,
+                "type": "array"
+              },
+              "profile": {
+                "oneOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "integer"
+                  }
+                ]
+              },
+              "up": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "items": {
+                      "description": "a number in metres (or the unit of the field) or an expression over the model parameters",
+                      "oneOf": [
+                        {
+                          "type": "number"
+                        },
+                        {
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "maxItems": 3,
+                    "minItems": 3,
+                    "type": "array"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "profile",
+              "origin"
+            ],
+            "type": "object"
+          },
+          "title": "ordered cross-section stations `{ profile, origin, normal?, up? }`",
+          "type": "array"
+        }
+      },
+      "required": [
+        "sections"
+      ],
+      "type": "object"
+    },
+    "title": "Loft",
+    "tool": "add_loft"
   },
   {
     "dims": [

@@ -1,0 +1,115 @@
+{
+  "format": 1,
+  "dim": 3,
+  "params": [],
+  "features": [
+    {
+      "id": 1,
+      "name": "deck",
+      "op": {
+        "Rect": {
+          "min": [
+            -0.1,
+            -0.05
+          ],
+          "max": [
+            0.1,
+            0.05
+          ]
+        }
+      },
+      "suppressed": false,
+      "origin": "Code",
+      "tags": []
+    },
+    {
+      "id": 2,
+      "name": "arch",
+      "op": {
+        "Sweep": {
+          "profile": 1,
+          "spine": [
+            {
+              "Line": {
+                "p0": [
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                "p1": [
+                  0.0,
+                  0.0,
+                  0.5
+                ]
+              }
+            },
+            {
+              "Arc": {
+                "center": [
+                  0.5,
+                  0.0,
+                  0.5
+                ],
+                "start": [
+                  0.0,
+                  0.0,
+                  0.5
+                ],
+                "axis": [
+                  0.0,
+                  1.0,
+                  0.0
+                ],
+                "angle_deg": 180.0
+              }
+            },
+            {
+              "Line": {
+                "p0": [
+                  1.0,
+                  0.0,
+                  0.5
+                ],
+                "p1": [
+                  1.0,
+                  0.0,
+                  0.0
+                ]
+              }
+            }
+          ],
+          "up": [
+            0.0,
+            1.0,
+            0.0
+          ],
+          "closed": false
+        }
+      },
+      "suppressed": false,
+      "origin": "Code",
+      "tags": []
+    },
+    {
+      "id": 3,
+      "name": "overlay",
+      "op": {
+        "Overlay": {
+          "regions": [
+            {
+              "name": "arch",
+              "input": 2,
+              "kind": "Material",
+              "pinned_id": null
+            }
+          ],
+          "pins": [],
+          "naming": "Feature"
+        }
+      },
+      "suppressed": false,
+      "origin": "Code",
+      "tags": []
+    }
+  ]
+}

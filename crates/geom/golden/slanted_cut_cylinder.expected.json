@@ -1,0 +1,20 @@
+{
+  "note": "vertical cylinder bisected transversely by an oblique symmetry plane",
+  "regions": [
+    [
+      "pin",
+      0.39269908169872414
+    ]
+  ],
+  "rel_tol": 0.01,
+  "facet_count": 3,
+  "edge3_count": 4,
+  "vertex_count": 4,
+  "total_facet_measure": 3.199155388543256,
+  "expect_plc3": true,
+  "names": [
+    "pin.bottom",
+    "pin.side",
+    "slant.cut"
+  ]
+}

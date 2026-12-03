@@ -1,0 +1,22 @@
+{
+  "note": "linear square-to-square loft along y (exact frustum volume)",
+  "regions": [
+    [
+      "taper",
+      4.666666666666667
+    ]
+  ],
+  "facet_count": 6,
+  "edge3_count": 12,
+  "vertex_count": 8,
+  "total_facet_measure": 17.36931687685298,
+  "expect_plc3": true,
+  "names": [
+    "taper.end",
+    "taper.side:bottom",
+    "taper.side:left",
+    "taper.side:right",
+    "taper.side:top",
+    "taper.start"
+  ]
+}

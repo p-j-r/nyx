@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-nyx-Commercial
+// Copyright (C) 2026 p-j-r
+
 //! Polyhedral models: rotated and tapered solids and slanted cuts, through the plane-by-plane arrangement.
 
 use geom::eval::Tier;
@@ -149,49 +152,84 @@ fn tapered_and_concave_extrusions() {
     let ev = m.eval(Tier::Complex).unwrap();
     ev.complex().check().unwrap();
     assert!(close(ev.volume(0), 4.0 * 0.04));
-    // faces on the same plane with the same pair of regions are one face (several components): 4 shared planes + 2 x 4 end faces
-    assert_eq!(ev.faces().len(), 12);
+    // Each disjoint face component on a shared plane gets its own Face with per-component provenance:
+    // 4 bars x 4 shared horizontal/tilted planes + 2 x 4 end faces = 24 faces.
+    assert_eq!(ev.faces().len(), 24);
+    for idx in 0..4 {
+        let tag = format!("bar[{idx}]");
+        assert!(
+            ev.faces().iter().any(|f| f.prov.iter().any(|p| p.instance == tag)),
+            "missing distinct provenance for {tag}"
+        );
+    }
 }
 
 #[test]
 fn what_the_polyhedral_path_refuses() {
-    let msg = |f: &dyn Fn(&mut Model) -> Vec<(&'static str, FeatureId)>| {
+    let make = |f: &dyn Fn(&mut Model) -> Vec<(&'static str, FeatureId)>| -> Model {
         let mut m = Model::new_3d();
         let r = f(&mut m);
         m.overlay(&r);
-        m.eval(Tier::Complex).err().expect("expected a refusal").0
+        m
     };
-    let e = msg(&|m| {
+    let planar_err = |m: &Model| -> String {
+        let mut cache = geom::scene::Cache::default();
+        let res = geom::planar::build_scene(&m.list, &mut cache)
+            .and_then(|sc| geom::planar::build(&sc, &mut cache));
+        res.expect_err("expected a polyhedral path refusal").0
+    };
+
+    // Direct polyhedral path still refuses tilted cylinders, tapered curved profiles, and tapered concave profiles,
+    // while full `eval(Tier::Complex)` routes them cleanly through Option 1.5 (`plc3`).
+    let m1 = make(&|m| {
         let c = m.cylinder("pin", (0.0, 0.0, 0.0), 0.5, 1.0);
         let t = m.transform("tilt", c, vec![rot(Axis::X, 30.0, [0.0; 3])]);
         vec![("a", t)]
     });
+    let e = planar_err(&m1);
     assert!(e.contains("Cylinder 'pin'") && e.contains("rotated, tapered or slanted"), "{e}");
-    let e = msg(&|m| {
+    let ev1 = m1.eval(Tier::Complex).unwrap();
+    ev1.complex().check().unwrap();
+    ev1.tagged_plc().unwrap().watertight_check().unwrap();
+
+    let m2 = make(&|m| {
         let r = m.rounded_rect("rr", (0.0, 0.0), (2.0, 2.0), 0.5);
         let x = m.extrude_tapered("t", r, 0.0, 1.0, 5.0);
         vec![("a", x)]
     });
+    let e = planar_err(&m2);
     assert!(e.contains("RoundedRect 'rr'"), "{e}");
-    let e = msg(&|m| {
+    let ev2 = m2.eval(Tier::Complex).unwrap();
+    ev2.complex().check().unwrap();
+    ev2.tagged_plc().unwrap().watertight_check().unwrap();
+
+    let m3 = make(&|m| {
         let r = m.polygon("ell", &[(0.0, 0.0), (3.0, 0.0), (3.0, 1.0), (1.0, 1.0), (1.0, 3.0), (0.0, 3.0)]);
         let x = m.extrude_tapered("t", r, 0.0, 1.0, 5.0);
         vec![("a", x)]
     });
+    let e = planar_err(&m3);
     assert!(e.contains("convex profile"), "{e}");
-    let e = msg(&|m| {
+    let ev3 = m3.eval(Tier::Complex).unwrap();
+    ev3.complex().check().unwrap();
+    ev3.tagged_plc().unwrap().watertight_check().unwrap();
+
+    // Genuine validity errors (self-closing taper & near-coincident faces) are still refused by both paths.
+    let m4 = make(&|m| {
         let r = m.rect("sq", (0.0, 0.0), (1.0, 1.0));
         let x = m.extrude_tapered("t", r, 0.0, 10.0, 30.0); // closes before the top
         vec![("a", x)]
     });
+    let e = m4.eval(Tier::Complex).err().expect("expected a refusal").0;
     assert!(e.contains("taper"), "{e}");
-    // two solids that share a face within the band but are not coincident
-    let e = msg(&|m| {
+
+    let m5 = make(&|m| {
         let a = m.box_("a", (0.0, 0.0, 0.0), (1.0, 1.0, 1.0));
         let b = m.box_("b", (1.0 + 5e-8, 0.0, 0.0), (2.0, 1.0, 1.0));
         let t = m.transform("tb", b, vec![rot(Axis::X, 0.0, [0.0; 3])]);
         vec![("a", a), ("b", t)]
     });
+    let e = m5.eval(Tier::Complex).err().expect("expected a refusal").0;
     assert!(!e.is_empty());
 }
 
@@ -227,7 +265,20 @@ fn polyhedral_path_refuses_sheets_with_clear_error_instead_of_dropping_them() {
     m.sheet("cpw_pad", pad, 0.0);
     m.overlay(&[("blk", blk), ("ramp", slanted)]);
 
+    // Direct polyhedral `planar::build_scene` still refuses sheets cleanly with the clear diagnostic.
     assert!(geom::planar::needs_planar(&m.list));
-    let err = m.eval(Tier::Complex).err().expect("slanted solid + Op::Sheet must error").0;
+    let err = geom::planar::build_scene(&m.list, &mut geom::scene::Cache::default())
+        .expect_err("planar::build_scene on slanted solid + Op::Sheet must error")
+        .0;
     assert!(err.contains("Sheet 'cpw_pad'") && err.contains("stepped_airbridge"), "unexpected error message: {err}");
+
+    // Full Option 1.5 `eval(Tier::Complex)` now routes slanted solid + Op::Sheet cleanly through `plc3`
+    // and keeps the conforming sheet rather than dropping it!
+    let ev = m.eval(Tier::Complex).expect("slanted solid + Op::Sheet must evaluate cleanly via plc3");
+    ev.complex().check().unwrap();
+    ev.tagged_plc().unwrap().watertight_check().unwrap();
+    assert!(
+        ev.faces().iter().any(|f| f.name.contains("cpw_pad") || f.prov.iter().any(|p| p.instance == "cpw_pad")),
+        "cpw_pad sheet face must be preserved"
+    );
 }

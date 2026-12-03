@@ -1,18 +1,22 @@
-// SPDX-License-Identifier: BSD-2-Clause
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-nyx-Commercial
 // Copyright (C) 2026 p-j-r
-//! Pure-Rust binary GDSII stream parser, hierarchy flattener, `PATH` expander, keyhole/boolean
-//! polygon merger (`arrange` + `poly_batch`), island splitter, and `TEXT` pin matcher.
+//! Pure-Rust binary GDSII stream parser and writer, hierarchy flattener, `PATH` expander, keyhole/boolean
+//! polygon merger (`arrange` + `poly_batch`), island splitter, grid-indexed `TEXT` pin matcher, 3D solid
+//! extrusion stack importer, and region/layer-stack exporter.
+//!
+//! Determinism (ADR 11): every associative container is a `BTreeMap`/`BTreeSet`, and every spatial query
+//! returns candidates in ascending index order, so results are bit-identical across runs and thread counts.
 
 use crate::arrange::arrange;
-use crate::bvh::{AabbBvh2, Bbox2};
 use crate::complex::Complex;
 use crate::error::{GeomError, GeomResult};
+use crate::eval::{Evaluated, Tier};
 use crate::math::*;
-use crate::model::{check_name, Model};
+use crate::model::{check_name, Axis, FeatureId, Model};
 use crate::poly_batch::{clean_ring, shoelace_area, simplify_rings_with_pins};
 use crate::prim::polygon_area;
 use crate::scene::{build_scene, Cache};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 // GDSII record type codes.
 const REC_HEADER: u8 = 0x00;
@@ -846,7 +850,7 @@ struct FlatPin {
 
 struct FlatWorld {
     /// Raw polygons grouped by `(layer, datatype)` in SI metres.
-    polys: HashMap<(i16, i16), Vec<Vec<V2>>>,
+    polys: BTreeMap<(i16, i16), Vec<Vec<V2>>>,
     /// Bounding box across all geometry on all layers in the flattened cell.
     all_bbox: Aabb,
     /// Flattened `TEXT` pins matching `pin_layer`.
@@ -855,50 +859,14 @@ struct FlatWorld {
 
 impl Default for FlatWorld {
     fn default() -> Self {
-        Self { polys: HashMap::new(), all_bbox: Aabb::EMPTY, pins: Vec::new() }
+        Self { polys: BTreeMap::new(), all_bbox: Aabb::EMPTY, pins: Vec::new() }
     }
 }
 
-/// Expands a GDSII `PATH` centerline into one or more closed counter-clockwise polygons in metres,
-/// enforcing [`GdsImportLimits::default().max_decompose_vertices`].
+/// Expands a GDSII `PATH` centerline into one or more closed counter-clockwise polygons in metres.
 pub fn expand_path_polygons(centerline: &[V2], width: f64, pathtype: i16, bgnextn: f64, endextn: f64) -> Vec<Vec<V2>> {
-    expand_path_polygons_with_limits(
-        centerline,
-        width,
-        pathtype,
-        bgnextn,
-        endextn,
-        GdsImportLimits::default().max_decompose_vertices,
-    )
-    .unwrap_or_default()
-}
-
-/// Expands a GDSII `PATH` centerline into one or more closed counter-clockwise polygons in metres,
-/// enforcing finite coordinates/extensions and `max_vertices` caps on input centerline and output polygons.
-pub fn expand_path_polygons_with_limits(
-    centerline: &[V2],
-    width: f64,
-    pathtype: i16,
-    bgnextn: f64,
-    endextn: f64,
-    max_vertices: usize,
-) -> GeomResult<Vec<Vec<V2>>> {
     if width <= 0.0 || !width.is_finite() {
-        return Ok(Vec::new());
-    }
-    if centerline.len() > max_vertices {
-        return Err(GeomError(format!(
-            "GDSII PATH centerline has {} vertices, exceeding max_decompose_vertices limit ({max_vertices})",
-            centerline.len()
-        )));
-    }
-    if pathtype == 4 && (!bgnextn.is_finite() || !endextn.is_finite()) {
-        return Err(GeomError("GDSII PATH extensions (BGNEXTN/ENDEXTN) must be finite".into()));
-    }
-    for &p in centerline {
-        if !p[0].is_finite() || !p[1].is_finite() {
-            return Err(GeomError("GDSII PATH centerline contains non-finite coordinates".into()));
-        }
+        return Vec::new();
     }
     let eps = 1e-13 * width.max(1e-12);
     let mut pts: Vec<V2> = Vec::with_capacity(centerline.len());
@@ -908,13 +876,7 @@ pub fn expand_path_polygons_with_limits(
         }
     }
     if pts.len() < 2 {
-        return Ok(Vec::new());
-    }
-    if pts.len() > max_vertices {
-        return Err(GeomError(format!(
-            "GDSII PATH centerline has {} vertices, exceeding max_decompose_vertices limit ({max_vertices})",
-            pts.len()
-        )));
+        return Vec::new();
     }
     let hw = 0.5 * width;
     let m = pts.len() - 1;
@@ -924,9 +886,6 @@ pub fn expand_path_polygons_with_limits(
     for i in 0..m {
         let d = sub2(pts[i + 1], pts[i]);
         let l = norm2(d);
-        if !l.is_finite() || l <= 0.0 {
-            return Err(GeomError("GDSII PATH segment length is degenerate or non-finite".into()));
-        }
         seg_lens.push(l);
         let t = [d[0] / l, d[1] / l];
         tangents.push(t);
@@ -1015,37 +974,20 @@ pub fn expand_path_polygons_with_limits(
             }
         }
         let ring = clean_ring(&ring, eps);
-        if ring.len() > max_vertices {
-            return Err(GeomError(format!(
-                "GDSII PATH expansion has {} vertices, exceeding max_decompose_vertices limit ({max_vertices})",
-                ring.len()
-            )));
-        }
         if ring.len() >= 3 && is_simple_ring(&ring, eps) && polygon_area(&ring) > 0.0 {
-            return Ok(vec![ring]);
+            return vec![ring];
         }
     }
 
     // Fallback for tight self-overlapping bends: emit one convex rectangle/capsule per segment plus round/square vertex joins
     // (boolean union in `arrange` merges them cleanly).
     let mut out = Vec::new();
-    let mut total_verts = 0usize;
-    let mut push_piece = |piece: Vec<V2>| -> GeomResult<()> {
-        total_verts = total_verts.saturating_add(piece.len());
-        if total_verts > max_vertices {
-            return Err(GeomError(format!(
-                "GDSII PATH fallback expansion reaches {total_verts} vertices, exceeding max_decompose_vertices limit ({max_vertices})"
-            )));
-        }
-        out.push(piece);
-        Ok(())
-    };
     for i in 0..m {
         let a = if i == 0 { p_start } else { pts[i] };
         let b = if i + 1 == m { p_end } else { pts[i + 1] };
         if dist2(a, b) > eps {
             let n = normals[i];
-            push_piece(vec![sub2(a, mul2(n, hw)), sub2(b, mul2(n, hw)), add2(b, mul2(n, hw)), add2(a, mul2(n, hw))])?;
+            out.push(vec![sub2(a, mul2(n, hw)), sub2(b, mul2(n, hw)), add2(b, mul2(n, hw)), add2(a, mul2(n, hw))]);
         }
     }
     let disk = |c: V2| -> Vec<V2> {
@@ -1058,13 +1000,13 @@ pub fn expand_path_polygons_with_limits(
             .collect()
     };
     for &p in &pts[1..m] {
-        push_piece(disk(p))?;
+        out.push(disk(p));
     }
     if pathtype == 1 {
-        push_piece(disk(pts[0]))?;
-        push_piece(disk(pts[m]))?;
+        out.push(disk(pts[0]));
+        out.push(disk(pts[m]));
     }
-    Ok(out)
+    out
 }
 
 fn seg_properly_crosses(a: V2, b: V2, c: V2, d: V2, tol: f64) -> bool {
@@ -1109,176 +1051,78 @@ fn is_simple_ring(ring: &[V2], tol: f64) -> bool {
     if n < 3 {
         return false;
     }
-    if n <= 32 {
-        for i in 0..n {
-            for j in i + 1..n {
-                if dist2(ring[i], ring[j]) <= tol {
-                    return false;
-                }
+    for i in 0..n {
+        for j in i + 1..n {
+            if dist2(ring[i], ring[j]) <= tol {
+                return false;
             }
-        }
-        for i in 0..n {
-            let (a, b) = (ring[i], ring[(i + 1) % n]);
-            for j in i + 2..n {
-                if i == 0 && j + 1 == n {
-                    continue;
-                }
-                let (c, d) = (ring[j], ring[(j + 1) % n]);
-                if seg_properly_crosses(a, b, c, d, tol) {
-                    return false;
-                }
-            }
-        }
-        return true;
-    }
-
-    let pt_boxes: Vec<Bbox2> = ring.iter().map(|&p| Bbox2 { lo: p, hi: p }).collect();
-    let pt_bvh = AabbBvh2::build(pt_boxes);
-    let mut dup = false;
-    for (i, &pi) in ring.iter().enumerate() {
-        pt_bvh.query_point(pi, tol, |j_u32| {
-            let j = j_u32 as usize;
-            if j > i && dist2(pi, ring[j]) <= tol {
-                dup = true;
-            }
-        });
-        if dup {
-            return false;
         }
     }
-
-    let seg_boxes: Vec<Bbox2> = (0..n)
-        .map(|i| {
-            let a = ring[i];
-            let b = ring[(i + 1) % n];
-            Bbox2 { lo: [a[0].min(b[0]), a[1].min(b[1])], hi: [a[0].max(b[0]), a[1].max(b[1])] }
-        })
-        .collect();
-    let seg_bvh = AabbBvh2::build(seg_boxes.clone());
-    let mut crosses = false;
-    for (i, seg_bb) in seg_boxes.iter().enumerate() {
+    for i in 0..n {
         let (a, b) = (ring[i], ring[(i + 1) % n]);
-        seg_bvh.query_box(seg_bb, tol, |j_u32| {
-            let j = j_u32 as usize;
-            if j <= i + 1 || (i == 0 && j + 1 == n) {
-                return;
+        for j in i + 2..n {
+            if i == 0 && j + 1 == n {
+                continue;
             }
             let (c, d) = (ring[j], ring[(j + 1) % n]);
             if seg_properly_crosses(a, b, c, d, tol) {
-                crosses = true;
+                return false;
             }
-        });
-        if crosses {
-            return false;
         }
     }
     true
 }
 
-struct TransitiveFrame {
-    idx: usize,
-    depth: usize,
-    has_req: bool,
-    total: usize,
-    children: Vec<(usize, usize)>,
-    next_child: usize,
-}
-
 fn count_transitive(
     cells: &[GdsCell],
-    cell_map: &HashMap<&str, usize>,
-    root_idx: usize,
-    req_layers: &HashSet<(i16, i16)>,
-    max_depth: usize,
-    memo: &mut HashMap<usize, (bool, usize)>,
-    visiting: &mut HashSet<usize>,
+    cell_map: &BTreeMap<&str, usize>,
+    idx: usize,
+    req_layers: &BTreeSet<(i16, i16)>,
+    memo: &mut BTreeMap<usize, (bool, usize)>,
+    visiting: &mut BTreeSet<usize>,
 ) -> (bool, usize) {
-    if let Some(&res) = memo.get(&root_idx) {
+    if let Some(&res) = memo.get(&idx) {
         return res;
     }
-    let mut stack: Vec<TransitiveFrame> = Vec::new();
-    let make_frame = |idx: usize, depth: usize| -> TransitiveFrame {
-        let c = &cells[idx];
-        let has_req = c.boundaries.iter().any(|b| req_layers.contains(&(b.layer, b.datatype)))
-            || c.paths.iter().any(|p| req_layers.contains(&(p.layer, p.datatype)));
-        let total = c.boundaries.len() + c.paths.len() + c.texts.len();
-        let mut children = Vec::with_capacity(c.srefs.len() + c.arefs.len());
-        for s in &c.srefs {
-            if let Some(&ci) = cell_map.get(s.sname.as_str()) {
-                children.push((ci, 1usize));
-            }
-        }
-        for a in &c.arefs {
-            if let Some(&ci) = cell_map.get(a.sname.as_str()) {
-                let mult = (a.cols.max(0) as usize).saturating_mul(a.rows.max(0) as usize);
-                children.push((ci, mult));
-            }
-        }
-        TransitiveFrame { idx, depth, has_req, total, children, next_child: 0 }
-    };
-
-    if !visiting.insert(root_idx) {
+    if !visiting.insert(idx) {
         return (false, 0);
     }
-    stack.push(make_frame(root_idx, 0));
-
-    loop {
-        let step_child = {
-            let top = stack.last_mut().unwrap();
-            if top.next_child < top.children.len() {
-                let (ci, mult) = top.children[top.next_child];
-                let child_depth = top.depth + 1;
-                top.next_child += 1;
-                Some((ci, mult, child_depth))
-            } else {
-                None
-            }
-        };
-
-        if let Some((ci, mult, child_depth)) = step_child {
-            if let Some(&res) = memo.get(&ci) {
-                let parent = stack.last_mut().unwrap();
-                parent.has_req |= res.0;
-                parent.total = parent.total.saturating_add(res.1.saturating_mul(mult));
-            } else if child_depth > max_depth || !visiting.insert(ci) {
-                // Depth bound or cycle: contribute (false, 0) safely without stack growth.
-            } else {
-                stack.push(make_frame(ci, child_depth));
-            }
-            continue;
-        }
-
-        let done = stack.pop().unwrap();
-        visiting.remove(&done.idx);
-        let res = (done.has_req, done.total);
-        memo.insert(done.idx, res);
-        if let Some(parent) = stack.last_mut() {
-            let (_, mult) = parent.children[parent.next_child - 1];
-            parent.has_req |= res.0;
-            parent.total = parent.total.saturating_add(res.1.saturating_mul(mult));
-        } else {
-            return res;
+    let c = &cells[idx];
+    let mut has_req = c.boundaries.iter().any(|b| req_layers.contains(&(b.layer, b.datatype)))
+        || c.paths.iter().any(|p| req_layers.contains(&(p.layer, p.datatype)));
+    let mut total = c.boundaries.len() + c.paths.len() + c.texts.len();
+    for s in &c.srefs {
+        if let Some(&ci) = cell_map.get(s.sname.as_str()) {
+            let (hr, t) = count_transitive(cells, cell_map, ci, req_layers, memo, visiting);
+            has_req |= hr;
+            total = total.saturating_add(t);
         }
     }
+    for a in &c.arefs {
+        if let Some(&ci) = cell_map.get(a.sname.as_str()) {
+            let (hr, t) = count_transitive(cells, cell_map, ci, req_layers, memo, visiting);
+            has_req |= hr;
+            let mult = (a.cols as usize).saturating_mul(a.rows as usize);
+            total = total.saturating_add(t.saturating_mul(mult));
+        }
+    }
+    visiting.remove(&idx);
+    memo.insert(idx, (has_req, total));
+    (has_req, total)
 }
 
-fn resolve_top_cell(
-    lib: &GdsLibrary,
-    explicit: Option<&str>,
-    req_layers: &HashSet<(i16, i16)>,
-    max_depth: usize,
-) -> GeomResult<usize> {
+fn resolve_top_cell(lib: &GdsLibrary, explicit: Option<&str>, req_layers: &BTreeSet<(i16, i16)>) -> GeomResult<usize> {
     if lib.cells.is_empty() {
         return Err(GeomError("GDSII library contains no structures (BGNSTR)".into()));
     }
-    let cell_map: HashMap<&str, usize> = lib.cells.iter().enumerate().map(|(i, c)| (c.name.as_str(), i)).collect();
+    let cell_map: BTreeMap<&str, usize> = lib.cells.iter().enumerate().map(|(i, c)| (c.name.as_str(), i)).collect();
     if let Some(name) = explicit {
         return cell_map.get(name).copied().ok_or_else(|| {
             let names: Vec<&str> = lib.cells.iter().map(|c| c.name.as_str()).collect();
             GeomError(format!("GDSII library has no cell '{name}' (available cells: {})", names.join(", ")))
         });
     }
-    let mut referenced: HashSet<&str> = HashSet::new();
+    let mut referenced: BTreeSet<&str> = BTreeSet::new();
     for c in &lib.cells {
         for s in &c.srefs {
             referenced.insert(s.sname.as_str());
@@ -1297,13 +1141,12 @@ fn resolve_top_cell(
     if roots.len() == 1 {
         return Ok(roots[0]);
     }
-    let mut memo = HashMap::new();
-    let mut visiting = HashSet::new();
+    let mut memo = BTreeMap::new();
+    let mut visiting = BTreeSet::new();
     Ok(*roots
         .iter()
         .max_by_key(|&&i| {
-            let (has_req, total) =
-                count_transitive(&lib.cells, &cell_map, i, req_layers, max_depth, &mut memo, &mut visiting);
+            let (has_req, total) = count_transitive(&lib.cells, &cell_map, i, req_layers, &mut memo, &mut visiting);
             (has_req, total, i)
         })
         .unwrap())
@@ -1333,80 +1176,31 @@ fn transform_aabb_2d(bb: &Aabb, xf: &GdsXf) -> Option<Aabb> {
     Some(out)
 }
 
-enum MetaChildRef<'a> {
-    Sref(&'a GdsSref),
-    Aref(&'a GdsAref),
-}
-
-struct MetaFrame<'a> {
-    idx: usize,
-    depth: usize,
-    has_req: bool,
-    bb: Option<Aabb>,
-    children: Vec<(usize, MetaChildRef<'a>)>,
-    next_child: usize,
-}
-
-fn merge_cell_meta_child(dbu_m: f64, edge: &MetaChildRef<'_>, cm: CellMeta, has_req: &mut bool, bb: &mut Option<Aabb>) {
-    if !cm.has_req {
-        return;
-    }
-    *has_req = true;
-    let to_m = |p: [i32; 2]| -> V2 { [p[0] as f64 * dbu_m, p[1] as f64 * dbu_m] };
-    match edge {
-        MetaChildRef::Sref(s) => match (bb.as_mut(), cm.req_bbox) {
-            (Some(box_acc), Some(cbb)) => {
-                if let Ok(xf) = GdsXf::from_instance(s.strans, s.mag, s.angle_deg, to_m(s.xy)) {
-                    if let Some(tbb) = transform_aabb_2d(&cbb, &xf) {
-                        *box_acc = box_acc.union(&tbb);
-                    } else {
-                        *bb = None;
-                    }
-                } else {
-                    *bb = None;
-                }
-            }
-            _ => *bb = None,
-        },
-        MetaChildRef::Aref(a) => match (bb.as_mut(), cm.req_bbox) {
-            (Some(box_acc), Some(cbb)) if a.cols > 0 && a.rows > 0 && !cbb.is_empty() => {
-                let p0 = to_m(a.xy[0]);
-                let p1 = to_m(a.xy[1]);
-                let p2 = to_m(a.xy[2]);
-                let cols = a.cols as usize;
-                let rows = a.rows as usize;
-                let col_step = mul2(sub2(p1, p0), 1.0 / (cols as f64));
-                let row_step = mul2(sub2(p2, p0), 1.0 / (rows as f64));
-                if let Ok(lin) = GdsXf::from_instance(a.strans, a.mag, a.angle_deg, [0.0, 0.0]) {
-                    if let Some(rbb) = transform_aabb_2d(&cbb, &lin) {
-                        let corners = [(0usize, 0usize), (cols - 1, 0), (0, rows - 1), (cols - 1, rows - 1)];
-                        for (ic, ir) in corners {
-                            let org = add2(p0, add2(mul2(col_step, ic as f64), mul2(row_step, ir as f64)));
-                            box_acc.grow([org[0] + rbb.lo[0], org[1] + rbb.lo[1], 0.0]);
-                            box_acc.grow([org[0] + rbb.hi[0], org[1] + rbb.hi[1], 0.0]);
-                        }
-                    } else {
-                        *bb = None;
-                    }
-                } else {
-                    *bb = None;
-                }
-            }
-            _ => *bb = None,
-        },
-    }
-}
-
 fn compute_cell_meta(
     lib: &GdsLibrary,
-    cell_map: &HashMap<&str, usize>,
-    req_layers: &HashSet<(i16, i16)>,
+    cell_map: &BTreeMap<&str, usize>,
+    req_layers: &BTreeSet<(i16, i16)>,
     pin_layer: Option<(i16, i16)>,
-    max_depth: usize,
 ) -> Vec<CellMeta> {
-    let dbu_m = lib.dbu_m;
-    let to_m = |p: [i32; 2]| -> V2 { [p[0] as f64 * dbu_m, p[1] as f64 * dbu_m] };
-    let make_frame = |idx: usize, depth: usize| -> MetaFrame<'_> {
+    fn dfs(
+        lib: &GdsLibrary,
+        cell_map: &BTreeMap<&str, usize>,
+        req_layers: &BTreeSet<(i16, i16)>,
+        pin_layer: Option<(i16, i16)>,
+        idx: usize,
+        state: &mut [u8],
+        out: &mut [CellMeta],
+    ) -> CellMeta {
+        if state[idx] == 2 {
+            return out[idx];
+        }
+        if state[idx] == 1 {
+            // Cycle: keep `has_req = true, req_bbox = None` so `flatten_rec` catches the cycle cleanly.
+            return CellMeta { has_req: true, req_bbox: None };
+        }
+        state[idx] = 1;
+        let dbu_m = lib.dbu_m;
+        let to_m = |p: [i32; 2]| -> V2 { [p[0] as f64 * dbu_m, p[1] as f64 * dbu_m] };
         let c = &lib.cells[idx];
         let mut has_req = false;
         let mut bb = Some(Aabb::EMPTY);
@@ -1451,79 +1245,81 @@ fn compute_cell_meta(
                 }
             }
         }
-
-        let mut children = Vec::with_capacity(c.srefs.len() + c.arefs.len());
         for s in &c.srefs {
-            if let Some(&ci) = cell_map.get(s.sname.as_str()) {
-                children.push((ci, MetaChildRef::Sref(s)));
-            } else {
+            let Some(&ci) = cell_map.get(s.sname.as_str()) else {
                 has_req = true;
                 bb = None;
+                continue;
+            };
+            let cm = dfs(lib, cell_map, req_layers, pin_layer, ci, state, out);
+            if cm.has_req {
+                has_req = true;
+                match (bb.as_mut(), cm.req_bbox) {
+                    (Some(box_acc), Some(cbb)) => {
+                        if let Ok(xf) = GdsXf::from_instance(s.strans, s.mag, s.angle_deg, to_m(s.xy)) {
+                            if let Some(tbb) = transform_aabb_2d(&cbb, &xf) {
+                                *box_acc = box_acc.union(&tbb);
+                            } else {
+                                bb = None;
+                            }
+                        } else {
+                            bb = None;
+                        }
+                    }
+                    _ => bb = None,
+                }
             }
         }
         for a in &c.arefs {
-            if let Some(&ci) = cell_map.get(a.sname.as_str()) {
-                children.push((ci, MetaChildRef::Aref(a)));
-            } else {
+            let Some(&ci) = cell_map.get(a.sname.as_str()) else {
                 has_req = true;
                 bb = None;
+                continue;
+            };
+            let cm = dfs(lib, cell_map, req_layers, pin_layer, ci, state, out);
+            if cm.has_req {
+                has_req = true;
+                match (bb.as_mut(), cm.req_bbox) {
+                    (Some(box_acc), Some(cbb)) if a.cols > 0 && a.rows > 0 && !cbb.is_empty() => {
+                        let p0 = to_m(a.xy[0]);
+                        let p1 = to_m(a.xy[1]);
+                        let p2 = to_m(a.xy[2]);
+                        let cols = a.cols as usize;
+                        let rows = a.rows as usize;
+                        let col_step = mul2(sub2(p1, p0), 1.0 / (cols as f64));
+                        let row_step = mul2(sub2(p2, p0), 1.0 / (rows as f64));
+                        if let Ok(lin) = GdsXf::from_instance(a.strans, a.mag, a.angle_deg, [0.0, 0.0]) {
+                            if let Some(rbb) = transform_aabb_2d(&cbb, &lin) {
+                                let corners = [(0usize, 0usize), (cols - 1, 0), (0, rows - 1), (cols - 1, rows - 1)];
+                                for (ic, ir) in corners {
+                                    let org = add2(p0, add2(mul2(col_step, ic as f64), mul2(row_step, ir as f64)));
+                                    box_acc.grow([org[0] + rbb.lo[0], org[1] + rbb.lo[1], 0.0]);
+                                    box_acc.grow([org[0] + rbb.hi[0], org[1] + rbb.hi[1], 0.0]);
+                                }
+                            } else {
+                                bb = None;
+                            }
+                        } else {
+                            bb = None;
+                        }
+                    }
+                    _ => bb = None,
+                }
             }
         }
-        MetaFrame { idx, depth, has_req, bb, children, next_child: 0 }
-    };
+
+        let res = CellMeta { has_req, req_bbox: bb };
+        out[idx] = res;
+        state[idx] = 2;
+        res
+    }
 
     let n = lib.cells.len();
     let mut state = vec![0u8; n];
     let mut out = vec![CellMeta { has_req: true, req_bbox: None }; n];
-    let mut stack: Vec<MetaFrame<'_>> = Vec::new();
-
-    for root in 0..n {
-        if state[root] != 0 {
-            continue;
-        }
-        state[root] = 1;
-        stack.push(make_frame(root, 0));
-
-        while !stack.is_empty() {
-            let step = {
-                let top = stack.last_mut().unwrap();
-                if top.next_child < top.children.len() {
-                    let ci = top.children[top.next_child].0;
-                    let child_depth = top.depth + 1;
-                    let edge_idx = top.next_child;
-                    top.next_child += 1;
-                    Some((ci, child_depth, edge_idx))
-                } else {
-                    None
-                }
-            };
-
-            if let Some((ci, child_depth, edge_idx)) = step {
-                if state[ci] == 2 {
-                    let cm = out[ci];
-                    let parent = stack.last_mut().unwrap();
-                    merge_cell_meta_child(dbu_m, &parent.children[edge_idx].1, cm, &mut parent.has_req, &mut parent.bb);
-                } else if state[ci] == 1 || child_depth > max_depth {
-                    // Cycle or depth limit exceeded: keep conservative `has_req = true, req_bbox = None`
-                    // so `flatten_rec` reports the cycle/depth violation cleanly.
-                    let cm = CellMeta { has_req: true, req_bbox: None };
-                    let parent = stack.last_mut().unwrap();
-                    merge_cell_meta_child(dbu_m, &parent.children[edge_idx].1, cm, &mut parent.has_req, &mut parent.bb);
-                } else {
-                    state[ci] = 1;
-                    stack.push(make_frame(ci, child_depth));
-                }
-                continue;
-            }
-
-            let done = stack.pop().unwrap();
-            let res = CellMeta { has_req: done.has_req, req_bbox: done.bb };
-            out[done.idx] = res;
-            state[done.idx] = 2;
-            if let Some(parent) = stack.last_mut() {
-                let edge_idx = parent.next_child - 1;
-                merge_cell_meta_child(dbu_m, &parent.children[edge_idx].1, res, &mut parent.has_req, &mut parent.bb);
-            }
+    for i in 0..n {
+        if state[i] == 0 {
+            dfs(lib, cell_map, req_layers, pin_layer, i, &mut state, &mut out);
         }
     }
     out
@@ -1531,7 +1327,7 @@ fn compute_cell_meta(
 
 struct FlattenBudget<'a> {
     limits: &'a GdsImportLimits,
-    req_layers: &'a HashSet<(i16, i16)>,
+    req_layers: &'a BTreeSet<(i16, i16)>,
     pin_layer: Option<(i16, i16)>,
     roi: Option<[f64; 4]>,
     cell_meta: &'a [CellMeta],
@@ -1746,38 +1542,25 @@ fn compute_aref_roi_window(
     Ok(Some(ArefRoiWindow { ir_lo, ir_hi, ic_lo, ic_hi, o_w, u_w, v_w, tx_lo, tx_hi, ty_lo, ty_hi, cols }))
 }
 
-struct FlattenArefState {
-    target: usize,
-    strans: u16,
-    mag: f64,
-    angle_deg: f64,
-    p0: V2,
-    col_step: V2,
-    row_step: V2,
-    ir: usize,
-    ir_hi: usize,
-    ic: usize,
-    ic_hi: usize,
-    cols: usize,
-    win: Option<ArefRoiWindow>,
-}
-
-struct FlattenFrame {
+fn flatten_rec(
+    lib: &GdsLibrary,
+    cell_map: &BTreeMap<&str, usize>,
     cell_idx: usize,
     xf: GdsXf,
     depth: usize,
-    next_sref: usize,
-    next_aref: usize,
-    cur_aref: Option<FlattenArefState>,
-}
-
-fn emit_cell_leaf_geometry(
-    lib: &GdsLibrary,
-    cell: &GdsCell,
-    xf: GdsXf,
     budget: &mut FlattenBudget<'_>,
     out: &mut FlatWorld,
 ) -> GeomResult<()> {
+    let cell = &lib.cells[cell_idx];
+    if depth > budget.limits.max_depth {
+        return Err(GeomError(format!(
+            "GDSII hierarchy exceeds {} levels at cell '{}' (cyclic SREF/AREF?)",
+            budget.limits.max_depth, cell.name
+        )));
+    }
+    let elem_count = cell.boundaries.len() + cell.paths.len() + cell.texts.len() + cell.srefs.len() + cell.arefs.len();
+    budget.bump_records(elem_count, &cell.name)?;
+
     let dbu_m = lib.dbu_m;
     let to_m = |p: [i32; 2]| -> V2 { [p[0] as f64 * dbu_m, p[1] as f64 * dbu_m] };
 
@@ -1856,14 +1639,6 @@ fn emit_cell_leaf_geometry(
             }
             continue;
         }
-        if p.xy.len() > budget.limits.max_decompose_vertices {
-            return Err(GeomError(format!(
-                "GDSII PATH in '{}' has {} vertices, exceeding max_decompose_vertices limit ({})",
-                cell.name,
-                p.xy.len(),
-                budget.limits.max_decompose_vertices
-            )));
-        }
         let mut center: Vec<V2> = Vec::with_capacity(p.xy.len());
         let mut cbb = Aabb::EMPTY;
         for &q in &p.xy {
@@ -1880,14 +1655,7 @@ fn emit_cell_leaf_geometry(
                 continue;
             }
         }
-        for poly in expand_path_polygons_with_limits(
-            &center,
-            w_m,
-            p.pathtype,
-            bgn_m,
-            end_m,
-            budget.limits.max_decompose_vertices,
-        )? {
+        for poly in expand_path_polygons(&center, w_m, p.pathtype, bgn_m, end_m) {
             let mut pbb = Aabb::EMPTY;
             for &q in &poly {
                 pbb.grow([q[0], q[1], 0.0]);
@@ -1922,212 +1690,102 @@ fn emit_cell_leaf_geometry(
             }
         }
     }
-    Ok(())
-}
 
-fn flatten_rec(
-    lib: &GdsLibrary,
-    cell_map: &HashMap<&str, usize>,
-    root_idx: usize,
-    root_xf: GdsXf,
-    root_depth: usize,
-    budget: &mut FlattenBudget<'_>,
-    out: &mut FlatWorld,
-) -> GeomResult<()> {
-    let dbu_m = lib.dbu_m;
-    let to_m = |p: [i32; 2]| -> V2 { [p[0] as f64 * dbu_m, p[1] as f64 * dbu_m] };
-
-    let push_cell = |stack: &mut Vec<FlattenFrame>,
-                     budget: &mut FlattenBudget<'_>,
-                     out: &mut FlatWorld,
-                     cell_idx: usize,
-                     xf: GdsXf,
-                     depth: usize|
-     -> GeomResult<()> {
-        let cell = &lib.cells[cell_idx];
-        if depth > budget.limits.max_depth {
-            return Err(GeomError(format!(
-                "GDSII hierarchy exceeds {} levels at cell '{}' (cyclic SREF/AREF?)",
-                budget.limits.max_depth, cell.name
-            )));
-        }
-        let elem_count =
-            cell.boundaries.len() + cell.paths.len() + cell.texts.len() + cell.srefs.len() + cell.arefs.len();
-        budget.bump_records(elem_count, &cell.name)?;
-        emit_cell_leaf_geometry(lib, cell, xf, budget, out)?;
-        stack.push(FlattenFrame { cell_idx, xf, depth, next_sref: 0, next_aref: 0, cur_aref: None });
-        Ok(())
-    };
-
-    let mut stack: Vec<FlattenFrame> = Vec::new();
-    push_cell(&mut stack, budget, out, root_idx, root_xf, root_depth)?;
-
-    while let Some(top) = stack.last_mut() {
-        let cell = &lib.cells[top.cell_idx];
-        let parent_xf = top.xf;
-        let child_depth = top.depth + 1;
-
-        if top.next_sref < cell.srefs.len() {
-            let s = &cell.srefs[top.next_sref];
-            top.next_sref += 1;
-            let &target = cell_map.get(s.sname.as_str()).ok_or_else(|| {
-                GeomError(format!("GDSII SREF in '{}' references unknown cell '{}'", cell.name, s.sname))
-            })?;
-            let child_xf = GdsXf::from_instance(s.strans, s.mag, s.angle_deg, to_m(s.xy))?;
-            let next_xf = parent_xf.compose(&child_xf)?;
-            let cmeta = budget.cell_meta[target];
-            if !cmeta.has_req {
-                continue;
-            }
-            if let (Some(roi), Some(cbb)) = (budget.roi, cmeta.req_bbox) {
-                if let Some(wbb) = transform_aabb_2d(&cbb, &next_xf) {
-                    if !roi_overlaps_aabb(roi, &wbb) {
-                        continue;
-                    }
-                }
-            }
-            budget.bump_instance(1, &cell.name)?;
-            push_cell(&mut stack, budget, out, target, next_xf, child_depth)?;
+    for s in &cell.srefs {
+        let &target = cell_map
+            .get(s.sname.as_str())
+            .ok_or_else(|| GeomError(format!("GDSII SREF in '{}' references unknown cell '{}'", cell.name, s.sname)))?;
+        let child_xf = GdsXf::from_instance(s.strans, s.mag, s.angle_deg, to_m(s.xy))?;
+        let next_xf = xf.compose(&child_xf)?;
+        let cmeta = budget.cell_meta[target];
+        if !cmeta.has_req {
             continue;
         }
-
-        if top.cur_aref.is_none() {
-            while top.next_aref < cell.arefs.len() {
-                let a = &cell.arefs[top.next_aref];
-                top.next_aref += 1;
-                let &target = cell_map.get(a.sname.as_str()).ok_or_else(|| {
-                    GeomError(format!("GDSII AREF in '{}' references unknown cell '{}'", cell.name, a.sname))
-                })?;
-                let cols = usize::try_from(a.cols).ok().filter(|&c| c > 0).ok_or_else(|| {
-                    GeomError(format!("GDSII AREF cols ({}) in '{}' must be positive", a.cols, cell.name))
-                })?;
-                let rows = usize::try_from(a.rows).ok().filter(|&r| r > 0).ok_or_else(|| {
-                    GeomError(format!("GDSII AREF rows ({}) in '{}' must be positive", a.rows, cell.name))
-                })?;
-                let total_cells = rows.checked_mul(cols).ok_or_else(|| {
-                    GeomError(format!("GDSII AREF dimensions {}x{} overflow usize in '{}'", rows, cols, cell.name))
-                })?;
-
-                let cmeta = budget.cell_meta[target];
-                if !cmeta.has_req {
+        if let (Some(roi), Some(cbb)) = (budget.roi, cmeta.req_bbox) {
+            if let Some(wbb) = transform_aabb_2d(&cbb, &next_xf) {
+                if !roi_overlaps_aabb(roi, &wbb) {
                     continue;
                 }
-                let p0 = to_m(a.xy[0]);
-                let p1 = to_m(a.xy[1]);
-                let p2 = to_m(a.xy[2]);
-                let col_step = mul2(sub2(p1, p0), 1.0 / (cols as f64));
-                let row_step = mul2(sub2(p2, p0), 1.0 / (rows as f64));
-
-                if let (Some(roi), Some(cbb)) = (budget.roi, cmeta.req_bbox) {
-                    let Some(win) = compute_aref_roi_window(&parent_xf, a, dbu_m, cbb, roi)? else {
-                        continue;
-                    };
-                    let span_ir = win.ir_hi - win.ir_lo + 1;
-                    let span_ic = win.ic_hi - win.ic_lo + 1;
-                    if span_ir > budget.limits.max_instances.saturating_mul(4).max(4096)
-                        || span_ic > budget.limits.max_instances.saturating_mul(4).max(4096)
-                    {
-                        return Err(GeomError(format!(
-                            "GDSII AREF ROI window ({span_ir}x{span_ic}) exceeds max_instances limit ({}) in '{}'",
-                            budget.limits.max_instances, cell.name
-                        )));
-                    }
-                    let mut ir = win.ir_lo;
-                    let mut found_row = None;
-                    while ir <= win.ir_hi {
-                        if let Some((ic_lo, ic_hi)) = win.row_ic_range(ir) {
-                            found_row = Some((ir, ic_lo, ic_hi));
-                            break;
-                        }
-                        ir += 1;
-                    }
-                    if let Some((ir0, ic_lo, ic_hi)) = found_row {
-                        top.cur_aref = Some(FlattenArefState {
-                            target,
-                            strans: a.strans,
-                            mag: a.mag,
-                            angle_deg: a.angle_deg,
-                            p0,
-                            col_step,
-                            row_step,
-                            ir: ir0,
-                            ir_hi: win.ir_hi,
-                            ic: ic_lo,
-                            ic_hi,
-                            cols,
-                            win: Some(win),
-                        });
-                        break;
-                    }
-                } else {
-                    if budget.instances.checked_add(total_cells).is_none_or(|n| n > budget.limits.max_instances) {
-                        return Err(GeomError(format!(
-                            "GDSII AREF ({rows}x{cols} = {total_cells} instances) exceeds max_instances limit ({}) in '{}'",
-                            budget.limits.max_instances, cell.name
-                        )));
-                    }
-                    top.cur_aref = Some(FlattenArefState {
-                        target,
-                        strans: a.strans,
-                        mag: a.mag,
-                        angle_deg: a.angle_deg,
-                        p0,
-                        col_step,
-                        row_step,
-                        ir: 0,
-                        ir_hi: rows - 1,
-                        ic: 0,
-                        ic_hi: cols - 1,
-                        cols,
-                        win: None,
-                    });
-                    break;
-                }
             }
         }
+        budget.bump_instance(1, &cell.name)?;
+        flatten_rec(lib, cell_map, target, next_xf, depth + 1, budget, out)?;
+    }
 
-        if let Some(st) = top.cur_aref.as_mut() {
-            let ic = st.ic;
-            let ir = st.ir;
-            let origin = add2(st.p0, add2(mul2(st.col_step, ic as f64), mul2(st.row_step, ir as f64)));
-            let child_xf = GdsXf::from_instance(st.strans, st.mag, st.angle_deg, origin)?;
-            let next_xf = parent_xf.compose(&child_xf)?;
-            let target = st.target;
+    for a in &cell.arefs {
+        let &target = cell_map
+            .get(a.sname.as_str())
+            .ok_or_else(|| GeomError(format!("GDSII AREF in '{}' references unknown cell '{}'", cell.name, a.sname)))?;
+        let cols = usize::try_from(a.cols)
+            .ok()
+            .filter(|&c| c > 0)
+            .ok_or_else(|| GeomError(format!("GDSII AREF cols ({}) in '{}' must be positive", a.cols, cell.name)))?;
+        let rows = usize::try_from(a.rows)
+            .ok()
+            .filter(|&r| r > 0)
+            .ok_or_else(|| GeomError(format!("GDSII AREF rows ({}) in '{}' must be positive", a.rows, cell.name)))?;
+        let total_cells = rows.checked_mul(cols).ok_or_else(|| {
+            GeomError(format!("GDSII AREF dimensions {}x{} overflow usize in '{}'", rows, cols, cell.name))
+        })?;
 
-            if st.ic < st.ic_hi {
-                st.ic += 1;
-            } else if let Some(ref win) = st.win {
-                let mut next_ir = st.ir + 1;
-                let mut found = None;
-                while next_ir <= st.ir_hi {
-                    if let Some((ic_lo, ic_hi)) = win.row_ic_range(next_ir) {
-                        found = Some((next_ir, ic_lo, ic_hi));
-                        break;
-                    }
-                    next_ir += 1;
-                }
-                if let Some((nir, nlo, nhi)) = found {
-                    st.ir = nir;
-                    st.ic = nlo;
-                    st.ic_hi = nhi;
-                } else {
-                    top.cur_aref = None;
-                }
-            } else if st.ir < st.ir_hi {
-                st.ir += 1;
-                st.ic = 0;
-                st.ic_hi = st.cols - 1;
-            } else {
-                top.cur_aref = None;
-            }
-
-            budget.bump_instance(1, &cell.name)?;
-            push_cell(&mut stack, budget, out, target, next_xf, child_depth)?;
+        let cmeta = budget.cell_meta[target];
+        if !cmeta.has_req {
+            // Lazy layer clipping: skip million-element arrays with no requested layer or pin geometry.
             continue;
         }
 
-        stack.pop();
+        let p0 = to_m(a.xy[0]);
+        let p1 = to_m(a.xy[1]);
+        let p2 = to_m(a.xy[2]);
+        let col_step = mul2(sub2(p1, p0), 1.0 / (cols as f64));
+        let row_step = mul2(sub2(p2, p0), 1.0 / (rows as f64));
+
+        if let (Some(roi), Some(cbb)) = (budget.roi, cmeta.req_bbox) {
+            let Some(win) = compute_aref_roi_window(&xf, a, dbu_m, cbb, roi)? else {
+                // Lazy ROI clipping: array lies completely outside ROI, skip before allocation.
+                continue;
+            };
+            let span_ir = win.ir_hi - win.ir_lo + 1;
+            let span_ic = win.ic_hi - win.ic_lo + 1;
+            if span_ir > budget.limits.max_instances.saturating_mul(4).max(4096)
+                && span_ic > budget.limits.max_instances.saturating_mul(4).max(4096)
+            {
+                return Err(GeomError(format!(
+                    "GDSII AREF ROI window ({span_ir}x{span_ic}) exceeds max_instances limit ({}) in '{}'",
+                    budget.limits.max_instances, cell.name
+                )));
+            }
+            for ir in win.ir_lo..=win.ir_hi {
+                let Some((ic_lo, ic_hi)) = win.row_ic_range(ir) else {
+                    continue;
+                };
+                for ic in ic_lo..=ic_hi {
+                    budget.bump_instance(1, &cell.name)?;
+                    let origin = add2(p0, add2(mul2(col_step, ic as f64), mul2(row_step, ir as f64)));
+                    let child_xf = GdsXf::from_instance(a.strans, a.mag, a.angle_deg, origin)?;
+                    let next_xf = xf.compose(&child_xf)?;
+                    flatten_rec(lib, cell_map, target, next_xf, depth + 1, budget, out)?;
+                }
+            }
+        } else {
+            if budget.instances.checked_add(total_cells).is_none_or(|n| n > budget.limits.max_instances) {
+                return Err(GeomError(format!(
+                    "GDSII AREF ({rows}x{cols} = {total_cells} instances) exceeds max_instances limit ({}) in '{}'",
+                    budget.limits.max_instances, cell.name
+                )));
+            }
+            for ir in 0..rows {
+                for ic in 0..cols {
+                    budget.bump_instance(1, &cell.name)?;
+                    let origin = add2(p0, add2(mul2(col_step, ic as f64), mul2(row_step, ir as f64)));
+                    let child_xf = GdsXf::from_instance(a.strans, a.mag, a.angle_deg, origin)?;
+                    let next_xf = xf.compose(&child_xf)?;
+                    flatten_rec(lib, cell_map, target, next_xf, depth + 1, budget, out)?;
+                }
+            }
+        }
     }
+
     Ok(())
 }
 
@@ -2336,7 +1994,7 @@ fn decompose_raw_polygon(raw: &[V2], max_vertices: usize) -> GeomResult<Vec<Isla
             let mut cur = adj[start_u as usize][first_idx].to;
             let mut prev = start_u;
             let mut stack: Vec<u32> = vec![start_u];
-            let mut pos_in_stack: HashMap<u32, usize> = HashMap::from([(start_u, 0)]);
+            let mut pos_in_stack: BTreeMap<u32, usize> = BTreeMap::from([(start_u, 0)]);
 
             loop {
                 if let Some(&idx_seen) = pos_in_stack.get(&cur) {
@@ -2427,37 +2085,93 @@ fn decompose_raw_polygon(raw: &[V2], max_vertices: usize) -> GeomResult<Vec<Isla
     Ok(grouped)
 }
 
-/// Pre-snaps vertices and T-junctions within `snap_r` across all rings of a layer so near-coincident
-/// GDSII edges/corners from rotated `SREF`/`AREF` instances coincide cleanly inside `geom::arrange`.
-fn snap_layer_pieces(pieces: Vec<IslandRings>, diag: f64) -> Vec<IslandRings> {
-    let band = crate::arrange::GRAZE_K * 1e-9 * diag;
-    let snap_r = 2.0 * band;
-    let cell_w = snap_r.max(1e-30);
-    let grid_cell = |p: V2| -> (i64, i64) {
-        ((p[0] / cell_w).floor().clamp(-4.0e15, 4.0e15) as i64, (p[1] / cell_w).floor().clamp(-4.0e15, 4.0e15) as i64)
-    };
+/// Local-feature and DBU-bounded snapping parameters for GDSII layer pre-snapping.
+#[derive(Clone, Copy, Debug)]
+struct SnapConfig {
+    /// Vertex and T-junction snapping radius bounded by DBU and local ring extent (`<= 1e-9 * local_extent.max(dbu)`).
+    snap_tol: f64,
+    /// Degenerate zero-area threshold `(0.1 * snap_tol)^2`: only truly degenerate rings <= this are dropped.
+    degen_area: f64,
+    /// Layer bounding-box origin for overflow-safe integer spatial grid keys.
+    origin: V2,
+}
+
+impl SnapConfig {
+    fn from_pieces(pieces: &[IslandRings], dbu_m: f64, bb: &Aabb) -> Self {
+        let diag = bb.diagonal();
+        let mut min_local_extent = f64::INFINITY;
+        for (outer, holes) in pieces {
+            for ring in std::iter::once(outer).chain(holes.iter()) {
+                let mut rbb = Aabb::EMPTY;
+                for &p in ring {
+                    rbb.grow([p[0], p[1], 0.0]);
+                }
+                let rd = rbb.diagonal();
+                if rd.is_finite() && rd > 0.0 {
+                    min_local_extent = min_local_extent.min(rd);
+                }
+            }
+        }
+        let local_scale = if min_local_extent.is_finite() && min_local_extent > 0.0 {
+            min_local_extent
+        } else {
+            diag
+        };
+        let dbu = if dbu_m.is_finite() && dbu_m > 0.0 { dbu_m } else { 0.0 };
+        let mut snap_tol = 1e-9 * local_scale.max(dbu);
+        if dbu > 0.0 {
+            snap_tol = snap_tol.min(0.1 * dbu);
+        }
+        snap_tol = snap_tol.min(1e-3 * local_scale).max(16.0 * f64::EPSILON * diag);
+        if !snap_tol.is_finite() || snap_tol <= 0.0 {
+            snap_tol = 1e-15;
+        }
+        let degen_area = (0.1 * snap_tol) * (0.1 * snap_tol);
+        Self { snap_tol, degen_area, origin: [bb.lo[0], bb.lo[1]] }
+    }
+
+    fn cell_of(&self, p: V2) -> (i64, i64) {
+        let quant = |coord: f64, o: f64| -> i64 {
+            let v = ((coord - o) / self.snap_tol).floor();
+            if !v.is_finite() {
+                0
+            } else {
+                v.clamp(-4.0e18, 4.0e18) as i64
+            }
+        };
+        (quant(p[0], self.origin[0]), quant(p[1], self.origin[1]))
+    }
+}
+
+/// Deterministically pre-snaps vertices and T-junctions within DBU/local-feature precision (`SnapConfig`)
+/// using a `BTreeMap` spatial hash grid and `AabbBvh2` so near-coincident GDSII edges/corners from rotated
+/// `SREF`/`AREF` instances coincide cleanly inside `geom::arrange` without erasing thin valid traces.
+fn snap_layer_pieces(pieces: Vec<IslandRings>, dbu_m: f64, bb: &Aabb) -> GeomResult<Vec<IslandRings>> {
+    let cfg = SnapConfig::from_pieces(&pieces, dbu_m, bb);
+    let snap_r = cfg.snap_tol;
     let mut canon: Vec<V2> = Vec::new();
-    let mut canon_grid: BTreeMap<(i64, i64), Vec<usize>> = BTreeMap::new();
+    let mut grid: BTreeMap<(i64, i64), Vec<usize>> = BTreeMap::new();
+
     let mut intern_pt = |p: V2| -> V2 {
-        let (cx, cy) = grid_cell(p);
-        let mut best_idx: Option<usize> = None;
+        let (cx, cy) = cfg.cell_of(p);
+        let mut best: Option<usize> = None;
         for dx in -1..=1 {
             for dy in -1..=1 {
-                if let Some(bucket) = canon_grid.get(&(cx + dx, cy + dy)) {
+                if let Some(bucket) = grid.get(&(cx + dx, cy + dy)) {
                     for &idx in bucket {
-                        if best_idx.is_none_or(|b| idx < b) && dist2(p, canon[idx]) <= snap_r {
-                            best_idx = Some(idx);
+                        if dist2(p, canon[idx]) <= snap_r && best.is_none_or(|b| idx < b) {
+                            best = Some(idx);
                         }
                     }
                 }
             }
         }
-        if let Some(idx) = best_idx {
+        if let Some(idx) = best {
             return canon[idx];
         }
         let idx = canon.len();
         canon.push(p);
-        canon_grid.entry((cx, cy)).or_default().push(idx);
+        grid.entry((cx, cy)).or_default().push(idx);
         p
     };
 
@@ -2468,35 +2182,44 @@ fn snap_layer_pieces(pieces: Vec<IslandRings>, diag: f64) -> Vec<IslandRings> {
 
     let mut snapped_pieces: Vec<IslandRings> = Vec::new();
     for (outer, holes) in pieces {
-        let o = snap_ring_verts(&outer);
-        if o.len() < 3 {
+        let orig_o_area = shoelace_area(&outer);
+        if outer.len() < 3 || orig_o_area <= cfg.degen_area {
             continue;
         }
-        let o_perim: f64 = (0..o.len()).map(|i| dist2(o[i], o[(i + 1) % o.len()])).sum();
-        if o_perim <= 0.0 || 2.0 * shoelace_area(&o) / o_perim <= 1.2 * band {
-            continue;
+        let o = snap_ring_verts(&outer);
+        let o_area = shoelace_area(&o);
+        if o.len() < 3 || o_area <= cfg.degen_area {
+            return Err(GeomError(format!(
+                "GDSII outer polygon ring collapsed to degenerate geometry (original area {orig_o_area:.3e} m^2) under snap tolerance {snap_r:.3e} m"
+            )));
         }
         let mut hs = Vec::new();
         for h in holes {
-            let hc = snap_ring_verts(&h);
-            if hc.len() < 3 {
+            let orig_h_area = shoelace_area(&h);
+            if h.len() < 3 || orig_h_area <= cfg.degen_area {
                 continue;
             }
-            let h_perim: f64 = (0..hc.len()).map(|i| dist2(hc[i], hc[(i + 1) % hc.len()])).sum();
-            if h_perim > 0.0 && 2.0 * shoelace_area(&hc) / h_perim > 1.2 * band {
-                hs.push(hc);
+            let hc = snap_ring_verts(&h);
+            let h_area = shoelace_area(&hc);
+            if hc.len() < 3 || h_area <= cfg.degen_area {
+                return Err(GeomError(format!(
+                    "GDSII hole ring collapsed to degenerate geometry (original area {orig_h_area:.3e} m^2) under snap tolerance {snap_r:.3e} m"
+                )));
             }
+            hs.push(hc);
         }
         snapped_pieces.push((o, hs));
     }
 
+    // Build deterministic 2D BVH over canonical vertices for O(log N) T-junction splitting on long edges.
+    let canon_boxes: Vec<crate::bvh::Bbox2> = canon.iter().map(|&v| crate::bvh::Bbox2::new(v, v)).collect();
+    let canon_bvh = crate::bvh::AabbBvh2::build(canon_boxes);
+
     // Insert canonical vertices lying within `snap_r` of any open segment so T-junctions coincide.
-    let canon_boxes: Vec<Bbox2> = canon.iter().map(|&v| Bbox2 { lo: v, hi: v }).collect();
-    let canon_bvh = AabbBvh2::build(canon_boxes);
     let split_ring_tjunctions = |ring: &[V2]| -> Vec<V2> {
         let mut out = Vec::with_capacity(ring.len());
         let n = ring.len();
-        let mut mids: Vec<(f64, V2)> = Vec::new();
+        let mut mids: Vec<(f64, usize, V2)> = Vec::new();
         for i in 0..n {
             let a = ring[i];
             let b = ring[(i + 1) % n];
@@ -2506,22 +2229,23 @@ fn snap_layer_pieces(pieces: Vec<IslandRings>, diag: f64) -> Vec<IslandRings> {
             if l2 <= snap_r * snap_r {
                 continue;
             }
-            let seg_bb = Bbox2 { lo: [a[0].min(b[0]), a[1].min(b[1])], hi: [a[0].max(b[0]), a[1].max(b[1])] };
             mids.clear();
-            canon_bvh.query_box(&seg_bb, snap_r, |vid| {
-                let v = canon[vid as usize];
+            let seg_bb = crate::bvh::Bbox2::new(a, b);
+            canon_bvh.query_box(&seg_bb, snap_r, |vi| {
+                let idx = vi as usize;
+                let v = canon[idx];
                 if dist2(v, a) <= snap_r || dist2(v, b) <= snap_r {
                     return;
                 }
                 if point_seg_dist(v, a, b) <= snap_r {
                     let t = dot2(sub2(v, a), ab) / l2;
                     if t > 0.0 && t < 1.0 {
-                        mids.push((t, v));
+                        mids.push((t, idx, v));
                     }
                 }
             });
-            mids.sort_by(|x, y| x.0.total_cmp(&y.0));
-            for &(_, v) in &mids {
+            mids.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
+            for &(_, _, v) in &mids {
                 if out.last().is_none_or(|&prev| dist2(prev, v) > snap_r) && dist2(v, b) > snap_r {
                     out.push(v);
                 }
@@ -2530,18 +2254,29 @@ fn snap_layer_pieces(pieces: Vec<IslandRings>, diag: f64) -> Vec<IslandRings> {
         clean_ring(&out, snap_r)
     };
 
-    snapped_pieces
-        .into_iter()
-        .filter_map(|(o, hs)| {
-            let o2 = split_ring_tjunctions(&o);
-            if o2.len() < 3 {
-                return None;
+    let mut out_pieces = Vec::with_capacity(snapped_pieces.len());
+    for (o, hs) in snapped_pieces {
+        let orig_o_area = shoelace_area(&o);
+        let o2 = split_ring_tjunctions(&o);
+        if o2.len() < 3 || shoelace_area(&o2) <= cfg.degen_area {
+            return Err(GeomError(format!(
+                "GDSII outer polygon ring collapsed during T-junction snapping (area {orig_o_area:.3e} m^2, snap tolerance {snap_r:.3e} m)"
+            )));
+        }
+        let mut hs2 = Vec::with_capacity(hs.len());
+        for h in hs {
+            let orig_h_area = shoelace_area(&h);
+            let h2 = split_ring_tjunctions(&h);
+            if h2.len() < 3 || shoelace_area(&h2) <= cfg.degen_area {
+                return Err(GeomError(format!(
+                    "GDSII hole ring collapsed during T-junction snapping (area {orig_h_area:.3e} m^2, snap tolerance {snap_r:.3e} m)"
+                )));
             }
-            let hs2: Vec<Vec<V2>> =
-                hs.into_iter().map(|h| split_ring_tjunctions(&h)).filter(|h| h.len() >= 3).collect();
-            Some((o2, hs2))
-        })
-        .collect()
+            hs2.push(h2);
+        }
+        out_pieces.push((o2, hs2));
+    }
+    Ok(out_pieces)
 }
 
 fn loop_to_ring(cx: &Complex, li: usize, col_tol: f64, want_ccw: bool) -> Vec<V2> {
@@ -2559,7 +2294,11 @@ fn loop_to_ring(cx: &Complex, li: usize, col_tol: f64, want_ccw: bool) -> Vec<V2
 
 /// Boolean-unions all decomposed polygons of a layer via `geom::arrange` and returns disconnected
 /// `(outer_ccw, holes_cw)` islands.
-fn union_layer_polygons(raw_polys: &[Vec<V2>], max_decompose_vertices: usize) -> GeomResult<Vec<IslandRings>> {
+fn union_layer_polygons(
+    raw_polys: &[Vec<V2>],
+    dbu_m: f64,
+    max_decompose_vertices: usize,
+) -> GeomResult<Vec<IslandRings>> {
     let mut pieces: Vec<IslandRings> = Vec::new();
     let mut bb = Aabb::EMPTY;
     for raw in raw_polys {
@@ -2578,7 +2317,7 @@ fn union_layer_polygons(raw_polys: &[Vec<V2>], max_decompose_vertices: usize) ->
         return Ok(Vec::new());
     }
 
-    let pieces = snap_layer_pieces(pieces, diag);
+    let pieces = snap_layer_pieces(pieces, dbu_m, &bb)?;
     if pieces.is_empty() {
         return Ok(Vec::new());
     }
@@ -2611,7 +2350,7 @@ fn union_layer_polygons(raw_polys: &[Vec<V2>], max_decompose_vertices: usize) ->
 
     let col_tol = 1e-12 * diag;
     let reg = &cx.regions[0];
-    let mut outer_loop_map: HashMap<u32, usize> = HashMap::new();
+    let mut outer_loop_map: BTreeMap<u32, usize> = BTreeMap::new();
     let mut islands: Vec<IslandRings> = Vec::new();
 
     for &li in &reg.loops {
@@ -2723,7 +2462,7 @@ pub fn sanitize_pin_name(raw: &str) -> String {
     }
 }
 
-fn unique_sheet_name(base: &str, used: &mut HashSet<String>) -> String {
+fn unique_sheet_name(base: &str, used: &mut BTreeSet<String>) -> String {
     if used.insert(base.to_string()) {
         return base.to_string();
     }
@@ -2734,6 +2473,110 @@ fn unique_sheet_name(base: &str, used: &mut HashSet<String>) -> String {
         }
     }
     unreachable!()
+}
+
+// ------------------------------------------------------------------------------------------------- deterministic spatial grid
+
+/// Axis-aligned bounding box `[xmin, ymin, xmax, ymax]` of a point set (`[inf, inf, -inf, -inf]` when empty).
+fn ring_bbox(pts: &[V2]) -> [f64; 4] {
+    let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    for p in pts {
+        b[0] = b[0].min(p[0]);
+        b[1] = b[1].min(p[1]);
+        b[2] = b[2].max(p[0]);
+        b[3] = b[3].max(p[1]);
+    }
+    b
+}
+
+/// Boxes spanning more grid cells than this are kept in an `oversized` list scanned on every query.
+const GRID_MAX_CELLS_PER_BOX: i64 = 64;
+
+/// Deterministic uniform-grid spatial index over 2D bounding boxes: `BTreeMap<(ix, iy), Vec<box_idx>>`.
+///
+/// Queries return candidate indices sorted ascending and de-duplicated, independent of insertion
+/// history or hashing, so callers iterating candidates see a canonical order (ADR 11).
+struct BoxGrid<'a> {
+    boxes: &'a [[f64; 4]],
+    origin: V2,
+    cell: f64,
+    buckets: BTreeMap<(i64, i64), Vec<u32>>,
+    oversized: Vec<u32>,
+}
+
+impl<'a> BoxGrid<'a> {
+    fn build(boxes: &'a [[f64; 4]]) -> Self {
+        let valid = |b: &[f64; 4]| b.iter().all(|v| v.is_finite()) && b[0] <= b[2] && b[1] <= b[3];
+        let mut ext = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+        let (mut sum_w, mut sum_h, mut n) = (0.0f64, 0.0f64, 0usize);
+        for b in boxes.iter().filter(|b| valid(b)) {
+            ext = [ext[0].min(b[0]), ext[1].min(b[1]), ext[2].max(b[2]), ext[3].max(b[3])];
+            sum_w += b[2] - b[0];
+            sum_h += b[3] - b[1];
+            n += 1;
+        }
+        let mut grid = Self { boxes, origin: [0.0, 0.0], cell: 1.0, buckets: BTreeMap::new(), oversized: Vec::new() };
+        if n == 0 {
+            grid.oversized = (0..boxes.len() as u32).collect();
+            return grid;
+        }
+        let span = (ext[2] - ext[0]).max(ext[3] - ext[1]);
+        let mean_size = (sum_w / n as f64).max(sum_h / n as f64);
+        let cell = mean_size.max(span / (n as f64).sqrt().ceil().max(1.0));
+        grid.cell = if cell.is_finite() && cell > 0.0 { cell } else { 1.0 };
+        grid.origin = [ext[0], ext[1]];
+        for (i, b) in boxes.iter().enumerate() {
+            if !valid(b) {
+                grid.oversized.push(i as u32);
+                continue;
+            }
+            let (x0, y0) = grid.key([b[0], b[1]]);
+            let (x1, y1) = grid.key([b[2], b[3]]);
+            if (x1 - x0 + 1).saturating_mul(y1 - y0 + 1) > GRID_MAX_CELLS_PER_BOX {
+                grid.oversized.push(i as u32);
+                continue;
+            }
+            for ix in x0..=x1 {
+                for iy in y0..=y1 {
+                    grid.buckets.entry((ix, iy)).or_default().push(i as u32);
+                }
+            }
+        }
+        grid
+    }
+
+    fn key(&self, p: V2) -> (i64, i64) {
+        let f = |v: f64, o: f64| ((v - o) / self.cell).floor().clamp(-4.0e15, 4.0e15) as i64;
+        (f(p[0], self.origin[0]), f(p[1], self.origin[1]))
+    }
+
+    /// Indices of boxes overlapping `q` grown by `pad`, ascending and unique.
+    fn query_box(&self, q: [f64; 4], pad: f64, out: &mut Vec<u32>) {
+        out.clear();
+        let w = [q[0] - pad, q[1] - pad, q[2] + pad, q[3] + pad];
+        let overlaps = |i: u32| {
+            let b = &self.boxes[i as usize];
+            !(b.iter().all(|v| v.is_finite()))
+                || (b[0] <= w[2] && w[0] <= b[2] && b[1] <= w[3] && w[1] <= b[3])
+        };
+        let (x0, y0) = self.key([w[0], w[1]]);
+        let (x1, y1) = self.key([w[2], w[3]]);
+        let n_cells = (x1 - x0 + 1).max(0).saturating_mul((y1 - y0 + 1).max(0));
+        if n_cells as u128 > self.buckets.len() as u128 {
+            for bucket in self.buckets.values() {
+                out.extend(bucket.iter().copied().filter(|&i| overlaps(i)));
+            }
+        } else {
+            for ix in x0..=x1 {
+                for (_, bucket) in self.buckets.range((ix, y0)..=(ix, y1)) {
+                    out.extend(bucket.iter().copied().filter(|&i| overlaps(i)));
+                }
+            }
+        }
+        out.extend(self.oversized.iter().copied().filter(|&i| overlaps(i)));
+        out.sort_unstable();
+        out.dedup();
+    }
 }
 
 /// Parses and imports a binary GDSII stream according to `opts` using default [`GdsImportLimits`].
@@ -2799,11 +2642,11 @@ pub fn import_gds_library_with_limits(
         check_name("layer", key)?;
     }
 
-    let req_set: HashSet<(i16, i16)> = opts.layers.iter().map(|(_, ld)| *ld).collect();
-    let top_idx = resolve_top_cell(lib, opts.cell.as_deref(), &req_set, limits.max_depth)?;
+    let req_set: BTreeSet<(i16, i16)> = opts.layers.iter().map(|(_, ld)| *ld).collect();
+    let top_idx = resolve_top_cell(lib, opts.cell.as_deref(), &req_set)?;
     let top_name = lib.cells[top_idx].name.clone();
-    let cell_map: HashMap<&str, usize> = lib.cells.iter().enumerate().map(|(i, c)| (c.name.as_str(), i)).collect();
-    let cell_meta = compute_cell_meta(lib, &cell_map, &req_set, opts.pin_layer, limits.max_depth);
+    let cell_map: BTreeMap<&str, usize> = lib.cells.iter().enumerate().map(|(i, c)| (c.name.as_str(), i)).collect();
+    let cell_meta = compute_cell_meta(lib, &cell_map, &req_set, opts.pin_layer);
 
     let mut world = FlatWorld::default();
     let mut budget = FlattenBudget {
@@ -2834,7 +2677,7 @@ pub fn import_gds_library_with_limits(
 
     for (key, ld) in &opts.layers {
         let mut islands = match world.polys.get(ld) {
-            Some(polys) => union_layer_polygons(polys, limits.max_decompose_vertices)?,
+            Some(polys) => union_layer_polygons(polys, lib.dbu_m, limits.max_decompose_vertices)?,
             None => Vec::new(),
         };
         let mut ext_bb = Aabb::EMPTY;
@@ -2872,6 +2715,9 @@ pub fn import_gds_library_with_limits(
 
     // 2. Optional RDP simplification with cross-island / cross-layer shared-vertex pinning.
     // When `arc_tol > 0.0`, preserve raw circular-arc vertices so `Op::Polygons` fits exact arcs.
+    // Only vertices of *other* islands within `pin_tol` of this island can pin it, so a deterministic
+    // `BTreeMap` grid over island bounding boxes restricts the external pin set to overlapping
+    // neighbours (linear total work instead of `O(M * V_total)` cloning).
     if opts.simplify_tol > 0.0 && opts.arc_tol == 0.0 {
         let all_island_pts: Vec<Vec<V2>> = raw_layers
             .iter()
@@ -2881,15 +2727,31 @@ pub fn import_gds_library_with_limits(
                     .map(|(o, hs)| o.iter().copied().chain(hs.iter().flatten().copied()).collect::<Vec<V2>>())
             })
             .collect();
+        let island_boxes: Vec<[f64; 4]> = all_island_pts.iter().map(|pts| ring_bbox(pts)).collect();
+        let grid = BoxGrid::build(&island_boxes);
+        let simp_pin_tol = opts.simplify_tol.max(1e-12);
+        let pad = simp_pin_tol * (1.0 + 1e-9) + 1e-300;
+        let mut cands: Vec<u32> = Vec::new();
+        let mut external_pins: Vec<V2> = Vec::new();
         let mut flat_idx = 0usize;
         for l in &mut raw_layers {
             for (o, hs) in &mut l.islands {
-                let external_pins: Vec<V2> = all_island_pts
-                    .iter()
-                    .enumerate()
-                    .filter(|&(idx, _)| idx != flat_idx)
-                    .flat_map(|(_, pts)| pts.iter().copied())
-                    .collect();
+                let qb = island_boxes[flat_idx];
+                let win = [qb[0] - pad, qb[1] - pad, qb[2] + pad, qb[3] + pad];
+                grid.query_box(qb, pad, &mut cands);
+                external_pins.clear();
+                for &c in &cands {
+                    let c = c as usize;
+                    if c == flat_idx {
+                        continue;
+                    }
+                    external_pins.extend(
+                        all_island_pts[c]
+                            .iter()
+                            .copied()
+                            .filter(|p| p[0] >= win[0] && p[0] <= win[2] && p[1] >= win[1] && p[1] <= win[3]),
+                    );
+                }
                 let (mut sim_o, mut sim_hs) =
                     simplify_rings_with_pins(std::slice::from_ref(o), hs, &external_pins, opts.simplify_tol, 0.0)?;
                 *o = canonicalize_ring(sim_o.remove(0), true);
@@ -2910,10 +2772,37 @@ pub fn import_gds_library_with_limits(
         point_in_or_on_ring(o, p, pin_tol) && !hs.iter().any(|h| point_strictly_in_ring(h, p, pin_tol))
     };
 
-    let mut used_names: HashSet<String> = HashSet::new();
+    // Grid-indexed pin matching: each pin is tested only against the islands whose bounding boxes
+    // (padded by `pin_tol`) contain it. Rings are borrowed in place; per-island match lists are
+    // filled in ascending (sorted) pin order, so results are identical to an exhaustive scan.
+    let island_matches: Vec<Vec<u32>> = {
+        let flat: Vec<(&[V2], &[Vec<V2>])> = raw_layers
+            .iter()
+            .flat_map(|l| l.islands.iter().map(|(o, hs)| (o.as_slice(), hs.as_slice())))
+            .collect();
+        let mut matches: Vec<Vec<u32>> = vec![Vec::new(); flat.len()];
+        if !world.pins.is_empty() && !flat.is_empty() {
+            let boxes: Vec<[f64; 4]> = flat.iter().map(|(o, _)| ring_bbox(o)).collect();
+            let grid = BoxGrid::build(&boxes);
+            let mut cands: Vec<u32> = Vec::new();
+            for (pi, pin) in world.pins.iter().enumerate() {
+                grid.query_box([pin.pos[0], pin.pos[1], pin.pos[0], pin.pos[1]], 2.0 * pin_tol, &mut cands);
+                for &c in &cands {
+                    let (o, hs) = flat[c as usize];
+                    if island_contains(o, hs, pin.pos) {
+                        matches[c as usize].push(pi as u32);
+                    }
+                }
+            }
+        }
+        matches
+    };
+
+    let mut used_names: BTreeSet<String> = BTreeSet::new();
     let mut sheets: Vec<GdsSheet> = Vec::new();
     let mut layers_out: Vec<(String, Vec<String>)> = Vec::with_capacity(raw_layers.len());
     let mut pins_map: BTreeMap<String, String> = BTreeMap::new();
+    let mut global_isl = 0usize;
 
     for rl in raw_layers {
         let n_isl = rl.islands.len();
@@ -2925,23 +2814,19 @@ pub fn import_gds_library_with_limits(
 
         if opts.split_islands {
             for (idx, (outer, holes)) in rl.islands.into_iter().enumerate() {
-                let matched_labels: Vec<String> = world
-                    .pins
-                    .iter()
-                    .filter(|pin| island_contains(&outer, &holes, pin.pos))
-                    .map(|pin| pin.label.clone())
-                    .collect();
+                let matched = &island_matches[global_isl];
+                global_isl += 1;
 
-                let base_name = if let Some(first_pin) = matched_labels.first() {
-                    sanitize_pin_name(first_pin)
+                let base_name = if let Some(&first_pin) = matched.first() {
+                    sanitize_pin_name(&world.pins[first_pin as usize].label)
                 } else if n_isl == 1 {
                     rl.key.clone()
                 } else {
                     format!("{}_{idx}", rl.key)
                 };
                 let sheet_name = unique_sheet_name(&base_name, &mut used_names);
-                for lbl in matched_labels {
-                    pins_map.entry(lbl).or_insert_with(|| sheet_name.clone());
+                for &pi in matched {
+                    pins_map.entry(world.pins[pi as usize].label.clone()).or_insert_with(|| sheet_name.clone());
                 }
                 let (area, centroid, bbox) = island_metrics(&outer, &holes);
                 layer_sheet_names.push(sheet_name.clone());
@@ -2966,11 +2851,10 @@ pub fn import_gds_library_with_limits(
             let mut s_bbox = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
 
             for (o, hs) in &rl.islands {
-                for pin in &world.pins {
-                    if island_contains(o, hs, pin.pos) {
-                        pins_map.entry(pin.label.clone()).or_insert_with(|| sheet_name.clone());
-                    }
+                for &pi in &island_matches[global_isl] {
+                    pins_map.entry(world.pins[pi as usize].label.clone()).or_insert_with(|| sheet_name.clone());
                 }
+                global_isl += 1;
                 let (ia, ic, ib) = island_metrics(o, hs);
                 total_area += ia;
                 wx += ia * ic[0];
@@ -3015,6 +2899,926 @@ pub fn import_gds_library_with_limits(
         cell_bbox,
         pins: pins_map.into_iter().collect(),
     })
+}
+
+// ------------------------------------------------------------------------------------------------- binary GDSII export
+
+const DT_NONE: u8 = 0x00;
+/// Largest legal GDSII record in bytes (16-bit length field, kept even).
+const GDS_MAX_RECORD_BYTES: usize = 65_534;
+/// Largest number of `XY` points one standard `XY` record carries (`(65_534 - 4) / 8 = 8191`).
+pub const GDS_MAX_XY_POINTS: usize = (GDS_MAX_RECORD_BYTES - 4) / 8;
+/// Largest `TEXT` `STRING` payload in bytes allowed by the GDSII stream specification.
+pub const GDS_MAX_TEXT_BYTES: usize = 512;
+/// Deterministic `BGNLIB`/`BGNSTR` modification + access timestamps (2026-01-01 00:00:00, twice), so
+/// identical libraries always encode to identical bytes.
+const GDS_TIMESTAMP: [i16; 12] = [2026, 1, 1, 0, 0, 0, 2026, 1, 1, 0, 0, 0];
+
+struct GdsEncoder {
+    buf: Vec<u8>,
+}
+
+impl GdsEncoder {
+    fn rec(&mut self, rec_type: u8, data_type: u8, payload: &[u8]) -> GeomResult<()> {
+        let len = 4 + payload.len();
+        if len > GDS_MAX_RECORD_BYTES || !len.is_multiple_of(2) {
+            return Err(GeomError(format!(
+                "GDSII record 0x{rec_type:02x} needs {len} bytes, exceeding the {GDS_MAX_RECORD_BYTES}-byte even record limit"
+            )));
+        }
+        self.buf.extend_from_slice(&(len as u16).to_be_bytes());
+        self.buf.push(rec_type);
+        self.buf.push(data_type);
+        self.buf.extend_from_slice(payload);
+        Ok(())
+    }
+
+    fn empty(&mut self, rec_type: u8) -> GeomResult<()> {
+        self.rec(rec_type, DT_NONE, &[])
+    }
+
+    fn i16s(&mut self, rec_type: u8, vals: &[i16]) -> GeomResult<()> {
+        let p: Vec<u8> = vals.iter().flat_map(|v| v.to_be_bytes()).collect();
+        self.rec(rec_type, DT_I16, &p)
+    }
+
+    fn i32s(&mut self, rec_type: u8, vals: &[i32]) -> GeomResult<()> {
+        let p: Vec<u8> = vals.iter().flat_map(|v| v.to_be_bytes()).collect();
+        self.rec(rec_type, DT_I32, &p)
+    }
+
+    fn real8s(&mut self, rec_type: u8, vals: &[f64]) -> GeomResult<()> {
+        let p: Vec<u8> = vals.iter().flat_map(|&v| encode_ibm_f64(v)).collect();
+        self.rec(rec_type, DT_REAL8, &p)
+    }
+
+    fn ascii(&mut self, rec_type: u8, s: &str, what: &str) -> GeomResult<()> {
+        if s.as_bytes().contains(&0) {
+            return Err(GeomError(format!("GDSII {what} '{}' contains a NUL byte", s.escape_debug())));
+        }
+        let mut p = s.as_bytes().to_vec();
+        if !p.len().is_multiple_of(2) {
+            p.push(0);
+        }
+        self.rec(rec_type, DT_ASCII, &p)
+    }
+
+    fn xy(&mut self, pts: &[[i32; 2]], what: &str) -> GeomResult<()> {
+        if pts.len() > GDS_MAX_XY_POINTS {
+            return Err(GeomError(format!(
+                "GDSII {what} has {} XY points, exceeding the {GDS_MAX_XY_POINTS}-point single-record limit",
+                pts.len()
+            )));
+        }
+        let p: Vec<u8> = pts.iter().flat_map(|&[x, y]| x.to_be_bytes().into_iter().chain(y.to_be_bytes())).collect();
+        self.rec(REC_XY, DT_I32, &p)
+    }
+
+    fn strans(&mut self, strans: u16, mag: f64, angle_deg: f64, what: &str) -> GeomResult<()> {
+        if !mag.is_finite() || mag <= 0.0 {
+            return Err(GeomError(format!("GDSII {what} magnification ({mag}) must be finite and positive")));
+        }
+        if !angle_deg.is_finite() {
+            return Err(GeomError(format!("GDSII {what} angle ({angle_deg}) must be finite")));
+        }
+        if strans != 0 || mag != 1.0 || angle_deg != 0.0 {
+            self.rec(REC_STRANS, DT_BIT_ARRAY, &strans.to_be_bytes())?;
+            if mag != 1.0 {
+                self.real8s(REC_MAG, &[mag])?;
+            }
+            if angle_deg != 0.0 {
+                self.real8s(REC_ANGLE, &[angle_deg])?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn write_gds_cell(e: &mut GdsEncoder, c: &GdsCell, names: &BTreeSet<&str>) -> GeomResult<()> {
+    let cn = &c.name;
+    e.i16s(REC_BGNSTR, &GDS_TIMESTAMP)?;
+    e.ascii(REC_STRNAME, cn, "STRNAME")?;
+    for (bi, b) in c.boundaries.iter().enumerate() {
+        let mut ring = b.xy.clone();
+        if ring.is_empty() {
+            return Err(GeomError(format!("GDSII BOUNDARY {bi} in cell '{cn}' has no XY points")));
+        }
+        if ring.first() != ring.last() {
+            ring.push(ring[0]);
+        }
+        let mut distinct: Vec<[i32; 2]> = ring[..ring.len() - 1].to_vec();
+        distinct.dedup();
+        if distinct.len() < 3 {
+            return Err(GeomError(format!(
+                "GDSII BOUNDARY {bi} in cell '{cn}' needs at least 3 distinct XY points, got {}",
+                distinct.len()
+            )));
+        }
+        e.empty(REC_BOUNDARY)?;
+        e.i16s(REC_LAYER, &[b.layer])?;
+        e.i16s(REC_DATATYPE, &[b.datatype])?;
+        e.xy(&ring, &format!("BOUNDARY {bi} in cell '{cn}'"))?;
+        e.empty(REC_ENDEL)?;
+    }
+    for (pi, p) in c.paths.iter().enumerate() {
+        if p.xy.len() < 2 {
+            return Err(GeomError(format!("GDSII PATH {pi} in cell '{cn}' needs at least 2 XY points")));
+        }
+        e.empty(REC_PATH)?;
+        e.i16s(REC_LAYER, &[p.layer])?;
+        e.i16s(REC_DATATYPE, &[p.datatype])?;
+        e.i16s(REC_PATHTYPE, &[p.pathtype])?;
+        e.i32s(REC_WIDTH, &[p.width])?;
+        if p.pathtype == 4 || p.bgnextn != 0 || p.endextn != 0 {
+            e.i32s(REC_BGNEXTN, &[p.bgnextn])?;
+            e.i32s(REC_ENDEXTN, &[p.endextn])?;
+        }
+        e.xy(&p.xy, &format!("PATH {pi} in cell '{cn}'"))?;
+        e.empty(REC_ENDEL)?;
+    }
+    for s in &c.srefs {
+        if !names.contains(s.sname.as_str()) {
+            return Err(GeomError(format!("GDSII SREF in cell '{cn}' references unknown cell '{}'", s.sname)));
+        }
+        e.empty(REC_SREF)?;
+        e.ascii(REC_SNAME, &s.sname, "SNAME")?;
+        e.strans(s.strans, s.mag, s.angle_deg, &format!("SREF '{}' in cell '{cn}'", s.sname))?;
+        e.xy(&[s.xy], "SREF")?;
+        e.empty(REC_ENDEL)?;
+    }
+    for a in &c.arefs {
+        if !names.contains(a.sname.as_str()) {
+            return Err(GeomError(format!("GDSII AREF in cell '{cn}' references unknown cell '{}'", a.sname)));
+        }
+        if a.cols <= 0 || a.rows <= 0 {
+            return Err(GeomError(format!(
+                "GDSII AREF '{}' in cell '{cn}' COLROW ({}, {}) must have positive counts",
+                a.sname, a.cols, a.rows
+            )));
+        }
+        e.empty(REC_AREF)?;
+        e.ascii(REC_SNAME, &a.sname, "SNAME")?;
+        e.strans(a.strans, a.mag, a.angle_deg, &format!("AREF '{}' in cell '{cn}'", a.sname))?;
+        e.i16s(REC_COLROW, &[a.cols, a.rows])?;
+        e.xy(&a.xy, "AREF")?;
+        e.empty(REC_ENDEL)?;
+    }
+    for t in &c.texts {
+        if t.string.len() > GDS_MAX_TEXT_BYTES {
+            return Err(GeomError(format!(
+                "GDSII TEXT in cell '{cn}' has a {}-byte STRING, exceeding the {GDS_MAX_TEXT_BYTES}-byte limit",
+                t.string.len()
+            )));
+        }
+        e.empty(REC_TEXT)?;
+        e.i16s(REC_LAYER, &[t.layer])?;
+        e.i16s(REC_TEXTTYPE, &[t.texttype])?;
+        e.strans(t.strans, t.mag, t.angle_deg, &format!("TEXT '{}' in cell '{cn}'", t.string))?;
+        e.xy(&[t.xy], "TEXT")?;
+        e.ascii(REC_STRING, &t.string, "STRING")?;
+        e.empty(REC_ENDEL)?;
+    }
+    e.empty(REC_ENDSTR)
+}
+
+/// Encodes `lib` as a standard binary GDSII stream (`HEADER`, `BGNLIB`, `LIBNAME`, `UNITS`, one
+/// `BGNSTR`..`ENDSTR` per cell with `BOUNDARY`/`PATH`/`SREF`/`AREF`/`TEXT` elements, `ENDLIB`).
+///
+/// `BOUNDARY` rings are closed (first point repeated) when needed, `STRANS`/`MAG`/`ANGLE` are emitted only
+/// when non-default, and timestamps are fixed so output is byte-deterministic. Rejects non-positive units,
+/// empty/duplicate cell names, dangling `SNAME`s, degenerate elements, and any record exceeding the 16-bit
+/// record length (e.g. more than [`GDS_MAX_XY_POINTS`] points per element). [`parse_gds`] reads the result
+/// back into an identical `GdsLibrary` (up to `BOUNDARY` closure).
+pub fn write_gds(lib: &GdsLibrary) -> GeomResult<Vec<u8>> {
+    if !lib.user_unit.is_finite() || lib.user_unit <= 0.0 {
+        return Err(GeomError(format!("GDSII library user_unit ({}) must be finite and positive", lib.user_unit)));
+    }
+    if !lib.dbu_m.is_finite() || lib.dbu_m <= 0.0 {
+        return Err(GeomError(format!("GDSII library dbu_m ({}) must be finite and positive", lib.dbu_m)));
+    }
+    let mut names: BTreeSet<&str> = BTreeSet::new();
+    for c in &lib.cells {
+        if c.name.is_empty() {
+            return Err(GeomError("GDSII structure name (STRNAME) must not be empty".into()));
+        }
+        if !names.insert(c.name.as_str()) {
+            return Err(GeomError(format!("GDSII library has duplicate structure name '{}'", c.name)));
+        }
+    }
+    let mut e = GdsEncoder { buf: Vec::new() };
+    e.i16s(REC_HEADER, &[lib.version])?;
+    e.i16s(REC_BGNLIB, &GDS_TIMESTAMP)?;
+    e.ascii(REC_LIBNAME, &lib.name, "LIBNAME")?;
+    e.real8s(REC_UNITS, &[lib.user_unit, lib.dbu_m])?;
+    for c in &lib.cells {
+        write_gds_cell(&mut e, c, &names)?;
+    }
+    e.empty(REC_ENDLIB)?;
+    Ok(e.buf)
+}
+
+/// `LAYER` number carrying region-name `TEXT` labels written by [`export_complex_to_gds`]; the
+/// `TEXTTYPE` equals the datatype of the labelled boundaries (`0` in 2D, the slab index in 3D).
+pub const GDS_EXPORT_LABEL_LAYER: i16 = 0;
+
+/// Number of chords approximating the parameter range `[t0, t1]` of `c` within sagitta `chord_tol`.
+fn curve_segments(c: &crate::curve::Curve, t0: f64, t1: f64, chord_tol: f64) -> usize {
+    use crate::curve::Curve;
+    let dt = (t1 - t0).abs();
+    if !dt.is_finite() || !chord_tol.is_finite() || chord_tol <= 0.0 {
+        return 1;
+    }
+    let arc_n = |r: f64| -> f64 {
+        if !r.is_finite() || r <= 0.0 {
+            return 1.0;
+        }
+        let half = (1.0 - chord_tol / r).clamp(-1.0, 1.0).acos().max(1e-9);
+        (dt / (2.0 * half)).ceil().max((dt / std::f64::consts::FRAC_PI_4).ceil())
+    };
+    let n = match c {
+        Curve::Line { .. } => return 1,
+        Curve::Circle { r, .. } => arc_n(*r),
+        Curve::Ellipse { a, b, .. } => arc_n(a.max(*b)),
+        // Chord error of a parameter step `h` is at most `|B''|_max * h^2 / 8`.
+        Curve::QuadraticBezier { p0, p1, p2 } => {
+            let k = 2.0 * norm2(add2(sub2(*p0, mul2(*p1, 2.0)), *p2));
+            (dt * (k / (8.0 * chord_tol)).sqrt()).ceil()
+        }
+        Curve::CubicBezier { p0, p1, p2, p3 } => {
+            let d0 = norm2(add2(sub2(*p0, mul2(*p1, 2.0)), *p2));
+            let d1 = norm2(add2(sub2(*p1, mul2(*p2, 2.0)), *p3));
+            let k = 6.0 * d0.max(d1);
+            (dt * (k / (8.0 * chord_tol)).sqrt()).ceil()
+        }
+    };
+    if n.is_finite() {
+        n.clamp(1.0, 2048.0) as usize
+    } else {
+        2048
+    }
+}
+
+/// Closed polyline (without the repeated first point) of loop `li` in the curve frame of `cx`.
+fn loop_polyline(cx: &Complex, li: u32, chord_tol: f64) -> Vec<V2> {
+    let mut out = Vec::new();
+    for &(ei, fwd) in &cx.loops[li as usize].edges {
+        let ed = &cx.edges[ei as usize];
+        let c = &cx.curves[ed.curve as usize];
+        let n = curve_segments(c, ed.t0, ed.t1, chord_tol);
+        for i in 0..n {
+            let s = i as f64 / n as f64;
+            let t = if fwd { ed.t0 + (ed.t1 - ed.t0) * s } else { ed.t1 - (ed.t1 - ed.t0) * s };
+            out.push(c.eval(t));
+        }
+    }
+    out
+}
+
+fn to_dbu(p: V2, dbu_m: f64) -> GeomResult<[i64; 2]> {
+    let mut q = [0i64; 2];
+    for k in 0..2 {
+        let v = (p[k] / dbu_m).round();
+        if !v.is_finite() || v < i32::MIN as f64 || v > i32::MAX as f64 {
+            return Err(GeomError(format!(
+                "GDSII export coordinate {:e} m overflows the i32 database-unit range at dbu_m = {dbu_m:e}",
+                p[k]
+            )));
+        }
+        q[k] = v as i64;
+    }
+    Ok(q)
+}
+
+fn ring_to_dbu(pts: &[V2], dbu_m: f64) -> GeomResult<Vec<[i64; 2]>> {
+    let mut out: Vec<[i64; 2]> = Vec::with_capacity(pts.len());
+    for &p in pts {
+        let q = to_dbu(p, dbu_m)?;
+        if out.last() != Some(&q) {
+            out.push(q);
+        }
+    }
+    while out.len() > 1 && out.first() == out.last() {
+        out.pop();
+    }
+    Ok(out)
+}
+
+fn area2_i(ring: &[[i64; 2]]) -> i128 {
+    let n = ring.len();
+    (0..n)
+        .map(|i| {
+            let (a, b) = (ring[i], ring[(i + 1) % n]);
+            a[0] as i128 * b[1] as i128 - b[0] as i128 * a[1] as i128
+        })
+        .sum()
+}
+
+fn point_in_ring_i(ring: &[[i64; 2]], p: [i64; 2]) -> bool {
+    let n = ring.len();
+    let (px, py) = (p[0] as f64, p[1] as f64);
+    let mut inside = false;
+    for i in 0..n {
+        let (a, b) = (ring[i], ring[(i + 1) % n]);
+        let (ax, ay, bx, by) = (a[0] as f64, a[1] as f64, b[0] as f64, b[1] as f64);
+        if (ay > py) != (by > py) && px < (bx - ax) * (py - ay) / (by - ay) + ax {
+            inside = !inside;
+        }
+    }
+    inside
+}
+
+fn point_in_triangle_f(a: V2, b: V2, c: V2, p: V2) -> bool {
+    let d1 = cross2(sub2(b, a), sub2(p, a));
+    let d2 = cross2(sub2(c, b), sub2(p, b));
+    let d3 = cross2(sub2(a, c), sub2(p, c));
+    let has_neg = d1 < 0.0 || d2 < 0.0 || d3 < 0.0;
+    let has_pos = d1 > 0.0 || d2 > 0.0 || d3 > 0.0;
+    !(has_neg && has_pos)
+}
+
+/// Index of the vertex of `ring` visible from the hole vertex `m` along the `+x` ray (earcut-style bridge).
+fn find_hole_bridge(ring: &[[i64; 2]], m: [i64; 2]) -> Option<usize> {
+    let n = ring.len();
+    let (mx, my) = (m[0] as f64, m[1] as f64);
+    let mut best_x = f64::INFINITY;
+    let mut best_edge: Option<usize> = None;
+    for i in 0..n {
+        let (a, b) = (ring[i], ring[(i + 1) % n]);
+        let (ax, ay, bx, by) = (a[0] as f64, a[1] as f64, b[0] as f64, b[1] as f64);
+        if !((ay <= my && my <= by) || (by <= my && my <= ay)) {
+            continue;
+        }
+        let x = if ay == by { ax.min(bx).max(mx) } else { ax + (my - ay) * (bx - ax) / (by - ay) };
+        if x >= mx && x < best_x {
+            best_x = x;
+            best_edge = Some(i);
+        }
+    }
+    let ei = best_edge?;
+    let (ia, ib) = (ei, (ei + 1) % n);
+    let hit = [best_x, my];
+    for &i in &[ia, ib] {
+        if ring[i][0] as f64 == best_x && ring[i][1] as f64 == my {
+            return Some(i);
+        }
+    }
+    let pi = if ring[ib][0] > ring[ia][0] { ib } else { ia };
+    let p = [ring[pi][0] as f64, ring[pi][1] as f64];
+    let mut best = pi;
+    let mut best_tan = f64::INFINITY;
+    for (i, v) in ring.iter().enumerate() {
+        if i == pi {
+            continue;
+        }
+        let vf = [v[0] as f64, v[1] as f64];
+        if vf[0] < mx || (vf[0] == mx && vf[1] == my) || !point_in_triangle_f([mx, my], hit, p, vf) {
+            continue;
+        }
+        let tan = if vf[0] > mx { (vf[1] - my).abs() / (vf[0] - mx) } else { f64::INFINITY };
+        if tan < best_tan || (tan == best_tan && v[0] > ring[best][0]) {
+            best = i;
+            best_tan = tan;
+        }
+    }
+    Some(best)
+}
+
+/// Merges CW `holes` into the CCW `outer` ring with zero-width keyhole cutlines (`B -> M .. M -> B`), the
+/// single-`BOUNDARY` hole encoding that [`import_gds_bytes`] decomposes back into `(outer, holes)`.
+fn keyhole_merge(outer: Vec<[i64; 2]>, holes: Vec<Vec<[i64; 2]>>) -> GeomResult<Vec<[i64; 2]>> {
+    let mut ring = outer;
+    let mut hs: Vec<(usize, Vec<[i64; 2]>)> = holes
+        .into_iter()
+        .map(|h| {
+            let mi = (0..h.len()).max_by(|&a, &b| h[a][0].cmp(&h[b][0]).then(h[b][1].cmp(&h[a][1]))).unwrap_or(0);
+            (mi, h)
+        })
+        .collect();
+    hs.sort_by(|(ma, a), (mb, b)| b[*mb][0].cmp(&a[*ma][0]).then(a[*ma][1].cmp(&b[*mb][1])));
+    for (mi, h) in hs {
+        let m = h[mi];
+        let bi = find_hole_bridge(&ring, m)
+            .ok_or_else(|| GeomError("GDSII export could not bridge a hole to its enclosing ring".into()))?;
+        let mut merged = Vec::with_capacity(ring.len() + h.len() + 2);
+        merged.extend_from_slice(&ring[..=bi]);
+        for k in 0..=h.len() {
+            merged.push(h[(mi + k) % h.len()]);
+        }
+        merged.extend_from_slice(&ring[bi..]);
+        ring = merged;
+    }
+    Ok(ring)
+}
+
+/// A DBU point strictly inside the polygon `outer` minus `holes`: the midpoint of the widest interior span
+/// on the horizontal line through the largest vertex-free band.
+fn polygon_interior_point(outer: &[[i64; 2]], holes: &[Vec<[i64; 2]>]) -> Option<[i32; 2]> {
+    let mut ys: Vec<i64> = outer.iter().chain(holes.iter().flatten()).map(|p| p[1]).collect();
+    ys.sort_unstable();
+    ys.dedup();
+    let (gap_lo, gap_hi) = ys.windows(2).map(|w| (w[0], w[1])).max_by_key(|&(a, b)| (b - a, -a))?;
+    let y = 0.5 * (gap_lo as f64 + gap_hi as f64);
+    let mut xs: Vec<f64> = Vec::new();
+    for ring in std::iter::once(outer).chain(holes.iter().map(Vec::as_slice)) {
+        let n = ring.len();
+        for i in 0..n {
+            let (a, b) = (ring[i], ring[(i + 1) % n]);
+            let (ay, by) = (a[1] as f64, b[1] as f64);
+            if (ay > y) != (by > y) {
+                xs.push(a[0] as f64 + (y - ay) * (b[0] - a[0]) as f64 / (by - ay));
+            }
+        }
+    }
+    xs.sort_by(|a, b| a.total_cmp(b));
+    let (x0, x1) = xs
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| (c[0], c[1]))
+        .max_by(|a, b| (a.1 - a.0).total_cmp(&(b.1 - b.0)).then(b.0.total_cmp(&a.0)))?;
+    let p = [(0.5 * (x0 + x1)).round(), y.round()];
+    if p.iter().all(|v| *v >= i32::MIN as f64 && *v <= i32::MAX as f64) {
+        Some([p[0] as i32, p[1] as i32])
+    } else {
+        None
+    }
+}
+
+/// Appends the polygons of region `rid` of `cx` (curve frame) as `BOUNDARY` elements on `(layer, datatype)`
+/// plus one region-name `TEXT` label on `(GDS_EXPORT_LABEL_LAYER, datatype)` inside its largest island.
+fn export_region_into(
+    cx: &Complex,
+    rid: u32,
+    layer: i16,
+    datatype: i16,
+    label: &str,
+    dbu_m: f64,
+    cell: &mut GdsCell,
+) -> GeomResult<()> {
+    let reg = &cx.regions[rid as usize];
+    let chord_tol = 0.25 * dbu_m;
+    let mut outers: Vec<(u32, Vec<[i64; 2]>)> = Vec::new();
+    let mut holes: Vec<(Option<u32>, Vec<[i64; 2]>)> = Vec::new();
+    for &li in &reg.loops {
+        let lp = &cx.loops[li as usize];
+        let mut ring = ring_to_dbu(&loop_polyline(cx, li, chord_tol), dbu_m)?;
+        if ring.len() < 3 {
+            continue;
+        }
+        let a2 = area2_i(&ring);
+        if a2 == 0 {
+            continue;
+        }
+        let want_ccw = lp.area > 0.0;
+        if (a2 > 0) != want_ccw {
+            ring.reverse();
+        }
+        if want_ccw {
+            outers.push((li, ring));
+        } else {
+            holes.push((lp.outer, ring));
+        }
+    }
+    let mut per_outer: Vec<Vec<Vec<[i64; 2]>>> = vec![Vec::new(); outers.len()];
+    for (parent, h) in holes {
+        let slot = parent
+            .and_then(|pl| outers.iter().position(|(li, _)| *li == pl))
+            .or_else(|| outers.iter().position(|(_, o)| point_in_ring_i(o, h[0])));
+        if let Some(k) = slot {
+            per_outer[k].push(h);
+        }
+    }
+    let mut label_at: Option<(i128, [i32; 2])> = None;
+    for ((_, outer), hs) in outers.into_iter().zip(per_outer) {
+        let a2 = area2_i(&outer) + hs.iter().map(|h| area2_i(h)).sum::<i128>();
+        if label_at.is_none_or(|(best, _)| a2 > best) {
+            if let Some(p) = polygon_interior_point(&outer, &hs) {
+                label_at = Some((a2, p));
+            }
+        }
+        let merged = keyhole_merge(outer, hs)?;
+        let mut xy: Vec<[i32; 2]> = merged.iter().map(|p| [p[0] as i32, p[1] as i32]).collect();
+        xy.push(xy[0]);
+        if xy.len() > GDS_MAX_XY_POINTS {
+            return Err(GeomError(format!(
+                "GDSII export of region '{label}' needs {} XY points, exceeding the {GDS_MAX_XY_POINTS}-point limit (use a coarser dbu_m)",
+                xy.len()
+            )));
+        }
+        cell.boundaries.push(GdsBoundary { layer, datatype, xy });
+    }
+    if let Some((_, xy)) = label_at {
+        cell.texts.push(GdsText {
+            layer: GDS_EXPORT_LABEL_LAYER,
+            texttype: datatype,
+            string: label.to_string(),
+            xy,
+            strans: 0,
+            mag: 1.0,
+            angle_deg: 0.0,
+        });
+    }
+    Ok(())
+}
+
+fn region_gds_layer(rid: u32) -> GeomResult<i16> {
+    i16::try_from(rid as u64 + 1)
+        .map_err(|_| GeomError(format!("GDSII export: region {rid} exceeds the i16 LAYER number range")))
+}
+
+/// Exports an evaluated model (at least [`Tier::Complex`]) to a `GdsLibrary` with database unit `dbu_m`.
+///
+/// * 2D models: one structure named `lib_name`; region `r` becomes `BOUNDARY`s on `(r + 1, 0)`.
+/// * 3D layer-stack models: one structure `<lib_name>_Z<k>` per z-slab `k` (`LayerStack::layers[k]`,
+///   profile plane of the sweep frame), region `r` on `(r + 1, k)`, all instanced by a top structure
+///   `lib_name` through `SREF`s at the origin.
+///
+/// Curved edges are discretised with a sagitta of `dbu_m / 4`; holes are encoded as keyhole cutlines.
+/// Each region also gets a `TEXT` label with its name on `(GDS_EXPORT_LABEL_LAYER, datatype)` placed
+/// strictly inside it, so re-importing with that `pin_layer` restores region names.
+pub fn export_complex_to_gds(ev: &Evaluated, lib_name: &str, dbu_m: f64) -> GeomResult<GdsLibrary> {
+    if !dbu_m.is_finite() || dbu_m <= 0.0 {
+        return Err(GeomError(format!("GDSII export dbu_m ({dbu_m}) must be finite and positive")));
+    }
+    if lib_name.trim().is_empty() || lib_name.contains('\0') {
+        return Err(GeomError("GDSII export lib_name must be non-empty and free of NUL bytes".into()));
+    }
+    let cx = ev.complex.as_ref().ok_or_else(|| {
+        GeomError("GDSII export requires an evaluation at Tier::Complex or higher (no region complex)".into())
+    })?;
+    let mut cells: Vec<GdsCell> = Vec::new();
+    if let Some(stack) = cx.stack.as_deref() {
+        let mut top = GdsCell { name: lib_name.to_string(), ..Default::default() };
+        for (k, layer) in stack.layers.iter().enumerate() {
+            let dt = i16::try_from(k)
+                .map_err(|_| GeomError(format!("GDSII export: z-slab {k} exceeds the i16 DATATYPE range")))?;
+            let name = format!("{lib_name}_Z{k}");
+            let mut cell = GdsCell { name: name.clone(), ..Default::default() };
+            for (p, rid) in layer.region_ids.iter().enumerate() {
+                let Some(rid) = *rid else { continue };
+                let rname = cx.regions.get(rid as usize).map_or("region", |r| r.name.as_str());
+                export_region_into(&layer.partition, p as u32, region_gds_layer(rid)?, dt, rname, dbu_m, &mut cell)?;
+            }
+            top.srefs.push(GdsSref { sname: name, strans: 0, mag: 1.0, angle_deg: 0.0, xy: [0, 0] });
+            cells.push(cell);
+        }
+        cells.push(top);
+    } else if cx.dim == 2 {
+        let mut top = GdsCell { name: lib_name.to_string(), ..Default::default() };
+        for (rid, r) in cx.regions.iter().enumerate() {
+            export_region_into(cx, rid as u32, region_gds_layer(rid as u32)?, 0, &r.name, dbu_m, &mut top)?;
+        }
+        cells.push(top);
+    } else {
+        return Err(GeomError(
+            "GDSII export supports 2D region complexes and 3D layer stacks; this 3D model has no LayerStack".into(),
+        ));
+    }
+    Ok(GdsLibrary { version: 600, name: lib_name.to_string(), user_unit: dbu_m / 1e-6, dbu_m, cells })
+}
+
+/// Evaluates `model` at [`Tier::Complex`], exports it with [`export_complex_to_gds`], and encodes it with
+/// [`write_gds`].
+pub fn export_model_to_gds_bytes(model: &Model, lib_name: &str, dbu_m: f64) -> GeomResult<Vec<u8>> {
+    let ev = model.eval(Tier::Complex)?;
+    write_gds(&export_complex_to_gds(&ev, lib_name, dbu_m)?)
+}
+
+// ------------------------------------------------------------------------------------------------- 3D solid stack import
+
+/// How one GDSII layer becomes 3D geometry in [`import_gds_stack_library`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum GdsLayerKind {
+    /// Extruded solid region(s) filling `[z0, z1]` along `+z`.
+    Solid,
+    /// Conductive `Op::Sheet` at plane `z0` with metal film `thickness` (`[z0, z0 + thickness]`) and
+    /// substrate trench `etch_depth` (`[z0 - etch_depth, z0]`); both may be `0.0`.
+    Sheet { thickness: f64, etch_depth: f64 },
+}
+
+/// One entry of a GDSII-to-3D layer stack.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GdsStackLayer {
+    /// Source `(layer, datatype)` in the GDSII stream.
+    pub gds_layer: (i16, i16),
+    /// Layer key: region/sheet base name (a valid `geom` feature name, unique within the stack).
+    pub name: String,
+    /// Bottom of a `Solid` layer, or the sheet plane of a `Sheet` layer (metres).
+    pub z0: f64,
+    /// Top of a `Solid` layer (metres, `> z0`); for `Sheet` layers informational only (`>= z0`).
+    pub z1: f64,
+    pub kind: GdsLayerKind,
+}
+
+/// Background cladding box `(min_xyz, max_xyz, region_name)` in metres.
+pub type GdsCladding = ((f64, f64, f64), (f64, f64, f64), String);
+
+/// Options for [`import_gds_stack_library`]: 2D import options (`base.layers` is replaced by `layers`),
+/// the ordered stack, and an optional cladding box.
+#[derive(Clone, Debug, Default)]
+pub struct GdsStackImportOptions {
+    pub base: GdsImportOptions,
+    /// Stack layers in painter order: later `Solid` layers win where solids overlap.
+    pub layers: Vec<GdsStackLayer>,
+    /// Background dielectric box painted first (lowest priority).
+    pub cladding: Option<GdsCladding>,
+}
+
+/// Counters and nominal measures of a stack import.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GdsStackStats {
+    /// Resolved top cell.
+    pub cell: String,
+    pub dbu_m: f64,
+    pub n_solids: usize,
+    pub n_sheets: usize,
+    /// Outer rings / hole rings turned into profiles.
+    pub n_outer_rings: usize,
+    pub n_hole_rings: usize,
+    /// `(region, net_area * (z1 - z0))` per `Solid` region, before painter overlap resolution.
+    pub solid_volumes: Vec<(String, f64)>,
+    /// `(sheet feature, net_area)` per `Sheet`.
+    pub sheet_areas: Vec<(String, f64)>,
+    /// 2D bounding box of all imported layers `[xmin, ymin, xmax, ymax]`.
+    pub layer_bbox: [f64; 4],
+}
+
+/// A 3D `Model` built from a GDSII layout plus the 2D import it came from.
+#[derive(Clone, Debug)]
+pub struct GdsStackImportResult {
+    /// 3D model: cladding box, `extrude_along(Axis::Z, ..)` solids and `Op::Sheet`s, closed by an overlay.
+    pub model: Model,
+    /// Overlay region names in painter order (cladding first).
+    pub regions: Vec<String>,
+    /// `Op::Sheet` feature names.
+    pub sheet_features: Vec<String>,
+    /// All imported 2D sheets (islands) in deterministic order.
+    pub sheets: Vec<GdsSheet>,
+    /// Matched `TEXT` pins `(label, sheet/region name)`.
+    pub pins: Vec<(String, String)>,
+    pub stats: GdsStackStats,
+}
+
+/// Builds the 2D profile feature of one imported sheet: a `Polygon` per island outer ring minus its hole
+/// polygons, unioned across islands (or one arc-fitted `Polygons` when `arc_tol > 0`). Returns the root id.
+fn build_sheet_profile(
+    m: &mut Model,
+    base: &str,
+    sh: &GdsSheet,
+    arc_tol: f64,
+    used: &mut BTreeSet<String>,
+) -> FeatureId {
+    let pts = |r: &[V2]| -> Vec<(f64, f64)> { r.iter().map(|p| (p[0], p[1])).collect() };
+    if arc_tol > 0.0 {
+        let ex = |r: &Vec<V2>| -> Vec<[crate::expr::Expr; 2]> { r.iter().map(|p| [p[0].into(), p[1].into()]).collect() };
+        let outers: Vec<_> = sh.islands.iter().map(|(o, _)| ex(o)).collect();
+        let holes: Vec<_> = sh.islands.iter().flat_map(|(_, hs)| hs.iter().map(ex)).collect();
+        let name = unique_sheet_name(base, used);
+        return m.polygons_with_arcs(&name, outers, holes, 0.0, 0.0, arc_tol);
+    }
+    let single = sh.islands.len() == 1;
+    let mut island_ids = Vec::with_capacity(sh.islands.len());
+    for (k, (outer, holes)) in sh.islands.iter().enumerate() {
+        let isl_base = if single { base.to_string() } else { format!("{base}_i{k}") };
+        if holes.is_empty() {
+            let name = unique_sheet_name(&isl_base, used);
+            island_ids.push(m.polygon(&name, &pts(outer)));
+        } else {
+            let o_name = unique_sheet_name(&format!("{isl_base}_outer"), used);
+            let o_id = m.polygon(&o_name, &pts(outer));
+            let h_ids: Vec<FeatureId> = holes
+                .iter()
+                .enumerate()
+                .map(|(h, ring)| {
+                    let h_name = unique_sheet_name(&format!("{isl_base}_hole{h}"), used);
+                    m.polygon(&h_name, &pts(ring))
+                })
+                .collect();
+            let d_name = unique_sheet_name(&isl_base, used);
+            island_ids.push(m.difference(&d_name, o_id, &h_ids));
+        }
+    }
+    if single {
+        island_ids[0]
+    } else {
+        let name = unique_sheet_name(base, used);
+        m.union(&name, &island_ids)
+    }
+}
+
+/// Parses `bytes` and imports them as a 3D stack using default [`GdsImportLimits`].
+pub fn import_gds_stack_bytes(bytes: &[u8], opts: &GdsStackImportOptions) -> GeomResult<GdsStackImportResult> {
+    import_gds_stack_bytes_with_limits(bytes, opts, &GdsImportLimits::default(), None)
+}
+
+/// Parses `bytes` and imports them as a 3D stack enforcing `limits` and an optional 2D ROI in metres.
+pub fn import_gds_stack_bytes_with_limits(
+    bytes: &[u8],
+    opts: &GdsStackImportOptions,
+    limits: &GdsImportLimits,
+    roi: Option<[f64; 4]>,
+) -> GeomResult<GdsStackImportResult> {
+    let lib = parse_gds_with_limits(bytes, limits)?;
+    import_gds_stack_library_with_limits(&lib, opts, limits, roi)
+}
+
+/// Imports `lib` as a 3D stack using default [`GdsImportLimits`] (see [`import_gds_stack_library_with_limits`]).
+pub fn import_gds_stack_library(lib: &GdsLibrary, opts: &GdsStackImportOptions) -> GeomResult<GdsStackImportResult> {
+    import_gds_stack_library_with_limits(lib, opts, &GdsImportLimits::default(), None)
+}
+
+/// Flattens `lib` with the hierarchy-cached `SREF`/`AREF` walker (memoised per-cell metadata, layer/ROI
+/// culling), boolean-unions every stack layer, matches pins, and builds a 3D `Model`:
+///
+/// 1. the optional cladding `Box` (painted first),
+/// 2. per `Solid` layer and per imported sheet, `extrude_along(Axis::Z, profile, z0, z1)` named after the
+///    sheet (pin label, `<layer>` or `<layer>_<k>`), painted in stack order,
+/// 3. per `Sheet` layer and imported sheet, an `Op::Sheet` at `z0` with the given thickness / etch depth,
+///
+/// closed by one overlay of all solid regions. Output naming and ordering are fully deterministic.
+pub fn import_gds_stack_library_with_limits(
+    lib: &GdsLibrary,
+    opts: &GdsStackImportOptions,
+    limits: &GdsImportLimits,
+    roi: Option<[f64; 4]>,
+) -> GeomResult<GdsStackImportResult> {
+    if opts.layers.is_empty() {
+        return Err(GeomError("import_gds_stack requires at least one entry in `layers`".into()));
+    }
+    let mut keys: BTreeSet<&str> = BTreeSet::new();
+    for sl in &opts.layers {
+        check_name("stack layer", &sl.name)?;
+        if !keys.insert(sl.name.as_str()) {
+            return Err(GeomError(format!("import_gds_stack layer name '{}' is used twice", sl.name)));
+        }
+        if !sl.z0.is_finite() || !sl.z1.is_finite() {
+            return Err(GeomError(format!("stack layer '{}' has non-finite z0/z1", sl.name)));
+        }
+        match sl.kind {
+            GdsLayerKind::Solid => {
+                if sl.z1 <= sl.z0 {
+                    return Err(GeomError(format!(
+                        "solid stack layer '{}' needs z1 > z0 (got z0 = {}, z1 = {})",
+                        sl.name, sl.z0, sl.z1
+                    )));
+                }
+            }
+            GdsLayerKind::Sheet { thickness, etch_depth } => {
+                if sl.z1 < sl.z0 {
+                    return Err(GeomError(format!("sheet stack layer '{}' needs z1 >= z0", sl.name)));
+                }
+                if !thickness.is_finite() || thickness < 0.0 || !etch_depth.is_finite() || etch_depth < 0.0 {
+                    return Err(GeomError(format!(
+                        "sheet stack layer '{}' thickness ({thickness}) and etch_depth ({etch_depth}) must be finite and >= 0",
+                        sl.name
+                    )));
+                }
+            }
+        }
+    }
+    if let Some((lo, hi, name)) = &opts.cladding {
+        check_name("cladding region", name)?;
+        let (lo, hi) = ([lo.0, lo.1, lo.2], [hi.0, hi.1, hi.2]);
+        if (0..3).any(|k| !lo[k].is_finite() || !hi[k].is_finite() || lo[k] >= hi[k]) {
+            return Err(GeomError(format!("cladding box {lo:?}..{hi:?} must be finite with min < max on every axis")));
+        }
+    }
+
+    let mut base = opts.base.clone();
+    base.layers = opts.layers.iter().map(|sl| (sl.name.clone(), sl.gds_layer)).collect();
+    let imp = import_gds_library_with_limits(lib, &base, limits, roi)?;
+
+    let mut used: BTreeSet<String> = imp.sheets.iter().map(|s| s.name.clone()).collect();
+    let mut m = Model::new_3d();
+    let mut overlay: Vec<(String, FeatureId)> = Vec::new();
+    let mut sheet_features: Vec<String> = Vec::new();
+    let mut stats =
+        GdsStackStats { cell: imp.cell.clone(), dbu_m: imp.dbu_m, layer_bbox: imp.layer_bbox, ..Default::default() };
+
+    if let Some((lo, hi, name)) = &opts.cladding {
+        if !used.insert(name.clone()) {
+            return Err(GeomError(format!("cladding region name '{name}' collides with an imported sheet name")));
+        }
+        let id = m.box_(name, *lo, *hi);
+        overlay.push((name.clone(), id));
+    }
+
+    // Sheets grouped per stack layer, preserving the importer's deterministic order.
+    let mut by_layer: BTreeMap<&str, Vec<&GdsSheet>> = BTreeMap::new();
+    for sh in &imp.sheets {
+        by_layer.entry(sh.layer_key.as_str()).or_default().push(sh);
+    }
+    for sl in &opts.layers {
+        let Some(sheets) = by_layer.get(sl.name.as_str()) else { continue };
+        for sh in sheets {
+            stats.n_outer_rings += sh.islands.len();
+            stats.n_hole_rings += sh.islands.iter().map(|(_, hs)| hs.len()).sum::<usize>();
+            let prof = build_sheet_profile(&mut m, &format!("{}_profile", sh.name), sh, base.arc_tol, &mut used);
+            match sl.kind {
+                GdsLayerKind::Solid => {
+                    let id = m.extrude_along(&sh.name, Axis::Z, prof, sl.z0, sl.z1);
+                    overlay.push((sh.name.clone(), id));
+                    stats.n_solids += 1;
+                    stats.solid_volumes.push((sh.name.clone(), sh.area * (sl.z1 - sl.z0)));
+                }
+                GdsLayerKind::Sheet { thickness, etch_depth } => {
+                    m.sheet_thick(&sh.name, prof, sl.z0, thickness, etch_depth);
+                    sheet_features.push(sh.name.clone());
+                    stats.n_sheets += 1;
+                    stats.sheet_areas.push((sh.name.clone(), sh.area));
+                }
+            }
+        }
+    }
+    if overlay.is_empty() {
+        return Err(GeomError(
+            "import_gds_stack produced no solid regions: add a cladding box or a Solid layer with geometry".into(),
+        ));
+    }
+    let regions: Vec<String> = overlay.iter().map(|(n, _)| n.clone()).collect();
+    let defs: Vec<(&str, FeatureId)> = overlay.iter().map(|(n, id)| (n.as_str(), *id)).collect();
+    m.overlay(&defs);
+
+    Ok(GdsStackImportResult { model: m, regions, sheet_features, sheets: imp.sheets, pins: imp.pins, stats })
+}
+
+#[cfg(test)]
+mod snap_tests {
+    use super::*;
+
+    #[test]
+    fn thin_trace_on_10mm_chip_is_preserved_not_silently_deleted() {
+        // 10 mm x 10 mm chip (dbu = 1 nm) with a large ground frame AND a 200 nm x 100 um thin trace
+        // plus a 500 nm x 500 nm JJ pad. Previously `2 * 64 * 1e-9 * diag` (~1.81 um in um or ~1.81 nm
+        // in m) and `< 1.2 * band` scaled with global chip_diag and silently dropped thin rings.
+        let top = GdsCell {
+            name: "CHIP".into(),
+            boundaries: vec![
+                // Outer corner anchor at (0, 0) .. (10 mm, 10 mm) via two pads establishing a 10 mm chip diag
+                GdsBoundary {
+                    layer: 1,
+                    datatype: 0,
+                    xy: vec![[0, 0], [100_000, 0], [100_000, 100_000], [0, 100_000], [0, 0]],
+                },
+                GdsBoundary {
+                    layer: 1,
+                    datatype: 0,
+                    xy: vec![
+                        [9_900_000, 9_900_000],
+                        [10_000_000, 9_900_000],
+                        [10_000_000, 10_000_000],
+                        [9_900_000, 10_000_000],
+                        [9_900_000, 9_900_000],
+                    ],
+                },
+                // Thin 200 nm x 100 um trace in the middle of the 10 mm chip
+                GdsBoundary {
+                    layer: 1,
+                    datatype: 0,
+                    xy: vec![
+                        [5_000_000, 5_000_000],
+                        [5_100_000, 5_000_000],
+                        [5_100_000, 5_000_200],
+                        [5_000_000, 5_000_200],
+                        [5_000_000, 5_000_000],
+                    ],
+                },
+            ],
+            ..Default::default()
+        };
+        let lib = GdsLibrary { version: 600, name: "CHIP10MM".into(), user_unit: 1e-3, dbu_m: 1e-9, cells: vec![top] };
+        let opts = GdsImportOptions {
+            layers: vec![("m1".into(), (1, 0))],
+            cell: Some("CHIP".into()),
+            split_islands: true,
+            ..Default::default()
+        };
+        let res1 = import_gds_library(&lib, &opts).unwrap();
+        let res2 = import_gds_library(&lib, &opts).unwrap();
+        assert_eq!(res1.sheets.len(), 3, "all 3 islands including 200 nm trace must survive");
+        // Smallest island (sorted last by area) is the 200 nm x 100 um trace (area = 20 um^2 = 2e-11 m^2).
+        let trace = res1.sheets.last().unwrap();
+        assert!((trace.area - 20e-12).abs() < 1e-22, "trace area = {:e}", trace.area);
+        // Bitwise determinism across repeated runs.
+        assert_eq!(res1.sheets.len(), res2.sheets.len());
+        for (a, b) in res1.sheets.iter().zip(&res2.sheets) {
+            assert_eq!(a.outers, b.outers);
+            assert_eq!(a.holes, b.holes);
+        }
+    }
+
+    #[test]
+    fn snap_config_scales_with_local_extent_and_dbu_not_chip_diag() {
+        let big_pad = vec![[0.0, 0.0], [1e-2, 0.0], [1e-2, 1e-2], [0.0, 1e-2]];
+        let small_jj = vec![[5e-3, 5e-3], [5e-3 + 2e-7, 5e-3], [5e-3 + 2e-7, 5e-3 + 5e-7], [5e-3, 5e-3 + 5e-7]];
+        let pieces = vec![(big_pad, vec![]), (small_jj, vec![])];
+        let bb = Aabb::new([0.0, 0.0, 0.0], [1e-2, 1e-2, 0.0]);
+        let dbu = 1e-9;
+        let cfg = SnapConfig::from_pieces(&pieces, dbu, &bb);
+        let local_extent = (2e-7_f64).hypot(5e-7);
+        assert!(cfg.snap_tol <= 1e-9 * local_extent.max(dbu) + 1e-30);
+        assert!(cfg.snap_tol < 1e-12, "snap_tol should be sub-picometer, got {:e}", cfg.snap_tol);
+    }
 }
 
 #[cfg(kani)]

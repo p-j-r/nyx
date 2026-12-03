@@ -1,0 +1,33 @@
+{
+  "note": "conformal finite-thickness CPW sheets + substrate etch trenches + zero-thickness upper bridge",
+  "regions": [
+    [
+      "Si",
+      1.5987839999999998e-11
+    ],
+    [
+      "VacTop",
+      1.601096e-11
+    ]
+  ],
+  "facet_count": 48,
+  "edge3_count": 106,
+  "vertex_count": 70,
+  "total_facet_measure": 8.101195999999999e-7,
+  "names": [
+    "Si.xmax",
+    "Si.xmin",
+    "Si.ymax",
+    "Si.ymin",
+    "Si.zmin",
+    "Si|VacTop",
+    "VacTop.xmax",
+    "VacTop.xmin",
+    "VacTop.ymax",
+    "VacTop.ymin",
+    "VacTop.zmax",
+    "bridge",
+    "c0",
+    "c1"
+  ]
+}

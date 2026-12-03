@@ -1,11 +1,15 @@
-//! 2D primitives in the world frame: a local shape (rectangle, rounded rectangle, circle, ellipse, polygon), the similarity
-//! transform that placed it, its directed boundary pieces with role names (interior always on the left), an exact signed
-//! distance in the local frame, and a bounding box. Curves are *not* interned here; the arrangement does that once the
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-nyx-Commercial
+// Copyright (C) 2026 p-j-r
+
+//! 2D and 3D primitives in the world frame: a local shape (rectangle, rounded rectangle, circle, ellipse, polygon, contour),
+//! the similarity transform that placed it, its directed boundary pieces with role names (interior always on the left), an exact
+//! signed distance in the local frame, and a bounding box. Curves are *not* interned here; the arrangement does that once the
 //! model tolerance is known.
 
 use crate::curve::Curve;
 use crate::error::GeomResult;
 use crate::math::*;
+use std::collections::{BTreeMap, VecDeque};
 
 /// Local-frame shape. Polygons are counter-clockwise with `names[i]` the role of the edge `pts[i] -> pts[i+1]`.
 #[derive(Clone, Debug, PartialEq)]
@@ -39,6 +43,19 @@ pub enum DGeom {
         b: f64,
         phi: f64,
     },
+    /// quadratic Bézier curve from `p0` to `p2` with control point `p1`
+    QuadBezier {
+        p0: V2,
+        p1: V2,
+        p2: V2,
+    },
+    /// cubic Bézier curve from `p0` to `p3` with control points `p1` and `p2`
+    CubicBezier {
+        p0: V2,
+        p1: V2,
+        p2: V2,
+        p3: V2,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -47,7 +64,7 @@ pub struct DSeg {
     pub role: String,
 }
 
-/// A convex polyhedron: planar faces whose rings are counter-clockwise seen from outside.
+/// A closed polyhedron (convex or non-convex): planar faces whose rings are counter-clockwise seen from outside.
 #[derive(Clone, Debug)]
 pub struct Poly3 {
     pub faces: Vec<PFace>,
@@ -62,31 +79,409 @@ pub struct PFace {
     pub d: f64,
 }
 
+fn newell_normal(r: &[V3]) -> V3 {
+    let mut n = [0.0; 3];
+    for i in 0..r.len() {
+        let (a, b) = (r[i], r[(i + 1) % r.len()]);
+        n[0] += (a[1] - b[1]) * (a[2] + b[2]);
+        n[1] += (a[2] - b[2]) * (a[0] + b[0]);
+        n[2] += (a[0] - b[0]) * (a[1] + b[1]);
+    }
+    unit3(n)
+}
+
+/// Right-handed orthonormal basis `(o, u, v, n)` on a face plane with `cross3(u, v) == n`.
+fn face_basis(ring: &[V3], n_hint: V3) -> Option<(V3, V3, V3, V3)> {
+    if ring.len() < 3 {
+        return None;
+    }
+    let n = if norm3(n_hint) > 0.5 { unit3(n_hint) } else { newell_normal(ring) };
+    if norm3(n) <= 0.5 {
+        return None;
+    }
+    let ax = if n[0].abs() <= n[1].abs() && n[0].abs() <= n[2].abs() {
+        [1.0, 0.0, 0.0]
+    } else if n[1].abs() <= n[2].abs() {
+        [0.0, 1.0, 0.0]
+    } else {
+        [0.0, 0.0, 1.0]
+    };
+    let u = unit3(cross3(ax, n));
+    let v = cross3(n, u);
+    Some((ring[0], u, v, n))
+}
+
+#[inline]
+fn point_segment_dist_sq_3(p: V3, a: V3, b: V3) -> f64 {
+    let ab = sub3(b, a);
+    let l2 = dot3(ab, ab);
+    if l2 <= 0.0 {
+        let d = sub3(p, a);
+        return dot3(d, d);
+    }
+    let t = (dot3(sub3(p, a), ab) / l2).clamp(0.0, 1.0);
+    let q = add3(a, mul3(ab, t));
+    let d = sub3(p, q);
+    dot3(d, d)
+}
+
+#[inline]
+fn point_in_poly_2d(q: V2, poly: &[V2]) -> bool {
+    let n = poly.len();
+    let mut inside = false;
+    for i in 0..n {
+        let a = poly[i];
+        let b = poly[(i + 1) % n];
+        if (a[1] > q[1]) != (b[1] > q[1]) && q[0] < (b[0] - a[0]) * (q[1] - a[1]) / (b[1] - a[1]) + a[0] {
+            inside = !inside;
+        }
+    }
+    inside
+}
+
+/// Ear-clips a simple 2D polygon (convex or concave) into CCW triangles `[i0, i1, i2]` indexing `poly`.
+/// Triangles are oriented CCW in `(u, v)` so their 3D normals align with `+n` of the right-handed basis `(u, v, n)`.
+fn ear_clip_2d(poly: &[V2]) -> Vec<[usize; 3]> {
+    let m = poly.len();
+    if m < 3 {
+        return Vec::new();
+    }
+    if m == 3 {
+        let area2 = cross2(sub2(poly[1], poly[0]), sub2(poly[2], poly[0]));
+        return if area2 >= 0.0 { vec![[0, 1, 2]] } else { vec![[0, 2, 1]] };
+    }
+    let mut lo = [f64::INFINITY; 2];
+    let mut hi = [f64::NEG_INFINITY; 2];
+    for &p in poly {
+        lo[0] = lo[0].min(p[0]);
+        lo[1] = lo[1].min(p[1]);
+        hi[0] = hi[0].max(p[0]);
+        hi[1] = hi[1].max(p[1]);
+    }
+    let span = (hi[0] - lo[0]).hypot(hi[1] - lo[1]).max(1e-30);
+    let area = poly_area(poly);
+    let mut idx: Vec<usize> = if area >= 0.0 { (0..m).collect() } else { (0..m).rev().collect() };
+
+    // Remove consecutive duplicate vertices.
+    let dup_eps = 1e-14 * span;
+    let mut cleaned: Vec<usize> = Vec::with_capacity(idx.len());
+    for &i in &idx {
+        if cleaned.last().is_none_or(|&prev| dist2(poly[prev], poly[i]) > dup_eps) {
+            cleaned.push(i);
+        }
+    }
+    while cleaned.len() > 2 && dist2(poly[*cleaned.first().unwrap()], poly[*cleaned.last().unwrap()]) <= dup_eps {
+        cleaned.pop();
+    }
+    idx = cleaned;
+    if idx.len() < 3 {
+        return Vec::new();
+    }
+
+    let area_eps = 1e-12 * span * span;
+    let pt_eps = 1e-13 * span;
+    let mut tris = Vec::with_capacity(idx.len() - 2);
+
+    while idx.len() > 3 {
+        let n = idx.len();
+        let mut clipped = false;
+
+        // Pass 0: strict convex ear; Pass 1: allow near-collinear ear.
+        for pass in 0..2 {
+            let min_cross = if pass == 0 { area_eps } else { -area_eps };
+            for k in 0..n {
+                let ip = idx[(k + n - 1) % n];
+                let ic = idx[k];
+                let inx = idx[(k + 1) % n];
+                let (a, b, c) = (poly[ip], poly[ic], poly[inx]);
+                let cr = cross2(sub2(b, a), sub2(c, a));
+                if cr <= min_cross {
+                    continue;
+                }
+                let mut contains_other = false;
+                let ab = sub2(b, a);
+                let bc = sub2(c, b);
+                let ca = sub2(a, c);
+                for (j, &io) in idx.iter().enumerate() {
+                    if j == k || j == (k + n - 1) % n || j == (k + 1) % n {
+                        continue;
+                    }
+                    let q = poly[io];
+                    if dist2(q, a) <= pt_eps || dist2(q, b) <= pt_eps || dist2(q, c) <= pt_eps {
+                        continue;
+                    }
+                    let c0 = cross2(ab, sub2(q, a));
+                    let c1 = cross2(bc, sub2(q, b));
+                    let c2 = cross2(ca, sub2(q, c));
+                    let tol_in = if pass == 0 { -area_eps } else { area_eps };
+                    if c0 >= tol_in && c1 >= tol_in && c2 >= tol_in {
+                        contains_other = true;
+                        break;
+                    }
+                }
+                if !contains_other {
+                    if cr > 1e-30 * span * span {
+                        tris.push([ip, ic, inx]);
+                    }
+                    idx.remove(k);
+                    clipped = true;
+                    break;
+                }
+            }
+            if clipped {
+                break;
+            }
+        }
+
+        if !clipped {
+            // Degenerate fallback: clip vertex with largest signed ear area so loop always terminates.
+            let mut best_k = 0usize;
+            let mut best_cr = f64::NEG_INFINITY;
+            for k in 0..n {
+                let a = poly[idx[(k + n - 1) % n]];
+                let b = poly[idx[k]];
+                let c = poly[idx[(k + 1) % n]];
+                let cr = cross2(sub2(b, a), sub2(c, a));
+                if cr > best_cr {
+                    best_cr = cr;
+                    best_k = k;
+                }
+            }
+            let ip = idx[(best_k + n - 1) % n];
+            let ic = idx[best_k];
+            let inx = idx[(best_k + 1) % n];
+            if best_cr > 1e-30 * span * span {
+                tris.push([ip, ic, inx]);
+            }
+            idx.remove(best_k);
+        }
+    }
+
+    if idx.len() == 3 {
+        let cr = cross2(sub2(poly[idx[1]], poly[idx[0]]), sub2(poly[idx[2]], poly[idx[0]]));
+        if cr > 1e-30 * span * span {
+            tris.push([idx[0], idx[1], idx[2]]);
+        }
+    }
+    tris
+}
+
+/// Van Oosterom & Strackee (1983) signed solid angle subtended by triangle `(a, b, c)` at point `p`.
+#[inline]
+fn solid_angle_tri(p: V3, a: V3, b: V3, c: V3) -> f64 {
+    let ra = sub3(a, p);
+    let rb = sub3(b, p);
+    let rc = sub3(c, p);
+    let la = norm3(ra);
+    let lb = norm3(rb);
+    let lc = norm3(rc);
+    let num = dot3(ra, cross3(rb, rc));
+    let den = la * lb * lc + dot3(ra, rb) * lc + dot3(rb, rc) * la + dot3(rc, ra) * lb;
+    2.0 * num.atan2(den)
+}
+
+/// Attempts manifold-consistent outward face orientation using shared-edge BFS + signed volume.
+/// Returns `Some(flips)` when the faces form a closed orientable 2-manifold, or `None` otherwise.
+fn orient_closed_manifold_faces(rings: &[(Vec<V3>, String)]) -> Option<Vec<bool>> {
+    let nf = rings.len();
+    if nf < 4 {
+        return None;
+    }
+    let mut bb = Aabb::EMPTY;
+    for (r, _) in rings {
+        for &p in r {
+            bb.grow(p);
+        }
+    }
+    let diag = bb.diagonal().max(1e-30);
+    let v_tol = 1e-9 * diag;
+
+    // Deterministic vertex deduplication: exact bit key first, then tolerance merge if needed.
+    let mut exact_map: BTreeMap<[u64; 3], usize> = BTreeMap::new();
+    let mut vpos: Vec<V3> = Vec::new();
+    let mut face_vids: Vec<Vec<usize>> = Vec::with_capacity(nf);
+    for (r, _) in rings {
+        let mut vids = Vec::with_capacity(r.len());
+        for &p in r {
+            let key = [
+                if p[0] == 0.0 { 0 } else { p[0].to_bits() },
+                if p[1] == 0.0 { 0 } else { p[1].to_bits() },
+                if p[2] == 0.0 { 0 } else { p[2].to_bits() },
+            ];
+            let vid = *exact_map.entry(key).or_insert_with(|| {
+                let id = vpos.len();
+                vpos.push(p);
+                id
+            });
+            vids.push(vid);
+        }
+        face_vids.push(vids);
+    }
+
+    let build_edges = |fvids: &[Vec<usize>]| -> BTreeMap<(usize, usize), Vec<(usize, bool)>> {
+        let mut edges: BTreeMap<(usize, usize), Vec<(usize, bool)>> = BTreeMap::new();
+        for (fi, vids) in fvids.iter().enumerate() {
+            let m = vids.len();
+            for i in 0..m {
+                let u = vids[i];
+                let v = vids[(i + 1) % m];
+                if u == v {
+                    continue;
+                }
+                let (key, fwd) = if u < v { ((u, v), true) } else { ((v, u), false) };
+                edges.entry(key).or_default().push((fi, fwd));
+            }
+        }
+        edges
+    };
+
+    let mut edges = build_edges(&face_vids);
+    if !edges.values().all(|inc| inc.len() == 2) && vpos.len() <= 2048 {
+        // Retry with deterministic tolerance clustering if floating-point vertices differed by <= 1e-9*diag.
+        let mut canon: Vec<V3> = Vec::new();
+        let mut remap = vec![0usize; vpos.len()];
+        for (i, &p) in vpos.iter().enumerate() {
+            if let Some(j) = canon.iter().position(|&q| norm3(sub3(p, q)) <= v_tol) {
+                remap[i] = j;
+            } else {
+                remap[i] = canon.len();
+                canon.push(p);
+            }
+        }
+        for vids in &mut face_vids {
+            for v in vids.iter_mut() {
+                *v = remap[*v];
+            }
+        }
+        edges = build_edges(&face_vids);
+    }
+
+    if edges.is_empty() || !edges.values().all(|inc| inc.len() == 2) {
+        return None;
+    }
+
+    // Build face adjacency from shared edges.
+    let mut adj: Vec<Vec<(usize, bool)>> = vec![Vec::new(); nf];
+    for inc in edges.values() {
+        let (f0, fwd0) = inc[0];
+        let (f1, fwd1) = inc[1];
+        if f0 == f1 {
+            return None;
+        }
+        // Adjacent faces must traverse the shared edge in opposite directions;
+        // `same_dir == true` means their relative flip differs.
+        let same_dir = fwd0 == fwd1;
+        adj[f0].push((f1, same_dir));
+        adj[f1].push((f0, same_dir));
+    }
+
+    let mut visited = vec![false; nf];
+    let mut flip = vec![false; nf];
+    let mut queue = VecDeque::new();
+
+    for start in 0..nf {
+        if visited[start] {
+            continue;
+        }
+        let mut comp = Vec::new();
+        visited[start] = true;
+        flip[start] = false;
+        queue.push_back(start);
+        while let Some(u) = queue.pop_front() {
+            comp.push(u);
+            for &(v, diff_flip) in &adj[u] {
+                let want = flip[u] ^ diff_flip;
+                if !visited[v] {
+                    visited[v] = true;
+                    flip[v] = want;
+                    queue.push_back(v);
+                } else if flip[v] != want {
+                    return None; // non-orientable
+                }
+            }
+        }
+
+        // Compute signed volume of this closed component under the tentative flip assignment.
+        let p0 = rings[comp[0]].0.first().copied().unwrap_or([0.0; 3]);
+        let mut vol6 = 0.0;
+        for &fi in &comp {
+            let raw = &rings[fi].0;
+            let ring: Vec<V3> = if flip[fi] { raw.iter().rev().copied().collect() } else { raw.clone() };
+            let n = newell_normal(&ring);
+            let Some((o, u, v, _)) = face_basis(&ring, n) else {
+                continue;
+            };
+            let poly2: Vec<V2> = ring
+                .iter()
+                .map(|&p| {
+                    let d = sub3(p, o);
+                    [dot3(d, u), dot3(d, v)]
+                })
+                .collect();
+            for [i0, i1, i2] in ear_clip_2d(&poly2) {
+                let a = sub3(ring[i0], p0);
+                let b = sub3(ring[i1], p0);
+                let c = sub3(ring[i2], p0);
+                vol6 += dot3(a, cross3(b, c));
+            }
+        }
+        if vol6 < 0.0 {
+            for &fi in &comp {
+                flip[fi] = !flip[fi];
+            }
+        }
+    }
+    Some(flip)
+}
+
 impl Poly3 {
-    /// Builds a polyhedron from face rings in any orientation; each ring is turned to point away from the centroid.
+    /// Builds a polyhedron from face rings in any orientation.
+    /// Closed orientable manifold polyhedra (convex or non-convex) are oriented consistently outward via shared-edge BFS
+    /// and signed volume; open or non-manifold face soups fall back to centroid outward orientation.
     pub fn new(rings: Vec<(Vec<V3>, String)>) -> Poly3 {
+        if let Some(flips) = orient_closed_manifold_faces(&rings) {
+            let faces = rings
+                .into_iter()
+                .zip(flips)
+                .map(|((mut ring, role), do_flip)| {
+                    if do_flip {
+                        ring.reverse();
+                    }
+                    let n = newell_normal(&ring);
+                    let d = if ring.is_empty() {
+                        0.0
+                    } else {
+                        ring.iter().map(|p| dot3(n, *p)).sum::<f64>() / ring.len() as f64
+                    };
+                    PFace { ring, role, n, d }
+                })
+                .collect();
+            return Poly3 { faces };
+        }
         let pts: Vec<V3> = rings.iter().flat_map(|r| r.0.iter().copied()).collect();
-        let c = mul3(pts.iter().fold([0.0; 3], |a, p| add3(a, *p)), 1.0 / pts.len() as f64);
+        let c = if pts.is_empty() {
+            [0.0; 3]
+        } else {
+            mul3(pts.iter().fold([0.0; 3], |a, p| add3(a, *p)), 1.0 / pts.len() as f64)
+        };
         let faces = rings
             .into_iter()
             .map(|(mut ring, role)| {
-                let newell = |r: &[V3]| {
-                    let mut n = [0.0; 3];
-                    for i in 0..r.len() {
-                        let (a, b) = (r[i], r[(i + 1) % r.len()]);
-                        n[0] += (a[1] - b[1]) * (a[2] + b[2]);
-                        n[1] += (a[2] - b[2]) * (a[0] + b[0]);
-                        n[2] += (a[0] - b[0]) * (a[1] + b[1]);
-                    }
-                    unit3(n)
+                let mut n = newell_normal(&ring);
+                let fc = if ring.is_empty() {
+                    [0.0; 3]
+                } else {
+                    mul3(ring.iter().fold([0.0; 3], |a, p| add3(a, *p)), 1.0 / ring.len() as f64)
                 };
-                let mut n = newell(&ring);
-                let fc = mul3(ring.iter().fold([0.0; 3], |a, p| add3(a, *p)), 1.0 / ring.len() as f64);
                 if dot3(n, sub3(fc, c)) < 0.0 {
                     ring.reverse();
                     n = mul3(n, -1.0);
                 }
-                let d = ring.iter().map(|p| dot3(n, *p)).sum::<f64>() / ring.len() as f64;
+                let d = if ring.is_empty() {
+                    0.0
+                } else {
+                    ring.iter().map(|p| dot3(n, *p)).sum::<f64>() / ring.len() as f64
+                };
                 PFace { ring, role, n, d }
             })
             .collect();
@@ -97,9 +492,121 @@ impl Poly3 {
         self.faces.iter().flat_map(|f| f.ring.iter()).for_each(|p| b.grow(*p));
         b
     }
-    /// Largest signed plane distance: exact inside, a lower bound of the distance outside.
+    /// Exact signed point-to-closed-polyhedron distance (negative inside, positive outside, zero on boundary),
+    /// valid for both convex and non-convex (concave / L-shaped / notched / tapered) polyhedra.
     pub fn sdf(&self, p: V3) -> f64 {
-        self.faces.iter().map(|f| dot3(f.n, p) - f.d).fold(f64::NEG_INFINITY, f64::max)
+        if self.faces.is_empty() {
+            return f64::INFINITY;
+        }
+        let mut min_dist_sq = f64::INFINITY;
+        let mut tris: Vec<[V3; 3]> = Vec::with_capacity(self.faces.len() * 2);
+
+        for f in &self.faces {
+            let m = f.ring.len();
+            if m < 3 {
+                continue;
+            }
+            if let Some((o, u, v, n)) = face_basis(&f.ring, f.n) {
+                let dp = sub3(p, o);
+                let d_plane = dot3(dp, n);
+                let q2 = [dot3(dp, u), dot3(dp, v)];
+                let poly2: Vec<V2> = f
+                    .ring
+                    .iter()
+                    .map(|&pt| {
+                        let d = sub3(pt, o);
+                        [dot3(d, u), dot3(d, v)]
+                    })
+                    .collect();
+                if point_in_poly_2d(q2, &poly2) {
+                    min_dist_sq = min_dist_sq.min(d_plane * d_plane);
+                } else {
+                    for i in 0..m {
+                        let a = f.ring[i];
+                        let b = f.ring[(i + 1) % m];
+                        min_dist_sq = min_dist_sq.min(point_segment_dist_sq_3(p, a, b));
+                    }
+                }
+                for [i0, i1, i2] in ear_clip_2d(&poly2) {
+                    tris.push([f.ring[i0], f.ring[i1], f.ring[i2]]);
+                }
+            } else {
+                for i in 0..m {
+                    let a = f.ring[i];
+                    let b = f.ring[(i + 1) % m];
+                    min_dist_sq = min_dist_sq.min(point_segment_dist_sq_3(p, a, b));
+                }
+            }
+        }
+
+        let dist = min_dist_sq.sqrt();
+        if !dist.is_finite() || dist == 0.0 || tris.is_empty() {
+            return dist;
+        }
+
+        // Exact inside/outside parity via deterministic non-grazing ray casting (invariant to individual face flips),
+        // with Van Oosterom & Strackee solid-angle winding fallback if all rays graze an edge or vertex.
+        const RAYS: [V3; 7] = [
+            [0.9238795325112867, 0.3430854672227922, 0.1695713167608222],
+            [0.2419218955996677, 0.9335804264972017, 0.2643850908012302],
+            [0.2957080464617908, 0.2145966026289347, 0.930_862_483_157_253],
+            [-0.871_575_537_124_549, 0.4121320343559643, 0.2655245965661467],
+            [0.4472135954999579, -0.8366600265340756, 0.3162277660168379],
+            [0.196_116_135_138_184, 0.4902903378454601, -0.8492077937221492],
+            [-0.5773502691896258, -0.5144957554275266, 0.6340347009430956],
+        ];
+        const BARY_EPS: f64 = 1e-10;
+        let t_eps = 1e-12 * dist.max(1e-30);
+
+        for &raw_dir in &RAYS {
+            let dir = unit3(raw_dir);
+            let mut crossings = 0usize;
+            let mut ambiguous = false;
+            for &[a, b, c] in &tris {
+                let e1 = sub3(b, a);
+                let e2 = sub3(c, a);
+                let tri_n = cross3(e1, e2);
+                let tri_scale = norm3(tri_n);
+                if tri_scale <= 0.0 {
+                    continue;
+                }
+                let h = cross3(dir, e2);
+                let det = dot3(e1, h);
+                if det.abs() < 1e-11 * tri_scale {
+                    let n_unit = mul3(tri_n, 1.0 / tri_scale);
+                    let d_pl = dot3(sub3(p, a), n_unit).abs();
+                    if d_pl < 1e-9 * tri_scale.sqrt().max(dist) {
+                        ambiguous = true;
+                        break;
+                    }
+                    continue;
+                }
+                let inv_det = 1.0 / det;
+                let s = sub3(p, a);
+                let u = inv_det * dot3(s, h);
+                let q = cross3(s, e1);
+                let v = inv_det * dot3(dir, q);
+                let w = 1.0 - u - v;
+                let t = inv_det * dot3(e2, q);
+                if t > -t_eps && u >= -BARY_EPS && v >= -BARY_EPS && w >= -BARY_EPS {
+                    if u <= BARY_EPS || v <= BARY_EPS || w <= BARY_EPS || t <= t_eps {
+                        ambiguous = true;
+                        break;
+                    }
+                    crossings += 1;
+                }
+            }
+            if !ambiguous {
+                return if crossings % 2 == 1 { -dist } else { dist };
+            }
+        }
+
+        let omega: f64 = tris.iter().map(|&[a, b, c]| solid_angle_tri(p, a, b, c)).sum();
+        if omega.abs() > 2.0 * std::f64::consts::PI {
+            -dist
+        } else {
+            dist
+        }
     }
     pub fn key(&self, h: &mut Hasher64) {
         for f in &self.faces {
@@ -611,7 +1118,7 @@ fn poly_area(p: &[V2]) -> f64 {
 
 impl LShape {
     /// Local segments (counter-clockwise) as `(geometry, role)`.
-    fn local_segs(&self) -> Vec<(DGeom, String)> {
+    pub(crate) fn local_segs(&self) -> Vec<(DGeom, String)> {
         let line = |p0: V2, p1: V2, r: &str| (DGeom::Line { p0, p1 }, r.to_string());
         let arc = |c: V2, r: f64, a0: f64, name: &str| {
             (DGeom::Arc { c, r, a0, sweep: std::f64::consts::FRAC_PI_2 }, name.to_string())
@@ -653,7 +1160,7 @@ impl LShape {
     }
 
     /// Signed distance in the local frame (negative inside).
-    fn sdf(&self, p: V2) -> f64 {
+    pub(crate) fn sdf(&self, p: V2) -> f64 {
         let boxd = |lo: V2, hi: V2| {
             let (c, h) =
                 ([0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1])], [0.5 * (hi[0] - lo[0]), 0.5 * (hi[1] - lo[1])]);
@@ -761,6 +1268,103 @@ impl LShape {
                                 inside = !inside;
                             }
                         }
+                        DGeom::QuadBezier { p0, p1, p2 } => {
+                            let c = Curve::QuadraticBezier { p0: *p0, p1: *p1, p2: *p2 };
+                            let (t_cl, q_cl) = c.closest(p);
+                            let q_cl = if (0.0..=1.0).contains(&t_cl) { q_cl } else { c.eval(t_cl.clamp(0.0, 1.0)) };
+                            d = d.min(dist2(p, q_cl)).min(dist2(p, *p0)).min(dist2(p, *p2));
+                            // Split at interior y'(t) = 0 extremum for exact y-monotone ray parity
+                            let ay = p0[1] - 2.0 * p1[1] + p2[1];
+                            let by = 2.0 * (p1[1] - p0[1]);
+                            let mut cuts = [0.0_f64, 1.0, 0.0];
+                            let mut n_cuts = 2usize;
+                            if ay.abs() > 1e-30 {
+                                let te = -by / (2.0 * ay);
+                                if te > 1e-12 && te < 1.0 - 1e-12 {
+                                    cuts[n_cuts] = te;
+                                    n_cuts += 1;
+                                }
+                            }
+                            cuts[..n_cuts].sort_by(|x, y| x.total_cmp(y));
+                            for w in cuts[..n_cuts].windows(2) {
+                                let (t0, t1) = (w[0], w[1]);
+                                let q0 = if t0 == 0.0 { *p0 } else { c.eval(t0) };
+                                let q1 = if t1 == 1.0 { *p2 } else { c.eval(t1) };
+                                if (q0[1] > p[1]) != (q1[1] > p[1]) {
+                                    let mut lo = t0;
+                                    let mut hi = t1;
+                                    let lo_above = q0[1] > p[1];
+                                    for _ in 0..60 {
+                                        let mid = 0.5 * (lo + hi);
+                                        if (c.eval(mid)[1] > p[1]) == lo_above {
+                                            lo = mid;
+                                        } else {
+                                            hi = mid;
+                                        }
+                                    }
+                                    let x_hit = c.eval(0.5 * (lo + hi))[0];
+                                    if p[0] < x_hit {
+                                        inside = !inside;
+                                    }
+                                }
+                            }
+                        }
+                        DGeom::CubicBezier { p0, p1, p2, p3 } => {
+                            let c = Curve::CubicBezier { p0: *p0, p1: *p1, p2: *p2, p3: *p3 };
+                            let (t_cl, q_cl) = c.closest(p);
+                            let q_cl = if (0.0..=1.0).contains(&t_cl) { q_cl } else { c.eval(t_cl.clamp(0.0, 1.0)) };
+                            d = d.min(dist2(p, q_cl)).min(dist2(p, *p0)).min(dist2(p, *p3));
+                            // Split at interior roots of y'(t)/3 = a*t^2 + 2*b*t + c = 0
+                            let cy = p1[1] - p0[1];
+                            let by = p2[1] - 2.0 * p1[1] + p0[1];
+                            let ay = p3[1] - 3.0 * p2[1] + 3.0 * p1[1] - p0[1];
+                            let mut cuts = [0.0_f64, 1.0, 0.0, 0.0];
+                            let mut n_cuts = 2usize;
+                            let scale = ay.abs().max(by.abs()).max(cy.abs());
+                            if ay.abs() <= 1e-14 * scale.max(1e-30) {
+                                if by.abs() > 1e-30 {
+                                    let r = -cy / (2.0 * by);
+                                    if r > 1e-12 && r < 1.0 - 1e-12 {
+                                        cuts[n_cuts] = r;
+                                        n_cuts += 1;
+                                    }
+                                }
+                            } else {
+                                let disc = by * by - ay * cy;
+                                if disc >= 0.0 {
+                                    let s = disc.sqrt();
+                                    for r in [(-by - s) / ay, (-by + s) / ay] {
+                                        if r > 1e-12 && r < 1.0 - 1e-12 {
+                                            cuts[n_cuts] = r;
+                                            n_cuts += 1;
+                                        }
+                                    }
+                                }
+                            }
+                            cuts[..n_cuts].sort_by(|x, y| x.total_cmp(y));
+                            for w in cuts[..n_cuts].windows(2) {
+                                let (t0, t1) = (w[0], w[1]);
+                                let q0 = if t0 == 0.0 { *p0 } else { c.eval(t0) };
+                                let q1 = if t1 == 1.0 { *p3 } else { c.eval(t1) };
+                                if (q0[1] > p[1]) != (q1[1] > p[1]) {
+                                    let mut lo = t0;
+                                    let mut hi = t1;
+                                    let lo_above = q0[1] > p[1];
+                                    for _ in 0..60 {
+                                        let mid = 0.5 * (lo + hi);
+                                        if (c.eval(mid)[1] > p[1]) == lo_above {
+                                            lo = mid;
+                                        } else {
+                                            hi = mid;
+                                        }
+                                    }
+                                    let x_hit = c.eval(0.5 * (lo + hi))[0];
+                                    if p[0] < x_hit {
+                                        inside = !inside;
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 if inside {
@@ -772,7 +1376,7 @@ impl LShape {
         }
     }
 
-    fn hash(&self, h: &mut Hasher64) {
+    pub(crate) fn hash(&self, h: &mut Hasher64) {
         match self {
             LShape::Rect { lo, hi } => {
                 h.u64(1).f64(lo[0]).f64(lo[1]).f64(hi[0]).f64(hi[1]);
@@ -805,6 +1409,20 @@ impl LShape {
                         DGeom::Ell { c, a, b, phi } => {
                             h.u64(3).f64(c[0]).f64(c[1]).f64(*a).f64(*b).f64(*phi);
                         }
+                        DGeom::QuadBezier { p0, p1, p2 } => {
+                            h.u64(4).f64(p0[0]).f64(p0[1]).f64(p1[0]).f64(p1[1]).f64(p2[0]).f64(p2[1]);
+                        }
+                        DGeom::CubicBezier { p0, p1, p2, p3 } => {
+                            h.u64(5)
+                                .f64(p0[0])
+                                .f64(p0[1])
+                                .f64(p1[0])
+                                .f64(p1[1])
+                                .f64(p2[0])
+                                .f64(p2[1])
+                                .f64(p3[0])
+                                .f64(p3[1]);
+                        }
                     }
                     h.str(&s.role);
                 }
@@ -832,9 +1450,13 @@ impl DGeom {
                 }
             }
             DGeom::Ell { c, a, b, phi } => (crate::curve::canonical_ellipse(*c, *a, *b, *phi, 0.0), 0.0, TAU),
+            DGeom::QuadBezier { p0, p1, p2 } => (Curve::QuadraticBezier { p0: *p0, p1: *p1, p2: *p2 }, 0.0, 1.0),
+            DGeom::CubicBezier { p0, p1, p2, p3 } => {
+                (Curve::CubicBezier { p0: *p0, p1: *p1, p2: *p2, p3: *p3 }, 0.0, 1.0)
+            }
         }
     }
-    fn map(&self, xf: &Xf2) -> DGeom {
+    pub(crate) fn map(&self, xf: &Xf2) -> DGeom {
         match self {
             DGeom::Line { p0, p1 } => DGeom::Line { p0: xf.apply(*p0), p1: xf.apply(*p1) },
             DGeom::Arc { c, r, a0, sweep } => {
@@ -848,6 +1470,15 @@ impl DGeom {
                 let e1 = xf.apply_dir([1.0, 0.0]);
                 DGeom::Ell { c: xf.apply(*c), a: a * xf.scale(), b: b * xf.scale(), phi: e1[1].atan2(e1[0]) }
             }
+            DGeom::QuadBezier { p0, p1, p2 } => {
+                DGeom::QuadBezier { p0: xf.apply(*p0), p1: xf.apply(*p1), p2: xf.apply(*p2) }
+            }
+            DGeom::CubicBezier { p0, p1, p2, p3 } => DGeom::CubicBezier {
+                p0: xf.apply(*p0),
+                p1: xf.apply(*p1),
+                p2: xf.apply(*p2),
+                p3: xf.apply(*p3),
+            },
         }
     }
 }
@@ -871,10 +1502,16 @@ impl Prim {
         let mut segs: Vec<DSeg> =
             shape.local_segs().into_iter().map(|(g, role)| DSeg { geom: g.map(&xf), role }).collect();
         if xf.mirrored() {
-            // reflection reverses the travel direction of lines (arcs were re-anchored above); restore counter-clockwise order
+            // reflection reverses the travel direction of lines and Béziers (arcs were re-anchored above); restore counter-clockwise order
             for s in &mut segs {
-                if let DGeom::Line { p0, p1 } = &mut s.geom {
-                    std::mem::swap(p0, p1);
+                match &mut s.geom {
+                    DGeom::Line { p0, p1 } => std::mem::swap(p0, p1),
+                    DGeom::QuadBezier { p0, p2, .. } => std::mem::swap(p0, p2),
+                    DGeom::CubicBezier { p0, p1, p2, p3 } => {
+                        std::mem::swap(p0, p3);
+                        std::mem::swap(p1, p2);
+                    }
+                    DGeom::Arc { .. } | DGeom::Ell { .. } => {}
                 }
             }
             segs.reverse();
@@ -1059,6 +1696,265 @@ impl Prim {
     }
 }
 
+/// Pure 2D primitive separated from 3D solid variants (`Prim3`), with exact world-frame SDF and lossless
+/// conversion to/from the backward-compatible [`Prim`].
+#[derive(Clone, Debug)]
+pub struct Prim2 {
+    pub feature: u32,
+    pub name: String,
+    pub shape: LShape,
+    pub xf: Xf2,
+    pub segs: Vec<DSeg>,
+    pub bbox: Aabb,
+    pub aux: bool,
+    pub key: u64,
+}
+
+impl Prim2 {
+    pub fn new(feature: u32, name: String, shape: LShape, xf: Xf2, aux: bool) -> GeomResult<Prim2> {
+        let p = Prim::new(feature, name, shape, xf, aux)?;
+        Ok(Prim2 {
+            feature: p.feature,
+            name: p.name,
+            shape: p.shape,
+            xf: p.xf,
+            segs: p.segs,
+            bbox: p.bbox,
+            aux: p.aux,
+            key: p.key,
+        })
+    }
+
+    /// Extracts a pure 2D primitive from `p` when `p` is not a 3D solid (`Body`, `Revolved`, or `Poly3`).
+    pub fn from_prim(p: &Prim) -> Option<Prim2> {
+        if p.body.is_some() || p.rev.is_some() || p.poly.is_some() {
+            return None;
+        }
+        Some(Prim2 {
+            feature: p.feature,
+            name: p.name.clone(),
+            shape: p.shape.clone(),
+            xf: p.xf,
+            segs: p.segs.clone(),
+            bbox: p.bbox,
+            aux: p.aux,
+            key: p.key,
+        })
+    }
+
+    /// Converts this 2D primitive into a backward-compatible [`Prim`] with `z = (0.0, 0.0)`.
+    pub fn to_prim(&self) -> Prim {
+        Prim {
+            rev: None,
+            poly: None,
+            body: None,
+            z: (0.0, 0.0),
+            caps: [crate::scene::cap_role(2, false), crate::scene::cap_role(2, true)],
+            feature: self.feature,
+            name: self.name.clone(),
+            shape: self.shape.clone(),
+            xf: self.xf,
+            segs: self.segs.clone(),
+            bbox: self.bbox,
+            aux: self.aux,
+            key: self.key,
+        }
+    }
+
+    /// Signed distance in world units (negative inside).
+    pub fn sdf(&self, p: V2) -> f64 {
+        self.xf.scale() * self.shape.sdf(self.xf.inverse().apply(p))
+    }
+
+    /// Signed distance, skipping exact evaluation when `p` is farther than `reach` from the bounding box.
+    pub fn sdf_near(&self, p: V2, reach: f64) -> f64 {
+        let b = &self.bbox;
+        let d = (b.lo[0] - p[0]).max(p[0] - b.hi[0]).max(b.lo[1] - p[1]).max(p[1] - b.hi[1]);
+        if d > reach {
+            d
+        } else {
+            self.sdf(p)
+        }
+    }
+}
+
+/// Clean 3D solid geometry variants decoupled from 2D primitives.
+#[derive(Clone, Debug)]
+pub enum SolidGeom {
+    Prism {
+        shape: LShape,
+        xf: Xf2,
+        z: (f64, f64),
+        axis: usize,
+        style: Style,
+    },
+    Body(Body),
+    Revolved(Revolved),
+    Poly(Poly3),
+    Swept(crate::sweep_loft::SweepSolid),
+    Lofted(crate::sweep_loft::LoftedSolid),
+}
+
+impl SolidGeom {
+    /// Local-frame bounding box of the solid prior to [`Prim3::pose`].
+    pub fn local_bbox(&self) -> Aabb {
+        match self {
+            SolidGeom::Prism { shape, xf, z, .. } => {
+                let mut bb = Aabb::EMPTY;
+                for (g, _) in shape.local_segs() {
+                    let mapped = g.map(xf);
+                    let (c, a, b) = mapped.curve_range();
+                    bb = bb.union(&c.bbox(a, b));
+                }
+                if bb.is_empty() {
+                    bb
+                } else {
+                    let (z0, z1) = (z.0.min(z.1), z.0.max(z.1));
+                    Aabb::new([bb.lo[0], bb.lo[1], z0], [bb.hi[0], bb.hi[1], z1])
+                }
+            }
+            SolidGeom::Body(b) => b.bbox(),
+            SolidGeom::Revolved(r) => r.bbox(),
+            SolidGeom::Poly(q) => q.bbox(),
+            SolidGeom::Swept(s) => s.local_bbox(),
+            SolidGeom::Lofted(l) => l.local_bbox(),
+        }
+    }
+
+    /// Exact or analytic signed distance in the solid's local frame (negative inside).
+    pub fn local_sdf(&self, p: V3) -> f64 {
+        match self {
+            SolidGeom::Body(b) => b.sdf(p),
+            SolidGeom::Revolved(r) => r.sdf(p),
+            SolidGeom::Poly(q) => q.sdf(p),
+            SolidGeom::Swept(s) => s.local_sdf(p),
+            SolidGeom::Lofted(l) => l.local_sdf(p),
+            SolidGeom::Prism { shape, xf, z, .. } => {
+                let dxy = xf.scale() * shape.sdf(xf.inverse().apply([p[0], p[1]]));
+                let (z0, z1) = (z.0.min(z.1), z.0.max(z.1));
+                if z0 == z1 {
+                    return dxy;
+                }
+                let dz = (z0 - p[2]).max(p[2] - z1);
+                if dxy > 0.0 || dz > 0.0 {
+                    dxy.max(0.0).hypot(dz.max(0.0))
+                } else {
+                    dxy.max(dz)
+                }
+            }
+        }
+    }
+
+    /// Deterministic content hash of this solid geometry.
+    pub fn key(&self, h: &mut Hasher64) {
+        match self {
+            SolidGeom::Prism { shape, xf, z, axis, style } => {
+                h.u64(1);
+                shape.hash(h);
+                h.u64(*axis as u64)
+                    .u64(*style as u64)
+                    .f64(z.0)
+                    .f64(z.1)
+                    .f64(xf.m[0][0])
+                    .f64(xf.m[0][1])
+                    .f64(xf.m[1][0])
+                    .f64(xf.m[1][1])
+                    .f64(xf.t[0])
+                    .f64(xf.t[1]);
+            }
+            SolidGeom::Body(b) => {
+                h.u64(2);
+                b.key(h);
+            }
+            SolidGeom::Revolved(r) => {
+                h.u64(3);
+                r.key(h);
+            }
+            SolidGeom::Poly(q) => {
+                h.u64(4);
+                q.key(h);
+            }
+            SolidGeom::Swept(s) => {
+                h.u64(5);
+                s.key(h);
+            }
+            SolidGeom::Lofted(l) => {
+                h.u64(6);
+                l.key(h);
+            }
+        }
+    }
+}
+
+/// Pure 3D primitive carrying an explicit rigid/uniform-scale [`Pose3`] and typed [`SolidGeom`].
+#[derive(Clone, Debug)]
+pub struct Prim3 {
+    pub feature: u32,
+    pub name: String,
+    pub pose: Pose3,
+    pub solid: SolidGeom,
+    pub bbox: Aabb,
+    pub aux: bool,
+    pub key: u64,
+}
+
+fn transform_aabb(pose: &Pose3, local: Aabb) -> Aabb {
+    if local.is_empty() {
+        return Aabb::EMPTY;
+    }
+    let mut out = Aabb::EMPTY;
+    for ix in 0..2 {
+        let x = if ix == 0 { local.lo[0] } else { local.hi[0] };
+        for iy in 0..2 {
+            let y = if iy == 0 { local.lo[1] } else { local.hi[1] };
+            for iz in 0..2 {
+                let z = if iz == 0 { local.lo[2] } else { local.hi[2] };
+                out.grow(pose.apply([x, y, z]));
+            }
+        }
+    }
+    out
+}
+
+impl Prim3 {
+    pub fn new(feature: u32, name: String, pose: Pose3, solid: SolidGeom, aux: bool) -> Prim3 {
+        let bbox = transform_aabb(&pose, solid.local_bbox());
+        let mut h = Hasher64::new();
+        solid.key(&mut h);
+        pose.key(&mut h);
+        h.str(&name).u64(aux as u64).u64(feature as u64);
+        Prim3 { feature, name, pose, solid, bbox, aux, key: h.finish() }
+    }
+
+    /// Wraps an existing [`Prim`] into a typed [`Prim3`] using the sweep-axis frame `axis`.
+    pub fn from_prim(p: &Prim, axis: usize) -> Prim3 {
+        let (pose, solid) = if let Some(q) = &p.poly {
+            (Pose3::ID, SolidGeom::Poly(q.clone()))
+        } else {
+            let pm = crate::scene::axis_perm(axis);
+            let mut axes = [[0.0; 3]; 3];
+            for i in 0..3 {
+                axes[i][pm[i]] = 1.0;
+            }
+            let pose = Pose3 { origin: [0.0; 3], axes, scale: 1.0 };
+            let solid = if let Some(b) = p.body {
+                SolidGeom::Body(b)
+            } else if let Some(r) = &p.rev {
+                SolidGeom::Revolved(r.clone())
+            } else {
+                SolidGeom::Prism { shape: p.shape.clone(), xf: p.xf, z: p.z, axis, style: Style::Plain }
+            };
+            (pose, solid)
+        };
+        Prim3::new(p.feature, p.name.clone(), pose, solid, p.aux)
+    }
+
+    /// World-frame signed distance (negative inside).
+    pub fn sdf(&self, p: V3) -> f64 {
+        self.pose.scale * self.solid.local_sdf(self.pose.inv_apply(p))
+    }
+}
+
 /// Counter-clockwise copy of a polygon with the edge names reordered to match.
 pub fn ccw_polygon(pts: &[V2], names: &[String]) -> (Vec<V2>, Vec<String>) {
     if poly_area(pts) >= 0.0 {
@@ -1073,4 +1969,255 @@ pub fn ccw_polygon(pts: &[V2], names: &[String]) -> (Vec<V2>, Vec<String>) {
 
 pub fn polygon_area(p: &[V2]) -> f64 {
     poly_area(p)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn box_poly(lo: V3, hi: V3) -> Poly3 {
+        let (x0, y0, z0) = (lo[0], lo[1], lo[2]);
+        let (x1, y1, z1) = (hi[0], hi[1], hi[2]);
+        Poly3::new(vec![
+            (vec![[x0, y0, z0], [x0, y1, z0], [x1, y1, z0], [x1, y0, z0]], "zmin".into()),
+            (vec![[x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]], "zmax".into()),
+            (vec![[x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1]], "ymin".into()),
+            (vec![[x0, y1, z0], [x0, y1, z1], [x1, y1, z1], [x1, y1, z0]], "ymax".into()),
+            (vec![[x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0]], "xmin".into()),
+            (vec![[x1, y0, z0], [x1, y1, z0], [x1, y1, z1], [x1, y0, z1]], "xmax".into()),
+        ])
+    }
+
+    fn extruded_poly(pts: &[V2], z0: f64, z1: f64) -> Poly3 {
+        let n = pts.len();
+        let mut rings = Vec::with_capacity(n + 2);
+        // Bottom cap (CW when viewed from +z, outward normal -z)
+        rings.push((pts.iter().rev().map(|&p| [p[0], p[1], z0]).collect(), "bottom".into()));
+        // Top cap (CCW when viewed from +z, outward normal +z)
+        rings.push((pts.iter().map(|&p| [p[0], p[1], z1]).collect(), "top".into()));
+        for i in 0..n {
+            let a = pts[i];
+            let b = pts[(i + 1) % n];
+            rings.push((
+                vec![[a[0], a[1], z0], [b[0], b[1], z0], [b[0], b[1], z1], [a[0], a[1], z1]],
+                format!("side{i}"),
+            ));
+        }
+        Poly3::new(rings)
+    }
+
+    #[test]
+    fn poly3_sdf_exact_on_convex_box() {
+        let bx = box_poly([0.0, 0.0, 0.0], [2.0, 4.0, 6.0]);
+        // Interior center: nearest faces are x=0, x=2 at distance 1.0
+        assert!((bx.sdf([1.0, 2.0, 3.0]) - (-1.0)).abs() < 1e-12);
+        // Interior near corner (0.2, 0.5, 0.7): nearest face is x=0 at distance 0.2
+        assert!((bx.sdf([0.2, 0.5, 0.7]) - (-0.2)).abs() < 1e-12);
+        // On face boundary
+        assert!(bx.sdf([2.0, 2.0, 3.0]).abs() < 1e-12);
+        // Outside face normal
+        assert!((bx.sdf([3.5, 2.0, 3.0]) - 1.5).abs() < 1e-12);
+        // Outside edge: (3.0, 5.0, 3.0) -> distance to edge x=2, y=4 is sqrt(2)
+        assert!((bx.sdf([3.0, 5.0, 3.0]) - 2.0_f64.sqrt()).abs() < 1e-12);
+        // Outside corner: (-1.0, -2.0, -2.0) -> distance to origin is 3.0
+        assert!((bx.sdf([-1.0, -2.0, -2.0]) - 3.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn poly3_sdf_exact_on_concave_l_shape_and_notched_prism() {
+        // Deep L-shape: [0,10]x[0,10] \ (1,10]x(1,10], z in [0,2].
+        // Centroid lies OUTSIDE the solid (in the notch), testing both manifold orientation in Poly3::new and exact sdf!
+        let l_pts = vec![[0.0, 0.0], [10.0, 0.0], [10.0, 1.0], [1.0, 1.0], [1.0, 10.0], [0.0, 10.0]];
+        let l_poly = extruded_poly(&l_pts, 0.0, 2.0);
+
+        // Verify notch face normals point outward into the notch (+x for x=1 face, +y for y=1 face)
+        let side_x1 = l_poly.faces.iter().find(|f| f.role == "side3").unwrap();
+        assert!((side_x1.n[0] - 1.0).abs() < 1e-12, "notch face normal should be +x, got {:?}", side_x1.n);
+        let side_y1 = l_poly.faces.iter().find(|f| f.role == "side2").unwrap();
+        assert!((side_y1.n[1] - 1.0).abs() < 1e-12, "notch face normal should be +y, got {:?}", side_y1.n);
+
+        // Strictly inside horizontal arm (5.0, 0.5, 1.0): nearest boundary is y=0 or y=1 at 0.5
+        assert!((l_poly.sdf([5.0, 0.5, 1.0]) - (-0.5)).abs() < 1e-12);
+        // Strictly inside vertical arm (0.3, 6.0, 1.0): nearest boundary is x=0 at 0.3
+        assert!((l_poly.sdf([0.3, 6.0, 1.0]) - (-0.3)).abs() < 1e-12);
+        // Strictly inside corner elbow near reflex corner (0.8, 0.8, 1.0): distance to reflex edge (1,1,z) is sqrt(0.08)
+        let d_reflex = l_poly.sdf([0.8, 0.8, 1.0]);
+        assert!((d_reflex - (-0.2_f64.hypot(0.2))).abs() < 1e-12, "got {d_reflex}");
+        // In the CONCAVE NOTCH (outside the L, inside its convex hull!): (3.0, 4.0, 1.0)
+        // Nearest face is x=1 at distance 2.0 (convex-only SDF gave completely wrong values!)
+        let d_notch = l_poly.sdf([3.0, 4.0, 1.0]);
+        assert!((d_notch - 2.0).abs() < 1e-12, "notch point should have +2.0, got {d_notch}");
+        // Deep in notch near both notch faces: (1.5, 2.5, 1.0) -> nearest is x=1 at 0.5
+        let d_notch2 = l_poly.sdf([1.5, 2.5, 1.0]);
+        assert!((d_notch2 - 0.5).abs() < 1e-12, "got {d_notch2}");
+        // Above notch: (3.0, 3.0, 3.0) -> nearest point on L is (1.0, 3.0, 2.0) or (3.0, 1.0, 2.0) at dist sqrt(5)
+        let d_above = l_poly.sdf([3.0, 3.0, 3.0]);
+        assert!((d_above - 5.0_f64.sqrt()).abs() < 1e-12, "got {d_above}");
+
+        // U-shaped notched prism: [0,6]x[0,4] with notch [2,4]x[1,4], z in [0,1]
+        let u_pts = vec![[0.0, 0.0], [6.0, 0.0], [6.0, 4.0], [4.0, 4.0], [4.0, 1.0], [2.0, 1.0], [2.0, 4.0], [0.0, 4.0]];
+        let u_poly = extruded_poly(&u_pts, 0.0, 1.0);
+        // Inside slot (3.0, 2.5, 0.5): outside solid, distance 1.0 to x=2 or x=4 wall
+        assert!((u_poly.sdf([3.0, 2.5, 0.5]) - 1.0).abs() < 1e-12);
+        // Inside base bridge (3.0, 0.5, 0.5): inside solid, distance -0.5
+        assert!((u_poly.sdf([3.0, 0.5, 0.5]) - (-0.5)).abs() < 1e-12);
+        // Inside left prong (1.0, 3.0, 0.5): inside solid, nearest z=0 or z=1 at -0.5
+        assert!((u_poly.sdf([1.0, 3.0, 0.5]) - (-0.5)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn poly3_sdf_exact_on_tapered_frustum() {
+        // Tapered pyramidal frustum: base [-2,2]^2 at z=0, top [-1,1]^2 at z=2
+        let b0 = [[-2.0, -2.0, 0.0], [2.0, -2.0, 0.0], [2.0, 2.0, 0.0], [-2.0, 2.0, 0.0]];
+        let t0 = [[-1.0, -1.0, 2.0], [1.0, -1.0, 2.0], [1.0, 1.0, 2.0], [-1.0, 1.0, 2.0]];
+        let mut rings = vec![
+            (vec![b0[0], b0[3], b0[2], b0[1]], "bottom".into()),
+            (vec![t0[0], t0[1], t0[2], t0[3]], "top".into()),
+        ];
+        for i in 0..4 {
+            let j = (i + 1) % 4;
+            rings.push((vec![b0[i], b0[j], t0[j], t0[i]], format!("side{i}")));
+        }
+        let frustum = Poly3::new(rings);
+        // Inside center (0, 0, 1): distance to top/bottom is 1.0, to slanted side (x + z/2 = 2) is (2 - 0.5)/sqrt(1.25) = 1.5/sqrt(1.25) > 1.0
+        assert!((frustum.sdf([0.0, 0.0, 1.0]) - (-1.0)).abs() < 1e-12);
+        // Outside slanted wall at (2.0, 0.0, 1.5): slanted plane 2x + z = 4 has unit normal [2,0,1]/sqrt(5),
+        // distance = (4 + 1.5 - 4)/sqrt(5) = 1.5/sqrt(5)
+        let want = 1.5 / 5.0_f64.sqrt();
+        assert!((frustum.sdf([2.0, 0.0, 1.5]) - want).abs() < 1e-12);
+    }
+
+    #[test]
+    fn prim2_roundtrip_and_sdf() {
+        let p = Prim::new(7, "pad".into(), LShape::Rect { lo: [0.0, 0.0], hi: [2.0, 4.0] }, Xf2::translate([1.0, -1.0]), false)
+            .unwrap();
+        let p2 = Prim2::from_prim(&p).expect("2D prim converts to Prim2");
+        assert_eq!(p2.feature, 7);
+        assert_eq!(p2.name, "pad");
+        assert!((p2.sdf([2.0, 1.0]) - p.sdf([2.0, 1.0])).abs() < 1e-15);
+        assert!((p2.sdf([2.0, 1.0]) - (-1.0)).abs() < 1e-12);
+        let back = p2.to_prim();
+        assert_eq!(back.key, p.key);
+        assert_eq!(back.segs, p.segs);
+
+        let sph = Prim::new_body(8, "s".into(), Body::Sphere { c: [0.0; 3], r: 1.0 });
+        assert!(Prim2::from_prim(&sph).is_none());
+    }
+
+    #[test]
+    fn prim3_pose_and_solid_geom_sdf_and_bbox() {
+        // Rotated & scaled prism via Pose3
+        let rot = Aff3::rotation(unit3([0.0, 0.0, 1.0]), std::f64::consts::FRAC_PI_2, [0.0; 3]);
+        let pose = Pose3 {
+            origin: [10.0, 20.0, 30.0],
+            axes: [rot.apply_dir([1.0, 0.0, 0.0]), rot.apply_dir([0.0, 1.0, 0.0]), rot.apply_dir([0.0, 0.0, 1.0])],
+            scale: 2.0,
+        };
+        let solid = SolidGeom::Prism {
+            shape: LShape::Rect { lo: [-1.0, -2.0], hi: [1.0, 2.0] },
+            xf: Xf2::ID,
+            z: (0.0, 3.0),
+            axis: 2,
+            style: Style::Box,
+        };
+        let p3 = Prim3::new(1, "rot_box".into(), pose, solid, false);
+        // Local [-1,1]x[-2,2]x[0,3] rotated +90 deg around Z -> [-2,2]x[-1,1]x[0,3], scaled by 2 -> [-4,4]x[-2,2]x[0,6],
+        // shifted by (10,20,30) -> [6,14]x[18,22]x[30,36]
+        assert!(norm3(sub3(p3.bbox.lo, [6.0, 18.0, 30.0])) < 1e-12);
+        assert!(norm3(sub3(p3.bbox.hi, [14.0, 22.0, 36.0])) < 1e-12);
+        // Center (10, 20, 33): nearest face is y=18 or y=22 at distance 2.0
+        assert!((p3.sdf([10.0, 20.0, 33.0]) - (-2.0)).abs() < 1e-12);
+        // Outside +x at (15.5, 20.0, 33.0): distance 1.5
+        assert!((p3.sdf([15.5, 20.0, 33.0]) - 1.5).abs() < 1e-12);
+
+        // From legacy Prim across all 3 sweep axes
+        for axis in 0..3 {
+            let legacy = Prim::new_styled(
+                2,
+                "cyl".into(),
+                LShape::Circle { c: [1.0, -2.0], r: 0.5 },
+                Xf2::ID,
+                false,
+                Style::Cylinder,
+                (0.0, 4.0),
+                axis,
+            )
+            .unwrap();
+            let wrapped = Prim3::from_prim(&legacy, axis);
+            let pm = crate::scene::axis_perm(axis);
+            let mut world_center = [0.0; 3];
+            world_center[pm[0]] = 1.0;
+            world_center[pm[1]] = -2.0;
+            world_center[pm[2]] = 2.0;
+            assert!((wrapped.sdf(world_center) - (-0.5)).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn bezier_dgeom_contour_sdf_mirror_and_curve_range() {
+        // Closed CCW contour: bottom line (0,0)->(2,0), right quadratic arch (2,0)->(2,2) bulging right to p1=(3,1),
+        // top cubic wave (2,2)->(0,2) with control points (1.5, 2.8) and (0.5, 1.4), left line (0,2)->(0,0).
+        let contour = LShape::Contour {
+            segs: vec![
+                DSeg { geom: DGeom::Line { p0: [0.0, 0.0], p1: [2.0, 0.0] }, role: "bot".into() },
+                DSeg {
+                    geom: DGeom::QuadBezier { p0: [2.0, 0.0], p1: [3.0, 1.0], p2: [2.0, 2.0] },
+                    role: "qarch".into(),
+                },
+                DSeg {
+                    geom: DGeom::CubicBezier {
+                        p0: [2.0, 2.0],
+                        p1: [1.5, 2.8],
+                        p2: [0.5, 1.4],
+                        p3: [0.0, 2.0],
+                    },
+                    role: "cwave".into(),
+                },
+                DSeg { geom: DGeom::Line { p0: [0.0, 2.0], p1: [0.0, 0.0] }, role: "left".into() },
+            ],
+        };
+        let p = Prim::new(10, "bez".into(), contour.clone(), Xf2::ID, false).unwrap();
+        // Right bulge midpoint of QuadBezier at t=0.5 is (2.5, 1.0)
+        assert!(p.sdf([2.3, 1.0]) < 0.0, "inside quad arch bulge");
+        assert!((p.sdf([2.5, 1.0])).abs() < 1e-12, "on quad arch midpoint");
+        assert!((p.sdf([3.5, 1.0]) - 1.0).abs() < 1e-12, "outside quad arch midpoint by 1.0");
+        // Center (1.0, 1.0) is strictly inside
+        assert!(p.sdf([1.0, 1.0]) < -0.5);
+        // Outside left (-0.5, 1.0)
+        assert!((p.sdf([-0.5, 1.0]) - 0.5).abs() < 1e-12);
+        // Curve ranges map to QuadraticBezier / CubicBezier on [0, 1]
+        let (cq, a0, a1) = p.segs[1].geom.curve_range();
+        assert!(matches!(cq, Curve::QuadraticBezier { .. }));
+        assert_eq!((a0, a1), (0.0, 1.0));
+        let (cc, b0, b1) = p.segs[2].geom.curve_range();
+        assert!(matches!(cc, Curve::CubicBezier { .. }));
+        assert_eq!((b0, b1), (0.0, 1.0));
+
+        // Mirror across x = 0: reflected segments must reverse control points so contour stays CCW and SDF matches!
+        let m = Xf2::mirror(0, 0.0);
+        let pm = Prim::new(11, "bez_mir".into(), contour, m, false).unwrap();
+        assert_ne!(pm.key, p.key);
+        // Mirrored segments are reversed in order: left, cwave, qarch, bot
+        match pm.segs[1].geom {
+            DGeom::CubicBezier { p0, p1, p2, p3 } => {
+                assert_eq!(p0, [0.0, 2.0]);
+                assert_eq!(p1, [-0.5, 1.4]);
+                assert_eq!(p2, [-1.5, 2.8]);
+                assert_eq!(p3, [-2.0, 2.0]);
+            }
+            ref other => panic!("expected reversed CubicBezier, got {other:?}"),
+        }
+        match pm.segs[2].geom {
+            DGeom::QuadBezier { p0, p1, p2 } => {
+                assert_eq!(p0, [-2.0, 2.0]);
+                assert_eq!(p1, [-3.0, 1.0]);
+                assert_eq!(p2, [-2.0, 0.0]);
+            }
+            ref other => panic!("expected reversed QuadBezier, got {other:?}"),
+        }
+        for q in [[1.0, 1.0], [2.3, 1.0], [3.5, 1.0], [-0.5, 1.0]] {
+            let qm = m.apply(q);
+            assert!((pm.sdf(qm) - p.sdf(q)).abs() < 1e-12, "mirrored sdf mismatch at {q:?}");
+        }
+    }
 }

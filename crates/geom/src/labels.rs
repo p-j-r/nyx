@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-nyx-Commercial
+// Copyright (C) 2026 p-j-r
 //! `LabelMap`: the compiled, deterministic mapping between names and the integer labels the solvers consume. Domain label =
 //! region (1-based in overlay order, pins honoured and checked); boundary label = one per facet (ordered by provenance, then
 //! position), except pinned groups, whose fragments share the pinned integer. Ints are output; users address names and rules.
@@ -132,6 +134,12 @@ pub fn compile(ev: &Evaluated) -> GeomResult<LabelMap> {
             )));
         }
         let r = ev.resolve_inner(&pin.sel, true)?;
+        if cx.dim == 3 && r.set.kind == EntityKind::Edges {
+            return Err(GeomError(format!(
+                "pin '{}' selects 3D edges ({:?}), not 3D faces; boundary pins in 3D must select faces",
+                pin.sel, r.set.ids
+            )));
+        }
         if r.set.kind == EntityKind::Regions || r.set.kind == EntityKind::Vertices {
             return Err(GeomError(format!(
                 "the pin of '{}' selects {:?}; only boundary facets can be pinned",
@@ -204,7 +212,12 @@ pub fn compile(ev: &Evaluated) -> GeomResult<LabelMap> {
     for t in tags {
         let sel = Selector::Tag(t.clone());
         if let Ok(r) = ev.resolve_inner(&sel, true) {
-            if r.set.kind != EntityKind::Regions && r.set.kind != EntityKind::Vertices {
+            let is_facet = if cx.dim == 3 {
+                r.set.kind == EntityKind::Faces
+            } else {
+                r.set.kind == EntityKind::Edges
+            };
+            if is_facet {
                 groups.push(Group { name: t, rule: sel.to_string(), labels: labels_of(&r.set.ids) });
             }
         }
@@ -244,10 +257,69 @@ impl Evaluated {
             EntityKind::Vertices => {
                 return Err(GeomError(format!("'{sel}' selects vertices, which have no integer label")))
             }
+            EntityKind::Edges if self.complex().dim == 3 => {
+                return Err(GeomError(format!("'{sel}' selects 3D edges, which have no boundary face label")))
+            }
+            EntityKind::Faces if self.complex().dim != 3 => {
+                return Err(GeomError(format!("'{sel}' selects 3D faces, which do not exist in a 2D model")))
+            }
             _ => r.set.ids.iter().filter_map(|&e| lm.label_of_edge(e)).collect(),
         };
         v.sort_unstable();
         v.dedup();
         Ok(v)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::error::GeomErrorKind;
+    use crate::eval::Tier;
+    use crate::model::Model;
+    use crate::select::Selector;
+
+    #[test]
+    fn rejects_3d_edge_pins_and_select_labels_and_excludes_from_boundary_groups() {
+        let mut m = Model::new_3d();
+        let bx = m.box_("b", (0.0, 0.0, 0.0), (1.0, 1.0, 1.0));
+        m.overlay(&[("b", bx)]);
+        let ev = m.eval(Tier::Complex).unwrap();
+        let edge_name = ev.edges3()[0].name.clone();
+        let edge_sel = Selector::Name(edge_name.clone());
+
+        // 1. select_labels on a 3D edge selector must fail cleanly (never alias face IDs).
+        let err = ev.select_labels(&edge_sel).unwrap_err();
+        assert!(err.0.contains("selects 3D edges"), "unexpected error: {}", err.0);
+        assert_eq!(err.kind(), GeomErrorKind::BadSelector);
+
+        // 2. Pinning a 3D edge selector must return an error instead of indexing cx.faces.
+        let mut mp = Model::new_3d();
+        let bxp = mp.box_("b", (0.0, 0.0, 0.0), (1.0, 1.0, 1.0));
+        mp.overlay_defs(
+            vec![crate::model::RegionDef {
+                name: "b".into(),
+                input: bxp,
+                kind: crate::model::RegionKind::Material,
+                pinned_id: None,
+            }],
+            vec![crate::model::LabelPin { sel: edge_sel.clone(), id: 10 }],
+        );
+        let evp = mp.eval(Tier::Complex).unwrap();
+        let perr = evp.label_map().unwrap_err();
+        assert!(perr.0.contains("selects 3D edges"), "unexpected pin error: {}", perr.0);
+        assert_eq!(perr.kind(), GeomErrorKind::BadSelector);
+
+        // 3. Tagging 3D edges must not pollute LabelMap::groups with aliased face IDs.
+        let mut mt = Model::new_3d();
+        let bxt = mt.box_("b", (0.0, 0.0, 0.0), (1.0, 1.0, 1.0));
+        mt.overlay(&[("b", bxt)]);
+        mt.tag("tag_edge", edge_sel, "my_edge_tag");
+        let evt = mt.eval(Tier::Complex).unwrap();
+        let lm = evt.label_map().unwrap();
+        assert!(
+            !lm.groups.iter().any(|g| g.name == "my_edge_tag"),
+            "3D edge tag must not appear as a boundary face group: {:?}",
+            lm.groups
+        );
     }
 }
