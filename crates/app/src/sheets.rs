@@ -1695,6 +1695,21 @@ impl App {
         let before = s.clone();
         let mut go_back = false;
         let mut reveal_root = false;
+        let mut pick_workspace = false;
+        let mut reset_workspace = false;
+        let (resolved_ws, ws_source) =
+            nyx_engine::facade::store::workspace::resolve_workspace_root_with_source();
+        let ws_source_label = if ws_source == nyx_engine::facade::store::workspace::WorkspaceSource::Env {
+            "NYX_WORKSPACE env"
+        } else if root != resolved_ws {
+            "CLI --workspace override"
+        } else if ws_source == nyx_engine::facade::store::workspace::WorkspaceSource::Config {
+            "custom config"
+        } else {
+            "default"
+        };
+        let ws_notice = self.shell.workspace_changed_notice.clone();
+        let ws_err = self.shell.workspace_error.clone();
         let mut do_check_update = false;
         let mut do_install_update = false;
         let mut open_release_url: Option<String> = None;
@@ -1733,13 +1748,59 @@ impl App {
                         ui.set_width(ui.available_width());
                         ui.label(RichText::new("WHERE THINGS LIVE").size(12.5).strong());
                         ui.label(kit::mono(root.display().to_string()));
-                        ui.label(kit::muted(ui, "One folder per workflow. Move it and nyx follows (set NYX_WORKSPACE). Back it up like any folder.").size(12.5));
+                        ui.label(kit::muted(ui, format!("Source: {ws_source_label}")).size(12.5));
+                        ui.label(kit::muted(ui, "One folder per workflow. Back it up like any folder, or set NYX_WORKSPACE to override.").size(12.5));
                         if crate::shell::is_wsl() {
-                            ui.label(kit::muted(ui, "Under WSL, the default workspace lives under /home/<user>/Documents/nyx inside Linux (separate from Windows Documents\\nyx unless NYX_WORKSPACE is set).").size(12.5));
+                            ui.label(kit::muted(ui, "Under WSL, the default workspace lives inside Linux ~/Documents/nyx (separate from Windows unless configured or overridden with NYX_WORKSPACE).").size(12.5));
                         }
-                        if ui.link("Open in file manager").clicked() {
-                            reveal_root = true;
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.link("Open in file manager").clicked() {
+                                reveal_root = true;
+                            }
+                            let env_locked = ws_source == nyx_engine::facade::store::workspace::WorkspaceSource::Env;
+                            if ui
+                                .add_enabled(!env_locked, egui::Button::new("Change folder…"))
+                                .on_disabled_hover_text("Overridden by the NYX_WORKSPACE environment variable.")
+                                .clicked()
+                            {
+                                pick_workspace = true;
+                            }
+                            if ws_source == nyx_engine::facade::store::workspace::WorkspaceSource::Config
+                                && ui.link("Reset to default").clicked()
+                            {
+                                reset_workspace = true;
+                            }
+                        });
+                        if let Some(ref msg) = ws_notice {
+                            ui.label(RichText::new(msg).color(theme::accent(&ctx)).size(12.5));
                         }
+                        if let Some(ref err) = ws_err {
+                            ui.label(RichText::new(err).color(ui.visuals().error_fg_color).size(12.5));
+                        }
+                    });
+                    ui.add_space(10.0);
+                    kit::plain_card(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(RichText::new("INSTALLATION / BINARY").size(12.5).strong());
+                        let (exe_opt, origin) = crate::shell::current_binary_origin();
+                        let exe_display = exe_opt
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|| "unknown".into());
+                        let prov = nyx_engine::provenance::build_provenance();
+                        let dirty = if prov.git_dirty { " (dirty)" } else { "" };
+                        ui.label(kit::mono(exe_display));
+                        ui.label(
+                            kit::muted(
+                                ui,
+                                format!(
+                                    "Origin: {} · v{} · commit {}{dirty}",
+                                    origin.label(),
+                                    env!("CARGO_PKG_VERSION"),
+                                    prov.git_commit,
+                                ),
+                            )
+                            .size(12.5),
+                        );
                     });
                     ui.add_space(10.0);
                     kit::plain_card(ui, |ui| {
@@ -1985,6 +2046,35 @@ impl App {
         });
         if reveal_root {
             self.reveal(&root);
+        }
+        if pick_workspace {
+            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                match nyx_engine::facade::store::workspace::write_configured_workspace(Some(&dir)) {
+                    Ok(_) => {
+                        self.shell.workspace_error = None;
+                        self.shell.workspace_changed_notice = Some(format!(
+                            "Workspace updated to {}. Restart nyx to use the new folder.",
+                            dir.display()
+                        ));
+                    }
+                    Err(e) => {
+                        self.shell.workspace_error = Some(e);
+                    }
+                }
+            }
+        }
+        if reset_workspace {
+            match nyx_engine::facade::store::workspace::write_configured_workspace(None) {
+                Ok(_) => {
+                    self.shell.workspace_error = None;
+                    self.shell.workspace_changed_notice = Some(
+                        "Workspace reset to default. Restart nyx to apply.".into(),
+                    );
+                }
+                Err(e) => {
+                    self.shell.workspace_error = Some(e);
+                }
+            }
         }
         if do_check_update {
             self.check_for_updates_now();

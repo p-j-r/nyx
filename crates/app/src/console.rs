@@ -8,7 +8,7 @@
 
 /// Whether the arguments ask for a command-line mode that prints (and so needs the console of the terminal).
 pub fn wants_console(args: &[String]) -> bool {
-    matches!(args.first().map(String::as_str), Some("api" | "check" | "run" | "material" | "queue" | "--batch" | "--version" | "-V" | "--help" | "-h"))
+    matches!(args.first().map(String::as_str), Some("api" | "check" | "run" | "material" | "queue" | "--batch" | "--version" | "-V" | "-VV" | "--help" | "-h"))
 }
 
 /// Joins the console of the parent process, when it has one, for the command-line modes. Never fails: without a console the output goes nowhere,
@@ -96,7 +96,7 @@ mod tests {
 
     #[test]
     fn the_command_line_modes_get_the_console_and_the_window_does_not() {
-        for a in [&["api", "list"][..], &["check", "x.nys"], &["run", "x.nys"], &["material", "list"], &["queue", "list"], &["--batch", "p.nyx.json"], &["--version"], &["--help"], &["-V"], &["-h"]] {
+        for a in [&["api", "list"][..], &["check", "x.nys"], &["run", "x.nys"], &["material", "list"], &["queue", "list"], &["--batch", "p.nyx.json"], &["--version"], &["--help"], &["-V"], &["-VV"], &["-h"]] {
             assert!(wants_console(&args(a)), "{a:?}");
         }
         for a in [&[][..], &["model.nyx.json"], &["--size", "1400x860"], &["--script", "quit"], &["--job", "dir"], &["--worker"]] {

@@ -1,21 +1,28 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-nyx-Commercial
 // Copyright (C) 2026 p-j-r
-//! Minimalist 640x480 ADR 88 GUI wizard over `eframe 0.37` (`glow` renderer, ~5-6 MB standalone binary).
+//! Minimalist 680x560 ADR 88 GUI wizard over `eframe 0.37` (`glow` renderer, ~5-6 MB standalone binary).
 
 use crate::bundle::{exe_filename, IntegrityVerifier, PayloadSource};
 use crate::cli::{Action, ParsedArgs};
 use crate::connect_hook::{self, ConnectPolicy};
-use crate::manifest::InstallScope;
+use crate::discovery::{discover_all_installations, DiscoveredInstall};
+use crate::manifest::{InstallScope, TargetOs};
 use crate::notices::CORRESPONDING_SOURCE_URL;
 use crate::platform::{native_backend, HostPaths};
 use crate::process::OsProcessInspector;
 use crate::report::InstallReport;
+use crate::safety::paths_overlap;
 use crate::tokens;
 use crate::tx::{
-    locate_manifest, run_install_or_upgrade, run_repair, run_uninstall, TxOptions, TxProgress,
+    collect_shadow_warnings, failure_kind_of, run_install_or_upgrade, run_repair, run_uninstall,
+    TxFailureKind, TxOptions, TxProgress,
 };
+use crate::update::SemVer;
 use eframe::egui::{self, CornerRadius, Margin, RichText, Stroke, Vec2, Visuals};
 use nyx_connect::{plain_path, Status};
+use nyx_store::workspace::{
+    resolve_workspace_root_with, validate_workspace_dir_with, WorkspaceConfigEnv, WorkspaceSource,
+};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -36,10 +43,16 @@ enum WizardMode {
     UninstallOrRepair,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExistingInstallChoice {
+    UpgradeOrReplace,
+    UninstallFirst,
+}
+
 enum WorkerMsg {
     Progress(TxProgress),
     Log(String),
-    Finished(Box<Result<InstallReport, String>>),
+    Finished(Box<Result<InstallReport, (TxFailureKind, String)>>),
 }
 
 struct WizardApp {
@@ -47,15 +60,27 @@ struct WizardApp {
     step: Step,
     is_upgrade: bool,
     existing_version: Option<String>,
+    discovered: Vec<DiscoveredInstall>,
+    selected_install_idx: usize,
+    existing_choice: ExistingInstallChoice,
+    shadow_warnings: Vec<String>,
     source_version: String,
     scope: InstallScope,
     custom_prefix: String,
+    workspace_dir: String,
+    default_workspace_dir: String,
+    workspace_explicit: bool,
+    initial_ws_configured: bool,
+    cfg_env: WorkspaceConfigEnv,
     add_path: bool,
     desktop: bool,
     desktop_shortcut: bool,
     file_assoc: bool,
     uninstall_repair: bool,
     purge_cache: bool,
+    force_terminate_procs: bool,
+    force_pause_queue: bool,
+    force_foreign_symlinks: bool,
     host_selected: BTreeMap<String, bool>,
     host_rows: Vec<(String, String, Status, PathBuf)>,
     mcp_preview_exe: PathBuf,
@@ -66,7 +91,7 @@ struct WizardApp {
     show_logs: bool,
     rx: Option<Receiver<WorkerMsg>>,
     report: Option<InstallReport>,
-    error: Option<String>,
+    error: Option<(TxFailureKind, String)>,
     copied_snippet: Option<String>,
     allow_root_user: bool,
 }
@@ -91,13 +116,27 @@ pub fn run_wizard(
     let backend = native_backend();
     let paths = HostPaths::detect();
     let current_exe = std::env::current_exe().ok();
-    let existing = locate_manifest(
+    let cfg_env = paths.workspace_config_env(backend.os());
+    let (resolved_ws, ws_source) = resolve_workspace_root_with(&cfg_env);
+    let default_ws_env = WorkspaceConfigEnv {
+        nyx_workspace_env: None,
+        no_user_config: true,
+        ..cfg_env.clone()
+    };
+    let (default_ws, _) = resolve_workspace_root_with(&default_ws_env);
+    let initial_ws_configured = ws_source == WorkspaceSource::Config;
+    let (workspace_dir, workspace_explicit) = match parsed.tx.workspace_dir {
+        Some(ref ws) => (ws.display().to_string(), true),
+        None => (resolved_ws.display().to_string(), initial_ws_configured),
+    };
+
+    let discovered = discover_all_installations(
         parsed.tx.prefix.as_deref(),
         current_exe.as_deref(),
         backend.as_ref(),
-        parsed.tx.effective_scope(),
         &paths,
     );
+    let existing_ver = discovered.first().and_then(|d| d.version.clone());
 
     let mode = match action {
         Action::Uninstall | Action::Repair => WizardMode::UninstallOrRepair,
@@ -117,6 +156,8 @@ pub fn run_wizard(
     };
     let layout = backend.resolve_layout(&default_root, scope, &paths);
     let mcp_preview_exe = layout.bin_dir.join(exe_filename("nyx-mcp", backend.os()));
+    let (_shadow_report, shadow_warnings) =
+        collect_shadow_warnings(&layout.bin_dir, scope, backend.as_ref(), &paths);
 
     let mut host_selected = BTreeMap::new();
     let mut host_rows = Vec::new();
@@ -132,17 +173,29 @@ pub fn run_wizard(
     let app = WizardApp {
         mode,
         step: Step::Welcome,
-        is_upgrade: existing.is_some(),
-        existing_version: existing.as_ref().map(|(_, m)| m.nyx_version.clone()),
+        is_upgrade: !discovered.is_empty(),
+        existing_version: existing_ver,
+        discovered,
+        selected_install_idx: 0,
+        existing_choice: ExistingInstallChoice::UpgradeOrReplace,
+        shadow_warnings,
         source_version,
         scope,
         custom_prefix: default_root.display().to_string(),
+        workspace_dir,
+        default_workspace_dir: default_ws.display().to_string(),
+        workspace_explicit,
+        initial_ws_configured,
+        cfg_env,
         add_path: parsed.tx.add_path,
         desktop: parsed.tx.desktop,
         desktop_shortcut: parsed.tx.desktop_shortcut,
         file_assoc: parsed.tx.file_assoc,
         uninstall_repair: action == Action::Repair,
         purge_cache: parsed.tx.purge_cache,
+        force_terminate_procs: parsed.tx.force_terminate_procs,
+        force_pause_queue: parsed.tx.force_pause_queue,
+        force_foreign_symlinks: parsed.tx.force_foreign_symlinks,
         host_selected,
         host_rows,
         mcp_preview_exe,
@@ -159,8 +212,8 @@ pub fn run_wizard(
     };
 
     let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([640.0, 480.0])
-        .with_min_inner_size([560.0, 420.0])
+        .with_inner_size([680.0, 560.0])
+        .with_min_inner_size([600.0, 480.0])
         .with_title("nyx Setup");
     if let Some(icon) = load_icon() {
         viewport = viewport.with_icon(icon);
@@ -172,6 +225,81 @@ pub fn run_wizard(
     };
     eframe::run_native("nyx Setup", native_opts, Box::new(|_cc| Ok(Box::new(app))))
         .map_err(|e| anyhow::anyhow!("GUI startup failed: {e}"))
+}
+
+fn choose_install_prefix_for(picked: &Path, nyx_exe_name: &str) -> PathBuf {
+    let ends_with_nyx = picked
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("nyx") || n.eq_ignore_ascii_case("nyx.app"));
+    let has_install = picked.join("install-manifest.json").is_file()
+        || picked.join("bin").join(nyx_exe_name).is_file()
+        || picked.join(nyx_exe_name).is_file();
+    if ends_with_nyx || has_install {
+        picked.to_path_buf()
+    } else {
+        picked.join("nyx")
+    }
+}
+
+fn choose_install_prefix(picked: &Path, os: TargetOs) -> PathBuf {
+    choose_install_prefix_for(picked, &exe_filename("nyx", os))
+}
+
+fn format_elevation_command_for(
+    setup_exe: &Path,
+    mode: WizardMode,
+    uninstall_repair: bool,
+    scope: InstallScope,
+    prefix: Option<&Path>,
+    os: TargetOs,
+) -> String {
+    let sub = match mode {
+        WizardMode::UninstallOrRepair if uninstall_repair => "repair",
+        WizardMode::UninstallOrRepair => "uninstall",
+        WizardMode::InstallOrUpgrade => "install",
+    };
+    let exe_str = setup_exe.display().to_string();
+    let quote = |s: &str| {
+        if s.contains(' ') {
+            format!("\"{s}\"")
+        } else {
+            s.to_string()
+        }
+    };
+    let mut parts = Vec::new();
+    if os == TargetOs::Windows {
+        parts.push(if exe_str.contains(' ') {
+            format!("& \"{}\"", exe_str)
+        } else {
+            exe_str
+        });
+    } else {
+        parts.push("sudo".to_string());
+        parts.push(quote(&exe_str));
+    }
+    parts.push(sub.to_string());
+    if scope == InstallScope::System {
+        parts.push("--system".to_string());
+    }
+    if let Some(p) = prefix {
+        parts.push("--prefix".to_string());
+        parts.push(quote(&p.display().to_string()));
+    }
+    parts.push("--cli".to_string());
+    parts.join(" ")
+}
+
+fn compare_versions_label(existing: Option<&str>, payload: &str) -> String {
+    match existing {
+        None => "Unmanifested installation found".to_string(),
+        Some(old) => match (SemVer::parse(old), SemVer::parse(payload)) {
+            (Ok(o), Ok(n)) if n > o => format!("Upgrade {old} → {payload}"),
+            (Ok(o), Ok(n)) if n == o => format!("Same version already installed ({old})"),
+            (Ok(o), Ok(n)) if n < o => format!("Downgrade {old} → {payload} (older than installed)"),
+            _ => format!("Installed {old} → {payload}"),
+        },
+    }
 }
 
 /// Maps the GUI location text box back to `TxOptions::prefix`, preserving `None`
@@ -193,6 +321,99 @@ impl WizardApp {
         if let Ok(root) = backend.default_install_root(self.scope, &paths) {
             self.custom_prefix = root.display().to_string();
         }
+        self.refresh_discovery();
+    }
+
+    fn effective_prefix_and_root(&self) -> (Option<PathBuf>, PathBuf) {
+        let backend = native_backend();
+        let paths = HostPaths::detect();
+        let default_root = backend.default_install_root(self.scope, &paths).ok();
+        let prefix = match default_root.as_deref() {
+            Some(root) => resolve_gui_prefix(&self.custom_prefix, root),
+            None => {
+                let trimmed = self.custom_prefix.trim();
+                (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+            }
+        };
+        let install_root = match prefix.clone() {
+            Some(p) => {
+                if backend.os() == TargetOs::Macos
+                    && p.extension().and_then(|e| e.to_str()) != Some("app")
+                {
+                    p.join("Nyx.app")
+                } else {
+                    p
+                }
+            }
+            None => default_root.unwrap_or_else(|| PathBuf::from(self.custom_prefix.trim())),
+        };
+        (prefix, install_root)
+    }
+
+    fn refresh_discovery(&mut self) {
+        let backend = native_backend();
+        let paths = HostPaths::detect();
+        let current_exe = std::env::current_exe().ok();
+        let (prefix, install_root) = self.effective_prefix_and_root();
+        self.discovered = discover_all_installations(
+            prefix.as_deref(),
+            current_exe.as_deref(),
+            backend.as_ref(),
+            &paths,
+        );
+        if self.selected_install_idx >= self.discovered.len() {
+            self.selected_install_idx = 0;
+        }
+        self.is_upgrade = !self.discovered.is_empty();
+        self.existing_version = self
+            .discovered
+            .get(self.selected_install_idx)
+            .and_then(|d| d.version.clone());
+
+        let layout = backend.resolve_layout(&install_root, self.scope, &paths);
+        self.mcp_preview_exe = layout.bin_dir.join(exe_filename("nyx-mcp", backend.os()));
+        let (_shadow_report, shadow_warnings) =
+            collect_shadow_warnings(&layout.bin_dir, self.scope, backend.as_ref(), &paths);
+        self.shadow_warnings = shadow_warnings;
+    }
+
+    fn select_discovered(&mut self, idx: usize) {
+        if let Some(inst) = self.discovered.get(idx).cloned() {
+            self.selected_install_idx = idx;
+            self.existing_version = inst.version.clone();
+            self.scope = match inst.scope {
+                InstallScope::System => InstallScope::System,
+                InstallScope::User | InstallScope::Custom => InstallScope::User,
+            };
+            self.custom_prefix = inst.install_root.display().to_string();
+            let backend = native_backend();
+            let paths = HostPaths::detect();
+            let layout = backend.resolve_layout(&inst.install_root, self.scope, &paths);
+            let (_shadow_report, shadow_warnings) =
+                collect_shadow_warnings(&layout.bin_dir, self.scope, backend.as_ref(), &paths);
+            self.shadow_warnings = shadow_warnings;
+        }
+    }
+
+    fn workspace_validation_error(&self) -> Option<String> {
+        if self.mode != WizardMode::InstallOrUpgrade || self.scope == InstallScope::System {
+            return None;
+        }
+        let ws_trimmed = self.workspace_dir.trim();
+        if ws_trimmed.is_empty() {
+            return Some("Workspace folder cannot be empty.".into());
+        }
+        if let Err(e) = validate_workspace_dir_with(Path::new(ws_trimmed), &self.cfg_env) {
+            return Some(e);
+        }
+        let (_, install_root) = self.effective_prefix_and_root();
+        if paths_overlap(&install_root, Path::new(ws_trimmed), native_backend().os()) {
+            return Some(
+                "Program install folder and workspace folder cannot overlap — choose separate folders."
+                    .into(),
+            );
+        }
+        None
     }
 
     fn start_worker(&mut self, ctx: &egui::Context) {
@@ -203,6 +424,7 @@ impl WizardApp {
         self.progress_label = "Starting...".into();
         self.logs.clear();
         self.error = None;
+        self.report = None;
 
         let mode = self.mode;
         let uninstall_repair = self.uninstall_repair;
@@ -220,19 +442,26 @@ impl WizardApp {
         };
         let mut opts = TxOptions::default_user();
         opts.scope = self.scope;
-        let default_root = native_backend().default_install_root(self.scope, &HostPaths::detect()).ok();
-        opts.prefix = match default_root {
-            Some(ref root) => resolve_gui_prefix(&self.custom_prefix, root),
-            None => {
-                let trimmed = self.custom_prefix.trim();
-                (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
-            }
+        opts.prefix = self.effective_prefix_and_root().0;
+        let ws_trimmed = self.workspace_dir.trim();
+        opts.workspace_dir = if self.scope == InstallScope::System
+            || ws_trimmed.is_empty()
+            || (Path::new(ws_trimmed) == Path::new(&self.default_workspace_dir)
+                && !self.initial_ws_configured
+                && !self.workspace_explicit)
+        {
+            None
+        } else {
+            Some(PathBuf::from(ws_trimmed))
         };
         opts.add_path = self.add_path;
         opts.desktop = self.desktop;
         opts.desktop_shortcut = self.desktop_shortcut;
         opts.file_assoc = self.file_assoc;
         opts.purge_cache = self.purge_cache;
+        opts.force_terminate_procs = self.force_terminate_procs;
+        opts.force_pause_queue = self.force_pause_queue;
+        opts.force_foreign_symlinks = self.force_foreign_symlinks;
         opts.allow_root_user = self.allow_root_user;
         opts.connect_policy = connect_policy;
         let source = self.source.clone();
@@ -286,7 +515,7 @@ impl WizardApp {
             };
 
             let _ = tx.send(WorkerMsg::Finished(Box::new(
-                res.map_err(|e| e.to_string()),
+                res.map_err(|e| (failure_kind_of(&e), e.to_string())),
             )));
             ctx_clone.request_repaint();
         });
@@ -351,6 +580,13 @@ impl eframe::App for WizardApp {
         let muted = tokens::MUTED.color32(dark);
         let success = tokens::SUCCESS.color32(dark);
         let danger = tokens::DANGER.color32(dark);
+        let warn_bg = tokens::ACTIVITY_TINT.color32(dark);
+        let warn_fg = tokens::ACTIVITY_TEXT.color32(dark);
+        let ws_validation_err = self.workspace_validation_error();
+        let selected_has_manifest = self
+            .discovered
+            .get(self.selected_install_idx)
+            .is_some_and(|d| d.manifest.is_some());
 
         egui::Panel::top("setup_header")
             .frame(
@@ -394,7 +630,13 @@ impl eframe::App for WizardApp {
                         egui::Layout::right_to_left(egui::Align::Center),
                         |ui| match self.step {
                             Step::Welcome => {
-                                let next_label = if self.mode == WizardMode::UninstallOrRepair {
+                                let wants_uninstall = self.mode == WizardMode::InstallOrUpgrade
+                                    && !self.discovered.is_empty()
+                                    && self.existing_choice == ExistingInstallChoice::UninstallFirst
+                                    && selected_has_manifest;
+                                let next_label = if self.mode == WizardMode::UninstallOrRepair
+                                    || wants_uninstall
+                                {
                                     "Continue"
                                 } else if self.is_upgrade {
                                     "Configure upgrade"
@@ -406,11 +648,16 @@ impl eframe::App for WizardApp {
                                         egui::Button::new(
                                             RichText::new(next_label).color(on_accent).strong(),
                                         )
-                                        .fill(accent)
-                                        .min_size(Vec2::new(120.0, 32.0)),
+                                        .fill(if wants_uninstall { danger } else { accent })
+                                        .min_size(Vec2::new(130.0, 32.0)),
                                     )
                                     .clicked()
                                 {
+                                    if wants_uninstall {
+                                        self.select_discovered(self.selected_install_idx);
+                                        self.mode = WizardMode::UninstallOrRepair;
+                                        self.uninstall_repair = false;
+                                    }
                                     self.step = Step::Options;
                                 }
                                 if ui
@@ -439,7 +686,8 @@ impl eframe::App for WizardApp {
                                     accent
                                 };
                                 if ui
-                                    .add(
+                                    .add_enabled(
+                                        ws_validation_err.is_none(),
                                         egui::Button::new(
                                             RichText::new(act_label).color(on_accent).strong(),
                                         )
@@ -448,12 +696,22 @@ impl eframe::App for WizardApp {
                                     )
                                     .clicked()
                                 {
+                                    self.force_terminate_procs = false;
+                                    self.force_pause_queue = false;
+                                    self.force_foreign_symlinks = false;
                                     self.start_worker(&ctx);
                                 }
                                 if ui
                                     .add(egui::Button::new("Back").min_size(Vec2::new(80.0, 32.0)))
                                     .clicked()
                                 {
+                                    if self.mode == WizardMode::UninstallOrRepair
+                                        && self.source.is_some()
+                                        && self.existing_choice
+                                            == ExistingInstallChoice::UninstallFirst
+                                    {
+                                        self.mode = WizardMode::InstallOrUpgrade;
+                                    }
                                     self.step = Step::Welcome;
                                 }
                             }
@@ -472,6 +730,46 @@ impl eframe::App for WizardApp {
                                     .clicked()
                                 {
                                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                }
+                                if self.error.is_some()
+                                    && ui
+                                        .add(
+                                            egui::Button::new("Back")
+                                                .min_size(Vec2::new(80.0, 32.0)),
+                                        )
+                                        .clicked()
+                                {
+                                    self.error = None;
+                                    self.step = Step::Options;
+                                }
+                                if self.error.is_none()
+                                    && self.mode == WizardMode::UninstallOrRepair
+                                    && self.source.is_some()
+                                    && self
+                                        .report
+                                        .as_ref()
+                                        .is_some_and(|r| r.action == "uninstall")
+                                    && ui
+                                        .add(
+                                            egui::Button::new(format!(
+                                                "Install nyx v{}",
+                                                self.source_version
+                                            ))
+                                            .min_size(Vec2::new(140.0, 32.0)),
+                                        )
+                                        .clicked()
+                                {
+                                    self.mode = WizardMode::InstallOrUpgrade;
+                                    self.existing_choice = ExistingInstallChoice::UpgradeOrReplace;
+                                    self.uninstall_repair = false;
+                                    self.error = None;
+                                    self.report = None;
+                                    self.force_terminate_procs = false;
+                                    self.force_pause_queue = false;
+                                    self.force_foreign_symlinks = false;
+                                    self.scope = InstallScope::User;
+                                    self.sync_default_prefix_for_scope();
+                                    self.step = Step::Options;
                                 }
                                 if self.error.is_none() && self.mode == WizardMode::InstallOrUpgrade
                                 {
@@ -511,14 +809,126 @@ impl eframe::App for WizardApp {
                         ui.label(
                             RichText::new(match self.mode {
                                 WizardMode::UninstallOrRepair => "Uninstall or Repair nyx",
-                                WizardMode::InstallOrUpgrade if self.is_upgrade => "Upgrade existing nyx installation",
-                                WizardMode::InstallOrUpgrade => "Finite-element photonics, phononics & electromagnetics",
+                                WizardMode::InstallOrUpgrade if self.is_upgrade => {
+                                    "Manage or upgrade existing nyx installation"
+                                }
+                                WizardMode::InstallOrUpgrade => {
+                                    "Finite-element photonics, phononics & electromagnetics"
+                                }
                             })
                             .size(18.0)
                             .strong()
                             .color(text_col),
                         );
                         ui.add_space(10.0);
+
+                        if self.mode == WizardMode::InstallOrUpgrade && !self.discovered.is_empty()
+                        {
+                            egui::Frame::new()
+                                .fill(card_fill)
+                                .stroke(Stroke::new(1.0, sep))
+                                .corner_radius(CornerRadius::same(10))
+                                .inner_margin(Margin::same(14))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.label(
+                                        RichText::new("EXISTING INSTALLATION DETECTED")
+                                            .size(12.0)
+                                            .strong()
+                                            .color(muted),
+                                    );
+                                    ui.add_space(4.0);
+                                    let multi = self.discovered.len() > 1;
+                                    let mut picked_idx = self.selected_install_idx;
+                                    for (idx, inst) in self.discovered.iter().enumerate() {
+                                        let scope_name = match inst.scope {
+                                            InstallScope::User => "User",
+                                            InstallScope::System => "System",
+                                            InstallScope::Custom => "Custom",
+                                        };
+                                        let ver = inst.version.as_deref().unwrap_or("unmanifested");
+                                        let label = format!(
+                                            "[{scope_name}] {} ({ver})",
+                                            inst.install_root.display()
+                                        );
+                                        if multi {
+                                            ui.radio_value(&mut picked_idx, idx, label);
+                                        } else {
+                                            ui.label(RichText::new(label).monospace().size(12.0));
+                                        }
+                                    }
+                                    if picked_idx != self.selected_install_idx {
+                                        self.select_discovered(picked_idx);
+                                    }
+
+                                    let sel_ver = self
+                                        .discovered
+                                        .get(self.selected_install_idx)
+                                        .and_then(|d| d.version.as_deref());
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new(compare_versions_label(
+                                            sel_ver,
+                                            &self.source_version,
+                                        ))
+                                        .strong(),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.radio_value(
+                                        &mut self.existing_choice,
+                                        ExistingInstallChoice::UpgradeOrReplace,
+                                        "Upgrade or install over existing location",
+                                    );
+                                    if selected_has_manifest {
+                                        ui.radio_value(
+                                            &mut self.existing_choice,
+                                            ExistingInstallChoice::UninstallFirst,
+                                            "Uninstall existing installation",
+                                        );
+                                    } else {
+                                        self.existing_choice =
+                                            ExistingInstallChoice::UpgradeOrReplace;
+                                        ui.label(
+                                            RichText::new(
+                                                "Unmanifested folder cannot be safely uninstalled automatically — choose another folder in Options or remove it manually.",
+                                            )
+                                            .size(12.0)
+                                            .color(muted),
+                                        );
+                                    }
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Your projects in {} will be preserved.",
+                                            self.workspace_dir
+                                        ))
+                                        .color(success),
+                                    );
+                                });
+                            ui.add_space(10.0);
+                        }
+
+                        if !self.shadow_warnings.is_empty() {
+                            egui::Frame::new()
+                                .fill(warn_bg)
+                                .stroke(Stroke::new(1.0, warn_fg))
+                                .corner_radius(CornerRadius::same(10))
+                                .inner_margin(Margin::same(12))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.label(
+                                        RichText::new("PATH CONFLICT WARNING")
+                                            .size(12.0)
+                                            .strong()
+                                            .color(warn_fg),
+                                    );
+                                    for w in &self.shadow_warnings {
+                                        ui.label(RichText::new(w).size(12.0).color(warn_fg));
+                                    }
+                                });
+                            ui.add_space(10.0);
+                        }
+
                         egui::Frame::new()
                             .fill(card_fill)
                             .stroke(Stroke::new(1.0, sep))
@@ -544,11 +954,17 @@ impl eframe::App for WizardApp {
                                     .color(muted),
                                 );
                             });
-                        ui.add_space(10.0);
-                        ui.label(
-                            RichText::new("Your projects and simulation runs remain untouched in Documents/nyx.")
+
+                        if self.mode == WizardMode::UninstallOrRepair {
+                            ui.add_space(10.0);
+                            ui.label(
+                                RichText::new(format!(
+                                    "Your projects in {} will NOT be deleted.",
+                                    self.workspace_dir
+                                ))
                                 .color(success),
-                        );
+                            );
+                        }
                     }
                     Step::Options => {
                         if self.mode == WizardMode::UninstallOrRepair {
@@ -562,11 +978,21 @@ impl eframe::App for WizardApp {
                                     ui.label(RichText::new("ACTION").size(12.0).strong().color(muted));
                                     ui.radio_value(&mut self.uninstall_repair, false, "Uninstall nyx from this machine");
                                     ui.radio_value(&mut self.uninstall_repair, true, "Repair / verify installed files and integrations");
-                                    ui.add_space(8.0);
+                                    ui.add_space(6.0);
                                     ui.label(
-                                        RichText::new("Your simulations and workflows in Documents/nyx will NOT be deleted.")
-                                            .color(success)
-                                            .strong(),
+                                        RichText::new(format!("Target folder: {}", self.custom_prefix))
+                                            .monospace()
+                                            .size(12.0)
+                                            .color(muted),
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Your simulations and workflows in {} will NOT be deleted.",
+                                            self.workspace_dir
+                                        ))
+                                        .color(success)
+                                        .strong(),
                                     );
                                     if !self.uninstall_repair {
                                         ui.add_space(6.0);
@@ -596,13 +1022,82 @@ impl eframe::App for WizardApp {
                                     }
                                 });
                                 ui.horizontal(|ui| {
-                                    ui.add(egui::TextEdit::singleline(&mut self.custom_prefix).desired_width(420.0));
+                                    let edit_w = (ui.available_width() - 96.0).max(200.0);
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::singleline(&mut self.custom_prefix)
+                                                .desired_width(edit_w),
+                                        )
+                                        .changed()
+                                    {
+                                        self.refresh_discovery();
+                                    }
                                     if ui.button("Browse...").clicked() {
                                         if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                                            self.custom_prefix = dir.join("nyx").display().to_string();
+                                            self.custom_prefix =
+                                                choose_install_prefix(&dir, native_backend().os())
+                                                    .display()
+                                                    .to_string();
+                                            self.refresh_discovery();
                                         }
                                     }
                                 });
+                            });
+                        ui.add_space(10.0);
+
+                        egui::Frame::new()
+                            .fill(card_fill)
+                            .stroke(Stroke::new(1.0, sep))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::same(14))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(RichText::new("WORKSPACE FOLDER (PROJECTS & RUNS)").size(12.0).strong().color(muted));
+                                if self.scope == InstallScope::System {
+                                    ui.label(
+                                        RichText::new(
+                                            "Per-user workspace location is not modified by a system-wide install. Each user can configure it in nyx Settings.",
+                                        )
+                                        .size(12.0)
+                                        .color(muted),
+                                    );
+                                } else {
+                                    ui.horizontal(|ui| {
+                                        let edit_w = (ui.available_width() - 96.0).max(200.0);
+                                        if ui
+                                            .add(
+                                                egui::TextEdit::singleline(&mut self.workspace_dir)
+                                                    .desired_width(edit_w),
+                                            )
+                                            .changed()
+                                        {
+                                            self.workspace_explicit = true;
+                                        }
+                                        if ui.button("Browse...").clicked() {
+                                            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                                                self.workspace_dir = dir.display().to_string();
+                                                self.workspace_explicit = true;
+                                            }
+                                        }
+                                    });
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new("Where projects, simulations, and queue runs are saved.")
+                                                .size(12.0)
+                                                .color(muted),
+                                        );
+                                        if Path::new(self.workspace_dir.trim())
+                                            != Path::new(&self.default_workspace_dir)
+                                            && ui.small_button("Reset to default").clicked()
+                                        {
+                                            self.workspace_dir = self.default_workspace_dir.clone();
+                                            self.workspace_explicit = self.initial_ws_configured;
+                                        }
+                                    });
+                                    if let Some(ref err) = ws_validation_err {
+                                        ui.label(RichText::new(err).size(12.0).color(danger));
+                                    }
+                                }
                             });
                         ui.add_space(10.0);
 
@@ -679,11 +1174,173 @@ impl eframe::App for WizardApp {
                         }
                     }
                     Step::Done => {
-                        if let Some(err) = &self.error {
-                            ui.label(RichText::new("Operation did not complete").size(18.0).strong().color(danger));
+                        if let Some((kind, err)) = self.error.clone() {
+                            ui.label(
+                                RichText::new("Operation did not complete")
+                                    .size(18.0)
+                                    .strong()
+                                    .color(danger),
+                            );
                             ui.add_space(6.0);
-                            ui.label(RichText::new(err).monospace().color(danger));
-                        } else if let Some(rep) = &self.report {
+                            ui.label(RichText::new(&err).monospace().color(danger));
+                            ui.add_space(10.0);
+
+                            egui::Frame::new()
+                                .fill(card_fill)
+                                .stroke(Stroke::new(1.0, sep))
+                                .corner_radius(CornerRadius::same(10))
+                                .inner_margin(Margin::same(14))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.label(
+                                        RichText::new("RECOVERY OPTIONS")
+                                            .size(12.0)
+                                            .strong()
+                                            .color(muted),
+                                    );
+                                    ui.add_space(4.0);
+                                    match kind {
+                                        TxFailureKind::RunningProcesses(ref procs) => {
+                                            for p in procs {
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "• pid {} ({}) — {}",
+                                                        p.pid,
+                                                        p.name,
+                                                        p.exe_path.display()
+                                                    ))
+                                                    .size(12.0)
+                                                    .color(muted),
+                                                );
+                                            }
+                                            ui.add_space(6.0);
+                                            if ui.button("Close running nyx & retry").clicked() {
+                                                self.force_terminate_procs = true;
+                                                self.start_worker(&ctx);
+                                            }
+                                        }
+                                        TxFailureKind::BusySharedQueue {
+                                            ref workspace,
+                                            open_items,
+                                            active_runner,
+                                        } => {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "Shared queue in {} has {open_items} open item(s) (active runner: {active_runner}).",
+                                                    workspace.display()
+                                                ))
+                                                .size(12.0)
+                                                .color(muted),
+                                            );
+                                            ui.add_space(6.0);
+                                            if ui.button("Pause queue & retry").clicked() {
+                                                self.force_pause_queue = true;
+                                                self.start_worker(&ctx);
+                                            }
+                                        }
+                                        TxFailureKind::AnotherInstallerRunning {
+                                            pid,
+                                            ref lock_path,
+                                        } => {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "Lock held by pid {pid} ({}). Wait for it to exit and retry.",
+                                                    lock_path.display()
+                                                ))
+                                                .size(12.0)
+                                                .color(muted),
+                                            );
+                                            ui.add_space(6.0);
+                                            if ui.button("Retry").clicked() {
+                                                self.start_worker(&ctx);
+                                            }
+                                        }
+                                        TxFailureKind::ElevationRequired => {
+                                            if self.scope == InstallScope::System {
+                                                if ui.button("Switch to Current user").clicked() {
+                                                    self.scope = InstallScope::User;
+                                                    self.sync_default_prefix_for_scope();
+                                                    self.error = None;
+                                                    self.step = Step::Options;
+                                                }
+                                                ui.add_space(6.0);
+                                            }
+                                            let setup_exe = std::env::current_exe()
+                                                .unwrap_or_else(|_| PathBuf::from("nyx-setup"));
+                                            let (pref, _) = self.effective_prefix_and_root();
+                                            let cmd = format_elevation_command_for(
+                                                &setup_exe,
+                                                self.mode,
+                                                self.uninstall_repair,
+                                                self.scope,
+                                                pref.as_deref(),
+                                                native_backend().os(),
+                                            );
+                                            ui.label(
+                                                RichText::new("Or run elevated from a terminal:")
+                                                    .size(12.0)
+                                                    .color(muted),
+                                            );
+                                            ui.horizontal(|ui| {
+                                                let mut cmd_view = cmd.clone();
+                                                let w = (ui.available_width() - 120.0).max(200.0);
+                                                ui.add(
+                                                    egui::TextEdit::singleline(&mut cmd_view)
+                                                        .desired_width(w)
+                                                        .font(egui::TextStyle::Monospace),
+                                                );
+                                                if ui.button("Copy command").clicked() {
+                                                    ctx.copy_text(cmd);
+                                                    self.copied_snippet =
+                                                        Some("Copied elevation command".into());
+                                                }
+                                            });
+                                            if let Some(ref msg) = self.copied_snippet {
+                                                ui.label(RichText::new(msg).color(success).size(12.0));
+                                            }
+                                        }
+                                        TxFailureKind::NonEmptyTargetDir(_)
+                                        | TxFailureKind::WorkspaceOverlap { .. } => {
+                                            ui.label(
+                                                RichText::new(
+                                                    "Go back to Options to choose a different folder.",
+                                                )
+                                                .size(12.0)
+                                                .color(muted),
+                                            );
+                                            ui.add_space(6.0);
+                                            if ui.button("Change folder").clicked() {
+                                                self.error = None;
+                                                self.step = Step::Options;
+                                            }
+                                        }
+                                        TxFailureKind::ForeignSymlink(ref link) => {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "Conflicting symlink at {}",
+                                                    link.display()
+                                                ))
+                                                .size(12.0)
+                                                .color(muted),
+                                            );
+                                            ui.add_space(6.0);
+                                            if ui.button("Replace conflicting launcher & retry").clicked() {
+                                                self.force_foreign_symlinks = true;
+                                                self.start_worker(&ctx);
+                                            }
+                                        }
+                                        TxFailureKind::Integrity | TxFailureKind::Other => {
+                                            ui.label(
+                                                RichText::new(
+                                                    "Click Back to adjust your choices or Close to exit.",
+                                                )
+                                                .size(12.0)
+                                                .color(muted),
+                                            );
+                                        }
+                                    }
+                                });
+                        } else if let Some(ref rep) = self.report {
                             ui.label(
                                 RichText::new(format!("nyx {} finished cleanly", rep.action))
                                     .size(18.0)
@@ -691,7 +1348,27 @@ impl eframe::App for WizardApp {
                                     .color(success),
                             );
                             ui.add_space(8.0);
-                            ui.label(RichText::new(format!("Location: {}", rep.install_root)).monospace());
+                            ui.label(RichText::new(format!("Program: {}", rep.install_root)).monospace());
+                            if rep.scope != InstallScope::System {
+                                ui.label(
+                                    RichText::new(format!("Workspace: {}", self.workspace_dir))
+                                        .monospace(),
+                                );
+                            }
+                            if !rep.warnings.is_empty() {
+                                ui.add_space(8.0);
+                                egui::Frame::new()
+                                    .fill(warn_bg)
+                                    .stroke(Stroke::new(1.0, warn_fg))
+                                    .corner_radius(CornerRadius::same(10))
+                                    .inner_margin(Margin::same(10))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        for w in &rep.warnings {
+                                            ui.label(RichText::new(w).size(12.0).color(warn_fg));
+                                        }
+                                    });
+                            }
                             for h in &rep.ai_hosts {
                                 if h.action == "connected" || h.action == "disconnected" {
                                     ui.label(format!("  • {}: {}", h.id, h.action));
@@ -727,5 +1404,45 @@ mod tests {
         opts.prefix = resolve_gui_prefix("/opt/custom/nyx", &default_user);
         assert_eq!(opts.prefix, Some(PathBuf::from("/opt/custom/nyx")));
         assert_eq!(opts.effective_scope(), InstallScope::Custom);
+    }
+
+    #[test]
+    fn choose_install_prefix_avoids_double_nyx_and_detects_existing_tree() {
+        assert_eq!(
+            choose_install_prefix_for(Path::new("/opt/tools"), "nyx"),
+            PathBuf::from("/opt/tools/nyx")
+        );
+        assert_eq!(
+            choose_install_prefix_for(Path::new("/opt/tools/nyx"), "nyx"),
+            PathBuf::from("/opt/tools/nyx")
+        );
+        assert_eq!(
+            choose_install_prefix_for(Path::new("C:/Apps/NYX"), "nyx.exe"),
+            PathBuf::from("C:/Apps/NYX")
+        );
+    }
+
+    #[test]
+    fn format_elevation_command_handles_windows_and_unix() {
+        let win_cmd = format_elevation_command_for(
+            Path::new("C:\\Users\\Alice Smith\\nyx-setup.exe"),
+            WizardMode::InstallOrUpgrade,
+            false,
+            InstallScope::System,
+            None,
+            TargetOs::Windows,
+        );
+        assert!(win_cmd.starts_with("& \""));
+        assert!(win_cmd.contains("install --system --cli"));
+
+        let lin_cmd = format_elevation_command_for(
+            Path::new("/tmp/nyx-setup"),
+            WizardMode::UninstallOrRepair,
+            false,
+            InstallScope::System,
+            None,
+            TargetOs::Linux,
+        );
+        assert_eq!(lin_cmd, "sudo /tmp/nyx-setup uninstall --system --cli");
     }
 }

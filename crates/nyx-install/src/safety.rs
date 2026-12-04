@@ -702,6 +702,57 @@ fn verify_no_symlinks_inside_dir(root: &Path) -> Result<()> {
     Ok(())
 }
 
+fn resolved_path_key(p: &Path, os: TargetOs) -> String {
+    let norm = normalize_lexical(p);
+    let mut deepest = norm.clone();
+    let mut tail = Vec::new();
+    while std::fs::symlink_metadata(&deepest).is_err() {
+        let Some(name) = deepest.file_name().map(std::ffi::OsStr::to_os_string) else {
+            break;
+        };
+        tail.push(name);
+        match deepest.parent() {
+            Some(parent) => deepest = parent.to_path_buf(),
+            None => break,
+        }
+    }
+    if let Ok(canon) = std::fs::canonicalize(&deepest) {
+        let mut combined = nyx_connect::plain_path(canon);
+        for seg in tail.iter().rev() {
+            combined.push(seg);
+        }
+        path_key(os, &combined)
+    } else {
+        path_key(os, &norm)
+    }
+}
+
+fn keys_overlap(ka: &str, kb: &str) -> bool {
+    if ka == kb {
+        return true;
+    }
+    if ka.strip_prefix(kb).is_some_and(|rest| rest.starts_with('/') || kb.ends_with('/')) {
+        return true;
+    }
+    if kb.strip_prefix(ka).is_some_and(|rest| rest.starts_with('/') || ka.ends_with('/')) {
+        return true;
+    }
+    false
+}
+
+/// Returns `true` when `a` and `b` denote the same directory or one nests inside the other
+/// (comparing both lexical paths and resolved canonical ancestors).
+pub fn paths_overlap(a: &Path, b: &Path, os: TargetOs) -> bool {
+    let ka = path_key(os, a);
+    let kb = path_key(os, b);
+    if keys_overlap(&ka, &kb) {
+        return true;
+    }
+    let ra = resolved_path_key(a, os);
+    let rb = resolved_path_key(b, os);
+    keys_overlap(&ra, &rb)
+}
+
 /// Validates that `install_root` is safe to install into or uninstall from.
 /// Rejects filesystem roots, home directories, `Documents`, `Documents/nyx`, system directories,
 /// bare temp dirs, world-writable non-sticky parents, symlinks/reparse points at or inside
@@ -709,10 +760,34 @@ fn verify_no_symlinks_inside_dir(root: &Path) -> Result<()> {
 pub fn validate_install_root(
     root: &Path,
     os: TargetOs,
+    scope: InstallScope,
+    home: Option<&Path>,
+    local_appdata: Option<&Path>,
+    program_files: Option<&Path>,
+    allow_existing_non_nyx: bool,
+) -> Result<()> {
+    validate_install_root_with_workspace(
+        root,
+        os,
+        scope,
+        home,
+        local_appdata,
+        program_files,
+        None,
+        allow_existing_non_nyx,
+    )
+}
+
+/// Like [`validate_install_root`], additionally blocking overlap with an explicit `workspace_dir`.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_install_root_with_workspace(
+    root: &Path,
+    os: TargetOs,
     _scope: InstallScope,
     home: Option<&Path>,
     local_appdata: Option<&Path>,
     program_files: Option<&Path>,
+    workspace_dir: Option<&Path>,
     allow_existing_non_nyx: bool,
 ) -> Result<()> {
     if root.as_os_str().is_empty() || root.as_os_str().to_string_lossy().contains('\0') {
@@ -731,6 +806,23 @@ pub fn validate_install_root(
         let b = key.as_bytes();
         if b.len() <= 3 && b.get(1) == Some(&b':') {
             bail!("refusing to target drive root {}", norm.display());
+        }
+    }
+
+    if let Some(ws) = workspace_dir {
+        if paths_overlap(&norm, ws, os) {
+            return Err(anyhow::Error::new(crate::tx::ExitError::with_kind(
+                1,
+                crate::tx::TxFailureKind::WorkspaceOverlap {
+                    install_root: norm.clone(),
+                    workspace: ws.to_path_buf(),
+                },
+                format!(
+                    "refusing install folder '{}' because it overlaps workspace folder '{}'",
+                    norm.display(),
+                    ws.display()
+                ),
+            )));
         }
     }
 
@@ -753,10 +845,17 @@ pub fn validate_install_root(
     // Never install into or delete a live nyx workspace directory containing `workspace.json`.
     let ws_marker = norm.join("workspace.json");
     if std::fs::symlink_metadata(&ws_marker).is_ok() || ws_marker.is_file() {
-        bail!(
-            "refusing '{}' because it is a nyx user workspace (contains workspace.json)",
-            norm.display()
-        );
+        return Err(anyhow::Error::new(crate::tx::ExitError::with_kind(
+            1,
+            crate::tx::TxFailureKind::WorkspaceOverlap {
+                install_root: norm.clone(),
+                workspace: norm.clone(),
+            },
+            format!(
+                "refusing '{}' because it is a nyx user workspace (contains workspace.json)",
+                norm.display()
+            ),
+        )));
     }
 
     if norm_exists {
@@ -780,10 +879,14 @@ pub fn validate_install_root(
             .map(|mut rd| rd.next().is_some())
             .unwrap_or(false);
         if non_empty && !has_manifest && !has_nyx_bin {
-            bail!(
-                "target directory '{}' already exists and is not an existing nyx installation (pass --force or choose an empty folder)",
-                norm.display()
-            );
+            return Err(anyhow::Error::new(crate::tx::ExitError::with_kind(
+                1,
+                crate::tx::TxFailureKind::NonEmptyTargetDir(norm.clone()),
+                format!(
+                    "target directory '{}' already exists and is not an existing nyx installation (pass --force or choose an empty folder)",
+                    norm.display()
+                ),
+            )));
         }
     }
 

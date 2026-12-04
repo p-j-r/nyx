@@ -96,6 +96,10 @@ fn pack_install_batch_script_mcp_and_uninstall_preserve_user_data() {
         .current_dir(&empty_cwd)
         .env("HOME", &fake_home)
         .env("USERPROFILE", &fake_home)
+        .env("APPDATA", fake_home.join("AppData/Roaming"))
+        .env("LOCALAPPDATA", fake_home.join("AppData/Local"))
+        .env("XDG_CONFIG_HOME", fake_home.join(".config"))
+        .env("NYX_NO_USER_CONFIG", "1")
         .env("NYX_WORKSPACE", &docs_nyx)
         .args([
             "install",
@@ -155,6 +159,10 @@ fn pack_install_batch_script_mcp_and_uninstall_preserve_user_data() {
         .current_dir(&empty_cwd)
         .env("HOME", &fake_home)
         .env("USERPROFILE", &fake_home)
+        .env("APPDATA", fake_home.join("AppData/Roaming"))
+        .env("LOCALAPPDATA", fake_home.join("AppData/Local"))
+        .env("XDG_CONFIG_HOME", fake_home.join(".config"))
+        .env("NYX_NO_USER_CONFIG", "1")
         .env("NYX_WORKSPACE", &docs_nyx)
         .args(["--batch", &cap_example.to_string_lossy()])
         .output()
@@ -177,6 +185,10 @@ fn pack_install_batch_script_mcp_and_uninstall_preserve_user_data() {
         .current_dir(&empty_cwd)
         .env("HOME", &fake_home)
         .env("USERPROFILE", &fake_home)
+        .env("APPDATA", fake_home.join("AppData/Roaming"))
+        .env("LOCALAPPDATA", fake_home.join("AppData/Local"))
+        .env("XDG_CONFIG_HOME", fake_home.join(".config"))
+        .env("NYX_NO_USER_CONFIG", "1")
         .args([
             "run",
             &nys_path.to_string_lossy(),
@@ -203,6 +215,10 @@ fn pack_install_batch_script_mcp_and_uninstall_preserve_user_data() {
         .current_dir(&empty_cwd)
         .env("HOME", &fake_home)
         .env("USERPROFILE", &fake_home)
+        .env("APPDATA", fake_home.join("AppData/Roaming"))
+        .env("LOCALAPPDATA", fake_home.join("AppData/Local"))
+        .env("XDG_CONFIG_HOME", fake_home.join(".config"))
+        .env("NYX_NO_USER_CONFIG", "1")
         .env("NYX_WORKSPACE", &docs_nyx)
         .args(["uninstall", "--yes", "--json"])
         .output()

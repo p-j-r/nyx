@@ -9,6 +9,7 @@ use nyx_install::bundle::{
     PayloadSource, PayloadVerifier, StagedItem, CODEC_ZLIB_RS, TRAILER_LEN, TRAILER_MAGIC,
 };
 use nyx_install::connect_hook::ConnectPolicy;
+use nyx_install::discovery::{analyze_path_conflicts, discover_all_installations};
 use nyx_install::manifest::{
     resolve_manifest_path, FileBase, FileRole, InstallManifest, InstallScope, TargetOs,
 };
@@ -19,8 +20,13 @@ use nyx_install::platform::windows::{
 };
 use nyx_install::platform::{upsert_marked_block, FakePlatformBackend, HostPaths};
 use nyx_install::process::{ProcessInspector, QueueStatus, RunningProc};
-use nyx_install::safety::{file_blake3_hex, validate_install_root, validate_rel_path};
-use nyx_install::tx::{run_doctor, run_install_or_upgrade, run_repair, run_uninstall, TxOptions};
+use nyx_install::safety::{
+    file_blake3_hex, paths_overlap, validate_install_root, validate_rel_path,
+};
+use nyx_install::tx::{
+    failure_kind_of, run_doctor, run_install_or_upgrade, run_repair, run_status, run_uninstall,
+    TxFailureKind, TxOptions,
+};
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -761,6 +767,10 @@ fn default_root_rejects_missing_home_and_xdg_and_bare_temp_is_forbidden() {
         program_files: None,
         program_data: None,
         xdg_data_home: None,
+        xdg_config_home: None,
+        cargo_home: None,
+        path_env: None,
+        no_user_config: false,
         shell: None,
         display: None,
         wayland_display: None,
@@ -782,4 +792,224 @@ fn default_root_rejects_missing_home_and_xdg_and_bare_temp_is_forbidden() {
         false
     )
     .is_err());
+}
+
+#[test]
+fn workspace_config_persists_rejects_overlap_and_rolls_back_on_failure() {
+    let sb = TempSandbox::new("ws_cfg");
+    let os = TargetOs::current();
+    let paths = HostPaths::sandboxed(&sb.root, os);
+    let prefix = sb.root.join("inst");
+    let pack = build_test_nyxpack(
+        &sb.root,
+        os,
+        "0.3.1",
+        &[("nyx", FileBase::Bin, FileRole::Binary, b"NYX")],
+    );
+
+    // 1. Overlapping workspace_dir inside install_root is rejected cleanly.
+    let backend = FakePlatformBackend::new(os);
+    let inspector = FakeProcessInspector::default();
+    let mut bad_opts = base_tx_opts(prefix.clone());
+    bad_opts.workspace_dir = Some(prefix.join("ws"));
+    let err = run_install_or_upgrade(
+        "install",
+        &PayloadSource::NyxPack { path: pack.clone() },
+        &bad_opts,
+        &backend,
+        &inspector,
+        &paths,
+        &mut |_| {},
+    )
+    .unwrap_err();
+    assert!(matches!(failure_kind_of(&err), TxFailureKind::WorkspaceOverlap { .. }));
+    assert!(paths_overlap(&prefix, &prefix.join("ws"), os));
+    assert!(!paths_overlap(&prefix, &sb.root.join("inst2"), os));
+
+    // 2. --system + --workspace fails with exit code 2.
+    let mut sys_opts = TxOptions::default_user();
+    sys_opts.scope = InstallScope::System;
+    sys_opts.workspace_dir = Some(sb.root.join("ws_sys"));
+    backend.state.lock().unwrap().elevated = true;
+    let err2 = run_install_or_upgrade(
+        "install",
+        &PayloadSource::NyxPack { path: pack.clone() },
+        &sys_opts,
+        &backend,
+        &inspector,
+        &paths,
+        &mut |_| {},
+    )
+    .unwrap_err();
+    assert_eq!(nyx_install::tx::exit_code_of(&err2), 2);
+
+    // 3. Valid custom workspace writes config.json, and dry-run never touches config.json.
+    let ws1 = sb.root.join("work_one");
+    let mut dry_opts = base_tx_opts(prefix.clone());
+    dry_opts.workspace_dir = Some(ws1.clone());
+    dry_opts.dry_run = true;
+    let dry_rep = run_install_or_upgrade(
+        "install",
+        &PayloadSource::NyxPack { path: pack.clone() },
+        &dry_opts,
+        &backend,
+        &inspector,
+        &paths,
+        &mut |_| {},
+    )
+    .unwrap();
+    assert!(dry_rep.ok);
+    let cfg_env = paths.workspace_config_env(os);
+    assert_eq!(nyx_store::workspace::read_configured_workspace_with(&cfg_env), None);
+
+    let mut ok_opts = base_tx_opts(prefix.clone());
+    ok_opts.workspace_dir = Some(ws1.clone());
+    let ok_rep = run_install_or_upgrade(
+        "install",
+        &PayloadSource::NyxPack { path: pack.clone() },
+        &ok_opts,
+        &backend,
+        &inspector,
+        &paths,
+        &mut |_| {},
+    )
+    .unwrap();
+    assert!(ok_rep.ok);
+    assert_eq!(
+        nyx_store::workspace::read_configured_workspace_with(&cfg_env),
+        Some(ws1.clone())
+    );
+
+    // 4. Failed upgrade attempting to change workspace rolls config.json back to ws1!
+    let ws2 = sb.root.join("work_two");
+    let mut fail_opts = base_tx_opts(prefix);
+    fail_opts.workspace_dir = Some(ws2);
+    backend.state.lock().unwrap().inject_fail_phase = Some("desktop");
+    assert!(run_install_or_upgrade(
+        "upgrade",
+        &PayloadSource::NyxPack { path: pack },
+        &fail_opts,
+        &backend,
+        &inspector,
+        &paths,
+        &mut |_| {},
+    )
+    .is_err());
+    assert_eq!(
+        nyx_store::workspace::read_configured_workspace_with(&cfg_env),
+        Some(ws1),
+        "failed tx must roll back config.json to previous workspace"
+    );
+}
+
+#[test]
+fn granular_force_flags_isolate_process_kill_from_non_empty_dir_guard() {
+    let sb = TempSandbox::new("granular");
+    let paths = HostPaths::sandboxed(&sb.root, TargetOs::Linux);
+    let prefix = sb.root.join("foreign_dir");
+    fs::create_dir_all(&prefix).unwrap();
+    fs::write(prefix.join("user_notes.txt"), b"important").unwrap();
+    let pack = build_test_nyxpack(
+        &sb.root,
+        TargetOs::Linux,
+        "0.3.1",
+        &[("nyx", FileBase::Bin, FileRole::Binary, b"NYX")],
+    );
+
+    let backend = FakePlatformBackend::new(TargetOs::Linux);
+    let inspector = FakeProcessInspector::default();
+    inspector.procs.lock().unwrap().push(RunningProc {
+        pid: 9991,
+        exe_path: prefix.join("bin/nyx"),
+        name: "nyx".into(),
+    });
+
+    // force_terminate_procs alone must still fail on non-empty foreign target dir!
+    let mut opts = base_tx_opts(prefix);
+    opts.force_terminate_procs = true;
+    let err = run_install_or_upgrade(
+        "install",
+        &PayloadSource::NyxPack { path: pack },
+        &opts,
+        &backend,
+        &inspector,
+        &paths,
+        &mut |_| {},
+    )
+    .unwrap_err();
+    assert!(matches!(failure_kind_of(&err), TxFailureKind::NonEmptyTargetDir(_)));
+    assert!(inspector.terminated.lock().unwrap().is_empty());
+}
+
+#[test]
+fn multi_scope_discovery_and_path_shadowing_doctor_check_are_hermetic() {
+    let sb = TempSandbox::new("shadow");
+    let os = TargetOs::Windows;
+    let mut paths = HostPaths::sandboxed(&sb.root, os);
+    let user_root = nyx_install::platform::windows::default_root(InstallScope::User, &paths).unwrap();
+    let sys_root = nyx_install::platform::windows::default_root(InstallScope::System, &paths).unwrap();
+
+    // Seed fake Cargo install and unmanifested ~/.cargo (which MUST NOT be detected as an install root!).
+    let cargo_bin = paths.home.as_ref().unwrap().join(".cargo").join("bin");
+    fs::create_dir_all(&cargo_bin).unwrap();
+    fs::write(cargo_bin.join("nyx.exe"), b"CARGO").unwrap();
+
+    // Seed an unmanifested legacy install in System ARP + real manifested install in User root.
+    fs::create_dir_all(sys_root.join("bin")).unwrap();
+    fs::write(sys_root.join("bin/nyx.exe"), b"SYS").unwrap();
+
+    let pack = build_test_nyxpack(
+        &sb.root,
+        os,
+        "0.3.1",
+        &[("nyx.exe", FileBase::Bin, FileRole::Binary, b"USER")],
+    );
+    let backend = FakePlatformBackend::new(os);
+    let inspector = FakeProcessInspector::default();
+    let mut opts = TxOptions::default_user();
+    opts.connect_policy = ConnectPolicy::None;
+    opts.run_mcp_smoke = false;
+
+    // Install User copy; also simulate System ARP & HKLM Path precedence in FakePlatformBackend.
+    let rep = run_install_or_upgrade(
+        "install",
+        &PayloadSource::NyxPack { path: pack },
+        &opts,
+        &backend,
+        &inspector,
+        &paths,
+        &mut |_| {},
+    )
+    .unwrap();
+    assert!(rep.ok);
+    {
+        let mut st = backend.state.lock().unwrap();
+        st.win_reg.insert(
+            "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\nyx\\InstallLocation".into(),
+            (1, sys_root.display().to_string()),
+        );
+        st.win_reg.insert(
+            "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment\\Path".into(),
+            (2, sys_root.join("bin").display().to_string()),
+        );
+    }
+    paths.path_env = Some(std::env::join_paths([cargo_bin.clone(), user_root.join("bin")]).unwrap());
+
+    let found = discover_all_installations(None, None, &backend, &paths);
+    assert_eq!(found.len(), 2, "expected User + System installs, not .cargo: {found:?}");
+    assert!(found.iter().any(|i| i.scope == InstallScope::User && i.manifest.is_some()));
+    assert!(found.iter().any(|i| i.scope == InstallScope::System && i.manifest.is_none()));
+
+    let shadow = analyze_path_conflicts(&user_root.join("bin"), InstallScope::User, &found, &backend, &paths);
+    assert!(shadow.shadowed_by_system_hive);
+    assert!(!shadow.shadowing.is_empty());
+
+    let doc = run_doctor(&opts, &backend, &paths).unwrap();
+    assert!(doc.ok, "optional path_shadowing warning must not fail doctor");
+    let check = doc.doctor_checks.iter().find(|c| c.name == "path_shadowing").unwrap();
+    assert_eq!(check.tier, "optional");
+    assert_eq!(check.status, "warn");
+
+    let st_rep = run_status(&opts, &backend, &paths).unwrap();
+    assert!(!st_rep.warnings.is_empty());
 }

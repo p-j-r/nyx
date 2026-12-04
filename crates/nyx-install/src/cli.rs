@@ -51,7 +51,27 @@ pub struct ParsedArgs {
     pub reap_root: Option<PathBuf>,
 }
 
+fn resolved_workspace_display(paths: &HostPaths) -> String {
+    paths
+        .documents_dir
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "your nyx workspace".to_string())
+}
+
+fn absolutize_rel_path(p: &Path) -> PathBuf {
+    if !p.is_relative() {
+        return p.to_path_buf();
+    }
+    std::fs::canonicalize(p).unwrap_or_else(|_| {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(p))
+            .unwrap_or_else(|_| p.to_path_buf())
+    })
+}
+
 pub fn print_help(prog_name: &str) {
+    let ws_display = resolved_workspace_display(&HostPaths::detect());
     println!(
         "{prog_name} {} — installer, updater, and uninstaller for nyx\n\n\
          Usage:\n\
@@ -60,6 +80,7 @@ pub fn print_help(prog_name: &str) {
            --user                 Install for current user only (default)\n\
            --system               Install system-wide (requires Admin/root)\n\
            --prefix DIR           Install into custom directory DIR\n\
+           --workspace DIR        Set per-user projects/runs workspace DIR (not valid with --system)\n\
            --bundle FILE          Install from .nyxpack or .zip bundle instead of embedded payload\n\
            --from-dir DIR         Install from unpacked distribution directory\n\
            --from-app APP         Install macOS app bundle from existing Nyx.app\n\
@@ -72,7 +93,7 @@ pub fn print_help(prog_name: &str) {
            --no-file-assoc        Do not register .nyx / .nys / OpenWith file associations\n\
            --file-assoc           Register file associations (default: enabled)\n\
            --connect SPEC         AI hosts: detected (default) | all | none | id1,id2\n\
-           --purge-cache          (uninstall) Also clear temp cache & solve_history.jsonl; never touches Documents/nyx\n\
+           --purge-cache          (uninstall) Also clear temp cache & solve_history.jsonl; never touches {ws_display}\n\
            --dry-run              Preview planned changes without writing anything\n\
            --force                Terminate running nyx processes / overwrite non-empty targets\n\
            --allow-root-user      Allow --user install when running as root on Unix\n\
@@ -138,6 +159,10 @@ pub fn parse_args(args: &[String]) -> Result<ParsedArgs> {
             "--system" => tx.scope = InstallScope::System,
             "--prefix" => {
                 tx.prefix = Some(PathBuf::from(need_val(i, "--prefix")?));
+                i += 1;
+            }
+            "--workspace" => {
+                tx.workspace_dir = Some(PathBuf::from(need_val(i, "--workspace")?));
                 i += 1;
             }
             "--bundle" => {
@@ -334,13 +359,23 @@ pub fn entry() -> i32 {
         return 0;
     }
 
-    let parsed = match parse_args(&raw_args) {
+    let mut parsed = match parse_args(&raw_args) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("{prog_name}: {e}");
             return exit_code_of(&e);
         }
     };
+
+    if let Some(ref p) = parsed.bundle {
+        parsed.bundle = Some(absolutize_rel_path(p));
+    }
+    if let Some(ref p) = parsed.from_dir {
+        parsed.from_dir = Some(absolutize_rel_path(p));
+    }
+    if let Some(ref p) = parsed.from_app {
+        parsed.from_app = Some(absolutize_rel_path(p));
+    }
 
     if parsed.action == Some(Action::ReapFinal) {
         let Some(pid) = parsed.wait_pid else {
@@ -657,9 +692,10 @@ pub fn entry() -> i32 {
         Action::Uninstall => {
             if !parsed.yes
                 && !parsed.tx.dry_run
-                && !confirm_tty(
-                    "Uninstall nyx? (Your projects in Documents/nyx will NOT be deleted)",
-                )
+                && !confirm_tty(&format!(
+                    "Uninstall nyx? (Your projects in {} will NOT be deleted)",
+                    resolved_workspace_display(&paths)
+                ))
             {
                 eprintln!("{prog_name}: aborted (pass --yes for non-interactive uninstall)");
                 return 2;
@@ -686,6 +722,30 @@ pub fn entry() -> i32 {
                 );
             } else {
                 print_human_report(&report, parsed.quiet);
+                if resolved_action == Action::Status && !parsed.quiet {
+                    println!("  workspace:       {}", resolved_workspace_display(&paths));
+                    let all = crate::discovery::discover_all_installations(
+                        parsed.tx.prefix.as_deref(),
+                        Some(&current_exe),
+                        backend.as_ref(),
+                        &paths,
+                    );
+                    if all.len() > 1 || (!report.ok && !all.is_empty()) {
+                        println!("Other detected installations:");
+                        for inst in &all {
+                            let scope_label = match inst.scope {
+                                InstallScope::User => "user",
+                                InstallScope::System => "system",
+                                InstallScope::Custom => "custom",
+                            };
+                            let ver_label = inst.version.as_deref().unwrap_or("unmanifested");
+                            let root_str = inst.install_root.display().to_string();
+                            if root_str != report.install_root || !report.ok {
+                                println!("  - [{scope_label}] {root_str} ({ver_label})");
+                            }
+                        }
+                    }
+                }
             }
             if report.ok {
                 0
@@ -726,5 +786,24 @@ pub fn entry() -> i32 {
             }
             code
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_args_supports_workspace_flag() {
+        let args = vec![
+            "install".to_string(),
+            "--workspace".to_string(),
+            "D:/research/nyx-ws".to_string(),
+            "--yes".to_string(),
+        ];
+        let parsed = parse_args(&args).expect("parse --workspace");
+        assert_eq!(parsed.action, Some(Action::Install));
+        assert_eq!(parsed.tx.workspace_dir, Some(PathBuf::from("D:/research/nyx-ws")));
+        assert!(parsed.yes);
     }
 }

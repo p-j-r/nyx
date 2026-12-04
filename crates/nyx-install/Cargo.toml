@@ -26,6 +26,7 @@ gui = ["dep:eframe", "dep:rfd"]
 
 [dependencies]
 nyx-connect = { path = "../nyx-connect" }
+nyx-store = { path = "../nyx-store" }
 serde = { workspace = true }
 serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
 anyhow = { workspace = true }

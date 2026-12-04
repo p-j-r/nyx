@@ -199,7 +199,12 @@ pub struct App {
 }
 
 impl App {
+    #[allow(dead_code)]
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        Self::new_in_workspace(cc, nyx_engine::facade::store::workspace::resolve_workspace_root())
+    }
+
+    pub fn new_in_workspace(cc: &eframe::CreationContext<'_>, root: PathBuf) -> Self {
         crate::theme::install_fonts(&cc.egui_ctx);
         let mut app = Self::with_context(cc.egui_ctx.clone());
         #[cfg(not(target_arch = "wasm32"))]
@@ -208,7 +213,6 @@ impl App {
             let sf = m.scale_factor().max(0.5) as f32;
             app.shell.display_phys = Some((sz.width, sz.height, sf));
         }
-        let root = std::env::var_os("NYX_WORKSPACE").map(PathBuf::from).unwrap_or_else(nyx_engine::facade::store::workspace::default_root);
         app.attach_workspace(root);
         app
     }
@@ -712,7 +716,13 @@ impl App {
     /// binary must not be its own worker.
     pub fn solve_in_child_processes(&mut self) {
         self.child_workers = true;
-        configure_worker_engine(&mut self.engine);
+        let root = self
+            .shell
+            .ws
+            .as_ref()
+            .map(|w| w.root.clone())
+            .unwrap_or_else(nyx_engine::facade::store::workspace::resolve_workspace_root);
+        configure_worker_engine(&mut self.engine, &root);
     }
 
     /// Loads a `.nys` script into the built-in script sheet without executing it (safety rule against untrusted files).
@@ -1339,6 +1349,12 @@ impl App {
         let code = self.nys.code.trim_start_matches('\u{feff}').to_string();
         let name = self.nys.path.as_ref().and_then(|p| p.file_name()).and_then(|n| n.to_str()).unwrap_or("script.nys").to_string();
         let root = self.nys_root();
+        let ws_root = self
+            .shell
+            .ws
+            .as_ref()
+            .map(|w| w.root.clone())
+            .unwrap_or_else(nyx_engine::facade::store::workspace::resolve_workspace_root);
         let child_workers = self.child_workers;
         let target_wf = match &self.shell.page {
             crate::shell::Page::Workflow(wid) => Some(wid.clone()),
@@ -1353,7 +1369,7 @@ impl App {
             let started = Instant::now();
             let mut eng = Engine::new();
             if child_workers {
-                configure_worker_engine(&mut eng);
+                configure_worker_engine(&mut eng, &ws_root);
             }
             eng.set_owner("gui");
             let _ = eng.call("project_load", &json!({ "json": spec }));
@@ -2664,15 +2680,12 @@ impl eframe::App for App {
     }
 }
 
-fn configure_worker_engine(engine: &mut Engine) {
+fn configure_worker_engine(engine: &mut Engine, root: &std::path::Path) {
     engine.set_self_as_worker(true);
     // what solves cost on this machine is learned in the workspace folder, for the memory estimates of later solves (ADR 86)
-    let root = std::env::var_os("NYX_WORKSPACE")
-        .map(PathBuf::from)
-        .unwrap_or_else(nyx_engine::facade::store::workspace::default_root);
     engine.set_history_file(&root.join("solve_history.jsonl"));
     // the queue of the workspace is shared with the MCP server and `nyx queue`; closing the window leaves its items running (Q3, ADR 95)
-    engine.set_shared_queue(&root, true);
+    engine.set_shared_queue(root, true);
 }
 
 /// Serializes every field of [`MeshSettings`] for `Engine::call("set_mesh", ...)`.

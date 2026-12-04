@@ -57,9 +57,9 @@ fn not_symlink(path: &Path) -> bool {
     }
 }
 
-/// The folder the window and the MCP server share by default: `NYX_WORKSPACE`, else the person's `Documents/nyx` (the window's workspace).
+/// The folder the window and the MCP server share by default: `NYX_WORKSPACE`, else configured user `config.json`, else the person's `Documents/nyx`.
 pub fn default_workspace() -> PathBuf {
-    std::env::var_os("NYX_WORKSPACE").map(PathBuf::from).unwrap_or_else(nyx_store::workspace::default_root)
+    nyx_store::workspace::resolve_workspace_root()
 }
 
 /// Default local timeout after which an untouched lease belongs to a queue worker that is gone (`15s`).
