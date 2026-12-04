@@ -341,3 +341,79 @@ fn nyx_materials_env_and_default_dirs_work_in_cargo_tree_while_rejecting_symlink
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn load_library_overlays_higher_priority_dirs_without_hiding_bundled_and_survives_broken_file() {
+    let root = nyx_engine::path_guard::create_private_temp_dir("nyx-mat-dir-overlay").unwrap();
+    let bundled = root.join("bundled");
+    let custom = root.join("custom");
+    std::fs::create_dir_all(&bundled).unwrap();
+    std::fs::create_dir_all(&custom).unwrap();
+
+    std::fs::write(
+        bundled.join("silicon.toml"),
+        "format = 2\nkind = \"semiconductor\"\ndensity = \"2329 kg/m^3\"\n[optical]\nmodel = \"constant\"\nn = 3.48\n",
+    )
+    .unwrap();
+    std::fs::write(
+        bundled.join("silica.toml"),
+        "format = 2\nkind = \"dielectric\"\ndensity = \"2203 kg/m^3\"\n[optical]\nmodel = \"constant\"\nn = 1.44\n",
+    )
+    .unwrap();
+    std::fs::write(bundled.join("bad_bundled.toml"), "format = 2\ndensity = 123\n").unwrap();
+
+    std::fs::write(
+        custom.join("my_si.toml"),
+        "format = 2\nextends = \"silicon\"\ndescription = \"Custom overlay silicon\"\n",
+    )
+    .unwrap();
+    std::fs::write(custom.join("bad_custom.toml"), "not = [valid toml").unwrap();
+
+    let (lib, notes) = nyx_engine::materials::load_library(&[custom.clone(), bundled.clone()]);
+    assert!(lib.get("silicon").is_some(), "bundled silicon must remain visible: {notes:?}");
+    assert!(lib.get("silica").is_some(), "bundled silica must remain visible: {notes:?}");
+    let custom_mat = lib.get("my_si").expect("custom overlay extending bundled silicon should load");
+    assert_eq!(custom_mat.density, Some(2329.0));
+    assert_eq!(custom_mat.description.as_deref(), Some("Custom overlay silicon"));
+    assert!(notes.iter().any(|n| n.contains("bad_bundled")), "notes: {notes:?}");
+    assert!(notes.iter().any(|n| n.contains("bad_custom")), "notes: {notes:?}");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn library_resilient_and_save_material_toml_work() {
+    let mut e = Engine::new();
+    let mut proj = e.project().clone();
+    proj.materials.insert("good_proj".into(), "format = 2\nextends = \"silicon\"\ndescription = \"ok\"\n".into());
+    proj.materials.insert("bad_proj".into(), "format = 2\ndensity = 100\n".into());
+    e.set_project(proj);
+
+    assert!(e.library().is_err(), "strict library() still rejects invalid project material");
+    let (rows, errs) = e.list_materials_resilient();
+    let arr = rows.as_array().unwrap();
+    assert!(arr.iter().any(|r| r["name"] == "silicon"), "bundled silicon remains listed");
+    assert!(arr.iter().any(|r| r["name"] == "good_proj"), "valid project material remains listed");
+    assert!(!arr.iter().any(|r| r["name"] == "bad_proj"), "broken project material excluded");
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    assert!(errs[0].contains("bad_proj") || errs[0].contains("density"), "{}", errs[0]);
+
+    let root = nyx_engine::path_guard::create_private_temp_dir("nyx-mat-save-toml").unwrap();
+    let save_dir = root.join("saved");
+    std::fs::create_dir_all(&save_dir).unwrap();
+    let saved_path = e
+        .save_material_toml(
+            "saved_custom",
+            "format = 2\nextends = \"silicon\"\ndescription = \"Saved TOML\"\n",
+            &save_dir,
+        )
+        .unwrap();
+    assert_eq!(saved_path, save_dir.join("saved_custom.toml"));
+    assert!(saved_path.is_file());
+
+    let bad_err = e.save_material_toml("bad_save", "format = 2\ndensity = 42\n", &save_dir).unwrap_err().to_string();
+    assert!(bad_err.contains("no unit"), "{bad_err}");
+    assert!(!save_dir.join("bad_save.toml").exists());
+
+    let _ = std::fs::remove_dir_all(&root);
+}

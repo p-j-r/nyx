@@ -66,6 +66,8 @@ Always use `--release`: the solvers are unusably slow unoptimised. The toolchain
 
 CI is the record: `.github/workflows/vvuq-ci.yml` (Tier 1 on every pull request; Tier 2 and 3 on `main`, tags, and nightly) and `.github/workflows/pages.yml` (website validation and GitHub Pages deploy). Test counts are not tracked in this file. The toolchain is Rust `1.99.1`. Earlier numbers and restructure timings are in `docs/history/RESTRUCTURE_STATUS.md`. Two SOI-wire goldens pass at G2 tolerances (`5e-5` relative on `n_eff`, `1e-3` on field maxima; `nyx-ems/tests/golden`); a geom area property test can be flaky. Do not regenerate a golden to hide a difference.
 
+Note (next PR): raise `tier1_pr_fast` `timeout-minutes` in `.github/workflows/vvuq-ci.yml` from `90` to `120` (cold-cache `windows-latest` PR runs compile both `[profile.dev]` and `--release` and time out at 90 min during Step 17).
+
 ## Version control
 
 * The repository is `p-j-r/nyx` on GitHub; `main` is protected by CI, not by convention. Work on a branch (`<topic>`), open a pull request against `main`, and merge it when CI is green. Do not push to `main` directly.

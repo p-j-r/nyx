@@ -75,6 +75,9 @@ fn cmd_list(args: &[String]) -> Result<(), Exit> {
     }
 
     let engine = Engine::new();
+    for note in &engine.library_notes {
+        eprintln!("warning: {note}");
+    }
     if remote {
         let rows = engine.list_remote_materials(domain.as_deref()).map_err(|e| (2, e.to_string()))?;
         if json_out {
@@ -153,6 +156,9 @@ fn cmd_show(args: &[String]) -> Result<(), Exit> {
         return Err(usage("missing material NAME"));
     };
     let engine = Engine::new();
+    for note in &engine.library_notes {
+        eprintln!("warning: {note}");
+    }
     match engine.describe_material(&name) {
         Ok(d) => {
             if json_out {
