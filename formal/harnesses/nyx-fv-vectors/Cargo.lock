@@ -319,7 +319,7 @@ dependencies = [
 
 [[package]]
 name = "femcore"
-version = "0.3.1"
+version = "0.5.0"
 dependencies = [
  "faer",
  "geom",
@@ -493,7 +493,7 @@ dependencies = [
 
 [[package]]
 name = "geom"
-version = "0.3.1"
+version = "0.5.0"
 dependencies = [
  "serde",
 ]
@@ -840,7 +840,7 @@ dependencies = [
 
 [[package]]
 name = "nyx-storage"
-version = "0.3.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "flate2",
