@@ -125,6 +125,9 @@ Every source, test, example, data and doc file of the repository maps to the ADR
 | `crates/femcore/src/meshing/refine3d.rs` | 40, 110 | Rivara longest-edge refinement of a `CellMesh<3>`, with synchronous parent->child periodic twin bisection |
 | `crates/femcore/src/meshing/curve3.rs` | 82, 110, 131, 132, 155 | curved edges: mid-edge geometry nodes, 20-coeff Bernstein Jacobian certification (non-QP) vs interior `q8` (QP), periodic mid-edge sync |
 | `crates/femcore/src/meshing/geomdrive3.rs` | 40, 2, 50, 52, 82, 83, 110, 132 | adapter: a 3D geom model as `Domain3` (classify, facet_project, curved crease projection R33, LabelMap, `PeriodicAxis3`), `mesh_geom_3d` |
+| `crates/femcore/src/meshing/bvh3.rs` | 116, 40, 132 | flat iterative 3D AABB bounding volume hierarchy (`Bvh3`) with binned SAH / median construction and spill-safe AABB, nearest-point, and ray queries |
+| `crates/femcore/src/meshing/cdt3d.rs` | 40, 131, 132 | 3D Constrained Delaunay Tetrahedralizer: Shewchuk adaptive exact `orient3d`/`insphere`, SoS, Morton Bowyer–Watson, encroached-subsegment/subface Steiner recovery, multi-region & `is_sheet` flood-fill, interior Delaunay refinement |
+| `crates/femcore/src/meshing/import_plc.rs` | 40, 131, 132 | surface PLC importers (Gmsh `.msh` v4.1 ASCII, Wavefront `.obj`, multi-solid ASCII `.stl`) producing deterministic `PlcInput3` with `ImportPlcOptions` guards |
 | `crates/femcore/src/meshing/pml3.rs` | 5, 7 | |
 | `crates/femcore/src/meshing/{pml_common,pml_geom,pml_geom3}.rs` | 52, 5, 131, 152 | structured absorbing layers for a meshed 2D/3D geom model: shared `key_bits`/ray-invariance guard, physical window, `build_pml`, `extract_physical_simplex_2d`, geom labels, tetrahedral cut |
 | `crates/femcore/src/meshing/adapt3d.rs` | 51, 40 | adaptive meshing of a 3D geom model: the exact faces as the oracle of `adapt3`, interface facets, vertex sizes |
@@ -210,6 +213,7 @@ Every source, test, example, data and doc file of the repository maps to the ADR
 | `crates/nyx-engine/tests/curved.rs` | 82 | a periodic dielectric sphere with `curved` on and off |
 | `crates/femcore/tests/geom_meshes.rs` | 2, 6 | |
 | `crates/femcore/tests/pml_curvilinear.rs` | 128, 52, 82 | verification of all 7 canonical PML topologies, zero-pyramid conformity, lockstep curved shells, ray-invariance guards, and thread determinism |
+| `crates/femcore/tests/option15_joint_acceptance.rs` | 6, 7, 82, 102, 128, 132 | Option 1.5 B1–B5 3D `cdt3d` + `Complex3Oracle` curved + cylindrical PML + sheet joint acceptance & determinism tests |
 | `crates/femcore/tests/{portable_kernels,vvuq_props}.rs` | 131, 11, 33 | `portable-kernels` `< 1e-13` differential parity and `proptest` mesh/Csr/formula invariants |
 | `crates/femcore/tests/topology_filter.rs` | 142, 8, 82, 133 | Helmholtz PDE filter self-adjointness and chain rule, SIMP/RAMP/plasmon-safe optical derivatives, 2D/3D CAD harmonic shape velocity, and `NYX_THREADS` bit-determinism tests |
 | `crates/femcore/tests/fr43_accel.rs` | 146, 33, 8, 11, 131, 133 | FR-43a verification suite: `CpuVec` 0-ULP parity, Chebyshev `Amg`, mixed-precision `AmgF32`/`AmsF32`, `SellCSigma`, `Csr64`, `NYX_THREADS` determinism, and `wgpu` discrete GPU kernels |
@@ -223,7 +227,7 @@ Every source, test, example, data and doc file of the repository maps to the ADR
 | `crates/app/src/console.rs` | 123, 122, 131 | the console of the command-line modes on Windows: the program is of the GUI subsystem, the command-line modes join the console of the terminal that started it unless the caller redirected the handles (`// SAFETY:` audited) |
 | `crates/app/tests/colour_literals.rs` | 88 | the ratchet: colour literals in the window code only go down |
 | `crates/app/src/{feedback,spans}.rs` | 92, 130 | the problem and size lines of an edit (`Feedback::is_busy`), the polarization thread, and the timing spans of the frame log |
-| `crates/app/src/{shell,wfview,sheets,dashboard}.rs` | 14, 23, 124, 130 | the workflow view: the one bar, the five tabs with the viewport always on, high-DPI scaling/persistence (`NYX_SCALE`, `scale_mode`), WSL workspace hint, responsive cards, non-overlapping toolbars |
+| `crates/app/src/{shell,wfview,sheets,dashboard,calm}.rs` | 14, 23, 124, 130 | the workflow view & Calm Instrument shell (`calm.rs`): floating overview/decision ledger, hideable drawer & detached floating sub-cards, viewport display HUD, domain-shaded cards, guardrails, high-DPI scaling/persistence, non-overlapping toolbars |
 | `crates/app/src/app_tests/*.rs` | 23, 130 | extracted end-to-end GUI application tests |
 | `crates/app/src/*` | 23, 130, 133, 147, 152 | window startup/WSLg backend selection, `nyx-gui.lock` (`flock` / `QueryFullProcessImageNameW`), gated `open-request.json` IPC, `App::reveal` guard, `nyx run --sandbox` / `--strict-paths`, repaint bursts, opaque clear, pointer/zoom handling, mode plot integer ticks, Study validation/AMR controls (`mesh_settings_args` `adapt_goal`), Results error-budget/diagnostic/tier UI, shell `--script` driver |
 | `crates/app/*` | 23, 130, 147 | |
@@ -397,6 +401,7 @@ Every source, test, example, data and doc file of the repository maps to the ADR
 | `crates/nyx-script/src/{lib,host,convert,stubs,local_pool}.rs` | 93, 94, 57, 113, 147 | scripts: pure-Rust synchronous subprocess `local_pool` (Win32 `JobObject` / Linux `PR_SET_PDEATHSIG` + `.env_clear()`), iterative bounded `convert` (`ConvertLimits`), BOM stripping, and catalog `stubs` |
 | `crates/nyx-script/src/lint.rs` | 93, 94, 113 | static AST lint pass over `nyx` script calls: unknown command/kwarg suggestions and string-literal enum validation |
 | `crates/nyx-script/src/highlight.rs` | 93, 94, 113, 88 | fault-tolerant `.nys` lexical + AST + scope semantic syntax highlighter and live diagnostic span extractor |
+| `crates/nyx-engine/tests/option15_e2e_benchmarks.rs` | 6, 41, 45, 82, 102, 128 | full `geom -> femcore -> solver` end-to-end B1–B5 acceptance benchmarks |
 | `crates/nyx-script/src/{trace.rs,prelude.nys}` | 90, 93, 113 | tracing of script functions (N3, including dict recursion): the Python prelude, formula functions, `nyx` wrapper, and static guard |
 | `crates/nyx-script/src/kernel.rs` | 94, 93, 113, 131, 147 | the kernel: Monty session with per-turn suspension budget, proactive dump recycle, `reset`, `nyx.aio` futures, timeout/output clamping, `destructive_commands` (`open_results`), network refusal, and worker recovery |
 | `crates/nyx-script/src/bin/nyx-script-worker.rs` | 93, 86, 147 | the script worker program: Monty's worker mode under mandatory OS containment (Linux `PR_SET_NO_NEW_PRIVS`, `RLIMIT_*`, empty Landlock, `seccomp-bpf`; Windows `SetProcessMitigationPolicy`) |

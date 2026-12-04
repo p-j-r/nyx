@@ -388,11 +388,11 @@ fn test_6_driven_coupled_resonator_feedline_prom_and_bbq_admittance() {
     // Check reciprocity and lossless unitarity (S^H S = I) across the 500-point 2-port+JJ sweep
     let mut max_recip_err = 0.0_f64;
     let mut max_unitarity_err = 0.0_f64;
-    for k in 0..500 {
-        let s11 = c(d_2p_500.s_matrix[k][0][0][0], d_2p_500.s_matrix[k][0][0][1]);
-        let s21 = c(d_2p_500.s_matrix[k][1][0][0], d_2p_500.s_matrix[k][1][0][1]);
-        let s12 = c(d_2p_500.s_matrix[k][0][1][0], d_2p_500.s_matrix[k][0][1][1]);
-        let s22 = c(d_2p_500.s_matrix[k][1][1][0], d_2p_500.s_matrix[k][1][1][1]);
+    for sm in d_2p_500.s_matrix.iter().take(500) {
+        let s11 = c(sm[0][0][0], sm[0][0][1]);
+        let s21 = c(sm[1][0][0], sm[1][0][1]);
+        let s12 = c(sm[0][1][0], sm[0][1][1]);
+        let s22 = c(sm[1][1][0], sm[1][1][1]);
         max_recip_err = max_recip_err.max((s21 - s12).norm());
         let p_col1 = s11.norm_sqr() + s21.norm_sqr();
         let p_col2 = s12.norm_sqr() + s22.norm_sqr();

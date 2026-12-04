@@ -704,6 +704,18 @@ pub(crate) fn mesh_chains_with_seeds(
     let mut order: Vec<usize> = (0..nvert).collect();
     order.sort_by(|&a, &b| vpos[a][0].total_cmp(&vpos[b][0]).then_with(|| a.cmp(&b)));
     let mut canon: Vec<usize> = (0..nvert).collect();
+    let find_root = |canon: &mut [usize], mut x: usize| -> usize {
+        let mut r = x;
+        while canon[r] != r {
+            r = canon[r];
+        }
+        while canon[x] != r {
+            let next = canon[x];
+            canon[x] = r;
+            x = next;
+        }
+        r
+    };
     for ii in 0..nvert {
         let i = order[ii];
         let mut jj = ii;
@@ -716,18 +728,17 @@ pub(crate) fn mesh_chains_with_seeds(
             }
             let dy = vpos[i][1] - vpos[j][1];
             if dx * dx + dy * dy <= weld_tol2 {
-                let (lo, hi) = (canon[i].min(canon[j]), canon[i].max(canon[j]));
-                canon[i] = lo;
-                canon[j] = lo;
-                canon[hi] = lo;
+                let ri = find_root(&mut canon, i);
+                let rj = find_root(&mut canon, j);
+                if ri != rj {
+                    let (lo, hi) = (ri.min(rj), ri.max(rj));
+                    canon[hi] = lo;
+                }
             }
         }
     }
     for i in 0..nvert {
-        let mut r = i;
-        while canon[r] != r {
-            r = canon[r];
-        }
+        let r = find_root(&mut canon, i);
         canon[i] = r;
     }
 
@@ -775,10 +786,13 @@ pub(crate) fn mesh_chains_with_seeds(
         // An interior collinear cap `(u, v, m)` (stopped by `min_required_area`) leaves `(u, m)`, `(m, v)` and `(u, v)`
         // mismatched across `u-v`; split the single kept triangle across `(u, v)` at `m` so no interior crack remains.
         for _pass in 0..2 {
-            let mut e_cnt: HashMap<(u32, u32), u32> = HashMap::new();
-            for t in cells.chunks(3) {
+            // Maps undirected edge `(lo, hi)` -> `(incident_count, cell_idx)` for O(1) boundary-cell lookup.
+            let mut e_info: HashMap<(u32, u32), (u32, usize)> = HashMap::with_capacity(cells.len());
+            for (ci, t) in cells.chunks(3).enumerate() {
                 for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
-                    *e_cnt.entry((a.min(b), a.max(b))).or_insert(0) += 1;
+                    let entry = e_info.entry((a.min(b), a.max(b))).or_insert((0, ci));
+                    entry.0 += 1;
+                    entry.1 = ci;
                 }
             }
             let mut any = false;
@@ -789,13 +803,10 @@ pub(crate) fn mesh_chains_with_seeds(
                 let e_uv = (u.min(v), u.max(v));
                 let e_um = (u.min(m), u.max(m));
                 let e_mv = (m.min(v), m.max(v));
-                if e_cnt.get(&e_uv).copied() == Some(1)
-                    && e_cnt.get(&e_um).copied() == Some(1)
-                    && e_cnt.get(&e_mv).copied() == Some(1)
-                {
-                    if let Some(ci) = cells.chunks(3).position(|t| {
-                        [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])].iter().any(|&(a, b)| (a.min(b), a.max(b)) == e_uv)
-                    }) {
+                if let Some(&(1, ci)) = e_info.get(&e_uv) {
+                    if e_info.get(&e_um).map(|&(cnt, _)| cnt) == Some(1)
+                        && e_info.get(&e_mv).map(|&(cnt, _)| cnt) == Some(1)
+                    {
                         let t = [cells[3 * ci], cells[3 * ci + 1], cells[3 * ci + 2]];
                         let (d, p, q) = if (t[0].min(t[1]), t[0].max(t[1])) == e_uv {
                             (t[2], t[0], t[1])
@@ -805,13 +816,23 @@ pub(crate) fn mesh_chains_with_seeds(
                             (t[1], t[2], t[0])
                         };
                         let dom = cell_labels[ci];
+                        let new_ci = cells.len() / 3;
                         cells[3 * ci..3 * ci + 3].copy_from_slice(&[d, p, m]);
                         cells.extend_from_slice(&[d, m, q]);
                         cell_labels.push(dom);
-                        *e_cnt.entry(e_uv).or_insert(0) = 0;
-                        *e_cnt.entry(e_um).or_insert(0) += 1;
-                        *e_cnt.entry(e_mv).or_insert(0) += 1;
-                        *e_cnt.entry((d.min(m), d.max(m))).or_insert(0) += 2;
+                        e_info.entry(e_uv).and_modify(|e| e.0 = 0);
+                        let e_dq = (d.min(q), d.max(q));
+                        if let Some(entry) = e_info.get_mut(&e_dq) {
+                            if entry.1 == ci {
+                                entry.1 = new_ci;
+                            }
+                        }
+                        let e_pm = (p.min(m), p.max(m));
+                        e_info.entry(e_pm).and_modify(|e| e.0 += 1).or_insert((1, ci));
+                        let e_mq = (m.min(q), m.max(q));
+                        e_info.entry(e_mq).and_modify(|e| e.0 += 1).or_insert((1, new_ci));
+                        let e_dm = (d.min(m), d.max(m));
+                        e_info.entry(e_dm).and_modify(|e| e.0 += 2).or_insert((2, new_ci));
                         cap_healed[ci_cap] = true;
                         healed_caps += 1;
                         any = true;

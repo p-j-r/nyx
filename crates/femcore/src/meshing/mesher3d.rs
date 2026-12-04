@@ -173,20 +173,63 @@ pub struct Report3d {
 
 const TAG: u64 = 1 << 63;
 
-/// Largest number of cutting surfaces: the solid and the regions.
-pub const MAX_SURFACES: usize = 64;
+/// Inline stack capacity for per-vertex surface classifications before spilling dynamically to the heap.
+pub const INLINE_SURFACES: usize = 64;
+
+/// Per-vertex surface classifications (`-1` inside, `0` on, `+1` outside): stored inline on the stack
+/// up to [`INLINE_SURFACES`] surfaces and spilled dynamically to a heap `Vec<i8>` for larger multi-region models.
+#[derive(Clone, Debug)]
+enum SurfaceSigns {
+    Inline([i8; INLINE_SURFACES]),
+    Heap(Vec<i8>),
+}
+
+impl SurfaceSigns {
+    #[inline]
+    fn zeros(ns: usize) -> Self {
+        if ns <= INLINE_SURFACES {
+            SurfaceSigns::Inline([0i8; INLINE_SURFACES])
+        } else {
+            SurfaceSigns::Heap(vec![0i8; ns])
+        }
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self, ns: usize) -> &mut [i8] {
+        match self {
+            SurfaceSigns::Inline(arr) => &mut arr[..ns],
+            SurfaceSigns::Heap(v) => &mut v[..ns],
+        }
+    }
+
+    #[inline]
+    fn get(&self, s: usize) -> i8 {
+        match self {
+            SurfaceSigns::Inline(arr) => arr[s],
+            SurfaceSigns::Heap(v) => v[s],
+        }
+    }
+
+    #[inline]
+    fn set(&mut self, s: usize, val: i8) {
+        match self {
+            SurfaceSigns::Inline(arr) => arr[s] = val,
+            SurfaceSigns::Heap(v) => v[s] = val,
+        }
+    }
+}
 
 /// A vertex of a piece during cutting: its id (lattice number, or a tagged hash for a cut point), its canonical periodic tie-break id
 /// (`canon_id == id` except on child periodic planes where it equals the parent-plane counterpart's id), its periodic plane bitmask
 /// (bits `0..3`: child planes, bits `3..6`: parent planes), its position, its class with respect to every cutting surface
 /// (-1 inside, 0 on, +1 outside) and the region it certainly lies in (`-2`: on a surface, not known).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct V {
     id: u64,
     canon_id: u64,
     plane_mask: u8,
     p: [f64; 3],
-    cl: [i8; MAX_SURFACES],
+    cl: SurfaceSigns,
     reg: i32,
 }
 
@@ -226,13 +269,13 @@ fn split_prism(v: [V; 6], out: &mut Vec<[V; 4]>) {
             continue;
         }
         let k = (0..4).min_by_key(|&i| (v[q[i]].canon_id, v[q[i]].id)).unwrap();
-        let c = |j: usize| v[q[(k + j) % 4]];
-        out.push([v[m], c(0), c(1), c(2)]);
-        out.push([v[m], c(0), c(2), c(3)]);
+        let c = |j: usize| v[q[(k + j) % 4]].clone();
+        out.push([v[m].clone(), c(0), c(1), c(2)]);
+        out.push([v[m].clone(), c(0), c(2), c(3)]);
     }
     for tri in [[0usize, 1, 2], [3, 4, 5]] {
         if !tri.contains(&m) {
-            out.push([v[m], v[tri[0]], v[tri[1]], v[tri[2]]]);
+            out.push([v[m].clone(), v[tri[0]].clone(), v[tri[1]].clone(), v[tri[2]].clone()]);
         }
     }
 }
@@ -240,7 +283,7 @@ fn split_prism(v: [V; 6], out: &mut Vec<[V; 4]>) {
 /// The two triangles of a quadrilateral (cyclic order) along the diagonal from its lowest `(canon_id, id)`.
 fn quad_tris(q: [V; 4], out: &mut Vec<[V; 3]>) {
     let k = (0..4).min_by_key(|&i| (q[i].canon_id, q[i].id)).unwrap();
-    let c = |j: usize| q[(k + j) % 4];
+    let c = |j: usize| q[(k + j) % 4].clone();
     out.push([c(0), c(1), c(2)]);
     out.push([c(0), c(2), c(3)]);
 }
@@ -453,10 +496,10 @@ impl Surfaces<'_> {
     }
     /// Classes of a point found on a bracket: zero for every surface whose side changes across it (the surface it was found on, and any
     /// other that coincides there, such as the second boundary of an interface), the side for the others.
-    fn cut_classes(&self, c: &Cut) -> [i8; MAX_SURFACES] {
+    fn cut_classes(&self, c: &Cut) -> SurfaceSigns {
         let (ra, rb) = (self.region(c.inside), self.region(c.outside));
-        let mut cl = [0i8; MAX_SURFACES];
-        for (s, slot) in cl.iter_mut().enumerate().take(self.ns) {
+        let mut cl = SurfaceSigns::zeros(self.ns);
+        for (s, slot) in cl.as_mut_slice(self.ns).iter_mut().enumerate() {
             let (a, b) = (self.sign(s, ra), self.sign(s, rb));
             *slot = if a == b { a } else { 0 };
         }
@@ -476,9 +519,6 @@ pub fn mesh_3d(dom: &dyn Domain3, spec: &Spec3d) -> Result<(CellMesh<3>, Report3
     let nreg = dom.n_regions();
     if nreg == 0 {
         return Err("the model has no region to mesh".into());
-    }
-    if nreg + 1 > MAX_SURFACES {
-        return Err(format!("too many regions for fitted interfaces ({nreg}; the limit is {}): use fewer regions", MAX_SURFACES - 1));
     }
     let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
     for r in 0..nreg as u32 {
@@ -552,7 +592,7 @@ pub fn mesh_3d(dom: &dyn Domain3, spec: &Spec3d) -> Result<(CellMesh<3>, Report3
 
     // 2. warp vertices that are within alpha of an edge length of a surface onto it
     let warps = par_blocks(nv, 20_000, |r| {
-        let mut out: Vec<(u32, [f64; 3], [i8; MAX_SURFACES])> = vec![];
+        let mut out: Vec<(u32, [f64; 3], SurfaceSigns)> = vec![];
         let mut nb = Vec::with_capacity(14);
         for v in r {
             let vu = v as u32;
@@ -570,9 +610,9 @@ pub fn mesh_3d(dom: &dyn Domain3, spec: &Spec3d) -> Result<(CellMesh<3>, Report3
                 }
                 let r_in = sf.region(pv_in);
                 if r_in >= 0 {
-                    let mut cl = [0i8; MAX_SURFACES];
-                    cl[0] = 0;
-                    for (s, slot) in cl.iter_mut().enumerate().take(ns).skip(1) {
+                    let mut cl = SurfaceSigns::zeros(ns);
+                    cl.set(0, 0);
+                    for (s, slot) in cl.as_mut_slice(ns).iter_mut().enumerate().skip(1) {
                         *slot = if s == 1 + r_in as usize { 0 } else { 1 };
                     }
                     out.push((vu, pv, cl));
@@ -607,7 +647,7 @@ pub fn mesh_3d(dom: &dyn Domain3, spec: &Spec3d) -> Result<(CellMesh<3>, Report3
                     }
                     if let Some((_, mut c)) = best {
                         let mut cl = sf.cut_classes(&c);
-                        cl[0] = 0;
+                        cl.set(0, 0);
                         for a in 0..3 {
                             if (pmask & (1 << a)) != 0 {
                                 c.p[a] = per_axis[a].unwrap().0;
@@ -655,7 +695,7 @@ pub fn mesh_3d(dom: &dyn Domain3, spec: &Spec3d) -> Result<(CellMesh<3>, Report3
         for (v, c, cl) in w {
             warped.insert(v, c);
             for (s, col) in cls.iter_mut().enumerate() {
-                col[v as usize] = cl[s];
+                col[v as usize] = cl.get(s);
             }
         }
     }
@@ -821,9 +861,9 @@ pub fn mesh_3d(dom: &dyn Domain3, spec: &Spec3d) -> Result<(CellMesh<3>, Report3
         cuts: Vec<(u64, [f64; 3], u64, u8)>,
     }
     let make_v = |v: u32| -> V {
-        let mut cl = [0i8; MAX_SURFACES];
-        for s in 0..ns {
-            cl[s] = cls[s][v as usize];
+        let mut cl = SurfaceSigns::zeros(ns);
+        for (s, slot) in cl.as_mut_slice(ns).iter_mut().enumerate() {
+            *slot = cls[s][v as usize];
         }
         let pmask = if has_periodic { lat.plane_mask(v) } else { 0 };
         let canon_id = if pmask != 0 { lat.parent_corner(v).0 as u64 } else { v as u64 };
@@ -873,6 +913,21 @@ pub fn mesh_3d(dom: &dyn Domain3, spec: &Spec3d) -> Result<(CellMesh<3>, Report3
                     pieces.clear();
                     pieces.push([make_v(v[0]), make_v(v[1]), make_v(v[2]), make_v(v[3])]);
                     for s in 0..ns {
+                        if s > 0 {
+                            let (mut has_neg, mut has_pos, mut has_zero) = (false, false, false);
+                            for t in pieces.iter() {
+                                for k in 0..4 {
+                                    match t[k].cl.get(s) {
+                                        -1 => has_neg = true,
+                                        1 => has_pos = true,
+                                        _ => has_zero = true,
+                                    }
+                                }
+                            }
+                            if (!has_neg && !has_zero) || (!has_pos && !has_zero) {
+                                continue;
+                            }
+                        }
                         next.clear();
                         for t in pieces.iter() {
                             let sides: &[i8] = if s == 0 { &[-1] } else { &[-1, 1] };
@@ -1327,13 +1382,13 @@ fn clip_piece(
 ) {
     let (mut ins, mut outs, mut ons): (Vec<V>, Vec<V>, Vec<V>) = (vec![], vec![], vec![]);
     for k in 0..4 {
-        let c = t[k].cl[s];
+        let c = t[k].cl.get(s);
         if c == side {
-            ins.push(t[k]);
+            ins.push(t[k].clone());
         } else if c == -side {
-            outs.push(t[k]);
+            outs.push(t[k].clone());
         } else {
-            ons.push(t[k]);
+            ons.push(t[k].clone());
         }
     }
     if ins.is_empty() && outs.is_empty() {
@@ -1346,7 +1401,7 @@ fn clip_piece(
                 0.25 * (t[0].p[2] + t[1].p[2] + t[2].p[2] + t[3].p[2]),
             ];
             if sf.class(s, cen) == side {
-                out.push(*t);
+                out.push(t.clone());
             }
         }
         return;
@@ -1355,10 +1410,10 @@ fn clip_piece(
         return;
     }
     if outs.is_empty() {
-        out.push(*t);
+        out.push(t.clone());
         return;
     }
-    let mut cut = |a: V, b: V| -> V {
+    let mut cut = |a: &V, b: &V| -> V {
         if s == 0 && (a.id & TAG == 0) && (b.id & TAG == 0) {
             if let Some((axis, is_child, c0, c1, shift)) = lat.dual_crossing_periodic(a.id as u32, b.id as u32) {
                 let mut cp = sf.bisect(0, lat.pos(c0), lat.pos(c1));
@@ -1408,8 +1463,8 @@ fn clip_piece(
             }
             let c = sf.bisect(s, p0, p1);
             let mut cl = sf.cut_classes(&c);
-            for (s2, slot) in cl.iter_mut().enumerate().take(sf.ns) {
-                if lo.cl[s2] == 0 && hi.cl[s2] == 0 {
+            for (s2, slot) in cl.as_mut_slice(sf.ns).iter_mut().enumerate() {
+                if lo.cl.get(s2) == 0 && hi.cl.get(s2) == 0 {
                     *slot = 0;
                 }
             }
@@ -1437,8 +1492,8 @@ fn clip_piece(
             }
             let mut c = sf.bisect(s, p0, p1);
             let mut cl = sf.cut_classes(&c);
-            for (s2, slot) in cl.iter_mut().enumerate().take(sf.ns) {
-                if lo.cl[s2] == 0 && hi.cl[s2] == 0 {
+            for (s2, slot) in cl.as_mut_slice(sf.ns).iter_mut().enumerate() {
+                if lo.cl.get(s2) == 0 && hi.cl.get(s2) == 0 {
                     *slot = 0;
                 }
             }
@@ -1459,32 +1514,37 @@ fn clip_piece(
     let mut tmp: Vec<[V; 4]> = vec![];
     match (ins.len(), outs.len()) {
         (1, 1) => {
-            let c = cut(ins[0], outs[0]);
-            tmp.push([ins[0], c, ons[0], ons[1]]);
+            let c = cut(&ins[0], &outs[0]);
+            tmp.push([ins[0].clone(), c, ons[0].clone(), ons[1].clone()]);
         }
         (1, 2) => {
-            let (c1, c2) = (cut(ins[0], outs[0]), cut(ins[0], outs[1]));
-            tmp.push([ins[0], c1, c2, ons[0]]);
+            let (c1, c2) = (cut(&ins[0], &outs[0]), cut(&ins[0], &outs[1]));
+            tmp.push([ins[0].clone(), c1, c2, ons[0].clone()]);
         }
         (1, 3) => {
-            let (c1, c2, c3) = (cut(ins[0], outs[0]), cut(ins[0], outs[1]), cut(ins[0], outs[2]));
-            tmp.push([ins[0], c1, c2, c3]);
+            let (c1, c2, c3) = (cut(&ins[0], &outs[0]), cut(&ins[0], &outs[1]), cut(&ins[0], &outs[2]));
+            tmp.push([ins[0].clone(), c1, c2, c3]);
         }
         (2, 1) => {
-            let (c1, c2) = (cut(ins[0], outs[0]), cut(ins[1], outs[0]));
+            let (c1, c2) = (cut(&ins[0], &outs[0]), cut(&ins[1], &outs[0]));
             let mut qt = vec![];
-            quad_tris([ins[0], ins[1], c2, c1], &mut qt);
+            quad_tris([ins[0].clone(), ins[1].clone(), c2, c1], &mut qt);
             for q in qt {
-                tmp.push([ons[0], q[0], q[1], q[2]]);
+                tmp.push([ons[0].clone(), q[0].clone(), q[1].clone(), q[2].clone()]);
             }
         }
         (2, 2) => {
-            let (c11, c12, c21, c22) = (cut(ins[0], outs[0]), cut(ins[0], outs[1]), cut(ins[1], outs[0]), cut(ins[1], outs[1]));
-            split_prism([ins[0], c11, c12, ins[1], c21, c22], &mut tmp);
+            let (c11, c12, c21, c22) = (
+                cut(&ins[0], &outs[0]),
+                cut(&ins[0], &outs[1]),
+                cut(&ins[1], &outs[0]),
+                cut(&ins[1], &outs[1]),
+            );
+            split_prism([ins[0].clone(), c11, c12, ins[1].clone(), c21, c22], &mut tmp);
         }
         (3, 1) => {
-            let (c1, c2, c3) = (cut(ins[0], outs[0]), cut(ins[1], outs[0]), cut(ins[2], outs[0]));
-            split_prism([ins[0], ins[1], ins[2], c1, c2, c3], &mut tmp);
+            let (c1, c2, c3) = (cut(&ins[0], &outs[0]), cut(&ins[1], &outs[0]), cut(&ins[2], &outs[0]));
+            split_prism([ins[0].clone(), ins[1].clone(), ins[2].clone(), c1, c2, c3], &mut tmp);
         }
         _ => unreachable!(),
     }
@@ -1512,5 +1572,93 @@ mod sec22_tests {
 
         let err_mul = checked_lattice_dims([1000.0, 1000.0, 1000.0], [1e-4, 1e-4, 1e-4], [1.0; 3], DEFAULT_MAX_LATTICE_TETS).unwrap_err();
         assert!(err_mul.contains("million") || err_mul.contains("overflow"), "got: {err_mul}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    /// Axis-aligned 3D grid of `nx * ny * nz` distinct unit-cube regions for testing >64 surfaces (`F0.1`).
+    struct GridRegionsDomain {
+        nx: usize,
+        ny: usize,
+        nz: usize,
+    }
+
+    impl Domain3 for GridRegionsDomain {
+        fn region_at(&self, p: [f64; 3]) -> Option<u32> {
+            if p[0] < 0.0 || p[0] > self.nx as f64 || p[1] < 0.0 || p[1] > self.ny as f64 || p[2] < 0.0 || p[2] > self.nz as f64 {
+                return None;
+            }
+            let ix = (p[0].floor() as isize).clamp(0, self.nx as isize - 1) as usize;
+            let iy = (p[1].floor() as isize).clamp(0, self.ny as isize - 1) as usize;
+            let iz = (p[2].floor() as isize).clamp(0, self.nz as isize - 1) as usize;
+            Some((ix + self.nx * (iy + self.ny * iz)) as u32)
+        }
+
+        fn n_regions(&self) -> usize {
+            self.nx * self.ny * self.nz
+        }
+
+        fn region_box(&self, r: u32) -> ([f64; 3], [f64; 3]) {
+            let ru = r as usize;
+            let ix = ru % self.nx;
+            let iy = (ru / self.nx) % self.ny;
+            let iz = ru / (self.nx * self.ny);
+            ([ix as f64, iy as f64, iz as f64], [(ix + 1) as f64, (iy + 1) as f64, (iz + 1) as f64])
+        }
+
+        fn region_size(&self, _r: u32) -> Option<f64> {
+            None
+        }
+
+        fn region_label(&self, r: u32) -> i32 {
+            r as i32 + 1
+        }
+
+        fn boundary_label(&self, _p: [f64; 3], a: Option<u32>, b: Option<u32>) -> i32 {
+            match (a, b) {
+                (Some(ra), Some(rb)) => 1000 + (ra.min(rb) as i32) * 200 + (ra.max(rb) as i32) + 1,
+                (Some(ra), None) | (None, Some(ra)) => ra as i32 + 1,
+                (None, None) => 1,
+            }
+        }
+
+        fn project_edge(&self, _mid: [f64; 3], _pa: [f64; 3], _pb: [f64; 3]) -> Option<[f64; 3]> {
+            None
+        }
+    }
+
+    #[test]
+    fn meshes_110_distinct_regions_without_surface_cap_truncation() {
+        // 11 x 10 x 1 = 110 distinct regions (111 cutting surfaces > 64 inline cap).
+        let dom = GridRegionsDomain { nx: 11, ny: 10, nz: 1 };
+        let spec = Spec3d { h: 1.0, alpha: 0.3, min_layers: 0.0, max_cells: None };
+        let (mesh, report) = mesh_3d(&dom, &spec).expect("meshing 110 regions must succeed");
+        assert!(report.cells > 0);
+        assert_eq!(mesh.n_cells(), report.cells);
+
+        let sm = crate::mesh::SimplexMesh::from_cells(&mesh).expect("convert to SimplexMesh");
+        sm.check().expect("110-region mesh must pass integrity checks");
+
+        let labels: BTreeSet<i32> = mesh.label.iter().copied().collect();
+        assert_eq!(labels.len(), 110, "expected all 110 distinct regions present in mesh");
+        for r in 1..=110i32 {
+            assert!(labels.contains(&r), "missing region label {r}");
+        }
+
+        // Verify total volume matches 11 * 10 * 1 = 110.0
+        let mut total_vol = 0.0;
+        for c in 0..mesh.n_cells() {
+            let vs = mesh.cell(c);
+            let p0 = mesh.points[vs[0] as usize];
+            let p1 = mesh.points[vs[1] as usize];
+            let p2 = mesh.points[vs[2] as usize];
+            let p3 = mesh.points[vs[3] as usize];
+            total_vol += det3(sub3(p1, p0), sub3(p2, p0), sub3(p3, p0)) / 6.0;
+        }
+        assert!((total_vol - 110.0).abs() < 1e-6, "volume mismatch: {total_vol}");
     }
 }

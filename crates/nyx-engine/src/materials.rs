@@ -73,7 +73,7 @@ fn collect_default_dirs(exe_dirs: &[PathBuf], cwd: Option<&Path>, allow_ancestor
     v
 }
 
-/// The folders searched for bundled/configured material files, first valid match wins when loading the base library:
+/// The folders searched for bundled/configured material files, ordered highest priority first:
 /// `NYX_MATERIALS` (a path list), split/bundle layouts near `current_exe()` (and its canonical target for symlinks),
 /// and — only in debug/Cargo dev trees or when `NYX_DEV_MATERIALS` is set — an ancestor `materials` folder of the program or current working directory.
 pub fn default_dirs() -> Vec<PathBuf> {
@@ -124,57 +124,61 @@ fn read_toml_map(dir: &Path, notes: &mut Vec<String>) -> std::collections::BTree
     texts
 }
 
-/// Loads the first folder that has material files as the base library, then overlays any user `*.toml` files
-/// from [`user_materials_dir`] via `Library::with_texts` so user materials can `extends` bundled ones without hiding them.
+/// Loads all material folders in `dirs` (from lowest priority to highest priority so earlier entries such as
+/// `NYX_MATERIALS` overlay bundled materials rather than hiding them), then overlays any user `*.toml` files
+/// from [`user_materials_dir`] via `Library::with_texts_lossy` so user materials can `extends` bundled ones
+/// and broken files are reported in `notes` without hiding valid materials.
 pub fn load_library(dirs: &[PathBuf]) -> (Library, Vec<String>) {
     let mut notes = vec![];
-    let mut loaded_dir: Option<&Path> = None;
-    let mut base = None;
+    let mut dedup: Vec<PathBuf> = vec![];
+    let mut seen_canon: Vec<PathBuf> = vec![];
     for d in dirs {
-        match Library::load_dir(d) {
-            Ok(l) => {
-                base = Some(l);
-                loaded_dir = Some(d.as_path());
-                break;
-            }
-            Err(errs) => notes.extend(errs.iter().map(|e| format!("{}: {e}", d.display()))),
+        let canon = d.canonicalize().unwrap_or_else(|_| d.clone());
+        if !seen_canon.contains(&canon) {
+            seen_canon.push(canon);
+            dedup.push(d.clone());
         }
     }
-    let mut lib = match base {
-        Some(l) => l,
-        None => {
-            if dirs.is_empty() {
-                notes.push(
-                    "no material folder found (set NYX_MATERIALS, or keep a `materials` folder next to the program)"
-                        .into(),
-                );
-            }
-            Library::default()
+
+    let mut lib = Library::default();
+    let mut has_base = false;
+    for d in dedup.iter().rev() {
+        if !d.is_dir() {
+            notes.push(format!("{}: material folder does not exist", d.display()));
+            continue;
         }
-    };
+        if !has_base {
+            let (loaded, errs) = Library::load_dir_lossy(d);
+            notes.extend(errs.iter().map(|e| format!("{}: {e}", d.display())));
+            lib = loaded;
+            has_base = true;
+        } else {
+            let texts = read_toml_map(d, &mut notes);
+            if !texts.is_empty() {
+                let (merged, errs) = lib.with_texts_lossy(&texts);
+                lib = merged;
+                notes.extend(errs.iter().map(|e| format!("{}: {e}", d.display())));
+            }
+        }
+    }
+
     if let Some(user_dir) = user_materials_dir().filter(|p| p.is_dir()) {
-        let same = loaded_dir
-            .and_then(|b| b.canonicalize().ok())
-            .zip(user_dir.canonicalize().ok())
-            .is_some_and(|(a, b)| a == b);
-        if !same {
+        let user_canon = user_dir.canonicalize().unwrap_or_else(|_| user_dir.clone());
+        if !seen_canon.contains(&user_canon) {
             let texts = read_toml_map(&user_dir, &mut notes);
             if !texts.is_empty() {
-                match lib.with_texts(&texts) {
-                    Ok(merged) => lib = merged,
-                    Err(_) => {
-                        for (name, txt) in texts {
-                            let mut one = std::collections::BTreeMap::new();
-                            one.insert(name, txt);
-                            match lib.with_texts(&one) {
-                                Ok(merged) => lib = merged,
-                                Err(errs) => notes.extend(errs.iter().map(|e| format!("{}: {e}", user_dir.display()))),
-                            }
-                        }
-                    }
-                }
+                let (merged, errs) = lib.with_texts_lossy(&texts);
+                lib = merged;
+                notes.extend(errs.iter().map(|e| format!("{}: {e}", user_dir.display())));
             }
         }
+    }
+
+    if lib.is_empty() && notes.is_empty() && dirs.is_empty() {
+        notes.push(
+            "no material folder found (put custom .toml files in <workspace>/materials such as Documents/nyx/materials, set NYX_MATERIALS, or keep a `materials` folder next to the program)"
+                .into(),
+        );
     }
     (lib, notes)
 }
@@ -305,14 +309,29 @@ impl Engine {
         Ok(Arc::new(lib))
     }
 
+    /// Like `library`, but keeps valid base and project materials when some project material entries fail, returning their errors separately.
+    pub fn library_resilient(&self) -> (Arc<Library>, Vec<String>) {
+        if self.project.materials.is_empty() {
+            return (self.base_library().clone(), Vec::new());
+        }
+        let (lib, errs) = self.base_library().with_texts_lossy(&self.project.materials);
+        (Arc::new(lib), errs.into_iter().map(|e| e.to_string()).collect())
+    }
+
+    /// Reloads the base material library from disk (`default_dirs()` + `user_materials_dir()`), updating `library_notes`.
+    pub fn reload_library(&mut self) {
+        let (lib, notes) = load_library(&default_dirs());
+        self.set_base_library_arc(Arc::new(lib));
+        self.library_notes = notes;
+    }
+
     /// Replaces the folder library (tests, or a front-end that lets the person pick another folder).
     pub fn set_base_library(&mut self, library: Library) {
         self.set_base_library_arc(Arc::new(library));
     }
 
-    pub fn list_materials(&self) -> Result<Value, Error> {
-        let lib = self.library()?;
-        Ok(json!(lib
+    fn material_rows(&self, lib: &Library) -> Value {
+        json!(lib
             .names()
             .iter()
             .filter_map(|n| lib.get(n))
@@ -335,7 +354,18 @@ impl Engine {
                 "viscoelastic": m.viscoelastic.is_some(),
                 "nonlinear": m.nonlinear.is_some(),
             }))
-            .collect::<Vec<_>>()))
+            .collect::<Vec<_>>())
+    }
+
+    pub fn list_materials(&self) -> Result<Value, Error> {
+        let lib = self.library()?;
+        Ok(self.material_rows(&lib))
+    }
+
+    /// Lists all valid materials even when some project-embedded materials fail, returning any project-material errors alongside the rows.
+    pub fn list_materials_resilient(&self) -> (Value, Vec<String>) {
+        let (lib, errs) = self.library_resilient();
+        (self.material_rows(&lib), errs)
     }
 
     pub fn describe_material(&self, name: &str) -> Result<Value, Error> {

@@ -386,9 +386,9 @@ pub(crate) fn assemble<T: Scalar>(a: &Csr<T>, b: Option<&Csr<T>>, lower: bool) -
     Ok(Assembled { col_ptr, row_idx, a: av, b: bv })
 }
 
-/// The lower-triangle union pattern of symmetric `A` and `B` in O(nnz) without sorting: column `c` of the lower triangle is row `c` of
-/// the CSR from the diagonal on (symmetry), and the rows are merged with the rows of `B` (or the identity). Falls back to [`assemble`]
-/// when a row is not sorted.
+/// The lower-triangle union pattern of symmetric/Hermitian `A` and `B` in O(nnz) without sorting: column `c` of the lower triangle
+/// conjugates entries from row `c` of the CSR strictly above the diagonal (`A[r, c] = conj(A[c, r])` for `r > c`), merged with
+/// the rows of `B` (or the identity). Falls back to [`assemble`] when a row is not sorted.
 pub(crate) fn assemble_lower_sorted<T: Scalar>(a: &Csr<T>, b: Option<&Csr<T>>) -> Result<Assembled<T>, SolverError> {
     let n = a.nrows();
     if a.ncols() != n || b.is_some_and(|b| b.nrows() != n || b.ncols() != n) || !a.has_sorted_unique_rows() || b.is_some_and(|b| !b.has_sorted_unique_rows()) {
@@ -413,8 +413,8 @@ pub(crate) fn assemble_lower_sorted<T: Scalar>(a: &Csr<T>, b: Option<&Csr<T>>) -
                     let x = if ca == cm { i += 1; avs[i - 1] } else { T::ZERO };
                     let y = if cb == cm { j += 1; bvs[j - 1] } else { T::ZERO };
                     row_idx.push(cm);
-                    av.push(x);
-                    bv.push(y);
+                    av.push(if cm as usize > c { x.conj() } else { x });
+                    bv.push(if cm as usize > c { y.conj() } else { y });
                 }
             }
             None => {
@@ -425,7 +425,7 @@ pub(crate) fn assemble_lower_sorted<T: Scalar>(a: &Csr<T>, b: Option<&Csr<T>>) -
                 }
                 for k in i..ac.len() {
                     row_idx.push(ac[k]);
-                    av.push(avs[k]);
+                    av.push(if ac[k] as usize > c { avs[k].conj() } else { avs[k] });
                     bv.push(if ac[k] as usize == c { T::ONE } else { T::ZERO });
                 }
             }

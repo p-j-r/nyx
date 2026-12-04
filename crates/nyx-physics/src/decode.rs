@@ -1346,7 +1346,13 @@ fn set_inline_tensor(
             "eps_r_im" => an.permittivity_im = Some(tensor.clone()),
             "mu_r" => an.permeability = Some(tensor.clone()),
             "mu_r_im" => an.permeability_im = Some(tensor.clone()),
-            "k" | "sigma" => an.conductivity = Some(tensor.clone()),
+            "k" => an.conductivity = Some(tensor.clone()),
+            "sigma" => {
+                an.electrical_conductivity = Some(tensor.clone());
+                if an.conductivity.is_none() {
+                    an.conductivity = Some(tensor.clone());
+                }
+            }
             "alpha" => an.expansion = Some(tensor.clone()),
             "residual_stress" => an.residual_stress = Some(tensor.clone()),
             _ => {
@@ -1487,9 +1493,16 @@ fn named(
             (t, _) => t.clone(),
         }
     };
-    an.conductivity = if wants("k") {
+    let is_dfs_electro = physics == "dfs" && is_quasi_static_electro;
+    let sig_t = mat.electrical.conductivity.as_ref().map(|tp| m3_to_sym_tensor(&tp.matrix()));
+    an.electrical_conductivity = if wants("sigma") || (wants("eps_r") && physics != "sms") {
+        keep(&sig_t, legacy.get("sigma").copied())
+    } else {
+        None
+    };
+    an.conductivity = if wants("k") && !is_dfs_electro {
         keep(&an.conductivity, legacy.get("k").copied())
-    } else if wants("sigma") || (wants("eps_r") && !wants("k") && physics != "sms") {
+    } else if wants("sigma") || (wants("eps_r") && (!wants("k") || is_dfs_electro) && physics != "sms") {
         let sig_t = mat
             .electrical_conductivity_at(temp_k)
             .or_else(|| mat.electrical.conductivity.clone())
@@ -1629,6 +1642,7 @@ fn named(
         || an.photoelastic.is_some()
         || an.electro_optic.is_some()
         || an.conductivity.is_some()
+        || an.electrical_conductivity.is_some()
         || an.permittivity.is_some()
         || an.permittivity_im.is_some()
         || an.permeability.is_some()
@@ -1859,5 +1873,28 @@ mod tests {
         dfs_spec.materials.insert("sub".into(), MaterialAssign::Named("aluminum_nitride_piezomumps".into()));
         let m_dfs = materials_by_label(&dfs_spec, &ctx, &dfs_props).expect("decode dfs materials");
         assert!(!m_dfs.has_piezoelectric());
+
+        // Separate inline k and sigma tensors cleanly on the same domain, and keep sapphire thermal k out of dfs electrostatic
+        let full_dfs_props = vec![
+            PropDesc::new("eps_r", "Permittivity", "", PropKind::Tensor, &["electrostatic"], Some(1.0)),
+            PropDesc::new("sigma", "Conductivity", "S/m", PropKind::Tensor, &["electrostatic"], Some(0.0)),
+            PropDesc::new("k", "Thermal conductivity", "W/(m K)", PropKind::Tensor, &["heat_stationary"], None),
+        ];
+        let mut inline_map = std::collections::BTreeMap::new();
+        inline_map.insert("k".into(), crate::spec::PropValue::Diag([20.0, 20.0, 30.0]));
+        inline_map.insert("sigma".into(), crate::spec::PropValue::Diag([1e-5, 1e-5, 3e-5]));
+        let mut sep_spec = ProblemSpec::new("dfs", 1, "electrostatic");
+        sep_spec.materials.insert("sub".into(), MaterialAssign::PropsTensor(inline_map));
+        sep_spec.materials.insert("vac".into(), MaterialAssign::Named("sapphire".into()));
+        let m_sep = materials_by_label(&sep_spec, &ctx, &full_dfs_props).expect("decode separated k and sigma");
+        let an1 = m_sep.aniso.get(&1).expect("domain 1 aniso");
+        assert_eq!(an1.conductivity, Some(femcore::material::Tensor::Diagonal { x: 20.0, y: 20.0, z: 30.0 }));
+        assert_eq!(
+            an1.electrical_conductivity,
+            Some(femcore::material::Tensor::Diagonal { x: 1e-5, y: 1e-5, z: 3e-5 })
+        );
+        let an2 = m_sep.aniso.get(&2).expect("sapphire aniso");
+        assert_eq!(an2.electrical_conductivity, None);
+        assert_eq!(an2.conductivity, None, "sapphire thermal k must not masquerade as sigma in electrostatic");
     }
 }

@@ -13,6 +13,7 @@ mod activity;
 mod apicmd;
 mod app;
 mod batch;
+mod calm;
 mod colormap;
 mod console;
 mod cvd;

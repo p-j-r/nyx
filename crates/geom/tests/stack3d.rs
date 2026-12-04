@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-nyx-Commercial
+// Copyright (C) 2026 p-j-r
+
 //! 3D prismatic models: volumes, named faces, closure, layer stacks, periodic pairs, Pml and Cut in 3D, refusals.
 
 use geom::diff::{diff, ChangeKind};
@@ -169,12 +172,16 @@ fn extruded_profiles_pml_and_cuts_in_3d() {
     assert!(close(ev.volume(0), 0.5 * 1.0 * 0.75));
     assert!(ev.faces().iter().any(|f| f.name == "sym.cut") && ev.faces().iter().any(|f| f.name == "floor.cut"));
     assert_eq!(ev.resolve(&Selector::Tag("symmetry".into())).unwrap().set.ids.len(), 2);
-    // a slanted cut of a curved prism: refused with an explanation (a slanted cut of a polyhedron works, see tests/planar.rs)
+    // Phase 2A Option 1.5: a transverse slanted cut of a curved prism now evaluates cleanly via plc3!
     let mut m = Model::new_3d();
     let a = m.cylinder("pin", (0.0, 0.0, 0.0), 0.5, 1.0);
     m.overlay(&[("a", a)]);
-    m.cut("slant", (1.0, 0.0, 1.0), 0.5, Keep::Below);
-    assert!(m.eval(Tier::Complex).err().unwrap().0.contains("slanted"));
+    m.cut("slant", (0.4, 0.0, 1.0), 0.5, Keep::Below);
+    let ev = m.eval(Tier::Complex).unwrap();
+    ev.complex().check().unwrap();
+    ev.tagged_plc().unwrap().watertight_check().unwrap();
+    let v_half = PI * 0.25 * 0.5;
+    assert!((ev.volume(0) - v_half).abs() / v_half < 5e-3, "got {}", ev.volume(0));
     // PML on all sides of a window around a box: pieces appear for the regions that reach the pad
     let mut m = Model::new_3d();
     let big = m.box_("big", (-1.0, -1.0, -1.0), (2.0, 2.0, 2.0));
@@ -242,6 +249,7 @@ fn tessellation_and_stuffing_surfaces() {
         assert!((a - f.area).abs() <= 1e-9 * f.area, "{}: {a} vs {}", f.name, f.area);
     }
     // surfaces: every face is on exactly one surface, coincident faces share it, and the extent covers the faces
+    #[allow(deprecated)]
     let ss = ev.surfaces_for_stuffing();
     let total: usize = ss.iter().map(|s| s.faces.len()).sum();
     assert_eq!(total, ev.faces().len());
@@ -259,10 +267,12 @@ fn tessellation_and_stuffing_surfaces() {
     let d = m.difference("d", b, &[c]);
     m.overlay(&[("block", d)]);
     let ev = m.eval(Tier::Complex).unwrap();
-    assert!(ev
+    #[allow(deprecated)]
+    let has_cyl = ev
         .surfaces_for_stuffing()
         .iter()
-        .any(|s| matches!(s.surface, geom::stack::Surface::Cylinder { r, .. } if (r - 0.3).abs() < 1e-15)));
+        .any(|s| matches!(s.surface, geom::stack::Surface::Cylinder { r, .. } if (r - 0.3).abs() < 1e-15));
+    assert!(has_cyl);
 }
 
 #[test]
@@ -364,31 +374,43 @@ fn curved_bodies_inside_a_host_are_exact_and_conflicts_are_refused() {
     assert!(close(vol("vacuum"), 216.0 - v_sphere(2.0) - 2.0 * PI * PI * 0.2 * 0.01));
     let names: Vec<&str> = ev.faces().iter().map(|f| f.name.as_str()).collect();
     assert!(names.contains(&"core|shell") && names.contains(&"shell|vacuum") && names.contains(&"ring|vacuum"));
-    // refusals name both features
-    let refuse = |build: &dyn Fn(&mut Model) -> Vec<(&'static str, FeatureId)>| {
-        let mut m = Model::new_3d();
-        let regs = build(&mut m);
-        m.overlay(&regs);
-        m.eval(Tier::Complex).err().expect("expected a refusal").0
-    };
-    let e = refuse(&|m| {
-        let b = m.box_("box", (0.0, 0.0, 0.0), (2.0, 2.0, 2.0));
-        let s = m.sphere("ball", (1.0, 1.0, 1.9), 0.5); // pokes through the top
-        vec![("a", b), ("b", s)]
-    });
-    assert!(e.contains("sphere 'ball'") && e.contains("box.zmax"), "{e}");
-    let e = refuse(&|m| {
-        let b = m.box_("box", (0.0, 0.0, 0.0), (6.0, 6.0, 6.0));
-        let s1 = m.sphere("s1", (2.0, 3.0, 3.0), 1.0);
-        let s2 = m.sphere("s2", (3.0, 3.0, 3.0), 1.0); // overlapping spheres
-        vec![("a", b), ("b", s1), ("c", s2)]
-    });
-    assert!(e.contains("'s1'") && e.contains("'s2'") && e.contains("intersect"), "{e}");
-    let e = refuse(&|m| {
-        let s = m.torus("alone", (0.0, 0.0, 0.0), 1.0, 0.25);
-        vec![("a", s)]
-    });
-    assert!(e.contains("prismatic host"), "{e}");
+    // Phase 2A Option 1.5: transverse crossings & standalone torus now evaluate cleanly via plc3,
+    // while algebraic grazing tangency STILL refuses cleanly!
+    let mut m = Model::new_3d();
+    let b = m.box_("box", (0.0, 0.0, 0.0), (2.0, 2.0, 2.0));
+    let s = m.sphere("ball", (1.0, 1.0, 1.9), 0.5); // pokes through the top
+    m.overlay(&[("a", b), ("b", s)]);
+    let ev = m.eval(Tier::Complex).unwrap();
+    ev.complex().check().unwrap();
+    ev.tagged_plc().unwrap().watertight_check().unwrap();
+    assert!((ev.volume(1) - v_sphere(0.5)).abs() / v_sphere(0.5) < 1e-2);
+
+    let mut m = Model::new_3d();
+    let b = m.box_("box", (0.0, 0.0, 0.0), (6.0, 6.0, 6.0));
+    let s1 = m.sphere("s1", (2.0, 3.0, 3.0), 1.0);
+    let s2 = m.sphere("s2", (3.0, 3.0, 3.0), 1.0); // overlapping spheres
+    m.overlay(&[("a", b), ("b", s1), ("c", s2)]);
+    let ev = m.eval(Tier::Complex).unwrap();
+    ev.complex().check().unwrap();
+    ev.tagged_plc().unwrap().watertight_check().unwrap();
+    assert!((ev.volume(2) - v_sphere(1.0)).abs() / v_sphere(1.0) < 1e-2);
+
+    let mut m = Model::new_3d();
+    let s = m.torus("alone", (0.0, 0.0, 0.0), 1.0, 0.25);
+    m.overlay(&[("a", s)]);
+    let ev = m.eval(Tier::Complex).unwrap();
+    ev.complex().check().unwrap();
+    ev.tagged_plc().unwrap().watertight_check().unwrap();
+    let v_alone = 2.0 * PI * PI * 1.0 * 0.0625;
+    assert!((ev.volume(0) - v_alone).abs() / v_alone < 2e-2);
+
+    // Algebraic grazing tangency is still refused cleanly.
+    let mut mg = Model::new_3d();
+    let b = mg.box_("box", (0.0, 0.0, 0.0), (6.0, 6.0, 6.0));
+    let s1 = mg.sphere("s1", (2.0, 3.0, 3.0), 1.0);
+    let s2 = mg.sphere("s2", (4.0, 3.0, 3.0), 1.0);
+    mg.overlay(&[("a", b), ("b", s1), ("c", s2)]);
+    assert_eq!(mg.eval(Tier::Complex).err().unwrap().kind(), geom::error::GeomErrorKind::ToleranceOrGraze);
     // printing and the parameter model keep working
     let mut m = Model::new_3d();
     let host = m.box_("host", (0.0, 0.0, 0.0), (4.0, 4.0, 4.0));
@@ -475,6 +497,7 @@ fn cylinders_and_extrusions_along_x_and_y() {
         beside[off[0]] += 0.6;
         assert_eq!(ev.classify(beside), Some(0), "{axis:?}");
         // the stuffing surface is a cylinder with the right axis
+        #[allow(deprecated)]
         let cyl = ev.surfaces_for_stuffing().into_iter().find_map(|s| match s.surface {
             geom::stack::Surface::Cylinder { axis, r, .. } => Some((axis, r)),
             _ => None,
@@ -597,13 +620,16 @@ fn cone_frustum_bodies() {
         (ev.faces()[disk].bbox.lo[0]).abs() < 1e-15 && (ev.faces()[disk].bbox.hi[0]).abs() < 1e-15,
         "the disk is the plane x = 0"
     );
-    // refusals: a cone touching a wall
+    // Phase 2A Option 1.5: cone whose base sits flush on host floor now evaluates cleanly via plc3!
     let mut m = Model::new_3d();
     let air = m.box_("air", (-3.0, -3.0, 0.0), (3.0, 3.0, 4.0));
     let c = m.cone("base_on_floor", (0.0, 0.0, 0.0), 1.0, 0.5, 1.0);
     m.overlay(&[("air", air), ("c", c)]);
-    let e = m.eval(Tier::Complex).err().unwrap().0;
-    assert!(e.contains("cone 'base_on_floor'") && e.contains("air.zmin"), "{e}");
+    let ev = m.eval(Tier::Complex).unwrap();
+    ev.complex().check().unwrap();
+    ev.tagged_plc().unwrap().watertight_check().unwrap();
+    let v_c = vol(1.0, 0.5, 1.0);
+    assert!((ev.volume(1) - v_c).abs() / v_c < 5e-3);
     assert_eq!(common::interp::build(&m.list.to_rust()).list, m.list);
 }
 
@@ -675,13 +701,17 @@ fn revolved_profiles() {
     let r = m.revolve("spin", bad, (0.0, 0.0, 0.0));
     m.overlay(&[("air", air), ("r", r)]);
     assert!(m.eval(Tier::Complex).err().unwrap().0.contains("crosses the axis"));
+    // Phase 2A Option 1.5: revolved ring flush on host floor now evaluates cleanly via plc3!
     let mut m = Model::new_3d();
     let air = m.box_("air", (-4.0, -4.0, -2.0), (4.0, 4.0, 6.0));
     let prof = m.rect("touching", (1.0, -2.0), (2.0, 1.0)); // reaches the floor of the air box
     let r = m.revolve("ring", prof, (0.0, 0.0, 0.0));
     m.overlay(&[("air", air), ("r", r)]);
-    let e = m.eval(Tier::Complex).err().unwrap().0;
-    assert!(e.contains("revolve 'ring'") && e.contains("air.zmin"), "{e}");
+    let ev = m.eval(Tier::Complex).unwrap();
+    ev.complex().check().unwrap();
+    ev.tagged_plc().unwrap().watertight_check().unwrap();
+    let v_ring = PI * (4.0 - 1.0) * 3.0;
+    assert!((ev.volume(1) - v_ring).abs() / v_ring < 5e-3);
     assert_eq!(common::interp::build(&m.list.to_rust()).list, m.list);
 }
 

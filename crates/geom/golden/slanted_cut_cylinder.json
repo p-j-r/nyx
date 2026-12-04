@@ -1,0 +1,65 @@
+{
+  "format": 1,
+  "dim": 3,
+  "params": [],
+  "features": [
+    {
+      "id": 1,
+      "name": "pin",
+      "op": {
+        "Cylinder": {
+          "base": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "axis": "Z",
+          "r": 0.5,
+          "h": 1.0
+        }
+      },
+      "suppressed": false,
+      "origin": "Code",
+      "tags": []
+    },
+    {
+      "id": 2,
+      "name": "overlay",
+      "op": {
+        "Overlay": {
+          "regions": [
+            {
+              "name": "pin",
+              "input": 1,
+              "kind": "Material",
+              "pinned_id": null
+            }
+          ],
+          "pins": [],
+          "naming": "Feature"
+        }
+      },
+      "suppressed": false,
+      "origin": "Code",
+      "tags": []
+    },
+    {
+      "id": 3,
+      "name": "slant",
+      "op": {
+        "Cut": {
+          "normal": [
+            0.4,
+            0.0,
+            1.0
+          ],
+          "offset": 0.5,
+          "keep": "Below"
+        }
+      },
+      "suppressed": false,
+      "origin": "Code",
+      "tags": []
+    }
+  ]
+}

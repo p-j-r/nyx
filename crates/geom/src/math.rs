@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-nyx-Commercial
+// Copyright (C) 2026 p-j-r
 //! Small vector, box and similarity-transform helpers (2D and 3D, `f64`, plain arrays).
 
 pub type V2 = [f64; 2];
@@ -279,10 +281,75 @@ impl Aff3 {
         let r = |i: usize| self.m[i][0] * p[0] + self.m[i][1] * p[1] + self.m[i][2] * p[2] + self.t[i];
         [r(0), r(1), r(2)]
     }
+    /// Linear part only (directions).
+    pub fn apply_dir(&self, v: V3) -> V3 {
+        let r = |i: usize| self.m[i][0] * v[0] + self.m[i][1] * v[1] + self.m[i][2] * v[2];
+        [r(0), r(1), r(2)]
+    }
     pub fn det(&self) -> f64 {
         let m = &self.m;
         m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
             + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+    }
+    /// Cofactor matrix of `self.m`.
+    fn cofactor(&self) -> [[f64; 3]; 3] {
+        let m = &self.m;
+        [
+            [
+                m[1][1] * m[2][2] - m[1][2] * m[2][1],
+                m[1][2] * m[2][0] - m[1][0] * m[2][2],
+                m[1][0] * m[2][1] - m[1][1] * m[2][0],
+            ],
+            [
+                m[0][2] * m[2][1] - m[0][1] * m[2][2],
+                m[0][0] * m[2][2] - m[0][2] * m[2][0],
+                m[0][1] * m[2][0] - m[0][0] * m[2][1],
+            ],
+            [
+                m[0][1] * m[1][2] - m[0][2] * m[1][1],
+                m[0][2] * m[1][0] - m[0][0] * m[1][2],
+                m[0][0] * m[1][1] - m[0][1] * m[1][0],
+            ],
+        ]
+    }
+    /// General 3x3 inverse via adjugate / determinant; `None` if singular or non-finite.
+    pub fn inverse(&self) -> Option<Aff3> {
+        let d = self.det();
+        if !d.is_finite() || d == 0.0 {
+            return None;
+        }
+        let inv_d = 1.0 / d;
+        if !inv_d.is_finite() {
+            return None;
+        }
+        let c = self.cofactor();
+        let m = [
+            [c[0][0] * inv_d, c[1][0] * inv_d, c[2][0] * inv_d],
+            [c[0][1] * inv_d, c[1][1] * inv_d, c[2][1] * inv_d],
+            [c[0][2] * inv_d, c[1][2] * inv_d, c[2][2] * inv_d],
+        ];
+        let inv_lin = Aff3 { m, t: [0.0; 3] };
+        let t = mul3(inv_lin.apply_dir(self.t), -1.0);
+        if m.iter().flatten().all(|x| x.is_finite()) && t.iter().all(|x| x.is_finite()) {
+            Some(Aff3 { m, t })
+        } else {
+            None
+        }
+    }
+    /// Inverse-transpose unit normal (`unit3(M^{-T} n)`), handling reflections via `det.signum()`.
+    pub fn apply_normal(&self, n: V3) -> V3 {
+        let d = self.det();
+        if !d.is_finite() || d == 0.0 {
+            return [0.0; 3];
+        }
+        let c = self.cofactor();
+        // M^{-T} = cofactor(M) / det(M); normalizing divides out |det(M)| leaving sign(det(M)).
+        let v = [
+            c[0][0] * n[0] + c[0][1] * n[1] + c[0][2] * n[2],
+            c[1][0] * n[0] + c[1][1] * n[1] + c[1][2] * n[2],
+            c[2][0] * n[0] + c[2][1] * n[1] + c[2][2] * n[2],
+        ];
+        unit3(mul3(v, d.signum()))
     }
     /// `self` applied after `o`.
     pub fn after(&self, o: &Aff3) -> Aff3 {
@@ -335,5 +402,187 @@ impl Aff3 {
             self.t[2],
         ]
         .map(f)
+    }
+}
+
+/// Right-handed rigid orthonormal 3D frame (`axes[0] x axes[1] = axes[2]`) plus uniform positive `scale > 0`.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Pose3 {
+    pub origin: V3,
+    pub axes: [V3; 3],
+    pub scale: f64,
+}
+
+impl Default for Pose3 {
+    fn default() -> Self {
+        Self::ID
+    }
+}
+
+impl Pose3 {
+    pub const ID: Pose3 =
+        Pose3 { origin: [0.0; 3], axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], scale: 1.0 };
+
+    /// Right-handed orthonormal frame at `origin` whose local Z axis (`axes[2]`) is world axis `axis % 3`.
+    pub fn from_axis(origin: V3, axis: usize) -> Pose3 {
+        let a = axis % 3;
+        let b = (a + 1) % 3;
+        let c = (a + 2) % 3;
+        let mut e0 = [0.0; 3];
+        let mut e1 = [0.0; 3];
+        let mut e2 = [0.0; 3];
+        e0[b] = 1.0;
+        e1[c] = 1.0;
+        e2[a] = 1.0;
+        Pose3 { origin, axes: [e0, e1, e2], scale: 1.0 }
+    }
+
+    #[inline]
+    pub fn apply(&self, p: V3) -> V3 {
+        let s = self.scale;
+        [
+            self.origin[0] + s * (p[0] * self.axes[0][0] + p[1] * self.axes[1][0] + p[2] * self.axes[2][0]),
+            self.origin[1] + s * (p[0] * self.axes[0][1] + p[1] * self.axes[1][1] + p[2] * self.axes[2][1]),
+            self.origin[2] + s * (p[0] * self.axes[0][2] + p[1] * self.axes[1][2] + p[2] * self.axes[2][2]),
+        ]
+    }
+
+    /// Rotates a direction vector into world coordinates without scaling or translation.
+    #[inline]
+    pub fn apply_dir(&self, v: V3) -> V3 {
+        [
+            v[0] * self.axes[0][0] + v[1] * self.axes[1][0] + v[2] * self.axes[2][0],
+            v[0] * self.axes[0][1] + v[1] * self.axes[1][1] + v[2] * self.axes[2][1],
+            v[0] * self.axes[0][2] + v[1] * self.axes[1][2] + v[2] * self.axes[2][2],
+        ]
+    }
+
+    /// Rotates a world direction vector into local coordinates without scaling or translation.
+    #[inline]
+    pub fn inv_apply_dir(&self, v: V3) -> V3 {
+        [dot3(self.axes[0], v), dot3(self.axes[1], v), dot3(self.axes[2], v)]
+    }
+
+    /// Maps a world point into local coordinates.
+    #[inline]
+    pub fn inv_apply(&self, p: V3) -> V3 {
+        let d = sub3(p, self.origin);
+        mul3(self.inv_apply_dir(d), 1.0 / self.scale)
+    }
+
+    pub fn inverse(&self) -> Pose3 {
+        let inv_scale = 1.0 / self.scale;
+        let inv_axes = [
+            [self.axes[0][0], self.axes[1][0], self.axes[2][0]],
+            [self.axes[0][1], self.axes[1][1], self.axes[2][1]],
+            [self.axes[0][2], self.axes[1][2], self.axes[2][2]],
+        ];
+        let inv_origin = mul3(self.inv_apply_dir(self.origin), -inv_scale);
+        Pose3 { origin: inv_origin, axes: inv_axes, scale: inv_scale }
+    }
+
+    /// `self` applied after `o`.
+    pub fn after(&self, o: &Pose3) -> Pose3 {
+        Pose3 {
+            origin: self.apply(o.origin),
+            axes: [self.apply_dir(o.axes[0]), self.apply_dir(o.axes[1]), self.apply_dir(o.axes[2])],
+            scale: self.scale * o.scale,
+        }
+    }
+
+    pub fn to_aff3(&self) -> Aff3 {
+        let s = self.scale;
+        Aff3 {
+            m: [
+                [s * self.axes[0][0], s * self.axes[1][0], s * self.axes[2][0]],
+                [s * self.axes[0][1], s * self.axes[1][1], s * self.axes[2][1]],
+                [s * self.axes[0][2], s * self.axes[1][2], s * self.axes[2][2]],
+            ],
+            t: self.origin,
+        }
+    }
+
+    pub fn key(&self, h: &mut Hasher64) {
+        h.f64(self.origin[0]).f64(self.origin[1]).f64(self.origin[2]);
+        for ax in &self.axes {
+            h.f64(ax[0]).f64(ax[1]).f64(ax[2]);
+        }
+        h.f64(self.scale);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pose3_axis_and_inverse_roundtrip() {
+        for axis in 0..3 {
+            let p = Pose3::from_axis([1.0, -2.0, 3.0], axis);
+            // Right-handed: axes[0] x axes[1] == axes[2]
+            assert!(norm3(sub3(cross3(p.axes[0], p.axes[1]), p.axes[2])) < 1e-15);
+            assert!(norm3(sub3(p.axes[2], Pose3::ID.axes[axis])) < 1e-15);
+        }
+
+        let k = unit3([1.0, 2.0, -1.0]);
+        let r = Aff3::rotation(k, 0.73, [0.0; 3]);
+        let pose = Pose3 {
+            origin: [3.5, -1.25, 4.0],
+            axes: [r.apply_dir([1.0, 0.0, 0.0]), r.apply_dir([0.0, 1.0, 0.0]), r.apply_dir([0.0, 0.0, 1.0])],
+            scale: 2.5,
+        };
+        let inv = pose.inverse();
+        let pt = [1.2, -3.4, 5.6];
+        let w = pose.apply(pt);
+        assert!(norm3(sub3(pose.inv_apply(w), pt)) < 1e-14);
+        assert!(norm3(sub3(inv.apply(w), pt)) < 1e-14);
+        assert!(norm3(sub3(pose.to_aff3().apply(pt), w)) < 1e-14);
+
+        let dir = unit3([0.3, -0.7, 0.2]);
+        let wd = pose.apply_dir(dir);
+        assert!((norm3(wd) - 1.0).abs() < 1e-14);
+        assert!(norm3(sub3(pose.inv_apply_dir(wd), dir)) < 1e-14);
+        assert!(norm3(sub3(inv.apply_dir(wd), dir)) < 1e-14);
+
+        let p2 = Pose3::from_axis([-0.5, 2.0, 1.0], 0);
+        let comp = pose.after(&p2);
+        assert!(norm3(sub3(comp.apply(pt), pose.apply(p2.apply(pt)))) < 1e-13);
+        let aff_comp = pose.to_aff3().after(&p2.to_aff3());
+        assert!(norm3(sub3(comp.to_aff3().apply(pt), aff_comp.apply(pt))) < 1e-13);
+
+        let mut h1 = Hasher64::new();
+        let mut h2 = Hasher64::new();
+        pose.key(&mut h1);
+        pose.key(&mut h2);
+        assert_eq!(h1.finish(), h2.finish());
+    }
+
+    #[test]
+    fn aff3_inverse_dir_and_normal_transform() {
+        // Non-uniform scaling + shear + rotation + reflection
+        let rot = Aff3::rotation(unit3([0.0, 1.0, 1.0]), 0.4, [1.0, 2.0, 3.0]);
+        let non_uniform = Aff3 { m: [[2.0, 0.5, 0.0], [0.0, 3.0, -0.2], [0.0, 0.0, -1.5]], t: [-4.0, 1.0, 2.5] };
+        let a = rot.after(&non_uniform);
+        let inv = a.inverse().expect("invertible affine map");
+        let p = [0.7, -1.3, 2.1];
+        assert!(norm3(sub3(inv.apply(a.apply(p)), p)) < 1e-13);
+        assert!(norm3(sub3(a.apply(inv.apply(p)), p)) < 1e-13);
+
+        // Tangents u, v transformed by apply_dir remain orthogonal to apply_normal(u x v)
+        let u = [1.0, 0.2, -0.3];
+        let v = [-0.4, 1.1, 0.5];
+        let n = unit3(cross3(u, v));
+        let tu = a.apply_dir(u);
+        let tv = a.apply_dir(v);
+        let tn = a.apply_normal(n);
+        assert!((norm3(tn) - 1.0).abs() < 1e-14);
+        assert!(dot3(tu, tn).abs() < 1e-14);
+        assert!(dot3(tv, tn).abs() < 1e-14);
+        // Orientation sign: reflected frame flips outward normal consistently with M^{-T} n
+        let mirror = Aff3::mirror(0, 1.0);
+        assert!(norm3(sub3(mirror.apply_normal([1.0, 0.0, 0.0]), [-1.0, 0.0, 0.0])) < 1e-14);
+
+        let singular = Aff3 { m: [[1.0, 2.0, 3.0], [2.0, 4.0, 6.0], [0.0, 1.0, 0.0]], t: [0.0; 3] };
+        assert!(singular.inverse().is_none());
     }
 }

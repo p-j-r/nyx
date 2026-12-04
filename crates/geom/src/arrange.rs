@@ -1,23 +1,28 @@
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-nyx-Commercial
+// Copyright (C) 2026 p-j-r
+
 //! The planar arrangement: all primitive boundary pieces are interned onto shared curves, split at every crossing and
 //! touching point, identical pieces merge (keeping every origin), each piece is classified on both sides with the painter rule
 //! (owners decide their own side from orientation; other primitives are sampled at the piece midpoint, which cannot lie on
 //! their boundary after the split), pieces with the same region on both sides vanish, collinear leftovers are re-merged,
 //! and the surviving pieces become the edges of the region complex with their loops.
 //!
-//! Decisions are tolerance based on interned geometry (`tol = 1e-9 * L`). Anything the tolerance cannot decide (tangent
-//! contact, near-coincident curves, a point that nearly touches a curve, self-intersecting profiles) is refused with an
-//! error that names the pieces involved, instead of guessing.
+//! Global vertex clustering uses `tol = 1e-9 * L` for deterministic snapping, while feature/segment/clearance refusal checks
+//! scale dimensionlessly with local primitive/segment geometry (clamped above `2 * tol` and IEEE-754 coordinate precision) so
+//! nanoscale features (such as 100–250 nm Josephson junctions on a 10 mm chip) arrange cleanly without false refusals.
 
 use crate::complex::*;
 use crate::curve::*;
 use crate::error::{GeomError, GeomResult};
 use crate::math::*;
 use crate::model::{NameScheme, RegionKind};
+use crate::predicates::orient2d;
 use crate::prim::*;
 use crate::scene::{Cache, RegionX, Scene};
-use std::collections::HashMap;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
 
-/// Width of the "undecidable" band around the tolerance, in units of `tol`.
+/// Width of the "undecidable" band around a local or global tolerance, in units of `tol`.
 pub const GRAZE_K: f64 = 64.0;
 
 /// Raw curve-curve intersection of two pieces (cached by the content hash of both).
@@ -37,6 +42,8 @@ struct Seg {
     role: u32,
     closed: bool,
     bb: Aabb,
+    raw_len: f64,
+    local_band: f64,
     va: u32,
     vb: u32,
     h: u64,
@@ -78,9 +85,10 @@ struct Curves {
     tol: f64,
     center: V2,
     line_ids: Vec<u32>,
-    line_grid: HashMap<(i64, i64), Vec<u32>>,
-    circle_grid: HashMap<(i64, i64, i64), Vec<u32>>,
-    ellipse_grid: HashMap<(i64, i64, i64), Vec<u32>>,
+    line_grid: BTreeMap<(i64, i64), Vec<u32>>,
+    circle_grid: BTreeMap<(i64, i64, i64), Vec<u32>>,
+    ellipse_grid: BTreeMap<(i64, i64, i64), Vec<u32>>,
+    bezier_grid: BTreeMap<(i64, i64), Vec<u32>>,
 }
 
 impl Curves {
@@ -90,9 +98,10 @@ impl Curves {
             tol,
             center,
             line_ids: Vec::new(),
-            line_grid: HashMap::new(),
-            circle_grid: HashMap::new(),
-            ellipse_grid: HashMap::new(),
+            line_grid: BTreeMap::new(),
+            circle_grid: BTreeMap::new(),
+            ellipse_grid: BTreeMap::new(),
+            bezier_grid: BTreeMap::new(),
         }
     }
 
@@ -119,6 +128,18 @@ impl Curves {
                                     }
                                 }
                             }
+                            if let Some(bucket) = self.ellipse_grid.get(&(kx + dx, ky + dy, kr + dr)) {
+                                for &id in bucket {
+                                    if best.is_some_and(|b| id >= b) {
+                                        continue;
+                                    }
+                                    if let Curve::Ellipse { c: c1, a: a1, b: b1, .. } = &self.list[id as usize] {
+                                        if dist2(*c1, *c2) <= tol && (a1 - r2).abs() <= tol && (b1 - r2).abs() <= tol {
+                                            best = Some(id);
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -137,6 +158,23 @@ impl Curves {
                 for dx in -1..=1 {
                     for dy in -1..=1 {
                         for da in -1..=1 {
+                            if (a2 - b2).abs() <= tol {
+                                if let Some(bucket) = self.circle_grid.get(&(kx + dx, ky + dy, ka + da)) {
+                                    for &id in bucket {
+                                        if best.is_some_and(|b| id >= b) {
+                                            continue;
+                                        }
+                                        if let Curve::Circle { c: c1, r: r1 } = &self.list[id as usize] {
+                                            if dist2(*c1, *c2) <= tol
+                                                && (a2 - r1).abs() <= tol
+                                                && (b2 - r1).abs() <= tol
+                                            {
+                                                best = Some(id);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             if let Some(bucket) = self.ellipse_grid.get(&(kx + dx, ky + dy, ka + da)) {
                                 for &id in bucket {
                                     if best.is_some_and(|b| id >= b) {
@@ -164,11 +202,77 @@ impl Curves {
                 self.ellipse_grid.entry((kx, ky, ka)).or_default().push(id);
                 id
             }
-            Curve::Line { .. } => {
+            Curve::Line { .. } | Curve::QuadraticBezier { .. } | Curve::CubicBezier { .. } => {
                 self.list.push(c);
                 (self.list.len() - 1) as u32
             }
         }
+    }
+
+    /// Interns a quadratic or cubic Bézier curve, matching existing forward or reversed control polygons within `tol`
+    /// while keeping newly inserted curves in their primary owner's forward orientation (`rev = false`).
+    fn bezier(&mut self, c: Curve) -> (u32, bool) {
+        let tol = self.tol;
+        let step = (4.0 * tol).max(1e-30);
+        let p_first = c.eval(0.0);
+        let p_last = c.eval(1.0);
+        let cell = |p: V2| ((p[0] / step).floor() as i64, (p[1] / step).floor() as i64);
+        let (kx, ky) = cell(p_first);
+        let mut best: Option<(u32, bool)> = None;
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                if let Some(bucket) = self.bezier_grid.get(&(kx + dx, ky + dy)) {
+                    for &id in bucket {
+                        if best.is_some_and(|(b, _)| id >= b) {
+                            continue;
+                        }
+                        match (&self.list[id as usize], &c) {
+                            (
+                                Curve::QuadraticBezier { p0: q0, p1: q1, p2: q2 },
+                                Curve::QuadraticBezier { p0, p1, p2 },
+                            ) => {
+                                if dist2(*p0, *q0) <= tol && dist2(*p1, *q1) <= tol && dist2(*p2, *q2) <= tol {
+                                    best = Some((id, false));
+                                } else if dist2(*p0, *q2) <= tol && dist2(*p1, *q1) <= tol && dist2(*p2, *q0) <= tol {
+                                    best = Some((id, true));
+                                }
+                            }
+                            (
+                                Curve::CubicBezier { p0: q0, p1: q1, p2: q2, p3: q3 },
+                                Curve::CubicBezier { p0, p1, p2, p3 },
+                            ) => {
+                                if dist2(*p0, *q0) <= tol
+                                    && dist2(*p1, *q1) <= tol
+                                    && dist2(*p2, *q2) <= tol
+                                    && dist2(*p3, *q3) <= tol
+                                {
+                                    best = Some((id, false));
+                                } else if dist2(*p0, *q3) <= tol
+                                    && dist2(*p1, *q2) <= tol
+                                    && dist2(*p2, *q1) <= tol
+                                    && dist2(*p3, *q0) <= tol
+                                {
+                                    best = Some((id, true));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(res) = best {
+            return res;
+        }
+        self.list.push(c);
+        let id = (self.list.len() - 1) as u32;
+        let c0 = cell(p_first);
+        let c1 = cell(p_last);
+        self.bezier_grid.entry(c0).or_default().push(id);
+        if c1 != c0 {
+            self.bezier_grid.entry(c1).or_default().push(id);
+        }
+        (id, false)
     }
 
     /// Interned line through `p`, `q`; the flag says that `p -> q` runs against the canonical direction.
@@ -181,11 +285,16 @@ impl Curves {
         let delta_s = delta_theta * r_p + 1.01 * self.tol;
         let s_step = (16.0 * self.tol).max(1e-30);
         let theta = d_cand[1].atan2(d_cand[0]);
-        let s_cand = cross2(d_cand, sub2(o_cand, self.center));
+        let s_cand = orient2d(self.center, add2(self.center, d_cand), o_cand);
         let kt0 = ((theta - delta_theta) / LINE_THETA_STEP).floor() as i64;
         let kt1 = ((theta + delta_theta) / LINE_THETA_STEP).floor() as i64;
         let ks0 = ((s_cand - delta_s) / s_step).floor() as i64;
         let ks1 = ((s_cand + delta_s) / s_step).floor() as i64;
+
+        let line_contains_both = |o: V2, d: V2, tol: f64| -> bool {
+            let o_end = add2(o, d);
+            orient2d(o, o_end, p).abs() <= tol && orient2d(o, o_end, q).abs() <= tol
+        };
 
         let mut best: Option<u32> = None;
         if (kt1 - kt0 + 1).saturating_mul(ks1 - ks0 + 1) <= 64 {
@@ -197,9 +306,7 @@ impl Curves {
                                 continue;
                             }
                             if let Curve::Line { o, d } = &self.list[id as usize] {
-                                if cross2(*d, sub2(p, *o)).abs() <= self.tol
-                                    && cross2(*d, sub2(q, *o)).abs() <= self.tol
-                                {
+                                if line_contains_both(*o, *d, self.tol) {
                                     best = Some(id);
                                 }
                             }
@@ -210,7 +317,7 @@ impl Curves {
         } else {
             for &id in &self.line_ids {
                 if let Curve::Line { o, d } = &self.list[id as usize] {
-                    if cross2(*d, sub2(p, *o)).abs() <= self.tol && cross2(*d, sub2(q, *o)).abs() <= self.tol {
+                    if line_contains_both(*o, *d, self.tol) {
                         best = Some(id);
                         break;
                     }
@@ -273,32 +380,38 @@ impl Dsu {
 struct Verts {
     p: Vec<V2>,
     who: Vec<String>,
+    v_band: Vec<f64>,
     tol: f64,
     band: f64,
 }
 
 impl Verts {
     fn new(tol: f64, band: f64) -> Self {
-        Self { p: vec![], who: vec![], tol, band }
+        Self { p: vec![], who: vec![], v_band: vec![], tol, band }
     }
+    #[cfg_attr(not(test), allow(dead_code))]
     fn push_raw(&mut self, p: V2, who: &dyn Fn() -> String) -> u32 {
+        self.push_raw_scaled(p, self.band, who)
+    }
+    fn push_raw_scaled(&mut self, p: V2, local_band: f64, who: &dyn Fn() -> String) -> u32 {
         self.p.push(p);
         self.who.push(who());
+        self.v_band.push(local_band.min(self.band));
         (self.p.len() - 1) as u32
     }
     fn cell_with(p: V2, width: f64) -> (i64, i64) {
-        ((p[0] / width).floor().clamp(-4.0e15, 4.0e15) as i64, (p[1] / width).floor().clamp(-4.0e15, 4.0e15) as i64)
+        ((p[0] / width).floor() as i64, (p[1] / width).floor() as i64)
     }
     /// Clusters raw vertices by union-find over `d <= tol`, rejects clusters whose diameter exceeds
-    /// `band` (`64 * tol`) and near-miss vertex/centroid pairs, snaps every cluster to its deterministic
-    /// canonical centroid, and returns the canonicalized `Verts` plus the `raw_id -> cluster_id` map.
+    /// `band` (`64 * tol`) and near-miss vertex/centroid pairs within their local feature band, snaps every
+    /// cluster to its deterministic canonical centroid, and returns the canonicalized `Verts` plus `raw_id -> cluster_id`.
     fn cluster(self) -> GeomResult<(Self, Vec<u32>)> {
         let n = self.p.len();
         if n == 0 {
-            return Ok((Self { p: vec![], who: vec![], tol: self.tol, band: self.band }, vec![]));
+            return Ok((Self { p: vec![], who: vec![], v_band: vec![], tol: self.tol, band: self.band }, vec![]));
         }
         let cell_w = (self.band * (1.0 + 1e-9)).max(1e-300);
-        let mut grid: HashMap<(i64, i64), Vec<u32>> = HashMap::with_capacity(n);
+        let mut grid: BTreeMap<(i64, i64), Vec<u32>> = BTreeMap::new();
         for (i, &pt) in self.p.iter().enumerate() {
             grid.entry(Self::cell_with(pt, cell_w)).or_default().push(i as u32);
         }
@@ -317,22 +430,24 @@ impl Verts {
                 }
             }
         }
-        // Reject raw points in distinct clusters that fall within the undecidable band `(tol, band]`.
-        let mut comp_map: std::collections::BTreeMap<u32, Vec<usize>> = std::collections::BTreeMap::new();
+        let mut comp_map: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
         for i in 0..n {
             comp_map.entry(dsu.find(i as u32)).or_default().push(i);
         }
         struct Cluster {
             centroid: V2,
             who: String,
+            cl_band: f64,
             members: Vec<usize>,
         }
         let mut clusters: Vec<Cluster> = Vec::with_capacity(comp_map.len());
         for (_root, members) in comp_map {
             // Check exact Euclidean diameter <= band (`64 * tol`).
             let mut bb = Aabb::EMPTY;
+            let mut cl_band = self.band;
             for &m in &members {
                 bb.grow(to3(self.p[m]));
+                cl_band = cl_band.min(self.v_band[m]);
             }
             let bb_diag = norm2(sub2([bb.hi[0], bb.hi[1]], [bb.lo[0], bb.lo[1]]));
             if bb_diag > self.band || members.len() > 1 {
@@ -370,7 +485,7 @@ impl Verts {
             let inv = 1.0 / (uniq.len() as f64);
             let centroid = [sx * inv, sy * inv];
             let rep_who = members.iter().map(|&m| &self.who[m]).min().unwrap().clone();
-            clusters.push(Cluster { centroid, who: rep_who, members });
+            clusters.push(Cluster { centroid, who: rep_who, cl_band, members });
         }
         clusters.sort_by(|a, b| {
             a.centroid[0]
@@ -379,8 +494,8 @@ impl Verts {
                 .then(a.who.cmp(&b.who))
         });
 
-        // Assert minimum inter-cluster centroid separation > tol first, then reject pairs in `(tol, band]`.
-        let mut cgrid: HashMap<(i64, i64), Vec<usize>> = HashMap::with_capacity(clusters.len());
+        // Assert minimum inter-cluster centroid separation > tol first, then reject pairs in `(tol, pair_band]`.
+        let mut cgrid: BTreeMap<(i64, i64), Vec<usize>> = BTreeMap::new();
         for (ci, c) in clusters.iter().enumerate() {
             cgrid.entry(Self::cell_with(c.centroid, cell_w)).or_default().push(ci);
         }
@@ -404,7 +519,7 @@ impl Verts {
                 }
             }
         }
-        // Reject raw points in distinct clusters that fall within `(tol, band]`.
+        // Reject raw points in distinct clusters that fall within `(tol, pair_band]`.
         for (i, &pi) in self.p.iter().enumerate() {
             let (cx, cy) = Self::cell_with(pi, cell_w);
             let ri = dsu.find(i as u32);
@@ -414,7 +529,8 @@ impl Verts {
                         for &j in bucket {
                             if (i as u32) < j && ri != dsu.find(j) {
                                 let d = dist2(pi, self.p[j as usize]);
-                                if d <= self.band {
+                                let pair_band = self.v_band[i].min(self.v_band[j as usize]);
+                                if d <= pair_band {
                                     return Err(GeomError(format!(
                                         "{} and {} have corners {:.3e} m apart, which is close to but not within the tolerance {:.1e} m: make them coincide or move them apart",
                                         self.who[i], self.who[j as usize], d, self.tol
@@ -434,7 +550,8 @@ impl Verts {
                         for &cj in bucket {
                             if ci < cj {
                                 let d = dist2(ca.centroid, clusters[cj].centroid);
-                                if d <= self.band {
+                                let pair_band = ca.cl_band.min(clusters[cj].cl_band);
+                                if d <= pair_band {
                                     return Err(GeomError(format!(
                                         "{} and {} have corners {:.3e} m apart, which is close to but not within the tolerance {:.1e} m: make them coincide or move them apart",
                                         ca.who, clusters[cj].who, d, self.tol
@@ -450,23 +567,48 @@ impl Verts {
         let mut remap = vec![0u32; n];
         let mut out_p = Vec::with_capacity(clusters.len());
         let mut out_who = Vec::with_capacity(clusters.len());
+        let mut out_band = Vec::with_capacity(clusters.len());
         for (cid, cl) in clusters.into_iter().enumerate() {
             for m in cl.members {
                 remap[m] = cid as u32;
             }
             out_p.push(cl.centroid);
             out_who.push(cl.who);
+            out_band.push(cl.cl_band);
         }
-        Ok((Self { p: out_p, who: out_who, tol: self.tol, band: self.band }, remap))
+        Ok((Self { p: out_p, who: out_who, v_band: out_band, tol: self.tol, band: self.band }, remap))
     }
 }
 
 fn snapped_param(c: &Curve, p: V2, t_ref: f64) -> f64 {
-    let t = c.closest(p).0;
     if c.periodic() {
+        let t = c.closest(p).0;
         t_ref + (t - t_ref + std::f64::consts::PI).rem_euclid(TAU) - std::f64::consts::PI
+    } else if matches!(c, Curve::QuadraticBezier { .. } | Curve::CubicBezier { .. }) {
+        let mut t = t_ref.clamp(0.0, 1.0);
+        for _ in 0..16 {
+            let q = sub2(c.eval(t), p);
+            let v = c.deriv(t);
+            let a = c.deriv2(t);
+            let f = dot2(q, v);
+            let df = dot2(v, v) + dot2(q, a);
+            if df.abs() <= 1e-30 {
+                break;
+            }
+            let step = (f / df).clamp(-0.25, 0.25);
+            t = (t - step).clamp(0.0, 1.0);
+            if step.abs() <= 1e-15 {
+                break;
+            }
+        }
+        let (tg, qg) = c.closest(p);
+        if dist2(c.eval(t), p) <= dist2(qg, p) + 1e-13 {
+            t
+        } else {
+            tg
+        }
     } else {
-        t
+        c.closest(p).0
     }
 }
 
@@ -475,6 +617,18 @@ fn speed(c: &Curve) -> f64 {
         Curve::Line { .. } => 1.0,
         Curve::Circle { r, .. } => *r,
         Curve::Ellipse { b, .. } => *b,
+        Curve::QuadraticBezier { p0, p1, p2 } => {
+            let chord = dist2(*p0, *p2);
+            let ctrl = dist2(*p0, *p1) + dist2(*p1, *p2);
+            let v_end = norm2(c.deriv(0.0)).min(norm2(c.deriv(1.0)));
+            v_end.max(0.1 * (chord + ctrl)).max(1e-30)
+        }
+        Curve::CubicBezier { p0, p1, p2, p3 } => {
+            let chord = dist2(*p0, *p3);
+            let ctrl = dist2(*p0, *p1) + dist2(*p1, *p2) + dist2(*p2, *p3);
+            let v_end = norm2(c.deriv(0.0)).min(norm2(c.deriv(1.0)));
+            v_end.max(0.1 * (chord + ctrl)).max(1e-30)
+        }
     }
 }
 
@@ -488,7 +642,7 @@ fn par_map<T, R>(items: Vec<T>, f: impl Fn(T) -> R) -> Vec<R> {
     items.into_iter().map(f).collect()
 }
 
-type PairWork = (Curve, Curve, (f64, f64), (f64, f64));
+type PairWork = (Curve, Curve, (f64, f64), (f64, f64), f64);
 
 /// Builds the region complex of a scene.
 pub fn arrange(scene: &Scene, cache: &mut Cache) -> GeomResult<Complex> {
@@ -511,7 +665,31 @@ pub fn arrange_with(
         return Err(GeomError("the model has no extent: no region has any area".into()));
     }
     let (tol, band) = (1e-9 * diag, GRAZE_K * 1e-9 * diag);
+    let max_coord =
+        scene
+            .bounds
+            .lo
+            .iter()
+            .chain(&scene.bounds.hi)
+            .fold(0.0_f64, |m, v| if v.is_finite() { m.max(v.abs()) } else { m });
+    let coord_eps = (64.0 * f64::EPSILON * max_coord).max(1e-300);
+    // Minimum geometrically resolvable segment/feature floor given global vertex snap `tol` and IEEE-754 representation.
+    let min_feature_floor = (2.0 * tol).max(coord_eps);
+
     let prims = &scene.prims;
+    let prim_bands: Vec<f64> = prims
+        .iter()
+        .map(|p| {
+            let pd = [p.bbox.hi[0] - p.bbox.lo[0], p.bbox.hi[1] - p.bbox.lo[1]];
+            let p_diag = pd[0].max(0.0).hypot(pd[1].max(0.0));
+            if p_diag > 0.0 {
+                (GRAZE_K * 1e-9 * p_diag).min(band).max(min_feature_floor)
+            } else {
+                band
+            }
+        })
+        .collect();
+
     let scene_center = {
         let c = scene.bounds.center();
         [c[0], c[1]]
@@ -524,17 +702,19 @@ pub fn arrange_with(
     // 1. boundary pieces with raw endpoint observations
     let mut segs: Vec<Seg> = vec![];
     for (pi, prim) in prims.iter().enumerate() {
+        let p_band = prim_bands[pi];
         for (ri, ds) in prim.segs.iter().enumerate() {
             let (pi, ri) = (pi as u32, ri as u32);
             let who = || pname(pi, ri);
             let (cid, a, b, in_left, closed, ends);
             match &ds.geom {
                 DGeom::Line { p0, p1 } => {
-                    if dist2(*p0, *p1) <= band {
+                    let seg_len = dist2(*p0, *p1);
+                    if seg_len <= min_feature_floor {
                         return Err(GeomError(format!(
                             "{} is shorter than {:.1e} m: it has no usable length",
                             who(),
-                            band
+                            min_feature_floor
                         )));
                     }
                     let (id, rev) = curves.line(*p0, *p1);
@@ -544,6 +724,13 @@ pub fn arrange_with(
                     (cid, a, b, in_left, closed, ends) = (id, ta.min(tb), ta.max(tb), !rev, false, Some(ends_ordered));
                 }
                 DGeom::Arc { c, r, a0, sweep } => {
+                    if *r * sweep.abs() <= min_feature_floor {
+                        return Err(GeomError(format!(
+                            "{} is shorter than {:.1e} m: it has no usable length",
+                            who(),
+                            min_feature_floor
+                        )));
+                    }
                     let id = curves.add(Curve::Circle { c: *c, r: *r });
                     let (a_lo, span, left) = if *sweep >= 0.0 {
                         (a0.rem_euclid(TAU), *sweep, true)
@@ -556,51 +743,91 @@ pub fn arrange_with(
                     (cid, a, b, in_left) = (id, a_lo, a_lo + span, left);
                 }
                 DGeom::Ell { c, a: ea, b: eb, phi } => {
-                    let id = curves.add(canonical_ellipse(*c, *ea, *eb, *phi, tol));
+                    // Pass tol = 0.0 so semi-axis sweeps across a == b keep Curve::Ellipse provenance;
+                    // Curves::add cross-checks circle_grid within `tol` if an Op::Circle coincides with it.
+                    let id = curves.add(canonical_ellipse(*c, *ea, *eb, *phi, 0.0));
                     (cid, a, b, in_left, closed, ends) = (id, 0.0, TAU, true, true, None);
+                }
+                DGeom::QuadBezier { p0, p1, p2 } => {
+                    let cv_cand = Curve::QuadraticBezier { p0: *p0, p1: *p1, p2: *p2 };
+                    if cv_cand.length(0.0, 1.0) <= min_feature_floor {
+                        return Err(GeomError(format!(
+                            "{} is shorter than {:.1e} m: it has no usable length",
+                            who(),
+                            min_feature_floor
+                        )));
+                    }
+                    let (id, rev) = curves.bezier(cv_cand);
+                    let ends_ordered = if !rev { (*p0, *p2) } else { (*p2, *p0) };
+                    (cid, a, b, in_left, closed, ends) = (id, 0.0, 1.0, !rev, false, Some(ends_ordered));
+                }
+                DGeom::CubicBezier { p0, p1, p2, p3 } => {
+                    let cv_cand = Curve::CubicBezier { p0: *p0, p1: *p1, p2: *p2, p3: *p3 };
+                    if cv_cand.length(0.0, 1.0) <= min_feature_floor {
+                        return Err(GeomError(format!(
+                            "{} is shorter than {:.1e} m: it has no usable length",
+                            who(),
+                            min_feature_floor
+                        )));
+                    }
+                    let (id, rev) = curves.bezier(cv_cand);
+                    let ends_ordered = if !rev { (*p0, *p3) } else { (*p3, *p0) };
+                    (cid, a, b, in_left, closed, ends) = (id, 0.0, 1.0, !rev, false, Some(ends_ordered));
                 }
             }
             let cv = &curves.list[cid as usize];
+            let raw_len = cv.length(a, b);
+            // Local refusal band for this segment: bounded by its primitive's local band and < 0.45 * segment length
+            // so endpoints of a legitimate small segment never self-refuse as near-miss corners.
+            let seg_band = p_band.min(0.45 * raw_len).max(min_feature_floor);
             let (va, vb) = match ends {
-                Some((p, q)) => (verts.push_raw(p, &who), verts.push_raw(q, &who)),
+                Some((p, q)) => {
+                    let v_band = if dist2(p, q) > tol { seg_band.min(0.45 * dist2(p, q)) } else { seg_band };
+                    (verts.push_raw_scaled(p, v_band, &who), verts.push_raw_scaled(q, v_band, &who))
+                }
                 None => (0, 0),
             };
             let mut h = Hasher64::new();
             cv.hash_into(&mut h);
             h.f64(a).f64(b);
             let bb = cv.bbox(a, b).pad(band);
-            segs.push(Seg { cid, a, b, in_left, prim: pi, role: ri, closed, bb, va, vb, h: h.finish() });
+            segs.push(Seg {
+                cid,
+                a,
+                b,
+                in_left,
+                prim: pi,
+                role: ri,
+                closed,
+                bb,
+                raw_len,
+                local_band: seg_band,
+                va,
+                vb,
+                h: h.finish(),
+            });
         }
     }
 
-    // a primitive thinner than the undecidable band cannot be classified: refuse it
+    // Refuse degenerate zero-thickness / sub-snapping-tolerance sliver primitives (`thick <= 2 * tol`).
     {
-        let o = {
-            let c = scene.bounds.center();
-            [c[0], c[1]]
-        };
+        let o = scene_center;
         let mut acc: Vec<(f64, f64)> = vec![(0.0, 0.0); prims.len()];
         for sg in &segs {
             let c = &curves.list[sg.cid as usize];
             let g = c.green(sg.a, sg.b, o);
             acc[sg.prim as usize].0 += if sg.in_left { g } else { -g };
-            acc[sg.prim as usize].1 += c.length(sg.a, sg.b);
+            acc[sg.prim as usize].1 += sg.raw_len;
         }
-        for (pi, (a2, per)) in acc.iter().enumerate() {
-            if prims[pi].segs.is_empty() {
+        for (pi, &(a2, per)) in acc.iter().enumerate() {
+            if per <= 0.0 {
                 continue;
             }
-            if *per <= 0.0 || !per.is_finite() {
-                return Err(GeomError(format!(
-                    "'{}' has degenerate zero perimeter and cannot be arranged",
-                    prims[pi].name
-                )));
-            }
             let thick = a2.abs() / per;
-            if !thick.is_finite() || thick <= band {
+            if thick <= min_feature_floor {
                 return Err(GeomError(format!(
-                    "'{}' is only about {:.2e} m thick, which is below the smallest distinguishable feature ({:.1e} m = 64 tolerances of this model); make it thicker or remove it",
-                    prims[pi].name, thick, band
+                    "'{}' is only about {:.2e} m thick, which is below the smallest distinguishable feature ({:.1e} m); make it thicker or remove it",
+                    prims[pi].name, thick, min_feature_floor
                 )));
             }
         }
@@ -622,11 +849,10 @@ pub fn arrange_with(
     }
     pairs.sort_unstable();
 
-    // 3. raw intersections, cached by content hash + tolerance bits; misses computed (in parallel) and stored in pair order
-    let tol_bits = tol.to_bits();
-    let key = |i: usize, j: usize| (segs[i].h.min(segs[j].h), segs[i].h.max(segs[j].h), tol_bits);
+    // 3. raw intersections, cached by content hash; misses computed (in parallel) and stored in pair order
+    let key = |i: usize, j: usize| (segs[i].h.min(segs[j].h), segs[i].h.max(segs[j].h));
     let mut missing: Vec<(usize, usize)> = vec![];
-    let mut missing_keys: std::collections::HashSet<(u64, u64, u64)> = std::collections::HashSet::new();
+    let mut missing_keys: BTreeSet<(u64, u64)> = BTreeSet::new();
     for &(i, j) in &pairs {
         if segs[i].cid != segs[j].cid {
             let k = key(i, j);
@@ -642,11 +868,18 @@ pub fn arrange_with(
             .iter()
             .map(|&(i, j)| {
                 let (si, sj) = (&segs[i], &segs[j]);
-                (curves.list[si.cid as usize].clone(), curves.list[sj.cid as usize].clone(), (si.a, si.b), (sj.a, sj.b))
+                let pair_tol = (si.local_band.min(sj.local_band) / GRAZE_K).min(tol);
+                (
+                    curves.list[si.cid as usize].clone(),
+                    curves.list[sj.cid as usize].clone(),
+                    (si.a, si.b),
+                    (sj.a, sj.b),
+                    pair_tol,
+                )
             })
             .collect();
-        let res = par_map(work, |(ca, cb, ra, rb)| {
-            let r = intersect(&ca, &cb, ra, rb, tol, GRAZE_K);
+        let res = par_map(work, |(ca, cb, ra, rb, pair_tol)| {
+            let r = intersect(&ca, &cb, ra, rb, pair_tol, GRAZE_K);
             PairRes { hits: r.hits.iter().map(|h| h.p).collect(), graze: r.graze, near: r.near }
         });
         for (&(i, j), r) in missing.iter().zip(res) {
@@ -658,59 +891,37 @@ pub fn arrange_with(
     // 4. split points, in pair order
     let mut splits: Vec<Vec<u32>> = vec![vec![]; segs.len()];
     let eps_t = |s: &Seg| 4.0 * tol / speed(&curves.list[s.cid as usize]);
-    let near_seg = |s: &Seg, p: V2| -> bool {
-        // p lies on the piece (within the band, parameter within slack)
+    let near_seg = |s: &Seg, p: V2, pband: f64| -> bool {
         let c = &curves.list[s.cid as usize];
         let (t, q) = c.closest(p);
-        dist2(p, q) <= band && c.in_range(t, s.a, s.b, band / speed(c))
+        dist2(p, q) <= pband && c.in_range(t, s.a, s.b, pband / speed(c))
     };
     for &(i, j) in &pairs {
         let (si, sj) = (&segs[i], &segs[j]);
-        let who_i = || pname(si.prim, si.role);
-        let who_j = || pname(sj.prim, sj.role);
-        let (ci, cj) = (&curves.list[si.cid as usize], &curves.list[sj.cid as usize]);
         let adjacent = si.prim == sj.prim
             && (j == i + 1
                 || (prims[si.prim as usize].segs.len() > 2
                     && i + prims[si.prim as usize].segs.len() - 1 == j
                     && segs[i].role == 0));
         if adjacent {
-            if si.cid == sj.cid && si.in_left != sj.in_left {
-                return Err(GeomError(format!(
-                    "the profile of '{}' overlaps itself ({} and {})",
-                    prims[si.prim as usize].name,
-                    who_i(),
-                    who_j()
-                )));
-            }
-            if si.cid != sj.cid
-                && !si.closed
-                && !sj.closed
-                && matches!(ci, Curve::Line { .. })
-                && matches!(cj, Curve::Line { .. })
+            if si.cid == sj.cid
+                && (si.in_left != sj.in_left
+                    || (!si.closed && !sj.closed && si.a.max(sj.a) + eps_t(si).max(eps_t(sj)) < si.b.min(sj.b)))
             {
-                let (pa0, pa1) = (ci.eval(si.a), ci.eval(si.b));
-                let (pb0, pb1) = (cj.eval(sj.a), cj.eval(sj.b));
-                let d_i0 = dist2(pa0, pb0).min(dist2(pa0, pb1));
-                let d_i1 = dist2(pa1, pb0).min(dist2(pa1, pb1));
-                let p_i_free = if d_i0 <= d_i1 { pa1 } else { pa0 };
-                let d_j0 = dist2(pb0, pa0).min(dist2(pb0, pa1));
-                let d_j1 = dist2(pb1, pa0).min(dist2(pb1, pa1));
-                let p_j_free = if d_j0 <= d_j1 { pb1 } else { pb0 };
-                for (p, other, co) in [(p_i_free, sj, cj), (p_j_free, si, ci)] {
-                    let (to, q) = co.closest(p);
-                    if dist2(p, q) <= band && co.in_range(to, other.a, other.b, band / speed(co)) {
-                        return Err(GeomError(format!(
-                            "the profile of '{}' folds back on itself ({} and {})",
-                            prims[si.prim as usize].name,
-                            who_i(),
-                            who_j()
-                        )));
-                    }
-                }
+                return Err(GeomError(format!(
+                    "the profile of '{}' folds back on itself ({} and {}) within the tolerance {:.1e} m",
+                    prims[si.prim as usize].name,
+                    pname(si.prim, si.role),
+                    pname(sj.prim, sj.role),
+                    tol,
+                )));
             }
             continue;
         }
+        let pair_band = si.local_band.min(sj.local_band);
+        let who_i = || pname(si.prim, si.role);
+        let who_j = || pname(sj.prim, sj.role);
+        let (ci, cj) = (&curves.list[si.cid as usize], &curves.list[sj.cid as usize]);
         if si.cid == sj.cid {
             // the same curve: split each piece at the other's end points that fall strictly inside it
             let mut overlap = false;
@@ -723,7 +934,7 @@ pub fn arrange_with(
                     let t = c.param_in(tb, a.a);
                     let _ = ib;
                     if a.closed || (t > a.a + eps_t(a) && t < a.b - eps_t(a)) {
-                        splits[ia].push(verts.push_raw(c.eval(tb), &|| pname(b.prim, b.role)));
+                        splits[ia].push(verts.push_raw_scaled(c.eval(tb), b.local_band, &|| pname(b.prim, b.role)));
                         let _ = vb;
                         overlap = true;
                     } else if c.in_range(tb, a.a, a.b, eps_t(a)) {
@@ -745,8 +956,8 @@ pub fn arrange_with(
             continue;
         }
         let raw = cache.pairs.get(&key(i, j)).cloned().unwrap_or_default();
-        // a tangent contact at the end point of a piece whose own profile continues smoothly along the other curve is not a grazing
-        // of two different shapes (an arc that starts tangent to the edge it follows)
+        // A tangent contact at an explicit vertex shared (within `tol`) with the other curve, or where a profile
+        // continues smoothly along the other curve, is a smooth vertex junction ordered by outgoing curvature in `finish`.
         let smooth = |a: &Seg, b: &Seg, g: V2| -> bool {
             segs.iter().any(|o| {
                 o.prim == a.prim
@@ -754,17 +965,37 @@ pub fn arrange_with(
                     && !o.closed
                     && [curves.list[o.cid as usize].eval(o.a), curves.list[o.cid as usize].eval(o.b)]
                         .iter()
-                        .any(|e| dist2(*e, g) <= band)
+                        .any(|e| dist2(*e, g) <= pair_band)
             })
         };
+        let vertex_anchored_tangent = |g: V2| -> bool {
+            let end_near = |s: &Seg, c: &Curve| -> Option<V2> {
+                if s.closed {
+                    return None;
+                }
+                [c.eval(s.a), c.eval(s.b)].into_iter().find(|&e| dist2(e, g) <= pair_band)
+            };
+            match (end_near(si, ci), end_near(sj, cj)) {
+                (Some(ei), Some(ej)) => dist2(ei, ej) <= tol,
+                (Some(ei), None) => {
+                    let (tj, qj) = cj.closest(ei);
+                    dist2(ei, qj) <= tol && cj.in_range(tj, sj.a, sj.b, eps_t(sj))
+                }
+                (None, Some(ej)) => {
+                    let (ti, qi) = ci.closest(ej);
+                    dist2(ej, qi) <= tol && ci.in_range(ti, si.a, si.b, eps_t(si))
+                }
+                (None, None) => false,
+            }
+        };
         for g in &raw.graze {
-            if smooth(si, sj, *g) || smooth(sj, si, *g) {
+            if smooth(si, sj, *g) || smooth(sj, si, *g) || vertex_anchored_tangent(*g) {
                 continue;
             }
-            if near_seg(si, *g) && near_seg(sj, *g) {
+            if near_seg(si, *g, pair_band) && near_seg(sj, *g, pair_band) {
                 return Err(GeomError(format!(
                     "{} touches {} tangentially near ({:.6e}, {:.6e}): move one of them by more than {:.1e} m, or make the curves coincide",
-                    who_i(), who_j(), g[0], g[1], band
+                    who_i(), who_j(), g[0], g[1], pair_band
                 )));
             }
         }
@@ -772,18 +1003,19 @@ pub fn arrange_with(
             let ov = |s: &Seg, o: &Seg| {
                 let c = &curves.list[s.cid as usize];
                 [o.a, o.b].iter().any(|&t| c.in_range(c.closest(curves.list[o.cid as usize].eval(t)).0, s.a, s.b, 0.0))
-                    || near_seg(s, curves.list[o.cid as usize].eval(o.a))
+                    || near_seg(s, curves.list[o.cid as usize].eval(o.a), pair_band)
             };
             if ov(si, sj) || ov(sj, si) || si.closed || sj.closed {
                 return Err(GeomError(format!(
                     "{} and {} are almost, but not exactly, on top of each other (within {:.1e} m): make them coincide or separate them",
-                    who_i(), who_j(), band
+                    who_i(), who_j(), pair_band
                 )));
             }
         }
         for &h in &raw.hits {
             let (ti, tj) = (ci.closest(h).0, cj.closest(h).0);
             if ci.in_range(ti, si.a, si.b, eps_t(si)) && cj.in_range(tj, sj.a, sj.b, eps_t(sj)) {
+                // Skip duplicate crossing if `h` already coincides with endpoints of adjacent/smooth segments within `tol`
                 if si.prim == sj.prim {
                     return Err(GeomError(format!(
                         "the profile of '{}' crosses itself ({} and {})",
@@ -792,7 +1024,7 @@ pub fn arrange_with(
                         who_j()
                     )));
                 }
-                let v = verts.push_raw(h, &|| format!("the crossing of {} and {}", who_i(), who_j()));
+                let v = verts.push_raw_scaled(h, pair_band, &|| format!("the crossing of {} and {}", who_i(), who_j()));
                 splits[i].push(v);
                 splits[j].push(v);
             }
@@ -808,7 +1040,7 @@ pub fn arrange_with(
                 let (tb, q) = cb.closest(p);
                 let d = dist2(p, q);
                 let _ = ia;
-                if d <= band && cb.in_range(tb, b.a, b.b, eps_t(b)) {
+                if d <= pair_band && cb.in_range(tb, b.a, b.b, eps_t(b)) {
                     if d <= tol {
                         splits[ib].push(v);
                     } else {
@@ -827,7 +1059,7 @@ pub fn arrange_with(
     for (i, s) in segs.iter().enumerate() {
         if s.closed && splits[i].is_empty() {
             let p = curves.list[s.cid as usize].eval(s.a);
-            closed_seam[i] = Some(verts.push_raw(p, &|| pname(s.prim, s.role)));
+            closed_seam[i] = Some(verts.push_raw_scaled(p, s.local_band, &|| pname(s.prim, s.role)));
         }
     }
     let (verts, remap) = verts.cluster()?;
@@ -940,8 +1172,27 @@ pub fn arrange_with(
     let mut cands: Vec<usize> = Vec::new();
     let mut kept: Vec<KEdge> = vec![];
     for s in merged {
+        for (idx_a, oa) in s.owners.iter().enumerate() {
+            if let Some(ob) = s.owners[idx_a + 1..].iter().find(|ob| ob.prim == oa.prim) {
+                return Err(GeomError(format!(
+                    "the profile of '{}' overlaps itself ({} and {}) within the tolerance {:.1e} m",
+                    prims[oa.prim as usize].name,
+                    pname(oa.prim, oa.role),
+                    pname(ob.prim, ob.role),
+                    tol,
+                )));
+            }
+        }
         let c = &curves.list[s.cid as usize];
         let mid = c.eval(0.5 * (s.t0 + s.t1));
+        let sub_len = c.length(s.t0, s.t1);
+        let sub_band = s
+            .owners
+            .iter()
+            .map(|o| prim_bands[o.prim as usize])
+            .fold(band, f64::min)
+            .min(0.25 * sub_len)
+            .max(min_feature_floor);
         cands.clear();
         prim_bvh.query_point(mid, band, |p| cands.push(p as usize));
         for o in &s.owners {
@@ -955,12 +1206,13 @@ pub fn arrange_with(
                 bl[p] = o.in_left;
                 br[p] = !o.in_left;
             } else {
-                let d = prims[p].sdf_near(mid, band);
-                if d.abs() <= band {
+                let clear_band = sub_band.min(prim_bands[p]);
+                let d = prims[p].sdf_near(mid, clear_band);
+                if d.abs() <= clear_band {
                     let o = &s.owners[0];
                     return Err(GeomError(format!(
                         "{} runs along the boundary of '{}' without sharing its curve (within {:.1e} m); make the two coincide exactly",
-                        pname(o.prim, o.role), prims[p].name, band
+                        pname(o.prim, o.role), prims[p].name, clear_band
                     )));
                 }
                 bl[p] = d < 0.0;
@@ -992,7 +1244,7 @@ pub fn arrange_with(
         inc[k.v0 as usize].push(e);
         inc[k.v1 as usize].push(e);
     }
-    let mut worklist: std::collections::BTreeSet<u32> = (0..verts.p.len() as u32)
+    let mut worklist: BTreeSet<u32> = (0..verts.p.len() as u32)
         .filter(|&v| inc[v as usize].len() == 2 && inc[v as usize][0] != inc[v as usize][1])
         .collect();
     while let Some(v) = worklist.pop_first() {
@@ -1044,10 +1296,11 @@ pub fn arrange_with(
         }
     }
     let kept: Vec<KEdge> = kept.into_iter().enumerate().filter_map(|(i, k)| alive[i].then_some(k)).collect();
-    finish(scene, &regions(), curves, verts, kept, tol, prims)
+    finish(scene, &regions(), curves, verts, kept, tol, min_feature_floor, &prim_bands, prims)
 }
 
 /// Orders edges and vertices, builds loops and regions, names everything.
+#[allow(clippy::too_many_arguments)]
 fn finish(
     scene: &Scene,
     sreg: &[RegionX],
@@ -1055,6 +1308,8 @@ fn finish(
     verts: Verts,
     mut kept: Vec<KEdge>,
     tol: f64,
+    min_feature_floor: f64,
+    prim_bands: &[f64],
     prims: &[std::sync::Arc<Prim>],
 ) -> GeomResult<Complex> {
     let curves = curves.list;
@@ -1087,7 +1342,7 @@ fn finish(
     let kept: Vec<KEdge> = ord.iter().map(|&i| slots[i].take().unwrap()).collect();
 
     // vertices in order of first appearance
-    let mut vmap: HashMap<u32, u32> = HashMap::new();
+    let mut vmap: BTreeMap<u32, u32> = BTreeMap::new();
     let mut vpos: Vec<V2> = vec![];
     for k in &kept {
         for v in [k.v0, k.v1] {
@@ -1099,9 +1354,19 @@ fn finish(
     }
     let nv = vpos.len();
     let ne = kept.len();
+    let edge_lengths: Vec<f64> = kept.iter().map(|k| curves[k.cid as usize].length(k.t0, k.t1)).collect();
 
-    // half-edge rotation system
-    let mut out: Vec<Vec<(f64, usize)>> = vec![vec![]; nv];
+    #[derive(Clone, Copy)]
+    struct OutHalfEdge {
+        raw_ang: f64,
+        rel_ang: f64,
+        dir: V2,
+        k_out: f64,
+        h: usize,
+    }
+
+    // Half-edge rotation system with exact outgoing curvature (`theta'(0)`) and Shewchuk `orient2d` inflection tie-breaking
+    let mut out_he: Vec<Vec<OutHalfEdge>> = vec![vec![]; nv];
     let origin = |h: usize| -> u32 {
         let k = &kept[h / 2];
         vmap[&if h.is_multiple_of(2) { k.v0 } else { k.v1 }]
@@ -1109,29 +1374,179 @@ fn finish(
     for (e, k) in kept.iter().enumerate() {
         let c = &curves[k.cid as usize];
         let (df, db) = (c.tangent(k.t0), mul2(c.tangent(k.t1), -1.0));
-        out[vmap[&k.v0] as usize].push((df[1].atan2(df[0]), 2 * e));
-        out[vmap[&k.v1] as usize].push((db[1].atan2(db[0]), 2 * e + 1));
+        let kf = c.curvature(k.t0);
+        let kb = -c.curvature(k.t1);
+        out_he[vmap[&k.v0] as usize].push(OutHalfEdge {
+            raw_ang: df[1].atan2(df[0]),
+            rel_ang: 0.0,
+            dir: df,
+            k_out: kf,
+            h: 2 * e,
+        });
+        out_he[vmap[&k.v1] as usize].push(OutHalfEdge {
+            raw_ang: db[1].atan2(db[0]),
+            rel_ang: 0.0,
+            dir: db,
+            k_out: kb,
+            h: 2 * e + 1,
+        });
     }
-    let mut pos = vec![0usize; 2 * ne];
-    for (v, list) in out.iter_mut().enumerate() {
-        list.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-        for i in 0..list.len() {
-            let (a, b) = (list[i].0, list[(i + 1) % list.len()].0);
-            let gap = if list.len() > 1 { (b - a).rem_euclid(TAU) } else { TAU };
-            if list.len() > 1 && gap < 1e-9 {
-                let name = |h: usize| {
-                    let k = &kept[h / 2];
-                    let o = &k.owners[0];
-                    format!("{}.{}", prims[o.prim as usize].name, prims[o.prim as usize].segs[o.role as usize].role)
-                };
-                return Err(GeomError(format!(
-                    "{} and {} leave the point ({:.6e}, {:.6e}) in the same direction (tangent contact); the arrangement cannot order them",
-                    name(list[i].1), name(list[(i + 1) % list.len()].1), vpos[v][0], vpos[v][1]
-                )));
+
+    // Evaluates a half-edge at exact projected distance `ds` along unit reference tangent `t_ref`:
+    // returns `(world_point, snap_offset_free_point_anchored_at_vp)`.
+    let sample_at_ds = |h: usize, vp: V2, t_ref: V2, ds: f64| -> (V2, V2) {
+        let k = &kept[h / 2];
+        let c = &curves[k.cid as usize];
+        let fwd = h.is_multiple_of(2);
+        let t_start = if fwd { k.t0 } else { k.t1 };
+        let sgn = if fwd { 1.0 } else { -1.0 };
+        let p_start = c.eval(t_start);
+        let sp = norm2(c.deriv(t_start)).max(1e-30);
+        let mut t = (t_start + sgn * (ds / sp)).clamp(k.t0, k.t1);
+        for _ in 0..6 {
+            let dp = sub2(c.eval(t), p_start);
+            let f = dot2(dp, t_ref) - ds;
+            let df = dot2(c.deriv(t), t_ref);
+            if df.abs() <= 1e-30 {
+                break;
             }
-            pos[list[i].1] = i;
+            let step = f / df;
+            t = (t - step).clamp(k.t0, k.t1);
+            if step.abs() <= 1e-15 {
+                break;
+            }
+        }
+        let p_world = c.eval(t);
+        let p_anchored = add2(vp, sub2(p_world, p_start));
+        (p_world, p_anchored)
+    };
+
+    let edge_band = |e: usize| -> f64 {
+        kept[e]
+            .owners
+            .iter()
+            .map(|o| prim_bands[o.prim as usize])
+            .fold(f64::INFINITY, f64::min)
+            .min(0.25 * edge_lengths[e])
+            .max(min_feature_floor)
+    };
+
+    let mut out: Vec<Vec<(f64, usize)>> = vec![vec![]; nv];
+    let mut pos = vec![0usize; 2 * ne];
+    for (v, list) in out_he.iter_mut().enumerate() {
+        if list.len() > 1 {
+            // Place the angular branch cut in the midpoint of the widest empty sector around `v`
+            // so collinear/tangent groups near +/-pi never straddle the wrap seam.
+            let mut angs: Vec<f64> = list.iter().map(|x| x.raw_ang).collect();
+            angs.sort_by(f64::total_cmp);
+            let m = angs.len();
+            let mut best_gap = -1.0_f64;
+            let mut phi_cut = -std::f64::consts::PI;
+            for i in 0..m {
+                let a = angs[i];
+                let b = if i + 1 < m { angs[i + 1] } else { angs[0] + TAU };
+                let gap = b - a;
+                if gap > best_gap {
+                    best_gap = gap;
+                    phi_cut = a + 0.5 * gap;
+                }
+            }
+            for item in list.iter_mut() {
+                item.rel_ang = (item.raw_ang - phi_cut).rem_euclid(TAU);
+            }
+            list.sort_by(|a, b| a.rel_ang.total_cmp(&b.rel_ang).then(a.h.cmp(&b.h)));
+
+            // Identify maximal contiguous tangent clusters and order each by exact outgoing curvature + Shewchuk `orient2d`
+            let vp = vpos[v];
+            let mut g0 = 0usize;
+            while g0 < list.len() {
+                let mut g1 = g0 + 1;
+                while g1 < list.len() {
+                    let prev = &list[g1 - 1];
+                    let curr = &list[g1];
+                    let len_min = edge_lengths[prev.h / 2].min(edge_lengths[curr.h / 2]).max(1e-30);
+                    let k_max = prev.k_out.abs().max(curr.k_out.abs());
+                    let tang_tol = (1e-9_f64).max(8.0 * tol * (k_max + 1.0 / len_min)).min(1e-3);
+                    if dot2(prev.dir, curr.dir) > 0.0 && cross2(prev.dir, curr.dir).abs() <= tang_tol {
+                        g1 += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if g1 - g0 >= 2 {
+                    let group = &mut list[g0..g1];
+                    let mut sum_dir = [0.0, 0.0];
+                    let mut min_len = f64::INFINITY;
+                    let mut max_k = 0.0_f64;
+                    for item in group.iter() {
+                        sum_dir = add2(sum_dir, item.dir);
+                        min_len = min_len.min(edge_lengths[item.h / 2]);
+                        max_k = max_k.max(item.k_out.abs());
+                    }
+                    let n_dir = norm2(sum_dir);
+                    let t_ref = if n_dir > 1e-30 { mul2(sum_dir, 1.0 / n_dir) } else { group[0].dir };
+                    let ds_probe = (0.02 * min_len)
+                        .min(if max_k > 1e-30 { 0.1 / max_k } else { 0.02 * min_len })
+                        .clamp(1e-6 * min_len, 0.25 * min_len);
+                    let probes: Vec<(OutHalfEdge, V2)> =
+                        group.iter().map(|&it| (it, sample_at_ds(it.h, vp, t_ref, ds_probe).1)).collect();
+                    let mut order_idx: Vec<usize> = (0..probes.len()).collect();
+                    order_idx.sort_by(|&ia, &ib| {
+                        let (a, pa) = &probes[ia];
+                        let (b, pb) = &probes[ib];
+                        let dk_tol = 1e-6 * (1.0 + a.k_out.abs() + b.k_out.abs());
+                        if (a.k_out - b.k_out).abs() > dk_tol {
+                            return a.k_out.total_cmp(&b.k_out);
+                        }
+                        // Higher-order inflection tie-breaker: in the open half-plane along `t_ref`,
+                        // `orient2d(vp, pa, pb) > 0` iff `pa` has strictly smaller polar angle than `pb`.
+                        let ori = orient2d(vp, *pa, *pb);
+                        if ori > 0.0 {
+                            Ordering::Less
+                        } else if ori < 0.0 {
+                            Ordering::Greater
+                        } else {
+                            a.h.cmp(&b.h)
+                        }
+                    });
+                    for (slot, &idx_in_p) in group.iter_mut().zip(&order_idx) {
+                        *slot = probes[idx_in_p].0;
+                    }
+
+                    // Refuse ONLY genuine finite-segment overlap where adjacent curves stay within `pair_band` along `(0, 0.5 * min_len]`
+                    for w in group.windows(2) {
+                        let (ha, hb) = (w[0].h, w[1].h);
+                        let pair_len = edge_lengths[ha / 2].min(edge_lengths[hb / 2]);
+                        let pair_band = edge_band(ha / 2).min(edge_band(hb / 2));
+                        let (qa1, _) = sample_at_ds(ha, vp, t_ref, 0.2 * pair_len);
+                        let (qb1, _) = sample_at_ds(hb, vp, t_ref, 0.2 * pair_len);
+                        let (qa2, _) = sample_at_ds(ha, vp, t_ref, 0.45 * pair_len);
+                        let (qb2, _) = sample_at_ds(hb, vp, t_ref, 0.45 * pair_len);
+                        if dist2(qa1, qb1) <= pair_band && dist2(qa2, qb2) <= pair_band {
+                            let name = |h: usize| {
+                                let k = &kept[h / 2];
+                                let o = &k.owners[0];
+                                format!(
+                                    "{}.{}",
+                                    prims[o.prim as usize].name, prims[o.prim as usize].segs[o.role as usize].role
+                                )
+                            };
+                            return Err(GeomError(format!(
+                                "{} and {} leave the point ({:.6e}, {:.6e}) in the same direction (tangent contact); the arrangement cannot order them",
+                                name(ha), name(hb), vp[0], vp[1]
+                            )));
+                        }
+                    }
+                }
+                g0 = g1;
+            }
+        }
+        out[v] = list.iter().map(|it| (it.raw_ang, it.h)).collect();
+        for (i, &(_, h)) in out[v].iter().enumerate() {
+            pos[h] = i;
         }
     }
+
     let next = |h: usize| -> usize {
         let tw = h ^ 1;
         let v = origin(tw) as usize;
@@ -1281,7 +1696,7 @@ fn finish(
                 }
             }
         };
-        let length = c.length(k.t0, k.t1);
+        let length = edge_lengths[e];
         edges.push(Edge {
             name,
             curve: k.cid,
@@ -1353,12 +1768,8 @@ fn finish(
         vertices,
         loops,
         scene_to_region: fin,
-        faces: vec![],
-        edges3: vec![],
-        planar: vec![],
         axis: 2,
-        stack: None,
-        bvh: crate::bvh::ComplexBvh::default(),
+        ..Complex::default()
     };
     cx.rebuild_bvh();
     for li in 0..cx.loops.len() {
@@ -1413,16 +1824,23 @@ fn finish(
     Ok(cx)
 }
 
-/// Parity of crossings of one directed edge against the horizontal ray `[p[0], +inf) x {p[1]}`.
-/// Uses exact linear/quadratic conic root solving over y-monotone sub-arcs for circles and ellipses.
-pub(crate) fn edge_crosses_ray_x(ed: &Edge, curves: &[Curve], fwd: bool, p: V2) -> bool {
+/// Parity of crossings of one edge against the horizontal ray `[p[0], +inf) x {p[1]}`.
+/// Uses Shewchuk exact `orient2d` for lines, exact quadratic root solving over y-monotone sub-arcs for circles/ellipses,
+/// and exact y-monotone root solving for quadratic/cubic Bézier curves.
+pub(crate) fn edge_crosses_ray_x(ed: &Edge, curves: &[Curve], _fwd: bool, p: V2) -> bool {
     let c = &curves[ed.curve as usize];
     match *c {
         Curve::Line { .. } => {
-            let (a, b) = if fwd { (c.eval(ed.t0), c.eval(ed.t1)) } else { (c.eval(ed.t1), c.eval(ed.t0)) };
-            (a[1] > p[1]) != (b[1] > p[1]) && p[0] < (b[0] - a[0]) * (p[1] - a[1]) / (b[1] - a[1]) + a[0]
+            let (p0, p1) = (c.eval(ed.t0), c.eval(ed.t1));
+            if (p0[1] > p[1]) != (p1[1] > p[1]) {
+                let (pa, pb) = if p0[1] <= p1[1] { (p0, p1) } else { (p1, p0) };
+                orient2d(pa, pb, p) > 0.0
+            } else {
+                false
+            }
         }
         Curve::Circle { .. } | Curve::Ellipse { .. } => ellipse_arc_crosses_ray_x(ed, c, p),
+        Curve::QuadraticBezier { .. } | Curve::CubicBezier { .. } => bezier_arc_crosses_ray_x(ed, c, p),
     }
 }
 
@@ -1431,7 +1849,7 @@ fn ellipse_arc_crosses_ray_x(ed: &Edge, curve: &Curve, p: V2) -> bool {
     let (cc, rx, ry, phi) = match *curve {
         Curve::Circle { c, r } => (c, r, r, 0.0),
         Curve::Ellipse { c, a, b, phi } => (c, a, b, phi),
-        Curve::Line { .. } => return false,
+        _ => return false,
     };
     let (t0, t1) = (ed.t0, ed.t1);
     let (sphi, cphi) = phi.sin_cos();
@@ -1486,7 +1904,104 @@ fn ellipse_arc_crosses_ray_x(ed: &Edge, curve: &Curve, p: V2) -> bool {
     inside
 }
 
-/// Even-odd test of `p` against a loop flattened to chords (used only to decide which outer loop a hole belongs to).
+/// Exact horizontal ray-crossing test on a quadratic or cubic Bézier sub-arc `[t0, t1]` partitioned at vertical extrema `y'(t) = 0`.
+fn bezier_arc_crosses_ray_x(ed: &Edge, curve: &Curve, p: V2) -> bool {
+    let (lo, hi) = (ed.t0.min(ed.t1), ed.t0.max(ed.t1));
+    if hi <= lo {
+        return false;
+    }
+    let mut cuts = [lo, 0.0, 0.0, hi];
+    let mut n = 1usize;
+    match *curve {
+        Curve::QuadraticBezier { p0, p1, p2 } => {
+            let denom = p0[1] - 2.0 * p1[1] + p2[1];
+            if denom.abs() > 1e-30 {
+                let t = (p0[1] - p1[1]) / denom;
+                if t > lo && t < hi {
+                    cuts[n] = t;
+                    n += 1;
+                }
+            }
+        }
+        Curve::CubicBezier { p0, p1, p2, p3 } => {
+            let d0 = p1[1] - p0[1];
+            let d1 = p2[1] - p1[1];
+            let d2 = p3[1] - p2[1];
+            let a = d0 - 2.0 * d1 + d2;
+            let b = 2.0 * (d1 - d0);
+            let c = d0;
+            let scale = a.abs().max(b.abs()).max(c.abs());
+            if scale > 0.0 {
+                if a.abs() <= 1e-14 * scale {
+                    if b.abs() > 1e-14 * scale {
+                        let t = -c / b;
+                        if t > lo && t < hi {
+                            cuts[n] = t;
+                            n += 1;
+                        }
+                    }
+                } else {
+                    let disc = b * b - 4.0 * a * c;
+                    if disc >= 0.0 {
+                        let sq = disc.sqrt();
+                        let q = -0.5 * (b + sq.copysign(b));
+                        for t in [q / a, if q.abs() > 1e-300 { c / q } else { -b / a }] {
+                            if t > lo && t < hi && cuts[1..n].iter().all(|&x| (x - t).abs() > 1e-13) {
+                                cuts[n] = t;
+                                n += 1;
+                                if n == 3 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        _ => return false,
+    }
+    cuts[n] = hi;
+    n += 1;
+    cuts[..n].sort_by(f64::total_cmp);
+
+    let mut inside = false;
+    let mut prev = curve.eval(cuts[0]);
+    for w in cuts[..n].windows(2) {
+        let (ta, tb) = (w[0], w[1]);
+        let next = curve.eval(tb);
+        if ta < tb && (prev[1] > p[1]) != (next[1] > p[1]) {
+            // Safeguarded Newton-bisection on monotone y(t) - p[1] = 0 over [ta, tb]
+            let (mut a, mut b) = (ta, tb);
+            let mut fa = prev[1] - p[1];
+            let mut t = a + (p[1] - prev[1]) / (next[1] - prev[1]) * (b - a);
+            t = t.clamp(a, b);
+            for _ in 0..52 {
+                let pt = curve.eval(t);
+                let ft = pt[1] - p[1];
+                if ft == 0.0 || (b - a) <= 1e-15 {
+                    break;
+                }
+                if (ft < 0.0) == (fa < 0.0) {
+                    a = t;
+                    fa = ft;
+                } else {
+                    b = t;
+                }
+                let dy = curve.deriv(t)[1];
+                let cand = if dy.abs() > 1e-30 { t - ft / dy } else { f64::NAN };
+                t = if cand > a && cand < b { cand } else { 0.5 * (a + b) };
+            }
+            let p_hit = curve.eval(t);
+            if p[0] < p_hit[0] {
+                inside = !inside;
+            }
+        }
+        prev = next;
+    }
+    inside
+}
+
+/// Even-odd test of `p` against a loop (used to decide which outer loop a hole belongs to and for `locate`).
 pub(crate) fn point_in_loop(l: &Loop, edges: &[Edge], curves: &[Curve], p: V2) -> bool {
     let mut inside = false;
     for &(e, fwd) in &l.edges {
@@ -1500,6 +2015,45 @@ pub(crate) fn point_in_loop(l: &Loop, edges: &[Edge], curves: &[Curve], p: V2) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::eval::Tier;
+    use crate::model::Model;
+    use crate::scene::Node;
+    use std::f64::consts::PI;
+    use std::sync::Arc;
+
+    fn test_scene_2d(prims: Vec<Arc<Prim>>, reg_names: &[(&str, u32, usize)]) -> Scene {
+        let mut bounds = Aabb::EMPTY;
+        for p in &prims {
+            bounds = bounds.union(&p.bbox);
+        }
+        let regions = reg_names
+            .iter()
+            .map(|&(name, feature, leaf)| RegionX {
+                name: name.into(),
+                kind: RegionKind::Material,
+                feature,
+                pinned_id: None,
+                expr: Node::Prim(leaf),
+                parent: None,
+                pml: None,
+            })
+            .collect();
+        Scene {
+            dim: 2,
+            env: Default::default(),
+            prims,
+            regions,
+            sheets: vec![],
+            pins: vec![],
+            bounds,
+            warnings: vec![],
+            naming: NameScheme::Feature,
+            axis: 2,
+            auto_tags: vec![],
+            outward_pmls: vec![],
+            bvh3: std::sync::OnceLock::new(),
+        }
+    }
 
     #[test]
     fn verts_cluster_order_independent_canonical_centroid() {
@@ -1552,9 +2106,6 @@ mod tests {
         let tol = 1e-9;
         let band = GRAZE_K * tol;
         let mut v = Verts::new(tol, band);
-        // Symmetric ring of 12 points at radius 1.05 * tol around the origin: adjacent ring points are ~0.54*tol
-        // apart (connected within tol, diameter = 2.1*tol <= 64*tol), while every ring point is 1.05*tol > tol
-        // from the center point (0, 0). The canonical centroid of the ring collides with (0, 0)!
         let r = 1.05 * tol;
         for k in 0..12 {
             let th = TAU * (k as f64) / 12.0;
@@ -1567,8 +2118,6 @@ mod tests {
 
     #[test]
     fn exact_circle_and_ellipse_ray_crossing_sub_chord_precision() {
-        // Test sub-sagitta (1e-11) accuracy around both Circle and rotated Ellipse.
-        // At 256 chords on R=1, sagitta error was ~7.5e-5; exact solver must classify points at 1e-11 offset.
         let curves =
             vec![Curve::Circle { c: [0.0, 0.0], r: 1.0 }, Curve::Ellipse { c: [2.0, 1.0], a: 1.8, b: 0.6, phi: 0.55 }];
         let mk_edge = |cid: u32, t0: f64, t1: f64| Edge {
@@ -1602,5 +2151,149 @@ mod tests {
             assert!(parity(d_in), "ellipse inside at {ang}");
             assert!(!parity(d_out), "ellipse outside at {ang}");
         }
+    }
+
+    #[test]
+    fn smooth_tangent_straight_to_circle_and_circle_to_circle_junctions() {
+        // 1. Straight-to-circle smooth tangent junctions: a RoundedRect inscribed in its exact bounding Rect!
+        // All 8 arc-to-line vertices have collinear outgoing straight & circular half-edges broken by curvature.
+        let mut m = Model::new_2d();
+        let clad = m.rect("clad", (0.0, 0.0), (2.0, 1.0));
+        let core = m.rounded_rect("core", (0.0, 0.0), (2.0, 1.0), 0.3);
+        m.overlay(&[("clad", clad), ("core", core)]);
+        let ev = m.eval(Tier::Complex).unwrap();
+        let cx = ev.complex();
+        cx.check().unwrap();
+        let core_area = 2.0 - (4.0 - PI) * 0.09;
+        let clad_area = 2.0 - core_area;
+        assert!((cx.regions[0].measure - clad_area).abs() < 1e-12, "clad: {} vs {clad_area}", cx.regions[0].measure);
+        assert!((cx.regions[1].measure - core_area).abs() < 1e-12, "core: {} vs {core_area}", cx.regions[1].measure);
+
+        // 2. Circle-to-circle smooth tangent junction (including +/-pi horizontal tangent!):
+        // Two Contour discs of radii r1 = 1.0 (center [0, 1]) and r2 = 0.5 (center [0, 0.5]) sharing an explicit
+        // vertex at [0.0, 0.0] where BOTH circles have horizontal tangent [+/-1, 0] and curvatures 1.0 vs 2.0!
+        let make_two_arc_disc = |feat: u32, name: &str, cy: f64, r: f64| -> Arc<Prim> {
+            // Split circle into two semicircles so [0.0, 0.0] (angle -PI/2 = 3*PI/2) is an explicit shared vertex!
+            let segs = vec![
+                DSeg { geom: DGeom::Arc { c: [0.0, cy], r, a0: -0.5 * PI, sweep: PI }, role: "right".into() },
+                DSeg { geom: DGeom::Arc { c: [0.0, cy], r, a0: 0.5 * PI, sweep: PI }, role: "left".into() },
+            ];
+            Arc::new(Prim::new(feat, name.into(), LShape::Contour { segs }, Xf2::ID, false).unwrap())
+        };
+        let p_big = make_two_arc_disc(1, "big_disc", 1.0, 1.0);
+        let p_small = make_two_arc_disc(2, "small_disc", 0.5, 0.5);
+        let scene = test_scene_2d(vec![p_big, p_small], &[("crescent", 1, 0), ("inner", 2, 1)]);
+        let mut cache = Cache::new();
+        let cx2 = arrange(&scene, &mut cache).unwrap();
+        cx2.check().unwrap();
+        assert!((cx2.regions[0].measure - PI * 0.75).abs() < 1e-12);
+        assert!((cx2.regions[1].measure - PI * 0.25).abs() < 1e-12);
+    }
+
+    #[test]
+    fn bezier_contour_arrangement_and_inflection_tie_break() {
+        // Region 0: unit box [0, 0]..[1, 1].
+        // Region 1: cubic Bezier lens bounded below by y = 0 and above by y(t) = x^3-like inflection curve at (0, 0)
+        // where p0=(0,0), p1=(0.4, 0.0), p2=(0.8, 0.0), p3=(1, 0.6) => tangent at (0,0) is [1, 0] AND curvature(0) == 0.0!
+        // Exercises exact orient2d secondary tie-breaker when BOTH outgoing half-edges at (0,0) have k_out == 0!
+        let p_box = Arc::new(
+            Prim::new(1, "box".into(), LShape::Rect { lo: [0.0, 0.0], hi: [1.0, 1.0] }, Xf2::ID, false).unwrap(),
+        );
+        let p_wedge = Arc::new(
+            Prim::new(
+                2,
+                "wedge".into(),
+                LShape::Contour {
+                    segs: vec![
+                        DSeg { geom: DGeom::Line { p0: [0.0, 0.0], p1: [1.0, 0.0] }, role: "bot".into() },
+                        DSeg { geom: DGeom::Line { p0: [1.0, 0.0], p1: [1.0, 0.6] }, role: "right".into() },
+                        DSeg {
+                            geom: DGeom::CubicBezier { p0: [1.0, 0.6], p1: [0.8, 0.0], p2: [0.4, 0.0], p3: [0.0, 0.0] },
+                            role: "arch".into(),
+                        },
+                    ],
+                },
+                Xf2::ID,
+                false,
+            )
+            .unwrap(),
+        );
+        let scene = test_scene_2d(vec![p_box, p_wedge], &[("upper", 1, 0), ("wedge", 2, 1)]);
+        let mut cache = Cache::new();
+        let cx = arrange(&scene, &mut cache).unwrap();
+        cx.check().unwrap();
+        assert!((cx.regions[0].measure + cx.regions[1].measure - 1.0).abs() < 1e-14);
+        assert!(cx.regions[1].measure > 0.05 && cx.regions[1].measure < 0.3);
+        // Verify exact bezier ray-crossing locate agrees inside and outside the cubic arch
+        assert_eq!(cx.locate([0.9, 0.05]), Some(1));
+        assert_eq!(cx.locate([0.5, 0.8]), Some(0));
+    }
+
+    #[test]
+    fn nanoscale_120nm_jj_bridge_in_10mm_chip_arranges_without_refusal() {
+        // 1. Physical SI scale: 120 nm x 200 nm Josephson junction bridge connecting two 2 mm pads on a 10 mm x 10 mm chip
+        let mut m = Model::new_2d();
+        let chip = m.rect("chip", (0.0, 0.0), (10e-3, 10e-3));
+        let pad_l = m.rect("pad_l", (2e-3, 4e-3), (5e-3, 6e-3));
+        let pad_r = m.rect("pad_r", (5e-3 + 120e-9, 4e-3), (8e-3, 6e-3));
+        let (jj_x0, jj_x1) = (5e-3_f64, 5e-3_f64 + 120e-9_f64);
+        let (jj_y0, jj_y1) = (5e-3_f64 - 100e-9_f64, 5e-3_f64 + 100e-9_f64);
+        let jj = m.rect("jj", (jj_x0, jj_y0), (jj_x1, jj_y1));
+        m.overlay(&[("chip", chip), ("pad_l", pad_l), ("pad_r", pad_r), ("jj", jj)]);
+        let ev = m.eval(Tier::Complex).unwrap();
+        let cx = ev.complex();
+        cx.check().unwrap();
+        let jj_area = (jj_x1 - jj_x0) * (jj_y1 - jj_y0);
+        assert!((cx.regions[3].measure - jj_area).abs() <= 1e-14 * jj_area, "jj area: {}", cx.regions[3].measure);
+        assert_eq!(cx.locate([5e-3 + 60e-9, 5e-3]), Some(3));
+
+        // 2. Extreme 10^8 dynamic range: 120 nm x 200 nm feature inside a 10 m x 10 m domain (where global 64*tol = 905 nm > 120 nm!)
+        let mut m_wide = Model::new_2d();
+        let host = m_wide.rect("host", (0.0, 0.0), (10.0, 10.0));
+        let (bx1, by1) = (5.0_f64 + 120e-9_f64, 5.0_f64 + 200e-9_f64);
+        let bridge = m_wide.rect("bridge", (5.0, 5.0), (bx1, by1));
+        m_wide.overlay(&[("host", host), ("bridge", bridge)]);
+        let ev_wide = m_wide.eval(Tier::Complex).unwrap();
+        ev_wide.complex().check().unwrap();
+        let wide_jj_area = (bx1 - 5.0) * (by1 - 5.0);
+        assert!((ev_wide.regions()[1].measure - wide_jj_area).abs() <= 1e-9 * wide_jj_area);
+    }
+
+    #[test]
+    fn adjacent_foldback_spike_refuses_cleanly_and_collinear_edges_succeed() {
+        use crate::error::GeomErrorKind;
+        use crate::expr::Expr;
+
+        let pts: Vec<(Expr, Expr)> = [(0.0, -1.0), (1e-9, 0.0), (0.0, -3.5), (-0.11077179166435318, -4.0)]
+            .into_iter()
+            .map(|(x, y)| (Expr::from(x), Expr::from(y)))
+            .collect();
+
+        let mut m_single = Model::new_2d();
+        let a = m_single.polygon("a", &pts);
+        m_single.overlay(&[("i", a)]);
+        let err_single = m_single.eval(Tier::Complex).err().expect("single fold-back spike must refuse");
+        assert_eq!(err_single.kind(), GeomErrorKind::ToleranceOrGraze, "{err_single}");
+        assert!(!err_single.0.contains("internal error") && !err_single.0.contains("self-check"), "{err_single}");
+
+        let mut m_self = Model::new_2d();
+        let a2 = m_self.polygon("a", &pts);
+        let aa = m_self.intersect("aa", &[a2, a2]);
+        m_self.overlay(&[("i", aa)]);
+        let err_self = m_self.eval(Tier::Complex).err().expect("self-intersected fold-back spike must refuse");
+        assert_eq!(err_self.kind(), GeomErrorKind::ToleranceOrGraze, "{err_self}");
+        assert!(!err_self.0.contains("internal error") && !err_self.0.contains("self-check"), "{err_self}");
+
+        let collinear_pts: Vec<(Expr, Expr)> = [(0.0, 0.0), (1.0, 0.0), (2.0, 0.0), (2.0, 1.0), (0.0, 1.0)]
+            .into_iter()
+            .map(|(x, y)| (Expr::from(x), Expr::from(y)))
+            .collect();
+        let mut m_col = Model::new_2d();
+        let rect = m_col.polygon("collinear", &collinear_pts);
+        m_col.overlay(&[("R", rect)]);
+        let ev = m_col.eval(Tier::Complex).unwrap();
+        ev.complex().check().unwrap();
+        let area: f64 = ev.regions().iter().map(|r| r.measure).sum();
+        assert!((area - 2.0).abs() < 1e-12, "area = {area}");
     }
 }

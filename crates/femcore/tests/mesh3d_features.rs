@@ -313,8 +313,8 @@ fn structured_layers_keep_the_physical_vertex_and_cell_numbers_and_have_the_aske
     assert_eq!(report.layers3, [[2, 2], [2, 2], [2, 2]]);
     assert_eq!((report.physical_cells, report.dropped_cells), (nc, 0));
     // vertices and cells of the physical mesh come first, in the same ids, order, connectivity and label
-    for v in 0..np {
-        assert_eq!(cells.points[v], pt(&phys.mesh, v as u32), "vertex {v}");
+    for (v, &cpt) in cells.points.iter().enumerate().take(np) {
+        assert_eq!(cpt, pt(&phys.mesh, v as u32), "vertex {v}");
     }
     for c in 0..nc {
         assert_eq!(cells.cell(c), phys.mesh.cell(c), "cell {c}");

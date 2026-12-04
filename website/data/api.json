@@ -1,6 +1,6 @@
 {
-  "command_count": 125,
-  "catalog_hash": "b3:88919ff56bb8aa1339b325cb5b27b8e5",
+  "command_count": 127,
+  "catalog_hash": "b3:606b8f98d4886ce5f6493d0d42f20fa6",
   "categories": [
     "Analyses & Fields",
     "Discovery & Reference",
@@ -645,6 +645,74 @@
       ],
       "example": "{\"cmd\":\"add_intersect\",\"args\":{\"ids\":[]}}",
       "doc_file": "docs/api/add_intersect.md"
+    },
+    {
+      "name": "add_loft",
+      "category": "Engine",
+      "access": "edit",
+      "summary": "Loft",
+      "description": "Lofts ordered 2D cross-section stations into a smooth 3D solid. [build; dimensions [3]]",
+      "signature": "add_loft(sections: list of object, [axis: text: `X`, `Y`, `Z`], [interp: text: `Linear`, `CatmullRom`, `CubicSplineC2`, `SmoothStepC2`], [name: text])",
+      "arguments": [
+        {
+          "name": "axis",
+          "type": "text: `X`, `Y`, `Z`",
+          "required": false,
+          "default": "null",
+          "description": "optional axis when sections are ordered along a coordinate axis"
+        },
+        {
+          "name": "interp",
+          "type": "text: `Linear`, `CatmullRom`, `CubicSplineC2`, `SmoothStepC2`",
+          "required": false,
+          "default": "CatmullRom",
+          "description": "axial interpolation law (`Linear`, `CatmullRom`, `CubicSplineC2`, `SmoothStepC2`)"
+        },
+        {
+          "name": "name",
+          "type": "text",
+          "required": false,
+          "default": null,
+          "description": "a name for the feature; default the kind and a number (`rect1`)"
+        },
+        {
+          "name": "sections",
+          "type": "list of object",
+          "required": true,
+          "default": null,
+          "description": "ordered cross-section stations `{ profile, origin, normal?, up? }`"
+        },
+        {
+          "name": "sections[].normal",
+          "type": "null or list of 3 (number or text)",
+          "required": false,
+          "default": null,
+          "description": ""
+        },
+        {
+          "name": "sections[].origin",
+          "type": "list of 3 (number or text)",
+          "required": true,
+          "default": null,
+          "description": "each item: a number in metres (or the unit of the field) or an expression over the model parameters"
+        },
+        {
+          "name": "sections[].profile",
+          "type": "text or integer",
+          "required": true,
+          "default": null,
+          "description": ""
+        },
+        {
+          "name": "sections[].up",
+          "type": "null or list of 3 (number or text)",
+          "required": false,
+          "default": null,
+          "description": ""
+        }
+      ],
+      "example": "{\"cmd\":\"add_loft\",\"args\":{\"sections\":[]}}",
+      "doc_file": "docs/api/add_loft.md"
     },
     {
       "name": "add_material",
@@ -1345,6 +1413,53 @@
       "doc_file": "docs/api/add_sphere.md"
     },
     {
+      "name": "add_sweep",
+      "category": "Engine",
+      "access": "edit",
+      "summary": "Sweep",
+      "description": "Sweeps a 2D profile feature along a parametric 3D spine using rotation-minimizing Bishop frames. [build; dimensions [3]]",
+      "signature": "add_sweep(profile: text or integer, spine: list of object, [closed: true or false], [name: text], [up: list of 3 (number or text)])",
+      "arguments": [
+        {
+          "name": "closed",
+          "type": "true or false",
+          "required": false,
+          "default": "false",
+          "description": "whether the spine forms a closed loop without end caps"
+        },
+        {
+          "name": "name",
+          "type": "text",
+          "required": false,
+          "default": null,
+          "description": "a name for the feature; default the kind and a number (`rect1`)"
+        },
+        {
+          "name": "profile",
+          "type": "text or integer",
+          "required": true,
+          "default": null,
+          "description": "the 2D profile feature. the name of an earlier feature (or its id)"
+        },
+        {
+          "name": "spine",
+          "type": "list of object",
+          "required": true,
+          "default": null,
+          "description": "ordered 3D spine segments (`Line`, `Arc`, `QuadBezier`, `CubicBezier`). each item: {\"Line\": {p0, p1}} \\"
+        },
+        {
+          "name": "up",
+          "type": "list of 3 (number or text)",
+          "required": false,
+          "default": "null",
+          "description": "optional initial cross-section up vector. each item: a number in metres (or the unit of the field) or an expression over the model parameters"
+        }
+      ],
+      "example": "{\"cmd\":\"add_sweep\",\"args\":{\"profile\":\"<profile>\",\"spine\":[]}}",
+      "doc_file": "docs/api/add_sweep.md"
+    },
+    {
       "name": "add_tag",
       "category": "Geometry & Meshing",
       "access": "edit",
@@ -1375,9 +1490,16 @@
       "category": "Geometry & Meshing",
       "access": "edit",
       "summary": "Torus",
-      "description": "A torus with axis z (3D). One face, `surface`. [shape; dimensions [3]]",
-      "signature": "add_torus(center: list of 3 (number or text), major: number or text, minor: number or text, [name: text])",
+      "description": "A torus along `axis` (default z, 3D). One face, `surface`. [shape; dimensions [3]]",
+      "signature": "add_torus(center: list of 3 (number or text), major: number or text, minor: number or text, [axis: text: `X`, `Y`, `Z`], [name: text])",
       "arguments": [
+        {
+          "name": "axis",
+          "type": "text: `X`, `Y`, `Z`",
+          "required": false,
+          "default": "Z",
+          "description": "symmetry axis"
+        },
         {
           "name": "center",
           "type": "list of 3 (number or text)",

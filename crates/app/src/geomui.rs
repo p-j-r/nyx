@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-nyx-Commercial
 // Copyright (C) 2026 p-j-r
 //! The Geometry tab's model editor: named parameters, the ordered feature list with one generated form per feature kind, the names the
-//! model gives its regions and boundaries, and the same model as builder code. It edits `geom::model::FeatureList` and nothing else, so
-//! what the forms can make the Rust builder can make and the reverse. The list is evaluated when it changes (about a millisecond for a
-//! typical model); meshing stays behind the Build button.
+//! model gives its regions and boundaries, and the same model as `.nys` commands. It edits `geom::model::FeatureList` and nothing else;
+//! the list is evaluated when it changes (about a millisecond for a typical model); meshing stays behind the Build button.
 
 use eframe::egui::{self, ComboBox, RichText, Stroke, TextEdit, Ui};
 use nyx_engine::facade::ViewMesh;
@@ -22,27 +21,24 @@ pub enum ViewAsTab {
     #[default]
     Names,
     Nys,
-    Rust,
     Json,
 }
 
 impl ViewAsTab {
-    const LABELS: [&'static str; 4] = ["Names", "Code (.nys)", "Code (Rust)", "JSON"];
+    const LABELS: [&'static str; 3] = ["Names", "Code (.nys)", "JSON"];
 
     fn index(self) -> usize {
         match self {
             ViewAsTab::Names => 0,
             ViewAsTab::Nys => 1,
-            ViewAsTab::Rust => 2,
-            ViewAsTab::Json => 3,
+            ViewAsTab::Json => 2,
         }
     }
 
     fn from_index(i: usize) -> Self {
         match i {
             1 => ViewAsTab::Nys,
-            2 => ViewAsTab::Rust,
-            3 => ViewAsTab::Json,
+            2 => ViewAsTab::Json,
             _ => ViewAsTab::Names,
         }
     }
@@ -59,8 +55,6 @@ pub struct State {
     eval_env: Env,
     domains: Vec<(String, i32, RegionKind)>,
     boundaries: Vec<(String, i32)>,
-    code: String,
-    code_dirty: bool,
     nys_code: String,
     nys_dirty: bool,
     json: Option<String>,
@@ -112,7 +106,6 @@ impl State {
             return;
         }
         self.checked = Some(list.clone());
-        self.code_dirty = true;
         self.nys_dirty = true;
         let mut env = Env::default();
         self.values = list
@@ -177,15 +170,6 @@ impl State {
     #[allow(dead_code)]
     pub fn last_removed_feature(&self) -> Option<&Feature> {
         self.undo_removed.as_ref().map(|(_, f)| f)
-    }
-
-    /// Lazily generates and returns the Rust builder code for `list`.
-    pub fn rust_code(&mut self, list: &FeatureList) -> &str {
-        if self.code_dirty || self.code.is_empty() {
-            self.code = list.to_rust();
-            self.code_dirty = false;
-        }
-        &self.code
     }
 
     /// Lazily generates and returns `.nys` Python script commands for `list`.
@@ -1230,8 +1214,9 @@ fn op_form(
             c |= axis_combo(ui, "axis", axis, &[Axis::X, Axis::Y, Axis::Z]);
             c |= exprs(ui, "center (x, y, z)", "[m]", center, chk);
         }
-        Op::Torus { center, major, minor } => {
+        Op::Torus { center, axis, major, minor } => {
             c |= exprs(ui, "center (x, y, z)", "[m]", center, chk);
+            c |= axis_combo(ui, "axis", axis, &[Axis::X, Axis::Y, Axis::Z]);
             c |= one(ui, "major radius", "[m]", major, chk);
             c |= one(ui, "minor radius", "[m]", minor, chk);
         }
@@ -1241,6 +1226,20 @@ fn op_form(
             c |= one(ui, "from", "[m]", from, chk);
             c |= one(ui, "to", "[m]", to, chk);
             c |= optional(ui, "taper (deg)", "[deg]", taper_deg, chk);
+        }
+        Op::Sweep { profile, spine, up, closed } => {
+            c |= feature_combo(ui, "profile", profile, prior);
+            ui.label(format!("{} spine segment(s)", spine.len()));
+            c |= ui.checkbox(closed, "closed loop").changed();
+            if let Some(u) = up {
+                c |= exprs(ui, "up (x, y, z)", "", u, chk);
+            }
+        }
+        Op::Loft { sections, axis, interp } => {
+            ui.label(format!("{} section(s) ({interp:?})", sections.len()));
+            if let Some(ax) = axis {
+                c |= axis_combo(ui, "along", ax, &[Axis::X, Axis::Y, Axis::Z]);
+            }
         }
         Op::Sheet { input, z, thickness, etch_depth } => {
             c |= feature_combo(ui, "2D profile", input, prior);
@@ -1360,7 +1359,7 @@ fn op_form(
                         if ui.add_enabled(k + 1 < n, egui::Button::new("↓").small()).clicked() {
                             swap = Some(k + 1);
                         }
-                        if ui.small_button("✕").clicked() {
+                        if n > 1 && ui.small_button("✕").clicked() {
                             rm = Some(k);
                         }
                     });
@@ -1565,7 +1564,7 @@ fn op_form(
 /// The kinds the Add menu offers, grouped.
 const GROUPS: [(&str, &[&str]); 5] = [
     ("Profiles", &["Rect", "RoundedRect", "Circle", "Ellipse", "Polygon", "Polygons"]),
-    ("Solids", &["Box", "Cylinder", "Cone", "Sphere", "Torus", "Extrude", "Revolve", "Sheet"]),
+    ("Solids", &["Box", "Cylinder", "Cone", "Sphere", "Torus", "Extrude", "Revolve", "Sweep", "Loft", "Sheet"]),
     ("Combine", &["Union", "Difference", "Intersect", "Transform", "Pattern"]),
     ("Regions", &["Overlay"]),
     ("Simulation", &["Pml", "Size", "Tag", "Cut", "Periodic"]),
@@ -1590,8 +1589,8 @@ fn round_clean(v: f64) -> f64 {
 /// Prerequisite explanation when `default_op` returns `None`.
 fn prerequisite_hint(kind: &str) -> &'static str {
     match kind {
-        "Union" | "Intersect" | "Difference" => "Needs at least two earlier shapes — add another shape first",
-        "Extrude" | "Revolve" | "Sheet" => "Needs an earlier 2D profile feature first",
+        "Union" | "Intersect" | "Difference" | "Loft" => "Needs at least two earlier shapes — add another shape first",
+        "Extrude" | "Revolve" | "Sweep" | "Sheet" => "Needs an earlier 2D profile feature first",
         "Transform" | "Pattern" => "Needs an earlier shape feature to transform or repeat",
         _ => "Prerequisites for this feature are not met yet",
     }
@@ -1717,13 +1716,27 @@ fn default_op(kind: &str, list: &FeatureList, ev: Option<&Evaluated>) -> Option<
         }
         "Torus" => {
             if has_bounds {
-                Op::Torus { center: [Expr::Num(cx), Expr::Num(cy), Expr::Num(cz)], major: Expr::Num(round_clean(0.3 * scale)), minor: Expr::Num(round_clean(0.1 * scale)) }
+                Op::Torus { center: [Expr::Num(cx), Expr::Num(cy), Expr::Num(cz)], axis: Axis::Z, major: Expr::Num(round_clean(0.3 * scale)), minor: Expr::Num(round_clean(0.1 * scale)) }
             } else {
-                Op::Torus { center: three(0.5), major: Expr::Num(0.3), minor: Expr::Num(0.1) }
+                Op::Torus { center: three(0.5), axis: Axis::Z, major: Expr::Num(0.3), minor: Expr::Num(0.1) }
             }
         }
         "Extrude" => Op::Extrude { profile: last?, axis: Axis::Y, from: Expr::Num(0.0), to: Expr::Num(round_clean(scale)), taper_deg: None },
         "Revolve" => Op::Revolve { profile: last?, axis: Axis::Z, center: zero3() },
+        "Sweep" => Op::Sweep {
+            profile: last?,
+            spine: vec![SpineSeg::line((0.0, 0.0, 0.0), (0.0, 0.0, if has_bounds { round_clean(scale) } else { 1.0 }))],
+            up: None,
+            closed: false,
+        },
+        "Loft" => Op::Loft {
+            sections: vec![
+                LoftSection::at(before?, (0.0, 0.0, 0.0)),
+                LoftSection::at(last?, (0.0, 0.0, if has_bounds { round_clean(scale) } else { 1.0 })),
+            ],
+            axis: Some(Axis::Z),
+            interp: LoftInterp::CatmullRom,
+        },
         "Sheet" => Op::Sheet { input: last?, z: Expr::Num(if has_bounds { cz } else { 0.0 }), thickness: Expr::Num(0.0), etch_depth: Expr::Num(0.0) },
         "Union" => Op::Union { ids: vec![before?, last?] },
         "Intersect" => Op::Intersect { ids: vec![before?, last?] },
@@ -1775,10 +1788,10 @@ fn default_op(kind: &str, list: &FeatureList, ev: Option<&Evaluated>) -> Option<
 }
 
 fn is_3d_kind(kind: &str) -> bool {
-    matches!(kind, "Box" | "Cylinder" | "Cone" | "Sphere" | "Torus" | "Extrude" | "Revolve" | "Sheet")
+    matches!(kind, "Box" | "Cylinder" | "Cone" | "Sphere" | "Torus" | "Extrude" | "Revolve" | "Sweep" | "Loft" | "Sheet")
 }
 
-/// Short glyph badge for an `Op` variant. Exhaustive across all 25 variants.
+/// Short glyph badge for an `Op` variant. Exhaustive across all 27 variants.
 fn op_glyph(op: &Op) -> &'static str {
     match op {
         Op::Rect { .. } => "▭",
@@ -1794,6 +1807,8 @@ fn op_glyph(op: &Op) -> &'static str {
         Op::Torus { .. } => "◎",
         Op::Extrude { .. } => "⇶",
         Op::Revolve { .. } => "↻",
+        Op::Sweep { .. } => "⤳",
+        Op::Loft { .. } => "⧗",
         Op::Sheet { .. } => "▱",
         Op::Transform { .. } => "⇄",
         Op::Pattern { .. } => "⋮⋮",
@@ -1809,7 +1824,7 @@ fn op_glyph(op: &Op) -> &'static str {
     }
 }
 
-/// Concise human-readable summary for all 25 `Op` variants.
+/// Concise human-readable summary for all 27 `Op` variants.
 fn summary(op: &Op, names: &HashMap<FeatureId, String>) -> String {
     let v = |e: &Expr| e.source();
     let nm = |id: FeatureId| names.get(&id).map(String::as_str).unwrap_or("?").to_string();
@@ -1836,7 +1851,7 @@ fn summary(op: &Op, names: &HashMap<FeatureId, String>) -> String {
         Op::Cylinder { base, axis, r, h } => format!("r {}, h {} along {} at ({}, {}, {})", v(r), v(h), axis.name(), v(&base[0]), v(&base[1]), v(&base[2])),
         Op::Cone { axis, r0, r1, h, .. } => format!("r {}→{}, h {} along {}", v(r0), v(r1), v(h), axis.name()),
         Op::Sphere { center, r } => format!("r {} at ({}, {}, {})", v(r), v(&center[0]), v(&center[1]), v(&center[2])),
-        Op::Torus { center, major, minor } => format!("R {}, r {} at ({}, {}, {})", v(major), v(minor), v(&center[0]), v(&center[1]), v(&center[2])),
+        Op::Torus { center, axis, major, minor } => format!("R {}, r {} along {} at ({}, {}, {})", v(major), v(minor), axis.name(), v(&center[0]), v(&center[1]), v(&center[2])),
         Op::Extrude { profile, axis, from, to, taper_deg } => {
             let base = format!("{} along {}: {} to {}", nm(*profile), axis.name(), v(from), v(to));
             match taper_deg {
@@ -1845,6 +1860,8 @@ fn summary(op: &Op, names: &HashMap<FeatureId, String>) -> String {
             }
         }
         Op::Revolve { profile, axis, .. } => format!("{} about {}", nm(*profile), axis.name()),
+        Op::Sweep { profile, spine, .. } => format!("{} along {} seg(s)", nm(*profile), spine.len()),
+        Op::Loft { sections, interp, .. } => format!("{} sections ({interp:?})", sections.len()),
         Op::Sheet { input, z, thickness, .. } => {
             if *thickness == Expr::Num(0.0) {
                 format!("{} at z = {}", nm(*input), v(z))
@@ -2132,6 +2149,8 @@ fn kind_matches_search(kind: &str, query: &str) -> bool {
         "Torus" => "torus ring donut",
         "Extrude" => "extrude sweep 3d",
         "Revolve" => "revolve lathe",
+        "Sweep" => "sweep spine path bishop 3d",
+        "Loft" => "loft skin cross section interpolate",
         "Sheet" => "sheet film metal trench",
         "Transform" => "transform translate rotate mirror scale move",
         "Pattern" => "pattern array linear polar repeat",
@@ -2150,6 +2169,27 @@ fn kind_matches_search(kind: &str, query: &str) -> bool {
 }
 
 /// The model editor. `list` is edited in place; the return value says whether it changed.
+/// Duplicates feature `k` right after itself with a unique `_copy` name and returns the new feature ID.
+pub(crate) fn duplicate_feature(list: &mut FeatureList, k: usize) -> Option<FeatureId> {
+    let src = list.features.get(k)?.clone();
+    if matches!(src.op, Op::Overlay { .. }) {
+        return None;
+    }
+    let new_id = list.features.iter().map(|f| f.id).max().map_or(1, |m| m + 1);
+    let mut name = format!("{}_copy", src.name);
+    let mut idx = 2usize;
+    while list.features.iter().any(|f| f.name == name) {
+        name = format!("{}_copy_{idx}", src.name);
+        idx += 1;
+    }
+    let mut copy = src;
+    copy.id = new_id;
+    copy.name = name;
+    copy.origin = Origin::Gui;
+    list.features.insert(k + 1, copy);
+    Some(new_id)
+}
+
 pub fn show(ui: &mut Ui, st: &mut State, list: &mut FeatureList) -> bool {
     let before = list.clone();
     st.refresh(list);
@@ -2302,6 +2342,8 @@ pub fn show(ui: &mut Ui, st: &mut State, list: &mut FeatureList) -> bool {
 
     let mut remove = None;
     let mut move_by: Option<(usize, isize)> = None;
+    let mut duplicate: Option<usize> = None;
+    let mut toggle_suppress: Option<usize> = None;
     let mut add_to_overlay: Option<(FeatureId, String)> = None;
     let mut replace_overlay_region: Option<(usize, FeatureId)> = None;
     let n_features = list.features.len();
@@ -2320,6 +2362,7 @@ pub fn show(ui: &mut Ui, st: &mut State, list: &mut FeatureList) -> bool {
         let f_id = f.id;
         let f_name = f.name.clone();
         let f_suppressed = f.suppressed;
+        let f_is_overlay = matches!(f.op, Op::Overlay { .. });
         let f_is_post = is_post_op(&f.op);
         let missing_op = needs_operand(&f.op, &prior_ids);
         let feat_err = st.error.as_deref().filter(|e| e.contains(&format!("'{f_name}'"))).map(str::to_string);
@@ -2401,6 +2444,35 @@ pub fn show(ui: &mut Ui, st: &mut State, list: &mut FeatureList) -> bool {
                             if ui.checkbox(&mut on, "").on_hover_text("Active / suppressed").changed() {
                                 f.suppressed = !on;
                             }
+                            ui.menu_button("⋯", |ui| {
+                                if ui.add_enabled(!f_is_overlay, egui::Button::new("Duplicate feature")).clicked() {
+                                    duplicate = Some(k);
+                                    ui.close();
+                                }
+                                if ui.button(if f_suppressed { "Enable feature" } else { "Suppress feature" }).clicked() {
+                                    toggle_suppress = Some(k);
+                                    ui.close();
+                                }
+                                if ui.add_enabled(k > 0, egui::Button::new("Move up")).clicked() {
+                                    move_by = Some((k, -1));
+                                    ui.close();
+                                }
+                                if ui.add_enabled(k + 1 < n_features, egui::Button::new("Move down")).clicked() {
+                                    move_by = Some((k, 1));
+                                    ui.close();
+                                }
+                                if ui.button("Copy feature name").clicked() {
+                                    ui.ctx().copy_text(f_name.clone());
+                                    ui.close();
+                                }
+                                ui.separator();
+                                if ui.button("Remove feature").clicked() {
+                                    remove = Some(k);
+                                    ui.close();
+                                }
+                            })
+                            .response
+                            .on_hover_text("Feature actions");
                         });
                     })
                     .response;
@@ -2506,6 +2578,34 @@ pub fn show(ui: &mut Ui, st: &mut State, list: &mut FeatureList) -> bool {
                 });
             });
 
+        frame_resp.response.container_context_menu(|ui| {
+            if ui.add_enabled(!f_is_overlay, egui::Button::new("Duplicate feature")).clicked() {
+                duplicate = Some(k);
+                ui.close();
+            }
+            if ui.button(if f_suppressed { "Enable feature" } else { "Suppress feature" }).clicked() {
+                toggle_suppress = Some(k);
+                ui.close();
+            }
+            if ui.add_enabled(k > 0, egui::Button::new("Move up")).clicked() {
+                move_by = Some((k, -1));
+                ui.close();
+            }
+            if ui.add_enabled(k + 1 < n_features, egui::Button::new("Move down")).clicked() {
+                move_by = Some((k, 1));
+                ui.close();
+            }
+            if ui.button("Copy feature name").clicked() {
+                ui.ctx().copy_text(f_name.clone());
+                ui.close();
+            }
+            ui.separator();
+            if ui.button("Remove feature").clicked() {
+                remove = Some(k);
+                ui.close();
+            }
+        });
+
         if ui.rect_contains_pointer(frame_resp.response.rect) {
             st.hovered_feature = Some(f_id);
         }
@@ -2531,6 +2631,19 @@ pub fn show(ui: &mut Ui, st: &mut State, list: &mut FeatureList) -> bool {
     }
 
     let mut notice_set = false;
+    if let Some(k) = toggle_suppress {
+        if let Some(f) = list.features.get_mut(k) {
+            f.suppressed = !f.suppressed;
+        }
+    }
+    if let Some(k) = duplicate {
+        if let Some(new_id) = duplicate_feature(list, k) {
+            st.last_added = Some(new_id);
+            st.just_added = Some(new_id);
+            st.expand_next = Some(new_id);
+            st.selected_feature = Some(new_id);
+        }
+    }
     if let Some(k) = remove {
         let id = list.features[k].id;
         if used.contains(&id) {
@@ -2736,20 +2849,6 @@ pub fn show(ui: &mut Ui, st: &mut State, list: &mut FeatureList) -> bool {
                 let rows = nys.lines().count().clamp(6, 24);
                 ui.add(TextEdit::multiline(&mut nys).code_editor().desired_rows(rows).desired_width(f32::INFINITY).interactive(false));
             }
-            ViewAsTab::Rust => {
-                ui.horizontal_wrapped(|ui| {
-                    ui.weak("The same model as Rust builder code; running it gives this feature list back.");
-                    let copy_label = if copied_recently { "Copied" } else { "Copy" };
-                    if ui.small_button(copy_label).clicked() {
-                        let code = st.rust_code(list).to_string();
-                        ui.ctx().copy_text(code);
-                        st.copied_at = Some(Instant::now());
-                    }
-                });
-                let mut code = st.rust_code(list).to_string();
-                let rows = code.lines().count().clamp(6, 24);
-                ui.add(TextEdit::multiline(&mut code).code_editor().desired_rows(rows).desired_width(f32::INFINITY).interactive(false));
-            }
             ViewAsTab::Json => {
                 let text = st.json.get_or_insert_with(|| serde_json::to_string_pretty(&*list).unwrap_or_default());
                 let rows = text.lines().count().clamp(8, 28);
@@ -2815,7 +2914,6 @@ mod tests {
             }
             list.validate().unwrap_or_else(|e| panic!("{dim}D: {e}"));
             draw(&mut list, &mut st);
-            assert!(st.rust_code(&list).contains("let mut m"));
             assert!(st.nys_code(&list).contains("nyx.project_new"));
         }
     }
@@ -2995,7 +3093,7 @@ mod tests {
         m.overlay(&[("Si", r)]);
         let mut st = State::default();
         st.refresh(&m.list);
-        assert!(st.code.is_empty(), "to_rust should be generated lazily");
+        assert!(st.nys_code.is_empty(), "nys_code should be generated lazily");
         let c = default_op("Circle", &m.list, st.ev.as_ref()).unwrap();
         if let Op::Circle { r, .. } = c {
             let rv = match r {

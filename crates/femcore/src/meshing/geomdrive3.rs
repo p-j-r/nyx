@@ -13,6 +13,7 @@
 
 use crate::mesh::cells::CellMesh;
 use crate::mesh::SimplexMesh;
+use crate::meshing::bvh3::{Aabb3, Bvh3};
 use crate::meshing::curve3::curve_boundary_edges;
 use crate::meshing::geomdrive::{GeomMeshOpts, MeshedGeom};
 use crate::meshing::mesher3d::{mesh_3d, Domain3, PeriodicAxis3, Report3d, Spec3d};
@@ -22,6 +23,301 @@ use geom::eval::Evaluated;
 use geom::labels::LabelMap;
 use geom::model::RegionKind;
 use geom::select::EntityKind;
+
+/// Minimum radius of curvature of 3D edge `ei` in `cx`, if curved.
+pub(crate) fn edge3_radius(cx: &geom::complex::Complex, ei: usize) -> Option<f64> {
+    let e = cx.edges3.get(ei)?;
+    match e.geom {
+        EdgeGeom::Circle { r, .. } if r > 0.0 && r.is_finite() => Some(r),
+        EdgeGeom::Horizontal { edge, .. } => {
+            let st = cx.stack.as_ref()?;
+            match st.overlay.curves[st.overlay.edges[edge as usize].curve as usize] {
+                Curve::Circle { r, .. } if r > 0.0 && r.is_finite() => Some(r),
+                Curve::Ellipse { a, b, .. } if a > 0.0 && b > 0.0 && a.is_finite() && b.is_finite() => {
+                    let lo = a.min(b);
+                    let hi = a.max(b);
+                    Some((lo * lo) / hi)
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+#[inline]
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[inline]
+fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+#[inline]
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+#[inline]
+fn norm3(a: [f64; 3]) -> f64 {
+    dot3(a, a).sqrt()
+}
+
+/// Projects `start` onto the intersection crease `S_1 ∩ S_2` of two smooth surfaces in the plane
+/// orthogonal to `∇F_1 × ∇F_2` passing through `anchor`, using coupled 2-surface Newton iteration
+/// with damped backtracking line search and a nearly-tangent guard (`F0.4`).
+///
+/// Each surface oracle `surf_i(q)` returns `(closest_point, unit_normal)` at `q`. Returns `None`
+/// when surfaces are nearly tangent (`||n_1 × n_2|| < 1e-3`) or Newton fails to converge tightly.
+pub fn project_crease_newton<F1, F2>(
+    anchor: [f64; 3],
+    start: [f64; 3],
+    scale: f64,
+    surf1: F1,
+    surf2: F2,
+) -> Option<[f64; 3]>
+where
+    F1: Fn([f64; 3]) -> ([f64; 3], [f64; 3]),
+    F2: Fn([f64; 3]) -> ([f64; 3], [f64; 3]),
+{
+    let scale = scale.abs().max(1e-30);
+    let mut q = start;
+    let max_step = 0.5 * scale;
+    let conv_tol = 1e-13 * scale;
+
+    for _iter in 0..16 {
+        let (p1, n1_raw) = surf1(q);
+        let (p2, n2_raw) = surf2(q);
+        let l1 = norm3(n1_raw);
+        let l2 = norm3(n2_raw);
+        if !(l1 > 1e-12 && l2 > 1e-12 && l1.is_finite() && l2.is_finite()) {
+            return None;
+        }
+        let n1 = [n1_raw[0] / l1, n1_raw[1] / l1, n1_raw[2] / l1];
+        let n2 = [n2_raw[0] / l2, n2_raw[1] / l2, n2_raw[2] / l2];
+
+        let t_raw = cross3(n1, n2);
+        let sin_theta = norm3(t_raw);
+        // Nearly-tangent guard: abort cleanly when dihedral angle is below ~0.057 deg.
+        if !(sin_theta >= 1e-3 && sin_theta.is_finite()) {
+            return None;
+        }
+        let t_hat = [t_raw[0] / sin_theta, t_raw[1] / sin_theta, t_raw[2] / sin_theta];
+
+        let f1 = dot3(sub3(q, p1), n1);
+        let f2 = dot3(sub3(q, p2), n2);
+        let rt = dot3(sub3(q, anchor), t_hat);
+        let surf_res = f1.hypot(f2);
+        let full_res = (f1 * f1 + f2 * f2 + rt * rt).sqrt();
+        if surf_res <= conv_tol && rt.abs() <= conv_tol {
+            return q.iter().all(|x| x.is_finite()).then_some(q);
+        }
+
+        // Exact solution of:
+        //   n1 · dq = -f1
+        //   n2 · dq = -f2
+        //   t_hat · dq = -rt
+        // in the basis {n1, n2, t_hat} where det(Gram(n1, n2)) = 1 - (n1·n2)^2 = sin^2(theta).
+        let c = dot3(n1, n2);
+        let inv_s2 = 1.0 / (sin_theta * sin_theta);
+        let alpha = (-f1 + c * f2) * inv_s2;
+        let beta = (-f2 + c * f1) * inv_s2;
+        let gamma = -rt;
+        let mut dq = [
+            alpha * n1[0] + beta * n2[0] + gamma * t_hat[0],
+            alpha * n1[1] + beta * n2[1] + gamma * t_hat[1],
+            alpha * n1[2] + beta * n2[2] + gamma * t_hat[2],
+        ];
+        if !dq.iter().all(|x| x.is_finite()) {
+            return None;
+        }
+        let step_len = norm3(dq);
+        if step_len > max_step {
+            let s = max_step / step_len;
+            dq = [dq[0] * s, dq[1] * s, dq[2] * s];
+        }
+
+        // Damped backtracking line search decreasing combined surface + plane residual.
+        let mut accepted = None;
+        let mut damp = 1.0;
+        for _ls in 0..8 {
+            let cand = [q[0] + damp * dq[0], q[1] + damp * dq[1], q[2] + damp * dq[2]];
+            if cand.iter().all(|x| x.is_finite()) {
+                let (cp1, cn1_raw) = surf1(cand);
+                let (cp2, cn2_raw) = surf2(cand);
+                let cl1 = norm3(cn1_raw);
+                let cl2 = norm3(cn2_raw);
+                if cl1 > 1e-12 && cl2 > 1e-12 {
+                    let cn1 = [cn1_raw[0] / cl1, cn1_raw[1] / cl1, cn1_raw[2] / cl1];
+                    let cn2 = [cn2_raw[0] / cl2, cn2_raw[1] / cl2, cn2_raw[2] / cl2];
+                    let ct_raw = cross3(cn1, cn2);
+                    let cs = norm3(ct_raw);
+                    if cs >= 1e-3 {
+                        let ct_hat = [ct_raw[0] / cs, ct_raw[1] / cs, ct_raw[2] / cs];
+                        let cf1 = dot3(sub3(cand, cp1), cn1);
+                        let cf2 = dot3(sub3(cand, cp2), cn2);
+                        let crt = dot3(sub3(cand, anchor), ct_hat);
+                        let c_full = (cf1 * cf1 + cf2 * cf2 + crt * crt).sqrt();
+                        if c_full < full_res || (cf1.hypot(cf2) <= conv_tol && crt.abs() <= conv_tol) {
+                            accepted = Some(cand);
+                            break;
+                        }
+                    }
+                }
+            }
+            damp *= 0.5;
+        }
+        let Some(next_q) = accepted else {
+            break;
+        };
+        let moved = norm3(sub3(next_q, q));
+        q = next_q;
+        if moved <= conv_tol {
+            break;
+        }
+    }
+
+    if !q.iter().all(|x| x.is_finite()) {
+        return None;
+    }
+    let (p1, n1_raw) = surf1(q);
+    let (p2, n2_raw) = surf2(q);
+    let l1 = norm3(n1_raw);
+    let l2 = norm3(n2_raw);
+    if l1 <= 1e-12 || l2 <= 1e-12 {
+        return None;
+    }
+    let n1 = [n1_raw[0] / l1, n1_raw[1] / l1, n1_raw[2] / l1];
+    let n2 = [n2_raw[0] / l2, n2_raw[1] / l2, n2_raw[2] / l2];
+    if norm3(cross3(n1, n2)) < 1e-3 {
+        return None;
+    }
+    let d1 = norm3(sub3(q, p1));
+    let d2 = norm3(sub3(q, p2));
+    (d1.hypot(d2) <= 1e-10 * scale).then_some(q)
+}
+
+/// Evaluates `(closest_point, unit_normal)` on face `fi` of `cx` at `q` using `facet_project`.
+fn complex_face_project_and_normal(
+    cx: &geom::complex::Complex,
+    fi: u32,
+    q: [f64; 3],
+    probe_eps: f64,
+) -> ([f64; 3], [f64; 3]) {
+    let hit = cx.facet_project(fi, q);
+    let diff = sub3(q, hit);
+    let d = norm3(diff);
+    if d > 1e-9 * probe_eps {
+        return (hit, [diff[0] / d, diff[1] / d, diff[2] / d]);
+    }
+    let eps = probe_eps.max(1e-12);
+    let mut best_n = [0.0f64; 3];
+    let mut best_len = 0.0f64;
+    for axis in 0..3 {
+        let mut qp = hit;
+        qp[axis] += eps;
+        let hp = cx.facet_project(fi, qp);
+        let r = sub3(qp, hp);
+        let rl = norm3(r);
+        if rl > best_len {
+            best_len = rl;
+            best_n = [r[0] / rl, r[1] / rl, r[2] / rl];
+        }
+    }
+    if best_len > 0.0 {
+        (hit, best_n)
+    } else {
+        let n = cx.facet_normals(fi).into_iter().next().unwrap_or([0.0, 0.0, 1.0]);
+        (hit, n)
+    }
+}
+
+/// Coupled 2-surface Newton projection onto the intersection crease of two faces `(fi_a, fi_b)`
+/// of a `geom::complex::Complex` (`F0.4`), shared by `GeomDomain3` and `adapt3d::GeomOracle3`.
+pub fn project_crease_from_complex(
+    cx: &geom::complex::Complex,
+    fi_a: u32,
+    fi_b: u32,
+    anchor: [f64; 3],
+    scale: f64,
+) -> Option<[f64; 3]> {
+    let probe_eps = (1e-6 * scale).max(1e-12);
+    project_crease_newton(
+        anchor,
+        anchor,
+        scale,
+        |q| complex_face_project_and_normal(cx, fi_a, q, probe_eps),
+        |q| complex_face_project_and_normal(cx, fi_b, q, probe_eps),
+    )
+}
+
+/// Maps a 1-based solver boundary label to its primary 0-based `geom::surface3::FaceId` (`F2.3`).
+///
+/// For unpinned faces this is a 1-to-1 bijection. For pinned groups sharing one label across
+/// multiple face fragments, returns the lowest deterministic `FaceId` (use [`face_ids_for_label`]
+/// to inspect all member faces).
+pub fn face_id_for_label(labels: &LabelMap, label: i32) -> Option<geom::surface3::FaceId> {
+    labels
+        .edges_of_label(label)
+        .into_iter()
+        .min()
+        .map(geom::surface3::FaceId)
+}
+
+/// Returns all 0-based `geom::surface3::FaceId`s belonging to a 1-based solver boundary label (`F2.3`),
+/// sorted ascending and deduplicated.
+pub fn face_ids_for_label(labels: &LabelMap, label: i32) -> Vec<geom::surface3::FaceId> {
+    let mut ids = labels.edges_of_label(label);
+    ids.sort_unstable();
+    ids.dedup();
+    ids.into_iter().map(geom::surface3::FaceId).collect()
+}
+
+/// Resolves the [`geom::surface3::CreaseId`] in `Complex3` that contains mesh edge `(pa, pb)` within
+/// tolerance `tol` (`F2.3`), querying `c3.crease_bvh` and exact `CreaseGeom::project` on endpoints
+/// and chord midpoint.
+pub fn crease_of_edge(
+    c3: &geom::complex::Complex3,
+    pa: [f64; 3],
+    pb: [f64; 3],
+    tol: f64,
+) -> Option<geom::surface3::CreaseId> {
+    if c3.creases.is_empty() {
+        return None;
+    }
+    let mid = [0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1]), 0.5 * (pa[2] + pb[2])];
+    let elen = norm3(sub3(pb, pa));
+    let pad = tol.max(0.25 * elen).max(1e-12);
+    let mut cands: Vec<u32> = Vec::new();
+    if !c3.crease_bvh.is_empty() {
+        c3.crease_bvh.query_point(mid, pad, |ci| cands.push(ci));
+        cands.sort_unstable();
+        cands.dedup();
+    } else {
+        cands.extend(0..c3.creases.len() as u32);
+    }
+    let mut best: Option<(f64, u32)> = None;
+    for ci in cands {
+        let Some(cr) = c3.crease(ci) else { continue };
+        let ha = cr.project(pa);
+        let hb = cr.project(pb);
+        let hm = cr.project(mid);
+        let d_end = ha.dist.max(hb.dist);
+        if d_end <= tol && hm.dist <= pad {
+            let score = d_end.max(0.5 * hm.dist);
+            if best.is_none_or(|(bs, bi)| score < bs || (score == bs && ci < bi)) {
+                best = Some((score, ci));
+            }
+        }
+    }
+    best.map(|(_, ci)| geom::surface3::CreaseId(ci))
+}
 
 /// A `geom` model as the geometry of the lattice mesher.
 pub struct GeomDomain3<'a> {
@@ -36,6 +332,21 @@ pub struct GeomDomain3<'a> {
     face_label: Vec<i32>,
     /// per face: the element size next to it that a `Size` rule or the chord limit asks for (infinite: none), ADR 83
     face_h: Vec<f64>,
+    /// per 3D edge (`Complex::edges3`): target element size from `EntityKind::Edges` `Size` rules (`F0.5`)
+    edge3_h: Vec<f64>,
+    /// per 3D vertex (`Evaluated::vertices`): target element size from `EntityKind::Vertices` `Size` rules (`F0.5`)
+    vert_h: Vec<f64>,
+    /// flat 3D BVH over all CAD faces (`F0.2`)
+    face_bvh: Bvh3,
+    /// flat 3D BVH over all `Complex::edges3` (`F0.2`)
+    edge3_bvh: Bvh3,
+    /// spatial indices over active sized faces/edges/vertices padded by their graded influence radius (`F0.2`, `F0.5`)
+    size_face_bvh: Bvh3,
+    sized_faces: Vec<(usize, f64)>,
+    size_edge_bvh: Bvh3,
+    sized_edges: Vec<(usize, f64)>,
+    size_vert_bvh: Bvh3,
+    sized_verts: Vec<([f64; 3], f64)>,
     /// axis-aligned periodic face pairs whose planes are aligned and enforced parent->child by the lattice mesher
     periodic_axes: Vec<PeriodicAxis3>,
 }
@@ -58,30 +369,59 @@ impl<'a> GeomDomain3<'a> {
                 region_h[p.region as usize] = region_h[p.region as usize].min(p.thickness / p.layers);
             }
         }
-        // the sizes of regions lower the size of the region; the sizes of faces (and their chord limit) are kept per face (ADR 83). A rule on
-        // the crease edges or vertices of a 3D model has no meaning for the lattice and is reported as a warning by the mesh report
-        let mut face_h = vec![f64::INFINITY; ev.complex().facet_count()];
+        let cx = ev.complex();
+        // Honor 3D `Size` rules across Regions, Faces, Edges, and Vertices (`F0.5`, ADR 83).
+        let mut face_h = vec![f64::INFINITY; cx.facet_count()];
+        let mut edge3_h = vec![f64::INFINITY; cx.edges3.len()];
+        let mut vert_h = vec![f64::INFINITY; ev.vertices().len()];
         for rule in ev.size_rules() {
             match rule.entities.kind {
                 EntityKind::Regions => {
                     if let Some(rh) = rule.h {
                         for &r in &rule.entities.ids {
-                            region_h[r as usize] = region_h[r as usize].min(rh);
+                            if let Some(slot) = region_h.get_mut(r as usize) {
+                                *slot = slot.min(rh);
+                            }
                         }
                     }
                 }
                 EntityKind::Faces => {
                     for &i in &rule.entities.ids {
                         let i = i as usize;
+                        if i >= face_h.len() {
+                            continue;
+                        }
                         if let Some(rh) = rule.h {
                             face_h[i] = face_h[i].min(rh);
                         }
-                        if let (Some(md), Some(r)) = (rule.max_dev, ev.complex().facet_radius(i as u32)) {
+                        if let (Some(md), Some(r)) = (rule.max_dev, cx.facet_radius(i as u32)) {
                             face_h[i] = face_h[i].min(chord_size(r, md));
                         }
                     }
                 }
-                _ => {}
+                EntityKind::Edges => {
+                    for &i in &rule.entities.ids {
+                        let i = i as usize;
+                        if i >= edge3_h.len() {
+                            continue;
+                        }
+                        if let Some(rh) = rule.h {
+                            edge3_h[i] = edge3_h[i].min(rh);
+                        }
+                        if let (Some(md), Some(r)) = (rule.max_dev, edge3_radius(cx, i)) {
+                            edge3_h[i] = edge3_h[i].min(chord_size(r, md));
+                        }
+                    }
+                }
+                EntityKind::Vertices => {
+                    if let Some(rh) = rule.h {
+                        for &i in &rule.entities.ids {
+                            if let Some(slot) = vert_h.get_mut(i as usize) {
+                                *slot = slot.min(rh);
+                            }
+                        }
+                    }
+                }
             }
         }
         // the wave sizes of a study ask for finer elements only; a region that is not meshed needs none
@@ -92,7 +432,6 @@ impl<'a> GeomDomain3<'a> {
         }
         let skipped = |r: usize| sizes.skip.get(r).copied().unwrap_or(false);
         let meshable: Vec<bool> = (0..nr).map(|r| !skipped(r) && !matches!(labels.domains[r].kind, RegionKind::Hole | RegionKind::Void)).collect();
-        let cx = ev.complex();
         let nf = cx.facet_count();
         // a face between a meshed region and a skipped one is a boundary of the mesh like a face to the void
         let eff = |s: Option<u32>| s.filter(|&r| meshable[r as usize]);
@@ -107,6 +446,8 @@ impl<'a> GeomDomain3<'a> {
             })
             .collect();
         let boxes: Vec<geom::math::Aabb> = (0..nf as u32).map(|i| cx.facet_bbox(i)).collect();
+        let face_bvh = Bvh3::build(boxes.iter().map(Aabb3::from_geom).collect());
+        let edge3_bvh = Bvh3::build(cx.edges3.iter().map(|e| Aabb3::from_geom(&e.bbox)).collect());
         let face_label = (0..nf as u32)
             .map(|i| labels.label_of_edge(i).ok_or_else(|| format!("face '{}' has no boundary label", cx.facet_name(i))))
             .collect::<Result<Vec<i32>, String>>()?;
@@ -119,7 +460,68 @@ impl<'a> GeomDomain3<'a> {
             }
         }
         periodic_axes.sort_by_key(|p| p.axis);
-        Ok(GeomDomain3 { ev, labels, region_h, meshable, sides, boxes, face_label, face_h, periodic_axes })
+        let mut dom = GeomDomain3 {
+            ev,
+            labels,
+            region_h,
+            meshable,
+            sides,
+            boxes,
+            face_label,
+            face_h,
+            edge3_h,
+            vert_h,
+            face_bvh,
+            edge3_bvh,
+            size_face_bvh: Bvh3::default(),
+            sized_faces: Vec::new(),
+            size_edge_bvh: Bvh3::default(),
+            sized_edges: Vec::new(),
+            size_vert_bvh: Bvh3::default(),
+            sized_verts: Vec::new(),
+            periodic_axes,
+        };
+        dom.rebuild_size_bvhs();
+        Ok(dom)
+    }
+
+    fn rebuild_size_bvhs(&mut self) {
+        let h_glob = self.coarsest_meshed_size();
+        let cx = self.ev.complex();
+
+        self.sized_faces.clear();
+        let mut f_boxes = Vec::new();
+        for (i, &hf) in self.face_h.iter().enumerate() {
+            if hf.is_finite() && hf < h_glob {
+                let cap = (h_glob - hf) / 0.3;
+                self.sized_faces.push((i, hf));
+                f_boxes.push(Aabb3::from_geom(&self.boxes[i]).pad(cap));
+            }
+        }
+        self.size_face_bvh = Bvh3::build(f_boxes);
+
+        self.sized_edges.clear();
+        let mut e_boxes = Vec::new();
+        for (i, &he) in self.edge3_h.iter().enumerate() {
+            if he.is_finite() && he < h_glob {
+                let cap = (h_glob - he) / 0.3;
+                self.sized_edges.push((i, he));
+                e_boxes.push(Aabb3::from_geom(&cx.edges3[i].bbox).pad(cap));
+            }
+        }
+        self.size_edge_bvh = Bvh3::build(e_boxes);
+
+        self.sized_verts.clear();
+        let mut v_boxes = Vec::new();
+        for (i, &hv) in self.vert_h.iter().enumerate() {
+            if hv.is_finite() && hv < h_glob {
+                let p = self.ev.vertices()[i].p;
+                let cap = (h_glob - hv) / 0.3;
+                self.sized_verts.push((p, hv));
+                v_boxes.push(Aabb3::from_point(p).pad(cap));
+            }
+        }
+        self.size_vert_bvh = Bvh3::build(v_boxes);
     }
 
     fn extract_periodic_axis(pp: &geom::sim::PeriodicPair, boxes: &[geom::math::Aabb]) -> Option<PeriodicAxis3> {
@@ -158,6 +560,7 @@ impl<'a> GeomDomain3<'a> {
                     self.face_h[i] = self.face_h[i].min(chord_size(r, md));
                 }
             }
+            self.rebuild_size_bvhs();
         }
         self
     }
@@ -232,9 +635,14 @@ impl<'a> GeomDomain3<'a> {
         }
         let tol = 1e-6 * len;
         let cx = self.ev.complex();
+        let edge_box = Aabb3::from_point(pa).union(&Aabb3::from_point(pb)).pad(tol);
 
-        // 1. Exact curved 3D crease edges in `cx.edges3` (`Circle`, or `Horizontal` sweeping `Circle`/`Ellipse`)
-        for (ei, e) in cx.edges3.iter().enumerate() {
+        // 1. Exact curved 3D crease edges in `cx.edges3` via `edge3_bvh` (`F0.2`)
+        let mut edge_cands = Vec::new();
+        self.edge3_bvh.query_aabb(&edge_box, &mut edge_cands);
+        for ei_u32 in edge_cands {
+            let ei = ei_u32 as usize;
+            let e = &cx.edges3[ei];
             let is_curved_edge3 = match e.geom {
                 EdgeGeom::Circle { .. } => true,
                 EdgeGeom::Horizontal { edge, .. } => cx.stack.as_ref().is_some_and(|st| {
@@ -245,23 +653,11 @@ impl<'a> GeomDomain3<'a> {
                 }),
                 EdgeGeom::Vertical { .. } | EdgeGeom::Segment { .. } => false,
             };
-            let bb = e.bbox.pad(tol);
-            let in_box = |p: [f64; 3]| {
-                p[0] >= bb.lo[0]
-                    && p[0] <= bb.hi[0]
-                    && p[1] >= bb.lo[1]
-                    && p[1] <= bb.hi[1]
-                    && p[2] >= bb.lo[2]
-                    && p[2] <= bb.hi[2]
-            };
-            if !(in_box(pa) && in_box(pb)) {
-                continue;
-            }
-            let qa = cx.edge3_closest(ei as u32, pa).0;
-            let qb = cx.edge3_closest(ei as u32, pb).0;
+            let qa = cx.edge3_closest(ei_u32, pa).0;
+            let qb = cx.edge3_closest(ei_u32, pb).0;
             if Self::dist3(qa, pa) <= tol && Self::dist3(qb, pb) <= tol {
                 if is_curved_edge3 {
-                    let qm = cx.edge3_closest(ei as u32, mid).0;
+                    let qm = cx.edge3_closest(ei_u32, mid).0;
                     if qm.iter().all(|x| x.is_finite()) && Self::dist3(qm, mid) < 0.25 * len {
                         return Some(qm);
                     }
@@ -271,9 +667,12 @@ impl<'a> GeomDomain3<'a> {
             }
         }
 
-        // 2. Smooth multi-face curved crease fallback (e.g. curved Quadric/Lateral intersecting another curved or planar face)
+        // 2. Smooth multi-face curved crease via coupled 2-surface Newton (`F0.4`) + `face_bvh` (`F0.2`)
+        let mut face_cands = Vec::new();
+        self.face_bvh.query_aabb(&edge_box, &mut face_cands);
         let mut incident: Vec<usize> = Vec::new();
-        for i in 0..self.sides.len() {
+        for fi_u32 in face_cands {
+            let i = fi_u32 as usize;
             if self.face_distance(i, pa, tol) <= tol && self.face_distance(i, pb, tol) <= tol {
                 incident.push(i);
             }
@@ -281,23 +680,33 @@ impl<'a> GeomDomain3<'a> {
         if incident.len() < 2 {
             return None;
         }
-        let has_curved = incident.iter().any(|&fi| {
+        let is_curved = |fi: usize| {
             matches!(cx.faces[fi].geom, FaceGeom::Quadric(_) | FaceGeom::Lateral { .. })
                 && cx.facet_kind(fi as u32) != "plane"
-        });
-        if !has_curved {
+        };
+        if !incident.iter().any(|&fi| is_curved(fi)) {
             return None;
         }
-        let mut q = mid;
-        for _ in 0..24 {
-            let prev = q;
-            for &fi in &incident {
-                q = cx.facet_project(fi as u32, q);
-            }
-            if Self::dist3(q, prev) <= 1e-12 * len {
-                break;
+        // Choose the most transverse incident pair that includes at least one curved face.
+        let probe_eps = (1e-6 * len).max(1e-12);
+        let normals: Vec<[f64; 3]> = incident
+            .iter()
+            .map(|&fi| complex_face_project_and_normal(cx, fi as u32, mid, probe_eps).1)
+            .collect();
+        let mut best_pair: Option<(f64, usize, usize)> = None;
+        for ia in 0..incident.len() {
+            for ib in (ia + 1)..incident.len() {
+                if !is_curved(incident[ia]) && !is_curved(incident[ib]) {
+                    continue;
+                }
+                let s = norm3(cross3(normals[ia], normals[ib]));
+                if s >= 1e-3 && best_pair.is_none_or(|(bs, _, _)| s > bs) {
+                    best_pair = Some((s, incident[ia], incident[ib]));
+                }
             }
         }
+        let (_, fa, fb) = best_pair?;
+        let q = project_crease_from_complex(cx, fa as u32, fb as u32, mid, len)?;
         if q.iter().all(|x| x.is_finite())
             && Self::dist3(q, mid) < 0.25 * len
             && incident.iter().all(|&fi| self.face_distance(fi, q, tol) <= tol)
@@ -330,24 +739,22 @@ impl Domain3 for GeomDomain3<'_> {
         self.labels.domains[r as usize].id
     }
     fn boundary_label(&self, p: [f64; 3], a: Option<u32>, b: Option<u32>) -> i32 {
-        // among the faces between exactly these two regions, the nearest; if the model has none (a facet on the lattice's own cut), the nearest of all
-        let mut best = (f64::INFINITY, None::<usize>);
+        // Among the faces between exactly these two regions, the nearest; else the nearest of all (`Bvh3`, `F0.2`).
         for pass in 0..2 {
-            for i in 0..self.sides.len() {
+            let hit = self.face_bvh.nearest_point(p, f64::INFINITY, |id, cap| {
+                let i = id as usize;
                 let s = self.sides[i];
                 if pass == 0 && !(s == (a, b) || s == (b, a)) {
-                    continue;
+                    return None;
                 }
-                let d = self.face_distance(i, p, best.0);
-                if d < best.0 {
-                    best = (d, Some(i));
-                }
-            }
-            if best.1.is_some() {
-                break;
+                let d = self.face_distance(i, p, cap);
+                (d <= cap).then_some((d, self.face_label[i]))
+            });
+            if let Some((_, _, lab)) = hit {
+                return lab;
             }
         }
-        best.1.map_or(1, |i| self.face_label[i])
+        1
     }
     fn project_edge(&self, mid: [f64; 3], pa: [f64; 3], pb: [f64; 3]) -> Option<[f64; 3]> {
         if let Some(q) = self.curved_crease_projection(mid, pa, pb) {
@@ -356,9 +763,13 @@ impl Domain3 for GeomDomain3<'_> {
         let len = Self::dist3(pa, pb);
         let tol = 1e-6 * len;
         let cx = self.ev.complex();
-        for i in 0..self.sides.len() {
+        let query = Aabb3::from_point(pa).union(&Aabb3::from_point(pb)).pad(tol);
+        let mut cands = Vec::new();
+        self.face_bvh.query_aabb(&query, &mut cands);
+        for id in cands {
+            let i = id as usize;
             if self.face_distance(i, pa, tol) <= tol && self.face_distance(i, pb, tol) <= tol {
-                return Some(cx.facet_project(i as u32, mid));
+                return Some(cx.facet_project(id, mid));
             }
         }
         None
@@ -366,21 +777,49 @@ impl Domain3 for GeomDomain3<'_> {
     fn asks_size_at(&self) -> bool {
         let h_glob = self.coarsest_meshed_size();
         self.face_h.iter().any(|&h| h.is_finite() && h < 0.999 * h_glob)
+            || self.edge3_h.iter().any(|&h| h.is_finite() && h < 0.999 * h_glob)
+            || self.vert_h.iter().any(|&h| h.is_finite() && h < 0.999 * h_glob)
     }
     fn size_at(&self, p: [f64; 3]) -> Option<f64> {
-        // the smallest size a face asks for, graded away from it with a growth of 0.3 per unit length (a ratio of 1.3 between neighbours)
+        // Smallest graded size requested by any face, 3D edge, or 3D vertex via `Bvh3` (`F0.2`, `F0.5`).
         let h_glob = self.coarsest_meshed_size();
         let mut best: Option<f64> = None;
-        for (i, &hf) in self.face_h.iter().enumerate() {
-            if !hf.is_finite() || hf >= h_glob {
-                continue;
-            }
-            let cap = (h_glob - hf) / 0.3;
-            let d = self.face_distance(i, p, cap);
-            if d < cap {
-                let s = hf + 0.3 * d;
-                best = Some(best.map_or(s, |b: f64| b.min(s)));
-            }
+        let qbox = Aabb3::from_point(p);
+
+        if !self.size_face_bvh.is_empty() {
+            self.size_face_bvh.visit_aabb(&qbox, |idx| {
+                let (fi, hf) = self.sized_faces[idx as usize];
+                let cap = (h_glob - hf) / 0.3;
+                let d = self.face_distance(fi, p, cap);
+                if d < cap {
+                    let s = hf + 0.3 * d;
+                    best = Some(best.map_or(s, |b: f64| b.min(s)));
+                }
+            });
+        }
+        if !self.size_edge_bvh.is_empty() {
+            let cx = self.ev.complex();
+            self.size_edge_bvh.visit_aabb(&qbox, |idx| {
+                let (ei, he) = self.sized_edges[idx as usize];
+                let cap = (h_glob - he) / 0.3;
+                let q = cx.edge3_closest(ei as u32, p).0;
+                let d = Self::dist3(q, p);
+                if d < cap {
+                    let s = he + 0.3 * d;
+                    best = Some(best.map_or(s, |b: f64| b.min(s)));
+                }
+            });
+        }
+        if !self.size_vert_bvh.is_empty() {
+            self.size_vert_bvh.visit_aabb(&qbox, |idx| {
+                let (vp, hv) = self.sized_verts[idx as usize];
+                let cap = (h_glob - hv) / 0.3;
+                let d = Self::dist3(vp, p);
+                if d < cap {
+                    let s = hv + 0.3 * d;
+                    best = Some(best.map_or(s, |b: f64| b.min(s)));
+                }
+            });
         }
         best
     }
@@ -393,10 +832,14 @@ impl Domain3 for GeomDomain3<'_> {
             return false;
         }
         // Only treat straight/unprojectable surface seams as non-curved creases when incident faces disagree
+        let query = Aabb3::from_point(pa).union(&Aabb3::from_point(pb)).pad(tol);
+        let mut cands = Vec::new();
+        self.face_bvh.query_aabb(&query, &mut cands);
         let mut first: Option<[f64; 3]> = None;
-        for i in 0..self.sides.len() {
+        for id in cands {
+            let i = id as usize;
             if self.face_distance(i, pa, tol) <= tol && self.face_distance(i, pb, tol) <= tol {
-                let q = cx.facet_project(i as u32, mid);
+                let q = cx.facet_project(id, mid);
                 match first {
                     None => first = Some(q),
                     Some(f) => {
@@ -538,5 +981,111 @@ mod sec22_tests {
         // Overriding default cap upward works cleanly when mesh fits under override
         opts.max_cells = Some(25_000_000);
         assert!(sphere_cavity_with(0.5, &opts).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coupled_newton_crease_projection_achieves_1e12_on_shallow_cylinder_plane_and_sphere_plane() {
+        // 1. Cylinder of radius R = 1 along Z intersected by a shallowly tilted plane (10 deg off vertical)
+        let r = 1.0f64;
+        let cyl = |q: [f64; 3]| -> ([f64; 3], [f64; 3]) {
+            let rho = q[0].hypot(q[1]).max(1e-30);
+            let n = [q[0] / rho, q[1] / rho, 0.0];
+            ([r * n[0], r * n[1], q[2]], n)
+        };
+        let theta = 10.0f64.to_radians();
+        // Plane normal tilted 10 deg from +X toward +Z, passing through (r * cos(0.3), r * sin(0.3), 0.25)
+        let p_ref = [r * 0.3f64.cos(), r * 0.3f64.sin(), 0.25];
+        let pn = [theta.cos(), 0.0, theta.sin()];
+        let pd = dot3(pn, p_ref);
+        let plane = |q: [f64; 3]| -> ([f64; 3], [f64; 3]) {
+            let sd = dot3(pn, q) - pd;
+            ([q[0] - sd * pn[0], q[1] - sd * pn[1], q[2] - sd * pn[2]], pn)
+        };
+
+        let start = [p_ref[0] + 0.04, p_ref[1] - 0.03, p_ref[2] + 0.02];
+        let hit = project_crease_newton(start, start, 1.0, cyl, plane)
+            .expect("coupled Newton must converge on shallow 10 deg cylinder-plane crease");
+        let err_cyl = (hit[0].hypot(hit[1]) - r).abs();
+        let err_plane = (dot3(pn, hit) - pd).abs();
+        assert!(err_cyl < 1e-12, "cylinder residual {err_cyl:e} >= 1e-12");
+        assert!(err_plane < 1e-12, "plane residual {err_plane:e} >= 1e-12");
+
+        // 2. Sphere of radius R = 2 intersected by z = 0.6 plane
+        let rs = 2.0f64;
+        let sphere = |q: [f64; 3]| -> ([f64; 3], [f64; 3]) {
+            let rad = norm3(q).max(1e-30);
+            let n = [q[0] / rad, q[1] / rad, q[2] / rad];
+            ([rs * n[0], rs * n[1], rs * n[2]], n)
+        };
+        let zplane = |q: [f64; 3]| -> ([f64; 3], [f64; 3]) { ([q[0], q[1], 0.6], [0.0, 0.0, 1.0]) };
+        let q0 = [1.4, 1.2, 0.72];
+        let sh = project_crease_newton(q0, q0, 2.0, sphere, zplane)
+            .expect("coupled Newton must converge on sphere-plane circle");
+        assert!((norm3(sh) - rs).abs() < 1e-12, "sphere error: {:e}", (norm3(sh) - rs).abs());
+        assert!((sh[2] - 0.6).abs() < 1e-12, "plane error: {:e}", (sh[2] - 0.6).abs());
+
+        // 3. Nearly-tangent surfaces must return None cleanly without diverging
+        let plane_a = |q: [f64; 3]| -> ([f64; 3], [f64; 3]) { ([q[0], q[1], 0.0], [0.0, 0.0, 1.0]) };
+        let plane_b = |q: [f64; 3]| -> ([f64; 3], [f64; 3]) {
+            let n = [1e-5, 0.0, (1.0 - 1e-10f64).sqrt()];
+            let sd = dot3(n, q);
+            ([q[0] - sd * n[0], q[1] - sd * n[1], q[2] - sd * n[2]], n)
+        };
+        assert!(
+            project_crease_newton([0.1, 0.1, 0.01], [0.1, 0.1, 0.01], 1.0, plane_a, plane_b).is_none(),
+            "nearly-tangent guard must reject parallel/grazing surfaces"
+        );
+    }
+
+    #[test]
+    fn size_at_honors_3d_edge_and_vertex_size_rules() {
+        let mut m = geom::model::Model::new_3d();
+        let bx = m.box_("box", (0.0, 0.0, 0.0), (1.0, 1.0, 1.0));
+        m.overlay(&[("box", bx)]);
+        // Discover an exact vertex name at (1, 1, 1) from an initial evaluation so Selector::Name selects EntityKind::Vertices.
+        let ev0 = crate::meshing::geomdrive::evaluate(&m.list).expect("eval base 3D box");
+        let corner_v = ev0
+            .vertices()
+            .iter()
+            .find(|v| (v.p[0] - 1.0).abs() < 1e-9 && (v.p[1] - 1.0).abs() < 1e-9 && (v.p[2] - 1.0).abs() < 1e-9)
+            .expect("box corner vertex at (1, 1, 1)")
+            .name
+            .clone();
+
+        m.size(
+            "fine_edge",
+            geom::select::Selector::parse("creases(boundary(region(box))) & in_box([-0.1, -0.1, -0.1], [0.1, 1.1, 0.1])")
+                .unwrap(),
+            Some(0.05.into()),
+            None,
+            None,
+        );
+        m.size(
+            "fine_corner",
+            geom::select::Selector::Name(corner_v),
+            Some(0.04.into()),
+            None,
+            None,
+        );
+        let ev = crate::meshing::geomdrive::evaluate(&m.list).expect("eval 3D box with edge/vertex rules");
+        assert!(ev.size_rules().iter().any(|r| r.entities.kind == EntityKind::Edges && !r.entities.ids.is_empty()));
+        assert!(ev.size_rules().iter().any(|r| r.entities.kind == EntityKind::Vertices && !r.entities.ids.is_empty()));
+
+        let labels = ev.label_map().unwrap();
+        let dom = GeomDomain3::new(&ev, &labels, 0.4).unwrap();
+        assert!(dom.asks_size_at());
+
+        // Right on the targeted edge (x=0, y=0.5, z=0)
+        let he = dom.size_at([0.0, 0.5, 0.0]).expect("edge size active");
+        assert!((he - 0.05).abs() < 1e-9, "expected 0.05 on targeted edge, got {he}");
+
+        // Right on the targeted corner vertex (1, 1, 1)
+        let hv = dom.size_at([1.0, 1.0, 1.0]).expect("vertex size active");
+        assert!((hv - 0.04).abs() < 1e-9, "expected 0.04 on targeted corner, got {hv}");
     }
 }

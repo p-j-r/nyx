@@ -20,6 +20,17 @@ model = "constant"
 n = 1.5
 ```
 
+## Where to put your own material `.toml` files
+
+When creating a material manually, save it as `<name>.toml` (material lookup uses the filename stem, case-insensitively). `nyx` loads materials in four layers — each layer **overlays** the previous ones (so your custom files never hide the shipped library, and can start from a shipped material with `extends = "silicon"`):
+
+1. **Bundled library** — `materials/*.toml` shipped next to the binary or repository (checked reference library; avoid editing this directly in installed builds).
+2. **`NYX_MATERIALS`** — an optional OS path list (`:` on Unix, `;` on Windows) of extra folders overlaid on top of the bundled library (earlier entries take precedence over later ones).
+3. **User materials folder (recommended for manual `.toml` files)** — `<workspace>/materials`, i.e. `$NYX_WORKSPACE/materials` or `Documents/nyx/materials` (Windows/macOS) / `~/Documents/nyx/materials` (Linux). The GUI **Materials** tab shows this exact path and has a **Reload** button to re-read files without restarting.
+4. **Project-embedded materials** — stored inside a `.nyx.json` project via the `add_material` command, MCP, or **Materials → Download or import material** (choose format `toml` to paste raw nyx TOML directly).
+
+Loading is fault-tolerant: if a `.toml` file has a syntax, unit, or validation error, `nyx` skips that file, shows a warning (banner in the GUI **Materials** tab; `stderr` in `nyx material list` / `show`), and keeps all valid materials loaded.
+
 ## Quantities and units
 
 Write `"496.8 GPa"`, or `{ value = 496.8, unit = "GPa" }`, or a bare number when the table declares the unit (`unit = "GPa"` in `[elastic]`, `conductivity_unit = "W/(m*K)"` next to a thermal value). Dimensionless numbers (Poisson's ratio, relative permittivity, loss tangent, photoelastic $p_{IJ}$) are bare.

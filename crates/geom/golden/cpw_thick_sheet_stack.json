@@ -1,0 +1,178 @@
+{
+  "format": 1,
+  "dim": 3,
+  "params": [],
+  "features": [
+    {
+      "id": 1,
+      "name": "Si",
+      "op": {
+        "Box": {
+          "min": [
+            -0.0002,
+            -0.0002,
+            -0.0001
+          ],
+          "max": [
+            0.0002,
+            0.0002,
+            0.0
+          ]
+        }
+      },
+      "suppressed": false,
+      "origin": "Code",
+      "tags": []
+    },
+    {
+      "id": 2,
+      "name": "VacTop",
+      "op": {
+        "Box": {
+          "min": [
+            -0.0002,
+            -0.0002,
+            0.0
+          ],
+          "max": [
+            0.0002,
+            0.0002,
+            0.0001
+          ]
+        }
+      },
+      "suppressed": false,
+      "origin": "Code",
+      "tags": []
+    },
+    {
+      "id": 3,
+      "name": "p0",
+      "op": {
+        "Rect": {
+          "min": [
+            -0.00006,
+            -0.00004
+          ],
+          "max": [
+            -0.00001,
+            0.00004
+          ]
+        }
+      },
+      "suppressed": false,
+      "origin": "Code",
+      "tags": []
+    },
+    {
+      "id": 4,
+      "name": "p1",
+      "op": {
+        "Rect": {
+          "min": [
+            0.00001,
+            -0.00004
+          ],
+          "max": [
+            0.00006,
+            0.00004
+          ]
+        }
+      },
+      "suppressed": false,
+      "origin": "Code",
+      "tags": []
+    },
+    {
+      "id": 5,
+      "name": "p_bridge",
+      "op": {
+        "Rect": {
+          "min": [
+            -0.00006,
+            0.0
+          ],
+          "max": [
+            -0.00001,
+            0.00004
+          ]
+        }
+      },
+      "suppressed": false,
+      "origin": "Code",
+      "tags": []
+    },
+    {
+      "id": 6,
+      "name": "c0",
+      "op": {
+        "Sheet": {
+          "input": 3,
+          "z": 0.0,
+          "thickness": 1.5e-7,
+          "etch_depth": 8e-8
+        }
+      },
+      "suppressed": false,
+      "origin": "Code",
+      "tags": []
+    },
+    {
+      "id": 7,
+      "name": "c1",
+      "op": {
+        "Sheet": {
+          "input": 4,
+          "z": 0.0,
+          "thickness": 1.5e-7,
+          "etch_depth": 8e-8
+        }
+      },
+      "suppressed": false,
+      "origin": "Code",
+      "tags": []
+    },
+    {
+      "id": 8,
+      "name": "bridge",
+      "op": {
+        "Sheet": {
+          "input": 5,
+          "z": 0.000025,
+          "thickness": 0.0,
+          "etch_depth": 0.0
+        }
+      },
+      "suppressed": false,
+      "origin": "Code",
+      "tags": []
+    },
+    {
+      "id": 9,
+      "name": "overlay",
+      "op": {
+        "Overlay": {
+          "regions": [
+            {
+              "name": "Si",
+              "input": 1,
+              "kind": "Material",
+              "pinned_id": null
+            },
+            {
+              "name": "VacTop",
+              "input": 2,
+              "kind": "Material",
+              "pinned_id": null
+            }
+          ],
+          "pins": [],
+          "naming": "Feature"
+        }
+      },
+      "suppressed": false,
+      "origin": "Code",
+      "tags": []
+    }
+  ]
+}

@@ -2,7 +2,7 @@
 
 Generated from `Engine::catalog()` by `nyx_engine::apiref` and checked by `crates/nyx-engine/tests/api_docs.rs`: **do not edit**. After a deliberate change of a command, rewrite with `NYX_WRITE_API=1 cargo test --release -p nyx-engine --test api_docs` (and the interface version, `engine_commands` in `docs/architecture/contracts/VERSIONS.md`, changes with it).
 
-Catalog hash: `b3:88919ff56bb8aa1339b325cb5b27b8e5` · 125 commands. `nyx api list` and `nyx api show <command>` print the same text.
+Catalog hash: `b3:606b8f98d4886ce5f6493d0d42f20fa6` · 127 commands. `nyx api list` and `nyx api show <command>` print the same text.
 
 | Command | Access | What it does |
 |---|---|---|
@@ -18,6 +18,7 @@ Catalog hash: `b3:88919ff56bb8aa1339b325cb5b27b8e5` · 125 commands. `nyx api li
 | [`add_ellipse`](add_ellipse.md) | edit | Ellipse |
 | [`add_extrude`](add_extrude.md) | edit | Extrude |
 | [`add_intersect`](add_intersect.md) | edit | Intersection |
+| [`add_loft`](add_loft.md) | edit | Loft |
 | [`add_material`](add_material.md) | edit | Add a material to the project |
 | [`add_overlay`](add_overlay.md) | edit | Regions (overlay) |
 | [`add_pattern`](add_pattern.md) | edit | Pattern |
@@ -33,6 +34,7 @@ Catalog hash: `b3:88919ff56bb8aa1339b325cb5b27b8e5` · 125 commands. `nyx api li
 | [`add_sheet`](add_sheet.md) | edit | 2D sheet or conformal slab in 3D |
 | [`add_size`](add_size.md) | edit | Mesh size |
 | [`add_sphere`](add_sphere.md) | edit | Sphere |
+| [`add_sweep`](add_sweep.md) | edit | Sweep |
 | [`add_tag`](add_tag.md) | edit | Tag |
 | [`add_torus`](add_torus.md) | edit | Torus |
 | [`add_transform`](add_transform.md) | edit | Transform |

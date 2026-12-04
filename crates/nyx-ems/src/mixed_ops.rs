@@ -880,7 +880,7 @@ pub fn match_vertices_mixed(mesh: &MixedDiscretisation, p: &Periodic) -> Result<
         (fcs, vs.into_iter().collect())
     };
     let (src_facets, sv) = collect(&p.source);
-    let (_, dv) = collect(&p.dest);
+    let (dst_facets, dv) = collect(&p.dest);
     if sv.is_empty() || dv.is_empty() {
         return Err(format!("periodic boundary: labels {:?} or {:?} select no facets", p.source, p.dest));
     }
@@ -905,8 +905,31 @@ pub fn match_vertices_mixed(mesh: &MixedDiscretisation, p: &Periodic) -> Result<
     let (cs, cd) = (centroid(&sv), centroid(&dv));
     let shift = [cd[0] - cs[0], cd[1] - cs[1], cd[2] - cs[2]];
     let (lo, hi) = mesh.bbox();
-    let span = (0..mesh.dim).map(|k| hi[k] - lo[k]).fold(0.0_f64, f64::max).max(1e-30);
-    let tol2 = (1e-6 * span).powi(2);
+    let extent = (0..mesh.dim).map(|k| hi[k] - lo[k]).fold(0.0_f64, f64::max).max(1e-300);
+    let mut min_boundary_edge_len = f64::INFINITY;
+    for &fc in src_facets.iter().chain(dst_facets.iter()) {
+        let fv = mesh.facet(fc);
+        let local_edges: &[(usize, usize)] = match mesh.facet_type(fc) {
+            FacetType::Edge2 => &[(0, 1)],
+            FacetType::Tri3 => &TRI_EDGES,
+            FacetType::Quad4 => &QUAD_EDGES,
+        };
+        for &(i, j) in local_edges {
+            let pa = mesh.point3(fv[i] as usize);
+            let pb = mesh.point3(fv[j] as usize);
+            let len = (0..mesh.dim).map(|k| (pa[k] - pb[k]).powi(2)).sum::<f64>().sqrt();
+            if len.is_finite() && len > 0.0 {
+                min_boundary_edge_len = min_boundary_edge_len.min(len);
+            }
+        }
+    }
+    let default_tol = 1e-6 * extent;
+    let tol = if min_boundary_edge_len.is_finite() && min_boundary_edge_len > 0.0 {
+        default_tol.min(0.25 * min_boundary_edge_len).max(1e-12 * extent)
+    } else {
+        default_tol
+    };
+    let tol2 = tol * tol;
 
     let mut map = HashMap::with_capacity(sv.len());
     let mut used = BTreeSet::new();
@@ -2727,4 +2750,29 @@ fn _bfs_touch(adj: &[Vec<usize>], start: usize) -> Vec<bool> {
         }
     }
     vis
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use femcore::mesh::cells::{CellMesh, CellType};
+
+    #[test]
+    fn match_vertices_mixed_thin_film_never_collapses_close_vertices() {
+        let mut cm = CellMesh::<2>::new();
+        cm.points = vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1e-7], [1.0, 1e-7], [0.0, 2e-7], [1.0, 2e-7]];
+        cm.push_cell(CellType::Quad, &[0, 1, 3, 2], 1);
+        cm.push_cell(CellType::Quad, &[2, 3, 5, 4], 1);
+        cm.push_facet(&[0, 2], 1);
+        cm.push_facet(&[2, 4], 1);
+        cm.push_facet(&[1, 3], 4);
+        cm.push_facet(&[3, 5], 4);
+
+        let mixed = MixedDiscretisation::from_cell_mesh(&cm).unwrap();
+        let p = Periodic { phase: 0.0, source: vec![1], dest: vec![4] };
+        let m = match_vertices_mixed(&mixed, &p).unwrap();
+        assert_eq!(m.map.get(&0), Some(&1));
+        assert_eq!(m.map.get(&2), Some(&3));
+        assert_eq!(m.map.get(&4), Some(&5));
+    }
 }

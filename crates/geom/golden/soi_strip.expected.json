@@ -14,6 +14,10 @@
       1.5e-13
     ]
   ],
+  "facet_count": 12,
+  "edge3_count": 0,
+  "vertex_count": 10,
+  "total_facet_measure": 0.0000152,
   "names": [
     "BOX|Si",
     "BOX|clad",

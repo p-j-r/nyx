@@ -5,7 +5,7 @@
 //! A `Progress` is shared between the thread that solves and whoever watches it (the window, a script, a
 //! test). It holds three things:
 //!
-//! * a **cancel flag**: the watcher calls `cancel()`; long loops in the solvers call `check()` once per
+//! * a **cancel flag**: the watcher calls `cancel()`; long loops in the solvers call `is_cancelled()` or `check()` once per
 //!   iteration (assembly stages, each Krylov/LOBPCG/CG iteration, each fixed-point step, each Brillouin
 //!   pump/Stokes pair) and return the error `"cancelled"` when the flag is set. A sparse factorisation
 //!   cannot be interrupted half way, so a cancel during one takes effect when it finishes;
@@ -17,13 +17,13 @@
 //!   echoed to stderr as it is written.
 //!
 //! The solvers do not take a `Progress` argument. `solve::solve_with` installs one for the current thread
-//! (`install`) and the free functions below (`stage`, `note`, `check`, `fraction`) use it; without an installed
+//! (`install`) and the free functions below (`stage`, `note`, `is_cancelled`, `check`, `fraction`) use it; without an installed
 //! one they do nothing, so library code and tests that call a solver directly are unaffected. Worker threads
 //! spawned inside a solver do not see it; only the solving thread logs and checks the flag.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 /// The error text of a cancelled solve.
@@ -63,32 +63,62 @@ pub struct Status {
 
 impl Progress {
     pub fn new() -> Arc<Progress> {
-        Arc::new(Progress { cancel: AtomicBool::new(false), start: Instant::now(), echo: std::env::var_os("NYX_PROFILE").is_some(), inner: Mutex::new(Inner { stack: vec![], fraction: None, log: vec![], truncated: false }) })
+        Arc::new(Progress {
+            cancel: AtomicBool::new(false),
+            start: Instant::now(),
+            echo: std::env::var_os("NYX_PROFILE").is_some(),
+            inner: Mutex::new(Inner {
+                stack: vec![],
+                fraction: None,
+                log: vec![],
+                truncated: false,
+            }),
+        })
+    }
+
+    #[inline]
+    fn lock_inner(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Asks the solver to stop at its next check.
+    #[inline]
     pub fn cancel(&self) {
-        self.cancel.store(true, Ordering::SeqCst);
+        self.cancel.store(true, Ordering::Release);
     }
 
+    /// Cheap, lock-free check of whether cancellation was requested on this `Progress`.
+    #[inline]
     pub fn is_cancelled(&self) -> bool {
-        self.cancel.load(Ordering::SeqCst)
+        self.cancel.load(Ordering::Acquire)
     }
 
     pub fn status(&self) -> Status {
-        let g = self.inner.lock().unwrap();
-        let (stage, stage_seconds) = g.stack.last().map(|(s, t)| (s.clone(), t.elapsed().as_secs_f64())).unwrap_or_default();
-        Status { stage, stage_seconds, total_seconds: self.start.elapsed().as_secs_f64(), fraction: g.fraction, cancelled: self.is_cancelled() }
+        let g = self.lock_inner();
+        let (stage, stage_seconds) = g
+            .stack
+            .last()
+            .map(|(s, t)| (s.clone(), t.elapsed().as_secs_f64()))
+            .unwrap_or_default();
+        Status {
+            stage,
+            stage_seconds,
+            total_seconds: self.start.elapsed().as_secs_f64(),
+            fraction: g.fraction,
+            cancelled: self.is_cancelled(),
+        }
     }
 
     /// Shows the state of work done in another process (a worker, productivity plan P4): the stage it is in and for how long, the fraction
     /// done and its log so far replace what this `Progress` holds. The parent of a worker calls it for every status line the worker sends,
     /// so a front-end reads one `Progress` whether the solve runs in this process or in a child.
     pub fn mirror(&self, stage: &str, stage_seconds: f64, fraction: Option<f64>, log: Option<Vec<String>>) {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.lock_inner();
         g.stack.clear();
         if !stage.is_empty() {
-            let since = Instant::now().checked_sub(std::time::Duration::from_secs_f64(stage_seconds.max(0.0))).unwrap_or_else(Instant::now);
+            let since = Instant::now()
+                .checked_sub(std::time::Duration::from_secs_f64(stage_seconds.max(0.0)))
+                .unwrap_or_else(Instant::now);
             g.stack.push((stage.to_string(), since));
         }
         g.fraction = fraction;
@@ -100,12 +130,12 @@ impl Progress {
 
     /// The finished-stage lines and notes so far.
     pub fn log(&self) -> Vec<String> {
-        self.inner.lock().unwrap().log.clone()
+        self.lock_inner().log.clone()
     }
 
     /// Adds a line to the log; returns its index (None when the log is full).
     fn push(&self, depth: usize, text: String) -> Option<usize> {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.lock_inner();
         let line = format!("{}{}", "  ".repeat(depth), text);
         if self.echo {
             eprintln!("  [profile] {line}");
@@ -124,7 +154,7 @@ impl Progress {
 
     /// Replaces a line written earlier (a stage line gets its duration when the stage ends).
     fn replace(&self, index: usize, depth: usize, text: String) {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.lock_inner();
         let line = format!("{}{}", "  ".repeat(depth), text);
         if self.echo {
             eprintln!("  [profile] {line}");
@@ -179,11 +209,15 @@ pub struct Stage {
 /// Keep the guard alive for the duration of the stage.
 pub fn stage(text: impl Into<String>) -> Stage {
     let Some(p) = current() else {
-        return Stage { p: None, line: None, local: if profile_env() { Some((text.into(), Instant::now())) } else { None } };
+        return Stage {
+            p: None,
+            line: None,
+            local: if profile_env() { Some((text.into(), Instant::now())) } else { None },
+        };
     };
     let text: String = text.into();
     let depth = {
-        let mut g = p.inner.lock().unwrap();
+        let mut g = p.lock_inner();
         let depth = g.stack.len();
         g.stack.push((text.clone(), Instant::now()));
         g.fraction = None;
@@ -200,7 +234,7 @@ impl Drop for Stage {
         }
         let Some(p) = self.p.take() else { return };
         let (text, secs, depth) = {
-            let mut g = p.inner.lock().unwrap();
+            let mut g = p.lock_inner();
             let Some((text, t)) = g.stack.pop() else { return };
             g.fraction = None;
             (text, t.elapsed().as_secs_f64(), g.stack.len())
@@ -219,7 +253,7 @@ impl Drop for Stage {
 /// Adds a line to the stage log (and to the display), e.g. `"iteration 30: residual 3.1e-6"`.
 pub fn note(text: impl Into<String>) {
     if let Some(p) = current() {
-        let depth = p.inner.lock().unwrap().stack.len();
+        let depth = p.lock_inner().stack.len();
         p.push(depth, text.into());
     } else if profile_env() {
         eprintln!("  [profile] {}", text.into());
@@ -248,21 +282,24 @@ pub fn lap_since(t: &mut std::time::Instant, what: &str) {
 /// Fraction (0..1) of the current stage that is done, for a progress bar.
 pub fn fraction(f: f64) {
     if let Some(p) = current() {
-        p.inner.lock().unwrap().fraction = Some(f.clamp(0.0, 1.0));
+        p.lock_inner().fraction = Some(f.clamp(0.0, 1.0));
     }
+}
+
+/// Cheap, race-free, allocation-free cooperative cancellation probe on the current thread's installed `Progress`.
+#[inline]
+pub fn is_cancelled() -> bool {
+    CURRENT.with(|c| c.borrow().as_ref().is_some_and(|p| p.is_cancelled()))
 }
 
 /// `Err("cancelled")` when the watcher asked to stop; call it once per iteration of a long loop.
+#[inline]
 pub fn check() -> Result<(), String> {
-    match current() {
-        Some(p) if p.is_cancelled() => Err(CANCELLED.to_string()),
-        _ => Ok(()),
+    if is_cancelled() {
+        Err(CANCELLED.to_string())
+    } else {
+        Ok(())
     }
-}
-
-/// Returns `true` when a progress handle is active on this thread and cancellation was requested.
-pub fn is_cancelled() -> bool {
-    current().is_some_and(|p| p.is_cancelled())
 }
 
 #[cfg(test)]
@@ -287,8 +324,10 @@ mod tests {
         assert!(log[0].starts_with("outer: ") && log[0].contains(" s"), "{log:?}");
         assert!(log[1].starts_with("  inner: "), "{log:?}");
         assert!(log[2].starts_with("    a note"), "{log:?}");
+        assert!(!is_cancelled());
         assert!(check().is_ok());
         p.cancel();
+        assert!(is_cancelled());
         assert_eq!(check().unwrap_err(), CANCELLED);
     }
 
@@ -296,6 +335,36 @@ mod tests {
     fn without_an_installed_progress_everything_is_a_no_op() {
         let _s = stage("nothing");
         note("nothing");
+        assert!(!is_cancelled());
         assert!(check().is_ok());
+    }
+
+    #[test]
+    fn poisoned_mutex_recovers_cleanly_without_panicking() {
+        let p = Progress::new();
+        let p_bg = p.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = p_bg.inner.lock().unwrap();
+            panic!("simulate panic while holding Progress::inner lock");
+        })
+        .join();
+        assert!(p.inner.is_poisoned());
+
+        let _g = install(&p);
+        {
+            let _s = stage("after-poison");
+            fraction(0.5);
+            note("recovered note");
+            let st = p.status();
+            assert_eq!(st.stage, "after-poison");
+            assert_eq!(st.fraction, Some(0.5));
+        }
+        p.mirror("worker-stage", 1.25, Some(0.75), None);
+        assert_eq!(p.status().stage, "worker-stage");
+        assert!(!p.log().is_empty());
+        assert!(!is_cancelled());
+        p.cancel();
+        assert!(is_cancelled());
+        assert_eq!(check().unwrap_err(), CANCELLED);
     }
 }

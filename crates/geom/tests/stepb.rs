@@ -1,3 +1,5 @@
+﻿// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-nyx-Commercial
+// Copyright (C) 2026 p-j-r
 //! Step B: normalisation, cache behaviour, queries, tessellation, parameter-sweep support (signature, stable ids, fractions, diff),
 //! and the printed-code round trip.
 
@@ -295,14 +297,25 @@ fn to_rust_round_trips_as_data() {
 
 #[test]
 fn evaluation_is_deterministic() {
-    for g in common::all_2d() {
+    for g in common::all_models() {
         let (a, b) = (g.model.eval(Tier::Complex).unwrap(), g.model.eval(Tier::Complex).unwrap());
-        assert_eq!(a.topology_signature(), b.topology_signature());
+        assert_eq!(a.topology_signature(), b.topology_signature(), "{}: topology_signature", g.name);
         for (x, y) in a.regions().iter().zip(b.regions()) {
-            assert_eq!(x.measure.to_bits(), y.measure.to_bits());
+            assert_eq!(x.measure.to_bits(), y.measure.to_bits(), "{}: region {}", g.name, x.name);
+        }
+        for (x, y) in a.vertices().iter().zip(b.vertices()) {
+            assert_eq!(
+                (x.p[0].to_bits(), x.p[1].to_bits(), x.p[2].to_bits(), &x.name),
+                (y.p[0].to_bits(), y.p[1].to_bits(), y.p[2].to_bits(), &y.name),
+                "{}: vertex",
+                g.name
+            );
         }
         for (x, y) in a.edges().iter().zip(b.edges()) {
             assert_eq!((x.t0.to_bits(), x.t1.to_bits(), &x.name), (y.t0.to_bits(), y.t1.to_bits(), &y.name));
+        }
+        for (x, y) in a.faces().iter().zip(b.faces()) {
+            assert_eq!((x.area.to_bits(), &x.name), (y.area.to_bits(), &y.name), "{}: face", g.name);
         }
     }
 }

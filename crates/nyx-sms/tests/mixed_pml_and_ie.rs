@@ -708,7 +708,7 @@ fn mixed_cell_lamb_wave_pml_matches_or_beats_split_simplex_with_fewer_dofs_and_a
         for it in 0..n_th {
             cm_ax.push_cell(
                 CellType::Quad,
-                &[ring_vid(kr, it), ring_vid(kr + 1, it), ring_vid(kr + 1, it + 1), ring_vid(kr, it + 1)],
+                &[ring_vid(kr, it), ring_vid(kr, it + 1), ring_vid(kr + 1, it + 1), ring_vid(kr + 1, it)],
                 dom,
             );
         }

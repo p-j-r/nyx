@@ -149,3 +149,56 @@ fn centrosymmetric_point_group_forbids_piezo_and_pockels() {
     .to_string();
     assert!(e_eo.contains("forbids the linear electro-optic"), "{e_eo}");
 }
+
+#[test]
+fn load_dir_lossy_keeps_valid_materials_when_one_file_is_broken() {
+    let d = temp_dir("lossy");
+    std::fs::write(d.join("good.toml"), "format = 2\ndensity = \"2329 kg/m^3\"\n").unwrap();
+    std::fs::write(d.join("broken.toml"), "format = 2\ndensity = 2329\n").unwrap();
+
+    assert!(Library::load_dir(&d).is_err());
+    let (lib, errs) = Library::load_dir_lossy(&d);
+    std::fs::remove_dir_all(&d).ok();
+
+    assert!(lib.get("good").is_some(), "valid material must stay loaded");
+    assert!(lib.get("broken").is_none(), "broken material must not enter library");
+    assert_eq!(errs.len(), 1, "expected 1 error, got: {errs:?}");
+    assert!(errs[0].to_string().contains("broken"), "{}", errs[0]);
+}
+
+#[test]
+fn with_texts_resolves_extends_regardless_of_alphabetical_order_and_lossy_keeps_valid() {
+    use std::collections::BTreeMap;
+
+    let base = Library::default();
+    let mut texts = BTreeMap::new();
+    texts.insert("a_child".into(), "format = 2\nextends = \"z_base\"\ndescription = \"child\"\n".into());
+    texts.insert("z_base".into(), "format = 2\ndensity = \"2500 kg/m^3\"\n".into());
+
+    let lib = base.with_texts(&texts).unwrap_or_else(|e| panic!("{e:?}"));
+    let child = lib.get("a_child").unwrap();
+    assert_eq!(child.density, Some(2500.0));
+    assert_eq!(child.description.as_deref(), Some("child"));
+
+    let mut with_broken = texts.clone();
+    with_broken.insert("b_broken".into(), "[optical]\nmodel = \"nonsense\"\n".into());
+    let (lossy, errs) = base.with_texts_lossy(&with_broken);
+    assert!(lossy.get("z_base").is_some());
+    assert!(lossy.get("a_child").is_some());
+    assert!(lossy.get("b_broken").is_none());
+    assert_eq!(errs.len(), 1, "{errs:?}");
+}
+
+#[test]
+fn with_texts_allows_overlay_extending_same_named_base_material() {
+    use std::collections::BTreeMap;
+
+    let lib = library();
+    let mut texts = BTreeMap::new();
+    texts.insert("silicon".into(), "format = 2\nextends = \"silicon\"\ndensity = \"2330 kg/m^3\"\n".into());
+
+    let overlaid = lib.with_texts(&texts).unwrap_or_else(|e| panic!("{e:?}"));
+    let si = overlaid.get("silicon").unwrap();
+    assert_eq!(si.density, Some(2330.0));
+    assert!(si.elastic.is_some(), "base elastic stiffness should be inherited");
+}

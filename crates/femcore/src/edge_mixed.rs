@@ -12,16 +12,19 @@
 //!   exact cochain space `(N_2(T) \otimes Q_2(I)) \oplus (P_2(T) \otimes Q_1(I) d\zeta)`),
 //!   `Hex` (`12` / `54` DOFs = `24` edge + `24` quad-face + `6` interior, `Q_{1,2,2} x Q_{2,1,2} x Q_{2,2,1}`).
 
-use crate::fem::assemble_parallel;
-use crate::fem_mixed::{cell_corner_ref_coords, quad_rule_mixed, IsoparametricCell, JacobianEval};
+use crate::fem_mixed::{
+    assemble_pair_parallel, cell_corner_ref_coords, quad_rules_mixed_table, IsoparametricCell,
+    JacobianEval, MixedQuadRule,
+};
 use crate::linalg::ams::AmsP2Topology;
 use crate::linalg::csr::{c, CCoo, CCsr, Coo, RCsr as Csr, C};
 use crate::mesh::cells::CellType;
 use crate::mesh::mixed::{
-    d3_apply, d3_perm_for_keys, d4_apply, d4_dihedral_for_keys, FacetType, MixedDiscretisation, HEX_EDGES,
-    HEX_QUAD_FACES, PRISM_QUAD_FACES, PRISM_TRI_FACES, QUAD_EDGES, TET_EDGES, TET_TRI_FACES, TRI_EDGES,
+    d3_apply, d3_perm_for_keys, d4_apply, d4_dihedral_for_keys, FacetType, MixedDiscretisation,
+    D3_PERMS, HEX_EDGES, HEX_QUAD_FACES, PRISM_QUAD_FACES, PRISM_TRI_FACES, QUAD_EDGES, TET_EDGES,
+    TET_TRI_FACES, TRI_EDGES,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 /// Number of local `H(curl)` basis functions on `cell_type` at polynomial `order` (`1` or `2`).
 #[inline]
@@ -813,12 +816,88 @@ pub fn eval_cell_basis_2d(
 
 // ------------------------------------------------------------------ Periodic Floquet matching on MixedDiscretisation
 
-/// Floquet-periodic Nedelec DOF relations `(dest_dof, src_dof, exp(-i phase))` across `Tri3`, `Quad4`, or `Edge2` facets.
+/// Builds a deterministic periodic vertex-key array (`vkey[v] = min_class_vertex_id`) from one or more
+/// `source -> dest` vertex maps so `NedMixed::with_vkey` assigns matching canonical orientations across
+/// periodic boundary pairs.
+pub fn ned_periodic_vkey(n_points: usize, vmaps: &[&HashMap<u32, u32>]) -> Vec<u32> {
+    let mut parent: Vec<u32> = (0..n_points as u32).collect();
+    fn find(parent: &mut [u32], mut x: u32) -> u32 {
+        while parent[x as usize] != x {
+            let p = parent[x as usize];
+            parent[x as usize] = parent[p as usize];
+            x = p;
+        }
+        x
+    }
+    for map in vmaps {
+        let mut pairs: Vec<(u32, u32)> = map.iter().map(|(&s, &d)| (s, d)).collect();
+        pairs.sort_unstable();
+        for (s, d) in pairs {
+            if (s as usize) < n_points && (d as usize) < n_points {
+                let rs = find(&mut parent, s);
+                let rd = find(&mut parent, d);
+                if rs != rd {
+                    let lo = rs.min(rd);
+                    let hi = rs.max(rd);
+                    parent[hi as usize] = lo;
+                }
+            }
+        }
+    }
+    (0..n_points as u32).map(|v| find(&mut parent, v)).collect()
+}
+
+/// Exact `2x2` `D_3` transformation matrix `M` (`u_dst = f * M * u_src`) mapping the two order-2
+/// `Tri3` face bubble DOFs from source triangle `[fv0, fv1, fv2]` (with composite keys `src_keys`)
+/// to its periodic partner `[dv0, dv1, dv2]` (with composite keys `dst_keys`), preserving
+/// `(vkey[v], v)` deterministic tie-breaking via [`d3_perm_for_keys`].
+pub fn d3_tri_face_ned2_transform(
+    src_keys: [(u32, u32); 3],
+    dst_keys: [(u32, u32); 3],
+) -> [[f64; 2]; 2] {
+    let perm_s = d3_perm_for_keys(src_keys);
+    let mapped_dst_keys = d3_apply(perm_s, dst_keys);
+    let rel_idx = d3_perm_for_keys(mapped_dst_keys) as usize;
+    match D3_PERMS[rel_idx] {
+        [0, 1, 2] => [[1.0, 0.0], [0.0, 1.0]],
+        [2, 1, 0] => [[0.0, -1.0], [-1.0, 0.0]],
+        [0, 2, 1] => [[1.0, 0.0], [1.0, -1.0]],
+        [1, 0, 2] => [[-1.0, 1.0], [0.0, 1.0]],
+        [1, 2, 0] => [[-1.0, 1.0], [-1.0, 0.0]],
+        [2, 0, 1] => [[0.0, -1.0], [1.0, -1.0]],
+        _ => unreachable!(),
+    }
+}
+
+/// Exact `D_4` signed permutation `[(src_local_k, sign); 4]` (`u_dst[k] = sign * f * u_src[src_local_k]`)
+/// mapping the four order-2 `Quad4` face DOFs from cyclic source quad `src_keys` to its periodic partner
+/// `dst_keys`, reusing [`d4_dihedral_for_keys`] with `(vkey[v], v)` deterministic tie-breaking.
+pub fn d4_quad_face_ned2_map(
+    src_keys: [(u32, u32); 4],
+    dst_keys: [(u32, u32); 4],
+) -> [(usize, f64); 4] {
+    const SRC_UV: [(f64, f64); 4] = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
+    let dih_s = d4_dihedral_for_keys(src_keys);
+    let mapped_dst_keys = d4_apply(dih_s, dst_keys);
+    let dih_rel = d4_dihedral_for_keys(mapped_dst_keys);
+    let [ca, cb, _, cd] = d4_apply(dih_rel, SRC_UV);
+    let du = [0.5 * (cb.0 - ca.0), 0.5 * (cb.1 - ca.1)];
+    let dv = [0.5 * (cd.0 - ca.0), 0.5 * (cd.1 - ca.1)];
+    if du[0] != 0.0 {
+        [(0, du[0]), (1, 1.0), (2, dv[1]), (3, 1.0)]
+    } else {
+        [(2, du[1]), (3, 1.0), (0, dv[0]), (1, 1.0)]
+    }
+}
+
+/// Floquet-periodic Nedelec DOF relations `(dest_dof, src_dof, sign * exp(-i phase))` across `Tri3`,
+/// `Quad4`, or `Edge2` facets, accounting for relative canonical edge directions (`+1` / `-1`) and
+/// exact order-2 `D_3` (`Tri3`) / `D_4` (`Quad4`) face permutations.
 pub fn ned_mixed_periodic_relations(
     mesh: &MixedDiscretisation,
     ned: &NedMixed,
     src_facets: &[usize],
-    vmap: &std::collections::HashMap<u32, u32>,
+    vmap: &HashMap<u32, u32>,
     phase: f64,
 ) -> Result<Vec<(usize, usize, C)>, String> {
     let f = crate::periodic::phase_factor(phase);
@@ -841,15 +920,27 @@ pub fn ned_mixed_periodic_relations(
             if !done_edges.insert(key) {
                 continue;
             }
-            let es = mesh.edge_index(asrc, bsrc).unwrap();
-            let (adst, bdst) = (vmap[&asrc], vmap[&bsrc]);
+            let es = mesh
+                .edge_index(asrc, bsrc)
+                .ok_or_else(|| format!("source facet {fc} edge ({asrc}, {bsrc}) not in mesh"))?;
+            let (&adst, &bdst) = (
+                vmap.get(&asrc)
+                    .ok_or_else(|| format!("source vertex {asrc} missing from periodic map"))?,
+                vmap.get(&bsrc)
+                    .ok_or_else(|| format!("source vertex {bsrc} missing from periodic map"))?,
+            );
             let et = mesh.edge_index(adst, bdst).ok_or_else(|| {
                 "an edge of the source periodic boundary has no counterpart on the destination boundary".to_string()
             })?;
+            let src_fwd = ned.key_of(asrc) < ned.key_of(bsrc);
+            let dst_fwd = ned.key_of(adst) < ned.key_of(bdst);
+            let edge_sign = if src_fwd == dst_fwd { 1.0 } else { -1.0 };
             if ned.order == 1 {
-                out.push((et, es, f));
+                out.push((et, es, f * edge_sign));
             } else {
-                out.push((2 * et, 2 * es, f));
+                // First edge DOF (`2*e`) is the anti-symmetric tangential 1-form; second (`2*e + 1`)
+                // is the symmetric gradient of the edge scalar bubble (`\nabla(\lambda_a \lambda_b)`).
+                out.push((2 * et, 2 * es, f * edge_sign));
                 out.push((2 * et + 1, 2 * es + 1, f));
             }
         }
@@ -859,23 +950,50 @@ pub fn ned_mixed_periodic_relations(
                 FacetType::Tri3 => {
                     let tfs = mesh.tri_face_index([fv[0], fv[1], fv[2]]).unwrap();
                     if done_tris.insert(tfs) {
+                        let dv = [vmap[&fv[0]], vmap[&fv[1]], vmap[&fv[2]]];
                         let tft = mesh
-                            .tri_face_index([vmap[&fv[0]], vmap[&fv[1]], vmap[&fv[2]]])
+                            .tri_face_index(dv)
                             .ok_or_else(|| "periodic source Tri3 face has no destination counterpart".to_string())?;
+                        let src_keys = [ned.key_of(fv[0]), ned.key_of(fv[1]), ned.key_of(fv[2])];
+                        let dst_keys = [ned.key_of(dv[0]), ned.key_of(dv[1]), ned.key_of(dv[2])];
+                        let m2 = d3_tri_face_ned2_transform(src_keys, dst_keys);
                         let base = 2 * ned.n_edges;
-                        out.push((base + 2 * tft, base + 2 * tfs, f));
-                        out.push((base + 2 * tft + 1, base + 2 * tfs + 1, f));
+                        if m2 == [[1.0, 0.0], [0.0, 1.0]] {
+                            out.push((base + 2 * tft, base + 2 * tfs, f));
+                            out.push((base + 2 * tft + 1, base + 2 * tfs + 1, f));
+                        } else if m2 == [[0.0, -1.0], [-1.0, 0.0]] {
+                            out.push((base + 2 * tft, base + 2 * tfs + 1, f * (-1.0)));
+                            out.push((base + 2 * tft + 1, base + 2 * tfs, f * (-1.0)));
+                        } else {
+                            return Err(
+                                "periodic Tri3 face undergoes a non-monomial D_3 permutation under `ned.vkey`; construct `NedMixed::with_vkey` via `ned_periodic_vkey` or use `ned_mixed_periodic_prolongation`".to_string()
+                            );
+                        }
                     }
                 }
                 FacetType::Quad4 => {
                     let qfs = mesh.quad_face_index([fv[0], fv[1], fv[2], fv[3]]).unwrap();
                     if done_quads.insert(qfs) {
+                        let dv = [vmap[&fv[0]], vmap[&fv[1]], vmap[&fv[2]], vmap[&fv[3]]];
                         let qft = mesh
-                            .quad_face_index([vmap[&fv[0]], vmap[&fv[1]], vmap[&fv[2]], vmap[&fv[3]]])
+                            .quad_face_index(dv)
                             .ok_or_else(|| "periodic source Quad4 face has no destination counterpart".to_string())?;
+                        let src_keys = [
+                            ned.key_of(fv[0]),
+                            ned.key_of(fv[1]),
+                            ned.key_of(fv[2]),
+                            ned.key_of(fv[3]),
+                        ];
+                        let dst_keys = [
+                            ned.key_of(dv[0]),
+                            ned.key_of(dv[1]),
+                            ned.key_of(dv[2]),
+                            ned.key_of(dv[3]),
+                        ];
+                        let map4 = d4_quad_face_ned2_map(src_keys, dst_keys);
                         let base = 2 * ned.n_edges + 2 * ned.n_tri_faces;
-                        for k in 0..4 {
-                            out.push((base + 4 * qft + k, base + 4 * qfs + k, f));
+                        for (dst_k, &(src_k, sgn)) in map4.iter().enumerate() {
+                            out.push((base + 4 * qft + dst_k, base + 4 * qfs + src_k, f * sgn));
                         }
                     }
                 }
@@ -883,6 +1001,243 @@ pub fn ned_mixed_periodic_relations(
         }
     }
     Ok(out)
+}
+
+/// Builds a general `CCsr` Floquet-periodic prolongation matrix `P` (`x_full = P * x_red`) supporting
+/// all 6 `D_3` (`Tri3`) 2x2 transformations (including non-monomial 3-cycles under arbitrary `vkey`),
+/// all 8 `D_4` (`Quad4`) dihedral symmetries, and reversed edge signs.
+pub fn ned_mixed_periodic_prolongation(
+    mesh: &MixedDiscretisation,
+    ned: &NedMixed,
+    periodic_pairs: &[(&[usize], &HashMap<u32, u32>, f64)],
+    fixed_dofs: &[usize],
+) -> Result<CCsr, String> {
+    let mut mono_rels: Vec<(usize, usize, C)> = Vec::new();
+    // Collect any non-monomial 2x2 Tri3 face blocks `(tft, tfs, [[C; 2]; 2])`.
+    let mut tri_blocks: Vec<(usize, usize, [[C; 2]; 2])> = Vec::new();
+
+    for &(src_facets, vmap, phase) in periodic_pairs {
+        let f = crate::periodic::phase_factor(phase);
+        let mut done_edges = BTreeSet::new();
+        let mut done_tris = BTreeSet::new();
+        let mut done_quads = BTreeSet::new();
+        for &fc in src_facets {
+            let fv = mesh.facet(fc);
+            let ft = mesh.facet_type(fc);
+            let le: &[(usize, usize)] = match ft {
+                FacetType::Edge2 => &[(0, 1)],
+                FacetType::Tri3 => &TRI_EDGES,
+                FacetType::Quad4 => &QUAD_EDGES,
+            };
+            for &(i, j) in le {
+                let (asrc, bsrc) = (fv[i], fv[j]);
+                if !done_edges.insert((asrc.min(bsrc), asrc.max(bsrc))) {
+                    continue;
+                }
+                let es = mesh
+                    .edge_index(asrc, bsrc)
+                    .ok_or_else(|| format!("source facet {fc} edge ({asrc}, {bsrc}) not in mesh"))?;
+                let (&adst, &bdst) = (
+                    vmap.get(&asrc).ok_or_else(|| format!("vertex {asrc} missing in vmap"))?,
+                    vmap.get(&bsrc).ok_or_else(|| format!("vertex {bsrc} missing in vmap"))?,
+                );
+                let et = mesh.edge_index(adst, bdst).ok_or_else(|| {
+                    "an edge of the source periodic boundary has no counterpart on the destination boundary"
+                        .to_string()
+                })?;
+                let sgn = if (ned.key_of(asrc) < ned.key_of(bsrc))
+                    == (ned.key_of(adst) < ned.key_of(bdst))
+                {
+                    1.0
+                } else {
+                    -1.0
+                };
+                if ned.order == 1 {
+                    mono_rels.push((et, es, f * sgn));
+                } else {
+                    mono_rels.push((2 * et, 2 * es, f * sgn));
+                    mono_rels.push((2 * et + 1, 2 * es + 1, f));
+                }
+            }
+            if ned.order == 2 {
+                match ft {
+                    FacetType::Edge2 => {}
+                    FacetType::Tri3 => {
+                        let tfs = mesh.tri_face_index([fv[0], fv[1], fv[2]]).unwrap();
+                        if done_tris.insert(tfs) {
+                            let dv = [vmap[&fv[0]], vmap[&fv[1]], vmap[&fv[2]]];
+                            let tft = mesh.tri_face_index(dv).ok_or_else(|| {
+                                "periodic source Tri3 face has no destination counterpart".to_string()
+                            })?;
+                            let m2 = d3_tri_face_ned2_transform(
+                                [ned.key_of(fv[0]), ned.key_of(fv[1]), ned.key_of(fv[2])],
+                                [ned.key_of(dv[0]), ned.key_of(dv[1]), ned.key_of(dv[2])],
+                            );
+                            let base = 2 * ned.n_edges;
+                            if m2 == [[1.0, 0.0], [0.0, 1.0]] {
+                                mono_rels.push((base + 2 * tft, base + 2 * tfs, f));
+                                mono_rels.push((base + 2 * tft + 1, base + 2 * tfs + 1, f));
+                            } else if m2 == [[0.0, -1.0], [-1.0, 0.0]] {
+                                mono_rels.push((base + 2 * tft, base + 2 * tfs + 1, f * (-1.0)));
+                                mono_rels.push((base + 2 * tft + 1, base + 2 * tfs, f * (-1.0)));
+                            } else {
+                                tri_blocks.push((
+                                    tft,
+                                    tfs,
+                                    [
+                                        [f * m2[0][0], f * m2[0][1]],
+                                        [f * m2[1][0], f * m2[1][1]],
+                                    ],
+                                ));
+                            }
+                        }
+                    }
+                    FacetType::Quad4 => {
+                        let qfs = mesh.quad_face_index([fv[0], fv[1], fv[2], fv[3]]).unwrap();
+                        if done_quads.insert(qfs) {
+                            let dv = [vmap[&fv[0]], vmap[&fv[1]], vmap[&fv[2]], vmap[&fv[3]]];
+                            let qft = mesh.quad_face_index(dv).ok_or_else(|| {
+                                "periodic source Quad4 face has no destination counterpart".to_string()
+                            })?;
+                            let map4 = d4_quad_face_ned2_map(
+                                [
+                                    ned.key_of(fv[0]),
+                                    ned.key_of(fv[1]),
+                                    ned.key_of(fv[2]),
+                                    ned.key_of(fv[3]),
+                                ],
+                                [
+                                    ned.key_of(dv[0]),
+                                    ned.key_of(dv[1]),
+                                    ned.key_of(dv[2]),
+                                    ned.key_of(dv[3]),
+                                ],
+                            );
+                            let base = 2 * ned.n_edges + 2 * ned.n_tri_faces;
+                            for (dst_k, &(src_k, sgn)) in map4.iter().enumerate() {
+                                mono_rels.push((base + 4 * qft + dst_k, base + 4 * qfs + src_k, f * sgn));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if tri_blocks.is_empty() {
+        let red = crate::periodic::Reduction::try_build(ned.n_dofs, &mono_rels, fixed_dofs)?;
+        return Ok(red.prolong());
+    }
+
+    // Compose 2x2 Tri3 face chains `u[tft] = M * u[tfs]` and eliminate slave Tri3 face DOFs.
+    let ntf = ned.n_tri_faces;
+    let id2 = [[c(1.0, 0.0), c(0.0, 0.0)], [c(0.0, 0.0), c(1.0, 0.0)]];
+    let mul2 = |a: [[C; 2]; 2], b: [[C; 2]; 2]| -> [[C; 2]; 2] {
+        [
+            [a[0][0] * b[0][0] + a[0][1] * b[1][0], a[0][0] * b[0][1] + a[0][1] * b[1][1]],
+            [a[1][0] * b[0][0] + a[1][1] * b[1][0], a[1][0] * b[0][1] + a[1][1] * b[1][1]],
+        ]
+    };
+    let inv2 = |a: [[C; 2]; 2]| -> Result<[[C; 2]; 2], String> {
+        let det = a[0][0] * a[1][1] - a[0][1] * a[1][0];
+        if det.norm() <= 1e-15 {
+            return Err("singular 2x2 Tri3 periodic face transform".into());
+        }
+        let inv_d = c(1.0, 0.0) / det;
+        Ok([
+            [a[1][1] * inv_d, -a[0][1] * inv_d],
+            [-a[1][0] * inv_d, a[0][0] * inv_d],
+        ])
+    };
+    let mut parent_tf: Vec<usize> = (0..ntf).collect();
+    let mut mat_tf: Vec<[[C; 2]; 2]> = vec![id2; ntf];
+    fn find_tf(
+        parent: &mut [usize],
+        mat: &mut [[[C; 2]; 2]],
+        i: usize,
+        mul2: &impl Fn([[C; 2]; 2], [[C; 2]; 2]) -> [[C; 2]; 2],
+    ) -> (usize, [[C; 2]; 2]) {
+        let mut path = Vec::new();
+        let mut cur = i;
+        while parent[cur] != cur {
+            path.push(cur);
+            cur = parent[cur];
+        }
+        let root = cur;
+        let mut acc = [[c(1.0, 0.0), c(0.0, 0.0)], [c(0.0, 0.0), c(1.0, 0.0)]];
+        for &node in path.iter().rev() {
+            acc = mul2(mat[node], acc);
+            mat[node] = acc;
+            parent[node] = root;
+        }
+        (root, if path.is_empty() { acc } else { mat[i] })
+    }
+    for (tft, tfs, m) in tri_blocks {
+        let (rd, kd) = find_tf(&mut parent_tf, &mut mat_tf, tft, &mul2);
+        let (rs, ks) = find_tf(&mut parent_tf, &mut mat_tf, tfs, &mul2);
+        let rhs = mul2(m, ks);
+        if rd == rs {
+            let diff = (kd[0][0] - rhs[0][0]).norm()
+                + (kd[0][1] - rhs[0][1]).norm()
+                + (kd[1][0] - rhs[1][0]).norm()
+                + (kd[1][1] - rhs[1][1]).norm();
+            if diff > 1e-9 {
+                return Err(format!("inconsistent periodic Tri3 face cycle between {tft} and {tfs}"));
+            }
+        } else {
+            parent_tf[rd] = rs;
+            mat_tf[rd] = mul2(inv2(kd)?, rhs);
+        }
+    }
+
+    let base_tf = 2 * ned.n_edges;
+    let mut extra_fixed = fixed_dofs.to_vec();
+    let mut fixed_set: BTreeSet<usize> = fixed_dofs.iter().copied().collect();
+    // Propagate fixed flags across 2x2-coupled Tri3 face classes and eliminate non-root Tri3 faces from `red`.
+    let mut dead_tf_root = vec![false; ntf];
+    for tf in 0..ntf {
+        let (r, _) = find_tf(&mut parent_tf, &mut mat_tf, tf, &mul2);
+        if fixed_set.contains(&(base_tf + 2 * tf)) || fixed_set.contains(&(base_tf + 2 * tf + 1)) {
+            dead_tf_root[r] = true;
+        }
+    }
+    for tf in 0..ntf {
+        let (r, _) = find_tf(&mut parent_tf, &mut mat_tf, tf, &mul2);
+        if dead_tf_root[r] || tf != r {
+            extra_fixed.push(base_tf + 2 * tf);
+            extra_fixed.push(base_tf + 2 * tf + 1);
+            fixed_set.insert(base_tf + 2 * tf);
+            fixed_set.insert(base_tf + 2 * tf + 1);
+        }
+    }
+
+    let red = crate::periodic::Reduction::try_build(ned.n_dofs, &mono_rels, &extra_fixed)?;
+    let mut coo = CCoo::new(ned.n_dofs, red.n_reduced());
+    for i in 0..ned.n_dofs {
+        let col = red.index_of[i];
+        if col != usize::MAX {
+            coo.push(i, col, red.ratio[i]);
+        }
+    }
+    for tf in 0..ntf {
+        let (r, m) = find_tf(&mut parent_tf, &mut mat_tf, tf, &mul2);
+        if dead_tf_root[r] || tf == r {
+            continue;
+        }
+        for loc_r in 0..2 {
+            for loc_s in 0..2 {
+                let coeff = m[loc_r][loc_s];
+                if coeff.norm() > 1e-15 {
+                    let src_dof = base_tf + 2 * r + loc_s;
+                    let col = red.index_of[src_dof];
+                    if col != usize::MAX {
+                        coo.push(base_tf + 2 * tf + loc_r, col, coeff * red.ratio[src_dof]);
+                    }
+                }
+            }
+        }
+    }
+    Ok(coo.to_csr())
 }
 
 // ------------------------------------------------------------------ Exact algebraic de Rham & AMS/AmsP2 operators
@@ -1236,7 +1591,8 @@ pub fn build_ams_p2_from_masks(
 // ------------------------------------------------------------------ Mixed Maxwell curl-curl & mass assemblers
 
 /// Assembles real 3D curl-curl `K_{ij} = \int (\nabla\times w_i) \cdot (\mu^{-1}(x_q) \nabla\times w_j)`
-/// and mass `M_{ij} = \int w_i \cdot (\varepsilon(x_q) w_j)` matrices over a 3D [`MixedDiscretisation`].
+/// and mass `M_{ij} = \int w_i \cdot (\varepsilon(x_q) w_j)` matrices over a 3D [`MixedDiscretisation`],
+/// using hoisted `[MixedQuadRule; 5]` tables and a single fused element pass (`0 ULP` deterministic).
 pub fn assemble_maxwell_3d_real<FMu, FEps>(
     mesh: &MixedDiscretisation,
     ned: &NedMixed,
@@ -1248,58 +1604,122 @@ where
     FMu: Fn(usize, [f64; 3]) -> [[f64; 3]; 3] + Sync,
     FEps: Fn(usize, [f64; 3]) -> [[f64; 3]; 3] + Sync,
 {
+    let straight_rules = quad_rules_mixed_table(quad_degree);
+    let curved_rules = (mesh.has_curved() && quad_degree < 6).then(|| quad_rules_mixed_table(6));
+    assemble_maxwell_3d_real_with_rules(
+        mesh,
+        ned,
+        &straight_rules,
+        curved_rules.as_ref(),
+        mu_inv_at,
+        eps_at,
+    )
+}
+
+/// Fused 3D real curl-curl `K` and mass `M` assembler accepting caller-hoisted `[MixedQuadRule; 5]` tables.
+pub fn assemble_maxwell_3d_real_with_rules<FMu, FEps>(
+    mesh: &MixedDiscretisation,
+    ned: &NedMixed,
+    straight_rules: &[MixedQuadRule; 5],
+    curved_rules: Option<&[MixedQuadRule; 5]>,
+    mu_inv_at: FMu,
+    eps_at: FEps,
+) -> (Csr, Csr)
+where
+    FMu: Fn(usize, [f64; 3]) -> [[f64; 3]; 3] + Sync,
+    FEps: Fn(usize, [f64; 3]) -> [[f64; 3]; 3] + Sync,
+{
     assert_eq!(mesh.dim, 3);
     let nc = mesh.n_cells();
     let n = ned.n_dofs;
-    let run = |which: usize| -> Csr {
-        assemble_parallel(nc, n, n, |range, coo| {
-            let mut scratch = NedEvalScratch::new();
-            let mut w = Vec::new();
-            let mut cu = Vec::new();
-            let mut ke = Vec::new();
-            for ci in range {
-                let iso = IsoparametricCell::from_mesh(mesh, ci);
-                let deg = if iso.curved { quad_degree.max(6) } else { quad_degree };
-                let rule = quad_rule_mixed(iso.cell_type, deg);
-                let dofs = ned.cell_dofs(ci);
-                let nb = dofs.len();
-                ke.clear();
-                ke.resize(nb * nb, 0.0);
-                for (xi, &wq) in rule.pts.iter().zip(&rule.w) {
-                    let jac = eval_cell_basis_3d(mesh, ned, ci, &iso, xi, &mut scratch, &mut w, &mut cu);
-                    let weight = wq * jac.det.abs();
-                    let tens = if which == 0 {
-                        mu_inv_at(ci, jac.x)
-                    } else {
-                        eps_at(ci, jac.x)
-                    };
-                    let vecs = if which == 0 { &cu } else { &w };
-                    for i in 0..nb {
-                        let vi = vecs[i];
-                        let tvi = [
-                            tens[0][0] * vi[0] + tens[0][1] * vi[1] + tens[0][2] * vi[2],
-                            tens[1][0] * vi[0] + tens[1][1] * vi[1] + tens[1][2] * vi[2],
-                            tens[2][0] * vi[0] + tens[2][1] * vi[1] + tens[2][2] * vi[2],
-                        ];
-                        for j in 0..nb {
-                            let vj = vecs[j];
-                            ke[i * nb + j] += weight * (tvi[0] * vj[0] + tvi[1] * vj[1] + tvi[2] * vj[2]);
-                        }
+    assemble_pair_parallel(nc, n, n, |range, coo_k, coo_m| {
+        let mut scratch = NedEvalScratch::new();
+        let mut w = Vec::new();
+        let mut cu = Vec::new();
+        let mut ke = Vec::new();
+        let mut me = Vec::new();
+        for ci in range {
+            let iso = IsoparametricCell::from_mesh(mesh, ci);
+            let rule = if iso.curved {
+                match curved_rules {
+                    Some(tbl) => &tbl[iso.cell_type.code() as usize],
+                    None => &straight_rules[iso.cell_type.code() as usize],
+                }
+            } else {
+                &straight_rules[iso.cell_type.code() as usize]
+            };
+            let dofs = ned.cell_dofs(ci);
+            let nb = dofs.len();
+            ke.clear();
+            ke.resize(nb * nb, 0.0);
+            me.clear();
+            me.resize(nb * nb, 0.0);
+            for (xi, &wq) in rule.pts.iter().zip(&rule.w) {
+                let jac = eval_cell_basis_3d(mesh, ned, ci, &iso, xi, &mut scratch, &mut w, &mut cu);
+                let weight = wq * jac.det.abs();
+                let mu_inv = mu_inv_at(ci, jac.x);
+                let eps = eps_at(ci, jac.x);
+                for i in 0..nb {
+                    let ci_v = cu[i];
+                    let t_ci = [
+                        mu_inv[0][0] * ci_v[0] + mu_inv[0][1] * ci_v[1] + mu_inv[0][2] * ci_v[2],
+                        mu_inv[1][0] * ci_v[0] + mu_inv[1][1] * ci_v[1] + mu_inv[1][2] * ci_v[2],
+                        mu_inv[2][0] * ci_v[0] + mu_inv[2][1] * ci_v[1] + mu_inv[2][2] * ci_v[2],
+                    ];
+                    let wi_v = w[i];
+                    let e_wi = [
+                        eps[0][0] * wi_v[0] + eps[0][1] * wi_v[1] + eps[0][2] * wi_v[2],
+                        eps[1][0] * wi_v[0] + eps[1][1] * wi_v[1] + eps[1][2] * wi_v[2],
+                        eps[2][0] * wi_v[0] + eps[2][1] * wi_v[1] + eps[2][2] * wi_v[2],
+                    ];
+                    for j in 0..nb {
+                        let cj_v = cu[j];
+                        let wj_v = w[j];
+                        ke[i * nb + j] +=
+                            weight * (t_ci[0] * cj_v[0] + t_ci[1] * cj_v[1] + t_ci[2] * cj_v[2]);
+                        me[i * nb + j] +=
+                            weight * (e_wi[0] * wj_v[0] + e_wi[1] * wj_v[1] + e_wi[2] * wj_v[2]);
                     }
                 }
-                coo.push_block(dofs, dofs, &ke);
             }
-        })
-    };
-    (run(0), run(1))
+            coo_k.push_block(dofs, dofs, &ke);
+            coo_m.push_block(dofs, dofs, &me);
+        }
+    })
 }
 
 /// Assembles complex symmetric 3D curl-curl `K` and mass `M` matrices over a 3D [`MixedDiscretisation`],
-/// evaluating `mu_inv_at(ci, x_q)` and `eps_at(ci, x_q)` pointwise at every Gauss quadrature node.
+/// evaluating `mu_inv_at(ci, x_q)` and `eps_at(ci, x_q)` pointwise in a single fused pass with hoisted
+/// `[MixedQuadRule; 5]` quadrature tables.
 pub fn assemble_maxwell_3d_complex<FMu, FEps>(
     mesh: &MixedDiscretisation,
     ned: &NedMixed,
     quad_degree: usize,
+    mu_inv_at: FMu,
+    eps_at: FEps,
+) -> (CCsr, CCsr)
+where
+    FMu: Fn(usize, [f64; 3]) -> [[C; 3]; 3] + Sync,
+    FEps: Fn(usize, [f64; 3]) -> [[C; 3]; 3] + Sync,
+{
+    let straight_rules = quad_rules_mixed_table(quad_degree);
+    let curved_rules = (mesh.has_curved() && quad_degree < 6).then(|| quad_rules_mixed_table(6));
+    assemble_maxwell_3d_complex_with_rules(
+        mesh,
+        ned,
+        &straight_rules,
+        curved_rules.as_ref(),
+        mu_inv_at,
+        eps_at,
+    )
+}
+
+/// Fused complex 3D curl-curl `K` and mass `M` assembler accepting caller-hoisted `[MixedQuadRule; 5]` tables.
+pub fn assemble_maxwell_3d_complex_with_rules<FMu, FEps>(
+    mesh: &MixedDiscretisation,
+    ned: &NedMixed,
+    straight_rules: &[MixedQuadRule; 5],
+    curved_rules: Option<&[MixedQuadRule; 5]>,
     mu_inv_at: FMu,
     eps_at: FEps,
 ) -> (CCsr, CCsr)
@@ -1314,59 +1734,96 @@ where
     let nparts = if nc < 1000 { 1 } else { nc.div_ceil(1024).min(16) };
     let chunk = nc.div_ceil(nparts).max(1);
 
-    let run = |which: usize| -> CCsr {
-        let build_part = |t: usize| -> CCsr {
-            let (c0, c1) = ((t * chunk).min(nc), ((t + 1) * chunk).min(nc));
-            if c0 >= c1 {
-                return CCsr::zeros(n, n);
-            }
-            let mut coo = CCoo::new(n, n);
-            let mut scratch = NedEvalScratch::new();
-            let mut w = Vec::new();
-            let mut cu = Vec::new();
-            let mut ke = Vec::new();
-            for ci in c0..c1 {
+    let build_part = |t: usize| -> (CCsr, CCsr) {
+        let (c0, c1) = ((t * chunk).min(nc), ((t + 1) * chunk).min(nc));
+        if c0 >= c1 {
+            return (CCsr::zeros(n, n), CCsr::zeros(n, n));
+        }
+        let sub = (c1 - c0).div_ceil(8).max(2048);
+        let mut acc: Option<(CCsr, CCsr)> = None;
+        let mut scratch = NedEvalScratch::new();
+        let mut w = Vec::new();
+        let mut cu = Vec::new();
+        let mut ke = Vec::new();
+        let mut me = Vec::new();
+        let mut s0 = c0;
+        loop {
+            let s1 = (s0 + sub).min(c1);
+            let mut coo_k = CCoo::new(n, n);
+            let mut coo_m = CCoo::new(n, n);
+            for ci in s0..s1 {
                 let iso = IsoparametricCell::from_mesh(mesh, ci);
-                let deg = if iso.curved { quad_degree.max(6) } else { quad_degree };
-                let rule = quad_rule_mixed(iso.cell_type, deg);
+                let rule = if iso.curved {
+                    match curved_rules {
+                        Some(tbl) => &tbl[iso.cell_type.code() as usize],
+                        None => &straight_rules[iso.cell_type.code() as usize],
+                    }
+                } else {
+                    &straight_rules[iso.cell_type.code() as usize]
+                };
                 let dofs = ned.cell_dofs(ci);
                 let nb = dofs.len();
                 ke.clear();
                 ke.resize(nb * nb, c(0.0, 0.0));
+                me.clear();
+                me.resize(nb * nb, c(0.0, 0.0));
                 for (xi, &wq) in rule.pts.iter().zip(&rule.w) {
                     let jac = eval_cell_basis_3d(mesh, ned, ci, &iso, xi, &mut scratch, &mut w, &mut cu);
                     let weight = wq * jac.det.abs();
-                    let tens = if which == 0 {
-                        mu_inv_at(ci, jac.x)
-                    } else {
-                        eps_at(ci, jac.x)
-                    };
-                    let vecs = if which == 0 { &cu } else { &w };
+                    let mu_inv = mu_inv_at(ci, jac.x);
+                    let eps = eps_at(ci, jac.x);
                     for i in 0..nb {
-                        let vi = vecs[i];
-                        let tvi = [
-                            tens[0][0] * vi[0] + tens[0][1] * vi[1] + tens[0][2] * vi[2],
-                            tens[1][0] * vi[0] + tens[1][1] * vi[1] + tens[1][2] * vi[2],
-                            tens[2][0] * vi[0] + tens[2][1] * vi[1] + tens[2][2] * vi[2],
+                        let ci_v = cu[i];
+                        let t_ci = [
+                            mu_inv[0][0] * ci_v[0] + mu_inv[0][1] * ci_v[1] + mu_inv[0][2] * ci_v[2],
+                            mu_inv[1][0] * ci_v[0] + mu_inv[1][1] * ci_v[1] + mu_inv[1][2] * ci_v[2],
+                            mu_inv[2][0] * ci_v[0] + mu_inv[2][1] * ci_v[1] + mu_inv[2][2] * ci_v[2],
+                        ];
+                        let wi_v = w[i];
+                        let e_wi = [
+                            eps[0][0] * wi_v[0] + eps[0][1] * wi_v[1] + eps[0][2] * wi_v[2],
+                            eps[1][0] * wi_v[0] + eps[1][1] * wi_v[1] + eps[1][2] * wi_v[2],
+                            eps[2][0] * wi_v[0] + eps[2][1] * wi_v[1] + eps[2][2] * wi_v[2],
                         ];
                         for j in 0..nb {
-                            let vj = vecs[j];
-                            ke[i * nb + j] += (tvi[0] * vj[0] + tvi[1] * vj[1] + tvi[2] * vj[2]) * weight;
+                            let cj_v = cu[j];
+                            let wj_v = w[j];
+                            ke[i * nb + j] +=
+                                (t_ci[0] * cj_v[0] + t_ci[1] * cj_v[1] + t_ci[2] * cj_v[2]) * weight;
+                            me[i * nb + j] +=
+                                (e_wi[0] * wj_v[0] + e_wi[1] * wj_v[1] + e_wi[2] * wj_v[2]) * weight;
                         }
                     }
                 }
-                coo.push_block(dofs, dofs, &ke);
+                coo_k.push_block(dofs, dofs, &ke);
+                coo_m.push_block(dofs, dofs, &me);
             }
-            coo.to_csr()
-        };
-        let parts: Vec<CCsr> = crate::par::chunk_map(nparts, nt > 1 && nparts > 1, build_part);
-        CCsr::sum_all(parts)
+            let pk = coo_k.to_csr();
+            let pm = coo_m.to_csr();
+            acc = Some(match acc {
+                None => (pk, pm),
+                Some((ak, am)) => (ak.add_scaled(&pk, c(1.0, 0.0)), am.add_scaled(&pm, c(1.0, 0.0))),
+            });
+            if s1 >= c1 {
+                break;
+            }
+            s0 = s1;
+        }
+        acc.unwrap()
     };
-    (run(0), run(1))
+    let parts: Vec<(CCsr, CCsr)> = crate::par::chunk_map(nparts, nt > 1 && nparts > 1, build_part);
+    let mut parts_k = Vec::with_capacity(parts.len());
+    let mut parts_m = Vec::with_capacity(parts.len());
+    for (pk, pm) in parts {
+        parts_k.push(pk);
+        parts_m.push(pm);
+    }
+    (CCsr::sum_all(parts_k), CCsr::sum_all(parts_m))
 }
 
 /// Assembles real 2D curl-curl `K_{ij} = \int \mu^{-1}(x_q) (\mathrm{curl}\,w_i)(\mathrm{curl}\,w_j)`
-/// and mass `M_{ij} = \int w_i \cdot (\varepsilon(x_q) w_j)` matrices over a 2D [`MixedDiscretisation`].
+/// and mass `M_{ij} = \int w_i \cdot (\varepsilon(x_q) w_j)` matrices over a 2D [`MixedDiscretisation`]
+/// in a single fused pass with hoisted `[MixedQuadRule; 5]` quadrature tables.
 pub fn assemble_maxwell_2d_real<FMu, FEps>(
     mesh: &MixedDiscretisation,
     ned: &NedMixed,
@@ -1381,52 +1838,54 @@ where
     assert_eq!(mesh.dim, 2);
     let nc = mesh.n_cells();
     let n = ned.n_dofs;
-    let run = |which: usize| -> Csr {
-        assemble_parallel(nc, n, n, |range, coo| {
-            let mut scratch = NedEvalScratch::new();
-            let mut w = Vec::new();
-            let mut cu = Vec::new();
-            let mut ke = Vec::new();
-            for ci in range {
-                let iso = IsoparametricCell::from_mesh(mesh, ci);
-                let deg = if iso.curved { quad_degree.max(6) } else { quad_degree };
-                let rule = quad_rule_mixed(iso.cell_type, deg);
-                let dofs = ned.cell_dofs(ci);
-                let nb = dofs.len();
-                ke.clear();
-                ke.resize(nb * nb, 0.0);
-                for (xi, &wq) in rule.pts.iter().zip(&rule.w) {
-                    let jac = eval_cell_basis_2d(mesh, ned, ci, &iso, xi, &mut scratch, &mut w, &mut cu);
-                    let weight = wq * jac.det.abs();
-                    let x2 = [jac.x[0], jac.x[1]];
-                    if which == 0 {
-                        let mui = mu_inv_at(ci, x2) * weight;
-                        for i in 0..nb {
-                            let ci_w = mui * cu[i];
-                            for j in 0..nb {
-                                ke[i * nb + j] += ci_w * cu[j];
-                            }
-                        }
-                    } else {
-                        let eps = eps_at(ci, x2);
-                        for i in 0..nb {
-                            let vi = w[i];
-                            let evi = [
-                                eps[0][0] * vi[0] + eps[0][1] * vi[1],
-                                eps[1][0] * vi[0] + eps[1][1] * vi[1],
-                            ];
-                            for j in 0..nb {
-                                let vj = w[j];
-                                ke[i * nb + j] += weight * (evi[0] * vj[0] + evi[1] * vj[1]);
-                            }
-                        }
+    let straight_rules = quad_rules_mixed_table(quad_degree);
+    let curved_rules = (mesh.has_curved() && quad_degree < 6).then(|| quad_rules_mixed_table(6));
+    assemble_pair_parallel(nc, n, n, |range, coo_k, coo_m| {
+        let mut scratch = NedEvalScratch::new();
+        let mut w = Vec::new();
+        let mut cu = Vec::new();
+        let mut ke = Vec::new();
+        let mut me = Vec::new();
+        for ci in range {
+            let iso = IsoparametricCell::from_mesh(mesh, ci);
+            let rule = if iso.curved {
+                match &curved_rules {
+                    Some(tbl) => &tbl[iso.cell_type.code() as usize],
+                    None => &straight_rules[iso.cell_type.code() as usize],
+                }
+            } else {
+                &straight_rules[iso.cell_type.code() as usize]
+            };
+            let dofs = ned.cell_dofs(ci);
+            let nb = dofs.len();
+            ke.clear();
+            ke.resize(nb * nb, 0.0);
+            me.clear();
+            me.resize(nb * nb, 0.0);
+            for (xi, &wq) in rule.pts.iter().zip(&rule.w) {
+                let jac = eval_cell_basis_2d(mesh, ned, ci, &iso, xi, &mut scratch, &mut w, &mut cu);
+                let weight = wq * jac.det.abs();
+                let x2 = [jac.x[0], jac.x[1]];
+                let mui = mu_inv_at(ci, x2) * weight;
+                let eps = eps_at(ci, x2);
+                for i in 0..nb {
+                    let ci_w = mui * cu[i];
+                    let vi = w[i];
+                    let evi = [
+                        eps[0][0] * vi[0] + eps[0][1] * vi[1],
+                        eps[1][0] * vi[0] + eps[1][1] * vi[1],
+                    ];
+                    for j in 0..nb {
+                        ke[i * nb + j] += ci_w * cu[j];
+                        let vj = w[j];
+                        me[i * nb + j] += weight * (evi[0] * vj[0] + evi[1] * vj[1]);
                     }
                 }
-                coo.push_block(dofs, dofs, &ke);
             }
-        })
-    };
-    (run(0), run(1))
+            coo_k.push_block(dofs, dofs, &ke);
+            coo_m.push_block(dofs, dofs, &me);
+        }
+    })
 }
 
 #[cfg(test)]
@@ -1731,5 +2190,203 @@ mod tests {
             st2_c.residual_norm,
             st2_c.reason
         );
+    }
+
+    #[test]
+    fn periodic_reversed_edges_and_d4_quad_d3_tri_faces_preserve_exact_tangential_e() {
+        use crate::mesh::cells::CellMesh;
+        use crate::periodic::Reduction;
+
+        // 1. Test ALL 8 D_4 dihedral vertex numberings on a periodic Quad4 Hex pair (including
+        //    reversed edges, 90/180/270 deg rotations, and reflections under default `NedMixed::new`!).
+        let d4_orders: [[u32; 4]; 8] = [
+            [4, 5, 6, 7], // identity
+            [5, 6, 7, 4], // rot 90
+            [6, 7, 4, 5], // rot 180 (both edges reversed!)
+            [7, 4, 5, 6], // rot 270
+            [4, 7, 6, 5], // flip (diagonal swap)
+            [7, 6, 5, 4], // flip + rot (reversed)
+            [6, 5, 4, 7], // flip + rot
+            [5, 4, 7, 6], // flip + rot
+        ];
+        let phase = 0.63_f64;
+        let fac = crate::periodic::phase_factor(phase);
+
+        for (case_idx, dst_ids) in d4_orders.iter().enumerate() {
+            // Two unit cubes separated along x: Cell 0 on [0, 1] x [0, 1]^2 (x=0 face is [0,3,2,1]),
+            // Cell 1 on [2, 3] x [0, 1]^2 where its x=3 face has global vertex IDs `dst_ids`!
+            let src_pts = [
+                [0.0, 0.0, 0.0], // 0
+                [0.0, 1.0, 0.0], // 1
+                [0.0, 1.0, 1.0], // 2
+                [0.0, 0.0, 1.0], // 3
+            ];
+            let mut cm = CellMesh::<3>::new();
+            cm.points = vec![[0.0; 3]; 16];
+            // Cell 0: x=0 quad has vertices 0..4, x=1 quad has vertices 8..12
+            for i in 0..4 {
+                cm.points[i] = src_pts[i];
+                cm.points[8 + i] = [1.0, src_pts[i][1], src_pts[i][2]];
+            }
+            // Cell 1: x=2 quad has vertices 12..16, x=3 quad has global IDs `dst_ids[0..4]` at [3.0, y, z]
+            for i in 0..4 {
+                cm.points[12 + i] = [2.0, src_pts[i][1], src_pts[i][2]];
+                cm.points[dst_ids[i] as usize] = [3.0, src_pts[i][1], src_pts[i][2]];
+            }
+            cm.push_cell(CellType::Hex, &[0, 1, 2, 3, 8, 9, 10, 11], 1);
+            cm.push_cell(
+                CellType::Hex,
+                &[12, 13, 14, 15, dst_ids[0], dst_ids[1], dst_ids[2], dst_ids[3]],
+                1,
+            );
+            cm.push_facet(&[0, 3, 2, 1], 1); // src facet 0 (outward normal -x)
+            cm.push_facet(&[dst_ids[0], dst_ids[1], dst_ids[2], dst_ids[3]], 2); // dst facet 1
+            let md = MixedDiscretisation::from_cell_mesh(&cm).unwrap();
+
+            let mut vmap = HashMap::new();
+            for i in 0..4 {
+                vmap.insert(i as u32, dst_ids[i]);
+            }
+
+            for order in [1usize, 2] {
+                let ned = NedMixed::new(&md, order);
+                let rels = ned_mixed_periodic_relations(&md, &ned, &[0], &vmap, phase).unwrap();
+                let red = Reduction::try_build(ned.n_dofs, &rels, &[]).unwrap();
+                let xr: Vec<C> = (0..red.n_reduced())
+                    .map(|k| c(((k + 1) as f64 * 0.41).sin(), ((k + 2) as f64 * 0.29).cos()))
+                    .collect();
+                let x_full = red.expand(&xr);
+
+                // Evaluate physical tangential (y, z) E-field on Cell 0 at x=0 (xi_2 = -1)
+                // and Cell 1 at x=3 (xi_2 = +1) at interior non-symmetric probe points!
+                let iso0 = IsoparametricCell::from_mesh(&md, 0);
+                let iso1 = IsoparametricCell::from_mesh(&md, 1);
+                let mut sc = NedEvalScratch::new();
+                let (mut w0, mut cu0, mut w1, mut cu1) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+                for &(u_p, v_p) in &[(-0.37, 0.23), (0.51, -0.61), (0.13, 0.47)] {
+                    let j0 = eval_cell_basis_3d(&md, &ned, 0, &iso0, &[u_p, v_p, -1.0], &mut sc, &mut w0, &mut cu0);
+                    let j1 = eval_cell_basis_3d(&md, &ned, 1, &iso1, &[u_p, v_p, 1.0], &mut sc, &mut w1, &mut cu1);
+                    assert!((j1.x[0] - (j0.x[0] + 3.0)).abs() < 1e-13);
+                    assert!((j1.x[1] - j0.x[1]).abs() < 1e-13 && (j1.x[2] - j0.x[2]).abs() < 1e-13);
+
+                    let mut e0 = [c(0.0, 0.0); 3];
+                    for (a, &gd) in ned.cell_dofs(0).iter().enumerate() {
+                        for k in 0..3 {
+                            e0[k] += x_full[gd] * w0[a][k];
+                        }
+                    }
+                    let mut e1 = [c(0.0, 0.0); 3];
+                    for (a, &gd) in ned.cell_dofs(1).iter().enumerate() {
+                        for k in 0..3 {
+                            e1[k] += x_full[gd] * w1[a][k];
+                        }
+                    }
+                    // Tangential components are y (1) and z (2) on x = const planes:
+                    let err_y = (e1[1] - fac * e0[1]).norm();
+                    let err_z = (e1[2] - fac * e0[2]).norm();
+                    assert!(
+                        err_y < 1e-13 && err_z < 1e-13,
+                        "Quad4 D4 case {case_idx} order {order}: tangential E mismatch ey={err_y:e}, ez={err_z:e}"
+                    );
+                }
+            }
+        }
+
+        // 2. Test ALL 6 D_3 permutations on Order-2 `Tri3` periodic Prism pair:
+        //    - reversed `[5, 4, 3]` and `ned_periodic_vkey` via `ned_mixed_periodic_relations`
+        //    - all 6 D_3 permutations (including 3-cycles under raw `NedMixed::new`) via `ned_mixed_periodic_prolongation`!
+        let d3_orders: [[u32; 3]; 6] = [
+            [3, 4, 5], // [0, 1, 2] identity
+            [3, 5, 4], // [0, 2, 1]
+            [4, 3, 5], // [1, 0, 2]
+            [4, 5, 3], // [1, 2, 0] 3-cycle
+            [5, 3, 4], // [2, 0, 1] 3-cycle
+            [5, 4, 3], // [2, 1, 0] reversed (monomial swap!)
+        ];
+        let tri_pts = [[0.0, 0.0], [1.0, 0.1], [0.2, 0.9]];
+        for (case_idx, dst_tri) in d3_orders.iter().enumerate() {
+            let mut cm = CellMesh::<3>::new();
+            cm.points = vec![[0.0; 3]; 12];
+            for i in 0..3 {
+                cm.points[i] = [tri_pts[i][0], tri_pts[i][1], 0.0];
+                cm.points[6 + i] = [tri_pts[i][0], tri_pts[i][1], 1.0];
+                cm.points[9 + i] = [tri_pts[i][0], tri_pts[i][1], 2.0];
+                cm.points[dst_tri[i] as usize] = [tri_pts[i][0], tri_pts[i][1], 3.0];
+            }
+            cm.push_cell(CellType::Prism, &[0, 1, 2, 6, 7, 8], 1);
+            cm.push_cell(CellType::Prism, &[9, 10, 11, dst_tri[0], dst_tri[1], dst_tri[2]], 1);
+            cm.push_facet(&[0, 2, 1], 1); // z = 0 base tri
+            cm.push_facet(&[dst_tri[0], dst_tri[1], dst_tri[2]], 2); // z = 3 top tri
+            let md = MixedDiscretisation::from_cell_mesh(&cm).unwrap();
+
+            let mut vmap = HashMap::new();
+            for i in 0..3 {
+                vmap.insert(i as u32, dst_tri[i]);
+            }
+
+            // (a) With `ned_periodic_vkey`, `ned_mixed_periodic_relations` succeeds on ALL 6 D_3 cases!
+            let vkey_per = ned_periodic_vkey(md.n_points(), &[&vmap]);
+            let ned_vk = NedMixed::with_vkey(&md, 2, vkey_per);
+            let rels_vk = ned_mixed_periodic_relations(&md, &ned_vk, &[0], &vmap, phase).unwrap();
+            let red_vk = Reduction::try_build(ned_vk.n_dofs, &rels_vk, &[]).unwrap();
+
+            // (b) With raw `NedMixed::new`, `ned_mixed_periodic_relations` succeeds directly on `[3,4,5]` and `[5,4,3]`,
+            //     and `ned_mixed_periodic_prolongation` succeeds on ALL 6 D_3 cases!
+            let ned_raw = NedMixed::new(&md, 2);
+            if *dst_tri == [3, 4, 5] || *dst_tri == [5, 4, 3] {
+                assert!(ned_mixed_periodic_relations(&md, &ned_raw, &[0], &vmap, phase).is_ok());
+            }
+            let p_raw = ned_mixed_periodic_prolongation(&md, &ned_raw, &[(&[0usize][..], &vmap, phase)], &[]).unwrap();
+
+            for (ned_ref, x_full) in [
+                (
+                    &ned_vk,
+                    red_vk.expand(
+                        &(0..red_vk.n_reduced())
+                            .map(|k| c(((k + 1) as f64 * 0.37).cos(), ((k + 3) as f64 * 0.19).sin()))
+                            .collect::<Vec<_>>(),
+                    ),
+                ),
+                (
+                    &ned_raw,
+                    p_raw.matvec(
+                        &(0..p_raw.ncols())
+                            .map(|k| c(((k + 1) as f64 * 0.37).cos(), ((k + 3) as f64 * 0.19).sin()))
+                            .collect::<Vec<_>>(),
+                    ),
+                ),
+            ] {
+                let iso0 = IsoparametricCell::from_mesh(&md, 0);
+                let iso1 = IsoparametricCell::from_mesh(&md, 1);
+                let mut sc = NedEvalScratch::new();
+                let (mut w0, mut cu0, mut w1, mut cu1) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+                for &(u_p, v_p) in &[(0.21, 0.33), (0.47, 0.19)] {
+                    let j0 = eval_cell_basis_3d(&md, ned_ref, 0, &iso0, &[u_p, v_p, -1.0], &mut sc, &mut w0, &mut cu0);
+                    let j1 = eval_cell_basis_3d(&md, ned_ref, 1, &iso1, &[u_p, v_p, 1.0], &mut sc, &mut w1, &mut cu1);
+                    assert!((j1.x[0] - j0.x[0]).abs() < 1e-13 && (j1.x[1] - j0.x[1]).abs() < 1e-13);
+                    assert!((j1.x[2] - (j0.x[2] + 3.0)).abs() < 1e-13);
+
+                    let mut e0 = [c(0.0, 0.0); 3];
+                    for (a, &gd) in ned_ref.cell_dofs(0).iter().enumerate() {
+                        for k in 0..3 {
+                            e0[k] += x_full[gd] * w0[a][k];
+                        }
+                    }
+                    let mut e1 = [c(0.0, 0.0); 3];
+                    for (a, &gd) in ned_ref.cell_dofs(1).iter().enumerate() {
+                        for k in 0..3 {
+                            e1[k] += x_full[gd] * w1[a][k];
+                        }
+                    }
+                    // Tangential components are x (0) and y (1) on z = const planes:
+                    let err_x = (e1[0] - fac * e0[0]).norm();
+                    let err_y = (e1[1] - fac * e0[1]).norm();
+                    assert!(
+                        err_x < 1e-13 && err_y < 1e-13,
+                        "Tri3 D3 case {case_idx}: tangential E mismatch ex={err_x:e}, ey={err_y:e}"
+                    );
+                }
+            }
+        }
     }
 }

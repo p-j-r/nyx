@@ -1,5 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-nyx-Commercial
+// Copyright (C) 2026 p-j-r
 //! Selectors: small serialisable rules that resolve against an evaluated complex to typed entity sets (regions, facets,
-//! vertices). The text form (`name(core.top) | interface(Si, BOX)`) parses to the serde form and prints back deterministically.
+//! edges, vertices). The text form (`name(core.top) | interface(Si, BOX)`) parses to the serde form and prints back deterministically.
 //! `suggest` goes the other way: for a picked set it returns the simplest selectors that resolve to exactly that set.
 //!
 //! Facets are the codimension-1 entities: edges in a 2D model, faces in a 3D model (reported with kind `Edges` / `Faces`).
@@ -8,6 +10,8 @@
 //! cross-section (its entities have y = 0).
 //! A selector that matches nothing is not an error: the result carries a warning naming the empty atom.
 
+use crate::complex::{Complex, FaceGeom};
+use crate::curve::Curve;
 use crate::error::{GeomError, GeomResult};
 use crate::eval::Evaluated;
 use crate::expr::Expr;
@@ -33,12 +37,36 @@ pub enum BoxMode {
 pub enum SurfKind {
     Plane,
     Cylinder,
+    EllipticCylinder,
     Cone,
     Sphere,
     Torus,
     Line,
     Circle,
     Ellipse,
+}
+
+impl SurfKind {
+    fn token(self) -> &'static str {
+        match self {
+            SurfKind::Plane => "plane",
+            SurfKind::Cylinder => "cylinder",
+            SurfKind::EllipticCylinder => "elliptic_cylinder",
+            SurfKind::Cone => "cone",
+            SurfKind::Sphere => "sphere",
+            SurfKind::Torus => "torus",
+            SurfKind::Line => "line",
+            SurfKind::Circle => "circle",
+            SurfKind::Ellipse => "ellipse",
+        }
+    }
+
+    fn facet_kind_str(self) -> &'static str {
+        match self {
+            SurfKind::EllipticCylinder => "elliptic cylinder",
+            other => other.token(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -57,6 +85,7 @@ pub enum Selector {
     Tag(String),
     Region(String),
     Boundary(Box<Selector>),
+    Creases(Box<Selector>),
     Outer,
     /// `None`: any neighbour (including the void)
     Interface(String, Option<String>),
@@ -65,6 +94,7 @@ pub enum Selector {
     Radius(Expr, Option<Expr>),
     Area(Cmp, Expr),
     Plane(Axis, Expr, Option<Expr>),
+    PlaneVec([Expr; 3], Expr, Option<Expr>),
     Normal(NormalSpec, Option<Expr>),
     Extreme(Axis, bool),
     InBox([Expr; 3], [Expr; 3], BoxMode),
@@ -107,12 +137,9 @@ pub struct Resolved {
 
 // ------------------------------------------------------------------------------------------------ text form
 
-const MAX_SELECTOR_DEPTH: usize = 128;
-
 struct Parser<'a> {
     s: &'a str,
     i: usize,
-    depth: usize,
 }
 
 fn bad<T>(msg: impl Into<String>) -> Result<T, GeomError> {
@@ -179,15 +206,6 @@ fn axis_of(s: &str) -> GeomResult<Axis> {
 }
 
 impl Parser<'_> {
-    fn enter<T>(&mut self, f: impl FnOnce(&mut Self) -> GeomResult<T>) -> GeomResult<T> {
-        if self.depth >= MAX_SELECTOR_DEPTH {
-            return bad(format!("selector nesting exceeds maximum depth of {MAX_SELECTOR_DEPTH}"));
-        }
-        self.depth += 1;
-        let r = f(self);
-        self.depth -= 1;
-        r
-    }
     fn ws(&mut self) {
         while self.s[self.i..].starts_with(char::is_whitespace) {
             self.i += self.s[self.i..].chars().next().map_or(1, char::len_utf8);
@@ -216,18 +234,16 @@ impl Parser<'_> {
         match self.peek() {
             Some('!') => {
                 self.i += 1;
-                self.enter(|p| Ok(Selector::Not(Box::new(p.unary()?))))
+                Ok(Selector::Not(Box::new(self.unary()?)))
             }
             Some('(') => {
                 self.i += 1;
-                self.enter(|p| {
-                    let s = p.sel()?;
-                    if p.peek() != Some(')') {
-                        return bad("missing ')' in selector");
-                    }
-                    p.i += 1;
-                    Ok(s)
-                })
+                let s = self.sel()?;
+                if self.peek() != Some(')') {
+                    return bad("missing ')' in selector");
+                }
+                self.i += 1;
+                Ok(s)
             }
             Some(_) => self.atom(),
             None => bad("a selector is missing after an operator"),
@@ -303,13 +319,13 @@ impl Parser<'_> {
                 need(1, 1)?;
                 Selector::Region(args[0].clone())
             }
-            "boundary" | "adjacent" => {
+            "boundary" | "adjacent" | "creases" | "edges" => {
                 need(1, 1)?;
-                let inner = parse_with_depth(&args[0], self.depth + 1)?;
-                if word == "boundary" {
-                    Selector::Boundary(Box::new(inner))
-                } else {
-                    Selector::Adjacent(Box::new(inner))
+                let inner = Box::new(parse(&args[0])?);
+                match word {
+                    "boundary" => Selector::Boundary(inner),
+                    "adjacent" => Selector::Adjacent(inner),
+                    _ => Selector::Creases(inner),
                 }
             }
             "interface" => {
@@ -325,6 +341,7 @@ impl Parser<'_> {
                 Selector::Kind(match args[0].as_str() {
                     "plane" => SurfKind::Plane,
                     "cylinder" => SurfKind::Cylinder,
+                    "elliptic_cylinder" | "elliptic cylinder" => SurfKind::EllipticCylinder,
                     "cone" => SurfKind::Cone,
                     "sphere" => SurfKind::Sphere,
                     "torus" => SurfKind::Torus,
@@ -333,7 +350,7 @@ impl Parser<'_> {
                     "ellipse" => SurfKind::Ellipse,
                     o => {
                         return bad(format!(
-                            "unknown kind '{o}' (plane, cylinder, cone, sphere, torus, line, circle, ellipse)"
+                            "unknown kind '{o}' (plane, cylinder, elliptic_cylinder, cone, sphere, torus, line, circle, ellipse)"
                         ))
                     }
                 })
@@ -359,11 +376,16 @@ impl Parser<'_> {
                 Selector::Area(cmp, parse_expr(rest))
             }
             "plane" => {
-                need(1, 2)?;
-                let (ax, val) = args[0]
-                    .split_once('=')
-                    .ok_or_else(|| GeomError(format!("plane(...) needs 'axis = value', found '{}'", args[0])))?;
-                Selector::Plane(axis_of(ax)?, parse_expr(val), args.get(1).map(|a| parse_expr(a)))
+                if args.first().is_some_and(|a| a.starts_with('[')) {
+                    need(2, 3)?;
+                    Selector::PlaneVec(parse_vec3(&args[0])?, parse_expr(&args[1]), args.get(2).map(|a| parse_expr(a)))
+                } else {
+                    need(1, 2)?;
+                    let (ax, val) = args[0].split_once('=').ok_or_else(|| {
+                        GeomError(format!("plane(...) needs 'axis = value' or '[nx, ny, nz], d', found '{}'", args[0]))
+                    })?;
+                    Selector::Plane(axis_of(ax)?, parse_expr(val), args.get(1).map(|a| parse_expr(a)))
+                }
             }
             "normal" => {
                 need(1, 2)?;
@@ -412,21 +434,13 @@ impl Parser<'_> {
     }
 }
 
-fn parse_with_depth(s: &str, depth: usize) -> GeomResult<Selector> {
-    if depth > MAX_SELECTOR_DEPTH {
-        return bad(format!("selector nesting exceeds maximum depth of {MAX_SELECTOR_DEPTH}"));
-    }
-    let mut p = Parser { s, i: 0, depth };
+fn parse(s: &str) -> GeomResult<Selector> {
+    let mut p = Parser { s, i: 0 };
     let r = p.sel()?;
     if p.peek().is_some() {
-        let ch = s[p.i..].chars().next().unwrap_or('?');
-        return bad(format!("unexpected '{ch}' in selector at position {}", p.i + 1));
+        return bad(format!("unexpected '{}' in selector at position {}", &s[p.i..p.i + 1], p.i + 1));
     }
     Ok(r)
-}
-
-fn parse(s: &str) -> GeomResult<Selector> {
-    parse_with_depth(s, 0)
 }
 
 fn pe(e: &Expr) -> String {
@@ -456,10 +470,11 @@ impl std::fmt::Display for Selector {
             Selector::Tag(n) => write!(f, "tag({n})"),
             Selector::Region(n) => write!(f, "region({n})"),
             Selector::Boundary(s) => write!(f, "boundary({s})"),
+            Selector::Creases(s) => write!(f, "creases({s})"),
             Selector::Outer => write!(f, "outer"),
             Selector::Interface(a, b) => write!(f, "interface({a}, {})", b.as_deref().unwrap_or("*")),
             Selector::From(a, b) => write!(f, "from({a}, {b})"),
-            Selector::Kind(k) => write!(f, "kind({})", format!("{k:?}").to_lowercase()),
+            Selector::Kind(k) => write!(f, "kind({})", k.token()),
             Selector::Radius(r, t) => match t {
                 Some(t) => write!(f, "radius({}, {})", pe(r), pe(t)),
                 None => write!(f, "radius({})", pe(r)),
@@ -476,6 +491,10 @@ impl std::fmt::Display for Selector {
             Selector::Plane(a, v, t) => match t {
                 Some(t) => write!(f, "plane({} = {}, {})", a.name(), pe(v), pe(t)),
                 None => write!(f, "plane({} = {})", a.name(), pe(v)),
+            },
+            Selector::PlaneVec(n, d, t) => match t {
+                Some(t) => write!(f, "plane({}, {}, {})", pv(n), pe(d), pe(t)),
+                None => write!(f, "plane({}, {})", pv(n), pe(d)),
             },
             Selector::Normal(n, t) => {
                 let ns = match n {
@@ -520,7 +539,7 @@ impl Selector {
     pub fn atoms(&self) -> usize {
         match self {
             Selector::Union(a, b) | Selector::Inter(a, b) | Selector::Diff(a, b) => a.atoms() + b.atoms(),
-            Selector::Not(a) | Selector::Boundary(a) | Selector::Adjacent(a) => 1 + a.atoms(),
+            Selector::Not(a) | Selector::Boundary(a) | Selector::Adjacent(a) | Selector::Creases(a) => 1 + a.atoms(),
             _ => 1,
         }
     }
@@ -541,7 +560,6 @@ struct Ctx<'a> {
     ev: &'a Evaluated,
     warnings: Vec<String>,
     depth: usize,
-    eval_depth: usize,
     no_id: bool,
 }
 
@@ -591,19 +609,14 @@ impl Ctx<'_> {
     }
 
     fn is_polymorphic_box(s: &Selector) -> bool {
-        let mut stack = vec![s];
-        while let Some(cur) = stack.pop() {
-            match cur {
-                Selector::InBox(..) => {}
-                Selector::Not(a) => stack.push(a),
-                Selector::Union(a, b) | Selector::Inter(a, b) | Selector::Diff(a, b) => {
-                    stack.push(a);
-                    stack.push(b);
-                }
-                _ => return false,
+        match s {
+            Selector::InBox(..) => true,
+            Selector::Not(a) => Self::is_polymorphic_box(a),
+            Selector::Union(a, b) | Selector::Inter(a, b) | Selector::Diff(a, b) => {
+                Self::is_polymorphic_box(a) && Self::is_polymorphic_box(b)
             }
+            _ => false,
         }
-        true
     }
 
     fn region_id(&self, name: &str) -> Option<u32> {
@@ -653,16 +666,6 @@ impl Ctx<'_> {
     }
 
     fn go(&mut self, s: &Selector, universe: Option<&EntitySet>) -> GeomResult<EntitySet> {
-        if self.eval_depth > MAX_SELECTOR_DEPTH {
-            return bad(format!("selector evaluation exceeds maximum depth of {MAX_SELECTOR_DEPTH}"));
-        }
-        self.eval_depth += 1;
-        let res = self.go_inner(s, universe);
-        self.eval_depth -= 1;
-        res
-    }
-
-    fn go_inner(&mut self, s: &Selector, universe: Option<&EntitySet>) -> GeomResult<EntitySet> {
         let cx = self.ev.complex();
         let facets = self.facets();
         Ok(match s {
@@ -716,7 +719,7 @@ impl Ctx<'_> {
             Selector::Boundary(inner) => {
                 let r = self.go(inner, None)?;
                 if r.kind != EntityKind::Regions {
-                    return bad(format!("boundary(...) needs regions, but '{inner}' selects {:?}", r.kind));
+                    return bad(format!("selector boundary(...) needs regions, but '{inner}' selects {:?}", r.kind));
                 }
                 let ids = self.all_facets().into_iter().filter(|&i| {
                     let (a, b) = cx.facet_sides(i);
@@ -724,6 +727,30 @@ impl Ctx<'_> {
                 });
                 let set = EntitySet::new(facets, ids.collect());
                 self.empty_warn(s, set)
+            }
+            Selector::Creases(inner) => {
+                if self.ev.list.dim != 3 {
+                    return bad(
+                        "selector creases(...) is only defined for 3D models; in 2D use boundary(...) to select edges",
+                    );
+                }
+                let r = self.go(inner, None)?;
+                if r.kind != EntityKind::Faces {
+                    return bad(format!("selector creases(...) needs Faces in 3D, but '{inner}' selects {:?}", r.kind));
+                }
+                let nf = cx.faces.len();
+                let mut in_faces = vec![false; nf];
+                for &fi in &r.ids {
+                    if (fi as usize) < nf {
+                        in_faces[fi as usize] = true;
+                    }
+                }
+                let ids: Vec<u32> = (0..cx.edges3.len() as u32)
+                    .filter(|&ei| {
+                        cx.edges3[ei as usize].faces.iter().any(|&fi| (fi as usize) < nf && in_faces[fi as usize])
+                    })
+                    .collect();
+                self.empty_warn(s, EntitySet::new(EntityKind::Edges, ids))
             }
             Selector::Outer => {
                 let ids = self.filter(universe, |i| {
@@ -758,7 +785,7 @@ impl Ctx<'_> {
                 self.empty_warn(s, EntitySet::new(facets, ids))
             }
             Selector::Kind(k) => {
-                let want = format!("{k:?}").to_lowercase();
+                let want = k.facet_kind_str();
                 let ids = self.filter(universe, |i| cx.facet_kind(i) == want);
                 self.empty_warn(s, EntitySet::new(facets, ids))
             }
@@ -799,6 +826,28 @@ impl Ctx<'_> {
                 });
                 self.empty_warn(s, EntitySet::new(facets, ids))
             }
+            Selector::PlaneVec(nv, d, t) => {
+                let raw_n = [
+                    num(self.ev, &nv[0], "plane()")?,
+                    num(self.ev, &nv[1], "plane()")?,
+                    num(self.ev, &nv[2], "plane()")?,
+                ];
+                let nl = norm3(raw_n);
+                if nl <= 1e-12 {
+                    return bad("selector plane(...) needs a nonzero normal vector");
+                }
+                let n_unit = mul3(raw_n, 1.0 / nl);
+                let d_unit = num(self.ev, d, "plane()")? / nl;
+                let t = match t {
+                    Some(te) => num(self.ev, te, "plane() tolerance")?,
+                    None => self.gtol(),
+                };
+                let ids = self.filter(universe, |i| {
+                    let (lo, hi) = facet_proj_range(cx, i, n_unit);
+                    (lo - d_unit).abs() <= t && (hi - d_unit).abs() <= t
+                });
+                self.empty_warn(s, EntitySet::new(facets, ids))
+            }
             Selector::Normal(n, t) => {
                 let dir = match n {
                     NormalSpec::Axis { axis, positive } => {
@@ -830,23 +879,50 @@ impl Ctx<'_> {
                 self.empty_warn(s, EntitySet::new(facets, ids))
             }
             Selector::Extreme(ax, pos) => {
-                let k = ax.index();
+                let mut dir = [0.0; 3];
+                dir[ax.index()] = if *pos { 1.0 } else { -1.0 };
                 let t = self.gtol();
                 let pool = self.filter(universe, |_| true);
-                let val = |i: u32| if *pos { cx.facet_bbox(i).hi[k] } else { cx.facet_bbox(i).lo[k] };
-                let best =
-                    pool.iter().map(|&i| val(i)).fold(if *pos { f64::NEG_INFINITY } else { f64::INFINITY }, |a, b| {
-                        if *pos {
-                            a.max(b)
-                        } else {
-                            a.min(b)
+                let ranges: Vec<(u32, f64, f64)> = pool
+                    .into_iter()
+                    .map(|i| {
+                        let (lo_d, hi_d) = facet_proj_range(cx, i, dir);
+                        (i, lo_d, hi_d)
+                    })
+                    .collect();
+                let best = ranges.iter().map(|&(_, _, hi_d)| hi_d).fold(f64::NEG_INFINITY, f64::max);
+                let mut ids: Vec<u32> = ranges
+                    .iter()
+                    .filter_map(|&(i, lo_d, hi_d)| {
+                        if (hi_d - best).abs() > t {
+                            return None;
                         }
-                    });
-                let ids = pool.into_iter().filter(|&i| {
-                    let b = cx.facet_bbox(i);
-                    (val(i) - best).abs() <= t && b.hi[k] - b.lo[k] <= t
-                });
-                self.empty_warn(s, EntitySet::new(facets, ids.collect()))
+                        if hi_d - lo_d <= t
+                            || (facet_is_curved(cx, i)
+                                && curved_extreme_normal_align(cx, i, dir, best, t) >= 1.0 - 1e-4)
+                        {
+                            Some(i)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                if ids.is_empty() {
+                    ids = ranges
+                        .into_iter()
+                        .filter_map(|(i, _, hi_d)| {
+                            if (hi_d - best).abs() <= t
+                                && facet_is_curved(cx, i)
+                                && curved_extreme_normal_align(cx, i, dir, best, t) > 1e-6
+                            {
+                                Some(i)
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                }
+                self.empty_warn(s, EntitySet::new(facets, ids))
             }
             Selector::InBox(lo, hi, mode) => {
                 let ev3 = |v: &[Expr; 3]| -> GeomResult<V3> {
@@ -888,7 +964,7 @@ impl Ctx<'_> {
                             let e = &cx.edges3[i as usize];
                             let p0 = cx.vertices[e.v0 as usize].p;
                             let p1 = cx.vertices[e.v1 as usize].p;
-                            let pm = cx.edge3_point(i, 0.5);
+                            let pm = self.ev.edge3_eval(i, 0.5);
                             let mut b = e.bbox;
                             b.grow(p0);
                             b.grow(p1);
@@ -905,7 +981,7 @@ impl Ctx<'_> {
                                         && (bx.contains(p0)
                                             || bx.contains(p1)
                                             || bx.contains(pm)
-                                            || bx.contains(cx.edge3_closest(i, bx.center()).0))
+                                            || bx.contains(self.ev.edge3_closest(i, bx.center()).0))
                                 }
                             }
                         }
@@ -926,26 +1002,83 @@ impl Ctx<'_> {
                 let r = self.go(inner, None)?;
                 match r.kind {
                     EntityKind::Regions => {
-                        let ids = (0..cx.regions.len() as u32).filter(|x| !r.ids.contains(x)).filter(|&x| {
-                            self.all_facets().into_iter().any(|i| {
-                                let (a, b) = cx.facet_sides(i);
-                                (a == Some(x) && b.is_some_and(|b| r.ids.contains(&b)))
-                                    || (b == Some(x) && a.is_some_and(|a| r.ids.contains(&a)))
-                            })
-                        });
-                        EntitySet::new(EntityKind::Regions, ids.collect())
+                        let nr = cx.regions.len();
+                        let mut selected = vec![false; nr];
+                        for &ri in &r.ids {
+                            if (ri as usize) < nr {
+                                selected[ri as usize] = true;
+                            }
+                        }
+                        let mut adj = vec![false; nr];
+                        for i in 0..cx.facet_count() as u32 {
+                            let (a, b) = cx.facet_sides(i);
+                            if let (Some(ra), Some(rb)) = (a, b) {
+                                if (ra as usize) < nr && (rb as usize) < nr {
+                                    if selected[ra as usize] && !selected[rb as usize] {
+                                        adj[rb as usize] = true;
+                                    }
+                                    if selected[rb as usize] && !selected[ra as usize] {
+                                        adj[ra as usize] = true;
+                                    }
+                                }
+                            }
+                        }
+                        let ids = (0..nr as u32).filter(|&ri| adj[ri as usize]).collect();
+                        EntitySet::new(EntityKind::Regions, ids)
                     }
-                    k if k == facets => {
-                        let vs: Vec<u32> = r.ids.iter().flat_map(|&i| cx.facet_vertices(i)).collect();
-                        let ids = self
-                            .all_facets()
-                            .into_iter()
-                            .filter(|i| !r.ids.contains(i) && cx.facet_vertices(*i).iter().any(|v| vs.contains(v)));
-                        EntitySet::new(facets, ids.collect())
+                    EntityKind::Faces if facets == EntityKind::Faces => {
+                        let nf = cx.faces.len();
+                        let mut selected = vec![false; nf];
+                        for &fi in &r.ids {
+                            if (fi as usize) < nf {
+                                selected[fi as usize] = true;
+                            }
+                        }
+                        let mut adj = vec![false; nf];
+                        for e in &cx.edges3 {
+                            if e.faces.iter().any(|&fi| (fi as usize) < nf && selected[fi as usize]) {
+                                for &fj in &e.faces {
+                                    if (fj as usize) < nf && !selected[fj as usize] {
+                                        adj[fj as usize] = true;
+                                    }
+                                }
+                            }
+                        }
+                        let ids = (0..nf as u32).filter(|&fi| adj[fi as usize]).collect();
+                        EntitySet::new(EntityKind::Faces, ids)
+                    }
+                    EntityKind::Edges if facets == EntityKind::Edges => {
+                        let ne = cx.edges.len();
+                        let nv = cx.vertices.len();
+                        let mut selected = vec![false; ne];
+                        let mut touched_v = vec![false; nv];
+                        for &ei in &r.ids {
+                            if let Some(ed) = cx.edges.get(ei as usize) {
+                                selected[ei as usize] = true;
+                                if (ed.v0 as usize) < nv {
+                                    touched_v[ed.v0 as usize] = true;
+                                }
+                                if (ed.v1 as usize) < nv {
+                                    touched_v[ed.v1 as usize] = true;
+                                }
+                            }
+                        }
+                        let mut adj = vec![false; ne];
+                        for (vi, &tv) in touched_v.iter().enumerate() {
+                            if tv {
+                                for &ej in &cx.vertices[vi].edges {
+                                    if (ej as usize) < ne && !selected[ej as usize] {
+                                        adj[ej as usize] = true;
+                                    }
+                                }
+                            }
+                        }
+                        let ids = (0..ne as u32).filter(|&ei| adj[ei as usize]).collect();
+                        EntitySet::new(EntityKind::Edges, ids)
                     }
                     k => {
                         return bad(format!(
-                            "adjacent(...) is defined for regions and {facets:?}, but '{inner}' selects {k:?}"
+                            "selector adjacent(...) is defined for regions and {facets:?}, but '{inner}' selects {k:?}"
                         ))
                     }
                 }
@@ -1033,7 +1166,7 @@ impl Evaluated {
     }
 
     pub(crate) fn resolve_inner(&self, sel: &Selector, no_id: bool) -> GeomResult<Resolved> {
-        let mut c = Ctx { ev: self, warnings: vec![], depth: 0, eval_depth: 0, no_id };
+        let mut c = Ctx { ev: self, warnings: vec![], depth: 0, no_id };
         let set = c.go(sel, None)?;
         let mut warnings = c.warnings;
         if set.ids.is_empty() && warnings.is_empty() {
@@ -1178,5 +1311,596 @@ impl Evaluated {
         }
         out.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
         out.into_iter().map(|o| o.2).collect()
+    }
+}
+
+fn facet_is_curved(cx: &Complex, i: u32) -> bool {
+    !matches!(cx.facet_kind(i), "plane" | "line")
+}
+
+fn solve_quad_roots(a: f64, b: f64, c: f64, out: &mut [f64; 2]) -> usize {
+    let scale = a.abs().max(b.abs()).max(c.abs());
+    if scale == 0.0 {
+        return 0;
+    }
+    if a.abs() <= 1e-14 * scale {
+        if b.abs() <= 1e-14 * scale {
+            return 0;
+        }
+        out[0] = -c / b;
+        return 1;
+    }
+    let disc = b * b - 4.0 * a * c;
+    if disc < 0.0 {
+        if disc > -1e-15 * b * b {
+            out[0] = -0.5 * b / a;
+            return 1;
+        }
+        return 0;
+    }
+    let sq = disc.sqrt();
+    let q = -0.5 * (b + sq.copysign(b));
+    out[0] = q / a;
+    out[1] = if q.abs() > 1e-300 { c / q } else { -b / a };
+    2
+}
+
+/// Exact candidate interior stationary parameters of `dot2(n2, c.eval(t))` on `(c, t0, t1)`.
+fn curve_stationary_params_2d(c: &Curve, t0: f64, t1: f64, n2: V2, out: &mut Vec<f64>) {
+    let (lo, hi) = (t0.min(t1), t0.max(t1));
+    match *c {
+        Curve::Line { .. } => {}
+        Curve::Circle { .. } => {
+            if n2[0] != 0.0 || n2[1] != 0.0 {
+                let th = n2[1].atan2(n2[0]);
+                for cand in [th, th + std::f64::consts::PI] {
+                    if c.in_range(cand, t0, t1, 1e-12) {
+                        out.push(cand);
+                    }
+                }
+            }
+        }
+        Curve::Ellipse { a, b, phi, .. } => {
+            let (sp, cp) = phi.sin_cos();
+            let alpha = a * (n2[0] * cp + n2[1] * sp);
+            let beta = b * (-n2[0] * sp + n2[1] * cp);
+            if alpha != 0.0 || beta != 0.0 {
+                let th = beta.atan2(alpha);
+                for cand in [th, th + std::f64::consts::PI] {
+                    if c.in_range(cand, t0, t1, 1e-12) {
+                        out.push(cand);
+                    }
+                }
+            }
+        }
+        Curve::QuadraticBezier { p0, p1, p2 } => {
+            let (f0, f1, f2) = (dot2(n2, p0), dot2(n2, p1), dot2(n2, p2));
+            let den = f0 - 2.0 * f1 + f2;
+            if den.abs() > 1e-30 {
+                let t = (f0 - f1) / den;
+                if t > lo && t < hi {
+                    out.push(t);
+                }
+            }
+        }
+        Curve::CubicBezier { p0, p1, p2, p3 } => {
+            let (f0, f1, f2, f3) = (dot2(n2, p0), dot2(n2, p1), dot2(n2, p2), dot2(n2, p3));
+            let (d0, d1, d2) = (f1 - f0, f2 - f1, f3 - f2);
+            let mut roots = [0.0; 2];
+            let nr = solve_quad_roots(d0 - 2.0 * d1 + d2, 2.0 * (d1 - d0), d0, &mut roots);
+            for &t in &roots[..nr] {
+                if t > lo && t < hi {
+                    out.push(t);
+                }
+            }
+        }
+    }
+}
+
+/// Exact `[min, max]` of `dot2(n2, c.eval(t))` over `t in [t0, t1]`.
+fn curve_proj_range_2d(c: &Curve, t0: f64, t1: f64, n2: V2) -> (f64, f64) {
+    let va = dot2(n2, c.eval(t0));
+    let vb = dot2(n2, c.eval(t1));
+    let (mut lo, mut hi) = (va.min(vb), va.max(vb));
+    let mut cands = Vec::with_capacity(4);
+    curve_stationary_params_2d(c, t0, t1, n2, &mut cands);
+    for tc in cands {
+        let v = dot2(n2, c.eval(tc));
+        lo = lo.min(v);
+        hi = hi.max(v);
+    }
+    (lo, hi)
+}
+
+fn aabb_proj_range(b: Aabb, dir_world: V3) -> (f64, f64) {
+    if b.is_empty() {
+        return (f64::INFINITY, f64::NEG_INFINITY);
+    }
+    let mut lo = 0.0;
+    let mut hi = 0.0;
+    for ((&d, &lo_k), &hi_k) in dir_world.iter().zip(&b.lo).zip(&b.hi) {
+        let a = d * lo_k;
+        let c = d * hi_k;
+        lo += a.min(c);
+        hi += a.max(c);
+    }
+    (lo, hi)
+}
+
+/// Exact `[min, max]` of `dot3(dir_world, p)` over all points `p` of facet `i` (`||dir_world|| == 1`).
+fn facet_proj_range(cx: &Complex, i: u32, dir_world: V3) -> (f64, f64) {
+    let n_int = cx.iv(dir_world);
+    if cx.dim != 3 {
+        let Some(ed) = cx.edges.get(i as usize) else {
+            return (f64::INFINITY, f64::NEG_INFINITY);
+        };
+        let Some(c) = cx.curves.get(ed.curve as usize) else {
+            return aabb_proj_range(ed.bbox, dir_world);
+        };
+        return curve_proj_range_2d(c, ed.t0, ed.t1, [n_int[0], n_int[1]]);
+    }
+
+    let Some(f) = cx.faces.get(i as usize) else {
+        return (f64::INFINITY, f64::NEG_INFINITY);
+    };
+    if cx.stack.is_none() && cx.planar.is_empty() {
+        if let Some(cx3) = cx.complex3() {
+            if let Some(plc) = &cx3.tagged_plc {
+                let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+                for t in &plc.tris {
+                    if t.face_id.0 != i {
+                        continue;
+                    }
+                    for &vi in &t.v {
+                        let d = dot3(dir_world, plc.verts[vi as usize]);
+                        lo = lo.min(d);
+                        hi = hi.max(d);
+                    }
+                }
+                for (ei, e) in cx.edges3.iter().enumerate() {
+                    if e.faces.contains(&i) {
+                        if let Some(cr) = cx3.crease(ei as u32) {
+                            for k in 0..=16 {
+                                let d = dot3(dir_world, cr.eval((k as f64) / 16.0));
+                                lo = lo.min(d);
+                                hi = hi.max(d);
+                            }
+                        }
+                    }
+                }
+                if cx3.surface_of(i).is_some_and(|s| s.kind_name() != "plane") && !f.bbox.is_empty() {
+                    let far = 16.0 * f.bbox.diagonal().max(1.0);
+                    let q_hi = cx.facet_project(i, add3(f.bbox.center(), mul3(dir_world, far)));
+                    let q_lo = cx.facet_project(i, sub3(f.bbox.center(), mul3(dir_world, far)));
+                    for q in [q_lo, q_hi] {
+                        let d = dot3(dir_world, q);
+                        lo = lo.min(d);
+                        hi = hi.max(d);
+                    }
+                }
+                return if lo <= hi { (lo, hi) } else { aabb_proj_range(f.bbox, dir_world) };
+            }
+        }
+    }
+    match f.geom {
+        FaceGeom::Planar { plane, cell } => {
+            let Some(pd) = cx.planar.get(plane as usize) else {
+                return aabb_proj_range(f.bbox, dir_world);
+            };
+            let Some(reg) = pd.cx.regions.get(cell as usize) else {
+                return aabb_proj_range(f.bbox, dir_world);
+            };
+            let base = dot3(n_int, pd.o);
+            let n2 = [dot3(n_int, pd.u), dot3(n_int, pd.v)];
+            let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+            let has_outer = reg.loops.iter().any(|&li| pd.cx.loops[li as usize].area > 0.0);
+            for &li in &reg.loops {
+                let lp = &pd.cx.loops[li as usize];
+                if has_outer && lp.area <= 0.0 {
+                    continue;
+                }
+                for &(e2, _) in &lp.edges {
+                    let ed = &pd.cx.edges[e2 as usize];
+                    let (elo, ehi) = curve_proj_range_2d(&pd.cx.curves[ed.curve as usize], ed.t0, ed.t1, n2);
+                    lo = lo.min(base + elo);
+                    hi = hi.max(base + ehi);
+                }
+            }
+            if lo <= hi {
+                (lo, hi)
+            } else {
+                aabb_proj_range(f.bbox, dir_world)
+            }
+        }
+        FaceGeom::Cap { cell, z } => {
+            let Some(ov) = cx.stack.as_ref().map(|s| &s.overlay) else {
+                return aabb_proj_range(f.bbox, dir_world);
+            };
+            let Some(reg) = ov.regions.get(cell as usize) else {
+                return aabb_proj_range(f.bbox, dir_world);
+            };
+            let base = n_int[2] * z;
+            let n2 = [n_int[0], n_int[1]];
+            let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+            let has_outer = reg.loops.iter().any(|&li| ov.loops[li as usize].area > 0.0);
+            for &li in &reg.loops {
+                let lp = &ov.loops[li as usize];
+                if has_outer && lp.area <= 0.0 {
+                    continue;
+                }
+                for &(e2, _) in &lp.edges {
+                    let ed = &ov.edges[e2 as usize];
+                    let (elo, ehi) = curve_proj_range_2d(&ov.curves[ed.curve as usize], ed.t0, ed.t1, n2);
+                    lo = lo.min(base + elo);
+                    hi = hi.max(base + ehi);
+                }
+            }
+            if lo <= hi {
+                (lo, hi)
+            } else {
+                aabb_proj_range(f.bbox, dir_world)
+            }
+        }
+        FaceGeom::Lateral { edge, z0, z1 } => {
+            let Some(ov) = cx.stack.as_ref().map(|s| &s.overlay) else {
+                return aabb_proj_range(f.bbox, dir_world);
+            };
+            let Some(ed) = ov.edges.get(edge as usize) else {
+                return aabb_proj_range(f.bbox, dir_world);
+            };
+            let (clo, chi) = curve_proj_range_2d(&ov.curves[ed.curve as usize], ed.t0, ed.t1, [n_int[0], n_int[1]]);
+            let (za, zb) = (n_int[2] * z0, n_int[2] * z1);
+            (clo + za.min(zb), chi + za.max(zb))
+        }
+        FaceGeom::Quadric(b) => {
+            if f.bbox.is_empty() {
+                if let Some(surf) = cx.facet_surface(i) {
+                    let hit_hi = surf.project(mul3(dir_world, 1e6));
+                    let hit_lo = surf.project(mul3(dir_world, -1e6));
+                    let a = dot3(dir_world, hit_lo.p);
+                    let c = dot3(dir_world, hit_hi.p);
+                    return (a.min(c), a.max(c));
+                }
+            }
+            let nr = n_int[0].hypot(n_int[1]);
+            let nz = n_int[2];
+            match b {
+                crate::prim::Body::Sphere { c, r } => {
+                    let c0 = dot3(n_int, c);
+                    (c0 - r, c0 + r)
+                }
+                crate::prim::Body::Torus { c, big, small } => {
+                    let c0 = dot3(n_int, c);
+                    let ext = big * nr + small;
+                    (c0 - ext, c0 + ext)
+                }
+                crate::prim::Body::Disk { c, r, .. } | crate::prim::Body::Annulus { c, r_out: r, .. } => {
+                    let c0 = dot3(n_int, c);
+                    (c0 - r * nr, c0 + r * nr)
+                }
+                crate::prim::Body::CylSide { c, r, h, .. } => {
+                    let c0 = dot3(n_int, c);
+                    let z_lo = 0.0_f64.min(nz * h);
+                    let z_hi = 0.0_f64.max(nz * h);
+                    (c0 - r * nr + z_lo, c0 + r * nr + z_hi)
+                }
+                crate::prim::Body::Cone { c, r0, r1, h } | crate::prim::Body::ConeSide { c, r0, r1, h, .. } => {
+                    let c0 = dot3(n_int, c);
+                    let c1 = c0 + nz * h;
+                    let lo = (c0 - r0 * nr).min(c1 - r1 * nr);
+                    let hi = (c0 + r0 * nr).max(c1 + r1 * nr);
+                    (lo, hi)
+                }
+            }
+        }
+    }
+}
+
+/// Maximum `|dot(n_world, dir_world)|` over points on curved facet `i` that achieve `dot(dir_world, p) == best` within `tol`.
+fn curved_extreme_normal_align(cx: &Complex, i: u32, dir_world: V3, best: f64, tol: f64) -> f64 {
+    let n_int = cx.iv(dir_world);
+    let n2 = [n_int[0], n_int[1]];
+    let curve_align = |c: &Curve, t0: f64, t1: f64, z_int: f64| -> f64 {
+        let mut cands = vec![t0, t1];
+        curve_stationary_params_2d(c, t0, t1, n2, &mut cands);
+        let mut max_align = 0.0_f64;
+        for tc in cands {
+            let q = c.eval(tc);
+            let pw = cx.wv([q[0], q[1], z_int]);
+            if (dot3(dir_world, pw) - best).abs() <= tol {
+                let tg = c.tangent(tc);
+                let nw = cx.wv([tg[1], -tg[0], 0.0]);
+                max_align = max_align.max(dot3(nw, dir_world).abs());
+            }
+        }
+        max_align
+    };
+
+    if cx.dim != 3 {
+        let Some(ed) = cx.edges.get(i as usize) else {
+            return 0.0;
+        };
+        let Some(c) = cx.curves.get(ed.curve as usize) else {
+            return 0.0;
+        };
+        return curve_align(c, ed.t0, ed.t1, 0.0);
+    }
+
+    let Some(f) = cx.faces.get(i as usize) else {
+        return 0.0;
+    };
+    if cx.stack.is_none() && cx.planar.is_empty() {
+        if let Some(cx3) = cx.complex3() {
+            if let (Some(surf), Some(plc)) = (cx3.surface_of(i), cx3.tagged_plc.as_ref()) {
+                let mut max_align = 0.0_f64;
+                let far = 16.0 * f.bbox.diagonal().max(1.0);
+                let q_ext = cx.facet_project(i, add3(f.bbox.center(), mul3(dir_world, far)));
+                if (dot3(dir_world, q_ext) - best).abs() <= tol {
+                    max_align = max_align.max(dot3(surf.normal(q_ext), dir_world).abs());
+                }
+                for t in &plc.tris {
+                    if t.face_id.0 != i {
+                        continue;
+                    }
+                    for &vi in &t.v {
+                        let pv = plc.verts[vi as usize];
+                        if (dot3(dir_world, pv) - best).abs() <= tol {
+                            max_align = max_align.max(dot3(surf.normal(pv), dir_world).abs());
+                        }
+                    }
+                }
+                return max_align;
+            }
+        }
+    }
+    match f.geom {
+        FaceGeom::Lateral { edge, z0, z1 } => {
+            if n_int[2].abs() > 0.5 {
+                return 0.0;
+            }
+            let Some(ov) = cx.stack.as_ref().map(|s| &s.overlay) else {
+                return 0.0;
+            };
+            let Some(ed) = ov.edges.get(edge as usize) else {
+                return 0.0;
+            };
+            curve_align(&ov.curves[ed.curve as usize], ed.t0, ed.t1, 0.5 * (z0 + z1))
+        }
+        FaceGeom::Quadric(b) => match b {
+            crate::prim::Body::Sphere { .. } | crate::prim::Body::Torus { .. } => 1.0,
+            crate::prim::Body::CylSide { .. } => {
+                if n_int[2].abs() > 0.5 {
+                    0.0
+                } else {
+                    1.0
+                }
+            }
+            crate::prim::Body::Cone { r0, r1, h, .. } | crate::prim::Body::ConeSide { r0, r1, h, .. } => {
+                let s = h.hypot(r0 - r1);
+                if s <= 0.0 {
+                    0.0
+                } else if n_int[2].abs() > 0.5 {
+                    (r0 - r1).abs() / s
+                } else {
+                    h / s
+                }
+            }
+            crate::prim::Body::Disk { .. } | crate::prim::Body::Annulus { .. } => 0.0,
+        },
+        FaceGeom::Planar { .. } | FaceGeom::Cap { .. } => {
+            if let Some(surf) = cx.facet_surface(i) {
+                let probe = add3(f.bbox.center(), mul3(dir_world, 16.0 * f.bbox.diagonal().max(1.0)));
+                dot3(surf.project(probe).n, dir_world).abs()
+            } else {
+                0.0
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::GeomErrorKind;
+    use crate::eval::Tier;
+    use crate::model::{Keep, Model, TStep};
+
+    #[test]
+    fn adjacent_uses_shared_edge_in_3d_and_shared_vertex_in_2d() {
+        // 2x2 grid of 3D boxes: (0,0) and (1,1) top caps share corner vertex (1,1,1) ONLY, NOT a 3D edge!
+        let mut m = Model::new_3d();
+        let b00 = m.box_("b00", (0.0, 0.0, 0.0), (1.0, 1.0, 1.0));
+        let b10 = m.box_("b10", (1.0, 0.0, 0.0), (2.0, 1.0, 1.0));
+        let b01 = m.box_("b01", (0.0, 1.0, 0.0), (1.0, 2.0, 1.0));
+        let b11 = m.box_("b11", (1.0, 1.0, 0.0), (2.0, 2.0, 1.0));
+        m.overlay(&[("r00", b00), ("r10", b10), ("r01", b01), ("r11", b11)]);
+        let ev = m.eval(Tier::Complex).unwrap();
+
+        let top00 = ev.resolve(&Selector::parse("boundary(region(r00)) & plane(z = 1)").unwrap()).unwrap().set;
+        let top11 = ev.resolve(&Selector::parse("boundary(region(r11)) & plane(z = 1)").unwrap()).unwrap().set;
+        let top10 = ev.resolve(&Selector::parse("boundary(region(r10)) & plane(z = 1)").unwrap()).unwrap().set;
+        let top01 = ev.resolve(&Selector::parse("boundary(region(r01)) & plane(z = 1)").unwrap()).unwrap().set;
+        assert_eq!(top00.ids.len(), 1);
+        assert_eq!(top11.ids.len(), 1);
+
+        let adj = ev.resolve(&Selector::parse("adjacent(boundary(region(r00)) & plane(z = 1))").unwrap()).unwrap().set;
+        assert_eq!(adj.kind, EntityKind::Faces);
+        assert!(adj.ids.contains(&top10.ids[0]) && adj.ids.contains(&top01.ids[0]));
+        assert!(
+            !adj.ids.contains(&top11.ids[0]),
+            "shared-edge 3D adjacent(...) must NOT include diagonal corner-only neighbor"
+        );
+
+        // Region adjacency is also shared-face (r00 adjacent to r10 and r01, NOT diagonal r11)
+        let radj = ev.resolve(&Selector::parse("adjacent(region(r00))").unwrap()).unwrap().set;
+        let r11_id = ev.resolve(&Selector::parse("region(r11)").unwrap()).unwrap().set.ids[0];
+        assert_eq!(radj.ids.len(), 2);
+        assert!(!radj.ids.contains(&r11_id));
+
+        // Rejecting invalid kind (Edges in 3D) cleanly
+        let err = ev.resolve(&Selector::parse("adjacent(creases(boundary(region(r00))))").unwrap()).unwrap_err();
+        assert_eq!(err.kind(), GeomErrorKind::BadSelector);
+
+        // 2D shared-vertex edge adjacency
+        let mut m2 = Model::new_2d();
+        let r = m2.rect("r", (0.0, 0.0), (2.0, 1.0));
+        m2.overlay(&[("r", r)]);
+        let ev2 = m2.eval(Tier::Complex).unwrap();
+        let adj2 = ev2.resolve(&Selector::parse("adjacent(name(r.top))").unwrap()).unwrap().set;
+        assert_eq!(adj2.kind, EntityKind::Edges);
+        assert_eq!(adj2.ids.len(), 2); // r.left and r.right, NOT r.bottom
+    }
+
+    #[test]
+    fn kind_elliptic_cylinder_parses_round_trips_and_resolves() {
+        let s1 = Selector::parse("kind(elliptic_cylinder)").unwrap();
+        let s2 = Selector::parse("kind(elliptic cylinder)").unwrap();
+        assert_eq!(s1, Selector::Kind(SurfKind::EllipticCylinder));
+        assert_eq!(s1, s2);
+        assert_eq!(s1.to_string(), "kind(elliptic_cylinder)");
+        assert_eq!(Selector::parse(&s1.to_string()).unwrap(), s1);
+        let json = serde_json::to_string(&s1).unwrap();
+        assert_eq!(serde_json::from_str::<Selector>(&json).unwrap(), s1);
+
+        let mut m = Model::new_3d();
+        let host = m.box_("host", (-10.0, -10.0, -1.0), (10.0, 10.0, 4.0));
+        let cyl = m.cylinder("cyl", (-4.0, 0.0, 0.0), 1.0, 2.0);
+        let ep = m.ellipse("ep", (4.0, 0.0), (2.0, 1.0), 15.0);
+        let ec = m.extrude_along("ec", Axis::Z, ep, 0.0, 2.0);
+        m.overlay(&[("host", host), ("cyl", cyl), ("ec", ec)]);
+        let ev = m.eval(Tier::Complex).unwrap();
+
+        let ell_set = ev.resolve(&s1).unwrap().set;
+        let cyl_set = ev.resolve(&Selector::parse("kind(cylinder)").unwrap()).unwrap().set;
+        assert_eq!(ell_set.kind, EntityKind::Faces);
+        assert_eq!(ell_set.ids.len(), 1);
+        assert_eq!(cyl_set.ids.len(), 1);
+        assert_ne!(ell_set.ids, cyl_set.ids);
+    }
+
+    #[test]
+    fn oblique_plane_vec_parses_round_trips_and_selects_slanted_faces() {
+        for txt in ["plane([1, 1, 0], 1)", "plane([1, 1, 0], 1, 1e-6)", "plane(z = 0)", "plane(y = 0.5, 1e-9)"] {
+            let s = Selector::parse(txt).unwrap();
+            let printed = s.to_string();
+            assert_eq!(Selector::parse(&printed).unwrap(), s);
+            assert_eq!(Selector::parse(&printed).unwrap().to_string(), printed);
+            let j = serde_json::to_string(&s).unwrap();
+            assert_eq!(serde_json::from_str::<Selector>(&j).unwrap(), s);
+        }
+        assert!(Selector::parse("plane(q = 1)").is_err());
+
+        let mut m = Model::new_3d();
+        let b = m.box_("blk", (0.0, 0.0, 0.0), (1.0, 1.0, 1.0));
+        m.overlay(&[("blk", b)]);
+        m.cut("slant", (1.0, 1.0, 0.0), 1.0, Keep::Below);
+        let ev = m.eval(Tier::Complex).unwrap();
+
+        let want = ev.resolve(&Selector::parse("name(slant.cut)").unwrap()).unwrap().set;
+        let got1 = ev.resolve(&Selector::parse("plane([1, 1, 0], 1)").unwrap()).unwrap().set;
+        let got2 = ev.resolve(&Selector::parse("plane([1, 1, 0], 1, 1e-6)").unwrap()).unwrap().set;
+        assert_eq!(got1, want);
+        assert_eq!(got2, want);
+    }
+
+    #[test]
+    fn creases_and_edges_alias_select_3d_edges_and_reject_invalid_inputs() {
+        let s_canon = Selector::parse("creases(boundary(region(core)))").unwrap();
+        let s_alias = Selector::parse("edges(boundary(region(core)))").unwrap();
+        assert_eq!(s_canon, s_alias);
+        assert_eq!(s_canon.to_string(), "creases(boundary(region(core)))");
+        let j = serde_json::to_string(&s_canon).unwrap();
+        assert_eq!(serde_json::from_str::<Selector>(&j).unwrap(), s_canon);
+
+        let mut m = Model::new_3d();
+        let clad = m.box_("clad", (-2.0, -2.0, -2.0), (2.0, 2.0, 2.0));
+        let core = m.box_("core", (-0.5, -0.5, -0.5), (0.5, 0.5, 0.5));
+        m.overlay(&[("clad", clad), ("core", core)]);
+        let ev = m.eval(Tier::Complex).unwrap();
+
+        let cr = ev.resolve(&s_canon).unwrap().set;
+        assert_eq!(cr.kind, EntityKind::Edges);
+        assert_eq!(cr.ids.len(), 12);
+
+        // Top 4 creases via polymorphic in_box in both orders
+        let top_a = ev
+            .resolve(&Selector::parse("creases(boundary(region(core))) & in_box([-1, -1, 0.4], [1, 1, 0.6])").unwrap())
+            .unwrap()
+            .set;
+        let top_b = ev
+            .resolve(&Selector::parse("in_box([-1, -1, 0.4], [1, 1, 0.6]) & creases(boundary(region(core)))").unwrap())
+            .unwrap()
+            .set;
+        assert_eq!(top_a, top_b);
+        assert_eq!(top_a.ids.len(), 4);
+
+        // Passing Regions instead of Faces in 3D is a BadSelector error
+        let err3 = ev.resolve(&Selector::parse("creases(region(core))").unwrap()).unwrap_err();
+        assert_eq!(err3.kind(), GeomErrorKind::BadSelector);
+
+        // Calling creases(...) on a 2D model is a BadSelector error
+        let mut m2 = Model::new_2d();
+        let r = m2.rect("r", (0.0, 0.0), (1.0, 1.0));
+        m2.overlay(&[("r", r)]);
+        let ev2 = m2.eval(Tier::Complex).unwrap();
+        let err2 = ev2.resolve(&Selector::parse("creases(boundary(region(r)))").unwrap()).unwrap_err();
+        assert_eq!(err2.kind(), GeomErrorKind::BadSelector);
+    }
+
+    #[test]
+    fn extreme_resolves_curved_bodies_cylinders_elliptic_cylinders_and_cones() {
+        let mut m = Model::new_3d();
+        let host = m.box_("host", (-15.0, -15.0, -5.0), (15.0, 15.0, 10.0));
+        let sph = m.sphere("sph", (-8.0, 0.0, 3.0), 1.2);
+        let tor = m.torus("tor", (0.0, -8.0, 3.0), 2.0, 0.5);
+        let cyl = m.cylinder("cyl", (8.0, 0.0, 0.0), 1.1, 2.5);
+        let ep = m.ellipse("ep", (0.0, 8.0), (2.2, 0.9), 30.0);
+        let ell = m.extrude_along("ell", Axis::Z, ep, 0.0, 2.5);
+        let cone = m.cone("cone", (8.0, 8.0, 0.0), 1.5, 0.5, 2.0);
+        m.overlay(&[("host", host), ("sph", sph), ("tor", tor), ("cyl", cyl), ("ell", ell), ("cone", cone)]);
+        let ev = m.eval(Tier::Complex).unwrap();
+
+        // Sphere: extreme(+z) and extreme(-x) both select its closed spherical face
+        let sph_z = ev.resolve(&Selector::parse("boundary(region(sph)) & extreme(+z)").unwrap()).unwrap().set;
+        let sph_x = ev.resolve(&Selector::parse("boundary(region(sph)) & extreme(-x)").unwrap()).unwrap().set;
+        assert_eq!(sph_z.ids.len(), 1);
+        assert_eq!(sph_z, sph_x);
+        assert_eq!(ev.complex().facet_kind(sph_z.ids[0]), "sphere");
+
+        // Torus: extreme(+z) and extreme(+x) both select the torus face
+        let tor_z = ev.resolve(&Selector::parse("boundary(region(tor)) & extreme(+z)").unwrap()).unwrap().set;
+        let tor_x = ev.resolve(&Selector::parse("boundary(region(tor)) & extreme(+x)").unwrap()).unwrap().set;
+        assert_eq!(tor_z.ids.len(), 1);
+        assert_eq!(tor_z, tor_x);
+        assert_eq!(ev.complex().facet_kind(tor_z.ids[0]), "torus");
+
+        // Circular cylinder: extreme(+z) -> flat top cap; extreme(+x) -> curved cylinder side wall
+        let cyl_z = ev.resolve(&Selector::parse("boundary(region(cyl)) & extreme(+z)").unwrap()).unwrap().set;
+        let cyl_x = ev.resolve(&Selector::parse("boundary(region(cyl)) & extreme(+x)").unwrap()).unwrap().set;
+        assert_eq!(cyl_z.ids.len(), 1);
+        assert_eq!(cyl_x.ids.len(), 1);
+        assert_eq!(ev.complex().facet_kind(cyl_z.ids[0]), "plane");
+        assert_eq!(ev.complex().facet_kind(cyl_x.ids[0]), "cylinder");
+
+        // Rotated elliptic cylinder: extreme(+z) -> flat top cap; extreme(+x) / extreme(+y) -> elliptic cylinder side wall
+        let ell_z = ev.resolve(&Selector::parse("boundary(region(ell)) & extreme(+z)").unwrap()).unwrap().set;
+        let ell_x = ev.resolve(&Selector::parse("boundary(region(ell)) & extreme(+x)").unwrap()).unwrap().set;
+        let ell_y = ev.resolve(&Selector::parse("boundary(region(ell)) & extreme(+y)").unwrap()).unwrap().set;
+        assert_eq!(ell_z.ids.len(), 1);
+        assert_eq!(ell_x.ids.len(), 1);
+        assert_eq!(ell_x, ell_y);
+        assert_eq!(ev.complex().facet_kind(ell_z.ids[0]), "plane");
+        assert_eq!(ev.complex().facet_kind(ell_x.ids[0]), "elliptic cylinder");
+
+        // Cone frustum: extreme(+z) -> flat top disk; extreme(+x) -> sloped ConeSide
+        let cone_z = ev.resolve(&Selector::parse("boundary(region(cone)) & extreme(+z)").unwrap()).unwrap().set;
+        let cone_x = ev.resolve(&Selector::parse("boundary(region(cone)) & extreme(+x)").unwrap()).unwrap().set;
+        assert_eq!(cone_z.ids.len(), 1);
+        assert_eq!(cone_x.ids.len(), 1);
+        assert_eq!(ev.complex().facet_kind(cone_z.ids[0]), "plane");
+        assert_eq!(ev.complex().facet_kind(cone_x.ids[0]), "cone");
+
+        // Also check rotated polyhedron unused helper import sanity
+        let _ = TStep::Translate([Expr::Num(0.0), Expr::Num(0.0), Expr::Num(0.0)]);
     }
 }

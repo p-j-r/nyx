@@ -21,7 +21,7 @@ use crate::meshing::pml_cyl::{
 use crate::meshing::pml_geom::{compute_min_pml_scaled_jacobian, PmlReport};
 use crate::meshing::pml_sphere::{build_pml_sphere_3d_with_edges, SpherePmlSpec3d};
 use geom::model::{PmlCoordKind, PmlGrowMode, PmlRole, RegionKind};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// What [`structured_pml_3d_native`] returns.
 #[derive(Clone)]
@@ -821,11 +821,23 @@ fn nearest_outer_label_3d(
         )
     })?;
     let cx = ev.complex();
+    let c3_non_stack = (cx.stack.is_none() && cx.planar.is_empty()).then(|| ev.complex3()).flatten();
     if let Some(wn) = want_normal {
         let aligned: Vec<usize> = cands
             .iter()
             .copied()
             .filter(|&fi| {
+                if let Some(c3) = c3_non_stack {
+                    if let Some(surf) = c3.surface_of(fi) {
+                        if surf.min_radius_of_curvature().is_some() {
+                            return true;
+                        }
+                        let sn = surf.normal(p);
+                        if dot3(sn, wn).abs() > 0.35 {
+                            return true;
+                        }
+                    }
+                }
                 if cx.facet_radius(fi).is_some() {
                     true
                 } else {
@@ -838,9 +850,70 @@ fn nearest_outer_label_3d(
             return Ok(lab);
         }
     }
+    if let Some(c3) = c3_non_stack {
+        let mut best: Option<(f64, i32)> = None;
+        for &fi in cands {
+            let Some(surf) = c3.surface_of(fi) else { continue };
+            let Some(lab) = g.labels.label_of_edge(fi) else { continue };
+            let hit = surf.project(p);
+            if hit.dist.is_finite() && best.is_none_or(|(bd, _)| hit.dist < bd) {
+                best = Some((hit.dist, lab));
+            }
+        }
+        if let Some((_, lab)) = best {
+            return Ok(lab);
+        }
+    }
     table
         .nearest_of(p, cands.iter().map(|&i| i as usize))
         .ok_or_else(|| "no candidate face".to_string())
+}
+
+/// Verifies that exterior boundary facets of `mesh` conform within geometric tolerance to the
+/// analytic `Complex3` / `TaggedPlc` outer shell surfaces when `ev.complex3()` is present (`F2.3`).
+pub fn verify_tagged_plc_pml_shell_tolerance(
+    ev: &geom::eval::Evaluated,
+    labels: &geom::labels::LabelMap,
+    mesh: &SimplexMesh,
+) -> Result<(), String> {
+    let Some(c3) = ev.complex3() else {
+        return Ok(());
+    };
+    if ev.tagged_plc().is_none() || mesh.dim != 3 || mesh.n_facets() == 0 {
+        return Ok(());
+    }
+    let (lo, hi) = mesh.bbox();
+    let diag = ((hi[0] - lo[0]).powi(2) + (hi[1] - lo[1]).powi(2) + (hi[2] - lo[2]).powi(2))
+        .sqrt()
+        .max(1e-12);
+    let tol = (1e-2 * diag).max(c3.tol * 64.0).max(1e-6);
+
+    for f in 0..mesh.n_facets() {
+        let fv = mesh.facet(f);
+        let fids = crate::meshing::geomdrive3::face_ids_for_label(labels, mesh.facet_labels[f]);
+        if fids.is_empty() {
+            continue;
+        }
+        for &vi in fv {
+            let ps = mesh.point(vi as usize);
+            let p = [ps[0], ps[1], ps[2]];
+            let mut best_d = f64::INFINITY;
+            let mut checked = false;
+            for &fid in &fids {
+                if let Some(surf) = c3.surface_of(fid.0) {
+                    best_d = best_d.min(surf.project(p).dist);
+                    checked = true;
+                }
+            }
+            if checked && best_d > tol {
+                return Err(format!(
+                    "TaggedPlc/Complex3 shell tolerance exceeded on facet {f} vertex {vi} (label {}): dist {best_d:.3e} > tol {tol:.3e}",
+                    mesh.facet_labels[f]
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 type PhysPart3d = (
@@ -953,4 +1026,254 @@ fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
         a[2] * b[0] - a[0] * b[2],
         a[0] * b[1] - a[1] * b[0],
     ]
+}
+
+// ------------------------------------------------------------------ 3D AMR + Structured PML compatibility
+
+/// Verification summary for conformity and smooth gradation across the physical / structured-PML
+/// interface of a 3D mixed-cell (`Tet` + `Prism`/`Hex`) mesh after AMR.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PmlAmrConformityReport {
+    /// True when every physical/PML interface triangle conforms 1-to-1 with zero hanging nodes
+    /// and valid curved interface edges.
+    pub conforming: bool,
+    pub physical_cells: usize,
+    pub pml_cells: usize,
+    /// Number of conforming shared triangles between physical cells and structured PML cells.
+    pub interface_triangles: usize,
+    /// Unmatched physical-side or PML-side triangles lying on the interface box/shell (hanging nodes).
+    pub hanging_interface_facets: usize,
+    /// Interface edges carrying invalid (non-finite) curved mid-edge nodes.
+    pub invalid_curved_interface_edges: usize,
+    pub min_interface_edge_len: f64,
+    pub max_interface_edge_len: f64,
+    /// Largest edge-length ratio between two interface triangles sharing an edge (`1.0` when uniform).
+    pub max_interface_grading_ratio: f64,
+    pub issues: Vec<String>,
+}
+
+/// Verifies that the physical core (`label ∉ pml_domains`) and structured PML layers
+/// (`label ∈ pml_domains`) of a 3D `CellMesh<3>` conform 1-to-1 across their shared interface
+/// triangles with zero hanging nodes and reports interface edge-length gradation statistics.
+pub fn verify_pml_amr_interface_conformity(
+    mesh: &CellMesh<3>,
+    pml_domains: &[i32],
+) -> PmlAmrConformityReport {
+    let pml_set: HashSet<i32> = pml_domains.iter().copied().collect();
+    let mut physical_cells = 0usize;
+    let mut pml_cells = 0usize;
+
+    // Count sorted triangular faces on physical side vs PML side, plus vertices owned by each side.
+    let mut phys_tri_count: BTreeMap<[u32; 3], u32> = BTreeMap::new();
+    let mut pml_tri_count: BTreeMap<[u32; 3], u32> = BTreeMap::new();
+    let mut phys_verts: HashSet<u32> = HashSet::new();
+    let mut pml_verts: HashSet<u32> = HashSet::new();
+
+    for c in 0..mesh.n_cells() {
+        let is_pml = pml_set.contains(&mesh.label[c]);
+        if is_pml {
+            pml_cells += 1;
+        } else {
+            physical_cells += 1;
+        }
+        let vs = mesh.cell(c);
+        for &v in vs {
+            if is_pml {
+                pml_verts.insert(v);
+            } else {
+                phys_verts.insert(v);
+            }
+        }
+        for face in mesh.types[c].faces() {
+            if face.len() == 3 {
+                let mut k = [vs[face[0] as usize], vs[face[1] as usize], vs[face[2] as usize]];
+                k.sort_unstable();
+                let map = if is_pml { &mut pml_tri_count } else { &mut phys_tri_count };
+                *map.entry(k).or_insert(0) += 1;
+            }
+        }
+    }
+
+    let mut issues = Vec::new();
+    let mut shared_tris: Vec<[u32; 3]> = Vec::new();
+    let mut hanging_interface_facets = 0usize;
+
+    // A triangle on the physical outer boundary (`phys_cnt == 1`) whose vertices touch the PML
+    // MUST match a PML-side boundary triangle (`pml_cnt == 1`) 1-to-1; otherwise there is a hanging node.
+    for (&tri, &pcnt) in &phys_tri_count {
+        if let Some(&qcnt) = pml_tri_count.get(&tri) {
+            if pcnt == 1 && qcnt == 1 {
+                shared_tris.push(tri);
+            } else {
+                hanging_interface_facets += 1;
+                issues.push(format!(
+                    "non-manifold physical/PML interface triangle {tri:?} (phys={pcnt}, pml={qcnt})"
+                ));
+            }
+        } else if pcnt == 1 && tri.iter().all(|v| pml_verts.contains(v)) {
+            hanging_interface_facets += 1;
+            issues.push(format!(
+                "unmatched physical interface triangle {tri:?} touches PML vertices without a matching PML face"
+            ));
+        }
+    }
+    for (&tri, &qcnt) in &pml_tri_count {
+        if !phys_tri_count.contains_key(&tri) && qcnt == 1 && tri.iter().all(|v| phys_verts.contains(v)) {
+            hanging_interface_facets += 1;
+            issues.push(format!(
+                "unmatched PML interface triangle {tri:?} touches physical vertices without a matching physical face"
+            ));
+        }
+    }
+
+    // Interface edge lengths, adjacent-triangle grading ratio, and curved edge sanity.
+    let mut min_len = f64::INFINITY;
+    let mut max_len = 0.0f64;
+    let mut edge_tris: BTreeMap<[u32; 2], Vec<f64>> = BTreeMap::new();
+    let mut invalid_curved_interface_edges = 0usize;
+    let mut seen_edges: BTreeSet<[u32; 2]> = BTreeSet::new();
+
+    for &tri in &shared_tris {
+        let p = [
+            mesh.points[tri[0] as usize],
+            mesh.points[tri[1] as usize],
+            mesh.points[tri[2] as usize],
+        ];
+        let lens = [
+            dot3(sub3(p[1], p[0]), sub3(p[1], p[0])).sqrt(),
+            dot3(sub3(p[2], p[1]), sub3(p[2], p[1])).sqrt(),
+            dot3(sub3(p[0], p[2]), sub3(p[0], p[2])).sqrt(),
+        ];
+        let tri_mean = (lens[0] + lens[1] + lens[2]) / 3.0;
+        for (k, &(i, j)) in [(0usize, 1usize), (1, 2), (2, 0)].iter().enumerate() {
+            let l = lens[k];
+            min_len = min_len.min(l);
+            max_len = max_len.max(l);
+            let ek = [tri[i].min(tri[j]), tri[i].max(tri[j])];
+            edge_tris.entry(ek).or_default().push(tri_mean);
+            if seen_edges.insert(ek) {
+                if let Some(q) = mesh.edge_node(ek[0], ek[1]) {
+                    if !q.iter().all(|x| x.is_finite()) {
+                        invalid_curved_interface_edges += 1;
+                        issues.push(format!("non-finite curved mid-edge node on interface edge {ek:?}"));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut max_ratio = 1.0f64;
+    for sizes in edge_tris.values() {
+        if sizes.len() >= 2 {
+            let lo = sizes.iter().copied().fold(f64::INFINITY, f64::min);
+            let hi = sizes.iter().copied().fold(0.0f64, f64::max);
+            if lo > 0.0 {
+                max_ratio = max_ratio.max(hi / lo);
+            }
+        }
+    }
+
+    let conforming = hanging_interface_facets == 0
+        && invalid_curved_interface_edges == 0
+        && (pml_cells == 0 || !shared_tris.is_empty());
+    if pml_cells > 0 && shared_tris.is_empty() {
+        issues.push("PML cells are present but share zero conforming interface triangles with physical cells".into());
+    }
+
+    PmlAmrConformityReport {
+        conforming,
+        physical_cells,
+        pml_cells,
+        interface_triangles: shared_tris.len(),
+        hanging_interface_facets,
+        invalid_curved_interface_edges,
+        min_interface_edge_len: if min_len.is_finite() { min_len } else { 0.0 },
+        max_interface_edge_len: max_len,
+        max_interface_grading_ratio: max_ratio,
+        issues,
+    }
+}
+
+/// Re-extrudes graded, strictly conforming structured 3D PML shells (`Prism` + `Hex`) from an
+/// AMR-adapted physical interior mesh and verifies 1-to-1 interface conformity (`0` hanging nodes).
+///
+/// Preserves existing `build_pml` / `structured_pml_3d*` contracts without perturbing non-AMR paths.
+pub fn rebuild_structured_pml_for_amr(
+    adapted_physical: MeshedGeom,
+    curved: bool,
+) -> Result<(CellMesh<3>, PmlReport, PmlAmrConformityReport), String> {
+    let pml_domains: Vec<i32> = {
+        let mut v: Vec<i32> = adapted_physical
+            .eval
+            .pml_regions()
+            .iter()
+            .filter_map(|p| adapted_physical.labels.domains.get(p.region as usize).map(|d| d.id))
+            .collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    };
+    match structured_pml_3d_native_with_curved(adapted_physical, curved)? {
+        Native3::Unchanged(g, rep) => {
+            let cm = match g.cells {
+                Some(Mesh::D3(c)) => c,
+                _ => match g.into_exchange_mesh()? {
+                    Mesh::D3(c) => c,
+                    Mesh::D2(_) => return Err("rebuild_structured_pml_for_amr requires a 3D mesh".into()),
+                },
+            };
+            let conf = verify_pml_amr_interface_conformity(&cm, &pml_domains);
+            Ok((cm, rep, conf))
+        }
+        Native3::Cells(cm, rep) => {
+            let conf = verify_pml_amr_interface_conformity(&cm, &pml_domains);
+            if !conf.conforming {
+                return Err(format!(
+                    "AMR structured PML interface conformity check failed: {}",
+                    conf.issues.join("; ")
+                ));
+            }
+            Ok((cm, rep, conf))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mesh::cells::CellType;
+
+    #[test]
+    fn verify_pml_amr_conformity_accepts_matching_interface_and_catches_hanging_nodes() {
+        // 1. Conforming physical tet (0,1,2,3) sharing base triangle (0,1,2) with a PML prism (0,1,2 -> 4,5,6)
+        let mut ok_mesh = CellMesh::<3>::new();
+        ok_mesh.points = vec![
+            [0.0, 0.0, 0.0], // 0
+            [1.0, 0.0, 0.0], // 1
+            [0.0, 1.0, 0.0], // 2
+            [0.0, 0.0, 1.0], // 3 (physical apex)
+            [0.0, 0.0, -1.0], // 4 (PML extruded bottom)
+            [1.0, 0.0, -1.0], // 5
+            [0.0, 1.0, -1.0], // 6
+        ];
+        ok_mesh.push_cell(CellType::Tet, &[0, 1, 2, 3], 1);
+        ok_mesh.push_cell(CellType::Prism, &[4, 5, 6, 0, 1, 2], 2);
+        let rep_ok = verify_pml_amr_interface_conformity(&ok_mesh, &[2]);
+        assert!(rep_ok.conforming, "conforming Tet+Prism must pass: {:?}", rep_ok.issues);
+        assert_eq!(rep_ok.physical_cells, 1);
+        assert_eq!(rep_ok.pml_cells, 1);
+        assert_eq!(rep_ok.interface_triangles, 1);
+        assert_eq!(rep_ok.hanging_interface_facets, 0);
+
+        // 2. Non-conforming mesh: physical tet split along edge (0,1) at midpoint 7 while PML prism still uses (0,1,2)
+        let mut bad_mesh = CellMesh::<3>::new();
+        bad_mesh.points = ok_mesh.points.clone();
+        bad_mesh.points.push([0.5, 0.0, 0.0]); // 7 (hanging midpoint on interface)
+        bad_mesh.push_cell(CellType::Tet, &[0, 7, 2, 3], 1);
+        bad_mesh.push_cell(CellType::Tet, &[7, 1, 2, 3], 1);
+        bad_mesh.push_cell(CellType::Prism, &[4, 5, 6, 0, 1, 2], 2);
+        let rep_bad = verify_pml_amr_interface_conformity(&bad_mesh, &[2]);
+        assert!(!rep_bad.conforming, "hanging-node interface must be rejected");
+        assert!(rep_bad.hanging_interface_facets >= 1);
+    }
 }

@@ -100,6 +100,15 @@ pub struct OpenWf {
     pub undo: HashMap<String, Vec<String>>,
     pub redo: HashMap<String, Vec<String>>,
     pub undo_head: Option<String>,
+    /// Nyx v0.5 calm instrument shell state (`calm.rs`)
+    pub drawer_open: bool,
+    pub drawer_tucked: bool,
+    pub overview_open: bool,
+    pub overview_pos: Option<egui::Pos2>,
+    pub subcard: Option<crate::calm::SubCard>,
+    pub subcard_pos: Option<egui::Pos2>,
+    pub split_results: bool,
+    pub parked_regions: BTreeSet<String>,
 }
 
 impl OpenWf {
@@ -144,6 +153,14 @@ impl OpenWf {
             undo: HashMap::new(),
             redo: HashMap::new(),
             undo_head: None,
+            drawer_open: true,
+            drawer_tucked: false,
+            overview_open: false,
+            overview_pos: None,
+            subcard: None,
+            subcard_pos: None,
+            split_results: false,
+            parked_regions: BTreeSet::new(),
         }
     }
 
@@ -1922,6 +1939,11 @@ impl App {
             let on_dash = self.shell.page == Page::Dashboard;
             let mut go_dash = crate::kit::tab(ui, "dashboard", "Dashboard", on_dash, None, false).select.clicked();
             let mut close = None;
+            let mut close_others: Option<String> = None;
+            let mut pin_tab: Option<String> = None;
+            let mut notes_tab: Option<String> = None;
+            let mut versions_tab: Option<String> = None;
+            let mut folder_tab: Option<String> = None;
             let mut show = None;
             let mut open_recent = None;
             let gap = ui.spacing().item_spacing.x;
@@ -1991,13 +2013,46 @@ impl App {
                     crate::kit::State::Done
                 };
                 let hit = crate::kit::tab(ui, ("tab", id), title, on, Some(state), true);
-                hit.select.clone().on_hover_text(format!("{} · {}", w.title(), state.word()));
+                let has_dir = w.dir.is_some();
+                let pinned = w.dir.as_ref().is_some_and(|d| d.wf.pinned);
+                hit.select.clone().on_hover_text(format!("{} · {} (right-click for menu)", w.title(), state.word()));
                 if hit.select.clicked() {
                     show = Some(id.clone());
                 }
                 if hit.select.middle_clicked() {
                     close = Some(id.clone());
                 }
+                hit.select.context_menu(|ui| {
+                    if !on && ui.button("Switch to tab").clicked() {
+                        show = Some(id.clone());
+                        ui.close();
+                    }
+                    if ui.button(if pinned { "Unpin from dashboard" } else { "Pin to dashboard" }).clicked() {
+                        pin_tab = Some(id.clone());
+                        ui.close();
+                    }
+                    if ui.button("Notes").clicked() {
+                        notes_tab = Some(id.clone());
+                        ui.close();
+                    }
+                    if ui.add_enabled(has_dir, egui::Button::new("Versions…")).clicked() {
+                        versions_tab = Some(id.clone());
+                        ui.close();
+                    }
+                    if ui.add_enabled(has_dir, egui::Button::new("Open workflow folder")).clicked() {
+                        folder_tab = Some(id.clone());
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("Close tab (Ctrl+W)").clicked() {
+                        close = Some(id.clone());
+                        ui.close();
+                    }
+                    if ui.add_enabled(ids.len() > 1, egui::Button::new("Close other tabs")).clicked() {
+                        close_others = Some(id.clone());
+                        ui.close();
+                    }
+                });
                 if let Some(c) = hit.close {
                     if c.on_hover_text("Close the tab (Ctrl+W). The workflow is already saved.").clicked() {
                         close = Some(id.clone());
@@ -2087,8 +2142,43 @@ impl App {
             if let Some(id) = show {
                 self.show_workflow(&id);
             }
+            if let Some(id) = pin_tab {
+                if self.ensure_dir(&id) {
+                    if let Some(Err(e)) = self.shell.open.get_mut(&id).and_then(|w| w.dir.as_mut()).map(|d| d.set_pinned(!d.wf.pinned)) {
+                        self.set_error(e);
+                    }
+                    self.refresh_entries();
+                }
+            }
+            if let Some(id) = notes_tab {
+                self.show_workflow(&id);
+                if let Some(w) = self.shell.open.get_mut(&id) {
+                    w.notes_open = true;
+                }
+            }
+            if let Some(id) = versions_tab {
+                self.show_workflow(&id);
+                if self.shell.open.get(&id).is_some_and(|w| w.dir.is_some()) {
+                    self.shell.sheet = Sheet::Versions;
+                    self.shell.version_sel = None;
+                }
+            }
+            if let Some(id) = folder_tab {
+                if let Some(d) = self.shell.open.get(&id).and_then(|w| w.dir.as_ref()).map(|d| d.root.clone()) {
+                    self.reveal(&d);
+                }
+            }
             if let Some(id) = close {
                 self.close_tab(&id);
+            }
+            if let Some(keep_id) = close_others {
+                let others: Vec<String> = self.shell.tabs.iter().filter(|t| *t != &keep_id).cloned().collect();
+                for oid in others {
+                    self.close_tab(&oid);
+                }
+                if self.shell.open.contains_key(&keep_id) {
+                    self.show_workflow(&keep_id);
+                }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;

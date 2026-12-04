@@ -163,19 +163,28 @@ pub struct SimplexMesh {
 }
 
 /// The distinct edges of a mesh as sorted vertex pairs, and for every cell the edge index of each
-/// local vertex pair (i < j in lexicographic order). Built by bucketing the pairs by their lower
-/// vertex and sorting the small buckets in parallel, so large meshes take seconds, not minutes.
+/// local vertex pair (i < j in lexicographic order). Runs sequentially without waking Rayon when
+/// `nt <= 1` (small meshes or `NYX_THREADS=1`), and buckets/sorts in parallel on large meshes.
 fn build_edges(dim: usize, cells: &[u32], nv: usize) -> (Vec<(u32, u32)>, Vec<u32>) {
-    use rayon::prelude::*;
-    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    let nloc = dim + 1;
+    if nv == 0 || !cells.len().is_multiple_of(nloc) {
+        return (Vec::new(), Vec::new());
+    }
+    let nc = cells.len() / nloc;
+    let nt = if nc < 20_000 { 1 } else { crate::par::threads() };
+    build_edges_with_threads(dim, cells, nv, nt)
+}
+
+fn build_edges_with_threads(dim: usize, cells: &[u32], nv: usize, nt_req: usize) -> (Vec<(u32, u32)>, Vec<u32>) {
     let nloc = dim + 1;
     let npair = nloc * (nloc - 1) / 2;
     if nv == 0 || !cells.len().is_multiple_of(nloc) || cells.iter().any(|&v| (v as usize) >= nv) {
         return (Vec::new(), Vec::new());
     }
     let nc = cells.len() / nloc;
-    let nt = if nc < 20_000 { 1 } else { crate::par::threads() };
-    let cchunk = nc.div_ceil(nt).max(1);
+    if nc == 0 {
+        return (Vec::new(), Vec::new());
+    }
     let pairs_of = |c: usize, f: &mut dyn FnMut(u32, u32)| {
         let v = &cells[c * nloc..(c + 1) * nloc];
         for i in 0..nloc {
@@ -184,6 +193,63 @@ fn build_edges(dim: usize, cells: &[u32], nv: usize) -> (Vec<(u32, u32)>, Vec<u3
             }
         }
     };
+
+    if nt_req <= 1 {
+        let mut start = vec![0usize; nv + 1];
+        for c in 0..nc {
+            pairs_of(c, &mut |a, _| {
+                start[a as usize + 1] += 1;
+            });
+        }
+        for v in 0..nv {
+            start[v + 1] += start[v];
+        }
+        let mut cursor = start[..nv].to_vec();
+        let mut buf = vec![0u32; start[nv]];
+        for c in 0..nc {
+            pairs_of(c, &mut |a, b| {
+                let pos = cursor[a as usize];
+                cursor[a as usize] = pos + 1;
+                buf[pos] = b;
+            });
+        }
+        let mut edges: Vec<(u32, u32)> = Vec::with_capacity(start[nv] / 2 + 1);
+        let mut estart = vec![0usize; nv + 1];
+        for v in 0..nv {
+            let bucket = &mut buf[start[v]..start[v + 1]];
+            bucket.sort_unstable();
+            let mut last = u32::MAX;
+            for &w in bucket.iter() {
+                if w != last {
+                    edges.push((v as u32, w));
+                    last = w;
+                }
+            }
+            estart[v + 1] = edges.len();
+        }
+        let mut cell_edges = vec![0u32; nc * npair];
+        for c in 0..nc {
+            let v = &cells[c * nloc..(c + 1) * nloc];
+            let out = &mut cell_edges[c * npair..(c + 1) * npair];
+            let mut k = 0;
+            for i in 0..nloc {
+                for j in i + 1..nloc {
+                    let (a, b) = (v[i].min(v[j]), v[i].max(v[j]));
+                    let range = &edges[estart[a as usize]..estart[a as usize + 1]];
+                    let pos = range.binary_search_by_key(&b, |e| e.1).expect("edge present");
+                    out[k] = (estart[a as usize] + pos) as u32;
+                    k += 1;
+                }
+            }
+        }
+        return (edges, cell_edges);
+    }
+
+    use rayon::prelude::*;
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    let _ = crate::par::threads();
+    let nt = nt_req.min(nc).max(1);
+    let cchunk = nc.div_ceil(nt).max(1);
     // 1. count the pairs per lower vertex
     let counts: Vec<AtomicU32> = (0..nv + 1).map(|_| AtomicU32::new(0)).collect();
     (0..nt).into_par_iter().for_each(|t| {
@@ -285,6 +351,80 @@ impl SimplexMesh {
         let nv = points.len() / dim;
         let (edges, cell_edges) = build_edges(dim, &cells, nv);
         SimplexMesh { dim, points, cells, cell_labels, facets, facet_labels, edges, cell_edges, edge_nodes: Vec::new(), qp_edges: Vec::new() }
+    }
+
+    /// Validated constructor checking supported dimension (`2` or `3`), non-empty finite vertex
+    /// coordinates, consistent array lengths, and valid distinct vertex indices in `cells` and `facets`.
+    pub fn try_new(
+        dim: usize,
+        points: Vec<f64>,
+        cells: Vec<u32>,
+        cell_labels: Vec<i32>,
+        facets: Vec<u32>,
+        facet_labels: Vec<i32>,
+    ) -> Result<Self, String> {
+        if dim != 2 && dim != 3 {
+            return Err(format!("unsupported mesh dimension {dim} (expected 2 or 3)"));
+        }
+        if points.is_empty() {
+            return Err("mesh points must not be empty".into());
+        }
+        if !points.len().is_multiple_of(dim) {
+            return Err(format!("points length ({}) is not a multiple of dim ({dim})", points.len()));
+        }
+        for (idx, &coord) in points.iter().enumerate() {
+            if !coord.is_finite() {
+                return Err(format!("non-finite coordinate at point {}, axis {}", idx / dim, idx % dim));
+            }
+        }
+        let n_verts = points.len() / dim;
+        let nloc = dim + 1;
+        if cells.is_empty() {
+            return Err("mesh cells must not be empty".into());
+        }
+        if !cells.len().is_multiple_of(nloc) {
+            return Err(format!("cells length ({}) is not a multiple of dim + 1 ({nloc})", cells.len()));
+        }
+        let n_cells = cells.len() / nloc;
+        if cell_labels.len() != n_cells {
+            return Err(format!(
+                "cell_labels length ({}) does not match cell count ({n_cells})",
+                cell_labels.len()
+            ));
+        }
+        for c in 0..n_cells {
+            let vs = &cells[c * nloc..(c + 1) * nloc];
+            for (i, &v) in vs.iter().enumerate() {
+                if (v as usize) >= n_verts {
+                    return Err(format!("cell {c}: vertex {v} out of bounds (n_points = {n_verts})"));
+                }
+                if vs[..i].contains(&v) {
+                    return Err(format!("cell {c}: duplicate vertex {v}"));
+                }
+            }
+        }
+        if !facets.len().is_multiple_of(dim) {
+            return Err(format!("facets length ({}) is not a multiple of dim ({dim})", facets.len()));
+        }
+        let n_facets = facets.len() / dim;
+        if facet_labels.len() != n_facets {
+            return Err(format!(
+                "facet_labels length ({}) does not match facet count ({n_facets})",
+                facet_labels.len()
+            ));
+        }
+        for f in 0..n_facets {
+            let fv = &facets[f * dim..(f + 1) * dim];
+            for (i, &v) in fv.iter().enumerate() {
+                if (v as usize) >= n_verts {
+                    return Err(format!("facet {f}: vertex {v} out of bounds (n_points = {n_verts})"));
+                }
+                if fv[..i].contains(&v) {
+                    return Err(format!("facet {f}: duplicate vertex {v}"));
+                }
+            }
+        }
+        Ok(Self::new(dim, points, cells, cell_labels, facets, facet_labels))
     }
 
     /// Verifies mesh coordinate finiteness, vertex index bounds, distinct simplex vertices, strictly
@@ -643,23 +783,51 @@ impl SimplexMesh {
     pub fn exterior_facets(&self) -> Vec<bool> {
         use std::collections::HashMap;
         let nloc = self.dim + 1;
-        let key = |v: &[u32]| -> [u32; 3] {
-            let mut k = [u32::MAX; 3];
-            for (i, &x) in v.iter().enumerate() {
-                k[i] = x;
+        let mut count: HashMap<[u32; 3], u32> =
+            HashMap::with_capacity(self.n_cells().saturating_mul(nloc) / 2);
+        if self.dim == 2 {
+            let key2 = |a: u32, b: u32| -> [u32; 3] {
+                if a <= b { [a, b, u32::MAX] } else { [b, a, u32::MAX] }
+            };
+            for c in 0..self.n_cells() {
+                let v = self.cell(c);
+                *count.entry(key2(v[1], v[2])).or_insert(0) += 1;
+                *count.entry(key2(v[0], v[2])).or_insert(0) += 1;
+                *count.entry(key2(v[0], v[1])).or_insert(0) += 1;
             }
-            k[..v.len()].sort_unstable();
-            k
-        };
-        let mut count: HashMap<[u32; 3], u32> = HashMap::new();
-        for c in 0..self.n_cells() {
-            let v = self.cell(c);
-            for skip in 0..nloc {
-                let f: Vec<u32> = (0..nloc).filter(|&i| i != skip).map(|i| v[i]).collect();
-                *count.entry(key(&f)).or_insert(0) += 1;
+            (0..self.n_facets())
+                .map(|f| {
+                    let fv = self.facet(f);
+                    count.get(&key2(fv[0], fv[1])).copied().unwrap_or(0) == 1
+                })
+                .collect()
+        } else {
+            let key3 = |mut k: [u32; 3]| -> [u32; 3] {
+                if k[0] > k[1] {
+                    k.swap(0, 1);
+                }
+                if k[1] > k[2] {
+                    k.swap(1, 2);
+                }
+                if k[0] > k[1] {
+                    k.swap(0, 1);
+                }
+                k
+            };
+            for c in 0..self.n_cells() {
+                let v = self.cell(c);
+                *count.entry(key3([v[1], v[2], v[3]])).or_insert(0) += 1;
+                *count.entry(key3([v[0], v[2], v[3]])).or_insert(0) += 1;
+                *count.entry(key3([v[0], v[1], v[3]])).or_insert(0) += 1;
+                *count.entry(key3([v[0], v[1], v[2]])).or_insert(0) += 1;
             }
+            (0..self.n_facets())
+                .map(|f| {
+                    let fv = self.facet(f);
+                    count.get(&key3([fv[0], fv[1], fv[2]])).copied().unwrap_or(0) == 1
+                })
+                .collect()
         }
-        (0..self.n_facets()).map(|f| count.get(&key(self.facet(f))).copied().unwrap_or(0) == 1).collect()
     }
 
     pub fn n_edges(&self) -> usize {
@@ -1137,6 +1305,60 @@ mod tests {
         let mut bad_curve = valid_3d();
         bad_curve.set_edge_nodes(&[([0, 1], [0.5, f64::INFINITY, 0.0])]);
         assert!(matches!(bad_curve.check(), Err(MeshIntegrityError::InvalidCurvedEdge { .. })));
+    }
+
+    #[test]
+    fn try_new_validates_inputs_and_serial_parallel_edges_match() {
+        let m2 = SimplexMesh::try_new(
+            2,
+            vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![0, 1, 2, 1, 3, 2],
+            vec![1, 2],
+            vec![0, 1, 1, 2],
+            vec![10, 20],
+        )
+        .unwrap();
+        assert_eq!(m2.exterior_facets(), vec![true, false]);
+
+        let m3 = SimplexMesh::try_new(
+            3,
+            vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            vec![0, 1, 2, 3, 1, 2, 3, 4],
+            vec![1, 2],
+            vec![0, 1, 2, 1, 2, 3],
+            vec![1, 9],
+        )
+        .unwrap();
+        assert_eq!(m3.exterior_facets(), vec![true, false]);
+
+        // Rejects invalid dimensions, empty/NaN coords, mismatched counts, OOB/repeated vertices.
+        assert!(SimplexMesh::try_new(4, vec![0.0; 16], vec![0, 1, 2, 3, 4], vec![1], vec![], vec![]).is_err());
+        assert!(SimplexMesh::try_new(2, vec![], vec![0, 1, 2], vec![1], vec![], vec![]).is_err());
+        assert!(SimplexMesh::try_new(2, vec![0.0; 5], vec![0, 1, 2], vec![1], vec![], vec![]).is_err());
+        assert!(SimplexMesh::try_new(2, vec![0.0, f64::NAN, 1.0, 0.0, 0.0, 1.0], vec![0, 1, 2], vec![1], vec![], vec![]).is_err());
+        assert!(SimplexMesh::try_new(2, vec![0.0; 6], vec![], vec![], vec![], vec![]).is_err());
+        assert!(SimplexMesh::try_new(2, vec![0.0; 6], vec![0, 1, 2], vec![1, 2], vec![], vec![]).is_err());
+        assert!(SimplexMesh::try_new(2, vec![0.0; 6], vec![0, 1, 9], vec![1], vec![], vec![]).is_err());
+        assert!(SimplexMesh::try_new(2, vec![0.0; 6], vec![0, 1, 1], vec![1], vec![], vec![]).is_err());
+        assert!(SimplexMesh::try_new(2, vec![0.0; 6], vec![0, 1, 2], vec![1], vec![0, 9], vec![1]).is_err());
+
+        // Verify sequential (`nt = 1`) and multi-threaded (`nt = 4`) edge builders match bit-for-bit.
+        let mut cells = Vec::new();
+        let nx = 12u32;
+        for j in 0..nx {
+            for i in 0..nx {
+                let v0 = j * (nx + 1) + i;
+                let v1 = v0 + 1;
+                let v2 = v0 + nx + 1;
+                let v3 = v2 + 1;
+                cells.extend_from_slice(&[v0, v1, v2, v1, v3, v2]);
+            }
+        }
+        let nv = ((nx + 1) * (nx + 1)) as usize;
+        let (e1, ce1) = build_edges_with_threads(2, &cells, nv, 1);
+        let (e4, ce4) = build_edges_with_threads(2, &cells, nv, 4);
+        assert_eq!(e1, e4);
+        assert_eq!(ce1, ce4);
     }
 }
 
