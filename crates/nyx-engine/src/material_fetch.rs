@@ -617,6 +617,7 @@ fn finalize_import(
         if let Some(dir) = checked_folder.as_deref() {
             let saved = save_toml_to_folder(dir, name, toml_text)?;
             obj.insert("saved_path".into(), Value::String(saved.to_string_lossy().into_owned()));
+            engine.reload_library();
         }
         for (k, val) in extra {
             obj.insert((*k).to_string(), val.clone());
@@ -939,6 +940,20 @@ impl Engine {
             "live_matches": live_matches,
             "live_warnings": live_warnings,
         }))
+    }
+
+    /// Validates a raw nyx material TOML against the current library, saves `<name>.toml` safely into `folder`
+    /// (rejecting symlinks and writing atomically), and reloads the base library.
+    pub fn save_material_toml(&mut self, name: &str, toml_text: &str, folder: &Path) -> Result<PathBuf, Error> {
+        check_material_size(toml_text.len(), "material content")?;
+        let name = validate_material_name(name)?;
+        let checked_dir =
+            check_save_target(self, Some(folder), name)?.ok_or_else(|| Error::invalid("missing target folder"))?;
+        let (lib, _) = self.library_resilient();
+        validate_against_library(&lib, name, toml_text).map_err(|e| Error::invalid(e.to_string()))?;
+        let saved = save_toml_to_folder(&checked_dir, name, toml_text)?;
+        self.reload_library();
+        Ok(saved)
     }
 }
 
