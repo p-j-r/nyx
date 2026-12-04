@@ -146,6 +146,7 @@
     },
     "tolerances": {
       "interface_rel": 0.03,
+      "ma_interface_rel": 0.10,
       "u_input_rel": 0.015,
       "u_d_rel": 0.01,
       "trench_depths_m": [0.0, 100.0e-9, 500.0e-9]
