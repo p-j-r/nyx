@@ -95,8 +95,11 @@ pub enum PmlRole {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Axis {
+    #[serde(alias = "x")]
     X,
+    #[serde(alias = "y")]
     Y,
+    #[serde(alias = "z")]
     Z,
 }
 
@@ -347,6 +350,7 @@ pub enum Op {
     /// 3D: cylinder from `base` along +axis (this build: axis z only); roles `side bottom top`
     Cylinder {
         base: [Expr; 3],
+        #[serde(default = "z_axis")]
         axis: Axis,
         r: Expr,
         h: Expr,

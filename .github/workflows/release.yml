@@ -231,12 +231,25 @@ jobs:
           codesign --force --deep --sign - "dmg-staging/Nyx.app"
           codesign --force --deep --sign - "dmg-staging/Set Up CLI & AI Hosts.app"
 
-          hdiutil create \
-            -volname "nyx ${VER}" \
-            -srcfolder "dmg-staging" \
-            -ov \
-            -format UDZO \
-            "release-out/nyx-${VER}-${TARGET}.dmg"
+          # Compute explicit image size with +256 MiB headroom to avoid macOS `hdiutil create -srcfolder`
+          # HFS+ auto-sizing `No space left on device` failures on signed .app bundles.
+          dmg_size_mb=$(( $(du -sm dmg-staging | awk '{print $1}') + 256 ))
+          for attempt in 1 2 3; do
+            if hdiutil create \
+              -volname "nyx ${VER}" \
+              -srcfolder "dmg-staging" \
+              -size "${dmg_size_mb}m" \
+              -ov \
+              -format UDZO \
+              "release-out/nyx-${VER}-${TARGET}.dmg"; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              exit 1
+            fi
+            echo "hdiutil create attempt ${attempt} failed; retrying in 5s..." >&2
+            sleep 5
+          done
 
           # Verify zero dynamic HDF5/MPI/zstd/OpenSSL linkage on Mach-O binaries.
           for bin in nyx nyx-worker nyx-script-worker nyx-mcp nyx-connect nyx-setup; do

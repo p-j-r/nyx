@@ -614,7 +614,7 @@ impl<'a> GeomDomain3<'a> {
     fn face_distance(&self, i: usize, p: [f64; 3], cap: f64) -> f64 {
         let b = &self.boxes[i];
         let d = (0..3).map(|k| (b.lo[k] - p[k]).max(p[k] - b.hi[k]).max(0.0).powi(2)).sum::<f64>().sqrt();
-        if d >= cap {
+        if d > cap {
             return d;
         }
         let q = self.ev.complex().facet_project(i as u32, p);

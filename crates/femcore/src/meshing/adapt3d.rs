@@ -78,7 +78,7 @@ impl<'a> FaceTable<'a> {
     fn distance(&self, i: usize, p: [f64; 3], cap: f64) -> (f64, Option<[f64; 3]>) {
         let b = &self.boxes[i];
         let d = (0..3).map(|k| (b.lo[k] - p[k]).max(p[k] - b.hi[k]).max(0.0).powi(2)).sum::<f64>().sqrt();
-        if d >= cap {
+        if d > cap {
             return (d, None);
         }
         let q = self.ev.complex().facet_project(i as u32, p);
@@ -133,8 +133,8 @@ impl<'a> FaceTable<'a> {
                 if pass == 0 && !(s == (a, b) || s == (b, a)) {
                     return None;
                 }
-                let (d, _) = self.distance(i, p, cap);
-                (d <= cap).then_some((d, self.label[i]))
+                let (d, q) = self.distance(i, p, cap);
+                (q.is_some() && d <= cap).then_some((d, self.label[i]))
             });
             if let Some((_, _, lab)) = hit {
                 return lab;
