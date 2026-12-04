@@ -1579,7 +1579,17 @@ fn mixed_3d_fields(mesh: &Discretisation, order: usize, a_edges: &[f64]) -> (Vec
     (fields, cf)
 }
 
+fn reject_mixed_3d_higher_order(order: usize) -> Result<(), String> {
+    if order != 1 {
+        return Err(format!(
+            "the 'mixed_3d' magnetostatic formulation supports lowest-order (order = 1) Nédélec elements only, got order = {order}"
+        ));
+    }
+    Ok(())
+}
+
 fn solve_mixed_3d(mesh: &Discretisation, spec: &Problem) -> Result<SolveResult, String> {
+    reject_mixed_3d_higher_order(spec.order)?;
     reject_curved_simplex(mesh)?;
     if spec.has_infinite_element() || spec.bcs.iter().any(|b| matches!(b.kind, BcKind::FarField { .. })) {
         let cm = Mesh::from_solver_mesh(mesh).map_err(|e| e.to_string())?;
@@ -1622,6 +1632,7 @@ fn solve_mixed_3d_impl<S: SourceField<3>>(
     if mesh.dim != 3 {
         return Err("the 'mixed_3d' magnetostatic formulation requires a 3D mesh".into());
     }
+    reject_mixed_3d_higher_order(spec.order)?;
     let order = spec.order;
     check_boundary_labels(
         mesh,
@@ -2467,6 +2478,7 @@ fn mixed_3d_fields_mixed(
 }
 
 fn solve_mixed_3d_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult, String> {
+    reject_mixed_3d_higher_order(spec.order)?;
     if mesh.is_pure_simplex()
         && !spec.has_infinite_element()
         && !spec.bcs.iter().any(|b| matches!(b.kind, BcKind::FarField { .. }))
@@ -2940,5 +2952,33 @@ mod tests {
         assert!(res_cs.scalar("L_sig_sig (H/m)").is_some());
         assert!(res_cs.scalar("L_0_0 (H/m)").is_some());
         assert!(res_cs.scalar("L_sig_sig (H)").is_none());
+    }
+
+    use femcore::mesh::cells::{CellMesh, CellType};
+
+    #[test]
+    fn mixed_3d_rejects_higher_order_in_simplex_and_mixed_entrypoints() {
+        let tet_mesh = femcore::testkit::block(1.0, 1.0, 1.0, 1, 1, 1);
+        let mut spec = Problem::new(Study::Magnetostatic { formulation: "mixed_3d".into() }, 2);
+        spec.bcs = vec![Bc { labels: vec![1], kind: BcKind::FluxLoop { name: "l1".into(), flux_wb: 1.0 } }];
+
+        let err_s = solve_mixed_3d(&tet_mesh, &spec).unwrap_err();
+        assert!(err_s.contains("order = 1"), "unexpected error: {err_s}");
+
+        let mut cm = CellMesh::<3>::new();
+        cm.points = vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0],
+            [0.0, 1.0, 1.0],
+        ];
+        cm.push_cell(CellType::Hex, &[0, 1, 2, 3, 4, 5, 6, 7], 1);
+        cm.push_facet(&[0, 3, 2, 1], 1);
+        let err_m = solve_mixed_3d_mixed(&Mesh::D3(cm), &spec).unwrap_err();
+        assert!(err_m.contains("order = 1"), "unexpected error: {err_m}");
     }
 }

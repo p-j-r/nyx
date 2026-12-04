@@ -128,6 +128,219 @@ fn piece_outward_normals(r: &PmlRegion, dim2: bool) -> Vec<[f64; 3]> {
     out
 }
 
+#[inline]
+fn snap_s_dist_endpoint(s: f64) -> f64 {
+    if s.abs() <= 1e-12 {
+        0.0
+    } else if (1.0 - s).abs() <= 1e-12 {
+        1.0
+    } else {
+        s
+    }
+}
+
+fn pml_spec_for_region(
+    p: &PmlRegion,
+    cad_bbox: ([f64; 3], [f64; 3]),
+    mesh_bbox: ([f64; 3], [f64; 3]),
+    dim2: bool,
+) -> femcore::props::Pml {
+    use femcore::props::{Pml, PmlCoord, PmlDir};
+    let dir = |s: i8| match s {
+        0 => PmlDir::Off,
+        s if s < 0 => PmlDir::Minus,
+        _ => PmlDir::Plus,
+    };
+    let (x, y, z) = if dim2 {
+        (dir(p.sides[0]), PmlDir::Off, dir(p.sides[2]))
+    } else {
+        (dir(p.sides[0]), dir(p.sides[1]), dir(p.sides[2]))
+    };
+    let (coord, bounds) = match p.coord {
+        PmlCoordKind::Spherical => {
+            (PmlCoord::Spherical { center: p.center, r_in: p.r_in, thickness: p.thickness }, None)
+        }
+        PmlCoordKind::Cylindrical if p.r_in > 0.0 => {
+            let ax_len = (p.axis[0] * p.axis[0] + p.axis[1] * p.axis[1] + p.axis[2] * p.axis[2]).sqrt();
+            let a_hat = if ax_len > 1e-30 {
+                [p.axis[0] / ax_len, p.axis[1] / ax_len, p.axis[2] / ax_len]
+            } else if dim2 {
+                [0.0, 1.0, 0.0]
+            } else {
+                [0.0, 0.0, 1.0]
+            };
+            let c_dot_a = p.center[0] * a_hat[0] + p.center[1] * a_hat[1] + p.center[2] * a_hat[2];
+            let s_dot = p.sides[0] as f64 * a_hat[0] + p.sides[1] as f64 * a_hat[1] + p.sides[2] as f64 * a_hat[2];
+            let radial_on = matches!(p.role, PmlRole::RadialShell | PmlRole::CornerAnnulus);
+            let axial = if matches!(p.role, PmlRole::EndCap | PmlRole::CornerAnnulus) {
+                if s_dot < -0.5 {
+                    PmlDir::Minus
+                } else if s_dot > 0.5 {
+                    PmlDir::Plus
+                } else {
+                    PmlDir::Off
+                }
+            } else {
+                PmlDir::Off
+            };
+            let z_in = match axial {
+                PmlDir::Plus => p.z_range[1] - c_dot_a,
+                PmlDir::Minus => p.z_range[0] - c_dot_a,
+                PmlDir::Off => 0.0,
+            };
+            let r_thickness = if radial_on { p.thickness } else { 0.0 };
+            let z_thickness = if axial != PmlDir::Off { p.thickness } else { 0.0 };
+            (
+                PmlCoord::Cylindrical {
+                    center: p.center,
+                    axis: a_hat,
+                    r_in: p.r_in,
+                    r_thickness,
+                    radial_on,
+                    axial,
+                    z_in,
+                    z_thickness,
+                },
+                None,
+            )
+        }
+        _ => {
+            let (mut lo, mut hi) = if cad_bbox.0[0] <= cad_bbox.1[0] && cad_bbox.0[2] <= cad_bbox.1[2] {
+                let mut clo = cad_bbox.0;
+                let mut chi = cad_bbox.1;
+                if dim2 && clo[1] > chi[1] {
+                    clo[1] = 0.0;
+                    chi[1] = 0.0;
+                }
+                (clo, chi)
+            } else {
+                mesh_bbox
+            };
+            if p.thickness > 0.0 && p.thickness.is_finite() {
+                for a in 0..3 {
+                    if dim2 && a == 1 {
+                        lo[1] = 0.0;
+                        hi[1] = 0.0;
+                        continue;
+                    }
+                    if p.sides[a] < 0 && p.window.lo[a].is_finite() {
+                        lo[a] = p.window.lo[a] - p.thickness;
+                        hi[a] = p.window.lo[a];
+                    } else if p.sides[a] > 0 && p.window.hi[a].is_finite() {
+                        lo[a] = p.window.hi[a];
+                        hi[a] = p.window.hi[a] + p.thickness;
+                    }
+                }
+            }
+            (PmlCoord::Cartesian, Some((lo, hi)))
+        }
+    };
+    Pml { x, y, z, strength: 1.0, order: p.grading, re: 1.0, coord, bounds, ..Default::default() }
+}
+
+fn cell_mesh_domain_s_dist_bounds<const D: usize>(
+    cm: &femcore::mesh::cells::CellMesh<D>,
+    dom_id: i32,
+    make_spec: impl FnOnce(([f64; 3], [f64; 3])) -> femcore::props::Pml,
+) -> Option<[f64; 2]> {
+    let mut seen_verts: BTreeSet<u32> = BTreeSet::new();
+    let mut seen_edges: BTreeSet<[u32; 2]> = BTreeSet::new();
+    let mut seen_quads: BTreeSet<[u32; 4]> = BTreeSet::new();
+    let mut curved_pts: Vec<[f64; 3]> = Vec::new();
+
+    for c in 0..cm.n_cells() {
+        if cm.label[c] != dom_id {
+            continue;
+        }
+        let vs = cm.cell(c);
+        for &v in vs {
+            seen_verts.insert(v);
+        }
+        if !cm.edge_nodes.is_empty() {
+            let pairs: &[(usize, usize)] = match cm.types[c] {
+                CellType::Tri => &[(0, 1), (0, 2), (1, 2)],
+                CellType::Quad => &[(0, 1), (1, 2), (2, 3), (3, 0)],
+                CellType::Tet => &[(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)],
+                CellType::Prism => &[(0, 1), (0, 2), (1, 2), (3, 4), (3, 5), (4, 5), (0, 3), (1, 4), (2, 5)],
+                CellType::Hex => {
+                    &[(0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (6, 7), (7, 4), (0, 4), (1, 5), (2, 6), (3, 7)]
+                }
+            };
+            for &(i, j) in pairs {
+                let key = [vs[i].min(vs[j]), vs[i].max(vs[j])];
+                if seen_edges.insert(key) {
+                    if let Some(ep) = cm.edge_node(key[0], key[1]) {
+                        curved_pts.push(femcore::section::wafer_point(&ep, D));
+                    }
+                }
+            }
+        }
+        if !cm.quad_face_nodes.is_empty() {
+            if cm.types[c] == CellType::Quad {
+                let q = [vs[0], vs[1], vs[2], vs[3]];
+                let key = femcore::mesh::cells::canonical_quad_face(q);
+                if seen_quads.insert(key) {
+                    if let Some(qp) = cm.quad_face_node(q) {
+                        curved_pts.push(femcore::section::wafer_point(&qp, D));
+                    }
+                }
+            } else {
+                for f in cm.types[c].faces() {
+                    if f.len() == 4 {
+                        let q = [vs[f[0] as usize], vs[f[1] as usize], vs[f[2] as usize], vs[f[3] as usize]];
+                        let key = femcore::mesh::cells::canonical_quad_face(q);
+                        if seen_quads.insert(key) {
+                            if let Some(qp) = cm.quad_face_node(q) {
+                                curved_pts.push(femcore::section::wafer_point(&qp, D));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if seen_verts.is_empty() {
+        return None;
+    }
+
+    let mut mesh_lo = [f64::INFINITY; 3];
+    let mut mesh_hi = [f64::NEG_INFINITY; 3];
+    for &v in &seen_verts {
+        let wp = femcore::section::wafer_point(&cm.points[v as usize], D);
+        for a in 0..3 {
+            mesh_lo[a] = mesh_lo[a].min(wp[a]);
+            mesh_hi[a] = mesh_hi[a].max(wp[a]);
+        }
+    }
+    for wp in &curved_pts {
+        for a in 0..3 {
+            mesh_lo[a] = mesh_lo[a].min(wp[a]);
+            mesh_hi[a] = mesh_hi[a].max(wp[a]);
+        }
+    }
+
+    let spec = make_spec((mesh_lo, mesh_hi));
+    let mut s_min = f64::INFINITY;
+    let mut s_max = f64::NEG_INFINITY;
+    for &v in &seen_verts {
+        let wp = femcore::section::wafer_point(&cm.points[v as usize], D);
+        let s = femcore::pml::pml_jacobian(&spec, Some((mesh_lo, mesh_hi)), wp, D, false).s_dist;
+        s_min = s_min.min(s);
+        s_max = s_max.max(s);
+    }
+    for &wp in &curved_pts {
+        let s = femcore::pml::pml_jacobian(&spec, Some((mesh_lo, mesh_hi)), wp, D, false).s_dist;
+        s_min = s_min.min(s);
+        s_max = s_max.max(s);
+    }
+
+    if !s_min.is_finite() || !s_max.is_finite() {
+        return None;
+    }
+    Some([snap_s_dist_endpoint(s_min), snap_s_dist_endpoint(s_max)])
+}
+
 impl Engine {
     /// Adds a `pml` (or `infinite_element` for static studies) condition for every absorbing piece of the geometry to `physics`
     /// (replacing existing absorbing conditions on those pieces). When `strength <= 0.0`, parameters are jointly auto-calibrated
@@ -467,10 +680,33 @@ impl Engine {
         let mut global_has_backward = false;
         let mut global_min_proj = 1.0_f64;
         let mut global_mpml_ratio = 0.0_f64;
+        let mut global_s_min = f64::INFINITY;
+        let mut global_s_max = f64::NEG_INFINITY;
+        let mut any_pml_cells_meshed = false;
         let mut domain_reports = Vec::with_capacity(ev.pml_regions().len());
 
         for r in ev.pml_regions() {
+            let dom_id = labels.domains[r.region as usize].id;
             let name = labels.domains[r.region as usize].name.clone();
+            let cad_bb = ev.regions()[r.region as usize].bbox;
+            let dom_s_bounds = self.model().and_then(|m| match m.mesh().as_ref() {
+                Mesh::D2(cm) => cell_mesh_domain_s_dist_bounds(cm, dom_id, |mesh_bb| {
+                    pml_spec_for_region(r, (cad_bb.lo, cad_bb.hi), mesh_bb, dim2)
+                }),
+                Mesh::D3(cm) => cell_mesh_domain_s_dist_bounds(cm, dom_id, |mesh_bb| {
+                    pml_spec_for_region(r, (cad_bb.lo, cad_bb.hi), mesh_bb, dim2)
+                }),
+            });
+            if let Some([s0, s1]) = dom_s_bounds {
+                global_s_min = global_s_min.min(s0);
+                global_s_max = global_s_max.max(s1);
+                any_pml_cells_meshed = true;
+            }
+            let dom_s_json = match dom_s_bounds {
+                Some([s0, s1]) => json!([s0, s1]),
+                None => json!(null),
+            };
+
             let mut dom_backward = false;
             let mut dom_min_proj = 1.0_f64;
             let mut dom_mpml = 0.0_f64;
@@ -493,14 +729,14 @@ impl Engine {
                 "thickness": r.thickness,
                 "layers": r.layers,
                 "layer_grading": r.layer_grading,
-                "s_dist_bounds": [0.0, 1.0],
+                "s_dist_bounds": dom_s_json,
                 "has_backward_wave": dom_backward,
                 "min_projection": dom_min_proj,
                 "recommended_mpml_ratio": dom_mpml,
             }));
         }
 
-        let s_dist_bounds = if ev.pml_regions().is_empty() { json!(null) } else { json!([0.0, 1.0]) };
+        let s_dist_bounds = if any_pml_cells_meshed { json!([global_s_min, global_s_max]) } else { json!(null) };
 
         Ok(json!({
             "element_counts": element_counts,
@@ -537,5 +773,62 @@ impl Engine {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::meshing::MeshedModel;
+    use femcore::mesh::cells::CellMesh;
+    use std::sync::Arc;
+
+    #[test]
+    fn pml_diagnostics_evaluates_actual_mesh_s_dist_bounds_and_handles_unmeshed_pml() {
+        let mut e = Engine::new();
+        e.call("project_new", &json!({ "title": "pml_s_dist", "dim": 2, "h": 0.5 })).unwrap();
+        e.call("add_rect", &json!({ "name": "core", "min": [0.0, 0.0], "max": [1.0, 1.0] })).unwrap();
+        e.call("add_overlay", &json!({ "name": "regions", "regions": [{ "name": "diel", "input": "core" }] })).unwrap();
+
+        // 1. Without any PML regions, s_dist_bounds is null.
+        let d0 = e.pml_diagnostics().unwrap();
+        assert_eq!(d0["s_dist_bounds"], json!(null));
+
+        // 2. Full structured outward PML on +X (window x in [0, 1], PML x in [1.0, 1.5]).
+        e.call("add_absorbing_layer", &json!({ "name": "pml", "sides": ["XMax"], "thickness": 0.5, "layers": 5.0 }))
+            .unwrap();
+        let d_full = e.pml_diagnostics().unwrap();
+        assert_eq!(d_full["s_dist_bounds"], json!([0.0, 1.0]), "{d_full}");
+        assert_eq!(d_full["domains"][0]["s_dist_bounds"], json!([0.0, 1.0]), "{d_full}");
+
+        // 3. Inject a mesh whose PML quad only spans the inner half [1.0, 1.25] -> s_dist in [0.0, 0.5].
+        let ev = Arc::new(femcore::meshing::geomdrive::evaluate(&e.project.geometry).unwrap());
+        let labels = ev.label_map().unwrap();
+        let phys_id = labels.domains.iter().find(|d| d.name == "diel").unwrap().id;
+        let pml_id = labels.domains[ev.pml_regions()[0].region as usize].id;
+
+        let mut half_cm = CellMesh::<2>::new();
+        half_cm.points = vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [1.25, 0.0], [1.25, 1.0]];
+        half_cm.push_cell(CellType::Quad, &[0, 1, 2, 3], phys_id);
+        half_cm.push_cell(CellType::Quad, &[1, 4, 5, 2], pml_id);
+        let half_model = MeshedModel::from_exchange(Mesh::D2(half_cm), ev.clone(), labels.clone(), false).unwrap();
+        e.model = Some((e.mesh_key(), Arc::new(half_model)));
+
+        let d_half = e.pml_diagnostics().unwrap();
+        let bounds = d_half["s_dist_bounds"].as_array().unwrap();
+        assert!((bounds[0].as_f64().unwrap() - 0.0).abs() < 1e-12, "{d_half}");
+        assert!((bounds[1].as_f64().unwrap() - 0.5).abs() < 1e-12, "{d_half}");
+
+        // 4. Inject a mesh with zero PML cells -> graceful null fallback.
+        let mut unmeshed_cm = CellMesh::<2>::new();
+        unmeshed_cm.points = vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        unmeshed_cm.push_cell(CellType::Quad, &[0, 1, 2, 3], phys_id);
+        let unmeshed_model = MeshedModel::from_exchange(Mesh::D2(unmeshed_cm), ev, labels, false).unwrap();
+        e.model = Some((e.mesh_key(), Arc::new(unmeshed_model)));
+
+        let d_none = e.pml_diagnostics().unwrap();
+        assert_eq!(d_none["s_dist_bounds"], json!(null), "{d_none}");
+        assert_eq!(d_none["sDist_bounds"], json!(null), "{d_none}");
+        assert_eq!(d_none["domains"][0]["s_dist_bounds"], json!(null), "{d_none}");
     }
 }

@@ -45,7 +45,7 @@ pub(crate) fn mixed_nodal_relations(
     };
 
     let (src_facets, sv) = group_vertices(&p.source);
-    let (_, dv) = group_vertices(&p.dest);
+    let (dst_facets, dv) = group_vertices(&p.dest);
     if sv.is_empty() || dv.is_empty() {
         return Err("a periodic condition needs boundary numbers on both sides that exist in the mesh".into());
     }
@@ -79,8 +79,30 @@ pub(crate) fn mixed_nodal_relations(
         }
     }
     let extent = (0..d).map(|k| hi[k] - lo[k]).fold(0.0, f64::max).max(1e-300);
-    let tol = 1e-6 * extent;
-    let cell = 4.0 * tol;
+    let mut min_boundary_edge_len = f64::INFINITY;
+    for &fc in src_facets.iter().chain(dst_facets.iter()) {
+        let fv = mixed.facet(fc);
+        let local_edges: &[(usize, usize)] = match mixed.facet_type(fc) {
+            FacetType::Edge2 => &[(0, 1)],
+            FacetType::Tri3 => &TRI_EDGES,
+            FacetType::Quad4 => &QUAD_EDGES,
+        };
+        for &(i, j) in local_edges {
+            let pa = mixed.point(fv[i] as usize);
+            let pb = mixed.point(fv[j] as usize);
+            let len = (0..d).map(|k| (pa[k] - pb[k]).powi(2)).sum::<f64>().sqrt();
+            if len.is_finite() && len > 0.0 {
+                min_boundary_edge_len = min_boundary_edge_len.min(len);
+            }
+        }
+    }
+    let default_tol = 1e-6 * extent;
+    let tol = if min_boundary_edge_len.is_finite() && min_boundary_edge_len > 0.0 {
+        default_tol.min(0.25 * min_boundary_edge_len).max(1e-12 * extent)
+    } else {
+        default_tol
+    };
+    let cell = (4.0 * tol).max(1e-300);
     let key = |pt: &[f64]| -> Vec<i64> { pt.iter().map(|x| (x / cell).floor() as i64).collect() };
     let mut grid: HashMap<Vec<i64>, Vec<u32>> = HashMap::new();
     for &v in &dv {
@@ -102,27 +124,31 @@ pub(crate) fn mixed_nodal_relations(
     }
 
     let mut map: HashMap<u32, u32> = HashMap::new();
+    let mut claimed_dst: BTreeSet<u32> = BTreeSet::new();
     for &s in &sv {
         let ps = mixed.point(s as usize);
         let target: Vec<f64> = (0..d).map(|k| ps[k] + shift[k]).collect();
         let kt = key(&target);
-        let mut found = None;
+        let mut best: Option<(u32, f64)> = None;
         for off in &offsets {
             let kk: Vec<i64> = kt.iter().zip(off).map(|(a, b)| a + b).collect();
             if let Some(list) = grid.get(&kk) {
                 for &t in list {
                     let pt = mixed.point(t as usize);
                     if (0..d).all(|k| (pt[k] - target[k]).abs() <= tol) {
-                        found = Some(t);
+                        let d2: f64 = (0..d).map(|k| (pt[k] - target[k]).powi(2)).sum();
+                        if best.is_none_or(|(_, bd)| d2 < bd) {
+                            best = Some((t, d2));
+                        }
                     }
                 }
             }
         }
-        match found {
-            Some(t) => {
+        match best {
+            Some((t, _)) if claimed_dst.insert(t) => {
                 map.insert(s, t);
             }
-            None => {
+            _ => {
                 return Err(format!(
                     "no vertex on the destination boundary matches source vertex {s} shifted by the translation: the meshes of the periodic boundaries must be identical"
                 ))
@@ -405,4 +431,31 @@ pub fn floquet_fields(
         error_budget: Some(error_budget),
         ..Default::default()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use femcore::mesh::cells::{CellMesh, CellType};
+
+    #[test]
+    fn mixed_nodal_relations_thin_film_never_collapses_close_boundary_vertices() {
+        // Pitch Lx = 1.0, ultra-thin layer h = 2e-7 (< 1e-6 * Lx) with two z-sublayers [0, 1e-7, 2e-7]
+        let mut cm = CellMesh::<2>::new();
+        cm.points = vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1e-7], [1.0, 1e-7], [0.0, 2e-7], [1.0, 2e-7]];
+        cm.push_cell(CellType::Quad, &[0, 1, 3, 2], 1);
+        cm.push_cell(CellType::Quad, &[2, 3, 5, 4], 1);
+        cm.push_facet(&[0, 2], 1);
+        cm.push_facet(&[2, 4], 1);
+        cm.push_facet(&[1, 3], 4);
+        cm.push_facet(&[3, 5], 4);
+
+        let mixed = MixedDiscretisation::from_cell_mesh(&cm).unwrap();
+        let dof_map = MixedLagrangeDofMap::new(&mixed, LagrangeSpace::Order1);
+        let p = Periodic { phase: 0.25, source: vec![1], dest: vec![4] };
+        let rels = mixed_nodal_relations(&mixed, &dof_map, 1, &p).unwrap();
+        let mut pairs: Vec<(usize, usize)> = rels.into_iter().map(|(d, s, _)| (s, d)).collect();
+        pairs.sort_unstable();
+        assert_eq!(pairs, vec![(0, 1), (2, 3), (4, 5)]);
+    }
 }

@@ -960,6 +960,7 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                     target_reflection: p.number("target_reflection")?,
                     stabilization,
                     clamp_outer: p.boolean("clamp_outer")?,
+                    ..Default::default()
                 };
                 for l in r.labels {
                     materials.pml.insert(l, pml.clone());

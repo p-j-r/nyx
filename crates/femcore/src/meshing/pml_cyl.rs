@@ -1275,7 +1275,7 @@ pub(crate) fn relax_against_phys_tets(
     };
 
     let mut relaxed_count = 0usize;
-    for _ in 0..=(MAX_HALVINGS as usize + 1) {
+    loop {
         let mut bump = BTreeSet::new();
         for &(ti, ref ids) in &touched_tets {
             if tet_ratio(ti, ids, &level) <= crate::meshing::curve3::MIN_SCALED_JACOBIAN {

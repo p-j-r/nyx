@@ -45,7 +45,7 @@ fn l2_error_2d<F: Fn(f64, f64) -> f64>(mesh: &femcore::mesh::SimplexMesh, order:
     let shapes: Vec<Vec<f64>> = qlam.iter().map(|l| shape(l, order).0).collect();
     let mut dofs = Vec::new();
     let mut err2 = 0.0_f64;
-    for c in 0..mesh.n_cells() {
+    for (c, &vol_c) in geo.vol.iter().enumerate().take(mesh.n_cells()) {
         let v = mesh.cell(c);
         let pts = [mesh.point(v[0] as usize), mesh.point(v[1] as usize), mesh.point(v[2] as usize)];
         mesh.cell_dofs(c, order, &mut dofs);
@@ -54,7 +54,7 @@ fn l2_error_2d<F: Fn(f64, f64) -> f64>(mesh: &femcore::mesh::SimplexMesh, order:
             let z = lam[0] * pts[0][1] + lam[1] * pts[1][1] + lam[2] * pts[2][1];
             let uh: f64 = shapes[q].iter().zip(&dofs).map(|(&n, &d)| n * u[d]).sum();
             let diff = uh - exact(x, z);
-            err2 += geo.vol[c] * qw[q] * diff * diff;
+            err2 += vol_c * qw[q] * diff * diff;
         }
     }
     err2.sqrt()
@@ -149,14 +149,14 @@ fn heat_bdf2_amg_time_varying_forcing_achieves_second_order_convergence() {
         let mut diss = 0.0_f64;
         let mut power = 0.0_f64;
         let mut dofs = Vec::new();
-        for j in 0..=n_out {
+        for (j, sol) in res.solutions.iter().enumerate().take(n_out + 1) {
             let tj = j as f64 * dt;
             let wt = if j == 0 || j == n_out { 0.5 * dt } else { dt };
-            let tv = &res.solutions[j].field("T").unwrap().values;
+            let tv = &sol.field("T").unwrap().values;
             diss += wt * dot_mat(tv, &sym.k);
             // int_\Omega f(x, tj) * T_h(x, tj) dV
             let mut p_j = 0.0_f64;
-            for c in 0..mesh.n_cells() {
+            for (c, &vol_c) in geo.vol.iter().enumerate().take(mesh.n_cells()) {
                 let v = mesh.cell(c);
                 let pts = [mesh.point(v[0] as usize), mesh.point(v[1] as usize), mesh.point(v[2] as usize)];
                 mesh.cell_dofs(c, 2, &mut dofs);
@@ -165,7 +165,7 @@ fn heat_bdf2_amg_time_varying_forcing_achieves_second_order_convergence() {
                     let z = lam[0] * pts[0][1] + lam[1] * pts[1][1] + lam[2] * pts[2][1];
                     let uh: f64 = shapes_v[q].iter().zip(&dofs).map(|(&n, &d)| n * tv[d]).sum();
                     let fval = (gp(tj) + k_cond * 2.0 * PI * PI * g(tj)) * (PI * x).sin() * (PI * z).sin();
-                    p_j += geo.vol[c] * qw[q] * fval * uh;
+                    p_j += vol_c * qw[q] * fval * uh;
                 }
             }
             power += wt * p_j;

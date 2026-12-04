@@ -14,8 +14,59 @@
 //! face's global vertex ids alone (the diagonal through its smallest id), and every hex or prism is
 //! split as a cone from its smallest-id vertex.
 
-use crate::adapt::work::{FacetKey, SimplexMesh, facet_key, simplex_signed_measure};
 use std::collections::HashMap;
+
+/// Sorted, padded vertex tuple identifying a facet (edge in 2D, triangle or quad in 3D).
+pub type FacetKey = [u32; 4];
+
+/// Build the orientation-independent key of a facet with 2 to 4 vertices on the stack.
+#[inline]
+pub fn facet_key(vs: &[u32]) -> FacetKey {
+    debug_assert!((2..=4).contains(&vs.len()));
+    let mut k = [u32::MAX; 4];
+    k[..vs.len()].copy_from_slice(vs);
+    match vs.len() {
+        2 => {
+            if k[0] > k[1] {
+                k.swap(0, 1);
+            }
+        }
+        3 => {
+            if k[0] > k[1] {
+                k.swap(0, 1);
+            }
+            if k[1] > k[2] {
+                k.swap(1, 2);
+            }
+            if k[0] > k[1] {
+                k.swap(0, 1);
+            }
+        }
+        _ => k[..vs.len()].sort_unstable(),
+    }
+    k
+}
+
+/// Signed area (2D) or volume (3D) of the simplex with the given `D + 1` vertices.
+#[inline]
+pub fn simplex_signed_measure<const D: usize>(p: &[[f64; D]]) -> f64 {
+    match D {
+        2 => {
+            let (a, b, c) = (p[0], p[1], p[2]);
+            0.5 * ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]))
+        }
+        3 => {
+            let (a, b, c, d) = (p[0], p[1], p[2], p[3]);
+            let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+            let v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+            let w = [d[0] - a[0], d[1] - a[1], d[2] - a[2]];
+            (u[0] * (v[1] * w[2] - v[2] * w[1]) - u[1] * (v[0] * w[2] - v[2] * w[0])
+                + u[2] * (v[0] * w[1] - v[1] * w[0]))
+                / 6.0
+        }
+        _ => panic!("only D = 2 and D = 3 are supported"),
+    }
+}
 
 /// Cell shapes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -400,7 +451,7 @@ impl<const D: usize> CellMesh<D> {
     }
 
     /// Convert a simplex mesh without changing anything.
-    pub fn from_simplex(m: &SimplexMesh<D>) -> Self {
+    pub fn from_simplex(m: &crate::adapt::work::SimplexMesh<D>) -> Self {
         let t = if D == 2 { CellType::Tri } else { CellType::Tet };
         let mut out = CellMesh::<D>::new();
         out.points = m.points.clone();
@@ -421,11 +472,11 @@ impl<const D: usize> CellMesh<D> {
 
     /// `Some` simplex mesh when every cell is a triangle / tetrahedron and every facet an
     /// edge / triangle, else `None` (use [`CellMesh::split_to_simplices`] to convert).
-    pub fn as_simplex(&self) -> Option<SimplexMesh<D>> {
+    pub fn as_simplex(&self) -> Option<crate::adapt::work::SimplexMesh<D>> {
         if !self.is_pure_simplex() {
             return None;
         }
-        Some(SimplexMesh {
+        Some(crate::adapt::work::SimplexMesh {
             points: self.points.clone(),
             cells: self.conn.clone(),
             cell_label: self.label.clone(),
@@ -435,8 +486,8 @@ impl<const D: usize> CellMesh<D> {
     }
 
     /// Split into a pure simplex mesh (triangles / tetrahedra), preserving cell and facet labels.
-    pub fn split_to_simplices(&self) -> Result<SimplexMesh<D>, String> {
-        let mut out = SimplexMesh::<D> { points: self.points.clone(), ..Default::default() };
+    pub fn split_to_simplices(&self) -> Result<crate::adapt::work::SimplexMesh<D>, String> {
+        let mut out = crate::adapt::work::SimplexMesh::<D> { points: self.points.clone(), ..Default::default() };
         for c in 0..self.n_cells() {
             let vs = self.cell(c);
             let lab = self.label[c];

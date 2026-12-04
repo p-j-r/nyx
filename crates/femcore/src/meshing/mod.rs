@@ -12,9 +12,12 @@
 //! Hessian, say) and it adapts the same way. Nothing else of the interface changes.
 
 pub mod adapt3d;
+pub mod bvh3;
+pub mod cdt3d;
 pub mod curve3;
 pub mod geomdrive;
 pub mod geomdrive3;
+pub mod import_plc;
 pub mod mesher;
 pub mod mesher3d;
 pub mod physics_size;
@@ -472,6 +475,80 @@ pub fn wave_sizes_by_region(ev: &Evaluated, labels: &LabelMap, sizing: &Sizing, 
     physics_size::cell_sizes_for(&sizing.expand_wildcards(&names), &|n| labels.domain(n), &ids, &|d| pml.contains(&d), sz)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn try_mesh_3d_via_cdt_raw(
+    ev: &Evaluated,
+    labels: &LabelMap,
+    plc: &geom::surface3::TaggedPlc,
+    plan: &MeshPlan,
+    waves: Option<(&Sizing, &PhysicsSizing)>,
+    want: &[f64],
+    skip: &[bool],
+    use_structured: bool,
+) -> Result<(SimplexMesh, crate::adapt::topo3::TaggedTopo3), String> {
+    let nr = ev.regions().len();
+    let mut region_h = vec![plan.opts.h; nr];
+    if !use_structured {
+        for p in ev.pml_regions() {
+            let r = p.region as usize;
+            if r < nr && p.layers > 0.0 && p.thickness > 0.0 {
+                region_h[r] = region_h[r].min(p.thickness / p.layers);
+            }
+        }
+    }
+    if waves.is_some() && matches!(plan.mesher, Mesher::Simple) {
+        for (r, &w) in want.iter().enumerate().take(nr) {
+            if w.is_finite() && w > 0.0 {
+                region_h[r] = region_h[r].min(w);
+            }
+        }
+    }
+    let mut face_h: std::collections::BTreeMap<u32, f64> = std::collections::BTreeMap::new();
+    let cx = ev.complex();
+    for rule in ev.size_rules() {
+        match rule.entities.kind {
+            EntityKind::Regions => {
+                if let Some(rh) = rule.h {
+                    for &r in &rule.entities.ids {
+                        if let Some(slot) = region_h.get_mut(r as usize) {
+                            *slot = slot.min(rh);
+                        }
+                    }
+                }
+            }
+            EntityKind::Faces => {
+                for &fi in &rule.entities.ids {
+                    let mut hf = face_h.get(&fi).copied().unwrap_or(f64::INFINITY);
+                    if let Some(rh) = rule.h {
+                        hf = hf.min(rh);
+                    }
+                    if let (Some(md), Some(rad)) = (rule.max_dev, cx.facet_radius(fi)) {
+                        hf = hf.min(2.0 * (2.0 * rad * md).sqrt());
+                    }
+                    if hf.is_finite() && hf > 0.0 {
+                        face_h.insert(fi, hf);
+                    }
+                }
+            }
+            EntityKind::Edges | EntityKind::Vertices => {}
+        }
+    }
+
+    let plc_in = cdt3d::plc_input_from_tagged_filtered(plc, ev, labels, &region_h, &face_h, skip);
+    if plc_in.verts.len() < 4 || plc_in.tris.is_empty() {
+        return Err("filtered TaggedPlc has fewer than 4 vertices or 0 triangles".into());
+    }
+    let cdt_opts = cdt3d::Cdt3dOptions {
+        max_edge_len: Some(plan.opts.h),
+        ..cdt3d::Cdt3dOptions::default()
+    };
+    let cdt_out = cdt3d::tetrahedralize_plc(&plc_in, &cdt_opts)?;
+    let (_work_mesh, tags) = cdt_out.to_tagged_adapt_mesh(labels)?;
+    let solver_mesh = cdt_out.to_solver_mesh_with_labels(labels)?;
+    pml_geom3::verify_tagged_plc_pml_shell_tolerance(ev, labels, &solver_mesh)?;
+    Ok((solver_mesh, tags))
+}
+
 fn mesh_3d_physical_interior(
     ev: Evaluated,
     plan: &MeshPlan,
@@ -495,6 +572,68 @@ fn mesh_3d_physical_interior(
     };
     let _ = eff_sz_opt;
     let skip = pml_skip_mask(&ev, use_structured);
+
+    // F2.2: Dispatch watertight non-periodic `TaggedPlc` solids through pure-Rust `cdt3d` ->
+    // `Work3::from_tagged_mesh` -> `Complex3Oracle` -> `curve3` (with diagnostic fallback on error).
+    let mut cdt_fallback_warning: Option<String> = None;
+    let cdt_outcome = ev
+        .tagged_plc()
+        .filter(|plc| !plc.tris.is_empty() && ev.periodic_pairs().is_empty() && plc.watertight_check().is_ok())
+        .map(|plc| try_mesh_3d_via_cdt_raw(&ev, &labels, plc, plan, waves, &want, &skip, use_structured));
+    if let Some(res) = cdt_outcome {
+        match res {
+            Ok((solver_mesh, tags)) => {
+                let cells = Mesh::from_solver_mesh(&solver_mesh)?;
+                let g0 = MeshedGeom {
+                    mesh: solver_mesh,
+                    cells: Some(cells),
+                    labels,
+                    eval: std::sync::Arc::new(ev),
+                    warnings: Vec::new(),
+                };
+                let (mut g, report) = match plan.mesher {
+                    Mesher::Simple => (g0, None),
+                    Mesher::Adaptive(a) => {
+                        let mut size = adapt3d::vertex_sizes3(&g0, &plan.opts, &a, false)?;
+                        if waves.is_some() {
+                            let region_of: HashMap<i32, usize> =
+                                g0.labels.domains.iter().map(|d| (d.id, d.region as usize)).collect();
+                            let mut vw = vec![f64::INFINITY; g0.mesh.n_points()];
+                            for c in 0..g0.mesh.n_cells() {
+                                let h = region_of.get(&g0.mesh.cell_labels[c]).map_or(f64::INFINITY, |&r| want[r]);
+                                for &v in g0.mesh.cell(c) {
+                                    vw[v as usize] = vw[v as usize].min(h);
+                                }
+                            }
+                            for (s, w) in size.iter_mut().zip(&vw) {
+                                *s = s.min(w * a.scale);
+                            }
+                        }
+                        let metrics: Vec<Sym<3>> = size.iter().map(|&h| isotropic::<3>(h.max(1e-300))).collect();
+                        let (g_ad, _out_tags, rep) = adapt3d::adapt_tagged_to_metrics3(g0, &tags, &metrics, &a)?;
+                        (g_ad, Some(rep))
+                    }
+                };
+                if plan.opts.curved {
+                    let dom = geomdrive3::GeomDomain3::new_with(
+                        &g.eval,
+                        &g.labels,
+                        plan.opts.h,
+                        &Sizes3 { region_h: vec![], skip },
+                    )?;
+                    curve3::curve_solver_mesh_with_complex3(&mut g.mesh, &dom, g.eval.complex3(), Some(&g.labels));
+                    if let Some(Mesh::D3(ref mut cm)) = g.cells {
+                        cm.set_edge_nodes(g.mesh.edge_node_list());
+                    }
+                }
+                return Ok((g, report, use_structured));
+            }
+            Err(err) => {
+                cdt_fallback_warning = Some(format!("cdt3d fallback to lattice mesher: {err}"));
+            }
+        }
+    }
+
     let start_sizes = match plan.mesher {
         Mesher::Simple => Sizes3 { region_h: want.clone(), skip: skip.clone() },
         Mesher::Adaptive(_) => Sizes3 { region_h: vec![], skip: skip.clone() },
@@ -509,7 +648,10 @@ fn mesh_3d_physical_interior(
     if matches!(plan.mesher, Mesher::Simple) && start_opts.max_cells.is_none() {
         start_opts.max_cells = Some(effective_simple_max_cells(None));
     }
-    let (g, _, _) = geomdrive3::mesh_geom_3d_with(ev, &start_opts, &start_sizes)?;
+    let (mut g, _, _) = geomdrive3::mesh_geom_3d_with(ev, &start_opts, &start_sizes)?;
+    if let Some(w) = cdt_fallback_warning {
+        g.warnings.push(w);
+    }
     let (mut g, report) = match plan.mesher {
         Mesher::Simple => (g, None),
         Mesher::Adaptive(a) => {
@@ -540,7 +682,7 @@ fn mesh_3d_physical_interior(
             plan.opts.h,
             &Sizes3 { region_h: vec![], skip },
         )?;
-        curve3::curve_solver_mesh(&mut g.mesh, &dom);
+        curve3::curve_solver_mesh_with_complex3(&mut g.mesh, &dom, g.eval.complex3(), Some(&g.labels));
         if let Some(Mesh::D3(ref mut cm)) = g.cells {
             cm.set_edge_nodes(g.mesh.edge_node_list());
         }
@@ -551,7 +693,7 @@ fn mesh_3d_physical_interior(
 fn uses_prismatic_stack_mesher(ev: &Evaluated, use_structured: bool) -> bool {
     let cx = ev.complex();
     if cx.has_sheets() {
-        return true;
+        return cx.stack.is_some();
     }
     use_structured
         && ev
@@ -782,7 +924,7 @@ fn geometry_vertices(g: &MeshedGeom) -> Vec<u32> {
         let q = [gv.p[0], gv.p[2]];
         let best = (0..m.n_points())
             .map(|i| (i, (m.points[2 * i] - q[0]).hypot(m.points[2 * i + 1] - q[1])))
-            .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
+            .min_by(|a, b| a.1.total_cmp(&b.1));
         if let Some((i, d)) = best {
             if d <= tol {
                 out.push(i as u32);
@@ -886,6 +1028,10 @@ pub struct MeshCache {
     entries: Vec<(String, MeshedGeom)>,
     capacity: usize,
     last_eval: Option<std::sync::Arc<Evaluated>>,
+    last_mesh: Option<MeshedGeom>,
+    last_plan: Option<MeshPlan>,
+    z_reuses: usize,
+    morph_reuses: usize,
     pub stats: CacheStats,
 }
 
@@ -895,10 +1041,484 @@ impl Default for MeshCache {
     }
 }
 
+/// Piecewise-linearly remaps coordinate `z` from strictly ascending `old_levels` to `new_levels`.
+fn remap_z_piecewise(z: f64, old_levels: &[f64], new_levels: &[f64]) -> f64 {
+    let n = old_levels.len();
+    debug_assert!(n >= 2 && n == new_levels.len());
+    if z <= old_levels[0] {
+        let dz = old_levels[1] - old_levels[0];
+        let t = (z - old_levels[0]) / dz;
+        return new_levels[0] + t * (new_levels[1] - new_levels[0]);
+    }
+    if z >= old_levels[n - 1] {
+        let dz = old_levels[n - 1] - old_levels[n - 2];
+        let t = (z - old_levels[n - 2]) / dz;
+        return new_levels[n - 2] + t * (new_levels[n - 1] - new_levels[n - 2]);
+    }
+    for i in 0..(n - 1) {
+        if z <= old_levels[i + 1] {
+            let dz = old_levels[i + 1] - old_levels[i];
+            let t = ((z - old_levels[i]) / dz).clamp(0.0, 1.0);
+            return new_levels[i] + t * (new_levels[i + 1] - new_levels[i]);
+        }
+    }
+    new_levels[n - 1]
+}
+
+fn tet_scaled_jacobian_3d(p0: [f64; 3], p1: [f64; 3], p2: [f64; 3], p3: [f64; 3]) -> (f64, f64) {
+    let sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let norm = |a: [f64; 3]| (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
+    let e01 = sub(p1, p0);
+    let e02 = sub(p2, p0);
+    let e03 = sub(p3, p0);
+    let vol6 = e01[0] * (e02[1] * e03[2] - e02[2] * e03[1])
+        - e01[1] * (e02[0] * e03[2] - e02[2] * e03[0])
+        + e01[2] * (e02[0] * e03[1] - e02[1] * e03[0]);
+    if !(vol6 > 0.0 && vol6.is_finite()) {
+        return (vol6, 0.0);
+    }
+    let num = std::f64::consts::SQRT_2 * vol6;
+    let l01 = norm(e01);
+    let l02 = norm(e02);
+    let l03 = norm(e03);
+    let l12 = norm(sub(p2, p1));
+    let l13 = norm(sub(p3, p1));
+    let l23 = norm(sub(p3, p2));
+    let mut min_j = f64::INFINITY;
+    for prod in [l01 * l02 * l03, l01 * l12 * l13, l02 * l12 * l23, l03 * l13 * l23] {
+        if !(prod > 0.0) {
+            return (vol6, 0.0);
+        }
+        min_j = min_j.min(num / prod);
+    }
+    (vol6, min_j)
+}
+
+fn tri_quality_2d(p0: [f64; 2], p1: [f64; 2], p2: [f64; 2]) -> (f64, f64) {
+    let area2 = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0]);
+    if !(area2 > 0.0 && area2.is_finite()) {
+        return (area2, 0.0);
+    }
+    let l2 = (p1[0] - p0[0]).powi(2)
+        + (p1[1] - p0[1]).powi(2)
+        + (p2[0] - p1[0]).powi(2)
+        + (p2[1] - p1[1]).powi(2)
+        + (p0[0] - p2[0]).powi(2)
+        + (p0[1] - p2[1]).powi(2);
+    if !(l2 > 0.0 && l2.is_finite()) {
+        return (area2, 0.0);
+    }
+    (area2, 3.0_f64.sqrt() * area2 / l2)
+}
+
+fn mesh_min_cell_quality(mesh: &SimplexMesh) -> Option<f64> {
+    if mesh.n_cells() == 0 {
+        return None;
+    }
+    let mut min_q = f64::INFINITY;
+    if mesh.dim == 2 {
+        for c in 0..mesh.n_cells() {
+            let v = mesh.cell(c);
+            let p = |id: u32| [mesh.points[2 * id as usize], mesh.points[2 * id as usize + 1]];
+            let (area2, q) = tri_quality_2d(p(v[0]), p(v[1]), p(v[2]));
+            if !(area2 > 0.0 && q > 0.0) {
+                return None;
+            }
+            min_q = min_q.min(q);
+        }
+    } else if mesh.dim == 3 {
+        for c in 0..mesh.n_cells() {
+            let v = mesh.cell(c);
+            let p = |id: u32| {
+                let s = mesh.point(id as usize);
+                [s[0], s[1], s[2]]
+            };
+            let (vol6, q) = tet_scaled_jacobian_3d(p(v[0]), p(v[1]), p(v[2]), p(v[3]));
+            if !(vol6 > 0.0 && q > 0.0) {
+                return None;
+            }
+            min_q = min_q.min(q);
+        }
+    } else {
+        return None;
+    }
+    min_q.is_finite().then_some(min_q)
+}
+
+/// Fast path for [`ChangeKind::ZOnly`] taking ownership of `ev` on success (returning `Err(ev)` on fallback).
+#[allow(clippy::result_large_err)]
+fn try_z_remap_mesh_owned(
+    prev_ev: &Evaluated,
+    prev_mesh: &MeshedGeom,
+    ev: Evaluated,
+) -> Result<MeshedGeom, Evaluated> {
+    if ev.list.dim != 3 || prev_mesh.mesh.dim != 3 {
+        return Err(ev);
+    }
+    let (Some(old_st), Some(new_st)) = (prev_ev.layer_stack(), ev.layer_stack()) else {
+        return Err(ev);
+    };
+    if old_st.axis != new_st.axis || prev_ev.regions().len() != ev.regions().len() {
+        return Err(ev);
+    }
+    if !prev_mesh.cells.as_ref().is_none_or(|c| c.is_pure_simplex()) {
+        return Err(ev);
+    }
+    let old_levels = old_st.levels();
+    let new_levels = new_st.levels();
+    if old_levels.len() < 2
+        || old_levels.len() != new_levels.len()
+        || !old_levels.windows(2).all(|w| w[1] > w[0] + 1e-15)
+        || !new_levels.windows(2).all(|w| w[1] > w[0] + 1e-15)
+    {
+        return Err(ev);
+    }
+    let Ok(new_labels) = ev.label_map() else {
+        return Err(ev);
+    };
+    if prev_mesh.labels.domains.len() != new_labels.domains.len()
+        || prev_mesh.labels.boundaries.len() != new_labels.boundaries.len()
+    {
+        return Err(ev);
+    }
+    let ax = match new_st.axis {
+        geom::model::Axis::X => 0usize,
+        geom::model::Axis::Y => 1usize,
+        geom::model::Axis::Z => 2usize,
+    };
+
+    let mut mesh = prev_mesh.mesh.clone();
+    let np = mesh.n_points();
+    for v in 0..np {
+        let z_old = mesh.points[3 * v + ax];
+        let z_new = remap_z_piecewise(z_old, &old_levels, &new_levels);
+        if !z_new.is_finite() {
+            return Err(ev);
+        }
+        mesh.points[3 * v + ax] = z_new;
+    }
+    let mut edge_nodes = mesh.edge_node_list();
+    if !edge_nodes.is_empty() {
+        let qp_backup = mesh.qp_edge_list();
+        for (_, p) in &mut edge_nodes {
+            let z_new = remap_z_piecewise(p[ax], &old_levels, &new_levels);
+            if !z_new.is_finite() {
+                return Err(ev);
+            }
+            p[ax] = z_new;
+        }
+        mesh.set_edge_nodes(&edge_nodes);
+        if !qp_backup.is_empty() {
+            mesh.set_qp_edges(&qp_backup);
+        }
+    }
+
+    let Some(min_q) = mesh_min_cell_quality(&mesh) else {
+        return Err(ev);
+    };
+    if !(min_q >= 1e-4) || mesh.check().is_err() {
+        return Err(ev);
+    }
+    let Ok(cells) = Mesh::from_solver_mesh(&mesh) else {
+        return Err(ev);
+    };
+    Ok(MeshedGeom {
+        mesh,
+        cells: Some(cells),
+        labels: new_labels,
+        eval: std::sync::Arc::new(ev),
+        warnings: prev_mesh.warnings.clone(),
+    })
+}
+
+/// Fast path for [`ChangeKind::Morph`] (`F3.1`): projects boundary vertices onto the new surfaces /
+/// creases (preferring `Complex3` when present, else `Complex::facet_project` / `edge_closest`),
+/// propagates interior displacements via 16 sweeps of damped Laplacian smoothing (`omega = 0.7`),
+/// and validates positive volumes and `min_q >= max(0.2 * prev_min_q, 1e-4)` before reusing.
+#[allow(clippy::result_large_err)]
+fn try_morph_mesh_owned(
+    prev_ev: &Evaluated,
+    prev_mesh: &MeshedGeom,
+    ev: Evaluated,
+    plan: &MeshPlan,
+) -> Result<MeshedGeom, Evaluated> {
+    let dim = ev.list.dim as usize;
+    if prev_ev.list.dim != ev.list.dim || prev_mesh.mesh.dim != dim || (dim != 2 && dim != 3) {
+        return Err(ev);
+    }
+    if prev_ev.regions().len() != ev.regions().len()
+        || prev_ev.complex().facet_count() != ev.complex().facet_count()
+        || !prev_ev.periodic_pairs().is_empty()
+        || !ev.periodic_pairs().is_empty()
+        || !prev_mesh.cells.as_ref().is_none_or(|c| c.is_pure_simplex())
+        || !prev_mesh.mesh.qp_edge_list().is_empty()
+    {
+        return Err(ev);
+    }
+    if dim == 2 && prev_mesh.mesh.has_curved() {
+        return Err(ev);
+    }
+    let Ok(new_labels) = ev.label_map() else {
+        return Err(ev);
+    };
+    if prev_mesh.labels.domains.len() != new_labels.domains.len()
+        || prev_mesh.labels.boundaries.len() != new_labels.boundaries.len()
+    {
+        return Err(ev);
+    }
+    let Some(prev_min_q) = mesh_min_cell_quality(&prev_mesh.mesh) else {
+        return Err(ev);
+    };
+
+    let np = prev_mesh.mesh.n_points();
+    if np == 0 {
+        return Err(ev);
+    }
+    let mut on_bnd = vec![false; np];
+    let mut v_labs: Vec<Vec<i32>> = vec![Vec::new(); np];
+    for f in 0..prev_mesh.mesh.n_facets() {
+        let lab = prev_mesh.mesh.facet_labels[f];
+        for &v in prev_mesh.mesh.facet(f) {
+            let vi = v as usize;
+            on_bnd[vi] = true;
+            if !v_labs[vi].contains(&lab) {
+                v_labs[vi].push(lab);
+            }
+        }
+    }
+    for labs in &mut v_labs {
+        labs.sort_unstable();
+    }
+
+    let (blo, bhi) = prev_mesh.mesh.bbox();
+    let diag = (0..dim).map(|k| (bhi[k] - blo[k]).powi(2)).sum::<f64>().sqrt().max(1e-12);
+    let corner_tol = 1e-6 * diag;
+
+    let old_verts = prev_ev.vertices();
+    let new_verts = ev.vertices();
+    let verts_aligned = old_verts.len() == new_verts.len() && !old_verts.is_empty();
+
+    let mut disp: Vec<[f64; 3]> = vec![[0.0; 3]; np];
+    let old_cx = prev_ev.complex();
+    let new_cx = ev.complex();
+    let new_c3 = ev.complex3();
+
+    if dim == 2 {
+        for v in 0..np {
+            if !on_bnd[v] {
+                continue;
+            }
+            let p = [prev_mesh.mesh.points[2 * v], prev_mesh.mesh.points[2 * v + 1]];
+            let mut target: Option<[f64; 2]> = None;
+            if verts_aligned {
+                let mut best_c: Option<(f64, usize)> = None;
+                for (ci, gv) in old_verts.iter().enumerate() {
+                    let d = (gv.p[0] - p[0]).hypot(gv.p[2] - p[1]);
+                    if d <= corner_tol && best_c.is_none_or(|(bd, _)| d < bd) {
+                        best_c = Some((d, ci));
+                    }
+                }
+                if let Some((_, ci)) = best_c {
+                    target = Some([new_verts[ci].p[0], new_verts[ci].p[2]]);
+                }
+            }
+            if target.is_none() {
+                let mut best_e: Option<(f64, u32)> = None;
+                for &lab in &v_labs[v] {
+                    for ei in prev_mesh.labels.edges_of_label(lab) {
+                        let q = prev_ev.edge_closest(ei, [p[0], 0.0, p[1]]).0;
+                        let d = (q[0] - p[0]).hypot(q[2] - p[1]);
+                        if best_e.is_none_or(|(bd, _)| d < bd) {
+                            best_e = Some((d, ei));
+                        }
+                    }
+                }
+                if let Some((_, ei)) = best_e {
+                    let q_new = ev.edge_closest(ei, [p[0], 0.0, p[1]]).0;
+                    target = Some([q_new[0], q_new[2]]);
+                }
+            }
+            if let Some(q) = target {
+                if !q[0].is_finite() || !q[1].is_finite() {
+                    return Err(ev);
+                }
+                disp[v] = [q[0] - p[0], q[1] - p[1], 0.0];
+            }
+        }
+    } else {
+        let edges3_aligned = old_cx.edges3.len() == new_cx.edges3.len() && !old_cx.edges3.is_empty();
+        let dist3 = |a: [f64; 3], b: [f64; 3]| -> f64 {
+            ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+        };
+        for v in 0..np {
+            if !on_bnd[v] {
+                continue;
+            }
+            let ps = prev_mesh.mesh.point(v);
+            let p = [ps[0], ps[1], ps[2]];
+            let mut target: Option<[f64; 3]> = None;
+            if verts_aligned {
+                let mut best_c: Option<(f64, usize)> = None;
+                for (ci, gv) in old_verts.iter().enumerate() {
+                    let d = dist3(gv.p, p);
+                    if d <= corner_tol && best_c.is_none_or(|(bd, _)| d < bd) {
+                        best_c = Some((d, ci));
+                    }
+                }
+                if let Some((_, ci)) = best_c {
+                    target = Some(new_verts[ci].p);
+                }
+            }
+            if target.is_none() && v_labs[v].len() >= 2 && edges3_aligned {
+                let mut best_cr: Option<(f64, u32)> = None;
+                for ei in 0..old_cx.edges3.len() as u32 {
+                    let q_old = old_cx.edge3_closest(ei, p).0;
+                    let d = dist3(q_old, p);
+                    if d <= 1e-4 * diag && best_cr.is_none_or(|(bd, _)| d < bd) {
+                        best_cr = Some((d, ei));
+                    }
+                }
+                if let Some((_, ei)) = best_cr {
+                    let q_new = new_c3
+                        .and_then(|c3| c3.crease(ei))
+                        .map(|cr| cr.project(p).p)
+                        .unwrap_or_else(|| new_cx.edge3_closest(ei, p).0);
+                    target = Some(q_new);
+                }
+            }
+            if target.is_none() {
+                // Match the old face index on `prev_ev` and project onto the corresponding face index on `ev`.
+                let mut best_f: Option<(f64, u32)> = None;
+                for &lab in &v_labs[v] {
+                    for fi in prev_mesh.labels.edges_of_label(lab) {
+                        let q_old = old_cx.facet_project(fi, p);
+                        let d = dist3(q_old, p);
+                        if best_f.is_none_or(|(bd, _)| d < bd) {
+                            best_f = Some((d, fi));
+                        }
+                    }
+                }
+                if let Some((_, fi)) = best_f {
+                    let q_new = new_c3
+                        .and_then(|c3| c3.surface_of(fi))
+                        .map(|s| s.project(p).p)
+                        .unwrap_or_else(|| new_cx.facet_project(fi, p));
+                    target = Some(q_new);
+                }
+            }
+            if let Some(q) = target {
+                if !q.iter().all(|x| x.is_finite()) {
+                    return Err(ev);
+                }
+                disp[v] = [q[0] - p[0], q[1] - p[1], q[2] - p[2]];
+            }
+        }
+    }
+
+    // Build deterministic vertex adjacency list for interior Laplacian smoothing (`omega = 0.7`, 16 sweeps).
+    let mut adj: Vec<Vec<u32>> = vec![Vec::new(); np];
+    for c in 0..prev_mesh.mesh.n_cells() {
+        let cv = prev_mesh.mesh.cell(c);
+        for i in 0..cv.len() {
+            for j in (i + 1)..cv.len() {
+                adj[cv[i] as usize].push(cv[j]);
+                adj[cv[j] as usize].push(cv[i]);
+            }
+        }
+    }
+    for nbs in &mut adj {
+        nbs.sort_unstable();
+        nbs.dedup();
+    }
+
+    const OMEGA: f64 = 0.7;
+    const SWEEPS: usize = 16;
+    let mut next_disp = disp.clone();
+    for _ in 0..SWEEPS {
+        for v in 0..np {
+            if on_bnd[v] || adj[v].is_empty() {
+                continue;
+            }
+            let mut avg = [0.0; 3];
+            for &u in &adj[v] {
+                for k in 0..dim {
+                    avg[k] += disp[u as usize][k];
+                }
+            }
+            let inv = 1.0 / adj[v].len() as f64;
+            for k in 0..dim {
+                next_disp[v][k] = (1.0 - OMEGA) * disp[v][k] + OMEGA * (avg[k] * inv);
+            }
+        }
+        disp.copy_from_slice(&next_disp);
+    }
+
+    let mut mesh = prev_mesh.mesh.clone();
+    for v in 0..np {
+        for k in 0..dim {
+            let coord = mesh.points[dim * v + k] + disp[v][k];
+            if !coord.is_finite() {
+                return Err(ev);
+            }
+            mesh.points[dim * v + k] = coord;
+        }
+    }
+
+    let Some(new_min_q) = mesh_min_cell_quality(&mesh) else {
+        return Err(ev);
+    };
+    let q_floor = (0.2 * prev_min_q).max(1e-4);
+    if !(new_min_q >= q_floor) || mesh.check().is_err() {
+        return Err(ev);
+    }
+
+    let want_curve = dim == 3 && (prev_mesh.mesh.has_curved() || plan.opts.curved);
+    if want_curve {
+        let use_structured = plan.pml.is_structured(!ev.pml_regions().is_empty());
+        let skip = pml_skip_mask(&ev, use_structured);
+        let Ok(dom) = geomdrive3::GeomDomain3::new_with(&ev, &new_labels, plan.opts.h, &Sizes3 { region_h: vec![], skip })
+        else {
+            return Err(ev);
+        };
+        curve3::curve_solver_mesh_with_complex3(&mut mesh, &dom, ev.complex3(), Some(&new_labels));
+    }
+
+    let Ok(cells) = Mesh::from_solver_mesh(&mesh) else {
+        return Err(ev);
+    };
+    Ok(MeshedGeom {
+        mesh,
+        cells: Some(cells),
+        labels: new_labels,
+        eval: std::sync::Arc::new(ev),
+        warnings: prev_mesh.warnings.clone(),
+    })
+}
+
 impl MeshCache {
     /// A cache that keeps the `capacity` most recent distinct requests.
     pub fn new(capacity: usize) -> Self {
-        MeshCache { evaluator: Evaluator::new(), entries: vec![], capacity: capacity.max(1), last_eval: None, stats: CacheStats::default() }
+        MeshCache {
+            evaluator: Evaluator::new(),
+            entries: vec![],
+            capacity: capacity.max(1),
+            last_eval: None,
+            last_mesh: None,
+            last_plan: None,
+            z_reuses: 0,
+            morph_reuses: 0,
+            stats: CacheStats::default(),
+        }
+    }
+
+    /// Number of cache misses satisfied via the [`ChangeKind::ZOnly`] coordinate-remapping fast path.
+    pub fn z_reuse_count(&self) -> usize {
+        self.z_reuses
+    }
+
+    /// Number of cache misses satisfied via the [`ChangeKind::Morph`] boundary-projection + smoothing fast path.
+    pub fn morph_reuse_count(&self) -> usize {
+        self.morph_reuses
     }
 
     fn key(list: &FeatureList, plan: &MeshPlan) -> Result<String, String> {
@@ -916,6 +1536,9 @@ impl MeshCache {
             let g = e.1.clone();
             self.entries.push(e);
             self.stats.hits += 1;
+            self.last_eval = Some(g.eval.clone());
+            self.last_mesh = Some(g.clone());
+            self.last_plan = Some(plan.clone());
             return Ok((g, Reuse::Hit));
         }
         let t = std::time::Instant::now();
@@ -923,9 +1546,35 @@ impl MeshCache {
         self.stats.eval_seconds += t.elapsed().as_secs_f64();
         let change = self.last_eval.as_ref().map(|prev| diff(prev, &ev).kind);
         let t = std::time::Instant::now();
-        let g = mesh_evaluated(ev, plan)?;
+        let g = if self.last_plan.as_ref() == Some(plan) {
+            match (change, self.last_eval.as_deref(), self.last_mesh.as_ref()) {
+                (Some(ChangeKind::ZOnly), Some(prev_ev), Some(prev_mesh)) => {
+                    match try_z_remap_mesh_owned(prev_ev, prev_mesh, ev) {
+                        Ok(reused) => {
+                            self.z_reuses += 1;
+                            reused
+                        }
+                        Err(ev_back) => mesh_evaluated(ev_back, plan)?,
+                    }
+                }
+                (Some(ChangeKind::Morph), Some(prev_ev), Some(prev_mesh)) => {
+                    match try_morph_mesh_owned(prev_ev, prev_mesh, ev, plan) {
+                        Ok(reused) => {
+                            self.morph_reuses += 1;
+                            reused
+                        }
+                        Err(ev_back) => mesh_evaluated(ev_back, plan)?,
+                    }
+                }
+                _ => mesh_evaluated(ev, plan)?,
+            }
+        } else {
+            mesh_evaluated(ev, plan)?
+        };
         self.stats.mesh_seconds += t.elapsed().as_secs_f64();
         self.last_eval = Some(g.eval.clone());
+        self.last_mesh = Some(g.clone());
+        self.last_plan = Some(plan.clone());
         self.entries.push((key, g.clone()));
         if self.entries.len() > self.capacity {
             self.entries.remove(0);
@@ -939,5 +1588,113 @@ impl MeshCache {
         g.mesh = crate::meshing::mesher::extrude_y(&g.mesh, layers, 0.0)?;
         g.cells = Some(Mesh::from_solver_mesh(&g.mesh)?);
         Ok((g, reuse))
+    }
+}
+
+#[cfg(test)]
+mod seam_tests {
+    use super::*;
+    use geom::expr::Expr;
+    use geom::model::{Axis, Model};
+
+    fn mesh_total_volume_3d(m: &SimplexMesh) -> f64 {
+        let mut vol = 0.0;
+        for c in 0..m.n_cells() {
+            let v = m.cell(c);
+            let p = |id: u32| {
+                let s = m.point(id as usize);
+                [s[0], s[1], s[2]]
+            };
+            let (vol6, _) = tet_scaled_jacobian_3d(p(v[0]), p(v[1]), p(v[2]), p(v[3]));
+            vol += vol6 / 6.0;
+        }
+        vol
+    }
+
+    #[test]
+    fn seam_a2_tagged_plc_end_to_end_cdt3d_and_complex3_oracle_adaptive() {
+        // Mixed-axis cylinders evaluate via `Tier::Complex` with `ev.tagged_plc().is_some()` and
+        // `ev.complex3().is_some()`, exercising the full CDT3D -> Work3::from_tagged_mesh ->
+        // Complex3Oracle adaptive meshing pipeline.
+        let mut m = Model::new_3d();
+        let cx = m.cylinder_along("cx", Axis::X, (-1.0, 0.0, 0.0), 0.4, 2.0);
+        let cz = m.cylinder_along("cz", Axis::Z, (0.0, 2.0, -1.0), 0.4, 2.0);
+        m.overlay(&[("cx", cx), ("cz", cz)]);
+
+        let plan = MeshPlan::adaptive(0.6, 0.85);
+        let g = mesh_model(&m.list, &plan).expect("adaptive CDT3D + Complex3Oracle mesh");
+        assert!(g.eval.tagged_plc().is_some(), "model must carry TaggedPlc");
+        assert!(g.eval.complex3().is_some(), "model must carry Complex3");
+        assert!(g.warnings.is_empty(), "CDT3D path should succeed without lattice fallback: {:?}", g.warnings);
+        g.mesh.check().unwrap();
+        assert!(g.mesh.n_cells() > 0);
+        assert!(g.mesh.n_facets() > 0);
+
+        let expected_vol = 2.0 * std::f64::consts::PI * 0.4_f64.powi(2) * 2.0;
+        let got_vol = mesh_total_volume_3d(&g.mesh);
+        assert!(
+            (got_vol - expected_vol).abs() / expected_vol < 0.08,
+            "adapted volume {got_vol} deviated too far from analytic {expected_vol}"
+        );
+    }
+
+    #[test]
+    fn seam_a3_mesh_cache_z_only_fast_path_reuses_mesh() {
+        let mut m = Model::new_3d();
+        m.param("h1", 1.0);
+        m.param("h2", 2.0);
+        let bot = m.box_("bot", (0.0, 0.0, 0.0), (2.0, 2.0, "h1"));
+        let top = m.box_("top", (0.0, 0.0, "h1"), (2.0, 2.0, "h2"));
+        m.overlay(&[("bot", bot), ("top", top)]);
+
+        let plan = MeshPlan::simple(0.5);
+        let mut cache = MeshCache::new(4);
+        let (g0, r0) = cache.mesh(&m.list, &plan).unwrap();
+        assert!(matches!(r0, Reuse::Meshed { change: None }));
+        assert_eq!(cache.z_reuse_count(), 0);
+
+        // Stretch z heights only -> ChangeKind::ZOnly -> piecewise-linear z remap without remeshing.
+        m.list.params[0].value = Expr::Num(1.5);
+        m.list.params[1].value = Expr::Num(3.0);
+        let (g1, r1) = cache.mesh(&m.list, &plan).unwrap();
+        assert!(matches!(r1, Reuse::Meshed { change: Some(ChangeKind::ZOnly) }));
+        assert_eq!(cache.z_reuse_count(), 1, "ZOnly fast path should reuse the mesh");
+        assert_eq!(g1.mesh.n_cells(), g0.mesh.n_cells());
+        assert_eq!(g1.mesh.n_points(), g0.mesh.n_points());
+        g1.mesh.check().unwrap();
+        let vol = mesh_total_volume_3d(&g1.mesh);
+        assert!((vol - 12.0).abs() < 1e-10, "expected remapped volume 12.0, got {vol}");
+    }
+
+    #[test]
+    fn seam_a3_mesh_cache_morph_fast_path_and_inversion_fallback() {
+        let mut m = Model::new_3d();
+        m.param("x_in", 0.5);
+        let outer = m.box_("outer", (0.0, 0.0, 0.0), (3.0, 2.0, 2.0));
+        let inner = m.box_("inner", ("x_in", 0.5, 0.5), ("x_in + 0.6", 1.5, 1.5));
+        m.overlay(&[("outer", outer), ("inner", inner)]);
+
+        let plan = MeshPlan::simple(0.45);
+        let mut cache = MeshCache::new(4);
+        let (g0, _) = cache.mesh(&m.list, &plan).unwrap();
+        assert_eq!(cache.morph_reuse_count(), 0);
+
+        // Small lateral shift of inner box -> ChangeKind::Morph -> fast-path boundary projection + Laplacian smoothing.
+        m.list.params[0].value = Expr::Num(0.55);
+        let (g1, r1) = cache.mesh(&m.list, &plan).unwrap();
+        assert!(matches!(r1, Reuse::Meshed { change: Some(ChangeKind::Morph) }));
+        assert_eq!(cache.morph_reuse_count(), 1, "small Morph should reuse morphed mesh");
+        assert_eq!(g1.mesh.n_cells(), g0.mesh.n_cells());
+        assert_eq!(g1.mesh.n_points(), g0.mesh.n_points());
+        g1.mesh.check().unwrap();
+
+        // Huge jump of inner box across the domain -> morphed cells would invert -> must fall back cleanly to remesh!
+        m.list.params[0].value = Expr::Num(2.2);
+        let (g2, r2) = cache.mesh(&m.list, &plan).unwrap();
+        assert!(matches!(r2, Reuse::Meshed { change: Some(ChangeKind::Morph) }));
+        assert_eq!(cache.morph_reuse_count(), 1, "large inverting Morph must fall back to full remesh");
+        g2.mesh.check().unwrap();
+        let vol = mesh_total_volume_3d(&g2.mesh);
+        assert!((vol - 12.0).abs() < 1e-8, "fallback remesh must preserve total volume 12.0, got {vol}");
     }
 }

@@ -70,6 +70,64 @@ pub fn discretise_mixed(mesh: &Mesh) -> Result<MixedDiscretisation, Error> {
     mesh.discretise_mixed().map_err(Error::invalid)
 }
 
+fn check_mixed_cell_mesh<const D: usize>(
+    cm: &femcore::mesh::cells::CellMesh<D>,
+    mixed: &MixedDiscretisation,
+) -> Result<(), Error> {
+    for &(edge, pos) in &cm.edge_nodes {
+        if let Some(axis) = pos.iter().position(|v| !v.is_finite()) {
+            return Err(Error::NonFinite(format!(
+                "the mesh has a non-finite curved edge midpoint on edge {:?}, axis {axis}",
+                edge
+            )));
+        }
+        if mixed.edge_index(edge[0], edge[1]).is_none() {
+            return Err(Error::invalid(format!("curved edge {:?} does not belong to any cell in the mesh", edge)));
+        }
+    }
+    for &qp in &cm.qp_edges {
+        let Some(eid) = mixed.edge_index(qp[0], qp[1]) else {
+            return Err(Error::invalid(format!("quarter-point edge {:?} does not belong to any cell in the mesh", qp)));
+        };
+        if mixed.edge_node(eid).is_none() {
+            return Err(Error::invalid(format!("quarter-point edge {:?} has no matching curved edge_nodes entry", qp)));
+        }
+    }
+    for &(quad, pos) in &cm.quad_face_nodes {
+        if let Some(axis) = pos.iter().position(|v| !v.is_finite()) {
+            return Err(Error::NonFinite(format!(
+                "the mesh has a non-finite curved quad-face node on {:?}, axis {axis}",
+                quad
+            )));
+        }
+        if D == 3 && mixed.quad_face_index(quad).is_none() {
+            return Err(Error::invalid(format!("curved quad face {:?} does not belong to any cell in the mesh", quad)));
+        }
+    }
+    for c in 0..cm.n_cells() {
+        let m = cm.measure(c);
+        if !(m.is_finite() && m > 0.0) {
+            return Err(Error::invalid(format!("cell {c} ({:?}): non-positive measure {m:e}", cm.types[c])));
+        }
+        let sj = femcore::meshing::pml_geom::mixed_cell_scaled_jacobian_min(cm, mixed, c);
+        if !(sj.is_finite() && sj > 0.0) {
+            return Err(Error::invalid(format!("cell {c} ({:?}): inverted (min scaled Jacobian {sj:e})", cm.types[c])));
+        }
+    }
+    let mut seen_facets = std::collections::HashMap::with_capacity(cm.n_facets());
+    for f in 0..cm.n_facets() {
+        let key = femcore::mesh::cells::facet_key(cm.facet(f));
+        let lab = cm.facet_label[f];
+        if let Some(prev) = seen_facets.insert(key, lab) {
+            return Err(Error::invalid(format!(
+                "duplicate labelled facet {f} ({:?}) with labels {prev} and {lab}",
+                cm.facet(f)
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Refuses a mesh with a NaN or infinite coordinate, naming the vertex and the axis, or an invalid
 /// topology, orientation, facet incidence, or curved/quarter-point edge definition.
 pub fn check_mesh(mesh: &Mesh) -> Result<(), Error> {
@@ -78,8 +136,17 @@ pub fn check_mesh(mesh: &Mesh) -> Result<(), Error> {
             "the mesh has a non-finite coordinate (point {i}, axis {k}): NaN or infinity in the geometry"
         )));
     }
-    let simplex = mesh.discretise().map_err(Error::invalid)?;
-    simplex.check().map_err(|e| Error::invalid(e.to_string()))?;
+    if mesh.is_pure_simplex() {
+        let simplex = mesh.discretise().map_err(Error::invalid)?;
+        simplex.check().map_err(|e| Error::invalid(e.to_string()))?;
+        return Ok(());
+    }
+    let mixed = mesh.discretise_mixed().map_err(Error::invalid)?;
+    mixed.validate_conforming().map_err(Error::invalid)?;
+    match mesh {
+        Mesh::D2(cm) => check_mixed_cell_mesh(cm, &mixed)?,
+        Mesh::D3(cm) => check_mixed_cell_mesh(cm, &mixed)?,
+    }
     Ok(())
 }
 pub use physics::{Ctx, LabelResolver, Physics, TransferredField};
@@ -95,3 +162,45 @@ pub use sensitivity::{
 };
 pub use spec::{canonical_json, BcSpec, MaterialAssign, ProblemSpec, PropValue, StudySpec, FORMAT as PROBLEM_FORMAT};
 pub use validate::{check_params, check_result_finite, validate_spec};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use femcore::mesh::cells::{CellMesh, CellType};
+
+    #[test]
+    fn check_mesh_validates_native_mixed_cells_without_simplex_splitting() {
+        // Valid 3D Hex + Prism sharing an interior labelled quad interface
+        let mut cm = CellMesh::<3>::new();
+        cm.points = vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0],
+            [0.0, 1.0, 1.0],
+            [2.0, 0.0, 0.0],
+            [2.0, 0.0, 1.0],
+        ];
+        cm.push_cell(CellType::Hex, &[0, 1, 2, 3, 4, 5, 6, 7], 1);
+        cm.push_cell(CellType::Prism, &[1, 8, 2, 5, 9, 6], 2);
+        cm.push_facet(&[1, 2, 6, 5], 10); // interior interface quad facet
+        cm.push_facet(&[0, 3, 7, 4], 1);
+        check_mesh(&Mesh::D3(cm.clone())).expect("valid conforming Hex+Prism mesh must pass check_mesh");
+
+        // Non-conforming Tet touching half of the Hex's x=1 quad face must fail
+        let mut non_conf = CellMesh::<3>::new();
+        non_conf.points = cm.points.clone();
+        non_conf.push_cell(CellType::Hex, &[0, 1, 2, 3, 4, 5, 6, 7], 1);
+        non_conf.push_cell(CellType::Tet, &[1, 8, 2, 5], 2);
+        assert!(check_mesh(&Mesh::D3(non_conf)).is_err(), "non-conforming Tri-to-Quad contact must fail");
+
+        // Inverted 2D Quad must fail
+        let mut inv2 = CellMesh::<2>::new();
+        inv2.points = vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        inv2.push_cell(CellType::Quad, &[0, 3, 2, 1], 1);
+        assert!(check_mesh(&Mesh::D2(inv2)).is_err(), "inverted Quad must fail");
+    }
+}

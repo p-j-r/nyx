@@ -152,9 +152,9 @@ pub fn rational_moment_integral(m: f64, z: f64) -> f64 {
     acc / omz
 }
 
-/// Evaluates `(s(t), \int_0^t s(\xi) d\xi, \psi(t))` for normalized PML depth `t` in `[0, 1]`.
+/// Evaluates `\kappa(t)` and `\psi(t)` (before CFS frequency shift) at normalized depth `t` in `[0, 1]`.
 #[inline]
-fn eval_profile_1d(spec: &Pml, t: f64) -> (C, C, f64) {
+fn eval_raw_kappa_psi_1d(spec: &Pml, t: f64) -> (f64, f64) {
     let t = t.clamp(0.0, 1.0);
     let m = spec.order.max(0.0);
     let tm = if spec.order == 0.0 { 1.0 } else { t.powf(m) };
@@ -166,29 +166,186 @@ fn eval_profile_1d(spec: &Pml, t: f64) -> (C, C, f64) {
             } else {
                 1.0 + (kappa_max - 1.0) * tm
             };
-            let int_tm = if spec.order == 0.0 { t } else { t.powf(m + 1.0) / (m + 1.0) };
-            let int_re = if (kappa_max - 1.0).abs() == 0.0 {
-                spec.re * t
-            } else {
-                t + (kappa_max - 1.0) * int_tm
-            };
-            let int_im = -spec.strength * int_tm;
-            (c(s_re, -psi), c(int_re, int_im), psi)
+            (s_re, psi)
         }
         PmlProfile::Rational { curvature } => {
             let c_rat = curvature.clamp(0.0, MAX_RATIONAL_CURVATURE);
             let denom = 1.0 - c_rat * t;
             let inv_d2 = 1.0 / (denom * denom);
-            let psi = spec.strength * tm * inv_d2;
-            let s_re = inv_d2;
-            let int_re = t / denom;
-            let int_im = if t == 0.0 {
-                0.0
-            } else {
-                let t_pow = if spec.order == 0.0 { t } else { t.powf(m + 1.0) };
-                -spec.strength * t_pow * rational_moment_integral(m, c_rat * t)
-            };
-            (c(s_re, -psi), c(int_re, int_im), psi)
+            (inv_d2, spec.strength * tm * inv_d2)
+        }
+    }
+}
+
+/// Evaluates `(s(t), \int_0^t s(\xi) d\xi, \psi_{eff}(t))` for normalized PML depth `t` in `[0, 1]`.
+///
+/// When `spec.cfs_alpha <= 0.0` (the default), executes the exact standard PML path (`0 ULP`
+/// bit-identical to legacy goldens). When `spec.cfs_alpha > 0.0`, evaluates Complex Frequency-Shifted
+/// PML (CFS-PML) `s(t) = \kappa(t) + \psi(t) / (\bar{\alpha}(t) + i)` where
+/// `\bar{\alpha}(t) = cfs_alpha * (1 - t)^{cfs_alpha_order}`.
+#[inline]
+fn eval_profile_1d(spec: &Pml, t: f64) -> (C, C, f64) {
+    let t = t.clamp(0.0, 1.0);
+    let alpha_max = if spec.cfs_alpha.is_finite() { spec.cfs_alpha.max(0.0) } else { 0.0 };
+    if alpha_max == 0.0 {
+        let m = spec.order.max(0.0);
+        let tm = if spec.order == 0.0 { 1.0 } else { t.powf(m) };
+        return match spec.profile {
+            PmlProfile::KappaPolynomial { kappa_max } => {
+                let psi = spec.strength * tm;
+                let s_re = if (kappa_max - 1.0).abs() == 0.0 {
+                    spec.re
+                } else {
+                    1.0 + (kappa_max - 1.0) * tm
+                };
+                let int_tm = if spec.order == 0.0 { t } else { t.powf(m + 1.0) / (m + 1.0) };
+                let int_re = if (kappa_max - 1.0).abs() == 0.0 {
+                    spec.re * t
+                } else {
+                    t + (kappa_max - 1.0) * int_tm
+                };
+                let int_im = -spec.strength * int_tm;
+                (c(s_re, -psi), c(int_re, int_im), psi)
+            }
+            PmlProfile::Rational { curvature } => {
+                let c_rat = curvature.clamp(0.0, MAX_RATIONAL_CURVATURE);
+                let denom = 1.0 - c_rat * t;
+                let inv_d2 = 1.0 / (denom * denom);
+                let psi = spec.strength * tm * inv_d2;
+                let s_re = inv_d2;
+                let int_re = t / denom;
+                let int_im = if t == 0.0 {
+                    0.0
+                } else {
+                    let t_pow = if spec.order == 0.0 { t } else { t.powf(m + 1.0) };
+                    -spec.strength * t_pow * rational_moment_integral(m, c_rat * t)
+                };
+                (c(s_re, -psi), c(int_re, int_im), psi)
+            }
+        };
+    }
+
+    let m_alpha = if spec.cfs_alpha_order.is_finite() {
+        spec.cfs_alpha_order.max(0.0)
+    } else {
+        0.0
+    };
+    let alpha_at = |xi: f64| -> f64 {
+        if m_alpha == 0.0 {
+            alpha_max
+        } else {
+            alpha_max * (1.0 - xi).max(0.0).powf(m_alpha)
+        }
+    };
+    let s_at = |xi: f64| -> C {
+        let (kap, psi) = eval_raw_kappa_psi_1d(spec, xi);
+        let a = alpha_at(xi);
+        let denom_n2 = a * a + 1.0;
+        c(kap + psi * a / denom_n2, -psi / denom_n2)
+    };
+    let s_val = s_at(t);
+    let psi_eff = (-s_val.im).max(0.0);
+
+    // Closed-form antiderivative when `m_alpha == 0.0` (constant `\alpha`), else high-order
+    // composite Gauss-Legendre on `[0, t]`.
+    let int_s = if m_alpha == 0.0 {
+        let m = spec.order.max(0.0);
+        let (base_re, base_neg_psi_int) = match spec.profile {
+            PmlProfile::KappaPolynomial { kappa_max } => {
+                let int_tm = if spec.order == 0.0 { t } else { t.powf(m + 1.0) / (m + 1.0) };
+                let int_re = if (kappa_max - 1.0).abs() == 0.0 {
+                    spec.re * t
+                } else {
+                    t + (kappa_max - 1.0) * int_tm
+                };
+                (int_re, spec.strength * int_tm)
+            }
+            PmlProfile::Rational { curvature } => {
+                let c_rat = curvature.clamp(0.0, MAX_RATIONAL_CURVATURE);
+                let denom = 1.0 - c_rat * t;
+                let int_psi = if t == 0.0 {
+                    0.0
+                } else {
+                    let t_pow = if spec.order == 0.0 { t } else { t.powf(m + 1.0) };
+                    spec.strength * t_pow * rational_moment_integral(m, c_rat * t)
+                };
+                (t / denom, int_psi)
+            }
+        };
+        let denom_n2 = alpha_max * alpha_max + 1.0;
+        c(
+            base_re + base_neg_psi_int * alpha_max / denom_n2,
+            -base_neg_psi_int / denom_n2,
+        )
+    } else if t == 0.0 {
+        c(0.0, 0.0)
+    } else if (spec.order - spec.order.floor()).abs() <= 1e-12
+        && (m_alpha - m_alpha.floor()).abs() <= 1e-12
+    {
+        let mut acc = c(0.0, 0.0);
+        const PANELS: usize = 8;
+        let h = t / (PANELS as f64);
+        for p in 0..PANELS {
+            let x0 = (p as f64) * h;
+            for q in 0..8 {
+                let xi = x0 + h * GL8_NODES_01[q];
+                acc += s_at(xi) * (h * GL8_WEIGHTS_01[q]);
+            }
+        }
+        acc
+    } else {
+        let mut acc = c(0.0, 0.0);
+        let t_mid = 0.25 * t;
+        for p in 0..4usize {
+            let u0 = (p as f64) * 0.25;
+            for q in 0..8 {
+                let u = u0 + 0.25 * GL8_NODES_01[q];
+                let xi = t_mid * u * u;
+                acc += s_at(xi) * (2.0 * t_mid * u * 0.25 * GL8_WEIGHTS_01[q]);
+            }
+        }
+        let rem = t - t_mid;
+        let hm = rem / 6.0;
+        for p in 0..6usize {
+            let x0 = t_mid + (p as f64) * hm;
+            for q in 0..8 {
+                let xi = x0 + hm * GL8_NODES_01[q];
+                acc += s_at(xi) * (hm * GL8_WEIGHTS_01[q]);
+            }
+        }
+        acc
+    };
+
+    (s_val, int_s, psi_eff)
+}
+
+/// Physical SI Complex Frequency-Shifted PML (CFS-PML) configuration:
+/// `s(\xi) = \kappa(\xi) + \sigma(\xi) / (\alpha(\xi) + i \omega \varepsilon_0)` (`\alpha >= 0`).
+///
+/// Under `nyx`'s `exp(+i \omega t)` time-harmonic convention:
+/// * `\kappa(\xi) = 1 + (\kappa_{max} - 1) \xi^m` (`\kappa_{max} >= 1`)
+/// * `\sigma(\xi) = \sigma_{max} \xi^m` (`\sigma_{max} >= 0`, S/m)
+/// * `\alpha(\xi) = \alpha_{max} (1 - \xi)^{m_\alpha}` (`\alpha_{max} >= 0`, S/m; default `0.0`)
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CfsPmlConfig {
+    pub kappa_max: f64,
+    pub sigma_max: f64,
+    /// Frequency-shift peak `\alpha_{max} >= 0` (S/m). Defaults to `0.0` (standard UPML/SC-PML).
+    pub alpha_max: f64,
+    /// Polynomial order `m >= 0` for `\kappa(\xi)` and `\sigma(\xi)` (default `2.0`).
+    pub order: f64,
+    /// Polynomial taper order `m_\alpha >= 0` for `\alpha(\xi) = \alpha_{max} (1 - \xi)^{m_\alpha}` (default `0.0` = constant `\alpha_{max}`).
+    pub alpha_order: f64,
+}
+
+impl Default for CfsPmlConfig {
+    fn default() -> Self {
+        Self {
+            kappa_max: 1.0,
+            sigma_max: 0.0,
+            alpha_max: 0.0,
+            order: 2.0,
+            alpha_order: 0.0,
         }
     }
 }
@@ -236,6 +393,52 @@ fn eval_profile_1d_scaled(spec: &Pml, t: f64, freq_scale: C) -> (C, C, C) {
             (c(s_re, 0.0) + minus_j * psi_c, c(int_re, 0.0) + minus_j * int_psi_c, psi_c)
         }
     }
+}
+
+/// Evaluates the 1D CFS-PML complex stretch factor `s(\xi) = \kappa(\xi) + \sigma(\xi) / (\alpha(\xi) + i \omega \varepsilon_0)`
+/// and its antiderivative `\int_0^\xi s(\tau) d\tau` on `\xi \in [0, 1]`.
+pub fn cfs_stretch_1d(cfg: &CfsPmlConfig, xi: f64, omega: f64, eps0: f64) -> (C, C) {
+    let xi = xi.clamp(0.0, 1.0);
+    let omega_eps0 = (omega * eps0).max(1e-300);
+    let spec = Pml {
+        strength: cfg.sigma_max.max(0.0) / omega_eps0,
+        order: cfg.order.max(0.0),
+        re: 1.0,
+        profile: PmlProfile::KappaPolynomial {
+            kappa_max: cfg.kappa_max.max(1.0),
+        },
+        cfs_alpha: cfg.alpha_max.max(0.0) / omega_eps0,
+        cfs_alpha_order: cfg.alpha_order.max(0.0),
+        ..Pml::default()
+    };
+    let (s, int_s, _) = eval_profile_1d(&spec, xi);
+    (s, int_s)
+}
+
+/// Evaluates the 3D/2D curvilinear or Cartesian [`PmlJacobian`] driven by physical SI [`CfsPmlConfig`]
+/// parameters (`\kappa`, `\sigma`, `\alpha`, `\omega`, `\varepsilon_0`).
+#[allow(clippy::too_many_arguments)]
+pub fn cfs_pml_jacobian(
+    base_spec: &Pml,
+    cfs: &CfsPmlConfig,
+    omega: f64,
+    eps0: f64,
+    fallback_bounds: Option<([f64; 3], [f64; 3])>,
+    x: [f64; 3],
+    dim: usize,
+    axisym: bool,
+) -> PmlJacobian {
+    let omega_eps0 = (omega * eps0).max(1e-300);
+    let mut spec = base_spec.clone();
+    spec.strength = cfs.sigma_max.max(0.0) / omega_eps0;
+    spec.order = cfs.order.max(0.0);
+    spec.re = 1.0;
+    spec.profile = PmlProfile::KappaPolynomial {
+        kappa_max: cfs.kappa_max.max(1.0),
+    };
+    spec.cfs_alpha = cfs.alpha_max.max(0.0) / omega_eps0;
+    spec.cfs_alpha_order = cfs.alpha_order.max(0.0);
+    pml_jacobian(&spec, fallback_bounds, x, dim, axisym)
 }
 
 /// Adiabatic mechanical stiffness loss factor `1 + i * eta_max * s_dist^2` for `PmlStabilization::Adiabatic`
@@ -2022,5 +2225,105 @@ mod tests {
         assert!(c_abs(mt[0][0] - sx / sz) < 1e-14);
         assert!(c_abs(mt[1][1] - sz / sx) < 1e-14);
         assert!(c_abs(mt[2][2] - c(1.0, 0.0) / (sx * sz)) < 1e-14);
+    }
+
+    #[test]
+    fn cfs_pml_alpha_zero_is_bit_identical_and_alpha_positive_attenuates_evanescent_waves() {
+        let eps0 = 8.854_187_812_8e-12_f64;
+        let omega = 2.0 * std::f64::consts::PI * 5.0e9; // 5 GHz
+        let sigma_max = 1.2_f64;
+        let psi_max = sigma_max / (omega * eps0);
+
+        // 1. Verify `alpha == 0` is 0 ULP bit-identical to standard `Pml` across Cartesian & Spherical!
+        let std_sph = Pml {
+            coord: PmlCoord::Spherical {
+                center: [0.0, 0.0, 0.0],
+                r_in: 0.05,
+                thickness: 0.03,
+            },
+            profile: PmlProfile::KappaPolynomial { kappa_max: 2.0 },
+            strength: psi_max,
+            order: 2.0,
+            cfs_alpha: 0.0,
+            cfs_alpha_order: 0.0,
+            ..Pml::default()
+        };
+        let cfs_zero = CfsPmlConfig {
+            kappa_max: 2.0,
+            sigma_max,
+            alpha_max: 0.0,
+            order: 2.0,
+            alpha_order: 0.0,
+        };
+        let j_std = pml_jacobian(&std_sph, None, [0.06, -0.02, 0.03], 3, false);
+        let j_cfs0 = cfs_pml_jacobian(&std_sph, &cfs_zero, omega, eps0, None, [0.06, -0.02, 0.03], 3, false);
+        assert_eq!(j_std.det.re.to_bits(), j_cfs0.det.re.to_bits());
+        assert_eq!(j_std.det.im.to_bits(), j_cfs0.det.im.to_bits());
+        for r in 0..3 {
+            for col in 0..3 {
+                assert_eq!(j_std.j[r][col].re.to_bits(), j_cfs0.j[r][col].re.to_bits());
+                assert_eq!(j_std.j[r][col].im.to_bits(), j_cfs0.j[r][col].im.to_bits());
+            }
+        }
+
+        // 2. Direct formula verification for `alpha > 0`:
+        //    s(xi) = kappa(xi) + sigma(xi) / (alpha(xi) + i * omega * eps0)
+        let alpha_max = 0.35_f64;
+        let cfs_pos = CfsPmlConfig {
+            kappa_max: 1.0, // pure CFS shift (`kappa == 1` everywhere!)
+            sigma_max,
+            alpha_max,
+            order: 2.0,
+            alpha_order: 1.0,
+        };
+        for &xi in &[0.0, 0.25, 0.6, 0.9, 1.0] {
+            let (s_got, int_got) = cfs_stretch_1d(&cfs_pos, xi, omega, eps0);
+            let sig = sigma_max * xi * xi;
+            let alp = alpha_max * (1.0 - xi);
+            let s_want = c(1.0, 0.0) + c(sig, 0.0) / c(alp, omega * eps0);
+            assert!(c_abs(s_got - s_want) < 1e-14, "xi={xi}: got={s_got:?}, want={s_want:?}");
+
+            // Check antiderivative against 4-panel 16-pt Gauss-Legendre
+            let mut int_gl = c(0.0, 0.0);
+            let panel_h = xi / 4.0;
+            for p in 0..4usize {
+                let x0 = (p as f64) * panel_h;
+                for q in 0..16 {
+                    let tau = x0 + panel_h * GL16_NODES_01[q];
+                    let (st, _) = cfs_stretch_1d(&cfs_pos, tau, omega, eps0);
+                    int_gl += st * (panel_h * GL16_WEIGHTS_01[q]);
+                }
+            }
+            assert!(
+                c_abs(int_got - int_gl) < 1e-13,
+                "antiderivative mismatch at xi={xi}: got={int_got:?}, gl={int_gl:?}"
+            );
+        }
+
+        // 3. Evanescent wave attenuation test (`k_x = -i * gamma`, `gamma > 0`, `kappa_max == 1.0`):
+        //    In stretched coordinate `x_tilde(d) = d * int_0^1 s(xi) dxi`, evanescent amplitude at outer
+        //    wall `x = d` is `|exp(-i * k_x * x_tilde(d))| = |exp(-gamma * x_tilde(d))| = exp(-gamma * Re(x_tilde(d)))`.
+        //    With `alpha = 0` and `kappa = 1`, `Re(x_tilde(d)) == d` (no extra evanescent damping!).
+        //    With `alpha > 0`, `Re(x_tilde(d)) > d`, strictly accelerating evanescent attenuation, while
+        //    propagating waves (`k_x = beta > 0`) also decay (`Im(x_tilde(d)) < 0`)!
+        let d = 0.06_f64;
+        let gamma = 80.0_f64;
+        let beta = 120.0_f64;
+        let (_, int0) = cfs_stretch_1d(
+            &CfsPmlConfig { kappa_max: 1.0, sigma_max, alpha_max: 0.0, order: 2.0, alpha_order: 0.0 },
+            1.0,
+            omega,
+            eps0,
+        );
+        let (_, int_cfs) = cfs_stretch_1d(&cfs_pos, 1.0, omega, eps0);
+        let amp_evan_std = (-gamma * d * int0.re).exp();
+        let amp_evan_cfs = (-gamma * d * int_cfs.re).exp();
+        assert!((amp_evan_std - (-gamma * d).exp()).abs() < 1e-14);
+        assert!(
+            amp_evan_cfs < 0.25 * amp_evan_std,
+            "CFS-PML alpha > 0 must strongly attenuate evanescent mode: cfs={amp_evan_cfs} vs std={amp_evan_std}"
+        );
+        // Propagating wave `exp(-i * beta * x_tilde(d))` has magnitude `exp(beta * Im(x_tilde(d))) < 1`:
+        assert!(int_cfs.im < 0.0 && (beta * d * int_cfs.im).exp() < 1e-2);
     }
 }

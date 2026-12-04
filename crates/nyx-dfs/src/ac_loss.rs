@@ -78,11 +78,12 @@ fn add_farfield_loss_boundary(
 
 fn eval_cell_loss_params(spec: &Problem, cell_labels: &[i32], omega: f64) -> (f64, Option<Vec<f64>>, Option<Vec<M3>>) {
     let nc = cell_labels.len();
-    let has_tensor_loss = spec
-        .materials
-        .aniso
-        .values()
-        .any(|an| an.permittivity_im.is_some() || an.conductivity.is_some() || an.permittivity.is_some());
+    let has_tensor_loss = spec.materials.aniso.values().any(|an| {
+        an.permittivity_im.is_some()
+            || an.electrical_conductivity.is_some()
+            || an.conductivity.is_some()
+            || an.permittivity.is_some()
+    });
 
     let mut max_tan_delta_eff = 0.0_f64;
     let mut max_cond_loss = 0.0_f64;
@@ -135,11 +136,12 @@ fn eval_cell_loss_params(spec: &Problem, cell_labels: &[i32], omega: f64) -> (f6
             m
         };
 
-        let sigma_m = if let Some(t_sig) = an.and_then(|a| a.conductivity.as_ref()) {
-            material::tensor_global(t_sig, euler)
-        } else {
-            [[sigma_scalar, 0.0, 0.0], [0.0, sigma_scalar, 0.0], [0.0, 0.0, sigma_scalar]]
-        };
+        let sigma_m =
+            if let Some(t_sig) = an.and_then(|a| a.electrical_conductivity.as_ref().or(a.conductivity.as_ref())) {
+                material::tensor_global(t_sig, euler)
+            } else {
+                [[sigma_scalar, 0.0, 0.0], [0.0, sigma_scalar, 0.0], [0.0, 0.0, sigma_scalar]]
+            };
 
         let mut ct = [[0.0; 3]; 3];
         for i in 0..3 {

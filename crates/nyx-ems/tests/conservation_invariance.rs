@@ -324,7 +324,7 @@ fn poynting_power_balance_driven_cavity() {
     let quad3 = quad_rule(3, 4);
     let n3: Vec<Vec<f64>> = quad3.lam.iter().map(|l| shape(l, 2).0).collect();
     let mut e2_vol = 0.0_f64;
-    for ci in 0..mesh.n_cells() {
+    for (ci, &vol_c) in geo.vol.iter().enumerate().take(mesh.n_cells()) {
         let base = ci * 10;
         let eval_c = |comp: (&[f64], &[f64]), nv: &[f64]| -> C {
             let mut sum = c(0.0, 0.0);
@@ -334,7 +334,7 @@ fn poynting_power_balance_driven_cavity() {
             sum
         };
         for (q, wq_ref) in quad3.w.iter().enumerate() {
-            let wq = wq_ref * geo.vol[ci];
+            let wq = wq_ref * vol_c;
             let nv = &n3[q];
             let e2 = eval_c(ex, nv).norm_sqr() + eval_c(ey, nv).norm_sqr() + eval_c(ez, nv).norm_sqr();
             e2_vol += wq * e2;
