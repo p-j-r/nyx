@@ -1,3 +1,5 @@
+﻿// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-nyx-Commercial
+// Copyright (C) 2026 p-j-r
 //! The sweep axis is an implementation detail: a profile swept along y and the same profile swept along z (y and z exchanged
 //! in the world frame) must answer every public query alike, up to that exchange.
 //! (Internally each sweep axis has its own sweep frame, see `scene::axis_perm`; this pins that the frame never shows.)

@@ -1,0 +1,26 @@
+{
+  "note": "torus intersecting a tapered conical pedestal (Torus x Cone Tier-2 SSI)",
+  "regions": [
+    [
+      "pedestal",
+      1.4976742983062357
+    ],
+    [
+      "ring",
+      1.2337005501361697
+    ]
+  ],
+  "rel_tol": 0.025,
+  "facet_count": 5,
+  "edge3_count": 6,
+  "vertex_count": 6,
+  "total_facet_measure": 16.08687685687271,
+  "expect_plc3": true,
+  "names": [
+    "pedestal.bottom",
+    "pedestal.side",
+    "pedestal.top",
+    "pedestal|ring",
+    "ring.surface"
+  ]
+}

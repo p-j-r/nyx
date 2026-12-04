@@ -1,3 +1,5 @@
+﻿// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-nyx-Commercial
+// Copyright (C) 2026 p-j-r
 //! AF-6 tests for conformal finite metal `thickness` (`[z_s, z_s + t_m]`) and substrate `etch_depth`
 //! trenches (`[z_s - t_e, z_s]`) on `Op::Sheet` in `geom`.
 

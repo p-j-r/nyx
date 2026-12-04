@@ -1,0 +1,72 @@
+{
+  "format": 1,
+  "dim": 3,
+  "params": [],
+  "features": [
+    {
+      "id": 1,
+      "name": "pedestal",
+      "op": {
+        "Cone": {
+          "base": [
+            0.0,
+            0.0,
+            -1.0
+          ],
+          "axis": "Z",
+          "r0": 0.5,
+          "r1": 0.9,
+          "h": 1.0
+        }
+      },
+      "suppressed": false,
+      "origin": "Code",
+      "tags": []
+    },
+    {
+      "id": 2,
+      "name": "ring",
+      "op": {
+        "Torus": {
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "major": 1.0,
+          "minor": 0.25
+        }
+      },
+      "suppressed": false,
+      "origin": "Code",
+      "tags": []
+    },
+    {
+      "id": 3,
+      "name": "overlay",
+      "op": {
+        "Overlay": {
+          "regions": [
+            {
+              "name": "pedestal",
+              "input": 1,
+              "kind": "Material",
+              "pinned_id": null
+            },
+            {
+              "name": "ring",
+              "input": 2,
+              "kind": "Material",
+              "pinned_id": null
+            }
+          ],
+          "pins": [],
+          "naming": "Feature"
+        }
+      },
+      "suppressed": false,
+      "origin": "Code",
+      "tags": []
+    }
+  ]
+}

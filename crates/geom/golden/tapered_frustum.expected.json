@@ -6,6 +6,10 @@
       3.3361470160004916
     ]
   ],
+  "facet_count": 6,
+  "edge3_count": 12,
+  "vertex_count": 8,
+  "total_facet_measure": 14.120973431501934,
   "names": [
     "frustum.side:bottom",
     "frustum.side:left",

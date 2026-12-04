@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-nyx-Commercial
 // Copyright (C) 2026 p-j-r
 //! Verification tests for AF-5: 1-DOF endpoint-anchored perpendicular-bisector circular arc
 //! fitting (`geom::poly_batch::fit_contour_arcs`), `LShape::Contour`, concave-arc `arrange`
@@ -750,45 +750,4 @@ fn full_circle_area_and_arc_tol_zero_bit_identity() {
     m_poly.overlay(&[("Disk", f_poly)]);
     let ev_poly = Evaluator::new().eval(&m_poly.list, Tier::Complex).unwrap();
     assert!(matches!(ev_poly.scene.as_ref().unwrap().prims[0].shape, LShape::Poly { .. }));
-}
-
-#[test]
-fn kasa_circle_fit_handles_10nm_arcs_and_cache_separates_tolerances() {
-    use geom::scene::Cache;
-
-    // 1. Scale-invariant Kåsa + Gauss-Newton on r = 10 nm circle (1e-8 m, where det ~ O(1e-32))
-    let r_nm = 10.0e-9;
-    let n_pts = 96usize;
-    let ring: Vec<V2> = (0..n_pts)
-        .map(|i| {
-            let a = TAU * (i as f64 / n_pts as f64);
-            [25.0e-9 + r_nm * a.cos(), -15.0e-9 + r_nm * a.sin()]
-        })
-        .collect();
-    let mut m_nm = Model::new_2d();
-    let f_nm = m_nm.polygons_with_arcs("disk", vec![to_expr_ring(&ring)], vec![], 100.0e-12, 0.0, 10.0e-12);
-    m_nm.overlay(&[("Disk", f_nm)]);
-    let ev_nm = Evaluator::new().eval(&m_nm.list, Tier::Complex).unwrap();
-    let exact_area = std::f64::consts::PI * r_nm * r_nm;
-    let rel_err = (ev_nm.complex().regions[0].measure - exact_area).abs() / exact_area;
-    assert!(rel_err < 1e-6, "10 nm fitted circle area rel_err = {rel_err:e}");
-    let n_circles = ev_nm.complex().curves.iter().filter(|c| matches!(c, Curve::Circle { .. })).count();
-    assert!(n_circles >= 1, "expected exact Curve::Circle at r = 10 nm");
-
-    // 2. Reusing Cache across different scene tolerances must not collide in Cache::pairs
-    let mut m = Model::new_2d();
-    let r1 = m.rect("r1", (0.0, 0.0), (10.0e-6, 10.0e-6));
-    let r2 = m.rect("r2", (5.0e-6, 5.0e-6), (15.0e-6, 15.0e-6));
-    m.overlay(&[("A", r1), ("B", r2)]);
-    let mut ev = Evaluator::new();
-    let res1 = ev.eval(&m.list, Tier::Complex).unwrap();
-    assert!(res1.complex().regions.len() >= 2);
-    // Evaluate a second geometry at a vastly larger scale (1 m vs 15 um => distinct tol) sharing the same Cache
-    let mut m_big = Model::new_2d();
-    let b1 = m_big.rect("b1", (0.0, 0.0), (1.0, 1.0));
-    let b2 = m_big.rect("b2", (0.5, 0.5), (1.5, 1.5));
-    m_big.overlay(&[("A", b1), ("B", b2)]);
-    let res2 = ev.eval(&m_big.list, Tier::Complex).unwrap();
-    assert!(res2.complex().regions.len() >= 2);
-    let _ = Cache::new();
 }

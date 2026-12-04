@@ -1,9 +1,14 @@
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-nyx-Commercial
+// Copyright (C) 2026 p-j-r
+
 //! Change detection between two evaluations of related feature lists, for parameter sweeps: per-feature content hashes (the operation
-//! with its expressions evaluated), propagated through the input references, plus the topology signature.
+//! with its expressions evaluated), propagated through the input references, plus the topology signature, and analytic parameter
+//! sensitivity / active dependency queries for `Morph` and `ZOnly` workflows.
 
 use crate::eval::Evaluated;
 use crate::math::Hasher64;
 use crate::model::*;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChangeKind {
@@ -70,4 +75,82 @@ pub fn diff(old: &Evaluated, new: &Evaluated) -> ChangeReport {
         ChangeKind::Morph
     };
     ChangeReport { changed_features: changed, signature_equal, kind }
+}
+
+/// Computes post-construction analytic boundary design velocities (`face_vn` and `vertex_dp`)
+/// for scalar design parameter `param` on an evaluated 3D model, suitable for `Morph`/`ZOnly` workflows.
+pub fn param_sensitivities(ev: &Evaluated, param: &str) -> crate::velocity::DesignVelocityField {
+    crate::velocity::compute_design_velocities(ev, param)
+}
+
+/// Returns `true` when scalar parameter `param` actively affects `feature` (or any non-suppressed
+/// upstream input feature), combining cached AST variable dependencies with forward-mode `Dual`
+/// branch-active sensitivity propagation across `FeatureList::params`.
+pub fn param_affects_feature(list: &FeatureList, param: &str, feature: FeatureId) -> bool {
+    let by_id: BTreeMap<FeatureId, &Feature> = list.features.iter().map(|f| (f.id, f)).collect();
+    let Some(&root) = by_id.get(&feature) else {
+        return false;
+    };
+    if root.suppressed {
+        return false;
+    }
+
+    // 1. Transitive AST dependency closure over `list.params`.
+    let mut dep_params: BTreeSet<String> = BTreeSet::new();
+    dep_params.insert(param.to_string());
+    for p in &list.params {
+        if p.name == param {
+            dep_params.insert(p.name.clone());
+            continue;
+        }
+        if let Ok(vars) = p.value.free_vars() {
+            if vars.iter().any(|v| dep_params.contains(v)) {
+                dep_params.insert(p.name.clone());
+            }
+        }
+    }
+
+    // 2. Forward-mode dual parameter environment (detects active conditional branches & cancellations).
+    let denv = crate::velocity::build_param_dual_env(list, param);
+
+    // 3. Walk `feature` and all reachable non-suppressed upstream inputs.
+    let mut visited: BTreeSet<FeatureId> = BTreeSet::new();
+    let mut stack: Vec<FeatureId> = vec![feature];
+    while let Some(id) = stack.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        let Some(&f) = by_id.get(&id) else {
+            continue;
+        };
+        if f.suppressed {
+            continue;
+        }
+        for e in f.op.exprs() {
+            let ast_hit = match e.free_vars() {
+                Ok(vars) => vars.iter().any(|v| dep_params.contains(v)),
+                Err(_) => false,
+            };
+            if !ast_hit {
+                continue;
+            }
+            match &denv {
+                Some(d) => match d.eval_dual(e, "") {
+                    Ok(dual) => {
+                        if dual.deriv != 0.0 {
+                            return true;
+                        }
+                    }
+                    Err(_) => return true,
+                },
+                None => return true,
+            }
+        }
+        for child in f.op.inputs() {
+            if !visited.contains(&child) {
+                stack.push(child);
+            }
+        }
+    }
+    false
 }

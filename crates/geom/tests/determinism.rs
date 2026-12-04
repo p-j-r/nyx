@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause
+﻿// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-nyx-Commercial
 // Copyright (C) 2026 p-j-r
 //! Subprocess two-tier determinism verification for `geom` (`RAYON_NUM_THREADS=1` vs `4`, 0-ULP):
 //! verifies bit-identical (`to_bits()`) 2D arrangements, 3D solid evaluations, and projection oracle

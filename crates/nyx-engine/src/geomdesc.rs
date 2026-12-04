@@ -58,6 +58,14 @@ pub enum Ty {
     PmlMode,
     /// `"Auto"`, `"Cartesian"`, `"Cylindrical"` or `"Spherical"`
     PmlCoord,
+    /// boolean flag (`true` or `false`)
+    Bool,
+    /// ordered 3D spine segments (`SpineSeg`) for `Sweep`
+    Spine,
+    /// ordered 3D cross-section stations (`LoftSection`) for `Loft`
+    LoftSections,
+    /// axial interpolation law (`"Linear"`, `"CatmullRom"`, `"CubicSplineC2"`, `"SmoothStepC2"`) for `Loft`
+    LoftInterp,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -120,8 +128,8 @@ const SWEEP_AXIS_DOC: &str = "the axis of the sweep";
 pub fn all() -> Vec<OpDesc> {
     use Group::{Boundary, Build, Labels, Shape};
     use Ty::{
-        Axis, Expr, Exprs, Feature, Features, Keep, Naming, Pattern, Pins, PmlCoord, PmlMode, Points, Regions, Rings,
-        Selector, Sides, Steps, Text, TextList,
+        Axis, Bool, Expr, Exprs, Feature, Features, Keep, LoftInterp, LoftSections, Naming, Pattern, Pins, PmlCoord,
+        PmlMode, Points, Regions, Rings, Selector, Sides, Spine, Steps, Text, TextList,
     };
     let d = |kind, title, doc, group, dims, fields| OpDesc { kind, title, doc, group, dims, fields };
     vec![
@@ -180,8 +188,9 @@ pub fn all() -> Vec<OpDesc> {
             opt("axis", Axis, "the axis of revolution", json!("Z")),
             req("center", Exprs(3), "a point on the axis"),
         ]),
-        d("Torus", "Torus", "A torus with axis z (3D). One face, `surface`.", Shape, &[3], vec![
+        d("Torus", "Torus", "A torus along `axis` (default z, 3D). One face, `surface`.", Shape, &[3], vec![
             req("center", Exprs(3), "centre"),
+            opt("axis", Axis, "symmetry axis", json!("Z")),
             req("major", Expr, "major radius"),
             req("minor", Expr, "minor radius"),
         ]),
@@ -191,6 +200,17 @@ pub fn all() -> Vec<OpDesc> {
             req("from", Expr, "start coordinate along the axis"),
             req("to", Expr, "end coordinate along the axis"),
             opt("taper_deg", Expr, "wall angle in degrees (positive narrows towards `to`); makes the solid polyhedral", Value::Null),
+        ]),
+        d("Sweep", "Sweep", "Sweeps a 2D profile feature along a parametric 3D spine using rotation-minimizing Bishop frames.", Build, &[3], vec![
+            req("profile", Feature, "the 2D profile feature"),
+            req("spine", Spine, "ordered 3D spine segments (`Line`, `Arc`, `QuadBezier`, `CubicBezier`)"),
+            opt("up", Exprs(3), "optional initial cross-section up vector", Value::Null),
+            opt("closed", Bool, "whether the spine forms a closed loop without end caps", json!(false)),
+        ]),
+        d("Loft", "Loft", "Lofts ordered 2D cross-section stations into a smooth 3D solid.", Build, &[3], vec![
+            req("sections", LoftSections, "ordered cross-section stations `{ profile, origin, normal?, up? }`"),
+            opt("axis", Axis, "optional axis when sections are ordered along a coordinate axis", Value::Null),
+            opt("interp", LoftInterp, "axial interpolation law (`Linear`, `CatmullRom`, `CubicSplineC2`, `SmoothStepC2`)", json!("CatmullRom")),
         ]),
         d("Sheet", "2D sheet or conformal slab in 3D", "Embeds a 2D profile or boolean feature at plane z (3D) as a zero-thickness conductive sheet (default) or a conformal finite-thickness conductor slab (`thickness > 0`) with optional substrate over-etch trench (`etch_depth > 0`).", Build, &[3], vec![
             req("input", Feature, "the 2D profile or boolean feature"),
@@ -270,6 +290,8 @@ pub fn kind_of(op: &Op) -> &'static str {
         Op::Revolve { .. } => "Revolve",
         Op::Torus { .. } => "Torus",
         Op::Extrude { .. } => "Extrude",
+        Op::Sweep { .. } => "Sweep",
+        Op::Loft { .. } => "Loft",
         Op::Sheet { .. } => "Sheet",
         Op::Transform { .. } => "Transform",
         Op::Pattern { .. } => "Pattern",
@@ -366,6 +388,31 @@ fn ty_schema(t: Ty) -> Value {
         Ty::PmlCoord => {
             json!({ "enum": ["Auto", "Cartesian", "Cylindrical", "Spherical", "auto", "cartesian", "cylindrical", "spherical"] })
         }
+        Ty::Bool => json!({ "type": "boolean" }),
+        Ty::Spine => json!({
+            "type": "array",
+            "items": {
+                "type": "object",
+                "minProperties": 1,
+                "maxProperties": 1,
+                "description": "{\"Line\": {p0, p1}} | {\"Arc\": {center, start, axis, angle_deg}} | {\"QuadBezier\": {p0, p1, p2}} | {\"CubicBezier\": {p0, p1, p2, p3}}"
+            }
+        }),
+        Ty::LoftSections => json!({
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "profile": { "oneOf": [{ "type": "string" }, { "type": "integer" }] },
+                    "origin": { "type": "array", "items": expr_schema(), "minItems": 3, "maxItems": 3 },
+                    "normal": { "oneOf": [{ "type": "null" }, { "type": "array", "items": expr_schema(), "minItems": 3, "maxItems": 3 }] },
+                    "up": { "oneOf": [{ "type": "null" }, { "type": "array", "items": expr_schema(), "minItems": 3, "maxItems": 3 }] }
+                },
+                "required": ["profile", "origin"],
+                "additionalProperties": false
+            }
+        }),
+        Ty::LoftInterp => json!({ "enum": ["Linear", "CatmullRom", "CubicSplineC2", "SmoothStepC2"] }),
     }
 }
 
@@ -477,6 +524,19 @@ fn convert(list: &FeatureList, f: &FieldDesc, v: &Value, kind: &str) -> GeomResu
             } else {
                 Value::Array(arr)
             }
+        }
+        Ty::LoftSections => {
+            let mut out = vec![];
+            for sec in items(v)? {
+                let mut o = sec.as_object().cloned().ok_or_else(|| {
+                    inv(format!("{what}: each section is an object {{profile, origin, normal?, up?}}"))
+                })?;
+                let profile = o.get("profile").ok_or_else(|| inv(format!("{what}: each section needs `profile`")))?;
+                let id = feature_ref(list, profile, &what)?;
+                o.insert("profile".into(), id);
+                out.push(Value::Object(o));
+            }
+            Value::Array(out)
         }
         Ty::Exprs(3) if kind == "Pml" && f.name == "center" => {
             if let Some(arr) = v.as_array() {
@@ -592,6 +652,19 @@ pub fn args_of(list: &FeatureList, op: &Op) -> Value {
                             p["sel"] = json!(s.to_string());
                         }
                         p
+                    })
+                    .collect(),
+            ),
+            Ty::LoftSections => Value::Array(
+                val.as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|sec| {
+                        let mut s = sec.clone();
+                        if let Some(p) = s.get("profile").cloned() {
+                            s["profile"] = name_of(&p);
+                        }
+                        s
                     })
                     .collect(),
             ),

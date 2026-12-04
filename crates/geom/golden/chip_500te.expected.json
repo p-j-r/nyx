@@ -66,6 +66,10 @@
       1.5e-13
     ]
   ],
+  "facet_count": 43,
+  "edge3_count": 0,
+  "vertex_count": 28,
+  "total_facet_measure": 0.00007209999999999996,
   "names": [
     "air.left",
     "air.pml_xmax_zmax|air.pml_zmax",

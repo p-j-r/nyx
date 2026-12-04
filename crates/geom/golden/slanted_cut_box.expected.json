@@ -6,6 +6,10 @@
       0.5
     ]
   ],
+  "facet_count": 5,
+  "edge3_count": 9,
+  "vertex_count": 6,
+  "total_facet_measure": 4.414213562373095,
   "names": [
     "block.xmin",
     "block.ymax",

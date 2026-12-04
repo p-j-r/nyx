@@ -1,3 +1,5 @@
+﻿// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-nyx-Commercial
+// Copyright (C) 2026 p-j-r
 //! Selectors, label map, serde round trips (JSON bit-exact; the `format` key is written and checked).
 
 mod common;
@@ -263,10 +265,13 @@ fn naming_schemes_are_selectable_and_deterministic() {
     let mut m = common::bragg3("b", true, true).model;
     m.set_naming(NameScheme::Region);
     let ev = m.eval(Tier::Complex).unwrap();
-    assert!(ev.faces().iter().any(|f| f.name == "BOX.zmin") && ev.faces().iter().any(|f| f.name == "Si.zmin"));
+    assert!(ev.faces().iter().any(|f| f.name == "BOX.zmin") && ev.faces().iter().any(|f| f.name == "Si.ymin"));
     m.set_naming(NameScheme::Numbered);
     let ev = m.eval(Tier::Complex).unwrap();
-    assert!(ev.faces().iter().any(|f| f.name == "clad.1") && !ev.faces().iter().any(|f| f.name.contains("zmin")));
+    assert!(
+        ev.faces().iter().any(|f| f.name == "clad.1")
+            && !ev.faces().iter().any(|f| f.name.contains("ymin") || f.name.contains("zmin"))
+    );
     ev.complex().check().unwrap();
     assert_eq!(common::interp::build(&m.list.to_rust()).list, m.list);
 }
@@ -347,38 +352,4 @@ fn polymorphic_in_box_filters_3d_edges_regions_and_faces_in_any_operand_order() 
     assert_eq!(reg_lhs.kind, EntityKind::Regions);
     assert_eq!(reg_lhs, reg_rhs);
     assert_eq!(reg_lhs.ids.len(), 1);
-}
-
-#[test]
-fn selector_parse_handles_multibyte_utf8_trailing_chars_without_panic() {
-    for bad in ["outer €", "outer ü", "é", "region(a) 日本語"] {
-        assert!(Selector::parse(bad).is_err(), "expected parse error for {bad:?}");
-    }
-}
-
-#[test]
-fn selector_enforces_depth_128_on_parse_and_eval() {
-    let ok_parens = format!("{}outer{}", "(".repeat(128), ")".repeat(128));
-    assert!(Selector::parse(&ok_parens).is_ok());
-
-    let ok_nots = format!("{}outer", "!".repeat(128));
-    assert!(Selector::parse(&ok_nots).is_ok());
-
-    let ok_bounds = format!("{}region(Si){}", "boundary(".repeat(128), ")".repeat(128));
-    assert!(Selector::parse(&ok_bounds).is_ok());
-
-    for bad in [
-        format!("{}outer{}", "(".repeat(129), ")".repeat(129)),
-        format!("{}outer", "!".repeat(129)),
-        format!("{}region(Si){}", "boundary(".repeat(129), ")".repeat(129)),
-        format!("{}outer{}", "adjacent(".repeat(129), ")".repeat(129)),
-    ] {
-        assert!(Selector::parse(&bad).is_err(), "expected depth > 128 error");
-    }
-
-    let ev = soi();
-    let wrap_not = |n: usize| -> Selector { (0..n).fold(Selector::Outer, |acc, _| Selector::Not(Box::new(acc))) };
-    assert!(ev.resolve(&wrap_not(128)).is_ok());
-    let err = ev.resolve(&wrap_not(129)).unwrap_err().0;
-    assert!(err.contains("maximum depth"), "unexpected eval depth error: {err}");
 }

@@ -1,0 +1,23 @@
+{
+  "note": "C1 semicircular arched sweep with rectangular deck (Pappus volume)",
+  "regions": [
+    [
+      "arch",
+      0.05141592653589793
+    ]
+  ],
+  "rel_tol": 0.02,
+  "facet_count": 6,
+  "edge3_count": 12,
+  "vertex_count": 8,
+  "total_facet_measure": 1.5821420776278585,
+  "expect_plc3": true,
+  "names": [
+    "arch.end",
+    "arch.side:bottom",
+    "arch.side:left",
+    "arch.side:right",
+    "arch.side:top",
+    "arch.start"
+  ]
+}

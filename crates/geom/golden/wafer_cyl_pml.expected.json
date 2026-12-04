@@ -1,0 +1,54 @@
+{
+  "note": "layered cylindrical wafer with outward cylindrical PML (virtual PML shells carry measure 0 in CAD)",
+  "regions": [
+    [
+      "sub",
+      100.53096491487338
+    ],
+    [
+      "air",
+      98.41038987370027
+    ],
+    [
+      "disk",
+      2.1205750411731104
+    ],
+    [
+      "sub.pml_radial",
+      0.0
+    ],
+    [
+      "sub.pml_zmin",
+      0.0
+    ],
+    [
+      "sub.pml_radial_zmin",
+      0.0
+    ],
+    [
+      "air.pml_radial",
+      0.0
+    ],
+    [
+      "air.pml_zmax",
+      0.0
+    ],
+    [
+      "air.pml_radial_zmax",
+      0.0
+    ]
+  ],
+  "facet_count": 10,
+  "edge3_count": 7,
+  "vertex_count": 7,
+  "total_facet_measure": 261.2234291459913,
+  "names": [
+    "air.side",
+    "air.top",
+    "air|disk",
+    "air|sub",
+    "disk|sub",
+    "sub.bottom",
+    "sub.side"
+  ]
+}

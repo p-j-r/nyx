@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-nyx-Commercial
+// Copyright (C) 2026 p-j-r
+
 //! The serialisable feature list (the single source of truth for code and GUI), its operations, validation, and the
 //! `Model` builder that only pushes `Op`s and returns `FeatureId` handles. Nothing here evaluates geometry.
 
@@ -10,6 +13,10 @@ pub type FeatureId = u32;
 
 fn z_axis() -> Axis {
     Axis::Z
+}
+
+fn is_z_axis(a: &Axis) -> bool {
+    *a == Axis::Z
 }
 
 /// The default sweep of an `Extrude` is y, the propagation direction of the wafer frame.
@@ -88,11 +95,8 @@ pub enum PmlRole {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Axis {
-    #[serde(alias = "x")]
     X,
-    #[serde(alias = "y")]
     Y,
-    #[serde(alias = "z")]
     Z,
 }
 
@@ -223,6 +227,81 @@ pub enum Keep {
     Below,
 }
 
+/// One segment of a 3D parametric sweep spine ([`Op::Sweep`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum SpineSeg {
+    /// Straight segment from `p0` to `p1`.
+    Line { p0: [Expr; 3], p1: [Expr; 3] },
+    /// Circular arc centered at `center`, starting at `start`, sweeping `angle_deg` degrees about `axis`.
+    Arc { center: [Expr; 3], start: [Expr; 3], axis: [Expr; 3], angle_deg: Expr },
+    /// Quadratic Bézier segment with control points `(p0, p1, p2)`.
+    QuadBezier { p0: [Expr; 3], p1: [Expr; 3], p2: [Expr; 3] },
+    /// Cubic Bézier segment with control points `(p0, p1, p2, p3)`.
+    CubicBezier { p0: [Expr; 3], p1: [Expr; 3], p2: [Expr; 3], p3: [Expr; 3] },
+}
+
+impl SpineSeg {
+    pub fn line(
+        p0: (impl Into<Expr>, impl Into<Expr>, impl Into<Expr>),
+        p1: (impl Into<Expr>, impl Into<Expr>, impl Into<Expr>),
+    ) -> Self {
+        Self::Line { p0: e3(p0), p1: e3(p1) }
+    }
+
+    pub fn arc(
+        center: (impl Into<Expr>, impl Into<Expr>, impl Into<Expr>),
+        start: (impl Into<Expr>, impl Into<Expr>, impl Into<Expr>),
+        axis: (impl Into<Expr>, impl Into<Expr>, impl Into<Expr>),
+        angle_deg: impl Into<Expr>,
+    ) -> Self {
+        Self::Arc { center: e3(center), start: e3(start), axis: e3(axis), angle_deg: angle_deg.into() }
+    }
+
+    pub fn quad(
+        p0: (impl Into<Expr>, impl Into<Expr>, impl Into<Expr>),
+        p1: (impl Into<Expr>, impl Into<Expr>, impl Into<Expr>),
+        p2: (impl Into<Expr>, impl Into<Expr>, impl Into<Expr>),
+    ) -> Self {
+        Self::QuadBezier { p0: e3(p0), p1: e3(p1), p2: e3(p2) }
+    }
+
+    pub fn cubic(
+        p0: (impl Into<Expr>, impl Into<Expr>, impl Into<Expr>),
+        p1: (impl Into<Expr>, impl Into<Expr>, impl Into<Expr>),
+        p2: (impl Into<Expr>, impl Into<Expr>, impl Into<Expr>),
+        p3: (impl Into<Expr>, impl Into<Expr>, impl Into<Expr>),
+    ) -> Self {
+        Self::CubicBezier { p0: e3(p0), p1: e3(p1), p2: e3(p2), p3: e3(p3) }
+    }
+}
+
+/// Axial interpolation law for [`Op::Loft`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum LoftInterp {
+    Linear,
+    #[default]
+    CatmullRom,
+    CubicSplineC2,
+    SmoothStepC2,
+}
+
+/// One ordered 2D cross-section station for [`Op::Loft`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LoftSection {
+    pub profile: FeatureId,
+    pub origin: [Expr; 3],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normal: Option<[Expr; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub up: Option<[Expr; 3]>,
+}
+
+impl LoftSection {
+    pub fn at(profile: FeatureId, origin: (impl Into<Expr>, impl Into<Expr>, impl Into<Expr>)) -> Self {
+        Self { profile, origin: e3(origin), normal: None, up: None }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Op {
     Rect {
@@ -268,7 +347,6 @@ pub enum Op {
     /// 3D: cylinder from `base` along +axis (this build: axis z only); roles `side bottom top`
     Cylinder {
         base: [Expr; 3],
-        #[serde(default = "z_axis")]
         axis: Axis,
         r: Expr,
         h: Expr,
@@ -297,9 +375,12 @@ pub enum Op {
         axis: Axis,
         center: [Expr; 3],
     },
-    /// 3D: torus with axis z (one face `surface`; must not touch any other face)
+    /// 3D: torus with axis (default z; one face `surface`; must not touch any other face). A z axis is not written, so lists saved
+    /// before the axis existed round-trip key for key.
     Torus {
         center: [Expr; 3],
+        #[serde(default = "z_axis", skip_serializing_if = "is_z_axis")]
+        axis: Axis,
         major: Expr,
         minor: Expr,
     },
@@ -317,6 +398,23 @@ pub enum Op {
         /// wall angle from the sweep direction in degrees (positive narrows towards `to`); makes the solid polyhedral
         #[serde(default)]
         taper_deg: Option<Expr>,
+    },
+    /// 3D: sweeps a 2D `profile` along a parametric 3D `spine` using rotation-minimizing Bishop frames.
+    Sweep {
+        profile: FeatureId,
+        spine: Vec<SpineSeg>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        up: Option<[Expr; 3]>,
+        #[serde(default)]
+        closed: bool,
+    },
+    /// 3D: smooth C1/C2 skinned surface lofting ordered 2D cross-section `sections`.
+    Loft {
+        sections: Vec<LoftSection>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        axis: Option<Axis>,
+        #[serde(default)]
+        interp: LoftInterp,
     },
     /// 3D: a 2D profile or boolean feature embedded as a conductive sheet at plane `z` (default 0.0),
     /// with optional finite metal `thickness` (`[z, z + thickness]`) and substrate `etch_depth` trench (`[z - etch_depth, z]`)
@@ -421,6 +519,8 @@ impl Op {
             Op::Torus { .. } => "Torus",
             Op::Cylinder { .. } => "Cylinder",
             Op::Extrude { .. } => "Extrude",
+            Op::Sweep { .. } => "Sweep",
+            Op::Loft { .. } => "Loft",
             Op::Sheet { .. } => "Sheet",
             Op::Transform { .. } => "Transform",
             Op::Pattern { .. } => "Pattern",
@@ -446,10 +546,55 @@ impl Op {
             Op::Sphere { center, r } => center.iter().chain([r]).collect(),
             Op::Cone { base, r0, r1, h, .. } => base.iter().chain([r0, r1, h]).collect(),
             Op::Revolve { center, .. } => center.iter().collect(),
-            Op::Torus { center, major, minor } => center.iter().chain([major, minor]).collect(),
+            Op::Torus { center, major, minor, .. } => center.iter().chain([major, minor]).collect(),
             Op::Cylinder { base, r, h, .. } => base.iter().chain([r, h]).collect(),
             Op::Extrude { from: z0, to: z1, taper_deg, .. } => {
                 [Some(z0), Some(z1), taper_deg.as_ref()].into_iter().flatten().collect()
+            }
+            Op::Sweep { spine, up, .. } => {
+                let mut v = Vec::new();
+                for seg in spine {
+                    match seg {
+                        SpineSeg::Line { p0, p1 } => {
+                            v.extend(p0.iter());
+                            v.extend(p1.iter());
+                        }
+                        SpineSeg::Arc { center, start, axis, angle_deg } => {
+                            v.extend(center.iter());
+                            v.extend(start.iter());
+                            v.extend(axis.iter());
+                            v.push(angle_deg);
+                        }
+                        SpineSeg::QuadBezier { p0, p1, p2 } => {
+                            v.extend(p0.iter());
+                            v.extend(p1.iter());
+                            v.extend(p2.iter());
+                        }
+                        SpineSeg::CubicBezier { p0, p1, p2, p3 } => {
+                            v.extend(p0.iter());
+                            v.extend(p1.iter());
+                            v.extend(p2.iter());
+                            v.extend(p3.iter());
+                        }
+                    }
+                }
+                if let Some(u) = up {
+                    v.extend(u.iter());
+                }
+                v
+            }
+            Op::Loft { sections, .. } => {
+                let mut v = Vec::new();
+                for s in sections {
+                    v.extend(s.origin.iter());
+                    if let Some(n) = &s.normal {
+                        v.extend(n.iter());
+                    }
+                    if let Some(u) = &s.up {
+                        v.extend(u.iter());
+                    }
+                }
+                v
             }
             Op::Ellipse { center, radii, angle_deg } => center.iter().chain(radii).chain([angle_deg]).collect(),
             Op::Polygon { pts, .. } => pts.iter().flatten().collect(),
@@ -499,7 +644,8 @@ impl Op {
     pub fn inputs(&self) -> Vec<FeatureId> {
         match self {
             Op::Transform { input, .. } | Op::Pattern { input, .. } | Op::Sheet { input, .. } => vec![*input],
-            Op::Extrude { profile, .. } | Op::Revolve { profile, .. } => vec![*profile],
+            Op::Extrude { profile, .. } | Op::Revolve { profile, .. } | Op::Sweep { profile, .. } => vec![*profile],
+            Op::Loft { sections, .. } => sections.iter().map(|s| s.profile).collect(),
             Op::Union { ids } | Op::Intersect { ids } => ids.clone(),
             Op::Difference { a, b } => std::iter::once(*a).chain(b.iter().copied()).collect(),
             Op::Overlay { regions, .. } => regions.iter().map(|r| r.input).collect(),
@@ -630,12 +776,38 @@ impl FeatureList {
                         check_name("polygon edge", n)?;
                     }
                 }
+                Op::Sweep { spine, .. } if spine.is_empty() => {
+                    return Err(GeomError(format!("Sweep '{}' needs at least one spine segment", f.name)));
+                }
+                Op::Loft { sections, .. } if sections.len() < 2 => {
+                    return Err(GeomError(format!("Loft '{}' needs at least two cross-section stations", f.name)));
+                }
                 _ => {}
             }
             seen.push((f.id, &f.name));
         }
         if overlays > 1 {
             return Err(GeomError("a feature list may have only one Overlay".into()));
+        }
+        // Cut and Pml act on the regions of the Overlay: one placed before the active Overlay would be silently ignored
+        if let Some(ov) = self.features.iter().position(|f| !f.suppressed && matches!(f.op, Op::Overlay { .. })) {
+            for f in self.features[..ov].iter().filter(|f| !f.suppressed) {
+                match f.op {
+                    Op::Cut { .. } => {
+                        return Err(GeomError(format!(
+                            "Cut '{}' comes before Overlay; move Cut/Pml after Overlay (they act on its regions)",
+                            f.name
+                        )))
+                    }
+                    Op::Pml { .. } => {
+                        return Err(GeomError(format!(
+                            "Pml '{}' comes before Overlay; move Cut/Pml after Overlay (they act on its regions)",
+                            f.name
+                        )))
+                    }
+                    _ => {}
+                }
+            }
         }
         Ok(())
     }
@@ -843,11 +1015,67 @@ impl Model {
         major: impl Into<Expr>,
         minor: impl Into<Expr>,
     ) -> FeatureId {
-        self.push(name, Op::Torus { center: e3(center), major: major.into(), minor: minor.into() })
+        self.push(name, Op::Torus { center: e3(center), axis: Axis::Z, major: major.into(), minor: minor.into() })
+    }
+    pub fn torus_along(
+        &mut self,
+        name: &str,
+        axis: Axis,
+        center: (impl Into<Expr>, impl Into<Expr>, impl Into<Expr>),
+        major: impl Into<Expr>,
+        minor: impl Into<Expr>,
+    ) -> FeatureId {
+        self.push(name, Op::Torus { center: e3(center), axis, major: major.into(), minor: minor.into() })
     }
     /// Sweeps an `(x, z)` profile along y from `y0` to `y1` (the wafer frame: cross-section in x-z, propagation along y).
     pub fn extrude(&mut self, name: &str, profile: FeatureId, y0: impl Into<Expr>, y1: impl Into<Expr>) -> FeatureId {
         self.push(name, Op::Extrude { profile, axis: Axis::Y, from: y0.into(), to: y1.into(), taper_deg: None })
+    }
+    /// Sweeps a 2D `profile` along a parametric 3D `spine` using rotation-minimizing Bishop frames.
+    pub fn sweep(&mut self, name: &str, profile: FeatureId, spine: Vec<SpineSeg>) -> FeatureId {
+        self.push(name, Op::Sweep { profile, spine, up: None, closed: false })
+    }
+    /// Sweeps a 2D `profile` along a 3D `spine` with an explicit initial cross-section `up` vector.
+    pub fn sweep_with_up(
+        &mut self,
+        name: &str,
+        profile: FeatureId,
+        spine: Vec<SpineSeg>,
+        up: (impl Into<Expr>, impl Into<Expr>, impl Into<Expr>),
+    ) -> FeatureId {
+        self.push(name, Op::Sweep { profile, spine, up: Some(e3(up)), closed: false })
+    }
+    /// Sweeps a 2D `profile` along a closed 3D `spine` loop (without end caps when the loop closes).
+    pub fn sweep_closed(
+        &mut self,
+        name: &str,
+        profile: FeatureId,
+        spine: Vec<SpineSeg>,
+        up: Option<(impl Into<Expr>, impl Into<Expr>, impl Into<Expr>)>,
+    ) -> FeatureId {
+        self.push(name, Op::Sweep { profile, spine, up: up.map(e3), closed: true })
+    }
+    /// Smoothly lofts ordered 3D cross-section stations using `interp`.
+    pub fn loft(&mut self, name: &str, sections: Vec<LoftSection>, interp: LoftInterp) -> FeatureId {
+        self.push(name, Op::Loft { sections, axis: None, interp })
+    }
+    /// Smoothly lofts ordered 2D profiles positioned at coordinates `stations[k].1` along `axis`.
+    pub fn loft_along<E: Into<Expr> + Clone>(
+        &mut self,
+        name: &str,
+        axis: Axis,
+        stations: &[(FeatureId, E)],
+        interp: LoftInterp,
+    ) -> FeatureId {
+        let sections = stations
+            .iter()
+            .map(|(profile, pos)| {
+                let mut origin = [Expr::Num(0.0), Expr::Num(0.0), Expr::Num(0.0)];
+                origin[axis.index()] = pos.clone().into();
+                LoftSection { profile: *profile, origin, normal: None, up: None }
+            })
+            .collect();
+        self.push(name, Op::Loft { sections, axis: Some(axis), interp })
     }
     pub fn circle(&mut self, name: &str, center: (impl Into<Expr>, impl Into<Expr>), r: impl Into<Expr>) -> FeatureId {
         self.push(name, Op::Circle { center: e2(center), r: r.into() })
@@ -1181,38 +1409,5 @@ impl SteppedAirbridge {
     /// Returns a `RegionDef` marking the landing pad pillars as `RegionKind::Hole` (PEC cutout).
     pub fn hole_region(&self, name: &str) -> RegionDef {
         RegionDef { name: name.to_string(), input: self.pads, kind: RegionKind::Hole, pinned_id: None }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn axis_deserializes_lowercase_aliases_and_serializes_uppercase() {
-        for (input, expected, canonical) in [
-            ("\"x\"", Axis::X, "\"X\""),
-            ("\"y\"", Axis::Y, "\"Y\""),
-            ("\"z\"", Axis::Z, "\"Z\""),
-            ("\"X\"", Axis::X, "\"X\""),
-            ("\"Y\"", Axis::Y, "\"Y\""),
-            ("\"Z\"", Axis::Z, "\"Z\""),
-        ] {
-            let parsed: Axis = serde_json::from_str(input).unwrap();
-            assert_eq!(parsed, expected);
-            assert_eq!(serde_json::to_string(&parsed).unwrap(), canonical);
-        }
-    }
-
-    #[test]
-    fn cylinder_defaults_axis_to_z_and_accepts_lowercase_alias() {
-        let omitted: Op = serde_json::from_str(r#"{"Cylinder":{"base":[0.0,0.0,0.0],"r":1.0,"h":2.0}}"#).unwrap();
-        assert!(matches!(omitted, Op::Cylinder { axis: Axis::Z, .. }));
-
-        let lower: Op =
-            serde_json::from_str(r#"{"Cylinder":{"base":[0.0,0.0,0.0],"axis":"x","r":1.0,"h":2.0}}"#).unwrap();
-        assert!(matches!(lower, Op::Cylinder { axis: Axis::X, .. }));
-        let reserialized = serde_json::to_value(&lower).unwrap();
-        assert_eq!(reserialized["Cylinder"]["axis"], serde_json::json!("X"));
     }
 }

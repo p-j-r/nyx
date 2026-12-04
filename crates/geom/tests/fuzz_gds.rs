@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause
+﻿// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-nyx-Commercial
 // Copyright (C) 2026 p-j-r
 //! Unified `bolero` fuzz and regression tests for `geom::gds` parser, flattened importer, path expansion, and `REC_BOX` / resource-cap limits.
 

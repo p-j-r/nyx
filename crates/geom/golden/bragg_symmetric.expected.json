@@ -1,5 +1,5 @@
 {
-  "note": "one Bragg period: layers with and without teeth, identical end faces, Floquet pair",
+  "note": "one Bragg period in wafer frame (x lateral, y propagation, z normal): Floquet pair on y = 0 and y = period",
   "regions": [
     [
       "clad",
@@ -22,6 +22,10 @@
       3.36e-21
     ]
   ],
+  "facet_count": 47,
+  "edge3_count": 96,
+  "vertex_count": 52,
+  "total_facet_measure": 1.1892800000000003e-11,
   "names": [
     "BOX|Si",
     "BOX|clad",
@@ -32,19 +36,19 @@
     "Si|right_tooth",
     "box.xmax",
     "box.xmin",
+    "box.ymax",
     "box.ymin",
-    "box.zmax",
     "box.zmin",
     "clad.xmax",
     "clad.xmin",
     "clad.ymax",
+    "clad.ymin",
     "clad.zmax",
-    "clad.zmin",
     "clad|left_tooth",
     "clad|right_tooth",
-    "core.zmax",
-    "core.zmin",
-    "left_tooth.zmin",
-    "right_tooth.zmin"
+    "core.ymax",
+    "core.ymin",
+    "left_tooth.ymin",
+    "right_tooth.ymin"
   ]
 }
