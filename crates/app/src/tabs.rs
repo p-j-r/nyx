@@ -740,294 +740,312 @@ impl App {
         let is_dfs = active_phys.as_deref() == Some("dfs");
         let mut g = self.geom_edit.clone();
         let mut m = self.mesh_edit.clone();
+        let dim_badge = format!("{}D", g.dim);
 
         // ---- Shape section
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Shape").strong());
-            ui.menu_button("ⓘ", |ui| {
-                ui.set_max_width(320.0);
-                ui.add(
-                    egui::Label::new(
-                        "Axes: x lateral, y the direction of propagation, z the surface normal (right-handed). A 2D cross-section is drawn in x-z with y pointing into the page; crystal orientations, constraint and load components and the names of result fields use x, y, z.",
-                    )
-                    .wrap(),
-                );
-            })
-            .response
-            .on_hover_text("Coordinate axes & conventions");
-        });
-
-        let replace_confirm_id = egui::Id::unique("geom_replace_confirm");
-        if g.features.is_empty() {
+        kit::shaded_section(ui, theme::SectionTone::Geometry, "Geometry & Parameters", Some(&dim_badge), |ui| {
             ui.horizontal(|ui| {
-                ui.label("Start from");
-                if ui.button("plate (2D)").clicked() {
-                    g = plate(1.0, 0.5);
-                    m.h = 0.05;
-                    m.sweep = None;
-                    m.sweep_axis = None;
-                }
-                if ui.button("block (plate swept along y)").clicked() {
-                    g = plate(1.0, 0.5);
-                    m.h = 0.1;
-                    m.sweep = Some(vec![SweepLayer { thickness: 1.0, n: 8, domain_offset: 0, fill: None, regions: None }]);
-                    m.sweep_axis = None;
-                }
+                ui.label(RichText::new("Shape").strong());
+                ui.menu_button("ⓘ", |ui| {
+                    ui.set_max_width(320.0);
+                    ui.add(
+                        egui::Label::new(
+                            "Axes: x lateral, y the direction of propagation, z the surface normal (right-handed). A 2D cross-section is drawn in x-z with y pointing into the page; crystal orientations, constraint and load components and the names of result fields use x, y, z.",
+                        )
+                        .wrap(),
+                    );
+                })
+                .response
+                .on_hover_text("Coordinate axes & conventions");
             });
-        } else {
-            let mut confirming = ui.ctx().data(|d| d.get_temp::<bool>(replace_confirm_id).unwrap_or(false));
-            ui.horizontal_wrapped(|ui| {
-                if !confirming {
-                    if ui.small_button("Replace geometry…").clicked() {
-                        confirming = true;
-                    }
-                } else {
-                    ui.label("Replace with:");
-                    if ui.small_button("plate (2D)").clicked() {
+
+            let replace_confirm_id = egui::Id::unique("geom_replace_confirm");
+            if g.features.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.label("Start from");
+                    if ui.button("plate (2D)").clicked() {
                         g = plate(1.0, 0.5);
                         m.h = 0.05;
                         m.sweep = None;
                         m.sweep_axis = None;
-                        confirming = false;
                     }
-                    if ui.small_button("block (3D swept)").clicked() {
+                    if ui.button("block (plate swept along y)").clicked() {
                         g = plate(1.0, 0.5);
                         m.h = 0.1;
                         m.sweep = Some(vec![SweepLayer { thickness: 1.0, n: 8, domain_offset: 0, fill: None, regions: None }]);
                         m.sweep_axis = None;
-                        confirming = false;
                     }
-                    if ui.small_button("Cancel").clicked() {
-                        confirming = false;
+                });
+            } else {
+                let mut confirming = ui.ctx().data(|d| d.get_temp::<bool>(replace_confirm_id).unwrap_or(false));
+                ui.horizontal_wrapped(|ui| {
+                    if !confirming {
+                        if ui.small_button("Replace geometry…").clicked() {
+                            confirming = true;
+                        }
+                    } else {
+                        ui.label("Replace with:");
+                        if ui.small_button("plate (2D)").clicked() {
+                            g = plate(1.0, 0.5);
+                            m.h = 0.05;
+                            m.sweep = None;
+                            m.sweep_axis = None;
+                            confirming = false;
+                        }
+                        if ui.small_button("block (3D swept)").clicked() {
+                            g = plate(1.0, 0.5);
+                            m.h = 0.1;
+                            m.sweep = Some(vec![SweepLayer { thickness: 1.0, n: 8, domain_offset: 0, fill: None, regions: None }]);
+                            m.sweep_axis = None;
+                            confirming = false;
+                        }
+                        if ui.small_button("Cancel").clicked() {
+                            confirming = false;
+                        }
                     }
-                }
-            });
-            ui.ctx().data_mut(|d| d.insert_temp(replace_confirm_id, confirming));
-        }
+                });
+                ui.ctx().data_mut(|d| d.insert_temp(replace_confirm_id, confirming));
+            }
 
-        crate::geomui::show(ui, &mut self.geom_ui, &mut g);
+            crate::geomui::show(ui, &mut self.geom_ui, &mut g);
+        });
 
         // ---- Mesh section
-        ui.add_space(6.0);
-        ui.separator();
-        ui.heading("Mesh");
-        ui.horizontal(|ui| {
-            ui.label("element size h (m)");
-            num_id(ui, "mesh_h", &mut m.h);
-            if m.h > 0.0 && m.h.is_finite() {
-                ui.weak(fmt::length_with(m.h, units.length));
-            }
-        });
-        let mesh_hint = if g.dim == 3 {
-            if m.sweep.as_ref().is_some_and(|s| !s.is_empty()) {
+        ui.add_space(8.0);
+        let mut build_clicked = false;
+        let mesh_badge = if m.h > 0.0 && m.h.is_finite() {
+            Some(fmt::length_with(m.h, units.length))
+        } else {
+            None
+        };
+        let dirty_preview = g != self.engine.project().geometry || m != self.engine.project().mesh || self.geometry_dirty;
+        kit::shaded_section(ui, theme::SectionTone::Geometry, "Mesh & Discretization", mesh_badge.as_deref(), |ui| {
+            ui.horizontal(|ui| {
+                ui.label("element size h (m)");
+                num_id(ui, "mesh_h", &mut m.h);
+                if m.h > 0.0 && m.h.is_finite() {
+                    ui.weak(fmt::length_with(m.h, units.length));
+                }
+            });
+            let mesh_hint = if g.dim == 3 {
+                if m.sweep.as_ref().is_some_and(|s| !s.is_empty()) {
+                    format!(
+                        "3D swept model along {}; the size rules of the model refine it",
+                        m.resolved_sweep_axis().name()
+                    )
+                } else {
+                    "3D model; the size rules of the model refine it".to_string()
+                }
+            } else if m.sweep.as_ref().is_some_and(|s| !s.is_empty()) {
                 format!(
-                    "3D swept model along {}; the size rules of the model refine it",
+                    "3D swept model (cross-section along {}); the size rules of the model refine it",
                     m.resolved_sweep_axis().name()
                 )
             } else {
-                "3D model; the size rules of the model refine it".to_string()
-            }
-        } else if m.sweep.as_ref().is_some_and(|s| !s.is_empty()) {
-            format!(
-                "3D swept model (cross-section along {}); the size rules of the model refine it",
-                m.resolved_sweep_axis().name()
-            )
-        } else {
-            "2D model, x-z cross-section; the size rules of the model refine it".to_string()
-        };
-        ui.add(egui::Label::new(RichText::new(mesh_hint).weak()).wrap());
-        if is_dfs {
-            ui.weak("Diffusion physics has no wavelength — mesh sizing is geometry-based.");
-        } else {
-            ui.checkbox(&mut m.physics_sizing, "size the mesh from the physics")
-                .on_hover_text("Elements are made fine enough for the wavelength of the study in each material (points per wavelength by element order). Applies to EM waves and solid-mechanics eigenfrequencies; the sizes of the model still apply.");
-            if m.physics_sizing {
-                let mut ppw = m.points_per_wavelength.unwrap_or(0.0);
-                ui.horizontal(|ui| {
-                    ui.label("points per wavelength (0 = by element order)");
-                    if num_id(ui, "ppw", &mut ppw).changed() {
-                        m.points_per_wavelength = (ppw > 0.0).then_some(ppw);
-                    }
-                });
-            }
-        }
-        let mut adaptive = m.adapt_scale.is_some();
-        ui.horizontal(|ui| {
-            if ui.checkbox(&mut adaptive, "adaptive mesh").on_hover_text("Metric adaptation towards the sizes of the model: the boundary and interface vertices lie on the exact curves. The factor scales every size (below one is finer).").changed() {
-                m.adapt_scale = adaptive.then_some(1.0);
-            }
-            if let Some(s) = &mut m.adapt_scale {
-                ui.label("size factor");
-                num_id(ui, "adapt_s", s);
-            }
-        });
-        let cur_pml_mode = m.resolved_pml_mode();
-        ui.horizontal(|ui| {
-            ui.label("absorbing layers");
-            for (val, label, tip) in [
-                (
-                    nyx_engine::PmlModeRequest::Auto,
-                    "Auto",
-                    "Structured native Quad/Prism/Hex layers whenever the geometry has absorbing layers (default).",
-                ),
-                (
-                    nyx_engine::PmlModeRequest::Structured,
-                    "Structured",
-                    "Always build structured Quad/Prism/Hex absorbing layers.",
-                ),
-                (
-                    nyx_engine::PmlModeRequest::Inline,
-                    "Inline",
-                    "Legacy unstructured simplex triangulation inside inward CAD-sliced PML domains.",
-                ),
-            ] {
-                if ui.selectable_label(cur_pml_mode == val, label).on_hover_text(tip).clicked() {
-                    m.pml_mode = val;
-                    m.structured_pml = None;
-                }
-            }
-        });
-        if g.dim == 2 || g.dim == 3 {
-            sweep_editor(ui, &mut m.sweep, &mut m.sweep_axis, units);
-        }
-        ui.add_space(6.0);
-        let changed = g != self.geom_edit || m != self.mesh_edit;
-        self.geom_edit = g;
-        self.mesh_edit = m;
-        if changed {
-            self.geometry_dirty = true;
-            self.prune_stale_materials();
-            let ctx = ui.ctx().clone();
-            self.edits_changed(&ctx);
-        }
-        let ctx = ui.ctx().clone();
-        self.feedback_tick(&ctx);
-        self.feedback_lines(ui);
-        ui.add_space(4.0);
-        let dirty = self.geometry_dirty || self.geom_edit != self.engine.project().geometry || self.mesh_edit != self.engine.project().mesh;
-        let is_meshing = self.job_kind == Some(crate::app::JobKind::Mesh);
-        self.vp.meshing_active = is_meshing;
-        ui.horizontal(|ui| {
-            let b = ui.add_enabled(
-                self.busy.is_none(),
-                egui::Button::new(RichText::new("Build mesh").strong().color(if dirty { crate::theme::on_accent(ui.ctx()) } else { crate::theme::text(ui.ctx()) }))
-                    .fill(if dirty { crate::theme::accent(ui.ctx()) } else { crate::theme::raised(ui.ctx()) }),
-            );
-            if b.clicked() {
-                self.rebuild_mesh();
-            }
-            if is_meshing {
-                ui.spinner();
-                ui.label(RichText::new("Meshing…").color(theme::activity_text(ui.ctx())));
-            } else if dirty {
-                ui.weak("(geometry or mesh settings changed)");
-            }
-        });
-
-        ui.add_space(8.0);
-        if let Some(v) = self.doc.view.clone() {
-            ui.label(format!(
-                "{}D · {} points · {} cells · {} boundary facets",
-                v.dim,
-                v.points.len(),
-                v.n_cells,
-                if v.dim == 2 { v.segs.len() } else { v.tris.len() }
-            ));
-            if let Some(model) = self.doc.model.clone() {
-                let native_cells = model.mesh().n_cells();
-                let simplex_cells = self.doc.mesh.as_ref().map(|mm| mm.n_cells()).unwrap_or(v.n_cells);
-                if native_cells != simplex_cells {
-                    ui.weak(format!(
-                        "{native_cells} native exchange cells ({simplex_cells} split simplices for visualization/solving)"
-                    ));
-                }
-                if let Some(r) = model.report() {
-                    if !r.element_counts.is_empty() {
-                        let breakdown: Vec<String> = r.element_counts.iter().map(|(k, c)| format!("{k}: {c}")).collect();
-                        ui.weak(format!("elements: {}", breakdown.join(", ")));
-                    }
-                    if let Some(a) = &r.adaptation {
-                        ui.weak(format!(
-                            "adaptation: {} iterations, {} to {} cells, worst element quality {:.2}",
-                            a.iterations, a.cells_start, a.cells_end, a.q_min
-                        ));
-                    }
-                }
-                let paint = self.region_paint(&v);
-                let canvas_mode = theme::canvas_mode(ui.ctx(), self.shell.settings().canvas == "theme");
-                let native_counts = native_cells_by_domain(model.as_ref());
-                let all_regs = model.regions();
-                let mut pml_by_parent: BTreeMap<String, Vec<(i32, String, usize)>> = BTreeMap::new();
-                let mut parents: Vec<(i32, String, usize)> = Vec::new();
-                let mut parent_names: BTreeSet<String> = BTreeSet::new();
-                for (id, name) in &all_regs {
-                    if !name.contains('.') && !paint.pml.contains_key(id) {
-                        parent_names.insert(name.clone());
-                    }
-                }
-                for (id, name) in &all_regs {
-                    let cells = native_counts.get(id).copied().unwrap_or(0);
-                    if let Some((base, _)) = name.split_once('.') {
-                        if parent_names.contains(base) || paint.pml.contains_key(id) {
-                            pml_by_parent.entry(base.to_string()).or_default().push((*id, name.clone(), cells));
-                            continue;
-                        }
-                    }
-                    if paint.pml.contains_key(id) {
-                        let base = name.split('.').next().unwrap_or(name).to_string();
-                        pml_by_parent.entry(base).or_default().push((*id, name.clone(), cells));
-                    } else {
-                        parents.push((*id, name.clone(), cells));
-                    }
-                }
-                // Include any PML groups whose parent was not listed as a material region
-                for (base, children) in &pml_by_parent {
-                    if !parents.iter().any(|(_, n, _)| n == base) {
-                        if let Some((first_id, _, _)) = children.first() {
-                            parents.push((*first_id, base.clone(), 0));
-                        }
-                    }
-                }
-                if !parents.is_empty() {
-                    ui.add_space(4.0);
-                    egui::Grid::new("mesh_stats_regions").num_columns(3).striped(true).spacing([10.0, 3.0]).show(ui, |ui| {
-                        for (id, name, cells) in &parents {
-                            paint_region_swatch(ui, paint.style(*id), canvas_mode);
-                            let pmls = pml_by_parent.get(name);
-                            let n_pml = pmls.map_or(0, Vec::len);
-                            let name_lbl = if n_pml > 0 {
-                                format!("{name} + {n_pml} PML region{}", if n_pml == 1 { "" } else { "s" })
-                            } else {
-                                name.clone()
-                            };
-                            let lbl_resp = ui.label(&name_lbl);
-                            if let Some(sub) = pmls {
-                                let detail: Vec<String> = sub.iter().map(|(_, sn, sc)| format!("{sn}: {sc} cells")).collect();
-                                lbl_resp.on_hover_text(detail.join("\n"));
-                            }
-                            let pml_cells: usize = pmls.map_or(0, |v| v.iter().map(|(_, _, c)| *c).sum());
-                            let cell_text = if n_pml > 0 {
-                                format!("{cells} (+{pml_cells} PML)")
-                            } else {
-                                format!("{cells}")
-                            };
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.monospace(cell_text);
-                            });
-                            ui.end_row();
+                "2D model, x-z cross-section; the size rules of the model refine it".to_string()
+            };
+            ui.add(egui::Label::new(RichText::new(mesh_hint).weak()).wrap());
+            if is_dfs {
+                ui.weak("Diffusion physics has no wavelength — mesh sizing is geometry-based.");
+            } else {
+                ui.checkbox(&mut m.physics_sizing, "size the mesh from the physics")
+                    .on_hover_text("Elements are made fine enough for the wavelength of the study in each material (points per wavelength by element order). Applies to EM waves and solid-mechanics eigenfrequencies; the sizes of the model still apply.");
+                if m.physics_sizing {
+                    let mut ppw = m.points_per_wavelength.unwrap_or(0.0);
+                    ui.horizontal(|ui| {
+                        ui.label("points per wavelength (0 = by element order)");
+                        if num_id(ui, "ppw", &mut ppw).changed() {
+                            m.points_per_wavelength = (ppw > 0.0).then_some(ppw);
                         }
                     });
                 }
             }
-            if v.boundary_labels.len() <= 16 {
-                let blist: Vec<String> = v.boundary_labels.iter().map(i32::to_string).collect();
-                ui.weak(format!("boundaries: {}", blist.join(", ")));
-            } else {
-                ui.weak(format!("boundaries: {} labels", v.boundary_labels.len()));
-            }
+            let mut adaptive = m.adapt_scale.is_some();
             ui.horizontal(|ui| {
-                ui.checkbox(&mut self.show_edges, "edges");
-                ui.checkbox(&mut self.show_numbers, "boundary numbers");
+                if ui.checkbox(&mut adaptive, "adaptive mesh").on_hover_text("Metric adaptation towards the sizes of the model: the boundary and interface vertices lie on the exact curves. The factor scales every size (below one is finer).").changed() {
+                    m.adapt_scale = adaptive.then_some(1.0);
+                }
+                if let Some(s) = &mut m.adapt_scale {
+                    ui.label("size factor");
+                    num_id(ui, "adapt_s", s);
+                }
+            });
+            let cur_pml_mode = m.resolved_pml_mode();
+            ui.horizontal(|ui| {
+                ui.label("absorbing layers");
+                for (val, label, tip) in [
+                    (
+                        nyx_engine::PmlModeRequest::Auto,
+                        "Auto",
+                        "Structured native Quad/Prism/Hex layers whenever the geometry has absorbing layers (default).",
+                    ),
+                    (
+                        nyx_engine::PmlModeRequest::Structured,
+                        "Structured",
+                        "Always build structured Quad/Prism/Hex absorbing layers.",
+                    ),
+                    (
+                        nyx_engine::PmlModeRequest::Inline,
+                        "Inline",
+                        "Legacy unstructured simplex triangulation inside inward CAD-sliced PML domains.",
+                    ),
+                ] {
+                    if ui.selectable_label(cur_pml_mode == val, label).on_hover_text(tip).clicked() {
+                        m.pml_mode = val;
+                        m.structured_pml = None;
+                    }
+                }
+            });
+            if g.dim == 2 || g.dim == 3 {
+                sweep_editor(ui, &mut m.sweep, &mut m.sweep_axis, units);
+            }
+            ui.add_space(6.0);
+            let changed = g != self.geom_edit || m != self.mesh_edit;
+            self.geom_edit = g;
+            self.mesh_edit = m;
+            if changed {
+                self.geometry_dirty = true;
+                self.prune_stale_materials();
+                let ctx = ui.ctx().clone();
+                self.edits_changed(&ctx);
+            }
+            let ctx = ui.ctx().clone();
+            self.feedback_tick(&ctx);
+            self.feedback_lines(ui);
+            ui.add_space(4.0);
+            let is_meshing = self.job_kind == Some(crate::app::JobKind::Mesh);
+            self.vp.meshing_active = is_meshing;
+            ui.horizontal(|ui| {
+                let b = ui
+                    .add_enabled_ui(self.busy.is_none(), |ui| {
+                        if dirty_preview {
+                            kit::secondary_accent(ui, "Build mesh")
+                        } else {
+                            kit::ghost(ui, "Build mesh")
+                        }
+                    })
+                    .inner;
+                if b.clicked() {
+                    build_clicked = true;
+                }
+                if is_meshing {
+                    ui.spinner();
+                    ui.label(RichText::new("Meshing…").color(theme::activity_text(ui.ctx())));
+                } else if dirty_preview {
+                    ui.weak("(geometry or mesh settings changed)");
+                }
+            });
+        });
+        if build_clicked {
+            self.rebuild_mesh();
+        }
+
+        ui.add_space(8.0);
+        if let Some(v) = self.doc.view.clone() {
+            let diag_summary = format!("{} cells", v.n_cells);
+            kit::shaded_section_collapsible(ui, "mesh_stats_card", theme::SectionTone::Neutral, "Mesh Diagnostics", &diag_summary, true, |ui| {
+                ui.label(format!(
+                    "{}D · {} points · {} cells · {} boundary facets",
+                    v.dim,
+                    v.points.len(),
+                    v.n_cells,
+                    if v.dim == 2 { v.segs.len() } else { v.tris.len() }
+                ));
+                if let Some(model) = self.doc.model.clone() {
+                    let native_cells = model.mesh().n_cells();
+                    let simplex_cells = self.doc.mesh.as_ref().map(|mm| mm.n_cells()).unwrap_or(v.n_cells);
+                    if native_cells != simplex_cells {
+                        ui.weak(format!(
+                            "{native_cells} native exchange cells ({simplex_cells} split simplices for visualization/solving)"
+                        ));
+                    }
+                    if let Some(r) = model.report() {
+                        if !r.element_counts.is_empty() {
+                            let breakdown: Vec<String> = r.element_counts.iter().map(|(k, c)| format!("{k}: {c}")).collect();
+                            ui.weak(format!("elements: {}", breakdown.join(", ")));
+                        }
+                        if let Some(a) = &r.adaptation {
+                            ui.weak(format!(
+                                "adaptation: {} iterations, {} to {} cells, worst element quality {:.2}",
+                                a.iterations, a.cells_start, a.cells_end, a.q_min
+                            ));
+                        }
+                    }
+                    let paint = self.region_paint(&v);
+                    let canvas_mode = theme::canvas_mode(ui.ctx(), self.shell.settings().canvas == "theme");
+                    let native_counts = native_cells_by_domain(model.as_ref());
+                    let all_regs = model.regions();
+                    let mut pml_by_parent: BTreeMap<String, Vec<(i32, String, usize)>> = BTreeMap::new();
+                    let mut parents: Vec<(i32, String, usize)> = Vec::new();
+                    let mut parent_names: BTreeSet<String> = BTreeSet::new();
+                    for (id, name) in &all_regs {
+                        if !name.contains('.') && !paint.pml.contains_key(id) {
+                            parent_names.insert(name.clone());
+                        }
+                    }
+                    for (id, name) in &all_regs {
+                        let cells = native_counts.get(id).copied().unwrap_or(0);
+                        if let Some((base, _)) = name.split_once('.') {
+                            if parent_names.contains(base) || paint.pml.contains_key(id) {
+                                pml_by_parent.entry(base.to_string()).or_default().push((*id, name.clone(), cells));
+                                continue;
+                            }
+                        }
+                        if paint.pml.contains_key(id) {
+                            let base = name.split('.').next().unwrap_or(name).to_string();
+                            pml_by_parent.entry(base).or_default().push((*id, name.clone(), cells));
+                        } else {
+                            parents.push((*id, name.clone(), cells));
+                        }
+                    }
+                    for (base, children) in &pml_by_parent {
+                        if !parents.iter().any(|(_, n, _)| n == base) {
+                            if let Some((first_id, _, _)) = children.first() {
+                                parents.push((*first_id, base.clone(), 0));
+                            }
+                        }
+                    }
+                    if !parents.is_empty() {
+                        ui.add_space(4.0);
+                        egui::Grid::new("mesh_stats_regions").num_columns(3).striped(true).spacing([10.0, 3.0]).show(ui, |ui| {
+                            for (id, name, cells) in &parents {
+                                paint_region_swatch(ui, paint.style(*id), canvas_mode);
+                                let pmls = pml_by_parent.get(name);
+                                let n_pml = pmls.map_or(0, Vec::len);
+                                let name_lbl = if n_pml > 0 {
+                                    format!("{name} + {n_pml} PML region{}", if n_pml == 1 { "" } else { "s" })
+                                } else {
+                                    name.clone()
+                                };
+                                let lbl_resp = ui.label(&name_lbl);
+                                if let Some(sub) = pmls {
+                                    let detail: Vec<String> = sub.iter().map(|(_, sn, sc)| format!("{sn}: {sc} cells")).collect();
+                                    lbl_resp.on_hover_text(detail.join("\n"));
+                                }
+                                let pml_cells: usize = pmls.map_or(0, |v| v.iter().map(|(_, _, c)| *c).sum());
+                                let cell_text = if n_pml > 0 {
+                                    format!("{cells} (+{pml_cells} PML)")
+                                } else {
+                                    format!("{cells}")
+                                };
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.monospace(cell_text);
+                                });
+                                ui.end_row();
+                            }
+                        });
+                    }
+                }
+                if v.boundary_labels.len() <= 16 {
+                    let blist: Vec<String> = v.boundary_labels.iter().map(i32::to_string).collect();
+                    ui.weak(format!("boundaries: {}", blist.join(", ")));
+                } else {
+                    ui.weak(format!("boundaries: {} labels", v.boundary_labels.len()));
+                }
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.show_edges, "edges");
+                    ui.checkbox(&mut self.show_numbers, "boundary numbers");
+                });
             });
         } else {
             ui.weak("no mesh yet");
@@ -1117,12 +1135,14 @@ impl App {
             }
         }
 
-        // Top warning banner when active physics has unassigned regions (B4)
+        // Top warning banner when active physics has unassigned regions (B4) or parked regions
+        let parked_regions = crate::calm::parked_region_names_app(self);
         let total = regions.len();
         let assigned = regions
             .iter()
             .filter(|(base, key)| spec.materials.contains_key(key) || spec.materials.contains_key(base))
             .count();
+        let mut unpark_all_req = false;
         if assigned < total {
             let sub_lbl = fmt::physics_sub_label(&active, &spec.study.kind);
             let donor = self
@@ -1132,7 +1152,8 @@ impl App {
                 .iter()
                 .find(|s| s.physics != active && !s.materials.is_empty())
                 .map(|s| (fmt::physics_sub_label(&s.physics, &s.study.kind), s.materials.clone()));
-            kit::card(ui, theme::warm(ui.ctx()), theme::activity_text(ui.ctx()), 10, |ui| {
+            let warn_badge = format!("{assigned}/{total}");
+            kit::shaded_section(ui, theme::SectionTone::Warning, "Material Assignment", Some(&warn_badge), |ui| {
                 ui.horizontal_wrapped(|ui| {
                     kit::glyph(ui, kit::State::Waiting);
                     ui.label(
@@ -1142,17 +1163,32 @@ impl App {
                         .color(theme::activity_text(ui.ctx())),
                     );
                 });
-                if let Some((donor_lbl, donor_mats)) = donor {
-                    if ui.small_button(format!("Use the same as {donor_lbl}")).clicked() {
-                        for (base, key) in &regions {
-                            if let Some(m) = donor_mats.get(key).or_else(|| donor_mats.get(base)) {
-                                spec.materials.insert(key.clone(), m.clone());
+                ui.horizontal_wrapped(|ui| {
+                    if let Some((donor_lbl, donor_mats)) = donor {
+                        if ui.small_button(format!("Use the same as {donor_lbl}")).clicked() {
+                            for (base, key) in &regions {
+                                if let Some(m) = donor_mats.get(key).or_else(|| donor_mats.get(base)) {
+                                    spec.materials.insert(key.clone(), m.clone());
+                                }
                             }
                         }
                     }
-                }
+                    if !parked_regions.is_empty() && ui.small_button(format!("Restore {} parked", parked_regions.len())).clicked() {
+                        unpark_all_req = true;
+                    }
+                });
             });
-            ui.add_space(4.0);
+            ui.add_space(6.0);
+        } else if !parked_regions.is_empty() {
+            kit::shaded_section(ui, theme::SectionTone::Warning, "Parked Draft Regions", Some(&format!("{}", parked_regions.len())), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(kit::muted(ui, format!("Excluded from active mesh/solve: {}", parked_regions.join(", "))));
+                    if ui.small_button("Restore all").clicked() {
+                        unpark_all_req = true;
+                    }
+                });
+            });
+            ui.add_space(6.0);
         }
 
         // Build searchable grouped catalog from engine.list_materials()
@@ -1290,201 +1326,314 @@ impl App {
             picked
         };
 
-        let mut apply_all: Option<String> = None;
-        ui.horizontal(|ui| {
-            ui.label("All regions:");
-            if let Some(Some(n)) = render_picker(ui, "mat_all", "apply material...", false, false) {
-                apply_all = Some(n);
-            }
-        });
-        if let Some(n) = apply_all {
-            record_recent(&mut recent, &n);
-            for (_, key) in &regions {
-                spec.materials.insert(key.clone(), MaterialAssign::Named(n.clone()));
-            }
-        }
-
-        // Compute paint & canvas mode so region swatches match the viewport
-        let paint = self.doc.view.as_ref().map(|v| self.region_paint(v)).unwrap_or_else(|| {
-            let labels: Vec<i32> = all_domains.iter().map(|(id, _)| *id).collect();
-            let mut pml = BTreeMap::new();
-            for (id, name) in &all_domains {
-                if name.contains('.') {
-                    pml.insert(*id, 3.0);
-                }
-            }
-            regions::assign_with_pml(
-                &labels,
-                |l| all_domains.iter().find(|(id, _)| *id == l).map_or_else(|| l.to_string(), |(_, n)| n.clone()),
-                true,
-                &pml,
-            )
-        });
-        let canvas_mode = theme::canvas_mode(ui.ctx(), self.shell.settings().canvas == "theme");
-        let mut hovered_domains: Vec<i32> = Vec::new();
-        let units = self.display_units();
-
-        for (base, key) in &regions {
-            let dom_id = parent_id_of.get(base).copied().or_else(|| all_domains.iter().find(|(_, n)| n == base).map(|(id, _)| *id)).unwrap_or(1);
-            let cur = spec.materials.get(key).or_else(|| spec.materials.get(base)).cloned();
-            let expand_id = ui.make_persistent_id(("mat_expand", &active, key));
-            let mut expanded = ui.ctx().data(|d| d.get_temp::<bool>(expand_id).unwrap_or(false));
-            let is_props = matches!(cur, Some(MaterialAssign::Props(_)) | Some(MaterialAssign::PropsTensor(_)));
-
-            let card_resp = kit::plain_card_r(ui, |ui| {
-                // Compact 1-row header
-                let row = ui.horizontal_wrapped(|ui| {
-                    paint_region_swatch(ui, paint.style(dom_id), canvas_mode);
-                    kit::readonly_chip(ui, &format!("#{dom_id}"));
-                    ui.label(RichText::new(base).strong());
-                    let shown = match &cur {
-                        Some(MaterialAssign::Named(n)) => n.clone(),
-                        Some(MaterialAssign::Oriented { material, .. }) => format!("{material} (rotated)"),
-                        Some(MaterialAssign::Props(_)) | Some(MaterialAssign::PropsTensor(_)) => "Custom values".into(),
-                        None => "none".into(),
-                    };
-                    if let Some(pick) = render_picker(ui, &format!("mat_{key}"), &shown, true, matches!(cur, Some(MaterialAssign::Props(_)))) {
-                        match pick {
-                            Some(n) => {
-                                record_recent(&mut recent, &n);
-                                spec.materials.insert(key.clone(), MaterialAssign::Named(n));
-                            }
-                            None => {
-                                if !matches!(cur, Some(MaterialAssign::Props(_))) {
-                                    let map: BTreeMap<String, f64> = props
-                                        .iter()
-                                        .filter(|p| p.kind != PropKind::Matrix3x6)
-                                        .map(|p| (p.name.clone(), p.default.unwrap_or_else(|| crate::examples::typical(&p.name))))
-                                        .collect();
-                                    spec.materials.insert(key.clone(), MaterialAssign::Props(map));
-                                    expanded = true;
-                                }
-                            }
-                        }
-                    }
-                    if let Some(MaterialAssign::Named(n) | MaterialAssign::Oriented { material: n, .. }) = &cur {
-                        if let Some(ent) = entries.iter().find(|e| &e.name == n) {
-                            if !ent.preview.is_empty() {
-                                ui.weak(&ent.preview);
-                            }
-                        }
-                    }
-                    if !is_props && cur.is_some() && ui.small_button(if expanded { "▾" } else { "▸" }).on_hover_text("Details, orientation & evaluator").clicked() {
-                        expanded = !expanded;
-                    }
-                });
-                if row.response.hovered() {
-                    hovered_domains.push(dom_id);
-                }
-
-                // Expanded details or custom properties editor
-                match spec.materials.get(key).cloned().or_else(|| spec.materials.get(base).cloned()) {
-                    Some(MaterialAssign::Named(n)) if expanded => {
-                        self.material_summary(ui, &n, &mut spec, key, None);
-                    }
-                    Some(MaterialAssign::Oriented { material, euler_deg }) => {
-                        if expanded {
-                            self.material_summary(ui, &material, &mut spec, key, Some(euler_deg));
-                        } else {
-                            ui.weak(format!("Bunge angles: [{:.1}°, {:.1}°, {:.1}°]", euler_deg[0], euler_deg[1], euler_deg[2]));
-                        }
-                    }
-                    Some(MaterialAssign::Props(mut map)) => {
-                        let mut edited = false;
-                        let needed: Vec<&PropDesc> = props
-                            .iter()
-                            .filter(|p| p.kind != PropKind::Matrix3x6 && is_prop_needed_for_study(&active, &spec.study.kind, p))
-                            .collect();
-                        let other: Vec<&PropDesc> = props
-                            .iter()
-                            .filter(|p| p.kind != PropKind::Matrix3x6 && !is_prop_needed_for_study(&active, &spec.study.kind, p))
-                            .collect();
-                        egui::Grid::new(format!("props_{key}")).num_columns(3).show(ui, |ui| {
-                            for p in needed {
-                                let mut v = map.get(&p.name).copied().unwrap_or_else(|| p.default.unwrap_or_else(|| crate::examples::typical(&p.name)));
-                                ui.label(&p.label);
-                                if num_id(ui, ("mat_prop", key, &p.name), &mut v).changed() {
-                                    map.insert(p.name.clone(), v);
-                                    edited = true;
-                                }
-                                let unit_txt = if p.unit == "m" && v != 0.0 {
-                                    fmt::length_with(v, units.length)
-                                } else if p.unit == "Hz" && v > 0.0 {
-                                    fmt::freq_with(v, units.frequency)
-                                } else {
-                                    p.unit.clone()
-                                };
-                                ui.weak(unit_txt);
-                                ui.end_row();
-                            }
-                        });
-                        if !other.is_empty() {
-                            egui::CollapsingHeader::new("Other properties (not used by this study)")
-                                .id_salt(("props_other", key))
-                                .default_open(false)
-                                .show(ui, |ui| {
-                                    egui::Grid::new(format!("props_other_{key}")).num_columns(3).show(ui, |ui| {
-                                        for p in other {
-                                            let mut v = map.get(&p.name).copied().unwrap_or_else(|| p.default.unwrap_or_else(|| crate::examples::typical(&p.name)));
-                                            ui.label(&p.label);
-                                            if num_id(ui, ("mat_prop_other", key, &p.name), &mut v).changed() {
-                                                map.insert(p.name.clone(), v);
-                                                edited = true;
-                                            }
-                                            ui.weak(&p.unit);
-                                            ui.end_row();
-                                        }
-                                    });
-                                });
-                        }
-                        if edited {
-                            spec.materials.insert(key.clone(), MaterialAssign::Props(map));
-                        }
-                    }
-                    Some(MaterialAssign::PropsTensor(map)) => {
-                        for p in &props {
-                            if let Some(v) = map.get(&p.name) {
-                                ui.horizontal(|ui| {
-                                    ui.label(&p.label);
-                                    ui.monospace(format!("{v:?}"));
-                                    ui.weak(&p.unit);
-                                });
-                            }
-                        }
-                    }
-                    None => {
-                        ui.weak("No material assigned.");
-                    }
-                    _ => {}
-                }
-
-                // Indented PML child rows under their parent (C3)
-                if let Some(pmls) = pml_children.get(base) {
-                    for (pml_id, pml_name) in pmls {
-                        let child_r = ui.horizontal(|ui| {
-                            ui.add_space(16.0);
-                            paint_region_swatch(ui, paint.style(*pml_id), canvas_mode);
-                            kit::readonly_chip(ui, &format!("#{pml_id}"));
-                            ui.label(pml_name);
-                            ui.weak("same as parent");
-                        });
-                        if child_r.response.hovered() {
-                            hovered_domains.push(*pml_id);
-                        }
-                    }
+        let mut park_req: Option<String> = None;
+        let mut unpark_req: Option<String> = None;
+        let mut clear_mat: Option<(String, String)> = None;
+        let mut apply_assign_all: Option<MaterialAssign> = None;
+        let mut make_custom: Option<String> = None;
+        let assign_badge = format!("{assigned}/{total}");
+        kit::shaded_section(ui, theme::SectionTone::Materials, "Region Assignments", Some(&assign_badge), |ui| {
+            let mut apply_all: Option<String> = None;
+            ui.horizontal(|ui| {
+                ui.label("All regions:");
+                if let Some(Some(n)) = render_picker(ui, "mat_all", "apply material...", false, false) {
+                    apply_all = Some(n);
                 }
             });
-            if card_resp.hovered() && !hovered_domains.contains(&dom_id) {
-                hovered_domains.push(dom_id);
+            if let Some(n) = apply_all {
+                record_recent(&mut recent, &n);
+                for (_, key) in &regions {
+                    spec.materials.insert(key.clone(), MaterialAssign::Named(n.clone()));
+                }
             }
-            ui.ctx().data_mut(|d| d.insert_temp(expand_id, expanded));
-        }
+            ui.add_space(4.0);
 
-        ui.ctx().data_mut(|d| d.insert_temp(recent_id, recent));
-        self.vp.ext_highlight_domains = hovered_domains;
+            // Compute paint & canvas mode so region swatches match the viewport
+            let paint = self.doc.view.as_ref().map(|v| self.region_paint(v)).unwrap_or_else(|| {
+                let labels: Vec<i32> = all_domains.iter().map(|(id, _)| *id).collect();
+                let mut pml = BTreeMap::new();
+                for (id, name) in &all_domains {
+                    if name.contains('.') {
+                        pml.insert(*id, 3.0);
+                    }
+                }
+                regions::assign_with_pml(
+                    &labels,
+                    |l| all_domains.iter().find(|(id, _)| *id == l).map_or_else(|| l.to_string(), |(_, n)| n.clone()),
+                    true,
+                    &pml,
+                )
+            });
+            let canvas_mode = theme::canvas_mode(ui.ctx(), self.shell.settings().canvas == "theme");
+            let mut hovered_domains: Vec<i32> = Vec::new();
+            let units = self.display_units();
+
+            for (base, key) in &regions {
+                let dom_id = parent_id_of.get(base).copied().or_else(|| all_domains.iter().find(|(_, n)| n == base).map(|(id, _)| *id)).unwrap_or(1);
+                let cur = spec.materials.get(key).or_else(|| spec.materials.get(base)).cloned();
+                let is_parked = parked_regions.iter().any(|p| p == base);
+                let expand_id = ui.make_persistent_id(("mat_expand", &active, key));
+                let mut expanded = ui.ctx().data(|d| d.get_temp::<bool>(expand_id).unwrap_or(false));
+                let is_props = matches!(cur, Some(MaterialAssign::Props(_)) | Some(MaterialAssign::PropsTensor(_)));
+
+                let cur_for_menu = cur.clone();
+                let key_clone = key.clone();
+                let base_clone = base.clone();
+                let can_park = regions.len().saturating_sub(parked_regions.len()) >= 2;
+                let card_resp = kit::plain_card_r(ui, |ui| {
+                    // Compact 1-row header
+                    let row = ui.horizontal_wrapped(|ui| {
+                        paint_region_swatch(ui, paint.style(dom_id), canvas_mode);
+                        kit::readonly_chip(ui, &format!("#{dom_id}"));
+                        ui.label(RichText::new(base).strong());
+                        let shown = match &cur {
+                            Some(MaterialAssign::Named(n)) => n.clone(),
+                            Some(MaterialAssign::Oriented { material, .. }) => format!("{material} (rotated)"),
+                            Some(MaterialAssign::Props(_)) | Some(MaterialAssign::PropsTensor(_)) => "Custom values".into(),
+                            None => "none".into(),
+                        };
+                        if let Some(pick) = render_picker(ui, &format!("mat_{key}"), &shown, true, matches!(cur, Some(MaterialAssign::Props(_)))) {
+                            match pick {
+                                Some(n) => {
+                                    record_recent(&mut recent, &n);
+                                    spec.materials.insert(key.clone(), MaterialAssign::Named(n));
+                                }
+                                None => {
+                                    if !matches!(cur, Some(MaterialAssign::Props(_))) {
+                                        let map: BTreeMap<String, f64> = props
+                                            .iter()
+                                            .filter(|p| p.kind != PropKind::Matrix3x6)
+                                            .map(|p| (p.name.clone(), p.default.unwrap_or_else(|| crate::examples::typical(&p.name))))
+                                            .collect();
+                                        spec.materials.insert(key.clone(), MaterialAssign::Props(map));
+                                        expanded = true;
+                                    }
+                                }
+                            }
+                        }
+                        if is_parked {
+                            kit::badge(ui, theme::warm(ui.ctx()), theme::activity_text(ui.ctx()), "Parked");
+                            if ui.small_button("Restore").on_hover_text("Include this region back in mesh & solve").clicked() {
+                                unpark_req = Some(base.clone());
+                            }
+                        } else if cur.is_none()
+                            && can_park
+                            && ui.small_button("Park region").on_hover_text("Exclude unassigned draft region via active_domains so other regions can solve cleanly").clicked()
+                        {
+                            park_req = Some(base.clone());
+                        }
+                        if let Some(MaterialAssign::Named(n) | MaterialAssign::Oriented { material: n, .. }) = &cur {
+                            if let Some(ent) = entries.iter().find(|e| &e.name == n) {
+                                if !ent.preview.is_empty() {
+                                    ui.weak(&ent.preview);
+                                }
+                            }
+                        }
+                        if !is_props && cur.is_some() && ui.small_button(if expanded { "▾" } else { "▸" }).on_hover_text("Details, orientation & evaluator").clicked() {
+                            expanded = !expanded;
+                        }
+                        ui.menu_button("⋯", |ui| {
+                            if ui.add_enabled(cur_for_menu.is_some(), egui::Button::new("Apply to all regions")).clicked() {
+                                apply_assign_all = cur_for_menu.clone();
+                                ui.close();
+                            }
+                            if ui.add_enabled(!is_props, egui::Button::new("Switch to Custom values")).clicked() {
+                                make_custom = Some(key_clone.clone());
+                                expanded = true;
+                                ui.close();
+                            }
+                            if is_parked {
+                                if ui.button("Restore region").clicked() {
+                                    unpark_req = Some(base_clone.clone());
+                                    ui.close();
+                                }
+                            } else if can_park && ui.button("Park region").clicked() {
+                                park_req = Some(base_clone.clone());
+                                ui.close();
+                            }
+                            if ui.add_enabled(cur_for_menu.is_some(), egui::Button::new("Clear material")).clicked() {
+                                clear_mat = Some((key_clone.clone(), base_clone.clone()));
+                                ui.close();
+                            }
+                            if ui.button("Copy region name").clicked() {
+                                ui.ctx().copy_text(base_clone.clone());
+                                ui.close();
+                            }
+                        })
+                        .response
+                        .on_hover_text("Region actions");
+                    });
+                    if row.response.hovered() {
+                        hovered_domains.push(dom_id);
+                    }
+
+                    // Expanded details or custom properties editor
+                    match spec.materials.get(key).cloned().or_else(|| spec.materials.get(base).cloned()) {
+                        Some(MaterialAssign::Named(n)) if expanded => {
+                            self.material_summary(ui, &n, &mut spec, key, None);
+                        }
+                        Some(MaterialAssign::Oriented { material, euler_deg }) => {
+                            if expanded {
+                                self.material_summary(ui, &material, &mut spec, key, Some(euler_deg));
+                            } else {
+                                ui.weak(format!("Bunge angles: [{:.1}°, {:.1}°, {:.1}°]", euler_deg[0], euler_deg[1], euler_deg[2]));
+                            }
+                        }
+                        Some(MaterialAssign::Props(mut map)) => {
+                            let mut edited = false;
+                            let needed: Vec<&PropDesc> = props
+                                .iter()
+                                .filter(|p| p.kind != PropKind::Matrix3x6 && is_prop_needed_for_study(&active, &spec.study.kind, p))
+                                .collect();
+                            let other: Vec<&PropDesc> = props
+                                .iter()
+                                .filter(|p| p.kind != PropKind::Matrix3x6 && !is_prop_needed_for_study(&active, &spec.study.kind, p))
+                                .collect();
+                            egui::Grid::new(format!("props_{key}")).num_columns(3).show(ui, |ui| {
+                                for p in needed {
+                                    let mut v = map.get(&p.name).copied().unwrap_or_else(|| p.default.unwrap_or_else(|| crate::examples::typical(&p.name)));
+                                    ui.label(&p.label);
+                                    if num_id(ui, ("mat_prop", key, &p.name), &mut v).changed() {
+                                        map.insert(p.name.clone(), v);
+                                        edited = true;
+                                    }
+                                    let unit_txt = if p.unit == "m" && v != 0.0 {
+                                        fmt::length_with(v, units.length)
+                                    } else if p.unit == "Hz" && v > 0.0 {
+                                        fmt::freq_with(v, units.frequency)
+                                    } else {
+                                        p.unit.clone()
+                                    };
+                                    ui.weak(unit_txt);
+                                    ui.end_row();
+                                }
+                            });
+                            if !other.is_empty() {
+                                egui::CollapsingHeader::new("Other properties (not used by this study)")
+                                    .id_salt(("props_other", key))
+                                    .default_open(false)
+                                    .show(ui, |ui| {
+                                        egui::Grid::new(format!("props_other_{key}")).num_columns(3).show(ui, |ui| {
+                                            for p in other {
+                                                let mut v = map.get(&p.name).copied().unwrap_or_else(|| p.default.unwrap_or_else(|| crate::examples::typical(&p.name)));
+                                                ui.label(&p.label);
+                                                if num_id(ui, ("mat_prop_other", key, &p.name), &mut v).changed() {
+                                                    map.insert(p.name.clone(), v);
+                                                    edited = true;
+                                                }
+                                                ui.weak(&p.unit);
+                                                ui.end_row();
+                                            }
+                                        });
+                                    });
+                            }
+                            if edited {
+                                spec.materials.insert(key.clone(), MaterialAssign::Props(map));
+                            }
+                        }
+                        Some(MaterialAssign::PropsTensor(map)) => {
+                            for p in &props {
+                                if let Some(v) = map.get(&p.name) {
+                                    ui.horizontal(|ui| {
+                                        ui.label(&p.label);
+                                        ui.monospace(format!("{v:?}"));
+                                        ui.weak(&p.unit);
+                                    });
+                                }
+                            }
+                        }
+                        None => {
+                            ui.weak("No material assigned.");
+                        }
+                        _ => {}
+                    }
+
+                    // Indented PML child rows under their parent (C3)
+                    if let Some(pmls) = pml_children.get(base) {
+                        for (pml_id, pml_name) in pmls {
+                            let child_r = ui.horizontal(|ui| {
+                                ui.add_space(16.0);
+                                paint_region_swatch(ui, paint.style(*pml_id), canvas_mode);
+                                kit::readonly_chip(ui, &format!("#{pml_id}"));
+                                ui.label(pml_name);
+                                ui.weak("same as parent");
+                            });
+                            if child_r.response.hovered() {
+                                hovered_domains.push(*pml_id);
+                            }
+                        }
+                    }
+                });
+                card_resp.container_context_menu(|ui| {
+                    if ui.add_enabled(cur_for_menu.is_some(), egui::Button::new("Apply to all regions")).clicked() {
+                        apply_assign_all = cur_for_menu.clone();
+                        ui.close();
+                    }
+                    if ui.add_enabled(!is_props, egui::Button::new("Switch to Custom values")).clicked() {
+                        make_custom = Some(key_clone.clone());
+                        expanded = true;
+                        ui.close();
+                    }
+                    if is_parked {
+                        if ui.button("Restore region").clicked() {
+                            unpark_req = Some(base_clone.clone());
+                            ui.close();
+                        }
+                    } else if can_park && ui.button("Park region").clicked() {
+                        park_req = Some(base_clone.clone());
+                        ui.close();
+                    }
+                    if ui.add_enabled(cur_for_menu.is_some(), egui::Button::new("Clear material")).clicked() {
+                        clear_mat = Some((key_clone.clone(), base_clone.clone()));
+                        ui.close();
+                    }
+                    if ui.button("Copy region name").clicked() {
+                        ui.ctx().copy_text(base_clone.clone());
+                        ui.close();
+                    }
+                });
+                if card_resp.hovered() && !hovered_domains.contains(&dom_id) {
+                    hovered_domains.push(dom_id);
+                }
+                ui.ctx().data_mut(|d| d.insert_temp(expand_id, expanded));
+            }
+
+            if let Some(ma) = apply_assign_all {
+                if let MaterialAssign::Named(n) | MaterialAssign::Oriented { material: n, .. } = &ma {
+                    record_recent(&mut recent, n);
+                }
+                for (_, k) in &regions {
+                    spec.materials.insert(k.clone(), ma.clone());
+                }
+            }
+            if let Some(k) = make_custom {
+                let map: BTreeMap<String, f64> = props
+                    .iter()
+                    .filter(|p| p.kind != PropKind::Matrix3x6)
+                    .map(|p| (p.name.clone(), p.default.unwrap_or_else(|| crate::examples::typical(&p.name))))
+                    .collect();
+                spec.materials.insert(k, MaterialAssign::Props(map));
+            }
+            if let Some((k, b)) = clear_mat {
+                spec.materials.remove(&k);
+                spec.materials.remove(&b);
+            }
+
+            ui.ctx().data_mut(|d| d.insert_temp(recent_id, recent));
+            self.vp.ext_highlight_domains = hovered_domains;
+        });
 
         if spec != spec0 {
             self.set_problem(&active, &spec);
+        }
+        if unpark_all_req {
+            self.mesh_edit.active_domains = None;
+            let _ = self.cmd("set_mesh", json!({ "active_domains": Value::Null }));
+            self.forget_validated();
+        } else if let Some(reg) = park_req {
+            crate::calm::park_region_app(self, &reg);
+        } else if let Some(reg) = unpark_req {
+            crate::calm::unpark_region_app(self, &reg);
         }
         ui.add_space(6.0);
         ui.weak("Library values are typical room-temperature numbers with their sources written in the files; check them for your application.");
@@ -1912,6 +2061,7 @@ impl App {
             return;
         };
         let Some(physics) = self.engine.registry().get(&active) else { return };
+        let pname_badge = physics.name().to_string();
         let (kinds, opts) = (physics.bc_kinds(), physics.params());
         let Some(spec0) = self.engine.project().spec(&active).cloned() else { return };
         let mut spec = spec0.clone();
@@ -1935,46 +2085,54 @@ impl App {
             ui.weak(format!("Provides to other physics: {}.", to.join(", ")));
         }
         if !opts.is_empty() {
-            ui.separator();
-            ui.label(RichText::new("Options").strong());
-            let region_names: Vec<String> = self.material_regions().into_iter().map(|(b, _)| b).collect();
-            let mut hidden: Vec<&str> = Vec::new();
-            let mut hints: Vec<(&str, &str)> = Vec::new();
-            if active == "sms" {
-                let thermal = spec.params.get("thermal").and_then(Value::as_str).unwrap_or("off");
-                if thermal == "off" {
-                    hidden.extend(["temperature", "t_ref"]);
-                } else if thermal == "imported" {
-                    hidden.push("temperature");
+            kit::shaded_section(ui, theme::SectionTone::Physics, "Physics Options", Some(&pname_badge), |ui| {
+                let region_names: Vec<String> = self.material_regions().into_iter().map(|(b, _)| b).collect();
+                let mut hidden: Vec<&str> = Vec::new();
+                let mut hints: Vec<(&str, &str)> = Vec::new();
+                if active == "sms" {
+                    let thermal = spec.params.get("thermal").and_then(Value::as_str).unwrap_or("off");
+                    if thermal == "off" {
+                        hidden.extend(["temperature", "t_ref"]);
+                    } else if thermal == "imported" {
+                        hidden.push("temperature");
+                    }
+                    let has_piezo = self.spec_has_piezo_material(&spec);
+                    let piezo = spec.params.get("piezoelectric").and_then(Value::as_str).unwrap_or("auto");
+                    if piezo == "auto" {
+                        hints.push((
+                            "piezoelectric",
+                            if has_piezo { "auto → on (piezo material present)" } else { "auto → off (no piezo material)" },
+                        ));
+                    }
+                    let piezo_active = piezo == "on" || (piezo == "auto" && has_piezo);
+                    if !piezo_active {
+                        hidden.push("u_domains");
+                    }
+                    let plane = spec.params.get("plane").and_then(Value::as_str).unwrap_or("strain");
+                    if self.doc.dim() == 3 || plane == "strain" {
+                        hidden.push("thickness");
+                    }
                 }
-                let has_piezo = self.spec_has_piezo_material(&spec);
-                let piezo = spec.params.get("piezoelectric").and_then(Value::as_str).unwrap_or("auto");
-                if piezo == "auto" {
-                    hints.push((
-                        "piezoelectric",
-                        if has_piezo { "auto → on (piezo material present)" } else { "auto → off (no piezo material)" },
-                    ));
-                }
-                let piezo_active = piezo == "on" || (piezo == "auto" && has_piezo);
-                if !piezo_active {
-                    hidden.push("u_domains");
-                }
-                let plane = spec.params.get("plane").and_then(Value::as_str).unwrap_or("strain");
-                if self.doc.dim() == 3 || plane == "strain" {
-                    hidden.push("thickness");
-                }
-            }
-            let form_opts = FormOptions {
-                units,
-                available_regions: &region_names,
-                hidden: &hidden,
-                hints: &hints,
-                ..Default::default()
-            };
-            forms::param_form_grouped(ui, &format!("opt_{active}"), &opts, &mut spec.params, &form_opts);
+                let form_opts = FormOptions {
+                    units,
+                    available_regions: &region_names,
+                    hidden: &hidden,
+                    hints: &hints,
+                    ..Default::default()
+                };
+                forms::param_form_grouped(ui, &format!("opt_{active}"), &opts, &mut spec.params, &form_opts);
+            });
+            ui.add_space(8.0);
         }
-        ui.separator();
-        ui.label(RichText::new("Boundary and domain conditions").strong());
+        let dim = self.doc.dim();
+        let region_names: Vec<String> = self.material_regions().into_iter().map(|(b, _)| b).collect();
+        let mut remove_range: Option<std::ops::Range<usize>> = None;
+        let mut dup_idx: Option<usize> = None;
+        let mut pick: Option<Option<usize>> = None;
+        let mut add_from_geom = false;
+        let bc_badge = format!("{}", spec.bcs.len());
+
+        kit::shaded_section(ui, theme::SectionTone::Physics, "Boundary & Domain Conditions", Some(&bc_badge), |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.weak("Assign each condition to a boundary or region name, or click Pick on mesh.");
             ui.menu_button("?", |ui| {
@@ -1988,11 +2146,6 @@ impl App {
             .response
             .on_hover_text("Selector syntax help");
         });
-
-        let dim = self.doc.dim();
-        let region_names: Vec<String> = self.material_regions().into_iter().map(|(b, _)| b).collect();
-        let mut remove_range: Option<std::ops::Range<usize>> = None;
-        let mut pick: Option<Option<usize>> = None;
 
         // Helper closure-like block for drawing a single condition card at index `i`
         let mut idx = 0usize;
@@ -2104,27 +2257,59 @@ impl App {
 
             let i = idx;
             let kind = kinds.iter().find(|k| k.kind == spec.bcs[i].kind).cloned();
-            ui.group(|ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("{}", i + 1)).strong());
-                    let shown = kind.as_ref().map(|k| k.name.clone()).unwrap_or_else(|| spec.bcs[i].kind.clone());
-                    egui::ComboBox::from_id_salt(format!("bc_kind_{active}_{i}")).selected_text(shown).show_ui(ui, |ui| {
-                        for k in &kinds {
-                            let reason = bc_compatibility_reason(&active, &spec.study.kind, dim, &k.kind);
-                            let r = ui.add_enabled(reason.is_none(), egui::Button::selectable(spec.bcs[i].kind == k.kind, &k.name));
-                            if let Some(why) = reason {
-                                r.on_disabled_hover_text(why);
-                            } else if r.clicked() && spec.bcs[i].kind != k.kind {
-                                spec.bcs[i].kind = k.kind.clone();
-                                spec.bcs[i].params = Value::Null;
-                                forms::fill_required(&k.params, &mut spec.bcs[i].params);
+            let is_boundary = kind.as_ref().is_none_or(|k| k.applies == Applies::Boundary);
+            let has_mesh = self.doc.mesh.is_some();
+            let is_picking_this = self.picking == Some(i);
+            let on_snap = spec.bcs[i].on.clone();
+            let bc_card = ui
+                .group(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("{}", i + 1)).strong());
+                        let shown = kind.as_ref().map(|k| k.name.clone()).unwrap_or_else(|| spec.bcs[i].kind.clone());
+                        egui::ComboBox::from_id_salt(format!("bc_kind_{active}_{i}")).selected_text(shown).show_ui(ui, |ui| {
+                            for k in &kinds {
+                                let reason = bc_compatibility_reason(&active, &spec.study.kind, dim, &k.kind);
+                                let r = ui.add_enabled(reason.is_none(), egui::Button::selectable(spec.bcs[i].kind == k.kind, &k.name));
+                                if let Some(why) = reason {
+                                    r.on_disabled_hover_text(why);
+                                } else if r.clicked() && spec.bcs[i].kind != k.kind {
+                                    spec.bcs[i].kind = k.kind.clone();
+                                    spec.bcs[i].params = Value::Null;
+                                    forms::fill_required(&k.params, &mut spec.bcs[i].params);
+                                }
                             }
-                        }
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("✕").on_hover_text("remove this condition").clicked() {
+                                remove_range = Some(i..i + 1);
+                            }
+                            ui.menu_button("⋯", |ui| {
+                                if ui.button("Duplicate condition").clicked() {
+                                    dup_idx = Some(i);
+                                    ui.close();
+                                }
+                                if is_boundary && has_mesh
+                                    && ui
+                                        .button(if is_picking_this { "Stop picking" } else { "Pick on mesh" })
+                                        .clicked()
+                                {
+                                    pick = Some(if is_picking_this { None } else { Some(i) });
+                                    ui.close();
+                                }
+                                if !on_snap.trim().is_empty() && ui.button("Copy selector").clicked() {
+                                    ui.ctx().copy_text(on_snap.clone());
+                                    ui.close();
+                                }
+                                ui.separator();
+                                if ui.button("Remove condition").clicked() {
+                                    remove_range = Some(i..i + 1);
+                                    ui.close();
+                                }
+                            })
+                            .response
+                            .on_hover_text("Condition actions");
+                        });
                     });
-                    if ui.small_button("✕").on_hover_text("remove this condition").clicked() {
-                        remove_range = Some(i..i + 1);
-                    }
-                });
                 if let Some(k) = &kind {
                     if !k.doc.is_empty() {
                         ui.weak(&k.doc);
@@ -2224,8 +2409,37 @@ impl App {
                         });
                     }
                 }
+            })
+            .response;
+            bc_card.container_context_menu(|ui| {
+                if ui.button("Duplicate condition").clicked() {
+                    dup_idx = Some(i);
+                    ui.close();
+                }
+                if is_boundary && has_mesh
+                    && ui
+                        .button(if is_picking_this { "Stop picking" } else { "Pick on mesh" })
+                        .clicked()
+                {
+                    pick = Some(if is_picking_this { None } else { Some(i) });
+                    ui.close();
+                }
+                if !on_snap.trim().is_empty() && ui.button("Copy selector").clicked() {
+                    ui.ctx().copy_text(on_snap.clone());
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button("Remove condition").clicked() {
+                    remove_range = Some(i..i + 1);
+                    ui.close();
+                }
             });
             idx += 1;
+        }
+        if let Some(di) = dup_idx {
+            if let Some(c) = spec.bcs.get(di).cloned() {
+                spec.bcs.insert(di + 1, c);
+            }
         }
         if let Some(range) = remove_range {
             let pick_in_range = self.picking.is_some_and(|p| range.contains(&p));
@@ -2280,7 +2494,6 @@ impl App {
         let supports_pml_bc = kinds
             .iter()
             .any(|k| matches!(k.kind.as_str(), "pml" | "infinite_element"));
-        let mut add_from_geom = false;
         if !kinds.is_empty() {
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
@@ -2315,8 +2528,7 @@ impl App {
         let incompat = incompatible_bcs(&active, &spec.study.kind, &spec.bcs);
         if !incompat.is_empty() {
             ui.add_space(4.0);
-            crate::kit::card(ui, theme::warm(ui.ctx()), theme::activity(ui.ctx()), 10, |ui| {
-                ui.label(RichText::new(format!("Incompatible boundary conditions for study '{}'", spec.study.kind)).strong().color(theme::activity_text(ui.ctx())));
+            crate::kit::shaded_section(ui, theme::SectionTone::Warning, "Incompatible Boundary Conditions", Some(&spec.study.kind), |ui| {
                 for (_, msg) in &incompat {
                     ui.weak(msg);
                 }
@@ -2332,6 +2544,7 @@ impl App {
                 }
             });
         }
+        });
         if spec != spec0 {
             self.set_problem(&active, &spec);
         }
@@ -2352,6 +2565,34 @@ impl App {
             ui.weak("The project has no physics: add one in the Physics tab.");
             return;
         };
+
+        // Surface active solver / mesh guardrails cleanly at top of Study with one-click fixes
+        let study_guardrails: Vec<crate::calm::Guardrail> = crate::calm::detect_guardrails_app(self)
+            .into_iter()
+            .filter(|g| matches!(g.id, "INC-03" | "MEM-GATE" | "Z-COARSEN" | "PARKED"))
+            .collect();
+        let mut pending_fix = None;
+        for g in &study_guardrails {
+            let tone = if g.severity == crate::calm::GuardrailSeverity::Blocking {
+                theme::SectionTone::Blocking
+            } else {
+                theme::SectionTone::Warning
+            };
+            let badge = if g.severity == crate::calm::GuardrailSeverity::Blocking { "Blocking" } else { "Advisory" };
+            kit::shaded_section(ui, tone, g.id, Some(badge), |ui| {
+                ui.label(RichText::new(&g.title).strong().size(12.5));
+                ui.label(kit::muted(ui, &g.detail).size(12.0));
+                ui.add_space(4.0);
+                if kit::secondary_accent(ui, g.fix_label).clicked() {
+                    pending_fix = Some(g.fix);
+                }
+            });
+            ui.add_space(6.0);
+        }
+        if let Some(fix) = pending_fix {
+            crate::calm::apply_guardrail_fix_app(self, fix);
+        }
+
         let Some(physics) = self.engine.registry().get(&active) else { return };
         let studies = physics.studies();
         let Some(spec0) = self.engine.project().spec(&active).cloned() else { return };
@@ -2359,13 +2600,11 @@ impl App {
         let units = self.display_units();
         let dim = self.doc.dim();
 
-        // Concise heading using human_study_name (B3)
         let study_title = fmt::human_study_name(&active, &spec.study.kind);
         self.tab_heading(ui, &study_title);
-        if self.shell.active() {
-            ui.heading(&study_title);
-        }
+        let order_badge = format!("P{}", spec.order);
 
+        kit::shaded_section(ui, theme::SectionTone::Study, &study_title, Some(&order_badge), |ui| {
         // Clean study-mode dropdown replacing wrapped pills, disabling incompatible dimensions (B8, H1, J6, O5)
         let current_label = studies
             .iter()
@@ -2663,8 +2902,7 @@ impl App {
         let incompat = incompatible_bcs(&active, &spec.study.kind, &spec.bcs);
         if !incompat.is_empty() {
             ui.add_space(4.0);
-            crate::kit::card(ui, theme::warm(ui.ctx()), theme::activity(ui.ctx()), 10, |ui| {
-                ui.label(RichText::new(format!("Incompatible boundary conditions for study '{}'", spec.study.kind)).strong().color(theme::activity_text(ui.ctx())));
+            crate::kit::shaded_section(ui, theme::SectionTone::Warning, "Incompatible Boundary Conditions", Some(&spec.study.kind), |ui| {
                 for (_, msg) in &incompat {
                     ui.weak(msg);
                 }
@@ -2690,36 +2928,15 @@ impl App {
             spec.order = o;
         });
         ui.weak("Options of the physics (plane stress or strain, solver, ...) are in the Conditions tab.");
-        ui.add_space(4.0);
-        ui.separator();
-        ui.label(RichText::new("Mesh convergence").strong());
+        });
+
+        ui.add_space(8.0);
         let study_cat = classify_study(&active, &spec.study.kind);
         let conv_blurb = match study_cat {
             StudyCategory::Eigenvalue => "Solves again on a finer mesh and compares eigenmodes and scalars. Do this before you trust a number.",
             StudyCategory::Driven => "Solves again on a finer mesh and compares port parameters, transmission and field scalars. Do this before you trust a number.",
             StudyCategory::ScalarField => "Solves again on a finer mesh and compares global field functionals and boundary scalars. Do this before you trust a number.",
         };
-        ui.weak(conv_blurb);
-        let v_info = self.validated_of(&active);
-        let not_affordable = v_info.state == nyx_engine::validated::Validation::NotAffordable;
-        let can_check = self.job_kind != Some(crate::app::JobKind::Open) && !not_affordable;
-        let mut start = false;
-        ui.horizontal_wrapped(|ui| {
-            ui.label("finer by");
-            num_id(ui, "conv_f", &mut self.conv_factor);
-            ui.label("tolerance");
-            num_id(ui, "conv_tol", &mut self.conv_tol);
-            let check_btn = ui.add_enabled(
-                can_check,
-                egui::Button::new(if self.busy.is_some() { "Queue convergence check" } else { "Check convergence" }),
-            );
-            let check_btn = if not_affordable {
-                check_btn.on_disabled_hover_text("Mesh refinement check is not affordable at the current problem size; raise limits or coarsen the mesh.")
-            } else {
-                check_btn
-            };
-            start = check_btn.clicked();
-        });
         let allow_log_spd = active == "dfs" && spec.study.kind == "electrostatic";
         if !allow_log_spd && self.conv_extrapolate == "richardson_log_spd" {
             self.conv_extrapolate = "none".into();
@@ -2727,109 +2944,131 @@ impl App {
         if study_cat != StudyCategory::Eigenvalue {
             self.conv_match = "index".into();
         }
-        ui.horizontal_wrapped(|ui| {
-            ui.label("grids");
-            ui.selectable_value(&mut self.conv_grids, 2, "2");
-            ui.selectable_value(&mut self.conv_grids, 3, "3 (GCI)");
-            if study_cat == StudyCategory::Eigenvalue {
-                ui.label("match");
-                egui::ComboBox::from_id_salt("conv_match")
-                    .selected_text(self.conv_match.as_str())
+        let mut start = false;
+        kit::shaded_section(ui, theme::SectionTone::Verification, "Mesh Convergence & VVUQ", None, |ui| {
+            ui.weak(conv_blurb);
+            let v_info = self.validated_of(&active);
+            let not_affordable = v_info.state == nyx_engine::validated::Validation::NotAffordable;
+            let can_check = self.job_kind != Some(crate::app::JobKind::Open) && !not_affordable;
+            ui.horizontal_wrapped(|ui| {
+                ui.label("finer by");
+                num_id(ui, "conv_f", &mut self.conv_factor);
+                ui.label("tolerance");
+                num_id(ui, "conv_tol", &mut self.conv_tol);
+                let check_btn = ui.add_enabled(
+                    can_check,
+                    egui::Button::new(if self.busy.is_some() { "Queue convergence check" } else { "Check convergence" }),
+                );
+                let check_btn = if not_affordable {
+                    check_btn.on_disabled_hover_text("Mesh refinement check is not affordable at the current problem size; raise limits or coarsen the mesh.")
+                } else {
+                    check_btn
+                };
+                start = check_btn.clicked();
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("grids");
+                ui.selectable_value(&mut self.conv_grids, 2, "2");
+                ui.selectable_value(&mut self.conv_grids, 3, "3 (GCI)");
+                if study_cat == StudyCategory::Eigenvalue {
+                    ui.label("match");
+                    egui::ComboBox::from_id_salt("conv_match")
+                        .selected_text(self.conv_match.as_str())
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.conv_match, "index".into(), "index");
+                            ui.selectable_value(&mut self.conv_match, "nearest".into(), "nearest");
+                        });
+                }
+                ui.label("extrapolate");
+                egui::ComboBox::from_id_salt("conv_extrap")
+                    .selected_text(self.conv_extrapolate.as_str())
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.conv_match, "index".into(), "index");
-                        ui.selectable_value(&mut self.conv_match, "nearest".into(), "nearest");
+                        ui.selectable_value(&mut self.conv_extrapolate, "none".into(), "none");
+                        if allow_log_spd {
+                            ui.selectable_value(&mut self.conv_extrapolate, "richardson_log_spd".into(), "richardson_log_spd");
+                        }
+                        ui.selectable_value(&mut self.conv_extrapolate, "richardson_linear".into(), "richardson_linear");
                     });
-            }
-            ui.label("extrapolate");
-            egui::ComboBox::from_id_salt("conv_extrap")
-                .selected_text(self.conv_extrapolate.as_str())
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.conv_extrapolate, "none".into(), "none");
-                    if allow_log_spd {
-                        ui.selectable_value(&mut self.conv_extrapolate, "richardson_log_spd".into(), "richardson_log_spd");
-                    }
-                    ui.selectable_value(&mut self.conv_extrapolate, "richardson_linear".into(), "richardson_linear");
+            });
+            ui.horizontal(|ui| {
+                ui.label("quantities");
+                ui.add(egui::TextEdit::singleline(&mut self.conv_quantities).hint_text("optional comma filter, e.g. C*, eigenvalue*"));
+            });
+            self.conv_factor = self.conv_factor.clamp(0.1, 0.95);
+            if self.convergence_running() {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(if self.conv_grids >= 3 {
+                        "3-grid GCI solves are running (the toolbar shows the stage; Cancel stops it)..."
+                    } else {
+                        "two solves are running (the toolbar shows the stage; Cancel stops it)..."
+                    });
                 });
+            }
+            if let Some(c) = &self.convergence {
+                let ok = c["converged"] == true;
+                let cells_desc = if c["cells"].get("medium").and_then(Value::as_u64).is_some() {
+                    format!("{} -> {} -> {} cells", c["cells"]["coarse"], c["cells"]["medium"], c["cells"]["refined"])
+                } else {
+                    format!("{} to {} cells", c["cells"]["coarse"], c["cells"]["refined"])
+                };
+                let detail = format!("{cells_desc} · {:.1} s", c["seconds"].as_f64().unwrap_or(0.0));
+                convergence_summary_card(ui, ok, c["worst_relative"].as_f64().unwrap_or(f64::NAN), &detail);
+                if let Some(gci) = c.get("gci").filter(|v| v.is_object()) {
+                    let obs = gci["observed_order"].as_f64().map_or("--".into(), |p| format!("{p:.2}"));
+                    let g21 = gci["gci_21"].as_f64().unwrap_or(f64::NAN);
+                    let reff = gci["r_eff"].as_f64().unwrap_or(f64::NAN);
+                    let reg = gci["regime"].as_str().unwrap_or("--");
+                    ui.weak(format!("GCI: regime={reg}, r_eff={reff:.2}, p_obs={obs}, GCI_21={g21:.2e}"));
+                }
+                for w in c["warnings"].as_array().into_iter().flatten() {
+                    let code = w["code"].as_str().unwrap_or("warning");
+                    let msg = w["message"].as_str().unwrap_or("");
+                    ui.colored_label(theme::activity_text(ui.ctx()), format!("[{code}] {msg}"));
+                }
+                let has_med = c["grids"].as_u64().unwrap_or(2) >= 3;
+                egui::Grid::new("conv_rows").num_columns(if has_med { 6 } else { 4 }).striped(true).show(ui, |ui| {
+                    for r in c["rows"].as_array().into_iter().flatten().take(40) {
+                        ui.label(r["quantity"].as_str().unwrap_or(""));
+                        ui.monospace(format!("{:.6e}", r["coarse"].as_f64().unwrap_or(f64::NAN)));
+                        if has_med {
+                            ui.monospace(format!("{:.6e}", r["medium"].as_f64().unwrap_or(f64::NAN)));
+                        }
+                        ui.monospace(format!("{:.6e}", r["refined"].as_f64().unwrap_or(f64::NAN)));
+                        let pass = r["converged"] == true;
+                        ui.colored_label(if pass { theme::success(ui.ctx()) } else { theme::activity_text(ui.ctx()) }, format!("{:.1e}", r["relative"].as_f64().unwrap_or(f64::NAN)));
+                        if has_med {
+                            ui.monospace(format!("{:.1e}", r["gci_21"].as_f64().unwrap_or(f64::NAN)));
+                        }
+                        ui.end_row();
+                    }
+                });
+            } else if let Some(check) = v_info.check {
+                convergence_summary_card(ui, check.passed, check.worst_relative, &check.observable());
+                if let (Some(reff), Some(g21)) = (check.r_eff, check.gci_21) {
+                    let obs = check.observed_order.map_or("--".into(), |p| format!("{p:.2}"));
+                    let reg = check.gci_regime.as_deref().unwrap_or("--");
+                    ui.weak(format!("GCI: regime={reg}, r_eff={reff:.2}, p_obs={obs}, GCI_21={g21:.2e}"));
+                }
+            } else if let crate::shell::Page::Workflow(ref wid) = self.shell.page {
+                if let Some(rec) = self.shell.open.get(wid).and_then(|w| {
+                    w.runs.iter().rev().find(|r| {
+                        r.status == nyx_engine::facade::store::runs::RunStatus::Ok
+                            && r.convergence.is_some()
+                            && (r.physics.as_deref() == Some(active.as_str()) || r.physics.is_none())
+                    })
+                }) {
+                    if let Some(ref c) = rec.convergence {
+                        let detail = format!("Recorded on {} · {}", rec.id, c.observable);
+                        convergence_summary_card(ui, c.passed, c.worst_relative, &detail);
+                    }
+                }
+            }
+            self.validated_line(ui);
         });
-        ui.horizontal(|ui| {
-            ui.label("quantities");
-            ui.add(egui::TextEdit::singleline(&mut self.conv_quantities).hint_text("optional comma filter, e.g. C*, eigenvalue*"));
-        });
-        self.conv_factor = self.conv_factor.clamp(0.1, 0.95);
         if start {
             self.check_convergence();
         }
-        if self.convergence_running() {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(if self.conv_grids >= 3 {
-                    "3-grid GCI solves are running (the toolbar shows the stage; Cancel stops it)..."
-                } else {
-                    "two solves are running (the toolbar shows the stage; Cancel stops it)..."
-                });
-            });
-        }
-        if let Some(c) = &self.convergence {
-            let ok = c["converged"] == true;
-            let cells_desc = if c["cells"].get("medium").and_then(Value::as_u64).is_some() {
-                format!("{} -> {} -> {} cells", c["cells"]["coarse"], c["cells"]["medium"], c["cells"]["refined"])
-            } else {
-                format!("{} to {} cells", c["cells"]["coarse"], c["cells"]["refined"])
-            };
-            let detail = format!("{cells_desc} · {:.1} s", c["seconds"].as_f64().unwrap_or(0.0));
-            convergence_summary_card(ui, ok, c["worst_relative"].as_f64().unwrap_or(f64::NAN), &detail);
-            if let Some(gci) = c.get("gci").filter(|v| v.is_object()) {
-                let obs = gci["observed_order"].as_f64().map_or("--".into(), |p| format!("{p:.2}"));
-                let g21 = gci["gci_21"].as_f64().unwrap_or(f64::NAN);
-                let reff = gci["r_eff"].as_f64().unwrap_or(f64::NAN);
-                let reg = gci["regime"].as_str().unwrap_or("--");
-                ui.weak(format!("GCI: regime={reg}, r_eff={reff:.2}, p_obs={obs}, GCI_21={g21:.2e}"));
-            }
-            for w in c["warnings"].as_array().into_iter().flatten() {
-                let code = w["code"].as_str().unwrap_or("warning");
-                let msg = w["message"].as_str().unwrap_or("");
-                ui.colored_label(theme::activity_text(ui.ctx()), format!("[{code}] {msg}"));
-            }
-            let has_med = c["grids"].as_u64().unwrap_or(2) >= 3;
-            egui::Grid::new("conv_rows").num_columns(if has_med { 6 } else { 4 }).striped(true).show(ui, |ui| {
-                for r in c["rows"].as_array().into_iter().flatten().take(40) {
-                    ui.label(r["quantity"].as_str().unwrap_or(""));
-                    ui.monospace(format!("{:.6e}", r["coarse"].as_f64().unwrap_or(f64::NAN)));
-                    if has_med {
-                        ui.monospace(format!("{:.6e}", r["medium"].as_f64().unwrap_or(f64::NAN)));
-                    }
-                    ui.monospace(format!("{:.6e}", r["refined"].as_f64().unwrap_or(f64::NAN)));
-                    let pass = r["converged"] == true;
-                    ui.colored_label(if pass { theme::success(ui.ctx()) } else { theme::activity_text(ui.ctx()) }, format!("{:.1e}", r["relative"].as_f64().unwrap_or(f64::NAN)));
-                    if has_med {
-                        ui.monospace(format!("{:.1e}", r["gci_21"].as_f64().unwrap_or(f64::NAN)));
-                    }
-                    ui.end_row();
-                }
-            });
-        } else if let Some(check) = v_info.check {
-            convergence_summary_card(ui, check.passed, check.worst_relative, &check.observable());
-            if let (Some(reff), Some(g21)) = (check.r_eff, check.gci_21) {
-                let obs = check.observed_order.map_or("--".into(), |p| format!("{p:.2}"));
-                let reg = check.gci_regime.as_deref().unwrap_or("--");
-                ui.weak(format!("GCI: regime={reg}, r_eff={reff:.2}, p_obs={obs}, GCI_21={g21:.2e}"));
-            }
-        } else if let crate::shell::Page::Workflow(ref wid) = self.shell.page {
-            if let Some(rec) = self.shell.open.get(wid).and_then(|w| {
-                w.runs.iter().rev().find(|r| {
-                    r.status == nyx_engine::facade::store::runs::RunStatus::Ok
-                        && r.convergence.is_some()
-                        && (r.physics.as_deref() == Some(active.as_str()) || r.physics.is_none())
-                })
-            }) {
-                if let Some(ref c) = rec.convergence {
-                    let detail = format!("Recorded on {} · {}", rec.id, c.observable);
-                    convergence_summary_card(ui, c.passed, c.worst_relative, &detail);
-                }
-            }
-        }
-        // what the check left the result on show as (it is the engine's state, so a check of another problem does not count)
-        self.validated_line(ui);
         if spec != spec0 {
             self.set_problem(&active, &spec);
         }
@@ -2954,9 +3193,17 @@ impl App {
         let mut zoom_bbox: Option<([f32; 3], [f32; 3])> = None;
         type SyncVpClip = Option<(Option<u8>, f32, bool, f32, Option<Arc<Vec<f32>>>)>;
         let mut sync_vp_clip: SyncVpClip = None;
-        let sync_vp_deform: Option<(bool, Option<f32>)>;
+        let mut sync_vp_deform: Option<(bool, Option<f32>)> = None;
         let mesh_n_points = self.doc.mesh.as_ref().map(|m| m.n_points()).unwrap_or(0);
-        {
+        let mut show_edges_local = self.show_edges;
+        let display_title = self.results[cur]
+            .physics
+            .as_deref()
+            .map(|p| fmt::human_study_name(p, &self.results[cur].result.study))
+            .unwrap_or_else(|| self.results[cur].name.clone());
+
+        ui.add_space(6.0);
+        kit::shaded_section(ui, theme::SectionTone::Materials, "Field & Display", Some(&display_title), |ui| {
             let rv = &mut self.results[cur];
             let nsol = rv.sols.len();
             if nsol > 1 {
@@ -3102,7 +3349,7 @@ impl App {
             }
 
             ui.horizontal(|ui| {
-                ui.checkbox(&mut self.show_edges, "mesh edges");
+                ui.checkbox(&mut show_edges_local, "mesh edges");
                 if ui.button("Fit view").clicked() {
                     fit = true;
                 }
@@ -3139,7 +3386,8 @@ impl App {
                     }
                 }
             });
-        }
+        });
+        self.show_edges = show_edges_local;
         if let Some((ax, off, inv, alpha, svals)) = sync_vp_clip {
             self.vp.clip_axis = ax;
             self.vp.clip_offset = off;
@@ -3160,9 +3408,10 @@ impl App {
             self.vp.fit_token += 1;
         }
         self.colormap = cmap;
-        ui.separator();
-        ui.label(RichText::new("Summary").strong());
+        ui.add_space(8.0);
         let rv = &self.results[cur];
+        let dofs_badge = format!("{} DoFs · {:.2} s", rv.result.dofs, rv.result.seconds);
+        kit::shaded_section(ui, theme::SectionTone::Materials, "Solved Quantities", Some(&dofs_badge), |ui| {
 
         // Transient heat undershoot hint (J4)
         if rv.result.study == "heat_transient" && rv.sols.len() > 1 {
@@ -3246,6 +3495,7 @@ impl App {
             mode_indices.extend(mode_q.keys().copied());
         }
 
+        let mut copy_rows: Vec<(String, String)> = Vec::new();
         egui::Grid::new("scalars").num_columns(2).striped(true).spacing([14.0, 3.0]).show(ui, |ui| {
             for m in &mode_indices {
                 let f_val = mode_fre.get(m).or_else(|| mode_f_only.get(m)).copied();
@@ -3267,9 +3517,23 @@ impl App {
                     (None, None) => String::new(),
                 };
                 if !val_str.is_empty() {
-                    ui.label(format!("Mode {m}"));
+                    let lbl = format!("Mode {m}");
+                    copy_rows.push((lbl.clone(), val_str.clone()));
+                    ui.label(&lbl);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.monospace(val_str);
+                        let vr = ui
+                            .add(egui::Label::new(RichText::new(&val_str).monospace()).sense(egui::Sense::click()))
+                            .on_hover_text("Right-click to copy");
+                        vr.context_menu(|ui| {
+                            if ui.button("Copy value").clicked() {
+                                ui.ctx().copy_text(val_str.clone());
+                                ui.close();
+                            }
+                            if ui.button("Copy name = value").clicked() {
+                                ui.ctx().copy_text(format!("{lbl} = {val_str}"));
+                                ui.close();
+                            }
+                        });
                     });
                     ui.end_row();
                 }
@@ -3283,16 +3547,47 @@ impl App {
                 if (low.contains("share") || low.contains("fraction")) && matches!(v, nyx_engine::facade::physics::Scalar::Num(_)) {
                     continue;
                 }
+                let val_str = match v {
+                    nyx_engine::facade::physics::Scalar::Num(x) => format_result_scalar(n, *x, units),
+                    nyx_engine::facade::physics::Scalar::Text(t) => t.clone(),
+                };
+                copy_rows.push((n.clone(), val_str.clone()));
                 ui.label(n);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    match v {
-                        nyx_engine::facade::physics::Scalar::Num(x) => ui.monospace(format_result_scalar(n, *x, units)),
-                        nyx_engine::facade::physics::Scalar::Text(t) => ui.monospace(t.clone()),
-                    };
+                    let vr = ui
+                        .add(egui::Label::new(RichText::new(&val_str).monospace()).sense(egui::Sense::click()))
+                        .on_hover_text("Right-click to copy");
+                    let n_clone = n.clone();
+                    vr.context_menu(|ui| {
+                        if ui.button("Copy value").clicked() {
+                            ui.ctx().copy_text(val_str.clone());
+                            ui.close();
+                        }
+                        if ui.button("Copy name = value").clicked() {
+                            ui.ctx().copy_text(format!("{n_clone} = {val_str}"));
+                            ui.close();
+                        }
+                    });
                 });
                 ui.end_row();
             }
         });
+        if !copy_rows.is_empty() {
+            ui.add_space(4.0);
+            let stamp_id = ui.make_persistent_id("scalars_copied_at");
+            let copied_recently = ui
+                .ctx()
+                .data(|d| d.get_temp::<std::time::Instant>(stamp_id))
+                .is_some_and(|t| t.elapsed().as_secs_f32() < 1.5);
+            ui.horizontal(|ui| {
+                let copy_lbl = if copied_recently { "Copied" } else { "Copy all scalars" };
+                if kit::ghost(ui, copy_lbl).on_hover_text("Copy all solved scalars as tab-separated rows").clicked() {
+                    let tsv = copy_rows.iter().map(|(k, v)| format!("{k}\t{v}")).collect::<Vec<_>>().join("\n");
+                    ui.ctx().copy_text(tsv);
+                    ui.ctx().data_mut(|d| d.insert_temp(stamp_id, std::time::Instant::now()));
+                }
+            });
+        }
 
         if !pol_shares.is_empty() {
             egui::CollapsingHeader::new(format!("Polarisation shares ({})", pol_shares.len()))
@@ -3326,8 +3621,10 @@ impl App {
                     }
                 });
         }
+        });
 
-        ui.weak(format!("{} unknowns, solved in {:.2} s", rv.result.dofs, rv.result.seconds));
+        ui.add_space(8.0);
+        kit::shaded_section(ui, theme::SectionTone::Verification, "Verification & Diagnostics", None, |ui| {
         if let Some(diag) = &rv.result.diagnostics {
             ui.horizontal_wrapped(|ui| {
                 let status_color = if diag.converged { theme::success(ui.ctx()) } else { theme::danger(ui.ctx()) };
@@ -3371,6 +3668,7 @@ impl App {
                     }
                 });
             });
+        });
         });
         ui.add_space(6.0);
         crate::spans::span("reductions", || self.reductions(ui, cur));
@@ -3925,7 +4223,7 @@ mod tests {
         let mut v_auto = 1.0_f64;
 
         for _ in 0..2 {
-            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
                     ui.set_max_width(350.0);
                     crate::geomui::show(ui, &mut st, &mut list);
@@ -3935,6 +4233,7 @@ mod tests {
                     auto_num_rect = num(ui, &mut v_auto).rect;
                 });
             });
+            out.textures_delta.clear();
         }
         assert!(num_rect.width() >= 104.0, "num_id width={}", num_rect.width());
         assert!(auto_num_rect.width() >= 104.0, "num width={}", auto_num_rect.width());
@@ -3957,11 +4256,12 @@ mod tests {
         let mut raw = egui::RawInput::default();
         raw.events.push(egui::Event::Text("220 nm".into()));
         let mut changed = false;
-        let _ = ctx.run_ui(raw, |ui| {
+        let mut out = ctx.run_ui(raw, |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
                 changed = num_id(ui, "test_si_input", &mut v).changed();
             });
         });
+        out.textures_delta.clear();
         assert!(changed, "typing '220 nm' into focused num_id should mark changed");
         assert!((v - 2.2e-7).abs() < 1e-18, "v={v}");
     }

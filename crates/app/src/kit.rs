@@ -44,6 +44,205 @@ pub fn ghost(ui: &mut Ui, text: impl Into<String>) -> Response {
     ui.add(egui::Button::new(text.into()).min_size(Vec2::new(0.0, 30.0)))
 }
 
+/// Secondary emphasized action (tinted fill + 1 px accent outline), leaving filled `primary` for the single `Compute` CTA.
+pub fn secondary_accent(ui: &mut Ui, text: impl Into<String>) -> Response {
+    let ctx = ui.ctx().clone();
+    let accent = theme::accent(&ctx);
+    ui.add(
+        egui::Button::new(RichText::new(text.into()).color(accent).strong())
+            .fill(theme::tint(&ctx))
+            .stroke(Stroke::new(1.0, accent))
+            .corner_radius(CornerRadius::same(8))
+            .min_size(Vec2::new(0.0, 30.0)),
+    )
+}
+
+/// Outlined toggle button for drawer headers and compact section switches.
+pub fn sub_toggle(ui: &mut Ui, on: bool, text: impl Into<String>) -> Response {
+    let ctx = ui.ctx().clone();
+    let (fill, fg, stroke) = if on {
+        (theme::tint(&ctx), theme::accent(&ctx), theme::accent(&ctx))
+    } else {
+        (theme::card(&ctx), theme::text(&ctx), theme::edge(&ctx))
+    };
+    let rt = if on {
+        RichText::new(text.into()).color(fg).strong()
+    } else {
+        RichText::new(text.into()).color(fg)
+    };
+    ui.add(
+        egui::Button::new(rt)
+            .fill(fill)
+            .stroke(Stroke::new(1.0, stroke))
+            .corner_radius(CornerRadius::same(8))
+            .min_size(Vec2::new(0.0, 26.0)),
+    )
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Outlined pill toggle for the floating Viewport Display Layers HUD (`Regions`, `# Mesh`, `Field Map`, `Labels`, `Split`).
+pub fn hud_toggle(ui: &mut Ui, on: bool, text: impl Into<String>, min_h: f32) -> Response {
+    let ctx = ui.ctx().clone();
+    let (fill, fg, stroke) = if on {
+        (theme::accent(&ctx), theme::on_accent(&ctx), theme::accent(&ctx))
+    } else {
+        (theme::card(&ctx), theme::text(&ctx), theme::edge(&ctx))
+    };
+    let rt = if on {
+        RichText::new(text.into()).size(12.0).color(fg).strong()
+    } else {
+        RichText::new(text.into()).size(12.0).color(fg)
+    };
+    ui.add(
+        egui::Button::new(rt)
+            .fill(fill)
+            .stroke(Stroke::new(1.0, stroke))
+            .corner_radius(CornerRadius::same(8))
+            .min_size(Vec2::new(0.0, min_h)),
+    )
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Clean key-value metadata row (`label` muted left, monospace `value` right).
+pub fn kv_row(ui: &mut Ui, label: &str, value: &str) {
+    let ctx = ui.ctx().clone();
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).size(12.5).color(theme::muted(&ctx)));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(RichText::new(value).monospace().size(12.5).color(theme::text(&ctx)));
+        });
+    });
+}
+
+fn paint_shaded_header(
+    ui: &mut Ui,
+    pal: theme::SectionPalette,
+    title: &str,
+    badge: Option<&str>,
+    chevron: Option<bool>,
+) -> Response {
+    let hdr = egui::Frame::new()
+        .fill(pal.header_bg)
+        .corner_radius(CornerRadius { nw: 11, ne: 11, sw: 0, se: 0 })
+        .inner_margin(Margin { left: 13, right: 10, top: 7, bottom: 7 })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if let Some(open) = chevron {
+                    ui.label(RichText::new(if open { "▾" } else { "▸" }).size(12.5).color(pal.title_fg));
+                }
+                ui.label(RichText::new(title).size(13.5).strong().color(pal.title_fg));
+                if let Some(b) = badge.filter(|s| !s.is_empty()) {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        egui::Frame::new()
+                            .fill(pal.badge_bg)
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::symmetric(7, 2))
+                            .show(ui, |ui| {
+                                ui.add(egui::Label::new(RichText::new(b).size(11.5).color(pal.badge_fg)).selectable(false));
+                            });
+                    });
+                }
+            });
+        });
+    let hr = hdr.response.rect;
+    ui.painter().rect_filled(
+        egui::Rect::from_min_max(hr.min, egui::pos2(hr.left() + 3.5, hr.bottom())),
+        CornerRadius { nw: 10, sw: 0, ne: 0, se: 0 },
+        pal.bar,
+    );
+    ui.painter().line_segment([hr.left_bottom(), hr.right_bottom()], Stroke::new(1.0, pal.outline));
+    hdr.response
+}
+
+/// Domain-tinted shaded section card with left accent bar, header band, outline, and inset body.
+pub fn shaded_section<R>(
+    ui: &mut Ui,
+    tone: theme::SectionTone,
+    title: &str,
+    badge: Option<&str>,
+    body: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let ctx = ui.ctx().clone();
+    let pal = theme::section_palette(&ctx, tone);
+    egui::Frame::new()
+        .fill(pal.body_bg)
+        .stroke(Stroke::new(1.0, pal.outline))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::ZERO)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            paint_shaded_header(ui, pal, title, badge, None);
+            egui::Frame::new()
+                .inner_margin(Margin::same(10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.vertical(body).inner
+                })
+                .inner
+        })
+        .inner
+}
+
+/// Collapsible domain-tinted shaded section card.
+pub fn shaded_section_collapsible<R>(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    tone: theme::SectionTone,
+    title: &str,
+    summary: &str,
+    default_open: bool,
+    body: impl FnOnce(&mut Ui) -> R,
+) -> Option<R> {
+    let ctx = ui.ctx().clone();
+    let pal = theme::section_palette(&ctx, tone);
+    let open_id = ui.make_persistent_id(("shaded_open", id_salt));
+    let mut open = ctx.data(|d| d.get_temp::<bool>(open_id).unwrap_or(default_open));
+    let (out, hdr_clicked) = egui::Frame::new()
+        .fill(pal.body_bg)
+        .stroke(Stroke::new(1.0, pal.outline))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::ZERO)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let badge = if summary.is_empty() { None } else { Some(summary) };
+            let hdr_resp = paint_shaded_header(ui, pal, title, badge, Some(open));
+            let hdr_hit = ui
+                .interact(hdr_resp.rect, open_id.with("hdr"), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if hdr_hit.hovered() {
+                ui.painter().rect_stroke(
+                    hdr_resp.rect,
+                    CornerRadius { nw: 11, ne: 11, sw: 0, se: 0 },
+                    Stroke::new(1.0, pal.bar),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            let clicked = hdr_hit.clicked();
+            let res = if open {
+                Some(
+                    egui::Frame::new()
+                        .inner_margin(Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.vertical(body).inner
+                        })
+                        .inner,
+                )
+            } else {
+                None
+            };
+            (res, clicked)
+        })
+        .inner;
+    if hdr_clicked {
+        open = !open;
+        ctx.data_mut(|d| d.insert_temp(open_id, open));
+    }
+    out
+}
+
 /// Outlined button in the danger colour (Cancel).
 pub fn danger(ui: &mut Ui, text: impl Into<String>) -> Response {
     let c = theme::danger(ui.ctx());
@@ -228,6 +427,7 @@ pub fn tabs(ui: &mut Ui, labels: &[&str], on: usize) -> Option<usize> {
 }
 
 /// Metadata for a tab rendered by [`tabs_with_badges`].
+#[allow(dead_code)]
 pub struct TabItem<'a> {
     pub label: &'a str,
     pub badge: Option<&'a str>,
@@ -235,6 +435,7 @@ pub struct TabItem<'a> {
     pub tooltip: &'a str,
 }
 
+#[allow(dead_code)]
 fn state_badge_colors(ctx: &egui::Context, state: State) -> (Color32, Color32) {
     match state {
         State::Done | State::Checked => (theme::raised(ctx), theme::success(ctx)),
@@ -245,6 +446,7 @@ fn state_badge_colors(ctx: &egui::Context, state: State) -> (Color32, Color32) {
 }
 
 /// A row of text tabs with optional compact count/status badges and hover tooltips. Returns the clicked index.
+#[allow(dead_code)]
 pub fn tabs_with_badges(ui: &mut egui::Ui, items: &[TabItem<'_>], active: usize) -> Option<usize> {
     let ctx = ui.ctx().clone();
     let kb = theme::keyboard_nav(&ctx);
@@ -557,5 +759,25 @@ mod tests {
             assert_eq!(y, 0.0);
         });
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn shaded_section_and_secondary_accent_render_in_both_modes() {
+        let ctx = egui::Context::default();
+        for dark in [false, true] {
+            theme::apply_mode(&ctx, dark);
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                shaded_section(ui, theme::SectionTone::Geometry, "Geometry & Parameters", Some("2D"), |ui| {
+                    kv_row(ui, "Width", "500 nm");
+                    let _ = secondary_accent(ui, "Build mesh");
+                    let _ = sub_toggle(ui, true, "Sweep ↗");
+                    let _ = hud_toggle(ui, false, "Regions", 24.0);
+                });
+                shaded_section_collapsible(ui, "test_col", theme::SectionTone::Verification, "Checks", "Passed", true, |ui| {
+                    ui.label("All verified");
+                });
+            });
+            out.textures_delta.clear();
+        }
     }
 }

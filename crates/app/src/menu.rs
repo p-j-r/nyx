@@ -30,6 +30,10 @@ pub enum Act {
     ShowResults,
     ShowRuns,
     PanelWidth(f32),
+    ToggleOverview,
+    ToggleDrawerTuck,
+    ToggleSplitResults,
+    ToggleTheme,
     Settings,
     ZoomIn,
     ZoomOut,
@@ -58,7 +62,7 @@ pub struct Item {
 }
 
 /// Menus in order; the items of a menu in the order of this table.
-pub const ACTIONS: [Item; 37] = [
+pub const ACTIONS: [Item; 41] = [
     Item { menu: "File", label: "New workflow", keys: "Ctrl+N", act: Act::New },
     Item { menu: "File", label: "Open a .nyx file", keys: "Ctrl+O", act: Act::Open },
     Item { menu: "File", label: "Script (.nys)...", keys: "Ctrl+Shift+R", act: Act::ScriptEditor },
@@ -77,6 +81,10 @@ pub const ACTIONS: [Item; 37] = [
     Item { menu: "View", label: "Results", keys: "Alt+5", act: Act::ShowResults },
     Item { menu: "View", label: "Sweep", keys: "Alt+6", act: Act::ShowSweep },
     Item { menu: "View", label: "Runs, plots and compare", keys: "Alt+7", act: Act::ShowRuns },
+    Item { menu: "View", label: "Toggle Model Overview", keys: "Alt+O", act: Act::ToggleOverview },
+    Item { menu: "View", label: "Tuck or expand drawer", keys: "Ctrl+B", act: Act::ToggleDrawerTuck },
+    Item { menu: "View", label: "Toggle Split results view", keys: "Alt+S", act: Act::ToggleSplitResults },
+    Item { menu: "View", label: "Toggle Dark / Light look", keys: "Ctrl+Shift+L", act: Act::ToggleTheme },
     Item { menu: "View", label: "Panel width: Compact", keys: "", act: Act::PanelWidth(360.0) },
     Item { menu: "View", label: "Panel width: Standard", keys: "", act: Act::PanelWidth(440.0) },
     Item { menu: "View", label: "Panel width: Wide", keys: "", act: Act::PanelWidth(560.0) },
@@ -85,7 +93,7 @@ pub const ACTIONS: [Item; 37] = [
     Item { menu: "View", label: "Reset zoom", keys: "Ctrl+0", act: Act::ZoomReset },
     Item { menu: "View", label: "Settings", keys: "", act: Act::Settings },
     Item { menu: "Run", label: "Compute the open experiment", keys: "F5", act: Act::Compute },
-    Item { menu: "Run", label: "Build mesh", keys: "", act: Act::BuildMesh },
+    Item { menu: "Run", label: "Build mesh", keys: "Ctrl+M", act: Act::BuildMesh },
     Item { menu: "Run", label: "Check mesh convergence", keys: "", act: Act::CheckConvergence },
     Item { menu: "Run", label: "Stop the run", keys: "Esc", act: Act::Stop },
     Item { menu: "Workflow", label: "Versions...", keys: "", act: Act::Versions },
@@ -118,9 +126,24 @@ impl App {
                 w.tab = tab;
                 w.sub = sub;
                 w.sweep.shown = sweep;
+                w.drawer_open = true;
+                w.drawer_tucked = false;
             }
             self.tab = tab;
             self.picking = None;
+        }
+    }
+
+    pub fn toggle_theme_mode(&mut self, ctx: &egui::Context) {
+        let dark_now = crate::theme::is_dark(ctx);
+        let next_dark = !dark_now;
+        if let Some(ws) = &mut self.shell.ws {
+            ws.settings.theme = if next_dark { "dark" } else { "light" }.into();
+            let _ = ws.save_settings();
+            self.sync_look(ctx);
+        } else {
+            crate::theme::apply_mode(ctx, next_dark);
+            self.shell.dark = next_dark;
         }
     }
 
@@ -221,6 +244,36 @@ impl App {
                 let next_gen = ctx.data(|d| d.get_temp::<u64>(gen_key).unwrap_or(0)) + 1;
                 ctx.data_mut(|d| d.insert_temp(gen_key, next_gen));
             }
+            Act::ToggleOverview => {
+                self.shell.sheet = Sheet::None;
+                if let Some(id) = self.ensure_active_workflow() {
+                    if let Some(w) = self.shell.open.get_mut(&id) {
+                        w.overview_open = !w.overview_open;
+                    }
+                }
+            }
+            Act::ToggleDrawerTuck => {
+                self.shell.sheet = Sheet::None;
+                if let Some(id) = self.ensure_active_workflow() {
+                    if let Some(w) = self.shell.open.get_mut(&id) {
+                        w.drawer_open = true;
+                        w.drawer_tucked = !w.drawer_tucked;
+                    }
+                }
+            }
+            Act::ToggleSplitResults => {
+                self.shell.sheet = Sheet::None;
+                if let Some(id) = self.ensure_active_workflow() {
+                    if let Some(w) = self.shell.open.get_mut(&id) {
+                        w.split_results = !w.split_results;
+                        w.sub = Sub::Main;
+                    }
+                }
+            }
+            Act::ToggleTheme => {
+                self.shell.sheet = Sheet::None;
+                self.toggle_theme_mode(ctx);
+            }
             Act::Settings => {
                 self.shell.sheet = Sheet::None;
                 if self.shell.page != Page::Settings {
@@ -291,7 +344,7 @@ impl App {
             }
             Act::HelpShortcuts => {
                 self.shell.notice = Some(
-                    "Shortcuts: Ctrl+K Command palette · F5 Compute · Alt+1..7 Tabs · Ctrl+N New · Ctrl+O Open · Ctrl+W Close · Ctrl+Shift+R Script · Ctrl+=/−/0 Zoom"
+                    "Shortcuts: Ctrl+K Command palette · F5 Compute · Ctrl+M Build mesh · Alt+1..7 Tabs · Alt+O Overview · Ctrl+B Drawer · Alt+S Split · Ctrl+Shift+L Theme · Ctrl+Shift+R Script · Ctrl+N/O/W File · Ctrl+=/−/0 Zoom"
                         .into(),
                 );
             }
@@ -309,6 +362,7 @@ fn separator_before(act: Act) -> bool {
         | Act::CloseTab
         | Act::Palette
         | Act::ShowGeometry
+        | Act::ToggleOverview
         | Act::ZoomIn
         | Act::Settings
         | Act::BuildMesh

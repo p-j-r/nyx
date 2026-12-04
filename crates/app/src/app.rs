@@ -194,6 +194,8 @@ pub struct App {
     last_ppp: Option<f32>,
     last_dark: Option<bool>,
     repaint_burst: u8,
+    /// Pending inspector tab jump requested from the viewport right-click context menu.
+    pub(crate) vp_jump_tab: Option<Tab>,
 }
 
 impl App {
@@ -295,6 +297,7 @@ impl App {
             last_ppp: None,
             last_dark: None,
             repaint_burst: 0,
+            vp_jump_tab: None,
         };
         app.engine.set_owner("gui"); // a person's requests run before an agent's (ADR 87)
         app.refresh_connect();
@@ -2136,6 +2139,213 @@ impl App {
                 self.set_condition_on(i, &first);
             }
         }
+
+        #[derive(Clone, Default)]
+        struct VpCtxSnap {
+            domain_id: Option<i32>,
+            domain_name: Option<String>,
+            boundary_id: Option<i32>,
+            boundary_name: Option<String>,
+            probe: Option<String>,
+            is3d: bool,
+        }
+
+        let snap_id = egui::Id::unique("nyx_vp_ctx_snap");
+        if out.secondary_clicked {
+            let domain_id = self.vp.hover_domain;
+            let domain_name = domain_id.and_then(|id| self.vp.domain_names.get(&id).cloned());
+            let boundary_id = self.vp.hover_boundary;
+            let boundary_name = boundary_id.and_then(|id| self.vp.boundary_names.get(&id).cloned());
+            let snap = VpCtxSnap {
+                domain_id,
+                domain_name,
+                boundary_id,
+                boundary_name,
+                probe: out.probe.clone(),
+                is3d: out.is3d,
+            };
+            ui.ctx().data_mut(|d| d.insert_temp(snap_id, snap));
+        }
+
+        let vp_ctx = ui.ctx().clone();
+        let vp_resp = out.response.clone();
+        vp_resp.context_menu(|ui| {
+            if self.vp.secondary_drag_dist > 4.0 {
+                ui.close();
+                return;
+            }
+            let snap = ui.ctx().data(|d| d.get_temp::<VpCtxSnap>(snap_id)).unwrap_or_default();
+            let mut jump: Option<Tab> = None;
+            let mut park_req: Option<String> = None;
+            let mut unpark_req: Option<String> = None;
+            let mut fit_req = false;
+            let mut zoom_factor: Option<f32> = None;
+            let mut preset_req: Option<crate::viewport::ViewPreset> = None;
+            let mut toggle_theme_req = false;
+            let mut export_csv_req = false;
+
+            if let Some(dom_id) = snap.domain_id {
+                let raw_name = snap
+                    .domain_name
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let header = match &raw_name {
+                    Some(n) => format!("Region: {n} (#{dom_id})"),
+                    None => format!("Region #{dom_id}"),
+                };
+                ui.label(RichText::new(header).size(12.0).color(crate::theme::muted(&vp_ctx)));
+                if ui.button("Assign material…").clicked() {
+                    jump = Some(Tab::Materials);
+                    ui.close();
+                }
+                if let Some(fid) = self.feature_for_domain(dom_id) {
+                    if ui.button("Inspect in Geometry").clicked() {
+                        let fid32 = fid as u32;
+                        self.geom_ui.ext_selected_feature = Some(fid32);
+                        self.geom_ui.scroll_to_feature = Some(fid32);
+                        jump = Some(Tab::Geometry);
+                        ui.close();
+                    }
+                }
+                if let Some(base) = raw_name.as_deref().map(|s| s.split('.').next().unwrap_or(s).to_string()) {
+                    let mat_regs = self.material_regions();
+                    if mat_regs.iter().any(|(b, _)| b == &base) {
+                        let parked = crate::calm::parked_region_names_app(self);
+                        if parked.iter().any(|p| p == &base) {
+                            if ui.button("Restore region").clicked() {
+                                unpark_req = Some(base.clone());
+                                ui.close();
+                            }
+                        } else if mat_regs.len().saturating_sub(parked.len()) >= 2
+                            && ui.button("Park region").clicked()
+                        {
+                            park_req = Some(base.clone());
+                            ui.close();
+                        }
+                    }
+                }
+                let copy_label = raw_name.unwrap_or_else(|| format!("#{dom_id}"));
+                if ui.button("Copy region name").clicked() {
+                    ui.ctx().copy_text(copy_label);
+                    ui.close();
+                }
+                ui.separator();
+            }
+
+            if let Some(bid) = snap.boundary_id {
+                let b_name = snap.boundary_name.as_deref().filter(|s| !s.is_empty());
+                let header = match b_name {
+                    Some(n) => format!("Boundary: {n} (#{bid})"),
+                    None => format!("Boundary #{bid}"),
+                };
+                ui.label(RichText::new(header).size(12.0).color(crate::theme::muted(&vp_ctx)));
+                if ui.button("Assign condition…").clicked() {
+                    jump = Some(Tab::Physics);
+                    ui.close();
+                }
+                let sel_text = b_name.map(str::to_string).unwrap_or_else(|| format!("id({bid})"));
+                if ui.button("Copy boundary selector").clicked() {
+                    ui.ctx().copy_text(sel_text);
+                    ui.close();
+                }
+                ui.separator();
+            }
+
+            if let Some(p) = &snap.probe {
+                if ui.button("Copy probe value").clicked() {
+                    ui.ctx().copy_text(p.clone());
+                    ui.close();
+                }
+                ui.separator();
+            }
+
+            if ui.button("Show Regions").clicked() {
+                self.show_results = false;
+                self.show_edges = false;
+                ui.close();
+            }
+            if ui.button("Show # Mesh").clicked() {
+                self.show_results = false;
+                self.show_edges = true;
+                ui.close();
+            }
+            let has_res = !self.results.is_empty();
+            if ui.add_enabled(has_res, egui::Button::new("Show Field Map")).clicked() {
+                self.show_results = true;
+                ui.close();
+            }
+            ui.checkbox(&mut self.show_numbers, "Show boundary/region labels");
+            ui.separator();
+            if ui.button("Fit view").clicked() {
+                fit_req = true;
+                ui.close();
+            }
+            if ui.button("Zoom in").clicked() {
+                zoom_factor = Some(1.25);
+                ui.close();
+            }
+            if ui.button("Zoom out").clicked() {
+                zoom_factor = Some(0.8);
+                ui.close();
+            }
+            if snap.is3d || self.vp.cam.is3d {
+                ui.menu_button("Camera view", |ui| {
+                    if ui.button("Isometric").clicked() {
+                        preset_req = Some(crate::viewport::ViewPreset::Iso);
+                        ui.close();
+                    }
+                    if ui.button("Top (XY)").clicked() {
+                        preset_req = Some(crate::viewport::ViewPreset::Top);
+                        ui.close();
+                    }
+                    if ui.button("Front (XZ)").clicked() {
+                        preset_req = Some(crate::viewport::ViewPreset::Front);
+                        ui.close();
+                    }
+                    if ui.button("Right (YZ)").clicked() {
+                        preset_req = Some(crate::viewport::ViewPreset::Right);
+                        ui.close();
+                    }
+                });
+            }
+            ui.separator();
+            if ui.button("Toggle Light / Dark look").clicked() {
+                toggle_theme_req = true;
+                ui.close();
+            }
+            if self.current.is_some() && ui.button("Export field CSV…").clicked() {
+                export_csv_req = true;
+                ui.close();
+            }
+
+            if let Some(t) = jump {
+                self.tab = t;
+                self.vp_jump_tab = Some(t);
+            }
+            if let Some(reg) = park_req {
+                crate::calm::park_region_app(self, &reg);
+            }
+            if let Some(reg) = unpark_req {
+                crate::calm::unpark_region_app(self, &reg);
+            }
+            if fit_req {
+                self.vp.fit_bbox = None;
+                self.vp.fit_token += 1;
+            }
+            if let Some(f) = zoom_factor {
+                self.vp.zoom_by(f);
+            }
+            if let Some(p) = preset_req {
+                self.vp.set_view_preset(p);
+            }
+            if toggle_theme_req {
+                self.toggle_theme_mode(&vp_ctx);
+            }
+            if export_csv_req {
+                self.export_csv();
+            }
+        });
     }
 
     /// Sets the selector of condition `i` of the active physics (an edit of the problem through `set_problem`).
@@ -2251,7 +2461,12 @@ impl App {
         if let Some(p) = dropped.into_iter().next() {
             self.open_path(p);
         }
-        let (f5, esc, ctrl_shift_r, alt1, alt2, alt3, alt4, alt5, alt6) = ctx.input_mut(|i| (
+        self.handle_global_shortcuts(ctx);
+    }
+
+    pub(crate) fn handle_global_shortcuts(&mut self, ctx: &egui::Context) {
+        let wants_kb = ctx.egui_wants_keyboard_input();
+        let (f5, esc, ctrl_shift_r, alt1, alt2, alt3, alt4, alt5, alt6, alt7, alt_o, alt_s, ctrl_b, ctrl_shift_l, ctrl_m) = ctx.input_mut(|i| (
             i.consume_key(egui::Modifiers::NONE, egui::Key::F5),
             i.key_pressed(egui::Key::Escape),
             i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::R),
@@ -2261,6 +2476,12 @@ impl App {
             i.consume_key(egui::Modifiers::ALT, egui::Key::Num4),
             i.consume_key(egui::Modifiers::ALT, egui::Key::Num5),
             i.consume_key(egui::Modifiers::ALT, egui::Key::Num6),
+            i.consume_key(egui::Modifiers::ALT, egui::Key::Num7),
+            i.consume_key(egui::Modifiers::ALT, egui::Key::O),
+            i.consume_key(egui::Modifiers::ALT, egui::Key::S),
+            !wants_kb && i.consume_key(egui::Modifiers::COMMAND, egui::Key::B),
+            !wants_kb && i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::L),
+            !wants_kb && i.consume_key(egui::Modifiers::COMMAND, egui::Key::M),
         ));
         if f5 {
             self.shell_compute();
@@ -2273,31 +2494,57 @@ impl App {
             (alt2, crate::menu::Act::ShowMaterials),
             (alt3, crate::menu::Act::ShowPhysics),
             (alt4, crate::menu::Act::ShowStudy),
-            (alt5, crate::menu::Act::ShowSweep),
-            (alt6, crate::menu::Act::ShowResults),
+            (alt5, crate::menu::Act::ShowResults),
+            (alt6, crate::menu::Act::ShowSweep),
+            (alt7, crate::menu::Act::ShowRuns),
+            (alt_o, crate::menu::Act::ToggleOverview),
+            (alt_s, crate::menu::Act::ToggleSplitResults),
+            (ctrl_b, crate::menu::Act::ToggleDrawerTuck),
+            (ctrl_shift_l, crate::menu::Act::ToggleTheme),
+            (ctrl_m, crate::menu::Act::BuildMesh),
         ] {
             if pressed {
                 self.do_act(ctx, act);
             }
         }
         if esc {
-            let modal_owns_esc = self.show_queue
-                || self.shell.sheet != crate::shell::Sheet::None
-                || self.shell.confirm_cancel
-                || self.nys.confirm_destructive.is_some();
-            if self.picking.is_some() && !modal_owns_esc {
-                self.picking = None;
-                self.picked.clear();
-                self.suggestions.clear();
-            } else if self.busy.is_some() {
-                if self.shell.active() {
-                    // Esc never cancels silently in the shell: it asks first, unless a dialog/sheet/queue already owns Esc
-                    if !modal_owns_esc && !self.cancel_requested() {
-                        self.shell.confirm_cancel = true;
+            self.handle_escape();
+        }
+    }
+
+    pub(crate) fn handle_escape(&mut self) {
+        let modal_owns_esc = self.show_queue
+            || self.shell.sheet != crate::shell::Sheet::None
+            || self.shell.confirm_cancel
+            || self.nys.confirm_destructive.is_some();
+        let floating_owns_esc = !self.nys.open
+            && matches!(
+                &self.shell.page,
+                crate::shell::Page::Workflow(id)
+                    if self.shell.open.get(id).is_some_and(|w| w.subcard.is_some() || w.overview_open)
+            );
+        if self.picking.is_some() && !modal_owns_esc {
+            self.picking = None;
+            self.picked.clear();
+            self.suggestions.clear();
+        } else if floating_owns_esc && !modal_owns_esc {
+            if let crate::shell::Page::Workflow(ref id) = self.shell.page.clone() {
+                if let Some(w) = self.shell.open.get_mut(id) {
+                    if w.subcard.is_some() {
+                        w.subcard = None;
+                    } else {
+                        w.overview_open = false;
                     }
-                } else if !self.cancel_requested() {
-                    self.cancel_job();
                 }
+            }
+        } else if self.busy.is_some() {
+            if self.shell.active() {
+                // Esc never cancels silently in the shell: it asks first, unless a dialog/sheet/queue already owns Esc
+                if !modal_owns_esc && !self.cancel_requested() {
+                    self.shell.confirm_cancel = true;
+                }
+            } else if !self.cancel_requested() {
+                self.cancel_job();
             }
         }
     }

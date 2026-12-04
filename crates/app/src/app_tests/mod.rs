@@ -942,35 +942,8 @@ fn gui_frame_sized_scroll(a: &mut App, mut raw: egui::RawInput, screen: egui::Ve
                 i.smooth_scroll_delta.y += scroll_dy;
             });
         }
-        let (f5, ctrl_shift_r, alt1, alt2, alt3, alt4, alt5, alt6) = ui.ctx().input_mut(|i| (
-            i.consume_key(egui::Modifiers::NONE, egui::Key::F5),
-            i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::R),
-            i.consume_key(egui::Modifiers::ALT, egui::Key::Num1),
-            i.consume_key(egui::Modifiers::ALT, egui::Key::Num2),
-            i.consume_key(egui::Modifiers::ALT, egui::Key::Num3),
-            i.consume_key(egui::Modifiers::ALT, egui::Key::Num4),
-            i.consume_key(egui::Modifiers::ALT, egui::Key::Num5),
-            i.consume_key(egui::Modifiers::ALT, egui::Key::Num6),
-        ));
-        if f5 {
-            a.shell_compute();
-        }
-        if ctrl_shift_r {
-            a.open_nys_script();
-        }
-        for (pressed, act) in [
-            (alt1, crate::menu::Act::ShowGeometry),
-            (alt2, crate::menu::Act::ShowMaterials),
-            (alt3, crate::menu::Act::ShowPhysics),
-            (alt4, crate::menu::Act::ShowStudy),
-            (alt5, crate::menu::Act::ShowSweep),
-            (alt6, crate::menu::Act::ShowResults),
-        ] {
-            if pressed {
-                let c = ui.ctx().clone();
-                a.do_act(&c, act);
-            }
-        }
+        let c = ui.ctx().clone();
+        a.handle_global_shortcuts(&c);
         if a.shell.active() {
             egui::Panel::top("shell_menubar").show(ui, |ui| a.bar_ui(ui));
             a.shell_ui(ui);
@@ -2214,6 +2187,182 @@ fn per_workflow_nys_drawer_state_and_worker_flags() {
 
     assert!(!a.cancel_requested());
     assert!(!a.child_workers);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn e2e_gui_calm_v05_rail_overview_tuck_subcard_guardrails_and_light_theme() {
+    let root = std::env::temp_dir().join(format!("nyx-calm-v05-e2e-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+
+    let mut a = app();
+    wait_idle(&mut a, 30);
+    a.attach_workspace(root.clone());
+    a.new_draft("Calm v0.5", crate::shell::Start::Blank { physics: "ems".into(), three_d: false });
+    wait_idle(&mut a, 30);
+
+    // Warm up two frames for egui layout sizing
+    gui_frame(&mut a, Default::default());
+    let texts = gui_frame(&mut a, Default::default());
+    assert!(gui_find_text(&texts, "Overview").is_some(), "left rail must render Overview");
+
+    // 1. Free-floating Overview card toggle
+    gui_click_text(&mut a, "Overview");
+    let texts = gui_frame(&mut a, Default::default());
+    assert!(a.shell.current_mut().unwrap().overview_open, "clicking Overview must open overview card");
+    assert!(gui_find_text(&texts, "Model Overview").is_some(), "Overview card title missing");
+    assert!(gui_find_text(&texts, "DECISION LEDGER").is_some(), "Decision Ledger header missing");
+
+    gui_click_text(&mut a, "Hide Overview");
+    let _ = gui_frame(&mut a, Default::default());
+    assert!(!a.shell.current_mut().unwrap().overview_open, "Hide Overview must close overview card");
+
+    // 2. Study stage -> detached Sweep sub-card -> 2B drawer tuck -> expand -> Esc dismissal
+    gui_click_text(&mut a, "Study");
+    let texts = gui_frame(&mut a, Default::default());
+    assert_eq!(a.tab, Tab::Study);
+    assert!(gui_find_text(&texts, "Sweep ↗").is_some(), "Study header must expose Sweep ↗ trigger");
+
+    gui_click_text(&mut a, "Sweep ↗");
+    let texts = gui_frame(&mut a, Default::default());
+    assert_eq!(a.shell.current_mut().unwrap().subcard, Some(crate::calm::SubCard::Sweep));
+    assert!(gui_find_text(&texts, "Parameter Sweep").is_some(), "Detached Sweep sub-card must render");
+
+    gui_click_text(&mut a, "‹");
+    let texts = gui_frame(&mut a, Default::default());
+    assert!(a.shell.current_mut().unwrap().drawer_tucked, "clicking ‹ must tuck primary drawer");
+    assert!(gui_find_text(&texts, "Parameter Sweep").is_some(), "Sweep sub-card must stay open while drawer is tucked");
+    assert!(gui_find_text(&texts, "›").is_some(), "tucked edge tab must show › expand button");
+
+    gui_click_text(&mut a, "›");
+    let _ = gui_frame(&mut a, Default::default());
+    assert!(!a.shell.current_mut().unwrap().drawer_tucked, "clicking › must expand primary drawer");
+
+    gui_send_key(&mut a, egui::Key::Escape, egui::Modifiers::NONE);
+    let _ = gui_frame(&mut a, Default::default());
+    assert_eq!(a.shell.current_mut().unwrap().subcard, None, "Esc must dismiss active sub-card");
+
+    // 3. INC-03 guardrail surfaces in Study and applies one-click fix
+    if let Some(mut spec) = a.engine.project().spec("ems").cloned() {
+        spec.order = 2;
+        a.set_problem("ems", &spec);
+    }
+    a.mesh_edit.singular_edges = Some("quarter_point".into());
+    let texts = gui_frame(&mut a, Default::default());
+    assert!(gui_find_text(&texts, "INC-03").is_some(), "INC-03 guardrail must surface on Study");
+    assert!(gui_find_text(&texts, "Set singular_edges = none").is_some(), "INC-03 one-click fix button missing");
+
+    gui_click_text(&mut a, "Set singular_edges = none");
+    let _ = gui_frame(&mut a, Default::default());
+    assert_eq!(a.mesh_edit.singular_edges.as_deref(), Some("none"), "one-click fix must set singular_edges = none");
+
+    // 4. Floating Viewport Display Layers HUD
+    gui_click_text(&mut a, "# Mesh");
+    let _ = gui_frame(&mut a, Default::default());
+    assert!(a.show_edges, "clicking # Mesh must enable mesh edges");
+
+    gui_click_text(&mut a, "Regions");
+    let _ = gui_frame(&mut a, Default::default());
+    assert!(!a.show_edges, "clicking Regions must disable mesh edges");
+
+    let labels_before = a.show_numbers;
+    gui_click_text(&mut a, "Labels");
+    let _ = gui_frame(&mut a, Default::default());
+    assert_eq!(a.show_numbers, !labels_before, "clicking Labels must toggle show_numbers");
+
+    let fit_before = a.vp.fit_token;
+    gui_click_text(&mut a, "Fit");
+    let _ = gui_frame(&mut a, Default::default());
+    assert!(a.vp.fit_token > fit_before, "clicking Fit must increment fit_token");
+
+    // 5. F08 Light Editorial <-> Dark toggle preserving dark instrument stage
+    let dark0 = crate::theme::is_dark(&a.ctx);
+    let first_lbl = if dark0 { "Light" } else { "Dark" };
+    let second_lbl = if dark0 { "Dark" } else { "Light" };
+    gui_click_text(&mut a, first_lbl);
+    let _ = gui_frame(&mut a, Default::default());
+    assert_eq!(crate::theme::is_dark(&a.ctx), !dark0, "clicking {first_lbl} on rail must toggle theme");
+    gui_click_text(&mut a, second_lbl);
+    let _ = gui_frame(&mut a, Default::default());
+    assert_eq!(crate::theme::is_dark(&a.ctx), dark0, "clicking {second_lbl} on rail must restore theme");
+    if crate::theme::is_dark(&a.ctx) {
+        gui_click_text(&mut a, "Light");
+        let _ = gui_frame(&mut a, Default::default());
+    }
+    assert!(!crate::theme::is_dark(&a.ctx), "F08 Light Editorial mode must have light chrome");
+    assert_eq!(
+        crate::theme::canvas_mode(&a.ctx, a.shell.settings().canvas == "theme"),
+        crate::tokens::Mode::Dark,
+        "F08 Light Editorial chrome must preserve dark instrument stage"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn e2e_gui_ergonomics_shortcuts_and_calm_affordances() {
+    let root = std::env::temp_dir().join(format!("nyx-ergo-e2e-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+
+    let mut a = app();
+    wait_idle(&mut a, 30);
+    a.attach_workspace(root.clone());
+    a.new_draft("Ergonomics", crate::shell::Start::Blank { physics: "ems".into(), three_d: false });
+    wait_idle(&mut a, 30);
+
+    gui_frame(&mut a, Default::default());
+    let texts = gui_frame(&mut a, Default::default());
+    assert!(gui_find_text(&texts, "View ▾").is_some(), "HUD must include View ▾ dropdown");
+
+    // Alt+5 -> Results (bugfix from previous Alt+5/6 swap), Alt+6 -> Sweep, Alt+7 -> Runs
+    gui_send_key(&mut a, egui::Key::Num5, egui::Modifiers::ALT);
+    assert_eq!(a.tab, Tab::Results, "Alt+5 must open Results tab");
+
+    gui_send_key(&mut a, egui::Key::Num6, egui::Modifiers::ALT);
+    assert_eq!(a.tab, Tab::Study, "Alt+6 must open Study tab");
+    assert!(a.shell.current_mut().unwrap().sweep.shown, "Alt+6 must expand Sweep");
+
+    gui_send_key(&mut a, egui::Key::Num7, egui::Modifiers::ALT);
+    assert_eq!(a.shell.current_mut().unwrap().sub, crate::shell::Sub::Runs, "Alt+7 must open Runs view");
+
+    // Alt+O toggles Overview, Ctrl+B toggles drawer tuck, Alt+S toggles Split, Ctrl+Shift+L toggles Theme
+    gui_send_key(&mut a, egui::Key::O, egui::Modifiers::ALT);
+    assert!(a.shell.current_mut().unwrap().overview_open, "Alt+O must open Overview");
+    gui_send_key(&mut a, egui::Key::O, egui::Modifiers::ALT);
+    assert!(!a.shell.current_mut().unwrap().overview_open, "Alt+O must close Overview");
+
+    gui_send_key(&mut a, egui::Key::B, egui::Modifiers::COMMAND);
+    assert!(a.shell.current_mut().unwrap().drawer_tucked, "Ctrl+B must tuck drawer");
+    gui_send_key(&mut a, egui::Key::B, egui::Modifiers::COMMAND);
+    assert!(!a.shell.current_mut().unwrap().drawer_tucked, "Ctrl+B must expand drawer");
+
+    gui_send_key(&mut a, egui::Key::S, egui::Modifiers::ALT);
+    assert!(a.shell.current_mut().unwrap().split_results, "Alt+S must toggle Split");
+    gui_send_key(&mut a, egui::Key::S, egui::Modifiers::ALT);
+    assert!(!a.shell.current_mut().unwrap().split_results, "Alt+S must untoggle Split");
+
+    let dark0 = crate::theme::is_dark(&a.ctx);
+    gui_send_key(&mut a, egui::Key::L, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT);
+    assert_eq!(crate::theme::is_dark(&a.ctx), !dark0, "Ctrl+Shift+L must toggle theme");
+    gui_send_key(&mut a, egui::Key::L, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT);
+    assert_eq!(crate::theme::is_dark(&a.ctx), dark0, "Ctrl+Shift+L must restore theme");
+
+    // Feature duplication creates unique ID & _copy name and skips Overlay
+    let before_len = a.geom_edit.features.len();
+    let src_name = a.geom_edit.features[0].name.clone();
+    let new_id = crate::geomui::duplicate_feature(&mut a.geom_edit, 0).expect("first feature should duplicate");
+    assert_eq!(a.geom_edit.features.len(), before_len + 1);
+    assert_eq!(a.geom_edit.features[1].id, new_id);
+    assert_eq!(a.geom_edit.features[1].name, format!("{src_name}_copy"));
+    if let Some(ov_idx) = a
+        .geom_edit
+        .features
+        .iter()
+        .position(|f| matches!(f.op, nyx_engine::facade::geom::model::Op::Overlay { .. }))
+    {
+        assert!(crate::geomui::duplicate_feature(&mut a.geom_edit, ov_idx).is_none());
+    }
 
     let _ = std::fs::remove_dir_all(&root);
 }

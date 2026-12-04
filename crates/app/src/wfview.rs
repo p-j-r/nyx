@@ -573,7 +573,7 @@ impl App {
         self.sweep.as_ref().is_some_and(|a| a.wf_id == id && !a.complete())
     }
 
-    fn unassigned_material_count(&self) -> usize {
+    pub(crate) fn unassigned_material_count(&self) -> usize {
         let Some(active) = self.active() else { return 0 };
         let Some(spec) = self.engine.project().spec(&active) else { return 0 };
         let regions = self.material_regions();
@@ -627,8 +627,7 @@ impl App {
         let active_loaded = !locked && w.load_error.is_none() && self.shell.loaded.as_ref() == Some(&(w.id.clone(), w.exp.clone()));
         let can_undo = active_loaded && w.undo.get(&w.exp).is_some_and(|u| !u.is_empty());
         let can_redo = active_loaded && w.redo.get(&w.exp).is_some_and(|r| !r.is_empty());
-        self.wf_header(ui, &mut w, &mut acts, locked, can_undo, can_redo);
-        self.wf_bar(ui, &mut w, &mut acts, locked);
+        self.wf_header_bar(ui, &mut w, &mut acts, locked, can_undo, can_redo);
         if locked || sweep_active {
             self.wf_progress_strip(ui, &mut w, &mut acts, locked, sweep_active);
         }
@@ -695,6 +694,8 @@ impl App {
                 if let Some(w) = self.shell.open.get_mut(id) {
                     w.tab = t;
                     w.sub = Sub::Main;
+                    w.drawer_open = true;
+                    w.drawer_tucked = false;
                 }
                 self.tab = t;
                 self.picking = None;
@@ -956,28 +957,33 @@ impl App {
         }
     }
 
-    // ------------------------------------------------------------------------------------------------------ header
+    // ------------------------------------------------------------------------------------------------------ header & calm bar
 
-    /// The title and the save state; the tags are chips, and versions, share and the other actions of the workflow are in `More ▾` (ADR 124).
-    /// Left title/tags live inside a bounded container so right-aligned controls (`Save`, `More ▾`) never shift or clip off-screen.
-    fn wf_header(&mut self, ui: &mut egui::Ui, w: &mut OpenWf, acts: &mut Vec<Act>, locked: bool, can_undo: bool, can_redo: bool) {
+    /// Unified calm instrument header bar: title, experiment & physics selectors, save glyph on the left;
+    /// Undo/Redo, More ▾, Script dock toggle, and the sole filled Compute CTA on the right.
+    fn wf_header_bar(&mut self, ui: &mut egui::Ui, w: &mut OpenWf, acts: &mut Vec<Act>, locked: bool, can_undo: bool, can_redo: bool) {
         let ctx = ui.ctx().clone();
-        egui::Panel::top("wf_header")
-            .frame(egui::Frame::new().fill(theme::card(&ctx)).inner_margin(egui::Margin::symmetric(18, 8)).stroke(egui::Stroke::new(1.0, theme::line(&ctx))))
+        let load_bad = w.load_error.is_some();
+        egui::Panel::top("wf_header_bar")
+            .frame(egui::Frame::new().fill(theme::card(&ctx)).inner_margin(egui::Margin::symmetric(12, 6)).stroke(egui::Stroke::new(1.0, theme::line(&ctx))))
             .show(ui, |ui| {
                 let mut tags = w.tags.clone();
                 let mut tags_changed = false;
                 let total_w = ui.available_width();
-                let right_reserve = (total_w * 0.45).clamp(260.0, 440.0);
+                let right_reserve = if locked { 160.0 } else { (total_w * 0.36).clamp(240.0, 380.0) };
                 let left_w = (total_w - right_reserve).max(160.0);
+
                 ui.horizontal(|ui| {
-                    ui.allocate_ui_with_layout(egui::vec2(left_w, 34.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.allocate_ui_with_layout(egui::vec2(left_w, 30.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.set_max_width(left_w);
                         ui.set_clip_rect(ui.max_rect());
+                        ui.spacing_mut().item_spacing.x = 8.0;
+
                         let eid = egui::Id::unique(("title_edit", &w.id));
                         let focused = ctx.memory(|m| m.has_focus(eid));
-                        let title_cap = (left_w - if tags.is_empty() { 12.0 } else { 110.0 }).max(120.0);
-                        let font = theme::title(30.0);
+                        let title_cap = (left_w * 0.30).clamp(90.0, 210.0);
+                        let font = theme::title(24.0);
                         let mut buf = if focused {
                             w.draft_buf.clone()
                         } else {
@@ -985,7 +991,7 @@ impl App {
                             let ink = theme::text(&ctx);
                             fmt::ellipsize_to_width(&w.title(), title_cap, |t| painter.layout_no_wrap(t.to_string(), font.clone(), ink).size().x)
                         };
-                        let width = (buf.chars().count().max(8) as f32 * 11.0).min(title_cap);
+                        let width = (buf.chars().count().max(6) as f32 * 9.0).clamp(72.0, title_cap);
                         let r = ui.add(
                             egui::TextEdit::singleline(&mut buf)
                                 .id(eid)
@@ -1004,26 +1010,81 @@ impl App {
                         if focused && r.lost_focus() && buf.trim() != w.title() {
                             acts.push(Act::Title(buf.clone()));
                         }
+
+                        self.experiment_menu(ui, w, acts, locked);
+                        self.physics_menu(ui, locked || load_bad);
+
+                        let failed = w.load_error.is_some();
+                        let (save_full, save_state) = if let Some(err) = &w.load_error {
+                            (format!("Failed to load · {err}"), kit::State::Failed)
+                        } else {
+                            match (&w.dir, w.saved_at) {
+                                (None, _) => ("Draft: nothing is saved until you change something".to_string(), kit::State::Idle),
+                                (Some(_), Some(t)) => (format!("Saved automatically · {}", ago(now_secs() - t.elapsed().as_secs() as i64, now_secs())), kit::State::Done),
+                                (Some(d), None) => (format!("Saved · {}", ago(d.wf.touched_secs(), now_secs())), kit::State::Done),
+                            }
+                        };
+                        let g_resp = kit::glyph(ui, save_state).on_hover_text(save_full);
+                        if failed && ui.available_width() > 90.0 {
+                            ui.label(RichText::new("Load error").size(12.0).color(theme::danger(&ctx)));
+                        }
+                        let _ = g_resp;
+
                         tags.retain(|t| {
-                            if ui.available_width() < 42.0 {
+                            if ui.available_width() < 76.0 {
                                 return true;
                             }
                             let mut keep = true;
-                            ui.spacing_mut().item_spacing.x = 2.0;
                             kit::chip(ui, t.as_str()).on_hover_text("Click to remove").clicked().then(|| keep = false);
                             tags_changed |= !keep;
                             keep
                         });
                     });
 
-                    ui.spacing_mut().item_spacing.x = 8.0;
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if locked {
+                            if self.cancel_requested() {
+                                ui.add_enabled(false, egui::Button::new("Cancelling…")).on_disabled_hover_text("Stop already requested; waiting for the solver");
+                            } else if kit::danger(ui, "Cancel   Esc").clicked() {
+                                acts.push(Act::Cancel);
+                            }
+                        } else {
+                            let check = self.can_compute();
+                            let can = check.is_ok();
+                            let why = check.err().unwrap_or_default();
+                            let btn = kit::primary_enabled(ui, can, "Compute   F5");
+                            let btn = if can {
+                                btn.on_hover_text("Solve the active physics on the current mesh (F5)")
+                            } else {
+                                btn.on_disabled_hover_text(why)
+                            };
+                            if btn.clicked() {
+                                acts.push(Act::Compute);
+                            }
+                        }
+
+                        if ui
+                            .add(egui::Button::selectable(self.nys.open, "Script").min_size(egui::vec2(0.0, 28.0)))
+                            .on_hover_text("Write, check or run a .nys script in a dock on the right (Ctrl+Shift+R)")
+                            .clicked()
+                        {
+                            acts.push(Act::Script);
+                        }
+
                         let confirm_id = egui::Id::unique(("confirm_remove_physics", &w.id));
                         let mut confirm_phys = ctx.data(|d| d.get_temp::<Option<String>>(confirm_id)).flatten();
                         let active_phys = self.active();
                         let active_pname = active_phys.as_deref().map(|p| self.physics_name(p));
 
                         ui.menu_button("More ▾", |ui| {
+                            if ui
+                                .add_enabled(!locked && !load_bad, egui::Button::new("Save now"))
+                                .clicked()
+                            {
+                                acts.push(Act::SaveNow);
+                                ui.close();
+                            }
                             let v = w.dir.as_ref().map(|d| d.wf.version).unwrap_or(0);
                             if ui
                                 .add_enabled(w.dir.is_some(), egui::Button::new(format!("Versions  v{v}")))
@@ -1035,7 +1096,7 @@ impl App {
                                 ui.close();
                             }
                             if ui
-                                .add_enabled(w.load_error.is_none(), egui::Button::new("Share / export"))
+                                .add_enabled(!load_bad, egui::Button::new("Share / export"))
                                 .on_disabled_hover_text("Fix or restore this workflow before sharing")
                                 .clicked()
                             {
@@ -1104,7 +1165,7 @@ impl App {
                                 tags_changed = true;
                             }
                             if let (Some(active), Some(pname)) = (active_phys.as_ref(), active_pname.as_ref()) {
-                                if !locked && w.load_error.is_none() {
+                                if !locked && !load_bad {
                                     ui.separator();
                                     if confirm_phys.as_deref() == Some(active.as_str()) {
                                         ui.label(RichText::new(format!("Remove {pname} and its conditions?")).color(theme::danger(&ctx)).size(12.5));
@@ -1137,46 +1198,24 @@ impl App {
                         });
                         ctx.data_mut(|d| d.insert_temp(confirm_id, confirm_phys));
 
-                        if ui
-                            .add_enabled(!locked && w.load_error.is_none(), egui::Button::new("Save").min_size(egui::vec2(0.0, 26.0)))
-                            .on_hover_text("Save workflow now")
-                            .clicked()
-                        {
-                            acts.push(Act::SaveNow);
-                        }
-                        if ui
-                            .add_enabled(!locked && can_redo, egui::Button::new("↷").min_size(egui::vec2(26.0, 26.0)))
-                            .on_hover_text("Redo")
-                            .on_disabled_hover_text("Nothing to redo")
-                            .clicked()
-                        {
-                            acts.push(Act::Redo);
-                        }
-                        if ui
-                            .add_enabled(!locked && can_undo, egui::Button::new("↶").min_size(egui::vec2(26.0, 26.0)))
-                            .on_hover_text("Undo")
-                            .on_disabled_hover_text("Nothing to undo")
-                            .clicked()
-                        {
-                            acts.push(Act::Undo);
-                        }
-
-                        // Save state text gives way to one word when space is tight; full sentence is in tooltip
-                        let failed = w.load_error.is_some();
-                        let (text, short, state) = if let Some(err) = &w.load_error {
-                            (format!("Failed to load · {err}"), "Failed to load", kit::State::Failed)
-                        } else {
-                            match (&w.dir, w.saved_at) {
-                                (None, _) => ("Draft: nothing is saved until you change something".to_string(), "Draft", kit::State::Idle),
-                                (Some(_), Some(t)) => (format!("Saved automatically · {}", ago(now_secs() - t.elapsed().as_secs() as i64, now_secs())), "Saved", kit::State::Done),
-                                (Some(d), None) => (format!("Saved · {}", ago(d.wf.touched_secs(), now_secs())), "Saved", kit::State::Done),
+                        if !locked {
+                            if ui
+                                .add_enabled(can_redo, egui::Button::new("↷").min_size(egui::vec2(26.0, 26.0)))
+                                .on_hover_text("Redo")
+                                .on_disabled_hover_text("Nothing to redo")
+                                .clicked()
+                            {
+                                acts.push(Act::Redo);
                             }
-                        };
-                        let wide = ui.painter().layout_no_wrap(text.clone(), egui::TextStyle::Body.resolve(ui.style()), theme::muted(&ctx)).size().x;
-                        let shown = if wide + 24.0 <= ui.available_width() { text.clone() } else { short.to_string() };
-                        let lbl = if failed { RichText::new(shown).color(theme::danger(&ctx)) } else { kit::muted(ui, shown) };
-                        ui.label(lbl).on_hover_text(text);
-                        kit::glyph(ui, state);
+                            if ui
+                                .add_enabled(can_undo, egui::Button::new("↶").min_size(egui::vec2(26.0, 26.0)))
+                                .on_hover_text("Undo")
+                                .on_disabled_hover_text("Nothing to undo")
+                                .clicked()
+                            {
+                                acts.push(Act::Undo);
+                            }
+                        }
                     });
                 });
                 if tags_changed {
@@ -1358,118 +1397,6 @@ impl App {
         });
     }
 
-    /// The one bar of the workflow (ADR 124): experiment & physics on the left; view switcher (`Show`), `Script`, and `Compute` on the right.
-    fn wf_bar(&mut self, ui: &mut egui::Ui, w: &mut OpenWf, acts: &mut Vec<Act>, locked: bool) {
-        let ctx = ui.ctx().clone();
-        let load_bad = w.load_error.is_some();
-        egui::Panel::top("wf_bar")
-            .frame(egui::Frame::new().fill(theme::page(&ctx)).inner_margin(egui::Margin::symmetric(16, 8)).stroke(egui::Stroke::new(1.0, theme::line(&ctx))))
-            .show(ui, |ui| {
-                let narrow = ui.available_width() < 960.0;
-                let mut show_inline = false;
-                let mut actions_inline = locked;
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
-                    self.experiment_menu(ui, w, acts, locked);
-                    self.physics_menu(ui, locked || load_bad);
-                    let rem = ui.available_width();
-                    actions_inline = locked || rem >= 260.0;
-                    show_inline = !narrow && rem >= 580.0;
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if actions_inline {
-                            self.bar_actions(ui, w, acts, locked);
-                        }
-                        if show_inline {
-                            self.bar_show(ui, w, acts);
-                        }
-                    });
-                });
-                if !show_inline {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 10.0;
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| self.bar_show(ui, w, acts));
-                    });
-                }
-                if !actions_inline && !locked {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 10.0;
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| self.bar_actions(ui, w, acts, locked));
-                    });
-                }
-            });
-    }
-
-    /// Compute (the one filled button) and Script, or Cancel while this workflow runs. Drawn right to left: the last one added is the leftmost.
-    fn bar_actions(&mut self, ui: &mut egui::Ui, _w: &OpenWf, acts: &mut Vec<Act>, locked: bool) {
-        if locked {
-            if self.cancel_requested() {
-                ui.add_enabled(false, egui::Button::new("Cancelling…")).on_disabled_hover_text("Stop already requested; waiting for the solver");
-            } else if kit::danger(ui, "Cancel   Esc").clicked() {
-                acts.push(Act::Cancel);
-            }
-            return;
-        }
-        let check = self.can_compute();
-        let can = check.is_ok();
-        let why = check.err().unwrap_or_default();
-        let btn = kit::primary_enabled(ui, can, "Compute   F5");
-        let btn = if can {
-            btn.on_hover_text("Solve the active physics on the current mesh (F5)")
-        } else {
-            btn.on_disabled_hover_text(why)
-        };
-        if btn.clicked() {
-            acts.push(Act::Compute);
-        }
-        if kit::ghost(ui, "Script").on_hover_text("Write, load, check or run a .nys script in a dock on the right (Ctrl+Shift+R)").clicked() {
-            acts.push(Act::Script);
-        }
-    }
-
-    /// What is shown: the three views of the model, and the runs from the first run on. Drawn right to left (the runs first, `Show` last).
-    fn bar_show(&mut self, ui: &mut egui::Ui, w: &mut OpenWf, acts: &mut Vec<Act>) {
-        ui.add_space(6.0);
-        let load_bad = w.load_error.is_some();
-        ui.add_enabled_ui(!load_bad, |ui| {
-            let ok_runs = w.runs.iter().filter(|r| r.status == RunStatus::Ok).count();
-            let failed_runs = w.runs.len().saturating_sub(ok_runs);
-            if !w.runs.is_empty() || matches!(w.sub, Sub::Runs | Sub::Compare) {
-                let on = matches!(w.sub, Sub::Runs | Sub::Compare);
-                let lbl = if failed_runs > 0 {
-                    format!("Runs ({ok_runs}, {failed_runs} failed)")
-                } else {
-                    format!("Runs ({ok_runs})")
-                };
-                if ui.selectable_label(on, lbl).on_hover_text("The table, the plot and the comparison of the runs of this experiment").clicked() {
-                    acts.push(Act::Sub(Sub::Runs));
-                }
-            }
-            let in_model = w.sub == Sub::Main;
-            let has_result = !self.results.is_empty();
-            if ui
-                .add_enabled(has_result, egui::Button::selectable(in_model && self.show_results, "Result"))
-                .on_disabled_hover_text("Compute first: there is no result to show")
-                .clicked()
-            {
-                self.show_results = true;
-                w.sub = Sub::Main;
-                w.tab = Tab::Results;
-                self.tab = Tab::Results;
-            }
-            if ui.selectable_label(in_model && !self.show_results && self.show_edges, "Mesh").on_hover_text("The mesh the study solves on").clicked() {
-                self.show_edges = true;
-                self.show_results = false;
-                w.sub = Sub::Main;
-            }
-            if ui.selectable_label(in_model && !self.show_results && !self.show_edges, "Geometry").on_hover_text("The regions of the model").clicked() {
-                self.show_edges = false;
-                self.show_results = false;
-                w.sub = Sub::Main;
-            }
-            ui.label(kit::muted(ui, "Show"));
-        });
-    }
-
     // ------------------------------------------------------------------------------------------------------ slim progress strip
 
     /// Slim top progress strip unified across single Compute (`self.shell.run`) and active Sweep (`self.sweep`) (`I1`, `K3`, `Y3`, `Y4`).
@@ -1641,7 +1568,10 @@ impl App {
             });
             return;
         }
-        self.wf_inspector(ui, w, acts, locked);
+        let readiness = crate::calm::evaluate_readiness(self, w);
+        let guardrails = crate::calm::detect_guardrails(self, w);
+        self.wf_rail(ui, w, acts, &readiness, &guardrails);
+        let anchor = self.wf_inspector(ui, w, acts, locked, &guardrails);
         let strip = if self.job_kind == Some(JobKind::Mesh) {
             "Meshing…".to_string()
         } else if let Some(err) = self.doc.mesh_error.as_deref().or_else(|| {
@@ -1664,69 +1594,276 @@ impl App {
                 None => "Mesh · not built yet".into(),
             }
         };
-        self.wf_viewport(ui, &strip);
+        self.wf_viewport(ui, w, acts, &strip, &readiness, &guardrails, anchor, locked);
     }
 
-    /// The left panel: one row of five badged tabs, then the editor of the tab. Edit tabs lock while solving; Results stays browsable.
-    fn wf_inspector(&mut self, ui: &mut egui::Ui, w: &mut OpenWf, acts: &mut Vec<Act>, locked: bool) {
+    /// 60 px 5-stage navigation rail (`Overview · Geom · Physics · Study · Results`) + Guardrails & Light/Dark Editorial toggle.
+    fn wf_rail(
+        &mut self,
+        ui: &mut egui::Ui,
+        w: &mut OpenWf,
+        acts: &mut Vec<Act>,
+        readiness: &crate::calm::ModelReadiness,
+        guardrails: &[crate::calm::Guardrail],
+    ) {
+        use crate::calm::{paint_rail_icon, GuardrailSeverity, RailIcon, SubCard};
         let ctx = ui.ctx().clone();
+        egui::Panel::left(("wf_rail", &w.id))
+            .default_size(60.0)
+            .size_range(60.0..=60.0)
+            .resizable(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::page(&ctx))
+                    .inner_margin(egui::Margin::symmetric(4, 10))
+                    .stroke(egui::Stroke::new(1.0, theme::line(&ctx))),
+            )
+            .show(ui, |ui| {
+                let rail_btn = |ui: &mut egui::Ui, id_salt: &str, icon: RailIcon, label: &str, active: bool, tip: &str, dot: Option<Color32>| -> egui::Response {
+                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(50.0, 44.0), Sense::click());
+                    let bg = if active {
+                        theme::rail_active_bg(&ctx)
+                    } else if resp.hovered() {
+                        theme::raised(&ctx)
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    let fg = if active { theme::accent(&ctx) } else { theme::muted(&ctx) };
+                    ui.painter().rect_filled(rect, 10.0, bg);
+                    if active {
+                        ui.painter().rect_filled(
+                            egui::Rect::from_min_max(egui::pos2(rect.left(), rect.top() + 8.0), egui::pos2(rect.left() + 3.0, rect.bottom() - 8.0)),
+                            2.0,
+                            theme::accent(&ctx),
+                        );
+                    }
+                    paint_rail_icon(ui, rect.center_top() + egui::vec2(0.0, 14.0), icon, fg);
+                    ui.painter().text(
+                        rect.center_bottom() - egui::vec2(0.0, 5.0),
+                        egui::Align2::CENTER_BOTTOM,
+                        label,
+                        egui::FontId::proportional(10.5),
+                        if active { theme::text(&ctx) } else { fg },
+                    );
+                    if let Some(dcol) = dot {
+                        ui.painter().circle_filled(rect.right_top() + egui::vec2(-8.0, 8.0), 3.5, dcol);
+                    }
+                    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip);
+                    let _ = id_salt;
+                    resp
+                };
+
+                let ready_dot = if readiness.percent >= 85 {
+                    Some(theme::success(&ctx))
+                } else {
+                    Some(theme::activity_text(&ctx))
+                };
+                if rail_btn(ui, "ov", RailIcon::Overview, "Overview", w.overview_open, "Toggle floating Model Overview & Decision Ledger (Alt+O)", ready_dot).clicked() {
+                    w.overview_open = !w.overview_open;
+                }
+                ui.add_space(4.0);
+
+                let on_geom = w.sub == Sub::Main && matches!(w.tab, Tab::Geometry | Tab::Materials);
+                if rail_btn(ui, "geom", RailIcon::Geom, "Geom", on_geom, "Geometry, Mesh & Materials (Alt+1 / Alt+2)", None).clicked() {
+                    if on_geom && w.drawer_open && !w.drawer_tucked {
+                        w.drawer_tucked = true;
+                    } else {
+                        w.drawer_open = true;
+                        w.drawer_tucked = false;
+                        w.sub = Sub::Main;
+                        if !matches!(w.tab, Tab::Geometry | Tab::Materials) {
+                            acts.push(Act::Tab(Tab::Geometry));
+                        }
+                    }
+                }
+                ui.add_space(4.0);
+
+                let on_phys = w.sub == Sub::Main && w.tab == Tab::Physics;
+                let phys_dot = (!self.rule_errors.is_empty()).then(|| theme::danger(&ctx));
+                if rail_btn(ui, "phys", RailIcon::Physics, "Physics", on_phys, "Physics options & boundary conditions (Alt+3)", phys_dot).clicked() {
+                    if on_phys && w.drawer_open && !w.drawer_tucked {
+                        w.drawer_tucked = true;
+                    } else {
+                        acts.push(Act::Tab(Tab::Physics));
+                    }
+                }
+                ui.add_space(4.0);
+
+                let on_study = w.sub == Sub::Main && w.tab == Tab::Study;
+                if rail_btn(ui, "study", RailIcon::Study, "Study", on_study, "Study mode, parameters, sweep & convergence (Alt+4)", None).clicked() {
+                    if on_study && w.drawer_open && !w.drawer_tucked {
+                        w.drawer_tucked = true;
+                    } else {
+                        acts.push(Act::Tab(Tab::Study));
+                    }
+                }
+                ui.add_space(4.0);
+
+                let on_res = w.tab == Tab::Results || w.sub != Sub::Main;
+                if rail_btn(ui, "results", RailIcon::Results, "Results", on_res, "Fields, dispersion, verification & runs (Alt+5)", None).clicked() {
+                    if on_res && w.drawer_open && !w.drawer_tucked {
+                        w.drawer_tucked = true;
+                    } else {
+                        acts.push(Act::Tab(Tab::Results));
+                    }
+                }
+
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
+                    let is_dark = theme::is_dark(&ctx);
+                    let (t_icon, t_lbl, t_tip) = if is_dark {
+                        (RailIcon::ThemeLight, "Light", "Switch to Light Editorial theme · dark stage preserved (Ctrl+Shift+L)")
+                    } else {
+                        (RailIcon::ThemeDark, "Dark", "Switch to Dark theme (Ctrl+Shift+L)")
+                    };
+                    if rail_btn(ui, "theme", t_icon, t_lbl, false, t_tip, None).clicked() {
+                        self.toggle_theme_mode(&ctx);
+                    }
+                    ui.add_space(4.0);
+                    let has_block = guardrails.iter().any(|g| g.severity == GuardrailSeverity::Blocking);
+                    let g_dot = if has_block {
+                        Some(theme::danger(&ctx))
+                    } else if !guardrails.is_empty() {
+                        Some(theme::activity_text(&ctx))
+                    } else {
+                        None
+                    };
+                    let g_on = w.subcard == Some(SubCard::Guardrails);
+                    let g_lbl = if guardrails.is_empty() {
+                        "Guards".into()
+                    } else {
+                        format!("{} warn", guardrails.len())
+                    };
+                    if rail_btn(ui, "guard", RailIcon::Guardrail, &g_lbl, g_on, "Physics & mesh guardrails (INC-03, RAM gate, parked regions)", g_dot).clicked() {
+                        w.subcard = if g_on { None } else { Some(SubCard::Guardrails) };
+                    }
+                });
+            });
+    }
+
+    /// 2B Hideable Primary Drawer: either tucked to a 34 px vertical edge tab (leaving detached floating cards visible),
+    /// or open as a resizable drawer with a context header and domain-shaded sections. Returns `(right_x, top_y)`.
+    fn wf_inspector(
+        &mut self,
+        ui: &mut egui::Ui,
+        w: &mut OpenWf,
+        acts: &mut Vec<Act>,
+        locked: bool,
+        guardrails: &[crate::calm::Guardrail],
+    ) -> (f32, f32) {
+        use crate::calm::SubCard;
+        let ctx = ui.ctx().clone();
+        if w.drawer_tucked || !w.drawer_open {
+            let tuck_resp = egui::Panel::left(("wf_inspector_tuck", &w.id))
+                .default_size(34.0)
+                .size_range(34.0..=34.0)
+                .resizable(false)
+                .frame(
+                    egui::Frame::new()
+                        .fill(theme::card(&ctx))
+                        .inner_margin(egui::Margin::symmetric(3, 10))
+                        .stroke(egui::Stroke::new(1.0, theme::line(&ctx))),
+                )
+                .show(ui, |ui| {
+                    ui.vertical_centered(|ui| {
+                        if ui
+                            .add(egui::Button::new(RichText::new("›").size(16.0).strong()).min_size(egui::vec2(26.0, 28.0)))
+                            .on_hover_text("Expand primary drawer (Ctrl+B)")
+                            .clicked()
+                        {
+                            w.drawer_open = true;
+                            w.drawer_tucked = false;
+                        }
+                        ui.add_space(12.0);
+                        let stage_lbl = match w.tab {
+                            Tab::Geometry => "Geometry",
+                            Tab::Materials => "Materials",
+                            Tab::Physics => "Conditions",
+                            Tab::Study => "Study",
+                            Tab::Results | Tab::Analysis => "Results",
+                        };
+                        let avail_h = ui.available_height().max(90.0);
+                        let (vrect, vresp) = ui.allocate_exact_size(egui::vec2(26.0, avail_h.min(180.0)), Sense::click());
+                        let galley = ui.painter().layout_no_wrap(stage_lbl.into(), egui::FontId::proportional(12.5), theme::muted(&ctx));
+                        let ts = egui::epaint::TextShape::new(vrect.center() - galley.size() * 0.5, galley, theme::muted(&ctx))
+                            .with_angle_and_anchor(-std::f32::consts::FRAC_PI_2, egui::Align2::CENTER_CENTER);
+                        ui.painter().add(ts);
+                        if vresp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(format!("Expand {stage_lbl} drawer")).clicked() {
+                            w.drawer_open = true;
+                            w.drawer_tucked = false;
+                        }
+                    });
+                });
+            let r = tuck_resp.response.rect;
+            return (r.right(), r.top());
+        }
+
         let zoom = ctx.zoom_factor();
         let avail = ui.available_width();
         let max_panel = (avail * 0.62).max(460.0);
-        let default_w = (440.0 * zoom.clamp(1.0, 1.35)).min(max_panel);
+        let default_w = (400.0 * zoom.clamp(1.0, 1.35)).min(max_panel);
         let initial_w = self.inspector_width_saved().map(|v| v.clamp(340.0, max_panel)).unwrap_or(default_w);
         let gen_id = ctx.data(|d| d.get_temp::<u64>(egui::Id::unique("wf_inspector_gen")).unwrap_or(0));
         let panel_id = egui::Id::unique(("wf_inspector", gen_id));
         let unassigned_mats = self.unassigned_material_count();
-        let mat_badge = (unassigned_mats > 0).then(|| format!("●{unassigned_mats}"));
-        let mat_tip = if unassigned_mats > 0 {
-            format!("Assign materials ({unassigned_mats} unassigned) (Alt+2)")
-        } else {
-            "Assign materials to regions (Alt+2)".to_string()
-        };
+
         let resp = egui::Panel::left(panel_id)
             .default_size(initial_w)
             .size_range(340.0..=max_panel)
             .resizable(true)
-            .frame(egui::Frame::new().fill(theme::card(&ctx)).inner_margin(egui::Margin::same(14)).stroke(egui::Stroke::new(1.0, theme::line(&ctx))))
+            .frame(egui::Frame::new().fill(theme::card(&ctx)).inner_margin(egui::Margin::same(12)).stroke(egui::Stroke::new(1.0, theme::line(&ctx))))
             .show(ui, |ui| {
-                const TABS: [Tab; 5] = [Tab::Geometry, Tab::Materials, Tab::Physics, Tab::Study, Tab::Results];
-                let on = TABS.iter().position(|t| *t == w.tab).unwrap_or(0);
-                let items = [
-                    kit::TabItem {
-                        label: Tab::Geometry.name(),
-                        badge: None,
-                        badge_tone: kit::State::Idle,
-                        tooltip: "Geometry and mesh (Alt+1)",
-                    },
-                    kit::TabItem {
-                        label: Tab::Materials.name(),
-                        badge: mat_badge.as_deref(),
-                        badge_tone: kit::State::Waiting,
-                        tooltip: &mat_tip,
-                    },
-                    kit::TabItem {
-                        label: Tab::Physics.name(),
-                        badge: None,
-                        badge_tone: kit::State::Idle,
-                        tooltip: "Boundary and domain conditions (Alt+3)",
-                    },
-                    kit::TabItem {
-                        label: Tab::Study.name(),
-                        badge: None,
-                        badge_tone: kit::State::Idle,
-                        tooltip: "Study settings and sweep (Alt+4)",
-                    },
-                    kit::TabItem {
-                        label: Tab::Results.name(),
-                        badge: None,
-                        badge_tone: kit::State::Idle,
-                        tooltip: "Result summaries, cuts and analysis (Alt+5)",
-                    },
-                ];
-                if let Some(i) = kit::tabs_with_badges(ui, &items, on) {
-                    acts.push(Act::Tab(TABS[i]));
-                }
+                // Contextual drawer header + sub-card triggers + ‹ tuck button
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if matches!(w.tab, Tab::Geometry | Tab::Materials) {
+                        if kit::sub_toggle(ui, w.tab == Tab::Geometry, "Geometry").clicked() {
+                            acts.push(Act::Tab(Tab::Geometry));
+                        }
+                        if kit::sub_toggle(ui, w.tab == Tab::Materials, "Materials").clicked() {
+                            acts.push(Act::Tab(Tab::Materials));
+                        }
+                        if unassigned_mats > 0 {
+                            kit::badge(ui, theme::warm(&ctx), theme::activity_text(&ctx), format!("●{unassigned_mats}"));
+                        }
+                    } else if w.tab == Tab::Physics {
+                        ui.label(RichText::new("Conditions & Coupling").strong().size(14.5));
+                    } else if w.tab == Tab::Study {
+                        ui.label(RichText::new("Study").strong().size(14.5));
+                        let sw_on = w.subcard == Some(SubCard::Sweep);
+                        if kit::sub_toggle(ui, sw_on, "Sweep ↗").on_hover_text("Open detached Parameter Sweep floating card").clicked() {
+                            w.subcard = if sw_on { None } else { Some(SubCard::Sweep) };
+                        }
+                        let gci_on = w.subcard == Some(SubCard::Convergence);
+                        if kit::sub_toggle(ui, gci_on, "GCI ↗").on_hover_text("Open detached Mesh Convergence floating card").clicked() {
+                            w.subcard = if gci_on { None } else { Some(SubCard::Convergence) };
+                        }
+                    } else {
+                        ui.label(RichText::new("Results").strong().size(14.5));
+                        let cmp_on = w.subcard == Some(SubCard::RunCompare);
+                        if kit::sub_toggle(ui, cmp_on, "Compare ↗").on_hover_text("Open cached runs floating card").clicked() {
+                            w.subcard = if cmp_on { None } else { Some(SubCard::RunCompare) };
+                        }
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(egui::Button::new(RichText::new("‹").size(16.0).strong()).min_size(egui::vec2(24.0, 24.0)))
+                            .on_hover_text("Tuck drawer to vertical edge tab · keeps floating cards open (Ctrl+B)")
+                            .clicked()
+                        {
+                            w.drawer_tucked = true;
+                        }
+                        if !guardrails.is_empty() {
+                            let g_on = w.subcard == Some(SubCard::Guardrails);
+                            if kit::sub_toggle(ui, g_on, format!("{}!", guardrails.len()))
+                                .on_hover_text("Inspect physics & mesh guardrails")
+                                .clicked()
+                            {
+                                w.subcard = if g_on { None } else { Some(SubCard::Guardrails) };
+                            }
+                        }
+                    });
+                });
                 ui.add_space(6.0);
                 ui.separator();
                 egui::ScrollArea::vertical()
@@ -1738,10 +1875,9 @@ impl App {
                             Tab::Study => {
                                 ui.add_enabled_ui(!locked, |ui| {
                                     self.inspector_tab(ui, Tab::Study);
-                                    ui.add_space(10.0);
-                                    ui.separator();
+                                    ui.add_space(8.0);
                                     let head = format!("{}  Sweep", if w.sweep.shown { "▾" } else { "▸" });
-                                    if ui.add(egui::Label::new(RichText::new(head).strong().size(16.0)).sense(Sense::click())).on_hover_text("Run one parameter over a range").clicked() {
+                                    if kit::sub_toggle(ui, w.sweep.shown, head).on_hover_text("Run one parameter over a range (Alt+6)").clicked() {
                                         w.sweep.shown = !w.sweep.shown;
                                     }
                                     if w.sweep.shown {
@@ -1791,54 +1927,167 @@ impl App {
                 d.insert_temp(resizing_key, false);
             });
         }
+        (rect.right(), rect.top())
     }
 
-    /// The viewport, always there. Under it, when the result has several modes, the strip of the solutions; under that the status line with the facts of the mesh.
-    fn wf_viewport(&mut self, ui: &mut egui::Ui, strip: &str) {
+    /// Full-bleed instrument stage with Split Dispersion/Results card, floating Display Layers HUD, Overview & SubCard.
+    #[allow(clippy::too_many_arguments)]
+    fn wf_viewport(
+        &mut self,
+        ui: &mut egui::Ui,
+        w: &mut OpenWf,
+        acts: &mut Vec<Act>,
+        strip: &str,
+        readiness: &crate::calm::ModelReadiness,
+        guardrails: &[crate::calm::Guardrail],
+        anchor: (f32, f32),
+        locked: bool,
+    ) {
         let ctx = ui.ctx().clone();
         let status = match self.current.filter(|_| self.show_results) {
             Some(i) => format!("{strip}  ·  result: {}", self.results[i].name),
             None => strip.to_string(),
         };
         egui::Panel::bottom("wf_strip")
-            .frame(egui::Frame::new().fill(theme::page(&ctx)).inner_margin(egui::Margin::symmetric(16, 4)).stroke(egui::Stroke::new(1.0, theme::line(&ctx))))
+            .frame(egui::Frame::new().fill(theme::page(&ctx)).inner_margin(egui::Margin::symmetric(14, 4)).stroke(egui::Stroke::new(1.0, theme::line(&ctx))))
             .show(ui, |ui| {
-                ui.add(egui::Label::new(kit::muted(ui, status).size(12.5)).truncate())
+                ui.add(egui::Label::new(kit::muted(ui, status).size(12.0)).truncate())
                     .on_hover_text("Compute solves on exactly this mesh; it is rebuilt from the recipe, never stored.");
             });
         let room = ui.available_height();
-        if self.bottom_open && self.show_results && room > 380.0 && self.current.is_some_and(|i| self.results[i].sols.len() > 1) {
+        if self.bottom_open && self.show_results && !w.split_results && room > 380.0 && self.current.is_some_and(|i| self.results[i].sols.len() > 1) {
             egui::Panel::bottom("wf_modes")
-                .default_size(180.0)
-                .size_range(90.0..=(room * 0.4))
+                .default_size(170.0)
+                .size_range(90.0..=(room * 0.38))
                 .resizable(true)
-                .frame(egui::Frame::new().fill(theme::page(&ctx)).inner_margin(egui::Margin::symmetric(16, 8)).stroke(egui::Stroke::new(1.0, theme::line(&ctx))))
+                .frame(egui::Frame::new().fill(theme::page(&ctx)).inner_margin(egui::Margin::symmetric(14, 8)).stroke(egui::Stroke::new(1.0, theme::line(&ctx))))
                 .show(ui, |ui| self.results_panel(ui));
         }
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::page(&ctx)).inner_margin(egui::Margin::same(12))).show(ui, |ui| {
-            let canvas = egui::Frame::new().corner_radius(12).stroke(egui::Stroke::new(1.0, theme::line(&ctx))).show(ui, |ui| {
-                crate::spans::span("viewport_ui", || self.viewport_ui(ui));
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(theme::page(&ctx)).inner_margin(egui::Margin::same(8)))
+            .show(ui, |ui| {
+                let stage_rect = ui.available_rect_before_wrap();
+                let show_split = w.split_results && (!w.runs.is_empty() || self.show_results) && stage_rect.width() >= 580.0;
+                let canvas_rect = if show_split {
+                    let left_w = (stage_rect.width() * 0.56).max(300.0);
+                    let right_w = (stage_rect.width() - left_w - 8.0).max(240.0);
+                    let avail_h = stage_rect.height().max(220.0);
+                    let mut left_canvas_rect = stage_rect;
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.allocate_ui_with_layout(egui::vec2(left_w, avail_h), egui::Layout::top_down(egui::Align::Min), |ui| {
+                            let canvas = egui::Frame::new()
+                                .corner_radius(12)
+                                .stroke(egui::Stroke::new(1.0, theme::line(&ctx)))
+                                .show(ui, |ui| {
+                                    crate::spans::span("viewport_ui", || self.viewport_ui(ui));
+                                });
+                            left_canvas_rect = canvas.response.rect;
+                        });
+                        ui.allocate_ui_with_layout(egui::vec2(right_w, avail_h), egui::Layout::top_down(egui::Align::Min), |ui| {
+                            self.wf_split_results_card(ui, w, acts, avail_h);
+                        });
+                    });
+                    left_canvas_rect
+                } else {
+                    let canvas = egui::Frame::new()
+                        .corner_radius(12)
+                        .stroke(egui::Stroke::new(1.0, theme::line(&ctx)))
+                        .show(ui, |ui| {
+                            crate::spans::span("viewport_ui", || self.viewport_ui(ui));
+                        });
+                    canvas.response.rect
+                };
+                if let Some(tab) = self.vp_jump_tab.take() {
+                    w.tab = tab;
+                    w.sub = Sub::Main;
+                    w.drawer_open = true;
+                    w.drawer_tucked = false;
+                    self.tab = tab;
+                }
+
+                crate::calm::render_viewport_hud(self, ui, canvas_rect, w, acts);
+                crate::calm::render_overview_card(self, &ctx, stage_rect, w, readiness, acts);
+                crate::calm::render_subcard(
+                    self,
+                    &ctx,
+                    egui::pos2(anchor.0 + 10.0, anchor.1 + 10.0),
+                    (stage_rect.height() - 24.0).max(220.0),
+                    w,
+                    guardrails,
+                    acts,
+                    locked,
+                );
             });
-            let (w, h) = (if self.show_results { 40.0 } else { 78.0 }, 22.0);
-            let tools = egui::Rect::from_min_size(canvas.response.rect.right_bottom() - egui::vec2(w + 10.0, h + 8.0), egui::vec2(w, h));
-            ui.scope_builder(egui::UiBuilder::new().max_rect(tools), |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    ui.spacing_mut().button_padding = egui::vec2(6.0, 1.0);
-                    let fill = theme::with_alpha(theme::card(&ctx), 225);
-                    let fit = ui.add(egui::Button::new(RichText::new("Fit").size(11.5)).fill(fill).min_size(egui::vec2(32.0, h)));
-                    if fit.on_hover_text("Fit the view (double-click the canvas does the same)").clicked() {
-                        self.vp.fit_token += 1;
+    }
+
+    fn wf_split_results_card(&mut self, ui: &mut egui::Ui, w: &mut OpenWf, acts: &mut Vec<Act>, avail_h: f32) {
+        let units = self.wf_display_units();
+        kit::shaded_section(ui, theme::SectionTone::Materials, "Results & Dispersion", None, |ui| {
+            let (xk, yk, pts) = Self::series(w, false, &Filter::default());
+            let mode_keys = mode_neff_keys(&w.runs);
+            ui.horizontal_wrapped(|ui| {
+                if pts.len() >= 2 {
+                    let mut keys_x: Vec<String> = vec!["run".into()];
+                    let mut keys_y: Vec<String> = vec![];
+                    if mode_keys.len() >= 2 {
+                        keys_y.push(ALL_MODES_Y.into());
                     }
-                    if !self.show_results {
-                        let on = self.show_numbers;
-                        let nums = ui.add(egui::Button::new(RichText::new("#").size(11.5)).fill(fill).selected(on).min_size(egui::vec2(h, h)));
-                        if nums.on_hover_text("Boundary numbers").clicked() {
-                            self.show_numbers = !on;
-                        }
+                    let mut raw_y: Vec<String> = vec![];
+                    for r in &w.runs {
+                        keys_x.extend(r.params.keys().cloned());
+                        raw_y.extend(r.metrics.keys().cloned());
+                    }
+                    keys_x.sort();
+                    keys_x.dedup();
+                    raw_y.sort();
+                    raw_y.dedup();
+                    keys_y.extend(raw_y);
+                    combo(ui, "X", &mut w.plot_x, &xk, &keys_x);
+                    combo(ui, "Y", &mut w.plot_y, &yk, &keys_y);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("×").on_hover_text("Close split view").clicked() {
+                        w.split_results = false;
+                    }
+                    if !w.runs.is_empty() && ui.small_button("Runs ↗").clicked() {
+                        acts.push(Act::Sub(Sub::Runs));
                     }
                 });
             });
+            ui.add_space(6.0);
+            let flat = pts.windows(2).all(|p| (p[0].2 - p[1].2).abs() <= 1e-12 * p[0].2.abs().max(1e-300)) && xk == "run" && yk != ALL_MODES_Y;
+            if pts.len() >= 2 && !flat {
+                let plot_h = (avail_h - 190.0).clamp(180.0, 340.0);
+                self.runs_plot(ui, w, plot_h);
+            } else if let Some(cur) = self.current {
+                let scalars: Vec<(String, String)> = self.results[cur]
+                    .result
+                    .scalars
+                    .iter()
+                    .take(8)
+                    .filter_map(|(k, v)| match v {
+                        nyx_engine::facade::physics::Scalar::Num(x) => Some((k.clone(), fmt::si(*x, ""))),
+                        nyx_engine::facade::physics::Scalar::Text(_) => None,
+                    })
+                    .collect();
+                for (k, val) in scalars {
+                    kit::kv_row(ui, &k, &val);
+                }
+                ui.add_space(6.0);
+                ui.label(kit::muted(ui, "Sweep a parameter or run a second Compute point to plot dispersion trends here.").size(12.0));
+            } else if let Some(last) = w.runs.iter().rev().find(|r| r.status == RunStatus::Ok) {
+                for (k, v) in last.metrics.iter().take(6) {
+                    kit::kv_row(ui, &fmt::key_label(k), &fmt::metric_value_with(k, *v, units));
+                }
+            } else {
+                ui.label(kit::muted(ui, "No solve results yet.").size(12.5));
+            }
+            if self.current.is_some() {
+                ui.add_space(6.0);
+                self.validated_line(ui);
+            }
         });
     }
 
@@ -2532,7 +2781,7 @@ impl App {
                     let sel = w.selected.contains(&r.id);
                     let focused = w.focus.as_deref() == Some(r.id.as_str());
                     let fill = if sel || focused { theme::tint(&ctx) } else { Color32::TRANSPARENT };
-                    egui::Frame::new().fill(fill).corner_radius(6).show(ui, |ui| {
+                    let row_resp = egui::Frame::new().fill(fill).corner_radius(6).show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
                             let mut s = sel;
@@ -2594,6 +2843,44 @@ impl App {
                             }
                             ui.add_sized([70.0, h - 4.0], egui::Label::new(kit::mono(format!("{:.2} s", r.sec))));
                         });
+                    }).response;
+                    row_resp.container_context_menu(|ui| {
+                        if r.status == RunStatus::Ok && ui.button("View fields in viewport").clicked() {
+                            acts.push(Act::Field(r.id.clone()));
+                            ui.close();
+                        }
+                        if ui.button("Inspect run details").clicked() {
+                            w.focus = Some(r.id.clone());
+                            ui.close();
+                        }
+                        if ui.button(if r.star { "Unstar run" } else { "Star run" }).clicked() {
+                            acts.push(Act::Star(r.id.clone(), !r.star));
+                            ui.close();
+                        }
+                        if ui.button(if sel { "Deselect for compare" } else { "Select for compare" }).clicked() {
+                            if sel {
+                                w.selected.remove(&r.id);
+                            } else {
+                                w.selected.insert(r.id.clone());
+                            }
+                            ui.close();
+                        }
+                        if ui.button("Copy run summary").clicked() {
+                            let short = r.id.split('_').next().unwrap_or(&r.id);
+                            let ps: Vec<String> = r
+                                .params
+                                .iter()
+                                .map(|(k, v)| format!("{}={}", fmt::key_label(k), fmt::param_value_with(k, *v, units)))
+                                .collect();
+                            let ms: Vec<String> = r
+                                .metrics
+                                .iter()
+                                .map(|(k, v)| format!("{}={}", fmt::key_label(k), fmt::metric_value_with(k, *v, units)))
+                                .collect();
+                            let summary = format!("{short} (v{}, {:.2} s)\nParams: {}\nMetrics: {}", r.version, r.sec, ps.join(", "), ms.join(", "));
+                            ctx.copy_text(summary);
+                            ui.close();
+                        }
                     });
                 }
             });

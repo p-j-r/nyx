@@ -150,6 +150,231 @@ pub fn scrim(alpha: u8) -> Color32 {
     Color32::from_black_alpha(alpha)
 }
 
+/// Domain tones for shaded section cards (`kit::shaded_section`) and calm status callouts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SectionTone {
+    Geometry,
+    Materials,
+    Physics,
+    Study,
+    Verification,
+    Warning,
+    Blocking,
+    Neutral,
+}
+
+#[cfg(test)]
+impl SectionTone {
+    pub const ALL: [SectionTone; 8] = [
+        SectionTone::Geometry,
+        SectionTone::Materials,
+        SectionTone::Physics,
+        SectionTone::Study,
+        SectionTone::Verification,
+        SectionTone::Warning,
+        SectionTone::Blocking,
+        SectionTone::Neutral,
+    ];
+}
+
+/// Resolved colour set for a shaded section card in the active theme mode.
+#[derive(Clone, Copy, Debug)]
+pub struct SectionPalette {
+    pub header_bg: Color32,
+    pub body_bg: Color32,
+    pub bar: Color32,
+    pub outline: Color32,
+    pub title_fg: Color32,
+    pub badge_bg: Color32,
+    pub badge_fg: Color32,
+}
+
+fn c(hex_str: &str) -> Color32 {
+    rgb(tokens::hex(hex_str))
+}
+
+/// Domain-tinted shaded header, left accent bar, and outline colours (Dark + Light Editorial `F08`).
+pub fn section_palette(ctx: &egui::Context, tone: SectionTone) -> SectionPalette {
+    let dark = is_dark(ctx);
+    let body_bg = card(ctx);
+    let high = look(ctx).high_contrast;
+    if dark {
+        let mut p = match tone {
+            SectionTone::Geometry => SectionPalette {
+                header_bg: c("#1A2232"),
+                body_bg,
+                bar: c("#4A7BD0"),
+                outline: c("#35425C"),
+                title_fg: c("#ECE7EF"),
+                badge_bg: c("#243047"),
+                badge_fg: c("#A9C4F5"),
+            },
+            SectionTone::Materials => SectionPalette {
+                header_bg: c("#15252C"),
+                body_bg,
+                bar: c("#109EC6"),
+                outline: c("#254652"),
+                title_fg: c("#ECE7EF"),
+                badge_bg: c("#1D353F"),
+                badge_fg: c("#8ADAF0"),
+            },
+            SectionTone::Physics => SectionPalette {
+                header_bg: c("#241C30"),
+                body_bg,
+                bar: c("#9D71F3"),
+                outline: c("#413354"),
+                title_fg: c("#ECE7EF"),
+                badge_bg: c("#312642"),
+                badge_fg: c("#CEB8FA"),
+            },
+            SectionTone::Study => SectionPalette {
+                header_bg: c("#291C27"),
+                body_bg,
+                bar: c("#D96AA4"),
+                outline: c("#4D2E44"),
+                title_fg: c("#ECE7EF"),
+                badge_bg: c("#382334"),
+                badge_fg: c("#F0A8CE"),
+            },
+            SectionTone::Verification => SectionPalette {
+                header_bg: c("#152820"),
+                body_bg,
+                bar: c("#5FC08C"),
+                outline: c("#2A5B44"),
+                title_fg: c("#ECE7EF"),
+                badge_bg: c("#1D382C"),
+                badge_fg: c("#8CE0B3"),
+            },
+            SectionTone::Warning => SectionPalette {
+                header_bg: c("#3D2D1A"),
+                body_bg,
+                bar: c("#F2B35E"),
+                outline: c("#7A5C2E"),
+                title_fg: c("#F2B35E"),
+                badge_bg: c("#4D3820"),
+                badge_fg: c("#F7CA88"),
+            },
+            SectionTone::Blocking => SectionPalette {
+                header_bg: c("#33191D"),
+                body_bg,
+                bar: c("#F27A7A"),
+                outline: c("#6E2C34"),
+                title_fg: c("#F27A7A"),
+                badge_bg: c("#472126"),
+                badge_fg: c("#F7A6A6"),
+            },
+            SectionTone::Neutral => SectionPalette {
+                header_bg: c("#211D28"),
+                body_bg,
+                bar: c("#6E6578"),
+                outline: c("#2E2A35"),
+                title_fg: c("#ECE7EF"),
+                badge_bg: c("#2B2634"),
+                badge_fg: c("#C4BCCB"),
+            },
+        };
+        if high {
+            p.outline = edge(ctx);
+        }
+        p
+    } else {
+        let mut p = match tone {
+            SectionTone::Geometry => SectionPalette {
+                header_bg: c("#EEF3FB"),
+                body_bg,
+                bar: c("#2B60C2"),
+                outline: c("#C7D6EE"),
+                title_fg: c("#1D1224"),
+                badge_bg: c("#DCE7F8"),
+                badge_fg: c("#1E4691"),
+            },
+            SectionTone::Materials => SectionPalette {
+                header_bg: c("#EAF5F8"),
+                body_bg,
+                bar: c("#0E7B9C"),
+                outline: c("#BFE0EA"),
+                title_fg: c("#1D1224"),
+                badge_bg: c("#D6ECF2"),
+                badge_fg: c("#0B5C75"),
+            },
+            SectionTone::Physics => SectionPalette {
+                header_bg: c("#F3EEFA"),
+                body_bg,
+                bar: c("#820C4F"),
+                outline: c("#D9CCE8"),
+                title_fg: c("#1D1224"),
+                badge_bg: c("#E8DDF5"),
+                badge_fg: c("#5E1D6B"),
+            },
+            SectionTone::Study => SectionPalette {
+                header_bg: c("#F9EEF4"),
+                body_bg,
+                bar: c("#820C4F"),
+                outline: c("#E5C7D8"),
+                title_fg: c("#1D1224"),
+                badge_bg: c("#F1DCE8"),
+                badge_fg: c("#820C4F"),
+            },
+            SectionTone::Verification => SectionPalette {
+                header_bg: c("#EAF6EF"),
+                body_bg,
+                bar: c("#1F6B43"),
+                outline: c("#B7DFC7"),
+                title_fg: c("#1D1224"),
+                badge_bg: c("#D4EEDF"),
+                badge_fg: c("#185736"),
+            },
+            SectionTone::Warning => SectionPalette {
+                header_bg: c("#FFF1DC"),
+                body_bg,
+                bar: c("#B4690E"),
+                outline: c("#E8C994"),
+                title_fg: c("#6B4300"),
+                badge_bg: c("#FCE3BD"),
+                badge_fg: c("#6B4300"),
+            },
+            SectionTone::Blocking => SectionPalette {
+                header_bg: c("#FDECEC"),
+                body_bg,
+                bar: c("#A32020"),
+                outline: c("#EABABA"),
+                title_fg: c("#A32020"),
+                badge_bg: c("#FAD7D7"),
+                badge_fg: c("#8A1919"),
+            },
+            SectionTone::Neutral => SectionPalette {
+                header_bg: c("#F3F0F5"),
+                body_bg,
+                bar: c("#8A8091"),
+                outline: c("#DDD7E1"),
+                title_fg: c("#1D1224"),
+                badge_bg: c("#E7E2EB"),
+                badge_fg: c("#5C5062"),
+            },
+        };
+        if high {
+            p.outline = edge(ctx);
+        }
+        p
+    }
+}
+
+/// Crisp floating HUD card fill (high legibility without frosted glass blur).
+pub fn hud_fill(ctx: &egui::Context) -> Color32 {
+    with_alpha(card(ctx), 240)
+}
+
+/// Active item background on the 5-stage navigation rail.
+pub fn rail_active_bg(ctx: &egui::Context) -> Color32 {
+    tint(ctx)
+}
+
+/// Soft crisp elevation shadow for floating Overview and detached sub-cards.
+pub fn shadow_soft(ctx: &egui::Context) -> egui::Shadow {
+    let alpha = if is_dark(ctx) { 110 } else { 42 };
+    egui::Shadow { offset: [0, 6], blur: 22, spread: 0, color: scrim(alpha) }
+}
+
 // Colours of figures: hues that belong to the picture (a Poincaré sphere, an axis triad, a chart series), not to a role of the shell. They are
 // named here so that a window file holds no colour literal, and so that a change of one is a change of one place.
 
@@ -559,6 +784,36 @@ mod tests {
             } else {
                 assert_eq!(light[i].underline, Stroke::NONE);
                 assert_eq!(dark[i].underline, Stroke::NONE);
+            }
+        }
+    }
+
+    #[test]
+    fn section_palettes_meet_wcag_aa_in_both_modes() {
+        fn lin(c: Color32) -> [f64; 3] {
+            [c.r(), c.g(), c.b()].map(|v| {
+                let v = f64::from(v) / 255.0;
+                if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+            })
+        }
+        fn lum(c: Color32) -> f64 {
+            let [r, g, b] = lin(c);
+            0.2126 * r + 0.7152 * g + 0.0722 * b
+        }
+        fn contrast(a: Color32, b: Color32) -> f64 {
+            let (x, y) = (lum(a), lum(b));
+            (x.max(y) + 0.05) / (x.min(y) + 0.05)
+        }
+
+        let ctx = egui::Context::default();
+        for dark in [false, true] {
+            apply_mode(&ctx, dark);
+            for tone in SectionTone::ALL {
+                let p = section_palette(&ctx, tone);
+                let ct = contrast(p.title_fg, p.header_bg);
+                let cb = contrast(p.badge_fg, p.badge_bg);
+                assert!(ct >= 4.5, "dark={dark} {tone:?}: title contrast {ct:.2}:1 < 4.5");
+                assert!(cb >= 4.5, "dark={dark} {tone:?}: badge contrast {cb:.2}:1 < 4.5");
             }
         }
     }
