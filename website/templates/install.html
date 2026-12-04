@@ -4,7 +4,7 @@
 {% block description %}{{ section.description | default(value=config.description) }}{% endblock description %}
 
 {% block content %}
-{% set ver = config.extra.version | default(value="v0.3.1") %}
+{% set ver = config.extra.version | default(value="v0.5.0") %}
 {% set ver_num = ver | replace(from="v", to="") %}
 {% set repo = config.extra.repo_url | default(value="https://github.com/p-j-r/nyx") %}
 <div class="container">

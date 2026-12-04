@@ -511,9 +511,9 @@ impl PlatformBackend for WindowsBackend {
     }
 
     fn discover_registry_install_roots(&self, _paths: &HostPaths) -> Vec<(InstallScope, PathBuf)> {
-        let mut out = Vec::new();
         #[cfg(windows)]
         {
+            let mut out = Vec::new();
             for (use_hklm, scope) in [
                 (false, InstallScope::User),
                 (true, InstallScope::System),
@@ -527,8 +527,12 @@ impl PlatformBackend for WindowsBackend {
                     }
                 }
             }
+            out
         }
-        out
+        #[cfg(not(windows))]
+        {
+            Vec::new()
+        }
     }
 
     fn read_split_system_user_paths(&self, _paths: &HostPaths) -> Option<(String, String)> {

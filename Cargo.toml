@@ -20,7 +20,7 @@ members = [
 exclude = ["formal/harnesses/nyx-fv-mixed", "formal/harnesses/nyx-fv-storage", "formal/harnesses/nyx-fv-curve3fp", "formal/harnesses/nyx-fv-vectors"]
 
 [workspace.package]
-version = "0.3.1"
+version = "0.5.0"
 edition = "2021"
 rust-version = "1.99"
 license = "AGPL-3.0-only OR LicenseRef-nyx-Commercial"
