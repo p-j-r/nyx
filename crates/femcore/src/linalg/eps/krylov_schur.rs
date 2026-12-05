@@ -9,6 +9,14 @@ use crate::linalg::scalar::{Scalar, C64};
 use crate::linalg::vecops::{norm2, scale_real};
 use std::time::Instant;
 
+fn map_op_err(msg: String) -> EpsError {
+    if msg == crate::progress::CANCELLED {
+        EpsError::Cancelled
+    } else {
+        EpsError::Operator(msg)
+    }
+}
+
 /// Ritz data of the active window, in "most wanted first" order.
 struct Ritz<T: Scalar> {
     theta: Vec<C64>,
@@ -129,7 +137,8 @@ where
             // Force the start block into the range of the operator (see `EpsOptions`).
             let mut tmp = vec![T::ZERO; n * b];
             let t0 = Instant::now();
-            op.apply_block(&cols[..n * b], &mut tmp, b);
+            op.try_apply_block(&cols[..n * b], &mut tmp, b)
+                .map_err(map_op_err)?;
             tm.operator += t0.elapsed().as_secs_f64();
             matvecs += b;
             cols[..n * b].copy_from_slice(&tmp);
@@ -168,9 +177,11 @@ where
                 let y = &mut tail[..n * b];
                 let t0 = Instant::now();
                 if weighted {
-                    op.apply_block_with_bx(head.cols(j0, k), &work.bx, y, b);
+                    op.try_apply_block_with_bx(head.cols(j0, k), &work.bx, y, b)
+                        .map_err(map_op_err)?;
                 } else {
-                    op.apply_block(head.cols(j0, k), y, b);
+                    op.try_apply_block(head.cols(j0, k), y, b)
+                        .map_err(map_op_err)?;
                 }
                 tm.operator += t0.elapsed().as_secs_f64();
                 matvecs += b;

@@ -3189,11 +3189,17 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
 
         let mags = [1e-10, 1e-8, 1e-6, 1e-4];
         let mut deltas: Vec<T> = Vec::with_capacity(8);
+        let prefer_negative = self.definiteness == Definiteness::PositiveDefinite
+            && !T::IS_COMPLEX
+            && sigma.re() <= 0.0;
         for &m in &mags {
             let step = m * base_delta;
             if T::IS_COMPLEX {
                 deltas.push(T::from_parts(step, step));
                 deltas.push(T::from_parts(-step, step));
+            } else if prefer_negative {
+                deltas.push(T::from_f64(-step));
+                deltas.push(T::from_f64(step));
             } else {
                 deltas.push(T::from_f64(step));
                 deltas.push(T::from_f64(-step));

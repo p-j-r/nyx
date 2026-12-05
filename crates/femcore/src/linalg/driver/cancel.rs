@@ -46,6 +46,28 @@ impl<T: Scalar, O: LinearOperator<T>> LinearOperator<T> for Guarded<'_, T, O> {
         self.inner.apply_block_with_bx(x, bx, y, nrhs);
         self.finish(y, nrhs);
     }
+    fn try_apply_block(&self, x: &[T], y: &mut [T], nrhs: usize) -> Result<(), String> {
+        if progress::check().is_err() {
+            return Err(progress::CANCELLED.into());
+        }
+        self.inner.try_apply_block(x, y, nrhs)?;
+        self.finish(y, nrhs);
+        Ok(())
+    }
+    fn try_apply_block_with_bx(
+        &self,
+        x: &[T],
+        bx: &[T],
+        y: &mut [T],
+        nrhs: usize,
+    ) -> Result<(), String> {
+        if progress::check().is_err() {
+            return Err(progress::CANCELLED.into());
+        }
+        self.inner.try_apply_block_with_bx(x, bx, y, nrhs)?;
+        self.finish(y, nrhs);
+        Ok(())
+    }
 }
 
 /// Call inside an operator or preconditioner application: leaves the library's loop with a cancel when the job was cancelled.

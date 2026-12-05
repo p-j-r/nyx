@@ -10,7 +10,7 @@
 
 | ID | Kind | Priority | Status | Short Title | Primary Code Locations |
 |---|---|---|---|---|---|
-| **BUG-OMC-1** | Bug | **`P0`** | **Open** | `dim = 2` + `set_mesh(sweep=...)` periodic vertex-count mismatch on split unit-cell walls | [`geomdrive.rs:380-435`](../crates/femcore/src/meshing/geomdrive.rs#L380-L435), [`mesher.rs:404-417`](../crates/femcore/src/meshing/mesher.rs#L404-L417) |
+| **BUG-OMC-1** | Bug | **`P0`** | **Implemented** | `dim = 2` + `set_mesh(sweep=...)` periodic vertex-count mismatch on split unit-cell walls | [`geomdrive.rs`](../crates/femcore/src/meshing/geomdrive.rs), [`mesher.rs`](../crates/femcore/src/meshing/mesher.rs) |
 | **BUG-OMC-2** | Bug | **`P0`** | **Implemented** | `nyx.analyse(analysis="optomechanics")` overwrote solved cavity eigenfrequency with `f_search` | [`analyse.rs:575-599`](../crates/nyx-engine/src/analyse.rs#L575-L599), [`optomechanics.rs:474-496`](../crates/nyx-analysis/src/optomechanics.rs#L474-L496) |
 | **BUG-OMC-3** | Bug | **`P0`** | **Open** | Non-swept `mesh_geom_3d` (`mesher3d`) softens acute concave `75 nm` slots by ~15% and fails pure-solid split-wall periodicity | [`mesher3d.rs:423-490`](../crates/femcore/src/meshing/mesher3d.rs#L423-L490), [`geomdrive3.rs:125-150`](../crates/femcore/src/meshing/geomdrive3.rs#L125-L150) |
 | **FR-OMC-1** | Feature | **`P1`** | **Implemented** | Configurable sweep axis (`sweep_axis: "X" \| "Y" \| "Z"`) on `set_mesh(sweep=...)` / `sweep_model_3d_axis` | [`project.rs:43-51`](../crates/nyx-engine/src/project.rs#L43-L51), [`commands.rs:349-371`](../crates/nyx-engine/src/commands.rs#L349-L371), [`meshing.rs:17-106, 489-584`](../crates/nyx-engine/src/meshing.rs#L489-L584), [`mesher.rs:972-986, 1071-1125`](../crates/femcore/src/meshing/mesher.rs#L1071-L1125), [`tabs.rs:240-296`](../crates/app/src/tabs.rs#L240-L296) |
@@ -22,7 +22,7 @@
 
 ## 2. Bug Reports
 
-### BUG-OMC-1 (`P0`, Status: **Open**): Periodic Vertex Mismatch in `dim = 2` + `set_mesh(sweep=...)` When Cutouts Split Outer Edges
+### BUG-OMC-1 (`P0`, Status: **Implemented**): Periodic Vertex Mismatch in `dim = 2` + `set_mesh(sweep=...)` When Cutouts Split Outer Edges
 
 **Symptom:**
 When building an orthorhombic (rectangular) two-site hexagonal photonic/phononic crystal supercell (`L_x = a`, `L_y = sqrt(3)*a`) or a $W1$ waveguide supercell in `dim = 2` with `set_mesh(sweep=[...])`, half-holes straddling $x = 0$ and $x = a$ split the left and right outer walls into multiple sub-edges. `sms` and `ems` fail during periodic boundary pairing with unequal vertex counts (e.g. `57 and 48`, `60 and 36`, `45 and 48`).

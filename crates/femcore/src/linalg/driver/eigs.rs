@@ -2,7 +2,7 @@ use super::cancel::{cancel_point, catching_cancel, CancelUnwind, Guarded};
 use super::direct::fill_ordering;
 use crate::linalg::arnoldi_real::{EigOpts, EigPairs};
 use crate::linalg::csr::{CCsr, Csr, RCsr};
-use crate::linalg::direct::{Definiteness, ShiftedFactorization, ShiftedSolver};
+use crate::linalg::direct::{Definiteness, ShiftedFactorization, ShiftedSolver, SingularRecovery};
 use crate::linalg::eps::{krylov_schur, EpsError, EpsOptions, EpsReason, Kind, Which};
 use crate::linalg::faer_glue::FaerScalar;
 use crate::linalg::linop::LinearOperator;
@@ -109,16 +109,52 @@ pub fn eigs_near_mixed<T: LowPrecision>(
     ));
     let mut fac = MixedPrecisionLu::new(a, Some(b))
         .map_err(|e| format!("mixed-precision sparse factorisation failed: {e}"))?;
-    {
-        let kind = if T::IS_COMPLEX { "complex " } else { "" };
-        let _f = progress::stage(format!(
-            "factorising the {kind}shifted matrix ({n} unknowns, f32+IR); this cannot be interrupted"
-        ));
-        crate::par::on_factor_pool(|| fac.set_shift(sigma))
-            .map_err(|e| format!("mixed-precision sparse factorisation failed: {e}"))?;
+    fac.exact_recovery = SingularRecovery::Disabled;
+    let scale = sigma.modulus().max(1.0);
+    let mut shifts = vec![sigma];
+    for &m in &[1e-6_f64, 1e-4_f64] {
+        let step = m * scale;
+        if T::IS_COMPLEX {
+            shifts.push(sigma + T::from_parts(step, 0.1 * step));
+            shifts.push(sigma + T::from_parts(-step, 0.1 * step));
+        } else {
+            shifts.push(sigma + T::from_f64(-step));
+            shifts.push(sigma + T::from_f64(step));
+        }
     }
-    progress::check()?;
-    eigs_near_with_solver(a, b, sigma, nev, sym, opts, None, project, &fac)
+    let mut last_singular_err = String::new();
+    for (attempt, &cand_sigma) in shifts.iter().enumerate() {
+        {
+            let kind = if T::IS_COMPLEX { "complex " } else { "" };
+            let _f = progress::stage(format!(
+                "factorising the {kind}shifted matrix ({n} unknowns, f32+IR); this cannot be interrupted"
+            ));
+            match crate::par::on_factor_pool(|| fac.set_shift(cand_sigma)) {
+                Ok(()) => {}
+                Err(crate::linalg::direct::SolverError::Singular) => {
+                    last_singular_err = "matrix is singular at this shift".into();
+                    continue;
+                }
+                Err(e) => return Err(format!("mixed-precision sparse factorisation failed: {e}")),
+            }
+        }
+        progress::check()?;
+        if attempt > 0 {
+            let _p = progress::stage(format!(
+                "mixed-precision shift-and-invert retrying with perturbed shift ({cand_sigma:?})"
+            ));
+        }
+        match eigs_near_with_solver(a, b, cand_sigma, nev, sym, opts, None, project, &fac) {
+            Ok(pairs) => return Ok(pairs),
+            Err(e) if e.to_ascii_lowercase().contains("singular") => {
+                last_singular_err = e;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(format!(
+        "mixed-precision shift-and-invert failed at search shift and small perturbations ({last_singular_err}); try adjusting f_search or using solver='direct'"
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -149,6 +185,7 @@ fn eigs_near_capped<T: FaerScalar>(
     let mut fac = ShiftedFactorization::new(a, Some(b), definiteness)
         .map_err(|e| format!("sparse factorisation failed: {e}"))?;
     fac.ordering = fill_ordering(n);
+    fac.recovery = SingularRecovery::PerturbShift;
     fac.accept_perturbed_shift = true;
     {
         let kind = if T::IS_COMPLEX { "complex " } else { "" };
@@ -158,6 +195,13 @@ fn eigs_near_capped<T: FaerScalar>(
         crate::par::on_factor_pool(|| fac.set_shift(sigma)).map_err(|e| {
             format!("sparse factorisation failed (singular matrix at the search shift?): {e}")
         })?;
+    }
+    let diag = fac.diagnostics();
+    let shift_delta = diag.shift_perturbation_re.hypot(diag.shift_perturbation_im);
+    if shift_delta > 1e-3 * sigma.modulus().max(1.0) {
+        let _w = progress::stage(format!(
+            "shift-and-invert perturbed search shift by {shift_delta:.3e} due to near-singular pencil"
+        ));
     }
     let effective_sigma = fac.factor_sigma();
     progress::check()?;
@@ -242,6 +286,11 @@ fn eigs_near_with_solver<T: FaerScalar>(
     })) {
         Ok(Ok(r)) => r,
         Ok(Err(EpsError::Cancelled)) => return Err(progress::CANCELLED.into()),
+        Ok(Err(EpsError::Operator(m))) => {
+            return Err(format!(
+                "shift-and-invert eigensolver failed ({m}); adjust f_search or try solver='ams_jd'"
+            ))
+        }
         Ok(Err(e)) => return Err(format!("the eigensolver failed: {e}")),
         Err(payload) if payload.is::<CancelUnwind>() => return Err(progress::CANCELLED.into()),
         Err(payload) => resume_unwind(payload),
@@ -602,23 +651,6 @@ pub fn eigs_quadratic_complex(
     let _stage = progress::stage(format!(
         "quadratic shift-and-invert Krylov-Schur eigensolver ({nev} modes, {n} unknowns)"
     ));
-    let p_sigma = a0.add_scaled(a1, sigma).add_scaled(a2, sigma * sigma);
-    let p_prime = a1.add_scaled(a2, C64::new(2.0, 0.0) * sigma);
-    let mut fac = ShiftedFactorization::new(&p_sigma, None, Definiteness::General)
-        .map_err(|e| format!("sparse factorisation failed: {e}"))?;
-    fac.ordering = fill_ordering(n);
-    {
-        let _f = progress::stage(format!(
-            "factorising the complex quadratic shifted matrix ({n} unknowns); this cannot be interrupted"
-        ));
-        crate::par::on_factor_pool(|| fac.set_shift(C64::ZERO)).map_err(|e| {
-            format!(
-                "sparse factorisation failed (singular quadratic pencil at the search shift?): {e}"
-            )
-        })?;
-    }
-    progress::check()?;
-
     let tol_eff = tol_override().unwrap_or(tol);
     let tol_inner = (tol_eff * 0.05).max(1e-14).min(tol_eff);
     let mut block = nev.min(8);
@@ -636,25 +668,83 @@ pub fn eigs_quadratic_complex(
         nev,
         ..EpsOptions::general(nev)
     };
-    let op = Guarded {
-        inner: QepShiftInvert {
-            fac: &fac,
-            a2,
-            p_prime: &p_prime,
-            min_n: par_solve_min_n_complex(),
-        },
-        project: None,
-        _t: std::marker::PhantomData,
-    };
-    let res = match catch_unwind(AssertUnwindSafe(|| {
-        krylov_schur(&op, None, warm_start.as_deref(), &eps)
-    })) {
-        Ok(Ok(r)) => r,
-        Ok(Err(EpsError::Cancelled)) => return Err(progress::CANCELLED.into()),
-        Ok(Err(e)) => return Err(format!("the quadratic eigensolver failed: {e}")),
-        Err(payload) if payload.is::<CancelUnwind>() => return Err(progress::CANCELLED.into()),
-        Err(payload) => resume_unwind(payload),
-    };
+
+    let scale = sigma.norm().max(1.0);
+    let cand_sigmas = [
+        sigma,
+        sigma + C64::new(1e-6 * scale, 1e-7 * scale),
+        sigma + C64::new(-1e-6 * scale, 1e-7 * scale),
+        sigma + C64::new(1e-4 * scale, 1e-5 * scale),
+        sigma + C64::new(-1e-4 * scale, 1e-5 * scale),
+    ];
+    let mut solved: Option<(C64, crate::linalg::eps::EigenResult<C64>)> = None;
+    let mut last_singular_err = String::new();
+    for (attempt, &eff_sigma) in cand_sigmas.iter().enumerate() {
+        let p_sigma = a0
+            .add_scaled(a1, eff_sigma)
+            .add_scaled(a2, eff_sigma * eff_sigma);
+        let p_prime = a1.add_scaled(a2, C64::new(2.0, 0.0) * eff_sigma);
+        let mut fac = ShiftedFactorization::new(&p_sigma, None, Definiteness::General)
+            .map_err(|e| format!("sparse factorisation failed: {e}"))?;
+        fac.ordering = fill_ordering(n);
+        fac.recovery = SingularRecovery::Disabled;
+        {
+            let _f = progress::stage(format!(
+                "factorising the complex quadratic shifted matrix ({n} unknowns); this cannot be interrupted"
+            ));
+            match crate::par::on_factor_pool(|| fac.set_shift(C64::ZERO)) {
+                Ok(()) => {}
+                Err(crate::linalg::direct::SolverError::Singular) => {
+                    last_singular_err = "singular quadratic pencil at the search shift".to_string();
+                    continue;
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "sparse factorisation failed (quadratic pencil): {e}"
+                    ))
+                }
+            }
+        }
+        progress::check()?;
+        if attempt > 0 {
+            let _p = progress::stage(format!(
+                "quadratic eigensolver retrying at perturbed shift ({eff_sigma:?})"
+            ));
+        }
+        let op = Guarded {
+            inner: QepShiftInvert {
+                fac: &fac,
+                a2,
+                p_prime: &p_prime,
+                min_n: par_solve_min_n_complex(),
+            },
+            project: None,
+            _t: std::marker::PhantomData,
+        };
+        let res = match catch_unwind(AssertUnwindSafe(|| {
+            krylov_schur(&op, None, warm_start.as_deref(), &eps)
+        })) {
+            Ok(Ok(r)) => r,
+            Ok(Err(EpsError::Cancelled)) => return Err(progress::CANCELLED.into()),
+            Ok(Err(EpsError::Operator(m))) if m.to_ascii_lowercase().contains("singular") => {
+                last_singular_err = m;
+                continue;
+            }
+            Ok(Err(EpsError::Operator(m))) => {
+                return Err(format!("the quadratic eigensolver operator failed: {m}"))
+            }
+            Ok(Err(e)) => return Err(format!("the quadratic eigensolver failed: {e}")),
+            Err(payload) if payload.is::<CancelUnwind>() => return Err(progress::CANCELLED.into()),
+            Err(payload) => resume_unwind(payload),
+        };
+        solved = Some((eff_sigma, res));
+        break;
+    }
+    let (eff_sigma, res) = solved.ok_or_else(|| {
+        format!(
+            "the quadratic eigensolver could not factorize a non-singular shift near search frequency ({last_singular_err}); try adjusting f_search"
+        )
+    })?;
     if let Some(t) = ticket {
         if res.reason == EpsReason::Converged {
             t.finish(
@@ -670,7 +760,7 @@ pub fn eigs_quadratic_complex(
         if theta.norm() < 1e-15 {
             continue;
         }
-        let lam = sigma + C64::ONE / theta;
+        let lam = eff_sigma + C64::ONE / theta;
         let col = res.vectors.col(i);
         let u_raw = &col[..n];
         let unorm = norm2(u_raw);
@@ -774,26 +864,26 @@ struct ParShiftInvert<'a, T: FaerScalar> {
 }
 
 impl<T: FaerScalar> ParShiftInvert<'_, T> {
-    fn solve_block(&self, y: &mut [T], nrhs: usize) {
+    fn solve_block(&self, y: &mut [T], nrhs: usize) -> Result<(), String> {
         let n = self.fac.dim();
         if self.min_n == 0 || nrhs <= 1 || n < self.min_n {
-            self.fac
+            return self
+                .fac
                 .solve_block_in_place(&mut y[..n * nrhs], nrhs)
-                .expect("ParShiftInvert solver must be factored before apply");
-            return;
+                .map_err(|e| format!("ParShiftInvert solve failed: {e}"));
         }
         // Always solve 1 column per call when column-parallel mode is enabled so `NYX_THREADS=1`
         // and `NYX_THREADS=N` execute the exact same triangular-solve kernel (`ADR 11`).
-        crate::par::for_chunks_mut(
+        crate::par::try_for_chunks_mut(
             &mut y[..n * nrhs],
             n,
             crate::par::threads() > 1,
             |_, chunk| {
                 self.fac
                     .solve_block_in_place(chunk, 1)
-                    .expect("ParShiftInvert solver must be factored before apply");
+                    .map_err(|e| format!("ParShiftInvert solve failed: {e}"))
             },
-        );
+        )
     }
 }
 
@@ -805,17 +895,33 @@ impl<T: FaerScalar> LinearOperator<T> for ParShiftInvert<'_, T> {
         self.apply_block(x, y, 1)
     }
     fn apply_block(&self, x: &[T], y: &mut [T], nrhs: usize) {
+        if let Err(e) = self.try_apply_block(x, y, nrhs) {
+            panic!("{e}");
+        }
+    }
+    fn apply_block_with_bx(&self, x: &[T], bx: &[T], y: &mut [T], nrhs: usize) {
+        if let Err(e) = self.try_apply_block_with_bx(x, bx, y, nrhs) {
+            panic!("{e}");
+        }
+    }
+    fn try_apply_block(&self, x: &[T], y: &mut [T], nrhs: usize) -> Result<(), String> {
         let n = self.fac.dim();
         for c in 0..nrhs {
             self.b
                 .spmv(&x[c * n..(c + 1) * n], &mut y[c * n..(c + 1) * n]);
         }
-        self.solve_block(y, nrhs);
+        self.solve_block(y, nrhs)
     }
-    fn apply_block_with_bx(&self, _x: &[T], bx: &[T], y: &mut [T], nrhs: usize) {
+    fn try_apply_block_with_bx(
+        &self,
+        _x: &[T],
+        bx: &[T],
+        y: &mut [T],
+        nrhs: usize,
+    ) -> Result<(), String> {
         let n = self.fac.dim();
         y[..n * nrhs].copy_from_slice(&bx[..n * nrhs]);
-        self.solve_block(y, nrhs);
+        self.solve_block(y, nrhs)
     }
 }
 
@@ -829,26 +935,26 @@ struct QepShiftInvert<'a> {
 }
 
 impl QepShiftInvert<'_> {
-    fn solve_block(&self, rhs: &mut [C64], nrhs: usize) {
+    fn solve_block(&self, rhs: &mut [C64], nrhs: usize) -> Result<(), String> {
         let n = self.fac.dim();
         if self.min_n == 0 || nrhs <= 1 || n < self.min_n {
-            self.fac
+            return self
+                .fac
                 .solve_block_in_place(&mut rhs[..n * nrhs], nrhs)
-                .expect("QepShiftInvert solver must be factored before apply");
-            return;
+                .map_err(|e| format!("QepShiftInvert solve failed: {e}"));
         }
         // Always solve 1 column per call when column-parallel mode is enabled so `NYX_THREADS=1`
         // and `NYX_THREADS=N` execute the exact same triangular-solve kernel (`ADR 11`).
-        crate::par::for_chunks_mut(
+        crate::par::try_for_chunks_mut(
             &mut rhs[..n * nrhs],
             n,
             crate::par::threads() > 1,
             |_, chunk| {
                 self.fac
                     .solve_block_in_place(chunk, 1)
-                    .expect("QepShiftInvert solver must be factored before apply");
+                    .map_err(|e| format!("QepShiftInvert solve failed: {e}"))
             },
-        );
+        )
     }
 }
 
@@ -860,6 +966,11 @@ impl LinearOperator<C64> for QepShiftInvert<'_> {
         self.apply_block(x, y, 1)
     }
     fn apply_block(&self, x: &[C64], y: &mut [C64], nrhs: usize) {
+        if let Err(e) = self.try_apply_block(x, y, nrhs) {
+            panic!("{e}");
+        }
+    }
+    fn try_apply_block(&self, x: &[C64], y: &mut [C64], nrhs: usize) -> Result<(), String> {
         let n = self.fac.dim();
         let n2 = 2 * n;
         let mut rhs = vec![C64::ZERO; n * nrhs];
@@ -875,9 +986,10 @@ impl LinearOperator<C64> for QepShiftInvert<'_> {
                 rc[i] = -(rc[i] + tmp[i]);
             }
         }
-        self.solve_block(&mut rhs, nrhs);
+        self.solve_block(&mut rhs, nrhs)?;
         for c in 0..nrhs {
             y[c * n2 + n..(c + 1) * n2].copy_from_slice(&rhs[c * n..(c + 1) * n]);
         }
+        Ok(())
     }
 }

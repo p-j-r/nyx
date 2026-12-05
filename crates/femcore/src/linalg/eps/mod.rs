@@ -143,6 +143,7 @@ pub enum EpsError {
     InvalidArgument(&'static str),
     Unsupported(&'static str),
     Dense(DenseError),
+    Operator(String),
     Cancelled,
 }
 
@@ -152,6 +153,7 @@ impl std::fmt::Display for EpsError {
             EpsError::InvalidArgument(m) => write!(f, "invalid argument: {m}"),
             EpsError::Unsupported(m) => write!(f, "unsupported: {m}"),
             EpsError::Dense(e) => write!(f, "projected problem failed: {e}"),
+            EpsError::Operator(m) => write!(f, "operator application failed: {m}"),
             EpsError::Cancelled => write!(f, "{}", crate::progress::CANCELLED),
         }
     }

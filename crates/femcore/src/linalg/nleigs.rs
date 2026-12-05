@@ -571,12 +571,8 @@ impl<'a> NleigsOperator<'a> {
     }
 }
 
-impl LinearOperator<C64> for NleigsOperator<'_> {
-    fn dim(&self) -> usize {
-        self.d * self.n
-    }
-
-    fn apply(&self, v: &[C64], y: &mut [C64]) {
+impl NleigsOperator<'_> {
+    fn try_apply_single(&self, v: &[C64], y: &mut [C64]) -> Result<(), String> {
         let (n, d, s) = (self.n, self.d, self.s);
         let it = &self.it;
         let nt = self.p.terms.len();
@@ -628,7 +624,7 @@ impl LinearOperator<C64> for NleigsOperator<'_> {
         }
         self.fac
             .solve_block_in_place(&mut rhs, 1)
-            .expect("NLEIGS operator solver must be factored before apply");
+            .map_err(|e| format!("NLEIGS operator solve failed: {e}"))?;
         // z_j = b_j(s) z_0 + c_j
         for j in 0..d {
             let yj = &mut y[j * n..(j + 1) * n];
@@ -636,6 +632,27 @@ impl LinearOperator<C64> for NleigsOperator<'_> {
                 yj[i] = self.bs[j] * rhs[i] + c[j * n + i];
             }
         }
+        Ok(())
+    }
+}
+
+impl LinearOperator<C64> for NleigsOperator<'_> {
+    fn dim(&self) -> usize {
+        self.d * self.n
+    }
+
+    fn apply(&self, v: &[C64], y: &mut [C64]) {
+        if let Err(e) = self.try_apply_single(v, y) {
+            panic!("{e}");
+        }
+    }
+
+    fn try_apply_block(&self, x: &[C64], y: &mut [C64], nrhs: usize) -> Result<(), String> {
+        let m = self.dim();
+        for c in 0..nrhs {
+            self.try_apply_single(&x[c * m..(c + 1) * m], &mut y[c * m..(c + 1) * m])?;
+        }
+        Ok(())
     }
 }
 

@@ -54,14 +54,14 @@ pub struct SchurShiftInvertOp<'a, T: FaerScalar> {
 }
 
 impl<T: FaerScalar> SchurShiftInvertOp<'_, T> {
-    fn solve_full_rhs(&self, rhs: &mut [T], nrhs: usize) {
+    fn solve_full_rhs(&self, rhs: &mut [T], nrhs: usize) -> Result<(), String> {
         let par = nrhs > 1 && self.n_tot >= 10_000 && femcore::par::threads() > 1;
         if !par {
-            self.fac.solve_block_in_place(rhs, nrhs).expect("SchurShiftInvertOp solver must be factored before apply");
+            self.fac.solve_block_in_place(rhs, nrhs).map_err(|e| format!("SchurShiftInvertOp solve failed: {e}"))
         } else {
-            femcore::par::for_chunks_mut(rhs, self.n_tot, true, |_, col| {
-                self.fac.solve_block_in_place(col, 1).expect("SchurShiftInvertOp solver must be factored before apply");
-            });
+            femcore::par::try_for_chunks_mut(rhs, self.n_tot, true, |_, col| {
+                self.fac.solve_block_in_place(col, 1).map_err(|e| format!("SchurShiftInvertOp solve failed: {e}"))
+            })
         }
     }
 }
@@ -76,16 +76,28 @@ impl<T: FaerScalar> LinearOperator<T> for SchurShiftInvertOp<'_, T> {
     }
 
     fn apply_block(&self, x: &[T], y: &mut [T], nrhs: usize) {
+        if let Err(e) = self.try_apply_block(x, y, nrhs) {
+            panic!("{e}");
+        }
+    }
+
+    fn apply_block_with_bx(&self, x: &[T], bx: &[T], y: &mut [T], nrhs: usize) {
+        if let Err(e) = self.try_apply_block_with_bx(x, bx, y, nrhs) {
+            panic!("{e}");
+        }
+    }
+
+    fn try_apply_block(&self, x: &[T], y: &mut [T], nrhs: usize) -> Result<(), String> {
         cancel_point();
         let mut bx = vec![T::ZERO; self.n_u * nrhs];
         for c_idx in 0..nrhs {
             self.m_uu_scaled
                 .spmv(&x[c_idx * self.n_u..(c_idx + 1) * self.n_u], &mut bx[c_idx * self.n_u..(c_idx + 1) * self.n_u]);
         }
-        self.apply_block_with_bx(x, &bx, y, nrhs);
+        self.try_apply_block_with_bx(x, &bx, y, nrhs)
     }
 
-    fn apply_block_with_bx(&self, _x: &[T], bx: &[T], y: &mut [T], nrhs: usize) {
+    fn try_apply_block_with_bx(&self, _x: &[T], bx: &[T], y: &mut [T], nrhs: usize) -> Result<(), String> {
         cancel_point();
         let mut rhs = vec![T::ZERO; self.n_tot * nrhs];
         for c_idx in 0..nrhs {
@@ -95,7 +107,7 @@ impl<T: FaerScalar> LinearOperator<T> for SchurShiftInvertOp<'_, T> {
                 dst[i] = src[i].scale(self.d_scale[i]);
             }
         }
-        self.solve_full_rhs(&mut rhs, nrhs);
+        self.solve_full_rhs(&mut rhs, nrhs)?;
         for c_idx in 0..nrhs {
             let src = &rhs[c_idx * self.n_tot..c_idx * self.n_tot + self.n_u];
             let dst = &mut y[c_idx * self.n_u..(c_idx + 1) * self.n_u];
@@ -103,6 +115,7 @@ impl<T: FaerScalar> LinearOperator<T> for SchurShiftInvertOp<'_, T> {
                 dst[i] = src[i].scale(self.d_scale[i]);
             }
         }
+        Ok(())
     }
 }
 
@@ -130,6 +143,12 @@ impl LinearOperator<C64> for SchurQepShiftInvertOp<'_> {
     }
 
     fn apply_block(&self, x: &[C64], y: &mut [C64], nrhs: usize) {
+        if let Err(e) = self.try_apply_block(x, y, nrhs) {
+            panic!("{e}");
+        }
+    }
+
+    fn try_apply_block(&self, x: &[C64], y: &mut [C64], nrhs: usize) -> Result<(), String> {
         cancel_point();
         let n2 = 2 * self.n_u;
         let mut rhs = vec![C64::ZERO; self.n_tot * nrhs];
@@ -149,13 +168,11 @@ impl LinearOperator<C64> for SchurQepShiftInvertOp<'_> {
         if nrhs <= 1 || self.n_tot < 10_000 || femcore::par::threads() <= 1 {
             self.fac
                 .solve_block_in_place(&mut rhs, nrhs)
-                .expect("SchurQepShiftInvertOp solver must be factored before apply");
+                .map_err(|e| format!("SchurQepShiftInvertOp solve failed: {e}"))?;
         } else {
-            femcore::par::for_chunks_mut(&mut rhs, self.n_tot, true, |_, col| {
-                self.fac
-                    .solve_block_in_place(col, 1)
-                    .expect("SchurQepShiftInvertOp solver must be factored before apply");
-            });
+            femcore::par::try_for_chunks_mut(&mut rhs, self.n_tot, true, |_, col| {
+                self.fac.solve_block_in_place(col, 1).map_err(|e| format!("SchurQepShiftInvertOp solve failed: {e}"))
+            })?;
         }
         for c_idx in 0..nrhs {
             let src = &rhs[c_idx * self.n_tot..c_idx * self.n_tot + self.n_u];
@@ -164,6 +181,7 @@ impl LinearOperator<C64> for SchurQepShiftInvertOp<'_> {
                 dst[i] = src[i] * self.d_scale[i];
             }
         }
+        Ok(())
     }
 }
 
@@ -297,7 +315,10 @@ pub(crate) fn solve_piezo_complex_schur(input: &PiezoComplexEigenInput<'_>) -> R
 
         let mut fac = ShiftedFactorization::new(&k_hat, Some(&m_hat), Definiteness::General)
             .map_err(|e| format!("complex coupled piezo factorisation failed: {e}"))?;
+        fac.recovery = femcore::linalg::direct::SingularRecovery::PerturbShift;
+        fac.accept_perturbed_shift = true;
         fac.set_shift(sigma_dimless).map_err(|e| format!("complex coupled piezo shifted factorisation failed: {e}"))?;
+        let eff_sigma_dimless = fac.factor_sigma();
 
         let block = nev.min(8).min(n_u).max(1);
         let eps = EpsOptions {
@@ -325,7 +346,7 @@ pub(crate) fn solve_piezo_complex_schur(input: &PiezoComplexEigenInput<'_>) -> R
             if th.norm() == 0.0 || th.norm() < th_cut {
                 continue;
             }
-            let mu = sigma_dimless + C64::ONE / th;
+            let mu = eff_sigma_dimless + C64::ONE / th;
             if !mu.is_finite() {
                 continue;
             }
@@ -551,7 +572,10 @@ pub(crate) fn solve_piezo_eigen_modes(asm: &PiezoEigenAssembly) -> Result<PiezoM
 
         let mut fac = ShiftedFactorization::new(&k_hat, Some(&m_hat), Definiteness::General)
             .map_err(|e| format!("coupled piezo factorisation failed: {e}"))?;
+        fac.recovery = femcore::linalg::direct::SingularRecovery::PerturbShift;
+        fac.accept_perturbed_shift = true;
         fac.set_shift(sigma_dimless).map_err(|e| format!("coupled piezo shifted factorisation failed: {e}"))?;
+        let eff_sigma_dimless = fac.factor_sigma();
 
         let block = nev.min(8).min(n_u);
         let eps =
@@ -568,7 +592,7 @@ pub(crate) fn solve_piezo_eigen_modes(asm: &PiezoEigenAssembly) -> Result<PiezoM
             if th.norm() == 0.0 || th.norm() < th_cut {
                 continue;
             }
-            let mu = sigma_dimless + 1.0 / th.re;
+            let mu = eff_sigma_dimless + 1.0 / th.re;
             if !mu.is_finite() {
                 continue;
             }

@@ -539,4 +539,110 @@ mod tests {
         let s_sum: f64 = ssq.iter().sum();
         assert!((tr_re - s_sum).abs() < 1e-12);
     }
+
+    #[test]
+    fn shift_invert_exact_and_structurally_singular_never_panic() {
+        // 1. Structural zero-row/col in BOTH A and B (singular for every shift) must return a clean Err without panicking.
+        let n = 12usize;
+        let sing_a = RCsr::from_triplets(
+            n,
+            n,
+            &(1..n).map(|i| (i, i, (i + 1) as f64)).collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let sing_b =
+            RCsr::from_triplets(n, n, &(1..n).map(|i| (i, i, 1.0)).collect::<Vec<_>>()).unwrap();
+        let res_zero = eigs_near(
+            &sing_a,
+            &sing_b,
+            0.0,
+            2,
+            Symmetry::Hermitian,
+            Definiteness::General,
+            &EigenOptions::default(),
+            None,
+        );
+        assert!(
+            res_zero.is_err(),
+            "structurally singular pencil should fail cleanly"
+        );
+
+        let res_mixed = eigs_near_mixed(
+            &sing_a,
+            &sing_b,
+            0.0,
+            2,
+            Symmetry::Hermitian,
+            &EigenOptions::default(),
+            None,
+        );
+        assert!(
+            res_mixed.is_err(),
+            "mixed structurally singular pencil should fail cleanly"
+        );
+
+        let zero_c = CCsr::from_triplets(n, n, &[]).unwrap();
+        let res_qep =
+            eigs_quadratic_complex(&zero_c, &zero_c, &zero_c, C64::new(1.0, 0.0), 2, 1e-8);
+        assert!(
+            res_qep.is_err(),
+            "zero quadratic pencil should fail cleanly"
+        );
+
+        let eye_b =
+            RCsr::from_triplets(n, n, &(0..n).map(|i| (i, i, 1.0)).collect::<Vec<_>>()).unwrap();
+
+        // 2. Exact eigenvalue shift on diagonal & QEP pencils must recover via shift perturbation without panic.
+        let diag_a = RCsr::from_triplets(
+            n,
+            n,
+            &(0..n).map(|i| (i, i, (i + 1) as f64)).collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let p_lin = eigs_near(
+            &diag_a,
+            &eye_b,
+            3.0,
+            2,
+            Symmetry::Hermitian,
+            Definiteness::General,
+            &EigenOptions::default(),
+            None,
+        )
+        .expect("exact-eigenvalue shift should recover without panic");
+        assert!(p_lin.values.iter().any(|v| (v.re - 3.0).abs() < 1e-6));
+
+        let p_mix = eigs_near_mixed(
+            &diag_a,
+            &eye_b,
+            3.0,
+            2,
+            Symmetry::Hermitian,
+            &EigenOptions::default(),
+            None,
+        )
+        .expect("mixed exact-eigenvalue shift should recover without panic");
+        assert!(p_mix.values.iter().any(|v| (v.re - 3.0).abs() < 1e-6));
+
+        let a0 = CCsr::from_triplets(
+            n,
+            n,
+            &(0..n)
+                .map(|i| (i, i, C64::new(((i + 1) * (i + 1)) as f64, 0.0)))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let a1 = zero_c;
+        let a2 = CCsr::from_triplets(
+            n,
+            n,
+            &(0..n)
+                .map(|i| (i, i, C64::new(-1.0, 0.0)))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let p_qep = eigs_quadratic_complex(&a0, &a1, &a2, C64::new(3.0, 0.0), 2, 1e-8)
+            .expect("exact-eigenvalue quadratic shift should recover without panic");
+        assert!(p_qep.values.iter().any(|v| (v.re - 3.0).abs() < 1e-5));
+    }
 }

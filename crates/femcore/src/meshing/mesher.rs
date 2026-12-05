@@ -1276,7 +1276,6 @@ pub fn sweep_model_3d_axis(
     use crate::meshing::geomdrive::sort_nodes;
     use crate::meshing::geomdrive3::GeomDomain3;
     use crate::meshing::mesher3d::Domain3;
-    use geom::query::DiscretizeOpts;
 
     if ev.list.dim != 3 {
         return Err("sweep_model_3d needs a 3D model".into());
@@ -1372,44 +1371,99 @@ pub fn sweep_model_3d_axis(
                 }
             }
         }
+        let mut ov_bb = geom::math::Aabb::EMPTY;
+        for r in &ov.regions {
+            ov_bb = ov_bb.union(&r.bbox);
+        }
+        let ov_ext = (ov_bb.hi[0] - ov_bb.lo[0])
+            .hypot(ov_bb.hi[1] - ov_bb.lo[1])
+            .max(1e-12);
+        let ov_tol = 1e-4 * ov_ext;
         let mut chains = Vec::with_capacity(nedge);
-        let mut edge_h = vec![h_global; nedge];
+        let mut edge_h_opt: Vec<Option<f64>> = vec![None; nedge];
         for (ei, ed) in ov.edges.iter().enumerate() {
+            let active_edge = [ed.left, ed.right]
+                .into_iter()
+                .flatten()
+                .any(|c| cell_active.get(c as usize).copied().unwrap_or(false));
             let eh = [ed.left, ed.right]
                 .into_iter()
                 .flatten()
                 .map(|c| cell_h[c as usize])
                 .fold(h_global, f64::min);
-            edge_h[ei] = eh;
-            let mut pts: Vec<[f64; 2]> = ov
-                .discretize_edge(
-                    ei as u32,
-                    DiscretizeOpts {
-                        max_dev: md,
-                        max_len: eh,
-                    },
-                )
-                .into_iter()
-                .map(|(_, p)| [p[0], p[1]])
-                .collect();
-            let last = pts.len() - 1;
-            pts[0] = [
-                ov.vertices[ed.v0 as usize].p[0],
-                ov.vertices[ed.v0 as usize].p[1],
-            ];
-            pts[last] = [
-                ov.vertices[ed.v1 as usize].p[0],
-                ov.vertices[ed.v1 as usize].p[1],
-            ];
-            chains.push(Chain {
-                pts,
-                label: (ei + 1) as i32,
-                part: ei,
-            });
+            if active_edge {
+                edge_h_opt[ei] = Some(eh);
+            } else {
+                // Keep inactive overlay edges discretizable for completeness, preserving original behavior.
+                edge_h_opt[ei] = Some(eh);
+            }
         }
-        let mut ov_bb = geom::math::Aabb::EMPTY;
-        for r in &ov.regions {
-            ov_bb = ov_bb.union(&r.bbox);
+        // Build periodic edge pair sets on `st.overlay` from 3D `ev.periodic_pairs()` in the `(au, av)` sweep frame.
+        let mut ov_pair_sets: Vec<(Vec<u32>, Vec<u32>, [f64; 2])> = Vec::new();
+        let ev_cx = ev.complex();
+        for pp in ev.periodic_pairs() {
+            if pp.translation[asw].abs() > ov_tol
+                || pp.a.kind != geom::select::EntityKind::Faces
+                || pp.b.kind != geom::select::EntityKind::Faces
+            {
+                continue;
+            }
+            let t2 = [pp.translation[au], pp.translation[av]];
+            let on_facet_set = |m2: [f64; 2], fids: &[u32]| -> bool {
+                for &sc in &sample_coords {
+                    let p3 = place(m2[0], m2[1], sc);
+                    for &fid in fids {
+                        let q = ev_cx.facet_project(fid, p3);
+                        let dx = q[0] - p3[0];
+                        let dy = q[1] - p3[1];
+                        let dz = q[2] - p3[2];
+                        if (dx * dx + dy * dy + dz * dz).sqrt() <= ov_tol {
+                            return true;
+                        }
+                    }
+                }
+                false
+            };
+            let mut a_ids = Vec::new();
+            let mut b_ids = Vec::new();
+            for (ei, ed) in ov.edges.iter().enumerate() {
+                let mp = ov.edge_point(ei as u32, 0.5 * (ed.t0 + ed.t1));
+                let m2 = [mp[0], mp[1]];
+                if on_facet_set(m2, &pp.a.ids) {
+                    a_ids.push(ei as u32);
+                } else if on_facet_set(m2, &pp.b.ids) {
+                    b_ids.push(ei as u32);
+                }
+            }
+            if !a_ids.is_empty() && !b_ids.is_empty() {
+                ov_pair_sets.push((a_ids, b_ids, t2));
+            }
+        }
+        let ov_vert2 = |p: [f64; 3]| -> [f64; 2] { [p[0], p[1]] };
+        let ov_to2 = |_: &geom::complex::Complex, p: [f64; 3]| -> [f64; 2] { [p[0], p[1]] };
+        let ov_from2 = |_: &geom::complex::Complex, q: [f64; 2]| -> [f64; 2] { q };
+        let mut ov_chains_pts = crate::meshing::geomdrive::synchronize_periodic_chains_2d(
+            ov,
+            crate::meshing::geomdrive::PeriodicFrame2d {
+                vert_to2: ov_vert2,
+                curve_to2: ov_to2,
+                from2: ov_from2,
+            },
+            &ov_pair_sets,
+            &mut edge_h_opt,
+            md,
+            ov_ext,
+        );
+        let mut edge_h = vec![h_global; nedge];
+        for ei in 0..nedge {
+            edge_h[ei] = edge_h_opt[ei].unwrap_or(h_global);
+            if let Some(pts) = ov_chains_pts[ei].take() {
+                chains.push(Chain {
+                    pts,
+                    label: (ei + 1) as i32,
+                    part: ei,
+                });
+            }
         }
         let fills: Vec<Fill> = (0..ncell)
             .filter(|&c| cell_active[c] && cell_h[c] < h_global * 0.999)
