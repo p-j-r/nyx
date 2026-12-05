@@ -13,10 +13,14 @@ use crate::figure::{
     ModeNote, OUTLINE, PANEL_BG,
 };
 use crate::raster::{raster_field, raster_field_3d, text_width, ColouredTri, Tri3d};
+use femcore::fem_mixed::{
+    cell_corner_ref_coords, lagrange_nloc, lagrange_shape_into, IsoparametricCell, LagrangeSpace, MixedLagrangeDofMap,
+};
 use femcore::fieldexpr::{Fun, Op, Tree};
 use femcore::formula::{self, Named, Names};
 use femcore::linalg::csr::C;
-use femcore::mesh::SimplexMesh;
+use femcore::mesh::cells::CellType;
+use femcore::mesh::mixed::{MixedDiscretisation, HEX_QUAD_FACES};
 use nyx_physics::{Error, FieldFrame, Scalar, Solution, SolveResult};
 use std::collections::HashMap;
 
@@ -170,57 +174,183 @@ struct FeatureSeg {
     lm: u8,
 }
 
+const TET_LOCAL_EDGES: [(usize, usize); 6] = [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)];
+
 struct Mesh3dTopo {
     lo: [f64; 3],
     hi: [f64; 3],
+    has_curved: bool,
+    is_pure_tet: bool,
+    orig_cell_count: usize,
+    domain_labels: Vec<i32>,
+    cell_labels: Vec<i32>,
+    parent_cells: Vec<usize>,
+    sub_ref10: Vec<[[f64; 3]; 10]>,
     geom10: Vec<[[f64; 3]; 10]>,
-    /// For `c * 4 + f`, `u32::MAX` if exterior face, else neighbour cell index `c2`.
+    /// For `c * 4 + f`, `u32::MAX` if exterior face, else neighbour render-tet index `c2`.
     face_neighbor: Vec<u32>,
     /// Exterior feature edges (sharp dihedral, domain border, or facet-label border) on the unclipped surface.
     ext_feature_edges: Vec<FeatureSeg>,
 }
 
 impl Mesh3dTopo {
-    fn build(mesh: &SimplexMesh) -> Mesh3dTopo {
-        let nc = mesh.n_cells();
+    fn n_tets(&self) -> usize {
+        self.geom10.len()
+    }
+
+    fn tet_geom_only(mesh: &MixedDiscretisation, c: usize, curved: bool) -> [[f64; 3]; 10] {
+        let v = mesh.cell(c);
+        let corners = [
+            mesh.point3(v[0] as usize),
+            mesh.point3(v[1] as usize),
+            mesh.point3(v[2] as usize),
+            mesh.point3(v[3] as usize),
+        ];
+        let mut mids = [[0.0; 3]; 6];
+        let eids = curved.then(|| mesh.cell_edge_ids(c));
+        for (k, _) in TET_LOCAL_EDGES.iter().enumerate() {
+            let (i, j) = TET_LOCAL_EDGES[k];
+            let (a, b) = (corners[i], corners[j]);
+            mids[k] = eids.and_then(|ids| mesh.edge_node(ids[k] as usize)).unwrap_or([
+                0.5 * (a[0] + b[0]),
+                0.5 * (a[1] + b[1]),
+                0.5 * (a[2] + b[2]),
+            ]);
+        }
+        [corners[0], corners[1], corners[2], corners[3], mids[0], mids[1], mids[2], mids[3], mids[4], mids[5]]
+    }
+
+    fn build(mesh: &MixedDiscretisation) -> Mesh3dTopo {
+        let orig_nc = mesh.n_cells();
         let (lo, hi) = mesh.bbox();
         let curved = mesh.has_curved();
-        let cell_ids: Vec<usize> = (0..nc).collect();
-        let geom_chunks = femcore::par::map_chunks(&cell_ids, 512, |chunk| {
-            let mut out = Vec::with_capacity(chunk.len());
-            for &c in chunk {
-                if curved {
-                    out.push(mesh.cell_geometry_nodes(c));
-                } else {
+        let is_pure_tet = mesh.is_pure_simplex();
+        let domain_labels = mesh.domain_labels();
+
+        let (cell_labels, parent_cells, sub_ref10, geom10, tet_vert_ids): (
+            Vec<i32>,
+            Vec<usize>,
+            Vec<[[f64; 3]; 10]>,
+            Vec<[[f64; 3]; 10]>,
+            Vec<[u32; 4]>,
+        ) = if is_pure_tet {
+            let cell_ids: Vec<usize> = (0..orig_nc).collect();
+            let geom_chunks = femcore::par::map_chunks(&cell_ids, 512, |chunk| {
+                chunk.iter().map(|&c| Self::tet_geom_only(mesh, c, curved)).collect::<Vec<_>>()
+            });
+            let mut geom10 = Vec::with_capacity(orig_nc);
+            for g in geom_chunks {
+                geom10.extend_from_slice(&g);
+            }
+            let tv: Vec<[u32; 4]> = (0..orig_nc)
+                .map(|c| {
                     let v = mesh.cell(c);
-                    let p = |i: usize| -> [f64; 3] {
-                        let b = v[i] as usize * 3;
-                        [mesh.points[b], mesh.points[b + 1], mesh.points[b + 2]]
-                    };
-                    let (p0, p1, p2, p3) = (p(0), p(1), p(2), p(3));
-                    let mid =
-                        |a: [f64; 3], b: [f64; 3]| [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]), 0.5 * (a[2] + b[2])];
-                    out.push([
-                        p0,
-                        p1,
-                        p2,
-                        p3,
-                        mid(p0, p1),
-                        mid(p0, p2),
-                        mid(p0, p3),
-                        mid(p1, p2),
-                        mid(p1, p3),
-                        mid(p2, p3),
-                    ]);
+                    [v[0], v[1], v[2], v[3]]
+                })
+                .collect();
+            (mesh.cell_labels.clone(), Vec::new(), Vec::new(), geom10, tv)
+        } else {
+            let nv = mesh.n_points() as u32;
+            let tet_corners_ref = cell_corner_ref_coords(CellType::Tet);
+            let prism_corners_ref = cell_corner_ref_coords(CellType::Prism);
+            let hex_corners_ref = cell_corner_ref_coords(CellType::Hex);
+            let mut cell_labels = Vec::with_capacity(orig_nc * 6);
+            let mut parent_cells = Vec::with_capacity(orig_nc * 6);
+            let mut sub_ref10 = Vec::with_capacity(orig_nc * 6);
+            let mut geom10 = Vec::with_capacity(orig_nc * 6);
+            let mut tet_vert_ids = Vec::with_capacity(orig_nc * 6);
+            let (mut sn, mut sdn) = (Vec::new(), Vec::new());
+
+            let mid3 = |a: [f64; 3], b: [f64; 3]| [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]), 0.5 * (a[2] + b[2])];
+            let mut push_subtet =
+                |mc: usize, lbl: i32, iso: &IsoparametricCell, mut vids: [u32; 4], mut cref: [[f64; 3]; 4]| {
+                    let mut g = [[0.0; 3]; 10];
+                    for a in 0..4 {
+                        g[a] = iso.eval_into(&cref[a], &mut sn, &mut sdn).x;
+                    }
+                    let signed_v = dot3(sub3(g[1], g[0]), cross3(sub3(g[2], g[0]), sub3(g[3], g[0])));
+                    if signed_v < 0.0 {
+                        vids.swap(1, 2);
+                        cref.swap(1, 2);
+                        g.swap(1, 2);
+                    }
+                    let mut r10 = [[0.0; 3]; 10];
+                    r10[..4].copy_from_slice(&cref);
+                    for (k, &(i, j)) in TET_LOCAL_EDGES.iter().enumerate() {
+                        let rm = mid3(cref[i], cref[j]);
+                        r10[4 + k] = rm;
+                        g[4 + k] = iso.eval_into(&rm, &mut sn, &mut sdn).x;
+                    }
+                    cell_labels.push(lbl);
+                    parent_cells.push(mc);
+                    sub_ref10.push(r10);
+                    geom10.push(g);
+                    tet_vert_ids.push(vids);
+                };
+
+            for c in 0..orig_nc {
+                let ct = mesh.cell_type(c);
+                let v = mesh.cell(c);
+                let lbl = mesh.cell_labels[c];
+                let iso = IsoparametricCell::from_mesh(mesh, c);
+                match ct {
+                    CellType::Tet => {
+                        let vids = [v[0], v[1], v[2], v[3]];
+                        let cref = [tet_corners_ref[0], tet_corners_ref[1], tet_corners_ref[2], tet_corners_ref[3]];
+                        push_subtet(c, lbl, &iso, vids, cref);
+                    }
+                    CellType::Prism => {
+                        let p_min = (0..6).min_by_key(|&i| v[i]).unwrap();
+                        let perm = if p_min < 3 {
+                            let r = p_min;
+                            [r, (r + 1) % 3, (r + 2) % 3, 3 + r, 3 + (r + 1) % 3, 3 + (r + 2) % 3]
+                        } else {
+                            let r = p_min - 3;
+                            [3 + r, 3 + (r + 2) % 3, 3 + (r + 1) % 3, r, (r + 2) % 3, (r + 1) % 3]
+                        };
+                        let m15 = v[perm[1]].min(v[perm[5]]);
+                        let m24 = v[perm[2]].min(v[perm[4]]);
+                        let tets: [[usize; 4]; 3] = if m15 < m24 {
+                            [[0, 1, 2, 5], [0, 1, 5, 4], [0, 4, 5, 3]]
+                        } else {
+                            [[0, 1, 2, 4], [0, 4, 2, 5], [0, 4, 5, 3]]
+                        };
+                        for t in tets {
+                            let vids = [v[perm[t[0]]], v[perm[t[1]]], v[perm[t[2]]], v[perm[t[3]]]];
+                            let cref = [
+                                prism_corners_ref[perm[t[0]]],
+                                prism_corners_ref[perm[t[1]]],
+                                prism_corners_ref[perm[t[2]]],
+                                prism_corners_ref[perm[t[3]]],
+                            ];
+                            push_subtet(c, lbl, &iso, vids, cref);
+                        }
+                    }
+                    CellType::Hex => {
+                        let v_center = nv + c as u32;
+                        let r_center = [0.0, 0.0, 0.0];
+                        for &qf in &HEX_QUAD_FACES {
+                            let q_min = (0..4).min_by_key(|&i| v[qf[i]]).unwrap();
+                            let q = [qf[q_min], qf[(q_min + 1) % 4], qf[(q_min + 2) % 4], qf[(q_min + 3) % 4]];
+                            for tri in [[q[0], q[1], q[2]], [q[0], q[2], q[3]]] {
+                                let vids = [v[tri[0]], v[tri[1]], v[tri[2]], v_center];
+                                let cref = [
+                                    hex_corners_ref[tri[0]],
+                                    hex_corners_ref[tri[1]],
+                                    hex_corners_ref[tri[2]],
+                                    r_center,
+                                ];
+                                push_subtet(c, lbl, &iso, vids, cref);
+                            }
+                        }
+                    }
+                    other => panic!("unexpected 2D cell {other:?} in 3D view3d"),
                 }
             }
-            out
-        });
-        let mut geom10 = Vec::with_capacity(nc);
-        for g in geom_chunks {
-            geom10.extend_from_slice(&g);
-        }
+            (cell_labels, parent_cells, sub_ref10, geom10, tet_vert_ids)
+        };
 
+        let nc = geom10.len();
         let sort3 = |mut k: [u32; 3]| -> [u32; 3] {
             if k[0] > k[1] {
                 k.swap(0, 1);
@@ -236,7 +366,7 @@ impl Mesh3dTopo {
 
         let mut half_faces: Vec<([u32; 3], u32)> = Vec::with_capacity(nc * 4);
         for c in 0..nc {
-            let v = mesh.cell(c);
+            let v = tet_vert_ids[c];
             for (f, &(fv, _, _)) in TET_FACES.iter().enumerate() {
                 half_faces.push((sort3([v[fv[0]], v[fv[1]], v[fv[2]]]), (c * 4 + f) as u32));
             }
@@ -268,8 +398,8 @@ impl Mesh3dTopo {
         }
         let mut ext_edges: Vec<ExtHalfEdge> = Vec::new();
         for c in 0..nc {
-            let v = mesh.cell(c);
-            let dom = mesh.cell_labels[c];
+            let v = tet_vert_ids[c];
+            let dom = cell_labels[c];
             let g = &geom10[c];
             for (f, &(fv, opp, mids)) in TET_FACES.iter().enumerate() {
                 if face_neighbor[c * 4 + f] != u32::MAX {
@@ -315,7 +445,20 @@ impl Mesh3dTopo {
             j = k;
         }
 
-        Mesh3dTopo { lo, hi, geom10, face_neighbor, ext_feature_edges }
+        Mesh3dTopo {
+            lo,
+            hi,
+            has_curved: curved,
+            is_pure_tet,
+            orig_cell_count: orig_nc,
+            domain_labels,
+            cell_labels,
+            parent_cells,
+            sub_ref10,
+            geom10,
+            face_neighbor,
+            ext_feature_edges,
+        }
     }
 }
 
@@ -347,17 +490,26 @@ fn families_3d(sol: &Solution) -> Vec<Fam3d> {
     out
 }
 
-/// Prepared field evaluator for one solution: keeps zero-copy references to `Solution::cell_fields` (or nodal fallback) together with the
-/// mode's phase rotation `rot` and per-field normalization factor `scale`.
+enum FieldBacking<'a> {
+    Borrowed(&'a [f64], &'a [f64]),
+    Owned(usize),
+}
+
+struct FieldSlot<'a> {
+    backing: FieldBacking<'a>,
+    mult: C,
+}
+
+/// Prepared field evaluator for one solution: keeps zero-copy references to pure-simplex `Solution::cell_fields`
+/// or render-sampled owned sub-tet buffers together with the mode's phase rotation `rot` and normalization factor `scale`.
 struct EvalMode<'a> {
     note: ModeNote,
     nloc: usize,
     order: usize,
     tree: Tree,
     expr_label: String,
-    /// Per leaf slot >= 3: `(cell_field_index, phase_and_scale_multiplier)`; slots 0..3 are `(x, y, z)`.
-    field_slots: Vec<(&'a [f64], &'a [f64], C)>,
-    fallback_re: Vec<Vec<f64>>,
+    field_slots: Vec<FieldSlot<'a>>,
+    owned_fields: Vec<(Vec<f64>, Vec<f64>)>,
     periodic_phase: f64,
     vmin: f64,
     vmax: f64,
@@ -524,7 +676,7 @@ fn rewrite_vector_abs(text: &str, sol: &Solution, fams: &[Fam3d]) -> String {
 
 #[allow(clippy::too_many_arguments)]
 fn prepare_mode<'a>(
-    mesh: &SimplexMesh,
+    mesh: &MixedDiscretisation,
     topo: &Mesh3dTopo,
     result: &'a SolveResult,
     k: usize,
@@ -534,27 +686,66 @@ fn prepare_mode<'a>(
     mode_periodic_phase: f64,
 ) -> Result<EvalMode<'a>, Error> {
     let sol = &result.solutions[k];
-    let order = result.field_sample_order();
-    let nloc = mesh.nloc(order);
-    let nc = mesh.n_cells();
+    let orig_nc = mesh.n_cells();
+    let ntets = topo.n_tets();
+    let empty_slice: &[f64] = &[];
+
+    let (cf_space, cf_stride, order, nloc) = if let Some(cf) = sol.cell_fields.first() {
+        let sp = crate::infer_cell_field_space(mesh, cf.nloc)?;
+        let ord = if matches!(sp, LagrangeSpace::Order1) { 1 } else { 2 };
+        let tet_nloc = if ord == 2 { 10 } else { 4 };
+        (sp, cf.nloc, ord, tet_nloc)
+    } else {
+        let ord = if result.field_sample_order() == 2 { 2 } else { 1 };
+        let sp = if ord == 2 { LagrangeSpace::Order2Serendipity } else { LagrangeSpace::Order1 };
+        let tet_nloc = if ord == 2 { 10 } else { 4 };
+        (sp, mesh.max_lagrange_nloc(sp), ord, tet_nloc)
+    };
+
+    // Validate cell_field lengths
+    for cf in &sol.cell_fields {
+        if cf.nloc != cf_stride
+            || cf.re.len() < orig_nc * cf_stride
+            || (!cf.im.is_empty() && cf.im.len() < orig_nc * cf_stride)
+        {
+            return Err(Error::invalid(format!(
+                "cell field '{}' has {} entries for {orig_nc} cells of stride {cf_stride}",
+                cf.name,
+                cf.re.len()
+            )));
+        }
+    }
 
     // Optional fallback when a scalar 3D solve (e.g. dfs V/T) stores nodal `fields` without `cell_fields`
-    let mut fallback_re: Vec<Vec<f64>> = Vec::new();
+    let mut owned_fields: Vec<(Vec<f64>, Vec<f64>)> = Vec::new();
     let mut fallback_names: Vec<String> = Vec::new();
     if sol.cell_fields.is_empty() {
+        let dm = MixedLagrangeDofMap::new(mesh, cf_space);
         let flat = sol.flat_fields();
-        let mut dofs = Vec::new();
+        let (mut nbuf, mut dxi_buf) = (Vec::new(), Vec::new());
         for (fname, _, vals) in flat {
-            if vals.len() == mesh.n_dofs(order) {
-                let mut cell_vals = Vec::with_capacity(nc * nloc);
-                for c in 0..nc {
-                    mesh.cell_dofs(c, order, &mut dofs);
-                    for &d in &dofs {
-                        cell_vals.push(vals[d]);
+            if vals.len() == dm.n_dofs {
+                let mut cell_vals = Vec::with_capacity(ntets * nloc);
+                if topo.is_pure_tet {
+                    for c in 0..orig_nc {
+                        for &d in &dm.cell_dofs(c)[..nloc] {
+                            cell_vals.push(vals[d]);
+                        }
+                    }
+                } else {
+                    for st in 0..ntets {
+                        let mc = topo.parent_cells[st];
+                        let ct = mesh.cell_type(mc);
+                        let dofs = dm.cell_dofs(mc);
+                        for a in 0..nloc {
+                            lagrange_shape_into(ct, cf_space, &topo.sub_ref10[st][a], &mut nbuf, &mut dxi_buf);
+                            cell_vals
+                                .push(nbuf[..dofs.len()].iter().zip(dofs).map(|(&w, &d)| w * vals[d]).sum::<f64>());
+                        }
                     }
                 }
                 fallback_names.push(fname);
-                fallback_re.push(cell_vals);
+                owned_fields.push((cell_vals, Vec::new()));
             }
         }
     }
@@ -563,37 +754,29 @@ fn prepare_mode<'a>(
     let frame = FieldFrame::of(result);
     let prop_axis = frame.as_ref().map(|f| ['x', 'y', 'z'][f.propagation]).unwrap_or('y');
 
-    // Core cell mask: `o.core` if explicitly requested, else non-PML physical cells (falling back to all cells if all are marked outside)
-    let mut core_cell = vec![false; nc];
-    if let Some(core_doms) = &o.core {
-        for (c, slot) in core_cell.iter_mut().enumerate() {
-            *slot = core_doms.contains(&mesh.cell_labels[c]);
+    // Core masks on native cells (for intrinsic phase/sign/peak/quadrature) and on render sub-tets (for range scan)
+    let make_core_mask = |labels: &[i32]| -> Result<Vec<bool>, Error> {
+        let mut mask = vec![false; labels.len()];
+        if let Some(core_doms) = &o.core {
+            for (c, slot) in mask.iter_mut().enumerate() {
+                *slot = core_doms.contains(&labels[c]);
+            }
+            if !mask.iter().any(|&b| b) {
+                return Err(Error::invalid("no cell of the 3D mesh carries the domains named as the core of the mode"));
+            }
+        } else {
+            let outside = frame.as_ref().map(|f| f.outside.as_slice()).unwrap_or(&[]);
+            for (c, slot) in mask.iter_mut().enumerate() {
+                *slot = !outside.contains(&labels[c]);
+            }
+            if !mask.iter().any(|&b| b) {
+                mask.fill(true);
+            }
         }
-        if !core_cell.iter().any(|&b| b) {
-            return Err(Error::invalid("no cell of the 3D mesh carries the domains named as the core of the mode"));
-        }
-    } else {
-        let outside = frame.as_ref().map(|f| f.outside.as_slice()).unwrap_or(&[]);
-        for (c, slot) in core_cell.iter_mut().enumerate() {
-            *slot = !outside.contains(&mesh.cell_labels[c]);
-        }
-        if !core_cell.iter().any(|&b| b) {
-            core_cell.fill(true);
-        }
-    }
-
-    // Validate cell_field lengths
-    for cf in &sol.cell_fields {
-        if cf.re.len() < nc * nloc || (!cf.im.is_empty() && cf.im.len() < nc * nloc) {
-            return Err(Error::invalid(format!(
-                "cell field '{}' has {} entries, fewer than {} cells x {} nodes",
-                cf.name,
-                cf.re.len(),
-                nc,
-                nloc
-            )));
-        }
-    }
+        Ok(mask)
+    };
+    let orig_core_cell = make_core_mask(&mesh.cell_labels)?;
+    let core_cell = if topo.is_pure_tet { orig_core_cell.clone() } else { make_core_mask(&topo.cell_labels)? };
 
     let (field_name, theta, flipped, peak, quadrature, complex, fam_peaks): (
         String,
@@ -615,13 +798,14 @@ fn prepare_mode<'a>(
         let along = if primary.axes.len() >= 2 { primary.axes.iter().position(|&a| a == prop_axis) } else { None };
         let in_plane: Vec<usize> = (0..primary.fields.len()).filter(|&i| Some(i) != along).collect();
 
-        // 1. Phase alignment over un-averaged core cell nodes
+        // 1. Phase alignment over un-averaged native core cell active nodes (skipping padding slots)
         let mut theta = 0.0f64;
         if complex {
             let (mut sr, mut si_acc) = (0.0f64, 0.0f64);
-            for c in (0..nc).filter(|&c| core_cell[c]) {
-                let base = c * nloc;
-                for a in 0..nloc {
+            for c in (0..orig_nc).filter(|&c| orig_core_cell[c]) {
+                let cloc = lagrange_nloc(mesh.cell_type(c), cf_space);
+                let base = c * cf_stride;
+                for a in 0..cloc {
                     let idx = base + a;
                     for &ci in &in_plane {
                         let cf = &sol.cell_fields[primary.fields[ci]];
@@ -641,9 +825,10 @@ fn prepare_mode<'a>(
         // 2. Sign alignment: largest in-plane component at node of largest in-plane amplitude is positive
         let mut best_amp = -1.0f64;
         let mut best_idx = 0usize;
-        for c in (0..nc).filter(|&c| core_cell[c]) {
-            let base = c * nloc;
-            for a in 0..nloc {
+        for c in (0..orig_nc).filter(|&c| orig_core_cell[c]) {
+            let cloc = lagrange_nloc(mesh.cell_type(c), cf_space);
+            let base = c * cf_stride;
+            for a in 0..cloc {
                 let idx = base + a;
                 let mut amp = 0.0f64;
                 for &ci in &in_plane {
@@ -678,14 +863,15 @@ fn prepare_mode<'a>(
             st = -st;
         }
 
-        // 3. Peak per vector family over core cells (un-averaged) & quadrature of primary
+        // 3. Peak per vector family over native core cells & quadrature of primary
         let mut fam_peaks = HashMap::new();
         let mut primary_peak = 0.0f64;
         for fam in &fams {
             let mut pk2 = 0.0f64;
-            for c in (0..nc).filter(|&c| core_cell[c]) {
-                let base = c * nloc;
-                for a in 0..nloc {
+            for c in (0..orig_nc).filter(|&c| orig_core_cell[c]) {
+                let cloc = lagrange_nloc(mesh.cell_type(c), cf_space);
+                let base = c * cf_stride;
+                for a in 0..cloc {
                     let idx = base + a;
                     let mut m2 = 0.0f64;
                     for &fi in &fam.fields {
@@ -711,9 +897,10 @@ fn prepare_mode<'a>(
         let quadrature = along.filter(|_| complex).and_then(|ci| {
             let cf = &sol.cell_fields[primary.fields[ci]];
             let (mut er, mut ei) = (0.0f64, 0.0f64);
-            for c in (0..nc).filter(|&c| core_cell[c]) {
-                let base = c * nloc;
-                for a in 0..nloc {
+            for c in (0..orig_nc).filter(|&c| orig_core_cell[c]) {
+                let cloc = lagrange_nloc(mesh.cell_type(c), cf_space);
+                let base = c * cf_stride;
+                for a in 0..cloc {
                     let idx = base + a;
                     let re = cf.re[idx];
                     let im = if cf.im.is_empty() { 0.0 } else { cf.im[idx] };
@@ -731,9 +918,10 @@ fn prepare_mode<'a>(
         let cf = &sol.cell_fields[0];
         let complex = !cf.im.is_empty();
         let mut pk2 = 0.0f64;
-        for c in (0..nc).filter(|&c| core_cell[c]) {
-            for a in 0..nloc {
-                let idx = c * nloc + a;
+        for c in (0..orig_nc).filter(|&c| orig_core_cell[c]) {
+            let cloc = lagrange_nloc(mesh.cell_type(c), cf_space);
+            for a in 0..cloc {
+                let idx = c * cf_stride + a;
                 let re = cf.re[idx];
                 let im = if complex { cf.im[idx] } else { 0.0 };
                 pk2 = pk2.max(re * re + im * im);
@@ -745,15 +933,14 @@ fn prepare_mode<'a>(
             fp.insert(i, pk);
         }
         (cf.name.clone(), 0.0, false, pk, None, complex, fp)
-    } else if !fallback_re.is_empty() {
-        let pk = fallback_re[0].iter().fold(0.0f64, |m, x| m.max(x.abs()));
+    } else if !owned_fields.is_empty() {
+        let pk = owned_fields[0].0.iter().fold(0.0f64, |m, x| m.max(x.abs()));
         (fallback_names[0].clone(), 0.0, false, pk, None, false, HashMap::new())
     } else {
         return Err(Error::invalid(format!("the solution ('{}') has no fields to draw", sol.label)));
     };
 
     // Build expression Tree
-    let empty_slice: &[f64] = &[];
     let (tree, expr_label, field_slots) = if !sol.cell_fields.is_empty() {
         let mut binder = FormulaBinder::new(sol, &fams);
         let (tree, label) = match &o.expr {
@@ -786,6 +973,7 @@ fn prepare_mode<'a>(
         } else {
             (1.0, 0.0)
         };
+        let (mut nbuf, mut dxi_buf) = (Vec::new(), Vec::new());
         for &fi in &binder.slots {
             let cf = &sol.cell_fields[fi];
             let pk = fam_peaks.get(&fi).copied().unwrap_or(1.0);
@@ -793,8 +981,39 @@ fn prepare_mode<'a>(
             let mult = C::new(ct * inv_pk, st * inv_pk);
             let is_c = !cf.im.is_empty() || bloch_complex;
             leaf_complex.push(is_c);
-            let im_ref: &[f64] = if cf.im.is_empty() { empty_slice } else { &cf.im };
-            slots.push((cf.re.as_slice(), im_ref, mult));
+            let backing = if topo.is_pure_tet {
+                let im_ref: &[f64] = if cf.im.is_empty() { empty_slice } else { &cf.im };
+                FieldBacking::Borrowed(cf.re.as_slice(), im_ref)
+            } else {
+                let mut s_re = vec![0.0; ntets * nloc];
+                let mut s_im = if cf.im.is_empty() { Vec::new() } else { vec![0.0; ntets * nloc] };
+                for st in 0..ntets {
+                    let mc = topo.parent_cells[st];
+                    let cell_t = mesh.cell_type(mc);
+                    let cloc = lagrange_nloc(cell_t, cf_space);
+                    let in_base = mc * cf_stride;
+                    let out_base = st * nloc;
+                    for a in 0..nloc {
+                        lagrange_shape_into(cell_t, cf_space, &topo.sub_ref10[st][a], &mut nbuf, &mut dxi_buf);
+                        let (mut vr, mut vi) = (0.0, 0.0);
+                        for k in 0..cloc {
+                            let w = nbuf[k];
+                            vr += w * cf.re[in_base + k];
+                            if !s_im.is_empty() {
+                                vi += w * cf.im[in_base + k];
+                            }
+                        }
+                        s_re[out_base + a] = vr;
+                        if !s_im.is_empty() {
+                            s_im[out_base + a] = vi;
+                        }
+                    }
+                }
+                let idx = owned_fields.len();
+                owned_fields.push((s_re, s_im));
+                FieldBacking::Owned(idx)
+            };
+            slots.push(FieldSlot { backing, mult });
         }
         tree.check(&leaf_complex).map_err(|m| Error::invalid(format!("the formula '{label}': {m}")))?;
         if !tree.is_real_valued(&leaf_complex) {
@@ -807,11 +1026,8 @@ fn prepare_mode<'a>(
         // Fallback scalar nodal field
         let label = o.expr.clone().unwrap_or_else(|| fallback_names[0].clone());
         let idx = fallback_names.iter().position(|n| n == &label).unwrap_or(0);
-        if idx != 0 {
-            fallback_re.swap(0, idx);
-        }
         let inv_pk = if peak > 0.0 { 1.0 / peak } else { 1.0 };
-        let slots = vec![(empty_slice, empty_slice, C::new(inv_pk, 0.0))];
+        let slots = vec![FieldSlot { backing: FieldBacking::Owned(idx), mult: C::new(inv_pk, 0.0) }];
         (Tree::Leaf(3), label, slots)
     };
 
@@ -830,7 +1046,7 @@ fn prepare_mode<'a>(
         tree,
         expr_label,
         field_slots,
-        fallback_re,
+        owned_fields,
         periodic_phase: mode_periodic_phase,
         vmin: 0.0,
         vmax: 1.0,
@@ -838,14 +1054,14 @@ fn prepare_mode<'a>(
         abs_max: 1.0,
     };
 
-    // Parallel range scan across core cells & periodic copies (zero intermediate field allocation)
+    // Parallel range scan across core sub-tets & periodic copies
     let bloch_rots: Vec<C> = (0..repeat)
         .map(|m| {
             let ph = -(m as f64) * mode_periodic_phase;
             C::new(ph.cos(), ph.sin())
         })
         .collect();
-    let cell_ids: Vec<usize> = (0..nc).collect();
+    let cell_ids: Vec<usize> = (0..ntets).collect();
     let ranges = femcore::par::map_chunks(&cell_ids, 256, |chunk| {
         let mut lo_v = f64::INFINITY;
         let mut hi_v = f64::NEG_INFINITY;
@@ -907,6 +1123,22 @@ impl EvalMode<'_> {
     }
 
     #[inline]
+    fn eval_slot(&self, slot: &FieldSlot<'_>, idx: usize, bloch_rot: C) -> C {
+        let (re_s, im_s): (&[f64], &[f64]) = match &slot.backing {
+            FieldBacking::Borrowed(re, im) => (re, im),
+            FieldBacking::Owned(i) => {
+                let (re, im) = &self.owned_fields[*i];
+                (re.as_slice(), im.as_slice())
+            }
+        };
+        let r0 = re_s[idx];
+        let i0 = if im_s.is_empty() { 0.0 } else { im_s[idx] };
+        let mult = slot.mult;
+        let z0 = C::new(r0 * mult.re - i0 * mult.im, r0 * mult.im + i0 * mult.re);
+        C::new(z0.re * bloch_rot.re - z0.im * bloch_rot.im, z0.re * bloch_rot.im + z0.im * bloch_rot.re)
+    }
+
+    #[inline]
     fn eval_cell(&self, cell: usize, geom: &[[f64; 3]; 10], shift: [f64; 3], bloch_rot: C, out: &mut [f64; 10]) {
         let nloc = self.nloc;
         let base = cell * nloc;
@@ -919,19 +1151,8 @@ impl EvalMode<'_> {
                 stack_leaf[1] = C::new(p[1], 0.0);
                 stack_leaf[2] = C::new(p[2], 0.0);
                 let idx = base + a;
-                if self.fallback_re.is_empty() {
-                    for (s, &(re_s, im_s, mult)) in self.field_slots.iter().enumerate() {
-                        let r0 = re_s[idx];
-                        let i0 = if im_s.is_empty() { 0.0 } else { im_s[idx] };
-                        let z0 = C::new(r0 * mult.re - i0 * mult.im, r0 * mult.im + i0 * mult.re);
-                        stack_leaf[3 + s] = C::new(
-                            z0.re * bloch_rot.re - z0.im * bloch_rot.im,
-                            z0.re * bloch_rot.im + z0.im * bloch_rot.re,
-                        );
-                    }
-                } else {
-                    let r0 = self.fallback_re[0][idx] * self.field_slots[0].2.re;
-                    stack_leaf[3] = C::new(r0 * bloch_rot.re, r0 * bloch_rot.im);
+                for (s, slot) in self.field_slots.iter().enumerate() {
+                    stack_leaf[3 + s] = self.eval_slot(slot, idx, bloch_rot);
                 }
                 out[a] = self.tree.eval(&stack_leaf[..total_leaves]).re;
             }
@@ -943,14 +1164,8 @@ impl EvalMode<'_> {
                 heap_leaf[1] = C::new(p[1], 0.0);
                 heap_leaf[2] = C::new(p[2], 0.0);
                 let idx = base + a;
-                for (s, &(re_s, im_s, mult)) in self.field_slots.iter().enumerate() {
-                    let r0 = re_s[idx];
-                    let i0 = if im_s.is_empty() { 0.0 } else { im_s[idx] };
-                    let z0 = C::new(r0 * mult.re - i0 * mult.im, r0 * mult.im + i0 * mult.re);
-                    heap_leaf[3 + s] = C::new(
-                        z0.re * bloch_rot.re - z0.im * bloch_rot.im,
-                        z0.re * bloch_rot.im + z0.im * bloch_rot.re,
-                    );
+                for (s, slot) in self.field_slots.iter().enumerate() {
+                    heap_leaf[3 + s] = self.eval_slot(slot, idx, bloch_rot);
                 }
                 out[a] = self.tree.eval(&heap_leaf).re;
             }
@@ -1252,8 +1467,8 @@ fn mode_bloch_phase(
     mode_phase_of(k + 1).unwrap_or(fallback_phase)
 }
 
-/// Renders `Slice3d`, `Cutaway3d`, `Isosurface3d`, or `Mesh3d` on a 3D `SimplexMesh`.
-pub fn figure_3d_on(mesh: &SimplexMesh, result: &SolveResult, o: &FigureOptions) -> Result<Figure, Error> {
+/// Renders `Slice3d`, `Cutaway3d`, `Isosurface3d`, or `Mesh3d` on a 3D [`MixedDiscretisation`].
+pub fn figure_3d_on(mesh: &MixedDiscretisation, result: &SolveResult, o: &FigureOptions) -> Result<Figure, Error> {
     if mesh.dim != 3 {
         return Err(Error::invalid(format!("`{}` requires a 3D mesh (this mesh is {}D)", o.kind.as_str(), mesh.dim)));
     }
@@ -1281,7 +1496,7 @@ pub fn figure_3d_on(mesh: &SimplexMesh, result: &SolveResult, o: &FigureOptions)
                 )));
             }
         }
-        return render_mesh_3d(mesh, &topo, result, o, shift, repeat, tot_lo, tot_hi);
+        return render_mesh_3d(&topo, result, o, shift, repeat, tot_lo, tot_hi);
     }
 
     if result.solutions.is_empty() {
@@ -1327,9 +1542,9 @@ pub fn figure_3d_on(mesh: &SimplexMesh, result: &SolveResult, o: &FigureOptions)
     }
 
     match o.kind {
-        Kind::Slice3d => render_slice_3d(mesh, &topo, result, o, &modes, shift, repeat, tot_lo, tot_hi),
-        Kind::Cutaway3d => render_cutaway_3d(mesh, &topo, result, o, &modes, shift, repeat, tot_lo, tot_hi),
-        Kind::Isosurface3d => render_isosurface_3d(mesh, &topo, result, o, &modes, shift, repeat, tot_lo, tot_hi),
+        Kind::Slice3d => render_slice_3d(&topo, result, o, &modes, shift, repeat, tot_lo, tot_hi),
+        Kind::Cutaway3d => render_cutaway_3d(&topo, result, o, &modes, shift, repeat, tot_lo, tot_hi),
+        Kind::Isosurface3d => render_isosurface_3d(&topo, result, o, &modes, shift, repeat, tot_lo, tot_hi),
         _ => unreachable!(),
     }
 }
@@ -1338,7 +1553,6 @@ pub fn figure_3d_on(mesh: &SimplexMesh, result: &SolveResult, o: &FigureOptions)
 
 #[allow(clippy::too_many_arguments)]
 fn render_slice_3d(
-    mesh: &SimplexMesh,
     topo: &Mesh3dTopo,
     result: &SolveResult,
     o: &FigureOptions,
@@ -1379,13 +1593,14 @@ fn render_slice_3d(
     }
 
     // Extract crisp 2D region/exterior vector outline segments on the slice plane once
-    let nc = mesh.n_cells();
+    let nc = topo.n_tets();
     let cell_ids: Vec<usize> = (0..nc).collect();
+    let curved = topo.has_curved;
     let outline_segs: Vec<[[f64; 2]; 2]> = if o.show_edges == EdgeMode::Regions {
         let seg_chunks = femcore::par::map_chunks(&cell_ids, 256, |chunk| {
             let mut segs = Vec::new();
             for &c in chunk {
-                let dom_c = mesh.cell_labels[c];
+                let dom_c = topo.cell_labels[c];
                 let g0 = &topo.geom10[c];
                 for m in 0..repeat {
                     let sh = scale3(shift, m as f64);
@@ -1396,12 +1611,12 @@ fn render_slice_3d(
                         } else {
                             let c2 = nb as usize;
                             // Emit interior inter-region interface once (from lower cell index)
-                            c < c2 && dom_c != mesh.cell_labels[c2]
+                            c < c2 && dom_c != topo.cell_labels[c2]
                         };
                         if !draw_face {
                             continue;
                         }
-                        let sub_tris: &[[usize; 3]] = if result.field_sample_order() == 2 || mesh.has_curved() {
+                        let sub_tris: &[[usize; 3]] = if result.field_sample_order() == 2 || curved {
                             &[
                                 [fv[0], mids[0], mids[1]],
                                 [mids[0], fv[1], mids[2]],
@@ -1444,7 +1659,6 @@ fn render_slice_3d(
 
     // Extract sliced 2D field triangles per mode in parallel
     type ModeSlice = (Vec<ColouredTri>, [f64; 4]);
-    let curved = mesh.has_curved();
     let mut mode_slices: Vec<ModeSlice> = Vec::with_capacity(modes.len());
     for (_, em) in modes {
         let bloch_rots: Vec<C> = (0..repeat)
@@ -1753,7 +1967,6 @@ struct IsoTriRaw {
 
 #[allow(clippy::too_many_arguments)]
 fn extract_isosurface_tris(
-    mesh: &SimplexMesh,
     topo: &Mesh3dTopo,
     em: &EvalMode<'_>,
     levels: &[f64],
@@ -1769,7 +1982,7 @@ fn extract_isosurface_tris(
     if levels.is_empty() {
         return Vec::new();
     }
-    let nc = mesh.n_cells();
+    let nc = topo.n_tets();
     let span = norm3(sub3(topo.hi, topo.lo)).max(1e-30);
     let val_eps = 1e-12 * em.abs_max.max(1e-30);
     let bloch_rots: Vec<C> = (0..repeat)
@@ -1778,7 +1991,7 @@ fn extract_isosurface_tris(
             C::new(ph.cos(), ph.sin())
         })
         .collect();
-    let curved = mesh.has_curved();
+    let curved = topo.has_curved;
     let subtets: &[[usize; 4]] = if em.order == 2 || curved { &P2_SUBTETS } else { &P1_SUBTETS };
     let n_nodes_eval = if em.order == 2 || curved { 10 } else { em.nloc };
     let cell_ids: Vec<usize> = (0..nc).collect();
@@ -1791,7 +2004,7 @@ fn extract_isosurface_tris(
         let mut clip_buf = Vec::with_capacity(6);
 
         for &c in chunk {
-            let dom = mesh.cell_labels[c];
+            let dom = topo.cell_labels[c];
             let g0 = &topo.geom10[c];
             for (m, &brot) in bloch_rots.iter().enumerate() {
                 let sh = scale3(shift, m as f64);
@@ -1919,7 +2132,6 @@ fn extract_isosurface_tris(
 
 #[allow(clippy::too_many_arguments)]
 fn render_cutaway_3d(
-    mesh: &SimplexMesh,
     topo: &Mesh3dTopo,
     result: &SolveResult,
     o: &FigureOptions,
@@ -1941,7 +2153,8 @@ fn render_cutaway_3d(
     let (iw, ih) = ((pw * 2.0).ceil() as u32, (ph * 2.0).ceil() as u32);
     let (iw_f, ih_f) = (f64::from(iw), f64::from(ih));
 
-    let nc = mesh.n_cells();
+    let nc = topo.n_tets();
+    let curved = topo.has_curved;
     let span = norm3(sub3(tot_hi, tot_lo)).max(1e-30);
     let cut_eps = 1e-13 * span;
     let inv_q = 1e6 / span;
@@ -1956,7 +2169,7 @@ fn render_cutaway_3d(
         // 1. Clipped exterior sharp/region feature edges
         for fe in &topo.ext_feature_edges {
             let g0 = &topo.geom10[fe.cell as usize];
-            let parts: &[(usize, usize)] = if mesh.has_curved() {
+            let parts: &[(usize, usize)] = if curved {
                 &[(fe.la as usize, fe.lm as usize), (fe.lm as usize, fe.lb as usize)]
             } else {
                 &[(fe.la as usize, fe.lb as usize)]
@@ -1976,7 +2189,7 @@ fn render_cutaway_3d(
             let cut_edge_chunks = femcore::par::map_chunks(&cell_ids, 256, |chunk| {
                 let mut local = Vec::new();
                 for &c in chunk {
-                    let dom_c = mesh.cell_labels[c];
+                    let dom_c = topo.cell_labels[c];
                     let g0 = &topo.geom10[c];
                     for m in 0..repeat {
                         let sh = scale3(shift, m as f64);
@@ -1986,12 +2199,12 @@ fn render_cutaway_3d(
                                 true
                             } else {
                                 let c2 = nb as usize;
-                                c < c2 && dom_c != mesh.cell_labels[c2]
+                                c < c2 && dom_c != topo.cell_labels[c2]
                             };
                             if !keep_face {
                                 continue;
                             }
-                            let sub_tris: &[[usize; 3]] = if result.field_sample_order() == 2 || mesh.has_curved() {
+                            let sub_tris: &[[usize; 3]] = if result.field_sample_order() == 2 || curved {
                                 &[
                                     [fv[0], mids[0], mids[1]],
                                     [mids[0], fv[1], mids[2]],
@@ -2069,7 +2282,6 @@ fn render_cutaway_3d(
     let mut cv = Canvas::new(width, height);
     cv.bold(left, 30.0, &format!("{}: {} (3D cutaway)", result.physics, result.study), 18.0, INK, Anchor::Start);
 
-    let curved = mesh.has_curved();
     let cell_ids: Vec<usize> = (0..nc).collect();
     for (idx, (k, em)) in modes.iter().enumerate() {
         let bloch_rots: Vec<C> = (0..repeat)
@@ -2240,7 +2452,7 @@ fn render_cutaway_3d(
         };
 
         let translucent = if let Some(levels) = &o.isosurfaces {
-            extract_isosurface_tris(mesh, topo, em, levels, &planes, shift, repeat, o.cmap, &proj, iw_f, ih_f, 0.52)
+            extract_isosurface_tris(topo, em, levels, &planes, shift, repeat, o.cmap, &proj, iw_f, ih_f, 0.52)
         } else {
             Vec::new()
         };
@@ -2284,7 +2496,6 @@ fn render_cutaway_3d(
 
 #[allow(clippy::too_many_arguments)]
 fn render_isosurface_3d(
-    mesh: &SimplexMesh,
     topo: &Mesh3dTopo,
     result: &SolveResult,
     o: &FigureOptions,
@@ -2314,7 +2525,7 @@ fn render_isosurface_3d(
             let stroke: Rgba = [148, 163, 184, 130];
             for fe in &topo.ext_feature_edges {
                 let g0 = &topo.geom10[fe.cell as usize];
-                let parts: &[(usize, usize)] = if mesh.has_curved() {
+                let parts: &[(usize, usize)] = if topo.has_curved {
                     &[(fe.la as usize, fe.lm as usize), (fe.lm as usize, fe.lb as usize)]
                 } else {
                     &[(fe.la as usize, fe.lb as usize)]
@@ -2369,7 +2580,7 @@ fn render_isosurface_3d(
             }
         });
         let translucent =
-            extract_isosurface_tris(mesh, topo, em, &levels, &planes, shift, repeat, o.cmap, &proj, iw_f, ih_f, 0.58);
+            extract_isosurface_tris(topo, em, &levels, &planes, shift, repeat, o.cmap, &proj, iw_f, ih_f, 0.58);
         let rgba = raster_field_3d(iw, ih, &[], &translucent, &wire_edges);
 
         let (r, c0) = (idx / ncols, idx % ncols);
@@ -2418,7 +2629,6 @@ const REGION_PALETTE: [[f32; 3]; 8] = [
 
 #[allow(clippy::too_many_arguments)]
 fn render_mesh_3d(
-    mesh: &SimplexMesh,
     topo: &Mesh3dTopo,
     result: &SolveResult,
     o: &FigureOptions,
@@ -2440,7 +2650,7 @@ fn render_mesh_3d(
     let (iw, ih) = ((pw * 2.0).ceil() as u32, (ph * 2.0).ceil() as u32);
     let (iw_f, ih_f) = (f64::from(iw), f64::from(ih));
 
-    let doms = mesh.domain_labels();
+    let doms = &topo.domain_labels;
     let dom_col = |lab: i32| -> [f32; 3] {
         let pos = doms.binary_search(&lab).unwrap_or((lab.unsigned_abs() as usize) % REGION_PALETTE.len());
         REGION_PALETTE[pos % REGION_PALETTE.len()]
@@ -2455,10 +2665,10 @@ fn render_mesh_3d(
         [(p[0] * inv_q).round() as i64, (p[1] * inv_q).round() as i64, (p[2] * inv_q).round() as i64]
     };
 
-    let nc = mesh.n_cells();
+    let nc = topo.n_tets();
     let cell_ids: Vec<usize> = (0..nc).collect();
     let collect_mesh_edges = o.show_edges == EdgeMode::Mesh;
-    let curved = mesh.has_curved();
+    let curved = topo.has_curved;
 
     let chunks = femcore::par::map_chunks(&cell_ids, 256, |chunk| {
         let mut opaque: Vec<Tri3d> = Vec::new();
@@ -2468,7 +2678,7 @@ fn render_mesh_3d(
         let mut cut_buf = Vec::with_capacity(4);
 
         for &c in chunk {
-            let dom = mesh.cell_labels[c];
+            let dom = topo.cell_labels[c];
             let base_c = dom_col(dom);
             let g0 = &topo.geom10[c];
             let has_ext = (0..4).any(|f| topo.face_neighbor[c * 4 + f] == u32::MAX);
@@ -2638,12 +2848,17 @@ fn render_mesh_3d(
 
     let rgba = raster_field_3d(iw, ih, &opaque, &[], &edges_3d);
     let (left, head_h, top_title, foot) = (18.0, 28.0, 48.0, 56.0);
-    let summary = format!(
-        "{} tets, {} domains{}",
-        nc * repeat,
-        doms.len(),
-        if repeat > 1 { format!(" ({repeat}x periodic)") } else { String::new() }
-    );
+    let rep_note = if repeat > 1 { format!(" ({repeat}x periodic)") } else { String::new() };
+    let summary = if topo.is_pure_tet {
+        format!("{} tets, {} domains{rep_note}", topo.orig_cell_count * repeat, doms.len())
+    } else {
+        format!(
+            "{} cells ({} render tets), {} domains{rep_note}",
+            topo.orig_cell_count * repeat,
+            nc * repeat,
+            doms.len()
+        )
+    };
     let width = (left + pw + 18.0).max(left + text_width(&summary, 12.0) + 180.0);
     let height = top_title + head_h + ph + foot;
     let mut cv = Canvas::new(width, height);

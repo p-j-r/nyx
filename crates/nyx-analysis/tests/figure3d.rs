@@ -646,3 +646,108 @@ fn thread_count_determinism_1_vs_4_produces_bit_identical_png_bytes() {
     assert!(!b1.is_empty());
     assert_eq!(b1, b4, "3D figure PNG output differed between NYX_THREADS=1 and NYX_THREADS=4!");
 }
+
+#[test]
+fn mixed_hex_prism_tet_renders_all_3d_figure_kinds_without_simplex_splitting() {
+    use femcore::fem_mixed::{LagrangeSpace, MixedLagrangeDofMap};
+    use femcore::mesh::cells::{CellMesh, CellType};
+    use femcore::mesh::mixed::MixedDiscretisation;
+    use femcore::mesh::Mesh;
+    use nyx_analysis::figure::{mode_figure, mode_figure_on_mixed};
+
+    let mut cm = CellMesh::<3>::new();
+    cm.points = vec![
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [1.0, 1.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [1.0, 0.0, 1.0],
+        [1.0, 1.0, 1.0],
+        [0.0, 1.0, 1.0],
+        [2.0, 0.0, 0.0],
+        [2.0, 0.0, 1.0],
+        [1.3, 0.3, 2.0],
+    ];
+    cm.push_cell(CellType::Hex, &[0, 1, 2, 3, 4, 5, 6, 7], 1);
+    cm.push_cell(CellType::Prism, &[1, 8, 2, 5, 9, 6], 2);
+    cm.push_cell(CellType::Tet, &[5, 9, 6, 10], 1);
+    cm.push_facet(&[0, 3, 2, 1], 10);
+    cm.push_facet(&[5, 9, 10], 11);
+    let md = MixedDiscretisation::from_cell_mesh(&cm).unwrap();
+    let dm = MixedLagrangeDofMap::new(&md, LagrangeSpace::Order2Serendipity);
+    let co = dm.dof_coordinates(&md);
+    let stride = md.max_lagrange_nloc(LagrangeSpace::Order2Serendipity);
+    assert_eq!(stride, 20);
+    let nc = md.n_cells();
+    let mut ex_re = vec![0.0; nc * stride];
+    let mut ex_im = vec![0.0; nc * stride];
+    let mut ez_re = vec![0.0; nc * stride];
+    for c in 0..nc {
+        for (a, &d) in dm.cell_dofs(c).iter().enumerate() {
+            let (x, y, z) = (co[d * 3], co[d * 3 + 1], co[d * 3 + 2]);
+            ex_re[c * stride + a] = 0.2 + 0.8 * x + 0.3 * z;
+            ex_im[c * stride + a] = 0.1 * y;
+            ez_re[c * stride + a] = 0.5 + 0.4 * y;
+        }
+    }
+    let sol = Solution {
+        label: "mixed-3d".into(),
+        fields: vec![],
+        value: None,
+        eigenvalue: Some([1.5, 0.0]),
+        cell_fields: vec![
+            CellField {
+                name: "Ex".into(),
+                unit: "V/m".into(),
+                nloc: stride,
+                re: ex_re,
+                im: ex_im,
+                sample_order: Some(2),
+            },
+            CellField {
+                name: "Ey".into(),
+                unit: "V/m".into(),
+                nloc: stride,
+                re: vec![0.0; nc * stride],
+                im: vec![],
+                sample_order: Some(2),
+            },
+            CellField {
+                name: "Ez".into(),
+                unit: "V/m".into(),
+                nloc: stride,
+                re: ez_re,
+                im: vec![],
+                sample_order: Some(2),
+            },
+        ],
+    };
+    let res = SolveResult {
+        physics: "ems".into(),
+        study: "eigenfrequency".into(),
+        order: 2,
+        dim: 3,
+        dofs: dm.n_dofs,
+        seconds: 0.01,
+        solutions: vec![sol],
+        scalars: vec![],
+        log: vec![],
+        ..Default::default()
+    };
+    let mesh_wrap = Mesh::D3(cm);
+    for kind in [Kind::Slice3d, Kind::Cutaway3d, Kind::Isosurface3d, Kind::Mesh3d] {
+        let opts = FigureOptions {
+            kind,
+            plane: Some(PlaneSpec::Axis { axis: 'y', at: 0.35 }),
+            clip: Some(ClipBox { zmax: Some(0.9), ..Default::default() }),
+            isosurfaces: Some(vec![0.4, 0.7]),
+            ..Default::default()
+        };
+        let fig_direct = mode_figure_on_mixed(&md, &res, &opts).unwrap();
+        let png_direct = fig_direct.canvas.to_png(1.0).unwrap();
+        assert!(!png_direct.is_empty(), "{kind:?} direct PNG empty");
+        let fig_mesh = mode_figure(&mesh_wrap, &res, &opts).unwrap();
+        assert_eq!(png_direct, fig_mesh.canvas.to_png(1.0).unwrap(), "{kind:?} PNG mismatch");
+    }
+}
