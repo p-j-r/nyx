@@ -16,12 +16,20 @@ use crate::physics_for;
 use crate::project::{CoupledLoopConfig, Project};
 use femcore::linalg::snes::{anderson, FixedPointOptions};
 use femcore::progress::Progress;
+use femcore::transfer::{
+    project_scalar_conservative_weighted, same_simplex_mesh, MassKind, SourceField, SourceMesh, TransferIndex,
+    TransferOptions,
+};
+use nyx_analysis::{
+    compute_brillouin_phonon_heating, track_mode_index, BrillouinHeatingField, BrillouinHeatingParams,
+    OptomechanicsOptions, ScatteringDirection,
+};
 use nyx_physics::{
     validate_spec, Ctx, Error, Field, ProblemSpec, Registry, Scalar, Sizing, SolveResult, TransferredField,
 };
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 /// Output of [`solve_coupled`]: the converged electromagnetic/conduction source result, the stationary
@@ -36,12 +44,31 @@ pub struct CoupledSolveOutput {
     pub rel_residual: f64,
 }
 
-/// The field a physics exports under `role`, taken from its last solution.
-fn exported<'r>(registry: &Registry, physics: &str, result: &'r SolveResult, role: &str) -> Option<&'r Field> {
+fn select_solution(result: &SolveResult, slot: nyx_physics::DefaultSolution) -> Option<&nyx_physics::Solution> {
+    match slot {
+        nyx_physics::DefaultSolution::First => result.solutions.first(),
+        nyx_physics::DefaultSolution::Last => result.solutions.last(),
+    }
+}
+
+fn exported_entry<'r>(
+    registry: &Registry,
+    physics: &str,
+    result: &'r SolveResult,
+    role: &str,
+) -> Option<(nyx_physics::FieldLink, &'r nyx_physics::Solution, &'r Field)> {
     let p = registry.get(physics)?;
-    let link = p.exports().into_iter().find(|l| l.role == role)?;
-    let name = link.field.split_once('.').map(|(_, n)| n).unwrap_or(&link.field).to_string();
-    result.solutions.last()?.field(&name)
+    let links = if result.study.is_empty() { p.exports() } else { p.study_exports(&result.study) };
+    let link = links.into_iter().find(|l| l.role == role)?;
+    let sol = select_solution(result, link.default_solution)?;
+    let name = link.field.split_once('.').map(|(_, n)| n).unwrap_or(&link.field);
+    let field = sol.field(name)?;
+    Some((link, sol, field))
+}
+
+/// The field a physics exports under `role`, taken from its study's default solution slot (`First` or `Last`).
+fn exported<'r>(registry: &Registry, physics: &str, result: &'r SolveResult, role: &str) -> Option<&'r Field> {
+    exported_entry(registry, physics, result, role).map(|(_, _, f)| f)
 }
 
 /// A kernel knows the regions by number and names a scalar of one region `... domain <number> ...` (`share in domain 3 1`); the model knows
@@ -64,31 +91,6 @@ pub(crate) fn name_domains(result: &mut SolveResult, model: &MeshedModel) {
 }
 
 // ------------------------------------------------------------------------------------------------------------ per-physics meshes
-
-thread_local! {
-    /// The mesh each physics solved so far in the running chain was solved on (set by the chain around each solve; read by
-    /// `build_solve_ctx`, which also serves the AMR loops of `amr.rs`). Empty outside a chain: imports then take the same-mesh path.
-    static CHAIN_MODELS: RefCell<BTreeMap<String, Arc<MeshedModel>>> = const { RefCell::new(BTreeMap::new()) };
-}
-
-/// Restores the previous chain models when dropped.
-pub(crate) struct ChainModelsGuard(Option<BTreeMap<String, Arc<MeshedModel>>>);
-
-impl Drop for ChainModelsGuard {
-    fn drop(&mut self) {
-        if let Some(prev) = self.0.take() {
-            CHAIN_MODELS.with(|c| *c.borrow_mut() = prev);
-        }
-    }
-}
-
-pub(crate) fn install_chain_models(models: BTreeMap<String, Arc<MeshedModel>>) -> ChainModelsGuard {
-    ChainModelsGuard(Some(CHAIN_MODELS.with(|c| std::mem::replace(&mut *c.borrow_mut(), models))))
-}
-
-fn chain_model(physics: &str) -> Option<Arc<MeshedModel>> {
-    CHAIN_MODELS.with(|c| c.borrow().get(physics).cloned())
-}
 
 /// Meshes made for physics of their own, by key, while some result or chain still holds them.
 fn mesh_cache() -> &'static Mutex<BTreeMap<String, Weak<MeshedModel>>> {
@@ -189,6 +191,7 @@ struct ExtraCoupledInput<'a> {
     role: &'a str,
     owner: &'a str,
     field: Field,
+    cell_fields: Vec<nyx_physics::CellField>,
     src_model: &'a Arc<MeshedModel>,
     order: usize,
 }
@@ -202,6 +205,7 @@ fn solve_spec_with_inputs(
     library: &Arc<femcore::material::Library>,
     progress: &Arc<Progress>,
     done: &[(String, SolveResult)],
+    chain_models: &BTreeMap<String, Arc<MeshedModel>>,
     extra_inputs: &[ExtraCoupledInput<'_>],
 ) -> Result<SolveResult, Error> {
     if progress.is_cancelled() {
@@ -210,7 +214,7 @@ fn solve_spec_with_inputs(
     let p = physics_for(registry, &spec.physics)?;
     validate_spec(p, spec)?;
     p.validate(spec, model.mesh())?;
-    let mut ctx = build_solve_ctx(registry, model, p, spec, library, progress, done)?;
+    let mut ctx = build_solve_ctx(registry, model, p, spec, library, progress, done, chain_models)?;
     for ex in extra_inputs {
         if ex.role == "temperature" {
             let (mut sum, mut count) = (0.0_f64, 0usize);
@@ -227,6 +231,28 @@ fn solve_spec_with_inputs(
         let same = std::ptr::eq(Arc::as_ptr(ex.src_model), model as *const MeshedModel)
             || femcore::transfer::same_simplex_mesh(&ex.src_model.solver_mesh(), &model.solver_mesh());
         if same {
+            if ex.role == "heat_source" {
+                let has_cell_q =
+                    ex.field.name == "Q_sbs" && ex.cell_fields.iter().any(|c| c.name == "Q_sbs" && !c.re.is_empty());
+                if has_cell_q {
+                    let tf = TransferredField {
+                        physics: ex.owner.to_string(),
+                        field: ex.field.name.clone(),
+                        mesh: ex.src_model.mesh().clone(),
+                        discretisation: Some(ex.src_model.solver_mesh()),
+                        domain_names: ex.src_model.domain_name_map(),
+                        boundary_names: ex.src_model.boundary_name_map(),
+                        order: ex.order.clamp(1, 2),
+                        components: ex.field.components.len().max(1),
+                        values: ex.field.values.clone(),
+                        cell_fields: ex.cell_fields.clone(),
+                    };
+                    ctx.transferred_input_lists.entry(ex.role.to_string()).or_default().push((tf.clone(), 1.0));
+                    ctx.transferred_inputs.insert(ex.role.to_string(), tf);
+                } else {
+                    ctx.input_lists.entry(ex.role.to_string()).or_default().push((ex.field.values.clone(), 1.0));
+                }
+            }
             ctx.inputs.insert(ex.role.to_string(), ex.field.values.clone());
         } else {
             let tf = TransferredField {
@@ -239,7 +265,7 @@ fn solve_spec_with_inputs(
                 order: ex.order.clamp(1, 2),
                 components: ex.field.components.len().max(1),
                 values: ex.field.values.clone(),
-                cell_fields: Vec::new(),
+                cell_fields: ex.cell_fields.clone(),
             };
             let target_order = (spec.order as usize).clamp(1, 2);
             let sampled = tf.sample_dofs(&model.solver_mesh(), &model.domain_name_map(), target_order)?;
@@ -252,6 +278,9 @@ fn solve_spec_with_inputs(
                     p.id(),
                     ex.owner
                 )));
+            }
+            if ex.role == "heat_source" {
+                ctx.transferred_input_lists.entry(ex.role.to_string()).or_default().push((tf.clone(), 1.0));
             }
             ctx.inputs.insert(ex.role.to_string(), sampled.values);
             ctx.transferred_inputs.insert(ex.role.to_string(), tf);
@@ -281,6 +310,7 @@ pub fn solve_coupled(
     done_before: &[(String, SolveResult)],
 ) -> Result<CoupledSolveOutput, Error> {
     let shared = Arc::new(model.shallow_clone());
+    let empty_models = BTreeMap::new();
     solve_coupled_models(
         registry,
         project,
@@ -292,11 +322,40 @@ pub fn solve_coupled(
         library,
         progress,
         done_before,
+        &empty_models,
     )
 }
 
 /// Like [`solve_coupled`], allowing `source_spec` and `heat_spec` to execute on distinct per-physics
 /// [`MeshedModel`] instances (`ADR 135` + `ADR 139`).
+#[allow(clippy::too_many_arguments)]
+struct MultiCoupledSolveOutput {
+    aux_result: Option<SolveResult>,
+    ems_result: Option<SolveResult>,
+    sms_result: Option<SolveResult>,
+    heat_result: SolveResult,
+    iterations: usize,
+    residual_history: Vec<f64>,
+    rel_residual: f64,
+}
+
+#[derive(Default)]
+struct ModeTrackState {
+    opt_ref: Option<(SolveResult, usize)>,
+    stokes_ref: Option<(SolveResult, usize)>,
+    mech_ref: Option<(SolveResult, usize)>,
+}
+
+struct ConvergedMultiState {
+    aux_res: Option<SolveResult>,
+    ems_res: Option<SolveResult>,
+    sms_res: Option<SolveResult>,
+    heat_res: SolveResult,
+    brillouin: Option<BrillouinHeatingField>,
+    step_num: usize,
+    rel_inf: f64,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn solve_coupled_models(
     registry: &Registry,
@@ -309,7 +368,79 @@ pub(crate) fn solve_coupled_models(
     library: &Arc<femcore::material::Library>,
     progress: &Arc<Progress>,
     done_before: &[(String, SolveResult)],
+    chain_models: &BTreeMap<String, Arc<MeshedModel>>,
 ) -> Result<CoupledSolveOutput, Error> {
+    let (aux_pair, ems_pair) = if source_spec.physics == heat_spec.physics {
+        (Some((src_model, source_spec)), None)
+    } else if source_spec.physics == "ems" {
+        (None, Some((src_model, source_spec)))
+    } else {
+        (Some((src_model, source_spec)), None)
+    };
+    let out = solve_coupled_multi_models(
+        registry,
+        project,
+        aux_pair,
+        ems_pair,
+        None,
+        heat_model,
+        heat_spec,
+        cfg,
+        library,
+        progress,
+        done_before,
+        chain_models,
+    )?;
+    let source_result = out
+        .aux_result
+        .or(out.ems_result)
+        .ok_or_else(|| Error::Solver("coupled loop did not produce a source SolveResult".into()))?;
+    Ok(CoupledSolveOutput {
+        source_result,
+        heat_result: out.heat_result,
+        iterations: out.iterations,
+        residual_history: out.residual_history,
+        rel_residual: out.rel_residual,
+    })
+}
+
+fn attach_brillouin_scalars(res: &mut SolveResult, bf: &BrillouinHeatingField) {
+    res.scalars.push(("coupled_brillouin_p_sbs_w".into(), Scalar::Num(bf.p_sbs_w)));
+    res.scalars.push(("coupled_brillouin_p_heat_w".into(), Scalar::Num(bf.p_heat_w)));
+    if let Some(p_per_m) = bf.p_sbs_w_per_m {
+        res.scalars.push(("coupled_brillouin_p_sbs_w_per_m".into(), Scalar::Num(p_per_m)));
+    }
+    if let Some(ph_per_m) = bf.p_heat_w_per_m {
+        res.scalars.push(("coupled_brillouin_p_heat_w_per_m".into(), Scalar::Num(ph_per_m)));
+    }
+    res.scalars.push(("coupled_brillouin_f_visc".into(), Scalar::Num(bf.f_visc)));
+    res.scalars.push(("coupled_brillouin_gamma_b_hz".into(), Scalar::Num(bf.gamma_b_hz)));
+    if let Some(teff) = bf.t_eff_k {
+        res.scalars.push(("coupled_brillouin_t_eff_k".into(), Scalar::Num(teff)));
+    }
+    if let Some(nth) = bf.n_th_phonons {
+        res.scalars.push(("coupled_brillouin_n_th_phonons".into(), Scalar::Num(nth)));
+    }
+    res.scalars.push(("coupled_brillouin_peak_q_w_per_m3".into(), Scalar::Num(bf.peak_q_sbs_w_per_m3)));
+    res.scalars.push(("coupled_brillouin_optical_mode".into(), Scalar::Num(bf.report.optical_mode as f64)));
+    res.scalars.push(("coupled_brillouin_mechanical_mode".into(), Scalar::Num(bf.report.mechanical_mode as f64)));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_coupled_multi_models(
+    registry: &Registry,
+    project: &Project,
+    aux_src: Option<(&Arc<MeshedModel>, &ProblemSpec)>,
+    ems_src: Option<(&Arc<MeshedModel>, &ProblemSpec)>,
+    sms_src: Option<(&Arc<MeshedModel>, &ProblemSpec)>,
+    heat_model: &Arc<MeshedModel>,
+    heat_spec: &ProblemSpec,
+    cfg: &CoupledLoopConfig,
+    library: &Arc<femcore::material::Library>,
+    progress: &Arc<Progress>,
+    done_before: &[(String, SolveResult)],
+    chain_models: &BTreeMap<String, Arc<MeshedModel>>,
+) -> Result<MultiCoupledSolveOutput, Error> {
     if cfg.max_iters < 1 {
         return Err(Error::invalid("coupled_loop.max_iters must be >= 1"));
     }
@@ -319,19 +450,50 @@ pub(crate) fn solve_coupled_models(
     if !(cfg.source_scale >= 0.0 && cfg.source_scale.is_finite()) {
         return Err(Error::invalid("coupled_loop.source_scale must be a non-negative finite number"));
     }
+    if let Some(b) = &cfg.brillouin {
+        if ems_src.is_none() || sms_src.is_none() {
+            return Err(Error::invalid("coupled_loop.brillouin requires both 'ems' and 'sms' alongside 'dfs'"));
+        }
+        crate::project::validate_brillouin_loop_config(b)?;
+    }
 
-    let src_view = project_view(project, &source_spec.physics);
+    let mut loop_models = chain_models.clone();
+    if let Some((am, aspec)) = aux_src {
+        loop_models.insert(aspec.physics.clone(), am.clone());
+    }
+    if let Some((em, espec)) = ems_src {
+        loop_models.insert(espec.physics.clone(), em.clone());
+    }
+    if let Some((sm, sspec)) = sms_src {
+        loop_models.insert(sspec.physics.clone(), sm.clone());
+    }
+    loop_models.insert(heat_spec.physics.clone(), heat_model.clone());
+
+    let aux_view = aux_src.map(|(_, s)| project_view(project, &s.physics));
+    let ems_view = ems_src.map(|(_, s)| project_view(project, &s.physics));
+    let sms_view = sms_src.map(|(_, s)| project_view(project, &s.physics));
     let heat_view = project_view(project, &heat_spec.physics);
 
     // 1. Baseline thermal solve (zero imported heat source) to establish physical initial state T^(0).
-    let heat_init =
-        solve_spec_with_inputs(registry, &heat_view, heat_model, heat_spec, library, progress, done_before, &[])?;
-    let t0_field = exported(registry, &heat_spec.physics, &heat_init, "temperature").ok_or_else(|| {
-        Error::invalid(format!(
-            "coupled thermal problem '{}' ('{}') did not export a 'temperature' field",
-            heat_spec.physics, heat_spec.study.kind
-        ))
-    })?;
+    let heat_init = solve_spec_with_inputs(
+        registry,
+        &heat_view,
+        heat_model,
+        heat_spec,
+        library,
+        progress,
+        done_before,
+        &loop_models,
+        &[],
+    )?;
+    let (_, init_sol, t0_field) =
+        exported_entry(registry, &heat_spec.physics, &heat_init, "temperature").ok_or_else(|| {
+            Error::invalid(format!(
+                "coupled thermal problem '{}' ('{}') did not export a 'temperature' field",
+                heat_spec.physics, heat_spec.study.kind
+            ))
+        })?;
+    let init_t_cell_fields = init_sol.cell_fields.clone();
     let t0 = &t0_field.values;
     if t0.is_empty() || t0.iter().any(|v| !v.is_finite()) {
         return Err(Error::NonFinite("initial thermal field T^(0) is empty or non-finite".into()));
@@ -339,12 +501,7 @@ pub(crate) fn solve_coupled_models(
     let t_name = t0_field.name.clone();
     let t_unit = t0_field.unit.clone();
     let heat_order = heat_init.field_sample_order();
-
-    let captured_err: RefCell<Option<Error>> = RefCell::new(None);
-    let converged_pair: RefCell<Option<(SolveResult, SolveResult, usize, f64)>> = RefCell::new(None);
-    let last_pair: RefCell<Option<(SolveResult, SolveResult, usize, f64)>> = RefCell::new(None);
-    let residual_history: RefCell<Vec<f64>> = RefCell::new(Vec::new());
-    let eval_counter: RefCell<usize> = RefCell::new(0);
+    let heat_target_order = (heat_spec.order as usize).clamp(1, 2);
 
     // Smooth C^1 positive-Kelvin diffeomorphism `psi: R -> (0, inf)` that is the exact identity `psi(u) == u`
     // for all `u >= t_floor` (preserving exact linear/multisecant Anderson convergence in Kelvin `T`) while
@@ -368,175 +525,608 @@ pub(crate) fn solve_coupled_models(
     };
     let u0: Vec<f64> = t0.iter().map(|&tk| psi_from_kelvin(tk)).collect();
 
-    let mut g_map = |u: &[f64], gu: &mut [f64]| {
-        if captured_err.borrow().is_some() {
-            gu.fill(f64::NAN);
-            return;
-        }
-        if u.iter().any(|v| !v.is_finite()) {
-            *captured_err.borrow_mut() =
-                Some(Error::NonFinite("non-finite temperature vector encountered in Anderson step".into()));
-            gu.fill(f64::NAN);
-            return;
-        }
-        let step_num = {
-            let mut c = eval_counter.borrow_mut();
-            *c += 1;
-            *c
-        };
-        let t_cur: Vec<f64> = u.iter().map(|&ui| psi_to_kelvin(ui)).collect();
+    type MultiPassResult = Result<(ConvergedMultiState, Vec<f64>), (Option<Error>, Option<f64>, usize)>;
+    let run_pass = |depth: usize, beta: f64| -> MultiPassResult {
+        let captured_err: RefCell<Option<Error>> = RefCell::new(None);
+        let converged_state: RefCell<Option<ConvergedMultiState>> = RefCell::new(None);
+        let last_rel: RefCell<Option<f64>> = RefCell::new(None);
+        let residual_history: RefCell<Vec<f64>> = RefCell::new(Vec::new());
+        let eval_counter: RefCell<usize> = RefCell::new(0);
+        let track_state: RefCell<ModeTrackState> = RefCell::new(ModeTrackState::default());
 
-        let temp_extra = ExtraCoupledInput {
-            role: "temperature",
-            owner: &heat_spec.physics,
-            field: Field::scalar(&t_name, &t_unit, t_cur.clone()),
-            src_model: heat_model,
-            order: heat_order,
-        };
-        let src_res = match solve_spec_with_inputs(
-            registry,
-            &src_view,
-            src_model,
-            source_spec,
-            library,
-            progress,
-            done_before,
-            &[temp_extra],
-        ) {
-            Ok(r) => r,
-            Err(e) => {
-                *captured_err.borrow_mut() = Some(e);
+        let mut g_map = |u: &[f64], gu: &mut [f64]| {
+            if captured_err.borrow().is_some() {
                 gu.fill(f64::NAN);
                 return;
             }
-        };
-
-        let (q_name, q_order, mut q_imp) = match exported(registry, &source_spec.physics, &src_res, "heat_source") {
-            Some(qf) => (qf.name.clone(), src_res.field_sample_order(), qf.values.clone()),
-            None => ("Q_opt".to_string(), 1usize, vec![0.0; src_model.solver_mesh().n_points()]),
-        };
-        if (cfg.source_scale - 1.0).abs() > 0.0 {
-            for qv in &mut q_imp {
-                *qv *= cfg.source_scale;
-            }
-        }
-        let heat_extra = ExtraCoupledInput {
-            role: "heat_source",
-            owner: &source_spec.physics,
-            field: Field::scalar(q_name, "W/m^3", q_imp),
-            src_model,
-            order: q_order,
-        };
-
-        let heat_res = match solve_spec_with_inputs(
-            registry,
-            &heat_view,
-            heat_model,
-            heat_spec,
-            library,
-            progress,
-            done_before,
-            &[heat_extra],
-        ) {
-            Ok(r) => r,
-            Err(e) => {
-                *captured_err.borrow_mut() = Some(e);
+            if u.iter().any(|v| !v.is_finite()) {
+                *captured_err.borrow_mut() =
+                    Some(Error::NonFinite("non-finite temperature vector encountered in coupled step".into()));
                 gu.fill(f64::NAN);
                 return;
             }
-        };
+            let step_num = {
+                let mut c = eval_counter.borrow_mut();
+                *c += 1;
+                *c
+            };
+            let t_cur: Vec<f64> = u.iter().map(|&ui| psi_to_kelvin(ui)).collect();
 
-        let Some(t_next_field) = exported(registry, &heat_spec.physics, &heat_res, "temperature") else {
-            *captured_err.borrow_mut() =
-                Some(Error::Solver("thermal step inside coupled loop produced no 'temperature' field".into()));
-            gu.fill(f64::NAN);
-            return;
-        };
-        let t_next = &t_next_field.values;
-        if t_next.len() != u.len() || t_next.iter().any(|v| !v.is_finite()) {
-            *captured_err.borrow_mut() =
-                Some(Error::NonFinite("thermal step inside coupled loop produced non-finite temperature".into()));
-            gu.fill(f64::NAN);
-            return;
-        }
+            let temp_extra = ExtraCoupledInput {
+                role: "temperature",
+                owner: &heat_spec.physics,
+                field: Field::scalar(&t_name, &t_unit, t_cur.clone()),
+                cell_fields: init_t_cell_fields.clone(),
+                src_model: heat_model,
+                order: heat_order,
+            };
 
-        let diff_inf = t_next.iter().zip(&t_cur).map(|(&tn, &tk)| (tn - tk).abs()).fold(0.0_f64, f64::max);
-        let norm_t_inf = t_cur.iter().map(|&tk| tk.abs()).fold(1.0_f64, f64::max);
-        let rel_inf = diff_inf / norm_t_inf;
-        residual_history.borrow_mut().push(rel_inf);
+            let aux_res = match (aux_src, aux_view.as_ref()) {
+                (Some((am, aspec)), Some(av)) => match solve_spec_with_inputs(
+                    registry,
+                    av,
+                    am,
+                    aspec,
+                    library,
+                    progress,
+                    done_before,
+                    &loop_models,
+                    std::slice::from_ref(&temp_extra),
+                ) {
+                    Ok(r) => Some(r),
+                    Err(e) => {
+                        *captured_err.borrow_mut() = Some(e);
+                        gu.fill(f64::NAN);
+                        return;
+                    }
+                },
+                _ => None,
+            };
 
-        if rel_inf <= cfg.rtol {
-            *converged_pair.borrow_mut() = Some((src_res, heat_res, step_num, rel_inf));
-            // Zero fixed-point residual `fk = gu - u = 0` so `snes::anderson` exits cleanly without an extra solve.
-            gu.copy_from_slice(u);
-        } else {
-            for (gui, &tn) in gu.iter_mut().zip(t_next) {
-                *gui = psi_from_kelvin(tn);
+            let ems_res = match (ems_src, ems_view.as_ref()) {
+                (Some((em, espec)), Some(ev)) => match solve_spec_with_inputs(
+                    registry,
+                    ev,
+                    em,
+                    espec,
+                    library,
+                    progress,
+                    done_before,
+                    &loop_models,
+                    std::slice::from_ref(&temp_extra),
+                ) {
+                    Ok(r) => Some(r),
+                    Err(e) => {
+                        *captured_err.borrow_mut() = Some(e);
+                        gu.fill(f64::NAN);
+                        return;
+                    }
+                },
+                _ => None,
+            };
+
+            let sms_res = match (sms_src, sms_view.as_ref()) {
+                (Some((sm, sspec)), Some(sv)) => {
+                    let mut sms_done = done_before.to_vec();
+                    if let Some(ref er) = ems_res {
+                        sms_done.push(("ems".into(), er.clone()));
+                    }
+                    match solve_spec_with_inputs(
+                        registry,
+                        sv,
+                        sm,
+                        sspec,
+                        library,
+                        progress,
+                        &sms_done,
+                        &loop_models,
+                        std::slice::from_ref(&temp_extra),
+                    ) {
+                        Ok(r) => Some(r),
+                        Err(e) => {
+                            *captured_err.borrow_mut() = Some(e);
+                            gu.fill(f64::NAN);
+                            return;
+                        }
+                    }
+                }
+                _ => None,
+            };
+
+            // Collect optical / auxiliary heat sources (always backwards-compatible when brillouin is None)
+            struct OwnedHeatSource<'a> {
+                name: String,
+                owner: &'a str,
+                values: Vec<f64>,
+                cell_fields: Vec<nyx_physics::CellField>,
+                src_model: &'a Arc<MeshedModel>,
+                order: usize,
             }
-            *last_pair.borrow_mut() = Some((src_res, heat_res, step_num, rel_inf));
-        }
-    };
+            fn push_exported_heat<'a>(
+                registry: &Registry,
+                cfg: &CoupledLoopConfig,
+                spec: &'a ProblemSpec,
+                res: &SolveResult,
+                src_model: &'a Arc<MeshedModel>,
+                out: &mut Vec<OwnedHeatSource<'a>>,
+            ) {
+                if let Some((_, s_sol, qf)) = exported_entry(registry, &spec.physics, res, "heat_source") {
+                    let mut q_imp = qf.values.clone();
+                    if (cfg.source_scale - 1.0).abs() > 0.0 {
+                        for qv in &mut q_imp {
+                            *qv *= cfg.source_scale;
+                        }
+                    }
+                    out.push(OwnedHeatSource {
+                        name: qf.name.clone(),
+                        owner: &spec.physics,
+                        values: q_imp,
+                        cell_fields: s_sol.cell_fields.clone(),
+                        src_model,
+                        order: res.field_sample_order(),
+                    });
+                } else if cfg.brillouin.is_none() {
+                    let q_len = src_model.solver_mesh().n_points();
+                    out.push(OwnedHeatSource {
+                        name: "Q_opt".into(),
+                        owner: &spec.physics,
+                        values: vec![0.0; q_len],
+                        cell_fields: Vec::new(),
+                        src_model,
+                        order: 1,
+                    });
+                }
+            }
+            let mut owned_sources: Vec<OwnedHeatSource<'_>> = Vec::new();
+            if let (Some((am, aspec)), Some(ref ar)) = (aux_src, &aux_res) {
+                push_exported_heat(registry, cfg, aspec, ar, am, &mut owned_sources);
+            }
+            if let (Some((em, espec)), Some(ref er)) = (ems_src, &ems_res) {
+                push_exported_heat(registry, cfg, espec, er, em, &mut owned_sources);
+            }
 
-    let fp_opts = FixedPointOptions {
-        rtol: 0.0,
-        atol: 0.0,
-        max_it: cfg.max_iters.saturating_sub(1),
-        beta: 1.0,
-        depth: cfg.anderson_m,
-    };
-    let _anderson_out = anderson(&mut g_map, &u0, &fp_opts);
+            let mut brillouin_step: Option<BrillouinHeatingField> = None;
+            if let Some(b_cfg) = &cfg.brillouin {
+                let (em, espec) = ems_src.expect("validated above");
+                let (sm, sspec) = sms_src.expect("validated above");
+                let er = ems_res.as_ref().expect("solved above");
+                let sr = sms_res.as_ref().expect("solved above");
 
-    if let Some(err) = captured_err.into_inner() {
-        return Err(err);
-    }
-    let hist = residual_history.into_inner();
-    let Some((mut src_res, mut heat_res, iterations, rel_residual)) = converged_pair.into_inner() else {
-        let last_rel = last_pair.into_inner().map_or(f64::NAN, |(_, _, _, r)| r);
-        return Err(Error::Solver(format!(
-            "coupled Anderson loop did not converge within {} iterations (relative L_inf temperature residual {:.3e} > rtol {:.3e})",
-            cfg.max_iters, last_rel, cfg.rtol
-        )));
-    };
+                let req_opt = b_cfg.optical_mode.saturating_sub(1);
+                if req_opt >= er.solutions.len() {
+                    *captured_err.borrow_mut() = Some(Error::invalid(format!(
+                        "coupled_loop.brillouin.optical_mode {} out of bounds (ems has {} solution(s))",
+                        b_cfg.optical_mode,
+                        er.solutions.len()
+                    )));
+                    gu.fill(f64::NAN);
+                    return;
+                }
+                let req_stokes = b_cfg.stokes_mode.map(|m| m.saturating_sub(1));
+                if let Some(si) = req_stokes {
+                    if si >= er.solutions.len() {
+                        *captured_err.borrow_mut() = Some(Error::invalid(format!(
+                            "coupled_loop.brillouin.stokes_mode {} out of bounds (ems has {} solution(s))",
+                            si + 1,
+                            er.solutions.len()
+                        )));
+                        gu.fill(f64::NAN);
+                        return;
+                    }
+                }
+                let req_mech = b_cfg.mechanical_mode.saturating_sub(1);
+                if req_mech >= sr.solutions.len() {
+                    *captured_err.borrow_mut() = Some(Error::invalid(format!(
+                        "coupled_loop.brillouin.mechanical_mode {} out of bounds (sms has {} solution(s))",
+                        b_cfg.mechanical_mode,
+                        sr.solutions.len()
+                    )));
+                    gu.fill(f64::NAN);
+                    return;
+                }
 
-    let summary_line = format!(
-        "coupled Anderson loop (m = {}): converged in {} iteration(s), ||dT||_inf / max(1, ||T||_inf) = {:.3e} <= {:.3e}",
-        cfg.anderson_m, iterations, rel_residual, cfg.rtol
-    );
-    src_res.scalars.push(("coupled_iterations".into(), Scalar::Num(iterations as f64)));
-    src_res.scalars.push(("coupled_rel_residual".into(), Scalar::Num(rel_residual)));
-    src_res.log.push(summary_line.clone());
-
-    heat_res.scalars.push(("coupled_iterations".into(), Scalar::Num(iterations as f64)));
-    heat_res.scalars.push(("coupled_rel_residual".into(), Scalar::Num(rel_residual)));
-    heat_res.log.push(summary_line);
-
-    // When running intra-physics electrothermal (`dfs::conduction <-> dfs::heat_stationary`), expose
-    // `P_joule (W)` and matching-order `V` / `Q_joule` directly on `heat_res` so single-physics `Project`
-    // callers can inspect both electrical and thermal quantities on `"dfs"`.
-    if source_spec.physics == heat_spec.physics {
-        if let Some((_, Scalar::Num(pj))) = src_res.scalars.iter().find(|(k, _)| k == "P_joule (W)") {
-            heat_res.scalars.push(("P_joule (W)".into(), Scalar::Num(*pj * cfg.source_scale)));
-        }
-        if let (Some(src_sol), Some(heat_sol)) = (src_res.solutions.last(), heat_res.solutions.last_mut()) {
-            let n_expect = heat_sol.field("T").map_or(0, |f| f.values.len());
-            for fname in ["V", "Q_joule"] {
-                if heat_sol.field(fname).is_none() {
-                    if let Some(f) = src_sol.field(fname).filter(|f| f.values.len() == n_expect) {
-                        let vals = if fname == "Q_joule" && (cfg.source_scale - 1.0).abs() > 0.0 {
-                            f.values.iter().map(|&v| v * cfg.source_scale).collect()
+                let mut ts = track_state.borrow_mut();
+                let opt_idx = if b_cfg.track_mode {
+                    if let Some((ref r_res, r_idx)) = ts.opt_ref {
+                        match track_mode_index(em.mesh(), r_res, r_idx, er) {
+                            Ok((idx, _)) => idx,
+                            Err(e) => {
+                                *captured_err.borrow_mut() = Some(e);
+                                gu.fill(f64::NAN);
+                                return;
+                            }
+                        }
+                    } else {
+                        ts.opt_ref = Some((er.clone(), req_opt));
+                        req_opt
+                    }
+                } else {
+                    req_opt
+                };
+                let stokes_idx = match req_stokes {
+                    Some(si) if b_cfg.track_mode => {
+                        if let Some((ref r_res, r_idx)) = ts.stokes_ref {
+                            match track_mode_index(em.mesh(), r_res, r_idx, er) {
+                                Ok((idx, _)) => Some(idx),
+                                Err(e) => {
+                                    *captured_err.borrow_mut() = Some(e);
+                                    gu.fill(f64::NAN);
+                                    return;
+                                }
+                            }
                         } else {
-                            f.values.clone()
-                        };
-                        heat_sol.fields.push(Field::scalar(fname, &f.unit, vals));
+                            ts.stokes_ref = Some((er.clone(), si));
+                            Some(si)
+                        }
+                    }
+                    other => other,
+                };
+                let mech_idx = if b_cfg.track_mode {
+                    if let Some((ref r_res, r_idx)) = ts.mech_ref {
+                        match track_mode_index(sm.mesh(), r_res, r_idx, sr) {
+                            Ok((idx, _)) => idx,
+                            Err(e) => {
+                                *captured_err.borrow_mut() = Some(e);
+                                gu.fill(f64::NAN);
+                                return;
+                            }
+                        }
+                    } else {
+                        ts.mech_ref = Some((sr.clone(), req_mech));
+                        req_mech
+                    }
+                } else {
+                    req_mech
+                };
+                drop(ts);
+
+                let scattering =
+                    if matches!(b_cfg.scattering.trim().to_ascii_lowercase().as_str(), "forward" | "fwd" | "fsbs") {
+                        ScatteringDirection::Forward
+                    } else {
+                        ScatteringDirection::Backward
+                    };
+                let dflt = OptomechanicsOptions::default();
+                let mut opts = OptomechanicsOptions {
+                    optical_mode_index: opt_idx,
+                    stokes_mode_index: stokes_idx,
+                    mechanical_mode_index: mech_idx,
+                    length_m: b_cfg.length_m.unwrap_or(dflt.length_m),
+                    scattering,
+                    ..dflt
+                };
+
+                let mut temp_res = heat_init.clone();
+                if let Some(sol0) = temp_res.solutions.first_mut() {
+                    if let Some(f) = sol0.fields.iter_mut().find(|f| f.name == t_name) {
+                        f.values = t_cur.clone();
+                    }
+                }
+                let empty_keys = BTreeSet::new();
+                crate::analyse::populate_optomechanics_options_from_specs(
+                    registry,
+                    Some(library),
+                    em.as_ref(),
+                    Some(espec),
+                    er,
+                    sm.as_ref(),
+                    Some(sspec),
+                    sr,
+                    Some((heat_model.as_ref(), &temp_res)),
+                    &empty_keys,
+                    &mut opts,
+                );
+                let b_params = BrillouinHeatingParams {
+                    pump_power_w: b_cfg.pump_power_w,
+                    stokes_power_w: b_cfg.stokes_power_w,
+                    length_m: b_cfg.length_m,
+                    q_mech_override: b_cfg.q_mech_override,
+                    f_visc_override: b_cfg.f_visc_override,
+                    anti_stokes: b_cfg.anti_stokes,
+                };
+                let b_field =
+                    match compute_brillouin_phonon_heating(em.mesh(), er, None, sm.mesh(), sr, &opts, &b_params) {
+                        Ok(bf) => bf,
+                        Err(e) => {
+                            *captured_err.borrow_mut() = Some(e);
+                            gu.fill(f64::NAN);
+                            return;
+                        }
+                    };
+                let same_sms_heat = std::ptr::eq(Arc::as_ptr(sm), Arc::as_ptr(heat_model))
+                    || same_simplex_mesh(&sm.solver_mesh(), &heat_model.solver_mesh());
+                let (q_sbs_for_input, q_sbs_order) = if same_sms_heat && heat_target_order > 1 {
+                    match b_field.prolongate_to_order(sm.mesh(), heat_target_order) {
+                        Ok(v) => (v, heat_target_order),
+                        Err(e) => {
+                            *captured_err.borrow_mut() = Some(e);
+                            gu.fill(f64::NAN);
+                            return;
+                        }
+                    }
+                } else {
+                    (b_field.q_sbs_p1.clone(), 1usize)
+                };
+                let q_sbs_cell = b_field.q_sbs_cell_p1.clone();
+                let q_sbs_nloc = sm.solver_mesh().dim + 1;
+                brillouin_step = Some(b_field);
+                owned_sources.push(OwnedHeatSource {
+                    name: "Q_sbs".into(),
+                    owner: &sspec.physics,
+                    values: q_sbs_for_input,
+                    cell_fields: vec![nyx_physics::CellField {
+                        name: "Q_sbs".into(),
+                        unit: "W/m^3".into(),
+                        nloc: q_sbs_nloc,
+                        re: q_sbs_cell,
+                        im: Vec::new(),
+                        sample_order: Some(1),
+                    }],
+                    src_model: sm,
+                    order: q_sbs_order,
+                });
+            }
+
+            let heat_extras: Vec<ExtraCoupledInput<'_>> = owned_sources
+                .iter()
+                .map(|s| ExtraCoupledInput {
+                    role: "heat_source",
+                    owner: s.owner,
+                    field: Field::scalar(&s.name, "W/m^3", s.values.clone()),
+                    cell_fields: s.cell_fields.clone(),
+                    src_model: s.src_model,
+                    order: s.order,
+                })
+                .collect();
+
+            let heat_res = match solve_spec_with_inputs(
+                registry,
+                &heat_view,
+                heat_model,
+                heat_spec,
+                library,
+                progress,
+                done_before,
+                &loop_models,
+                &heat_extras,
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    *captured_err.borrow_mut() = Some(e);
+                    gu.fill(f64::NAN);
+                    return;
+                }
+            };
+
+            let Some(t_next_field) = exported(registry, &heat_spec.physics, &heat_res, "temperature") else {
+                *captured_err.borrow_mut() =
+                    Some(Error::Solver("thermal step inside coupled loop produced no 'temperature' field".into()));
+                gu.fill(f64::NAN);
+                return;
+            };
+            let t_next = &t_next_field.values;
+            if t_next.len() != u.len() || t_next.iter().any(|v| !v.is_finite()) {
+                *captured_err.borrow_mut() =
+                    Some(Error::NonFinite("thermal step inside coupled loop produced non-finite temperature".into()));
+                gu.fill(f64::NAN);
+                return;
+            }
+
+            let diff_inf = t_next.iter().zip(&t_cur).map(|(&tn, &tk)| (tn - tk).abs()).fold(0.0_f64, f64::max);
+            let norm_t_inf = t_cur.iter().map(|&tk| tk.abs()).fold(1.0_f64, f64::max);
+            let rel_inf = diff_inf / norm_t_inf;
+            residual_history.borrow_mut().push(rel_inf);
+
+            if rel_inf <= cfg.rtol {
+                *converged_state.borrow_mut() = Some(ConvergedMultiState {
+                    aux_res,
+                    ems_res,
+                    sms_res,
+                    heat_res,
+                    brillouin: brillouin_step,
+                    step_num,
+                    rel_inf,
+                });
+                // Zero fixed-point residual `fk = gu - u = 0` so `snes::anderson` exits cleanly without an extra solve.
+                gu.copy_from_slice(u);
+            } else {
+                for (gui, &tn) in gu.iter_mut().zip(t_next) {
+                    *gui = psi_from_kelvin(tn);
+                }
+                *last_rel.borrow_mut() = Some(rel_inf);
+            }
+        };
+
+        let fp_opts = FixedPointOptions { rtol: 0.0, atol: 0.0, max_it: cfg.max_iters.saturating_sub(1), beta, depth };
+        let _anderson_out = anderson(&mut g_map, &u0, &fp_opts);
+
+        let steps = *eval_counter.borrow();
+        let err = captured_err.into_inner();
+        let conv = converged_state.into_inner();
+        let lr = last_rel.into_inner();
+        let hist = residual_history.into_inner();
+
+        if let Some(e) = err {
+            return Err((Some(e), lr, steps));
+        }
+        if let Some(st) = conv {
+            Ok((st, hist))
+        } else {
+            Err((None, lr, steps))
+        }
+    };
+
+    let init_beta = if cfg.anderson_m == 0 { cfg.picard_damping.unwrap_or(1.0) } else { 1.0 };
+    let mut used_picard_fallback = false;
+    let (mut state, hist) = match run_pass(cfg.anderson_m, init_beta) {
+        Ok(res) => res,
+        Err((err_opt, last_rel, steps)) => {
+            let can_fallback = cfg.anderson_m > 0
+                && cfg.max_iters >= 2
+                && match &err_opt {
+                    None => true,
+                    Some(Error::NonFinite(_)) => steps > 1,
+                    _ => false,
+                };
+            if can_fallback {
+                let beta_fb = cfg.picard_damping.unwrap_or(0.5);
+                match run_pass(0, beta_fb) {
+                    Ok(res) => {
+                        used_picard_fallback = true;
+                        res
+                    }
+                    Err((Some(e), _, _)) => return Err(e),
+                    Err((None, lr2, _)) => {
+                        let final_rel = lr2.or(last_rel).unwrap_or(f64::NAN);
+                        return Err(Error::Solver(format!(
+                            "coupled loop did not converge within {} Anderson + Picard fallback (beta = {beta_fb}) iterations (relative L_inf temperature residual {:.3e} > rtol {:.3e})",
+                            cfg.max_iters, final_rel, cfg.rtol
+                        )));
+                    }
+                }
+            } else if let Some(e) = err_opt {
+                return Err(e);
+            } else {
+                let final_rel = last_rel.unwrap_or(f64::NAN);
+                return Err(Error::Solver(format!(
+                    "coupled Anderson loop did not converge within {} iterations (relative L_inf temperature residual {:.3e} > rtol {:.3e})",
+                    cfg.max_iters, final_rel, cfg.rtol
+                )));
+            }
+        }
+    };
+
+    let iterations = state.step_num;
+    let rel_residual = state.rel_inf;
+    let summary_line = if used_picard_fallback {
+        let beta_fb = cfg.picard_damping.unwrap_or(0.5);
+        format!(
+            "coupled damped Picard fallback (beta = {beta_fb}): converged in {iterations} iteration(s), ||dT||_inf / max(1, ||T||_inf) = {rel_residual:.3e} <= {:.3e}",
+            cfg.rtol
+        )
+    } else {
+        format!(
+            "coupled Anderson loop (m = {}): converged in {iterations} iteration(s), ||dT||_inf / max(1, ||T||_inf) = {rel_residual:.3e} <= {:.3e}",
+            cfg.anderson_m, cfg.rtol
+        )
+    };
+
+    let stamp = |r: &mut SolveResult| {
+        r.scalars.push(("coupled_iterations".into(), Scalar::Num(iterations as f64)));
+        r.scalars.push(("coupled_rel_residual".into(), Scalar::Num(rel_residual)));
+        if used_picard_fallback {
+            r.scalars.push(("coupled_picard_fallback".into(), Scalar::Num(1.0)));
+        }
+        r.log.push(summary_line.clone());
+    };
+    if let Some(ref mut ar) = state.aux_res {
+        stamp(ar);
+    }
+    if let Some(ref mut er) = state.ems_res {
+        stamp(er);
+    }
+    if let Some(ref mut sr) = state.sms_res {
+        stamp(sr);
+    }
+    stamp(&mut state.heat_res);
+
+    // Expose Brillouin phonon heating telemetry and cell-scoped `"Q_sbs"` on `heat_res` and `sms_res` when active.
+    if let Some(ref bf) = state.brillouin {
+        attach_brillouin_scalars(&mut state.heat_res, bf);
+        if let Some(ref mut sr) = state.sms_res {
+            attach_brillouin_scalars(sr, bf);
+        }
+        if let (Some((sm, _)), Some(heat_sol)) = (sms_src, state.heat_res.solutions.last_mut()) {
+            let n_expect = heat_sol.field("T").map_or(0, |f| f.values.len());
+            if n_expect > 0 && !heat_sol.cell_fields.iter().any(|c| c.name == "Q_sbs") {
+                let same_sms_heat = std::ptr::eq(Arc::as_ptr(sm), Arc::as_ptr(heat_model))
+                    || same_simplex_mesh(&sm.solver_mesh(), &heat_model.solver_mesh());
+                let heat_disc = heat_model.solver_mesh();
+                let heat_nloc = heat_disc.nloc(heat_target_order);
+                if same_sms_heat {
+                    if let Ok(q_cell) = bf.prolongate_cell_to_order(sm.mesh(), heat_target_order) {
+                        if q_cell.len() == heat_disc.n_cells() * heat_nloc {
+                            heat_sol.cell_fields.push(nyx_physics::CellField {
+                                name: "Q_sbs".into(),
+                                unit: "W/m^3".into(),
+                                nloc: heat_nloc,
+                                re: q_cell,
+                                im: vec![],
+                                sample_order: None,
+                            });
+                        }
+                    }
+                } else {
+                    let sm_disc = sm.solver_mesh();
+                    if let (Ok(src_idx), Ok(tgt_idx)) = (
+                        TransferIndex::new(
+                            SourceMesh::Simplex(&sm_disc),
+                            &sm.domain_name_map(),
+                            TransferOptions::default(),
+                        ),
+                        TransferIndex::new(
+                            SourceMesh::Simplex(&heat_disc),
+                            &heat_model.domain_name_map(),
+                            TransferOptions::default(),
+                        ),
+                    ) {
+                        let src_field = SourceField::Cell { values: &bf.q_sbs_cell_p1, order: 1 };
+                        if let Ok(proj) = project_scalar_conservative_weighted(
+                            &src_idx,
+                            &src_field,
+                            &tgt_idx,
+                            heat_target_order,
+                            MassKind::Consistent,
+                            bf.report.axisymmetric,
+                        ) {
+                            if proj.cell_values.len() == heat_disc.n_cells() * heat_nloc {
+                                heat_sol.cell_fields.push(nyx_physics::CellField {
+                                    name: "Q_sbs".into(),
+                                    unit: "W/m^3".into(),
+                                    nloc: heat_nloc,
+                                    re: proj.cell_values,
+                                    im: vec![],
+                                    sample_order: None,
+                                });
+                            }
+                        }
                     }
                 }
             }
         }
     }
 
-    Ok(CoupledSolveOutput {
-        source_result: src_res,
-        heat_result: heat_res,
+    // When running intra-physics electrothermal (`dfs::conduction <-> dfs::heat_stationary`), expose
+    // `P_joule (W)` and matching-order `V` / `Q_joule` directly on `heat_res` so single-physics `Project`
+    // callers can inspect both electrical and thermal quantities on `"dfs"`.
+    if let (Some((_, aspec)), Some(ref ar)) = (aux_src, &state.aux_res) {
+        if aspec.physics == heat_spec.physics {
+            if let Some((_, Scalar::Num(pj))) = ar.scalars.iter().find(|(k, _)| k == "P_joule (W)") {
+                state.heat_res.scalars.push(("P_joule (W)".into(), Scalar::Num(*pj * cfg.source_scale)));
+            }
+            if let (Some(src_sol), Some(heat_sol)) = (ar.solutions.last(), state.heat_res.solutions.last_mut()) {
+                let n_expect = heat_sol.field("T").map_or(0, |f| f.values.len());
+                for fname in ["V", "Q_joule"] {
+                    if heat_sol.field(fname).is_none() {
+                        if let Some(f) = src_sol.field(fname).filter(|f| f.values.len() == n_expect) {
+                            let vals = if fname == "Q_joule" && (cfg.source_scale - 1.0).abs() > 0.0 {
+                                f.values.iter().map(|&v| v * cfg.source_scale).collect()
+                            } else {
+                                f.values.clone()
+                            };
+                            heat_sol.fields.push(Field::scalar(fname, &f.unit, vals));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(MultiCoupledSolveOutput {
+        aux_result: state.aux_res,
+        ems_result: state.ems_res,
+        sms_result: state.sms_res,
+        heat_result: state.heat_res,
         iterations,
         residual_history: hist,
         rel_residual,
@@ -549,27 +1139,51 @@ pub(crate) fn project_solve_order(registry: &Registry, project: &Project, ids: &
     registry.solve_order_for_studies(&items)
 }
 
-fn coupled_mode<'a>(
-    project: &'a Project,
-    targets: &[String],
-) -> Option<(&'a CoupledLoopConfig, &'a ProblemSpec, &'a ProblemSpec, bool)> {
-    let cfg = project.coupled_loop.as_ref()?;
+struct CoupledLoopPlan<'a> {
+    cfg: &'a CoupledLoopConfig,
+    aux_spec: Option<&'a ProblemSpec>,
+    ems_spec: Option<&'a ProblemSpec>,
+    sms_spec: Option<&'a ProblemSpec>,
+    heat_spec: &'a ProblemSpec,
+}
+
+fn coupled_plan<'a>(project: &'a Project, targets: &[String]) -> Result<Option<CoupledLoopPlan<'a>>, Error> {
+    let Some(cfg) = project.coupled_loop.as_ref() else {
+        return Ok(None);
+    };
     let has_dfs = targets.iter().any(|t| t == "dfs");
     if !has_dfs {
-        return None;
+        if cfg.brillouin.is_some() && targets.iter().any(|t| t == "ems" || t == "sms") && project.spec("dfs").is_none()
+        {
+            return Ok(None);
+        }
+        return Ok(None);
     }
-    let heat_spec = project.spec("dfs")?;
+    let Some(heat_spec) = project.spec("dfs") else {
+        return Ok(None);
+    };
     if heat_spec.study.kind != "heat_stationary" {
-        return None;
+        return Ok(None);
     }
-    if let Some(ref aux) = cfg.auxiliary {
-        return Some((cfg, aux, heat_spec, true));
+    let aux_spec = cfg.auxiliary.as_ref();
+    let ems_spec = targets.iter().any(|t| t == "ems").then(|| project.spec("ems")).flatten();
+    let sms_in_targets = targets.iter().any(|t| t == "sms");
+    let sms_spec = if cfg.brillouin.is_some() {
+        if ems_spec.is_none() || !sms_in_targets || project.spec("sms").is_none() {
+            return Err(Error::invalid(
+                "coupled_loop.brillouin requires both 'ems' and 'sms' in the solve targets alongside 'dfs'",
+            ));
+        }
+        project.spec("sms")
+    } else {
+        None
+    };
+
+    if aux_spec.is_some() || ems_spec.is_some() || sms_spec.is_some() {
+        Ok(Some(CoupledLoopPlan { cfg, aux_spec, ems_spec, sms_spec, heat_spec }))
+    } else {
+        Ok(None)
     }
-    if targets.iter().any(|t| t == "ems") {
-        let ems_spec = project.spec("ems")?;
-        return Some((cfg, ems_spec, heat_spec, false));
-    }
-    None
 }
 /// Solves `targets` (and nothing else) in coupling order. The result of each is returned in the order it was solved.
 pub fn run_chain(
@@ -672,57 +1286,88 @@ fn run_chain_core(
     let mut local_meshes: BTreeMap<String, Arc<MeshedModel>> = BTreeMap::new();
     let mut done: Vec<(String, SolveResult)> = vec![];
 
-    let order = if let Some((cfg, src_spec, heat_spec, is_aux)) = coupled_mode(project, targets) {
-        let heat_model = if project.has_own_mesh(&heat_spec.physics) {
-            let _installed = femcore::progress::install(&progress);
-            match model_for_physics(registry, project, &heat_spec.physics, &model, library, mesher, &mut local_meshes) {
-                Ok(m) => m,
-                Err(e) => return ChainOutcome { model, results: vec![], models, failed: Some(e) },
+    let plan_opt = match coupled_plan(project, targets) {
+        Ok(p) => p,
+        Err(e) => return ChainOutcome { model, results: vec![], models, failed: Some(e) },
+    };
+    let order = if let Some(plan) = plan_opt {
+        let mut resolve_model = |phys: &str| -> Result<Arc<MeshedModel>, Error> {
+            if project.has_own_mesh(phys) {
+                let _installed = femcore::progress::install(&progress);
+                model_for_physics(registry, project, phys, &model, library, mesher, &mut local_meshes)
+            } else {
+                Ok(model.clone())
             }
-        } else {
-            model.clone()
         };
-        let src_model = if is_aux && src_spec.physics == heat_spec.physics {
-            heat_model.clone()
-        } else if project.has_own_mesh(&src_spec.physics) {
-            let _installed = femcore::progress::install(&progress);
-            match model_for_physics(registry, project, &src_spec.physics, &model, library, mesher, &mut local_meshes) {
-                Ok(m) => m,
+        let heat_model = match resolve_model(&plan.heat_spec.physics) {
+            Ok(m) => m,
+            Err(e) => return ChainOutcome { model, results: vec![], models, failed: Some(e) },
+        };
+        let aux_model = if let Some(aux_spec) = plan.aux_spec {
+            let am = if aux_spec.physics == plan.heat_spec.physics {
+                Ok(heat_model.clone())
+            } else {
+                resolve_model(&aux_spec.physics)
+            };
+            match am {
+                Ok(m) => Some((m, aux_spec)),
                 Err(e) => return ChainOutcome { model, results: vec![], models, failed: Some(e) },
             }
         } else {
-            model.clone()
+            None
+        };
+        let ems_model = if let Some(ems_spec) = plan.ems_spec {
+            match resolve_model(&ems_spec.physics) {
+                Ok(m) => Some((m, ems_spec)),
+                Err(e) => return ChainOutcome { model, results: vec![], models, failed: Some(e) },
+            }
+        } else {
+            None
+        };
+        let sms_model = if let Some(sms_spec) = plan.sms_spec {
+            match resolve_model(&sms_spec.physics) {
+                Ok(m) => Some((m, sms_spec)),
+                Err(e) => return ChainOutcome { model, results: vec![], models, failed: Some(e) },
+            }
+        } else {
+            None
         };
 
-        let coupled_res = {
-            let _chain = install_chain_models(models.clone());
-            solve_coupled_models(
-                registry,
-                project,
-                &src_model,
-                &heat_model,
-                src_spec,
-                heat_spec,
-                cfg,
-                library,
-                &progress,
-                &done,
-            )
-        };
+        let coupled_res = solve_coupled_multi_models(
+            registry,
+            project,
+            aux_model.as_ref().map(|(m, s)| (m, *s)),
+            ems_model.as_ref().map(|(m, s)| (m, *s)),
+            sms_model.as_ref().map(|(m, s)| (m, *s)),
+            &heat_model,
+            plan.heat_spec,
+            plan.cfg,
+            library,
+            &progress,
+            &done,
+            &models,
+        );
         match coupled_res {
             Ok(mut out) => {
-                if !retain_amr_data {
-                    nyx_physics::ElectroAmrData::strip_from(&mut out.source_result);
-                    nyx_physics::ElectroAmrData::strip_from(&mut out.heat_result);
-                    nyx_physics::CellErrorIndicator::strip_from(&mut out.source_result);
-                    nyx_physics::CellErrorIndicator::strip_from(&mut out.heat_result);
+                let strip_res = |r: &mut SolveResult| {
+                    if !retain_amr_data {
+                        nyx_physics::ElectroAmrData::strip_from(r);
+                        nyx_physics::CellErrorIndicator::strip_from(r);
+                    }
+                };
+                if let (Some((em, espec)), Some(mut er)) = (ems_model, out.ems_result.take()) {
+                    strip_res(&mut er);
+                    models.insert(espec.physics.clone(), em);
+                    done.push((espec.physics.clone(), er));
                 }
-                if !is_aux {
-                    models.insert(src_spec.physics.clone(), src_model);
-                    done.push((src_spec.physics.clone(), out.source_result));
+                if let (Some((sm, sspec)), Some(mut sr)) = (sms_model, out.sms_result.take()) {
+                    strip_res(&mut sr);
+                    models.insert(sspec.physics.clone(), sm);
+                    done.push((sspec.physics.clone(), sr));
                 }
-                models.insert(heat_spec.physics.clone(), heat_model);
-                done.push((heat_spec.physics.clone(), out.heat_result));
+                strip_res(&mut out.heat_result);
+                models.insert(plan.heat_spec.physics.clone(), heat_model);
+                done.push((plan.heat_spec.physics.clone(), out.heat_result));
             }
             Err(e) => return ChainOutcome { model, results: vec![], models, failed: Some(e) },
         }
@@ -774,7 +1419,6 @@ fn run_chain_core(
         let view = project_view(project, &id);
         let view: &Project = &view;
         let step = {
-            let _chain = install_chain_models(models.clone());
             let use_electro_amr = amr && crate::amr::project_uses_electro_amr(view, targets);
             let use_ems_amr = amr && crate::amr::project_uses_ems_cavity_amr(view, targets);
             let use_ems_driven_amr = amr && crate::amr::project_uses_ems_driven_amr(view, targets);
@@ -787,6 +1431,7 @@ fn run_chain_core(
                     library,
                     &progress,
                     &done,
+                    &models,
                     retain_amr_data,
                 )
             } else if id == "ems" && use_ems_amr {
@@ -797,6 +1442,7 @@ fn run_chain_core(
                     library,
                     &progress,
                     &done,
+                    &models,
                     retain_amr_data,
                 )
             } else if id == "ems" && use_ems_driven_amr {
@@ -807,6 +1453,7 @@ fn run_chain_core(
                     library,
                     &progress,
                     &done,
+                    &models,
                     retain_amr_data,
                 )
             } else if id == "sms" && use_sms_amr {
@@ -817,10 +1464,11 @@ fn run_chain_core(
                     library,
                     &progress,
                     &done,
+                    &models,
                     retain_amr_data,
                 )
             } else {
-                solve_one_single(registry, view, &target, &id, library, &progress, &done).map(|mut r| {
+                solve_one_single(registry, view, &target, &id, library, &progress, &done, &models).map(|mut r| {
                     if !retain_amr_data {
                         nyx_physics::ElectroAmrData::strip_from(&mut r);
                         nyx_physics::CellErrorIndicator::strip_from(&mut r);
@@ -850,6 +1498,7 @@ fn run_chain_core(
 
 /// Builds a [`Ctx`] with imported fields from previously solved physics in `done`. An import solved on another mesh than `model` (per-physics
 /// meshing) is transferred by canonical region name: `inputs` gets it sampled at the dofs of `model`, `transferred_inputs` the field itself.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_solve_ctx<'a>(
     registry: &Registry,
     model: &'a MeshedModel,
@@ -858,16 +1507,76 @@ pub(crate) fn build_solve_ctx<'a>(
     library: &Arc<femcore::material::Library>,
     progress: &Arc<Progress>,
     done: &[(String, SolveResult)],
+    chain_models: &BTreeMap<String, Arc<MeshedModel>>,
 ) -> Result<Ctx<'a>, Error> {
     let mut ctx = Ctx::new(model);
     ctx.progress = progress.clone();
     ctx.library = Some(library.clone());
     ctx.wavelength = crate::materials::study_wavelength(p, spec);
     ctx.frequency = crate::materials::study_frequency(p, spec);
-    for imp in p.imports() {
-        let Some((owner, result, field)) =
-            done.iter().find_map(|(o, r)| exported(registry, o, r, &imp.role).map(|f| (o, r, f)))
-        else {
+    for imp in p.study_imports(&spec.study.kind) {
+        let matches: Vec<_> = done
+            .iter()
+            .filter_map(|(o, r)| exported_entry(registry, o, r, &imp.role).map(|(link, sol, f)| (o, r, link, sol, f)))
+            .collect();
+        if matches.is_empty() {
+            continue;
+        }
+        let use_sum = imp.combine == nyx_physics::CombineOp::Sum
+            || matches.iter().any(|(_, _, link, _, _)| link.combine == nyx_physics::CombineOp::Sum);
+        let target_order = (spec.order as usize).clamp(1, 2);
+
+        if use_sum {
+            ctx.input_lists.entry(imp.role.clone()).or_default();
+            for (owner, result, _link, sol, field) in matches {
+                let values = field.values.clone();
+                let other = chain_models.get(owner).filter(|sm| {
+                    !std::ptr::eq(Arc::as_ptr(sm), model as *const MeshedModel)
+                        && !femcore::transfer::same_simplex_mesh(&sm.solver_mesh(), &model.solver_mesh())
+                });
+                let Some(sm) = other else {
+                    ctx.input_lists.entry(imp.role.clone()).or_default().push((values.clone(), 1.0));
+                    ctx.inputs.entry(imp.role.clone()).or_insert(values);
+                    continue;
+                };
+                let tf = TransferredField {
+                    physics: owner.clone(),
+                    field: field.name.clone(),
+                    mesh: sm.mesh().clone(),
+                    discretisation: Some(sm.solver_mesh()),
+                    domain_names: sm.domain_name_map(),
+                    boundary_names: sm.boundary_name_map(),
+                    order: result.field_sample_order(),
+                    components: field.components.len().max(1),
+                    values,
+                    cell_fields: sol.cell_fields.clone(),
+                };
+                let sampled = tf.sample_dofs(&model.solver_mesh(), &model.domain_name_map(), target_order)?;
+                let allow_partial = imp.role == "heat_source" || p.id() == "ems" || p.id() == "dfs";
+                if sampled.missing > 0 && (!allow_partial || sampled.found.iter().all(|&ok| !ok)) {
+                    return Err(Error::invalid(format!(
+                        "the {} imported from '{owner}' ({}) cannot be transferred to the mesh of '{}': {} of its nodes lie in regions '{owner}' was not solved on (check `active_domains` of the two meshes)",
+                        imp.role,
+                        field.name,
+                        p.id(),
+                        sampled.missing
+                    )));
+                }
+                {
+                    let _installed = femcore::progress::install(progress);
+                    femcore::progress::note(format!(
+                        "{}: '{}' of '{owner}' transferred from its own mesh by region name ({} nodes snapped to their region)",
+                        imp.role, field.name, sampled.snapped
+                    ));
+                }
+                ctx.transferred_input_lists.entry(imp.role.clone()).or_default().push((tf.clone(), 1.0));
+                ctx.inputs.entry(imp.role.clone()).or_insert(sampled.values);
+                ctx.transferred_inputs.entry(imp.role.clone()).or_insert(tf);
+            }
+            continue;
+        }
+
+        let Some(&(owner, result, ref _link, sol, field)) = matches.last() else {
             continue;
         };
         let values = field.values.clone();
@@ -884,7 +1593,7 @@ pub(crate) fn build_solve_ctx<'a>(
             }
         }
         // the zero-cost path: the exporter was solved on this very mesh (or the chain does not say otherwise)
-        let other = chain_model(owner).filter(|sm| {
+        let other = chain_models.get(owner).filter(|sm| {
             !std::ptr::eq(Arc::as_ptr(sm), model as *const MeshedModel)
                 && !femcore::transfer::same_simplex_mesh(&sm.solver_mesh(), &model.solver_mesh())
         });
@@ -902,9 +1611,8 @@ pub(crate) fn build_solve_ctx<'a>(
             order: result.field_sample_order(),
             components: field.components.len().max(1),
             values,
-            cell_fields: result.solutions.last().map(|s| s.cell_fields.clone()).unwrap_or_default(),
+            cell_fields: sol.cell_fields.clone(),
         };
-        let target_order = (spec.order as usize).clamp(1, 2);
         let sampled = tf.sample_dofs(&model.solver_mesh(), &model.domain_name_map(), target_order)?;
         let allow_partial = imp.role == "heat_source" || p.id() == "ems" || p.id() == "dfs";
         if sampled.missing > 0 && (!allow_partial || sampled.found.iter().all(|&ok| !ok)) {
@@ -930,6 +1638,7 @@ pub(crate) fn build_solve_ctx<'a>(
 }
 
 /// One physics of a chain, with the fields of the physics solved before it.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn solve_one_single(
     registry: &Registry,
     project: &Project,
@@ -938,6 +1647,7 @@ pub(crate) fn solve_one_single(
     library: &Arc<femcore::material::Library>,
     progress: &Arc<Progress>,
     done: &[(String, SolveResult)],
+    chain_models: &BTreeMap<String, Arc<MeshedModel>>,
 ) -> Result<SolveResult, Error> {
     if progress.is_cancelled() {
         return Err(Error::Cancelled);
@@ -960,5 +1670,5 @@ pub(crate) fn solve_one_single(
             ));
         }
     }
-    solve_spec_with_inputs(registry, project, model, spec, library, progress, done, &[])
+    solve_spec_with_inputs(registry, project, model, spec, library, progress, done, chain_models, &[])
 }

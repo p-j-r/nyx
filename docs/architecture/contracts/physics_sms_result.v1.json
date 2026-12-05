@@ -259,8 +259,12 @@
     "physics": "sms",
     "scalars": [
       "f1 (Hz)",
+      "f re 1 (Hz)",
+      "f im 1 (Hz)",
       "Q1",
       "f2 (Hz)",
+      "f re 2 (Hz)",
+      "f im 2 (Hz)",
       "Q2"
     ],
     "solutions": [

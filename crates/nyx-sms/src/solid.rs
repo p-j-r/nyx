@@ -25,8 +25,8 @@ use femcore::fem_mixed::{
     lagrange_shape_into, quad_rule_mixed, IsoparametricCell, LagrangeSpace, MixedLagrangeDofMap,
 };
 use femcore::fields::{gradients_at_nodes, node_average, CellFields};
-use femcore::linalg::csr::{c, Coo, RCsr as Csr, C};
-use femcore::linalg::driver::{eigs_sym, eigs_sym_indefinite, EigOpts};
+use femcore::linalg::csr::{c, CCoo, CCsr, Coo, RCsr as Csr, C};
+use femcore::linalg::driver::{eigs_complex, eigs_quadratic_complex, eigs_sym, eigs_sym_indefinite, EigOpts};
 use femcore::material::{self, M3, M6};
 use femcore::mesh::cells::{canonical_quad_face, CellType};
 use femcore::mesh::mixed::{
@@ -97,52 +97,73 @@ fn mixed_domain_labels(mixed: &MixedDiscretisation) -> Vec<i32> {
     labels
 }
 
-pub(crate) fn mixed_cell_stiffness_skipping(
-    materials: &Materials,
-    mixed: &MixedDiscretisation,
-    skip: &[i32],
-) -> Result<Vec<M6>, String> {
-    let mut by_domain: BTreeMap<i32, M6> = BTreeMap::new();
-    for d in mixed_domain_labels(mixed) {
-        if skip.contains(&d) {
-            by_domain.insert(d, [[0.0; 6]; 6]);
-            continue;
+#[inline]
+pub(crate) fn scale_m6(m: &M6, s: f64) -> M6 {
+    let mut out = *m;
+    for row in &mut out {
+        for v in row.iter_mut() {
+            *v *= s;
         }
-        let c = if let Some(st) = materials.aniso.get(&d).and_then(|a| a.stiffness.as_ref()) {
-            material::stiffness_global(st, materials.aniso[&d].euler_deg)
-        } else {
-            let e = materials.get(d, "E").ok_or_else(|| format!("domain {d} has no value for 'E'"))?;
-            let nu = materials.get(d, "nu").ok_or_else(|| format!("domain {d} has no value for 'nu'"))?;
-            if nu >= 0.5 || nu <= -1.0 {
-                return Err("Poisson's ratio must be between -1 and 0.5".into());
-            }
-            if e <= 0.0 {
-                return Err("Young's modulus must be positive".into());
-            }
-            material::isotropic_stiffness(e, nu)
-        };
-        if !material::is_positive_definite(&c) {
-            return Err(format!("the stiffness of domain {d} is not positive definite (check the constants)"));
-        }
-        by_domain.insert(d, c);
     }
-    Ok(mixed.cell_labels.iter().map(|l| by_domain[l]).collect())
+    out
 }
 
-pub(crate) fn mixed_cell_viscosity_skipping(
-    materials: &Materials,
-    mixed: &MixedDiscretisation,
-    skip: &[i32],
-) -> Result<Vec<M6>, String> {
-    let mut by_domain: BTreeMap<i32, M6> = BTreeMap::new();
-    for d in mixed_domain_labels(mixed) {
-        if skip.contains(&d) {
-            by_domain.insert(d, [[0.0; 6]; 6]);
+/// Evaluates global stiffness (solver Voigt order) for every cell, resolving `[elastic].c_T` curves
+/// against `spec.temperature_cells` without double-scaling.
+pub(crate) fn problem_cell_stiffness(spec: &Problem, cell_labels: &[i32]) -> Result<Vec<M6>, String> {
+    let base = spec.materials.domain_stiffness(cell_labels, &spec.inactive)?;
+    let Some(t_cells) = spec.temperature_cells.as_ref() else {
+        return Ok(base.to_cell_vec(cell_labels));
+    };
+    let mut out = Vec::with_capacity(cell_labels.len());
+    for (ci, &d) in cell_labels.iter().enumerate() {
+        if spec.inactive.contains(&d) {
+            out.push([[0.0; 6]; 6]);
             continue;
         }
-        let eta = if let Some(v) = materials.aniso.get(&d).and_then(|a| a.viscosity.as_ref()) {
-            material::rotate_m6_global(v, materials.aniso[&d].euler_deg)
-        } else if let Some(eta_s) = materials.get(d, "eta") {
+        let t_c = t_cells.get(ci).copied().unwrap_or(293.15);
+        if let Some((el, euler)) = spec.stiffness_curves.get(&d) {
+            let s_c = el.stiffness_scale_at(Some(t_c));
+            let c0 = material::stiffness_global(&material::Stiffness::General(el.c), *euler);
+            let c_scaled = scale_m6(&c0, s_c);
+            if !material::is_positive_definite(&c_scaled) {
+                return Err(format!("the stiffness of domain {d} at T={t_c:.2} K is not positive definite"));
+            }
+            out.push(c_scaled);
+        } else if let Some(an) = spec.materials.aniso.get(&d) {
+            let b = base.get(d);
+            if an.stiffness_t.is_some() {
+                let s_c = an.stiffness_scale_at(t_c);
+                let c_scaled = scale_m6(b, s_c);
+                if !material::is_positive_definite(&c_scaled) {
+                    return Err(format!("the stiffness of domain {d} at T={t_c:.2} K is not positive definite"));
+                }
+                out.push(c_scaled);
+            } else {
+                out.push(*b);
+            }
+        } else {
+            out.push(*base.get(d));
+        }
+    }
+    Ok(out)
+}
+
+/// Evaluates global viscosity tensor (solver Voigt order, `Pa*s`) for every cell, resolving `[viscoelastic].viscosity_T`
+/// against `spec.temperature_cells` when present.
+pub(crate) fn problem_cell_viscosity(spec: &Problem, cell_labels: &[i32]) -> Result<Vec<M6>, String> {
+    let mut by_dom_const: BTreeMap<i32, M6> = BTreeMap::new();
+    let mut unique: Vec<i32> = cell_labels.to_vec();
+    unique.sort_unstable();
+    unique.dedup();
+    for d in unique {
+        if spec.inactive.contains(&d) {
+            by_dom_const.insert(d, [[0.0; 6]; 6]);
+            continue;
+        }
+        let eta = if let Some(v) = spec.materials.aniso.get(&d).and_then(|a| a.viscosity.as_ref()) {
+            material::rotate_m6_global(v, spec.materials.aniso[&d].euler_deg)
+        } else if let Some(eta_s) = spec.materials.get(d, "eta") {
             if eta_s < 0.0 {
                 return Err(format!("viscosity 'eta' of domain {d} must be non-negative (found {eta_s})"));
             }
@@ -154,9 +175,749 @@ pub(crate) fn mixed_cell_viscosity_skipping(
         } else {
             [[0.0; 6]; 6]
         };
-        by_domain.insert(d, eta);
+        by_dom_const.insert(d, eta);
     }
-    Ok(mixed.cell_labels.iter().map(|l| by_domain[l]).collect())
+    let Some(t_cells) = spec.temperature_cells.as_ref() else {
+        return Ok(cell_labels.iter().map(|d| by_dom_const[d]).collect());
+    };
+    let mut out = Vec::with_capacity(cell_labels.len());
+    for (ci, &d) in cell_labels.iter().enumerate() {
+        if spec.inactive.contains(&d) {
+            out.push([[0.0; 6]; 6]);
+            continue;
+        }
+        let t_c = t_cells.get(ci).copied().unwrap_or(293.15);
+        if let Some((ve, euler)) = spec.viscosity_curves.get(&d) {
+            let (v_cryst, _) = ve.viscosity_at_checked(Some(t_c));
+            out.push(material::rotate_m6_global(&v_cryst, *euler));
+        } else if let Some(an) = spec.materials.aniso.get(&d) {
+            if an.viscosity_t.is_some() {
+                let v_cryst = an.viscosity_at(t_c).unwrap_or([[0.0; 6]; 6]);
+                out.push(material::rotate_m6_global(&v_cryst, an.euler_deg));
+            } else {
+                out.push(by_dom_const[&d]);
+            }
+        } else {
+            out.push(by_dom_const[&d]);
+        }
+    }
+    Ok(out)
+}
+
+/// Evaluates combined structural + cryogenic floor loss factor $\eta_{s,\text{eff}}(c) = \eta_s + 1/Q_m$ per cell.
+pub(crate) fn problem_cell_loss_factors(spec: &Problem, cell_labels: &[i32]) -> Vec<f64> {
+    cell_labels
+        .iter()
+        .map(|&d| {
+            if spec.inactive.contains(&d) {
+                0.0
+            } else {
+                spec.materials.aniso.get(&d).map_or(0.0, material::Anisotropy::effective_loss_factor)
+            }
+        })
+        .collect()
+}
+
+#[inline]
+pub(crate) fn has_any_viscosity(eta6: &[M6]) -> bool {
+    eta6.iter().any(|m| m.iter().flatten().any(|&v| v != 0.0))
+}
+
+#[inline]
+pub(crate) fn has_any_loss(eta_s: &[f64]) -> bool {
+    eta_s.iter().any(|&v| v > 0.0)
+}
+
+/// Normalized complex QEP eigenpair output in SI angular frequency `omega` (rad/s).
+pub(crate) struct QepModes {
+    pub omegas: Vec<C>,
+    pub vectors: Vec<Vec<C>>,
+    pub residuals: Vec<f64>,
+    pub restarts: usize,
+    pub converged: bool,
+    pub dim: usize,
+}
+
+/// Solves `(K^* + i omega C_visc - omega^2 M) u = 0` via `eigs_quadratic_complex` in dimensionless
+/// `s = omega / omega_0` (`omega_0 = 2 pi f_search > 0`), recovering damped eigenpairs with `Re(omega) > 0`
+/// and `Im(omega) > 0` under the passive `e^{+i omega t}` convention.
+pub(crate) fn solve_qep_normalized(
+    k_star: &CCsr,
+    c_visc: &CCsr,
+    m: &CCsr,
+    f_search: f64,
+    nev: usize,
+    tol: f64,
+) -> Result<QepModes, String> {
+    if !(f_search > 0.0 && f_search.is_finite()) {
+        return Err(
+            "viscous damping and low-reflecting boundaries need a positive search frequency (the problem is quadratic in the frequency)".into(),
+        );
+    }
+    let omega0 = 2.0 * std::f64::consts::PI * f_search;
+    let a1 = CCsr::axpby(c(0.0, omega0), c_visc, c(0.0, 0.0), c_visc);
+    let a2 = CCsr::axpby(c(-omega0 * omega0, 0.0), m, c(0.0, 0.0), m);
+    let pairs = eigs_quadratic_complex(k_star, &a1, &a2, c(1.0, 0.0), nev, tol)?;
+    let n = k_star.nrows();
+    let vec_norm2 = |v: &[C]| -> f64 { v.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt() };
+    let mut items: Vec<(C, Vec<C>, f64)> = Vec::with_capacity(pairs.values.len());
+    for (i, &s_val) in pairs.values.iter().enumerate() {
+        let omega = s_val * omega0;
+        if omega.re <= 1e-6 * omega.im.abs() || !omega.re.is_finite() || !omega.im.is_finite() {
+            continue;
+        }
+        let u = &pairs.vectors[i];
+        let ku = k_star.matvec(u);
+        let cu = c_visc.matvec(u);
+        let mu = m.matvec(u);
+        let iw = c(0.0, 1.0) * omega;
+        let w2 = omega * omega;
+        let num = (0..n).map(|idx| (ku[idx] + iw * cu[idx] - w2 * mu[idx]).norm_sqr()).sum::<f64>().sqrt();
+        let den = vec_norm2(&ku) + omega.norm() * vec_norm2(&cu) + w2.norm() * vec_norm2(&mu) + 1e-30;
+        let res = num / den;
+        if !res.is_finite() || res > 0.5 {
+            continue;
+        }
+        items.push((omega, u.clone(), res));
+    }
+    if items.is_empty() {
+        return Err("no eigenfrequencies converged near the shift".into());
+    }
+    items.sort_by(|a, b| a.0.re.total_cmp(&b.0.re));
+    let mut omegas = Vec::with_capacity(items.len());
+    let mut vectors = Vec::with_capacity(items.len());
+    let mut residuals = Vec::with_capacity(items.len());
+    for (w, u, r) in items {
+        omegas.push(w);
+        vectors.push(u);
+        residuals.push(r);
+    }
+    Ok(QepModes { omegas, vectors, residuals, restarts: pairs.restarts, converged: pairs.converged, dim: pairs.dim })
+}
+
+/// Complex stiffness `K^* = K_re + i K_im` for structural + cryogenic loss factor `eta_s`.
+pub(crate) fn structural_loss_k_complex_simplex(
+    mesh: &Discretisation,
+    c6: &[M6],
+    eta_s: &[f64],
+    order: usize,
+    plane: Plane,
+    thickness: f64,
+    k_re_total: &Csr,
+) -> CCsr {
+    if !has_any_loss(eta_s) {
+        return k_re_total.to_complex();
+    }
+    let c6_im: Vec<M6> = c6.iter().zip(eta_s).map(|(c, &e)| scale_m6(c, e)).collect();
+    let k_im = assemble_solid(mesh, &c6_im, order, plane, thickness);
+    CCsr::axpby(c(1.0, 0.0), &k_re_total.to_complex(), c(0.0, 1.0), &k_im.to_complex())
+}
+
+/// Mixed-mesh complex stiffness `K^* = K_re + i K_im` for structural + cryogenic loss factor `eta_s`.
+pub(crate) fn structural_loss_k_complex_mixed(
+    mixed: &MixedDiscretisation,
+    dof_map: &MixedLagrangeDofMap,
+    c6: &[M6],
+    eta_s: &[f64],
+    plane: Plane,
+    thickness: f64,
+    inactive: &[i32],
+    k_re_total: &Csr,
+) -> CCsr {
+    if !has_any_loss(eta_s) {
+        return k_re_total.to_complex();
+    }
+    let c6_im: Vec<M6> = c6.iter().zip(eta_s).map(|(c, &e)| scale_m6(c, e)).collect();
+    let k_im = assemble_solid_mixed_inactive(mixed, dof_map, &c6_im, plane, thickness, inactive);
+    CCsr::axpby(c(1.0, 0.0), &k_re_total.to_complex(), c(0.0, 1.0), &k_im.to_complex())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_damped_eigen_result<F>(
+    order: usize,
+    d: usize,
+    n: usize,
+    free: &[usize],
+    freqs_hz: &[C],
+    vecs_free: &[Vec<C>],
+    residuals: &[f64],
+    solver_kind: &str,
+    converged: bool,
+    kdim: usize,
+    restarts: usize,
+    note_prefix: Option<&str>,
+    prestress_vm: Option<f64>,
+    t0: Instant,
+    mut make_fields: F,
+) -> SolveResult
+where
+    F: FnMut(&[C]) -> (Vec<Field>, Vec<CellField>),
+{
+    let mut order_idx: Vec<usize> = (0..freqs_hz.len()).collect();
+    order_idx.sort_by(|&a, &b| freqs_hz[a].re.total_cmp(&freqs_hz[b].re));
+    let mut solutions = Vec::with_capacity(order_idx.len());
+    let mut scalars = Vec::new();
+    let mut mode_scalars = Vec::new();
+    let mut unstable_count = 0usize;
+    let mut sorted_res = Vec::with_capacity(order_idx.len());
+    for (j, &i) in order_idx.iter().enumerate() {
+        let f = freqs_hz[i];
+        sorted_res.push(residuals.get(i).copied().unwrap_or(0.0));
+        let is_amplifying = f.im < -crate::lrb::AMPLIFYING_IM_TOL * f.re.abs().max(1e-30);
+        if is_amplifying {
+            unstable_count += 1;
+        }
+        let mut u = vec![c(0.0, 0.0); n];
+        if free.is_empty() {
+            u.copy_from_slice(&vecs_free[i]);
+        } else {
+            for (a, &dof) in free.iter().enumerate() {
+                u[dof] = vecs_free[i][a];
+            }
+        }
+        let (fields, cell_fields) = make_fields(&u);
+        let q = if f.im.abs() > 0.0 { f.re / (2.0 * f.im) } else { f64::INFINITY };
+        let label = if f.im.abs() == 0.0 {
+            format!("mode {}: {:.6} Hz", j + 1, f.re)
+        } else if is_amplifying {
+            format!("mode {}: {:.6e} {:+.3e}i Hz (Q = {:.3e}) [AMPLIFYING backward-wave mode]", j + 1, f.re, f.im, q)
+        } else {
+            format!("mode {}: {:.6e} {:+.3e}i Hz (Q = {:.3e})", j + 1, f.re, f.im, q)
+        };
+        solutions.push(Solution { label, fields, cell_fields, value: Some(f.re), eigenvalue: Some([f.re, f.im]) });
+        if f.im.abs() > 0.0 {
+            nyx_physics::push_mode_scalar(
+                &mut scalars,
+                &mut mode_scalars,
+                j,
+                "f",
+                "Hz",
+                format!("f{} (Hz)", j + 1),
+                Scalar::Text(format!("{:.8e} {:+.4e}i", f.re, f.im)),
+            );
+        } else {
+            nyx_physics::push_mode_scalar(
+                &mut scalars,
+                &mut mode_scalars,
+                j,
+                "f",
+                "Hz",
+                format!("f{} (Hz)", j + 1),
+                Scalar::Num(f.re),
+            );
+        }
+        nyx_physics::push_mode_scalar(
+            &mut scalars,
+            &mut mode_scalars,
+            j,
+            "f re",
+            "Hz",
+            format!("f re {} (Hz)", j + 1),
+            Scalar::Num(f.re),
+        );
+        nyx_physics::push_mode_scalar(
+            &mut scalars,
+            &mut mode_scalars,
+            j,
+            "f im",
+            "Hz",
+            format!("f im {} (Hz)", j + 1),
+            Scalar::Num(f.im),
+        );
+        if q.is_finite() {
+            nyx_physics::push_mode_scalar(
+                &mut scalars,
+                &mut mode_scalars,
+                j,
+                "Q",
+                "",
+                format!("Q{}", j + 1),
+                Scalar::Num(q),
+            );
+        }
+    }
+    let mut log = Vec::new();
+    if let Some(prefix) = note_prefix {
+        log.push(format!("{prefix}, Krylov dimension {kdim}{}", if converged { "" } else { " (not fully converged)" }));
+    } else if kdim > 0 {
+        log.push(format!("Krylov dimension {kdim}{}", if converged { "" } else { " (not fully converged)" }));
+    }
+    if unstable_count > 0 {
+        scalars.push(("unstable_modes".into(), Scalar::Num(unstable_count as f64)));
+        log.push(format!("WARNING: {unstable_count} amplifying mode(s) detected (Im f < -1e-9 Re f)"));
+    }
+    let mut diag = crate::diag::SmsDiag::new(solver_kind);
+    diag.record_mode_residuals(solver_kind, sorted_res, converged, Some(restarts));
+    if let Some(vm_max) = prestress_vm {
+        scalars.push(("max prestress von Mises (Pa)".into(), Scalar::Num(vm_max)));
+        let max_re = freqs_hz.iter().map(|f| f.re.abs()).fold(0.0_f64, f64::max).max(1.0);
+        let buckled = freqs_hz.iter().filter(|f| f.re <= 1e-6 * max_re).count();
+        if buckled > 0 {
+            let msg = format!(
+                "prestressed buckling detected: {buckled} mode(s) with non-positive frequency (reported at f <= 0 Hz)"
+            );
+            scalars.push(("buckled_modes".into(), Scalar::Num(buckled as f64)));
+            diag.push_warning("prestressed_buckling", nyx_physics::DiagnosticSeverity::Warning, &msg);
+            log.push(msg);
+        }
+    }
+    let (diagnostics, error_budget) = diag.finish();
+    SolveResult {
+        order: order as u8,
+        dim: d as u8,
+        solutions,
+        scalars,
+        mode_scalars,
+        log,
+        seconds: t0.elapsed().as_secs_f64(),
+        dofs: n,
+        diagnostics: Some(diagnostics),
+        error_budget: Some(error_budget),
+        ..Default::default()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_damped_eigenfrequency_simplex(
+    mesh: &Discretisation,
+    spec: &Problem,
+    st: &Setup,
+    k_re: &Csr,
+    m: &Csr,
+    rho_cells: &[f64],
+    lrb_labels: &[i32],
+    eta_s: &[f64],
+    eta6_raw: &[M6],
+    n_modes: usize,
+    f_search: f64,
+    prestress_vm: Option<f64>,
+    t0: Instant,
+) -> Result<SolveResult, String> {
+    let (d, n1) = (st.d, st.n1);
+    let n = d * n1;
+    let free = free_dofs(n, &st.fixed);
+    if n_modes < 1 || n_modes + 1 >= free.len() {
+        return Err("number of modes must be between 1 and the number of free dofs".into());
+    }
+    let k_complex =
+        structural_loss_k_complex_simplex(mesh, &st.c6, eta_s, spec.order, spec.plane, spec.thickness, k_re);
+    let kf = k_complex.submatrix(&free, &free);
+    let mf = m.submatrix(&free, &free).to_complex();
+    let has_visc = has_any_viscosity(eta6_raw);
+    if !lrb_labels.is_empty() || has_visc {
+        let mut cfull = if lrb_labels.is_empty() {
+            Csr::zeros(n, n)
+        } else {
+            crate::lrb::damping_matrix(mesh, &st.c6, rho_cells, lrb_labels, spec.order, d)
+        };
+        if has_visc {
+            let eta6: Vec<M6> = eta6_raw.iter().map(|e| femcore::section::plane_stiffness(e, d)).collect();
+            let c_visc = assemble_solid(mesh, &eta6, spec.order, spec.plane, spec.thickness);
+            cfull = if cfull.nnz() == 0 { c_visc } else { cfull.add_scaled(&c_visc, 1.0) };
+        }
+        let cf = cfull.submatrix(&free, &free).to_complex();
+        let q = solve_qep_normalized(&kf, &cf, &mf, f_search, n_modes, 1e-10)?;
+        let freqs: Vec<C> = q.omegas.iter().map(|w| *w / (2.0 * std::f64::consts::PI)).collect();
+        let note = format!("quadratic damped eigenproblem of size {}", 2 * free.len());
+        return Ok(build_damped_eigen_result(
+            spec.order,
+            d,
+            n,
+            &free,
+            &freqs,
+            &q.vectors,
+            &q.residuals,
+            "shift_invert_qep",
+            q.converged,
+            q.dim,
+            q.restarts,
+            Some(&note),
+            prestress_vm,
+            t0,
+            |u| {
+                let (flds, cells) = complex_mode_fields(mesh, spec.order, u);
+                (flds, cell_fields_of(&cells))
+            },
+        ));
+    }
+    let sigma = if f_search > 0.0 { (2.0 * std::f64::consts::PI * f_search).powi(2) } else { -1.0 };
+    let pairs = eigs_complex(&kf, &mf, c(sigma, 0.0), n_modes, 1e-9, 400)?;
+    let rg_res = crate::diag::rigal_gaches_complex_residuals(&kf, &mf, &pairs.values, &pairs.vectors);
+    let mut freqs = Vec::with_capacity(pairs.values.len());
+    let mut vecs = Vec::with_capacity(pairs.values.len());
+    let mut res = Vec::with_capacity(pairs.values.len());
+    for (i, &l) in pairs.values.iter().enumerate() {
+        let r = rg_res.get(i).copied().unwrap_or(0.0);
+        if r >= 1e-6 {
+            continue;
+        }
+        let mut f = l.sqrt() / (2.0 * std::f64::consts::PI);
+        if f.re < 0.0 {
+            f = -f;
+        }
+        freqs.push(f);
+        vecs.push(pairs.vectors[i].clone());
+        res.push(r);
+    }
+    if freqs.is_empty() {
+        return Err("no eigenfrequencies converged near the shift".into());
+    }
+    Ok(build_damped_eigen_result(
+        spec.order,
+        d,
+        n,
+        &free,
+        &freqs,
+        &vecs,
+        &res,
+        "shift_invert_complex",
+        pairs.converged,
+        pairs.dim,
+        pairs.restarts,
+        None,
+        prestress_vm,
+        t0,
+        |u| {
+            let (flds, cells) = complex_mode_fields(mesh, spec.order, u);
+            (flds, cell_fields_of(&cells))
+        },
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_damped_eigenfrequency_mixed(
+    raw_mesh: &Mesh,
+    mixed: &MixedDiscretisation,
+    dof_map: &MixedLagrangeDofMap,
+    proj: &MixedToSimplexProjector,
+    spec: &Problem,
+    st: &Setup,
+    k_re: &Csr,
+    m: &Csr,
+    rho_cells: &[f64],
+    lrb_labels: &[i32],
+    eta_s: &[f64],
+    eta6_raw: &[M6],
+    n_modes: usize,
+    f_search: f64,
+    prestress_vm: Option<f64>,
+    t0: Instant,
+) -> Result<SolveResult, String> {
+    let d = mixed.dim;
+    let n1 = dof_map.n_dofs;
+    let n = d * n1;
+    let free = free_dofs(n, &st.fixed);
+    if n_modes < 1 || n_modes + 1 >= free.len() {
+        return Err("number of modes must be between 1 and the number of free dofs".into());
+    }
+    let k_complex = structural_loss_k_complex_mixed(
+        mixed,
+        dof_map,
+        &st.c6,
+        eta_s,
+        spec.plane,
+        spec.thickness,
+        &spec.inactive,
+        k_re,
+    );
+    let kf = k_complex.submatrix(&free, &free);
+    let mf = m.submatrix(&free, &free).to_complex();
+    let has_visc = has_any_viscosity(eta6_raw);
+    let thk = if d == 2 { spec.thickness } else { 1.0 };
+    if !lrb_labels.is_empty() || has_visc {
+        let mut cfull = if lrb_labels.is_empty() {
+            Csr::zeros(n, n)
+        } else {
+            crate::lrb::damping_matrix_mixed(mixed, dof_map, &st.c6, rho_cells, lrb_labels, d, thk)
+        };
+        if has_visc {
+            let eta6: Vec<M6> = eta6_raw.iter().map(|e| femcore::section::plane_stiffness(e, d)).collect();
+            let c_visc =
+                assemble_solid_mixed_inactive(mixed, dof_map, &eta6, spec.plane, spec.thickness, &spec.inactive);
+            cfull = if cfull.nnz() == 0 { c_visc } else { cfull.add_scaled(&c_visc, 1.0) };
+        }
+        let cf = cfull.submatrix(&free, &free).to_complex();
+        let q = solve_qep_normalized(&kf, &cf, &mf, f_search, n_modes, 1e-10)?;
+        let freqs: Vec<C> = q.omegas.iter().map(|w| *w / (2.0 * std::f64::consts::PI)).collect();
+        let note = format!("quadratic damped eigenproblem of size {}", 2 * free.len());
+        return Ok(build_damped_eigen_result(
+            spec.order,
+            d,
+            n,
+            &free,
+            &freqs,
+            &q.vectors,
+            &q.residuals,
+            "shift_invert_qep",
+            q.converged,
+            q.dim,
+            q.restarts,
+            Some(&note),
+            prestress_vm,
+            t0,
+            |u| complex_mode_fields_mixed(mixed, dof_map, proj, spec.order, u),
+        ));
+    }
+    let sigma = if f_search > 0.0 { (2.0 * std::f64::consts::PI * f_search).powi(2) } else { -1.0 };
+    let pairs = eigs_complex(&kf, &mf, c(sigma, 0.0), n_modes, 1e-9, 400)?;
+    let rg_res = crate::diag::rigal_gaches_complex_residuals(&kf, &mf, &pairs.values, &pairs.vectors);
+    let mut freqs = Vec::with_capacity(pairs.values.len());
+    let mut vecs = Vec::with_capacity(pairs.values.len());
+    let mut res = Vec::with_capacity(pairs.values.len());
+    for (i, &l) in pairs.values.iter().enumerate() {
+        let r = rg_res.get(i).copied().unwrap_or(0.0);
+        if r >= 1e-6 {
+            continue;
+        }
+        let mut f = l.sqrt() / (2.0 * std::f64::consts::PI);
+        if f.re < 0.0 {
+            f = -f;
+        }
+        freqs.push(f);
+        vecs.push(pairs.vectors[i].clone());
+        res.push(r);
+    }
+    if freqs.is_empty() {
+        return Err("no eigenfrequencies converged near the shift".into());
+    }
+    let _ = raw_mesh;
+    Ok(build_damped_eigen_result(
+        spec.order,
+        d,
+        n,
+        &free,
+        &freqs,
+        &vecs,
+        &res,
+        "shift_invert_complex",
+        pairs.converged,
+        pairs.dim,
+        pairs.restarts,
+        None,
+        prestress_vm,
+        t0,
+        |u| complex_mode_fields_mixed(mixed, dof_map, proj, spec.order, u),
+    ))
+}
+
+#[inline]
+fn accum_waveguide_geo_stiff_qp(
+    nv: &[f64],
+    grad_shape: &[f64],
+    nloc: usize,
+    q_wv: f64,
+    sig_3d_xzy: &M3,
+    w_eff: f64,
+    k1_e: &mut [C],
+) {
+    let iq = c(0.0, q_wv);
+    for a in 0..nloc {
+        let ga_x = c(grad_shape[a * 2], 0.0);
+        let ga_z = c(grad_shape[a * 2 + 1], 0.0);
+        let ga_yh = iq * nv[a];
+        let row0 = ga_x * sig_3d_xzy[0][0] + ga_z * sig_3d_xzy[1][0] + ga_yh * sig_3d_xzy[2][0];
+        let row1 = ga_x * sig_3d_xzy[0][1] + ga_z * sig_3d_xzy[1][1] + ga_yh * sig_3d_xzy[2][1];
+        let row2 = ga_x * sig_3d_xzy[0][2] + ga_z * sig_3d_xzy[1][2] + ga_yh * sig_3d_xzy[2][2];
+        for b in 0..nloc {
+            let gb_x = c(grad_shape[b * 2], 0.0);
+            let gb_z = c(grad_shape[b * 2 + 1], 0.0);
+            let gb_y = -iq * nv[b];
+            k1_e[a * nloc + b] += (row0 * gb_x + row1 * gb_z + row2 * gb_y) * w_eff;
+        }
+    }
+}
+
+/// Computes the 2D static prestress state and assembles the 3-component Hermitian waveguide
+/// geometric stiffness matrix `K_sigma` (`3*n1 x 3*n1`) for displacement `u(x, z) exp(-i q y)`.
+pub(crate) fn assemble_waveguide_prestress_simplex(
+    mesh: &Discretisation,
+    spec: &Problem,
+    q_wv: f64,
+    pml_cells: &[bool],
+) -> Result<(CCsr, f64), String> {
+    if mesh.dim != 2 {
+        return Err("waveguide prestress requires a 2D mesh".into());
+    }
+    let order = spec.order;
+    let mut static_spec = spec.clone();
+    static_spec.study = Study::Static;
+    static_spec.prestress = false;
+    let st = setup_with_source::<2, UniformSource>(mesh, &static_spec, &UniformSource)?;
+    let n1 = st.n1;
+    let thk = spec.thickness;
+    let k_stat = assemble_solid(mesh, &st.c6, order, spec.plane, thk);
+    let sigma_res: Vec<M3> = spec
+        .materials
+        .cell_tensor_skipping(mesh, TensorKind::ResidualStress, Some(0.0), &spec.inactive)?
+        .iter()
+        .map(|s| femcore::section::plane_tensor(s, 2))
+        .collect();
+    let has_load = spec.bcs.iter().any(|b| matches!(b.kind, BcKind::Load(_)));
+    let has_thermal = spec.thermal.is_some();
+    let has_nonzero_dirichlet = st.vals.iter().any(|&v| v != 0.0);
+    let has_res = sigma_res.iter().any(|m| m.iter().flatten().any(|&v| v != 0.0));
+    let (u0, thermal0) = if has_load || has_thermal || has_nonzero_dirichlet || (has_res && !st.fixed.is_empty()) {
+        let mut asm0 =
+            assemble_static_with_source::<2, UniformSource>(mesh, &static_spec, &st, k_stat, &UniformSource)?;
+        if has_res {
+            let f_res = residual_stress_load(mesh, &sigma_res, order, thk, &spec.inactive);
+            asm0.f.iter_mut().zip(&f_res).for_each(|(a, b)| *a += b);
+        }
+        let mut direct_spec = static_spec.clone();
+        direct_spec.solver = LinearSolver::Direct;
+        let (u0, _, _) = solve_static_checked(mesh, &direct_spec, &st, &asm0)?;
+        (u0, asm0.thermal)
+    } else {
+        (vec![0.0; 2 * n1], None)
+    };
+
+    let deg = if order == 1 { 2 } else { 2 * order + 2 };
+    let re = RefElement::new(2, order, deg);
+    let geo = geometry(mesh);
+    let nloc = re.nloc;
+    let mut coo = CCoo::new(3 * n1, 3 * n1);
+    let mut dofs = Vec::new();
+    let mut comp_dofs = Vec::with_capacity(nloc);
+    let mut grad = vec![0.0; nloc * 2];
+    let mut grad_u = vec![0.0; 4];
+    let mut k1_e = vec![c(0.0, 0.0); nloc * nloc];
+    let mut max_vm = 0.0_f64;
+
+    for ci in 0..mesh.n_cells() {
+        if spec.inactive.contains(&mesh.cell_labels[ci]) || pml_cells.get(ci).copied().unwrap_or(false) {
+            continue;
+        }
+        k1_e.fill(c(0.0, 0.0));
+        mesh.cell_dofs(ci, order, &mut dofs);
+        let dm = (spec.plane == Plane::Stress).then(|| d_matrix(&st.c6[ci], 2, Plane::Stress));
+        for q in 0..re.w.len() {
+            shape_gradients(&re, &geo, ci, q, &mut grad);
+            eval_grad_u_qp(&u0, n1, &dofs, &grad, 2, &mut grad_u);
+            let eth = match &thermal0 {
+                Some(th) => {
+                    let tq: f64 = (0..nloc).map(|a| re.n[q][a] * th.t[dofs[a]]).sum();
+                    thermal_strain(&th.alpha[ci], tq - th.tref)
+                }
+                None => [0.0; 6],
+            };
+            let (s, _, vm) = cauchy_stress_at_qp(&grad_u, 2, &st.c6[ci], dm.as_deref(), &eth, &sigma_res[ci]);
+            max_vm = max_vm.max(vm);
+            let sig_xzy = [[s[0], s[3], s[5]], [s[3], s[1], s[4]], [s[5], s[4], s[2]]];
+            accum_waveguide_geo_stiff_qp(&re.n[q], &grad, nloc, q_wv, &sig_xzy, re.w[q] * geo.vol[ci], &mut k1_e);
+        }
+        for comp in 0..3 {
+            comp_dofs.clear();
+            comp_dofs.extend(dofs.iter().map(|&d| d + comp * n1));
+            coo.push_block(&comp_dofs, &comp_dofs, &k1_e);
+        }
+    }
+    Ok((coo.to_csr(), max_vm))
+}
+
+/// Mixed-mesh 2D static prestress solve and 3-component Hermitian waveguide geometric stiffness `K_sigma`.
+pub(crate) fn assemble_waveguide_prestress_mixed(
+    raw_mesh: &Mesh,
+    mixed: &MixedDiscretisation,
+    dof_map: &MixedLagrangeDofMap,
+    spec: &Problem,
+    q_wv: f64,
+    pml_cells: &[bool],
+) -> Result<(CCsr, f64), String> {
+    if mixed.dim != 2 {
+        return Err("waveguide prestress requires a 2D mesh".into());
+    }
+    let order = spec.order;
+    let mut static_spec = spec.clone();
+    static_spec.study = Study::Static;
+    static_spec.prestress = false;
+    let ie_domains = ResolvedIeDomains::default();
+    let st = setup_mixed_with_source::<2, UniformSource>(mixed, dof_map, &static_spec, &ie_domains, &UniformSource)?;
+    let n1 = st.n1;
+    let thk = spec.thickness;
+    let k_stat = assemble_solid_mixed_with_ie(mixed, dof_map, &st.c6, spec.plane, thk, &ie_domains, &spec.inactive);
+    let sigma_res: Vec<M3> = mixed_cell_tensor(&spec.materials, mixed, TensorKind::ResidualStress, Some(0.0))?
+        .iter()
+        .map(|s| femcore::section::plane_tensor(s, 2))
+        .collect();
+    let has_load = spec.bcs.iter().any(|b| matches!(b.kind, BcKind::Load(_)));
+    let has_thermal = spec.thermal.is_some();
+    let has_nonzero_dirichlet = st.vals.iter().any(|&v| v != 0.0);
+    let has_res = sigma_res.iter().any(|m| m.iter().flatten().any(|&v| v != 0.0));
+    let (u0, thermal0) = if has_load || has_thermal || has_nonzero_dirichlet || (has_res && !st.fixed.is_empty()) {
+        let (simplex, _proj) = MixedToSimplexProjector::from_mesh(raw_mesh, mixed).map_err(|e| e.to_string())?;
+        let mut asm0 = assemble_static_mixed_with_source::<2, UniformSource>(
+            mixed,
+            dof_map,
+            &simplex,
+            &static_spec,
+            &st,
+            &ie_domains,
+            k_stat,
+            &UniformSource,
+        )?;
+        if has_res {
+            let f_res = residual_stress_load_mixed(mixed, dof_map, &sigma_res, thk, &spec.inactive);
+            asm0.f.iter_mut().zip(&f_res).for_each(|(a, b)| *a += b);
+        }
+        let mut direct_spec = static_spec.clone();
+        direct_spec.solver = LinearSolver::Direct;
+        let (u0, _, _) = solve_static_mixed(mixed, dof_map, &direct_spec, &st, &ie_domains, &asm0)?;
+        (u0, asm0.thermal)
+    } else {
+        (vec![0.0; 2 * n1], None)
+    };
+
+    let space = dof_map.space;
+    let mut coo = CCoo::new(3 * n1, 3 * n1);
+    let (mut vals, mut dxi, mut sn, mut sdn) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut grad = Vec::new();
+    let mut grad_u = vec![0.0; 4];
+    let mut k1_e = Vec::new();
+    let mut comp_dofs = Vec::new();
+    let mut max_vm = 0.0_f64;
+
+    for ci in 0..mixed.n_cells() {
+        if spec.inactive.contains(&mixed.cell_labels[ci]) || pml_cells.get(ci).copied().unwrap_or(false) {
+            continue;
+        }
+        let ct = mixed.cell_type(ci);
+        let iso = IsoparametricCell::from_mesh(mixed, ci);
+        let deg = if iso.curved { 2 * order + 4 } else { 2 * order + 2 };
+        let rule = quad_rule_mixed(ct, deg);
+        let cdofs = dof_map.cell_dofs(ci);
+        let nloc = cdofs.len();
+        let dm = (spec.plane == Plane::Stress).then(|| d_matrix(&st.c6[ci], 2, Plane::Stress));
+        grad.resize(nloc * 2, 0.0);
+        k1_e.clear();
+        k1_e.resize(nloc * nloc, c(0.0, 0.0));
+        for (xi, &wq) in rule.pts.iter().zip(&rule.w) {
+            let jg = iso.eval_into(xi, &mut sn, &mut sdn);
+            lagrange_shape_into(ct, space, xi, &mut vals, &mut dxi);
+            for a in 0..nloc {
+                let gp = jg.map_grad(dxi[a]);
+                grad[a * 2] = gp[0];
+                grad[a * 2 + 1] = gp[1];
+            }
+            eval_grad_u_qp(&u0, n1, cdofs, &grad, 2, &mut grad_u);
+            let eth = match &thermal0 {
+                Some(th) => {
+                    let tq: f64 = (0..nloc).map(|a| vals[a] * th.t[cdofs[a]]).sum();
+                    thermal_strain(&th.alpha[ci], tq - th.tref)
+                }
+                None => [0.0; 6],
+            };
+            let (s, _, vm) = cauchy_stress_at_qp(&grad_u, 2, &st.c6[ci], dm.as_deref(), &eth, &sigma_res[ci]);
+            max_vm = max_vm.max(vm);
+            let sig_xzy = [[s[0], s[3], s[5]], [s[3], s[1], s[4]], [s[5], s[4], s[2]]];
+            accum_waveguide_geo_stiff_qp(&vals, &grad, nloc, q_wv, &sig_xzy, wq * jg.det.abs(), &mut k1_e);
+        }
+        for comp in 0..3 {
+            comp_dofs.clear();
+            comp_dofs.extend(cdofs.iter().map(|&d| d + comp * n1));
+            coo.push_block(&comp_dofs, &comp_dofs, &k1_e);
+        }
+    }
+    Ok((coo.to_csr(), max_vm))
 }
 
 pub(crate) fn mixed_cell_rho(
@@ -838,6 +1599,18 @@ pub(crate) fn assemble_solid_mixed(
     thickness: f64,
 ) -> Csr {
     assemble_solid_mixed_with_ie(mixed, dof_map, c6, plane, thickness, &ResolvedIeDomains::default(), &[])
+}
+
+/// Native mixed-cell elastic or damping matrix skipping inactive domain labels.
+pub(crate) fn assemble_solid_mixed_inactive(
+    mixed: &MixedDiscretisation,
+    dof_map: &MixedLagrangeDofMap,
+    c6: &[M6],
+    plane: Plane,
+    thickness: f64,
+    inactive: &[i32],
+) -> Csr {
+    assemble_solid_mixed_with_ie(mixed, dof_map, c6, plane, thickness, &ResolvedIeDomains::default(), inactive)
 }
 
 fn assemble_solid_mixed_with_ie(
@@ -1745,9 +2518,7 @@ pub fn setup_with_source<const D: usize, S: SourceField<D>>(
     }
     let order = spec.order;
     check_labels(mesh, &spec.bcs)?;
-    let c6: Vec<M6> = spec
-        .materials
-        .cell_stiffness_skipping(mesh, &spec.inactive)?
+    let c6: Vec<M6> = problem_cell_stiffness(spec, &mesh.cell_labels)?
         .iter()
         .map(|c| femcore::section::plane_stiffness(c, d))
         .collect();
@@ -1810,7 +2581,7 @@ fn setup_mixed_with_source<const D: usize, S: SourceField<D>>(
         return Err(format!("SourceField<{D}> dimension does not match {d}D mesh"));
     }
     mixed_check_boundary_labels(mixed, &spec.bcs)?;
-    let c6: Vec<M6> = mixed_cell_stiffness_skipping(&spec.materials, mixed, &spec.inactive)?
+    let c6: Vec<M6> = problem_cell_stiffness(spec, &mixed.cell_labels)?
         .iter()
         .map(|c| femcore::section::plane_stiffness(c, d))
         .collect();
@@ -3403,8 +4174,18 @@ fn solve_variant_mixed_with_source<const D: usize, S: SourceField<D>>(
             let blocks: Vec<&Csr> = (0..d).map(|_| &m1).collect();
             let m = Csr::block_diag(&blocks);
             if !spec.periodic.is_empty() {
-                return crate::floquet::solve_floquet_mixed(
-                    raw_mesh, mixed, &dof_map, spec, &st.fixed, &k, &m, *n_modes, *f_search, t0,
+                return crate::floquet::solve_floquet_mixed_with_loss(
+                    raw_mesh,
+                    mixed,
+                    &dof_map,
+                    spec,
+                    &st,
+                    &k,
+                    &m,
+                    *n_modes,
+                    *f_search,
+                    prestress_vm,
+                    t0,
                 );
             }
             let lrb_labels: Vec<i32> = spec
@@ -3413,20 +4194,25 @@ fn solve_variant_mixed_with_source<const D: usize, S: SourceField<D>>(
                 .filter(|b| matches!(b.kind, BcKind::LowReflecting))
                 .flat_map(|b| b.labels.iter().copied())
                 .collect();
-            if !lrb_labels.is_empty() || spec.materials.has_viscosity() {
-                return crate::lrb::solve_lrb_mixed(
+            let eta_s = problem_cell_loss_factors(spec, &mixed.cell_labels);
+            let eta6_raw = problem_cell_viscosity(spec, &mixed.cell_labels)?;
+            if !lrb_labels.is_empty() || has_any_viscosity(&eta6_raw) || has_any_loss(&eta_s) {
+                return solve_damped_eigenfrequency_mixed(
                     raw_mesh,
                     mixed,
                     &dof_map,
+                    &proj,
                     spec,
-                    &st.c6,
-                    &st.fixed,
+                    &st,
                     &k,
                     &m,
                     &rho,
                     &lrb_labels,
+                    &eta_s,
+                    &eta6_raw,
                     *n_modes,
                     *f_search,
+                    prestress_vm,
                     t0,
                 );
             }
@@ -3657,7 +4443,17 @@ fn solve_variant_with_source<const D: usize, S: SourceField<D>>(
             let blocks: Vec<&Csr> = (0..d).map(|_| &m1).collect();
             let m = Csr::block_diag(&blocks);
             if !spec.periodic.is_empty() {
-                return crate::floquet::solve_floquet(mesh, spec, &st, &k, &m, *n_modes, *f_search, t0);
+                return crate::floquet::solve_floquet_with_loss(
+                    mesh,
+                    spec,
+                    &st,
+                    &k,
+                    &m,
+                    *n_modes,
+                    *f_search,
+                    prestress_vm,
+                    t0,
+                );
             }
             let lrb_labels: Vec<i32> = spec
                 .bcs
@@ -3665,8 +4461,24 @@ fn solve_variant_with_source<const D: usize, S: SourceField<D>>(
                 .filter(|b| matches!(b.kind, BcKind::LowReflecting))
                 .flat_map(|b| b.labels.iter().copied())
                 .collect();
-            if !lrb_labels.is_empty() || spec.materials.has_viscosity() {
-                return crate::lrb::solve_lrb(mesh, spec, &st, &k, &m, &rho, &lrb_labels, *n_modes, *f_search, t0);
+            let eta_s = problem_cell_loss_factors(spec, &mesh.cell_labels);
+            let eta6_raw = problem_cell_viscosity(spec, &mesh.cell_labels)?;
+            if !lrb_labels.is_empty() || has_any_viscosity(&eta6_raw) || has_any_loss(&eta_s) {
+                return solve_damped_eigenfrequency_simplex(
+                    mesh,
+                    spec,
+                    &st,
+                    &k,
+                    &m,
+                    &rho,
+                    &lrb_labels,
+                    &eta_s,
+                    &eta6_raw,
+                    *n_modes,
+                    *f_search,
+                    prestress_vm,
+                    t0,
+                );
             }
             let free = free_dofs(n, &st.fixed);
             let nm = *n_modes;

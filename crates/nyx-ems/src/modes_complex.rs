@@ -39,7 +39,7 @@ use femcore::linalg::csr::{c, CCoo, CCsr, C};
 use femcore::linalg::driver::eigs_complex;
 use femcore::mesh::mixed::MixedDiscretisation;
 use femcore::optical::{cell_materials, EpsC, MuC};
-use femcore::props::{Pml, TensorKind};
+use femcore::props::Pml;
 use femcore::section::local_component;
 use nyx_physics::{
     cell_fields_of, Discretisation, Field, Mesh, MixedToSimplexProjector, Scalar, Solution, SolveResult,
@@ -173,6 +173,39 @@ pub(crate) fn assemble_modes_complex_with_bcs_and_symmetry_and_sheets(
     ibc_bcs: &[SurfaceImpedanceBc],
     sheet_bcs: &[crate::problem::Sheet2dBc],
     imported_potential: Option<&[f64]>,
+    pmc_labels: &[i32],
+    symmetry: Symmetry,
+) -> Result<ModeAssemblyC, String> {
+    assemble_modes_complex_with_bcs_and_symmetry_and_sheets_with_temp(
+        mesh,
+        freq,
+        eps,
+        mu,
+        order,
+        pec_labels,
+        ibc_bcs,
+        sheet_bcs,
+        imported_potential,
+        None,
+        None,
+        pmc_labels,
+        symmetry,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn assemble_modes_complex_with_bcs_and_symmetry_and_sheets_with_temp(
+    mesh: &Discretisation,
+    freq: f64,
+    eps: &[EpsC],
+    mu: &[MuC],
+    order: usize,
+    pec_labels: &[i32],
+    ibc_bcs: &[SurfaceImpedanceBc],
+    sheet_bcs: &[crate::problem::Sheet2dBc],
+    imported_potential: Option<&[f64]>,
+    temperature_field: Option<&[f64]>,
+    cell_temperatures: Option<&[f64]>,
     pmc_labels: &[i32],
     symmetry: Symmetry,
 ) -> Result<ModeAssemblyC, String> {
@@ -344,13 +377,15 @@ pub(crate) fn assemble_modes_complex_with_bcs_and_symmetry_and_sheets(
         }
     }
     add_ibc_2d_waveguide(mesh, order, freq, pec_labels, ibc_bcs, &mut a_coo, &mut b_coo)?;
-    let sheet_cpl = crate::ibc::add_sheet2d_2d_waveguide(
+    let sheet_cpl = crate::ibc::add_sheet2d_2d_waveguide_with_temp(
         mesh,
         order,
         freq,
         pec_labels,
         sheet_bcs,
         imported_potential,
+        temperature_field,
+        cell_temperatures,
         &mut a_coo,
         &mut b_coo,
         &mut a1_coo,
@@ -790,7 +825,7 @@ pub fn solve_waveguide_complex(mesh: &Discretisation, problem: &Problem) -> Resu
         let (ep_loc, mu_loc) = femcore::optical::cell_materials(mesh, &problem.materials)?;
         assemble_modes_complex(mesh, freq, &ep_loc, &mu_loc, problem.order)?
     } else {
-        assemble_modes_complex_with_bcs_and_symmetry_and_sheets(
+        assemble_modes_complex_with_bcs_and_symmetry_and_sheets_with_temp(
             mesh,
             freq,
             &eps,
@@ -800,6 +835,8 @@ pub fn solve_waveguide_complex(mesh: &Discretisation, problem: &Problem) -> Resu
             &problem.surface_impedance,
             &problem.sheet_2d,
             problem.imported_potential.as_deref(),
+            problem.sheet2d_temperature(),
+            problem.cell_temperatures.as_deref(),
             &problem.pmc,
             problem.symmetry,
         )?
@@ -986,7 +1023,8 @@ pub(crate) fn compute_waveguide_2d_metrics(
     }
     let omega = (2.0 * std::f64::consts::PI * freq).max(1e-300);
     let k0 = omega / C0;
-    let eps_phys_re = problem.materials.cell_tensor(mesh, TensorKind::Permittivity, Some(1.0))?;
+    let eps_phys_re: Vec<femcore::material::M3> =
+        problem.cell_complex_permittivity(mesh)?.into_iter().map(|(re, _)| re).collect();
     let d_omega_eps = problem.cell_d_omega_eps(mesh)?;
     let mur_phys = problem.materials.cell_values(mesh, "mu_r", Some(1.0))?;
     let pml_cells: Vec<bool> = (0..mesh.n_cells())
@@ -1409,13 +1447,15 @@ pub(crate) fn assemble_modes_complex_quad_pml(
     }
 
     add_ibc_2d_waveguide(mesh, order, freq, &problem.pec, &problem.surface_impedance, &mut a_coo, &mut b_coo)?;
-    let sheet_cpl = crate::ibc::add_sheet2d_2d_waveguide(
+    let sheet_cpl = crate::ibc::add_sheet2d_2d_waveguide_with_temp(
         mesh,
         order,
         freq,
         &problem.pec,
         &problem.sheet_2d,
         problem.imported_potential.as_deref(),
+        problem.sheet2d_temperature(),
+        problem.cell_temperatures.as_deref(),
         &mut a_coo,
         &mut b_coo,
         &mut a1_coo,
@@ -1728,7 +1768,7 @@ pub fn assemble_modes_complex_mixed(
         &mut a_coo,
         &mut b_coo,
     )?;
-    let sheet_cpl = crate::ibc::add_sheet2d_2d_waveguide_mixed(
+    let sheet_cpl = crate::ibc::add_sheet2d_2d_waveguide_mixed_with_temp(
         mesh,
         &ned,
         &phi_map,
@@ -1736,6 +1776,8 @@ pub fn assemble_modes_complex_mixed(
         &problem.pec,
         &problem.sheet_2d,
         problem.imported_potential.as_deref(),
+        problem.sheet2d_temperature(),
+        problem.cell_temperatures.as_deref(),
         &mut a_coo,
         &mut b_coo,
         &mut a1_coo,

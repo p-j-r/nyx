@@ -1458,12 +1458,14 @@ pub fn assemble_emw_eigen(mesh: &Discretisation, problem: &Problem) -> Result<Em
             f0,
         )?;
         if !problem.sheet_2d.is_empty() {
-            let has_non_sym_sheets = crate::ibc::assemble_sheet2d_3d(
+            let has_non_sym_sheets = crate::ibc::assemble_sheet2d_3d_with_temp(
                 mesh,
                 &ned,
                 &problem.pec,
                 &problem.sheet_2d,
                 problem.imported_potential.as_deref(),
+                problem.sheet2d_temperature(),
+                problem.cell_temperatures.as_deref(),
                 f0,
                 &mut ij,
             )?;
@@ -2179,7 +2181,7 @@ pub fn emw_eigen_fields(
                 pert_inv_scale,
                 &problem.sheet_2d,
                 problem.imported_potential.as_deref(),
-                problem.temperature_field.as_deref(),
+                problem.sheet2d_temperature(),
                 None,
                 2,
             )?;
@@ -2783,12 +2785,14 @@ pub fn assemble_emw_eigen_mixed(
             f0,
         )?;
         if !problem.sheet_2d.is_empty() {
-            has_non_sym_sheets = crate::mixed_ops::assemble_sheet2d_3d_mixed(
+            has_non_sym_sheets = crate::mixed_ops::assemble_sheet2d_3d_mixed_with_temp(
                 mesh,
                 &ned,
                 &problem.pec,
                 &problem.sheet_2d,
                 problem.imported_potential.as_deref(),
+                problem.sheet2d_temperature(),
+                problem.cell_temperatures.as_deref(),
                 f0,
                 &mut ij_tuple.0,
             )?;
@@ -3437,7 +3441,7 @@ pub fn emw_eigen_fields_mixed(
                 &asm.pert_ibc_tris,
                 &problem.sheet_2d,
                 problem.imported_potential.as_deref(),
-                problem.temperature_field.as_deref(),
+                problem.sheet2d_temperature(),
                 2,
             )?;
             fields.push(Field::scalar("Q_opt", "W/m^3", q_opt));

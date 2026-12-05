@@ -233,6 +233,37 @@ impl FieldDesc {
     }
 }
 
+/// Which solution slot a downstream physics reads by default when a study returns multiple solutions
+/// (e.g. eigenmode studies return mode 0 as fundamental `first`, whereas continuation or transient sweeps return `last`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DefaultSolution {
+    #[default]
+    Last,
+    First,
+}
+
+impl DefaultSolution {
+    fn is_default(&self) -> bool {
+        matches!(self, Self::Last)
+    }
+}
+
+/// How multiple exporters providing the same coupling role combine into a downstream import.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CombineOp {
+    #[default]
+    Replace,
+    Sum,
+}
+
+impl CombineOp {
+    fn is_default(&self) -> bool {
+        matches!(self, Self::Replace)
+    }
+}
+
 /// One end of a one-way coupling between two physics (restructure plan section 2). A physics *exports* fields under a `role` and
 /// *imports* a role it needs; an import is satisfied by any export with the same role (`temperature`, `heat_source`, ...).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -241,11 +272,34 @@ pub struct FieldLink {
     pub field: String,
     /// the exchanged quantity
     pub role: String,
+    /// default solution selector when the exporting study returns multiple solutions (`last` or `first`)
+    #[serde(default, skip_serializing_if = "DefaultSolution::is_default")]
+    pub default_solution: DefaultSolution,
+    /// combination rule when multiple upstream physics export the same role (`replace` or `sum`)
+    #[serde(default, skip_serializing_if = "CombineOp::is_default")]
+    pub combine: CombineOp,
 }
 
 impl FieldLink {
     pub fn new(field: &str, role: &str) -> FieldLink {
-        FieldLink { field: field.into(), role: role.into() }
+        FieldLink {
+            field: field.into(),
+            role: role.into(),
+            default_solution: DefaultSolution::Last,
+            combine: CombineOp::Replace,
+        }
+    }
+
+    /// Sets the default solution slot read from multi-solution exporters (e.g. eigenmode solvers).
+    pub fn with_default_solution(mut self, default_solution: DefaultSolution) -> FieldLink {
+        self.default_solution = default_solution;
+        self
+    }
+
+    /// Sets how multiple exporters of this role combine (`Replace` or `Sum`).
+    pub fn with_combine(mut self, combine: CombineOp) -> FieldLink {
+        self.combine = combine;
+        self
     }
 }
 

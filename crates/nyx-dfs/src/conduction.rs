@@ -439,11 +439,47 @@ pub fn solve_conduction_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult
 
     let base_sigma = cell_sigma_tensors_mixed(&mixed, &spec.materials)?;
     let _ = cell_values_mixed(&spec.materials, &mixed, "sigma", Some(0.0))?;
-    let has_temp_sigma = !spec.sigma_curves.is_empty() && spec.temperature_field.is_some();
+    let nloc2_s = simplex.nloc(2);
+    let corner_temps_opt: Option<Vec<Vec<f64>>> = (!spec.sigma_curves.is_empty())
+        .then(|| {
+            spec.temperature_cell_nodes.as_ref().filter(|v| v.len() == simplex.n_cells() * nloc2_s).map(|tcn| {
+                let nv1 = dim + 1;
+                let mut by_parent: Vec<Vec<usize>> = vec![Vec::new(); mixed.n_cells()];
+                for sc in 0..simplex.n_cells() {
+                    by_parent[proj.parent_cell(sc)].push(sc);
+                }
+                (0..mixed.n_cells())
+                    .map(|mc| {
+                        let cv = mixed.cell(mc);
+                        cv.iter()
+                            .map(|&v| {
+                                let mut sum = 0.0;
+                                let mut cnt = 0usize;
+                                for &sc in &by_parent[mc] {
+                                    let sv = simplex.cell(sc);
+                                    if let Some(loc) = sv[..nv1].iter().position(|&sv_i| sv_i == v) {
+                                        sum += tcn[sc * nloc2_s + loc];
+                                        cnt += 1;
+                                    }
+                                }
+                                if cnt > 0 {
+                                    sum / (cnt as f64)
+                                } else {
+                                    293.15
+                                }
+                            })
+                            .collect()
+                    })
+                    .collect()
+            })
+        })
+        .flatten();
+    let has_temp_sigma =
+        !spec.sigma_curves.is_empty() && (spec.temperature_field.is_some() || corner_temps_opt.is_some());
     let tf = spec.temperature_field.as_deref().unwrap_or(&[]);
 
     // Prolongate simplex nodal temperature onto mixed DOFs if present
-    let t_mixed_opt: Option<Vec<f64>> = has_temp_sigma.then(|| {
+    let t_mixed_opt: Option<Vec<f64>> = (has_temp_sigma && corner_temps_opt.is_none()).then(|| {
         let coords = dof_map.dof_coordinates(&mixed);
         let nv = mixed.n_points();
         if tf.len() == dof_map.n_dofs {
@@ -467,6 +503,8 @@ pub fn solve_conduction_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult
     let k = assemble_parallel(mixed.n_cells(), n, n, |range, coo| {
         let mut vals = Vec::new();
         let mut dxi = Vec::new();
+        let mut vals1 = Vec::new();
+        let mut dxi1 = Vec::new();
         let mut sn = Vec::new();
         let mut sdn = Vec::new();
         let mut ke = Vec::new();
@@ -482,7 +520,12 @@ pub fn solve_conduction_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult
             for (xi, &wq_ref) in qrule.pts.iter().zip(&qrule.w) {
                 let jac = iso.eval_into(xi, &mut sn, &mut sdn);
                 lagrange_shape_into(ct, space, xi, &mut vals, &mut dxi);
-                let tk_opt = t_mixed_opt.as_ref().map(|tm| vals.iter().zip(cdofs).map(|(&na, &d)| na * tm[d]).sum());
+                let tk_opt = if let Some(ref ct_cells) = corner_temps_opt {
+                    lagrange_shape_into(ct, LagrangeSpace::Order1, xi, &mut vals1, &mut dxi1);
+                    Some(vals1.iter().zip(&ct_cells[c]).map(|(&na, &tv)| na * tv).sum())
+                } else {
+                    t_mixed_opt.as_ref().map(|tm| vals.iter().zip(cdofs).map(|(&na, &d)| na * tm[d]).sum())
+                };
                 let sig = eval_sigma_at_simplex_point(dim, dom, &base_sigma[c], spec, tk_opt);
                 let wq = wq_ref * jac.det.abs();
                 let grads: Vec<[f64; 3]> = dxi.iter().map(|&g_ref| jac.map_grad(g_ref)).collect();
@@ -551,9 +594,12 @@ pub fn solve_conduction_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult
 
     let mut b_mixed = vec![0.0; n];
     let mut p_joule = 0.0;
+    let mut sigma_cell = base_sigma.clone();
     {
         let mut vals_s = Vec::new();
         let mut dxi = Vec::new();
+        let mut vals1 = Vec::new();
+        let mut dxi1 = Vec::new();
         let mut sn = Vec::new();
         let mut sdn = Vec::new();
         for c in 0..mixed.n_cells() {
@@ -562,10 +608,26 @@ pub fn solve_conduction_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult
             let qrule = quad_rule_mixed(ct, (2 * order).max(2));
             let cdofs = dof_map.cell_dofs(c);
             let dom = mixed.cell_labels[c];
+            if has_temp_sigma {
+                let tk_mid = if let Some(ref ct_cells) = corner_temps_opt {
+                    let n_c = ct_cells[c].len().max(1);
+                    Some(ct_cells[c].iter().sum::<f64>() / (n_c as f64))
+                } else {
+                    t_mixed_opt
+                        .as_ref()
+                        .map(|tm| cdofs.iter().map(|&d| tm[d]).sum::<f64>() / (cdofs.len().max(1) as f64))
+                };
+                sigma_cell[c] = eval_sigma_at_simplex_point(dim, dom, &base_sigma[c], spec, tk_mid);
+            }
             for (xi, &wq_ref) in qrule.pts.iter().zip(&qrule.w) {
                 let jac = iso.eval_into(xi, &mut sn, &mut sdn);
                 lagrange_shape_into(ct, space, xi, &mut vals_s, &mut dxi);
-                let tk_opt = t_mixed_opt.as_ref().map(|tm| vals_s.iter().zip(cdofs).map(|(&na, &d)| na * tm[d]).sum());
+                let tk_opt = if let Some(ref ct_cells) = corner_temps_opt {
+                    lagrange_shape_into(ct, LagrangeSpace::Order1, xi, &mut vals1, &mut dxi1);
+                    Some(vals1.iter().zip(&ct_cells[c]).map(|(&na, &tv)| na * tv).sum())
+                } else {
+                    t_mixed_opt.as_ref().map(|tm| vals_s.iter().zip(cdofs).map(|(&na, &d)| na * tm[d]).sum())
+                };
                 let sig = eval_sigma_at_simplex_point(dim, dom, &base_sigma[c], spec, tk_opt);
                 let grads: Vec<[f64; 3]> = dxi.iter().map(|&g_ref| jac.map_grad(g_ref)).collect();
                 let mut gv = [0.0; 3];
@@ -613,7 +675,7 @@ pub fn solve_conduction_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult
         &dof_map,
         &proj,
         &v_mixed,
-        Some(&base_sigma),
+        Some(&sigma_cell),
         &scale_neg,
         order,
     );

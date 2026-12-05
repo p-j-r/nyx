@@ -697,6 +697,7 @@
       "role": "magnetic_field"
     },
     {
+      "combine": "sum",
       "field": "dfs.Q_joule",
       "role": "heat_source"
     }

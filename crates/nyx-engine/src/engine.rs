@@ -467,7 +467,7 @@ impl Engine {
         }
         stack.push(id.to_string());
         let mut from = std::collections::BTreeSet::new();
-        for imp in me.imports() {
+        for imp in me.study_imports(&spec.study.kind) {
             for other in &project.physics {
                 if other.physics != id
                     && self

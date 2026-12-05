@@ -197,7 +197,12 @@ fn bulk_silica_plane_wave_backward_sbs_matches_boyd_agrawal_exact_formula() {
     };
     opts.domain_materials.insert(
         "silica".into(),
-        OptomechanicsDomainMat { eps_r: iso_tensor(eps_r), photoelastic: Some(isotropic_pe(p11, p12, p44)), rho },
+        OptomechanicsDomainMat {
+            eps_r: iso_tensor(eps_r),
+            photoelastic: Some(isotropic_pe(p11, p12, p44)),
+            rho,
+            ..Default::default()
+        },
     );
 
     let rep = optomechanics_with_meshes(&mesh, &opt_res, &mesh, &mech_res, &opts).unwrap();
@@ -317,7 +322,12 @@ fn waveguide_bsbs_complex_u_q_strain_and_ey_flip_match_closed_form() {
     };
     opts.domain_materials.insert(
         "si".into(),
-        OptomechanicsDomainMat { eps_r: iso_tensor(eps_r), photoelastic: Some(isotropic_pe(p11, p12, p44)), rho },
+        OptomechanicsDomainMat {
+            eps_r: iso_tensor(eps_r),
+            photoelastic: Some(isotropic_pe(p11, p12, p44)),
+            rho,
+            ..Default::default()
+        },
     );
 
     opts.scattering = ScatteringDirection::Backward;
@@ -506,10 +516,17 @@ fn axisym_on_axis_disk_m0_breathing_avoids_r0_singularity_and_matches_exact() {
     };
     opts.domain_materials.insert(
         "core".into(),
-        OptomechanicsDomainMat { eps_r: iso_tensor(eps1), photoelastic: Some(isotropic_pe(p11, p12, p44)), rho },
+        OptomechanicsDomainMat {
+            eps_r: iso_tensor(eps1),
+            photoelastic: Some(isotropic_pe(p11, p12, p44)),
+            rho,
+            ..Default::default()
+        },
     );
-    opts.domain_materials
-        .insert("clad".into(), OptomechanicsDomainMat { eps_r: iso_tensor(eps2), photoelastic: None, rho: 0.0 });
+    opts.domain_materials.insert(
+        "clad".into(),
+        OptomechanicsDomainMat { eps_r: iso_tensor(eps2), photoelastic: None, rho: 0.0, ..Default::default() },
+    );
 
     let rep = optomechanics_with_meshes(&opt_mesh, &opt_res, &mech_mesh, &mech_res, &opts).unwrap();
     assert!(rep.axisymmetric && rep.phase_matched && rep.m_eff_kg.is_finite());
@@ -658,8 +675,10 @@ fn axisym_ring_m2m_backward_matches_explicit_stokes_and_enforces_guardrails() {
         mech_domain_names: BTreeMap::from([(1, "si".into())]),
         ..Default::default()
     };
-    opts.domain_materials
-        .insert("si".into(), OptomechanicsDomainMat { eps_r: iso_tensor(eps_r), photoelastic: Some(pe_iso), rho });
+    opts.domain_materials.insert(
+        "si".into(),
+        OptomechanicsDomainMat { eps_r: iso_tensor(eps_r), photoelastic: Some(pe_iso), rho, ..Default::default() },
+    );
 
     let rep_single = optomechanics_with_meshes(&mesh, &pump_res, &mesh, &mech_res, &opts).unwrap();
     let opts_stokes = OptomechanicsOptions { scattering: ScatteringDirection::Forward, ..opts.clone() };
