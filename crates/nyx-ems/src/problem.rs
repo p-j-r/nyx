@@ -803,7 +803,7 @@ impl Problem {
             domain_dispersions: BTreeMap::new(),
             compute_cell_fields: true,
             cavity_solver: "auto".into(),
-            cavity_exclude_static: true,
+            cavity_exclude_static: false,
             axisym_allow_empty: false,
         }
     }

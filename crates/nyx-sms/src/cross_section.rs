@@ -373,7 +373,7 @@ pub fn solve_cross_section_mixed(
         && lrb_labels.is_empty()
         && spec.periodic.is_empty()
         && (has_sloss || has_visc)
-        && (spec.damping == DampingMode::Perturbative || max_eta_s < 1e-2);
+        && (spec.damping == DampingMode::Perturbative || (max_eta_s < 1e-2 && (!has_visc || f_search > 0.0)));
     if has_visc && !want_pert && f_search <= 0.0 {
         return Err(
             "viscous damping needs a positive search frequency (the problem is quadratic in the frequency)".into()
@@ -659,7 +659,7 @@ pub fn assemble_cross_section(
         && lrb_labels.is_empty()
         && spec.periodic.is_empty()
         && (has_sloss || has_visc)
-        && (spec.damping == DampingMode::Perturbative || max_eta_s < 1e-2);
+        && (spec.damping == DampingMode::Perturbative || (max_eta_s < 1e-2 && (!has_visc || f_search > 0.0)));
     if has_visc && !want_pert && f_search <= 0.0 {
         return Err(
             "viscous damping needs a positive search frequency (the problem is quadratic in the frequency)".into()

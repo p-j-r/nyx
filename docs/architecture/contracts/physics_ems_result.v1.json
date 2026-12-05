@@ -34,7 +34,7 @@
             "unit": "a.u."
           }
         ],
-        "has_eigenvalue": false,
+        "has_eigenvalue": true,
         "has_value": true,
         "label_prefix": "mode 1"
       }
@@ -53,6 +53,8 @@
       "phase 1 (rad)",
       "v_g 1 (m/s)",
       "n_g 1",
+      "alpha_db_per_um 1 (dB/um)",
+      "coupling_angle_deg 1 (deg)",
       "Ex share 1",
       "Ey share 1",
       "Ez share 1",
@@ -67,6 +69,8 @@
       "phase 2 (rad)",
       "v_g 2 (m/s)",
       "n_g 2",
+      "alpha_db_per_um 2 (dB/um)",
+      "coupling_angle_deg 2 (deg)",
       "Ex share 2",
       "Ey share 2",
       "Ez share 2",

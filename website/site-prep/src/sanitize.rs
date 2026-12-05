@@ -122,8 +122,8 @@ fn scan_dir_recursive(
             continue;
         }
         *scanned += 1;
-        let bytes = fs::read(&path)
-            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        let bytes =
+            fs::read(&path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
         let content = String::from_utf8_lossy(&bytes);
         for (idx, line) in content.lines().enumerate() {
             if let Some(pat) = contains_denied(line) {
@@ -157,7 +157,11 @@ mod tests {
         assert_eq!(contains_denied(&mat_out), None);
         assert!(mat_out.ends_with("resonators."));
 
-        let api_in = concat!("{\"material\": \"", "sap", "phire\", \"euler_deg\": [0, 57.6, 0]}");
+        let api_in = concat!(
+            "{\"material\": \"",
+            "sap",
+            "phire\", \"euler_deg\": [0, 57.6, 0]}"
+        );
         let api_out = sanitize_api_text(api_in);
         assert_eq!(contains_denied(&api_out), None);
         assert!(api_out.contains("quartz_alpha"));

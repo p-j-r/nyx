@@ -2,7 +2,7 @@
 
 Generated from `Engine::catalog()` by `nyx_engine::apiref` and checked by `crates/nyx-engine/tests/api_docs.rs`: **do not edit**. After a deliberate change of a command, rewrite with `NYX_WRITE_API=1 cargo test --release -p nyx-engine --test api_docs` (and the interface version, `engine_commands` in `docs/architecture/contracts/VERSIONS.md`, changes with it).
 
-Catalog hash: `b3:1911d6af5a3f386a9056b8f8885f2c1f` · 127 commands. `nyx api list` and `nyx api show <command>` print the same text.
+Catalog hash: `b3:84478a70ff6e6a994e6d960b038e7891` · 129 commands. `nyx api list` and `nyx api show <command>` print the same text.
 
 | Command | Access | What it does |
 |---|---|---|
@@ -18,6 +18,7 @@ Catalog hash: `b3:1911d6af5a3f386a9056b8f8885f2c1f` · 127 commands. `nyx api li
 | [`add_ellipse`](add_ellipse.md) | edit | Ellipse |
 | [`add_extrude`](add_extrude.md) | edit | Extrude |
 | [`add_intersect`](add_intersect.md) | edit | Intersection |
+| [`add_lattice`](add_lattice.md) | edit | Add a 2D or 3D photonic-crystal lattice |
 | [`add_loft`](add_loft.md) | edit | Loft |
 | [`add_material`](add_material.md) | edit | Add a material to the project |
 | [`add_overlay`](add_overlay.md) | edit | Regions (overlay) |
@@ -113,6 +114,7 @@ Catalog hash: `b3:1911d6af5a3f386a9056b8f8885f2c1f` · 127 commands. `nyx api li
 | [`search_remote_materials`](search_remote_materials.md) | read | Search curated and live open material databases |
 | [`sensitivity_run`](sensitivity_run.md) | expensive | Compute discrete adjoint sensitivities |
 | [`set_active`](set_active.md) | edit | Set the active physics |
+| [`set_condition`](set_condition.md) | edit | Add or update a boundary or domain condition |
 | [`set_coupled_loop`](set_coupled_loop.md) | edit | Configure two-way Anderson coupled loop |
 | [`set_geometry`](set_geometry.md) | edit | Replace the geometry |
 | [`set_material`](set_material.md) | edit | Assign a material to a region |

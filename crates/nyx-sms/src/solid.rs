@@ -4982,7 +4982,7 @@ fn solve_variant_mixed_with_source<const D: usize, S: SourceField<D>>(
             let want_pert = lrb_labels.is_empty()
                 && (has_sloss || has_visc)
                 && (spec.damping == DampingMode::Perturbative
-                    || (spec.damping == DampingMode::Auto && max_eta_s < 1e-2));
+                    || (spec.damping == DampingMode::Auto && max_eta_s < 1e-2 && (!has_visc || *f_search > 0.0)));
             if !lrb_labels.is_empty() || ((has_sloss || has_visc) && !want_pert) {
                 return solve_damped_eigenfrequency_mixed(
                     raw_mesh,
@@ -5310,7 +5310,7 @@ fn solve_variant_with_source<const D: usize, S: SourceField<D>>(
             let want_pert = lrb_labels.is_empty()
                 && (has_sloss || has_visc)
                 && (spec.damping == DampingMode::Perturbative
-                    || (spec.damping == DampingMode::Auto && max_eta_s < 1e-2));
+                    || (spec.damping == DampingMode::Auto && max_eta_s < 1e-2 && (!has_visc || *f_search > 0.0)));
             if !lrb_labels.is_empty() || ((has_sloss || has_visc) && !want_pert) {
                 return solve_damped_eigenfrequency_simplex(
                     mesh,

@@ -1,6 +1,6 @@
 {
-  "command_count": 127,
-  "catalog_hash": "b3:1911d6af5a3f386a9056b8f8885f2c1f",
+  "command_count": 129,
+  "catalog_hash": "b3:84478a70ff6e6a994e6d960b038e7891",
   "categories": [
     "Analyses & Fields",
     "Discovery & Reference",
@@ -645,6 +645,151 @@
       ],
       "example": "{\"cmd\":\"add_intersect\",\"args\":{\"ids\":[]}}",
       "doc_file": "docs/api/add_intersect.md"
+    },
+    {
+      "name": "add_lattice",
+      "category": "Geometry & Meshing",
+      "access": "edit",
+      "summary": "Add a 2D or 3D photonic-crystal lattice",
+      "description": "Expands into `Circle`/`Rect` (2D) or `Cylinder`/`Box` (3D when `height` is given) primitives and an optional `Union` feature without adding new `geom::Op` variants. Supports `hexagonal`, `square`, and `rectangular` grids with optional `omit` defects and per-site `shift` offsets.",
+      "signature": "add_lattice(nx: integer, ny: integer, [height: number], [kind: text: `hexagonal`, `square`, `rectangular`], [name: text], [omit: list of list of 2 (integer)], [origin: list of 2 (number)], [pitch: number], [pitch_x: number], [pitch_y: number], [radius: number], [shape: text: `circle`, `rect`], [shift: list of object], [size: list of 2 (number)], [union: true or false], [z0: number])",
+      "arguments": [
+        {
+          "name": "height",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": "3D projects: extrusion height along +z in metres"
+        },
+        {
+          "name": "kind",
+          "type": "text: `hexagonal`, `square`, `rectangular`",
+          "required": false,
+          "default": null,
+          "description": "lattice type, default \"hexagonal\""
+        },
+        {
+          "name": "name",
+          "type": "text",
+          "required": false,
+          "default": null,
+          "description": "base feature name (and union name when union is true), default \"lattice\""
+        },
+        {
+          "name": "nx",
+          "type": "integer",
+          "required": true,
+          "default": null,
+          "description": "number of sites along the first lattice vector (>= 1)"
+        },
+        {
+          "name": "ny",
+          "type": "integer",
+          "required": true,
+          "default": null,
+          "description": "number of sites along the second lattice vector (>= 1)"
+        },
+        {
+          "name": "omit",
+          "type": "list of list of 2 (integer)",
+          "required": false,
+          "default": null,
+          "description": "optional [i, j] integer lattice indices to omit (e.g. L3 or W1 defects)"
+        },
+        {
+          "name": "origin",
+          "type": "list of 2 (number)",
+          "required": false,
+          "default": null,
+          "description": "origin [x0, y0] (3D) or [x0, z0] (2D) in metres, default [0, 0]"
+        },
+        {
+          "name": "pitch",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": "lattice constant a in metres (required for square/hexagonal; optional default for rectangular)"
+        },
+        {
+          "name": "pitch_x",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": "x lattice constant in metres for rectangular lattices"
+        },
+        {
+          "name": "pitch_y",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": "y (3D) or z (2D) lattice constant in metres for rectangular lattices"
+        },
+        {
+          "name": "radius",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": "radius in metres when shape is \"circle\""
+        },
+        {
+          "name": "shape",
+          "type": "text: `circle`, `rect`",
+          "required": false,
+          "default": null,
+          "description": "site geometry: \"circle\" (default) or \"rect\""
+        },
+        {
+          "name": "shift",
+          "type": "list of object",
+          "required": false,
+          "default": null,
+          "description": "optional per-site positional offsets { ij: [i, j], dx, dy } in metres"
+        },
+        {
+          "name": "shift[].dx",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": ""
+        },
+        {
+          "name": "shift[].dy",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": ""
+        },
+        {
+          "name": "shift[].ij",
+          "type": "list of 2 (integer)",
+          "required": true,
+          "default": null,
+          "description": ""
+        },
+        {
+          "name": "size",
+          "type": "list of 2 (number)",
+          "required": false,
+          "default": null,
+          "description": "extent [wx, wy_or_wz] in metres when shape is \"rect\""
+        },
+        {
+          "name": "union",
+          "type": "true or false",
+          "required": false,
+          "default": null,
+          "description": "combine generated sites into one Union feature named `name`, default true"
+        },
+        {
+          "name": "z0",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": "3D projects: base z elevation in metres, default 0"
+        }
+      ],
+      "example": "{\"cmd\":\"add_lattice\",\"args\":{\"nx\":0,\"ny\":0}}",
+      "doc_file": "docs/api/add_lattice.md"
     },
     {
       "name": "add_loft",
@@ -1373,7 +1518,7 @@
           "type": "text",
           "required": true,
           "default": null,
-          "description": "where the size applies. selector text, e.g. `outer & plane(x = 0)`"
+          "description": "where the size applies (selector grammar: `outer`, `name(...)`, `region(...)`, `boundary(...)`, `interface(a, b)`, `plane(axis = v)`, `in_box(min, max)`, combined with `\\"
         }
       ],
       "example": "{\"cmd\":\"add_size\",\"args\":{\"sel\":\"<sel>\"}}",
@@ -1596,7 +1741,7 @@
       "category": "Analyses & Fields",
       "access": "read",
       "summary": "Analyse a result",
-      "description": "Runs an analysis on the latest result of a physics: polarization, capacitance_matrix, inductance_matrix, epr, hamiltonian, tls_participation, network, piezo_resonator, uq_cqed, far_field, beam_overlap, or optomechanics. For `capacitance_matrix`, optional `params` perform ground projection or floating Schur elimination (`ground`, `eliminate: \"drop\" | \"floating_schur\"`), grounded/differential lumped qubit reduction (`qubits: [{ name, pads, E_J_Hz? }]`), resonator ZPF / dispersive coupling extraction (`resonators: [{ name, terminal, f_r_Hz, Z0_ohm?, resonator_type?, C_r_F? }]`), and matched-asymptotic finite-metal-thickness correction (`metal_thickness_m`, `edge_cutoff_m`). For `hamiltonian`, outputs include `f_cav_Hz`, `g_matrix_Hz`, `kappa_cav_Hz`, and `t1_purcell_s`, and `params` accept `sweep_port` (0-based index or port name), `squid_asymmetry`, `squid_flux_sweep`, and `ej_hz_sweep`. For `tls_participation`, interface thicknesses/permittivities/loss tangents auto-load from the material TOML `[interfaces.{ma,ms,sa}]`, `params` accept `trench_depth_m` (substrate over-etch depth in metres), and passing `electrostatic_physics` (e.g. `\"dfs\"`, with optional `port_terminals`, `modal_voltages`, `modal_freqs_hz`) evaluates hybrid quasi-electrostatic modal TLS participation and `T1_TLS_s` on the fine electrostatic mesh. For `network`, extracts damped companion-QEP modes, ROM-synthesized Z/Y/S matrices, Schur-complement Black-Box Quantization (`bbq_modes`), Taubin algebraic circle-fit resonator parameters (`s21_fit`), Wigner–Smith time-delay matrices (`wigner_smith`), Bode–Fano broadband matching bounds (`bode_fano`), and Touchstone v1.1 (`.sNp`) text from either `CircuitRom` or `DrivenPortData`. For `piezo_resonator`, extracts series/parallel resonance frequencies (`f_s_Hz`, `f_p_Hz`), IEEE coupling factors (`k_t2`, `k_eff2`), unwrapped phase-slope quality factors (`Q_s`, `Q_p`), and bounded 6-parameter mBVD equivalent circuit (`C_0`, `R_0`, `R_s`, `C_m`, `L_m`, `R_m`) from `DrivenPortData`. For `uq_cqed`, propagates fabrication and constitutive 1-sigma `uncertainties` (plus `seed`, `n_samples`, `electrostatic_physics` companion bounds) through zero-solve EPR/Hamiltonian/Capacitance/TLS post-processing while keeping ASME V&V 20 epistemic brackets strictly separated from aleatoric variances. For `optomechanics`, evaluates photoelastic (`g_pe_hz`), moving-boundary (`g_mb_hz`), total vacuum optomechanical coupling (`g_0_hz`, `m_eff_kg`, `x_zpf_m`), and stimulated Brillouin scattering gain (`sbs_gain_w_inv_m_inv`) across shared or independent optical (`optical_physics`, `optical_slot`, `stokes_slot`) and mechanical (`mechanical_physics`, `mechanical_slot`) meshes, supporting forward and backward (`scattering: \"backward\"`) Brillouin scattering in 2D waveguides and 2D axisymmetric whispering-gallery disks/rings with $2\\pi r$ weighting and azimuthal phase-matching ($m_p - m_s = M$) (ADR 141, ADR 148). The reply carries `stale`, `age_s`, and `validated` of the result it was run on.",
+      "description": "Runs an analysis on the latest result of a physics: polarization, capacitance_matrix, inductance_matrix, epr, hamiltonian, tls_participation, network, piezo_resonator, uq_cqed, farfield, overlap_beam, thermo_optic, mode_volume, or optomechanics. For `polarization`, degenerate eigenmodes on symmetric structures span an invariant subspace whose individual linear `psi_deg` angles (e.g. +-45 deg) reflect the solver's arbitrary basis choice (inspect `groups` for basis-independent metrics); for `axisymmetric_modes`, each row also carries `axisymmetric_class` (`pol`, `m`, `n_r`, `n_z`, `l_est`, `radial_e_fraction`, `azimuthal_fraction`). For `capacitance_matrix`, optional `params` perform ground projection or floating Schur elimination (`ground`, `eliminate: \"drop\" | \"floating_schur\"`), grounded/differential lumped qubit reduction (`qubits: [{ name, pads, E_J_Hz? }]`), resonator ZPF / dispersive coupling extraction (`resonators: [{ name, terminal, f_r_Hz, Z0_ohm?, resonator_type?, C_r_F? }]`), and matched-asymptotic finite-metal-thickness correction (`metal_thickness_m`, `edge_cutoff_m`). For `hamiltonian`, outputs include `f_cav_Hz`, `g_matrix_Hz`, `kappa_cav_Hz`, and `t1_purcell_s`, and `params` accept `sweep_port` (0-based index or port name), `squid_asymmetry`, `squid_flux_sweep`, and `ej_hz_sweep`. For `tls_participation`, interface thicknesses/permittivities/loss tangents auto-load from the material TOML `[interfaces.{ma,ms,sa}]`, `params` accept `trench_depth_m` (substrate over-etch depth in metres), and passing `electrostatic_physics` (e.g. `\"dfs\"`, with optional `port_terminals`, `modal_voltages`, `modal_freqs_hz`) evaluates hybrid quasi-electrostatic modal TLS participation and `T1_TLS_s` on the fine electrostatic mesh. For `network`, extracts damped companion-QEP modes, ROM-synthesized Z/Y/S matrices, Schur-complement Black-Box Quantization (`bbq_modes`), Taubin algebraic circle-fit resonator parameters (`s21_fit`), Wigner–Smith time-delay matrices (`wigner_smith`), Bode–Fano broadband matching bounds (`bode_fano`), and Touchstone v1.1 (`.sNp`) text from either `CircuitRom` or `DrivenPortData`. For `piezo_resonator`, extracts series/parallel resonance frequencies (`f_s_Hz`, `f_p_Hz`), IEEE coupling factors (`k_t2`, `k_eff2`), unwrapped phase-slope quality factors (`Q_s`, `Q_p`), and bounded 6-parameter mBVD equivalent circuit (`C_0`, `R_0`, `R_s`, `C_m`, `L_m`, `R_m`) from `DrivenPortData`. For `uq_cqed`, propagates fabrication and constitutive 1-sigma `uncertainties` (plus `seed`, `n_samples`, `electrostatic_physics` companion bounds) through zero-solve EPR/Hamiltonian/Capacitance/TLS post-processing while keeping ASME V&V 20 epistemic brackets strictly separated from aleatoric variances. For `farfield`, computes Stratton–Chu / equivalence far-field radiation patterns, directivity, RCS, and closed-surface Poynting-flux radiation Q estimates (`Q_rad_flux`, `Q_rad_farfield`, `P_rad_flux_w`, `U_stored_j`) for 3D PEC-box cavities. For `overlap_beam`, evaluates four-field Poynting coupling efficiency `eta` against `gaussian`, `thin_lens`, or `lp` beams on a `plane` (`axis`, `position`, `lo`, `hi`, `n` or `h`, `normal_sign`); `P_field_w = 0.5 Re int (E x H*) . n` is the real time-averaged Poynting flux for a unit-power waveport, so total coupling efficiency is `eta * P_field_w`. For `thermo_optic`, evaluates confinement factors `gamma`, group index `n_g` (via Poynting energy ratio), effective thermo-optic slope `dn_eff_dT_per_k`, `delta_n_eff`, and `d_lambda_dT_pm_per_k` (auto-importing solved `dfs` temperature fields or taking `delta_t_k`). For `mode_volume`, computes effective mode volume `v_eff_m3` / `v_eff_lambda_n3` (3D/axisymmetric) or effective area `a_eff_m2` (2D), `localisation_fraction`, and per-domain `confinement_by_domain`. For `optomechanics`, evaluates photoelastic (`g_pe_hz`), moving-boundary (`g_mb_hz`), total vacuum optomechanical coupling (`g_0_hz`, `m_eff_kg`, `x_zpf_m`), and stimulated Brillouin scattering gain (`sbs_gain_w_inv_m_inv`) across shared or independent optical (`optical_physics`, `optical_slot`, `stokes_slot`) and mechanical (`mechanical_physics`, `mechanical_slot`) meshes, supporting 2D waveguides (FSBS/BSBS), 2D axisymmetric WGM disks/rings ($2\\pi r$ weighting, $m_p - m_s = M$), and 3D swept/native cavities (ADR 141, ADR 148). Note that `optical_mode`, `stokes_mode`, and `mechanical_mode` are 1-based (`0` is rejected), while `optical_mode_index`, `stokes_mode_index`, and `mechanical_mode_index` are 0-based; pass `scan_modes: true` to scan all non-rigid mechanical modes (`> 1 kHz`). The reply carries `stale`, `age_s`, and `validated` of the result it was run on.",
       "signature": "analyse(analysis: text, physics: text: `dfs`, `ems`, `sms`, [params: object])",
       "arguments": [
         {
@@ -1611,7 +1756,7 @@
           "type": "object",
           "required": false,
           "default": null,
-          "description": "optional analysis parameters (capacitance_matrix: ground, eliminate, qubits, resonators, metal_thickness_m, edge_cutoff_m; hamiltonian: basis, fock_trunc, sweep_port, flux_sweep, squid_asymmetry, squid_flux_sweep, ej_hz_sweep; tls_participation: trench_depth_m, t_ma/t_ms/t_sa, electrostatic_physics, port_terminals, modal_voltages, modal_freqs_hz; network: freqs_hz, terminations_ohm, active_ports, s21_ports, resonator_branch, touchstone_format, wigner_smith, bode_fano; piezo_resonator: port, terminations, f_window_hz, z_ref_ohm, fix_r_s_ohm; uq_cqed: seed, n_samples, basis, uncertainties, electrostatic_physics, qubits, resonators, metal_thickness_m; optomechanics: optical_physics, mechanical_physics, optical_slot, stokes_slot, mechanical_slot, optical_mode, stokes_mode, mechanical_mode, scattering, axisymmetric, wavevector, check_phase_matching, q_mech, core_domains, interface_boundaries, acoustic_q; far_field/beam_overlap/epr options)"
+          "description": "optional analysis parameters (capacitance_matrix: ground, eliminate, qubits, resonators, metal_thickness_m, edge_cutoff_m; hamiltonian: basis, fock_trunc, sweep_port, flux_sweep, squid_asymmetry, squid_flux_sweep, ej_hz_sweep; tls_participation: trench_depth_m, t_ma/t_ms/t_sa, electrostatic_physics, port_terminals, modal_voltages, modal_freqs_hz; network: freqs_hz, terminations_ohm, active_ports, s21_ports, resonator_branch, touchstone_format, wigner_smith, bode_fano; piezo_resonator: port, terminations, f_window_hz, z_ref_ohm, fix_r_s_ohm; uq_cqed: seed, n_samples, basis, uncertainties, electrostatic_physics, qubits, resonators, metal_thickness_m; farfield: surface, radius_m, box, theta_deg, phi_deg, solution; overlap_beam: plane {axis, position, lo, hi, n, h, normal_sign}, beam {kind, waist_m, na, focus, direction, polarization, l, m, core_radius_m, n_core, n_clad}, mode, solution; thermo_optic: solution, n_g, delta_t_k, t_ref_k, temperature_field, delta_t_field, wavelength_m; mode_volume: solution, regions, excluded_domains, wavelength_m; optomechanics: optical_physics, mechanical_physics, optical_slot, stokes_slot, mechanical_slot, optical_mode (1-based) or optical_mode_index (0-based), stokes_mode (1-based) or stokes_mode_index (0-based), mechanical_mode (1-based) or mechanical_mode_index (0-based), scan_modes, scattering, axisymmetric, wavevector, check_phase_matching, q_mech, domain_materials, core_domains, interface_boundaries, acoustic_q; epr options)"
         },
         {
           "name": "physics",
@@ -3922,7 +4067,7 @@
       "category": "Analyses & Fields",
       "access": "read",
       "summary": "List the analyses",
-      "description": "The analyses of results (polarization, capacitance_matrix, inductance_matrix, epr, hamiltonian, tls_participation, network, piezo_resonator, uq_cqed, far_field, beam_overlap, optomechanics), which solved physics each applies to and, per physics, whether its result is `stale`.",
+      "description": "The analyses of results (polarization, capacitance_matrix, inductance_matrix, epr, hamiltonian, tls_participation, network, piezo_resonator, uq_cqed, farfield, overlap_beam, thermo_optic, mode_volume, optomechanics), which solved physics each applies to and, per physics, whether its result is `stale`.",
       "signature": "list_analyses()",
       "arguments": [],
       "example": "{\"cmd\":\"list_analyses\",\"args\":{}}",
@@ -4233,133 +4378,7 @@
           "type": "object",
           "required": true,
           "default": null,
-          "description": "scalar objective differentiated by discrete adjoint or modal sensitivity (`eigenfrequency`, `effective_index`, `quality_factor`, `transmission`, `splitter_balance`, `capacitance`, `compliance`, `target_temperature`, or `field_power`)"
-        },
-        {
-          "name": "objective.domain",
-          "type": "text",
-          "required": false,
-          "default": null,
-          "description": "region name or pattern for target_temperature or field_power"
-        },
-        {
-          "name": "objective.freq_index",
-          "type": "integer",
-          "required": false,
-          "default": null,
-          "description": "optional 0-based driven frequency index (omit to average across all sweep frequencies)"
-        },
-        {
-          "name": "objective.in_port",
-          "type": "integer",
-          "required": false,
-          "default": null,
-          "description": "0-based excited input port index for transmission, splitter_balance, or field_power (default 0)"
-        },
-        {
-          "name": "objective.inverse",
-          "type": "true or false",
-          "required": false,
-          "default": null,
-          "description": "for quality_factor: differentiate loss tangent 1/Q instead of Q, default false"
-        },
-        {
-          "name": "objective.kind",
-          "type": "text: `eigenfrequency`, `effective_index`, `quality_factor`, `transmission`, `splitter_balance`, `capacitance`, `compliance`, `target_temperature`, `field_power`",
-          "required": true,
-          "default": null,
-          "description": "objective family"
-        },
-        {
-          "name": "objective.mode",
-          "type": "integer",
-          "required": false,
-          "default": null,
-          "description": "0-based eigenmode index (default 0)"
-        },
-        {
-          "name": "objective.out_port",
-          "type": "integer",
-          "required": false,
-          "default": null,
-          "description": "0-based output port index for transmission (default 1)"
-        },
-        {
-          "name": "objective.out_ports",
-          "type": "list of integer",
-          "required": false,
-          "default": null,
-          "description": "0-based output port indices for splitter_balance"
-        },
-        {
-          "name": "objective.p_norm",
-          "type": "number",
-          "required": false,
-          "default": null,
-          "description": "optional smooth L_p peak norm exponent (>= 1) for target_temperature"
-        },
-        {
-          "name": "objective.scale_hz",
-          "type": "number",
-          "required": false,
-          "default": null,
-          "description": "optional normalization scale in Hz (> 0) for target_hz mismatch"
-        },
-        {
-          "name": "objective.target",
-          "type": "number",
-          "required": false,
-          "default": null,
-          "description": "optional target transmission or compliance value (switches to squared mismatch)"
-        },
-        {
-          "name": "objective.target_f",
-          "type": "number",
-          "required": false,
-          "default": null,
-          "description": "optional target capacitance in farads (switches to squared mismatch)"
-        },
-        {
-          "name": "objective.target_hz",
-          "type": "number",
-          "required": false,
-          "default": null,
-          "description": "optional target resonant frequency in Hz (switches objective to normalized squared mismatch)"
-        },
-        {
-          "name": "objective.target_k",
-          "type": "number",
-          "required": false,
-          "default": null,
-          "description": "optional target temperature in kelvin for squared tracking error"
-        },
-        {
-          "name": "objective.target_neff",
-          "type": "number",
-          "required": false,
-          "default": null,
-          "description": "optional target effective or Bloch index (switches objective to 0.5 * (neff - target_neff)^2)"
-        },
-        {
-          "name": "objective.targets",
-          "type": "list of number",
-          "required": false,
-          "default": null,
-          "description": "target power fractions per output port in splitter_balance"
-        },
-        {
-          "name": "objective.term_i",
-          "type": "integer",
-          "required": false,
-          "default": null,
-          "description": "0-based row terminal index for capacitance C_{ij} (default 0)"
-        },
-        {
-          "name": "objective.term_j",
-          "type": "integer",
-          "required": false,
-          "default": null,
-          "description": "0-based column terminal index for capacitance C_{ij} (default 0)"
+          "description": "scalar or composite objective (`weighted_sum`, `smooth_min`) differentiated by discrete adjoint or modal sensitivity"
         },
         {
           "name": "optimize",
@@ -5199,7 +5218,7 @@
           "type": "text",
           "required": false,
           "default": null,
-          "description": "shorthand analysis id to run via `analyse` (polarization, capacitance_matrix, inductance_matrix, epr, hamiltonian, tls_participation, network, piezo_resonator, uq_cqed, far_field, beam_overlap, optomechanics)"
+          "description": "shorthand analysis id to run via `analyse` (polarization, capacitance_matrix, inductance_matrix, epr, hamiltonian, tls_participation, network, piezo_resonator, uq_cqed, farfield, overlap_beam, thermo_optic, mode_volume, optomechanics)"
         },
         {
           "name": "post_analyses[].args",
@@ -5495,7 +5514,7 @@
       "category": "Analyses & Fields",
       "access": "read",
       "summary": "Describe the results",
-      "description": "For each physics solved: the study, size, time, solutions with their values, fields (node-averaged, real) and `cell_fields` (the per-cell fields the reductions read: name, unit, complex or not), scalars, unconditional solver `diagnostics` and numerical `error_budget`, `stale` (whether what this result was made from has changed since: its own problem, the materials, the mesh or a physics it takes fields from) and `age_s` (seconds since it was stored), and `validated`: `{state, tier, reason, check?}` where `state` is `exploratory` (no mesh-convergence check with a tolerance has passed on this problem), `checked` (one did or flux bounds certified it) or `check_not_affordable` (not checked, and a check is expected not to fit this machine). A stale result is never checked; every answer that carries `stale` carries `validated`.",
+      "description": "For each physics solved: the study, size, time, `time_convention: \"exp(+j*omega*t)\"` (`Im f > 0` indicates temporal decay), `degeneracy_groups` (`indices`, `center`, `spread_rel`, `multiplicity`), `warnings` (including degenerate-multiplet truncation alerts), structured `ports` (`names`, `freqs_hz`, `s_matrix` as `[re, im]` pairs, `s21_db`), solutions with unified `value`, `eigenvalue: [re, im]`, `Q` (`|Re| / (2 |Im|)`, or `null` when lossless), `n_g`, `multiplicity`, nodal `fields` (node-averaged, real) and `cell_fields` (per-cell complex/real fields the reductions read), scalars, unconditional solver `diagnostics` and numerical `error_budget`, `stale` (whether what this result was made from has changed since: its own problem, the materials, the mesh or a physics it takes fields from) and `age_s` (seconds since it was stored), and `validated`: `{state, tier, reason, check?}` where `state` is `exploratory` (no mesh-convergence check with a tolerance has passed on this problem), `checked` (one did or flux bounds certified it) or `check_not_affordable` (not checked, and a check is expected not to fit this machine). A stale result is never checked; every answer that carries `stale` carries `validated`.",
       "signature": "result_info([physics: text: `dfs`, `ems`, `sms`])",
       "arguments": [
         {
@@ -5580,9 +5599,16 @@
       "category": "Solving & Sweeps",
       "access": "expensive",
       "summary": "Compute discrete adjoint sensitivities",
-      "description": "Evaluates the scalar objective `J(p)` and its exact discrete adjoint, modal, or analytical Redheffer EME sensitivity gradient `dJ/dp` across named CAD parameters (`param_var`, via harmonic mesh-velocity extension), scalar material properties (`material_scalar`), EME segment lengths (`eme_segment_length`, via `dP_c/dL_c = -j beta_c P_c`), and Helmholtz-filtered SIMP/RAMP/optical cellwise densities (`topology_density`) without finite-difference solve loops (ADR 140, ADR 142).",
-      "signature": "sensitivity_run(objective: object, params: list of object, [include_densities: true or false], [physics: text: `dfs`, `ems`, `sms`], [shape_step_rel: number])",
+      "description": "Evaluates the scalar or composite (`weighted_sum`, `smooth_min`) objective `J(p)` and its exact discrete adjoint, modal, or analytical Redheffer EME sensitivity gradient `dJ/dp` across named CAD parameters (`param_var`, via harmonic mesh-velocity extension), scalar material properties (`material_scalar`), EME segment lengths (`eme_segment_length`, via `dP_c/dL_c = -j beta_c P_c`), and Helmholtz-filtered SIMP/RAMP/optical cellwise densities (`topology_density`) without finite-difference solve loops (ADR 140, ADR 142). Pass `fd_check` (`true` or `{ step, params? }`) to spot-check central finite differences against the adjoint gradient.",
+      "signature": "sensitivity_run(objective: object, params: list of object, [fd_check: true or false or object], [include_densities: true or false], [physics: text: `dfs`, `ems`, `sms`], [shape_step_rel: number])",
       "arguments": [
+        {
+          "name": "fd_check",
+          "type": "true or false or object",
+          "required": false,
+          "default": null,
+          "description": "optional central finite-difference spot-check against the adjoint gradient"
+        },
         {
           "name": "include_densities",
           "type": "true or false",
@@ -5595,133 +5621,7 @@
           "type": "object",
           "required": true,
           "default": null,
-          "description": "scalar objective differentiated by discrete adjoint or modal sensitivity (`eigenfrequency`, `effective_index`, `quality_factor`, `transmission`, `splitter_balance`, `capacitance`, `compliance`, `target_temperature`, or `field_power`)"
-        },
-        {
-          "name": "objective.domain",
-          "type": "text",
-          "required": false,
-          "default": null,
-          "description": "region name or pattern for target_temperature or field_power"
-        },
-        {
-          "name": "objective.freq_index",
-          "type": "integer",
-          "required": false,
-          "default": null,
-          "description": "optional 0-based driven frequency index (omit to average across all sweep frequencies)"
-        },
-        {
-          "name": "objective.in_port",
-          "type": "integer",
-          "required": false,
-          "default": null,
-          "description": "0-based excited input port index for transmission, splitter_balance, or field_power (default 0)"
-        },
-        {
-          "name": "objective.inverse",
-          "type": "true or false",
-          "required": false,
-          "default": null,
-          "description": "for quality_factor: differentiate loss tangent 1/Q instead of Q, default false"
-        },
-        {
-          "name": "objective.kind",
-          "type": "text: `eigenfrequency`, `effective_index`, `quality_factor`, `transmission`, `splitter_balance`, `capacitance`, `compliance`, `target_temperature`, `field_power`",
-          "required": true,
-          "default": null,
-          "description": "objective family"
-        },
-        {
-          "name": "objective.mode",
-          "type": "integer",
-          "required": false,
-          "default": null,
-          "description": "0-based eigenmode index (default 0)"
-        },
-        {
-          "name": "objective.out_port",
-          "type": "integer",
-          "required": false,
-          "default": null,
-          "description": "0-based output port index for transmission (default 1)"
-        },
-        {
-          "name": "objective.out_ports",
-          "type": "list of integer",
-          "required": false,
-          "default": null,
-          "description": "0-based output port indices for splitter_balance"
-        },
-        {
-          "name": "objective.p_norm",
-          "type": "number",
-          "required": false,
-          "default": null,
-          "description": "optional smooth L_p peak norm exponent (>= 1) for target_temperature"
-        },
-        {
-          "name": "objective.scale_hz",
-          "type": "number",
-          "required": false,
-          "default": null,
-          "description": "optional normalization scale in Hz (> 0) for target_hz mismatch"
-        },
-        {
-          "name": "objective.target",
-          "type": "number",
-          "required": false,
-          "default": null,
-          "description": "optional target transmission or compliance value (switches to squared mismatch)"
-        },
-        {
-          "name": "objective.target_f",
-          "type": "number",
-          "required": false,
-          "default": null,
-          "description": "optional target capacitance in farads (switches to squared mismatch)"
-        },
-        {
-          "name": "objective.target_hz",
-          "type": "number",
-          "required": false,
-          "default": null,
-          "description": "optional target resonant frequency in Hz (switches objective to normalized squared mismatch)"
-        },
-        {
-          "name": "objective.target_k",
-          "type": "number",
-          "required": false,
-          "default": null,
-          "description": "optional target temperature in kelvin for squared tracking error"
-        },
-        {
-          "name": "objective.target_neff",
-          "type": "number",
-          "required": false,
-          "default": null,
-          "description": "optional target effective or Bloch index (switches objective to 0.5 * (neff - target_neff)^2)"
-        },
-        {
-          "name": "objective.targets",
-          "type": "list of number",
-          "required": false,
-          "default": null,
-          "description": "target power fractions per output port in splitter_balance"
-        },
-        {
-          "name": "objective.term_i",
-          "type": "integer",
-          "required": false,
-          "default": null,
-          "description": "0-based row terminal index for capacitance C_{ij} (default 0)"
-        },
-        {
-          "name": "objective.term_j",
-          "type": "integer",
-          "required": false,
-          "default": null,
-          "description": "0-based column terminal index for capacitance C_{ij} (default 0)"
+          "description": "scalar or composite objective (`weighted_sum`, `smooth_min`) differentiated by discrete adjoint or modal sensitivity"
         },
         {
           "name": "params",
@@ -5908,6 +5808,53 @@
       "doc_file": "docs/api/set_active.md"
     },
     {
+      "name": "set_condition",
+      "category": "Physics & Materials",
+      "access": "edit",
+      "summary": "Add or update a boundary or domain condition",
+      "description": "Updates an existing condition (by `index`, or matching `kind` and `on`) or appends a new one when no matching condition exists.",
+      "signature": "set_condition(kind: text, on: text, physics: text: `dfs`, `ems`, `sms`, [index: integer], [params: object])",
+      "arguments": [
+        {
+          "name": "index",
+          "type": "integer",
+          "required": false,
+          "default": null,
+          "description": "optional 0-based condition index to replace directly"
+        },
+        {
+          "name": "kind",
+          "type": "text",
+          "required": true,
+          "default": null,
+          "description": "condition kind (see describe_physics)"
+        },
+        {
+          "name": "on",
+          "type": "text",
+          "required": true,
+          "default": null,
+          "description": "selector, boundary or region"
+        },
+        {
+          "name": "params",
+          "type": "object",
+          "required": false,
+          "default": null,
+          "description": "condition parameters"
+        },
+        {
+          "name": "physics",
+          "type": "text: `dfs`, `ems`, `sms`",
+          "required": true,
+          "default": null,
+          "description": "the three-letter code of the physics"
+        }
+      ],
+      "example": "{\"cmd\":\"set_condition\",\"args\":{\"kind\":\"<kind>\",\"on\":\"<on>\",\"physics\":\"dfs\"}}",
+      "doc_file": "docs/api/set_condition.md"
+    },
+    {
       "name": "set_coupled_loop",
       "category": "Physics & Materials",
       "access": "edit",
@@ -5999,7 +5946,7 @@
       "category": "Physics & Materials",
       "access": "edit",
       "summary": "Assign a material to a region",
-      "description": "A material by name (library or project: list_materials), a named material placed at an angle (`{\"material\": \"quartz_alpha\", \"euler_deg\": [0, 57.6, 0]}`, Bunge angles in degrees), or inline scalar/tensor properties by descriptor name (`{\"E\": 1.7e11, \"nu\": 0.28}`, diagonal `{\"eps_r\": [9.4, 9.4, 11.6]}`, symmetric 6-vector `{\"eps_r\": [xx, yy, zz, xy, xz, yz]}`, or symmetric 3x3 matrix `{\"eps_r\": [[xx, xy, xz], [xy, yy, yz], [xz, yz, zz]]}`).",
+      "description": "A material by name (library or project: list_materials), a named material placed at an angle (`{\"material\": \"quartz_alpha\", \"euler_deg\": [0, 57.6, 0]}`, Bunge Z-X-Z angles in degrees), or inline scalar/tensor properties by descriptor name (`{\"E\": 1.7e11, \"nu\": 0.28}`, diagonal `{\"eps_r\": [9.4, 9.4, 11.6]}`, symmetric 6-vector `{\"eps_r\": [xx, yy, zz, xy, xz, yz]}`, or symmetric 3x3 matrix `{\"eps_r\": [[xx, xy, xz], [xy, yy, yz], [xz, yz, zz]]}`). In 2D waveguide cross-sections the wafer field frame is lateral `x`, normal `z`, propagation `+y` (left-handed): e.g. a [110] SOI wire on a (001) wafer uses `euler_deg: [45, 0, 0]`. Optical `[optical] dn_dT` is applied as a linear shift `dn_dT * (T - T_ref)`; photoelastic perturbations obey `Delta eps_r = -eps_r * (p : S) * eps_r`. Library materials with `[viscoelastic]` (e.g. `silicon`) yield finite intrinsic mechanical Q under `sms::eigenfrequency` unless `damping: \"off\"` is set, and `[residual_stress]` (e.g. `silicon_nitride`) activates with `prestress: true`.",
       "signature": "set_material(material: text or object, physics: text: `dfs`, `ems`, `sms`, region: text)",
       "arguments": [
         {
@@ -6032,7 +5979,7 @@
       "category": "Geometry & Meshing",
       "access": "edit",
       "summary": "Set the mesh settings",
-      "description": "Give only what changes. `adapt_scale`, `adapt_grade`, `adapt_max_cells`, `gap_cells`, `max_cells`, `dz_min`, `max_z_slabs`, `z_growth_ratio`, `max_steiner_multiplier`, `singular_edges`, `quarter_point_xi`, `pml_mode`, `structured_pml`, `sweep`, or `sweep_axis` set to null return to their defaults. `sweep` extrudes a 2D cross-section or a 3D geometry model along `sweep_axis` (default \"Y\") through layered intervals with optional `fill` or per-layer `regions` remap. With `physics` the settings that physics is meshed with on its own are edited instead (per-physics meshing, ADR 135), and `active_domains` keeps only some regions of a mesh.",
+      "description": "Give only what changes. `adapt_scale`, `adapt_grade`, `adapt_max_cells`, `gap_cells`, `max_cells`, `dz_min`, `max_z_slabs`, `z_growth_ratio`, `max_steiner_multiplier`, `singular_edges`, `quarter_point_xi`, `pml_mode`, `structured_pml`, `sweep`, or `sweep_axis` set to null return to their defaults. `sweep` extrudes a 2D cross-section or a 3D geometry model along `sweep_axis` (default \"Y\") through layered intervals with optional `fill` or per-layer `regions` remap and creates end-cap boundary names (`ymin`/`ymax`, `xmin`/`xmax`, or `zmin`/`zmax` listed by `geometry_names`). With `curved: true`, quadratic isoparametric geometry is applied to 2D curved arcs (`Circle`, `Ellipse`, `RoundedRect`, `Polygon`), 2D-to-3D swept cross-sections, 3D curved surfaces (`ems::cavity`, `dfs`, `sheet3d`), and fitted sheet arc rims. With `physics` the settings that physics is meshed with on its own are edited instead (per-physics meshing, ADR 135), and `active_domains` keeps only some regions of a mesh.",
       "signature": "set_mesh([active_domains: list of text or null], [adapt_goal: text or null: `auto`, `q_factor`, `eigenfrequency`, `s21`, `compliance`, `energy`, `null`], [adapt_grade: number or null], [adapt_growth: number or null], [adapt_max_cells: integer or null], [adapt_passes: integer or null], [adapt_rel_tol: number or null], [adapt_scale: number or null], [corner_grading: true or false], [curved: true or false], [dz_min: number or null], [gap_cells: number or null], [h: number], [max_cells: integer or null], [max_dev: number or null], [max_steiner_multiplier: integer or null], [max_z_slabs: integer or null], [own: true or false], [physics: text], [physics_sizing: true or false], [pml_mode: text or null: `auto`, `structured`, `inline`, `null`], [points_per_wavelength: number or null], [quarter_point_xi: number or null], [retain_amr_data: true or false], [singular_edges: text or null: `none`, `quarter_point`, `null`], [strict_mesh: true or false], [structured_pml: true or false or null], [sweep: list of object or null], [sweep_axis: text or null: `X`, `Y`, `Z`, `x`, `y`, `z`, `null`], [target_tol: number or null], [z_coarsen: true or false], [z_growth_ratio: number or null])",
       "arguments": [
         {
@@ -6103,7 +6050,7 @@
           "type": "true or false",
           "required": false,
           "default": null,
-          "description": "3D: curved (quadratic) isoparametric geometry for cells on curved surfaces and fitted sheet arc rims (ems, dfs, and sheet3d), default false"
+          "description": "curved (quadratic) isoparametric geometry for 2D curved arcs, 2D-to-3D swept cross-sections, 3D curved surfaces (ems::cavity, dfs, sheet3d), and fitted sheet arc rims, default false"
         },
         {
           "name": "dz_min",
@@ -6464,7 +6411,7 @@
           "type": "text",
           "required": false,
           "default": null,
-          "description": "shorthand analysis id to run via `analyse` (polarization, capacitance_matrix, inductance_matrix, epr, hamiltonian, tls_participation, network, piezo_resonator, uq_cqed, far_field, beam_overlap, optomechanics)"
+          "description": "shorthand analysis id to run via `analyse` (polarization, capacitance_matrix, inductance_matrix, epr, hamiltonian, tls_participation, network, piezo_resonator, uq_cqed, farfield, overlap_beam, thermo_optic, mode_volume, optomechanics)"
         },
         {
           "name": "post_analyses[].args",
@@ -6778,7 +6725,7 @@
           "type": "text",
           "required": false,
           "default": null,
-          "description": "shorthand analysis id to run via `analyse` (polarization, capacitance_matrix, inductance_matrix, epr, hamiltonian, tls_participation, network, piezo_resonator, uq_cqed, far_field, beam_overlap, optomechanics)"
+          "description": "shorthand analysis id to run via `analyse` (polarization, capacitance_matrix, inductance_matrix, epr, hamiltonian, tls_participation, network, piezo_resonator, uq_cqed, farfield, overlap_beam, thermo_optic, mode_volume, optomechanics)"
         },
         {
           "name": "post_analyses[].args",

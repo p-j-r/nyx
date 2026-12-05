@@ -262,7 +262,7 @@ pub fn all() -> Vec<OpDesc> {
             req("translation", Exprs(3), "the translation from A to B"),
         ]),
         d("Size", "Mesh size", "Sets the element size near the selected boundaries or regions.", Labels, &[2, 3], vec![
-            req("sel", Selector, "where the size applies"),
+            req("sel", Selector, "where the size applies (selector grammar: `outer`, `name(...)`, `region(...)`, `boundary(...)`, `interface(a, b)`, `plane(axis = v)`, `in_box(min, max)`, combined with `|` union, `&` intersect, `-` diff, `!` not; see docs/ux/selectors.md)"),
             opt("h", Expr, "element size", Value::Null),
             opt("max_deviation", Expr, "largest distance of a chord from its curve", Value::Null),
             opt("min_layers", Expr, "fewest element layers across a thin region", Value::Null),

@@ -2318,7 +2318,7 @@
     "fields": [
       {
         "default": null,
-        "doc": "where the size applies",
+        "doc": "where the size applies (selector grammar: `outer`, `name(...)`, `region(...)`, `boundary(...)`, `interface(a, b)`, `plane(axis = v)`, `in_box(min, max)`, combined with `|` union, `&` intersect, `-` diff, `!` not; see docs/ux/selectors.md)",
         "name": "sel",
         "required": true,
         "type": "Selector"
@@ -2391,7 +2391,7 @@
         },
         "sel": {
           "description": "selector text, e.g. `outer & plane(x = 0)`",
-          "title": "where the size applies",
+          "title": "where the size applies (selector grammar: `outer`, `name(...)`, `region(...)`, `boundary(...)`, `interface(a, b)`, `plane(axis = v)`, `in_box(min, max)`, combined with `|` union, `&` intersect, `-` diff, `!` not; see docs/ux/selectors.md)",
           "type": "string"
         }
       },

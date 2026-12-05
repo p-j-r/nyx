@@ -4,8 +4,8 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
-const EXPECTED_COMMAND_COUNT: usize = 127;
-const EXPECTED_CATALOG_HASH: &str = "b3:1911d6af5a3f386a9056b8f8885f2c1f";
+const EXPECTED_COMMAND_COUNT: usize = 129;
+const EXPECTED_CATALOG_HASH: &str = "b3:84478a70ff6e6a994e6d960b038e7891";
 
 #[derive(Debug, Serialize)]
 pub struct ApiArgument {
@@ -51,8 +51,8 @@ pub fn generate_api_json(repo: &Path, out_site: &Path) -> Result<(usize, String)
         ));
     }
 
-    let entries = fs::read_dir(&api_dir)
-        .map_err(|e| format!("failed to read {}: {e}", api_dir.display()))?;
+    let entries =
+        fs::read_dir(&api_dir).map_err(|e| format!("failed to read {}: {e}", api_dir.display()))?;
     let mut md_files: Vec<_> = entries
         .filter_map(Result::ok)
         .map(|e| e.path())
@@ -140,20 +140,13 @@ fn parse_command_page(fname: &str, raw: &str) -> Result<ApiCommand, String> {
         .split_once(" · access `")
         .ok_or_else(|| format!("{fname}: malformed access line"))?;
     let summary = sanitize_api_text(title_part.trim_matches('*').trim());
-    let access = access_part
-        .split('`')
-        .next()
-        .unwrap_or("read")
-        .to_string();
+    let access = access_part.split('`').next().unwrap_or("read").to_string();
 
     let args_idx = lines
         .iter()
         .position(|l| l.trim() == "## Arguments")
         .ok_or_else(|| format!("{fname}: missing '## Arguments'"))?;
-    let access_idx = lines
-        .iter()
-        .position(|l| *l == *access_line)
-        .unwrap_or(1);
+    let access_idx = lines.iter().position(|l| *l == *access_line).unwrap_or(1);
 
     let desc_lines: Vec<String> = lines[access_idx + 1..args_idx]
         .iter()
@@ -269,6 +262,7 @@ fn categorize_command(name: &str) -> &'static str {
         | "add_ellipse"
         | "add_extrude"
         | "add_intersect"
+        | "add_lattice"
         | "add_overlay"
         | "add_pattern"
         | "add_periodic"
@@ -318,54 +312,24 @@ fn categorize_command(name: &str) -> &'static str {
         | "remove_physics"
         | "search_remote_materials"
         | "set_active"
+        | "set_condition"
         | "set_coupled_loop"
         | "set_material"
         | "set_physics_params"
         | "set_problem"
         | "set_study" => "Physics & Materials",
 
-        "circuit_quantize"
-        | "circuit_sweep"
-        | "convergence_check"
-        | "eme_sweep"
-        | "optimize_run"
-        | "sensitivity_run"
-        | "solve_run"
-        | "sweep_cancel"
-        | "sweep_run"
+        "circuit_quantize" | "circuit_sweep" | "convergence_check" | "eme_sweep"
+        | "optimize_run" | "sensitivity_run" | "solve_run" | "sweep_cancel" | "sweep_run"
         | "sweep_table" => "Solving & Sweeps",
 
-        "analyse"
-        | "circuit_export"
-        | "circuit_inspect"
-        | "confinement"
-        | "extremum"
-        | "field"
-        | "field_op"
-        | "figure"
-        | "integrate"
-        | "line_cut"
-        | "list_analyses"
-        | "overlap"
-        | "probe"
-        | "result_field"
-        | "result_info"
-        | "vvuq_export" => "Analyses & Fields",
+        "analyse" | "circuit_export" | "circuit_inspect" | "confinement" | "extremum" | "field"
+        | "field_op" | "figure" | "integrate" | "line_cut" | "list_analyses" | "overlap"
+        | "probe" | "result_field" | "result_info" | "vvuq_export" => "Analyses & Fields",
 
-        "check_project"
-        | "export_results"
-        | "open_results"
-        | "project_info"
-        | "project_json"
-        | "project_load"
-        | "project_new"
-        | "project_open"
-        | "project_save"
-        | "project_script"
-        | "results_file_info"
-        | "store_open"
-        | "store_runs"
-        | "store_save" => "Projects & Storage",
+        "check_project" | "export_results" | "open_results" | "project_info" | "project_json"
+        | "project_load" | "project_new" | "project_open" | "project_save" | "project_script"
+        | "results_file_info" | "store_open" | "store_runs" | "store_save" => "Projects & Storage",
 
         "job_cancel" | "job_list" | "job_status" | "job_wait" | "poll_jobs" | "queue_cancel"
         | "queue_get" | "queue_hold" | "queue_list" | "queue_pause" | "queue_release"
