@@ -485,11 +485,68 @@ impl CellFields {
         self.get(name)
             .map(|f| node_average(mesh, &f.re, 1, self.order))
     }
+
+    /// The node average of a real component on a [`MixedDiscretisation`] without splitting cells.
+    pub fn node_average_mixed(&self, mixed: &MixedDiscretisation, name: &str) -> Option<Vec<f64>> {
+        let space = mixed_lagrange_space_for_stride(mixed, self.order, self.nloc);
+        self.get(name)
+            .map(|f| node_average_mixed(mixed, &f.re, 1, space))
+    }
+}
+
+/// Selects the [`LagrangeSpace`] matching `(order, stride)` on `mixed`.
+pub fn mixed_lagrange_space_for_stride(
+    mixed: &MixedDiscretisation,
+    order: usize,
+    stride: usize,
+) -> LagrangeSpace {
+    if order <= 1 {
+        LagrangeSpace::Order1
+    } else if stride == mixed.max_lagrange_nloc(LagrangeSpace::Order2Tensor)
+        && stride != mixed.max_lagrange_nloc(LagrangeSpace::Order2Serendipity)
+    {
+        LagrangeSpace::Order2Tensor
+    } else {
+        LagrangeSpace::Order2Serendipity
+    }
+}
+
+/// Mean over the cells touching each DOF of padded mixed per-cell nodal values `vals[(c * stride + a) * m + j]`
+/// where `stride = mixed.max_lagrange_nloc(space)`. Trailing padding slots `cell_nloc..stride` are never read.
+pub fn node_average_mixed(
+    mixed: &MixedDiscretisation,
+    vals: &[f64],
+    m: usize,
+    space: LagrangeSpace,
+) -> Vec<f64> {
+    let dm = MixedLagrangeDofMap::new(mixed, space);
+    let n = dm.n_dofs;
+    let stride = mixed.max_lagrange_nloc(space);
+    assert_eq!(vals.len(), mixed.n_cells() * stride * m);
+    let mut acc = vec![0.0; n * m];
+    let mut cnt = vec![0.0f64; n];
+    for c in 0..mixed.n_cells() {
+        for (a, &d) in dm.cell_dofs(c).iter().enumerate() {
+            cnt[d] += 1.0;
+            for j in 0..m {
+                acc[d * m + j] += vals[(c * stride + a) * m + j];
+            }
+        }
+    }
+    for d in 0..n {
+        if cnt[d] > 0.0 {
+            for j in 0..m {
+                acc[d * m + j] /= cnt[d];
+            }
+        }
+    }
+    acc
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fem_mixed::{lagrange_nloc, lagrange_ref_nodes, IsoparametricCell};
     use crate::mesh::cells::CellMesh;
 
     #[test]
@@ -547,5 +604,77 @@ mod tests {
         assert_eq!(Display::from_mixed(&md3, 1).tris.len(), 2 + 1);
         assert_eq!(Display::from_mixed(&md3, 2).tris.len(), 6 + 4);
         assert_eq!(CellFields::new_mixed(&md3, 2).nloc, 20);
+    }
+
+    #[test]
+    fn node_average_mixed_matches_simplex_and_ignores_padding_slots() {
+        let sm = crate::testkit::rect(1.0, 0.5, 3, 2);
+        let md_simp = MixedDiscretisation::from_simplex_mesh(&sm).unwrap();
+        for ord in [1usize, 2] {
+            let space = if ord == 1 {
+                LagrangeSpace::Order1
+            } else {
+                LagrangeSpace::Order2Serendipity
+            };
+            let nloc = sm.nloc(ord);
+            let coords = sm.dof_coordinates(ord);
+            let mut per_cell = vec![0.0; sm.n_cells() * nloc];
+            let mut dofs = Vec::new();
+            for c in 0..sm.n_cells() {
+                sm.cell_dofs(c, ord, &mut dofs);
+                for (a, &d) in dofs.iter().enumerate() {
+                    per_cell[c * nloc + a] = 1.7 * coords[d * 2] - 0.9 * coords[d * 2 + 1] + 0.5;
+                }
+            }
+            let avg_ref = node_average(&sm, &per_cell, 1, ord);
+            let avg_mix = node_average_mixed(&md_simp, &per_cell, 1, space);
+            assert_eq!(avg_ref.len(), avg_mix.len());
+            for (r, m) in avg_ref.iter().zip(&avg_mix) {
+                assert!((r - m).abs() < 1e-15);
+            }
+        }
+
+        // 3D Hex + Prism + Tet with poison values (1e99) in unused trailing slots
+        let mut cm3 = CellMesh::<3>::new();
+        cm3.points = vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0],
+            [0.0, 1.0, 1.0],
+            [2.0, 0.0, 0.0],
+            [2.0, 0.0, 1.0],
+            [1.3, 0.3, 2.0],
+        ];
+        cm3.push_cell(CellType::Hex, &[0, 1, 2, 3, 4, 5, 6, 7], 1);
+        cm3.push_cell(CellType::Prism, &[1, 8, 2, 5, 9, 6], 2);
+        cm3.push_cell(CellType::Tet, &[5, 9, 6, 10], 3);
+        let md3 = MixedDiscretisation::from_cell_mesh(&cm3).unwrap();
+        for space in [LagrangeSpace::Order1, LagrangeSpace::Order2Serendipity] {
+            let dm = MixedLagrangeDofMap::new(&md3, space);
+            let stride = md3.max_lagrange_nloc(space);
+            let mut vals = vec![1e99; md3.n_cells() * stride];
+            let mut expected = vec![0.0; dm.n_dofs];
+            for c in 0..md3.n_cells() {
+                let ct = md3.cell_type(c);
+                let iso = IsoparametricCell::from_mesh(&md3, c);
+                let refs = lagrange_ref_nodes(ct, space);
+                let dofs = dm.cell_dofs(c);
+                assert_eq!(dofs.len(), lagrange_nloc(ct, space));
+                for a in 0..dofs.len() {
+                    let x = iso.eval(&refs[a]).x;
+                    let f = 1.2 * x[0] * x[0] - 0.7 * x[1] + 2.3 * x[2] + 0.4;
+                    vals[c * stride + a] = f;
+                    expected[dofs[a]] = f;
+                }
+            }
+            let got = node_average_mixed(&md3, &vals, 1, space);
+            for (g, e) in got.iter().zip(&expected) {
+                assert!((g - e).abs() < 1e-13, "got {g} expected {e}");
+            }
+        }
     }
 }

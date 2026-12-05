@@ -1088,6 +1088,41 @@ impl IsoparametricCell {
     }
 }
 
+/// Volume (3D) or area (2D) of cell `c` in `mesh`, accounting for straight or curved geometry.
+#[inline]
+pub fn cell_measure_mixed(mesh: &MixedDiscretisation, c: usize) -> f64 {
+    IsoparametricCell::from_mesh(mesh, c).measure()
+}
+
+/// Maps local 2D reference coordinates `uv` on a facet (`Edge2` in 2D, `Tri3`/`Quad4` in 3D)
+/// whose corner vertex IDs are `facet_verts` into cell `c`'s 2D/3D reference coordinates.
+/// Returns `None` if any facet vertex is not a corner of cell `c` or `facet_verts.len()` is not 2..=4.
+pub fn facet_vertices_to_cell_ref(
+    mesh: &MixedDiscretisation,
+    c: usize,
+    facet_verts: &[u32],
+    uv: [f64; 2],
+) -> Option<[f64; 3]> {
+    let ft = match facet_verts.len() {
+        2 => FacetType::Edge2,
+        3 => FacetType::Tri3,
+        4 => FacetType::Quad4,
+        _ => return None,
+    };
+    let cell_vs = mesh.cell(c);
+    let corners = cell_corner_ref_coords(mesh.cell_type(c));
+    let (weights, _) = facet_lagrange_shape(ft, LagrangeSpace::Order1, &uv);
+    let mut xi = [0.0; 3];
+    for (&v, &w) in facet_verts.iter().zip(&weights) {
+        let pos = cell_vs.iter().position(|&cv| cv == v)?;
+        let cp = corners[pos];
+        xi[0] += w * cp[0];
+        xi[1] += w * cp[1];
+        xi[2] += w * cp[2];
+    }
+    Some(xi)
+}
+
 /// Evaluates position `x`, surface/arc measure factor `ds`, and unit normal `n_hat` on boundary facet `f` at `xi`.
 pub fn eval_facet_jacobian(
     mesh: &MixedDiscretisation,
@@ -2214,5 +2249,98 @@ mod tests {
                 .fold(0.0_f64, f64::max);
             assert!(kt_diff < 1e-12, "{sp:?} fused tensor K diff = {kt_diff:e}");
         }
+    }
+
+    #[test]
+    fn cell_measure_and_facet_ref_mapping_cover_straight_and_curved_mixed_cells() {
+        let mut cm2 = CellMesh::<2>::new();
+        cm2.points = vec![
+            [0.0, 0.0],
+            [2.0, 0.0],
+            [0.0, 1.5],
+            [4.0, 0.0],
+            [4.0, 1.5],
+            [2.0, 1.5],
+        ];
+        cm2.push_cell(CellType::Tri, &[0, 1, 2], 1);
+        cm2.push_cell(CellType::Quad, &[1, 3, 4, 5], 2);
+        cm2.push_facet(&[3, 4], 10);
+        let md2 = MixedDiscretisation::from_cell_mesh(&cm2).unwrap();
+        assert!((cell_measure_mixed(&md2, 0) - 1.5).abs() < 1e-13);
+        assert!((cell_measure_mixed(&md2, 1) - 3.0).abs() < 1e-13);
+
+        let f_rule2 = facet_rule_mixed(FacetType::Edge2, 4);
+        let iso2 = IsoparametricCell::from_mesh(&md2, 1);
+        for uv in &f_rule2.pts {
+            let (fx, _, _) = eval_facet_jacobian(&md2, 0, uv);
+            let xi = facet_vertices_to_cell_ref(&md2, 1, md2.facet(0), *uv).unwrap();
+            let cx = iso2.eval(&xi).x;
+            assert!((fx[0] - cx[0]).abs() < 1e-13 && (fx[1] - cx[1]).abs() < 1e-13);
+            let rev = [md2.facet(0)[1], md2.facet(0)[0]];
+            let xi_rev = facet_vertices_to_cell_ref(&md2, 1, &rev, [-uv[0], 0.0]).unwrap();
+            let cx_rev = iso2.eval(&xi_rev).x;
+            assert!((fx[0] - cx_rev[0]).abs() < 1e-13 && (fx[1] - cx_rev[1]).abs() < 1e-13);
+        }
+
+        // 3D curved Hex + Prism + Tet
+        let mut cm3 = CellMesh::<3>::new();
+        cm3.points = vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 2.0],
+            [1.0, 0.0, 2.0],
+            [1.0, 1.0, 2.0],
+            [0.0, 1.0, 2.0],
+            [2.0, 0.0, 0.0],
+            [2.0, 0.0, 2.0],
+            [1.3, 0.4, 3.0],
+        ];
+        cm3.push_cell(CellType::Hex, &[0, 1, 2, 3, 4, 5, 6, 7], 1);
+        cm3.push_cell(CellType::Prism, &[1, 8, 2, 5, 9, 6], 2);
+        cm3.push_cell(CellType::Tet, &[5, 9, 6, 10], 3);
+        cm3.push_facet(&[0, 3, 2, 1], 10);
+        cm3.push_facet(&[5, 9, 10], 11);
+        cm3.set_edge_nodes([([0, 1], [0.5, -0.05, 0.02]), ([5, 9], [1.5, -0.03, 2.04])]);
+        let md3 = MixedDiscretisation::from_cell_mesh(&cm3).unwrap();
+        // Straight Prism volume = 0.5 * 1 * 1 * 2 = 1.0 (only curved edges touch Hex/Tet and shared edge (5,9))
+        // Straight Tet height = 1.0 over area 0.5 => volume = 1/6 (edge 5-9 is on z=2 plane shifted slightly)
+        assert!(cell_measure_mixed(&md3, 0) > 1.9);
+        assert!(cell_measure_mixed(&md3, 1) > 0.9);
+        assert!(cell_measure_mixed(&md3, 2) > 0.1);
+
+        let f_quad = facet_rule_mixed(FacetType::Quad4, 4);
+        let iso_hex = IsoparametricCell::from_mesh(&md3, 0);
+        for uv in &f_quad.pts {
+            let (fx, _, _) = eval_facet_jacobian(&md3, 0, uv);
+            // Rotate vertex order to verify orientation independence
+            let rot = [
+                md3.facet(0)[1],
+                md3.facet(0)[2],
+                md3.facet(0)[3],
+                md3.facet(0)[0],
+            ];
+            let xi = facet_vertices_to_cell_ref(&md3, 0, &rot, [uv[1], -uv[0]]).unwrap();
+            let cx = iso_hex.eval(&xi).x;
+            for k in 0..3 {
+                assert!(
+                    (fx[k] - cx[k]).abs() < 1e-13,
+                    "quad k={k}: {fx:?} vs {cx:?}"
+                );
+            }
+        }
+
+        let f_tri = facet_rule_mixed(FacetType::Tri3, 4);
+        let iso_tet = IsoparametricCell::from_mesh(&md3, 2);
+        for uv in &f_tri.pts {
+            let (fx, _, _) = eval_facet_jacobian(&md3, 1, uv);
+            let xi = facet_vertices_to_cell_ref(&md3, 2, md3.facet(1), *uv).unwrap();
+            let cx = iso_tet.eval(&xi).x;
+            for k in 0..3 {
+                assert!((fx[k] - cx[k]).abs() < 1e-13, "tri k={k}: {fx:?} vs {cx:?}");
+            }
+        }
+        assert!(facet_vertices_to_cell_ref(&md3, 2, md3.facet(0), [0.0, 0.0]).is_none());
     }
 }

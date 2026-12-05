@@ -847,7 +847,17 @@ impl Materials {
         kind: TensorKind,
         fallback: Option<f64>,
     ) -> Result<Vec<M3>, String> {
-        self.cell_tensor_skipping(mesh, kind, fallback, &[])
+        self.cell_tensor_labels(&mesh.cell_labels, kind, fallback)
+    }
+
+    /// Symmetric tensor property per cell from explicit cell labels (global frame).
+    pub fn cell_tensor_labels(
+        &self,
+        cell_labels: &[i32],
+        kind: TensorKind,
+        fallback: Option<f64>,
+    ) -> Result<Vec<M3>, String> {
+        self.cell_tensor_skipping_labels(cell_labels, kind, fallback, &[])
     }
 
     /// Symmetric tensor property of every cell (global frame); domains in `skip` get a zero matrix
@@ -859,9 +869,20 @@ impl Materials {
         fallback: Option<f64>,
         skip: &[i32],
     ) -> Result<Vec<M3>, String> {
+        self.cell_tensor_skipping_labels(&mesh.cell_labels, kind, fallback, skip)
+    }
+
+    /// Symmetric tensor property per cell from explicit cell labels, setting domains in `skip` to zero.
+    pub fn cell_tensor_skipping_labels(
+        &self,
+        cell_labels: &[i32],
+        kind: TensorKind,
+        fallback: Option<f64>,
+        skip: &[i32],
+    ) -> Result<Vec<M3>, String> {
         Ok(self
-            .domain_tensor(&mesh.cell_labels, kind, fallback, skip)?
-            .to_cell_vec(&mesh.cell_labels))
+            .domain_tensor(cell_labels, kind, fallback, skip)?
+            .to_cell_vec(cell_labels))
     }
 
     /// Compact O(1) domain `(eps_re, eps_im_loss)` permittivity table (`Uniform` or `ByDomain`).
@@ -1149,9 +1170,19 @@ impl Materials {
         name: &str,
         fallback: Option<f64>,
     ) -> Result<Vec<f64>, String> {
+        self.cell_values_labels(&mesh.cell_labels, name, fallback)
+    }
+
+    /// One value of `name` per cell from explicit cell labels.
+    pub fn cell_values_labels(
+        &self,
+        cell_labels: &[i32],
+        name: &str,
+        fallback: Option<f64>,
+    ) -> Result<Vec<f64>, String> {
         Ok(self
-            .domain_values(&mesh.cell_labels, name, fallback)?
-            .to_cell_vec(&mesh.cell_labels))
+            .domain_values(cell_labels, name, fallback)?
+            .to_cell_vec(cell_labels))
     }
 }
 

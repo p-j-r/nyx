@@ -29,10 +29,11 @@
 
 use crate::fem::{quad_rule, quad_rule_collapsed, shape, CurvedTet};
 use crate::fem_mixed::{
-    lagrange_nloc, lagrange_shape, quad_rule_mixed, IsoparametricCell, LagrangeSpace,
-    MixedLagrangeDofMap,
+    lagrange_nloc, lagrange_ref_nodes, lagrange_shape, lagrange_shape_into, quad_rule_mixed,
+    quad_rules_mixed_table, IsoparametricCell, LagrangeSpace, MixedLagrangeDofMap,
 };
 use crate::mesh::cells::{CellMesh, CellType};
+use crate::mesh::mixed::{cell_local_edges, cell_local_quad_faces, cell_local_tri_faces};
 use crate::mesh::{Mesh, MixedDiscretisation, SimplexMesh};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap, HashMap};
@@ -580,6 +581,15 @@ pub struct Sampled {
     pub missing: usize,
 }
 
+/// Result of [`TransferIndex::sample_quadrature_mixed`] over cells with varying quadrature point counts.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MixedQuadratureSampled {
+    /// CSR offsets into `sampled` per target cell (`len = target.n_cells() + 1`).
+    pub cell_offsets: Vec<usize>,
+    /// Flattened quadrature point evaluations across all cells.
+    pub sampled: Sampled,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Filter {
     All,
@@ -610,6 +620,32 @@ pub struct TransferIndex<'a> {
     curved: Vec<Option<Box<CurvedTet>>>,
     iso: Vec<IsoparametricCell>,
     diag: f64,
+}
+
+fn invert_iso_cell(
+    cell: &IsoparametricCell,
+    p: &[f64; 3],
+    dim: usize,
+    tol: f64,
+    max_iter: usize,
+) -> Option<[f64; 3]> {
+    let mut xi = ref_centre(cell.cell_type);
+    let (mut n, mut dn) = (Vec::new(), Vec::new());
+    for _ in 0..max_iter {
+        let e = cell.eval_into(&xi[..], &mut n, &mut dn);
+        let r = sub(&e.x, p);
+        let d = solve_small(&e.j, &r, dim)?;
+        for k in 0..dim {
+            xi[k] -= d[k];
+        }
+        if !xi.iter().all(|x| x.is_finite() && x.abs() < 1e3) {
+            return None;
+        }
+        if d.iter().map(|x| x.abs()).fold(0.0, f64::max) <= tol {
+            return Some(xi);
+        }
+    }
+    None
 }
 
 impl<'a> TransferIndex<'a> {
@@ -808,24 +844,14 @@ impl<'a> TransferIndex<'a> {
                 }
             }
             SourceMesh::Mixed(_) => {
-                let cell = &self.iso[c];
-                let mut xi = ref_centre(cell.cell_type);
-                let (mut n, mut dn) = (Vec::new(), Vec::new());
-                for _ in 0..self.opts.newton_max_iter {
-                    let e = cell.eval_into(&xi[..], &mut n, &mut dn);
-                    let r = sub(&e.x, p);
-                    let d = solve_small(&e.j, &r, self.dim)?;
-                    for k in 0..self.dim {
-                        xi[k] -= d[k];
-                    }
-                    if !xi.iter().all(|x| x.is_finite() && x.abs() < 1e3) {
-                        return None;
-                    }
-                    if d.iter().map(|x| x.abs()).fold(0.0, f64::max) <= self.opts.newton_tol {
-                        return Some([xi[0], xi[1], xi[2], 0.0]);
-                    }
-                }
-                None
+                let xi = invert_iso_cell(
+                    &self.iso[c],
+                    p,
+                    self.dim,
+                    self.opts.newton_tol,
+                    self.opts.newton_max_iter,
+                )?;
+                Some([xi[0], xi[1], xi[2], 0.0])
             }
         }
     }
@@ -1225,13 +1251,13 @@ impl<'a> TransferIndex<'a> {
     }
 
     /// Per target label, the filter of its canonical name.
-    fn target_filters(
+    fn target_filters_for_labels(
         &self,
-        target: &SimplexMesh,
+        cell_labels: &[i32],
         names: &BTreeMap<i32, String>,
     ) -> BTreeMap<i32, Filter> {
         let mut out = BTreeMap::new();
-        for &l in &target.cell_labels {
+        for &l in cell_labels {
             out.entry(l).or_insert_with(|| {
                 let n = canonical_name(names, l);
                 self.filter(Some(&n))
@@ -1240,14 +1266,26 @@ impl<'a> TransferIndex<'a> {
         out
     }
 
-    fn check_target(&self, target: &SimplexMesh) -> Result<(), TransferError> {
-        if target.dim != self.dim {
+    fn target_filters(
+        &self,
+        target: &SimplexMesh,
+        names: &BTreeMap<i32, String>,
+    ) -> BTreeMap<i32, Filter> {
+        self.target_filters_for_labels(&target.cell_labels, names)
+    }
+
+    fn check_dim(&self, target_dim: usize) -> Result<(), TransferError> {
+        if target_dim != self.dim {
             return Err(TransferError::Dimension {
                 source: self.dim,
-                target: target.dim,
+                target: target_dim,
             });
         }
         Ok(())
+    }
+
+    fn check_target(&self, target: &SimplexMesh) -> Result<(), TransferError> {
+        self.check_dim(target.dim)
     }
 
     /// `field` at the local nodes of every target cell (`nloc(order)` per cell, the `CellFields` layout), each node evaluated only in the
@@ -1342,6 +1380,101 @@ impl<'a> TransferIndex<'a> {
                 .copied()
                 .unwrap_or(Filter::Absent);
             (target_point(target, c, &rule.lam[q]), f)
+        })
+    }
+
+    /// Evaluates `field` at the padded local Lagrange nodes of every cell in a native [`MixedDiscretisation`],
+    /// preserving strict per-domain filtering and leaving trailing padding slots (`cell_nloc..stride`) as `0.0`
+    /// with `found = true` without counting padding towards `missing`.
+    pub fn sample_cell_nodes_mixed(
+        &self,
+        field: &SourceField,
+        target: &MixedDiscretisation,
+        target_names: &BTreeMap<i32, String>,
+        space: LagrangeSpace,
+    ) -> Result<Sampled, TransferError> {
+        self.check_dim(target.dim)?;
+        self.check_field(field)?;
+        let filters = self.target_filters_for_labels(&target.cell_labels, target_names);
+        let stride = target.max_lagrange_nloc(space);
+        let nc = target.n_cells();
+        let ref_table: [Vec<[f64; 3]>; 5] = [
+            lagrange_ref_nodes(CellType::Tri, space),
+            lagrange_ref_nodes(CellType::Quad, space),
+            lagrange_ref_nodes(CellType::Tet, space),
+            lagrange_ref_nodes(CellType::Prism, space),
+            lagrange_ref_nodes(CellType::Hex, space),
+        ];
+        let mut active_slots = Vec::with_capacity(nc * stride);
+        let mut queries = Vec::with_capacity(nc * stride);
+        let (mut sn, mut sdn) = (Vec::new(), Vec::new());
+        for c in 0..nc {
+            let ct = target.cell_type(c);
+            let f = filters
+                .get(&target.cell_labels[c])
+                .copied()
+                .unwrap_or(Filter::Absent);
+            let iso = IsoparametricCell::from_mesh(target, c);
+            let refs = &ref_table[ct.code() as usize];
+            for (a, xi) in refs.iter().enumerate() {
+                active_slots.push(c * stride + a);
+                queries.push((iso.eval_into(xi, &mut sn, &mut sdn).x, f));
+            }
+        }
+        let active = self.eval_many(field, queries.len(), |i| queries[i])?;
+        let ncomp = active.ncomp;
+        let total = nc * stride;
+        let mut values = vec![0.0; total * ncomp];
+        let mut found = vec![true; total];
+        for (i, &slot) in active_slots.iter().enumerate() {
+            found[slot] = active.found[i];
+            values[slot * ncomp..(slot + 1) * ncomp]
+                .copy_from_slice(&active.values[i * ncomp..(i + 1) * ncomp]);
+        }
+        Ok(Sampled {
+            ncomp,
+            values,
+            found,
+            snapped: active.snapped,
+            missing: active.missing,
+        })
+    }
+
+    /// Evaluates `field` at the degree-`degree` [`quad_rules_mixed_table`] points of every cell in a native
+    /// [`MixedDiscretisation`], returning variable-length CSR offsets alongside flattened quadrature samples.
+    pub fn sample_quadrature_mixed(
+        &self,
+        field: &SourceField,
+        target: &MixedDiscretisation,
+        target_names: &BTreeMap<i32, String>,
+        degree: usize,
+    ) -> Result<MixedQuadratureSampled, TransferError> {
+        self.check_dim(target.dim)?;
+        self.check_field(field)?;
+        let filters = self.target_filters_for_labels(&target.cell_labels, target_names);
+        let rules = quad_rules_mixed_table(degree);
+        let nc = target.n_cells();
+        let mut cell_offsets = Vec::with_capacity(nc + 1);
+        cell_offsets.push(0);
+        let mut queries = Vec::with_capacity(nc * 8);
+        let (mut sn, mut sdn) = (Vec::new(), Vec::new());
+        for c in 0..nc {
+            let ct = target.cell_type(c);
+            let rule = &rules[ct.code() as usize];
+            let f = filters
+                .get(&target.cell_labels[c])
+                .copied()
+                .unwrap_or(Filter::Absent);
+            let iso = IsoparametricCell::from_mesh(target, c);
+            for xi in &rule.pts {
+                queries.push((iso.eval_into(xi, &mut sn, &mut sdn).x, f));
+            }
+            cell_offsets.push(queries.len());
+        }
+        let sampled = self.eval_many(field, queries.len(), |i| queries[i])?;
+        Ok(MixedQuadratureSampled {
+            cell_offsets,
+            sampled,
         })
     }
 }
@@ -1548,13 +1681,385 @@ fn pcg(a: &SpMat, diag: &[f64], b: &[f64], tol: f64, max_iter: usize) -> (Vec<f6
     (x, max_iter, rel)
 }
 
-/// Conservative domain-wise `L2` projection of a scalar source field onto the `P1`/`P2` space of the target, per canonical domain:
-/// `M_tgt Q_tgt = int N_tgt Q_src dV`. The right-hand side is integrated on the target cells with the source sampled directly at their
-/// quadrature points (each point read only in source cells of its own domain, snapped to the nearest one at a non-matching boundary), so a
-/// source that is a polynomial of the target order inside each target cell is reproduced exactly. The source integral of every domain is
-/// taken separately by the source quadrature (exact for a `P1`/`P2` source), and after the solve a constant correction makes
-/// `int Q_tgt dV` equal to it to rounding. The target space of each domain is continuous inside the domain and independent of the other
-/// domains, so a field that jumps at an interface keeps its jump.
+fn solve_conservative_domain_mass(
+    tname: &str,
+    mass: MassKind,
+    n: usize,
+    rhs: Vec<f64>,
+    lumped: Vec<f64>,
+    m1: Vec<f64>,
+    trip: Vec<(u32, u32, f64)>,
+    source_total: Option<f64>,
+    iterations: &mut usize,
+) -> Result<Vec<f64>, TransferError> {
+    let mut q = match mass {
+        MassKind::Lumped => rhs
+            .iter()
+            .zip(&lumped)
+            .map(|(b, m)| if *m > 0.0 { b / m } else { 0.0 })
+            .collect::<Vec<f64>>(),
+        MassKind::Consistent => {
+            let a = SpMat::from_triplets(n, trip);
+            let diag: Vec<f64> = (0..n)
+                .map(|i| {
+                    (a.ptr[i]..a.ptr[i + 1])
+                        .find(|&k| a.col[k] as usize == i)
+                        .map_or(1.0, |k| a.val[k])
+                        .max(1e-300)
+                })
+                .collect();
+            let (x, it, rel) = pcg(&a, &diag, &rhs, 1e-14, 20 * n + 200);
+            *iterations += it;
+            if !(rel <= 1e-10) {
+                return Err(TransferError::NotConverged(format!(
+                    "the mass solve of domain '{tname}' stopped at relative residual {rel:e} after {it} iterations"
+                )));
+            }
+            x
+        }
+    };
+    let msum: f64 = m1.iter().sum();
+    let integral: f64 = m1.iter().zip(&q).map(|(m, v)| m * v).sum();
+    if let (true, Some(total)) = (msum > 0.0, source_total) {
+        let shift = (total - integral) / msum;
+        for v in q.iter_mut() {
+            *v += shift;
+        }
+    }
+    Ok(q)
+}
+
+fn project_scalar_conservative_simplex(
+    source: &TransferIndex,
+    field: &SourceField,
+    target: &TransferIndex,
+    tm: &SimplexMesh,
+    order: usize,
+    mass: MassKind,
+    source_int: &[f64],
+    straight: &crate::fem::Quad,
+    collapsed: &crate::fem::Quad,
+    chunk: usize,
+) -> Result<(usize, Vec<f64>, BTreeMap<String, f64>, usize), TransferError> {
+    let d = source.dim;
+    let ntc = tm.n_cells();
+    let sfilter: Vec<Filter> = target
+        .names
+        .iter()
+        .map(|n| source.filter(Some(n)))
+        .collect();
+    let tchunks = ntc.div_ceil(chunk);
+    let qparts: Vec<Vec<Vec<f64>>> =
+        crate::par::chunk_map(tchunks, source.opts.parallel && tchunks > 1, |ci| {
+            let mut cand = Vec::new();
+            let mut val = [0.0];
+            (ci * chunk..((ci + 1) * chunk).min(ntc))
+                .map(|c| {
+                    let f = sfilter
+                        .get(target.cell_domain[c] as usize)
+                        .copied()
+                        .unwrap_or(Filter::Absent);
+                    cell_rule(tm, c, straight, collapsed)
+                        .iter()
+                        .map(|(lam, _)| {
+                            let x = target_point(tm, c, &lam[..=d]);
+                            match source.locate_in(&x, f, f64::INFINITY, &mut cand) {
+                                Some(loc) => {
+                                    source.eval_located(field, &loc, &mut val);
+                                    val[0]
+                                }
+                                None => 0.0,
+                            }
+                        })
+                        .collect()
+                })
+                .collect()
+        });
+    let qvals: Vec<Vec<f64>> = qparts.into_iter().flatten().collect();
+    let nloc = tm.nloc(order);
+    let mut cell_values = vec![0.0; ntc * nloc];
+    let mut target_int: BTreeMap<String, f64> = BTreeMap::new();
+    let mut iterations = 0usize;
+    let ndof = tm.n_dofs(order);
+    let mut local = vec![u32::MAX; ndof];
+    let mut dofs = Vec::new();
+    for (td, tname) in target.names.iter().enumerate() {
+        let cells: Vec<usize> = (0..ntc)
+            .filter(|&c| target.cell_domain[c] as usize == td)
+            .collect();
+        let mut gl: Vec<usize> = Vec::new();
+        for &c in &cells {
+            tm.cell_dofs(c, order, &mut dofs);
+            for &g in &dofs {
+                if local[g] == u32::MAX {
+                    local[g] = gl.len() as u32;
+                    gl.push(g);
+                }
+            }
+        }
+        let n = gl.len();
+        let mut trip: Vec<(u32, u32, f64)> = Vec::with_capacity(cells.len() * nloc * nloc);
+        let mut lumped = vec![0.0; n];
+        let mut m1 = vec![0.0; n];
+        let mut ldofs = vec![0u32; nloc];
+        for &c in &cells {
+            tm.cell_dofs(c, order, &mut dofs);
+            for (a, &g) in dofs.iter().enumerate() {
+                ldofs[a] = local[g];
+            }
+            let mut me = vec![0.0; nloc * nloc];
+            let mut vol = 0.0;
+            for (lam, w) in cell_rule(tm, c, straight, collapsed) {
+                let (nn, _) = shape(&lam[..=d], order);
+                vol += w;
+                for a in 0..nloc {
+                    for b in 0..nloc {
+                        me[a * nloc + b] += w * nn[a] * nn[b];
+                    }
+                }
+            }
+            let trace: f64 = (0..nloc).map(|a| me[a * nloc + a]).sum();
+            for a in 0..nloc {
+                let la = ldofs[a] as usize;
+                lumped[la] += if trace > 0.0 {
+                    me[a * nloc + a] * vol / trace
+                } else {
+                    0.0
+                };
+                for b in 0..nloc {
+                    m1[la] += me[a * nloc + b];
+                    trip.push((ldofs[a], ldofs[b], me[a * nloc + b]));
+                }
+            }
+        }
+        let mut rhs = vec![0.0; n];
+        for &c in &cells {
+            tm.cell_dofs(c, order, &mut dofs);
+            for ((lam, w), qv) in cell_rule(tm, c, straight, collapsed).iter().zip(&qvals[c]) {
+                let (nn, _) = shape(&lam[..=d], order);
+                for (a, &g) in dofs.iter().enumerate() {
+                    rhs[local[g] as usize] += w * qv * nn[a];
+                }
+            }
+        }
+        let source_total = match sfilter.get(td) {
+            Some(Filter::Domain(si)) => source_int.get(*si).copied(),
+            _ => None,
+        };
+        let q = solve_conservative_domain_mass(
+            tname,
+            mass,
+            n,
+            rhs,
+            lumped,
+            m1,
+            trip,
+            source_total,
+            &mut iterations,
+        )?;
+        let mut tint = 0.0;
+        for &c in &cells {
+            tm.cell_dofs(c, order, &mut dofs);
+            for (a, &g) in dofs.iter().enumerate() {
+                cell_values[c * nloc + a] = q[local[g] as usize];
+            }
+            for (lam, w) in cell_rule(tm, c, straight, collapsed) {
+                let (nn, _) = shape(&lam[..=d], order);
+                tint += w * nn
+                    .iter()
+                    .zip(&dofs)
+                    .map(|(nv, &g)| nv * q[local[g] as usize])
+                    .sum::<f64>();
+            }
+        }
+        target_int.insert(tname.clone(), tint);
+        for &g in &gl {
+            local[g] = u32::MAX;
+        }
+    }
+    Ok((nloc, cell_values, target_int, iterations))
+}
+
+fn project_scalar_conservative_mixed(
+    source: &TransferIndex,
+    field: &SourceField,
+    target: &TransferIndex,
+    tm: &MixedDiscretisation,
+    order: usize,
+    mass: MassKind,
+    source_int: &[f64],
+    chunk: usize,
+) -> Result<(usize, Vec<f64>, BTreeMap<String, f64>, usize), TransferError> {
+    let space = if order == 1 {
+        LagrangeSpace::Order1
+    } else {
+        LagrangeSpace::Order2Serendipity
+    };
+    let dm = MixedLagrangeDofMap::new(tm, space);
+    let stride = tm.max_lagrange_nloc(space);
+    let ntc = tm.n_cells();
+    let straight_rules = quad_rules_mixed_table(4);
+    let curved_rules = tm.has_curved().then(|| quad_rules_mixed_table(6));
+    let sfilter: Vec<Filter> = target
+        .names
+        .iter()
+        .map(|n| source.filter(Some(n)))
+        .collect();
+    let tchunks = ntc.div_ceil(chunk);
+    let qparts: Vec<Vec<Vec<f64>>> =
+        crate::par::chunk_map(tchunks, source.opts.parallel && tchunks > 1, |ci| {
+            let mut cand = Vec::new();
+            let mut val = [0.0];
+            let (mut sn, mut sdn) = (Vec::new(), Vec::new());
+            (ci * chunk..((ci + 1) * chunk).min(ntc))
+                .map(|c| {
+                    let f = sfilter
+                        .get(target.cell_domain[c] as usize)
+                        .copied()
+                        .unwrap_or(Filter::Absent);
+                    let cell = &target.iso[c];
+                    let rule = if cell.curved {
+                        &curved_rules.as_ref().unwrap()[cell.cell_type.code() as usize]
+                    } else {
+                        &straight_rules[cell.cell_type.code() as usize]
+                    };
+                    rule.pts
+                        .iter()
+                        .map(|xi| {
+                            let x = cell.eval_into(xi, &mut sn, &mut sdn).x;
+                            match source.locate_in(&x, f, f64::INFINITY, &mut cand) {
+                                Some(loc) => {
+                                    source.eval_located(field, &loc, &mut val);
+                                    val[0]
+                                }
+                                None => 0.0,
+                            }
+                        })
+                        .collect()
+                })
+                .collect()
+        });
+    let qvals: Vec<Vec<f64>> = qparts.into_iter().flatten().collect();
+    let mut cell_values = vec![0.0; ntc * stride];
+    let mut target_int: BTreeMap<String, f64> = BTreeMap::new();
+    let mut iterations = 0usize;
+    let ndof = dm.n_dofs;
+    let mut local = vec![u32::MAX; ndof];
+    let (mut sn, mut sdn) = (Vec::new(), Vec::new());
+    let (mut vals, mut dxi) = (Vec::new(), Vec::new());
+    let mut me = Vec::new();
+    let mut ldofs = Vec::new();
+    for (td, tname) in target.names.iter().enumerate() {
+        let cells: Vec<usize> = (0..ntc)
+            .filter(|&c| target.cell_domain[c] as usize == td)
+            .collect();
+        let mut gl: Vec<usize> = Vec::new();
+        for &c in &cells {
+            for &g in dm.cell_dofs(c) {
+                if local[g] == u32::MAX {
+                    local[g] = gl.len() as u32;
+                    gl.push(g);
+                }
+            }
+        }
+        let n = gl.len();
+        let mut trip: Vec<(u32, u32, f64)> = Vec::with_capacity(cells.len() * stride * stride);
+        let mut lumped = vec![0.0; n];
+        let mut m1 = vec![0.0; n];
+        let mut rhs = vec![0.0; n];
+        for &c in &cells {
+            let ct = tm.cell_type(c);
+            let cell = &target.iso[c];
+            let rule = if cell.curved {
+                &curved_rules.as_ref().unwrap()[ct.code() as usize]
+            } else {
+                &straight_rules[ct.code() as usize]
+            };
+            let dofs = dm.cell_dofs(c);
+            let nloc_c = dofs.len();
+            ldofs.clear();
+            ldofs.extend(dofs.iter().map(|&g| local[g]));
+            me.clear();
+            me.resize(nloc_c * nloc_c, 0.0);
+            let mut vol = 0.0;
+            for ((xi, &wq), &qv) in rule.pts.iter().zip(&rule.w).zip(&qvals[c]) {
+                let jac = cell.eval_into(xi, &mut sn, &mut sdn);
+                let det_w = wq * jac.det.abs();
+                vol += det_w;
+                lagrange_shape_into(ct, space, xi, &mut vals, &mut dxi);
+                for a in 0..nloc_c {
+                    let wva = det_w * vals[a];
+                    rhs[ldofs[a] as usize] += wva * qv;
+                    for b in 0..nloc_c {
+                        me[a * nloc_c + b] += wva * vals[b];
+                    }
+                }
+            }
+            let trace: f64 = (0..nloc_c).map(|a| me[a * nloc_c + a]).sum();
+            for a in 0..nloc_c {
+                let la = ldofs[a] as usize;
+                lumped[la] += if trace > 0.0 {
+                    me[a * nloc_c + a] * vol / trace
+                } else {
+                    0.0
+                };
+                for b in 0..nloc_c {
+                    m1[la] += me[a * nloc_c + b];
+                    trip.push((ldofs[a], ldofs[b], me[a * nloc_c + b]));
+                }
+            }
+        }
+        let source_total = match sfilter.get(td) {
+            Some(Filter::Domain(si)) => source_int.get(*si).copied(),
+            _ => None,
+        };
+        let q = solve_conservative_domain_mass(
+            tname,
+            mass,
+            n,
+            rhs,
+            lumped,
+            m1,
+            trip,
+            source_total,
+            &mut iterations,
+        )?;
+        let mut tint = 0.0;
+        for &c in &cells {
+            let ct = tm.cell_type(c);
+            let cell = &target.iso[c];
+            let rule = if cell.curved {
+                &curved_rules.as_ref().unwrap()[ct.code() as usize]
+            } else {
+                &straight_rules[ct.code() as usize]
+            };
+            let dofs = dm.cell_dofs(c);
+            let nloc_c = dofs.len();
+            for (a, &g) in dofs.iter().enumerate() {
+                cell_values[c * stride + a] = q[local[g] as usize];
+            }
+            for (xi, &wq) in rule.pts.iter().zip(&rule.w) {
+                let jac = cell.eval_into(xi, &mut sn, &mut sdn);
+                let det_w = wq * jac.det.abs();
+                lagrange_shape_into(ct, space, xi, &mut vals, &mut dxi);
+                tint += det_w
+                    * vals[..nloc_c]
+                        .iter()
+                        .zip(dofs)
+                        .map(|(nv, &g)| nv * q[local[g] as usize])
+                        .sum::<f64>();
+            }
+        }
+        target_int.insert(tname.clone(), tint);
+        for &g in &gl {
+            local[g] = u32::MAX;
+        }
+    }
+    Ok((stride, cell_values, target_int, iterations))
+}
+
+/// Conservative domain-wise `L2` projection of a scalar source field onto the `P1`/`P2` (`Q1`/`Q2'`)
+/// space of a simplex or native mixed-cell target, per canonical domain.
 pub fn project_scalar_conservative(
     source: &TransferIndex,
     field: &SourceField,
@@ -1562,11 +2067,6 @@ pub fn project_scalar_conservative(
     order: usize,
     mass: MassKind,
 ) -> Result<Projection, TransferError> {
-    let SourceMesh::Simplex(tm) = target.src else {
-        return Err(TransferError::Unsupported(
-            "a conservative projection onto a mixed-cell target".into(),
-        ));
-    };
     if source.dim != target.dim {
         return Err(TransferError::Dimension {
             source: source.dim,
@@ -1583,7 +2083,6 @@ pub fn project_scalar_conservative(
         ));
     }
     let d = source.dim;
-    // 1. the source integral of every source domain, by the source quadrature, in chunks of source cells summed in chunk order
     let nsc = source.n_cells();
     let chunk = 256usize;
     let nchunks = nsc.div_ceil(chunk);
@@ -1641,171 +2140,30 @@ pub fn project_scalar_conservative(
         .filter(|(n, _)| target.filter(Some(n)) == Filter::Absent)
         .map(|(_, v)| *v)
         .sum();
-    // 2. the source at the quadrature points of every target cell, read in source cells of the target cell's domain
-    let ntc = tm.n_cells();
-    let sfilter: Vec<Filter> = target
-        .names
-        .iter()
-        .map(|n| source.filter(Some(n)))
-        .collect();
-    let tchunks = ntc.div_ceil(chunk);
-    let qparts: Vec<Vec<Vec<f64>>> =
-        crate::par::chunk_map(tchunks, source.opts.parallel && tchunks > 1, |ci| {
-            let mut cand = Vec::new();
-            let mut val = [0.0];
-            (ci * chunk..((ci + 1) * chunk).min(ntc))
-                .map(|c| {
-                    let f = sfilter
-                        .get(target.cell_domain[c] as usize)
-                        .copied()
-                        .unwrap_or(Filter::Absent);
-                    cell_rule(tm, c, &straight, &collapsed)
-                        .iter()
-                        .map(|(lam, _)| {
-                            let x = target_point(tm, c, &lam[..=d]);
-                            match source.locate_in(&x, f, f64::INFINITY, &mut cand) {
-                                Some(loc) => {
-                                    source.eval_located(field, &loc, &mut val);
-                                    val[0]
-                                }
-                                None => 0.0,
-                            }
-                        })
-                        .collect()
-                })
-                .collect()
-        });
-    let qvals: Vec<Vec<f64>> = qparts.into_iter().flatten().collect();
-    // 3. per target domain: the mass matrix of its own continuous space, the right-hand side, the solve and the correction
-    let nloc = tm.nloc(order);
-    let mut cell_values = vec![0.0; ntc * nloc];
-    let mut target_int: BTreeMap<String, f64> = BTreeMap::new();
-    let mut iterations = 0usize;
-    let ndof = tm.n_dofs(order);
-    let mut local = vec![u32::MAX; ndof];
-    let mut dofs = Vec::new();
-    for (td, tname) in target.names.iter().enumerate() {
-        let cells: Vec<usize> = (0..ntc)
-            .filter(|&c| target.cell_domain[c] as usize == td)
-            .collect();
-        let mut gl: Vec<usize> = Vec::new();
-        for &c in &cells {
-            tm.cell_dofs(c, order, &mut dofs);
-            for &g in &dofs {
-                if local[g] == u32::MAX {
-                    local[g] = gl.len() as u32;
-                    gl.push(g);
-                }
-            }
-        }
-        let n = gl.len();
-        let mut trip: Vec<(u32, u32, f64)> = Vec::with_capacity(cells.len() * nloc * nloc);
-        let mut lumped = vec![0.0; n];
-        let mut m1 = vec![0.0; n];
-        let mut ldofs = vec![0u32; nloc];
-        for &c in &cells {
-            tm.cell_dofs(c, order, &mut dofs);
-            for (a, &g) in dofs.iter().enumerate() {
-                ldofs[a] = local[g];
-            }
-            let mut me = vec![0.0; nloc * nloc];
-            let mut vol = 0.0;
-            for (lam, w) in cell_rule(tm, c, &straight, &collapsed) {
-                let (nn, _) = shape(&lam[..=d], order);
-                vol += w;
-                for a in 0..nloc {
-                    for b in 0..nloc {
-                        me[a * nloc + b] += w * nn[a] * nn[b];
-                    }
-                }
-            }
-            let trace: f64 = (0..nloc).map(|a| me[a * nloc + a]).sum();
-            for a in 0..nloc {
-                let la = ldofs[a] as usize;
-                lumped[la] += if trace > 0.0 {
-                    me[a * nloc + a] * vol / trace
-                } else {
-                    0.0
-                };
-                for b in 0..nloc {
-                    m1[la] += me[a * nloc + b];
-                    trip.push((ldofs[a], ldofs[b], me[a * nloc + b]));
-                }
-            }
-        }
-        let mut rhs = vec![0.0; n];
-        for &c in &cells {
-            tm.cell_dofs(c, order, &mut dofs);
-            for ((lam, w), qv) in cell_rule(tm, c, &straight, &collapsed)
-                .iter()
-                .zip(&qvals[c])
-            {
-                let (nn, _) = shape(&lam[..=d], order);
-                for (a, &g) in dofs.iter().enumerate() {
-                    rhs[local[g] as usize] += w * qv * nn[a];
-                }
-            }
-        }
-        // the integral the domain must keep: the source integral of the same canonical domain
-        let source_total = match sfilter.get(td) {
-            Some(Filter::Domain(si)) => source_int.get(*si).copied(),
-            _ => None,
-        };
-        let mut q = match mass {
-            MassKind::Lumped => rhs
-                .iter()
-                .zip(&lumped)
-                .map(|(b, m)| if *m > 0.0 { b / m } else { 0.0 })
-                .collect::<Vec<f64>>(),
-            MassKind::Consistent => {
-                let a = SpMat::from_triplets(n, trip);
-                let diag: Vec<f64> = (0..n)
-                    .map(|i| {
-                        (a.ptr[i]..a.ptr[i + 1])
-                            .find(|&k| a.col[k] as usize == i)
-                            .map_or(1.0, |k| a.val[k])
-                            .max(1e-300)
-                    })
-                    .collect();
-                let (x, it, rel) = pcg(&a, &diag, &rhs, 1e-14, 20 * n + 200);
-                iterations += it;
-                if !(rel <= 1e-10) {
-                    return Err(TransferError::NotConverged(format!(
-                        "the mass solve of domain '{tname}' stopped at relative residual {rel:e} after {it} iterations"
-                    )));
-                }
-                x
-            }
-        };
-        // conservation: int Q dV = m1 . Q must equal the source integral of the domain
-        let msum: f64 = m1.iter().sum();
-        let integral: f64 = m1.iter().zip(&q).map(|(m, v)| m * v).sum();
-        if let (true, Some(total)) = (msum > 0.0, source_total) {
-            let shift = (total - integral) / msum;
-            for v in q.iter_mut() {
-                *v += shift;
-            }
-        }
-        let mut tint = 0.0;
-        for &c in &cells {
-            tm.cell_dofs(c, order, &mut dofs);
-            for (a, &g) in dofs.iter().enumerate() {
-                cell_values[c * nloc + a] = q[local[g] as usize];
-            }
-            for (lam, w) in cell_rule(tm, c, &straight, &collapsed) {
-                let (nn, _) = shape(&lam[..=d], order);
-                tint += w * nn
-                    .iter()
-                    .zip(&dofs)
-                    .map(|(nv, &g)| nv * q[local[g] as usize])
-                    .sum::<f64>();
-            }
-        }
-        target_int.insert(tname.clone(), tint);
-        for &g in &gl {
-            local[g] = u32::MAX;
-        }
-    }
+    let (nloc, cell_values, target_int, iterations) = match target.src {
+        SourceMesh::Simplex(tm) => project_scalar_conservative_simplex(
+            source,
+            field,
+            target,
+            tm,
+            order,
+            mass,
+            &source_int,
+            &straight,
+            &collapsed,
+            chunk,
+        )?,
+        SourceMesh::Mixed(tm) => project_scalar_conservative_mixed(
+            source,
+            field,
+            target,
+            tm,
+            order,
+            mass,
+            &source_int,
+            chunk,
+        )?,
+    };
     if let Some(i) = cell_values.iter().position(|v| !v.is_finite()) {
         return Err(TransferError::NonFinite(format!("projected value {i}")));
     }
@@ -1897,29 +2255,81 @@ pub struct BoundaryHit {
     pub coords: [f64; 4],
 }
 
-/// A closest-point locator over the boundary facets of a simplex mesh, one facet BVH per canonical boundary name (the `LabelMap` boundary
-/// names; a name standing for several labels covers all of them).
+/// A closest-point locator over the boundary facets of a simplex or native mixed mesh, one facet BVH per canonical boundary name.
 pub struct BoundaryIndex<'a> {
-    mesh: &'a SimplexMesh,
+    mesh: SourceMesh<'a>,
     names: Vec<String>,
     by_name: Vec<Bvh>,
     /// the cells next to each facet, ascending (`u32::MAX` where there is none)
     facet_cells: Vec<[u32; 2]>,
     curved: BTreeMap<usize, CurvedTet>,
+    iso: BTreeMap<usize, IsoparametricCell>,
     opts: TransferOptions,
 }
 
-fn face_key(v: &[u32]) -> [u32; 3] {
-    let mut k = [u32::MAX; 3];
-    for (i, &x) in v.iter().take(3).enumerate() {
+fn face_key(v: &[u32]) -> [u32; 4] {
+    let mut k = [u32::MAX; 4];
+    for (i, &x) in v.iter().take(4).enumerate() {
         k[i] = x;
     }
-    k[..v.len().min(3)].sort_unstable();
+    k[..v.len().min(4)].sort_unstable();
     k
 }
 
+fn push_adjacent_cell(entry: &mut [u32; 2], c: u32) {
+    if entry[0] == u32::MAX {
+        entry[0] = c;
+    } else if entry[1] == u32::MAX {
+        entry[1] = c;
+    }
+}
+
+fn build_boundary_bvhs<'a>(
+    point_fn: impl Fn(u32) -> [f64; 3],
+    nf: usize,
+    facet_verts: impl Fn(usize) -> &'a [u32],
+    facet_labels: &[i32],
+    boundary_names: &BTreeMap<i32, String>,
+) -> Result<(Vec<String>, Vec<Bvh>), TransferError> {
+    let name_of = |l: i32| {
+        boundary_names
+            .get(&l)
+            .cloned()
+            .unwrap_or_else(|| format!("boundary {l}"))
+    };
+    let mut names: Vec<String> = facet_labels.iter().map(|&l| name_of(l)).collect();
+    names.sort();
+    names.dedup();
+    let mut boxes: Vec<Aabb> = Vec::with_capacity(nf);
+    let mut members: Vec<Vec<u32>> = vec![Vec::new(); names.len()];
+    for f in 0..nf {
+        let mut b: Aabb = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+        for &v in facet_verts(f) {
+            let p = point_fn(v);
+            for k in 0..3 {
+                b.0[k] = b.0[k].min(p[k]);
+                b.1[k] = b.1[k].max(p[k]);
+            }
+        }
+        if !b.0.iter().chain(b.1.iter()).all(|x| x.is_finite()) {
+            return Err(TransferError::NonFinite(format!(
+                "facet {f} has a non-finite coordinate"
+            )));
+        }
+        boxes.push(b);
+        if let Ok(i) = names.binary_search(&name_of(facet_labels[f])) {
+            members[i].push(f as u32);
+        }
+    }
+    let by_name = members
+        .into_iter()
+        .map(|ids| Bvh::build(&boxes, ids))
+        .collect();
+    Ok((names, by_name))
+}
+
 impl<'a> BoundaryIndex<'a> {
-    /// Builds the index; `boundary_names` maps the 1-based boundary labels to their canonical names (a label without one is `boundary <n>`).
+    /// Builds the index for a [`SimplexMesh`]; `boundary_names` maps the 1-based boundary labels to their canonical names.
     pub fn new(
         mesh: &'a SimplexMesh,
         boundary_names: &BTreeMap<i32, String>,
@@ -1933,7 +2343,7 @@ impl<'a> BoundaryIndex<'a> {
                 mesh.facet_labels.len()
             )));
         }
-        let mut face_cells: HashMap<[u32; 3], [u32; 2]> = HashMap::with_capacity(nf);
+        let mut face_cells: HashMap<[u32; 4], [u32; 2]> = HashMap::with_capacity(nf);
         for f in 0..nf {
             face_cells.insert(face_key(mesh.facet(f)), [u32::MAX; 2]);
         }
@@ -1950,11 +2360,7 @@ impl<'a> BoundaryIndex<'a> {
                     }
                 }
                 if let Some(e) = face_cells.get_mut(&face_key(&fbuf[..d])) {
-                    if e[0] == u32::MAX {
-                        e[0] = c as u32;
-                    } else if e[1] == u32::MAX {
-                        e[1] = c as u32;
-                    }
+                    push_adjacent_cell(e, c as u32);
                 }
             }
         }
@@ -1968,40 +2374,13 @@ impl<'a> BoundaryIndex<'a> {
                 e
             })
             .collect();
-        let name_of = |l: i32| {
-            boundary_names
-                .get(&l)
-                .cloned()
-                .unwrap_or_else(|| format!("boundary {l}"))
-        };
-        let mut names: Vec<String> = mesh.facet_labels.iter().map(|&l| name_of(l)).collect();
-        names.sort();
-        names.dedup();
-        let mut boxes: Vec<Aabb> = Vec::with_capacity(nf);
-        let mut members: Vec<Vec<u32>> = vec![Vec::new(); names.len()];
-        for f in 0..nf {
-            let mut b: Aabb = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
-            for &v in mesh.facet(f) {
-                let p = simplex_point(mesh, v);
-                for k in 0..3 {
-                    b.0[k] = b.0[k].min(p[k]);
-                    b.1[k] = b.1[k].max(p[k]);
-                }
-            }
-            if !b.0.iter().chain(b.1.iter()).all(|x| x.is_finite()) {
-                return Err(TransferError::NonFinite(format!(
-                    "facet {f} has a non-finite coordinate"
-                )));
-            }
-            boxes.push(b);
-            if let Ok(i) = names.binary_search(&name_of(mesh.facet_labels[f])) {
-                members[i].push(f as u32);
-            }
-        }
-        let by_name = members
-            .into_iter()
-            .map(|ids| Bvh::build(&boxes, ids))
-            .collect();
+        let (names, by_name) = build_boundary_bvhs(
+            |v| simplex_point(mesh, v),
+            nf,
+            |f| mesh.facet(f),
+            &mesh.facet_labels,
+            boundary_names,
+        )?;
         let mut curved = BTreeMap::new();
         if d == 3 && mesh.has_curved() {
             for cells in &facet_cells {
@@ -2016,11 +2395,95 @@ impl<'a> BoundaryIndex<'a> {
             }
         }
         Ok(BoundaryIndex {
-            mesh,
+            mesh: SourceMesh::Simplex(mesh),
             names,
             by_name,
             facet_cells,
             curved,
+            iso: BTreeMap::new(),
+            opts,
+        })
+    }
+
+    /// Builds the index for a native [`MixedDiscretisation`] supporting `Edge2`, `Tri3`, and `Quad4` facets.
+    pub fn new_mixed(
+        mesh: &'a MixedDiscretisation,
+        boundary_names: &BTreeMap<i32, String>,
+        opts: TransferOptions,
+    ) -> Result<BoundaryIndex<'a>, TransferError> {
+        let d = mesh.dim;
+        if d != 2 && d != 3 {
+            return Err(TransferError::Unsupported(format!("a {d}D mesh")));
+        }
+        let nf = mesh.n_facets();
+        if mesh.facet_labels.len() != nf {
+            return Err(TransferError::Length(format!(
+                "{} facet labels for {nf} facets",
+                mesh.facet_labels.len()
+            )));
+        }
+        let mut face_cells: HashMap<[u32; 4], [u32; 2]> = HashMap::with_capacity(nf);
+        for f in 0..nf {
+            face_cells.insert(face_key(mesh.facet(f)), [u32::MAX; 2]);
+        }
+        for c in 0..mesh.n_cells() {
+            let vs = mesh.cell(c);
+            let ct = mesh.cell_type(c);
+            if d == 2 {
+                for &(la, lb) in cell_local_edges(ct) {
+                    if let Some(e) = face_cells.get_mut(&face_key(&[vs[la], vs[lb]])) {
+                        push_adjacent_cell(e, c as u32);
+                    }
+                }
+            } else {
+                for tf in cell_local_tri_faces(ct) {
+                    if let Some(e) =
+                        face_cells.get_mut(&face_key(&[vs[tf[0]], vs[tf[1]], vs[tf[2]]]))
+                    {
+                        push_adjacent_cell(e, c as u32);
+                    }
+                }
+                for qf in cell_local_quad_faces(ct) {
+                    if let Some(e) =
+                        face_cells.get_mut(&face_key(&[vs[qf[0]], vs[qf[1]], vs[qf[2]], vs[qf[3]]]))
+                    {
+                        push_adjacent_cell(e, c as u32);
+                    }
+                }
+            }
+        }
+        let facet_cells: Vec<[u32; 2]> = (0..nf)
+            .map(|f| {
+                let mut e = face_cells
+                    .get(&face_key(mesh.facet(f)))
+                    .copied()
+                    .unwrap_or([u32::MAX; 2]);
+                e.sort_unstable();
+                e
+            })
+            .collect();
+        let (names, by_name) = build_boundary_bvhs(
+            |v| mesh.point3(v as usize),
+            nf,
+            |f| mesh.facet(f),
+            &mesh.facet_labels,
+            boundary_names,
+        )?;
+        let mut iso = BTreeMap::new();
+        for cells in &facet_cells {
+            for &c in cells.iter().filter(|&&c| c != u32::MAX) {
+                let c = c as usize;
+                iso.entry(c)
+                    .or_insert_with(|| IsoparametricCell::from_mesh(mesh, c));
+            }
+        }
+        Ok(BoundaryIndex {
+            mesh: SourceMesh::Mixed(mesh),
+            names,
+            by_name,
+            facet_cells,
+            curved: BTreeMap::new(),
+            iso,
             opts,
         })
     }
@@ -2031,13 +2494,28 @@ impl<'a> BoundaryIndex<'a> {
     }
 
     fn closest_on_facet(&self, f: usize, p: &[f64; 3]) -> [f64; 3] {
-        let fv = self.mesh.facet(f);
-        let a = simplex_point(self.mesh, fv[0]);
-        let b = simplex_point(self.mesh, fv[1]);
-        if self.mesh.dim == 2 {
-            closest_on_segment(p, &a, &b)
-        } else {
-            closest_on_triangle(p, &a, &b, &simplex_point(self.mesh, fv[2]))
+        let fv = match self.mesh {
+            SourceMesh::Simplex(m) => m.facet(f),
+            SourceMesh::Mixed(m) => m.facet(f),
+        };
+        let get_pt = |v: u32| match self.mesh {
+            SourceMesh::Simplex(m) => simplex_point(m, v),
+            SourceMesh::Mixed(m) => m.point3(v as usize),
+        };
+        match fv.len() {
+            2 => closest_on_segment(p, &get_pt(fv[0]), &get_pt(fv[1])),
+            3 => closest_on_triangle(p, &get_pt(fv[0]), &get_pt(fv[1]), &get_pt(fv[2])),
+            4 => {
+                let (p0, p1, p2, p3) = (get_pt(fv[0]), get_pt(fv[1]), get_pt(fv[2]), get_pt(fv[3]));
+                let q0 = closest_on_triangle(p, &p0, &p1, &p2);
+                let q1 = closest_on_triangle(p, &p0, &p2, &p3);
+                if norm(&sub(&q0, p)) <= norm(&sub(&q1, p)) {
+                    q0
+                } else {
+                    q1
+                }
+            }
+            _ => [0.0; 3],
         }
     }
 
@@ -2055,36 +2533,56 @@ impl<'a> BoundaryIndex<'a> {
         let f = f as usize;
         let point = self.closest_on_facet(f, &p3);
         let cells = self.facet_cells[f];
+        let cell_labels = match self.mesh {
+            SourceMesh::Simplex(m) => &m.cell_labels,
+            SourceMesh::Mixed(m) => &m.cell_labels,
+        };
         let cell = cells
             .iter()
             .copied()
             .filter(|&c| c != u32::MAX)
-            .find(|&c| side_labels.contains(&self.mesh.cell_labels[c as usize]))
+            .find(|&c| side_labels.contains(&cell_labels[c as usize]))
             .or_else(|| cells.iter().copied().find(|&c| c != u32::MAX))?
             as usize;
-        let lam = straight_bary(self.mesh, cell, &point)?;
-        let lam = match self.curved.get(&cell) {
-            Some(ct) => curved_bary(
-                ct,
-                lam,
-                &point,
-                self.opts.newton_tol,
-                self.opts.newton_max_iter,
-            )
-            .unwrap_or(lam),
-            None => lam,
+        let coords = match self.mesh {
+            SourceMesh::Simplex(m) => {
+                let lam = straight_bary(m, cell, &point)?;
+                let lam = match self.curved.get(&cell) {
+                    Some(ct) => curved_bary(
+                        ct,
+                        lam,
+                        &point,
+                        self.opts.newton_tol,
+                        self.opts.newton_max_iter,
+                    )
+                    .unwrap_or(lam),
+                    None => lam,
+                };
+                clamp_bary(&lam, m.dim + 1)
+            }
+            SourceMesh::Mixed(m) => {
+                let iso_cell = self.iso.get(&cell)?;
+                let xi = invert_iso_cell(
+                    iso_cell,
+                    &point,
+                    m.dim,
+                    self.opts.newton_tol,
+                    self.opts.newton_max_iter,
+                )?;
+                let c_ref = ref_clamp(iso_cell.cell_type, &xi);
+                [c_ref[0], c_ref[1], c_ref[2], 0.0]
+            }
         };
         Some(BoundaryHit {
             facet: f,
             point,
             distance: dist,
             cell,
-            coords: clamp_bary(&lam, self.mesh.dim + 1),
+            coords,
         })
     }
 
-    /// `field` (a simplex `Nodal`, `Cell` or `PerCell` field of this mesh) at the closest boundary points of `points` (flat, `dim` each) on
-    /// the facets named `boundary`.
+    /// `field` at the closest boundary points of `points` (flat, `dim` each) on the facets named `boundary`.
     pub fn eval_boundary(
         &self,
         field: &SourceField,
@@ -2093,9 +2591,9 @@ impl<'a> BoundaryIndex<'a> {
         side_labels: &[i32],
     ) -> Result<Sampled, TransferError> {
         let empty = BTreeMap::new();
-        let index = TransferIndex::new(SourceMesh::Simplex(self.mesh), &empty, self.opts)?;
+        let index = TransferIndex::new(self.mesh, &empty, self.opts)?;
         index.check_field(field)?;
-        let d = self.mesh.dim;
+        let d = index.dim();
         if !points.len().is_multiple_of(d) {
             return Err(TransferError::Length(format!(
                 "{} coordinates are not points of dimension {d}",
@@ -2155,6 +2653,23 @@ pub fn same_exchange_mesh(a: &Mesh, b: &Mesh) -> bool {
 /// Whether two simplex discretisations have the same vertices, cells and domain labels.
 pub fn same_simplex_mesh(a: &SimplexMesh, b: &SimplexMesh) -> bool {
     a.dim == b.dim && a.points == b.points && a.cells == b.cells && a.cell_labels == b.cell_labels
+}
+
+/// Whether two native [`MixedDiscretisation`]s have identical topology, geometry nodes, and labels.
+pub fn same_mixed_mesh(a: &MixedDiscretisation, b: &MixedDiscretisation) -> bool {
+    a.dim == b.dim
+        && a.points == b.points
+        && a.cell_types == b.cell_types
+        && a.cell_offsets == b.cell_offsets
+        && a.cell_conn == b.cell_conn
+        && a.cell_labels == b.cell_labels
+        && a.facet_types == b.facet_types
+        && a.facet_offsets == b.facet_offsets
+        && a.facet_conn == b.facet_conn
+        && a.facet_labels == b.facet_labels
+        && a.edge_nodes == b.edge_nodes
+        && a.quad_face_nodes == b.quad_face_nodes
+        && a.qp_edges == b.qp_edges
 }
 
 fn restrict_cells<const D: usize>(m: &CellMesh<D>, keep: &[i32]) -> CellMesh<D> {
@@ -2715,5 +3230,169 @@ mod tests {
                 f3(p[0], p[1], p[2])
             );
         }
+    }
+
+    #[test]
+    fn mixed_target_sampling_projection_same_mesh_and_boundary_index() {
+        let f2 = |x: f64, y: f64| 1.2 + 0.8 * x - 0.5 * y + 0.3 * x * y;
+        let mut cm2 = CellMesh::<2>::new();
+        cm2.points = vec![
+            [0.0, 0.0],
+            [1.0, 0.0],
+            [0.0, 1.0],
+            [2.0, 0.0],
+            [2.0, 1.0],
+            [1.0, 1.0],
+        ];
+        cm2.push_cell(CellType::Tri, &[0, 1, 2], 1);
+        cm2.push_cell(CellType::Quad, &[1, 3, 4, 5], 1);
+        cm2.push_cell(CellType::Tri, &[1, 5, 2], 1);
+        cm2.push_facet(&[3, 4], 10);
+        let md2 = MixedDiscretisation::from_cell_mesh(&cm2).unwrap();
+        assert!(same_mixed_mesh(&md2, &md2));
+        let mut md2_diff = md2.clone();
+        md2_diff.cell_labels[0] = 9;
+        assert!(!same_mixed_mesh(&md2, &md2_diff));
+
+        let mut names_all = BTreeMap::new();
+        names_all.insert(1, "Si".into());
+        let dm2 = MixedLagrangeDofMap::new(&md2, LagrangeSpace::Order2Serendipity);
+        let co2 = dm2.dof_coordinates(&md2);
+        let u2: Vec<f64> = (0..dm2.n_dofs)
+            .map(|d| f2(co2[d * 2], co2[d * 2 + 1]))
+            .collect();
+        let sf2 = SourceField::MixedNodal {
+            dofs: &dm2,
+            space: LagrangeSpace::Order2Serendipity,
+            values: &u2,
+            ncomp: 1,
+        };
+        let idx2 = TransferIndex::new(
+            SourceMesh::Mixed(&md2),
+            &names_all,
+            TransferOptions::default(),
+        )
+        .unwrap();
+        let sc2 = idx2
+            .sample_cell_nodes_mixed(&sf2, &md2, &names_all, LagrangeSpace::Order2Serendipity)
+            .unwrap();
+        assert_eq!(sc2.missing, 0);
+        assert!(sc2.found.iter().all(|&f| f));
+        let stride2 = md2.max_lagrange_nloc(LagrangeSpace::Order2Serendipity);
+        assert_eq!(sc2.values.len(), md2.n_cells() * stride2);
+        for c in 0..md2.n_cells() {
+            for (a, &d) in dm2.cell_dofs(c).iter().enumerate() {
+                assert!((sc2.values[c * stride2 + a] - u2[d]).abs() < 1e-12);
+            }
+        }
+        let sq2 = idx2
+            .sample_quadrature_mixed(&sf2, &md2, &names_all, 4)
+            .unwrap();
+        assert_eq!(sq2.cell_offsets.len(), md2.n_cells() + 1);
+        assert_eq!(sq2.sampled.missing, 0);
+        assert_eq!(sq2.sampled.values.len(), *sq2.cell_offsets.last().unwrap());
+
+        let mut bnames2 = BTreeMap::new();
+        bnames2.insert(10, "right".into());
+        let bi2 = BoundaryIndex::new_mixed(&md2, &bnames2, TransferOptions::default()).unwrap();
+        let bhit2 = bi2
+            .eval_boundary(&sf2, &[2.2, 0.35], "right", &[1])
+            .unwrap();
+        assert_eq!(bhit2.missing, 0);
+        assert!((bhit2.values[0] - f2(2.0, 0.35)).abs() < 1e-12);
+
+        // 3D mixed Hex + Prism + Tet + Quad4/Tri3 facets
+        let f3 = |x: f64, y: f64, z: f64| 0.5 + 1.2 * x - 0.7 * y + 2.1 * z + 0.3 * x * z;
+        let mut cm3 = CellMesh::<3>::new();
+        cm3.points = vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0],
+            [0.0, 1.0, 1.0],
+            [2.0, 0.0, 0.0],
+            [2.0, 0.0, 1.0],
+            [1.3, 0.3, 2.0],
+        ];
+        cm3.push_cell(CellType::Hex, &[0, 1, 2, 3, 4, 5, 6, 7], 1);
+        cm3.push_cell(CellType::Prism, &[1, 8, 2, 5, 9, 6], 2);
+        cm3.push_cell(CellType::Tet, &[5, 9, 6, 10], 1);
+        cm3.push_facet(&[0, 3, 2, 1], 10);
+        cm3.push_facet(&[5, 9, 10], 11);
+        let md3 = MixedDiscretisation::from_cell_mesh(&cm3).unwrap();
+        let dm3 = MixedLagrangeDofMap::new(&md3, LagrangeSpace::Order2Serendipity);
+        let co3 = dm3.dof_coordinates(&md3);
+        let stride3 = md3.max_lagrange_nloc(LagrangeSpace::Order2Serendipity);
+        let mut vals3 = vec![0.0; md3.n_cells() * stride3];
+        for c in 0..md3.n_cells() {
+            for (a, &d) in dm3.cell_dofs(c).iter().enumerate() {
+                vals3[c * stride3 + a] = f3(co3[d * 3], co3[d * 3 + 1], co3[d * 3 + 2]);
+            }
+        }
+        let sf3 = SourceField::MixedCell {
+            space: LagrangeSpace::Order2Serendipity,
+            nloc: stride3,
+            values: &vals3,
+        };
+        let idx3 = TransferIndex::new(
+            SourceMesh::Mixed(&md3),
+            &names2(),
+            TransferOptions::default(),
+        )
+        .unwrap();
+        let sc3 = idx3
+            .sample_cell_nodes_mixed(&sf3, &md3, &names2(), LagrangeSpace::Order2Serendipity)
+            .unwrap();
+        assert_eq!(sc3.missing, 0);
+        assert!(sc3.found.iter().all(|&f| f));
+        for c in 0..md3.n_cells() {
+            for a in 0..dm3.cell_dofs(c).len() {
+                assert!((sc3.values[c * stride3 + a] - vals3[c * stride3 + a]).abs() < 1e-11);
+            }
+        }
+        let sq3 = idx3
+            .sample_quadrature_mixed(&sf3, &md3, &names2(), 4)
+            .unwrap();
+        assert_eq!(sq3.cell_offsets.len(), md3.n_cells() + 1);
+        assert_eq!(sq3.sampled.missing, 0);
+
+        let proj =
+            project_scalar_conservative(&idx3, &sf3, &idx3, 2, MassKind::Consistent).unwrap();
+        assert_eq!(proj.nloc, stride3);
+        for (dom, &sint) in &proj.source_integrals {
+            let tint = proj.target_integrals[dom];
+            assert!(
+                (sint - tint).abs() < 1e-12,
+                "domain {dom}: {sint} vs {tint}"
+            );
+        }
+        for c in 0..md3.n_cells() {
+            for a in 0..dm3.cell_dofs(c).len() {
+                assert!(
+                    (proj.cell_values[c * stride3 + a] - vals3[c * stride3 + a]).abs() < 1e-10,
+                    "c={c} a={a}: {} vs {}",
+                    proj.cell_values[c * stride3 + a],
+                    vals3[c * stride3 + a]
+                );
+            }
+        }
+
+        let mut bnames3 = BTreeMap::new();
+        bnames3.insert(10, "hex_bottom".into());
+        bnames3.insert(11, "tet_face".into());
+        let bi3 = BoundaryIndex::new_mixed(&md3, &bnames3, TransferOptions::default()).unwrap();
+        let bhit_q = bi3
+            .eval_boundary(&sf3, &[0.4, 0.7, -0.2], "hex_bottom", &[1])
+            .unwrap();
+        assert_eq!(bhit_q.missing, 0);
+        assert!((bhit_q.values[0] - f3(0.4, 0.7, 0.0)).abs() < 1e-11);
+        let bhit_t = bi3
+            .eval_boundary(&sf3, &[1.4, 0.1, 1.3], "tet_face", &[1])
+            .unwrap();
+        assert_eq!(bhit_t.missing, 0);
+        assert!(bhit_t.values[0].is_finite());
     }
 }
