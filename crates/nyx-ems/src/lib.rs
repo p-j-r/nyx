@@ -17,6 +17,7 @@
 
 pub mod axisym;
 pub mod bloch;
+pub mod bloch_bands;
 pub mod cavity;
 pub mod dgtd;
 #[cfg(feature = "gpu")]
@@ -51,6 +52,7 @@ pub use bloch::{
     assemble_bloch, assemble_bloch_mixed, bloch_fields_cells, solve_bloch, solve_bloch_eigen, solve_bloch_mixed,
     BlochAssembly, BlochSolve,
 };
+pub use bloch_bands::{parse_bloch_k_path, solve_bloch_bands_mixed};
 pub use cavity::{
     assemble_emw_eigen, assemble_emw_eigen_mixed, emw_eigen_fields, solve_cavity, solve_cavity_mixed,
     solve_cavity_mixed_ams, solve_emw_modes, EmwAssembly, EmwSolve, MixedCavityMasks,
@@ -106,9 +108,10 @@ pub use ports::{
     assemble_lumped_ports_3d, assemble_waveports_3d, validate_port_contacts_3d, AssembledLumpedPort, AssembledWavePort,
 };
 pub use problem::{
-    decode, symmetry_facet_flags, DiffractionPortBc, LumpedJjBc, LumpedPortBc, Problem, Sheet2dBc, Study,
-    SurfaceImpedanceBc, Symmetry, TdBackend, TdPrecision, ThermoOpticDomain, WavePortBc, DRIVEN_SOLVER_CHOICES,
-    IBC_MODE_CHOICES, SYMMETRY_CHOICES, TD_BACKEND_CHOICES, TD_PRECISION_CHOICES,
+    decode, symmetry_facet_flags, BlochBandsSpec, BlochKPoint, DiffractionPortBc, LumpedJjBc, LumpedPortBc, Problem,
+    Sheet2dBc, Study, SurfaceImpedanceBc, Symmetry, TdBackend, TdPrecision, ThermoOpticDomain, WavePortBc,
+    BLOCH_BANDS_POL_CHOICES, CAVITY_SOLVER_CHOICES, DRIVEN_SOLVER_CHOICES, IBC_MODE_CHOICES, SYMMETRY_CHOICES,
+    TD_BACKEND_CHOICES, TD_PRECISION_CHOICES,
 };
 pub use qnm::{
     assemble_dispersive_qnm, solve_dispersive_qnm, solve_dispersive_qnm_modes, DispersiveQnmAssembly,
@@ -241,6 +244,7 @@ impl Physics for Ems {
                     ParamDesc::integer("azimuthal_order", "Azimuthal order", 0, -100000, "the field goes as exp(-j m theta); m > 0 runs along +y")
                         .range(Some(-100000.0), Some(100000.0)),
                     ParamDesc::integer("n_modes", "Number of modes", 4, 1, ""),
+                    ParamDesc::boolean("allow_empty", "Allow empty result", false, "return an empty solutions list with a warning instead of an error when no modes converge near f_search"),
                 ],
             },
             StudyDesc {
@@ -251,6 +255,19 @@ impl Physics for Ems {
                 params: vec![
                     ParamDesc::integer("n_modes", "Number of modes", 6, 1, ""),
                     ParamDesc::number("f_search", "Search around", "Hz", 10e9, "").required().range(Some(f64::MIN_POSITIVE), None),
+                    ParamDesc::choice(
+                        "solver",
+                        "Eigensolver backend",
+                        &CAVITY_SOLVER_CHOICES,
+                        "auto",
+                        "3D cavity eigensolver backend ('auto', 'direct', 'ams_jd' Jacobi-Davidson preconditioned by AMS, or 'mixed_fp32' mixed-precision shift-invert)",
+                    ),
+                    ParamDesc::boolean(
+                        "exclude_static",
+                        "Exclude zero-frequency static modes",
+                        true,
+                        "filter out near-zero-frequency curl-free/DC static modes (f < 1e-6 * f_search) before taking n_modes",
+                    ),
                     ParamDesc::boolean("dispersive", "Dispersive QNM solver", false, "solve split-term frequency-dependent Drude/Lorentz/Sellmeier and rational-PML Maxwell nonlinear eigenproblem via TOAR-NLEIGS with unconjugated Sauvan/Lalanne QNM normalization"),
                     ParamDesc::number("qnm_radius_frac", "QNM search radius fraction", "", 0.25, "fractional search radius Delta_omega / omega_0 in (0, 0.95) for TOAR-NLEIGS when dispersive = true").range(Some(0.01), Some(0.94)),
                     ParamDesc::numbers("qnm_probe", "QNM probe position", "m", "optional [x, y, z] probe location in m for complex mode volume V_eff and Purcell factor F_P"),
@@ -275,6 +292,33 @@ impl Physics for Ems {
                         required: false,
                         doc: "Brillouin zone index m shifting the target to n_target + (m - 1) * lambda_0 / Lambda".into(),
                     },
+                    sym_param(),
+                ],
+            },
+            StudyDesc {
+                kind: "bloch_bands".into(),
+                name: "2D Bloch band structure".into(),
+                doc: "2D (x, z) scalar Helmholtz photonic-crystal Bloch band structure omega(kx, kz) for TM (E_y) or TE (H_y) polarization, supporting curved P2 elements, optional out-of-plane wavevector ky, Hellmann-Feynman group velocity v_g, and full k_path gap maps.".into(),
+                dims: Dims::Two,
+                params: vec![
+                    ParamDesc::choice(
+                        "polarization",
+                        "2D polarization",
+                        &BLOCH_BANDS_POL_CHOICES,
+                        "tm",
+                        "2D scalar Helmholtz polarization: 'tm' (out-of-plane E_y) or 'te' (out-of-plane H_y)",
+                    ),
+                    ParamDesc::number("kx", "Wavevector kx", "rad/m", 0.0, "Bloch wavevector component along wafer x"),
+                    ParamDesc::number("kz", "Wavevector kz", "rad/m", 0.0, "Bloch wavevector component along wafer z"),
+                    ParamDesc::number("ky", "Out-of-plane wavevector ky", "rad/m", 0.0, "optional out-of-plane wavevector component along y (eliminates 3D slab spurious modes)"),
+                    ParamDesc::integer("n_modes", "Number of bands", 6, 1, "number of frequency bands computed at each k-point"),
+                    ParamDesc::number("f_search", "Search frequency", "Hz", 0.0, "target frequency in Hz (0 finds the lowest bands near omega = 0)").range(Some(0.0), None),
+                    ParamDesc::text(
+                        "k_path",
+                        "k-point sweep path JSON",
+                        "",
+                        "optional JSON array of [kx, kz], [kx, kz, label], or {\"kx\": ..., \"kz\": ..., \"label\": ...} points for a full band-structure sweep and gap search",
+                    ),
                     sym_param(),
                 ],
             },
@@ -889,6 +933,19 @@ impl Physics for Ems {
                 params: vec![],
             },
             BcDesc {
+                kind: "symmetry".into(),
+                name: "Mirror symmetry plane".into(),
+                doc: "Electromagnetic mirror symmetry on any boundary plane: 'even' imposes PMC (tangential E even, normal E odd; H_y = 0 in TE) and 'odd' imposes PEC (tangential E odd, tangential E = 0; E_y = 0 in TM).".into(),
+                applies: Applies::Boundary,
+                params: vec![ParamDesc::choice(
+                    "parity",
+                    "Field parity",
+                    &["even", "odd"],
+                    "even",
+                    "'even' (PMC mirror wall) or 'odd' (PEC mirror wall)",
+                )],
+            },
+            BcDesc {
                 kind: "surface_impedance".into(),
                 name: "Superconducting / resistive surface impedance".into(),
                 doc: "Kinetic-inductance and surface-resistance sheet impedance Z_s = R_s + i omega L_k_sq on a 2D sheet or boundary face. When `material` is given, evaluates arbitrary-purity BCS surface impedance at `(temperature, thickness, f_ref, film_model)`.".into(),
@@ -1217,7 +1274,7 @@ impl Physics for Ems {
                 FieldDesc::new("Re Ey", "a.u.", &[], "real part of the y component (along the propagation)"),
                 FieldDesc::new("Re Ez", "a.u.", &[], "real part of the surface-normal component"),
             ],
-            "axisymmetric_modes" | "cavity" | "driven" | "eme" | "nonlinear_driven" | "dgtd" | "fdtd" => vec![
+            "axisymmetric_modes" | "bloch_bands" | "cavity" | "driven" | "eme" | "nonlinear_driven" | "dgtd" | "fdtd" => vec![
                 FieldDesc::new("|E|", "a.u.", &[], "magnitude of the electric field, scaled to a maximum of 1"),
                 FieldDesc::new("Re Ex", "a.u.", &[], "real part of the lateral (2D axisymmetric: radial) component, phase chosen so that the largest component is real"),
                 FieldDesc::new("Re Ey", "a.u.", &[], "real part of the y component (2D axisymmetric: azimuthal)"),
@@ -1239,16 +1296,76 @@ impl Physics for Ems {
             "modes" | "cavity" | "axisymmetric_modes" => vec![
                 FieldLink::new("ems.E", "optical_field").with_default_solution(nyx_physics::DefaultSolution::First),
                 FieldLink::new("ems.Q_opt", "heat_source")
-                    .with_default_solution(nyx_physics::DefaultSolution::First)
-                    .with_combine(nyx_physics::CombineOp::Sum),
+                    .with_combine(nyx_physics::CombineOp::Sum)
+                    .with_default_solution(nyx_physics::DefaultSolution::First),
             ],
-            "bloch" => {
+            "bloch" | "bloch_bands" => {
                 vec![FieldLink::new("ems.E", "optical_field").with_default_solution(nyx_physics::DefaultSolution::First)]
             }
             "eme" | "nonlinear_driven" | "nonlinear_modes" | "dgtd" | "fdtd" => {
                 vec![FieldLink::new("ems.E", "optical_field")]
             }
             _ => self.exports(),
+        }
+    }
+
+    fn spec_exports(
+        &self,
+        spec: &ProblemSpec,
+        library: Option<&std::sync::Arc<femcore::material::Library>>,
+    ) -> Vec<FieldLink> {
+        if !matches!(spec.study.kind.as_str(), "modes" | "cavity" | "axisymmetric_modes" | "driven") {
+            return self.study_exports(&spec.study.kind);
+        }
+        let lossy_bc = spec.bcs.iter().any(|bc| match bc.kind.as_str() {
+            "sheet_2d" => true,
+            "surface_impedance" => {
+                let lossless = bc.params.get("lossless").and_then(|v| v.as_bool()).unwrap_or(false);
+                let rs = bc.params.get("R_s").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let has_mat = bc.params.get("material").and_then(|v| v.as_str()).is_some_and(|s| !s.trim().is_empty());
+                !lossless && (rs > 0.0 || has_mat)
+            }
+            _ => false,
+        });
+        let lossy_mat = if lossy_bc {
+            true
+        } else {
+            let f_ref = spec
+                .study
+                .params
+                .get("freq")
+                .and_then(|v| v.as_f64())
+                .or_else(|| spec.study.params.get("f_search").and_then(|v| v.as_f64()))
+                .or_else(|| {
+                    spec.study.params.get("freqs_hz").and_then(|v| v.as_array()).and_then(|a| {
+                        let first = a.first().and_then(|x| x.as_f64());
+                        let last = a.last().and_then(|x| x.as_f64());
+                        match (first, last) {
+                            (Some(a), Some(b)) if a > 0.0 && b > 0.0 => Some(0.5 * (a + b)),
+                            _ => None,
+                        }
+                    })
+                })
+                .or_else(|| {
+                    let a = spec.study.params.get("f_min").and_then(|v| v.as_f64());
+                    let b = spec.study.params.get("f_max").and_then(|v| v.as_f64());
+                    match (a, b) {
+                        (Some(f0), Some(f1)) if f0 > 0.0 && f1 >= f0 => Some(0.5 * (f0 + f1)),
+                        _ => None,
+                    }
+                });
+            let lam = f_ref.filter(|f| *f > 0.0 && f.is_finite()).map(|f| C0 / f);
+            match nyx_physics::decode::materials_by_region(spec, library, lam, &self.properties()) {
+                Ok((_, mats)) => mats.has_complex_permittivity(),
+                Err(_) => true,
+            }
+        };
+        if lossy_mat {
+            self.study_exports(&spec.study.kind)
+        } else if spec.study.kind == "driven" {
+            vec![FieldLink::new("ems.E", "optical_field")]
+        } else {
+            vec![FieldLink::new("ems.E", "optical_field").with_default_solution(nyx_physics::DefaultSolution::First)]
         }
     }
 
@@ -1351,7 +1468,7 @@ impl Physics for Ems {
                 };
                 (f_hi, 1.0)
             }
-            "cavity" | "axisymmetric_modes" => (sp.number("f_search").unwrap_or(0.0), 1.5),
+            "cavity" | "axisymmetric_modes" | "bloch_bands" => (sp.number("f_search").unwrap_or(0.0), 1.5),
             "driven" | "dgtd" => {
                 let f_hi = sp
                     .optional_numbers("freqs_hz")
@@ -1476,7 +1593,12 @@ pub fn run_prepared(
                 mesh.n_cells()
             ));
             let mixed = prepared.check_and_mixed()?;
-            let use_mixed = !mixed.is_pure_simplex() || (mesh.dim() == 2 && !mixed.edge_nodes.is_empty());
+            let force_mixed = matches!(problem.study, Study::BlochBands(_))
+                || (matches!(problem.study, Study::Cavity { .. })
+                    && problem.dispersive_qnm.is_none()
+                    && problem.cavity_solver == "ams_jd");
+            let use_mixed =
+                force_mixed || !mixed.is_pure_simplex() || (mesh.dim() == 2 && !mixed.edge_nodes.is_empty());
             if use_mixed {
                 if mixed.dim == 3 && matches!(problem.study, Study::Cavity { .. } | Study::Driven { .. }) {
                     mixed_ops::validate_port_contacts_3d_mixed(&mixed, problem).map_err(Error::invalid)?;
@@ -1489,11 +1611,14 @@ pub fn run_prepared(
                             let d = discretise(mesh)?;
                             validate_port_contacts_3d(&d, problem).map_err(Error::invalid)?;
                             (solve_dispersive_qnm(&d, problem), false)
+                        } else if problem.cavity_solver == "ams_jd" {
+                            (solve_cavity_mixed_ams(mesh, &mixed, problem), true)
                         } else {
                             (solve_cavity_mixed(mesh, &mixed, problem), true)
                         }
                     }
                     Study::Bloch { .. } => (solve_bloch_mixed(mesh, &mixed, problem), true),
+                    Study::BlochBands(_) => (solve_bloch_bands_mixed(mesh, &mixed, problem), true),
                     Study::Driven { .. } => (solve_driven_mixed(mesh, &mixed, problem), true),
                     Study::Eme { .. } => (solve_eme(mesh, problem), false),
                     Study::NonlinearDriven(_) => {
@@ -1521,6 +1646,7 @@ pub fn run_prepared(
                     Study::AxisymmetricModes { .. } => solve_axisymmetric(&d, problem),
                     Study::Cavity { .. } => solve_cavity(&d, problem),
                     Study::Bloch { .. } => solve_bloch(&d, problem),
+                    Study::BlochBands(_) => unreachable!(),
                     Study::Driven { .. } => solve_driven(&d, problem),
                     Study::Eme { .. } => solve_eme(mesh, problem),
                     Study::NonlinearDriven(_) => solve_nonlinear_driven(&d, problem),

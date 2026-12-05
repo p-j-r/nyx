@@ -1981,7 +1981,8 @@ fn build_eigen_result(
             Scalar::Num(elec_share),
         );
 
-        solutions.push(Solution { label, fields, cell_fields, value: Some(val_f), ..Default::default() });
+        let ev_im = if report_complex { raw_f.im } else { 0.0 };
+        solutions.push(Solution { label, fields, cell_fields, value: Some(val_f), eigenvalue: Some([val_f, ev_im]) });
     }
 
     let mut log = asm.diagnostics.clone();

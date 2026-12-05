@@ -367,3 +367,221 @@ fn modes_prestress_stiffens_and_rejects_plane_stress_nonzero_q() {
         "expected plane stress prestress error for q != 0, got: {err}"
     );
 }
+
+#[test]
+fn perturbative_vs_full_damping_and_off_mode_parity() {
+    use nyx_sms::DampingMode;
+
+    let (e, nu, rho) = (120e9, 0.30, 2329.0);
+    let q_expect = 1.0 / (3.0e-4 + 1.0 / 5000.0);
+
+    // 1. Eigenfrequency: Perturbative vs Full vs Off
+    let bar = common::rect(0.10, 0.02, 12, 3);
+    let make_eig = |damping: DampingMode| {
+        let mut p = Problem::new(Study::Eigenfrequency { n_modes: 2, f_search: 0.0 }, 2);
+        p.plane = Plane::Strain;
+        p.damping = damping;
+        p.materials.default.insert("rho".into(), rho);
+        p.materials.aniso.insert(
+            1,
+            Anisotropy {
+                stiffness: Some(isotropic_cubic(e, nu)),
+                loss_factor: Some(3.0e-4),
+                cryo_qm_floor: Some(5000.0),
+                ..Default::default()
+            },
+        );
+        p.bcs = vec![fixed_bc(vec![1])];
+        p
+    };
+
+    let r_pert = common::solve(&bar, &make_eig(DampingMode::Perturbative));
+    let r_full = common::solve(&bar, &make_eig(DampingMode::Full));
+    let r_off = common::solve(&bar, &make_eig(DampingMode::Off));
+
+    let q_pert = scalar_num(&r_pert, "Q1").expect("perturbative Q1");
+    let q_full = scalar_num(&r_full, "Q1").expect("full Q1");
+    assert!((q_pert - q_full).abs() / q_full < 1e-3, "eigenfrequency Q parity: pert={q_pert} vs full={q_full}");
+    assert!((q_pert - q_expect).abs() / q_expect < 1e-3, "perturbative Q1={q_pert} vs {q_expect}");
+    let ev_pert = r_pert.solutions[0].eigenvalue.expect("pert eigenvalue");
+    let ev_full = r_full.solutions[0].eigenvalue.expect("full eigenvalue");
+    assert!((ev_pert[0] - ev_full[0]).abs() / ev_full[0] < 1e-3);
+    assert!((ev_pert[1] - ev_full[1]).abs() / ev_full[1] < 1e-3);
+
+    let ev_off = r_off.solutions[0].eigenvalue.expect("off-mode must still emit uniform eigenvalue");
+    assert_eq!(ev_off[1], 0.0, "damping='off' must zero imaginary frequency: {ev_off:?}");
+    assert!(scalar_num(&r_off, "Q1").is_none(), "damping='off' must omit Q1");
+
+    // 2. Waveguide modes: Perturbative vs Full vs Off + field frame scalar
+    let cs = common::rect(1.0e-6, 0.5e-6, 6, 3);
+    let q_ac = 2.0 * PI / 2.0e-6;
+    let mut p_base = Problem::new(Study::Modes { n_modes: 1, f_search: 0.0, wavevector: q_ac }, 2);
+    p_base.plane = Plane::Strain;
+    p_base.materials.default.insert("rho".into(), rho);
+    p_base.materials.aniso.insert(1, Anisotropy { stiffness: Some(isotropic_cubic(e, nu)), ..Default::default() });
+    p_base.bcs = vec![fixed_bc(vec![2])];
+    let f0 = common::solve(&cs, &p_base).solutions[0].value.unwrap();
+
+    let make_wg = |damping: DampingMode| {
+        let mut p = p_base.clone();
+        p.study = Study::Modes { n_modes: 1, f_search: f0, wavevector: q_ac };
+        p.damping = damping;
+        p.materials.aniso.insert(
+            1,
+            Anisotropy { stiffness: Some(isotropic_cubic(e, nu)), loss_factor: Some(1.0e-3), ..Default::default() },
+        );
+        p
+    };
+    let rw_pert = common::solve(&cs, &make_wg(DampingMode::Perturbative));
+    let rw_full = common::solve(&cs, &make_wg(DampingMode::Full));
+    let rw_off = common::solve(&cs, &make_wg(DampingMode::Off));
+
+    let qw_pert = scalar_num(&rw_pert, "Q1").expect("wg pert Q1");
+    let qw_full = scalar_num(&rw_full, "Q1").expect("wg full Q1");
+    assert!((qw_pert - qw_full).abs() / qw_full < 1e-3, "waveguide Q parity: pert={qw_pert} vs full={qw_full}");
+    let ev_woff = rw_off.solutions[0].eigenvalue.expect("wg off eigenvalue");
+    assert_eq!(ev_woff[1], 0.0, "wg damping='off' must have zero Im(f)");
+    assert!(scalar_num(&rw_off, "Q1").is_none(), "wg damping='off' must omit Q1");
+    assert!(
+        rw_off.scalars.iter().any(|(k, v)| k == "field frame" && matches!(v, Scalar::Text(_))),
+        "waveguide modes must emit field frame scalar"
+    );
+}
+
+#[test]
+fn min_freq_hz_filters_rigid_body_modes_on_eigenfrequency_and_waveguide() {
+    let (e, nu, rho) = (120e9, 0.30, 2329.0);
+
+    // 1. Free 2D bar (no fixed BCs): rigid-body modes near 0 Hz are skipped when min_freq_hz > 0
+    let bar = common::rect(0.10, 0.02, 10, 3);
+    let mut p0 = Problem::new(Study::Eigenfrequency { n_modes: 4, f_search: 0.0 }, 2);
+    p0.plane = Plane::Strain;
+    p0.materials.default.insert("rho".into(), rho);
+    p0.materials.aniso.insert(1, Anisotropy { stiffness: Some(isotropic_cubic(e, nu)), ..Default::default() });
+    let r_all = common::solve(&bar, &p0);
+    assert!(
+        !r_all.solutions.is_empty(),
+        "free bar solve returned 0 solutions: log={:?}, diag={:?}",
+        r_all.log,
+        r_all.diagnostics
+    );
+    assert!(r_all.solutions[0].value.unwrap() < 100.0, "expected rigid-body mode near 0 Hz without filter");
+
+    let mut pf = p0.clone();
+    pf.min_freq_hz = 100.0;
+    let r_phys = common::solve(&bar, &pf);
+    assert!(!r_phys.solutions.is_empty());
+    for s in &r_phys.solutions {
+        assert!(s.value.unwrap() >= 100.0, "expected rigid-body modes filtered, got {:?}", s.value);
+    }
+
+    // 2. Free 2D waveguide cross-section at q = 0
+    let cs = common::rect(1.0e-6, 0.5e-6, 6, 3);
+    let mut pw0 = Problem::new(Study::Modes { n_modes: 5, f_search: 0.0, wavevector: 0.0 }, 2);
+    pw0.plane = Plane::Strain;
+    pw0.materials.default.insert("rho".into(), rho);
+    pw0.materials.aniso.insert(1, Anisotropy { stiffness: Some(isotropic_cubic(e, nu)), ..Default::default() });
+    let rw_all = common::solve(&cs, &pw0);
+    assert!(rw_all.solutions[0].value.unwrap() < 1e6, "expected rigid-body waveguide mode near 0 Hz at q=0");
+
+    let mut pwf = pw0.clone();
+    pwf.min_freq_hz = 1e6;
+    let rw_phys = common::solve(&cs, &pwf);
+    assert!(!rw_phys.solutions.is_empty());
+    for s in &rw_phys.solutions {
+        assert!(s.value.unwrap() >= 1e6, "expected waveguide rigid-body modes filtered, got {:?}", s.value);
+    }
+}
+
+#[test]
+fn symmetry_bc_matches_half_bar_modes_and_rejects_oblique_boundary() {
+    use nyx_sms::SymmetryParity;
+
+    let (e, nu, rho) = (120e9, 0.30, 2329.0);
+    let full = common::rect(0.10, 0.02, 24, 6);
+    let half = common::rect(0.05, 0.02, 12, 6);
+
+    let make = |bcs: Vec<Bc>| {
+        let mut p = Problem::new(Study::Eigenfrequency { n_modes: 6, f_search: 0.0 }, 2);
+        p.plane = Plane::Strain;
+        p.materials.default.insert("rho".into(), rho);
+        p.materials.aniso.insert(1, Anisotropy { stiffness: Some(isotropic_cubic(e, nu)), ..Default::default() });
+        p.bcs = bcs;
+        p
+    };
+
+    // Clamped-clamped full bar on x = 0 (label 1) and x = 0.10 (label 4)
+    let r_full = common::solve(&full, &make(vec![fixed_bc(vec![1, 4])]));
+    let f_full: Vec<f64> = r_full.solutions.iter().filter_map(|s| s.value).collect();
+
+    // Half bar with mirror symmetry on x = 0.05 (label 4): Even gives mode 0, Odd gives mode 1
+    let r_even = common::solve(
+        &half,
+        &make(vec![fixed_bc(vec![1]), Bc { labels: vec![4], kind: BcKind::Symmetry { parity: SymmetryParity::Even } }]),
+    );
+    let f_even = r_even.solutions[0].value.unwrap();
+    let best_even = f_full.iter().map(|&f| (f - f_even).abs() / f).fold(f64::INFINITY, f64::min);
+    assert!(best_even < 1e-2, "Even symmetry f0={f_even:.3} did not match full bar modes {f_full:?}");
+
+    let r_odd = common::solve(
+        &half,
+        &make(vec![fixed_bc(vec![1]), Bc { labels: vec![4], kind: BcKind::Symmetry { parity: SymmetryParity::Odd } }]),
+    );
+    let f_odd = r_odd.solutions[0].value.unwrap();
+    assert!(
+        (f_even - f_odd).abs() / f_even > 0.05,
+        "Even ({f_even:.3}) and Odd ({f_odd:.3}) symmetry modes should differ"
+    );
+    let best_odd = f_full.iter().map(|&f| (f - f_odd).abs() / f).fold(f64::INFINITY, f64::min);
+    assert!(best_odd < 1e-2, "Odd symmetry f0={f_odd:.3} did not match full bar modes {f_full:?}");
+
+    // Oblique (non-axis-aligned) boundary with Symmetry must fail cleanly
+    let tri = SimplexMesh::new(
+        2,
+        vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
+        vec![0, 1, 2],
+        vec![1],
+        vec![0, 1, 1, 2, 2, 0],
+        vec![1, 5, 2],
+    );
+    let err = common::try_solve(
+        &tri,
+        &make(vec![fixed_bc(vec![1]), Bc { labels: vec![5], kind: BcKind::Symmetry { parity: SymmetryParity::Even } }]),
+    )
+    .unwrap_err();
+    assert!(
+        err.to_lowercase().contains("axis") || err.to_lowercase().contains("symmetry"),
+        "expected axis-aligned symmetry error, got: {err}"
+    );
+}
+
+#[test]
+fn eigen_solver_mixed_fp32_and_amg_lobpcg_and_uniform_eigenvalue() {
+    let (e, nu, rho) = (120e9, 0.30, 2329.0);
+    let bar = common::rect(0.10, 0.02, 12, 3);
+
+    let make = |solver: &str| {
+        let mut p = Problem::new(Study::Eigenfrequency { n_modes: 2, f_search: 0.0 }, 2);
+        p.plane = Plane::Strain;
+        p.eigen_solver = solver.into();
+        p.materials.default.insert("rho".into(), rho);
+        p.materials.aniso.insert(1, Anisotropy { stiffness: Some(isotropic_cubic(e, nu)), ..Default::default() });
+        p.bcs = vec![fixed_bc(vec![1])];
+        p
+    };
+
+    let r_dir = common::solve(&bar, &make("direct"));
+    let r_fp32 = common::solve(&bar, &make("mixed_fp32"));
+    let r_amg = common::solve(&bar, &make("amg_lobpcg"));
+
+    let f_dir = r_dir.solutions[0].value.unwrap();
+    let f_fp32 = r_fp32.solutions[0].value.unwrap();
+    let f_amg = r_amg.solutions[0].value.unwrap();
+    assert!((f_fp32 - f_dir).abs() / f_dir < 1e-4, "mixed_fp32 {f_fp32} vs direct {f_dir}");
+    assert!((f_amg - f_dir).abs() / f_dir < 1e-4, "amg_lobpcg {f_amg} vs direct {f_dir}");
+
+    for r in [&r_dir, &r_fp32, &r_amg] {
+        let ev = r.solutions[0].eigenvalue.expect("undamped eigenfrequency must populate uniform eigenvalue");
+        assert!((ev[0] - f_dir).abs() / f_dir < 1e-4 && ev[1] == 0.0, "unexpected eigenvalue {ev:?}");
+    }
+}

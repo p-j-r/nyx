@@ -28,6 +28,36 @@ pub enum Plane {
     Stress,
 }
 
+/// Mirror symmetry parity across an axis-aligned plane (`x`, `y`, or `z` normal) in solid mechanics (`P8-3`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SymmetryParity {
+    /// Symmetric displacement (`u_n = 0`, tangential displacement and shear free).
+    Even,
+    /// Antisymmetric displacement (`u_t = 0`, normal displacement free).
+    Odd,
+}
+
+/// Allowed values for `damping` on eigenfrequency / axisymmetric / waveguide mode studies (`P8-5`).
+pub const DAMPING_MODE_CHOICES: [&str; 4] = ["auto", "perturbative", "full", "off"];
+
+/// Allowed values for `solver` on eigenfrequency / axisymmetric / waveguide mode studies (`P8-2`).
+pub const EIGEN_SOLVER_CHOICES: [&str; 5] = ["auto", "direct", "iterative", "amg_lobpcg", "mixed_fp32"];
+
+/// Material/viscous damping treatment in `sms` eigenfrequency and mode studies.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DampingMode {
+    /// Solve real $N\times N$ + first-order Rayleigh cluster perturbation when lossless/weakly damped (`max(eta_s) < 1e-2`),
+    /// falling back to the full complex/QEP solve if any physical mode has `Q < 100`.
+    #[default]
+    Auto,
+    /// Solve the undamped $N\times N$ problem and apply degenerate-cluster Rayleigh damping perturbation.
+    Perturbative,
+    /// Assemble and solve the full complex / $2N\times 2N$ quadratic damped eigenproblem.
+    Full,
+    /// Ignore material `loss_factor` / `cryo_qm_floor` / viscosity (while keeping explicit PML / LRB boundaries).
+    Off,
+}
+
 /// Piezoelectric coupling activation policy in solid mechanics (`sms`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PiezoMode {
@@ -59,6 +89,8 @@ pub enum ConductorRole {
 pub enum BcKind {
     /// per-component constraint (x, y, z, in wafer axes) to the given displacement
     Fixed { fixed: [bool; 3], values: [f64; 3] },
+    /// axis-aligned mirror symmetry plane (`even`: `u_n = 0`; `odd`: `u_t = 0`)
+    Symmetry { parity: SymmetryParity },
     /// boundary load (force per area), in wafer axes
     Load([f64; 3]),
     /// absorbing traction for outgoing pressure and shear waves (eigenfrequency/driven studies: complex frequencies, Q, damping)
@@ -81,6 +113,7 @@ impl BcKind {
     pub fn name(&self) -> &'static str {
         match self {
             BcKind::Fixed { .. } => "Fixed constraint",
+            BcKind::Symmetry { .. } => "Mirror symmetry plane",
             BcKind::Load(_) => "Boundary load",
             BcKind::LowReflecting => "Low-reflecting boundary",
             BcKind::Ground => "Ground",
@@ -300,6 +333,12 @@ pub struct Problem {
     /// Per-cell temperature field (K, length `n_cells`) populated from `temperature` inputs or `uniform_temp_k`
     /// when temperature-dependent elastic or viscous curves are active.
     pub temperature_cells: Option<Vec<f64>>,
+    /// Material/viscous damping mode for eigenfrequency and mode studies (`Auto`, `Perturbative`, `Full`, `Off`).
+    pub damping: DampingMode,
+    /// Minimum frequency threshold (Hz) for eigenfrequency / mode filtering (e.g. skipping rigid-body modes).
+    pub min_freq_hz: f64,
+    /// Eigensolver backend for eigenfrequency / mode studies (`"auto"`, `"direct"`, `"iterative"`, `"amg_lobpcg"`, `"mixed_fp32"`).
+    pub eigen_solver: String,
 }
 
 impl Problem {
@@ -326,6 +365,9 @@ impl Problem {
             uniform_temp_k: None,
             imported_temp: None,
             temperature_cells: None,
+            damping: DampingMode::Auto,
+            min_freq_hz: 0.0,
+            eigen_solver: "auto".into(),
         }
     }
 
@@ -402,7 +444,7 @@ impl Problem {
             let vals: Vec<f64> = match &bc.kind {
                 BcKind::Fixed { values, .. } => values.to_vec(),
                 BcKind::Load(f) => f.to_vec(),
-                BcKind::LowReflecting | BcKind::Ground => vec![],
+                BcKind::LowReflecting | BcKind::Ground | BcKind::Symmetry { .. } => vec![],
                 BcKind::Potential(v) | BcKind::SurfaceCharge(v) | BcKind::FloatingPotential { charge: v } => vec![*v],
                 BcKind::Terminal { z0_ohm, .. } => vec![*z0_ohm],
                 BcKind::Conductor { value, charge, z0_ohm, .. } => vec![*value, *charge, *z0_ohm],
@@ -442,6 +484,9 @@ impl Problem {
         }
         if !self.thickness.is_finite() {
             return Err("the 2D thickness is NaN or infinite".into());
+        }
+        if !self.min_freq_hz.is_finite() || self.min_freq_hz < 0.0 {
+            return Err("the minimum frequency threshold must be finite and >= 0".into());
         }
         if self.uniform_temp_k.is_some_and(|t| !t.is_finite()) {
             return Err("the uniform temperature is NaN or infinite".into());
@@ -659,6 +704,7 @@ impl Problem {
                     ));
                 }
                 BcKind::LowReflecting
+                | BcKind::Symmetry { .. }
                 | BcKind::Ground
                 | BcKind::Potential(_)
                 | BcKind::SurfaceCharge(_)
@@ -733,6 +779,7 @@ impl Problem {
                     }
                 }
                 BcKind::Ground
+                | BcKind::Symmetry { .. }
                 | BcKind::Potential(_)
                 | BcKind::SurfaceCharge(_)
                 | BcKind::FloatingPotential { .. }
@@ -905,6 +952,35 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
     let driven = study.is_driven();
     let prestress =
         if matches!(sd.kind.as_str(), "eigenfrequency" | "modes") { sp.boolean("prestress")? } else { false };
+    let (damping, min_freq_hz, eigen_solver) =
+        if matches!(sd.kind.as_str(), "eigenfrequency" | "axisymmetric_eigenfrequency" | "modes") {
+            let dmp = match sp.text("damping")?.as_str() {
+                "auto" => DampingMode::Auto,
+                "perturbative" => DampingMode::Perturbative,
+                "full" => DampingMode::Full,
+                "off" => DampingMode::Off,
+                other => {
+                    return Err(Error::invalid(format!(
+                        "{}: unknown damping mode '{other}' (expected one of {DAMPING_MODE_CHOICES:?})",
+                        sd.kind
+                    )));
+                }
+            };
+            let min_f = sp.number("min_freq_hz")?;
+            if !min_f.is_finite() || min_f < 0.0 {
+                return Err(Error::invalid(format!("{}: min_freq_hz must be finite and >= 0 (got {min_f})", sd.kind)));
+            }
+            let es = sp.text("solver")?;
+            if !EIGEN_SOLVER_CHOICES.contains(&es.as_str()) {
+                return Err(Error::invalid(format!(
+                    "{}: unknown solver '{es}' (expected one of {EIGEN_SOLVER_CHOICES:?})",
+                    sd.kind
+                )));
+            }
+            (dmp, min_f, es)
+        } else {
+            (DampingMode::Auto, 0.0, "auto".into())
+        };
     let params = sms.params();
     let pp = Params::new(&spec.params, &params);
     let plane = if pp.text("plane")? == "stress" { Plane::Stress } else { Plane::Strain };
@@ -1007,6 +1083,18 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                     }
                 }
                 bcs.push(Bc { labels: r.labels, kind: BcKind::Fixed { fixed, values } });
+            }
+            "symmetry" => {
+                let parity = match p.text("parity")?.as_str() {
+                    "even" | "" => SymmetryParity::Even,
+                    "odd" => SymmetryParity::Odd,
+                    other => {
+                        return Err(Error::invalid(format!(
+                            "condition 'symmetry': unknown parity '{other}' (expected 'even' or 'odd')"
+                        )));
+                    }
+                };
+                bcs.push(Bc { labels: r.labels, kind: BcKind::Symmetry { parity } });
             }
             "load" => {
                 if !(matches!(study, Study::Static) || prestress) {
@@ -1159,6 +1247,9 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
         uniform_temp_k,
         imported_temp,
         temperature_cells: None,
+        damping,
+        min_freq_hz,
+        eigen_solver,
     };
     problem.check_study_open_domains()?;
     problem.check_electrical()?;

@@ -400,7 +400,7 @@ fn test_6_driven_coupled_resonator_feedline_prom_and_bbq_admittance() {
     }
     eprintln!(
         "500-point 2-port+JJ max reciprocity error |S21 - S12| = {:.3e}, max unitarity error ||S_col|^2 - 1| = {:.3e}",
-        max_recip_err, max_unitarity_er
+        max_recip_err, max_unitarity_err
     );
     assert!(max_recip_err < 1e-12, "reciprocity error {max_recip_err:e} >= 1e-12");
     assert!(max_unitarity_err < 1e-10, "lossless unitarity error {max_unitarity_err:e} >= 1e-10");

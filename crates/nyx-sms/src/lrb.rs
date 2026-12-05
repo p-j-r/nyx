@@ -562,7 +562,7 @@ pub fn lrb_fields(mesh: &Discretisation, asm: &LrbAssembly, solved: &LrbSolve) -
             fields,
             cell_fields: cell_fields_of(&cells),
             value: Some(f.re),
-            ..Default::default()
+            eigenvalue: Some([f.re, f.im]),
         });
         nyx_physics::push_mode_scalar(
             &mut scalars,

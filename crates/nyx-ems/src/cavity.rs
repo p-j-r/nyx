@@ -1456,8 +1456,12 @@ pub fn solve_cavity(mesh: &Discretisation, problem: &Problem) -> Result<SolveRes
         return crate::qnm::solve_dispersive_qnm(mesh, problem);
     }
     let t0 = Instant::now();
-    let asm = assemble_emw_eigen(mesh, problem)?;
+    let mut asm = assemble_emw_eigen(mesh, problem)?;
     let solved = solve_emw_modes(&asm)?;
+    // Free assembled global sparse operators promptly before Stage 3 field reconstruction (`P7-1`).
+    asm.kc = CCsr::zeros(0, 0);
+    asm.mc = CCsr::zeros(0, 0);
+    asm.kc_no_damp = CCsr::zeros(0, 0);
     let mut r = emw_eigen_fields(mesh, problem, &asm, &solved)?;
     r.seconds = t0.elapsed().as_secs_f64();
     Ok(r)
@@ -1616,6 +1620,8 @@ pub struct EmwAssembly {
     pub mur_phys: CellProp<f64>,
     pub y_periodic_ky: Option<f64>,
     pub is_non_symmetric: bool,
+    pub solver: String,
+    pub exclude_static: bool,
 }
 
 /// Stage 2 output: complex frequencies (Hz) with the index of their reduced vector, sorted by real part.
@@ -2065,6 +2071,8 @@ pub fn assemble_emw_eigen(mesh: &Discretisation, problem: &Problem) -> Result<Em
         mur_phys: mats.mur_phys,
         y_periodic_ky,
         is_non_symmetric,
+        solver: problem.cavity_solver.clone(),
+        exclude_static: problem.cavity_exclude_static,
     })
 }
 
@@ -2072,6 +2080,16 @@ pub fn assemble_emw_eigen(mesh: &Discretisation, problem: &Problem) -> Result<Em
 /// shift-invert, or the complex route for absorbing layers, Floquet phases, non-symmetric gyrotropy, and lossy `R_s > 0` IBCs).
 pub fn solve_emw_modes(asm: &EmwAssembly) -> Result<EmwSolve, String> {
     let (kc, mc, g_red, g_h, sigma, n_modes) = (&asm.kc, &asm.mc, &asm.g_red, &asm.g_h, asm.sigma, asm.n_modes);
+    let use_mixed_fp32 = asm.solver == "mixed_fp32";
+    let n_extra_static = if asm.exclude_static {
+        if !asm.periodic_node_relations.is_empty() {
+            3
+        } else {
+            1
+        }
+    } else {
+        0
+    };
     let mut tl = Instant::now();
     // eigenvalue lambda = k0^2: K x = lambda M x
     let mut freqs: Vec<(C, usize)> = vec![];
@@ -2088,15 +2106,17 @@ pub fn solve_emw_modes(asm: &EmwAssembly) -> Result<EmwSolve, String> {
     if asm.has_cqed {
         let (d_ruiz, kc_eq, mc_eq, g_eq, gh_eq) = ruiz_equilibrate(kc, mc, g_red, sigma);
         let n_extra_lp = asm.lumped_ports.len();
-        let n_ask = (n_modes + n_extra_lp).min(asm.nred.saturating_sub(1)).max(n_modes);
+        let n_ask = (n_modes + n_extra_lp + n_extra_static).min(asm.nred.saturating_sub(1)).max(n_modes);
         if !asm.is_non_symmetric && is_real(&kc_eq) && is_real(&mc_eq) && is_real(&g_eq) {
             let (kr, mr, gr) = (to_real(&kc_eq), to_real(&mc_eq), to_real(&g_eq));
+            drop((kc_eq, mc_eq, g_eq, gh_eq));
             lap(&mut tl, "emw3d: matrices (Ruiz equilibrated)");
             let opts = EigOpts { tol: 1e-12, ..EigOpts::default() };
             let pairs = if gr.ncols() > 0 {
                 let gt = gr.transpose();
                 let s_mat = femcore::linalg::amg_elastic::spmm(&gt, &femcore::linalg::amg_elastic::spmm(&mr, &gr));
                 let s_solver = femcore::linalg::driver::DirectSolver::new(&s_mat, true)?;
+                drop(s_mat);
                 let project = |x: &mut Vec<f64>| {
                     let t = mr.matvec(x);
                     let g = gt.matvec(&t);
@@ -2107,10 +2127,17 @@ pub fn solve_emw_modes(asm: &EmwAssembly) -> Result<EmwSolve, String> {
                     }
                 };
                 lap(&mut tl, "emw3d: projection factorisation");
-                femcore::linalg::driver::eigs_sym_indefinite(&kr, &mr, sigma, n_ask, &opts, Some(&project))?
+                if use_mixed_fp32 {
+                    femcore::linalg::driver::eigs_sym_indefinite_mixed(&kr, &mr, sigma, n_ask, &opts, Some(&project))?
+                } else {
+                    femcore::linalg::driver::eigs_sym_indefinite(&kr, &mr, sigma, n_ask, &opts, Some(&project))?
+                }
+            } else if use_mixed_fp32 {
+                femcore::linalg::driver::eigs_sym_indefinite_mixed(&kr, &mr, sigma, n_ask, &opts, None)?
             } else {
                 femcore::linalg::driver::eigs_sym_indefinite(&kr, &mr, sigma, n_ask, &opts, None)?
             };
+            drop((kr, mr, gr));
             let mut unscaled = Vec::with_capacity(pairs.vectors.len());
             for (i, v) in pairs.vectors.iter().enumerate() {
                 let yc: Vec<C> = v.iter().map(|&x| c(x, 0.0)).collect();
@@ -2118,17 +2145,17 @@ pub fn solve_emw_modes(asm: &EmwAssembly) -> Result<EmwSolve, String> {
                 unscaled.push(x);
                 // When lumped_port(s) are present without complex damping, floating conductors bridged only by
                 // lumped_ports produce exact 0 Hz DC electrostatic modes (captured in CircuitRom::Q_static); skip them.
-                if n_extra_lp > 0 && f.re <= 1e-3 * asm.f0 {
+                if (n_extra_lp > 0 && f.re <= 1e-3 * asm.f0) || (asm.exclude_static && f.re <= 1e-6 * asm.f0) {
                     continue;
                 }
                 freqs.push((c(f.re, 0.0), i));
             }
-            if n_extra_lp > 0 && freqs.len() > n_modes {
+            if freqs.len() > n_modes {
                 freqs.sort_by(|a, b| (a.0.re - asm.f0).abs().total_cmp(&(b.0.re - asm.f0).abs()));
                 freqs.truncate(n_modes);
             }
             vectors = unscaled;
-            solver_kind = "projected_shift_invert_real";
+            solver_kind = if use_mixed_fp32 { "mixed_fp32_real" } else { "projected_shift_invert_real" };
             residuals = pairs.residuals;
             restarts = pairs.restarts;
             matvecs = pairs.matvecs;
@@ -2138,6 +2165,7 @@ pub fn solve_emw_modes(asm: &EmwAssembly) -> Result<EmwSolve, String> {
             let pairs = if g_eq.ncols() > 0 {
                 let s_c = femcore::periodic::ccsr_mul(&gh_eq, &femcore::periodic::ccsr_mul(&mc_eq, &g_eq));
                 let s_solver = femcore::linalg::driver::DirectSolver::new(&s_c, false)?;
+                drop(s_c);
                 let project = |x: &mut Vec<C>| {
                     let t = mc_eq.matvec(x);
                     let g = gh_eq.matvec(&t);
@@ -2148,18 +2176,39 @@ pub fn solve_emw_modes(asm: &EmwAssembly) -> Result<EmwSolve, String> {
                     }
                 };
                 lap(&mut tl, "emw3d: projection factorisation");
-                femcore::linalg::driver::eigs_complex_projected(
+                if use_mixed_fp32 {
+                    femcore::linalg::driver::eigs_complex_projected_mixed(
+                        &kc_eq,
+                        &mc_eq,
+                        c(sigma, 0.0),
+                        n_ask,
+                        1e-12,
+                        Some(&project),
+                    )?
+                } else {
+                    femcore::linalg::driver::eigs_complex_projected(
+                        &kc_eq,
+                        &mc_eq,
+                        c(sigma, 0.0),
+                        n_ask,
+                        1e-12,
+                        500,
+                        Some(&project),
+                    )?
+                }
+            } else if use_mixed_fp32 {
+                femcore::linalg::driver::eigs_complex_projected_mixed(
                     &kc_eq,
                     &mc_eq,
                     c(sigma, 0.0),
                     n_ask,
                     1e-12,
-                    500,
-                    Some(&project),
+                    None,
                 )?
             } else {
                 femcore::linalg::driver::eigs_complex_projected(&kc_eq, &mc_eq, c(sigma, 0.0), n_ask, 1e-12, 500, None)?
             };
+            drop((kc_eq, mc_eq, g_eq, gh_eq));
             let mut unscaled = Vec::with_capacity(pairs.vectors.len());
             for (i, v) in pairs.vectors.iter().enumerate() {
                 let (x, f) = if asm.c_damp_red.nnz() > 0 {
@@ -2171,17 +2220,17 @@ pub fn solve_emw_modes(asm: &EmwAssembly) -> Result<EmwSolve, String> {
                 if pairs.residuals.get(i).is_some_and(|r| *r > 1e-5) {
                     continue;
                 }
-                if n_extra_lp > 0 && f.re <= 1e-3 * asm.f0 {
+                if (n_extra_lp > 0 && f.re <= 1e-3 * asm.f0) || (asm.exclude_static && f.re <= 1e-6 * asm.f0) {
                     continue;
                 }
                 freqs.push((f, i));
             }
-            if n_extra_lp > 0 && freqs.len() > n_modes {
+            if freqs.len() > n_modes {
                 freqs.sort_by(|a, b| (a.0.re - asm.f0).abs().total_cmp(&(b.0.re - asm.f0).abs()));
                 freqs.truncate(n_modes);
             }
             vectors = unscaled;
-            solver_kind = "projected_shift_invert_complex";
+            solver_kind = if use_mixed_fp32 { "mixed_fp32_complex" } else { "projected_shift_invert_complex" };
             residuals = pairs.residuals;
             restarts = pairs.restarts;
             matvecs = pairs.matvecs;
@@ -2189,12 +2238,15 @@ pub fn solve_emw_modes(asm: &EmwAssembly) -> Result<EmwSolve, String> {
             converged = pairs.converged;
         }
     } else if !asm.is_non_symmetric && is_real(kc) && is_real(mc) && is_real(g_red) {
+        let n_ask = (n_modes + n_extra_static).min(asm.nred.saturating_sub(1)).max(n_modes);
         let (kr, mr, gr) = (to_real(kc), to_real(mc), to_real(g_red));
         lap(&mut tl, "emw3d: matrices");
+        let opts = EigOpts::default();
         let pairs = if gr.ncols() > 0 {
             let gt = gr.transpose();
             let s_mat = femcore::linalg::amg_elastic::spmm(&gt, &femcore::linalg::amg_elastic::spmm(&mr, &gr));
             let s_solver = femcore::linalg::driver::DirectSolver::new(&s_mat, true)?;
+            drop(s_mat);
             let project = |x: &mut Vec<f64>| {
                 let t = mr.matvec(x);
                 let g = gt.matvec(&t);
@@ -2205,25 +2257,42 @@ pub fn solve_emw_modes(asm: &EmwAssembly) -> Result<EmwSolve, String> {
                 }
             };
             lap(&mut tl, "emw3d: projection factorisation");
-            femcore::linalg::driver::eigs_sym_indefinite(&kr, &mr, sigma, n_modes, &EigOpts::default(), Some(&project))?
+            if use_mixed_fp32 {
+                femcore::linalg::driver::eigs_sym_indefinite_mixed(&kr, &mr, sigma, n_ask, &opts, Some(&project))?
+            } else {
+                femcore::linalg::driver::eigs_sym_indefinite(&kr, &mr, sigma, n_ask, &opts, Some(&project))?
+            }
+        } else if use_mixed_fp32 {
+            femcore::linalg::driver::eigs_sym_indefinite_mixed(&kr, &mr, sigma, n_ask, &opts, None)?
         } else {
-            femcore::linalg::driver::eigs_sym_indefinite(&kr, &mr, sigma, n_modes, &EigOpts::default(), None)?
+            femcore::linalg::driver::eigs_sym_indefinite(&kr, &mr, sigma, n_ask, &opts, None)?
         };
+        drop((kr, mr, gr));
         for (i, l) in pairs.values.iter().enumerate() {
-            freqs.push((c(l.max(0.0).sqrt() * (C0 / (2.0 * PI)), 0.0), i));
+            let f_re = l.max(0.0).sqrt() * (C0 / (2.0 * PI));
+            if asm.exclude_static && f_re <= 1e-6 * asm.f0 {
+                continue;
+            }
+            freqs.push((c(f_re, 0.0), i));
+        }
+        if freqs.len() > n_modes {
+            freqs.sort_by(|a, b| (a.0.re - asm.f0).abs().total_cmp(&(b.0.re - asm.f0).abs()));
+            freqs.truncate(n_modes);
         }
         vectors = pairs.vectors.iter().map(|v| v.iter().map(|&x| c(x, 0.0)).collect()).collect();
-        solver_kind = "projected_shift_invert_real";
+        solver_kind = if use_mixed_fp32 { "mixed_fp32_real" } else { "projected_shift_invert_real" };
         residuals = pairs.residuals;
         restarts = pairs.restarts;
         matvecs = pairs.matvecs;
         dim = pairs.dim;
         converged = pairs.converged;
     } else {
+        let n_ask = (n_modes + n_extra_static).min(asm.nred.saturating_sub(1)).max(n_modes);
         // complex: absorbing layers or Floquet phases. Projection x - G S^-1 G^H M x with S = G^H M G
         let pairs = if g_red.ncols() > 0 {
             let s_c = femcore::periodic::ccsr_mul(g_h, &femcore::periodic::ccsr_mul(mc, g_red));
             let s_solver = femcore::linalg::driver::DirectSolver::new(&s_c, false)?;
+            drop(s_c);
             let project = |x: &mut Vec<C>| {
                 let t = mc.matvec(x);
                 let g = g_h.matvec(&t);
@@ -2234,9 +2303,30 @@ pub fn solve_emw_modes(asm: &EmwAssembly) -> Result<EmwSolve, String> {
                 }
             };
             lap(&mut tl, "emw3d: projection factorisation");
-            femcore::linalg::driver::eigs_complex_projected(kc, mc, c(sigma, 0.0), n_modes, 1e-9, 500, Some(&project))?
+            if use_mixed_fp32 {
+                femcore::linalg::driver::eigs_complex_projected_mixed(
+                    kc,
+                    mc,
+                    c(sigma, 0.0),
+                    n_ask,
+                    1e-9,
+                    Some(&project),
+                )?
+            } else {
+                femcore::linalg::driver::eigs_complex_projected(
+                    kc,
+                    mc,
+                    c(sigma, 0.0),
+                    n_ask,
+                    1e-9,
+                    500,
+                    Some(&project),
+                )?
+            }
+        } else if use_mixed_fp32 {
+            femcore::linalg::driver::eigs_complex_projected_mixed(kc, mc, c(sigma, 0.0), n_ask, 1e-9, None)?
         } else {
-            femcore::linalg::driver::eigs_complex_projected(kc, mc, c(sigma, 0.0), n_modes, 1e-9, 500, None)?
+            femcore::linalg::driver::eigs_complex_projected(kc, mc, c(sigma, 0.0), n_ask, 1e-9, 500, None)?
         };
         for (i, l) in pairs.values.iter().enumerate() {
             if pairs.residuals.get(i).is_some_and(|r| *r > 1e-6) {
@@ -2246,10 +2336,17 @@ pub fn solve_emw_modes(asm: &EmwAssembly) -> Result<EmwSolve, String> {
             if f.re < 0.0 {
                 f = -f;
             }
+            if asm.exclude_static && f.re <= 1e-6 * asm.f0 {
+                continue;
+            }
             freqs.push((f, i));
         }
+        if freqs.len() > n_modes {
+            freqs.sort_by(|a, b| (a.0.re - asm.f0).abs().total_cmp(&(b.0.re - asm.f0).abs()));
+            freqs.truncate(n_modes);
+        }
         vectors = pairs.vectors.clone();
-        solver_kind = "projected_shift_invert_complex";
+        solver_kind = if use_mixed_fp32 { "mixed_fp32_complex" } else { "projected_shift_invert_complex" };
         residuals = pairs.residuals;
         restarts = pairs.restarts;
         matvecs = pairs.matvecs;
@@ -2890,8 +2987,12 @@ pub struct MixedCavityMasks {
 /// Solves a 3D `Cavity` study natively on `Tet + Prism + Hex` (`MixedDiscretisation`), projecting Stage-3 display fields onto `SimplexMesh`.
 pub fn solve_cavity_mixed(mesh: &Mesh, mixed: &MixedDiscretisation, problem: &Problem) -> Result<SolveResult, String> {
     let t0 = Instant::now();
-    let (asm, ned_mixed, _) = assemble_emw_eigen_mixed(mixed, problem, false)?;
+    let (mut asm, ned_mixed, _) = assemble_emw_eigen_mixed(mixed, problem, false)?;
     let solved = solve_emw_modes(&asm)?;
+    // Free assembled global sparse operators promptly before Stage 3 field reconstruction (`P7-1`).
+    asm.kc = CCsr::zeros(0, 0);
+    asm.mc = CCsr::zeros(0, 0);
+    asm.kc_no_damp = CCsr::zeros(0, 0);
     let mut r = emw_eigen_fields_mixed(mesh, mixed, &ned_mixed, problem, &asm, &solved)?;
     r.seconds = t0.elapsed().as_secs_f64();
     Ok(r)
@@ -2905,7 +3006,7 @@ pub fn solve_cavity_mixed_ams(
     problem: &Problem,
 ) -> Result<SolveResult, String> {
     let t0 = Instant::now();
-    let (asm, ned_mixed, masks) = assemble_emw_eigen_mixed(mixed, problem, true)?;
+    let (mut asm, ned_mixed, masks) = assemble_emw_eigen_mixed(mixed, problem, true)?;
     if !problem.periodic.is_empty() {
         return Err(
             "solve_cavity_mixed_ams requires non-periodic boundaries (use solve_cavity_mixed for Floquet cells)".into(),
@@ -2925,6 +3026,10 @@ pub fn solve_cavity_mixed_ams(
         1e-9,
         120,
     )?;
+    // Free assembled global sparse operators promptly before Stage 3 field reconstruction (`P7-1`).
+    asm.kc = CCsr::zeros(0, 0);
+    asm.mc = CCsr::zeros(0, 0);
+    asm.kc_no_damp = CCsr::zeros(0, 0);
     let mut freqs = Vec::with_capacity(pairs.values.len());
     for (i, &l) in pairs.values.iter().enumerate() {
         if pairs.residuals.get(i).is_some_and(|r| *r > 1e-4) {
@@ -2934,7 +3039,7 @@ pub fn solve_cavity_mixed_ams(
         if f.re < 0.0 {
             f = -f;
         }
-        if f.re <= 1e-3 * asm.f0 {
+        if (!asm.lumped_ports.is_empty() && f.re <= 1e-3 * asm.f0) || (asm.exclude_static && f.re <= 1e-6 * asm.f0) {
             continue;
         }
         freqs.push((f, i));
@@ -3540,6 +3645,8 @@ pub fn assemble_emw_eigen_mixed(
             mur_phys: mats.mur_phys,
             y_periodic_ky,
             is_non_symmetric: mats.is_non_symmetric || has_non_sym_sheets,
+            solver: problem.cavity_solver.clone(),
+            exclude_static: problem.cavity_exclude_static,
         },
         ned,
         masks,

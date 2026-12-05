@@ -545,6 +545,27 @@ pub fn eigs_sym_indefinite(
     Ok(real_pairs(p))
 }
 
+/// Mixed-precision (`f32` LU + GMRES-IR) variant of [`eigs_sym_indefinite`].
+pub fn eigs_sym_indefinite_mixed(
+    a: &RCsr,
+    m: &RCsr,
+    sigma: f64,
+    nev: usize,
+    opts: &EigOpts,
+    project: Option<Projector<f64>>,
+) -> Result<EigPairs, String> {
+    let p = eigs_near_mixed(
+        a,
+        m,
+        sigma,
+        nev,
+        Symmetry::Hermitian,
+        &opts_of(opts.tol, opts.block),
+        project,
+    )?;
+    Ok(real_pairs(p))
+}
+
 /// Real eigenvalues and real vectors of a real non-symmetric pencil (2D waveguide modes), in real arithmetic
 /// (see `arnoldi_real` for why the complex Krylov-Schur is not used here).
 pub fn eigs_general(
@@ -595,6 +616,31 @@ pub fn eigs_complex_projected(
         (max_dim > 0).then_some(max_dim),
         project,
     )?;
+    Ok(CEigPairs {
+        values: p.values,
+        vectors: p.vectors,
+        residuals: p.residuals,
+        dim: p.dim,
+        restarts: p.restarts,
+        matvecs: p.matvecs,
+        converged: p.converged,
+    })
+}
+
+/// Mixed-precision (`c32` LU + GMRES-IR) variant of [`eigs_complex_projected`].
+pub fn eigs_complex_projected_mixed(
+    a: &CCsr,
+    b: &CCsr,
+    sigma: C64,
+    nev: usize,
+    tol: f64,
+    project: Option<Projector<C64>>,
+) -> Result<CEigPairs, String> {
+    let opts = EigenOptions {
+        par_solve_min_n: par_solve_min_n_complex(),
+        ..opts_of(tol, 0)
+    };
+    let p = eigs_near_mixed(a, b, sigma, nev, Symmetry::General, &opts, project)?;
     Ok(CEigPairs {
         values: p.values,
         vectors: p.vectors,

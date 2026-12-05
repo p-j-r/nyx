@@ -327,6 +327,14 @@ fn leaky_vs_lossless_transverse_pml_grating_transition_and_polarization() {
         })
         .expect("leaky core-guided TE Bloch mode in radiative regime");
     let alpha_rad = scalar_num(&r_rad, &format!("alpha {} (dB/cm)", te_rad + 1)).unwrap();
+    let alpha_um = scalar_num(&r_rad, &format!("alpha_db_per_um {} (dB/um)", te_rad + 1))
+        .expect("bloch must emit alpha_db_per_um");
+    assert!((alpha_um - alpha_rad * 1e-4).abs() < 1e-12);
+    let q_rad = scalar_num(&r_rad, &format!("Q_rad {}", te_rad + 1)).expect("radiative bloch mode must emit Q_rad");
+    assert!(q_rad > 0.0 && q_rad.is_finite(), "Q_rad = {q_rad}");
+    let angle = scalar_num(&r_rad, &format!("coupling_angle_deg {} (deg)", te_rad + 1))
+        .expect("radiative grating must emit coupling_angle_deg");
+    assert!(angle.abs() <= 90.0 && angle.is_finite(), "coupling_angle_deg = {angle}");
     let nb_im_rad = scalar_num(&r_rad, &format!("n_B im {}", te_rad + 1)).unwrap();
     assert!(nb_im_rad < -1e-5, "radiative leaky grating must have passive decay Im(n_B) < 0, got {nb_im_rad:e}");
     assert!(
@@ -360,4 +368,118 @@ fn leaky_vs_lossless_transverse_pml_grating_transition_and_polarization() {
     // Reject missing y-periodic BC on Bloch study
     let no_per = Problem::new(Study::Bloch { freq, n_target: 2.5, n_modes: 2, brillouin_zone: 1 }, 2);
     assert!(common::solve(&m_rad, &no_per).is_err(), "missing y-periodic pair must be refused in bloch study");
+}
+
+#[test]
+fn bloch_bands_2d_photonic_crystal_k_path_detects_band_gap_and_ky_dispersion() {
+    use femcore::testkit::rect;
+    use std::f64::consts::PI;
+
+    let a = 1.0e-6;
+    let mut cell = rect(a, a, 12, 12);
+    for ci in 0..cell.n_cells() {
+        let cv = cell.cell(ci);
+        let mut cx = 0.0;
+        let mut cz = 0.0;
+        for &v in cv {
+            let p = cell.point(v as usize);
+            cx += p[0] / cv.len() as f64;
+            cz += p[1] / cv.len() as f64;
+        }
+        cell.cell_labels[ci] = if (cx - 0.5 * a).hypot(cz - 0.5 * a) < 0.22 * a { 2 } else { 1 };
+    }
+    let ex_cell = Mesh::from_solver_mesh(&cell).unwrap();
+
+    struct PhcRes;
+    impl LabelResolver for PhcRes {
+        fn domains(&self, r: &str) -> Result<Vec<i32>, Error> {
+            match r {
+                "air" => Ok(vec![1]),
+                "rod" => Ok(vec![2]),
+                _ => Ok(vec![]),
+            }
+        }
+        fn boundaries(&self, b: &str) -> Result<Vec<i32>, Error> {
+            match b {
+                "xmin" => Ok(vec![1]),
+                "zmin" => Ok(vec![2]),
+                "zmax" => Ok(vec![3]),
+                "xmax" => Ok(vec![4]),
+                _ => Ok(vec![]),
+            }
+        }
+    }
+
+    let pi_a = PI / a;
+    let mut spec_tm = ProblemSpec::new("ems", 2, "bloch_bands");
+    spec_tm.study.params = json!({
+        "polarization": "tm",
+        "n_modes": 3,
+        "ky": 0.0,
+        "f_search": 0.0,
+        "k_path": serde_json::to_string(&vec![
+            json!([0.0, 0.0, "G"]),
+            json!([0.5 * pi_a, 0.0, "G-X"]),
+            json!([pi_a, 0.0, "X"]),
+            json!([pi_a, 0.5 * pi_a, "X-M"]),
+            json!([pi_a, pi_a, "M"]),
+            json!([0.5 * pi_a, 0.5 * pi_a, "M-G"]),
+        ]).unwrap(),
+    });
+    spec_tm.materials.insert("air".into(), MaterialAssign::Props([("eps_r".into(), 1.0), ("mu_r".into(), 1.0)].into()));
+    spec_tm
+        .materials
+        .insert("rod".into(), MaterialAssign::Props([("eps_r".into(), 12.0), ("mu_r".into(), 1.0)].into()));
+    spec_tm.bcs.push(BcSpec {
+        kind: "periodic".into(),
+        on: "xmin".into(),
+        params: json!({ "dest": "xmax", "phase": 0.0 }),
+    });
+    spec_tm.bcs.push(BcSpec {
+        kind: "periodic".into(),
+        on: "zmin".into(),
+        params: json!({ "dest": "zmax", "phase": 0.0 }),
+    });
+
+    let res_tm = Ems.solve(&ex_cell, &spec_tm, &mut Ctx::new(&PhcRes)).unwrap();
+    let gaps_cnt = scalar_num(&res_tm, "band_gaps_count").expect("band_gaps_count scalar");
+    assert!(gaps_cnt >= 1.0, "square array of eps=12 rods must open a complete TM photonic band gap");
+    let bs_txt = res_tm
+        .scalars
+        .iter()
+        .find_map(|(k, v)| match (k.as_str(), v) {
+            ("band_structure", Scalar::Text(s)) => Some(s.as_str()),
+            _ => None,
+        })
+        .expect("band_structure JSON scalar");
+    let bs: serde_json::Value = serde_json::from_str(bs_txt).unwrap();
+    assert_eq!(bs["k_points"].as_array().unwrap().len(), 6);
+    assert!(!bs["band_gaps"].as_array().unwrap().is_empty());
+
+    // Out-of-plane wavevector ky > 0 raises frequencies without introducing 3D slab modes
+    let mut spec_ky0 = ProblemSpec::new("ems", 2, "bloch_bands");
+    spec_ky0.study.params = json!({ "polarization": "tm", "kx": 0.4 * pi_a, "kz": 0.0, "ky": 0.0, "n_modes": 2 });
+    spec_ky0.materials = spec_tm.materials.clone();
+    spec_ky0.bcs = spec_tm.bcs.clone();
+    let res_ky0 = Ems.solve(&ex_cell, &spec_ky0, &mut Ctx::new(&PhcRes)).unwrap();
+
+    let mut spec_ky1 = spec_ky0.clone();
+    spec_ky1.study.params =
+        json!({ "polarization": "tm", "kx": 0.4 * pi_a, "kz": 0.0, "ky": 0.8 * pi_a, "n_modes": 2 });
+    let res_ky1 = Ems.solve(&ex_cell, &spec_ky1, &mut Ctx::new(&PhcRes)).unwrap();
+    assert!(
+        res_ky1.solutions[0].value.unwrap() > res_ky0.solutions[0].value.unwrap(),
+        "nonzero ky must raise band frequency: {} vs {}",
+        res_ky1.solutions[0].value.unwrap(),
+        res_ky0.solutions[0].value.unwrap()
+    );
+
+    // P4-1: lossless Ems modes omits heat_source in spec_exports, while lossy driven includes it
+    let modes_lossless = ProblemSpec::new("ems", 2, "modes");
+    assert!(!Ems.spec_exports(&modes_lossless, None).iter().any(|l| l.role == "heat_source"));
+    let mut driven_lossy = ProblemSpec::new("ems", 2, "driven");
+    driven_lossy
+        .materials
+        .insert("core".into(), MaterialAssign::Props([("eps_r".into(), 12.0), ("eps_r_im".into(), 0.01)].into()));
+    assert!(Ems.spec_exports(&driven_lossy, None).iter().any(|l| l.role == "heat_source"));
 }

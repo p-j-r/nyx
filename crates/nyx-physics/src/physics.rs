@@ -299,6 +299,10 @@ pub trait Physics: Send + Sync {
     fn study_imports(&self, _study: &str) -> Vec<FieldLink> {
         self.imports()
     }
+    /// Exports produced for a concrete problem envelope and material library (defaults to [`Self::study_exports`]).
+    fn spec_exports(&self, spec: &ProblemSpec, _library: Option<&Arc<femcore::material::Library>>) -> Vec<FieldLink> {
+        self.study_exports(&spec.study.kind)
+    }
 
     /// Checks the physics-specific part of a problem against `mesh`; the structural checks against the descriptors are `validate_spec`.
     fn validate(&self, spec: &ProblemSpec, mesh: &Mesh) -> Result<(), Error>;

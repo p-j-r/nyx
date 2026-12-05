@@ -95,3 +95,39 @@ fn a_whispering_gallery_mode_with_positive_azimuthal_order_carries_power_along_p
     );
     assert!(pp > 0.0 && pm < 0.0 && (pp + pm).abs() < 1e-3 * pp.abs(), "P(m) = {pp:e}, P(-m) = {pm:e}");
 }
+
+#[test]
+fn axisym_allow_empty_and_fewer_modes_warnings_and_eigenvalues() {
+    let (a, b, h) = (0.10, 0.20, 0.15);
+    let mesh = common::parts_mesh(&[common::part(a, 0.0, b, h, 1, Some(0.03))], 0.03);
+
+    // 1. Returned axisymmetric modes carry `eigenvalue: Some([re, im])` even when lossless
+    let mut p_ok = nyx_ems::Problem::new(
+        nyx_ems::Study::AxisymmetricModes { f_search: C0 / (2.0 * h) * 1.001, azimuthal_order: 0, n_modes: 1 },
+        2,
+    );
+    p_ok.materials.set(1, "eps_r", 1.0);
+    p_ok.materials.set(1, "mu_r", 1.0);
+    let res_ok = common::solve(&mesh, &p_ok).unwrap();
+    let ev = res_ok.solutions[0].eigenvalue.expect("axisymmetric_modes must populate eigenvalue");
+    assert!((ev[0] - C0 / (2.0 * h)).abs() / (C0 / (2.0 * h)) < 5e-3);
+    assert!(ev[1].abs() <= 1e-6 * ev[0], "lossless mode Im(f) too large: {}", ev[1]);
+
+    // 2. Request more modes near f ~ 0 so static filtered mode yields either empty or fewer_modes_found:
+    // Use n_modes = 1 at very low frequency where shift-invert picks the curl-free zero mode -> empty!
+    let mut p_empty =
+        nyx_ems::Problem::new(nyx_ems::Study::AxisymmetricModes { f_search: 1.0e5, azimuthal_order: 1, n_modes: 1 }, 2);
+    p_empty.materials.set(1, "eps_r", 1.0);
+    p_empty.materials.set(1, "mu_r", 1.0);
+    // allow_empty = false gives an error (with nearest candidate hint if a raw candidate was finite)
+    p_empty.axisym_allow_empty = false;
+    let err = common::solve(&mesh, &p_empty).unwrap_err();
+    assert!(err.contains("no mode converged near the target frequency"), "unexpected err: {err}");
+
+    // allow_empty = true returns empty solutions with `"no_modes_found"` warning
+    p_empty.axisym_allow_empty = true;
+    let res_empty = common::solve(&mesh, &p_empty).unwrap();
+    assert!(res_empty.solutions.is_empty(), "expected 0 modes at f=1e5 Hz, got {}", res_empty.solutions.len());
+    let warns = res_empty.diagnostics.as_ref().map(|d| d.warnings.as_slice()).unwrap_or(&[]);
+    assert!(warns.iter().any(|w| w.code == "no_modes_found"), "warnings: {warns:?}");
+}

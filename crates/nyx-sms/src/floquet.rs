@@ -500,7 +500,7 @@ pub(crate) fn solve_floquet_mixed(
             fields,
             cell_fields,
             value: Some(freq),
-            ..Default::default()
+            eigenvalue: Some([freq, 0.0]),
         });
         nyx_physics::push_mode_scalar(
             &mut scalars,
@@ -640,7 +640,7 @@ pub fn floquet_fields(
             fields,
             cell_fields: cell_fields_of(&cells),
             value: Some(freq),
-            ..Default::default()
+            eigenvalue: Some([freq, 0.0]),
         });
         nyx_physics::push_mode_scalar(
             &mut scalars,

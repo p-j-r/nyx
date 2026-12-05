@@ -90,21 +90,216 @@ impl Registry {
             }
             deps.insert(id.to_string(), d);
         }
-        let mut order: Vec<String> = vec![];
-        while order.len() < deps.len() {
-            let next = deps
-                .iter()
-                .find(|(k, d)| !order.contains(k) && d.iter().all(|x| order.contains(x)))
-                .map(|(k, _)| k.clone());
-            match next {
-                Some(k) => order.push(k),
-                None => {
-                    return Err(Error::invalid(
-                        "the physics of this project depend on each other in a cycle; only one-way chains are supported unless coupled_loop is configured",
-                    ))
+        topo_order_deps(&deps)
+    }
+
+    /// Like [`Self::solve_order_for_studies`], further narrowed via [`Physics::spec_exports`] using each physics's
+    /// full [`ProblemSpec`] and optional [`femcore::material::Library`].
+    pub fn solve_order_for_specs(
+        &self,
+        items: &[(&str, Option<&crate::spec::ProblemSpec>)],
+        library: Option<&Arc<femcore::material::Library>>,
+    ) -> Result<Vec<String>, Error> {
+        let mut deps: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for &(id, spec_opt) in items {
+            let p = self.get(id).ok_or_else(|| Error::invalid(format!("no physics '{id}' in this build")))?;
+            let imps = match spec_opt {
+                Some(spec) => p.study_imports(&spec.study.kind),
+                None => p.imports(),
+            };
+            let mut d = vec![];
+            for imp in imps {
+                for &(other, other_spec_opt) in items {
+                    if other == id {
+                        continue;
+                    }
+                    let exports_role = self.get(other).is_some_and(|q| {
+                        let exps = match other_spec_opt {
+                            Some(ospec) => q.spec_exports(ospec, library),
+                            None => q.exports(),
+                        };
+                        exps.iter().any(|e| e.role == imp.role)
+                    });
+                    if exports_role && !d.contains(&other.to_string()) {
+                        d.push(other.to_string());
+                    }
                 }
             }
+            deps.insert(id.to_string(), d);
         }
-        Ok(order)
+        topo_order_deps(&deps)
+    }
+}
+
+fn topo_order_deps(deps: &BTreeMap<String, Vec<String>>) -> Result<Vec<String>, Error> {
+    let mut order: Vec<String> = vec![];
+    while order.len() < deps.len() {
+        let next = deps
+            .iter()
+            .find(|(k, d)| !order.contains(k) && d.iter().all(|x| order.contains(x)))
+            .map(|(k, _)| k.clone());
+        match next {
+            Some(k) => order.push(k),
+            None => {
+                return Err(Error::invalid(
+                    "the physics of this project depend on each other in a cycle; only one-way chains are supported unless coupled_loop is configured",
+                ))
+            }
+        }
+    }
+    Ok(order)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        BcDesc, Ctx, FieldDesc, FieldLink, MaterialAssign, Mesh, ParamDesc, ProblemSpec, PropDesc, SensitivityReport,
+        SensitivityRequest, Sizing, SolveResult, StudyDesc,
+    };
+    use femcore::material::Library;
+    use std::collections::BTreeMap;
+
+    struct MockDfs;
+    impl Physics for MockDfs {
+        fn id(&self) -> &'static str {
+            "dfs"
+        }
+        fn name(&self) -> &'static str {
+            "Heat"
+        }
+        fn studies(&self) -> Vec<StudyDesc> {
+            vec![]
+        }
+        fn bc_kinds(&self) -> Vec<BcDesc> {
+            vec![]
+        }
+        fn properties(&self) -> Vec<PropDesc> {
+            vec![]
+        }
+        fn params(&self) -> Vec<ParamDesc> {
+            vec![]
+        }
+        fn fields(&self, _: &str) -> Vec<FieldDesc> {
+            vec![]
+        }
+        fn exports(&self) -> Vec<FieldLink> {
+            vec![FieldLink::new("dfs.T", "temperature")]
+        }
+        fn imports(&self) -> Vec<FieldLink> {
+            vec![FieldLink::new("dfs.Q", "heat_source")]
+        }
+        fn validate(&self, _: &ProblemSpec, _: &Mesh) -> Result<(), Error> {
+            Ok(())
+        }
+        fn sizing(&self, s: &ProblemSpec, _: Option<&Arc<Library>>) -> Sizing {
+            Sizing { order: s.order, headroom: 1.0, wavelengths: BTreeMap::new() }
+        }
+        fn solve(&self, _: &Mesh, _: &ProblemSpec, _: &mut Ctx) -> Result<SolveResult, Error> {
+            unreachable!()
+        }
+        fn sensitivity(
+            &self,
+            _: &Mesh,
+            _: &ProblemSpec,
+            _: &mut Ctx,
+            _: &SensitivityRequest,
+        ) -> Result<SensitivityReport, Error> {
+            unreachable!()
+        }
+    }
+
+    struct MockEms;
+    impl Physics for MockEms {
+        fn id(&self) -> &'static str {
+            "ems"
+        }
+        fn name(&self) -> &'static str {
+            "EM"
+        }
+        fn studies(&self) -> Vec<StudyDesc> {
+            vec![]
+        }
+        fn bc_kinds(&self) -> Vec<BcDesc> {
+            vec![]
+        }
+        fn properties(&self) -> Vec<PropDesc> {
+            vec![]
+        }
+        fn params(&self) -> Vec<ParamDesc> {
+            vec![]
+        }
+        fn fields(&self, _: &str) -> Vec<FieldDesc> {
+            vec![]
+        }
+        fn exports(&self) -> Vec<FieldLink> {
+            vec![FieldLink::new("ems.E", "optical_field"), FieldLink::new("ems.Q_opt", "heat_source")]
+        }
+        fn imports(&self) -> Vec<FieldLink> {
+            vec![FieldLink::new("ems.temperature", "temperature")]
+        }
+        fn spec_exports(&self, spec: &ProblemSpec, _: Option<&Arc<Library>>) -> Vec<FieldLink> {
+            let lossy = spec.study.kind == "driven"
+                && (spec.bcs.iter().any(|b| b.kind == "sheet_2d")
+                    || spec.materials.values().any(|m| match m {
+                        MaterialAssign::Props(map) => map.get("eps_r_im").is_some_and(|&v| v > 0.0),
+                        _ => false,
+                    }));
+            if lossy {
+                self.exports()
+            } else {
+                vec![FieldLink::new("ems.E", "optical_field")]
+            }
+        }
+        fn validate(&self, _: &ProblemSpec, _: &Mesh) -> Result<(), Error> {
+            Ok(())
+        }
+        fn sizing(&self, s: &ProblemSpec, _: Option<&Arc<Library>>) -> Sizing {
+            Sizing { order: s.order, headroom: 1.0, wavelengths: BTreeMap::new() }
+        }
+        fn solve(&self, _: &Mesh, _: &ProblemSpec, _: &mut Ctx) -> Result<SolveResult, Error> {
+            unreachable!()
+        }
+        fn sensitivity(
+            &self,
+            _: &Mesh,
+            _: &ProblemSpec,
+            _: &mut Ctx,
+            _: &SensitivityRequest,
+        ) -> Result<SensitivityReport, Error> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn solve_order_for_specs_avoids_false_cycle_and_detects_lossy_cycle() {
+        let mut reg = Registry::new();
+        reg.register(Arc::new(MockDfs)).unwrap();
+        reg.register(Arc::new(MockEms)).unwrap();
+
+        // Generic id-only check sees a bidirectional cycle (dfs.T <-> ems.Q_opt)
+        assert!(reg.solve_order(&["dfs", "ems"]).is_err());
+
+        let dfs_spec = ProblemSpec::new("dfs", 2, "heat_stationary");
+        let ems_modes = ProblemSpec::new("ems", 2, "modes");
+        assert_eq!(
+            reg.solve_order_for_specs(&[("dfs", Some(&dfs_spec)), ("ems", Some(&ems_modes))], None).unwrap(),
+            vec!["dfs", "ems"]
+        );
+
+        let ems_driven_lossless = ProblemSpec::new("ems", 2, "driven");
+        assert_eq!(
+            reg.solve_order_for_specs(&[("dfs", Some(&dfs_spec)), ("ems", Some(&ems_driven_lossless))], None).unwrap(),
+            vec!["dfs", "ems"]
+        );
+
+        let mut ems_driven_lossy = ProblemSpec::new("ems", 2, "driven");
+        let mut props = BTreeMap::new();
+        props.insert("eps_r".into(), 12.0);
+        props.insert("eps_r_im".into(), 0.01);
+        ems_driven_lossy.materials.insert("core".into(), MaterialAssign::Props(props));
+        assert!(reg
+            .solve_order_for_specs(&[("dfs", Some(&dfs_spec)), ("ems", Some(&ems_driven_lossy))], None)
+            .is_err());
     }
 }

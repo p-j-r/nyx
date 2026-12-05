@@ -84,7 +84,7 @@ pub fn compute_sensitivity(
         Study::Fdtd(..) => crate::fdtd::adjoint::compute_fdtd_sensitivity(mesh, ctx, &base_problem, req),
         Study::NonlinearDriven(_) => nonlinear_driven_sensitivity(mesh, ctx, &base_problem, req),
         Study::NonlinearModes(_) => nonlinear_modes_sensitivity(mesh, ctx, &base_problem, req),
-        Study::AxisymmetricModes { .. } | Study::Dgtd(_) => Err(Error::Unsupported(
+        Study::AxisymmetricModes { .. } | Study::BlochBands(_) | Study::Dgtd(_) => Err(Error::Unsupported(
             "sensitivity is supported on linear modes, cavity, bloch, driven, eme, and fdtd studies".into(),
         )),
     }
