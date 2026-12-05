@@ -16,12 +16,11 @@ use crate::common::{
 use crate::diag::{solve_spd_checked, solve_spd_mixed_checked, DfsDiag};
 use crate::problem::{BcKind, Problem};
 use femcore::fem::*;
-use femcore::fem_mixed::{quad_rule_mixed, IsoparametricCell, LagrangeSpace, MixedLagrangeDofMap};
+use femcore::fem_mixed::{LagrangeSpace, MixedLagrangeDofMap};
 use femcore::fields::{node_average, node_average_mixed, CellFields};
 use femcore::linalg::csr::RCsr as Csr;
 use femcore::linalg::driver::{backward_residual_many, dense_eigh, DirectSolver};
 use femcore::material::{self, M3};
-use femcore::mesh::cells::CellType;
 use femcore::mesh::mixed::MixedDiscretisation;
 use femcore::props::{LinearSolver, TensorKind};
 use femcore::vvuq::{SourceField, UniformSource};
@@ -242,96 +241,17 @@ fn enrich_quarter_point_2d(mesh: &Discretisation, cond_labels: &[i32]) -> Option
             }
         }
     }
-    let tip_verts: Vec<bool> = (0..nv).map(|v| !ext_vert[v] && sheet_deg[v] == 1).collect();
-    let n_tips = tip_verts.iter().filter(|&&t| t).count();
-    if n_tips == 0 {
-        return None;
-    }
-
-    let xi_qp = femcore::meshing::singularity::DEFAULT_QUARTER_POINT_XI;
-    let pt2 = |v: usize| -> [f64; 3] {
-        let p = mesh.point(v);
-        [p[0], p[1], 0.0]
-    };
-    let mut edge_map: BTreeMap<[u32; 2], [f64; 3]> = mesh.edge_node_list().into_iter().collect();
-    let mut cand_qp: BTreeSet<[u32; 2]> = BTreeSet::new();
-    for &(a, b) in mesh.edges() {
-        let (ua, ub) = (a as usize, b as usize);
-        if !(ua < nv && ub < nv && (tip_verts[ua] ^ tip_verts[ub])) {
-            continue;
-        }
-        let key = [a.min(b), a.max(b)];
-        let (pa, pb) = (pt2(ua), pt2(ub));
-        let mid = [0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1]), 0.0];
-        let edge_len = (pb[0] - pa[0]).hypot(pb[1] - pa[1]);
-        if let Some(&q_existing) = edge_map.get(&key) {
-            let sag = (q_existing[0] - mid[0]).hypot(q_existing[1] - mid[1]);
-            if sag > 1e-12 * edge_len {
-                continue;
-            }
-        }
-        let (p_tip, p_other) = if tip_verts[ua] { (pa, pb) } else { (pb, pa) };
-        let q = [(1.0 - xi_qp) * p_tip[0] + xi_qp * p_other[0], (1.0 - xi_qp) * p_tip[1] + xi_qp * p_other[1], 0.0];
-        edge_map.insert(key, q);
-        cand_qp.insert(key);
-    }
-    if cand_qp.is_empty() {
-        return None;
-    }
-
-    let qrule = quad_rule_mixed(CellType::Tri, 8);
-    let mut sn = Vec::new();
-    let mut sdn = Vec::new();
+    let tip_verts: Vec<bool> = (0..nv).map(|v| !ext_vert[v] && sheet_deg[v] % 2 == 1).collect();
     let mut enriched = mesh.clone();
-    loop {
-        let edge_vec: Vec<([u32; 2], [f64; 3])> = edge_map.iter().map(|(&k, &p)| (k, p)).collect();
-        let qp_vec: Vec<[u32; 2]> = cand_qp.iter().copied().collect();
-        enriched.set_edge_nodes(&edge_vec);
-        enriched.set_qp_edges(&qp_vec);
-        let Ok(md) = MixedDiscretisation::from_simplex_mesh(&enriched) else {
-            return None;
-        };
-        let mut bad_keys = Vec::new();
-        for c in 0..enriched.n_cells() {
-            let cv = enriched.cell(c);
-            let edges_c = [
-                [cv[0].min(cv[1]), cv[0].max(cv[1])],
-                [cv[0].min(cv[2]), cv[0].max(cv[2])],
-                [cv[1].min(cv[2]), cv[1].max(cv[2])],
-            ];
-            if !edges_c.iter().any(|k| cand_qp.contains(k)) {
-                continue;
-            }
-            let (p0, p1, p2) = (pt2(cv[0] as usize), pt2(cv[1] as usize), pt2(cv[2] as usize));
-            let det_s = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0]);
-            let iso = IsoparametricCell::from_mesh(&md, c);
-            let valid = det_s.is_finite()
-                && det_s.abs() > 1e-300
-                && qrule.pts.iter().all(|xi| {
-                    let jac = iso.eval_into(xi, &mut sn, &mut sdn);
-                    jac.det.is_finite() && jac.det * det_s > 1e-12 * det_s * det_s
-                });
-            if !valid {
-                for k in edges_c {
-                    if cand_qp.contains(&k) {
-                        bad_keys.push(k);
-                    }
-                }
-            }
-        }
-        if bad_keys.is_empty() {
-            break;
-        }
-        for k in bad_keys {
-            cand_qp.remove(&k);
-            edge_map.remove(&k);
-        }
-        if cand_qp.is_empty() {
-            return None;
-        }
+    let rep = femcore::meshing::apply_quarter_point_nodes_2d(
+        &mut enriched,
+        &tip_verts,
+        femcore::meshing::singularity::DEFAULT_QUARTER_POINT_XI,
+    );
+    if rep.shifted_edges == 0 {
+        return None;
     }
-    let n_shifted = cand_qp.len();
-    Some((enriched, n_tips, n_shifted))
+    Some((enriched, rep.rim_vertices, rep.shifted_edges))
 }
 
 /// Enriches a 2D or 3D mesh for P2 Barsoum quarter-point singularity capture (`singular_edges = "quarter_point"`)
