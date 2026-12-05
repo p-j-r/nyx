@@ -775,7 +775,7 @@ impl FemcoreMesher {
         if let Some(layers) = &s.sweep {
             let sweep_axis = s.resolved_sweep_axis();
             let ls = resolve_sweep_layers(layers, &labels)?;
-            let mut sm = mesh.discretise().map_err(Error::Invalid)?;
+            let mut sm = triangulate_2d_for_sweep(&mesh)?;
             // numbered in the order of their coordinates, so that opposite side walls of a periodic cell are cut the same way
             // and a Floquet condition can pair them (`sort_nodes`)
             sm = femcore::meshing::geomdrive::sort_nodes(&sm);
@@ -785,6 +785,97 @@ impl FemcoreMesher {
         }
         Ok(MeshedModel::from_exchange_swept(mesh, eval, labels, None)?.with_report(report))
     }
+}
+
+fn triangulate_2d_for_sweep(mesh: &Mesh) -> Result<femcore::mesh::SimplexMesh, Error> {
+    use femcore::mesh::cells::CellType;
+    if mesh.is_pure_simplex() {
+        return mesh.discretise().map_err(Error::Invalid);
+    }
+    let Mesh::D2(cm) = mesh else {
+        return mesh.discretise().map_err(Error::Invalid);
+    };
+    let n_pts = cm.n_points();
+    let area2 = |a: u32, b: u32, c: u32| -> f64 {
+        let (pa, pb, pc) = (cm.points[a as usize], cm.points[b as usize], cm.points[c as usize]);
+        (pb[0] - pa[0]) * (pc[1] - pa[1]) - (pb[1] - pa[1]) * (pc[0] - pa[0])
+    };
+    let orient_ccw = |mut tri: [u32; 3]| -> [u32; 3] {
+        if area2(tri[0], tri[1], tri[2]) < 0.0 {
+            tri.swap(1, 2);
+        }
+        tri
+    };
+    let mut cells = Vec::with_capacity(cm.n_cells() * 3);
+    let mut cell_labels = Vec::with_capacity(cm.n_cells() * 2);
+    for c in 0..cm.n_cells() {
+        let vs = cm.cell(c);
+        let lab = cm.label[c];
+        if let Some(&bad) = vs.iter().find(|&&v| (v as usize) >= n_pts) {
+            return Err(Error::Invalid(format!("cell {c}: vertex {bad} out of range (n_points = {n_pts})")));
+        }
+        match cm.types[c] {
+            CellType::Tri => {
+                if vs.len() != 3 {
+                    return Err(Error::Invalid(format!("cell {c}: wrong node count {}", vs.len())));
+                }
+                cells.extend_from_slice(vs);
+                cell_labels.push(lab);
+            }
+            CellType::Quad => {
+                if vs.len() != 4 {
+                    return Err(Error::Invalid(format!("cell {c}: wrong node count {}", vs.len())));
+                }
+                let (v0, v1, v2, v3) = (vs[0], vs[1], vs[2], vs[3]);
+                let a02_a = area2(v0, v1, v2);
+                let a02_b = area2(v0, v2, v3);
+                let tris = if a02_a != 0.0 && a02_b != 0.0 && a02_a.signum() == a02_b.signum() {
+                    [orient_ccw([v0, v1, v2]), orient_ccw([v0, v2, v3])]
+                } else {
+                    let a13_a = area2(v1, v2, v3);
+                    let a13_b = area2(v1, v3, v0);
+                    if a13_a != 0.0 && a13_b != 0.0 && a13_a.signum() == a13_b.signum() {
+                        [orient_ccw([v1, v2, v3]), orient_ccw([v1, v3, v0])]
+                    } else {
+                        [orient_ccw([v0, v1, v2]), orient_ccw([v0, v2, v3])]
+                    }
+                };
+                for t in tris {
+                    cells.extend_from_slice(&t);
+                    cell_labels.push(lab);
+                }
+            }
+            other => {
+                return Err(Error::Invalid(format!("2D sweep does not support {other:?} cell at index {c}")));
+            }
+        }
+    }
+    let mut facets = Vec::with_capacity(cm.n_facets() * 2);
+    let mut facet_labels = Vec::with_capacity(cm.n_facets());
+    for f in 0..cm.n_facets() {
+        let fv = cm.facet(f);
+        if fv.len() != 2 {
+            return Err(Error::Invalid(format!("2D sweep requires 2-node edge facets; facet {f} has {}", fv.len())));
+        }
+        if let Some(&bad) = fv.iter().find(|&&v| (v as usize) >= n_pts) {
+            return Err(Error::Invalid(format!("facet {f}: vertex {bad} out of range (n_points = {n_pts})")));
+        }
+        facets.extend_from_slice(fv);
+        facet_labels.push(cm.facet_label[f]);
+    }
+    if cells.is_empty() || facets.is_empty() {
+        return Err(Error::Invalid("the mesh has no cells or no boundary elements".into()));
+    }
+    let points: Vec<f64> = cm.points.iter().flat_map(|p| p.iter().copied()).collect();
+    let mut sm = femcore::mesh::SimplexMesh::new(2, points, cells, cell_labels, facets, facet_labels);
+    if !cm.edge_nodes.is_empty() {
+        let nodes: Vec<([u32; 2], [f64; 3])> = cm.edge_nodes.iter().map(|&(pr, p)| (pr, [p[0], p[1], 0.0])).collect();
+        sm.set_edge_nodes(&nodes);
+        if !cm.qp_edges.is_empty() {
+            sm.set_qp_edges(&cm.qp_edges);
+        }
+    }
+    Ok(sm)
 }
 
 fn cell_type_key(t: femcore::mesh::cells::CellType) -> &'static str {

@@ -16,6 +16,8 @@ pub fn wants_console(args: &[String]) -> bool {
                 | "run"
                 | "material"
                 | "queue"
+                | "calibrate"
+                | "--calibrate"
                 | "--batch"
                 | "--version"
                 | "-V"
@@ -117,6 +119,8 @@ mod tests {
             &["run", "x.nys"],
             &["material", "list"],
             &["queue", "list"],
+            &["calibrate"],
+            &["--calibrate", "--json"],
             &["--batch", "p.nyx.json"],
             &["--version"],
             &["--help"],

@@ -639,6 +639,7 @@ impl App {
                     self.shell.script_scale,
                 );
                 self.shell.ws = Some(ws);
+                self.compute_ui.refresh();
                 self.shell.classic = false;
                 self.shell.base_scale = base;
                 let ctx = self.ctx.clone();

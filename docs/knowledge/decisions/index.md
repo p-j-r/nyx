@@ -28,3 +28,4 @@ Enduring cross-crate trade-offs and invariants (`type: decision`). New decisions
 | `0134` | [Isolated Zola project hub & confidentiality gate](0134-github-pages-confidentiality.md) | `website/`, `pages.yml` |
 | `0147` | [Supply-chain security, OS containment & bounded I/O](0147-security-supply-chain.md) | workspace, `.github/workflows/` |
 | `0155` | [Tiered Lean 4 formal verification (`Core`/`Math` PR, `Binary` release)](0155-formal-verification-tiers.md) | `formal/`, `formal-ci.yml` |
+| `0157` | [Hardware-aware compute profiles & multi-slot workspace queue](0157-compute-profiles-and-multi-slot-queue.md) | `nyx-store`, `femcore`, `nyx-engine`, `nyx-install`, `app` |

@@ -76,6 +76,59 @@ fn build_hex_box_mesh(lx: f64, ly: f64, lz: f64, nx: usize, ny: usize, nz: usize
     Mesh::D3(cm)
 }
 
+fn split_hex_mesh_to_tets(mesh: &Mesh) -> femcore::mesh::SimplexMesh {
+    const HEX_FACES: [[usize; 4]; 6] =
+        [[0, 2, 4, 6], [1, 3, 5, 7], [0, 1, 4, 5], [2, 3, 6, 7], [0, 1, 2, 3], [4, 5, 6, 7]];
+    let Mesh::D3(cm) = mesh else {
+        panic!("expected 3D Hex mesh");
+    };
+    let quad_tris = |cyc: [u32; 4]| -> [[u32; 3]; 2] {
+        let m = (0..4).min_by_key(|&i| cyc[i]).unwrap();
+        let c = |k: usize| cyc[(m + k) % 4];
+        [[c(0), c(1), c(2)], [c(0), c(2), c(3)]]
+    };
+    let orient_tet = |pts: &[f64], mut tet: [u32; 4]| -> [u32; 4] {
+        let p = |v: u32| [pts[v as usize * 3], pts[v as usize * 3 + 1], pts[v as usize * 3 + 2]];
+        let (p0, p1, p2, p3) = (p(tet[0]), p(tet[1]), p(tet[2]), p(tet[3]));
+        let (u, v, w) = (
+            [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]],
+            [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]],
+            [p3[0] - p0[0], p3[1] - p0[1], p3[2] - p0[2]],
+        );
+        let det = u[0] * (v[1] * w[2] - v[2] * w[1]) - u[1] * (v[0] * w[2] - v[2] * w[0])
+            + u[2] * (v[0] * w[1] - v[1] * w[0]);
+        if det < 0.0 {
+            tet.swap(2, 3);
+        }
+        tet
+    };
+    let points: Vec<f64> = cm.points.iter().flat_map(|p| p.iter().copied()).collect();
+    let (mut cells, mut cell_labels) = (Vec::new(), Vec::new());
+    for c in 0..cm.n_cells() {
+        assert_eq!(cm.types[c], CellType::Hex);
+        let vs = cm.cell(c);
+        let r = [vs[0], vs[1], vs[3], vs[2], vs[4], vs[5], vs[7], vs[6]];
+        let v0 = (0..r.len()).min_by_key(|&k| r[k]).unwrap();
+        for f in &HEX_FACES {
+            if !f.contains(&v0) {
+                for tr in quad_tris([r[f[0]], r[f[1]], r[f[3]], r[f[2]]]) {
+                    cells.extend_from_slice(&orient_tet(&points, [r[v0], tr[0], tr[1], tr[2]]));
+                    cell_labels.push(cm.label[c]);
+                }
+            }
+        }
+    }
+    let (mut facets, mut facet_labels) = (Vec::new(), Vec::new());
+    for f in 0..cm.n_facets() {
+        let fv = cm.facet(f);
+        for tr in quad_tris([fv[0], fv[1], fv[2], fv[3]]) {
+            facets.extend_from_slice(&tr);
+            facet_labels.push(cm.facet_label[f]);
+        }
+    }
+    femcore::mesh::SimplexMesh::new(3, points, cells, cell_labels, facets, facet_labels)
+}
+
 #[test]
 fn h4_2_and_h4_3_all_insulated_transient_adiabatic_heating_and_nanosecond_labels() {
     let mesh = common::rect(10e-6, 4e-6, 6, 3);
@@ -255,7 +308,7 @@ fn g2a_6_pure_robin_farfield_amg_cg_and_thin_geometry_conductance_warning() {
     // 1. Well-proportioned 3D cube [-0.05, 0.05]^3 with pure-Robin `far_field` (NO fixed-temperature Dirichlet BCs!)
     //    solved via AMG-CG (`LinearSolver::Iterative`) vs `LinearSolver::Direct` on both simplex and mixed Hex meshes.
     let hex_cube = build_hex_box_mesh(0.10, 0.10, 0.10, 8, 8, 8);
-    let simplex_cube = hex_cube.discretise().unwrap();
+    let simplex_cube = split_hex_mesh_to_tets(&hex_cube);
 
     let mut prob_dir = Problem::new(Study::HeatStationary, 1).with_farfield_t_inf(300.0).with_tol(1e-10);
     prob_dir.solver = LinearSolver::Direct;
@@ -299,7 +352,7 @@ fn g2a_6_pure_robin_farfield_amg_cg_and_thin_geometry_conductance_warning() {
     // 2. Thin / high-aspect-ratio 3D wafer (10 mm x 10 mm x 100 um -> aspect ratio 100:1) with pure-Robin `far_field`
     //    and no `ref_labels`: must emit `farfield_robin_ill_conditioned` warning on both simplex and mixed paths!
     let thin_hex = build_hex_box_mesh(10.0e-3, 10.0e-3, 100.0e-6, 6, 6, 2);
-    let thin_simplex = thin_hex.discretise().unwrap();
+    let thin_simplex = split_hex_mesh_to_tets(&thin_hex);
     let res_thin_s = solve_heat(&thin_simplex, &prob_it).expect("thin wafer simplex pure-Robin solve");
     let d_thin_s = res_thin_s.diagnostics.as_ref().unwrap();
     assert!(

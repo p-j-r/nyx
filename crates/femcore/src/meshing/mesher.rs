@@ -361,7 +361,7 @@ impl OctaveFillGrid {
         let by_lo = self.base_cell(p[1] - r_pad);
         let by_hi = self.base_cell(p[1] + r_pad);
 
-        // 1. Active octaves `m >= k`: window `(cx_lo..=cx_hi) x (cy_lo..=cy_hi)` is guaranteed <= 5x5 cells
+        // 1. Active octaves `m >= k`: window `(cx_lo..=cx_hi) x (cy_lo..=cy_hi)` spans <= 6x6 cells (exact power-of-two `h` with `r_pad`)
         for m in k..self.levels.len() {
             let lvl = &self.levels[m];
             if lvl.pts.is_empty() {
@@ -369,7 +369,7 @@ impl OctaveFillGrid {
             }
             let (cx_lo, cx_hi) = (bx_lo >> m, bx_hi >> m);
             let (cy_lo, cy_hi) = (by_lo >> m, by_hi >> m);
-            debug_assert!(cx_hi - cx_lo <= 4 && cy_hi - cy_lo <= 4);
+            debug_assert!(cx_hi - cx_lo <= 5 && cy_hi - cy_lo <= 5);
             for cx in cx_lo..=cx_hi {
                 for cy in cy_lo..=cy_hi {
                     if let Some(bucket) = lvl.pts.get(&(cx, cy)) {

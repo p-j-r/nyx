@@ -36,10 +36,12 @@ where
     R: Send,
     F: Fn(usize) -> R + Sync + Send,
 {
-    if parallel && nchunks > 1 {
-        use rayon::prelude::*;
-        ensure_pool();
-        return (0..nchunks).into_par_iter().map(f).collect();
+    if parallel && nchunks > 1 && rayon::current_thread_index().is_none() {
+        return crate::par::on_active_pool(|| {
+            use rayon::prelude::*;
+            ensure_pool();
+            (0..nchunks).into_par_iter().map(f).collect()
+        });
     }
     (0..nchunks).map(f).collect()
 }
@@ -50,12 +52,14 @@ where
     T: Send,
     F: Fn(usize, &mut [T]) + Sync + Send,
 {
-    if parallel && data.len() > chunk {
-        use rayon::prelude::*;
-        ensure_pool();
-        data.par_chunks_mut(chunk)
-            .enumerate()
-            .for_each(|(i, c)| f(i, c));
+    if parallel && data.len() > chunk && rayon::current_thread_index().is_none() {
+        crate::par::on_active_pool(|| {
+            use rayon::prelude::*;
+            ensure_pool();
+            data.par_chunks_mut(chunk)
+                .enumerate()
+                .for_each(|(i, c)| f(i, c));
+        });
         return;
     }
     for (i, c) in data.chunks_mut(chunk).enumerate() {
@@ -70,10 +74,12 @@ where
     X: Send,
     F: Fn(&mut X) + Sync + Send,
 {
-    if parallel && items.len() > 1 {
-        use rayon::prelude::*;
-        ensure_pool();
-        items.par_iter_mut().for_each(f);
+    if parallel && items.len() > 1 && rayon::current_thread_index().is_none() {
+        crate::par::on_active_pool(|| {
+            use rayon::prelude::*;
+            ensure_pool();
+            items.par_iter_mut().for_each(f);
+        });
         return;
     }
     items.iter_mut().for_each(f);

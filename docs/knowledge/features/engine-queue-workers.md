@@ -28,6 +28,7 @@ decisions:
   - ../decisions/0084-per-physics-staleness.md
   - ../decisions/0085-non-blocking-jobs.md
   - ../decisions/0086-worker-isolation.md
+  - ../decisions/0157-compute-profiles-and-multi-slot-queue.md
 ---
 # Engine, Shared Queue, Sweeps & Workers (`nyx-engine`)
 

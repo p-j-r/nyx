@@ -179,40 +179,25 @@ fn unit_axis(axis: usize) -> [f64; 3] {
     e
 }
 
-/// `f(0), .., f(n-1)` in order, on `threads` scoped threads with fixed 64-item chunks dealt round-robin. Every output is
-/// computed by the same sequential code, so the result does not depend on `threads`.
+/// `f(0), .., f(n-1)` in order, computed on the shared `femcore::par` pool with fixed 64-item chunks.
+/// Every output is computed by the same sequential code, so the result is bit-identical across thread counts.
 pub(crate) fn par_map<R, F>(n: usize, threads: usize, f: F) -> Vec<R>
 where
     R: Send + Default + Clone,
     F: Fn(usize) -> R + Sync,
 {
     const CHUNK: usize = 64;
-    let mut out = vec![R::default(); n];
-    let nchunks = n.div_ceil(CHUNK);
-    if threads <= 1 || nchunks < 2 {
-        for (i, o) in out.iter_mut().enumerate() {
-            *o = f(i);
-        }
-        return out;
+    if n == 0 {
+        return Vec::new();
     }
-    let nt = threads.min(nchunks);
-    let mut work: Vec<Vec<(usize, &mut [R])>> = (0..nt).map(|_| Vec::new()).collect();
-    for (ci, chunk) in out.chunks_mut(CHUNK).enumerate() {
-        work[ci % nt].push((ci, chunk));
+    let indices: Vec<usize> = (0..n).collect();
+    if threads <= 1 || n.div_ceil(CHUNK) < 2 {
+        return indices.into_iter().map(f).collect();
     }
-    std::thread::scope(|s| {
-        let f = &f;
-        for w in work {
-            s.spawn(move || {
-                for (ci, chunk) in w {
-                    for (k, o) in chunk.iter_mut().enumerate() {
-                        *o = f(ci * CHUNK + k);
-                    }
-                }
-            });
-        }
-    });
-    out
+    femcore::par::map_chunks(&indices, CHUNK, |chunk| chunk.iter().map(|&i| f(i)).collect::<Vec<R>>())
+        .into_iter()
+        .flatten()
+        .collect()
 }
 
 /// Gauss-Legendre nodes and weights on `[-1, 1]`, ascending.
@@ -1573,7 +1558,8 @@ pub fn farfield_applies(result: &SolveResult) -> bool {
 pub fn farfield_with_params(mesh: &Mesh, result: &SolveResult, params: &Value) -> Result<Value, Error> {
     let sel = FieldSelection::from_params(params)?;
     let sampler = CellSampler::new(mesh, result, &sel)?;
-    let threads = usize_param(params, "threads", femcore::par::threads())?.max(1);
+    let max_t = femcore::par::threads();
+    let threads = usize_param(params, "threads", max_t)?.clamp(1, max_t);
     let medium = medium_from_params(params, sampler.solution_value())?;
     let spec = surface_from_params(params.get("surface"), result, sampler.disc())?;
     let eq = match params.get("equivalence").and_then(Value::as_str) {

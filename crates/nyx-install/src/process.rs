@@ -92,7 +92,7 @@ pub fn inspect_shared_queue(workspace: &Path) -> QueueStatus {
         .ok()
         .and_then(|m| m.modified().ok())
         .and_then(|t| SystemTime::now().duration_since(t).ok())
-        .is_some_and(|age| age < Duration::from_secs(6));
+        .is_some_and(|age| age < Duration::from_secs(15));
     let paused = q.join("pause").is_file();
     let mut open_items = 0usize;
     if let Ok(rd) = std::fs::read_dir(q.join("items")) {

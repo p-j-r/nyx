@@ -90,7 +90,9 @@ pub struct Engine {
     /// recent meshes and results by content, shared by queued requests (ADR 87)
     pub(crate) stages: Arc<Stages>,
     /// who this engine's requests are made for: `gui`, `ai` or `cli`
+    /// What a front-end names its owner role (`gui`, `ai`, `cli`), plus optional tenant session id (`SEC-08`).
     pub(crate) owner: String,
+    pub(crate) session: Option<String>,
     /// the sweeps started on this engine, by number (`sweep.rs`)
     pub(crate) sweeps: BTreeMap<u64, crate::sweep::Sweep>,
     pub(crate) next_sweep: u64,
@@ -280,6 +282,7 @@ impl Engine {
             meta: BTreeMap::new(),
             stages: Arc::new(Stages::default()),
             owner: "cli".into(),
+            session: None,
             sweeps: BTreeMap::new(),
             next_sweep: 0,
             generation: 0,
@@ -870,7 +873,8 @@ impl Engine {
         let shared = shared_q.zip(remote.clone()).map(|(q, spec)| (q, spec, self.worker.clone().unwrap_or_default()));
         let (own_items, gate) = (self.shared_own.clone(), self.mesh_gate.clone());
         let shared_id: Arc<std::sync::Mutex<Option<String>>> = Default::default();
-        let (owner, priority, stamp_now) = (submit.owner.clone(), submit.priority, self.stamp());
+        let (owner, session, priority, stamp_now) =
+            (submit.owner.clone(), self.session.clone(), submit.priority, self.stamp());
         let hold_item = opts.hold;
         // a point of a warm sweep (P5b): a point that waits for its predecessor does so only in the shared lane, where it holds nothing
         let warm_link = opts.warm.clone();
@@ -905,6 +909,7 @@ impl Engine {
                 spec,
                 program,
                 owner,
+                session,
                 priority,
                 label,
                 stamp_now,
@@ -1134,11 +1139,15 @@ impl Engine {
         };
         let item = crate::shared_queue::NewItem {
             owner: self.owner.clone(),
+            session: self.session.clone(),
             priority: opts.priority.unwrap_or(if self.owner == "gui" { 1 } else { 2 }),
             label: format!("solve {}", targets.join(", ")),
             stamp: self.stamp(),
             hold: opts.hold,
             force: opts.force,
+            chain_key: None,
+            mesh_dim: None,
+            mesh_cells: None,
             estimate: None,
             save_fields: opts.save_fields,
             post_analyses: opts.post_analyses.clone(),
@@ -1911,12 +1920,18 @@ enum SharedPhase {
     Init,
     WaitingWarm {
         model: Arc<MeshedModel>,
+        chain_key: String,
+        mesh_dim: u8,
+        mesh_cells: u64,
         est: Option<crate::estimate::Estimate>,
         since: Instant,
     },
     Submit {
         model: Arc<MeshedModel>,
         resolved: Option<crate::reuse::Resolved>,
+        chain_key: String,
+        mesh_dim: u8,
+        mesh_cells: u64,
         est: Option<crate::estimate::Estimate>,
     },
     Watching {
@@ -1951,6 +1966,7 @@ struct SharedSolve {
     spec: crate::worker::RemoteSpec,
     program: PathBuf,
     owner: String,
+    session: Option<String>,
     priority: u8,
     label: String,
     stamp_now: String,
@@ -1986,17 +2002,17 @@ impl SharedSolve {
                     self.stages.put_mesh(&self.mesh_key, &model);
                     // the queue worker has appended rows since this engine read the file
                     self.history.reload();
-                    let est = self.history.estimate(
-                        &crate::estimate::chain_key_for_project(&self.project, &self.chain),
-                        model.mesh().dim() as u8,
-                        model.mesh().n_cells() as u64,
-                    );
+                    let chain_key = crate::estimate::chain_key_for_project(&self.project, &self.chain);
+                    let mesh_dim = model.mesh().dim() as u8;
+                    let mesh_cells = model.mesh().n_cells() as u64;
+                    let est = self.history.estimate_for_queue(&chain_key, mesh_dim, mesh_cells);
                     if let Some(est) = &est {
                         *self.slot.lock().expect("estimate") = Some(est.clone());
                     }
-                    self.phase = SharedPhase::WaitingWarm { model, est, since: Instant::now() };
+                    self.phase =
+                        SharedPhase::WaitingWarm { model, chain_key, mesh_dim, mesh_cells, est, since: Instant::now() };
                 }
-                SharedPhase::WaitingWarm { model, est, since } => {
+                SharedPhase::WaitingWarm { model, chain_key, mesh_dim, mesh_cells, est, since } => {
                     let resolved = match &self.warm_link {
                         Some(l) => match l.try_resolve(&self.jobs_handle, true, progress) {
                             Ok(Some(r)) => Some(r),
@@ -2007,16 +2023,17 @@ impl SharedSolve {
                                     None,
                                     None,
                                 );
-                                self.phase = SharedPhase::WaitingWarm { model, est, since };
+                                self.phase =
+                                    SharedPhase::WaitingWarm { model, chain_key, mesh_dim, mesh_cells, est, since };
                                 return PollStep::Pending;
                             }
                             Err(e) => return PollStep::done(Err(e)),
                         },
                         None => None,
                     };
-                    self.phase = SharedPhase::Submit { model, resolved, est };
+                    self.phase = SharedPhase::Submit { model, resolved, chain_key, mesh_dim, mesh_cells, est };
                 }
-                SharedPhase::Submit { model, resolved, est } => {
+                SharedPhase::Submit { model, resolved, chain_key, mesh_dim, mesh_cells, est } => {
                     if progress.is_cancelled() {
                         return PollStep::done(Err(Error::Cancelled));
                     }
@@ -2026,11 +2043,15 @@ impl SharedSolve {
                     }
                     let item = crate::shared_queue::NewItem {
                         owner: self.owner.clone(),
+                        session: self.session.clone(),
                         priority: self.priority,
                         label: self.label.clone(),
                         stamp: self.stamp_now.clone(),
                         hold: self.hold_item,
                         force: self.force,
+                        chain_key: Some(chain_key),
+                        mesh_dim: Some(mesh_dim),
+                        mesh_cells: Some(mesh_cells),
                         estimate: est,
                         save_fields: self.save_fields,
                         post_analyses: self.post_analyses.clone(),

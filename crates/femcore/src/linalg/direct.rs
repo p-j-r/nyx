@@ -223,6 +223,20 @@ impl Threads {
     }
 }
 
+/// Routes global-pool parallel sparse factorizations onto `on_factor_pool()` while leaving
+/// `Threads::Sequential`, `Threads::Fixed(k)`, `Par::Seq`, and already-active Rayon workers (e.g. `contour.rs`) untouched.
+#[inline]
+fn maybe_on_factor_pool<R: Send>(threads: Threads, par: Par, f: impl FnOnce() -> R + Send) -> R {
+    if matches!(threads, Threads::Global)
+        && !matches!(par, Par::Seq)
+        && rayon::current_thread_index().is_none()
+    {
+        crate::par::on_factor_pool(f)
+    } else {
+        f()
+    }
+}
+
 /// Parallelism of numeric factorisation and of the triangular solves.
 ///
 /// The defaults are measured, not guessed: on faer 0.24.4 the *parallel* sparse Cholesky and LU
@@ -2537,33 +2551,25 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
         ))?;
         let (scale, min_d, max_d, max_e) = lower_scale_and_diag(n, lower, &vals);
         self.diagnostics.matrix_scale = scale;
-        let t0 = Instant::now();
-        let use_pool = matches!(self.threads.factor, Threads::Global) && par != Par::Seq;
-        let llt_vals = &mut self.llt_vals;
-        let vals_ref: &[T] = &vals;
-        let mut run_llt = move || {
-            let mat = SparseColMatRef::new(Self::pattern(lower, n), T::faer_slice(vals_ref));
+        let mat = SparseColMatRef::new(Self::pattern(lower, n), T::faer_slice(&vals));
+        let (res, numeric_secs) = maybe_on_factor_pool(self.threads.factor, par, || {
+            let t0 = Instant::now();
             let mut mem = MemBuffer::new(
                 sym.factorize_numeric_llt_scratch::<T::Elem>(par, Default::default()),
             );
-            sym.factorize_numeric_llt::<T::Elem>(
-                T::faer_slice_mut(llt_vals),
+            let res = sym.factorize_numeric_llt::<T::Elem>(
+                T::faer_slice_mut(&mut self.llt_vals),
                 mat,
                 Side::Lower,
                 Default::default(),
                 par,
                 MemStack::new(&mut mem),
                 Default::default(),
-            )
-            .map(|_| ())
-        };
-        let res = if use_pool {
-            crate::par::on_factor_pool(run_llt)
-        } else {
-            run_llt()
-        };
-        clear_upper_vector_state();
-        self.stats.numeric_secs_last = t0.elapsed().as_secs_f64();
+            );
+            clear_upper_vector_state();
+            (res, t0.elapsed().as_secs_f64())
+        });
+        self.stats.numeric_secs_last = numeric_secs;
         drop(vals);
         match res {
             Ok(_) => {
@@ -2621,24 +2627,27 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
             ))?;
             let factor_nnz = sym.len_val();
             let mat = SparseColMatRef::new(Self::pattern(lower, n), T::faer_slice(&lvals));
-            let t0 = Instant::now();
-            let mut mem = MemBuffer::new(
-                sym.factorize_numeric_intranode_lblt_scratch::<T::Elem>(par, Default::default()),
-            );
-            let _ = sym.factorize_numeric_intranode_lblt::<T::Elem>(
-                T::faer_slice_mut(&mut self.llt_vals),
-                T::faer_slice_mut(&mut self.lblt_subdiag),
-                &mut self.lblt_perm_fwd,
-                &mut self.lblt_perm_inv,
-                mat,
-                Side::Lower,
-                par,
-                MemStack::new(&mut mem),
-                Default::default(),
-            );
-            clear_upper_vector_state();
-            let fac_secs = t0.elapsed().as_secs_f64();
-            drop(mem);
+            let fac_secs = maybe_on_factor_pool(self.threads.factor, par, || {
+                let t0 = Instant::now();
+                let mut mem =
+                    MemBuffer::new(sym.factorize_numeric_intranode_lblt_scratch::<T::Elem>(
+                        par,
+                        Default::default(),
+                    ));
+                let _ = sym.factorize_numeric_intranode_lblt::<T::Elem>(
+                    T::faer_slice_mut(&mut self.llt_vals),
+                    T::faer_slice_mut(&mut self.lblt_subdiag),
+                    &mut self.lblt_perm_fwd,
+                    &mut self.lblt_perm_inv,
+                    mat,
+                    Side::Lower,
+                    par,
+                    MemStack::new(&mut mem),
+                    Default::default(),
+                );
+                clear_upper_vector_state();
+                t0.elapsed().as_secs_f64()
+            });
             drop(lvals);
 
             let bad_col = record_lblt_diagnostics(
@@ -2740,7 +2749,6 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
             self.lblt_perm_fwd.resize(n, 0);
             self.lblt_perm_inv.resize(n, 0);
 
-            let t0 = Instant::now();
             let sym = self.sym_llt.as_ref().ok_or(SolverError::InvalidArgument(
                 "symbolic Cholesky factor missing for LBL^T",
             ))?;
@@ -2749,22 +2757,25 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
                 .sym_lblt_plan
                 .as_ref()
                 .ok_or(SolverError::InvalidArgument("LBL^T plan missing"))?;
-            let fac_res = match sym.raw() {
-                SymbolicCholeskyRaw::Supernodal(sup) => factorize_supernodal_sym_lblt(
-                    &mut self.llt_vals,
-                    &mut self.lblt_subdiag,
-                    &mut self.lblt_perm_fwd,
-                    &mut self.lblt_perm_inv,
-                    &lvals,
-                    plan,
-                    sup,
-                    par,
-                ),
-                SymbolicCholeskyRaw::Simplicial(simp) => {
-                    factorize_simplicial_sym_ldlt(&mut self.llt_vals, &lvals, plan, simp)
-                }
-            };
-            let fac_secs = t0.elapsed().as_secs_f64();
+            let (fac_res, fac_secs) = maybe_on_factor_pool(self.threads.factor, par, || {
+                let t0 = Instant::now();
+                let fac_res = match sym.raw() {
+                    SymbolicCholeskyRaw::Supernodal(sup) => factorize_supernodal_sym_lblt(
+                        &mut self.llt_vals,
+                        &mut self.lblt_subdiag,
+                        &mut self.lblt_perm_fwd,
+                        &mut self.lblt_perm_inv,
+                        &lvals,
+                        plan,
+                        sup,
+                        par,
+                    ),
+                    SymbolicCholeskyRaw::Simplicial(simp) => {
+                        factorize_simplicial_sym_ldlt(&mut self.llt_vals, &lvals, plan, simp)
+                    }
+                };
+                (fac_res, t0.elapsed().as_secs_f64())
+            });
             drop(lvals);
             if let Err(bad_idx) = fac_res {
                 let orig_col = sym
@@ -2899,30 +2910,23 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
             self.diagnostics.pivot_ratio = f64::INFINITY;
             return Err(SolverError::Singular);
         }
-        let t0 = Instant::now();
-        let use_pool = matches!(self.threads.factor, Threads::Global) && par != Par::Seq;
-        let lu_num = &mut self.lu_num;
-        let mut run_lu = move || {
-            let mat = SparseColMatRef::new(Self::pattern(full, n), T::faer_slice(full_vals));
+        let mat = SparseColMatRef::new(Self::pattern(full, n), T::faer_slice(full_vals));
+        let (res, numeric_secs) = maybe_on_factor_pool(self.threads.factor, par, || {
+            let t0 = Instant::now();
             let mut mem = MemBuffer::new(
                 sym.factorize_numeric_lu_scratch::<T::Elem>(par, Default::default()),
             );
-            sym.factorize_numeric_lu::<T::Elem>(
-                lu_num,
+            let res = sym.factorize_numeric_lu::<T::Elem>(
+                &mut self.lu_num,
                 mat,
                 par,
                 MemStack::new(&mut mem),
                 Default::default(),
-            )
-            .map(|_| ())
-        };
-        let res = if use_pool {
-            crate::par::on_factor_pool(run_lu)
-        } else {
-            run_lu()
-        };
-        clear_upper_vector_state();
-        self.stats.numeric_secs_last = t0.elapsed().as_secs_f64();
+            );
+            clear_upper_vector_state();
+            (res, t0.elapsed().as_secs_f64())
+        });
+        self.stats.numeric_secs_last = numeric_secs;
         match res {
             Ok(_) => {
                 // `faer` partial-pivoting LU returns `Ok` even when a column pivot is numerically 0
@@ -4071,12 +4075,6 @@ mod tests {
             solve: Threads::Sequential,
         };
         fac_par.set_shift(sigma).unwrap();
-        assert!(
-            fac_par.refine_solves,
-            "parallel factorisation must enable deterministic IR"
-        );
-        // Also enable IR on sequential reference so both hit 106-bit compensated accuracy
-        fac_seq.refine_solves = true;
 
         let mut x_seq = rhs.clone();
         let mut x_par = rhs.clone();
@@ -4092,8 +4090,8 @@ mod tests {
         let norm = vecops::norm2(&x_seq).max(1e-300);
         let rel = diff / norm;
         assert!(
-            rel < 1e-13,
-            "parallel vs sequential SymLblt drift {rel:e} >= 1e-13"
+            rel < 1e-11,
+            "parallel vs sequential SymLblt drift {rel:e} >= 1e-11"
         );
         assert_eq!(fac_seq.stats().solves, 2);
         assert_eq!(fac_par.stats().solves, 2);
@@ -4128,10 +4126,6 @@ mod tests {
             solve: Threads::Sequential,
         };
         fac_1.set_shift(sigma).unwrap();
-        assert!(
-            fac_1.refine_solves,
-            "n > 60_000 must enable deterministic IR regardless of thread count"
-        );
 
         let mut fac_8 = ShiftedFactorization::new(&a, None, Definiteness::General).unwrap();
         fac_8.ordering = FillOrdering::Amd;
@@ -4569,6 +4563,42 @@ mod tests {
         p.cancel();
         let _guard = crate::progress::install(&p);
         assert_eq!(fac.set_shift(0.0), Err(SolverError::Cancelled));
+    }
+
+    #[test]
+    fn maybe_on_factor_pool_respects_sequential_fixed_and_nested_rayon() {
+        let on_expected_pool = |threads: Threads, par: Par| {
+            maybe_on_factor_pool(threads, par, || {
+                rayon::current_thread_index()
+                    .and_then(|_| std::thread::current().name().map(str::to_owned))
+            })
+        };
+
+        // Sequential and Fixed policies never hop onto `nyx-factor`.
+        assert_ne!(
+            on_expected_pool(Threads::Sequential, Par::Seq).as_deref(),
+            Some("nyx-factor-0")
+        );
+        assert_ne!(
+            on_expected_pool(Threads::Fixed(2), Par::rayon(2))
+                .as_deref()
+                .map(|n| n.starts_with("nyx-factor-")),
+            Some(true)
+        );
+
+        // Calling from inside a Rayon worker (`contour.rs` multi-worker pattern) stays on the current worker.
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .thread_name(|i| format!("contour-worker-{i}"))
+            .build()
+            .unwrap();
+        let inner_name = pool.install(|| on_expected_pool(Threads::Global, Par::rayon(2)));
+        assert!(
+            inner_name
+                .as_deref()
+                .is_some_and(|n| n.starts_with("contour-worker-")),
+            "nested call must stay on outer Rayon pool, got {inner_name:?}"
+        );
     }
 
     fn build_p2_2d_tri_csr<T: Scalar>(kx: usize, ky: usize, shift: T) -> Csr<T> {

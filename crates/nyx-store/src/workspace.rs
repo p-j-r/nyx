@@ -40,6 +40,8 @@ pub struct Settings {
     pub strip_paths: bool,
     /// "ask first" or "never": shared scripts are never run silently
     pub run_shared_scripts: String,
+    /// Deprecated legacy setting retained for backwards-compatible deserialization of old `workspace.json` files;
+    /// concurrency limits are now resolved per host in `UserConfig::compute`.
     pub run_at_once: usize,
     pub length_unit: String,
     pub frequency_unit: String,
@@ -199,11 +201,13 @@ impl WorkspaceConfigEnv {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct UserConfig {
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct UserConfig {
     pub format: u32,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compute: Option<crate::compute::ComputePreferences>,
 }
 
 fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
@@ -527,8 +531,95 @@ pub fn validate_workspace_dir(dir: &Path) -> Result<PathBuf, String> {
     validate_workspace_dir_with(dir, &WorkspaceConfigEnv::detect())
 }
 
-/// Reads and validates the configured workspace folder from user `config.json`, failing closed to `None` on invalid/untrusted input.
-pub fn read_configured_workspace_with(env: &WorkspaceConfigEnv) -> Option<PathBuf> {
+struct ConfigLockGuard(PathBuf);
+
+impl Drop for ConfigLockGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn acquire_user_config_lock(lock_path: &Path) -> Result<ConfigLockGuard, String> {
+    use std::io::Write;
+    for attempt in 0..=50 {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(lock_path)
+        {
+            Ok(mut f) => {
+                let _ = writeln!(f, "pid={}", std::process::id());
+                return Ok(ConfigLockGuard(lock_path.to_path_buf()));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                // Reap clearly abandoned lock (> 10 s old).
+                if let Ok(meta) = std::fs::symlink_metadata(lock_path) {
+                    if is_symlink_or_reparse(&meta) {
+                        return Err(format!(
+                            "refusing symbolic link at lock path {}",
+                            lock_path.display()
+                        ));
+                    }
+                    let stale = meta
+                        .modified()
+                        .ok()
+                        .and_then(|m| std::time::SystemTime::now().duration_since(m).ok())
+                        .is_some_and(|age| age > std::time::Duration::from_secs(10));
+                    if stale {
+                        let _ = std::fs::remove_file(lock_path);
+                        continue;
+                    }
+                }
+                if attempt < 50 {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    continue;
+                }
+                return Err(format!(
+                    "timed out waiting for config lock {}",
+                    lock_path.display()
+                ));
+            }
+            Err(e) => return Err(io_err(lock_path, e)),
+        }
+    }
+    Err(format!(
+        "timed out waiting for config lock {}",
+        lock_path.display()
+    ))
+}
+
+fn verify_config_location(parent: &Path, cfg_path: &Path) -> Result<(), String> {
+    if let Ok(pmeta) = std::fs::symlink_metadata(parent) {
+        if is_symlink_or_reparse(&pmeta) || !pmeta.is_dir() {
+            return Err(format!(
+                "refusing symbolic link or non-directory at config folder {}",
+                parent.display()
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            if (pmeta.permissions().mode() & 0o002) != 0 || pmeta.uid() != current_euid() {
+                return Err(format!(
+                    "refusing untrusted permissions on config folder {}",
+                    parent.display()
+                ));
+            }
+        }
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(cfg_path) {
+        if is_symlink_or_reparse(&meta) || !meta.is_file() {
+            return Err(format!(
+                "refusing symbolic link or non-file at {}",
+                cfg_path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Reads and validates user `config.json` without trusting symlinks, foreign owners, or stale schema formats.
+pub(crate) fn read_user_config_raw(env: &WorkspaceConfigEnv) -> Option<UserConfig> {
     if env.no_user_config {
         return None;
     }
@@ -562,6 +653,75 @@ pub fn read_configured_workspace_with(env: &WorkspaceConfigEnv) -> Option<PathBu
     if cfg.format != USER_CONFIG_FORMAT {
         return None;
     }
+    Some(cfg)
+}
+
+/// Performs a locked read-modify-write update on user `config.json`, preserving unrelated sections.
+pub(crate) fn update_user_config_with(
+    env: &WorkspaceConfigEnv,
+    update: impl FnOnce(&mut UserConfig) -> Result<(), String>,
+) -> Result<PathBuf, String> {
+    let cfg_path = user_config_path_with(env)
+        .ok_or_else(|| "could not determine user configuration directory".to_string())?;
+    let parent = cfg_path
+        .parent()
+        .ok_or_else(|| "invalid user configuration path".to_string())?;
+    verify_config_location(parent, &cfg_path)?;
+    create_private_dir_all(parent).map_err(|e| io_err(parent, e))?;
+    let lock_path = parent.join(".config.json.lock");
+    let _guard = acquire_user_config_lock(&lock_path)?;
+    verify_config_location(parent, &cfg_path)?;
+
+    let mut cfg = if let Ok(meta) = std::fs::symlink_metadata(&cfg_path) {
+        if meta.len() <= MAX_USER_CONFIG_BYTES {
+            std::fs::read_to_string(&cfg_path)
+                .ok()
+                .and_then(|s| serde_json::from_str::<UserConfig>(&s).ok())
+                .filter(|c| c.format == USER_CONFIG_FORMAT)
+                .unwrap_or(UserConfig {
+                    format: USER_CONFIG_FORMAT,
+                    workspace_dir: None,
+                    compute: None,
+                })
+        } else {
+            UserConfig {
+                format: USER_CONFIG_FORMAT,
+                workspace_dir: None,
+                compute: None,
+            }
+        }
+    } else {
+        UserConfig {
+            format: USER_CONFIG_FORMAT,
+            workspace_dir: None,
+            compute: None,
+        }
+    };
+
+    update(&mut cfg)?;
+
+    if cfg.workspace_dir.is_none()
+        && cfg
+            .compute
+            .as_ref()
+            .is_none_or(crate::compute::ComputePreferences::is_default)
+    {
+        if std::fs::symlink_metadata(&cfg_path).is_ok() {
+            std::fs::remove_file(&cfg_path).map_err(|e| io_err(&cfg_path, e))?;
+        }
+        return Ok(cfg_path);
+    }
+
+    cfg.format = USER_CONFIG_FORMAT;
+    let mut json_text = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
+    json_text.push('\n');
+    write_atomic(&cfg_path, json_text.as_bytes()).map_err(|e| io_err(&cfg_path, e))?;
+    Ok(cfg_path)
+}
+
+/// Reads and validates the configured workspace folder from user `config.json`, failing closed to `None` on invalid/untrusted input.
+pub fn read_configured_workspace_with(env: &WorkspaceConfigEnv) -> Option<PathBuf> {
+    let cfg = read_user_config_raw(env)?;
     let raw_dir = cfg
         .workspace_dir
         .as_deref()
@@ -570,58 +730,24 @@ pub fn read_configured_workspace_with(env: &WorkspaceConfigEnv) -> Option<PathBu
     validate_workspace_dir_with(Path::new(raw_dir), env).ok()
 }
 
-/// Validates and atomically writes (or clears, when `None`) the user's configured workspace directory in `config.json`.
+/// Validates and atomically writes (or clears, when `None`) the user's configured workspace directory in `config.json`,
+/// preserving existing unrelated sections such as compute preferences.
 pub fn write_configured_workspace_with(
     env: &WorkspaceConfigEnv,
     workspace_dir: Option<&Path>,
 ) -> Result<PathBuf, String> {
-    let cfg_path = user_config_path_with(env)
-        .ok_or_else(|| "could not determine user configuration directory".to_string())?;
-    let parent = cfg_path
-        .parent()
-        .ok_or_else(|| "invalid user configuration path".to_string())?;
-    if let Ok(pmeta) = std::fs::symlink_metadata(parent) {
-        if is_symlink_or_reparse(&pmeta) || !pmeta.is_dir() {
-            return Err(format!(
-                "refusing symbolic link or non-directory at config folder {}",
-                parent.display()
-            ));
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{MetadataExt, PermissionsExt};
-            if (pmeta.permissions().mode() & 0o002) != 0 || pmeta.uid() != current_euid() {
-                return Err(format!(
-                    "refusing untrusted permissions on config folder {}",
-                    parent.display()
-                ));
-            }
-        }
-    }
-    if let Ok(meta) = std::fs::symlink_metadata(&cfg_path) {
-        if is_symlink_or_reparse(&meta) || !meta.is_file() {
-            return Err(format!(
-                "refusing symbolic link or non-file at {}",
-                cfg_path.display()
-            ));
-        }
-    }
-    let Some(dir) = workspace_dir else {
-        if std::fs::symlink_metadata(&cfg_path).is_ok() {
-            std::fs::remove_file(&cfg_path).map_err(|e| io_err(&cfg_path, e))?;
-        }
-        return Ok(cfg_path);
+    let validated = match workspace_dir {
+        Some(dir) => Some(
+            validate_workspace_dir_with(dir, env)?
+                .to_string_lossy()
+                .into_owned(),
+        ),
+        None => None,
     };
-    let validated = validate_workspace_dir_with(dir, env)?;
-    create_private_dir_all(parent).map_err(|e| io_err(parent, e))?;
-    let payload = UserConfig {
-        format: USER_CONFIG_FORMAT,
-        workspace_dir: Some(validated.to_string_lossy().into_owned()),
-    };
-    let mut json_text = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
-    json_text.push('\n');
-    write_atomic(&cfg_path, json_text.as_bytes()).map_err(|e| io_err(&cfg_path, e))?;
-    Ok(cfg_path)
+    update_user_config_with(env, |cfg| {
+        cfg.workspace_dir = validated;
+        Ok(())
+    })
 }
 
 /// Convenience wrapper for [`write_configured_workspace_with`] using [`WorkspaceConfigEnv::detect`].
@@ -1231,6 +1357,47 @@ mod tests {
         )
         .unwrap();
         assert_eq!(read_configured_workspace_with(&env), None);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn compute_and_workspace_config_rmw_preserve_each_other() {
+        use crate::compute::{
+            read_compute_preferences_with, write_compute_preferences_with, ComputeMode,
+            ComputePreferences,
+        };
+
+        let root = tmp("cfg_rmw");
+        let mut env = sandbox_env(&root);
+        let custom = root.join("projects").join("photonics");
+        let cfg_p = write_configured_workspace_with(&env, Some(&custom)).unwrap();
+
+        let prefs = ComputePreferences {
+            mode: ComputeMode::Interactive,
+            max_threads: Some(6),
+            max_concurrent_solves: Some(2),
+            factor_threads: None,
+            calibration: None,
+        };
+        write_compute_preferences_with(&env, Some(&prefs)).unwrap();
+        assert_eq!(read_configured_workspace_with(&env), Some(custom.clone()));
+        assert_eq!(read_compute_preferences_with(&env), Some(prefs.clone()));
+
+        // Clearing workspace_dir MUST preserve compute preferences in config.json.
+        write_configured_workspace_with(&env, None).unwrap();
+        assert!(cfg_p.exists());
+        assert_eq!(read_configured_workspace_with(&env), None);
+        assert_eq!(read_compute_preferences_with(&env), Some(prefs));
+
+        // NYX_NO_USER_CONFIG suppresses both workspace and compute reads.
+        env.no_user_config = true;
+        assert_eq!(read_compute_preferences_with(&env), None);
+        env.no_user_config = false;
+
+        // Clearing compute when workspace_dir is already None removes config.json cleanly.
+        write_compute_preferences_with(&env, None).unwrap();
+        assert!(!cfg_p.exists());
 
         let _ = std::fs::remove_dir_all(&root);
     }

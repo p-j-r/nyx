@@ -499,16 +499,12 @@ impl McpSession {
             None => Engine::new(),
         };
         engine.set_workspace(dir.clone(), true);
-        let owner = if name == "default" {
-            "ai".to_string()
-        } else {
-            format!("ai:{name}")
-        };
-        engine.set_owner(&owner); // its requests queue behind a person's at the same priority (ADR 87)
+        engine.set_owner("ai"); // its requests queue behind a person's at the same priority (ADR 87)
+        engine.set_session(name); // per-session SEC-08 authorization & visibility scoping within the shared workspace queue
         engine.set_self_as_worker(true); // solves run in a child process: running out of memory fails the job, not the server (ADR 86)
         engine.lock_worker_isolation(); // refuse isolate=false, shared=false, and force=true from untrusted MCP scripts
-        engine.set_history_file(&dir.join("solve_history.jsonl")); // what solves cost, for memory estimates
-                                                                   // one queue with the window: solves are run by the queue worker of that folder, in order, whoever asked (Q3, ADR 95)
+        engine.set_history_file(&queue.join("solve_history.jsonl")); // learn RAM estimates across the unified workspace queue
+                                                                     // one queue with the window: solves are run by the queue worker of that folder, in order, whoever asked (Q3, ADR 95)
         engine.set_shared_queue(&queue, true);
         let id = if name == "default" {
             base_id.to_string()
@@ -729,6 +725,8 @@ impl Server {
             } else {
                 s_dir.clone()
             };
+            // Route compute queue to the server-level workspace queue (`self.queue`) without granting
+            // filesystem `extra_roots` access (`SEC-08`).
             let s_queue = self.queue.clone();
             let sess = McpSession::new(
                 name,
@@ -2069,10 +2067,14 @@ fn take_opt(args: &mut Vec<String>, flag: &str) -> Option<PathBuf> {
 /// CLI entrypoint for the `nyx-mcp` server and `--job` worker dispatch.
 pub fn cli_main() {
     nyx_engine::process::opt_out_of_power_throttling();
-    let _ = nyx_engine::init_thread_pool();
     let mut args: Vec<String> = std::env::args().skip(1).collect();
-    // started by an engine as its worker (`--job FOLDER`, see `nyx_engine::worker`): solve and answer on stdout, never serve MCP
-    if matches!(args.first().map(String::as_str), Some("--job" | "--worker")) {
+    // started by an engine as its worker (`--job FOLDER` / `--worker WORKSPACE`): initialize solver/coordinator pool and exit
+    if args.first().map(String::as_str) == Some("--job") {
+        let _ = nyx_engine::init_thread_pool();
+        std::process::exit(nyx_engine::worker::serve(&args));
+    }
+    if args.first().map(String::as_str) == Some("--worker") {
+        let _ = nyx_engine::init_thread_pool_for_role(Some(2));
         std::process::exit(nyx_engine::worker::serve(&args));
     }
     let read_only = take_flag(&mut args, "--read-only");
@@ -2109,6 +2111,7 @@ pub fn cli_main() {
     };
     match args.first().map(String::as_str) {
         None => {
+            let _ = nyx_engine::init_thread_pool_for_role(Some(4));
             // the queue is the window's (`NYX_WORKSPACE`, else Documents/nyx) unless `--dir` or `--root` isolated the server's workspace
             let queue = if dir_given || root_explicit {
                 dir.clone()
@@ -2265,7 +2268,16 @@ mod tests {
         assert!(pumped_same.newer, "same-session wait must still set newer");
         assert_eq!(
             server.sessions.get("alpha").expect("alpha").engine.owner(),
-            "ai:alpha"
+            "ai"
+        );
+        assert_eq!(
+            server
+                .sessions
+                .get("alpha")
+                .expect("alpha")
+                .engine
+                .session(),
+            Some("alpha")
         );
         // Non-blocking `api` queued behind another session's `script_run` drains between slices while `script_run` stays queued.
         tx.send(Incoming::Msg(json!({
@@ -2384,5 +2396,124 @@ mod tests {
                 "must refuse: {bad}"
             );
         }
+    }
+
+    #[test]
+    fn named_sessions_share_queue_with_sec08_isolation_and_no_global_pause() {
+        let dir = std::env::temp_dir().join(format!("nyx_mcp_sec08_q_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let app_dir = dir.join("mcp_dir");
+        let root_dir = dir.join("root_dir");
+        let queue_dir = dir.join("shared_ws");
+        let (_tx, rx) = mpsc::channel();
+        let mut server = Server::with_root_explicit(
+            app_dir.clone(),
+            root_dir,
+            false,
+            queue_dir.clone(),
+            MAX_WAIT_S,
+            rx,
+            SESSION_IDLE_TTL,
+        );
+
+        let write_item = |id: &str, owner: &str, session: Option<&str>| {
+            let item_dir = queue_dir.join("queue").join("items").join(id);
+            std::fs::create_dir_all(&item_dir).unwrap();
+            let req = json!({
+                "id": id,
+                "owner": owner,
+                "session": session,
+                "priority": 2,
+                "label": format!("job_{id}"),
+                "targets": ["dfs"],
+                "stamp": "s",
+                "submitted_ms": 1,
+                "force": false,
+                "estimate": null,
+                "from_pid": 1
+            });
+            std::fs::write(item_dir.join("request.json"), req.to_string()).unwrap();
+            std::fs::write(item_dir.join("hold"), b"").unwrap();
+        };
+
+        let gui_id = "0000000000001-000001-001";
+        let beta_id = "0000000000002-000002-001";
+        let alpha_id = "0000000000003-000003-001";
+        write_item(gui_id, "gui", None);
+        write_item(beta_id, "ai", Some("beta"));
+        write_item(alpha_id, "ai", Some("alpha"));
+
+        let sess = server.ensure_session("alpha").unwrap();
+        assert!(
+            sess.extra_roots.is_empty(),
+            "named session must never add queue root to extra_roots"
+        );
+        assert_eq!(sess.engine.owner(), "ai");
+        assert_eq!(sess.engine.session(), Some("alpha"));
+
+        // `queue_list` sees ONLY alpha's own item and omits out-of-root `results` paths.
+        let list = sess.engine.call("queue_list", &json!({})).unwrap();
+        let arr = list.as_array().unwrap();
+        assert_eq!(arr.len(), 1, "expected only alpha item in {list}");
+        assert_eq!(arr[0]["shared_id"], json!(alpha_id));
+        assert!(
+            arr[0].get("results").is_none(),
+            "SEC-08 must strip out-of-root results path: {}",
+            arr[0]
+        );
+
+        // Cross-session and GUI items are invisible / immutable from alpha.
+        for foreign in [gui_id, beta_id] {
+            assert!(sess
+                .engine
+                .call("queue_get", &json!({ "shared_id": foreign }))
+                .is_err());
+            assert!(sess
+                .engine
+                .call("queue_cancel", &json!({ "shared_id": foreign }))
+                .is_err());
+            assert!(sess
+                .engine
+                .call("queue_hold", &json!({ "shared_id": foreign }))
+                .is_err());
+            assert!(sess
+                .engine
+                .call("queue_release", &json!({ "shared_id": foreign }))
+                .is_err());
+            assert!(sess
+                .engine
+                .call(
+                    "queue_set_priority",
+                    &json!({ "shared_id": foreign, "priority": 1 })
+                )
+                .is_err());
+        }
+
+        // Alpha can still inspect and steer its own session item without leaking `results`.
+        let own = sess
+            .engine
+            .call("queue_get", &json!({ "shared_id": alpha_id }))
+            .unwrap();
+        assert_eq!(own["shared_id"], json!(alpha_id));
+        assert!(own.get("results").is_none());
+        assert_eq!(
+            sess.engine
+                .call("queue_release", &json!({ "shared_id": alpha_id }))
+                .unwrap()["released"],
+            json!(true)
+        );
+        assert_eq!(
+            sess.engine
+                .call("queue_cancel", &json!({ "shared_id": alpha_id }))
+                .unwrap()["cancelled"],
+            json!(true)
+        );
+
+        // Isolated MCP sessions must NOT pause or resume the global workspace queue.
+        assert!(sess.engine.call("queue_pause", &json!({})).is_err());
+        assert!(sess.engine.call("queue_resume", &json!({})).is_err());
+        assert!(!queue_dir.join("queue/pause").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
