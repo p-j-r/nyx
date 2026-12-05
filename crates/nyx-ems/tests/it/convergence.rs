@@ -280,8 +280,22 @@ fn driven_waveport_sparameter_h_and_p_convergence() {
             order,
         );
         p.materials.default.insert("eps_r".into(), 1.0);
-        p.waveports.push(WavePortBc { labels: vec![2], name: "p1".into(), mode: 1, n_eff_guess: None, z0_ohm: None });
-        p.waveports.push(WavePortBc { labels: vec![5], name: "p2".into(), mode: 1, n_eff_guess: None, z0_ohm: None });
+        p.waveports.push(WavePortBc {
+            labels: vec![2],
+            name: "p1".into(),
+            mode: 1,
+            n_eff_guess: None,
+            z0_ohm: None,
+            tem: false,
+        });
+        p.waveports.push(WavePortBc {
+            labels: vec![5],
+            name: "p2".into(),
+            mode: 1,
+            n_eff_guess: None,
+            z0_ohm: None,
+            tem: false,
+        });
         let res = common::solve(&mesh, &p).unwrap();
         let data = DrivenPortData::of(&res).unwrap();
         let s21 = c(data.s_matrix[0][1][0][0], data.s_matrix[0][1][0][1]);

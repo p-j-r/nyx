@@ -221,13 +221,16 @@ impl DrivenPortEntry {
         }
     }
     /// Returns the circuit reference impedance `Z_0` used for `DrivenPortData::z0_ohm` and `S -> Z/Y` conversion.
-    /// For a `waveport` with an explicit `z0_ohm`, returns that circuit impedance while power-wave `excitation_coeffs`
-    /// and `s_k` continue to use the modal wave impedance `z_wave = omega mu_0 / beta`.
+    /// Precedence for `waveport`: explicit `bc.z0_ohm`, then TEM Laplace `z0_tem_ohm` (when `tem = true`), then
+    /// modal wave impedance `z_wave = omega mu_0 / beta`. Power-wave `excitation_coeffs` and `s_k` continue to use `z_wave`.
     #[inline]
     pub fn circuit_z0(&self, z_wave: f64, waveports: &[AssembledWavePort]) -> f64 {
         match self.kind {
             DrivenPortKind::Lumped { z0 } => z0,
-            DrivenPortKind::Wave { wave_index } => waveports[wave_index].bc.z0_ohm.unwrap_or(z_wave),
+            DrivenPortKind::Wave { wave_index } => {
+                let wp = &waveports[wave_index];
+                wp.bc.z0_ohm.or(wp.z0_tem_ohm).unwrap_or(z_wave)
+            }
             DrivenPortKind::Floquet { .. } => {
                 if z_wave.is_finite() {
                     z_wave
@@ -2752,6 +2755,9 @@ pub fn solve_driven_with_options(
     if !asm.floquet_ports.is_empty() {
         scalars.push(diffraction_channels_scalar(&asm));
     }
+    if !asm.waveports.is_empty() {
+        scalars.push(waveport_modes_scalar(&asm));
+    }
 
     let mut log = vec![format!(
         "driven sweep [{:.4}..{:.4} GHz, {} points, {} port(s), {} excitation(s), solver={}, backend={}]: {} HDM solve(s), ROM dim {}, max residual {:.2e}, ROM sweep {:.4} s",
@@ -2767,6 +2773,7 @@ pub fn solve_driven_with_options(
         max_residual,
         out.rom_sweep_seconds
     )];
+    log.extend(waveport_log_lines(&asm));
     for w in &out.diag.warnings {
         if w.code == "ams_fgmres_fallback" {
             log.push(w.message.clone());
@@ -2869,6 +2876,83 @@ fn diffraction_channels_scalar(asm: &DrivenAssembly) -> (String, Scalar) {
         })
         .collect();
     ("diffraction_channels".into(), Scalar::Text(serde_json::json!({ "ports": ports, "channels": chans }).to_string()))
+}
+
+/// JSON scalar `waveport_modes`: per-waveport modal diagnostics (`kind`, `n_eff`, `z0_ohm`, `z_wave_ohm`,
+/// `c_per_m`, `l_per_m`, `conductor_loops`, `facets`, `min_mode_overlap`, `max_eigen_residual`, axes).
+fn waveport_modes_scalar(asm: &DrivenAssembly) -> (String, Scalar) {
+    let omega_mid = PI * (asm.f_min + asm.f_max);
+    let ports: Vec<serde_json::Value> = asm
+        .waveports
+        .iter()
+        .map(|wp| {
+            let z0_ohm = wp.bc.z0_ohm.or(wp.z0_tem_ohm).unwrap_or(wp.z_wave_mid_ohm);
+            let z0_source = if wp.bc.z0_ohm.is_some() {
+                "override"
+            } else if wp.z0_tem_ohm.is_some() {
+                "tem_laplace"
+            } else {
+                "wave_impedance"
+            };
+            let beta_mid = wp.beta_and_derivs(omega_mid).0;
+            serde_json::json!({
+                "name": wp.bc.name,
+                "mode": wp.bc.mode,
+                "kind": if wp.is_tem { "tem" } else { "guided" },
+                "n_eff": wp.n_eff_mid,
+                "beta_rad_per_m": beta_mid,
+                "z_wave_ohm": wp.z_wave_mid_ohm,
+                "z0_ohm": z0_ohm,
+                "z0_source": z0_source,
+                "c_per_m": wp.tem_c_per_m,
+                "l_per_m": wp.tem_l_per_m,
+                "conductor_loops": wp.conductor_loops,
+                "facets": wp.triangles.len(),
+                "min_mode_overlap": wp.min_mode_overlap,
+                "max_eigen_residual": wp.max_eigen_residual,
+                "n_out": wp.n_out,
+                "u_hat": wp.u_hat,
+                "v_hat": wp.v_hat,
+            })
+        })
+        .collect();
+    ("waveport_modes".into(), Scalar::Text(serde_json::json!({ "ports": ports }).to_string()))
+}
+
+fn waveport_log_lines(asm: &DrivenAssembly) -> Vec<String> {
+    asm.waveports
+        .iter()
+        .map(|wp| {
+            let kind = if wp.is_tem { "tem" } else { "guided" };
+            let z0 = wp.bc.z0_ohm.or(wp.z0_tem_ohm).unwrap_or(wp.z_wave_mid_ohm);
+            if let (Some(cp), Some(lp)) = (wp.tem_c_per_m, wp.tem_l_per_m) {
+                format!(
+                    "waveport '{}' [{kind}, mode={}, conductors={}, facets={}]: n_eff={:.4}, Z0={:.2} Ohm (Z_wave={:.2} Ohm), C'={:.2} pF/m, L'={:.1} nH/m",
+                    wp.bc.name,
+                    wp.bc.mode,
+                    wp.conductor_loops,
+                    wp.triangles.len(),
+                    wp.n_eff_mid,
+                    z0,
+                    wp.z_wave_mid_ohm,
+                    cp * 1e12,
+                    lp * 1e9,
+                )
+            } else {
+                format!(
+                    "waveport '{}' [{kind}, mode={}, conductors={}, facets={}]: n_eff={:.4}, Z0={:.2} Ohm (Z_wave={:.2} Ohm), overlap={:.4}",
+                    wp.bc.name,
+                    wp.bc.mode,
+                    wp.conductor_loops,
+                    wp.triangles.len(),
+                    wp.n_eff_mid,
+                    z0,
+                    wp.z_wave_mid_ohm,
+                    wp.min_mode_overlap,
+                )
+            }
+        })
+        .collect()
 }
 
 /// Builds the field solution of one scattered-field excitation: total `Ex..Hz` cell fields (V/m, A/m), and, when
@@ -3078,6 +3162,9 @@ pub fn solve_driven_mixed_with_options(
     if let Some(ref rom) = out.circuit_rom {
         scalars.push(rom.scalar());
     }
+    if !asm.waveports.is_empty() {
+        scalars.push(waveport_modes_scalar(&asm));
+    }
 
     let mut log = vec![format!(
         "driven mixed sweep [{:.4}..{:.4} GHz, {} points, {} port(s), solver={}, backend={}]: {} HDM solve(s), ROM dim {}, max residual {:.2e}, ROM sweep {:.4} s",
@@ -3092,6 +3179,7 @@ pub fn solve_driven_mixed_with_options(
         max_residual,
         out.rom_sweep_seconds
     )];
+    log.extend(waveport_log_lines(&asm));
     for w in &out.diag.warnings {
         if w.code == "ams_fgmres_fallback" {
             log.push(w.message.clone());
@@ -3616,8 +3704,8 @@ mod tests {
         p.materials.default.insert("eps_r".into(), 1.0);
         p.materials.default.insert("mu_r".into(), 1.0);
         p.waveports = vec![
-            WavePortBc { labels: vec![2], name: "P1".into(), mode: 1, n_eff_guess: None, z0_ohm: None },
-            WavePortBc { labels: vec![5], name: "P2".into(), mode: 1, n_eff_guess: None, z0_ohm: None },
+            WavePortBc { labels: vec![2], name: "P1".into(), mode: 1, n_eff_guess: None, z0_ohm: None, tem: false },
+            WavePortBc { labels: vec![5], name: "P2".into(), mode: 1, n_eff_guess: None, z0_ohm: None, tem: false },
         ];
         p
     }

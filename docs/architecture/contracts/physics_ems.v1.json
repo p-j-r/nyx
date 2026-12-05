@@ -746,7 +746,7 @@
     },
     {
       "applies": "boundary",
-      "doc": "2D boundary-mode waveguide port on an exterior face in a 3D driven or EME study.",
+      "doc": "2D boundary-mode waveguide or electrostatic TEM port on an exterior face in a 3D driven, EME, or DGTD study.",
       "kind": "waveport",
       "name": "Waveguide boundary port",
       "params": [
@@ -788,7 +788,7 @@
           "unit": ""
         },
         {
-          "doc": "optional circuit reference impedance Z_0 for DrivenPortData and S->Z/Y conversion (0 or null uses modal wave impedance)",
+          "doc": "optional circuit reference impedance Z_0 for DrivenPortData and S->Z/Y conversion (0 or null uses TEM Laplace Z_0 when tem=true or modal wave impedance otherwise)",
           "kind": {
             "default": 0.0,
             "max": null,
@@ -799,6 +799,17 @@
           "name": "z0_ohm",
           "required": false,
           "unit": "Ohm"
+        },
+        {
+          "doc": "solve the 2D electrostatic Laplace problem between disjoint port conductors for a TEM / quasi-TEM mode and compute characteristic impedance Z_0 = sqrt(L'/C')",
+          "kind": {
+            "default": false,
+            "type": "bool"
+          },
+          "label": "TEM mode",
+          "name": "tem",
+          "required": false,
+          "unit": ""
         }
       ]
     },
@@ -3430,7 +3441,7 @@
             },
             {
               "additionalProperties": false,
-              "description": "2D boundary-mode waveguide port on an exterior face in a 3D driven or EME study.",
+              "description": "2D boundary-mode waveguide or electrostatic TEM port on an exterior face in a 3D driven, EME, or DGTD study.",
               "properties": {
                 "kind": {
                   "const": "waveport"
@@ -3459,9 +3470,14 @@
                       "description": "Port name. unique port identifier",
                       "type": "string"
                     },
+                    "tem": {
+                      "default": false,
+                      "description": "TEM mode. solve the 2D electrostatic Laplace problem between disjoint port conductors for a TEM / quasi-TEM mode and compute characteristic impedance Z_0 = sqrt(L'/C')",
+                      "type": "boolean"
+                    },
                     "z0_ohm": {
                       "default": 0.0,
-                      "description": "Reference circuit impedance [Ohm]. optional circuit reference impedance Z_0 for DrivenPortData and S->Z/Y conversion (0 or null uses modal wave impedance)",
+                      "description": "Reference circuit impedance [Ohm]. optional circuit reference impedance Z_0 for DrivenPortData and S->Z/Y conversion (0 or null uses TEM Laplace Z_0 when tem=true or modal wave impedance otherwise)",
                       "minimum": 0.0,
                       "type": "number"
                     }

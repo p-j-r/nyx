@@ -315,8 +315,22 @@ fn result_shape_exemplar_is_stable() {
         ..Default::default()
     });
     nl_driven.waveports = vec![
-        nyx_ems::WavePortBc { labels: vec![2], name: "in".into(), mode: 1, n_eff_guess: None, z0_ohm: None },
-        nyx_ems::WavePortBc { labels: vec![5], name: "out".into(), mode: 1, n_eff_guess: None, z0_ohm: None },
+        nyx_ems::WavePortBc {
+            labels: vec![2],
+            name: "in".into(),
+            mode: 1,
+            n_eff_guess: None,
+            z0_ohm: None,
+            tem: false,
+        },
+        nyx_ems::WavePortBc {
+            labels: vec![5],
+            name: "out".into(),
+            mode: 1,
+            n_eff_guess: None,
+            z0_ohm: None,
+            tem: false,
+        },
     ];
     let dgtd_cfg = nyx_ems::DgtdConfig { t_final: 1.0e-12, freqs_hz: vec![10.0e9], ..Default::default() };
     let mut dgtd = nyx_ems::Problem::new(Study::Dgtd(dgtd_cfg), 1);
