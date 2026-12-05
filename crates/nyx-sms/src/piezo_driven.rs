@@ -762,7 +762,9 @@ pub fn solve_piezo_driven(mesh: &SimplexMesh, spec: &Problem) -> Result<SolveRes
         &p_norm,
         complex_mode,
     );
-    Ok(finish_driven_result(&asm, out, fields, cell_fields_of(&cells), &u_full_unscaled, t0, spec.order))
+    let mut res = finish_driven_result(&asm, out, fields, cell_fields_of(&cells), &u_full_unscaled, t0, spec.order);
+    crate::diag::finalize_sms_result(spec, &mut res);
+    Ok(res)
 }
 
 /// Solves a coupled piezoelectric `Study::Driven` frequency sweep natively on [`MixedDiscretisation`].
@@ -794,5 +796,7 @@ pub fn solve_piezo_driven_mixed(
         &p_norm,
         complex_mode,
     );
-    Ok(finish_driven_result(&asm, out, fields, cell_fields, &u_full_unscaled, t0, spec.order))
+    let mut res = finish_driven_result(&asm, out, fields, cell_fields, &u_full_unscaled, t0, spec.order);
+    crate::diag::finalize_sms_result(spec, &mut res);
+    Ok(res)
 }
