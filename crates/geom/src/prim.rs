@@ -19,6 +19,7 @@ pub enum LShape {
     Circle { c: V2, r: f64 },
     Ellipse { c: V2, a: f64, b: f64 },
     Poly { pts: Vec<V2>, names: Vec<String> },
+    Polyline { pts: Vec<V2>, names: Vec<String> },
     Contour { segs: Vec<DSeg> },
 }
 
@@ -1155,6 +1156,9 @@ impl LShape {
             LShape::Poly { pts, names } => (0..pts.len())
                 .map(|i| (DGeom::Line { p0: pts[i], p1: pts[(i + 1) % pts.len()] }, names[i].clone()))
                 .collect(),
+            LShape::Polyline { pts, names } => (0..pts.len().saturating_sub(1))
+                .map(|i| (DGeom::Line { p0: pts[i], p1: pts[i + 1] }, names[i].clone()))
+                .collect(),
             LShape::Contour { segs } => segs.iter().map(|s| (s.geom.clone(), s.role.clone())).collect(),
         }
     }
@@ -1190,6 +1194,19 @@ impl LShape {
                 } else {
                     d2.sqrt()
                 }
+            }
+            LShape::Polyline { pts, .. } => {
+                let mut d2 = f64::INFINITY;
+                for w in pts.windows(2) {
+                    let (a, b) = (w[0], w[1]);
+                    let ab = sub2(b, a);
+                    let l2 = dot2(ab, ab);
+                    let t = if l2 > 0.0 { (dot2(sub2(p, a), ab) / l2).clamp(0.0, 1.0) } else { 0.0 };
+                    let q = add2(a, mul2(ab, t));
+                    let dp = sub2(p, q);
+                    d2 = d2.min(dot2(dp, dp));
+                }
+                d2.sqrt()
             }
             LShape::Contour { segs } => {
                 let (mut d, mut inside) = (f64::INFINITY, false);
@@ -1394,6 +1411,15 @@ impl LShape {
                 h.u64(5);
                 for (p, n) in pts.iter().zip(names) {
                     h.f64(p[0]).f64(p[1]).str(n);
+                }
+            }
+            LShape::Polyline { pts, names } => {
+                h.u64(7).u64(pts.len() as u64);
+                for p in pts {
+                    h.f64(p[0]).f64(p[1]);
+                }
+                for n in names {
+                    h.str(n);
                 }
             }
             LShape::Contour { segs } => {

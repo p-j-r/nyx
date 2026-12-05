@@ -44,6 +44,11 @@ use crate::adapt::metric::{intersect, isotropic, Sym};
 use crate::adapt::topo::{Sig, Work2};
 use crate::adapt::work::{simplex_from_adapt, simplex_to_adapt};
 use crate::mesh::{Mesh, SimplexMesh};
+pub use crate::meshing::curve2::{
+    apply_quarter_point_2d, apply_quarter_point_2d_periodic, apply_quarter_point_d2,
+    apply_quarter_point_nodes_2d, apply_quarter_point_nodes_2d_periodic, sheet_rim_vertices_2d,
+    sheet_rim_vertices_d2,
+};
 use crate::meshing::geomdrive::{
     evaluate, mesh_geom_2d_with_skip, size_map_with_skip, GeomMeshOpts, MeshedGeom,
 };
@@ -1225,6 +1230,17 @@ pub fn adapt_to_field(
     };
     opts.topo.fixed_vertices = geometry_vertices(&g);
     opts.topo.frozen_labels = periodic_labels(&g);
+    let mut interior_sheets: Vec<i32> = g
+        .eval
+        .edges()
+        .iter()
+        .enumerate()
+        .filter(|(_, ed)| ed.is_sheet())
+        .filter_map(|(i, _)| g.labels.label_of_edge(i as u32))
+        .collect();
+    interior_sheets.sort_unstable();
+    interior_sheets.dedup();
+    opts.topo.interior_sheet_labels = interior_sheets;
     let result = {
         let ev = &g.eval;
         let labels = &g.labels;

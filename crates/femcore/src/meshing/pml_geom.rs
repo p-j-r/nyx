@@ -1117,6 +1117,14 @@ pub fn extract_physical_simplex_2d_from_mixed(
         }
     }
 
+    let mut remapped_qp = Vec::new();
+    for &eid in &md.qp_edges {
+        let (u, v) = md.edges[eid as usize];
+        let (nu, nv) = (new_id[u as usize], new_id[v as usize]);
+        if nu != u32::MAX && nv != u32::MAX && edges.contains(&sorted_pair(nu, nv)) {
+            remapped_qp.push([nu.min(nv), nu.max(nv)]);
+        }
+    }
     let mut phys = SimplexMesh::new(2, points, cells, cell_labels, facets, facet_labels);
     if !remapped_en.is_empty() {
         let en3: Vec<([u32; 2], [f64; 3])> = remapped_en
@@ -1124,6 +1132,9 @@ pub fn extract_physical_simplex_2d_from_mixed(
             .map(|&(pr, p)| (pr, [p[0], p[1], 0.0]))
             .collect();
         phys.set_edge_nodes(&en3);
+    }
+    if !remapped_qp.is_empty() {
+        phys.set_qp_edges(&remapped_qp);
     }
 
     if keep.len() == md.n_cells() {
@@ -1224,6 +1235,13 @@ fn physical_part_with_map(m: &SimplexMesh, drop: &BTreeSet<i32>) -> (PhysPart2d,
             remapped_en.push(([nu.min(nv), nu.max(nv)], [p[0], p[1]]));
         }
     }
+    let mut remapped_qp = Vec::new();
+    for [u, v] in m.qp_edge_list() {
+        let (nu, nv) = (new_id[u as usize], new_id[v as usize]);
+        if nu != u32::MAX && nv != u32::MAX && edges.contains(&sorted_pair(nu, nv)) {
+            remapped_qp.push([nu.min(nv), nu.max(nv)]);
+        }
+    }
     let mut phys = SimplexMesh::new(2, points, cells, cell_labels, facets, facet_labels);
     if !remapped_en.is_empty() {
         let en3: Vec<([u32; 2], [f64; 3])> = remapped_en
@@ -1231,6 +1249,9 @@ fn physical_part_with_map(m: &SimplexMesh, drop: &BTreeSet<i32>) -> (PhysPart2d,
             .map(|&(pr, p)| (pr, [p[0], p[1], 0.0]))
             .collect();
         phys.set_edge_nodes(&en3);
+    }
+    if !remapped_qp.is_empty() {
+        phys.set_qp_edges(&remapped_qp);
     }
     ((phys, by_pair, remapped_en), phys_to_full)
 }

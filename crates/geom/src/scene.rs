@@ -232,8 +232,8 @@ pub struct RegionX {
     pub pml: Option<PmlInfo>,
 }
 
-/// An evaluated 2D sheet embedded at plane `z` in a 3D layer-stack model, with optional finite metal
-/// `thickness` (`[z, z + thickness]`) and substrate `etch_depth` trench (`[z - etch_depth, z]`).
+/// An evaluated 2D sheet embedded in a 2D model (zero thickness) or at plane `z` in a 3D layer-stack
+/// model (with optional finite metal `thickness` `[z, z + thickness]` and substrate `etch_depth` trench).
 #[derive(Clone, Debug)]
 pub struct SheetX {
     pub name: String,
@@ -661,12 +661,32 @@ impl Builder<'_> {
                 Err(GeomError(format!("{} '{}' is a 3D solid; this is a 2D model", f.op.kind(), f.name)))
             }
         };
+        let in_2d_sheet = self.dim() == 2 && self.sheet_z.is_some();
         match &f.op {
             Op::Rect { min, max } | Op::RoundedRect { min, max, .. } => {
                 let (a, b) = (self.ev2(min, f, "min corner")?, self.ev2(max, f, "max corner")?);
                 let (lo, hi) = ([a[0].min(b[0]), a[1].min(b[1])], [a[0].max(b[0]), a[1].max(b[1])]);
-                pos("width", hi[0] - lo[0])?;
-                pos("height", hi[1] - lo[1])?;
+                let dx = hi[0] - lo[0];
+                let dy = hi[1] - lo[1];
+                if in_2d_sheet && ((dx == 0.0) ^ (dy == 0.0)) {
+                    if let Op::RoundedRect { r, .. } = &f.op {
+                        let r = self.ev(r, f, "corner radius")?;
+                        if r != 0.0 {
+                            return Err(GeomError(format!(
+                                "RoundedRect '{}' has corner radius {r}; zero-width sheet edges cannot be rounded",
+                                f.name
+                            )));
+                        }
+                    }
+                    return self.profile(
+                        f,
+                        LShape::Polyline { pts: vec![lo, hi], names: vec!["sheet".to_string()] },
+                        xf,
+                        suffix,
+                    );
+                }
+                pos("width", dx)?;
+                pos("height", dy)?;
                 let shape = if let Op::RoundedRect { r, .. } = &f.op {
                     let r = self.ev(r, f, "corner radius")?;
                     if r < 0.0 || r > 0.5 * (hi[0] - lo[0]).min(hi[1] - lo[1]) {
@@ -704,8 +724,27 @@ impl Builder<'_> {
                 )
             }
             Op::Polygon { pts, names } => {
-                if pts.len() < 3 {
-                    return Err(GeomError(format!("Polygon '{}' needs at least 3 points", f.name)));
+                let min_pts = if in_2d_sheet { 2 } else { 3 };
+                if pts.len() < min_pts {
+                    return Err(GeomError(format!("Polygon '{}' needs at least {min_pts} points", f.name)));
+                }
+                let p: Vec<V2> = pts.iter().map(|q| self.ev2(q, f, "point")).collect::<GeomResult<_>>()?;
+                let scale = p.iter().map(|q| q[0].abs().max(q[1].abs())).fold(0.0, f64::max);
+                let area_tol = 1e-12 * scale * scale;
+                let open_by_names = in_2d_sheet
+                    && ((p.len() == 2 && names.is_empty()) || (!names.is_empty() && names.len() + 1 == p.len()));
+                let open_by_zero_area =
+                    in_2d_sheet && names.is_empty() && p.len() >= 3 && polygon_area(&p).abs() <= area_tol;
+                if open_by_names || open_by_zero_area {
+                    let nm: Vec<String> = if names.is_empty() {
+                        (0..p.len() - 1).map(|i| format!("s{i}")).collect()
+                    } else {
+                        names.clone()
+                    };
+                    if (0..nm.len()).any(|i| nm[..i].contains(&nm[i])) {
+                        return Err(GeomError(format!("Polygon '{}' has repeated edge names", f.name)));
+                    }
+                    return self.profile(f, LShape::Polyline { pts: p, names: nm }, xf, suffix);
                 }
                 if !names.is_empty() && names.len() != pts.len() {
                     return Err(GeomError(format!(
@@ -715,15 +754,12 @@ impl Builder<'_> {
                         names.len()
                     )));
                 }
-                let p: Vec<V2> = pts.iter().map(|q| self.ev2(q, f, "point")).collect::<GeomResult<_>>()?;
                 let nm: Vec<String> =
                     if names.is_empty() { (0..p.len()).map(|i| format!("e{i}")).collect() } else { names.clone() };
                 if (0..nm.len()).any(|i| nm[..i].contains(&nm[i])) {
                     return Err(GeomError(format!("Polygon '{}' has repeated edge names", f.name)));
                 }
-                if polygon_area(&p).abs()
-                    <= 1e-12 * p.iter().map(|q| q[0].abs().max(q[1].abs())).fold(0.0, f64::max).powi(2)
-                {
+                if polygon_area(&p).abs() <= area_tol {
                     return Err(GeomError(format!("Polygon '{}' has zero area", f.name)));
                 }
                 let (pts, names) = ccw_polygon(&p, &nm);
@@ -1205,11 +1241,18 @@ pub fn build_scene(list: &FeatureList, cache: &mut Cache) -> GeomResult<Scene> {
     for r in regions {
         b.collect_pins(r.input, Xf3::ID, "", 0);
     }
+    let sheet_xf = |z0: f64| -> Xf3 {
+        if dim == 2 && z0 != 0.0 {
+            Xf3 { xy: Xf2::translate([0.0, z0]), zs: 1.0, zt: 0.0 }
+        } else {
+            Xf3::ID
+        }
+    };
     for f in list.features.iter().filter(|f| !f.suppressed) {
         if let Op::Sheet { input, z, .. } = &f.op {
             if let Ok(z0) = b.ev(z, f, "z") {
                 b.sheet_z = Some(z0);
-                b.collect_pins(*input, Xf3::ID, "", 0);
+                b.collect_pins(*input, sheet_xf(z0), "", 0);
                 b.sheet_z = None;
             }
         }
@@ -1234,9 +1277,6 @@ pub fn build_scene(list: &FeatureList, cache: &mut Cache) -> GeomResult<Scene> {
     }
     for f in list.features.iter().filter(|f| !f.suppressed) {
         let Op::Sheet { input, z, thickness, etch_depth } = &f.op else { continue };
-        if dim != 3 {
-            return Err(GeomError(format!("Sheet '{}' is a 3D operation; this is a 2D model", f.name)));
-        }
         let z0 = b.ev(z, f, "z")?;
         let t_m = b.ev(thickness, f, "thickness")?;
         let t_e = b.ev(etch_depth, f, "etch_depth")?;
@@ -1246,20 +1286,32 @@ pub fn build_scene(list: &FeatureList, cache: &mut Cache) -> GeomResult<Scene> {
         if !t_e.is_finite() || t_e < 0.0 {
             return Err(GeomError(format!("Sheet '{}' has etch_depth {t_e}; it must be non-negative", f.name)));
         }
-        if t_m > 0.0 && t_m < 1e-9 {
-            return Err(GeomError(format!(
-                "Sheet '{}' thickness {t_m:.3e} m is below the minimum 1.0e-9 m nanometer film tolerance",
-                f.name
-            )));
-        }
-        if t_e > 0.0 && t_e < 1e-9 {
-            return Err(GeomError(format!(
-                "Sheet '{}' etch_depth {t_e:.3e} m is below the minimum 1.0e-9 m nanometer trench tolerance",
-                f.name
-            )));
+        if dim == 2 {
+            if t_m > 0.0 {
+                return Err(GeomError(format!(
+                    "Sheet '{}' in a 2D model must have thickness 0 (zero-thickness sheet conductor); model finite-thickness 2D conductors as planar regions",
+                    f.name
+                )));
+            }
+            if t_e > 0.0 {
+                return Err(GeomError(format!("Sheet '{}' in a 2D model must have etch_depth 0", f.name)));
+            }
+        } else {
+            if t_m > 0.0 && t_m < 1e-9 {
+                return Err(GeomError(format!(
+                    "Sheet '{}' thickness {t_m:.3e} m is below the minimum 1.0e-9 m nanometer film tolerance",
+                    f.name
+                )));
+            }
+            if t_e > 0.0 && t_e < 1e-9 {
+                return Err(GeomError(format!(
+                    "Sheet '{}' etch_depth {t_e:.3e} m is below the minimum 1.0e-9 m nanometer trench tolerance",
+                    f.name
+                )));
+            }
         }
         b.sheet_z = Some(z0);
-        let expr = b.inst(*input, Xf3::ID, "");
+        let expr = b.inst(*input, sheet_xf(z0), "");
         b.sheet_z = None;
         let expr = expr?;
         if expr == Node::Empty {
@@ -2959,6 +3011,8 @@ impl Plc3Builder<'_> {
                 Err(GeomError(format!("{} '{}' has {what} {v}; it must be positive", f.op.kind(), f.name)))
             }
         };
+        let in_2d_sheet = false;
+        let _ = in_2d_sheet;
         match &f.op {
             Op::Rect { min, max } | Op::RoundedRect { min, max, .. } => {
                 let (a, b) = (self.ev2(min, f, "min corner")?, self.ev2(max, f, "max corner")?);

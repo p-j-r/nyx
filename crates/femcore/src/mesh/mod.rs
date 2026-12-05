@@ -835,10 +835,10 @@ impl SimplexMesh {
         !self.qp_edges.is_empty()
     }
 
-    /// Whether at least one edge of cell `c` is a quarter-point shifted edge (`AF-2`).
+    /// Whether at least one edge of cell `c` is a quarter-point shifted edge (`AF-2` / `O2-3`).
     pub fn cell_is_qp(&self, c: usize) -> bool {
         !self.qp_edges.is_empty()
-            && self.dim == 3
+            && (self.dim == 2 || self.dim == 3)
             && self
                 .cell_edge_ids(c)
                 .iter()

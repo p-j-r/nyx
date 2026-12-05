@@ -871,6 +871,12 @@ fn shape_world_segs_2d(shape: &LShape, xf: &Xf2, style: Style, axis: usize) -> V
                 (DGeom::Line { p0: pts[i], p1: pts[(i + 1) % pts.len()] }, role)
             })
             .collect(),
+        LShape::Polyline { pts, names } => (0..pts.len().saturating_sub(1))
+            .map(|i| {
+                let role = names.get(i).cloned().unwrap_or_else(|| format!("s{i}"));
+                (DGeom::Line { p0: pts[i], p1: pts[i + 1] }, role)
+            })
+            .collect(),
         LShape::Contour { segs } => segs.iter().map(|s| (s.geom.clone(), s.role.clone())).collect(),
     };
 

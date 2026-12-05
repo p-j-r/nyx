@@ -1049,6 +1049,7 @@ pub(super) fn build_overlay_mesh_2d_with_sizing(
             strict_mesh: plan.opts.strict_mesh,
             max_cells: max_cells_2d,
             periodic_edges: Vec::new(),
+            sheet_labels: HashSet::new(),
         },
         &domain_at,
         Some(&extras),
