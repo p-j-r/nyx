@@ -90,9 +90,22 @@ pub fn physics_for<'a>(registry: &'a Registry, id: &str) -> Result<&'a dyn nyx_p
     })
 }
 
+/// Initializes the global `femcore`/Rayon thread pool from the live hardware/user compute plan
+/// (optionally capped for lightweight roles such as the GUI host, queue coordinator, or MCP server).
+pub fn init_thread_pool_for_role(max_threads_cap: Option<usize>) -> usize {
+    let (_hw, plan) = nyx_store::compute::resolve_live_compute_plan();
+    let t = match max_threads_cap {
+        Some(cap) => plan.single_job_threads.min(cap.max(1)).max(1),
+        None => plan.single_job_threads,
+    };
+    let f = plan.single_job_factor_threads.min(t).max(1);
+    femcore::par::configure_defaults(t, f);
+    femcore::par::threads()
+}
+
 /// Initializes the global femcore/Rayon thread pool before any parallel work runs.
 pub fn init_thread_pool() -> usize {
-    femcore::par::threads()
+    init_thread_pool_for_role(None)
 }
 
 /// What a front-end needs from the layers below without depending on them: it draws on these types and edits the geometry with them, so

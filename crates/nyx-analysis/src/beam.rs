@@ -447,7 +447,8 @@ pub fn overlap_beam_with_params(mesh: &Mesh, result: &SolveResult, params: &Valu
         };
     let sel = FieldSelection::from_params(params)?;
     let sampler = CellSampler::new(mesh, result, &sel)?;
-    let threads = usize_param(params, "threads", femcore::par::threads())?.max(1);
+    let max_t = femcore::par::threads();
+    let threads = usize_param(params, "threads", max_t)?.clamp(1, max_t);
     let medium = medium_from_params(params, sampler.solution_value())?;
     let pl = params.get("plane").cloned().unwrap_or(Value::Null);
     let axis = axis_param(&pl, "axis", 2)?;

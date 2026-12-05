@@ -20,7 +20,7 @@ Several runtime assumptions in existing crates also assumed a flat developer dir
 
 ## Decision
 
-* **Single self-contained installer crate (`crates/nyx-install`, layering `["nyx-connect"]`):**
+* **Single self-contained installer crate (`crates/nyx-install`, layering `["nyx-connect", "nyx-store"]`):**
   * Exposes a multi-role user binary `nyx-setup` (also bundled inside every install as `nyx-uninstall` with CLI subcommands `install`, `upgrade`, `repair`, `uninstall`, `status`, `doctor`) and release packager `nyx-pack`.
   * Uses only crates already locked in `Cargo.lock` with `default = []` so `--workspace` builds remain fast and free of `wgpu`; enables an optional lightweight 640x480 ADR 88 GUI wizard via `--features gui` (`eframe 0.37` with `glow`, `default_fonts`, `x11`, `wayland`, `rfd`), compiled separately (~5–6 MB).
   * Embeds an `asInvoker` application manifest on Windows (`assets/nyx-setup.manifest`) and hardens DLL lookup via `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)`.
@@ -55,3 +55,7 @@ Several runtime assumptions in existing crates also assumed a flat developer dir
   * `discover_all_installations` locates existing installs across `--prefix`, `current_exe`, default User and System roots, and Windows Add/Remove Programs (`InstallLocation`), letting the wizard inspect versions, switch cleanly to uninstall before reinstalling, and recover from typed `TxFailureKind` failures (`Back`, close running `nyx`, pause shared queue, switch to User scope, copyable elevation commands, replace conflicting symlinks, or change non-empty/overlapping folders) while preserving frozen `install_manifest.v1` and `install_report.v1` schemas.
   * `scan_path_binaries` and `analyze_path_conflicts` detect competing `nyx` binaries on `PATH` (including Windows `HKLM`-before-`HKCU` order) and `$CARGO_HOME/bin`, surfacing warnings in the wizard, `nyx-setup status`, and `doctor` (`path_shadowing` optional check).
   * `nyx -VV` (`--version --verbose`), `Settings -> INSTALLATION / BINARY`, and window titles (`"nyx (local build)"` / `"nyx (cargo)"`) identify the running build, and `nyx-gui.lock` (`FILE_SHARE_READ` on Windows, JSON lease `{pid, exe, version, ts}`) enables `open-request.json` `mismatch_exe` warnings in the running window when another binary targets the same workspace.
+
+## Amendment (2026-12-05)
+
+* Amended by **ADR 156** (`docs/architecture/adr/0156-hardware-aware-compute-profiles-and-multi-slot-queue.md`): `nyx-setup` (GUI + CLI) and desktop Settings extend `UserConfig` (`config.json`) via locked read-modify-write with compute profile preferences (`Keep PC Smooth` / `Balanced` / `Max Performance`) and optional non-fatal DRAM-bandwidth calibration without breaking `install_manifest.v1` or `install_report.v1`.

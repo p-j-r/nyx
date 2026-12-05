@@ -90,7 +90,9 @@ pub struct Engine {
     /// recent meshes and results by content, shared by queued requests (ADR 87)
     pub(crate) stages: Arc<Stages>,
     /// who this engine's requests are made for: `gui`, `ai` or `cli`
+    /// What a front-end names its owner role (`gui`, `ai`, `cli`), plus optional tenant session id (`SEC-08`).
     pub(crate) owner: String,
+    pub(crate) session: Option<String>,
     /// the sweeps started on this engine, by number (`sweep.rs`)
     pub(crate) sweeps: BTreeMap<u64, crate::sweep::Sweep>,
     pub(crate) next_sweep: u64,
@@ -190,6 +192,7 @@ impl Engine {
             meta: BTreeMap::new(),
             stages: Arc::new(Stages::default()),
             owner: "cli".into(),
+            session: None,
             sweeps: BTreeMap::new(),
             next_sweep: 0,
             generation: 0,
@@ -739,7 +742,8 @@ impl Engine {
         let shared = shared_q.zip(remote.clone()).map(|(q, spec)| (q, spec, self.worker.clone().unwrap_or_default()));
         let (own_items, gate) = (self.shared_own.clone(), self.mesh_gate.clone());
         let shared_id: Arc<std::sync::Mutex<Option<String>>> = Default::default();
-        let (owner, priority, stamp_now) = (submit.owner.clone(), submit.priority, self.stamp());
+        let (owner, session, priority, stamp_now) =
+            (submit.owner.clone(), self.session.clone(), submit.priority, self.stamp());
         let hold_item = opts.hold;
         // a point of a warm sweep (P5b): a point that waits for its predecessor does so only in the shared lane, where it holds nothing
         let warm_link = opts.warm.clone();
@@ -774,6 +778,7 @@ impl Engine {
                 spec,
                 program,
                 owner,
+                session,
                 priority,
                 label,
                 stamp_now,
@@ -994,6 +999,7 @@ impl Engine {
         };
         let item = crate::shared_queue::NewItem {
             owner: self.owner.clone(),
+            session: self.session.clone(),
             priority: opts.priority.unwrap_or(if self.owner == "gui" { 1 } else { 2 }),
             label: format!("solve {}", targets.join(", ")),
             stamp: self.stamp(),
@@ -1728,6 +1734,7 @@ struct SharedSolve {
     spec: crate::worker::RemoteSpec,
     program: PathBuf,
     owner: String,
+    session: Option<String>,
     priority: u8,
     label: String,
     stamp_now: String,
@@ -1803,6 +1810,7 @@ impl SharedSolve {
                     }
                     let item = crate::shared_queue::NewItem {
                         owner: self.owner.clone(),
+                        session: self.session.clone(),
                         priority: self.priority,
                         label: self.label.clone(),
                         stamp: self.stamp_now.clone(),

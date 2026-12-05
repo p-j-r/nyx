@@ -40,3 +40,7 @@ ADR 87 gave each `Engine` a queue; ADR 86 put every solve in a child process. Th
 ## Code
 
 `crates/nyx-engine/src/{shared_queue,worker,queue,engine,jobs,estimate,commands}.rs`, `crates/nyx-engine/src/bin/nyx-worker.rs`, `crates/app/src/{main,app}.rs`, `crates/nyx-mcp/src/main.rs`; tests `crates/nyx-engine/tests/shared_queue.rs`.
+
+## Amendment (2026-12-05)
+
+* Superseded on strictly 1-item-at-a-time execution, `no backfill`, and isolated named MCP session queues by **ADR 156** (`docs/architecture/adr/0156-hardware-aware-compute-profiles-and-multi-slot-queue.md`), unifying named MCP sessions onto the workspace queue with `SEC-08` session scoping and introducing multi-slot RAM-aware scheduling.

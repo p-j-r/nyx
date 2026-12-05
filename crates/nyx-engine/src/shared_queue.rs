@@ -419,6 +419,9 @@ pub struct Request {
     pub id: String,
     /// `gui`, `ai` or `cli`
     pub owner: String,
+    /// Optional sub-session identifier (e.g. MCP session name) for SEC-08 tenant scoping within a shared queue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
     /// 1 a person's request now, 2 an agent's, 3 sweeps and batches
     pub priority: u8,
     pub label: String,
@@ -444,6 +447,7 @@ pub struct Request {
 #[derive(Clone, Debug)]
 pub(crate) struct NewItem {
     pub owner: String,
+    pub session: Option<String>,
     pub priority: u8,
     pub label: String,
     pub stamp: String,
@@ -519,6 +523,9 @@ impl Item {
             "cancel_requested": self.cancel_requested && self.is_open(),
             "submitted_ms": r.submitted_ms, "from_pid": r.from_pid, "stamp": r.stamp,
         });
+        if let Some(sess) = &r.session {
+            v["session"] = json!(sess);
+        }
         if let Some(p) = self.position {
             v["position"] = json!(p);
         }
@@ -806,6 +813,7 @@ impl SharedQueue {
         let request = Request {
             id: id.clone(),
             owner: n.owner.clone(),
+            session: n.session.clone(),
             priority: n.priority,
             label: n.label.clone(),
             targets: spec.targets.clone(),
@@ -2080,6 +2088,7 @@ mod tests {
             let req = Request {
                 id: id.into(),
                 owner: "test".into(),
+                session: None,
                 priority: 1,
                 label: "lost-lease-test".into(),
                 targets: vec!["dfs".into()],

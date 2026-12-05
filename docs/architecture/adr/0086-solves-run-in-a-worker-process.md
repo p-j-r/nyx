@@ -40,3 +40,7 @@ A 3D solve can need more memory than the machine has (the A7 meshes need about 2
 ## Code
 
 `crates/nyx-engine/src/{worker,estimate,engine,jobs,queue,process}.rs`, `crates/nyx-engine/src/bin/nyx-worker.rs`, `crates/femcore/src/progress.rs` (`mirror`), `crates/app/src/{main,app}.rs`, `crates/nyx-mcp/src/main.rs`, `crates/nyx-engine/examples/isolate_cost.rs`; tests `crates/nyx-engine/tests/{worker,worker_crash,admission}.rs`.
+
+## Amendment (2026-12-05)
+
+* Superseded on single-job concurrency and backfill by **ADR 156** (`docs/architecture/adr/0156-hardware-aware-compute-profiles-and-multi-slot-queue.md`), which introduces hardware-aware per-child thread allocation, native macOS `system_memory`/`peak_memory`, same-band RAM estimation, and bounded backfill across multi-slot shared queues.

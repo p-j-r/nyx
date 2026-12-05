@@ -10,7 +10,9 @@
 
 pub mod archive;
 pub mod card;
+pub mod compute;
 pub mod flow;
+pub mod hardware;
 pub mod model;
 pub mod runs;
 pub mod search;
@@ -18,7 +20,12 @@ pub mod util;
 pub mod versions;
 pub mod workspace;
 
+pub use compute::{
+    BandwidthCalibration, CalibrationConfidence, ComputeEnvOverrides, ComputeMode, ComputePreferences,
+    OverrideNotice, ResolvedComputePlan,
+};
 pub use flow::WorkflowDir;
+pub use hardware::{HardwareSnapshot, PowerSource};
 pub use model::*;
 pub use runs::{BuildProvenance, RunDiagnosticsSummary, RuntimeProvenance};
 pub use workspace::{

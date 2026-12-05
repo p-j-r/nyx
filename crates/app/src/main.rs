@@ -45,7 +45,6 @@ mod wfview;
 fn main() -> eframe::Result {
     nyx_engine::path_guard::harden_process_dll_search();
     nyx_engine::process::opt_out_of_power_throttling();
-    let _ = nyx_engine::init_thread_pool();
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     args.retain(|a| !a.starts_with("-psn_"));
     if console::wants_console(&args) {
@@ -92,13 +91,19 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     // started by an engine as its worker (`--job FOLDER`, see `nyx_engine::worker`): solve, answer on stdout, never open a window
-    if matches!(args.first().map(String::as_str), Some("--job" | "--worker")) {
+    if args.first().map(String::as_str) == Some("--job") {
+        let _ = nyx_engine::init_thread_pool();
+        std::process::exit(nyx_engine::worker::serve(&args));
+    }
+    if args.first().map(String::as_str) == Some("--worker") {
+        let _ = nyx_engine::init_thread_pool_for_role(Some(2));
         std::process::exit(nyx_engine::worker::serve(&args));
     }
     if args.first().map(String::as_str) == Some("queue") {
         std::process::exit(nyx_engine::shared_queue::cli(&args[1..]));
     }
     if args.first().map(|a| a.as_str()) == Some("--batch") {
+        let _ = nyx_engine::init_thread_pool();
         if let Err(e) = batch::run(&args[1..]) {
             eprintln!("nyx: {e}");
             std::process::exit(1);
@@ -120,6 +125,7 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     if let Some(which) = args.first().map(String::as_str).filter(|a| matches!(*a, "check" | "run")) {
+        let _ = nyx_engine::init_thread_pool();
         let done = if which == "check" { runfile::check(&args[1..]) } else { runfile::run(&args[1..]) };
         if let Err((code, msg)) = done {
             eprintln!("nyx: {msg}");
@@ -190,6 +196,9 @@ fn main() -> eframe::Result {
     } else {
         None
     };
+    let (_hw, plan) = nyx_engine::facade::store::compute::resolve_live_compute_plan();
+    let gui_cap = (plan.single_job_threads / 2).max(2);
+    let _ = nyx_engine::init_thread_pool_for_role(Some(gui_cap));
     let script_has_scale = script
         .as_ref()
         .is_some_and(|s| s.split(';').any(|c| c.trim().starts_with("scale ")));

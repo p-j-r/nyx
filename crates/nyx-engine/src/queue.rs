@@ -329,6 +329,25 @@ impl Engine {
         &self.owner
     }
 
+    /// Associates a tenant sub-session id (`SEC-08`) used to isolate shared-queue visibility/mutations when `isolate_locked` is enabled.
+    pub fn set_session(&mut self, session: impl Into<String>) {
+        self.session = Some(session.into());
+    }
+
+    pub fn session(&self) -> Option<&str> {
+        self.session.as_deref()
+    }
+
+    fn can_access_shared_item(&self, item: &crate::shared_queue::Item) -> bool {
+        if !self.isolate_locked {
+            return true;
+        }
+        if self.shared_own.lock().expect("own items").contains(&item.request.id) {
+            return true;
+        }
+        item.request.owner == self.owner && item.request.session == self.session
+    }
+
     /// The queue of the workspace, when the engine has a workspace.
     pub(crate) fn shared(&self) -> Option<crate::shared_queue::SharedQueue> {
         self.shared_root.as_deref().or(self.workspace.as_deref()).map(crate::shared_queue::SharedQueue::new)
@@ -339,7 +358,7 @@ impl Engine {
         self.meta.get(&id)?.shared_id.as_ref()?.lock().expect("shared id").clone()
     }
 
-    /// Runs `f` on the item named by `shared_id` in the arguments; refuses invalid `shared_id` values.
+    /// Runs `f` on the item named by `shared_id` in the arguments; refuses invalid `shared_id` values or cross-session targets under `SEC-08`.
     fn shared_op(
         &self,
         args: &Value,
@@ -349,6 +368,13 @@ impl Engine {
         crate::shared_queue::validate_id(&sid).map_err(|why| Error::invalid(format!("`shared_id`: {why}")))?;
         let q =
             self.shared().ok_or_else(|| Error::invalid("this engine has no workspace, so there is no shared queue"))?;
+        if self.isolate_locked {
+            let item =
+                q.item(&sid).ok_or_else(|| Error::invalid(format!("no item {sid} in the queue of the workspace")))?;
+            if !self.can_access_shared_item(&item) {
+                return Err(Error::invalid(format!("no accessible item {sid} in this session's queue")));
+            }
+        }
         Ok(f(&q, &sid))
     }
 
@@ -404,10 +430,16 @@ impl Engine {
         q.items()
             .into_iter()
             .filter(|i| !own.contains(&i.request.id))
+            .filter(|i| self.can_access_shared_item(i))
             .filter(|i| owner.is_none_or(|o| i.request.owner == o))
             .filter(|i| state.is_none_or(|s| i.state_name() == s))
             .map(|i| {
                 let mut v = i.to_json(&q);
+                if self.isolate_locked {
+                    if let Some(obj) = v.as_object_mut() {
+                        obj.remove("results");
+                    }
+                }
                 v["foreign"] = json!(true);
                 v
             })
@@ -526,7 +558,15 @@ impl Engine {
                 let item = q
                     .item(&sid)
                     .ok_or_else(|| Error::invalid(format!("no item {sid} in the queue of the workspace")))?;
+                if !self.can_access_shared_item(&item) {
+                    return Err(Error::invalid(format!("no accessible item {sid} in this session's queue")));
+                }
                 let mut v = item.to_json(&q);
+                if self.isolate_locked {
+                    if let Some(obj) = v.as_object_mut() {
+                        obj.remove("results");
+                    }
+                }
                 let log = item.state.as_ref().map(|s| s.log.clone()).unwrap_or_default();
                 v["log"] = json!(log[log.len().saturating_sub(20)..]);
                 Ok(v)
@@ -573,6 +613,9 @@ impl Engine {
                 Ok(json!({ "changed": self.jobs.set_priority(id()?, p) }))
             }
             "queue_pause" => {
+                if self.isolate_locked {
+                    return Err(Error::invalid("isolated sessions cannot pause the shared workspace queue"));
+                }
                 self.jobs.pause();
                 if let Some(q) = self.shared() {
                     q.pause();
@@ -580,6 +623,9 @@ impl Engine {
                 Ok(json!({ "paused": true }))
             }
             "queue_resume" => {
+                if self.isolate_locked {
+                    return Err(Error::invalid("isolated sessions cannot resume the shared workspace queue"));
+                }
                 self.jobs.resume();
                 if let Some(q) = self.shared() {
                     q.resume();

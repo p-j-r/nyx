@@ -5,11 +5,14 @@
 fn main() {
     nyx_engine::path_guard::harden_process_dll_search();
     nyx_engine::process::opt_out_of_power_throttling();
-    let _ = nyx_engine::init_thread_pool();
     let args: Vec<String> = std::env::args().skip(1).collect();
     // `nyx-worker queue ...` is `nyx queue ...` for a build that has no window (and for the tests)
     if args.first().map(String::as_str) == Some("queue") {
         std::process::exit(nyx_engine::shared_queue::cli(&args[1..]));
+    }
+    if matches!(args.first().map(String::as_str), Some("--worker")) {
+        let _ = nyx_engine::init_thread_pool_for_role(Some(2));
+        std::process::exit(nyx_engine::worker::serve(&args));
     }
     let sandbox_env = std::env::var("NYX_WORKER_SANDBOX").ok();
     let parsed = nyx_engine::process::parse_worker_args(&args, sandbox_env.as_deref());
@@ -21,5 +24,6 @@ fn main() {
             }
         }
     }
+    let _ = nyx_engine::init_thread_pool();
     std::process::exit(nyx_engine::worker::serve(&parsed.forward_args));
 }

@@ -40,3 +40,7 @@ The runner started every job on a thread of its own at once. The engine refused 
 ## Contract
 
 `engine_commands` 1.11: the ten `queue_*` commands, `job_wait` takes `timeout_s`, the replies of `job_status` and `job_list` gain the queue fields, `convergence_check` gains `coarse_reused`. `mcp_tools` 2.6: the same tools. `engine_commands` 1.12 and `mcp_tools` 2.7: `sweep_run`, `sweep_table`, `sweep_cancel`.
+
+## Amendment (2026-12-05)
+
+* Superseded on fixed 1-job heavy-lane concurrency and owner permissions by **ADR 156** (`docs/architecture/adr/0156-hardware-aware-compute-profiles-and-multi-slot-queue.md`), adding hardware-aware concurrency planning and `SEC-08` per-session authorization/redaction in shared queues.

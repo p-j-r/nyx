@@ -1057,7 +1057,17 @@ impl<T: FaerScalar> AmsFgmresSolver<T> {
 
     /// Solves `A X = B` across multiple right-hand-side columns using deterministic FGMRES/GMRES.
     pub fn solve_many(&self, rhs_cols: &[Vec<T>]) -> (Vec<Vec<T>>, AmsFgmresStats) {
-        let solved: Vec<(Vec<T>, AmsFgmresStats)> = if rhs_cols.len() > 1 && crate::par::threads() > 1 {
+        let est_krylov_bytes = self
+            .a
+            .nrows()
+            .saturating_mul(self.opts.restart.max(2))
+            .saturating_mul(std::mem::size_of::<T>())
+            .saturating_mul(crate::par::threads());
+        let parallel = rhs_cols.len() > 1
+            && crate::par::threads() > 1
+            && rayon::current_thread_index().is_none()
+            && est_krylov_bytes <= 512 * 1024 * 1024;
+        let solved: Vec<(Vec<T>, AmsFgmresStats)> = if parallel {
             crate::par::map_chunks(rhs_cols, 1, |cols| cols.iter().map(|b| self.solve_one(b)).collect::<Vec<_>>())
                 .into_iter()
                 .flatten()
