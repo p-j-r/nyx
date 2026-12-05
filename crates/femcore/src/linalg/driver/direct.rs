@@ -307,50 +307,94 @@ impl<T: FaerScalar> DirectSolver<T> {
         }
     }
 
-    /// Solves `A x = b` without computing a backward-residual check.
-    /// Production physics callers should prefer [`DirectSolver::solve_checked`].
-    pub fn solve(&self, b: &[T]) -> Vec<T> {
-        assert_eq!(b.len(), self.n);
+    /// Fallibly solves `A x = b` without panicking on unfactored, cancelled, or singular fallback failures.
+    pub fn try_solve(&self, b: &[T]) -> Result<Vec<T>, String> {
+        if b.len() != self.n {
+            return Err(format!(
+                "rhs length {} does not match solver dimension {}",
+                b.len(),
+                self.n
+            ));
+        }
         let mut x = b.to_vec();
-        match &self.backend {
+        let res = match &self.backend {
             DirectBackend::Exact(fac) => fac.solve_block_in_place(&mut x, 1),
             DirectBackend::Mixed { solver, .. } => solver.solve_block_in_place(&mut x, 1),
+        };
+        res.map_err(|e| match e {
+            crate::linalg::direct::SolverError::Cancelled => progress::CANCELLED.to_string(),
+            other => format!("sparse direct solve failed: {other}"),
+        })?;
+        Ok(x)
+    }
+
+    /// Fallibly solves `A x = b` and returns the backward-residual and dynamic conditioning report.
+    pub fn try_solve_checked(
+        &self,
+        a: &Csr<T>,
+        b: &[T],
+    ) -> Result<(Vec<T>, DirectSolveCheck), String> {
+        let x = self.try_solve(b)?;
+        let eps_alg = backward_residual(a, b, &x);
+        let check = self.build_check(eps_alg);
+        Ok((x, check))
+    }
+
+    /// Fallibly solves for several right-hand sides on the shared pool.
+    pub fn try_solve_many(&self, bs: &[Vec<T>]) -> Result<Vec<Vec<T>>, String> {
+        progress::check()?;
+        if bs.len() <= 1 || self.n <= 5_000 || crate::par::threads() <= 1 {
+            return bs.iter().map(|b| self.try_solve(b)).collect();
         }
-        .expect("DirectSolver must be factored via set_shift before solving");
-        x
+        crate::par::map_chunks(bs, 1, |cols| {
+            cols.iter()
+                .map(|b| self.try_solve(b))
+                .collect::<Result<Vec<Vec<T>>, String>>()
+        })
+        .into_iter()
+        .collect::<Result<Vec<Vec<Vec<T>>>, String>>()
+        .map(|chunks| chunks.into_iter().flatten().collect())
+    }
+
+    /// Fallibly solves for several right-hand sides and checks the worst backward residual across RHS.
+    pub fn try_solve_many_checked(
+        &self,
+        a: &Csr<T>,
+        bs: &[Vec<T>],
+    ) -> Result<(Vec<Vec<T>>, DirectSolveCheck), String> {
+        let xs = self.try_solve_many(bs)?;
+        let eps_alg = backward_residual_many(a, bs, &xs);
+        let check = self.build_check(eps_alg);
+        Ok((xs, check))
+    }
+
+    /// Solves `A x = b` without computing a backward-residual check.
+    /// Production physics callers should prefer [`DirectSolver::try_solve_checked`].
+    pub fn solve(&self, b: &[T]) -> Vec<T> {
+        self.try_solve(b)
+            .unwrap_or_else(|e| panic!("DirectSolver::solve failed: {e}"))
     }
 
     /// Solves `A x = b` and checks the backward residual `||A x - b||_2 / (||A||_F ||x||_2 + ||b||_2)`.
     /// Triggers the 2-step Hager-Higham 1-norm `rcond` estimate dynamically only when pivot/diagonal
     /// growth is anomalous or `eps_alg > 1e-8` (skipped on shift-and-invert pencils).
     pub fn solve_checked(&self, a: &Csr<T>, b: &[T]) -> (Vec<T>, DirectSolveCheck) {
-        let x = self.solve(b);
-        let eps_alg = backward_residual(a, b, &x);
-        let check = self.build_check(eps_alg);
-        (x, check)
+        self.try_solve_checked(a, b)
+            .unwrap_or_else(|e| panic!("DirectSolver::solve_checked failed: {e}"))
     }
 
     /// Several right-hand sides; the independent triangular solves are spread over the threads of the shared pool.
-    /// Production physics callers should prefer [`DirectSolver::solve_many_checked`].
+    /// Production physics callers should prefer [`DirectSolver::try_solve_many_checked`].
     pub fn solve_many(&self, bs: &[Vec<T>]) -> Vec<Vec<T>> {
-        if bs.len() <= 1 || self.n <= 5_000 || crate::par::threads() <= 1 {
-            return bs.iter().map(|b| self.solve(b)).collect();
-        }
-        crate::par::map_chunks(bs, 1, |cols| {
-            cols.iter().map(|b| self.solve(b)).collect::<Vec<Vec<T>>>()
-        })
-        .into_iter()
-        .flatten()
-        .collect()
+        self.try_solve_many(bs)
+            .unwrap_or_else(|e| panic!("DirectSolver::solve_many failed: {e}"))
     }
 
     /// Solves for several right-hand sides and checks the worst backward residual across RHS, triggering
     /// dynamic 2-step Hager-Higham `rcond` estimation only on anomalous pivot growth or `eps_alg > 1e-8`.
     pub fn solve_many_checked(&self, a: &Csr<T>, bs: &[Vec<T>]) -> (Vec<Vec<T>>, DirectSolveCheck) {
-        let xs = self.solve_many(bs);
-        let eps_alg = backward_residual_many(a, bs, &xs);
-        let check = self.build_check(eps_alg);
-        (xs, check)
+        self.try_solve_many_checked(a, bs)
+            .unwrap_or_else(|e| panic!("DirectSolver::solve_many_checked failed: {e}"))
     }
 
     fn build_check(&self, eps_alg: f64) -> DirectSolveCheck {

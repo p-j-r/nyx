@@ -35,7 +35,7 @@ pub fn run(args: &[String]) -> Result<(), Exit> {
         return Err(usage("missing subcommand"));
     };
     if matches!(sub.as_str(), "--help" | "-h" | "help") {
-        println!("{USAGE}");
+        crate::outln!("{USAGE}");
         return Ok(());
     }
     match sub.as_str() {
@@ -83,7 +83,7 @@ fn cmd_list(args: &[String]) -> Result<(), Exit> {
             .list_remote_materials(domain.as_deref())
             .map_err(|e| (2, e.to_string()))?;
         if json_out {
-            println!(
+            crate::outln!(
                 "{}",
                 serde_json::to_string_pretty(&rows).unwrap_or_default()
             );
@@ -104,7 +104,7 @@ fn cmd_list(args: &[String]) -> Result<(), Exit> {
                 .max()
                 .unwrap_or(0);
             for r in arr {
-                println!(
+                crate::outln!(
                     "{:<w_id$}  {:<w_dom$}  {:<w_fmt$}  {}  {}",
                     r["id"].as_str().unwrap_or(""),
                     r["domain"].as_str().unwrap_or(""),
@@ -122,7 +122,7 @@ fn cmd_list(args: &[String]) -> Result<(), Exit> {
     }
     let rows = engine.list_materials().map_err(|e| (1, e.to_string()))?;
     if json_out {
-        println!(
+        crate::outln!(
             "{}",
             serde_json::to_string_pretty(&rows).unwrap_or_default()
         );
@@ -159,7 +159,7 @@ fn cmd_list(args: &[String]) -> Result<(), Exit> {
                 tags.push("visc");
             }
             let desc = r["description"].as_str().unwrap_or("");
-            println!(
+            crate::outln!(
                 "{:<width$}  {:<24}  {desc}",
                 r["name"].as_str().unwrap_or(""),
                 tags.join(",")
@@ -190,9 +190,9 @@ fn cmd_show(args: &[String]) -> Result<(), Exit> {
     match engine.describe_material(&name) {
         Ok(d) => {
             if json_out {
-                println!("{}", serde_json::to_string_pretty(&d).unwrap_or_default());
+                crate::outln!("{}", serde_json::to_string_pretty(&d).unwrap_or_default());
             } else if let Some(toml) = d["toml"].as_str() {
-                print!("{toml}");
+                crate::out!("{toml}");
             }
             Ok(())
         }
@@ -326,32 +326,33 @@ fn cmd_eval(args: &[String]) -> Result<(), Exit> {
         )
         .map_err(|e| (1, e.to_string()))?;
     if json_out {
-        println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+        crate::outln!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
     } else {
-        println!(
+        crate::outln!(
             "{} (format {}, T = {} K)",
             v["name"].as_str().unwrap_or(&name),
             v["format"],
             v["temperature_k"]
         );
         if let Some(th) = v.get("thermal") {
-            println!(
+            crate::outln!(
                 "  thermal: Cp = {} J/(kg*K), k = {}",
-                th["specific_heat_j_kgk"], th["conductivity_w_mk"]
+                th["specific_heat_j_kgk"],
+                th["conductivity_w_mk"]
             );
         }
         if let Some(dl) = v.get("dielectric") {
-            println!(
+            crate::outln!(
                 "  dielectric: eps_re = {}, tan_delta_xx = {:e}",
                 dl["eps_re"],
                 dl["tan_delta_xx"].as_f64().unwrap_or(0.0)
             );
         }
         if let Some(opt) = v.get("optical") {
-            println!("  optical: n = {}, k = {}", opt["n"], opt["k"]);
+            crate::outln!("  optical: n = {}, k = {}", opt["n"], opt["k"]);
         }
         if let Some(sc) = v.get("superconducting") {
-            println!(
+            crate::outln!(
                 "  superconducting ({}): R_s = {:.4e} Ohm/sq, L_k = {:.4e} H/sq, lambda_eff = {:.2e} m, Delta(T) = {:.4} meV",
                 sc["film_model"].as_str().unwrap_or("kerr"),
                 sc["r_s_ohm_sq"].as_f64().unwrap_or(0.0),
@@ -453,9 +454,9 @@ fn cmd_bcs(args: &[String]) -> Result<(), Exit> {
         .bcs_surface_impedance_cmd(&Value::Object(obj))
         .map_err(|e| (1, e.to_string()))?;
     if json_out {
-        println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+        crate::outln!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
     } else {
-        println!(
+        crate::outln!(
             "BCS ({}, f = {:.3e} Hz, T = {:.4} K, d = {:.2e} m): R_s = {:.6e} Ohm/sq, L_k = {:.6e} H/sq, lambda_eff = {:.3e} m, Delta(T) = {:.4} meV",
             v["film_model"].as_str().unwrap_or("kerr"),
             v["frequency_hz"].as_f64().unwrap_or(f_hz),
@@ -508,11 +509,11 @@ fn cmd_search(args: &[String]) -> Result<(), Exit> {
         )
         .map_err(|e| (1, e.to_string()))?;
     if json_out {
-        println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+        crate::outln!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
     } else {
         if let Some(arr) = v["catalog_matches"].as_array() {
             for r in arr {
-                println!(
+                crate::outln!(
                     "{:<28}  {:<15}  {:<6}  {}  {}",
                     r["id"].as_str().unwrap_or(""),
                     r["domain"].as_str().unwrap_or(""),
@@ -524,7 +525,7 @@ fn cmd_search(args: &[String]) -> Result<(), Exit> {
         }
         if let Some(arr) = v["live_matches"].as_array() {
             for r in arr {
-                println!(
+                crate::outln!(
                     "[live:{}] {:<24}  {}  {}",
                     r["format"].as_str().unwrap_or(""),
                     r["id"].as_str().unwrap_or(""),
@@ -588,11 +589,11 @@ fn emit_result(mut v: Value, file_out: Option<&Path>, json_out: bool) -> Result<
         }
     }
     if json_out {
-        println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+        crate::outln!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
     } else if let Some(saved) = v["saved_path"].as_str() {
-        println!("wrote {saved}");
+        crate::outln!("wrote {saved}");
     } else if !emitted.is_empty() {
-        print!("{emitted}");
+        crate::out!("{emitted}");
     }
     Ok(())
 }

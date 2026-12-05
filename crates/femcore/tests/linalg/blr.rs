@@ -300,3 +300,20 @@ fn block_solve_equals_single_solves() {
         assert_eq!(&blk[c * n..(c + 1) * n], &one[..]);
     }
 }
+
+#[test]
+fn blr_factorisation_checks_progress_cancellation_between_fronts() {
+    use femcore::linalg::direct::SolverError;
+    use femcore::progress::{self, Progress};
+
+    let a = laplacian_2d(20, 20);
+    let mut shifted = ShiftedBlrLu::new(&a, None, &exact()).unwrap();
+    let p = Progress::new();
+    p.cancel();
+    let _g = progress::install(&p);
+    assert_eq!(
+        BlrLu::factor(&a, &exact()).err(),
+        Some(SolverError::Cancelled)
+    );
+    assert_eq!(shifted.set_shift(0.0).err(), Some(SolverError::Cancelled));
+}

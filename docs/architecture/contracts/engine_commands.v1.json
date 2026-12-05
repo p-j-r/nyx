@@ -19,6 +19,10 @@
         "dim": {
           "type": "integer"
         },
+        "ephemeral": {
+          "default": false,
+          "type": "boolean"
+        },
         "h": {
           "type": "number"
         },
@@ -507,6 +511,42 @@
   },
   {
     "access": "edit",
+    "name": "set_condition",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "index": {
+          "type": "integer"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "on": {
+          "type": "string"
+        },
+        "params": {
+          "type": "object"
+        },
+        "physics": {
+          "enum": [
+            "dfs",
+            "ems",
+            "sms"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "physics",
+        "on",
+        "kind"
+      ],
+      "type": "object"
+    },
+    "title": "Add or update a boundary or domain condition"
+  },
+  {
+    "access": "edit",
     "name": "remove_condition",
     "schema": {
       "additionalProperties": false,
@@ -706,6 +746,118 @@
       "type": "object"
     },
     "title": "Import GDSII conductive sheets"
+  },
+  {
+    "access": "edit",
+    "name": "add_lattice",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "height": {
+          "type": "number"
+        },
+        "kind": {
+          "enum": [
+            "hexagonal",
+            "square",
+            "rectangular"
+          ],
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "nx": {
+          "type": "integer"
+        },
+        "ny": {
+          "type": "integer"
+        },
+        "omit": {
+          "items": {
+            "items": {
+              "type": "integer"
+            },
+            "maxItems": 2,
+            "minItems": 2,
+            "type": "array"
+          },
+          "type": "array"
+        },
+        "origin": {
+          "items": {
+            "type": "number"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "type": "array"
+        },
+        "pitch": {
+          "type": "number"
+        },
+        "pitch_x": {
+          "type": "number"
+        },
+        "pitch_y": {
+          "type": "number"
+        },
+        "radius": {
+          "type": "number"
+        },
+        "shape": {
+          "enum": [
+            "circle",
+            "rect"
+          ],
+          "type": "string"
+        },
+        "shift": {
+          "items": {
+            "properties": {
+              "dx": {
+                "type": "number"
+              },
+              "dy": {
+                "type": "number"
+              },
+              "ij": {
+                "items": {
+                  "type": "integer"
+                },
+                "maxItems": 2,
+                "minItems": 2,
+                "type": "array"
+              }
+            },
+            "required": [
+              "ij"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "size": {
+          "items": {
+            "type": "number"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "type": "array"
+        },
+        "union": {
+          "type": "boolean"
+        },
+        "z0": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "nx",
+        "ny"
+      ],
+      "type": "object"
+    },
+    "title": "Add a 2D or 3D photonic-crystal lattice"
   },
   {
     "access": "edit",
@@ -1735,89 +1887,177 @@
     "schema": {
       "additionalProperties": false,
       "properties": {
+        "fd_check": {
+          "oneOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "params": {
+                  "items": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "type": "array"
+                },
+                "step": {
+                  "type": "number"
+                }
+              },
+              "type": "object"
+            }
+          ]
+        },
         "include_densities": {
           "type": "boolean"
         },
         "objective": {
-          "additionalProperties": false,
-          "properties": {
-            "domain": {
-              "type": "string"
-            },
-            "freq_index": {
-              "type": "integer"
-            },
-            "in_port": {
-              "type": "integer"
-            },
-            "inverse": {
-              "type": "boolean"
-            },
-            "kind": {
-              "enum": [
-                "eigenfrequency",
-                "effective_index",
-                "quality_factor",
-                "transmission",
-                "splitter_balance",
-                "capacitance",
-                "compliance",
-                "target_temperature",
-                "field_power"
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "domain": {
+                  "type": "string"
+                },
+                "freq_index": {
+                  "type": "integer"
+                },
+                "in_port": {
+                  "type": "integer"
+                },
+                "inverse": {
+                  "type": "boolean"
+                },
+                "kind": {
+                  "enum": [
+                    "eigenfrequency",
+                    "effective_index",
+                    "quality_factor",
+                    "transmission",
+                    "splitter_balance",
+                    "capacitance",
+                    "compliance",
+                    "target_temperature",
+                    "field_power"
+                  ],
+                  "type": "string"
+                },
+                "mode": {
+                  "type": "integer"
+                },
+                "out_port": {
+                  "type": "integer"
+                },
+                "out_ports": {
+                  "items": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "type": "array"
+                },
+                "p_norm": {
+                  "type": "number"
+                },
+                "scale_hz": {
+                  "type": "number"
+                },
+                "target": {
+                  "type": "number"
+                },
+                "target_f": {
+                  "type": "number"
+                },
+                "target_hz": {
+                  "type": "number"
+                },
+                "target_k": {
+                  "type": "number"
+                },
+                "target_neff": {
+                  "type": "number"
+                },
+                "targets": {
+                  "items": {
+                    "type": "number"
+                  },
+                  "type": "array"
+                },
+                "term_i": {
+                  "type": "integer"
+                },
+                "term_j": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "kind"
               ],
-              "type": "string"
+              "type": "object"
             },
-            "mode": {
-              "type": "integer"
-            },
-            "out_port": {
-              "type": "integer"
-            },
-            "out_ports": {
-              "items": {
-                "minimum": 0,
-                "type": "integer"
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "enum": [
+                    "weighted_sum"
+                  ],
+                  "type": "string"
+                },
+                "terms": {
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "objective": {
+                        "type": "object"
+                      },
+                      "weight": {
+                        "type": "number"
+                      }
+                    },
+                    "required": [
+                      "objective"
+                    ],
+                    "type": "object"
+                  },
+                  "minItems": 1,
+                  "type": "array"
+                }
               },
-              "type": "array"
+              "required": [
+                "kind",
+                "terms"
+              ],
+              "type": "object"
             },
-            "p_norm": {
-              "type": "number"
-            },
-            "scale_hz": {
-              "type": "number"
-            },
-            "target": {
-              "type": "number"
-            },
-            "target_f": {
-              "type": "number"
-            },
-            "target_hz": {
-              "type": "number"
-            },
-            "target_k": {
-              "type": "number"
-            },
-            "target_neff": {
-              "type": "number"
-            },
-            "targets": {
-              "items": {
-                "type": "number"
+            {
+              "additionalProperties": false,
+              "properties": {
+                "alpha": {
+                  "type": "number"
+                },
+                "kind": {
+                  "enum": [
+                    "smooth_min"
+                  ],
+                  "type": "string"
+                },
+                "terms": {
+                  "items": {
+                    "type": "object"
+                  },
+                  "minItems": 1,
+                  "type": "array"
+                }
               },
-              "type": "array"
-            },
-            "term_i": {
-              "type": "integer"
-            },
-            "term_j": {
-              "type": "integer"
+              "required": [
+                "kind",
+                "terms"
+              ],
+              "type": "object"
             }
-          },
-          "required": [
-            "kind"
-          ],
-          "type": "object"
+          ]
         },
         "params": {
           "items": {
@@ -2001,85 +2241,150 @@
           "type": "number"
         },
         "objective": {
-          "additionalProperties": false,
-          "properties": {
-            "domain": {
-              "type": "string"
-            },
-            "freq_index": {
-              "type": "integer"
-            },
-            "in_port": {
-              "type": "integer"
-            },
-            "inverse": {
-              "type": "boolean"
-            },
-            "kind": {
-              "enum": [
-                "eigenfrequency",
-                "effective_index",
-                "quality_factor",
-                "transmission",
-                "splitter_balance",
-                "capacitance",
-                "compliance",
-                "target_temperature",
-                "field_power"
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "domain": {
+                  "type": "string"
+                },
+                "freq_index": {
+                  "type": "integer"
+                },
+                "in_port": {
+                  "type": "integer"
+                },
+                "inverse": {
+                  "type": "boolean"
+                },
+                "kind": {
+                  "enum": [
+                    "eigenfrequency",
+                    "effective_index",
+                    "quality_factor",
+                    "transmission",
+                    "splitter_balance",
+                    "capacitance",
+                    "compliance",
+                    "target_temperature",
+                    "field_power"
+                  ],
+                  "type": "string"
+                },
+                "mode": {
+                  "type": "integer"
+                },
+                "out_port": {
+                  "type": "integer"
+                },
+                "out_ports": {
+                  "items": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "type": "array"
+                },
+                "p_norm": {
+                  "type": "number"
+                },
+                "scale_hz": {
+                  "type": "number"
+                },
+                "target": {
+                  "type": "number"
+                },
+                "target_f": {
+                  "type": "number"
+                },
+                "target_hz": {
+                  "type": "number"
+                },
+                "target_k": {
+                  "type": "number"
+                },
+                "target_neff": {
+                  "type": "number"
+                },
+                "targets": {
+                  "items": {
+                    "type": "number"
+                  },
+                  "type": "array"
+                },
+                "term_i": {
+                  "type": "integer"
+                },
+                "term_j": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "kind"
               ],
-              "type": "string"
+              "type": "object"
             },
-            "mode": {
-              "type": "integer"
-            },
-            "out_port": {
-              "type": "integer"
-            },
-            "out_ports": {
-              "items": {
-                "minimum": 0,
-                "type": "integer"
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "enum": [
+                    "weighted_sum"
+                  ],
+                  "type": "string"
+                },
+                "terms": {
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "objective": {
+                        "type": "object"
+                      },
+                      "weight": {
+                        "type": "number"
+                      }
+                    },
+                    "required": [
+                      "objective"
+                    ],
+                    "type": "object"
+                  },
+                  "minItems": 1,
+                  "type": "array"
+                }
               },
-              "type": "array"
+              "required": [
+                "kind",
+                "terms"
+              ],
+              "type": "object"
             },
-            "p_norm": {
-              "type": "number"
-            },
-            "scale_hz": {
-              "type": "number"
-            },
-            "target": {
-              "type": "number"
-            },
-            "target_f": {
-              "type": "number"
-            },
-            "target_hz": {
-              "type": "number"
-            },
-            "target_k": {
-              "type": "number"
-            },
-            "target_neff": {
-              "type": "number"
-            },
-            "targets": {
-              "items": {
-                "type": "number"
+            {
+              "additionalProperties": false,
+              "properties": {
+                "alpha": {
+                  "type": "number"
+                },
+                "kind": {
+                  "enum": [
+                    "smooth_min"
+                  ],
+                  "type": "string"
+                },
+                "terms": {
+                  "items": {
+                    "type": "object"
+                  },
+                  "minItems": 1,
+                  "type": "array"
+                }
               },
-              "type": "array"
-            },
-            "term_i": {
-              "type": "integer"
-            },
-            "term_j": {
-              "type": "integer"
+              "required": [
+                "kind",
+                "terms"
+              ],
+              "type": "object"
             }
-          },
-          "required": [
-            "kind"
-          ],
-          "type": "object"
+          ]
         },
         "optimize": {
           "type": "object"
@@ -6070,7 +6375,7 @@
           "type": "string"
         },
         "sel": {
-          "title": "where the size applies",
+          "title": "where the size applies (selector grammar: `outer`, `name(...)`, `region(...)`, `boundary(...)`, `interface(a, b)`, `plane(axis = v)`, `in_box(min, max)`, combined with `|` union, `&` intersect, `-` diff, `!` not; see docs/ux/selectors.md)",
           "type": "string"
         }
       },
@@ -6087,17 +6392,23 @@
     "schema": {
       "additionalProperties": false,
       "properties": {
+        "feature_name": {
+          "type": "string"
+        },
         "name": {
+          "title": "the tag",
           "type": "string"
         },
         "sel": {
           "title": "what to tag",
           "type": "string"
+        },
+        "tag": {
+          "type": "string"
         }
       },
       "required": [
-        "sel",
-        "name"
+        "sel"
       ],
       "type": "object"
     },

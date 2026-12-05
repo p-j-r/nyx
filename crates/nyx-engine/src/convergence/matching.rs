@@ -462,7 +462,8 @@ pub(super) fn is_noise(name: &str, noise: &std::collections::BTreeSet<usize>) ->
         return noise.contains(&i);
     }
     mode_scalar(rest, usize::MAX).is_some_and(|(head, _, mode)| {
-        matches!(head.trim(), "f im" | "n_B im" | "k_y im" | "alpha" | "loss") && noise.contains(&mode)
+        matches!(head.trim(), "f im" | "n_B im" | "k_y im" | "alpha" | "alpha_db_per_um" | "loss" | "Q_rad")
+            && noise.contains(&mode)
     })
 }
 
@@ -577,7 +578,8 @@ pub(super) fn skip_scalar_reason(name: &str) -> Option<&'static str> {
         | "scalar symbolic_count"
         | "scalar rom_dim"
         | "scalar max_prom_residual"
-        | "scalar rom_sweep_seconds" => Some("solver telemetry scalar, not a physical observable: not counted"),
+        | "scalar rom_sweep_seconds"
+        | "scalar maxwell_raw_asymmetry_rel" => Some("solver telemetry scalar, not a physical observable: not counted"),
         _ => None,
     }
 }

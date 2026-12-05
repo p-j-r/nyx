@@ -195,6 +195,193 @@ fn eigenvalue_of(sol: &Solution, cavity: bool) -> Result<(f64, f64), Error> {
     }
 }
 
+/// Spherical/cylindrical mode classification (`TE`/`TM`/`hybrid`, `m`, radial order `n_r`, axial order `n_z`,
+/// and estimated angular order `l_est`) for axisymmetric 2D resonators (`P2-3`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct AxisymmetricModeClass {
+    pub pol: String,
+    pub m: i64,
+    pub n_r: usize,
+    pub n_z: usize,
+    pub l_est: usize,
+    pub radial_e_fraction: f64,
+    pub azimuthal_fraction: f64,
+    pub label: String,
+}
+
+fn count_profile_peaks(bins: &[f64]) -> usize {
+    let max_val = bins.iter().copied().fold(0.0_f64, f64::max);
+    if max_val <= 0.0 {
+        return 1;
+    }
+    let thresh = 0.05 * max_val;
+    let nz: Vec<f64> = bins.iter().copied().filter(|&v| v > 0.0).collect();
+    if nz.len() < 3 {
+        return 1;
+    }
+    let mut peaks = 0usize;
+    for i in 0..nz.len() {
+        let left_ok = i == 0 || nz[i] > nz[i - 1];
+        let right_ok = i + 1 == nz.len() || nz[i] >= nz[i + 1];
+        if left_ok && right_ok && nz[i] >= thresh {
+            peaks += 1;
+        }
+    }
+    peaks.max(1)
+}
+
+/// Classifies every mode of an `axisymmetric_modes` result as `TE`/`TM`/`hybrid` with `(m, n_r, n_z, l_est)` (`P2-3`).
+pub fn classify_axisymmetric_modes(mesh: &Mesh, result: &SolveResult) -> Result<Vec<AxisymmetricModeClass>, Error> {
+    let disc = crate::resolve_result_mixed(mesh, result)?;
+    if disc.dim != 2 {
+        return Err(Error::invalid("axisymmetric classification requires a 2D (r, z) mesh"));
+    }
+    let frame = FieldFrame::of(result).ok_or_else(|| Error::invalid("missing 'field frame' scalar"))?;
+    let outside = frame.outside;
+    let m_az = result
+        .scalars
+        .iter()
+        .find(|(k, _)| k == "azimuthal_order")
+        .and_then(|(_, v)| match v {
+            nyx_physics::Scalar::Num(x) => Some(x.round() as i64),
+            _ => None,
+        })
+        .unwrap_or(0);
+
+    let mut out = Vec::with_capacity(result.solutions.len());
+    for sol in &result.solutions {
+        let e = crate::mode_volume::find_e_fields(sol, "")?;
+        let nloc = e[0].nloc;
+        let space = crate::infer_cell_field_space(&disc, nloc)?;
+
+        #[derive(Clone, Copy)]
+        struct AxisymSample {
+            r: f64,
+            z: f64,
+            er: [f64; 2],
+            ez: [f64; 2],
+            e2: f64,
+            wt: f64,
+        }
+
+        let mut pts: Vec<AxisymSample> = Vec::new();
+        let mut tot_w = 0.0_f64;
+        let mut z_num = 0.0_f64;
+        let mut e_theta_tot = 0.0_f64;
+        let mut z_min = f64::INFINITY;
+        let mut z_max = f64::NEG_INFINITY;
+
+        crate::mode_volume::for_each_vol_quad_point(&disc, space, true, |ci, sh, wt, pt| {
+            let dom = disc.cell_labels[ci];
+            if outside.contains(&dom) {
+                return;
+            }
+            let base = ci * nloc;
+            let (err, eri) = crate::mode_volume::eval_cfield_at(e[frame.lateral], base, sh);
+            let (ezr, ezi) = crate::mode_volume::eval_cfield_at(e[frame.normal], base, sh);
+            let (etr, eti) = crate::mode_volume::eval_cfield_at(e[frame.propagation], base, sh);
+            let er2 = err * err + eri * eri;
+            let ez2 = ezr * ezr + ezi * ezi;
+            let et2 = etr * etr + eti * eti;
+            let e2 = er2 + ez2 + et2;
+            let r = pt[0].max(0.0);
+            let z = pt[1];
+            z_min = z_min.min(z);
+            z_max = z_max.max(z);
+            tot_w += wt * e2;
+            z_num += wt * e2 * z;
+            e_theta_tot += wt * et2;
+            pts.push(AxisymSample { r, z, er: [err, eri], ez: [ezr, ezi], e2, wt });
+        })?;
+
+        if tot_w <= 0.0 {
+            out.push(AxisymmetricModeClass {
+                pol: "unknown".into(),
+                m: m_az,
+                n_r: 1,
+                n_z: 1,
+                l_est: m_az.unsigned_abs() as usize,
+                radial_e_fraction: 0.0,
+                azimuthal_fraction: 0.0,
+                label: format!("unknown m={m_az}"),
+            });
+            continue;
+        }
+        let z_c = z_num / tot_w;
+        let mut e_sph_r_tot = 0.0_f64;
+        let mut r_sph_max = 0.0_f64;
+        for s in &pts {
+            let dz = s.z - z_c;
+            let rsph = s.r.hypot(dz);
+            r_sph_max = r_sph_max.max(rsph);
+            if rsph > 0.0 {
+                let re_rad = (s.r * s.er[0] + dz * s.ez[0]) / rsph;
+                let im_rad = (s.r * s.er[1] + dz * s.ez[1]) / rsph;
+                e_sph_r_tot += s.wt * (re_rad * re_rad + im_rad * im_rad);
+            }
+        }
+        let f_sph_r = (e_sph_r_tot / tot_w).clamp(0.0, 1.0);
+        let f_theta = (e_theta_tot / tot_w).clamp(0.0, 1.0);
+        let pol = if f_sph_r < 0.12 {
+            "TE"
+        } else if f_theta < 0.5 || f_sph_r >= 0.25 {
+            "TM"
+        } else {
+            "hybrid"
+        };
+
+        const NB: usize = 16;
+        let mut r_bins = [0.0_f64; NB];
+        let mut r_wt = [0.0_f64; NB];
+        let mut z_bins = [0.0_f64; NB];
+        let mut z_wt = [0.0_f64; NB];
+        let mut th_bins = [0.0_f64; NB];
+        let mut th_wt = [0.0_f64; NB];
+        let dz_span = (z_max - z_min).max(1e-30);
+        let r_span = r_sph_max.max(1e-30);
+        for s in &pts {
+            let rsph = s.r.hypot(s.z - z_c);
+            let ir = ((rsph / r_span) * (NB as f64)).min((NB - 1) as f64) as usize;
+            let iz = (((s.z - z_min) / dz_span) * (NB as f64)).min((NB - 1) as f64) as usize;
+            let th = s.r.atan2(s.z - z_c) / std::f64::consts::PI;
+            let it = ((th * (NB as f64)).floor().max(0.0)).min((NB - 1) as f64) as usize;
+            r_bins[ir] += s.wt * s.e2;
+            r_wt[ir] += s.wt;
+            z_bins[iz] += s.wt * s.e2;
+            z_wt[iz] += s.wt;
+            th_bins[it] += s.wt * s.e2;
+            th_wt[it] += s.wt;
+        }
+        for b in 0..NB {
+            if r_wt[b] > 0.0 {
+                r_bins[b] /= r_wt[b];
+            }
+            if z_wt[b] > 0.0 {
+                z_bins[b] /= z_wt[b];
+            }
+            if th_wt[b] > 0.0 {
+                th_bins[b] /= th_wt[b];
+            }
+        }
+        let n_r = count_profile_peaks(&r_bins);
+        let n_z = count_profile_peaks(&z_bins);
+        let n_th = count_profile_peaks(&th_bins);
+        let l_est = m_az.unsigned_abs() as usize + n_th.saturating_sub(1);
+        let label = format!("{pol} (m={m_az}, n_r={n_r}, n_z={n_z}, l~{l_est})");
+        out.push(AxisymmetricModeClass {
+            pol: pol.into(),
+            m: m_az,
+            n_r,
+            n_z,
+            l_est,
+            radial_e_fraction: f_sph_r,
+            azimuthal_fraction: f_theta,
+            label,
+        });
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -402,5 +589,111 @@ mod tests {
         // Ez = 2.0 everywhere -> int |Ez|^2 dV = 4 * 5/3 = 20/3
         let ez_energy: f64 = pin3.modes[0].samples.iter().map(|s| s.w * s.nor[0] * s.nor[0]).sum();
         assert!((ez_energy - 20.0 / 3.0).abs() < 1e-11, "3D Ez energy {ez_energy}");
+    }
+
+    #[test]
+    fn axisymmetric_te_and_tm_fields_are_classified_with_radial_and_axial_orders() {
+        use femcore::fem_mixed::LagrangeSpace;
+        use femcore::mesh::cells::CellMesh;
+        use femcore::mesh::mixed::MixedDiscretisation;
+
+        let mut cm = CellMesh::<2>::new();
+        cm.points = vec![[0.0, -1.0], [1.0, -1.0], [1.0, 1.0], [0.0, 1.0]];
+        cm.push_cell(CellType::Quad, &[0, 1, 2, 3], 1);
+        let md = MixedDiscretisation::from_cell_mesh(&cm).unwrap();
+        let stride = md.max_lagrange_nloc(LagrangeSpace::Order1);
+        let mut ex_tm = vec![0.0; stride];
+        let mut ez_tm = vec![0.0; stride];
+        for (a, &vi) in md.cell(0).iter().enumerate() {
+            let p = md.point(vi as usize);
+            ex_tm[a] = p[0];
+            ez_tm[a] = p[1];
+        }
+        let frame = FieldFrame { lateral: 0, normal: 2, propagation: 1, left_handed: false, outside: vec![] };
+        let res = SolveResult {
+            physics: "ems".into(),
+            study: "axisymmetric_modes".into(),
+            dim: 2,
+            order: 1,
+            solutions: vec![
+                // Mode 0: pure azimuthal E_theta = E_y -> spherical TE (radial E = 0)
+                Solution {
+                    label: "te".into(),
+                    value: Some(1.0e14),
+                    eigenvalue: Some([1.0e14, 0.0]),
+                    cell_fields: vec![
+                        CellField {
+                            name: "Ex".into(),
+                            unit: "V/m".into(),
+                            nloc: stride,
+                            re: vec![0.0; stride],
+                            im: vec![],
+                            sample_order: Some(1),
+                        },
+                        CellField {
+                            name: "Ey".into(),
+                            unit: "V/m".into(),
+                            nloc: stride,
+                            re: vec![1.0; stride],
+                            im: vec![],
+                            sample_order: Some(1),
+                        },
+                        CellField {
+                            name: "Ez".into(),
+                            unit: "V/m".into(),
+                            nloc: stride,
+                            re: vec![0.0; stride],
+                            im: vec![],
+                            sample_order: Some(1),
+                        },
+                    ],
+                    ..Default::default()
+                },
+                // Mode 1: purely radial E = (r, 0, z) -> spherical TM (radial_e_fraction ~ 1)
+                Solution {
+                    label: "tm".into(),
+                    value: Some(1.2e14),
+                    eigenvalue: Some([1.2e14, 0.0]),
+                    cell_fields: vec![
+                        CellField {
+                            name: "Ex".into(),
+                            unit: "V/m".into(),
+                            nloc: stride,
+                            re: ex_tm,
+                            im: vec![],
+                            sample_order: Some(1),
+                        },
+                        CellField {
+                            name: "Ey".into(),
+                            unit: "V/m".into(),
+                            nloc: stride,
+                            re: vec![0.0; stride],
+                            im: vec![],
+                            sample_order: Some(1),
+                        },
+                        CellField {
+                            name: "Ez".into(),
+                            unit: "V/m".into(),
+                            nloc: stride,
+                            re: ez_tm,
+                            im: vec![],
+                            sample_order: Some(1),
+                        },
+                    ],
+                    ..Default::default()
+                },
+            ],
+            scalars: vec![
+                ("field frame".into(), Scalar::Text(frame.to_text())),
+                ("azimuthal_order".into(), Scalar::Num(1.0)),
+            ],
+            ..Default::default()
+        };
+        let cls = classify_axisymmetric_modes(&Mesh::D2(cm), &res).unwrap();
+        assert_eq!(cls[0].pol, "TE");
+        assert_eq!(cls[0].m, 1);
+        assert!(cls[0].n_r >= 1 && cls[0].n_z >= 1 && cls[0].l_est >= 1);
+        assert_eq!(cls[1].pol, "TM");
+        assert!(cls[1].radial_e_fraction > 0.9);
     }
 }

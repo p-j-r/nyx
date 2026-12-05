@@ -14,6 +14,7 @@
 pub mod adapt3d;
 pub mod bvh3;
 pub mod cdt3d;
+pub mod curve2;
 pub mod curve3;
 pub mod geomdrive;
 pub mod geomdrive3;
@@ -301,7 +302,7 @@ pub(crate) fn mesh_evaluated_with_pml_report(
         simple_opts.max_cells = Some(effective_simple_max_cells(None));
     }
     let start = mesh_geom_2d_with_skip(ev, &simple_opts, &skip)?;
-    let (g, report) = match plan.mesher {
+    let (mut g, report) = match plan.mesher {
         Mesher::Simple => (start, None),
         Mesher::Adaptive(a) => {
             let metrics = a_priori_metrics(&start, &plan.opts, &a)?;
@@ -309,6 +310,9 @@ pub(crate) fn mesh_evaluated_with_pml_report(
             (g, Some(r))
         }
     };
+    if plan.opts.curved {
+        crate::meshing::curve2::curve_boundary_edges_2d(&mut g);
+    }
     if use_structured {
         let (g, pml_rep) = structured_pml_with_curved(g, plan.opts.curved)?;
         Ok((g, report, Some(pml_rep)))
@@ -344,6 +348,7 @@ pub fn mesh_evaluated_native_report_with_active(
         &[],
         &warnings,
     );
+    let warnings = report.warnings.clone();
     Ok((mesh, labels, eval, adapt, report, warnings))
 }
 
@@ -363,7 +368,7 @@ pub(crate) fn mesh_evaluated_native_inner_with_active(
         simple_opts.max_cells = Some(effective_simple_max_cells(None));
     }
     let start = mesh_geom_2d_with_skip(ev, &simple_opts, &skip)?;
-    let (g, adapt) = match plan.mesher {
+    let (mut g, adapt) = match plan.mesher {
         Mesher::Simple => (start, None),
         Mesher::Adaptive(a) => {
             let metrics = a_priori_metrics(&start, &plan.opts, &a)?;
@@ -371,6 +376,9 @@ pub(crate) fn mesh_evaluated_native_inner_with_active(
             (g, Some(r))
         }
     };
+    if plan.opts.curved {
+        crate::meshing::curve2::curve_boundary_edges_2d(&mut g);
+    }
     if use_structured {
         let (labels, eval, warnings) = (g.labels.clone(), g.eval.clone(), g.warnings.clone());
         match structured_pml_native_with_curved(g, plan.opts.curved)? {
@@ -468,6 +476,7 @@ pub fn mesh_for_sizing_native_with_active(
         &wave_sizes,
         &warnings,
     );
+    let warnings = report.warnings.clone();
     Ok((mesh, labels, eval, adapt, report, warnings))
 }
 
@@ -561,6 +570,10 @@ fn mesh_waves_2d_phys(
             (g, Some(r))
         }
     };
+    let mut g = g;
+    if plan.opts.curved {
+        crate::meshing::curve2::curve_boundary_edges_2d(&mut g);
+    }
     Ok((g, report, use_structured))
 }
 
@@ -846,12 +859,12 @@ fn mesh_3d_physical_interior(
         start_opts.max_cells = Some(effective_simple_max_cells(None));
     }
     let (mut g, _) = geomdrive3::mesh_geom_3d_with(ev, &start_opts, &start_sizes)?;
-    if let Some(w) = cdt_fallback_warning {
-        g.warnings.push(w);
-    }
     let (mut g, report) = match plan.mesher {
         Mesher::Simple => (g, None),
         Mesher::Adaptive(a) => {
+            // Discard pre-adaptation seed-mesh volume/facet audit warnings; the final adapted mesh
+            // is audited in `summarise_native_mesh` after metric adaptation and surface projection.
+            g.warnings.clear();
             let geo = adapt3d::vertex_sizes3(&g, &plan.opts, &a, false)?;
             let mut size = geo;
             if waves.is_some() {
@@ -882,6 +895,9 @@ fn mesh_3d_physical_interior(
             (g, Some(r))
         }
     };
+    if let Some(w) = cdt_fallback_warning {
+        g.warnings.push(w);
+    }
     if curve_after_adapt {
         let dom = geomdrive3::GeomDomain3::new_with(
             &g.eval,
@@ -1005,8 +1021,17 @@ fn layer_has_union_hole(st: &geom::stack::LayerStack) -> bool {
     false
 }
 
-fn uses_prismatic_stack_mesher(
+pub(crate) fn uses_prismatic_stack_mesher(
     ev: &Evaluated,
+    plan: &MeshPlan,
+    use_structured: bool,
+) -> bool {
+    uses_prismatic_stack_mesher_with_active(ev, plan, use_structured, None)
+}
+
+fn uses_prismatic_stack_mesher_with_active(
+    ev: &Evaluated,
+    plan: &MeshPlan,
     use_structured: bool,
     active_domains: Option<&[String]>,
 ) -> bool {
@@ -1014,57 +1039,96 @@ fn uses_prismatic_stack_mesher(
     if cx.has_sheets() {
         return cx.stack.is_some();
     }
+    let Some(st) = cx.stack.as_ref() else {
+        return false;
+    };
+    let all_stack_faces = cx.faces.iter().all(|f| {
+        matches!(
+            f.geom,
+            geom::complex::FaceGeom::Cap { .. } | geom::complex::FaceGeom::Lateral { .. }
+        )
+    });
+    if !all_stack_faces {
+        return false;
+    }
     if use_structured
         && ev
             .pml_regions()
             .iter()
             .any(|p| p.coord == geom::model::PmlCoordKind::Cylindrical && p.r_in > 0.0)
-        && cx.stack.is_some()
-        && cx.faces.iter().all(|f| {
-            matches!(
-                f.geom,
-                geom::complex::FaceGeom::Cap { .. } | geom::complex::FaceGeom::Lateral { .. }
-            )
-        })
     {
         return true;
     }
-    if active_domains.is_some() || !ev.periodic_pairs().is_empty() {
+    if st.overlay.regions.is_empty() {
         return false;
     }
-    let Some(st) = cx.stack.as_deref() else {
-        return false;
-    };
-    let pure_prismatic = !st.overlay.regions.is_empty()
-        && cx.faces.iter().all(|f| {
-            matches!(
-                f.geom,
-                geom::complex::FaceGeom::Cap { .. } | geom::complex::FaceGeom::Lateral { .. }
-            )
-        });
-    if !pure_prismatic {
-        return false;
-    }
-    // Route non-periodic pure-prismatic stacks with holed/annular faces or z-sandwiched cavities
-    // (such as coaxial lines, through-vias, or hollow bores) through the conformal 2.5D prism-split
-    // mesher so sharp hole rims are never chamfered by the BCC lattice fallback.
-    let has_holed_cap = layer_has_union_hole(st);
-    let has_z_cavity = (0..st.overlay.regions.len()).any(|c| {
-        let mut saw_solid_below = false;
-        let mut saw_void_after_solid = false;
-        for l in &st.layers {
-            if l.region_of.get(c).copied().flatten().is_some() {
-                if saw_void_after_solid {
-                    return true;
+    if active_domains.is_none() && ev.periodic_pairs().is_empty() {
+        // Route non-periodic pure-prismatic stacks with holed/annular faces or z-sandwiched cavities
+        // (such as coaxial lines, through-vias, or hollow bores) through the conformal 2.5D prism-split
+        // mesher so sharp hole rims are never chamfered by the BCC lattice fallback.
+        let has_holed_cap = layer_has_union_hole(st);
+        let has_z_cavity = (0..st.overlay.regions.len()).any(|c| {
+            let mut saw_solid_below = false;
+            let mut saw_void_after_solid = false;
+            for l in &st.layers {
+                if l.region_of.get(c).copied().flatten().is_some() {
+                    if saw_void_after_solid {
+                        return true;
+                    }
+                    saw_solid_below = true;
+                } else if saw_solid_below {
+                    saw_void_after_solid = true;
                 }
-                saw_solid_below = true;
-            } else if saw_solid_below {
-                saw_void_after_solid = true;
+            }
+            false
+        });
+        if has_holed_cap || has_z_cavity {
+            return true;
+        }
+    }
+    // Route Z-axis planar layered stacks (`Cap | Lateral` only, full overlay present, no lateral periodic
+    // walls on `Simple` meshes) to the graded prismatic slab mesher when either an active Z-slab is thin
+    // (`< 0.5 * opts.h`) or a region `SizeRule` sets `min_layers > 0` or `h < 0.5 * opts.h`.
+    if !matches!(plan.mesher, Mesher::Simple) || st.axis != geom::model::Axis::Z {
+        return false;
+    }
+    let has_lateral_periodic = ev
+        .periodic_pairs()
+        .iter()
+        .any(|pp| pp.translation[0].abs() > cx.tol || pp.translation[1].abs() > cx.tol);
+    if has_lateral_periodic {
+        return false;
+    }
+    let nr = ev.regions().len();
+    let mut skip_reg = vec![false; nr];
+    if use_structured {
+        for p in ev.pml_regions() {
+            if (p.region as usize) < nr {
+                skip_reg[p.region as usize] = true;
             }
         }
-        false
+    }
+    let is_meshable = |r: u32| -> bool {
+        let idx = r as usize;
+        idx < nr
+            && !skip_reg[idx]
+            && !matches!(
+                ev.regions()[idx].kind,
+                geom::model::RegionKind::Hole | geom::model::RegionKind::Void
+            )
+    };
+    let h_half = 0.5 * plan.opts.h;
+    let has_thin_slab = st.layers.iter().any(|l| {
+        let span = l.z1 - l.z0;
+        span > 0.0 && span < h_half && l.region_of.iter().flatten().any(|&r| is_meshable(r))
     });
-    has_holed_cap || has_z_cavity
+    let has_region_rule = ev.size_rules().iter().any(|rule| {
+        rule.entities.kind == geom::select::EntityKind::Regions
+            && rule.entities.ids.iter().any(|&r| is_meshable(r))
+            && (rule.min_layers.is_some_and(|ml| ml > 0.0)
+                || rule.h.is_some_and(|rh| rh > 0.0 && rh < h_half))
+    });
+    has_thin_slab || has_region_rule
 }
 
 /// Meshes a 3D model (ADR 40, 50, 51, 52).
@@ -1074,7 +1138,7 @@ fn mesh_3d_plan(
     waves: Option<(&Sizing, &PhysicsSizing)>,
 ) -> Result<(MeshedGeom, Option<AdaptReport>, Option<PmlReport>), String> {
     let use_structured = plan.pml.is_structured(!ev.pml_regions().is_empty());
-    if uses_prismatic_stack_mesher(&ev, use_structured, None) {
+    if uses_prismatic_stack_mesher(&ev, plan, use_structured) {
         return sheet3d::mesh_sheet_stack_3d_with_pml(ev, plan, waves);
     }
     let (g, report, use_structured) = mesh_3d_physical_interior(ev, plan, waves, None)?;
@@ -1093,7 +1157,7 @@ fn mesh_3d_plan_native(
     active_domains: Option<&[String]>,
 ) -> Result<NativeRawTuple, String> {
     let use_structured = plan.pml.is_structured(!ev.pml_regions().is_empty());
-    if uses_prismatic_stack_mesher(&ev, use_structured, active_domains) {
+    if uses_prismatic_stack_mesher_with_active(&ev, plan, use_structured, active_domains) {
         return sheet3d::mesh_sheet_stack_3d_native(ev, plan, waves);
     }
     let (g, report, use_structured) = mesh_3d_physical_interior(ev, plan, waves, active_domains)?;
@@ -1913,22 +1977,31 @@ fn try_morph_mesh_owned(
         return Err(ev);
     }
 
-    let want_curve = dim == 3 && (prev_mesh.mesh.has_curved() || plan.opts.curved);
+    let want_curve = (dim == 2 || dim == 3) && (prev_mesh.mesh.has_curved() || plan.opts.curved);
     if want_curve {
-        let use_structured = plan.pml.is_structured(!ev.pml_regions().is_empty());
-        let skip = pml_skip_mask(&ev, use_structured);
-        let Ok(dom) = geomdrive3::GeomDomain3::new_with(
-            &ev,
-            &new_labels,
-            plan.opts.h,
-            &Sizes3 {
-                region_h: vec![],
-                skip,
-            },
-        ) else {
-            return Err(ev);
-        };
-        curve3::curve_solver_mesh_with_complex3(&mut mesh, &dom, ev.complex3(), Some(&new_labels));
+        if dim == 2 {
+            crate::meshing::curve2::project_curved_edges_2d(&ev, &new_labels, &mut mesh);
+        } else {
+            let use_structured = plan.pml.is_structured(!ev.pml_regions().is_empty());
+            let skip = pml_skip_mask(&ev, use_structured);
+            let Ok(dom) = geomdrive3::GeomDomain3::new_with(
+                &ev,
+                &new_labels,
+                plan.opts.h,
+                &Sizes3 {
+                    region_h: vec![],
+                    skip,
+                },
+            ) else {
+                return Err(ev);
+            };
+            curve3::curve_solver_mesh_with_complex3(
+                &mut mesh,
+                &dom,
+                ev.complex3(),
+                Some(&new_labels),
+            );
+        }
     }
 
     let Ok(cells) = Mesh::from_solver_mesh(&mesh) else {

@@ -38,6 +38,67 @@ fn lap(t: &mut Instant, what: &str) {
     *t = Instant::now();
 }
 
+/// Emits P6-1 extended Bloch scalars (`alpha_db_per_um`, `Q_rad`, `coupling_angle_deg`) identically for simplex & mixed solves.
+#[allow(clippy::too_many_arguments)]
+fn push_bloch_extra_scalars(
+    scalars: &mut Vec<(String, Scalar)>,
+    mode_scalars: &mut Vec<nyx_physics::ModeScalarMeta>,
+    mode_index: usize,
+    mode_num: usize,
+    freq_hz: f64,
+    period_y: f64,
+    n_b: C,
+    k_y: C,
+    alpha_db_cm: f64,
+    vg: f64,
+) {
+    nyx_physics::push_mode_scalar(
+        scalars,
+        mode_scalars,
+        mode_index,
+        "alpha_db_per_um",
+        "dB/um",
+        format!("alpha_db_per_um {mode_num} (dB/um)"),
+        Scalar::Num(alpha_db_cm * 1e-4),
+    );
+    if k_y.im.abs() > 1e-12 * k_y.re.abs().max(1e-30) && n_b.re.abs() > 1e-12 {
+        let q_rad = if vg.abs() > 1e-9 * C0 {
+            let n_g = C0 / vg;
+            if n_g.is_finite() && n_g > 0.0 {
+                0.5 * (k_y.re.abs() / k_y.im.abs()) * (n_g / n_b.re.abs())
+            } else {
+                0.5 * n_b.re.abs() / n_b.im.abs()
+            }
+        } else {
+            0.5 * n_b.re.abs() / n_b.im.abs()
+        };
+        nyx_physics::push_mode_scalar(
+            scalars,
+            mode_scalars,
+            mode_index,
+            "Q_rad",
+            "",
+            format!("Q_rad {mode_num}"),
+            Scalar::Num(q_rad),
+        );
+    }
+    if freq_hz > 0.0 && period_y > 0.0 {
+        let lam0 = C0 / freq_hz;
+        let sin_theta = n_b.re - lam0 / period_y;
+        if sin_theta.abs() <= 1.0 && sin_theta.is_finite() {
+            nyx_physics::push_mode_scalar(
+                scalars,
+                mode_scalars,
+                mode_index,
+                "coupling_angle_deg",
+                "deg",
+                format!("coupling_angle_deg {mode_num} (deg)"),
+                Scalar::Num(sin_theta.asin().to_degrees()),
+            );
+        }
+    }
+}
+
 /// Conversion factor `20 / (100 * ln 10)` turning `-Im(k_y)` (`1/m` amplitude decay) into power attenuation in `dB/cm`.
 const ALPHA_DB_PER_CM_FROM_NEG_IM_KY: f64 = 0.086_858_896_380_650_36;
 
@@ -664,6 +725,18 @@ pub fn bloch_fields_cells(
                 Scalar::Num(C0 / m_metrics.vg),
             );
         }
+        push_bloch_extra_scalars(
+            &mut scalars,
+            &mut mode_scalars,
+            j,
+            mode_num,
+            asm.freq,
+            asm.period_y,
+            n_b,
+            k_y,
+            alpha_db_cm,
+            m_metrics.vg,
+        );
         nyx_physics::push_mode_scalar(
             &mut scalars,
             &mut mode_scalars,
@@ -1225,6 +1298,18 @@ pub fn bloch_fields_cells_mixed(
                 Scalar::Num(C0 / m_metrics.vg),
             );
         }
+        push_bloch_extra_scalars(
+            &mut scalars,
+            &mut mode_scalars,
+            j,
+            mode_num,
+            asm.freq,
+            asm.period_y,
+            n_b,
+            k_y,
+            alpha_db_cm,
+            m_metrics.vg,
+        );
         nyx_physics::push_mode_scalar(
             &mut scalars,
             &mut mode_scalars,

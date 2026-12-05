@@ -84,7 +84,7 @@ pub fn compute_sensitivity(
         Study::Fdtd(..) => crate::fdtd::adjoint::compute_fdtd_sensitivity(mesh, ctx, &base_problem, req),
         Study::NonlinearDriven(_) => nonlinear_driven_sensitivity(mesh, ctx, &base_problem, req),
         Study::NonlinearModes(_) => nonlinear_modes_sensitivity(mesh, ctx, &base_problem, req),
-        Study::AxisymmetricModes { .. } | Study::Dgtd(_) => Err(Error::Unsupported(
+        Study::AxisymmetricModes { .. } | Study::BlochBands(_) | Study::Dgtd(_) => Err(Error::Unsupported(
             "sensitivity is supported on linear modes, cavity, bloch, driven, eme, and fdtd studies".into(),
         )),
     }
@@ -1807,7 +1807,7 @@ fn driven_sensitivity(
                     let mut inv_sqrt_zw = vec![0.0; p_ports];
                     for p in 0..p_ports {
                         let (zw, _, _, _) = asm.ports[p].excitation_coeffs(w, &asm.waveports, &asm.floquet_ports);
-                        inv_sqrt_zw[p] = 1.0 / zw.max(1e-30).sqrt();
+                        inv_sqrt_zw[p] = crate::driven::inv_sqrt_2z(zw);
                         let mut v_pq = c(0.0, 0.0);
                         for i in 0..r {
                             v_pq += xr_k[in_port][i] * b_recv[i][p];
@@ -1889,7 +1889,7 @@ fn driven_sensitivity(
             let mut inv_sqrt_zw = vec![0.0; p_ports];
             for p in 0..p_ports {
                 let (zw, _, _, _) = asm.ports[p].excitation_coeffs(w, &asm.waveports, &asm.floquet_ports);
-                inv_sqrt_zw[p] = 1.0 / zw.max(1e-30).sqrt();
+                inv_sqrt_zw[p] = crate::driven::inv_sqrt_2z(zw);
                 let v_pq = asm.ports[p].recv_dot(y_in);
                 let delta = if p == in_port { c(1.0, 0.0) } else { c(0.0, 0.0) };
                 s_col[p] = v_pq * inv_sqrt_zw[p] - delta;
@@ -2071,8 +2071,8 @@ fn driven_sensitivity(
                 let (zwm, _, _, _) = asm_m.ports[p].excitation_coeffs(w, &asm_m.waveports, &asm_m.floquet_ports);
                 let y_on_p: Vec<C> = pair.x_red.iter().zip(&asm_p.d_ruiz).map(|(&x, &d)| x / d).collect();
                 let y_on_m: Vec<C> = pair.x_red.iter().zip(&asm_m.d_ruiz).map(|(&x, &d)| x / d).collect();
-                let sp_exp = asm_p.ports[p].recv_dot(&y_on_p) / zwp.max(1e-30).sqrt();
-                let sm_exp = asm_m.ports[p].recv_dot(&y_on_m) / zwm.max(1e-30).sqrt();
+                let sp_exp = asm_p.ports[p].recv_dot(&y_on_p) * crate::driven::inv_sqrt_2z(zwp);
+                let sm_exp = asm_m.ports[p].recv_dot(&y_on_m) * crate::driven::inv_sqrt_2z(zwm);
                 inner += mu_pq * (sp_exp - sm_exp) * inv_2h;
             }
             total += 2.0 * inner.re;
@@ -2428,10 +2428,10 @@ fn solve_real_transpose_adjoint(jac: &RCsr, rhs: &[f64]) -> Result<Vec<f64>, Err
     }
     let jac_t = jac.transpose();
     let solver = DirectSolver::new_general_lu(&jac_t).map_err(Error::Solver)?;
-    let mut lam = solver.solve(rhs);
+    let mut lam = solver.try_solve(rhs).map_err(Error::Solver)?;
     let ax = jac_t.matvec(&lam);
     let residual: Vec<f64> = rhs.iter().zip(&ax).map(|(&r, &v)| r - v).collect();
-    let dlam = solver.solve(&residual);
+    let dlam = solver.try_solve(&residual).map_err(Error::Solver)?;
     for (l, &dl) in lam.iter_mut().zip(&dlam) {
         *l += dl;
     }
@@ -2562,7 +2562,7 @@ fn nonlinear_driven_sensitivity(
                 b_unit[*out_port] / rd0
             } else {
                 let (zw, _, _, _) = h.ports[*out_port].excitation_coeffs(w_h, &h.waveports, &h.floquet_ports);
-                c(1.0 / zw.max(1e-30).sqrt(), 0.0)
+                c(crate::driven::inv_sqrt_2z(zw), 0.0)
             };
             let pre = b_step[*out_port].conj() * alpha_p * (2.0 * sym_p * weight / p_in_ref);
             let base = offsets[h_idx];

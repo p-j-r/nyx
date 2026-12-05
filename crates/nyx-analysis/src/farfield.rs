@@ -1618,6 +1618,30 @@ pub fn farfield_with_params(mesh: &Mesh, result: &SolveResult, params: &Value) -
     let (eth_re, eth_im) = split(&e_th);
     let (eph_re, eph_im) = split(&e_ph);
     let (en, hn) = sampler.field_names();
+    let outside = FieldFrame::of(result).map(|f| f.outside).unwrap_or_default();
+    let domain_names = crate::mode_volume::parse_domain_names(params);
+    let domain_props = crate::mode_volume::parse_domain_props(params, &domain_names, &outside);
+    let mut u_elec = 0.0_f64;
+    let mut u_mag = 0.0_f64;
+    let nloc = sampler.e[0].nloc;
+    crate::mode_volume::for_each_vol_quad_point(sampler.disc(), sampler.space, false, |ci, sh, wt, _pt| {
+        let dom = sampler.disc().cell_labels[ci];
+        let (eps_r, skipped) =
+            domain_props.get(&dom).map_or((medium.eps_r, outside.contains(&dom)), |p| (p.eps_r, p.is_pml));
+        if skipped {
+            return;
+        }
+        let e2 = crate::mode_volume::eval_e_norm_sq(sampler.e, ci * nloc, sh);
+        u_elec += 0.25 * EPS0 * eps_r * e2 * wt;
+        if let Some(h) = sampler.h {
+            let h2 = crate::mode_volume::eval_e_norm_sq(h, ci * nloc, sh);
+            u_mag += 0.25 * MU0 * medium.mu_r * h2 * wt;
+        }
+    })?;
+    let u_stored_j = if sampler.has_h() { u_elec + u_mag } else { 2.0 * u_elec };
+    let omega_rad_s = 2.0 * PI * medium.freq_hz;
+    let q_rad_farfield = (u_stored_j > 0.0 && p_ff > 0.0).then_some(omega_rad_s * u_stored_j / p_ff);
+    let q_rad_flux = (u_stored_j > 0.0 && p_flux > 0.0).then_some(omega_rad_s * u_stored_j / p_flux);
     let mut out = json!({
         "analysis": "farfield",
         "solution": sel.solution, "e_fields": en, "h_fields": hn,
@@ -1625,6 +1649,7 @@ pub fn farfield_with_params(mesh: &Mesh, result: &SolveResult, params: &Value) -
         "wavelength_m": medium.wavelength(), "k_per_m": medium.k(), "eta_ohm": medium.eta(),
         "equivalence": eq.label(), "surface": surface_json(&surf, kind_of(&spec)),
         "P_rad_farfield_w": p_ff, "P_rad_flux_w": p_flux,
+        "U_stored_j": u_stored_j, "Q_rad_farfield": q_rad_farfield, "Q_rad_flux": q_rad_flux,
         "power_balance_rel": if p_flux != 0.0 { (p_ff - p_flux).abs() / p_flux.abs() } else { f64::NAN },
         "D_max": dmax, "D_max_dbi": 10.0 * dmax.log10(),
         "D_max_theta_deg": theta_deg.get(imax / np.max(1)), "D_max_phi_deg": phi_deg.get(imax % np.max(1)),
@@ -1869,5 +1894,106 @@ mod tests {
         let a = par_map(1000, 1, f);
         let b = par_map(1000, 7, f);
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn cavity_plane_wave_radiation_q_and_stored_energy_are_consistent() {
+        use femcore::mesh::cells::{CellMesh, CellType};
+        use femcore::mesh::mixed::MixedDiscretisation;
+        use nyx_physics::{CellField, Solution};
+
+        let l = 1.0e-6;
+        let mut cm = CellMesh::<3>::new();
+        cm.points = vec![
+            [0.0, 0.0, 0.0],
+            [l, 0.0, 0.0],
+            [l, l, 0.0],
+            [0.0, l, 0.0],
+            [0.0, 0.0, l],
+            [l, 0.0, l],
+            [l, l, l],
+            [0.0, l, l],
+        ];
+        cm.push_cell(CellType::Hex, &[0, 1, 2, 3, 4, 5, 6, 7], 1);
+        let md = MixedDiscretisation::from_cell_mesh(&cm).unwrap();
+        let stride = md.max_lagrange_nloc(LagrangeSpace::Order1);
+        let freq = 200.0e12;
+        let eta0 = (MU0 / EPS0).sqrt();
+        let e0 = 10.0;
+        let h0 = e0 / eta0;
+        let res = SolveResult {
+            physics: "ems".into(),
+            study: "cavity".into(),
+            dim: 3,
+            order: 1,
+            solutions: vec![Solution {
+                label: "c1".into(),
+                value: Some(freq),
+                eigenvalue: Some([freq, 0.0]),
+                cell_fields: vec![
+                    CellField {
+                        name: "Ex".into(),
+                        unit: "V/m".into(),
+                        nloc: stride,
+                        re: vec![e0; stride],
+                        im: vec![],
+                        sample_order: Some(1),
+                    },
+                    CellField {
+                        name: "Ey".into(),
+                        unit: "V/m".into(),
+                        nloc: stride,
+                        re: vec![0.0; stride],
+                        im: vec![],
+                        sample_order: Some(1),
+                    },
+                    CellField {
+                        name: "Ez".into(),
+                        unit: "V/m".into(),
+                        nloc: stride,
+                        re: vec![0.0; stride],
+                        im: vec![],
+                        sample_order: Some(1),
+                    },
+                    CellField {
+                        name: "Hx".into(),
+                        unit: "A/m".into(),
+                        nloc: stride,
+                        re: vec![0.0; stride],
+                        im: vec![],
+                        sample_order: Some(1),
+                    },
+                    CellField {
+                        name: "Hy".into(),
+                        unit: "A/m".into(),
+                        nloc: stride,
+                        re: vec![h0; stride],
+                        im: vec![],
+                        sample_order: Some(1),
+                    },
+                    CellField {
+                        name: "Hz".into(),
+                        unit: "A/m".into(),
+                        nloc: stride,
+                        re: vec![0.0; stride],
+                        im: vec![],
+                        sample_order: Some(1),
+                    },
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let params = json!({
+            "eps_r": 1.0,
+            "surface": { "kind": "plane", "axis": 2, "position": 0.5 * l, "normal_sign": 1.0, "lo": [0.0, 0.0], "hi": [l, l] }
+        });
+        let out = farfield_with_params(&Mesh::D3(cm), &res, &params).unwrap();
+        let u_want = 0.25 * (EPS0 * e0 * e0 + MU0 * h0 * h0) * l * l * l;
+        let p_want = 0.5 * e0 * h0 * l * l;
+        let q_want = 2.0 * PI * freq * u_want / p_want;
+        assert!((out["U_stored_j"].as_f64().unwrap() - u_want).abs() < 1e-12 * u_want);
+        assert!((out["P_rad_flux_w"].as_f64().unwrap() - p_want).abs() < 1e-12 * p_want);
+        assert!((out["Q_rad_flux"].as_f64().unwrap() - q_want).abs() < 1e-12 * q_want);
     }
 }

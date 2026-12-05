@@ -9,16 +9,79 @@ use crate::solid::Setup;
 use femcore::fem_mixed::{LagrangeSpace, MixedLagrangeDofMap};
 use femcore::linalg::csr::RCsr as Csr;
 use femcore::linalg::csr::{c, CCsr, C};
-use femcore::linalg::driver::eigs_complex;
+use femcore::linalg::driver::{eigs_complex, eigs_sym, eigs_sym_indefinite, EigOpts};
 use femcore::mesh::mixed::{FacetType, MixedDiscretisation, QUAD_EDGES, TRI_EDGES};
 use femcore::periodic::{congruence, match_vertices, nodal_relations, phase_factor, Reduction};
 use femcore::props::Periodic;
-use nyx_physics::{cell_fields_of, Discretisation, Mesh, Scalar, Solution, SolveResult};
+use nyx_physics::{
+    cell_fields_of, DiagnosticSeverity, DiagnosticWarning, Discretisation, Mesh, Scalar, Solution, SolveResult,
+    SolverDiagnostics,
+};
 use std::collections::{BTreeSet, HashMap};
 use std::time::Instant;
 
 fn to_complex(a: &Csr) -> CCsr {
     a.to_complex()
+}
+
+fn can_use_real_floquet(spec: &Problem, cell_labels: &[i32]) -> Result<bool, String> {
+    if spec.periodic.is_empty() || !spec.periodic.iter().all(|p| p.phase.sin().abs() < 1e-12) {
+        return Ok(false);
+    }
+    let has_pml = spec.materials.has_pml();
+    let has_lrb = spec.bcs.iter().any(|b| matches!(b.kind, BcKind::LowReflecting));
+    let eta_s = crate::solid::problem_cell_loss_factors(spec, cell_labels);
+    let has_loss = crate::solid::has_any_loss(&eta_s);
+    let eta6 = crate::solid::problem_cell_viscosity(spec, cell_labels)?;
+    let has_viscosity = crate::solid::has_any_viscosity(&eta6);
+    let is_non_symmetric = spec.materials.is_non_symmetric();
+    Ok(!has_pml && !has_lrb && !has_viscosity && !has_loss && !is_non_symmetric)
+}
+
+fn is_unconstrained_zero_phase(spec: &Problem, fixed: &[usize]) -> bool {
+    !spec.periodic.is_empty()
+        && fixed.is_empty()
+        && spec.periodic.iter().all(|p| (phase_factor(p.phase) - c(1.0, 0.0)).norm() < 1e-12)
+}
+
+fn attach_floquet_warnings(
+    result: &mut SolveResult,
+    unconstrained_zero_phase: bool,
+    requested_modes: usize,
+    kc: &CCsr,
+    mc: &CCsr,
+) {
+    let f_char = (crate::diag::estimate_omega2_scale(kc, mc).sqrt() / (2.0 * std::f64::consts::PI)).max(1.0);
+    if unconstrained_zero_phase {
+        let n_rigid = result.solutions.iter().filter(|s| s.value.is_some_and(|f| f.abs() <= 1e-5 * f_char)).count();
+        if n_rigid > 0 {
+            let msg = format!(
+                "Floquet periodic solve at phase = 0 with no fixed boundaries includes {n_rigid} rigid-body zero-frequency mode(s); increase n_modes or set f_search > 0 to capture additional elastic modes"
+            );
+            let diag = result.diagnostics.get_or_insert_with(SolverDiagnostics::default);
+            if !diag.warnings.iter().any(|w| w.code == "floquet_rigid_body_modes") {
+                diag.warnings.push(DiagnosticWarning {
+                    code: "floquet_rigid_body_modes".into(),
+                    severity: DiagnosticSeverity::Warning,
+                    message: msg.clone(),
+                });
+                result.log.push(msg);
+            }
+        }
+    }
+    if result.solutions.len() < requested_modes {
+        let msg =
+            format!("Floquet eigensolver returned {} of {} requested mode(s)", result.solutions.len(), requested_modes);
+        let diag = result.diagnostics.get_or_insert_with(SolverDiagnostics::default);
+        if !diag.warnings.iter().any(|w| w.code == "incomplete_eigenmodes") {
+            diag.warnings.push(DiagnosticWarning {
+                code: "incomplete_eigenmodes".into(),
+                severity: DiagnosticSeverity::Warning,
+                message: msg.clone(),
+            });
+            result.log.push(msg);
+        }
+    }
 }
 
 /// Builds Floquet-periodic DOF relations `(dest_dof, src_dof, exp(-i phase))` directly on a
@@ -248,9 +311,8 @@ pub(crate) fn solve_floquet_with_loss(
     let red = Reduction::build(n, &relations, &st.fixed);
     let pm = red.prolong();
     let nred = red.n_reduced();
-    if n_modes < 1 || n_modes + 1 >= nred {
-        return Err("number of modes must be between 1 and the number of free dofs".into());
-    }
+    crate::diag::check_mode_count_for_dofs(n_modes, nred, "free dofs")?;
+    let unconstrained_zero_phase = is_unconstrained_zero_phase(spec, &st.fixed);
     let k_complex =
         crate::solid::structural_loss_k_complex_simplex(mesh, &st.c6, &eta_s, order, spec.plane, spec.thickness, k);
     let kc = congruence(&pm, &k_complex);
@@ -266,7 +328,7 @@ pub(crate) fn solve_floquet_with_loss(
         let q = crate::solid::solve_qep_normalized(&kc, &cc, &mc, f_search, n_modes, 1e-10)?;
         let freqs: Vec<C> = q.omegas.iter().map(|w| *w / (2.0 * std::f64::consts::PI)).collect();
         let vecs: Vec<Vec<C>> = q.vectors.iter().map(|v| red.expand(v)).collect();
-        return Ok(crate::solid::build_damped_eigen_result(
+        let mut out = crate::solid::build_damped_eigen_result(
             order,
             d,
             n,
@@ -285,10 +347,21 @@ pub(crate) fn solve_floquet_with_loss(
                 let (flds, cells) = crate::solid::complex_mode_fields(mesh, order, u);
                 (flds, cell_fields_of(&cells))
             },
-        ));
+        );
+        attach_floquet_warnings(&mut out, unconstrained_zero_phase, n_modes, &kc, &mc);
+        return Ok(out);
     }
-    let sigma = if f_search > 0.0 { (2.0 * std::f64::consts::PI * f_search).powi(2) } else { -1.0 };
-    let pairs = eigs_complex(&kc, &mc, c(sigma, 0.0), n_modes, 1e-9, 500)?;
+    let sigma = if f_search > 0.0 {
+        (2.0 * std::f64::consts::PI * f_search).powi(2)
+    } else {
+        crate::diag::zero_search_shift(&kc, &mc)
+    };
+    let use_dense = crate::diag::use_small_dense_gep(nred, n_modes);
+    let pairs = if use_dense {
+        crate::diag::dense_gep_complex(&kc, &mc, c(sigma, 0.0), n_modes, f_search <= 0.0)?
+    } else {
+        eigs_complex(&kc, &mc, c(sigma, 0.0), n_modes, 1e-9, 500)?
+    };
     let rg_res = crate::diag::rigal_gaches_complex_residuals(&kc, &mc, &pairs.values, &pairs.vectors);
     let mut freqs = Vec::new();
     let mut vecs = Vec::new();
@@ -309,7 +382,7 @@ pub(crate) fn solve_floquet_with_loss(
     if freqs.is_empty() {
         return Err("no eigenfrequencies converged near the shift".into());
     }
-    Ok(crate::solid::build_damped_eigen_result(
+    let mut out = crate::solid::build_damped_eigen_result(
         order,
         d,
         n,
@@ -317,7 +390,7 @@ pub(crate) fn solve_floquet_with_loss(
         &freqs,
         &vecs,
         &res,
-        "shift_invert_complex",
+        if use_dense { "dense_gevd_complex" } else { "shift_invert_complex" },
         pairs.converged,
         pairs.dim,
         pairs.restarts,
@@ -328,7 +401,9 @@ pub(crate) fn solve_floquet_with_loss(
             let (flds, cells) = crate::solid::complex_mode_fields(mesh, order, u);
             (flds, cell_fields_of(&cells))
         },
-    ))
+    );
+    attach_floquet_warnings(&mut out, unconstrained_zero_phase, n_modes, &kc, &mc);
+    Ok(out)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -366,9 +441,8 @@ pub(crate) fn solve_floquet_mixed_with_loss(
     let red = Reduction::build(n, &relations, &st.fixed);
     let pm = red.prolong();
     let nred = red.n_reduced();
-    if n_modes < 1 || n_modes + 1 >= nred {
-        return Err("number of modes must be between 1 and the number of free dofs".into());
-    }
+    crate::diag::check_mode_count_for_dofs(n_modes, nred, "free dofs")?;
+    let unconstrained_zero_phase = is_unconstrained_zero_phase(spec, &st.fixed);
     let k_complex = crate::solid::structural_loss_k_complex_mixed(
         mixed,
         dof_map,
@@ -399,7 +473,7 @@ pub(crate) fn solve_floquet_mixed_with_loss(
         let q = crate::solid::solve_qep_normalized(&kc, &cc, &mc, f_search, n_modes, 1e-10)?;
         let freqs: Vec<C> = q.omegas.iter().map(|w| *w / (2.0 * std::f64::consts::PI)).collect();
         let vecs: Vec<Vec<C>> = q.vectors.iter().map(|v| red.expand(v)).collect();
-        return Ok(crate::solid::build_damped_eigen_result(
+        let mut out = crate::solid::build_damped_eigen_result(
             spec.order,
             d,
             n,
@@ -415,10 +489,21 @@ pub(crate) fn solve_floquet_mixed_with_loss(
             prestress_vm,
             t0,
             |u| crate::solid::complex_mode_fields_mixed(mixed, dof_map, spec.order, u),
-        ));
+        );
+        attach_floquet_warnings(&mut out, unconstrained_zero_phase, n_modes, &kc, &mc);
+        return Ok(out);
     }
-    let sigma = if f_search > 0.0 { (2.0 * std::f64::consts::PI * f_search).powi(2) } else { -1.0 };
-    let pairs = eigs_complex(&kc, &mc, c(sigma, 0.0), n_modes, 1e-9, 500)?;
+    let sigma = if f_search > 0.0 {
+        (2.0 * std::f64::consts::PI * f_search).powi(2)
+    } else {
+        crate::diag::zero_search_shift(&kc, &mc)
+    };
+    let use_dense = crate::diag::use_small_dense_gep(nred, n_modes);
+    let pairs = if use_dense {
+        crate::diag::dense_gep_complex(&kc, &mc, c(sigma, 0.0), n_modes, f_search <= 0.0)?
+    } else {
+        eigs_complex(&kc, &mc, c(sigma, 0.0), n_modes, 1e-9, 500)?
+    };
     let rg_res = crate::diag::rigal_gaches_complex_residuals(&kc, &mc, &pairs.values, &pairs.vectors);
     let mut freqs = Vec::new();
     let mut vecs = Vec::new();
@@ -439,7 +524,7 @@ pub(crate) fn solve_floquet_mixed_with_loss(
     if freqs.is_empty() {
         return Err("no eigenfrequencies converged near the shift".into());
     }
-    Ok(crate::solid::build_damped_eigen_result(
+    let mut out = crate::solid::build_damped_eigen_result(
         spec.order,
         d,
         n,
@@ -447,7 +532,7 @@ pub(crate) fn solve_floquet_mixed_with_loss(
         &freqs,
         &vecs,
         &res,
-        "shift_invert_complex",
+        if use_dense { "dense_gevd_complex" } else { "shift_invert_complex" },
         pairs.converged,
         pairs.dim,
         pairs.restarts,
@@ -455,7 +540,9 @@ pub(crate) fn solve_floquet_mixed_with_loss(
         prestress_vm,
         t0,
         |u| crate::solid::complex_mode_fields_mixed(mixed, dof_map, spec.order, u),
-    ))
+    );
+    attach_floquet_warnings(&mut out, unconstrained_zero_phase, n_modes, &kc, &mc);
+    Ok(out)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -474,20 +561,46 @@ pub(crate) fn solve_floquet_mixed(
     let d = mixed.dim;
     let n1 = dof_map.n_dofs;
     let n = d * n1;
+    let use_real = can_use_real_floquet(spec, &mixed.cell_labels)?;
+    let unconstrained_zero_phase = is_unconstrained_zero_phase(spec, fixed);
     let mut relations = Vec::new();
     for p in &spec.periodic {
         relations.extend(mixed_nodal_relations(mixed, dof_map, d, p)?);
     }
-    let red = Reduction::build(n, &relations, fixed);
-    let pm = red.prolong();
-    let nred = red.n_reduced();
-    if n_modes < 1 || n_modes + 1 >= nred {
-        return Err("number of modes must be between 1 and the number of free dofs".into());
+    if use_real {
+        for rel in &mut relations {
+            if rel.2.im.abs() < 1e-12 {
+                rel.2.im = 0.0;
+            }
+        }
     }
-    let kc = congruence(&pm, &to_complex(k));
-    let mc = congruence(&pm, &to_complex(m));
-    let asm =
-        FloquetAssembly { order: spec.order, n, nred, n_pairs: spec.periodic.len(), red, kc, mc, n_modes, f_search };
+    let red = Reduction::build(n, &relations, fixed);
+    let nred = red.n_reduced();
+    crate::diag::check_mode_count_for_dofs(n_modes, nred, "free dofs")?;
+    let (kc, mc, real_km) = if use_real {
+        let kr = red.congruence_real(k)?;
+        let mr = red.congruence_real(m)?;
+        let kc = to_complex(&kr);
+        let mc = to_complex(&mr);
+        (kc, mc, Some((kr, mr)))
+    } else {
+        let pm = red.prolong();
+        (congruence(&pm, &to_complex(k)), congruence(&pm, &to_complex(m)), None)
+    };
+    let asm = FloquetAssembly {
+        order: spec.order,
+        n,
+        nred,
+        n_pairs: spec.periodic.len(),
+        red,
+        kc,
+        mc,
+        n_modes,
+        f_search,
+        real_km,
+        prestress: spec.prestress,
+        unconstrained_zero_phase,
+    };
     let solved = solve_floquet_modes(&asm)?;
     let mut solutions = Vec::new();
     let mut scalars = Vec::new();
@@ -500,7 +613,7 @@ pub(crate) fn solve_floquet_mixed(
             fields,
             cell_fields,
             value: Some(freq),
-            ..Default::default()
+            eigenvalue: Some([freq, 0.0]),
         });
         nyx_physics::push_mode_scalar(
             &mut scalars,
@@ -512,21 +625,20 @@ pub(crate) fn solve_floquet_mixed(
             Scalar::Num(freq),
         );
     }
+    let kind_desc =
+        if asm.real_km.is_some() { "real symmetric eigenproblem" } else { "complex Hermitian eigenproblem" };
     let log = vec![format!(
-        "{} Floquet-periodic pair(s): {n} dofs, {nred} after constraints; complex Hermitian eigenproblem, Krylov dimension {}{}",
+        "{} Floquet-periodic pair(s): {n} dofs, {nred} after constraints; {kind_desc}, Krylov dimension {}{}",
         asm.n_pairs,
         solved.dim,
         if solved.converged { "" } else { " (not every pair converged; those are omitted)" }
     )];
-    let mut diag = crate::diag::SmsDiag::new("shift_invert_hermitian");
-    diag.record_mode_residuals(
-        "shift_invert_hermitian",
-        solved.residuals.clone(),
-        solved.converged,
-        Some(solved.restarts),
-    );
+    let mut diag = crate::diag::SmsDiag::new(solved.solver_kind);
+    diag.record_mode_residuals(solved.solver_kind, solved.residuals.clone(), solved.converged, Some(solved.restarts));
     let (diagnostics, error_budget) = diag.finish();
-    Ok(SolveResult {
+    let mut result = SolveResult {
+        physics: "sms".into(),
+        study: "eigenfrequency".into(),
         order: spec.order as u8,
         dim: d as u8,
         solutions,
@@ -537,8 +649,10 @@ pub(crate) fn solve_floquet_mixed(
         dofs: n,
         diagnostics: Some(diagnostics),
         error_budget: Some(error_budget),
-        ..Default::default()
-    })
+        extensions: None,
+    };
+    attach_floquet_warnings(&mut result, asm.unconstrained_zero_phase, asm.n_modes, &asm.kc, &asm.mc);
+    Ok(result)
 }
 
 /// Stage 1 of the Floquet-periodic solid kernel: the stiffness and mass reduced to the independent dofs of the
@@ -553,6 +667,9 @@ pub struct FloquetAssembly {
     pub mc: CCsr,
     pub n_modes: usize,
     pub f_search: f64,
+    pub(crate) real_km: Option<(Csr, Csr)>,
+    pub(crate) prestress: bool,
+    pub(crate) unconstrained_zero_phase: bool,
 }
 
 /// Stage 2 output: frequency and index of each converged mode (by frequency), the reduced vectors.
@@ -563,6 +680,7 @@ pub struct FloquetSolve {
     pub restarts: usize,
     pub dim: usize,
     pub converged: bool,
+    pub(crate) solver_kind: &'static str,
 }
 
 pub fn assemble_floquet(
@@ -578,26 +696,130 @@ pub fn assemble_floquet(
     let (d, n1) = (st.d, st.n1);
     let n = d * n1;
     let order = spec.order;
+    let use_real = can_use_real_floquet(spec, &mesh.cell_labels)?;
+    let unconstrained_zero_phase = is_unconstrained_zero_phase(spec, &st.fixed);
     let mut relations = vec![];
     for p in &spec.periodic {
         let mt = match_vertices(mesh, p)?;
         relations.extend(nodal_relations(mesh, order, d, &mt, p.phase)?);
     }
-    let red = Reduction::build(n, &relations, &st.fixed);
-    let pm = red.prolong();
-    let nred = red.n_reduced();
-    if n_modes < 1 || n_modes + 1 >= nred {
-        return Err("number of modes must be between 1 and the number of free dofs".into());
+    if use_real {
+        for rel in &mut relations {
+            if rel.2.im.abs() < 1e-12 {
+                rel.2.im = 0.0;
+            }
+        }
     }
-    let kc = congruence(&pm, &to_complex(k));
-    let mc = congruence(&pm, &to_complex(m));
-    Ok(FloquetAssembly { order, n, nred, n_pairs: spec.periodic.len(), red, kc, mc, n_modes, f_search })
+    let red = Reduction::build(n, &relations, &st.fixed);
+    let nred = red.n_reduced();
+    crate::diag::check_mode_count_for_dofs(n_modes, nred, "free dofs")?;
+    let (kc, mc, real_km) = if use_real {
+        let kr = red.congruence_real(k)?;
+        let mr = red.congruence_real(m)?;
+        let kc = to_complex(&kr);
+        let mc = to_complex(&mr);
+        (kc, mc, Some((kr, mr)))
+    } else {
+        let pm = red.prolong();
+        (congruence(&pm, &to_complex(k)), congruence(&pm, &to_complex(m)), None)
+    };
+    Ok(FloquetAssembly {
+        order,
+        n,
+        nred,
+        n_pairs: spec.periodic.len(),
+        red,
+        kc,
+        mc,
+        n_modes,
+        f_search,
+        real_km,
+        prestress: spec.prestress,
+        unconstrained_zero_phase,
+    })
 }
 
-/// Stage 2: the complex Hermitian eigenpairs of the reduced problem nearest the search frequency.
+/// Stage 2: the eigenpairs of the reduced problem nearest the search frequency (real symmetric when
+/// all Bloch phases lie in `{0, pi}` mod `pi` without loss/PML/non-symmetry, complex Hermitian otherwise).
 pub fn solve_floquet_modes(asm: &FloquetAssembly) -> Result<FloquetSolve, String> {
-    let sigma = if asm.f_search > 0.0 { (2.0 * std::f64::consts::PI * asm.f_search).powi(2) } else { -1.0 };
-    let pairs = eigs_complex(&asm.kc, &asm.mc, c(sigma, 0.0), asm.n_modes, 1e-9, 500)?;
+    let use_dense = crate::diag::use_small_dense_gep(asm.nred, asm.n_modes);
+    if let Some((kr, mr)) = &asm.real_km {
+        let sigma = if asm.f_search > 0.0 {
+            (2.0 * std::f64::consts::PI * asm.f_search).powi(2)
+        } else {
+            crate::diag::zero_search_shift(kr, mr)
+        };
+        if asm.prestress && use_dense {
+            let pairs =
+                crate::diag::dense_gep_complex(&asm.kc, &asm.mc, c(sigma, 0.0), asm.n_modes, asm.f_search <= 0.0)?;
+            let rg_res = crate::diag::rigal_gaches_complex_residuals(&asm.kc, &asm.mc, &pairs.values, &pairs.vectors);
+            let mut modes: Vec<(f64, usize)> = pairs
+                .values
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| rg_res.get(*i).is_none_or(|r| *r < 1e-6))
+                .map(|(i, l)| (l.re.max(0.0).sqrt() / (2.0 * std::f64::consts::PI), i))
+                .collect();
+            modes.sort_by(|a, b| a.0.total_cmp(&b.0));
+            if modes.is_empty() {
+                return Err("no eigenfrequencies converged near the shift".into());
+            }
+            let residuals: Vec<f64> = modes.iter().map(|&(_, i)| rg_res.get(i).copied().unwrap_or(0.0)).collect();
+            return Ok(FloquetSolve {
+                modes,
+                vectors: pairs.vectors,
+                residuals,
+                restarts: pairs.restarts,
+                dim: pairs.dim,
+                converged: pairs.converged,
+                solver_kind: "dense_gevd_complex",
+            });
+        }
+        let (pairs, solver_kind) = if use_dense {
+            (crate::diag::dense_gep_real_spd(kr, mr, sigma, asm.n_modes)?, "dense_gen_eigh")
+        } else if asm.prestress {
+            (eigs_sym_indefinite(kr, mr, sigma, asm.n_modes, &EigOpts::default(), None)?, "shift_invert_lanczos")
+        } else {
+            (eigs_sym(kr, mr, sigma, asm.n_modes, &EigOpts::default(), None)?, "shift_invert_lanczos")
+        };
+        let rg_res = crate::diag::rigal_gaches_real_residuals(kr, mr, &pairs.values, &pairs.vectors);
+        let mut modes: Vec<(f64, usize)> = pairs
+            .values
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| rg_res.get(*i).is_none_or(|r| *r < 1e-6))
+            .map(|(i, &l)| (l.max(0.0).sqrt() / (2.0 * std::f64::consts::PI), i))
+            .collect();
+        modes.sort_by(|a, b| a.0.total_cmp(&b.0));
+        if modes.is_empty() {
+            return Err("no eigenfrequencies converged near the shift".into());
+        }
+        let residuals: Vec<f64> = modes.iter().map(|&(_, i)| rg_res.get(i).copied().unwrap_or(0.0)).collect();
+        let vectors: Vec<Vec<C>> = pairs.vectors.iter().map(|v| v.iter().map(|&x| c(x, 0.0)).collect()).collect();
+        return Ok(FloquetSolve {
+            modes,
+            vectors,
+            residuals,
+            restarts: pairs.restarts,
+            dim: pairs.dim,
+            converged: pairs.converged,
+            solver_kind,
+        });
+    }
+
+    let sigma = if asm.f_search > 0.0 {
+        (2.0 * std::f64::consts::PI * asm.f_search).powi(2)
+    } else {
+        crate::diag::zero_search_shift(&asm.kc, &asm.mc)
+    };
+    let (pairs, solver_kind) = if use_dense {
+        (
+            crate::diag::dense_gep_complex(&asm.kc, &asm.mc, c(sigma, 0.0), asm.n_modes, asm.f_search <= 0.0)?,
+            "dense_gevd_complex",
+        )
+    } else {
+        (eigs_complex(&asm.kc, &asm.mc, c(sigma, 0.0), asm.n_modes, 1e-9, 500)?, "shift_invert_hermitian")
+    };
     let rg_res = crate::diag::rigal_gaches_complex_residuals(&asm.kc, &asm.mc, &pairs.values, &pairs.vectors);
     let mut modes: Vec<(f64, usize)> = pairs
         .values
@@ -618,6 +840,7 @@ pub fn solve_floquet_modes(asm: &FloquetAssembly) -> Result<FloquetSolve, String
         restarts: pairs.restarts,
         dim: pairs.dim,
         converged: pairs.converged,
+        solver_kind,
     })
 }
 
@@ -640,7 +863,7 @@ pub fn floquet_fields(
             fields,
             cell_fields: cell_fields_of(&cells),
             value: Some(freq),
-            ..Default::default()
+            eigenvalue: Some([freq, 0.0]),
         });
         nyx_physics::push_mode_scalar(
             &mut scalars,
@@ -652,21 +875,20 @@ pub fn floquet_fields(
             Scalar::Num(freq),
         );
     }
+    let kind_desc =
+        if asm.real_km.is_some() { "real symmetric eigenproblem" } else { "complex Hermitian eigenproblem" };
     let log = vec![format!(
-        "{} Floquet-periodic pair(s): {n} dofs, {nred} after constraints; complex Hermitian eigenproblem, Krylov dimension {}{}",
+        "{} Floquet-periodic pair(s): {n} dofs, {nred} after constraints; {kind_desc}, Krylov dimension {}{}",
         asm.n_pairs,
         solved.dim,
         if solved.converged { "" } else { " (not every pair converged; those are omitted)" }
     )];
-    let mut diag = crate::diag::SmsDiag::new("shift_invert_hermitian");
-    diag.record_mode_residuals(
-        "shift_invert_hermitian",
-        solved.residuals.clone(),
-        solved.converged,
-        Some(solved.restarts),
-    );
+    let mut diag = crate::diag::SmsDiag::new(solved.solver_kind);
+    diag.record_mode_residuals(solved.solver_kind, solved.residuals.clone(), solved.converged, Some(solved.restarts));
     let (diagnostics, error_budget) = diag.finish();
-    Ok(SolveResult {
+    let mut result = SolveResult {
+        physics: "sms".into(),
+        study: "eigenfrequency".into(),
         order: order as u8,
         dim: d as u8,
         solutions,
@@ -677,7 +899,9 @@ pub fn floquet_fields(
         diagnostics: Some(diagnostics),
         error_budget: Some(error_budget),
         ..Default::default()
-    })
+    };
+    attach_floquet_warnings(&mut result, asm.unconstrained_zero_phase, asm.n_modes, &asm.kc, &asm.mc);
+    Ok(result)
 }
 
 #[cfg(test)]

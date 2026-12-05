@@ -680,3 +680,33 @@ fn curved_tet_scatterer_and_subprocess_multi_thread_bitwise_determinism() {
     let f8_bits: Vec<u64> = td8.flux_monitors[0].flux_w.iter().map(|v| v.to_bits()).collect();
     assert_eq!(f1_bits, f8_bits, "flux monitor spectrum must be bitwise identical across NYX_THREADS=1 and 8");
 }
+
+#[test]
+fn dgtd_rejects_non_ascending_freqs_hz() {
+    use nyx_physics::{Ctx, Error, LabelResolver, Physics, ProblemSpec, StudySpec};
+
+    struct StubLabels;
+    impl LabelResolver for StubLabels {
+        fn domains(&self, _region: &str) -> Result<Vec<i32>, Error> {
+            Ok(vec![1])
+        }
+        fn boundaries(&self, _selector: &str) -> Result<Vec<i32>, Error> {
+            Ok(vec![1])
+        }
+    }
+
+    let mesh = Mesh::from_solver_mesh(&femcore::testkit::rect(1.0e-6, 1.0e-6, 2, 2)).unwrap();
+    let mut spec = ProblemSpec::new("ems", 2, "dgtd");
+    spec.materials.insert("core".into(), nyx_physics::MaterialAssign::Props([("eps_r".into(), 1.0)].into()));
+    spec.study = StudySpec {
+        kind: "dgtd".into(),
+        params: serde_json::json!({ "t_final": 1.0e-14, "freqs_hz": [2.0e14, 1.0e14] }),
+    };
+    let labels = StubLabels;
+    let mut ctx = Ctx::new(&labels);
+    let err = nyx_ems::Ems.solve(&mesh, &spec, &mut ctx).unwrap_err();
+    assert!(
+        err.to_string().contains("monotonically ascending"),
+        "expected monotonically ascending freqs_hz error, got: {err}"
+    );
+}

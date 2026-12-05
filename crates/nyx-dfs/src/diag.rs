@@ -45,7 +45,7 @@ impl DfsDiag {
     }
 }
 
-/// Solves a Dirichlet-constrained SPD linear system via `DirectSolver::solve_many_checked`.
+/// Solves a Dirichlet-constrained SPD linear system via `DirectSolver::try_solve_checked`.
 pub(crate) fn solve_spd_direct_checked(
     k: &Csr,
     f: &[f64],
@@ -82,7 +82,7 @@ pub(crate) fn solve_spd_direct_checked(
         free.iter().enumerate().map(|(a, &i)| f[i] - kx[a]).collect()
     };
     let solver = DirectSolver::new(&kff, true)?;
-    let (u_free, chk) = solver.solve_checked(&kff, &rhs);
+    let (u_free, chk) = solver.try_solve_checked(&kff, &rhs)?;
     for (a, &i) in free.iter().enumerate() {
         u[i] = u_free[a];
     }
@@ -113,7 +113,22 @@ fn solve_spd_with_amg_or_direct(
     }
 
     if use_amg {
-        let sys = build_amg()?;
+        let sys = match build_amg() {
+            Ok(s) => s,
+            Err(err) if solver_pref == LinearSolver::Auto || n_free <= 50_000 => {
+                let (u, chk, _) = solve_spd_direct_checked(k, f, fixed, values)?;
+                let mut diag = DfsDiag::new(chk.solver_kind);
+                diag.absorb_direct(&chk);
+                diag.push_warning(
+                    "amg_fallback_to_direct",
+                    DiagnosticSeverity::Warning,
+                    format!("AMG-CG setup failed ({err}); fell back to direct Cholesky"),
+                );
+                let note = format!("AMG-CG setup failed; direct Cholesky fallback ({n_free} {direct_label})");
+                return Ok((u, Some(note), diag));
+            }
+            Err(err) => return Err(err),
+        };
         let mut uvec = vec![0.0; n];
         for (&d, &v) in fixed.iter().zip(values) {
             uvec[d] = v;
@@ -151,7 +166,7 @@ fn solve_spd_with_amg_or_direct(
         }
         if solver_pref == LinearSolver::Auto || n_free <= 50_000 {
             let direct_solver = DirectSolver::new(&kff, true)?;
-            let (u_free, chk) = direct_solver.solve_checked(&kff, &rhs_free);
+            let (u_free, chk) = direct_solver.try_solve_checked(&kff, &rhs_free)?;
             let mut u = vec![0.0; n];
             for (&d, &v) in fixed.iter().zip(values) {
                 u[d] = v;
@@ -215,7 +230,7 @@ pub(crate) fn solve_spd_checked(
         LinearSolver::Direct => false,
         LinearSolver::Iterative => true,
         LinearSolver::Auto => amg_wanted(mesh.dim, n_free),
-    } && !fixed.is_empty();
+    };
     let opts = AmgOptions { line_smooth, ..Default::default() };
     solve_spd_with_amg_or_direct(
         use_amg,
@@ -248,7 +263,7 @@ pub(crate) fn solve_spd_mixed_checked(
         LinearSolver::Direct => false,
         LinearSolver::Iterative => true,
         LinearSolver::Auto => n_free >= 12_000,
-    } && !fixed.is_empty();
+    };
     solve_spd_with_amg_or_direct(
         use_amg,
         solver_pref,

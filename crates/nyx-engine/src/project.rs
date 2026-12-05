@@ -447,6 +447,9 @@ pub struct Project {
     /// optional explicit opt-in configuration for two-way self-consistent Anderson coupled loops (`ems <-> dfs` or `conduction <-> heat`)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coupled_loop: Option<CoupledLoopConfig>,
+    /// when true, marks an in-memory scratch project that suppresses automatic workspace creation (`auto_store`)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ephemeral: bool,
 }
 
 impl Project {
@@ -463,6 +466,7 @@ impl Project {
             materials: Default::default(),
             strict_material_range: false,
             coupled_loop: None,
+            ephemeral: false,
         }
     }
 
@@ -588,7 +592,8 @@ impl Project {
                 return Err(Error::invalid(format!("the project has two problems for '{}'", s.physics)));
             }
             let p = crate::physics_for(registry, &s.physics)?;
-            nyx_physics::validate_spec(p, s)?;
+            let resolved = resolve_spec_param_exprs(geometry, s)?;
+            nyx_physics::validate_spec(p, &resolved)?;
         }
         if let Some(a) = &self.active {
             if self.spec(a).is_none() {
@@ -598,6 +603,224 @@ impl Project {
         if let Some(cfg) = &self.coupled_loop {
             validate_coupled_loop_config(registry, cfg)?;
         }
+        let has_overlay =
+            self.geometry.features.iter().any(|f| !f.suppressed && matches!(f.op, geom::model::Op::Overlay { .. }));
+        let evaluated = if has_overlay && !self.physics.is_empty() {
+            let ev = femcore::meshing::geomdrive::evaluate(&self.geometry)
+                .map_err(|e| Error::invalid(format!("geometry: {e}")))?;
+            let labels = ev.label_map().map_err(|e| Error::invalid(format!("geometry: {e}")))?;
+            Some((ev, labels))
+        } else {
+            None
+        };
+        for s in &self.physics {
+            let p = crate::physics_for(registry, &s.physics)?;
+            check_problem_selectors(s, p, self.mesh_for(&s.physics), evaluated.as_ref(), self.geometry.dim)?;
+        }
+        if let Some(aux) = self.coupled_loop.as_ref().and_then(|c| c.auxiliary.as_ref()) {
+            let p = crate::physics_for(registry, &aux.physics)?;
+            let eval_aux = if has_overlay && evaluated.is_none() {
+                let ev = femcore::meshing::geomdrive::evaluate(&self.geometry)
+                    .map_err(|e| Error::invalid(format!("geometry: {e}")))?;
+                let labels = ev.label_map().map_err(|e| Error::invalid(format!("geometry: {e}")))?;
+                Some((ev, labels))
+            } else {
+                None
+            };
+            check_problem_selectors(
+                aux,
+                p,
+                self.mesh_for(&aux.physics),
+                evaluated.as_ref().or(eval_aux.as_ref()),
+                self.geometry.dim,
+            )?;
+        }
         Ok(())
     }
+}
+
+/// Builds a `geom::expr::Env` seeded with `geometry.params`, overridden by finite numeric entries
+/// in `spec_params` and `study_params` (so `sweep_run` study sweeps override geometry defaults).
+pub(crate) fn build_param_env(
+    geometry: &FeatureList,
+    study_params: &serde_json::Value,
+    spec_params: &serde_json::Value,
+) -> Result<geom::expr::Env, Error> {
+    let mut env = geom::expr::Env::default();
+    for p in &geometry.params {
+        let v = env.eval(&p.value, &format!("parameter '{}'", p.name)).map_err(|e| Error::invalid(e.to_string()))?;
+        env.vars.push((p.name.clone(), v));
+    }
+    let mut insert = |name: String, val: f64| {
+        if let Some(slot) = env.vars.iter_mut().find(|(n, _)| *n == name) {
+            slot.1 = val;
+        } else {
+            env.vars.push((name, val));
+        }
+    };
+    for src in [spec_params, study_params] {
+        if let Some(obj) = src.as_object() {
+            for (k, v) in obj {
+                if let Some(f) = v.as_f64().filter(|x| x.is_finite()) {
+                    insert(k.clone(), f);
+                }
+            }
+        }
+    }
+    Ok(env)
+}
+
+fn eval_expr_with_env(env: &geom::expr::Env, expr_str: &str, what: &str, allow_unbound: bool) -> Result<f64, Error> {
+    match geom::expr::eval_text(expr_str, &|n| env.get(n)) {
+        Ok(v) => Ok(v),
+        Err(_) if allow_unbound => geom::expr::eval_text(expr_str, &|n| Some(env.get(n).unwrap_or(1.0)))
+            .map_err(|e| Error::invalid(format!("{what}: {e}"))),
+        Err(e) => Err(Error::invalid(format!("{what}: {e}"))),
+    }
+}
+
+/// Resolves string parameter expressions inside a single [`nyx_physics::BcSpec`] (such as
+/// `periodic.params.phase = "kx * a"`).
+pub(crate) fn resolve_bc_param_exprs(
+    env: &geom::expr::Env,
+    bc: &nyx_physics::BcSpec,
+    allow_unbound: bool,
+) -> Result<nyx_physics::BcSpec, Error> {
+    if bc.kind != "periodic" {
+        return Ok(bc.clone());
+    }
+    let Some(obj) = bc.params.as_object() else {
+        return Ok(bc.clone());
+    };
+    let Some(expr_str) = obj.get("phase").and_then(serde_json::Value::as_str) else {
+        return Ok(bc.clone());
+    };
+    let v = eval_expr_with_env(env, expr_str, "condition 'periodic' phase", allow_unbound)?;
+    let mut out = bc.clone();
+    if let Some(m) = out.params.as_object_mut() {
+        m.insert("phase".into(), serde_json::json!(v));
+    }
+    Ok(out)
+}
+
+/// Evaluates parameter expressions in `spec` (`study.params` `kx`/`ky`/`kz` and `periodic` BC `phase`)
+/// into a resolved clone without mutating the symbolic expressions stored in the project.
+pub(crate) fn resolve_spec_param_exprs(geometry: &FeatureList, spec: &ProblemSpec) -> Result<ProblemSpec, Error> {
+    let mut env = build_param_env(geometry, &spec.study.params, &spec.params)?;
+    let mut out = spec.clone();
+    if let Some(obj) = out.study.params.as_object_mut() {
+        for key in ["kx", "ky", "kz"] {
+            if let Some(expr_str) = obj.get(key).and_then(serde_json::Value::as_str).map(str::to_string) {
+                let v = eval_expr_with_env(&env, &expr_str, &format!("study '{}' {key}", out.study.kind), false)?;
+                obj.insert(key.to_string(), serde_json::json!(v));
+                if let Some(slot) = env.vars.iter_mut().find(|(n, _)| n == key) {
+                    slot.1 = v;
+                } else {
+                    env.vars.push((key.to_string(), v));
+                }
+            }
+        }
+    }
+    for bc in &mut out.bcs {
+        *bc = resolve_bc_param_exprs(&env, bc, false)?;
+    }
+    Ok(out)
+}
+
+pub(crate) fn looks_like_bare_boundary_name(s: &str, dim: u8) -> bool {
+    if s.is_empty() || s.chars().any(|c| c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | ',' | '&' | '~')) {
+        return false;
+    }
+    if dim == 3 {
+        if let Some((_, side)) = s.split_once('.') {
+            if matches!(side, "bottom" | "top" | "left" | "right") {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn check_problem_selectors(
+    s: &ProblemSpec,
+    p: &dyn nyx_physics::Physics,
+    mesh_settings: &MeshSettings,
+    evaluated: Option<&(geom::eval::Evaluated, geom::labels::LabelMap)>,
+    dim: u8,
+) -> Result<(), Error> {
+    let bc_kinds = p.bc_kinds();
+    for (idx, bc) in s.bcs.iter().enumerate() {
+        let on_trim = bc.on.trim();
+        if on_trim.is_empty() {
+            return Err(Error::invalid(format!(
+                "{}: condition {} ('{}') has an empty `on` selector",
+                s.physics,
+                idx + 1,
+                bc.kind
+            )));
+        }
+        let applies =
+            bc_kinds.iter().find(|d| d.kind == bc.kind).map(|d| d.applies).unwrap_or(nyx_physics::Applies::Boundary);
+        match (applies, evaluated) {
+            (nyx_physics::Applies::Domain, Some((_, labels))) => {
+                crate::meshing::resolve_domains(labels, on_trim).map_err(|e| {
+                    Error::invalid(format!("{}: condition {} ('{}'): {e}", s.physics, idx + 1, bc.kind))
+                })?;
+            }
+            (nyx_physics::Applies::Boundary, Some((ev, labels))) => {
+                crate::meshing::check_boundary_selector(on_trim, ev, labels, mesh_settings).map_err(|e| {
+                    Error::invalid(format!("{}: condition {} ('{}'): {e}", s.physics, idx + 1, bc.kind))
+                })?;
+                if bc.kind == "periodic" {
+                    if let Some(dest) = bc.params.get("dest").and_then(serde_json::Value::as_str) {
+                        if dest.trim().is_empty() {
+                            return Err(Error::invalid(format!(
+                                "{}: condition {} ('periodic') has an empty `dest` selector",
+                                s.physics,
+                                idx + 1
+                            )));
+                        }
+                        crate::meshing::check_boundary_selector(dest, ev, labels, mesh_settings).map_err(|e| {
+                            Error::invalid(format!("{}: condition {} ('periodic' dest): {e}", s.physics, idx + 1))
+                        })?;
+                    }
+                }
+            }
+            (nyx_physics::Applies::Boundary, None) => {
+                if crate::meshing::is_sweep_cap_name(on_trim) {
+                    if mesh_settings.sweep.is_some() {
+                        let ax = mesh_settings.resolved_sweep_axis();
+                        let (lo, hi) = crate::meshing::sweep_end_names(ax);
+                        if on_trim != lo && on_trim != hi {
+                            return Err(Error::invalid(format!(
+                                "{}: condition {} ('{}'): '{on_trim}' is not a swept end cap along {} (expected '{lo}' or '{hi}')",
+                                s.physics,
+                                idx + 1,
+                                bc.kind,
+                                ax.name()
+                            )));
+                        }
+                    } else {
+                        return Err(Error::invalid(format!(
+                            "{}: condition {} ('{}'): '{on_trim}' names a swept end cap, which requires `sweep` layers in mesh settings",
+                            s.physics,
+                            idx + 1,
+                            bc.kind
+                        )));
+                    }
+                } else if !looks_like_bare_boundary_name(on_trim, dim) {
+                    geom::select::Selector::parse(on_trim).map_err(|e| {
+                        Error::invalid(format!(
+                            "{}: condition {} ('{}'): selector '{on_trim}': {e}",
+                            s.physics,
+                            idx + 1,
+                            bc.kind
+                        ))
+                    })?;
+                }
+            }
+            (nyx_physics::Applies::Domain, None) => {}
+        }
+    }
+    Ok(())
 }

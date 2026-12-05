@@ -180,9 +180,18 @@ impl DrivenPortEntry {
             _ => true,
         }
     }
+}
 
-    /// Returns `(z0_p(omega), gamma_p(omega), d(gamma_p)/d(omega), d^2(gamma_p)/d(omega)^2)` at angular frequency `omega` (rad/s),
-    /// where $\text{RHS}_p(\omega) = \gamma_p(\omega) \hat{\mathbf{b}}_p$ and $\gamma_p(\omega) = 2 i \omega \mu_0 Z_{0,p}(\omega)^{-1/2}$.
+/// Converts physical port wave impedance `z_wave` (Ohm) to the 1 W peak-phasor
+/// wave-amplitude normalization factor `1 / sqrt(2 * z_wave)`.
+#[inline]
+pub(crate) fn inv_sqrt_2z(z_wave: f64) -> f64 {
+    1.0 / (2.0 * z_wave.max(1e-30)).sqrt()
+}
+
+impl DrivenPortEntry {
+    /// Port excitation multiplier and omega derivatives `(Z_wave_p, gamma_p, gamma_p', gamma_p'')`
+    /// under the unified 1 W peak-phasor convention: $\gamma_p(\omega) = 2 i \omega \mu_0 \sqrt{2 / Z_{w,p}(\omega)}$.
     #[inline]
     pub fn excitation_coeffs(
         &self,
@@ -193,19 +202,21 @@ impl DrivenPortEntry {
         match self.kind {
             DrivenPortKind::Lumped { z0 } => {
                 let c_scale = 2.0 * MU0 * z0.max(1e-30).sqrt().recip();
-                (z0, c(0.0, omega * c_scale), c(0.0, c_scale), c(0.0, 0.0))
+                let s2 = std::f64::consts::SQRT_2;
+                (z0, c(0.0, s2 * omega * c_scale), c(0.0, s2 * c_scale), c(0.0, 0.0))
             }
             DrivenPortKind::Floquet { port, harmonic } => floquet[port].excitation(harmonic, omega),
             DrivenPortKind::Wave { wave_index } => {
                 let (beta, dbeta, d2beta, z0) = waveports[wave_index].beta_and_derivs(omega);
-                // omega * mu_0 * Z_{0,p}^(-1/2) = sqrt(omega * mu_0 * beta)
+                // omega * mu_0 * sqrt(2 / Z_0) = sqrt(2 * omega * mu_0 * beta)
                 let g = (omega * MU0 * beta).max(1e-30);
                 let dg = MU0 * (beta + omega * dbeta);
                 let d2g = MU0 * (2.0 * dbeta + omega * d2beta);
                 let sqrt_g = g.sqrt();
                 let d_sqrt_g = 0.5 * dg / sqrt_g;
                 let d2_sqrt_g = 0.5 * d2g / sqrt_g - 0.25 * dg * dg / (g * sqrt_g);
-                (z0, c(0.0, 2.0 * sqrt_g), c(0.0, 2.0 * d_sqrt_g), c(0.0, 2.0 * d2_sqrt_g))
+                let two_s2 = 2.0 * std::f64::consts::SQRT_2;
+                (z0, c(0.0, two_s2 * sqrt_g), c(0.0, two_s2 * d_sqrt_g), c(0.0, two_s2 * d2_sqrt_g))
             }
         }
     }
@@ -220,10 +231,9 @@ impl DrivenPortEntry {
                 let wp = &waveports[wave_index];
                 wp.bc.z0_ohm.or(wp.z0_tem_ohm).unwrap_or(z_wave)
             }
-            // the S formula uses z = 2 / Re(Y); the reported wave impedance is 1 / Re(Y)
             DrivenPortKind::Floquet { .. } => {
                 if z_wave.is_finite() {
-                    0.5 * z_wave
+                    z_wave
                 } else {
                     1e30
                 }
@@ -386,6 +396,9 @@ pub struct DrivenAssembly {
     pub strict_prom_tol: bool,
     pub seed_freqs_hz: Vec<f64>,
     pub solver: String,
+    pub auto_ams_fallback: bool,
+    pub(crate) init_warnings: Vec<DiagnosticWarning>,
+    pub(crate) ams_max_it_override: Option<usize>,
     pub blr_tol: f64,
     pub d_ruiz: Vec<f64>,
     /// Affine operator terms $\hat{\mathbf{A}}_m = \mathbf{D} \mathbf{A}_m \mathbf{D}$ ($m = 0 \dots 3 + P_{\text{wave}} - 1$):
@@ -529,6 +542,72 @@ impl PromOperator for DrivenAssembly {
     }
 }
 
+fn is_c3_real_part_spd(t: &C3) -> bool {
+    let r00 = t[0][0].re;
+    let r11 = t[1][1].re;
+    let r22 = t[2][2].re;
+    let r01 = 0.5 * (t[0][1].re + t[1][0].re);
+    let r02 = 0.5 * (t[0][2].re + t[2][0].re);
+    let r12 = 0.5 * (t[1][2].re + t[2][1].re);
+    if !(r00.is_finite() && r11.is_finite() && r22.is_finite() && r01.is_finite() && r02.is_finite() && r12.is_finite())
+    {
+        return false;
+    }
+    if r00 <= 0.0 {
+        return false;
+    }
+    let det2 = r00 * r11 - r01 * r01;
+    if det2 <= 0.0 {
+        return false;
+    }
+    let det3 = r00 * (r11 * r22 - r12 * r12) - r01 * (r01 * r22 - r12 * r02) + r02 * (r01 * r12 - r11 * r02);
+    det3 > 0.0
+}
+
+/// EGM-safe gating for resolving `solver == "auto"` to `"ams_fgmres"` in 3D driven solves (`G8-1`):
+/// requires 3D, `free > 50_000`, electrically compact domain (`<= 3.0` wavelengths at `f_max`),
+/// no periodic BCs, no `diffraction_port`, symmetric materials/sheets,
+/// and positive-definite `Re(eps_r) > 0` and `Re(mu_r) > 0`.
+pub(crate) fn should_auto_select_ams_fgmres(
+    dim: usize,
+    free_dofs: usize,
+    problem: &Problem,
+    is_non_symmetric: bool,
+    eps_cells: &CellProp<C3>,
+    mu_inv_cells: &CellProp<C3>,
+    mur_phys: &CellProp<f64>,
+    max_extent_m: f64,
+    f_max: f64,
+) -> bool {
+    let mut max_eps_re = 0.0_f64;
+    eps_cells.any(|t| {
+        max_eps_re = max_eps_re.max(t[0][0].re.max(t[1][1].re).max(t[2][2].re));
+        false
+    });
+    let mut max_mu_re = 0.0_f64;
+    mur_phys.any(|&m| {
+        max_mu_re = max_mu_re.max(m);
+        false
+    });
+    let n_max = (max_eps_re * max_mu_re).max(1.0).sqrt();
+    let electrical_wavelengths = max_extent_m * n_max * f_max / C0;
+
+    dim == 3
+        && free_dofs > 50_000
+        && max_extent_m.is_finite()
+        && max_extent_m >= 0.0
+        && f_max.is_finite()
+        && f_max > 0.0
+        && electrical_wavelengths.is_finite()
+        && electrical_wavelengths <= 3.0
+        && problem.periodic.is_empty()
+        && problem.diffraction_ports.is_empty()
+        && !is_non_symmetric
+        && !mur_phys.any(|&m| !m.is_finite() || m <= 0.0)
+        && !eps_cells.any(|t| !is_c3_real_part_spd(t))
+        && !mu_inv_cells.any(|t| !is_c3_real_part_spd(t))
+}
+
 /// Assembles Stage 1 (`DrivenAssembly`) for a 3D `Study::Driven` problem.
 pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<DrivenAssembly, String> {
     if mesh.dim != 3 {
@@ -573,9 +652,6 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
         );
     }
     let f0 = 0.5 * (f_min + f_max);
-    let pml_table = EmPmlTable::from_simplex(mesh, &problem.materials, f0, false, solver == "ams_fgmres");
-    let pml_cells = pml_table.pml_cells_mask();
-    let has_pml = pml_table.has_any();
 
     let mut matches = vec![];
     for p in &problem.periodic {
@@ -584,20 +660,6 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
     let vkey = vertex_keys(mesh, &matches);
     let ned = Ned3::new(mesh, order, vkey);
     let n = ned.n_dofs();
-    let (k, m, pre_pml) = if has_pml {
-        let (k, m, kp, mp, m_ph, m_pm_u) = assemble_maxwell_with_pml_split_ref(
-            mesh,
-            &ned,
-            mats.eps_0.as_ref(),
-            mats.mu_inv_0.as_ref(),
-            mats.eps_phys_re.as_ref(),
-            &pml_table,
-        );
-        (k, m, Some((kp, mp, m_ph, m_pm_u)))
-    } else {
-        let (k, m) = assemble_maxwell_with_pml_ref(mesh, &ned, mats.eps_0.as_ref(), mats.mu_inv_0.as_ref(), None);
-        (k, m, None)
-    };
 
     let has_sheets = !problem.pec.is_empty()
         || !problem.surface_impedance.is_empty()
@@ -631,40 +693,6 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
                 .into(),
         );
     }
-
-    let mut lumped_ports = assemble_lumped_ports_3d(mesh, &ned, &problem.pec, &problem.lumped_ports)?;
-    let mut waveports = assemble_waveports_3d_ref(
-        mesh,
-        &ned,
-        &problem.pec,
-        &problem.pmc,
-        &problem.surface_impedance,
-        &problem.waveports,
-        mats.eps_phys_re.as_ref(),
-        mats.mur_phys.as_ref(),
-        f_min,
-        f_max,
-    )?;
-    let periodic_shifts: Vec<([f64; 3], f64)> = matches
-        .iter()
-        .zip(&problem.periodic)
-        .map(|(m, p)| {
-            let s = |k: usize| m.shift.get(k).copied().unwrap_or(0.0);
-            ([s(0), s(1), s(2)], p.phase)
-        })
-        .collect();
-    let floquet_ports = assemble_floquet_ports_3d_ref(
-        mesh,
-        &ned,
-        &problem.diffraction_ports,
-        &problem.pec,
-        &periodic_shifts,
-        mats.eps_phys_re.as_ref(),
-        mats.eps_phys_im.as_ref(),
-        mats.mur_phys.as_ref(),
-        f_max,
-    )?;
-
     // Exterior PEC walls exclude periodic, pmc, surface_impedance, sheet_2d, lumped_jj, lumped_port, waveport, and diffraction_port boundaries
     let exterior = mesh.exterior_facets();
     let periodic_labels: Vec<i32> =
@@ -735,6 +763,79 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
     if nred == 0 {
         return Err("driven study has no free degrees of freedom after PEC constraints".into());
     }
+
+    let mut init_warnings: Vec<DiagnosticWarning> = Vec::new();
+    let mut auto_ams_fallback = false;
+    let mut solver = solver;
+    let (lo, hi) = mesh.bbox();
+    let max_extent_m = (hi[0] - lo[0]).max(hi[1] - lo[1]).max(hi[2] - lo[2]).max(0.0);
+    if solver == "auto"
+        && should_auto_select_ams_fgmres(
+            mesh.dim,
+            nred,
+            problem,
+            is_non_symmetric,
+            &mats.eps_0,
+            &mats.mu_inv_0,
+            &mats.mur_phys,
+            max_extent_m,
+            f_max,
+        )
+    {
+        solver = "ams_fgmres".to_string();
+        auto_ams_fallback = true;
+    }
+
+    let pml_table = EmPmlTable::from_simplex(mesh, &problem.materials, f0, false, solver == "ams_fgmres");
+    let pml_cells = pml_table.pml_cells_mask();
+    let has_pml = pml_table.has_any();
+    let (k, m, pre_pml) = if has_pml {
+        let (k, m, kp, mp, m_ph, m_pm_u) = assemble_maxwell_with_pml_split_ref(
+            mesh,
+            &ned,
+            mats.eps_0.as_ref(),
+            mats.mu_inv_0.as_ref(),
+            mats.eps_phys_re.as_ref(),
+            &pml_table,
+        );
+        (k, m, Some((kp, mp, m_ph, m_pm_u)))
+    } else {
+        let (k, m) = assemble_maxwell_with_pml_ref(mesh, &ned, mats.eps_0.as_ref(), mats.mu_inv_0.as_ref(), None);
+        (k, m, None)
+    };
+
+    let mut lumped_ports = assemble_lumped_ports_3d(mesh, &ned, &problem.pec, &problem.lumped_ports)?;
+    let mut waveports = assemble_waveports_3d_ref(
+        mesh,
+        &ned,
+        &problem.pec,
+        &problem.pmc,
+        &problem.surface_impedance,
+        &problem.waveports,
+        mats.eps_phys_re.as_ref(),
+        mats.mur_phys.as_ref(),
+        f_min,
+        f_max,
+    )?;
+    let periodic_shifts: Vec<([f64; 3], f64)> = matches
+        .iter()
+        .zip(&problem.periodic)
+        .map(|(m, p)| {
+            let s = |k: usize| m.shift.get(k).copied().unwrap_or(0.0);
+            ([s(0), s(1), s(2)], p.phase)
+        })
+        .collect();
+    let floquet_ports = assemble_floquet_ports_3d_ref(
+        mesh,
+        &ned,
+        &problem.diffraction_ports,
+        &problem.pec,
+        &periodic_shifts,
+        mats.eps_phys_re.as_ref(),
+        mats.eps_phys_im.as_ref(),
+        mats.mur_phys.as_ref(),
+        f_max,
+    )?;
 
     let mut k_tot_full = k;
     let mut m_tot_full = m;
@@ -939,6 +1040,80 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
         None
     };
 
+    if auto_ams_fallback && ams_data.is_none() {
+        solver = "auto".to_string();
+        auto_ams_fallback = false;
+        let (d_eq, mut t_eq, mut p_eq) =
+            equilibrate_driven_system(nred, f0, &k_tot_red, &c_tot_red, &m_tot_red, &lumped_ports, &waveports, false);
+        let ft_eq = append_floquet_terms(&red, n, &d_eq, &floquet_ports, f_max, &mut t_eq, &mut p_eq);
+        init_warnings.push(DiagnosticWarning {
+            code: "ams_fgmres_fallback".into(),
+            severity: DiagnosticSeverity::Warning,
+            message: "auto-selected driven solver 'ams_fgmres' had no interior auxiliary-space topology; falling back to SparseDrivenSolver".into(),
+        });
+        let (k_pml_red, m_pml_red, m_phys_red, m_pml_phys_red) = if let Some((kp, mp, m_ph, m_pm_u)) = pre_pml {
+            (
+                femcore::periodic::congruence(&pmat, &kp),
+                femcore::periodic::congruence(&pmat, &mp),
+                femcore::periodic::congruence(&pmat, &m_ph).real_part(),
+                femcore::periodic::congruence(&pmat, &m_pm_u).real_part(),
+            )
+        } else {
+            (CCsr::zeros(0, 0), CCsr::zeros(0, 0), RCsr::zeros(0, 0), RCsr::zeros(0, 0))
+        };
+        return Ok(DrivenAssembly {
+            order,
+            n,
+            nred,
+            ned,
+            red,
+            f_min,
+            f_max,
+            n_points,
+            freqs_hz,
+            prom_tol,
+            max_hdm_solves,
+            strict_prom_tol,
+            seed_freqs_hz,
+            solver,
+            auto_ams_fallback,
+            init_warnings,
+            ams_max_it_override: None,
+            blr_tol,
+            d_ruiz: d_eq,
+            terms_hat: t_eq,
+            ams_data: None,
+            ports: p_eq,
+            lumped_ports,
+            waveports,
+            jj_ports,
+            cell_sheet,
+            mu_inv: mats.mu_inv_0,
+            mur_phys: mats.mur_phys,
+            eps_phys_im: mats.eps_phys_im,
+            pml_cells,
+            pec_labels: problem.pec.clone(),
+            surface_impedance: problem.surface_impedance.clone(),
+            sheet_2d: problem.sheet_2d.clone(),
+            imported_potential: problem.imported_potential.clone(),
+            temperature_field: problem.sheet2d_temperature().map(|v| v.to_vec()),
+            has_loss,
+            has_sheets,
+            has_non_symmetric_sheets,
+            has_pml,
+            is_non_symmetric,
+            k_pml_red,
+            m_pml_red,
+            m_phys_red,
+            m_pml_phys_red,
+            eps_cells: mats.eps_0,
+            excitations: problem.excitations.clone(),
+            floquet_ports,
+            floquet_terms: ft_eq,
+            symmetry_factor,
+        });
+    }
+
     let (k_pml_red, m_pml_red, m_phys_red, m_pml_phys_red) = if let Some((kp, mp, m_ph, m_pm_u)) = pre_pml {
         (
             femcore::periodic::congruence(&pmat, &kp),
@@ -964,6 +1139,9 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
         strict_prom_tol,
         seed_freqs_hz,
         solver,
+        auto_ams_fallback,
+        init_warnings,
+        ams_max_it_override: None,
         blr_tol,
         d_ruiz,
         terms_hat,
@@ -1031,8 +1209,41 @@ fn unscale_sym_c(mat: &CCsr, d_ruiz: &[f64]) -> CCsr {
 }
 
 impl DrivenLinearSolver {
-    fn build_or_update(slot: &mut Option<Self>, asm: &DrivenAssembly, omega: f64, a_mat: &CCsr) -> Result<(), String> {
-        Self::build_or_update_with_recycle(slot, asm, omega, a_mat, false)
+    fn fallback_to_sparse(
+        slot: &mut Option<Self>,
+        asm: &DrivenAssembly,
+        a_mat: &CCsr,
+        reason: &str,
+        warnings: &mut Vec<DiagnosticWarning>,
+    ) -> Result<(), String> {
+        let msg = format!(
+            "auto-selected driven solver 'ams_fgmres' failed ({reason}); automatically falling back to SparseDrivenSolver"
+        );
+        warnings.push(DiagnosticWarning {
+            code: "ams_fgmres_fallback".into(),
+            severity: DiagnosticSeverity::Warning,
+            message: msg,
+        });
+        let non_sym = !PromOperator::is_symmetric(asm);
+        let mut sp = SparseDrivenSolver::new_with_symmetry("auto", asm.blr_tol, non_sym);
+        sp.update_matrix(a_mat)?;
+        *slot = Some(Self::Sparse(Box::new(sp)));
+        Ok(())
+    }
+
+    fn build_or_update_with_fallback(
+        slot: &mut Option<Self>,
+        asm: &DrivenAssembly,
+        omega: f64,
+        a_mat: &CCsr,
+        enable_recycle: bool,
+        warnings: &mut Vec<DiagnosticWarning>,
+    ) -> Result<(), String> {
+        match Self::build_or_update_with_recycle(slot, asm, omega, a_mat, enable_recycle) {
+            Ok(()) => Ok(()),
+            Err(err) if asm.auto_ams_fallback => Self::fallback_to_sparse(slot, asm, a_mat, &err, warnings),
+            Err(err) => Err(err),
+        }
     }
 
     fn build_or_update_with_recycle(
@@ -1042,6 +1253,13 @@ impl DrivenLinearSolver {
         a_mat: &CCsr,
         enable_recycle: bool,
     ) -> Result<(), String> {
+        // Once an auto-selected `ams_fgmres` run has fallen back to `SparseDrivenSolver`,
+        // reuse the sparse solver across all subsequent frequencies in the sweep.
+        if asm.auto_ams_fallback {
+            if let Some(Self::Sparse(sp)) = slot.as_mut() {
+                return sp.update_matrix(a_mat);
+            }
+        }
         match asm.solver.as_str() {
             "ams_fgmres" => {
                 let Some(ref ams_topo) = asm.ams_data else {
@@ -1118,7 +1336,7 @@ impl DrivenLinearSolver {
                         let mut opts = AmsFgmresOptions {
                             rtol: 1e-8,
                             atol: 1e-30,
-                            max_it: 800,
+                            max_it: asm.ams_max_it_override.unwrap_or(if asm.auto_ams_fallback { 200 } else { 800 }),
                             restart: 100,
                             flexible: true,
                             ..AmsFgmresOptions::default()
@@ -1299,27 +1517,119 @@ impl DrivenLinearSolver {
             }
         }
     }
+
+    fn solve_many_with_fallback(
+        slot: &mut Option<Self>,
+        asm: &DrivenAssembly,
+        a_mat: &CCsr,
+        rhs_cols: &[Vec<C>],
+        warnings: &mut Vec<DiagnosticWarning>,
+    ) -> Result<Vec<Vec<C>>, String> {
+        let res = slot
+            .as_ref()
+            .ok_or_else(|| "driven linear solver missing before solve_many".to_string())?
+            .solve_many(rhs_cols);
+        match res {
+            Ok(xs) => Ok(xs),
+            Err(err) if asm.auto_ams_fallback && matches!(slot.as_ref(), Some(Self::AmsFgmres { .. })) => {
+                Self::fallback_to_sparse(slot, asm, a_mat, &err, warnings)?;
+                slot.as_ref().ok_or_else(|| "driven fallback sparse solver missing".to_string())?.solve_many(rhs_cols)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn solve_many_checked_with_fallback(
+        slot: &mut Option<Self>,
+        asm: &DrivenAssembly,
+        a_mat: &CCsr,
+        rhs_cols: &[Vec<C>],
+        warnings: &mut Vec<DiagnosticWarning>,
+    ) -> Result<(Vec<Vec<C>>, DirectSolveCheck, Option<usize>), String> {
+        let res = slot
+            .as_mut()
+            .ok_or_else(|| "driven linear solver missing after build_or_update".to_string())?
+            .solve_many_checked_mut(a_mat, rhs_cols);
+        match res {
+            Ok(ok) => Ok(ok),
+            Err(err) if asm.auto_ams_fallback && matches!(slot.as_ref(), Some(Self::AmsFgmres { .. })) => {
+                Self::fallback_to_sparse(slot, asm, a_mat, &err, warnings)?;
+                slot.as_mut()
+                    .ok_or_else(|| "driven fallback sparse solver missing".to_string())?
+                    .solve_many_checked_mut(a_mat, rhs_cols)
+            }
+            Err(err) => Err(err),
+        }
+    }
+}
+
+struct EmsPromState {
+    slot: Option<DrivenLinearSolver>,
+    last_a_mat: Option<CCsr>,
+    warnings: Vec<DiagnosticWarning>,
 }
 
 struct EmsPromSolver<'a> {
     asm: &'a DrivenAssembly,
-    slot: Option<DrivenLinearSolver>,
+    state: std::cell::RefCell<EmsPromState>,
+}
+
+impl<'a> EmsPromSolver<'a> {
+    fn new(asm: &'a DrivenAssembly) -> Self {
+        Self {
+            asm,
+            state: std::cell::RefCell::new(EmsPromState { slot: None, last_a_mat: None, warnings: Vec::new() }),
+        }
+    }
 }
 
 impl PromLinearSolver for EmsPromSolver<'_> {
     fn update_and_solve(&mut self, omega: f64, a_mat: &CCsr, rhs_cols: &[Vec<C>]) -> Result<Vec<Vec<C>>, String> {
-        DrivenLinearSolver::build_or_update(&mut self.slot, self.asm, omega, a_mat)?;
-        self.slot
-            .as_ref()
-            .ok_or_else(|| "driven linear solver missing after build_or_update".to_string())?
-            .solve_many(rhs_cols)
+        let st = self.state.get_mut();
+        DrivenLinearSolver::build_or_update_with_fallback(
+            &mut st.slot,
+            self.asm,
+            omega,
+            a_mat,
+            false,
+            &mut st.warnings,
+        )?;
+        let xs =
+            DrivenLinearSolver::solve_many_with_fallback(&mut st.slot, self.asm, a_mat, rhs_cols, &mut st.warnings)?;
+        if self.asm.auto_ams_fallback && matches!(st.slot.as_ref(), Some(DrivenLinearSolver::AmsFgmres { .. })) {
+            st.last_a_mat = Some(a_mat.clone());
+        } else {
+            st.last_a_mat = None;
+        }
+        Ok(xs)
     }
 
     fn solve_same_factor(&self, rhs_cols: &[Vec<C>]) -> Result<Vec<Vec<C>>, String> {
-        self.slot
+        let mut st = self.state.borrow_mut();
+        let res = st
+            .slot
             .as_ref()
             .ok_or_else(|| "driven linear solver not factored before solve_same_factor".to_string())?
-            .solve_many(rhs_cols)
+            .solve_many(rhs_cols);
+        match res {
+            Ok(xs) => Ok(xs),
+            Err(err)
+                if self.asm.auto_ams_fallback
+                    && matches!(st.slot.as_ref(), Some(DrivenLinearSolver::AmsFgmres { .. })) =>
+            {
+                let a_mat = st
+                    .last_a_mat
+                    .take()
+                    .ok_or_else(|| format!("{err} (cached anchor matrix unavailable for sparse fallback)"))?;
+                let EmsPromState { slot, warnings, .. } = &mut *st;
+                DrivenLinearSolver::fallback_to_sparse(slot, self.asm, &a_mat, &err, warnings)?;
+                st.slot
+                    .as_ref()
+                    .ok_or_else(|| "driven fallback sparse solver missing".to_string())?
+                    .solve_many(rhs_cols)
+            }
+            Err(err) => Err(err),
+        }
     }
 }
 
@@ -1433,7 +1743,8 @@ fn compute_driven_pml_metrics(asm: &DrivenAssembly, freq_hz: f64, x_red: &[C]) -
     for i in 0..x_red.len() {
         quad_im += (x_red[i].conj() * (kx[i] - mx[i] * k0_2)).im;
     }
-    let p_pml_w = (quad_im / (omega * MU0)).max(0.0);
+    // Peak-phasor time-average absorbed power: P = 1/2 * Im(E^H (K - k0^2 M) E) / (omega * mu_0)
+    let p_pml_w = (quad_im / (2.0 * omega * MU0)).max(0.0);
 
     let quad_real = |mat: &RCsr| -> f64 {
         let mut acc = 0.0;
@@ -1486,7 +1797,10 @@ struct DrivenSweepCoreOut {
     rom_sweep_seconds: f64,
     s21_min_db: f64,
     f_res_hz: f64,
+    rep_freq_idx: usize,
     rep_x_red: Vec<C>,
+    /// All port-driven frequency solutions `(freq_idx, x_red)` retained when `n_ports > 0 && n_exc == 0 && n_freq <= 8`.
+    port_fields: Vec<(usize, Vec<C>)>,
     diag: crate::diag::EmsDiag,
     /// `exc_records[freq][excitation]` (FR-36).
     exc_records: Vec<Vec<ExcitationRecord>>,
@@ -1863,6 +2177,7 @@ fn eval_driven_sweep_pass(
 
     let mut diag =
         crate::diag::EmsDiag::new(if asm.prom_tol.is_some() { "prom_hermite_galerkin" } else { "direct_lu" });
+    diag.warnings.extend(asm.init_warnings.iter().cloned());
     for wp in &asm.waveports {
         diag.max_algebraic_residual = diag.max_algebraic_residual.max(wp.max_eigen_residual);
         diag.warnings.extend(wp.warnings.iter().cloned());
@@ -1891,6 +2206,8 @@ fn eval_driven_sweep_pass(
 
     let n_exc = asm.excitations.len();
     let field_freqs = excitation_field_freqs(freqs_hz, n_exc);
+    let keep_all_port_fields = p_ports > 0 && n_exc == 0 && n_points <= 8;
+    let mut port_fields: Vec<(usize, Vec<C>)> = Vec::with_capacity(if keep_all_port_fields { n_points } else { 0 });
     let mut exc_records: Vec<Vec<ExcitationRecord>> = Vec::with_capacity(if n_exc > 0 { n_points } else { 0 });
     let exc_mesh = match (n_exc > 0, mesh) {
         (true, Some(m)) => Some(m),
@@ -1899,7 +2216,7 @@ fn eval_driven_sweep_pass(
     };
 
     if let Some(tol) = asm.prom_tol.filter(|_| p_ports > 0) {
-        let mut solver = EmsPromSolver { asm, slot: None };
+        let mut solver = EmsPromSolver::new(asm);
         let mut min_s_metric = f64::INFINITY;
         const SWEEP_CHUNK: usize = 32;
         let seeds = seed_override.unwrap_or(&asm.seed_freqs_hz);
@@ -1935,7 +2252,7 @@ fn eval_driven_sweep_pass(
                             let b_recv = prom.b_r_recv();
                             let mut s_k = vec![vec![c(0.0, 0.0); p_ports]; p_ports];
                             for p in 0..p_ports {
-                                let inv_sqrt_z_wave_p = 1.0 / z_wave_k[p].max(1e-30).sqrt();
+                                let inv_sqrt_z_wave_p = inv_sqrt_2z(z_wave_k[p]);
                                 for q in 0..p_ports {
                                     let mut v_pq = c(0.0, 0.0);
                                     for i in 0..b_dim {
@@ -1962,6 +2279,9 @@ fn eval_driven_sweep_pass(
                         rep_freq_idx = band.start + k_loc;
                         band_best_local = Some(k_loc);
                     }
+                    if keep_all_port_fields {
+                        port_fields.push((band.start + k_loc, prom.reconstruct_unscaled(&xr_band[k_loc][0])));
+                    }
                     any_conv_reg |= rep.used_regularization;
                     any_conv_sing |= rep.singular_fallback;
                     max_conv_res = max_conv_res.max(rep.max_solve_residual);
@@ -1983,10 +2303,12 @@ fn eval_driven_sweep_pass(
                 Ok(())
             },
         )?;
-        symbolic_count = solver.slot.as_ref().map_or(0, DrivenLinearSolver::symbolic_count);
-        backend_name = solver.slot.as_ref().map_or_else(|| "None".to_string(), DrivenLinearSolver::backend_name);
+        let mut prom_state = solver.state.into_inner();
+        symbolic_count = prom_state.slot.as_ref().map_or(0, DrivenLinearSolver::symbolic_count);
+        backend_name = prom_state.slot.as_ref().map_or_else(|| "None".to_string(), DrivenLinearSolver::backend_name);
+        diag.warnings.append(&mut prom_state.warnings);
         // FR-33: Drop sparse factor buffers immediately after anchor solves finish, before post-sweep & 3D CellFields.
-        drop(solver.slot.take());
+        drop(prom_state.slot.take());
         hdm_solves = summary.hdm_solves;
         rom_dim = summary.rom_dim;
         anchor_freqs_hz = summary.anchor_freqs_hz;
@@ -2003,11 +2325,22 @@ fn eval_driven_sweep_pass(
             for (k, &w) in omegas.iter().enumerate() {
                 femcore::progress::check()?;
                 let a_mat = asm.assemble_matrix_at(w);
-                DrivenLinearSolver::build_or_update_with_recycle(&mut slot, asm, w, &a_mat, monotonic)?;
+                DrivenLinearSolver::build_or_update_with_fallback(
+                    &mut slot,
+                    asm,
+                    w,
+                    &a_mat,
+                    monotonic,
+                    &mut diag.warnings,
+                )?;
                 let (preps, cols) = excitation_rhs_hat(m, asm, w)?;
-                let s_ref =
-                    slot.as_mut().ok_or_else(|| "driven linear solver missing after build_or_update".to_string())?;
-                let (y_cols, chk, _) = s_ref.solve_many_checked_mut(&a_mat, &cols)?;
+                let (y_cols, chk, _) = DrivenLinearSolver::solve_many_checked_with_fallback(
+                    &mut slot,
+                    asm,
+                    &a_mat,
+                    &cols,
+                    &mut diag.warnings,
+                )?;
                 diag.max_algebraic_residual = diag.max_algebraic_residual.max(chk.algebraic_residual);
                 exc_records.push(excitation_records(m, asm, w, &preps, &y_cols, field_freqs.contains(&k)));
             }
@@ -2023,9 +2356,14 @@ fn eval_driven_sweep_pass(
         for (k, &w) in omegas.iter().enumerate() {
             femcore::progress::check()?;
             let a_mat = asm.assemble_matrix_at(w);
-            DrivenLinearSolver::build_or_update_with_recycle(&mut solver, asm, w, &a_mat, monotonic)?;
-            let s_ref =
-                solver.as_mut().ok_or_else(|| "driven linear solver missing after build_or_update".to_string())?;
+            DrivenLinearSolver::build_or_update_with_fallback(
+                &mut solver,
+                asm,
+                w,
+                &a_mat,
+                monotonic,
+                &mut diag.warnings,
+            )?;
             hdm_solves += 1;
             anchor_freqs_hz.push(freqs_hz[k]);
 
@@ -2050,7 +2388,13 @@ fn eval_driven_sweep_pass(
                 Vec::new()
             };
 
-            let (mut y_cols, chk, it_opt) = s_ref.solve_many_checked_mut(&a_mat, &rhs_cols)?;
+            let (mut y_cols, chk, it_opt) = DrivenLinearSolver::solve_many_checked_with_fallback(
+                &mut solver,
+                asm,
+                &a_mat,
+                &rhs_cols,
+                &mut diag.warnings,
+            )?;
             diag.absorb_direct(&chk);
             if let Some(its) = it_opt {
                 diag.iterations = Some(diag.iterations.map_or(its, |prev| prev + its));
@@ -2064,7 +2408,7 @@ fn eval_driven_sweep_pass(
 
             let mut s_k = vec![vec![c(0.0, 0.0); p_ports]; p_ports];
             for p in 0..p_ports {
-                let inv_sqrt_z_wave_p = 1.0 / z_wave_k[p].max(1e-30).sqrt();
+                let inv_sqrt_z_wave_p = inv_sqrt_2z(z_wave_k[p]);
                 for q in 0..p_ports {
                     let v_pq = asm.ports[p].recv_dot(&y_cols[q]);
                     let delta = if p == q { c(1.0, 0.0) } else { c(0.0, 0.0) };
@@ -2077,10 +2421,16 @@ fn eval_driven_sweep_pass(
                 1 => s_k[0][0].norm(),
                 _ => s_k[1][0].norm(),
             };
-            if p_ports > 0 && metric < min_s_metric {
-                min_s_metric = metric;
-                rep_freq_idx = k;
-                rep_x_red = y_cols[0].iter().zip(&asm.d_ruiz).map(|(&yi, &di)| yi * di).collect();
+            if p_ports > 0 && (metric < min_s_metric || keep_all_port_fields) {
+                let x_red_k: Vec<C> = y_cols[0].iter().zip(&asm.d_ruiz).map(|(&yi, &di)| yi * di).collect();
+                if metric < min_s_metric {
+                    min_s_metric = metric;
+                    rep_freq_idx = k;
+                    rep_x_red = x_red_k.clone();
+                }
+                if keep_all_port_fields {
+                    port_fields.push((k, x_red_k));
+                }
             }
             let (pass_k, recip_k) = s_matrix_passivity_and_reciprocity(&s_k);
             max_passivity = max_passivity.max(pass_k);
@@ -2180,7 +2530,9 @@ fn eval_driven_sweep_pass(
         rom_sweep_seconds,
         s21_min_db,
         f_res_hz,
+        rep_freq_idx,
         rep_x_red,
+        port_fields,
         diag,
         exc_records,
         circuit_rom,
@@ -2274,41 +2626,48 @@ pub fn solve_driven_with_options(
     let f_ibc_def = 0.5 * (asm.f_min + asm.f_max);
     let mut solutions = Vec::new();
     let mut p_loss_opt = None;
-    if !asm.ports.is_empty() {
-        let mut rep_sol = build_driven_solution(
-            mesh,
-            &asm,
-            out.f_res_hz,
-            &out.rep_x_red,
-            format!("driven ({}): {:.6} GHz", asm.ports[0].name, out.f_res_hz / 1e9),
-        );
-        if asm.has_loss {
-            let x_full = asm.red.expand(&out.rep_x_red);
-            let (q_opt, p_loss_w) = crate::heat_source::compute_3d_heat_source_simplex_ext(
-                mesh,
-                &asm.ned,
-                &x_full,
-                out.f_res_hz,
-                &asm.pml_cells,
-                asm.eps_phys_im.as_ref(),
-                asm.mur_phys.as_ref(),
-                &asm.pec_labels,
-                &asm.surface_impedance,
-                f_ibc_def,
-                &[],
-                0.0,
-                &asm.sheet_2d,
-                asm.imported_potential.as_deref(),
-                asm.temperature_field.as_deref(),
-                None,
-                asm.order,
-            )?;
-            rep_sol.fields.push(Field::scalar("Q_opt", "W/m^3", q_opt));
-            p_loss_opt = Some(p_loss_w);
-        }
-        solutions.push(rep_sol);
-    }
     let freqs_out = out.driven_data.freqs_hz.clone();
+    if !asm.ports.is_empty() {
+        let fallback_rep = [(out.rep_freq_idx, out.rep_x_red.clone())];
+        let port_list = if !out.port_fields.is_empty() { &out.port_fields[..] } else { &fallback_rep[..] };
+        for (fk, x_red) in port_list {
+            let f_hz = freqs_out[*fk];
+            let mut sol = build_driven_solution(
+                mesh,
+                &asm,
+                f_hz,
+                x_red,
+                format!("driven ({}): {:.6} GHz", asm.ports[0].name, f_hz / 1e9),
+            );
+            if asm.has_loss {
+                let x_full = asm.red.expand(x_red);
+                let (q_opt, p_loss_w) = crate::heat_source::compute_3d_heat_source_simplex_ext(
+                    mesh,
+                    &asm.ned,
+                    &x_full,
+                    f_hz,
+                    &asm.pml_cells,
+                    asm.eps_phys_im.as_ref(),
+                    asm.mur_phys.as_ref(),
+                    &asm.pec_labels,
+                    &asm.surface_impedance,
+                    f_ibc_def,
+                    &[],
+                    0.0,
+                    &asm.sheet_2d,
+                    asm.imported_potential.as_deref(),
+                    asm.temperature_field.as_deref(),
+                    None,
+                    asm.order,
+                )?;
+                sol.fields.push(Field::scalar("Q_opt", "W/m^3", q_opt));
+                if p_loss_opt.is_none() {
+                    p_loss_opt = Some(p_loss_w);
+                }
+            }
+            solutions.push(sol);
+        }
+    }
     for (k, recs) in out.exc_records.iter().enumerate() {
         for (e, rec) in recs.iter().enumerate() {
             if let Some(x_red) = &rec.x_red {
@@ -2415,6 +2774,11 @@ pub fn solve_driven_with_options(
         out.rom_sweep_seconds
     )];
     log.extend(waveport_log_lines(&asm));
+    for w in &out.diag.warnings {
+        if w.code == "ams_fgmres_fallback" {
+            log.push(w.message.clone());
+        }
+    }
     let (diagnostics, error_budget) = out.diag.finish();
 
     Ok(SolveResult {
@@ -2718,39 +3082,49 @@ pub fn solve_driven_mixed_with_options(
     let out = run_driven_sweep_core(None, &asm, opts)?;
     let (p_pml_w, layer_fraction) = compute_driven_pml_metrics(&asm, out.f_res_hz, &out.rep_x_red);
 
-    let mut rep_sol = build_driven_solution_mixed(
-        mixed,
-        &ned_mixed,
-        &asm,
-        out.f_res_hz,
-        &out.rep_x_red,
-        format!("driven ({}): {:.6} GHz", asm.ports[0].name, out.f_res_hz / 1e9),
-    );
-    let p_loss_opt = if asm.has_loss {
-        let x_full = asm.red.expand(&out.rep_x_red);
-        let f_ibc_def = 0.5 * (asm.f_min + asm.f_max);
-        let (q_opt, p_loss_w) = crate::heat_source::compute_3d_heat_source_mixed_ext(
-            mixed,
-            &ned_mixed,
-            &x_full,
-            out.f_res_hz,
-            &asm.pml_cells,
-            asm.eps_phys_im.as_ref(),
-            &asm.pec_labels,
-            &asm.surface_impedance,
-            f_ibc_def,
-            0.0,
-            &[],
-            &asm.sheet_2d,
-            asm.imported_potential.as_deref(),
-            asm.temperature_field.as_deref(),
-            asm.order,
-        )?;
-        rep_sol.fields.push(Field::scalar("Q_opt", "W/m^3", q_opt));
-        Some(p_loss_w)
-    } else {
-        None
-    };
+    let mut solutions = Vec::new();
+    let mut p_loss_opt = None;
+    let f_ibc_def = 0.5 * (asm.f_min + asm.f_max);
+    if !asm.ports.is_empty() {
+        let fallback_rep = [(out.rep_freq_idx, out.rep_x_red.clone())];
+        let port_list = if !out.port_fields.is_empty() { &out.port_fields[..] } else { &fallback_rep[..] };
+        for (fk, x_red) in port_list {
+            let f_hz = out.driven_data.freqs_hz[*fk];
+            let mut sol = build_driven_solution_mixed(
+                mixed,
+                &ned_mixed,
+                &asm,
+                f_hz,
+                x_red,
+                format!("driven ({}): {:.6} GHz", asm.ports[0].name, f_hz / 1e9),
+            );
+            if asm.has_loss {
+                let x_full = asm.red.expand(x_red);
+                let (q_opt, p_loss_w) = crate::heat_source::compute_3d_heat_source_mixed_ext(
+                    mixed,
+                    &ned_mixed,
+                    &x_full,
+                    f_hz,
+                    &asm.pml_cells,
+                    asm.eps_phys_im.as_ref(),
+                    &asm.pec_labels,
+                    &asm.surface_impedance,
+                    f_ibc_def,
+                    0.0,
+                    &[],
+                    &asm.sheet_2d,
+                    asm.imported_potential.as_deref(),
+                    asm.temperature_field.as_deref(),
+                    asm.order,
+                )?;
+                sol.fields.push(Field::scalar("Q_opt", "W/m^3", q_opt));
+                if p_loss_opt.is_none() {
+                    p_loss_opt = Some(p_loss_w);
+                }
+            }
+            solutions.push(sol);
+        }
+    }
 
     let n_points = out.driven_data.freqs_hz.len();
     let p_ports = asm.ports.len();
@@ -2806,6 +3180,11 @@ pub fn solve_driven_mixed_with_options(
         out.rom_sweep_seconds
     )];
     log.extend(waveport_log_lines(&asm));
+    for w in &out.diag.warnings {
+        if w.code == "ams_fgmres_fallback" {
+            log.push(w.message.clone());
+        }
+    }
     let (diagnostics, error_budget) = out.diag.finish();
 
     Ok(SolveResult {
@@ -2813,7 +3192,7 @@ pub fn solve_driven_mixed_with_options(
         study: "driven".into(),
         order: asm.order as u8,
         dim: 3,
-        solutions: vec![rep_sol],
+        solutions,
         scalars,
         mode_scalars: Vec::new(),
         log,
@@ -2865,9 +3244,6 @@ pub fn assemble_emw_driven_mixed(
     let order = if problem.order == 1 { 1 } else { 2 };
     let mats = MixedCellMaterials::from_problem(mesh, problem)?;
     let f0 = 0.5 * (f_min + f_max);
-    let pml_table = EmPmlTable::from_mixed(mesh, &problem.materials, f0, false, solver == "ams_fgmres");
-    let pml_cells = pml_table.pml_cells_mask();
-    let has_pml = pml_table.has_any();
 
     let mut matches = Vec::with_capacity(problem.periodic.len());
     for p in &problem.periodic {
@@ -2876,20 +3252,6 @@ pub fn assemble_emw_driven_mixed(
     let vkey = vertex_keys_mixed(mesh, &matches);
     let ned = NedMixed::with_vkey(mesh, order, vkey);
     let n = ned.n_dofs;
-    let (k, m, pre_pml) = if has_pml {
-        let (k, m, kp, mp, m_ph, m_pm_u) = assemble_maxwell_mixed_split_ref(
-            mesh,
-            &ned,
-            mats.eps_0.as_ref(),
-            mats.mu_inv_0.as_ref(),
-            mats.eps_phys_re.as_ref(),
-            &pml_table,
-        );
-        (k, m, Some((kp, mp, m_ph, m_pm_u)))
-    } else {
-        let (k, m) = assemble_maxwell_mixed_ref(mesh, &ned, mats.eps_0.as_ref(), mats.mu_inv_0.as_ref(), None);
-        (k, m, None)
-    };
 
     let has_sheets = !problem.pec.is_empty()
         || !problem.surface_impedance.is_empty()
@@ -2923,9 +3285,6 @@ pub fn assemble_emw_driven_mixed(
                 .into(),
         );
     }
-
-    let (mut lumped_ports, _) = assemble_lumped_ports_3d_mixed(mesh, &ned, &problem.pec, &problem.lumped_ports)?;
-    let (mut waveports, _) = assemble_waveports_3d_mixed(mesh, &ned, problem, f_min, f_max)?;
 
     let periodic_labels: Vec<i32> =
         problem.periodic.iter().flat_map(|p| p.source.iter().chain(p.dest.iter()).copied()).collect();
@@ -3006,6 +3365,49 @@ pub fn assemble_emw_driven_mixed(
         return Err("driven study has no free degrees of freedom after PEC constraints".into());
     }
 
+    let mut init_warnings: Vec<DiagnosticWarning> = Vec::new();
+    let mut auto_ams_fallback = false;
+    let mut solver = solver;
+    let (lo, hi) = mesh.bbox();
+    let max_extent_m = (hi[0] - lo[0]).max(hi[1] - lo[1]).max(hi[2] - lo[2]).max(0.0);
+    if solver == "auto"
+        && should_auto_select_ams_fgmres(
+            mesh.dim,
+            nred,
+            problem,
+            is_non_symmetric_mixed,
+            &mats.eps_0,
+            &mats.mu_inv_0,
+            &mats.mur_phys,
+            max_extent_m,
+            f_max,
+        )
+    {
+        solver = "ams_fgmres".to_string();
+        auto_ams_fallback = true;
+    }
+
+    let pml_table = EmPmlTable::from_mixed(mesh, &problem.materials, f0, false, solver == "ams_fgmres");
+    let pml_cells = pml_table.pml_cells_mask();
+    let has_pml = pml_table.has_any();
+    let (k, m, pre_pml) = if has_pml {
+        let (k, m, kp, mp, m_ph, m_pm_u) = assemble_maxwell_mixed_split_ref(
+            mesh,
+            &ned,
+            mats.eps_0.as_ref(),
+            mats.mu_inv_0.as_ref(),
+            mats.eps_phys_re.as_ref(),
+            &pml_table,
+        );
+        (k, m, Some((kp, mp, m_ph, m_pm_u)))
+    } else {
+        let (k, m) = assemble_maxwell_mixed_ref(mesh, &ned, mats.eps_0.as_ref(), mats.mu_inv_0.as_ref(), None);
+        (k, m, None)
+    };
+
+    let (mut lumped_ports, _) = assemble_lumped_ports_3d_mixed(mesh, &ned, &problem.pec, &problem.lumped_ports)?;
+    let (mut waveports, _) = assemble_waveports_3d_mixed(mesh, &ned, problem, f_min, f_max)?;
+
     let mut k_tot_full = k;
     let mut m_tot_full = m;
     let mut c_tot_r_full = RCsr::zeros(n, n);
@@ -3063,7 +3465,7 @@ pub fn assemble_emw_driven_mixed(
         (CCsr::zeros(0, 0), CCsr::zeros(0, 0), RCsr::zeros(0, 0), RCsr::zeros(0, 0))
     };
 
-    let (d_ruiz, terms_hat, ports) = equilibrate_driven_system(
+    let (mut d_ruiz, mut terms_hat, mut ports) = equilibrate_driven_system(
         nred,
         f0,
         &k_tot_red,
@@ -3099,6 +3501,21 @@ pub fn assemble_emw_driven_mixed(
         None
     };
 
+    if auto_ams_fallback && ams_data.is_none() {
+        solver = "auto".to_string();
+        auto_ams_fallback = false;
+        let (d_eq, t_eq, p_eq) =
+            equilibrate_driven_system(nred, f0, &k_tot_red, &c_tot_red, &m_tot_red, &lumped_ports, &waveports, false);
+        d_ruiz = d_eq;
+        terms_hat = t_eq;
+        ports = p_eq;
+        init_warnings.push(DiagnosticWarning {
+            code: "ams_fgmres_fallback".into(),
+            severity: DiagnosticSeverity::Warning,
+            message: "auto-selected driven solver 'ams_fgmres' had no interior auxiliary-space topology; falling back to SparseDrivenSolver".into(),
+        });
+    }
+
     let _ = iso_mu_inv_c3;
     let has_loss = problem.has_loss() || mats.has_lossy_permittivity();
     Ok((
@@ -3117,6 +3534,9 @@ pub fn assemble_emw_driven_mixed(
             strict_prom_tol,
             seed_freqs_hz,
             solver,
+            auto_ams_fallback,
+            init_warnings,
+            ams_max_it_override: None,
             blr_tol,
             d_ruiz,
             terms_hat,
@@ -3252,4 +3672,156 @@ fn build_driven_solution_mixed(
     }
 
     Solution { label, fields, cell_fields: cell_fields_of(&cells), value: Some(freq_hz), eigenvalue: None }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::problem::{DiffractionPortBc, WavePortBc};
+    use femcore::props::Periodic;
+
+    fn diag_c3(d0: C, d1: C, d2: C) -> C3 {
+        let z = c(0.0, 0.0);
+        [[d0, z, z], [z, d1, z], [z, z, d2]]
+    }
+
+    fn base_driven_problem(solver: &str, prom_tol: Option<f64>) -> Problem {
+        let mut p = Problem::new(
+            Study::Driven {
+                f_min: 8.0e9,
+                f_max: 11.0e9,
+                n_points: 3,
+                freqs_hz: None,
+                prom_tol,
+                max_hdm_solves: 6,
+                strict_prom_tol: false,
+                seed_freqs_hz: Vec::new(),
+                solver: solver.to_string(),
+                blr_tol: 0.0,
+            },
+            2,
+        );
+        p.materials.default.insert("eps_r".into(), 1.0);
+        p.materials.default.insert("mu_r".into(), 1.0);
+        p.waveports = vec![
+            WavePortBc { labels: vec![2], name: "P1".into(), mode: 1, n_eff_guess: None, z0_ohm: None, tem: false },
+            WavePortBc { labels: vec![5], name: "P2".into(), mode: 1, n_eff_guess: None, z0_ohm: None, tem: false },
+        ];
+        p
+    }
+
+    #[test]
+    fn auto_ams_fgmres_egm_safe_gating() {
+        let prob = base_driven_problem("auto", None);
+        let eps_ok = CellProp::from_cells(vec![diag_c3(c(2.2, -0.01), c(2.2, -0.01), c(2.2, -0.01))]);
+        let mu_inv_ok = CellProp::from_cells(vec![diag_c3(c(1.0, 0.0), c(1.0, 0.0), c(1.0, 0.0))]);
+        let mur_ok = CellProp::from_cells(vec![1.0]);
+        let mur_bad = CellProp::from_cells(vec![-1.0]);
+
+        assert!(should_auto_select_ams_fgmres(3, 50_001, &prob, false, &eps_ok, &mu_inv_ok, &mur_ok, 0.03, 11.0e9));
+        assert!(!should_auto_select_ams_fgmres(2, 60_000, &prob, false, &eps_ok, &mu_inv_ok, &mur_ok, 0.03, 11.0e9));
+        assert!(!should_auto_select_ams_fgmres(3, 50_000, &prob, false, &eps_ok, &mu_inv_ok, &mur_ok, 0.03, 11.0e9));
+        assert!(!should_auto_select_ams_fgmres(3, 60_000, &prob, true, &eps_ok, &mu_inv_ok, &mur_ok, 0.03, 11.0e9));
+        // Electrically long domain (0.20 m * sqrt(2.2) * 11 GHz / c_0 ~ 10.9 wavelengths > 3.0) stays on sparse direct
+        assert!(!should_auto_select_ams_fgmres(3, 60_000, &prob, false, &eps_ok, &mu_inv_ok, &mur_ok, 0.20, 11.0e9));
+
+        let mut prob_per = prob.clone();
+        prob_per.periodic.push(Periodic { source: vec![1], dest: vec![6], phase: 0.0 });
+        assert!(!should_auto_select_ams_fgmres(
+            3, 60_000, &prob_per, false, &eps_ok, &mu_inv_ok, &mur_ok, 0.03, 11.0e9
+        ));
+
+        let mut prob_diff = prob.clone();
+        prob_diff.diffraction_ports.push(DiffractionPortBc {
+            labels: vec![3],
+            name: "FP1".into(),
+            m_max: Some(0),
+            n_max: Some(0),
+        });
+        assert!(!should_auto_select_ams_fgmres(
+            3, 60_000, &prob_diff, false, &eps_ok, &mu_inv_ok, &mur_ok, 0.03, 11.0e9
+        ));
+
+        // Negative-permittivity plasmonic / hyperbolic metamaterials must stay on direct solver
+        let eps_eng = CellProp::from_cells(vec![diag_c3(c(-2.0, -0.1), c(-2.0, -0.1), c(-2.0, -0.1))]);
+        assert!(!should_auto_select_ams_fgmres(3, 60_000, &prob, false, &eps_eng, &mu_inv_ok, &mur_ok, 0.03, 11.0e9));
+        let eps_hyp = CellProp::from_cells(vec![diag_c3(c(4.0, 0.0), c(4.0, 0.0), c(-0.5, 0.0))]);
+        assert!(!should_auto_select_ams_fgmres(3, 60_000, &prob, false, &eps_hyp, &mu_inv_ok, &mur_ok, 0.03, 11.0e9));
+        assert!(!should_auto_select_ams_fgmres(3, 60_000, &prob, false, &eps_ok, &mu_inv_ok, &mur_bad, 0.03, 11.0e9));
+
+        // Verify real >50,000 free-DOF 3D waveguide assembly resolves "auto" -> "ams_fgmres"
+        let big_mesh = femcore::testkit::block(0.02286, 0.03, 0.01016, 12, 10, 10);
+        let asm_auto = assemble_emw_driven(&big_mesh, &prob).expect("assemble >50k driven");
+        assert!(asm_auto.nred > 50_000, "expected >50k free DOFs, got {}", asm_auto.nred);
+        assert_eq!(asm_auto.solver, "ams_fgmres");
+        assert!(asm_auto.auto_ams_fallback);
+        assert!(asm_auto.ams_data.is_some());
+
+        // Same >50,000 DOF mesh with Re(eps_r) <= 0 keeps "auto" (sparse direct)
+        let mut prob_neg_eps = prob;
+        prob_neg_eps.materials.default.insert("eps_r".into(), -1.5);
+        prob_neg_eps.waveports.clear();
+        prob_neg_eps.lumped_ports.push(crate::problem::LumpedPortBc {
+            labels: vec![2],
+            name: "LP1".into(),
+            z0: 50.0,
+            direction: [0.0, 0.0, 1.0],
+            complex_damping: false,
+            mode: "rect".into(),
+        });
+        let asm_neg = assemble_emw_driven(&big_mesh, &prob_neg_eps).expect("assemble >50k negative eps");
+        assert_eq!(asm_neg.solver, "auto");
+        assert!(!asm_neg.auto_ams_fallback);
+    }
+
+    #[test]
+    fn auto_ams_fgmres_fallback_to_sparse_on_nonconvergence() {
+        let mesh = femcore::testkit::block(0.02286, 0.025, 0.01016, 3, 3, 2);
+
+        // 1. Direct HDM sweep fallback
+        let prob_ref = base_driven_problem("direct", None);
+        let asm_ref = assemble_emw_driven(&mesh, &prob_ref).unwrap();
+        let out_ref = run_driven_sweep_core(Some(&mesh), &asm_ref, &DrivenOptions::default()).unwrap();
+
+        let mut asm_fb = assemble_emw_driven(&mesh, &base_driven_problem("ams_fgmres", None)).unwrap();
+        asm_fb.auto_ams_fallback = true;
+        asm_fb.ams_max_it_override = Some(0);
+        let out_fb = run_driven_sweep_core(Some(&mesh), &asm_fb, &DrivenOptions::default()).unwrap();
+        assert!(
+            out_fb.diag.warnings.iter().any(|w| w.code == "ams_fgmres_fallback"),
+            "expected ams_fgmres_fallback warning, got {:?}",
+            out_fb.diag.warnings
+        );
+        for (s_got, s_exp) in out_fb.driven_data.s_matrix.iter().zip(&out_ref.driven_data.s_matrix) {
+            for (rg, re) in s_got.iter().zip(s_exp) {
+                for (cg, ce) in rg.iter().zip(re) {
+                    let diff = (cg[0] - ce[0]).hypot(cg[1] - ce[1]);
+                    assert!(diff < 1e-9, "HDM fallback S mismatch: {cg:?} vs {ce:?} (diff {diff:e})");
+                }
+            }
+        }
+
+        // 2. Greedy Hermite PROM sweep fallback
+        let prob_prom_ref = base_driven_problem("direct", Some(1e-4));
+        let asm_prom_ref = assemble_emw_driven(&mesh, &prob_prom_ref).unwrap();
+        let out_prom_ref = run_driven_sweep_core(Some(&mesh), &asm_prom_ref, &DrivenOptions::default()).unwrap();
+
+        let mut asm_prom_fb = assemble_emw_driven(&mesh, &base_driven_problem("ams_fgmres", Some(1e-4))).unwrap();
+        asm_prom_fb.auto_ams_fallback = true;
+        asm_prom_fb.ams_max_it_override = Some(0);
+        let out_prom_fb = run_driven_sweep_core(Some(&mesh), &asm_prom_fb, &DrivenOptions::default()).unwrap();
+        assert!(
+            out_prom_fb.diag.warnings.iter().any(|w| w.code == "ams_fgmres_fallback"),
+            "expected ams_fgmres_fallback warning in PROM, got {:?}",
+            out_prom_fb.diag.warnings
+        );
+        for (s_got, s_exp) in out_prom_fb.driven_data.s_matrix.iter().zip(&out_prom_ref.driven_data.s_matrix) {
+            for (rg, re) in s_got.iter().zip(s_exp) {
+                for (cg, ce) in rg.iter().zip(re) {
+                    let diff = (cg[0] - ce[0]).hypot(cg[1] - ce[1]);
+                    assert!(diff < 1e-8, "PROM fallback S mismatch: {cg:?} vs {ce:?} (diff {diff:e})");
+                }
+            }
+        }
+    }
 }

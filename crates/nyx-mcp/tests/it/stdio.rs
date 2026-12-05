@@ -424,7 +424,14 @@ except RuntimeError as e:
     let v = &a["value"];
     assert_eq!(
         v["names"],
-        json!(["n_modes", "f_search", "azimuthal_order"]),
+        json!([
+            "n_modes",
+            "f_search",
+            "azimuthal_order",
+            "damping",
+            "min_freq_hz",
+            "solver"
+        ]),
         "{v}"
     );
     assert_eq!(v["solved"], "sms", "{v}");
@@ -757,4 +764,38 @@ fn script_mode_is_one_call_and_a_fraction_of_the_bytes_for_the_p0_workflows_with
         );
         assert!(calls >= 15, "{list} is a long list of single calls");
     }
+}
+
+#[test]
+fn multi_slice_prints_are_preserved_and_prepended_when_a_script_errors_after_a_solve() {
+    worker_present();
+    let mut h = Host::start();
+    h.init("2025-06-18");
+    let src = format!(
+        "print('slice-before-solve')\n{MODEL}\nnyx.solve_run()\nprint('slice-after-solve')\nraise ValueError('deliberate-post-solve-boom')"
+    );
+    let r = h.tool(
+        "script_run",
+        json!({ "source": src, "allow_destructive": true, "wait_s": 60 }),
+    );
+    assert_eq!(r["result"]["isError"], true, "{r}");
+    let payload: serde_json::Value =
+        serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let msg = payload["message"].as_str().unwrap();
+    assert!(
+        msg.contains("slice-before-solve"),
+        "missing pre-solve print in error message: {msg}"
+    );
+    assert!(
+        msg.contains("slice-after-solve"),
+        "missing post-solve print in error message: {msg}"
+    );
+    assert!(
+        msg.contains("deliberate-post-solve-boom"),
+        "missing exception in error message: {msg}"
+    );
+    assert_eq!(
+        payload["printed"],
+        json!(["slice-before-solve", "slice-after-solve"])
+    );
 }

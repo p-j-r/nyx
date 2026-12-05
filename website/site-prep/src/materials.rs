@@ -54,8 +54,8 @@ pub struct MaterialsCatalog {
 
 pub fn generate_materials_json(repo: &Path, out_site: &Path) -> Result<usize, String> {
     let mat_dir = repo.join("materials");
-    let entries = fs::read_dir(&mat_dir)
-        .map_err(|e| format!("failed to read {}: {e}", mat_dir.display()))?;
+    let entries =
+        fs::read_dir(&mat_dir).map_err(|e| format!("failed to read {}: {e}", mat_dir.display()))?;
 
     let mut raw_tables: BTreeMap<String, toml::map::Map<String, Value>> = BTreeMap::new();
     for entry in entries.filter_map(Result::ok) {
@@ -225,11 +225,7 @@ fn collect_sources(table: &toml::map::Map<String, Value>) -> Vec<MaterialSource>
     out
 }
 
-fn push_source_value(
-    val: &Value,
-    out: &mut Vec<MaterialSource>,
-    seen: &mut BTreeSet<String>,
-) {
+fn push_source_value(val: &Value, out: &mut Vec<MaterialSource>, seen: &mut BTreeSet<String>) {
     match val {
         Value::String(s) => {
             let cite = sanitize_material_text(s);
@@ -250,7 +246,10 @@ fn push_source_value(
                         cite,
                         doi: t.get("doi").and_then(Value::as_str).map(str::to_string),
                         url: t.get("url").and_then(Value::as_str).map(str::to_string),
-                        verified: t.get("verified").and_then(Value::as_str).map(str::to_string),
+                        verified: t
+                            .get("verified")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
                     });
                 }
             }

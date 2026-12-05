@@ -290,14 +290,102 @@ fn structured_pml_native_with_curved_inner(
         if phys_nodes.is_empty() {
             return;
         }
-        let mut map: std::collections::BTreeMap<[u32; 2], [f64; 2]> = phys_nodes
+        let mut phys_map: std::collections::BTreeMap<[u32; 2], [f64; 2]> = phys_nodes
             .iter()
             .map(|&([a, b], p)| ([a.min(b), a.max(b)], p))
             .collect();
-        for &(pr, p) in &cm.edge_nodes {
-            map.insert([pr[0].min(pr[1]), pr[0].max(pr[1])], p);
+        let pml_map: std::collections::BTreeMap<[u32; 2], [f64; 2]> = cm
+            .edge_nodes
+            .iter()
+            .map(|&(pr, p)| ([pr[0].min(pr[1]), pr[1].max(pr[0])], p))
+            .collect();
+        let mut shared_raw: std::collections::BTreeMap<[u32; 2], [f64; 2]> =
+            std::collections::BTreeMap::new();
+        for (pr, p_pml) in &pml_map {
+            let key = *pr;
+            if let Some(&p_phys) = phys_map.get(&key) {
+                let pa = cm.points[key[0] as usize];
+                let pb = cm.points[key[1] as usize];
+                let mid = [0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1])];
+                let d_phys = (p_phys[0] - mid[0]).hypot(p_phys[1] - mid[1]);
+                let d_pml = (p_pml[0] - mid[0]).hypot(p_pml[1] - mid[1]);
+                let chosen = if d_phys <= d_pml { p_phys } else { *p_pml };
+                phys_map.insert(key, chosen);
+                shared_raw.insert(key, chosen);
+            } else {
+                phys_map.insert(key, *p_pml);
+            }
         }
-        cm.set_edge_nodes(map);
+        cm.set_edge_nodes(phys_map.clone());
+        if shared_raw.is_empty() {
+            return;
+        }
+        // Jointly certify shared physical/PML interface cells so curved interface arcs never pinch
+        // either adjacent physical `Tri` cells or structured PML `Quad` cells.
+        let shared_keys: Vec<[u32; 2]> = shared_raw.keys().copied().collect();
+        let mut levels: BTreeMap<[u32; 2], u8> = shared_keys.iter().map(|&k| (k, 0u8)).collect();
+        let mut cell_shared: Vec<(usize, Vec<[u32; 2]>)> = Vec::new();
+        for c in 0..cm.n_cells() {
+            let vs = cm.cell(c);
+            let pairs: Vec<[u32; 2]> = match cm.types[c] {
+                CellType::Tri => [(0, 1), (1, 2), (2, 0)]
+                    .iter()
+                    .map(|&(i, j)| [vs[i].min(vs[j]), vs[i].max(vs[j])])
+                    .filter(|k| shared_raw.contains_key(k))
+                    .collect(),
+                CellType::Quad => [(0, 1), (1, 2), (2, 3), (3, 0)]
+                    .iter()
+                    .map(|&(i, j)| [vs[i].min(vs[j]), vs[i].max(vs[j])])
+                    .filter(|k| shared_raw.contains_key(k))
+                    .collect(),
+                _ => Vec::new(),
+            };
+            if !pairs.is_empty() {
+                cell_shared.push((c, pairs));
+            }
+        }
+        for _ in 0..=4 {
+            let Ok(md) = MixedDiscretisation::from_cell_mesh(cm) else {
+                break;
+            };
+            let mut bump = BTreeSet::new();
+            for (c, edges) in &cell_shared {
+                if mixed_cell_scaled_jacobian_min(cm, &md, *c)
+                    < crate::meshing::curve3::MIN_SCALED_JACOBIAN
+                {
+                    for &e in edges {
+                        if levels[&e] <= 4 {
+                            bump.insert(e);
+                        }
+                    }
+                }
+            }
+            if bump.is_empty() {
+                break;
+            }
+            for e in bump {
+                if let Some(lv) = levels.get_mut(&e) {
+                    *lv += 1;
+                }
+            }
+            for &k in &shared_keys {
+                let lv = levels[&k];
+                if lv > 4 {
+                    phys_map.remove(&k);
+                } else {
+                    let s = 0.5f64.powi(lv as i32);
+                    let pa = cm.points[k[0] as usize];
+                    let pb = cm.points[k[1] as usize];
+                    let mid = [0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1])];
+                    let q = shared_raw[&k];
+                    phys_map.insert(
+                        k,
+                        [mid[0] + s * (q[0] - mid[0]), mid[1] + s * (q[1] - mid[1])],
+                    );
+                }
+            }
+            cm.set_edge_nodes(phys_map.clone());
+        }
     };
 
     let is_spherical_2d = pieces.iter().any(|p| p.coord == PmlCoordKind::Spherical);

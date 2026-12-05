@@ -9,6 +9,7 @@ Starts an empty project (dropping the current one, its mesh and results).
 | Argument | Type | Required | Default | What it is |
 |---|---|---|---|---|
 | `dim` | integer | no |  | 2 (x-z cross-section, the default) or 3 |
+| `ephemeral` | true or false | no | `false` | when true, marks the project ephemeral so automatic workspace storage (`auto_store`) is suppressed |
 | `h` | number | no |  | global element size in metres |
 | `title` | text | no |  | project title |
 

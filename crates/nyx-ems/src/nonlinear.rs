@@ -1183,8 +1183,8 @@ pub(crate) fn build_harmonic_drive_rhs(
         if pw > 0.0 {
             let phase_c = c(ph.cos(), ph.sin());
             a_in[p] = phase_c * pw.sqrt();
-            // Peak phasor has sqrt(2) * RMS amplitude!
-            let amp_peak = phase_c * (2.0 * pw).sqrt();
+            // Ports are unified on 1 W peak-phasor convention (E_peak for 1 W at a_in = 1)
+            let amp_peak = phase_c * pw.sqrt();
             let (_, gamma_p, _, _) = h.ports[p].excitation_coeffs(omega, &h.waveports, &h.floquet_ports);
             let scale = amp_peak * gamma_p;
             let b_vec = h.ports[p].drive_hat();
@@ -1205,7 +1205,7 @@ pub(crate) fn compute_port_outputs(h: &DrivenAssembly, omega: f64, y_hat: &[C], 
     for p in 0..n_ports {
         let (z0_wave, _, _, _) = h.ports[p].excitation_coeffs(omega, &h.waveports, &h.floquet_ports);
         let v_peak = h.ports[p].recv_dot(y_hat);
-        let b_p = v_peak / (2.0 * z0_wave.max(1e-30)).sqrt() - a_in[p];
+        let b_p = v_peak * crate::driven::inv_sqrt_2z(z0_wave) - a_in[p];
         p_out.push(b_p.norm_sqr());
         b_out.push(b_p);
     }

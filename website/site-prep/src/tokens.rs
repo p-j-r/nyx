@@ -76,7 +76,9 @@ pub fn generate_tokens_scss(repo: &Path, out_site: &Path) -> Result<usize, Strin
     scss.push('\n');
     scss.push_str("  --font-serif: \"Newsreader\", \"Source Serif 4\", Georgia, serif;\n");
     scss.push_str("  --font-sans: \"Inter\", system-ui, -apple-system, sans-serif;\n");
-    scss.push_str("  --font-mono: \"IBM Plex Mono\", \"JetBrains Mono\", ui-monospace, monospace;\n");
+    scss.push_str(
+        "  --font-mono: \"IBM Plex Mono\", \"JetBrains Mono\", ui-monospace, monospace;\n",
+    );
     scss.push_str("}\n\n");
 
     // Explicit dark theme

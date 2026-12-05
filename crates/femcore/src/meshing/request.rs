@@ -283,16 +283,19 @@ pub struct CurvedSummary {
 }
 
 impl CurvedSummary {
-    /// Summarizes the curved and/or quarter-point geometry of a 3D mesh, evaluating quarter-point cells
-    /// (`m.cell_is_qp(c)`) on the 216 interior Gauss points of `quad_rule_collapsed(8)` and regular curved
-    /// cells on the ten Lagrange nodes plus `quad_rule_collapsed(6)`.
+    /// Summarizes the curved and/or quarter-point geometry of a 2D or 3D mesh, evaluating 3D
+    /// quarter-point cells (`m.cell_is_qp(c)`) on `quad_rule_collapsed(8)`, regular 3D curved
+    /// cells on the ten Lagrange nodes plus `quad_rule_collapsed(6)`, and 2D curved triangles via
+    /// the exact 6-coefficient triangular Bernstein bound (`curve2::scaled_jacobian_min_2d`).
     pub fn from_mesh(m: &crate::mesh::SimplexMesh) -> Option<Self> {
-        (m.dim == 3 && m.has_curved()).then(|| {
+        ((m.dim == 2 || m.dim == 3) && m.has_curved()).then(|| {
             let cells: Vec<usize> = (0..m.n_cells()).filter(|&c| m.cell_is_curved(c)).collect();
             let min_sj = cells
                 .iter()
                 .map(|&c| {
-                    if m.cell_is_qp(c) {
+                    if m.dim == 2 {
+                        crate::meshing::curve2::scaled_jacobian_min_2d(m, c)
+                    } else if m.cell_is_qp(c) {
                         crate::meshing::curve3::scaled_jacobian_min_interior_q8(m, c)
                     } else {
                         crate::meshing::curve3::scaled_jacobian_min(m, c)
@@ -440,6 +443,9 @@ pub(crate) fn summarise_native_mesh(
 
     let mut warnings = base_warnings.to_vec();
     if dim == 3 {
+        let use_structured = plan.pml.is_structured(!eval.pml_regions().is_empty());
+        let honors_min_layers =
+            crate::meshing::uses_prismatic_stack_mesher(eval, plan, use_structured);
         for rule in eval.size_rules() {
             let name = eval
                 .list
@@ -447,7 +453,9 @@ pub(crate) fn summarise_native_mesh(
                 .iter()
                 .find(|f| f.id == rule.feature)
                 .map_or(String::new(), |f| f.name.clone());
-            if rule.min_layers.is_some() {
+            if rule.min_layers.is_some()
+                && (!honors_min_layers || rule.entities.kind != geom::select::EntityKind::Regions)
+            {
                 warnings.push(format!(
                     "size rule '{name}': min_layers has no effect in the 3D lattice mesher and is ignored"
                 ));
@@ -459,6 +467,15 @@ pub(crate) fn summarise_native_mesh(
                 warnings.push(format!(
                     "size rule '{name}': max_deviation applies to curved faces or edges, not to regions or vertices, and is ignored here"
                 ));
+            }
+        }
+        if let Mesh::D3(cm) = mesh {
+            for w in
+                crate::meshing::geomdrive3::collect_3d_mesh_audit_warnings(cm, eval, labels, &[])
+            {
+                if !warnings.contains(&w) {
+                    warnings.push(w);
+                }
             }
         }
     }
@@ -544,6 +561,51 @@ pub(crate) fn summarise_native_mesh(
                 None
             }
         }
+        Mesh::D2(cm) if !cm.edge_nodes.is_empty() => {
+            if let Ok(md) = MixedDiscretisation::from_cell_mesh(cm) {
+                let curved_cells: Vec<usize> = (0..cm.n_cells())
+                    .filter(|&c| md.cell_is_curved(c))
+                    .collect();
+                if !curved_cells.is_empty() {
+                    let min_sj = curved_cells
+                        .iter()
+                        .map(|&c| {
+                            if cm.types[c] == CellType::Tri {
+                                let vs = cm.cell(c);
+                                let v = [
+                                    cm.points[vs[0] as usize],
+                                    cm.points[vs[1] as usize],
+                                    cm.points[vs[2] as usize],
+                                ];
+                                let mid = |i: usize, j: usize| -> [f64; 2] {
+                                    cm.edge_node(vs[i], vs[j]).unwrap_or_else(|| {
+                                        [0.5 * (v[i][0] + v[j][0]), 0.5 * (v[i][1] + v[j][1])]
+                                    })
+                                };
+                                let m = [mid(0, 1), mid(1, 2), mid(2, 0)];
+                                crate::meshing::curve2::certify_curved_tri_bernstein(
+                                    &v,
+                                    &m,
+                                    crate::meshing::curve3::MIN_SCALED_JACOBIAN,
+                                )
+                                .1
+                            } else {
+                                mixed_cell_scaled_jacobian_min(cm, &md, c)
+                            }
+                        })
+                        .fold(f64::INFINITY, f64::min);
+                    Some(CurvedSummary {
+                        edges: md.edge_nodes.len(),
+                        cells: curved_cells.len(),
+                        min_scaled_jacobian: if min_sj.is_finite() { min_sj } else { 1.0 },
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
         _ => None,
     };
 
@@ -561,6 +623,20 @@ pub(crate) fn summarise_native_mesh(
         curved,
         warnings,
     }
+}
+
+/// Builds a [`MeshReport`] (including 2D/3D curved-element diagnostics) for a swept or extruded
+/// [`Mesh`].
+pub fn summarise_swept_mesh(
+    mesh: &Mesh,
+    labels: &LabelMap,
+    eval: &Evaluated,
+    curved: bool,
+    base_warnings: &[String],
+) -> MeshReport {
+    let mut plan = MeshPlan::simple(1.0);
+    plan.opts.curved = curved;
+    summarise_native_mesh(mesh, labels, eval, &plan, None, None, &[], base_warnings)
 }
 
 /// Meshes `list` as `req` asks (any dimension) and reports what came out.

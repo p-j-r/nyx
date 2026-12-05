@@ -28,6 +28,7 @@ fn opts(root: &std::path::Path) -> Options {
     Options {
         root: root.to_path_buf(),
         worker: Some(PathBuf::from(env!("CARGO_BIN_EXE_nyx-script-worker"))),
+        on_print: None,
     }
 }
 
@@ -37,7 +38,7 @@ fn kernel(e: &Engine, limits: Limits) -> (Kernel, PathBuf) {
     (k, r)
 }
 
-fn go(k: &mut Kernel, e: &mut Engine, src: &str) -> Result<Value, String> {
+fn go(k: &mut Kernel, e: &mut Engine, src: &str) -> Result<Value, nyx_script::RunError> {
     match k.run(e, "t.nys", src, None, None, true)? {
         Step::Done(o) => Ok(o.value),
         Step::Running(p) => panic!("still running, waiting for {}", p.waiting),

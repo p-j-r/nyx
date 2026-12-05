@@ -28,8 +28,8 @@ pub use cross_section::{
     solve_waveguide_modes_mixed, CrossModes,
 };
 pub use problem::{
-    decode, Bc, BcKind, ConductorRole, IeProfile, InfiniteElement, PiezoMode, Plane, Problem, Study, ThermalExpansion,
-    ThermalSource,
+    decode, Bc, BcKind, ConductorRole, DampingMode, IeProfile, InfiniteElement, PiezoMode, Plane, Problem, Study,
+    SymmetryParity, ThermalExpansion, ThermalSource, DAMPING_MODE_CHOICES, EIGEN_SOLVER_CHOICES,
 };
 pub use solid::{assemble_geometric_stiffness, solve_solid, solve_solid_mixed, Setup};
 
@@ -189,58 +189,96 @@ impl Physics for Sms {
     }
 
     fn studies(&self) -> Vec<StudyDesc> {
+        let eigen_common_params = || -> [ParamDesc; 3] {
+            [
+                ParamDesc::choice(
+                    "damping",
+                    "Damping mode",
+                    &DAMPING_MODE_CHOICES,
+                    "auto",
+                    "auto: real solve + Rayleigh cluster perturbation when weakly damped (falls back to full if Q < 100); perturbative: first-order Rayleigh perturbation; full: full complex/QEP solve; off: ignore material loss_factor/cryo_qm_floor/viscosity",
+                ),
+                ParamDesc::number(
+                    "min_freq_hz",
+                    "Minimum frequency",
+                    "Hz",
+                    0.0,
+                    "exclude modes below this frequency threshold (helps skip 0 Hz rigid-body modes)",
+                )
+                .range(Some(0.0), None),
+                ParamDesc::choice(
+                    "solver",
+                    "Eigensolver",
+                    &EIGEN_SOLVER_CHOICES,
+                    "auto",
+                    "eigensolver backend (amg_lobpcg: low-memory AMG-preconditioned LOBPCG; mixed_fp32: fp32-factored shift-invert GMRES-IR)",
+                ),
+            ]
+        };
         vec![
             StudyDesc { kind: "static".into(), name: "Static".into(), doc: "Displacement and stress under fixed constraints, loads, thermal expansion, and static infinite elements.".into(), dims: Dims::Both, params: vec![] },
             StudyDesc {
                 kind: "eigenfrequency".into(),
                 name: "Eigenfrequencies".into(),
-                doc: "Vibration modes. With absorbing layers or low-reflecting boundaries the frequencies are complex (signed Q = Re f / (2 Im f)).".into(),
+                doc: "Vibration modes. With absorbing layers, low-reflecting boundaries, or intrinsic material loss/viscosity (under damping='auto'/'perturbative'/'full'), the frequencies are complex (signed Q = Re f / (2 Im f)).".into(),
                 dims: Dims::Both,
-                params: vec![
-                    ParamDesc::integer("n_modes", "Number of modes", 6, 1, ""),
-                    ParamDesc::number("f_search", "Search around", "Hz", 0.0, "0 finds the lowest modes").range(Some(0.0), None),
-                    ParamDesc::boolean(
-                        "prestress",
-                        "Prestressed modal",
-                        false,
-                        "include static Cauchy stress and material residual_stress via geometric stiffness K_sigma in (K + K_sigma) phi = omega^2 M phi",
-                    ),
-                ],
+                params: {
+                    let mut p = vec![
+                        ParamDesc::integer("n_modes", "Number of modes", 6, 1, ""),
+                        ParamDesc::number("f_search", "Search around", "Hz", 0.0, "0 finds the lowest modes").range(Some(0.0), None),
+                        ParamDesc::boolean(
+                            "prestress",
+                            "Prestressed modal",
+                            false,
+                            "include static Cauchy stress and material residual_stress via geometric stiffness K_sigma in (K + K_sigma) phi = omega^2 M phi",
+                        ),
+                    ];
+                    p.extend(eigen_common_params());
+                    p
+                },
             },
             StudyDesc {
                 kind: "axisymmetric_eigenfrequency".into(),
                 name: "Axisymmetric eigenfrequencies".into(),
-                doc: "Vibration modes of a body of revolution; the mesh is the (r, z) half plane with x = r, and the displacement goes as exp(-j m theta). With absorbing layers the frequencies are complex: Im f > 0 and Q = Re f / (2 Im f); the scalar 'layer fraction N' tells a resonator mode from a layer mode. Every mode also carries 'f re N (Hz)' and 'f im N (Hz)' as numbers and its energy shares outside the layers: 'radial share N', 'axial share N', 'azimuthal share N' and 'share in <region> N'. At m = 0 the torsional modes (azimuthal displacement only, azimuthal share 1) are solved together with the radial and axial ones. The modes returned are the converged eigenpairs nearest f_search: their number can be smaller or larger than n_modes.".into(),
+                doc: "Vibration modes of a body of revolution; the mesh is the (r, z) half plane with x = r, and the displacement goes as exp(-j m theta). With absorbing layers or material loss, the frequencies are complex: Im f > 0 and Q = Re f / (2 Im f); the scalar 'layer fraction N' tells a resonator mode from a layer mode. Every mode also carries 'f re N (Hz)' and 'f im N (Hz)' as numbers and its energy shares outside the layers: 'radial share N', 'axial share N', 'azimuthal share N' and 'share in <region> N'. At m = 0 the torsional modes (azimuthal displacement only, azimuthal share 1) are solved together with the radial and axial ones. The modes returned are the converged eigenpairs nearest f_search: their number can be smaller or larger than n_modes.".into(),
                 dims: Dims::Two,
-                params: vec![
-                    ParamDesc::integer("n_modes", "Number of modes", 6, 1, ""),
-                    ParamDesc::number("f_search", "Search around", "Hz", 0.0, "0 finds the lowest modes").range(Some(0.0), None),
-                    ParamDesc::integer("azimuthal_order", "Azimuthal order", 0, -100000, "the displacement goes as exp(-j m theta); m > 0 runs along +y")
-                        .range(Some(-100000.0), Some(100000.0)),
-                ],
+                params: {
+                    let mut p = vec![
+                        ParamDesc::integer("n_modes", "Number of modes", 6, 1, ""),
+                        ParamDesc::number("f_search", "Search around", "Hz", 0.0, "0 finds the lowest modes").range(Some(0.0), None),
+                        ParamDesc::integer("azimuthal_order", "Azimuthal order", 0, -100000, "the displacement goes as exp(-j m theta); m > 0 runs along +y")
+                            .range(Some(-100000.0), Some(100000.0)),
+                    ];
+                    p.extend(eigen_common_params());
+                    p
+                },
             },
             StudyDesc {
                 kind: "modes".into(),
                 name: "Waveguide modes".into(),
-                doc: "Elastic waveguide modes on the 2D (x, z) cross-section; the displacement has three components (ux, uz, uy) and goes as exp(-j q y) with longitudinal wavevector q. With absorbing layers or low-reflecting boundaries the frequencies are complex: Im f > 0 and Q = Re f / (2 Im f); the scalar 'layer fraction N' tells a guided mode from a layer mode. Every mode outputs the fields '|u|', 'Re ux', 'Re uz', 'Re uy', '|uy|' and the scalars 'f re N (Hz)', 'f im N (Hz)', 'QN' (with loss), 'layer fraction N', 'lateral share N', 'vertical share N', 'longitudinal share N' and 'share in <region> N'.".into(),
+                doc: "Elastic waveguide modes on the 2D (x, z) cross-section; the displacement has three components (ux, uz, uy) and goes as exp(-j q y) with longitudinal wavevector q. With absorbing layers, low-reflecting boundaries, or material loss/viscosity, the frequencies are complex: Im f > 0 and Q = Re f / (2 Im f); the scalar 'layer fraction N' tells a guided mode from a layer mode. Every mode outputs the fields '|u|', 'Re ux', 'Re uz', 'Re uy', '|uy|' and the scalars 'f re N (Hz)', 'f im N (Hz)', 'QN' (with loss), 'layer fraction N', 'lateral share N', 'vertical share N', 'longitudinal share N' and 'share in <region> N'.".into(),
                 dims: Dims::Two,
-                params: vec![
-                    ParamDesc::integer("n_modes", "Number of modes", 6, 1, ""),
-                    ParamDesc::number("f_search", "Search around", "Hz", 0.0, "0 finds the lowest modes").range(Some(0.0), None),
-                    ParamDesc::number(
-                        "wavevector",
-                        "Longitudinal wavevector",
-                        "rad/m",
-                        0.0,
-                        "wavevector q along +y; the displacement goes as exp(-j q y)",
-                    ),
-                    ParamDesc::boolean(
-                        "prestress",
-                        "Prestressed modal",
-                        false,
-                        "include static Cauchy stress and material residual_stress via geometric stiffness K_sigma in (K + K_sigma) phi = omega^2 M phi",
-                    ),
-                ],
+                params: {
+                    let mut p = vec![
+                        ParamDesc::integer("n_modes", "Number of modes", 6, 1, ""),
+                        ParamDesc::number("f_search", "Search around", "Hz", 0.0, "0 finds the lowest modes").range(Some(0.0), None),
+                        ParamDesc::number(
+                            "wavevector",
+                            "Longitudinal wavevector",
+                            "rad/m",
+                            0.0,
+                            "wavevector q along +y; the displacement goes as exp(-j q y)",
+                        ),
+                        ParamDesc::boolean(
+                            "prestress",
+                            "Prestressed modal",
+                            false,
+                            "include static Cauchy stress and material residual_stress via geometric stiffness K_sigma in (K + K_sigma) phi = omega^2 M phi",
+                        ),
+                    ];
+                    p.extend(eigen_common_params());
+                    p
+                },
             },
             StudyDesc {
                 kind: "driven".into(),
@@ -309,9 +347,22 @@ impl Physics for Sms {
                 params: vec![],
             },
             BcDesc {
+                kind: "symmetry".into(),
+                name: "Mirror symmetry plane".into(),
+                doc: "Elastic mirror symmetry on an axis-aligned boundary plane (x, y, or z normal): 'even' fixes normal displacement (u_n = 0) and 'odd' fixes tangential displacement (u_t = 0).".into(),
+                applies: Applies::Boundary,
+                params: vec![ParamDesc::choice(
+                    "parity",
+                    "Symmetry parity",
+                    &["even", "odd"],
+                    "even",
+                    "even: u_n = 0 (symmetric displacement); odd: u_t = 0 (antisymmetric displacement)",
+                )],
+            },
+            BcDesc {
                 kind: "pml".into(),
                 name: "Perfectly matched layer".into(),
-                doc: "Absorbing layer by curvilinear complex coordinate stretching in the region (eigenfrequency studies).".into(),
+                doc: "Absorbing layer by curvilinear complex coordinate stretching in the region (supports eigenfrequency, axisymmetric_eigenfrequency, waveguide modes, and driven studies).".into(),
                 applies: Applies::Domain,
                 params: axes_pml_params(),
             },
@@ -818,6 +869,13 @@ pub fn run_prepared(
         );
     }
     result.log.extend(progress.log().into_iter().skip(first_line));
+    if result.physics.is_empty() {
+        result.physics = "sms".into();
+    }
+    if result.study.is_empty() {
+        result.study = problem.study.kind().into();
+    }
+    diag::maybe_warn_ignored_residual_stress(problem, &mut result);
     Ok(result)
 }
 

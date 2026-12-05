@@ -543,7 +543,7 @@ fn project_off_gradients(m0_red: &RCsr, g_red: &RCsr, vecs: &mut [Vec<f64>]) -> 
     for x in vecs.iter_mut() {
         let mx = m0_red.matvec(x);
         let g = gt.matvec(&mx);
-        let (y, chk) = solver.solve_checked(&s_mat, &g);
+        let (y, chk) = solver.try_solve_checked(&s_mat, &g)?;
         max_res = max_res.max(chk.algebraic_residual);
         let gy = g_red.matvec(&y);
         for (xi, &gyi) in x.iter_mut().zip(&gy) {
@@ -1068,27 +1068,58 @@ fn build_circuit_rom_with_caps(
         let a_reg = k_passive_reg.add_scaled(m0_red, eps_reg);
         match DirectSolver::new(&a_reg, true) {
             Ok(reg_solver) => {
+                let mut lift_ok = true;
                 for port in &asm.jj_ports {
                     if port.b_red.iter().any(|&v| v.abs() > 0.0) {
-                        let (sol, chk) = reg_solver.solve_checked(&a_reg, &port.b_red);
-                        rom_diag.max_algebraic_residual = rom_diag.max_algebraic_residual.max(chk.algebraic_residual);
-                        q_ind_list.push(sol);
+                        match reg_solver.try_solve_checked(&a_reg, &port.b_red) {
+                            Ok((sol, chk)) => {
+                                rom_diag.max_algebraic_residual =
+                                    rom_diag.max_algebraic_residual.max(chk.algebraic_residual);
+                                q_ind_list.push(sol);
+                            }
+                            Err(err) => {
+                                lift_ok = false;
+                                rom_diag.warnings.push(DiagnosticWarning {
+                                    code: "rom_inductive_lift_failed".into(),
+                                    severity: DiagnosticSeverity::Error,
+                                    message: format!("circuit ROM static inductive lift solve failed: {err}"),
+                                });
+                                break;
+                            }
+                        }
                     }
                 }
-                for lp in &asm.lumped_ports {
-                    if lp.b_red.iter().any(|&v| v.abs() > 0.0) {
-                        let (sol, chk) = reg_solver.solve_checked(&a_reg, &lp.b_red);
-                        rom_diag.max_algebraic_residual = rom_diag.max_algebraic_residual.max(chk.algebraic_residual);
-                        q_ind_list.push(sol);
+                if lift_ok {
+                    for lp in &asm.lumped_ports {
+                        if lp.b_red.iter().any(|&v| v.abs() > 0.0) {
+                            match reg_solver.try_solve_checked(&a_reg, &lp.b_red) {
+                                Ok((sol, chk)) => {
+                                    rom_diag.max_algebraic_residual =
+                                        rom_diag.max_algebraic_residual.max(chk.algebraic_residual);
+                                    q_ind_list.push(sol);
+                                }
+                                Err(err) => {
+                                    lift_ok = false;
+                                    rom_diag.warnings.push(DiagnosticWarning {
+                                        code: "rom_inductive_lift_failed".into(),
+                                        severity: DiagnosticSeverity::Error,
+                                        message: format!("circuit ROM static inductive lift solve failed: {err}"),
+                                    });
+                                    break;
+                                }
+                            }
+                        }
                     }
                 }
-                match project_off_gradients(m0_red, &g_red_r, &mut q_ind_list) {
-                    Ok(res) => rom_diag.max_algebraic_residual = rom_diag.max_algebraic_residual.max(res),
-                    Err(err) => rom_diag.warnings.push(DiagnosticWarning {
-                        code: "rom_gradient_projection_failed".into(),
-                        severity: DiagnosticSeverity::Error,
-                        message: format!("circuit ROM static inductive gradient projection failed: {err}"),
-                    }),
+                if lift_ok {
+                    match project_off_gradients(m0_red, &g_red_r, &mut q_ind_list) {
+                        Ok(res) => rom_diag.max_algebraic_residual = rom_diag.max_algebraic_residual.max(res),
+                        Err(err) => rom_diag.warnings.push(DiagnosticWarning {
+                            code: "rom_gradient_projection_failed".into(),
+                            severity: DiagnosticSeverity::Error,
+                            message: format!("circuit ROM static inductive gradient projection failed: {err}"),
+                        }),
+                    }
                 }
             }
             Err(err) => rom_diag.warnings.push(DiagnosticWarning {

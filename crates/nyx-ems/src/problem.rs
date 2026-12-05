@@ -21,7 +21,33 @@ use nyx_physics::{
 };
 use std::collections::BTreeMap;
 
-/// Allowed values for the midplane `symmetry` parameter on `modes`, `cavity`, and `bloch`.
+/// Allowed values for the `cavity` study `solver` parameter (`P7-1`).
+pub const CAVITY_SOLVER_CHOICES: [&str; 4] = ["auto", "direct", "ams_jd", "mixed_fp32"];
+
+/// Allowed values for the 2D `bloch_bands` `polarization` parameter (`P3-1`).
+pub const BLOCH_BANDS_POL_CHOICES: [&str; 2] = ["tm", "te"];
+
+/// One k-point `(kx, kz)` on a 2D Brillouin-zone sweep path (`Study::BlochBands`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BlochKPoint {
+    pub kx: f64,
+    pub kz: f64,
+    pub label: Option<String>,
+}
+
+/// Configuration of the 2D photonic-crystal band-structure study (`"bloch_bands"`, `P3-1` & `P5-3`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BlochBandsSpec {
+    pub polarization: String,
+    pub kx: f64,
+    pub kz: f64,
+    pub ky: f64,
+    pub n_modes: usize,
+    pub f_search: f64,
+    pub k_path: Vec<BlochKPoint>,
+}
+
+/// Allowed values for the midplane `symmetry` parameter on `modes`, `cavity`, `bloch`, and `bloch_bands`.
 pub const SYMMETRY_CHOICES: [&str; 9] =
     ["none", "pec_x", "pmc_x", "pec_z", "pmc_z", "pec_x_pmc_z", "pmc_x_pec_z", "pmc_x_pmc_z", "pec_x_pec_z"];
 
@@ -257,6 +283,8 @@ pub enum Study {
     Cavity { n_modes: usize, f_search: f64 },
     /// Fixed-frequency 3D Floquet-Bloch modes at `freq` (Hz) near the Bloch index `n_target` in Brillouin zone `brillouin_zone`.
     Bloch { freq: f64, n_target: f64, n_modes: usize, brillouin_zone: i64 },
+    /// 2D photonic-crystal Bloch band structure `omega(kx, kz)` for TM (`E_y`) or TE (`H_y`) polarization (`P3-1`).
+    BlochBands(BlochBandsSpec),
     /// Driven frequency-domain multi-port S/Z/Y sweep over `[f_min, f_max]` (`n_points`) or an explicit ascending
     /// frequency grid `freqs_hz`, solved with Hermite/Galerkin PROM (`prom_tol = Some(tol)`) or direct point-by-point
     /// HDM (`prom_tol = None`).
@@ -309,6 +337,7 @@ impl Study {
             Study::AxisymmetricModes { .. } => "axisymmetric_modes",
             Study::Cavity { .. } => "cavity",
             Study::Bloch { .. } => "bloch",
+            Study::BlochBands(_) => "bloch_bands",
             Study::Driven { .. } => "driven",
             Study::Eme { .. } => "eme",
             Study::NonlinearDriven(_) => "nonlinear_driven",
@@ -325,6 +354,7 @@ impl Study {
             Study::NonlinearDriven(ref s) => s.freq,
             Study::NonlinearModes(ref s) => s.freq,
             Study::AxisymmetricModes { f_search, .. } | Study::Cavity { f_search, .. } => f_search,
+            Study::BlochBands(ref spec) => spec.f_search,
             Study::Driven { f_min, f_max, ref freqs_hz, .. } => {
                 if let Some(fs) = freqs_hz.as_ref().filter(|v| !v.is_empty()) {
                     0.5 * (fs[0] + fs[fs.len() - 1])
@@ -726,8 +756,16 @@ pub struct Problem {
     pub dispersive_qnm: Option<crate::qnm::DispersiveQnmConfig>,
     /// per-domain analytic dispersion models (`DrudeLorentz`, `Sellmeier`, etc.) used by dispersive QNMs (`ADR 0154`)
     pub domain_dispersions: BTreeMap<i32, crate::qnm::DomainDispersion>,
+    /// optional minimum frequency cutoff (Hz) for `Study::Cavity` to filter static DC / low-frequency modes
+    pub f_min: Option<f64>,
     /// whether field extraction builds un-averaged per-cell `Solution::cell_fields` (`Ctx::compute_cell_fields`, default `true`)
     pub compute_cell_fields: bool,
+    /// solver backend for 3D `cavity` studies (`"auto" | "direct" | "ams_jd" | "mixed_fp32"`, `P7-1`)
+    pub cavity_solver: String,
+    /// whether 3D `cavity` excludes near-zero static modes (`f < 1e-6 * f_search`, `P3-2`)
+    pub cavity_exclude_static: bool,
+    /// whether `axisymmetric_modes` returns an empty result with warning instead of an error when no mode converges (`P2-1`)
+    pub axisym_allow_empty: bool,
 }
 
 impl Problem {
@@ -766,8 +804,18 @@ impl Problem {
             transferred_strain: None,
             dispersive_qnm: None,
             domain_dispersions: BTreeMap::new(),
+            f_min: None,
             compute_cell_fields: true,
+            cavity_solver: "auto".into(),
+            cavity_exclude_static: false,
+            axisym_allow_empty: false,
         }
+    }
+
+    /// Sets the optional minimum frequency cutoff `f_min` (Hz) for `Study::Cavity`.
+    pub fn with_f_min(mut self, f_min: f64) -> Self {
+        self.f_min = (f_min > 0.0).then_some(f_min);
+        self
     }
 
     /// True when physical dielectric, surface-impedance, or 2D sheet electromagnetic dissipation is active.
@@ -1490,6 +1538,12 @@ impl Problem {
             Study::AxisymmetricModes { f_search, .. } | Study::Cavity { f_search, .. } => {
                 (!f_search.is_finite()).then_some("search frequency")
             }
+            Study::BlochBands(ref bb) => (!bb.kx.is_finite()
+                || !bb.kz.is_finite()
+                || !bb.ky.is_finite()
+                || !bb.f_search.is_finite()
+                || bb.k_path.iter().any(|k| !k.kx.is_finite() || !k.kz.is_finite()))
+            .then_some("bloch_bands parameters"),
             Study::Driven { f_min, f_max, freqs_hz, prom_tol, seed_freqs_hz, blr_tol, .. } => (!f_min.is_finite())
                 .then_some("minimum frequency")
                 .or((!f_max.is_finite()).then_some("maximum frequency"))
@@ -1513,6 +1567,11 @@ impl Problem {
         };
         if let Some(what) = study_bad {
             return Err(format!("the study's {what} is NaN or infinite"));
+        }
+        if let Some(fm) = self.f_min {
+            if !fm.is_finite() {
+                return Err("the study's minimum frequency is NaN or infinite".into());
+            }
         }
         for ibc in &self.surface_impedance {
             for (k, v) in [
@@ -1791,6 +1850,21 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                 n_modes: sp.integer("n_modes")?.max(0) as usize,
                 brillouin_zone: sp.integer("brillouin_zone")?,
             }
+        }
+        "bloch_bands" => {
+            let pol = sp.text("polarization")?;
+            if !BLOCH_BANDS_POL_CHOICES.contains(&pol.as_str()) {
+                return Err(Error::invalid(format!(
+                    "bloch_bands: unknown polarization '{pol}' (expected one of {BLOCH_BANDS_POL_CHOICES:?})"
+                )));
+            }
+            let kx = sp.number("kx")?;
+            let kz = sp.number("kz")?;
+            let ky = sp.number("ky")?;
+            let n_modes = sp.integer("n_modes")?.max(1) as usize;
+            let f_search = sp.number("f_search")?;
+            let k_path = crate::bloch_bands::parse_bloch_k_path(&sp.text("k_path")?).map_err(Error::invalid)?;
+            Study::BlochBands(BlochBandsSpec { polarization: pol, kx, kz, ky, n_modes, f_search, k_path })
         }
         "driven" => {
             let freqs_hz = sp.optional_numbers("freqs_hz")?;
@@ -2091,11 +2165,45 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
     };
     let symmetry = if matches!(
         sd.kind.as_str(),
-        "modes" | "cavity" | "bloch" | "driven" | "eme" | "nonlinear_driven" | "nonlinear_modes" | "dgtd" | "fdtd"
+        "modes"
+            | "cavity"
+            | "bloch"
+            | "bloch_bands"
+            | "driven"
+            | "eme"
+            | "nonlinear_driven"
+            | "nonlinear_modes"
+            | "dgtd"
+            | "fdtd"
     ) {
         Symmetry::parse(&sp.text("symmetry")?).map_err(Error::invalid)?
     } else {
         Symmetry::None
+    };
+    let cavity_solver = if sd.kind == "cavity" {
+        let cs = sp.text("solver")?;
+        if !CAVITY_SOLVER_CHOICES.contains(&cs.as_str()) {
+            return Err(Error::invalid(format!(
+                "cavity: unknown solver '{cs}' (expected one of {CAVITY_SOLVER_CHOICES:?})"
+            )));
+        }
+        cs
+    } else {
+        "auto".into()
+    };
+    let cavity_exclude_static = if sd.kind == "cavity" { sp.boolean("exclude_static")? } else { false };
+    let axisym_allow_empty = if sd.kind == "axisymmetric_modes" { sp.boolean("allow_empty")? } else { false };
+
+    let cavity_f_min = if sd.kind == "cavity" {
+        match sp.optional_number("f_min")? {
+            Some(v) if !v.is_finite() || v < 0.0 => {
+                return Err(Error::invalid(format!("cavity study requires finite f_min >= 0 (got {v})")));
+            }
+            Some(v) if v > 0.0 => Some(v),
+            _ => None,
+        }
+    } else {
+        None
     };
 
     let dispersive_qnm = if sd.kind == "cavity" && sp.boolean("dispersive")? {
@@ -2390,6 +2498,7 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                     study,
                     Study::Cavity { .. }
                         | Study::Bloch { .. }
+                        | Study::BlochBands(_)
                         | Study::Driven { .. }
                         | Study::NonlinearDriven(_)
                         | Study::Dgtd(_)
@@ -2415,6 +2524,15 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
             "pec" => {
                 pec.extend(r.labels);
             }
+            "symmetry" => match p.text("parity")?.as_str() {
+                "even" | "" => pmc.extend(r.labels),
+                "odd" => pec.extend(r.labels),
+                other => {
+                    return Err(Error::invalid(format!(
+                        "symmetry: unknown parity '{other}' (expected 'even' or 'odd')"
+                    )))
+                }
+            },
             "surface_impedance" => {
                 let mut l_k_sq = p.number("L_k_sq")?;
                 let mut r_s = p.number("R_s")?;
@@ -2908,7 +3026,11 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
         transferred_strain: None,
         dispersive_qnm,
         domain_dispersions,
+        f_min: cavity_f_min,
         compute_cell_fields: ctx.compute_cell_fields,
+        cavity_solver,
+        cavity_exclude_static,
+        axisym_allow_empty,
     })
 }
 

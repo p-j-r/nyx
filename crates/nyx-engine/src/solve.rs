@@ -26,7 +26,8 @@ use nyx_analysis::{
     OptomechanicsOptions, ScatteringDirection,
 };
 use nyx_physics::{
-    validate_spec, Ctx, Error, Field, ProblemSpec, Registry, Scalar, Sizing, SolveResult, TransferredField,
+    validate_spec, Ctx, DiagnosticSeverity, DiagnosticWarning, Error, Field, ProblemSpec, Registry, Scalar, Sizing,
+    SolveResult, SolverDiagnostics, TransferredField,
 };
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -55,11 +56,19 @@ fn select_solution(result: &SolveResult, slot: nyx_physics::DefaultSolution) -> 
 fn exported_entry<'r>(
     registry: &Registry,
     physics: &str,
+    spec: Option<&ProblemSpec>,
+    library: Option<&Arc<femcore::material::Library>>,
     result: &'r SolveResult,
     role: &str,
 ) -> Option<(nyx_physics::FieldLink, &'r nyx_physics::Solution, &'r Field)> {
     let p = registry.get(physics)?;
-    let links = if result.study.is_empty() { p.exports() } else { p.study_exports(&result.study) };
+    let links = if let Some(sp) = spec {
+        p.spec_exports(sp, library)
+    } else if result.study.is_empty() {
+        p.exports()
+    } else {
+        p.study_exports(&result.study)
+    };
     let link = links.into_iter().find(|l| l.role == role)?;
     let sol = select_solution(result, link.default_solution)?;
     let name = link.field.split_once('.').map(|(_, n)| n).unwrap_or(&link.field);
@@ -68,8 +77,15 @@ fn exported_entry<'r>(
 }
 
 /// The field a physics exports under `role`, taken from its study's default solution slot (`First` or `Last`).
-fn exported<'r>(registry: &Registry, physics: &str, result: &'r SolveResult, role: &str) -> Option<&'r Field> {
-    exported_entry(registry, physics, result, role).map(|(_, _, f)| f)
+fn exported<'r>(
+    registry: &Registry,
+    physics: &str,
+    spec: Option<&ProblemSpec>,
+    library: Option<&Arc<femcore::material::Library>>,
+    result: &'r SolveResult,
+    role: &str,
+) -> Option<&'r Field> {
+    exported_entry(registry, physics, spec, library, result, role).map(|(_, _, f)| f)
 }
 
 /// A kernel knows the regions by number and names a scalar of one region `... domain <number> ...` (`share in domain 3 1`); the model knows
@@ -213,6 +229,8 @@ fn solve_spec_with_inputs_opts(
     if progress.is_cancelled() {
         return Err(Error::Cancelled);
     }
+    let resolved_spec = crate::project::resolve_spec_param_exprs(&project.geometry, spec)?;
+    let spec = &resolved_spec;
     let p = physics_for(registry, &spec.physics)?;
     validate_spec(p, spec)?;
     let _pin_mixed = if !matches!(spec.study.kind.as_str(), "fdtd" | "dgtd" | "eme") {
@@ -221,7 +239,8 @@ fn solve_spec_with_inputs_opts(
         None
     };
     p.validate_prepared(spec, model.prepared())?;
-    let mut ctx = build_solve_ctx(registry, model, p, spec, library, progress, done, chain_models)?;
+    let mut ctx =
+        build_solve_ctx_with_project(registry, model, p, spec, library, progress, done, chain_models, Some(project))?;
     ctx.prepared_mesh = Some(model.prepared().clone());
     ctx.compute_cell_fields = compute_cell_fields;
     for ex in extra_inputs {
@@ -306,9 +325,55 @@ fn solve_spec_with_inputs_opts(
     }
     let pre_audit = crate::material_warnings::preflight(p, spec, &ctx, project.strict_material_range)?;
     let mut result = p.solve_prepared(model.prepared(), spec, &mut ctx)?;
+    if result.physics.is_empty() {
+        result.physics = spec.physics.clone();
+    }
+    if result.study.is_empty() {
+        result.study = spec.study.kind.clone();
+    }
     name_domains(&mut result, model);
     crate::material_warnings::finalize(&mut result, p, spec, &ctx, project.strict_material_range, pre_audit)?;
+    append_mesh_warnings(&mut result, model);
     Ok(result)
+}
+
+fn mesh_warning_code(msg: &str) -> &'static str {
+    if msg.contains("meshed volume") && msg.contains("CAD volume") {
+        "mesh_volume_mismatch"
+    } else if msg.contains("has 0 facets in the 3D mesh") {
+        "mesh_missing_boundary"
+    } else if msg.contains("narrow coplanar sheet gap") {
+        "mesh_sheet_gap_underresolved"
+    } else if msg.starts_with("size rule ") {
+        "mesh_size_rule_ignored"
+    } else if msg.starts_with("absorbing layer uses ") {
+        "mesh_pml_layers"
+    } else {
+        "mesh_warning"
+    }
+}
+
+/// Forwards deduplicated `MeshReport` warnings from `model` into `result.diagnostics.warnings` at `Warning` severity.
+pub(crate) fn append_mesh_warnings(result: &mut SolveResult, model: &MeshedModel) {
+    let mesh_warnings = model.warnings();
+    if mesh_warnings.is_empty() {
+        return;
+    }
+    let diag = result.diagnostics.get_or_insert_with(|| SolverDiagnostics {
+        solver_kind: "direct".into(),
+        converged: true,
+        ..Default::default()
+    });
+    for msg in mesh_warnings {
+        let code = mesh_warning_code(&msg);
+        if !diag.warnings.iter().any(|w| w.code == code && w.message == msg) {
+            diag.warnings.push(DiagnosticWarning {
+                code: code.to_string(),
+                severity: DiagnosticSeverity::Warning,
+                message: msg,
+            });
+        }
+    }
 }
 
 /// Runs a self-consistent two-way Anderson-accelerated coupled loop (`femcore::linalg::snes::anderson`,
@@ -508,12 +573,13 @@ fn solve_coupled_multi_models_opts(
         compute_cell_fields || ems_src.is_some() || sms_src.is_some(),
     )?;
     let (_, init_sol, t0_field) =
-        exported_entry(registry, &heat_spec.physics, &heat_init, "temperature").ok_or_else(|| {
-            Error::invalid(format!(
-                "coupled thermal problem '{}' ('{}') did not export a 'temperature' field",
-                heat_spec.physics, heat_spec.study.kind
-            ))
-        })?;
+        exported_entry(registry, &heat_spec.physics, Some(heat_spec), Some(library), &heat_init, "temperature")
+            .ok_or_else(|| {
+                Error::invalid(format!(
+                    "coupled thermal problem '{}' ('{}') did not export a 'temperature' field",
+                    heat_spec.physics, heat_spec.study.kind
+                ))
+            })?;
     let init_t_cell_fields = init_sol.cell_fields.clone();
     let t0 = &t0_field.values;
     if t0.is_empty() || t0.iter().any(|v| !v.is_finite()) {
@@ -670,11 +736,14 @@ fn solve_coupled_multi_models_opts(
                 registry: &Registry,
                 cfg: &CoupledLoopConfig,
                 spec: &'a ProblemSpec,
+                library: &Arc<femcore::material::Library>,
                 res: &SolveResult,
                 src_model: &'a Arc<MeshedModel>,
                 out: &mut Vec<OwnedHeatSource<'a>>,
             ) {
-                if let Some((_, s_sol, qf)) = exported_entry(registry, &spec.physics, res, "heat_source") {
+                if let Some((_, s_sol, qf)) =
+                    exported_entry(registry, &spec.physics, Some(spec), Some(library), res, "heat_source")
+                {
                     let mut q_imp = qf.values.clone();
                     if (cfg.source_scale - 1.0).abs() > 0.0 {
                         for qv in &mut q_imp {
@@ -703,10 +772,10 @@ fn solve_coupled_multi_models_opts(
             }
             let mut owned_sources: Vec<OwnedHeatSource<'_>> = Vec::new();
             if let (Some((am, aspec)), Some(ref ar)) = (aux_src, &aux_res) {
-                push_exported_heat(registry, cfg, aspec, ar, am, &mut owned_sources);
+                push_exported_heat(registry, cfg, aspec, library, ar, am, &mut owned_sources);
             }
             if let (Some((em, espec)), Some(ref er)) = (ems_src, &ems_res) {
-                push_exported_heat(registry, cfg, espec, er, em, &mut owned_sources);
+                push_exported_heat(registry, cfg, espec, library, er, em, &mut owned_sources);
             }
 
             let mut brillouin_step: Option<BrillouinHeatingField> = None;
@@ -923,7 +992,9 @@ fn solve_coupled_multi_models_opts(
                 }
             };
 
-            let Some(t_next_field) = exported(registry, &heat_spec.physics, &heat_res, "temperature") else {
+            let Some(t_next_field) =
+                exported(registry, &heat_spec.physics, Some(heat_spec), Some(library), &heat_res, "temperature")
+            else {
                 *captured_err.borrow_mut() =
                     Some(Error::Solver("thermal step inside coupled loop produced no 'temperature' field".into()));
                 gu.fill(f64::NAN);
@@ -1159,10 +1230,14 @@ fn solve_coupled_multi_models_opts(
     })
 }
 
-pub(crate) fn project_solve_order(registry: &Registry, project: &Project, ids: &[&str]) -> Result<Vec<String>, Error> {
-    let items: Vec<(&str, Option<&str>)> =
-        ids.iter().map(|&id| (id, project.spec(id).map(|s| s.study.kind.as_str()))).collect();
-    registry.solve_order_for_studies(&items)
+pub(crate) fn project_solve_order(
+    registry: &Registry,
+    project: &Project,
+    library: Option<&Arc<femcore::material::Library>>,
+    ids: &[&str],
+) -> Result<Vec<String>, Error> {
+    let items: Vec<(&str, Option<&ProblemSpec>)> = ids.iter().map(|&id| (id, project.spec(id))).collect();
+    registry.solve_order_for_specs(&items, library)
 }
 
 struct CoupledLoopPlan<'a> {
@@ -1276,6 +1351,8 @@ pub(crate) fn run_chain_partial_opts(
         save_fields,
         need_cell_fields_for_post,
         &FemcoreMesher,
+        Vec::new(),
+        BTreeMap::new(),
     );
     (out.results, out.failed)
 }
@@ -1329,6 +1406,8 @@ pub(crate) fn run_chain_partial_amr_opts(
         save_fields,
         need_cell_fields_for_post,
         &FemcoreMesher,
+        Vec::new(),
+        BTreeMap::new(),
     );
     (out.model, out.results, out.failed)
 }
@@ -1361,6 +1440,37 @@ pub(crate) fn run_chain_models_opts(
     need_cell_fields_for_post: bool,
     mesher: &dyn Mesher,
 ) -> ChainOutcome {
+    run_chain_models_seeded_opts(
+        registry,
+        project,
+        model,
+        targets,
+        library,
+        progress,
+        retain_amr_data,
+        save_fields,
+        need_cell_fields_for_post,
+        mesher,
+        Vec::new(),
+        BTreeMap::new(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_chain_models_seeded_opts(
+    registry: &Registry,
+    project: &Project,
+    model: Arc<MeshedModel>,
+    targets: &[String],
+    library: &Arc<femcore::material::Library>,
+    progress: Arc<Progress>,
+    retain_amr_data: bool,
+    save_fields: bool,
+    need_cell_fields_for_post: bool,
+    mesher: &dyn Mesher,
+    seed_done: Vec<(String, SolveResult)>,
+    seed_models: BTreeMap<String, Arc<MeshedModel>>,
+) -> ChainOutcome {
     run_chain_core_opts(
         registry,
         project,
@@ -1373,6 +1483,8 @@ pub(crate) fn run_chain_models_opts(
         save_fields,
         need_cell_fields_for_post,
         mesher,
+        seed_done,
+        seed_models,
     )
 }
 
@@ -1389,10 +1501,14 @@ fn run_chain_core_opts(
     save_fields: bool,
     need_cell_fields_for_post: bool,
     mesher: &dyn Mesher,
+    seed_done: Vec<(String, SolveResult)>,
+    seed_models: BTreeMap<String, Arc<MeshedModel>>,
 ) -> ChainOutcome {
-    let mut models: BTreeMap<String, Arc<MeshedModel>> = BTreeMap::new();
+    let target_set: std::collections::HashSet<&str> = targets.iter().map(String::as_str).collect();
+    let seed_ids: std::collections::HashSet<String> = seed_done.iter().map(|(id, _)| id.clone()).collect();
+    let mut models: BTreeMap<String, Arc<MeshedModel>> = seed_models;
     let mut local_meshes: BTreeMap<String, Arc<MeshedModel>> = BTreeMap::new();
-    let mut done: Vec<(String, SolveResult)> = vec![];
+    let mut done: Vec<(String, SolveResult)> = seed_done;
 
     let plan_opt = match coupled_plan(project, targets) {
         Ok(p) => p,
@@ -1418,10 +1534,13 @@ fn run_chain_core_opts(
                 .collect();
             let coupled_exported_to_rem = coupled_ids.iter().flatten().any(|&cid| {
                 registry.get(cid).is_some_and(|cp| {
-                    let exports = cp.exports();
+                    let exports =
+                        project.spec(cid).map_or_else(|| cp.exports(), |sp| cp.spec_exports(sp, Some(library)));
                     rem.iter().any(|&rid| {
                         registry.get(rid).is_some_and(|rp| {
-                            rp.imports().iter().any(|imp| exports.iter().any(|exp| exp.role == imp.role))
+                            let imps =
+                                project.spec(rid).map_or_else(|| rp.imports(), |sp| rp.study_imports(&sp.study.kind));
+                            imps.iter().any(|imp| exports.iter().any(|exp| exp.role == imp.role))
                         })
                     })
                 })
@@ -1515,7 +1634,7 @@ fn run_chain_core_opts(
         if rem.is_empty() {
             Vec::new()
         } else {
-            match project_solve_order(registry, project, &rem) {
+            match project_solve_order(registry, project, Some(library), &rem) {
                 Ok(o) => o,
                 Err(e) => {
                     return ChainOutcome {
@@ -1529,7 +1648,7 @@ fn run_chain_core_opts(
         }
     } else {
         let ids: Vec<&str> = targets.iter().map(String::as_str).collect();
-        match project_solve_order(registry, project, &ids) {
+        match project_solve_order(registry, project, Some(library), &ids) {
             Ok(o) => o,
             Err(e) => return ChainOutcome { model, results: vec![], models, failed: Some(e) },
         }
@@ -1555,11 +1674,12 @@ fn run_chain_core_opts(
             model.clone()
         };
         let exported_to_downstream = registry.get(id).is_some_and(|p| {
-            let exports = p.exports();
+            let exports = project.spec(id).map_or_else(|| p.exports(), |sp| p.spec_exports(sp, Some(library)));
             order[idx + 1..].iter().any(|later| {
-                registry
-                    .get(later)
-                    .is_some_and(|lp| lp.imports().iter().any(|imp| exports.iter().any(|exp| exp.role == imp.role)))
+                registry.get(later).is_some_and(|lp| {
+                    let imps = project.spec(later).map_or_else(|| lp.imports(), |sp| lp.study_imports(&sp.study.kind));
+                    imps.iter().any(|imp| exports.iter().any(|exp| exp.role == imp.role))
+                })
             })
         });
         let compute_cf = save_fields || need_cell_fields_for_post || exported_to_downstream;
@@ -1642,7 +1762,12 @@ fn run_chain_core_opts(
             }
         }
     }
-    ChainOutcome { model, results: done.into_iter().map(|(_, r)| r).collect(), models, failed }
+    let results = done
+        .into_iter()
+        .filter(|(id, _)| target_set.contains(id.as_str()) || !seed_ids.contains(id))
+        .map(|(_, r)| r)
+        .collect();
+    ChainOutcome { model, results, models, failed }
 }
 
 /// Builds a [`Ctx`] with imported fields from previously solved physics in `done`. An import solved on another mesh than `model` (per-physics
@@ -1658,6 +1783,21 @@ pub(crate) fn build_solve_ctx<'a>(
     done: &[(String, SolveResult)],
     chain_models: &BTreeMap<String, Arc<MeshedModel>>,
 ) -> Result<Ctx<'a>, Error> {
+    build_solve_ctx_with_project(registry, model, p, spec, library, progress, done, chain_models, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_solve_ctx_with_project<'a>(
+    registry: &Registry,
+    model: &'a MeshedModel,
+    p: &dyn nyx_physics::Physics,
+    spec: &nyx_physics::ProblemSpec,
+    library: &Arc<femcore::material::Library>,
+    progress: &Arc<Progress>,
+    done: &[(String, SolveResult)],
+    chain_models: &BTreeMap<String, Arc<MeshedModel>>,
+    project: Option<&Project>,
+) -> Result<Ctx<'a>, Error> {
     let mut ctx = Ctx::new(model);
     ctx.progress = progress.clone();
     ctx.library = Some(library.clone());
@@ -1666,7 +1806,16 @@ pub(crate) fn build_solve_ctx<'a>(
     for imp in p.study_imports(&spec.study.kind) {
         let matches: Vec<_> = done
             .iter()
-            .filter_map(|(o, r)| exported_entry(registry, o, r, &imp.role).map(|(link, sol, f)| (o, r, link, sol, f)))
+            .filter_map(|(o, r)| {
+                if imp.role == "strain"
+                    && o == "sms"
+                    && matches!(r.study.as_str(), "eigenfrequency" | "modes" | "axisymmetric_eigenfrequency")
+                {
+                    return None;
+                }
+                exported_entry(registry, o, project.and_then(|pr| pr.spec(o)), Some(library), r, &imp.role)
+                    .map(|(link, sol, f)| (o, r, link, sol, f))
+            })
             .collect();
         if matches.is_empty() {
             continue;

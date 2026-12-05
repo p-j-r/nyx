@@ -440,7 +440,9 @@ where
     partial.iter().sum()
 }
 
-pub use crate::linalg::par::{chunk_map, for_chunks_mut, for_each_mut, join, worth_parallel};
+pub use crate::linalg::par::{
+    chunk_map, for_chunks_mut, for_each_mut, join, try_for_chunks_mut, worth_parallel,
+};
 
 /// Evaluates `f` on fixed `chunk`-sized slices of `data` on the shared worker pool, returning results in chunk order.
 pub fn map_chunks<T: Sync, R: Send, F: Fn(&[T]) -> R + Sync>(

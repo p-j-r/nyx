@@ -74,6 +74,7 @@ nyx.analyse(analysis="capacitance_matrix", physics="dfs")
     let opts = Options {
         root: root.clone(),
         worker: Some(worker()),
+        on_print: None,
     };
     let limits = Limits::default();
     host::check(&mut e, "af_e2e.nys", script, &limits, &opts)
@@ -147,6 +148,7 @@ nyx.pml_diagnostics()
     let opts = Options {
         root: root.clone(),
         worker: Some(worker()),
+        on_print: None,
     };
     let limits = Limits::default();
     host::check(&mut e, "pml_e2e.nys", script, &limits, &opts)

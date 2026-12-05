@@ -358,6 +358,12 @@ impl ModeAnalysis {
                 let _ = writeln!(s, "  note: {n}");
             }
         }
+        if !self.groups.is_empty() {
+            let _ = writeln!(
+                s,
+                "\nNote: linear orientation angles (psi_deg, e.g. +-45 deg) inside a degenerate pair depend on the eigensolver's arbitrary basis choice for symmetric structures; rely on the resolved pair and group Stokes vector."
+            );
+        }
         s
     }
 

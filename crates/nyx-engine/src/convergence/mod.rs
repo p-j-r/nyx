@@ -557,6 +557,7 @@ impl ConvergenceJob {
                         retain_amr_data: false,
                         path_roots: scratch.path_roots.clone(),
                         job_root: None,
+                        seed: None,
                     };
                     let done = crate::worker::run_remote(&spec, progress)?;
                     if let Some(err) = done.failed {
@@ -789,6 +790,8 @@ mod tests {
             is_noise("scalar n_B im 1", &n)
                 && is_noise("scalar k_y im 1 (rad/m)", &n)
                 && is_noise("scalar alpha 1 (dB/cm)", &n)
+                && is_noise("scalar alpha_db_per_um 1 (dB/um)", &n)
+                && is_noise("scalar Q_rad 1", &n)
                 && !is_noise("scalar n_B re 1", &n)
                 && !is_noise("scalar n_g 1", &n)
         );
@@ -893,6 +896,7 @@ mod tests {
             "scalar rom_dim",
             "scalar max_prom_residual",
             "scalar rom_sweep_seconds",
+            "scalar maxwell_raw_asymmetry_rel",
             "scalar max |E| (V/m)",
             "scalar max |B| (T)",
         ] {

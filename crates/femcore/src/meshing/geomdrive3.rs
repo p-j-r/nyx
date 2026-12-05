@@ -11,6 +11,7 @@
 //! no cells. What geom can evaluate in 3D is a prismatic stack, curved bodies inside a prismatic host, or a polyhedral model; this adapter
 //! meshes whatever it evaluates and adds no restriction of its own.
 
+use crate::mesh::cells::CellMesh;
 use crate::mesh::SimplexMesh;
 use crate::meshing::bvh3::{Aabb3, Bvh3};
 use crate::meshing::curve3::curve_boundary_edges;
@@ -1062,16 +1063,153 @@ pub fn mesh_geom_3d_with(
         (cells, report)
     };
     let mesh = SimplexMesh::from_cells(&cells)?;
+    let warnings = collect_3d_mesh_audit_warnings(&cells, &ev, &labels, &sizes.skip);
     Ok((
         MeshedGeom {
             mesh,
             cells: Some(crate::mesh::Mesh::D3(cells)),
             labels,
             eval: std::sync::Arc::new(ev),
-            warnings: vec![],
+            warnings,
         },
         report,
     ))
+}
+
+/// Checks per-region meshed volume vs CAD `Region::measure` (`> 1%` relative difference) and checks
+/// for `LabelMap::boundaries` whose adjacent regions are meshed in `cells` yet have `0` emitted facets.
+pub(crate) fn collect_3d_mesh_audit_warnings(
+    cells: &CellMesh<3>,
+    eval: &Evaluated,
+    labels: &LabelMap,
+    skip_regions: &[bool],
+) -> Vec<String> {
+    use std::collections::{HashMap, HashSet};
+
+    if eval.list.dim != 3 {
+        return Vec::new();
+    }
+    let mut vol_by_dom: HashMap<i32, f64> = HashMap::new();
+    let mut cnt_by_dom: HashMap<i32, usize> = HashMap::new();
+    for &lab in &cells.label {
+        *cnt_by_dom.entry(lab).or_insert(0) += 1;
+    }
+    if cells.edge_nodes.is_empty() {
+        for c in 0..cells.n_cells() {
+            *vol_by_dom.entry(cells.label[c]).or_insert(0.0) += cells.measure(c);
+        }
+    } else if let Ok(md) = crate::mesh::MixedDiscretisation::from_cell_mesh(cells) {
+        for c in 0..cells.n_cells() {
+            let v = if md.cell_is_curved(c) {
+                crate::fem_mixed::IsoparametricCell::from_mesh(&md, c).measure()
+            } else {
+                cells.measure(c)
+            };
+            *vol_by_dom.entry(cells.label[c]).or_insert(0.0) += v;
+        }
+    } else {
+        for c in 0..cells.n_cells() {
+            *vol_by_dom.entry(cells.label[c]).or_insert(0.0) += cells.measure(c);
+        }
+    }
+
+    let cx = eval.complex();
+    let mut min_curv_radius = vec![f64::INFINITY; eval.regions().len()];
+    if cells.edge_nodes.is_empty() {
+        for (fi, f) in cx.faces.iter().enumerate() {
+            if let Some(rad) = cx
+                .facet_radius(fi as u32)
+                .filter(|&x| x > 0.0 && x.is_finite())
+            {
+                for r in [f.first, f.second].into_iter().flatten() {
+                    if (r as usize) < min_curv_radius.len() {
+                        min_curv_radius[r as usize] = min_curv_radius[r as usize].min(rad);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    let nr = eval.regions().len().min(labels.domains.len());
+    for r in 0..nr {
+        if skip_regions.get(r).copied().unwrap_or(false) {
+            continue;
+        }
+        let reg = &eval.regions()[r];
+        if matches!(reg.kind, RegionKind::Hole | RegionKind::Void) {
+            continue;
+        }
+        let v_cad = reg.measure;
+        if !(v_cad > 0.0 && v_cad.is_finite()) {
+            continue;
+        }
+        let dom_id = labels.domains[r].id;
+        let v_mesh = vol_by_dom.get(&dom_id).copied().unwrap_or(0.0);
+        let rel_diff = (v_mesh - v_cad).abs() / v_cad;
+        // Planar regions and curved isoparametric meshes use strict 1%; straight P1 meshes of curved
+        // solids allow normal O((h/R)^2) chordal sagitta (capped at 8%) while flagging severe loss.
+        let mut tol_rel = 0.01_f64;
+        let r_curv = min_curv_radius[r];
+        let n_dom = cnt_by_dom.get(&dom_id).copied().unwrap_or(0);
+        if r_curv.is_finite() && n_dom > 0 && v_mesh > 0.0 {
+            let h_char = (12.0 * v_mesh / (n_dom as f64)).cbrt();
+            let chord_sag = 0.8 * (h_char / r_curv).powi(2);
+            tol_rel = tol_rel.max(chord_sag.min(0.08));
+        }
+        if rel_diff > tol_rel {
+            out.push(format!(
+                "region '{}' meshed volume ({v_mesh:.4e} m^3) differs from CAD volume ({v_cad:.4e} m^3) by {:.2}%",
+                reg.name,
+                100.0 * rel_diff
+            ));
+        }
+    }
+
+    let emitted_facets: HashSet<i32> = cells.facet_label.iter().copied().collect();
+    let meshed_doms: HashSet<i32> = cells.label.iter().copied().collect();
+    let is_skip = |r: u32| skip_regions.get(r as usize).copied().unwrap_or(false);
+    let is_hole = |r: u32| {
+        (r as usize) < eval.regions().len()
+            && matches!(
+                eval.regions()[r as usize].kind,
+                RegionKind::Hole | RegionKind::Void
+            )
+    };
+    let is_pml = |r: u32| {
+        (r as usize) < eval.regions().len() && eval.regions()[r as usize].kind == RegionKind::Pml
+    };
+    let is_meshed = |r: u32| {
+        (r as usize) < labels.domains.len()
+            && !is_skip(r)
+            && meshed_doms.contains(&labels.domains[r as usize].id)
+    };
+    for b in &labels.boundaries {
+        if emitted_facets.contains(&b.id) {
+            continue;
+        }
+        let expected_in_mesh = b.entities.iter().any(|&fi| {
+            let Some(f) = cx.faces.get(fi as usize) else {
+                return false;
+            };
+            if !(f.area > 0.0) {
+                return false;
+            }
+            let adj: Vec<u32> = [f.first, f.second]
+                .into_iter()
+                .flatten()
+                .filter(|&r| !is_hole(r))
+                .collect();
+            !adj.is_empty() && adj.iter().any(|&r| !is_pml(r)) && adj.iter().all(|&r| is_meshed(r))
+        });
+        if expected_in_mesh {
+            out.push(format!(
+                "boundary '{}' (label {}) adjacent to meshed region(s) has 0 facets in the 3D mesh",
+                b.name, b.id
+            ));
+        }
+    }
+    out
 }
 
 /// A spherical cavity of radius `r` centred at the origin, meshed at element size `h`: one domain (`cavity`) and one boundary, the surface of

@@ -40,7 +40,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         .call("project_open", &json!({ "path": path }))
         .map_err(|e| e.to_string())?;
     let mesh = engine.mesh_now().map_err(|e| e.to_string())?;
-    println!(
+    crate::outln!(
         "{} cells, {} points",
         mesh["mesh"]["cells"],
         engine.model().map(|m| m.mesh().n_points()).unwrap_or(0)
@@ -55,7 +55,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     ids.retain(|id| engine.result(id).is_some());
     for id in ids {
         let (result, _) = engine.result(&id).expect("listed");
-        println!(
+        crate::outln!(
             "{id}: solved in {:.2} s, {} dofs, {} solution(s)",
             result.seconds,
             result.dofs,
@@ -63,14 +63,14 @@ pub fn run(args: &[String]) -> Result<(), String> {
         );
         for (n, v) in &result.scalars {
             match v {
-                Scalar::Num(x) => println!("  {n} = {x}"),
-                Scalar::Text(t) => println!("  {n} = {t}"),
+                Scalar::Num(x) => crate::outln!("  {n} = {x}"),
+                Scalar::Text(t) => crate::outln!("  {n} = {t}"),
             }
         }
         if !result.log.is_empty() {
-            println!("what the solver did:");
+            crate::outln!("what the solver did:");
             for l in &result.log {
-                println!("  {l}");
+                crate::outln!("  {l}");
             }
         }
     }

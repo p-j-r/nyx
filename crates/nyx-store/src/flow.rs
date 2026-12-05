@@ -854,12 +854,24 @@ impl WorkflowDir {
         spec_json: &str,
         card_of: CardFn,
     ) -> Result<WorkflowDir, String> {
+        parse_spec(spec_json)?;
+        create_private_dir_all(workspace).map_err(|e| io_err(workspace, e))?;
         let mut wf = Workflow::new(title, origin);
         if let Some(id) = id {
             wf.id = id.to_string();
         }
-        let root = workspace.join(format!("{}_{}", slug(title), wf.id));
-        create_private_dir_all(&root).map_err(|e| io_err(&root, e))?;
+        let base_slug = slug(title);
+        let mut root = workspace.join(format!("{base_slug}_{}", wf.id));
+        for attempt in 0..128 {
+            match create_private_dir_exclusive(&root) {
+                Ok(()) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 127 => {
+                    wf.id = short_id();
+                    root = workspace.join(format!("{base_slug}_{}", wf.id));
+                }
+                Err(e) => return Err(io_err(&root, e)),
+            }
+        }
         wf.experiments.clear();
         let mut d = WorkflowDir {
             root,
@@ -1832,6 +1844,48 @@ pub(crate) mod tests {
             .bytes()
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
         lock.release().unwrap();
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn rapid_500_creates_and_collision_retry_never_collide() {
+        let ws = tmp("rapid-500");
+        let spec = spec_json(5e-7, 4);
+
+        // 1. Forced id collision retries cleanly onto a fresh unique workflow folder instead of tripping CAS
+        let first = WorkflowDir::create_as(&ws, Some("fixedid01"), "Sweep", "cli", &spec).unwrap();
+        let second = WorkflowDir::create_as(&ws, Some("fixedid01"), "Sweep", "cli", &spec).unwrap();
+        assert_eq!(first.wf.id, "fixedid01");
+        assert_ne!(second.wf.id, "fixedid01");
+        assert_ne!(first.root, second.root);
+
+        // 2. 500 rapid parallel + tight-loop creates in the same workspace never collide
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let ws_cl = ws.clone();
+            let spec_cl = spec.clone();
+            handles.push(std::thread::spawn(move || {
+                let mut ids = Vec::with_capacity(125);
+                for _ in 0..125 {
+                    let d = WorkflowDir::create(&ws_cl, "Sweep", "cli", &spec_cl)
+                        .expect("rapid create");
+                    ids.push(d.wf.id);
+                }
+                ids
+            }));
+        }
+        let mut all_ids = std::collections::HashSet::with_capacity(502);
+        all_ids.insert(first.wf.id);
+        all_ids.insert(second.wf.id);
+        for h in handles {
+            for id in h.join().unwrap() {
+                assert!(
+                    all_ids.insert(id),
+                    "duplicate workflow id generated during 500 rapid creates"
+                );
+            }
+        }
+        assert_eq!(all_ids.len(), 502);
         let _ = std::fs::remove_dir_all(&ws);
     }
 

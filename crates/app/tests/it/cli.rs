@@ -484,3 +484,92 @@ fn run_sandbox_confines_jsonl_paths_without_breaking_default_cwd_runs() {
     assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
     assert!(sub.join("saved.nyx.json").is_file());
 }
+
+#[test]
+fn run_nys_param_params_and_streaming_print_work_without_duplication() {
+    let dir = tmp("nys-params");
+    let script = dir.join("p.nys");
+    std::fs::write(
+        &script,
+        "print('PARAM_LINE', params['w'], params['tag'], params['count'], params['flag'])\nnyx.project_new(dim=2, title='p7')\nnyx.set_param(name='w', value=params['w'])\nparams['count'] + 10\n",
+    )
+    .unwrap();
+
+    let o = nyx(&[
+        "run",
+        script.to_str().unwrap(),
+        "--params",
+        r#"{"count": 3, "flag": true}"#,
+        "--param",
+        "w=4.5e-7",
+        "--param",
+        "tag=silicon",
+        "--param",
+        "count=5",
+    ]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let out = text(&o.stdout);
+    let matches: Vec<_> = out
+        .match_indices("PARAM_LINE 4.5e-07 silicon 5 True")
+        .collect();
+    assert_eq!(
+        matches.len(),
+        1,
+        "streamed print must appear exactly once, got: {out:?}"
+    );
+    assert!(
+        out.contains("\n15\n") || out.contains("\r\n15\r\n") || out.contains("15"),
+        "{out}"
+    );
+
+    let j = nyx(&[
+        "run",
+        script.to_str().unwrap(),
+        "--param",
+        "w=5e-7",
+        "--param",
+        "tag=sio2",
+        "--param",
+        "count=7",
+        "--param",
+        "flag=false",
+        "--json",
+    ]);
+    assert_eq!(j.status.code(), Some(0), "{}", text(&j.stderr));
+    let v: serde_json::Value = serde_json::from_str(&text(&j.stdout)).expect("json output");
+    assert_eq!(v["value"], 17);
+    assert_eq!(
+        v["printed"],
+        serde_json::json!(["PARAM_LINE 5e-07 sio2 7 False"])
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn broken_pipe_exits_zero_without_panic() {
+    use std::io::Read;
+    use std::process::Stdio;
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_nyx"))
+        .args(["api", "list"])
+        .current_dir(root())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn nyx api list");
+
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let mut head = [0u8; 8];
+    let _ = stdout.read(&mut head);
+    drop(stdout);
+
+    let out = child.wait_with_output().expect("wait nyx api list");
+    let stderr = text(&out.stderr);
+    assert!(
+        !stderr.contains("panicked") && !stderr.contains("BrokenPipe"),
+        "broken pipe panicked: status={:?} stderr={stderr}",
+        out.status.code()
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {stderr}");
+}

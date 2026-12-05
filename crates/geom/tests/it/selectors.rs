@@ -354,3 +354,138 @@ fn polymorphic_in_box_filters_3d_edges_regions_and_faces_in_any_operand_order() 
     assert_eq!(reg_lhs, reg_rhs);
     assert_eq!(reg_lhs.ids.len(), 1);
 }
+
+#[test]
+fn in_box_uses_geometric_face_containment_on_circular_and_annular_caps() {
+    let mut m = Model::new_3d();
+    let host = m.cylinder("host", (0.0, 0.0, -50e-3), 50e-3, 50e-3);
+    let src = m.cylinder("src", (0.0, 0.0, -5e-3), 5e-3, 5e-3);
+    m.overlay(&[("Host", host), ("Src", src)]);
+    let ev = m.eval(Tier::Complex).unwrap();
+
+    let src_top = ev.resolve(&Selector::parse("name(src.top)").unwrap()).unwrap().set;
+    let host_top = ev.resolve(&Selector::parse("name(host.top)").unwrap()).unwrap().set;
+    assert_eq!(src_top.ids.len(), 1);
+    assert_eq!(host_top.ids.len(), 1);
+
+    // 1. Box in the square corner [4.0mm..4.8mm, 4.0mm..4.8mm] has r >= 5.657mm > 5mm:
+    //    must touch ONLY `host.top` (annulus) and NEVER `src.top` (disk r <= 5mm).
+    let corner_hit = ev
+        .resolve(
+            &Selector::parse("plane(z = 0) & in_box([4.0e-3, 4.0e-3, -0.1e-3], [4.8e-3, 4.8e-3, 0.1e-3], touching)")
+                .unwrap(),
+        )
+        .unwrap()
+        .set;
+    assert_eq!(corner_hit, host_top, "square corner outside r=5mm circle must not select src.top");
+
+    // 2. Box [-3mm..3mm, -3mm..3mm] at z=0 has max r = 4.243mm < 5mm (strictly inside annulus hole):
+    //    must touch ONLY `src.top`, NOT `host.top` or `host.side`.
+    let hole_hit = ev
+        .resolve(&Selector::parse("in_box([-3.0e-3, -3.0e-3, -0.1e-3], [3.0e-3, 3.0e-3, 0.1e-3], touching)").unwrap())
+        .unwrap()
+        .set;
+    assert_eq!(hole_hit, src_top, "box inside inner hole of annulus must only touch src.top");
+
+    // 3. `within` box [-5.1mm..5.1mm, -5.1mm..5.1mm] at z=0 selects `src.top` and not `host.top`.
+    let disk_within = ev
+        .resolve(&Selector::parse("in_box([-5.1e-3, -5.1e-3, -0.1e-3], [5.1e-3, 5.1e-3, 0.1e-3], within)").unwrap())
+        .unwrap()
+        .set;
+    assert_eq!(disk_within, src_top);
+}
+
+#[test]
+fn in_box_accepts_2d_xz_vectors_and_selector_hints_guide_bare_words_and_box_caps() {
+    use geom::error::GeomErrorKind;
+
+    // 1. 2-component [x, z] in_box round-trips and matches 3-component [x, 0, z] on 2D models
+    let s2 = Selector::parse("in_box([-3e-7, -1e-9], [3e-7, 4e-7], within)").unwrap();
+    let printed = s2.to_string();
+    assert_eq!(Selector::parse(&printed).unwrap(), s2);
+    let json = serde_json::to_string(&s2).unwrap();
+    assert_eq!(serde_json::from_str::<Selector>(&json).unwrap(), s2);
+
+    let ev2 = soi();
+    let set_2d = ev2.resolve(&s2).unwrap().set;
+    let set_3d =
+        ev2.resolve(&Selector::parse("in_box([-3e-7, 0, -1e-9], [3e-7, 0, 4e-7], within)").unwrap()).unwrap().set;
+    assert_eq!(set_2d, set_3d);
+    assert_eq!(set_2d.ids.len(), 4);
+
+    let touch_2d = ev2.resolve(&Selector::parse("in_box([0, 0], [1e-7, 1e-7], touching)").unwrap()).unwrap().set;
+    assert_eq!(touch_2d.ids.len(), 1);
+
+    // Polymorphic 2D region filtering with 2-component in_box
+    let reg_2d =
+        ev2.resolve(&Selector::parse("region(Si) & in_box([-1e-6, -1e-6], [1e-6, 1e-6])").unwrap()).unwrap().set;
+    assert_eq!(reg_2d.kind, EntityKind::Regions);
+    assert_eq!(reg_2d.ids.len(), 1);
+
+    // 2-component in_box is rejected on 3D models with BadSelector
+    let mut m3 = Model::new_3d();
+    let b = m3.box_("sub", (0.0, 0.0, 0.0), (1.0, 1.0, 1.0));
+    m3.overlay(&[("sub", b)]);
+    let ev3 = m3.eval(Tier::Complex).unwrap();
+    let err_3d = ev3.resolve(&s2).unwrap_err();
+    assert_eq!(err_3d.kind(), GeomErrorKind::BadSelector);
+    assert!(err_3d.0.contains("2D") && err_3d.0.contains("[x, y, z]"), "{err_3d}");
+
+    // 2. Bare-identifier hints + .bottom/.top -> .zmin/.zmax hints
+    let bare_err = Selector::parse("Si").unwrap_err();
+    assert_eq!(bare_err.kind(), GeomErrorKind::BadSelector);
+    assert!(
+        bare_err.0.contains("region(Si)") && bare_err.0.contains("name(Si)") && bare_err.0.contains("tag(Si)"),
+        "got: {bare_err}"
+    );
+
+    let bare_top_err = Selector::parse("sub.top").unwrap_err();
+    assert_eq!(bare_top_err.kind(), GeomErrorKind::BadSelector);
+    assert!(bare_top_err.0.contains("sub.zmax"), "got: {bare_top_err}");
+
+    // Known selector keyword without parens still gives the parentheses message
+    let kw_err = Selector::parse("region").unwrap_err();
+    assert_eq!(kw_err.kind(), GeomErrorKind::BadSelector);
+    assert!(kw_err.0.contains("needs arguments in parentheses"), "got: {kw_err}");
+
+    // Resolving `name(sub.top)` / `name(sub.bottom)` / `from(sub, top)` on a 3D box hints `.zmax` / `.zmin`
+    let r_top = ev3.resolve(&Selector::parse("name(sub.top)").unwrap()).unwrap();
+    assert!(r_top.set.ids.is_empty());
+    assert!(r_top.warnings.iter().any(|w| w.contains("sub.zmax")), "{:?}", r_top.warnings);
+
+    let r_bot = ev3.resolve(&Selector::parse("name(sub.bottom)").unwrap()).unwrap();
+    assert!(r_bot.set.ids.is_empty());
+    assert!(r_bot.warnings.iter().any(|w| w.contains("sub.zmin")), "{:?}", r_bot.warnings);
+
+    let r_from = ev3.resolve(&Selector::parse("from(sub, top)").unwrap()).unwrap();
+    assert!(r_from.set.ids.is_empty());
+    assert!(r_from.warnings.iter().any(|w| w.contains("from(sub, zmax)")), "{:?}", r_from.warnings);
+}
+
+#[test]
+fn deep_slab_stack_edges3_and_vertices_are_scale_invariant_down_to_nanometers() {
+    // > 8 straight-sided slabs trigger `build_slabs` + `build_slab_edges3`.
+    let counts_at_scale = |scale: f64| -> (usize, usize, usize) {
+        let mut m = Model::new_3d();
+        let mut regs = Vec::new();
+        for k in 0..10 {
+            let z0 = (k as f64) * 10.0 * scale;
+            let z1 = ((k + 1) as f64) * 10.0 * scale;
+            let x_hi = (50.0 + (k % 2) as f64 * 5.0) * scale;
+            let b = m.box_(&format!("b{k}"), (0.0, 0.0, z0), (x_hi, 40.0 * scale, z1));
+            regs.push((format!("r{k}"), b));
+        }
+        let refs: Vec<(&str, geom::model::FeatureId)> = regs.iter().map(|(n, id)| (n.as_str(), *id)).collect();
+        m.overlay(&refs);
+        let ev = m.eval(Tier::Complex).unwrap();
+        ev.complex().check().unwrap();
+        (ev.faces().len(), ev.edges3().len(), ev.vertices().len())
+    };
+    let c_m = counts_at_scale(1.0);
+    let c_um = counts_at_scale(1e-6);
+    let c_nm = counts_at_scale(1e-9);
+    let c_pm = counts_at_scale(1e-12);
+    assert_eq!(c_m, c_um, "1 m vs 1 um topology mismatch");
+    assert_eq!(c_m, c_nm, "1 m vs 1 nm topology mismatch");
+    assert_eq!(c_m, c_pm, "1 m vs 1 pm topology mismatch");
+}

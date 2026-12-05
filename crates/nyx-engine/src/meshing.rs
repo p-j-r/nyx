@@ -14,12 +14,16 @@ use nyx_physics::{Error, LabelResolver, Mesh, Sizing};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-fn sweep_end_names(axis: geom::model::Axis) -> (&'static str, &'static str) {
+pub(crate) fn sweep_end_names(axis: geom::model::Axis) -> (&'static str, &'static str) {
     match axis {
         geom::model::Axis::X => ("xmin", "xmax"),
         geom::model::Axis::Y => ("ymin", "ymax"),
         geom::model::Axis::Z => ("zmin", "zmax"),
     }
+}
+
+pub(crate) fn is_sweep_cap_name(s: &str) -> bool {
+    matches!(s, "xmin" | "xmax" | "ymin" | "ymax" | "zmin" | "zmax")
 }
 
 pub struct MeshedModel {
@@ -236,6 +240,19 @@ impl MeshedModel {
         self.report.as_ref()
     }
 
+    /// Deduplicated mesh and absorbing-layer warnings emitted during mesh construction (`MeshReport::warnings` + `MeshReport::pml_warnings`).
+    pub fn warnings(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(rep) = &self.report {
+            for w in rep.warnings.iter().chain(rep.pml_warnings.iter()) {
+                if !out.contains(w) {
+                    out.push(w.clone());
+                }
+            }
+        }
+        out
+    }
+
     /// Region labels with their names.
     pub fn regions(&self) -> Vec<(i32, String)> {
         self.labels.domains.iter().map(|d| (d.id, d.name.clone())).collect()
@@ -260,9 +277,13 @@ impl MeshedModel {
     }
 }
 
-fn resolve_domains(labels: &LabelMap, pattern: &str) -> Result<Vec<i32>, Error> {
+pub(crate) fn resolve_domains(labels: &LabelMap, pattern: &str) -> Result<Vec<i32>, Error> {
+    let items: Vec<&str> = pattern.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+    if items.is_empty() {
+        return Err(Error::invalid("region selector cannot be empty"));
+    }
     let mut v: Vec<i32> = vec![];
-    for item in pattern.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+    for item in items {
         let before = v.len();
         match item.strip_suffix('*') {
             // `sapphire*` is `sapphire` and its absorbing pieces `sapphire.pml_*`
@@ -285,6 +306,90 @@ fn resolve_domains(labels: &LabelMap, pattern: &str) -> Result<Vec<i32>, Error> 
     v.sort_unstable();
     v.dedup();
     Ok(v)
+}
+
+/// Validates a boundary selector against `eval`, `labels`, and `mesh` before meshing, returning the count of matched boundary/region entities.
+/// Explicitly whitelists `sweep_end_names(mesh.resolved_sweep_axis())` when `mesh.sweep.is_some()`.
+pub(crate) fn check_boundary_selector(
+    selector: &str,
+    eval: &Evaluated,
+    labels: &LabelMap,
+    mesh: &MeshSettings,
+) -> Result<usize, Error> {
+    let s = selector.trim();
+    if s.is_empty() {
+        return Err(Error::invalid("condition selector `on` cannot be empty"));
+    }
+    if mesh.sweep.is_some() {
+        let (min_name, max_name) = sweep_end_names(mesh.resolved_sweep_axis());
+        if s == min_name || s == max_name {
+            return Ok(1);
+        }
+    }
+    let named = labels.boundary(s);
+    if !named.is_empty() {
+        return Ok(named.len());
+    }
+    if let Some((lhs, rhs)) = s.split_once('|') {
+        if !lhs.contains('(') && !rhs.contains('(') && !lhs.contains('|') && !rhs.contains('|') {
+            let swapped = format!("{}|{}", rhs.trim(), lhs.trim());
+            let named_swapped = labels.boundary(&swapped);
+            if !named_swapped.is_empty() {
+                return Ok(named_swapped.len());
+            }
+        }
+    }
+    if is_sweep_cap_name(s) {
+        return if mesh.sweep.is_some() {
+            let ax = mesh.resolved_sweep_axis();
+            let (lo, hi) = sweep_end_names(ax);
+            Err(Error::invalid(format!(
+                "'{s}' is not a swept end cap along {} (expected '{lo}' or '{hi}') and matches no named boundary",
+                ax.name()
+            )))
+        } else {
+            Err(Error::invalid(format!(
+                "'{s}' names a swept end cap, which requires `sweep` layers in mesh settings (this model is not swept)"
+            )))
+        };
+    }
+    let sel = Selector::parse(s).map_err(|e| {
+        if labels.domain(s).is_some() {
+            Error::invalid(format!(
+                "selector '{s}': {e} ('{s}' is a region name; use `boundary(region({s}))` to select its boundary)"
+            ))
+        } else if eval.list.dim == 3
+            && s.split_once('.').is_some_and(|(_, side)| matches!(side, "bottom" | "top" | "left" | "right"))
+        {
+            Error::invalid(format!(
+                "selector '{s}': {e} (in 3D, box faces use `.xmin`, `.xmax`, `.ymin`, `.ymax`, `.zmin`, `.zmax`)"
+            ))
+        } else {
+            Error::invalid(format!("selector '{s}': {e}"))
+        }
+    })?;
+    let r = eval.resolve(&sel).map_err(|e| Error::invalid(format!("selector '{s}': {e}")))?;
+    match r.set.kind {
+        EntityKind::Regions => {
+            if r.set.ids.is_empty() {
+                return Err(Error::invalid(format!("'{s}' selects no region of this model")));
+            }
+            Ok(r.set.ids.len())
+        }
+        EntityKind::Vertices => Err(Error::invalid(format!("'{s}' selects vertices, which carry no condition"))),
+        EntityKind::Edges if eval.complex().dim == 3 => {
+            Err(Error::invalid(format!("'{s}' selects 3D edges, which carry no boundary face condition")))
+        }
+        _ => {
+            let mut v: Vec<i32> = r.set.ids.iter().filter_map(|&e| labels.label_of_edge(e)).collect();
+            v.sort_unstable();
+            v.dedup();
+            if v.is_empty() {
+                return Err(Error::invalid(format!("'{s}' selects no boundary of this model")));
+            }
+            Ok(v.len())
+        }
+    }
 }
 
 impl LabelResolver for MeshedModel {
@@ -619,7 +724,7 @@ impl FemcoreMesher {
                     }
                 }
                 let sizes = femcore::meshing::geomdrive3::Sizes3 { region_h, skip };
-                let mesh = femcore::meshing::mesher::sweep_model_3d_axis(
+                let mesh = femcore::meshing::mesher::sweep_model_3d_axis_with_curved(
                     &ev,
                     &labels,
                     s.h * scale_factor,
@@ -628,10 +733,11 @@ impl FemcoreMesher {
                     &sizes,
                     &ls,
                     sweep_axis,
+                    s.curved,
                 )
                 .map_err(mesh_error)?;
                 let ev_arc = Arc::new(ev);
-                if use_structured_pml {
+                let (model, pml_rep) = if use_structured_pml {
                     let g = femcore::meshing::geomdrive::MeshedGeom {
                         mesh,
                         cells: None,
@@ -639,18 +745,27 @@ impl FemcoreMesher {
                         eval: ev_arc.clone(),
                         warnings: vec![],
                     };
-                    return match femcore::meshing::pml_geom3::structured_pml_3d_native_with_curved(g, s.curved)
+                    match femcore::meshing::pml_geom3::structured_pml_3d_native_with_curved(g, s.curved)
                         .map_err(mesh_error)?
                     {
-                        femcore::meshing::pml_geom3::Native3::Unchanged(g, _) => {
-                            MeshedModel::new_swept(g.mesh, g.eval, g.labels, Some(sweep_axis))
+                        femcore::meshing::pml_geom3::Native3::Unchanged(g, rep) => {
+                            (MeshedModel::new_swept(g.mesh, g.eval, g.labels, Some(sweep_axis))?, Some(rep))
                         }
-                        femcore::meshing::pml_geom3::Native3::Cells(cells, _) => {
-                            MeshedModel::from_exchange_swept(Mesh::D3(cells), ev_arc, labels, Some(sweep_axis))
-                        }
-                    };
-                }
-                return MeshedModel::new_swept(mesh, ev_arc, labels, Some(sweep_axis));
+                        femcore::meshing::pml_geom3::Native3::Cells(cells, rep) => (
+                            MeshedModel::from_exchange_swept(
+                                Mesh::D3(cells),
+                                ev_arc.clone(),
+                                labels.clone(),
+                                Some(sweep_axis),
+                            )?,
+                            Some(rep),
+                        ),
+                    }
+                } else {
+                    (MeshedModel::new_swept(mesh, ev_arc.clone(), labels.clone(), Some(sweep_axis))?, None)
+                };
+                let rep = build_swept_3d_report(&model, &ev_arc, &labels, &sizes, layers, sweep_axis, pml_rep.as_ref());
+                return Ok(model.with_report(rep));
             }
         }
         // the stage a job reports while it meshes (its log gets the mesher's laps below it)
@@ -661,14 +776,388 @@ impl FemcoreMesher {
         if let Some(layers) = &s.sweep {
             let sweep_axis = s.resolved_sweep_axis();
             let ls = resolve_sweep_layers(layers, &labels)?;
-            let mut sm = mesh.discretise().map_err(Error::Invalid)?;
+            let mut sm = triangulate_2d_for_sweep(&mesh)?;
             // numbered in the order of their coordinates, so that opposite side walls of a periodic cell are cut the same way
             // and a Floquet condition can pair them (`sort_nodes`)
             sm = femcore::meshing::geomdrive::sort_nodes(&sm);
-            sm = femcore::meshing::mesher::extrude_axis_with_remap(&sm, &ls, 0.0, sweep_axis).map_err(mesh_error)?;
-            return MeshedModel::new_swept(sm, eval, labels, Some(sweep_axis));
+            sm = femcore::meshing::mesher::extrude_axis_with_remap_periodic(
+                &sm,
+                &ls,
+                0.0,
+                sweep_axis,
+                Some((&eval, &labels)),
+            )
+            .map_err(mesh_error)?;
+            let swept_report = update_report_for_2d_sweep(report, &sm, &labels);
+            return Ok(MeshedModel::new_swept(sm, eval, labels, Some(sweep_axis))?.with_report(swept_report));
         }
         Ok(MeshedModel::from_exchange_swept(mesh, eval, labels, None)?.with_report(report))
+    }
+}
+
+fn triangulate_2d_for_sweep(mesh: &Mesh) -> Result<femcore::mesh::SimplexMesh, Error> {
+    use femcore::mesh::cells::CellType;
+    if mesh.is_pure_simplex() {
+        return mesh.discretise().map_err(Error::Invalid);
+    }
+    let Mesh::D2(cm) = mesh else {
+        return mesh.discretise().map_err(Error::Invalid);
+    };
+    let n_pts = cm.n_points();
+    let area2 = |a: u32, b: u32, c: u32| -> f64 {
+        let (pa, pb, pc) = (cm.points[a as usize], cm.points[b as usize], cm.points[c as usize]);
+        (pb[0] - pa[0]) * (pc[1] - pa[1]) - (pb[1] - pa[1]) * (pc[0] - pa[0])
+    };
+    let orient_ccw = |mut tri: [u32; 3]| -> [u32; 3] {
+        if area2(tri[0], tri[1], tri[2]) < 0.0 {
+            tri.swap(1, 2);
+        }
+        tri
+    };
+    let mut cells = Vec::with_capacity(cm.n_cells() * 3);
+    let mut cell_labels = Vec::with_capacity(cm.n_cells() * 2);
+    for c in 0..cm.n_cells() {
+        let vs = cm.cell(c);
+        let lab = cm.label[c];
+        if let Some(&bad) = vs.iter().find(|&&v| (v as usize) >= n_pts) {
+            return Err(Error::Invalid(format!("cell {c}: vertex {bad} out of range (n_points = {n_pts})")));
+        }
+        match cm.types[c] {
+            CellType::Tri => {
+                if vs.len() != 3 {
+                    return Err(Error::Invalid(format!("cell {c}: wrong node count {}", vs.len())));
+                }
+                cells.extend_from_slice(vs);
+                cell_labels.push(lab);
+            }
+            CellType::Quad => {
+                if vs.len() != 4 {
+                    return Err(Error::Invalid(format!("cell {c}: wrong node count {}", vs.len())));
+                }
+                let (v0, v1, v2, v3) = (vs[0], vs[1], vs[2], vs[3]);
+                let a02_a = area2(v0, v1, v2);
+                let a02_b = area2(v0, v2, v3);
+                let tris = if a02_a != 0.0 && a02_b != 0.0 && a02_a.signum() == a02_b.signum() {
+                    [orient_ccw([v0, v1, v2]), orient_ccw([v0, v2, v3])]
+                } else {
+                    let a13_a = area2(v1, v2, v3);
+                    let a13_b = area2(v1, v3, v0);
+                    if a13_a != 0.0 && a13_b != 0.0 && a13_a.signum() == a13_b.signum() {
+                        [orient_ccw([v1, v2, v3]), orient_ccw([v1, v3, v0])]
+                    } else {
+                        [orient_ccw([v0, v1, v2]), orient_ccw([v0, v2, v3])]
+                    }
+                };
+                for t in tris {
+                    cells.extend_from_slice(&t);
+                    cell_labels.push(lab);
+                }
+            }
+            other => {
+                return Err(Error::Invalid(format!("2D sweep does not support {other:?} cell at index {c}")));
+            }
+        }
+    }
+    let mut facets = Vec::with_capacity(cm.n_facets() * 2);
+    let mut facet_labels = Vec::with_capacity(cm.n_facets());
+    for f in 0..cm.n_facets() {
+        let fv = cm.facet(f);
+        if fv.len() != 2 {
+            return Err(Error::Invalid(format!("2D sweep requires 2-node edge facets; facet {f} has {}", fv.len())));
+        }
+        if let Some(&bad) = fv.iter().find(|&&v| (v as usize) >= n_pts) {
+            return Err(Error::Invalid(format!("facet {f}: vertex {bad} out of range (n_points = {n_pts})")));
+        }
+        facets.extend_from_slice(fv);
+        facet_labels.push(cm.facet_label[f]);
+    }
+    if cells.is_empty() || facets.is_empty() {
+        return Err(Error::Invalid("the mesh has no cells or no boundary elements".into()));
+    }
+    let points: Vec<f64> = cm.points.iter().flat_map(|p| p.iter().copied()).collect();
+    let mut sm = femcore::mesh::SimplexMesh::new(2, points, cells, cell_labels, facets, facet_labels);
+    if !cm.edge_nodes.is_empty() {
+        let nodes: Vec<([u32; 2], [f64; 3])> = cm.edge_nodes.iter().map(|&(pr, p)| (pr, [p[0], p[1], 0.0])).collect();
+        sm.set_edge_nodes(&nodes);
+        if !cm.qp_edges.is_empty() {
+            sm.set_qp_edges(&cm.qp_edges);
+        }
+    }
+    Ok(sm)
+}
+
+fn cell_type_key(t: femcore::mesh::cells::CellType) -> &'static str {
+    use femcore::mesh::cells::CellType;
+    match t {
+        CellType::Tri => "tri",
+        CellType::Quad => "quad",
+        CellType::Tet => "tet",
+        CellType::Prism => "prism",
+        CellType::Hex => "hex",
+    }
+}
+
+fn update_report_for_2d_sweep(
+    mut report: femcore::meshing::request::MeshReport,
+    sm: &femcore::mesh::SimplexMesh,
+    labels: &LabelMap,
+) -> femcore::meshing::request::MeshReport {
+    use femcore::meshing::request::{CurvedSummary, DomainReport};
+    use std::collections::BTreeMap;
+
+    let mut wave_by_id = BTreeMap::new();
+    for d in &report.domains {
+        if let Some(w) = d.wave_size {
+            wave_by_id.insert(d.id, w);
+        }
+    }
+    let mut element_counts = BTreeMap::new();
+    if sm.n_cells() > 0 {
+        element_counts.insert("tet".to_string(), sm.n_cells());
+    }
+    report.dim = 3;
+    report.vertices = sm.points.len() / sm.dim.max(1);
+    report.cells = sm.n_cells();
+    report.facets = sm.n_facets();
+    report.element_counts = element_counts;
+    report.domains = labels
+        .domains
+        .iter()
+        .map(|d| DomainReport {
+            id: d.id,
+            name: d.name.clone(),
+            cells: sm.cell_labels.iter().filter(|&&l| l == d.id).count(),
+            wave_size: wave_by_id.get(&d.id).copied(),
+        })
+        .filter(|d| d.cells > 0 || d.wave_size.is_some())
+        .collect();
+    report.curved = CurvedSummary::from_mesh(sm);
+    report
+}
+
+fn update_report_for_restricted_mesh(
+    mut report: femcore::meshing::request::MeshReport,
+    mesh: &Mesh,
+) -> femcore::meshing::request::MeshReport {
+    use std::collections::BTreeMap;
+
+    let (vertices, cells, facets, cell_labels, element_counts) = match mesh {
+        Mesh::D2(cm) => {
+            let mut counts = BTreeMap::new();
+            for (ct, cnt) in cm.counts() {
+                if cnt > 0 {
+                    counts.insert(cell_type_key(ct).to_string(), cnt);
+                }
+            }
+            (cm.n_points(), cm.n_cells(), cm.n_facets(), &cm.label, counts)
+        }
+        Mesh::D3(cm) => {
+            let mut counts = BTreeMap::new();
+            for (ct, cnt) in cm.counts() {
+                if cnt > 0 {
+                    counts.insert(cell_type_key(ct).to_string(), cnt);
+                }
+            }
+            (cm.n_points(), cm.n_cells(), cm.n_facets(), &cm.label, counts)
+        }
+    };
+    report.vertices = vertices;
+    report.cells = cells;
+    report.facets = facets;
+    report.element_counts = element_counts;
+    for d in &mut report.domains {
+        d.cells = cell_labels.iter().filter(|&&l| l == d.id).count();
+    }
+    report.domains.retain(|d| d.cells > 0 || d.wave_size.is_some());
+    report
+}
+
+fn build_swept_3d_report(
+    model: &MeshedModel,
+    eval: &Evaluated,
+    labels: &LabelMap,
+    sizes: &femcore::meshing::geomdrive3::Sizes3,
+    layers: &[crate::project::SweepLayer],
+    sweep_axis: geom::model::Axis,
+    pml_rep: Option<&femcore::meshing::pml_geom::PmlReport>,
+) -> femcore::meshing::request::MeshReport {
+    use femcore::meshing::request::{CurvedSummary, DomainReport, MeshReport};
+    use geom::model::RegionKind;
+    use std::collections::{BTreeMap, HashMap, HashSet};
+
+    let Mesh::D3(cm) = model.mesh().as_ref() else {
+        unreachable!("3D swept model always holds Mesh::D3");
+    };
+    let mut element_counts = BTreeMap::new();
+    for (ct, cnt) in cm.counts() {
+        if cnt > 0 {
+            element_counts.insert(cell_type_key(ct).to_string(), cnt);
+        }
+    }
+    let domains = labels
+        .domains
+        .iter()
+        .map(|d| DomainReport {
+            id: d.id,
+            name: d.name.clone(),
+            cells: cm.label.iter().filter(|&&l| l == d.id).count(),
+            wave_size: sizes.region_h.get(d.region as usize).copied().filter(|w| w.is_finite()),
+        })
+        .filter(|d| d.cells > 0 || d.wave_size.is_some())
+        .collect();
+
+    let mut pml_warnings = Vec::new();
+    let mut min_pml_layers: Option<usize> = None;
+    for p in eval.pml_regions() {
+        let n = (p.layers.round() as usize).max(1);
+        if n < 5 {
+            min_pml_layers = Some(min_pml_layers.map_or(n, |cur| cur.min(n)));
+        }
+    }
+    if let Some(n) = min_pml_layers {
+        pml_warnings.push(format!(
+            "absorbing layer uses {n} (< 5) layer(s); at least 5-6 layers are recommended to suppress discretization reflection"
+        ));
+    }
+
+    let mut warnings = Vec::new();
+    for rule in eval.size_rules() {
+        let name = eval.list.features.iter().find(|f| f.id == rule.feature).map_or(String::new(), |f| f.name.clone());
+        if rule.min_layers.is_some() {
+            warnings
+                .push(format!("size rule '{name}': min_layers has no effect in the 3D swept mesher and is ignored"));
+        } else if matches!(rule.entities.kind, EntityKind::Regions | EntityKind::Vertices) && rule.max_dev.is_some() {
+            warnings.push(format!(
+                "size rule '{name}': max_deviation applies to curved faces or edges, not to regions or vertices, and is ignored here"
+            ));
+        }
+    }
+
+    let plain_layers = layers
+        .iter()
+        .all(|l| l.fill.is_none() && l.regions.as_ref().is_none_or(|m| m.is_empty()) && l.domain_offset == 0);
+    let ax_idx = sweep_axis.index();
+    let mut lo_cad = f64::INFINITY;
+    let mut hi_cad = f64::NEG_INFINITY;
+    let nr = eval.regions().len().min(labels.domains.len());
+    for r in 0..nr {
+        if sizes.skip.get(r).copied().unwrap_or(false) {
+            continue;
+        }
+        let reg = &eval.regions()[r];
+        if matches!(reg.kind, RegionKind::Hole | RegionKind::Void) || reg.bbox.is_empty() {
+            continue;
+        }
+        lo_cad = lo_cad.min(reg.bbox.lo[ax_idx]);
+        hi_cad = hi_cad.max(reg.bbox.hi[ax_idx]);
+    }
+    let sweep_total: f64 = layers.iter().map(|l| l.thickness).sum();
+    let cad_span = hi_cad - lo_cad;
+    let full_unremapped_sweep =
+        plain_layers && cad_span.is_finite() && cad_span > 0.0 && (sweep_total - cad_span).abs() <= 1e-3 * cad_span;
+
+    if full_unremapped_sweep {
+        let mut vol_by_dom: HashMap<i32, f64> = HashMap::new();
+        let mut cnt_by_dom: HashMap<i32, usize> = HashMap::new();
+        for c in 0..cm.n_cells() {
+            let lab = cm.label[c];
+            *cnt_by_dom.entry(lab).or_insert(0) += 1;
+            *vol_by_dom.entry(lab).or_insert(0.0) += cm.measure(c);
+        }
+        let cx = eval.complex();
+        let mut min_curv_radius = vec![f64::INFINITY; eval.regions().len()];
+        if cm.edge_nodes.is_empty() {
+            for (fi, f) in cx.faces.iter().enumerate() {
+                if let Some(rad) = cx.facet_radius(fi as u32).filter(|&x| x > 0.0 && x.is_finite()) {
+                    for r in [f.first, f.second].into_iter().flatten() {
+                        if (r as usize) < min_curv_radius.len() {
+                            min_curv_radius[r as usize] = min_curv_radius[r as usize].min(rad);
+                        }
+                    }
+                }
+            }
+        }
+        for (r, &r_curv) in min_curv_radius.iter().enumerate().take(nr) {
+            if sizes.skip.get(r).copied().unwrap_or(false) {
+                continue;
+            }
+            let reg = &eval.regions()[r];
+            if matches!(reg.kind, RegionKind::Hole | RegionKind::Void) {
+                continue;
+            }
+            let v_cad = reg.measure;
+            if !v_cad.is_finite() || v_cad <= 0.0 {
+                continue;
+            }
+            let dom_id = labels.domains[r].id;
+            let v_mesh = vol_by_dom.get(&dom_id).copied().unwrap_or(0.0);
+            let rel_diff = (v_mesh - v_cad).abs() / v_cad;
+            let mut tol_rel = 0.01_f64;
+            let n_dom = cnt_by_dom.get(&dom_id).copied().unwrap_or(0);
+            if r_curv.is_finite() && n_dom > 0 && v_mesh > 0.0 {
+                let h_char = (12.0 * v_mesh / (n_dom as f64)).cbrt();
+                let chord_sag = 0.8 * (h_char / r_curv).powi(2);
+                tol_rel = tol_rel.max(chord_sag.min(0.08));
+            }
+            if rel_diff > tol_rel {
+                warnings.push(format!(
+                    "region '{}' meshed volume ({v_mesh:.4e} m^3) differs from CAD volume ({v_cad:.4e} m^3) by {:.2}%",
+                    reg.name,
+                    100.0 * rel_diff
+                ));
+            }
+        }
+
+        let cx = eval.complex();
+        let emitted_facets: HashSet<i32> = cm.facet_label.iter().copied().collect();
+        let meshed_doms: HashSet<i32> = cm.label.iter().copied().collect();
+        let is_skip = |r: u32| sizes.skip.get(r as usize).copied().unwrap_or(false);
+        let is_hole = |r: u32| {
+            (r as usize) < eval.regions().len()
+                && matches!(eval.regions()[r as usize].kind, RegionKind::Hole | RegionKind::Void)
+        };
+        let is_pml = |r: u32| (r as usize) < eval.regions().len() && eval.regions()[r as usize].kind == RegionKind::Pml;
+        let is_meshed = |r: u32| {
+            (r as usize) < labels.domains.len() && !is_skip(r) && meshed_doms.contains(&labels.domains[r as usize].id)
+        };
+        for b in &labels.boundaries {
+            if emitted_facets.contains(&b.id) {
+                continue;
+            }
+            let expected_in_mesh = b.entities.iter().any(|&fi| {
+                let Some(f) = cx.faces.get(fi as usize) else {
+                    return false;
+                };
+                if !f.area.is_finite() || f.area <= 0.0 {
+                    return false;
+                }
+                let adj: Vec<u32> = [f.first, f.second].into_iter().flatten().filter(|&r| !is_hole(r)).collect();
+                !adj.is_empty() && adj.iter().any(|&r| !is_pml(r)) && adj.iter().all(|&r| is_meshed(r))
+            });
+            if expected_in_mesh {
+                warnings.push(format!(
+                    "boundary '{}' (label {}) adjacent to meshed region(s) has 0 facets in the 3D mesh",
+                    b.name, b.id
+                ));
+            }
+        }
+    }
+
+    let curved = if !cm.edge_nodes.is_empty() { CurvedSummary::from_mesh(&model.solver_mesh()) } else { None };
+
+    MeshReport {
+        dim: 3,
+        vertices: cm.n_points(),
+        cells: cm.n_cells(),
+        facets: cm.n_facets(),
+        element_counts,
+        domains,
+        adaptation: None,
+        structured_layers: pml_rep.map(|pr| pr.layers3.to_vec()),
+        min_pml_scaled_jacobian: pml_rep.and_then(|pr| pr.min_pml_scaled_jacobian),
+        pml_warnings,
+        curved,
+        warnings,
     }
 }
 
@@ -835,6 +1324,7 @@ impl MeshedModel {
                 }
             }
         }
+        let report = self.report.map(|r| update_report_for_restricted_mesh(r, &mesh));
         let mesh = Arc::new(mesh);
         let prepared = Arc::new(nyx_physics::PreparedMesh::new(mesh.clone()));
         Ok(MeshedModel {
@@ -845,7 +1335,7 @@ impl MeshedModel {
             sweep_axis: self.sweep_axis,
             ends: self.ends,
             ends_3d: self.ends_3d,
-            report: None,
+            report,
             amr_adapted: self.amr_adapted,
             solver: std::sync::OnceLock::new(),
             mixed: std::sync::OnceLock::new(),

@@ -30,14 +30,15 @@ fn opts(root: &std::path::Path) -> Options {
     Options {
         root: root.to_path_buf(),
         worker: Some(worker()),
+        on_print: None,
     }
 }
 
-fn run(src: &str) -> Result<nyx_script::Outcome, String> {
+fn run(src: &str) -> Result<nyx_script::Outcome, nyx_script::RunError> {
     run_with(src, &Limits::default())
 }
 
-fn run_with(src: &str, limits: &Limits) -> Result<nyx_script::Outcome, String> {
+fn run_with(src: &str, limits: &Limits) -> Result<nyx_script::Outcome, nyx_script::RunError> {
     let r = root("run");
     let mut e = Engine::new();
     let out = host::run(&mut e, "test.nys", src, limits, &opts(&r));
@@ -624,5 +625,36 @@ fn the_strip_sweep_sample_gives_the_numbers_of_the_same_commands() {
             "TM0 at {w} nm drifted from physical reference: {s_tm} vs {ref_tm}"
         );
     }
+    let _ = std::fs::remove_dir_all(&r);
+}
+
+#[test]
+fn on_print_streams_fragments_and_run_with_params_seeds_initial_params() {
+    use std::sync::{Arc, Mutex};
+
+    let r = root("p7-stream-params");
+    let streamed = Arc::new(Mutex::new(String::new()));
+    let sink = Arc::clone(&streamed);
+    let mut o = Options::new(&r);
+    o.worker = Some(worker());
+    o.on_print = Some(Arc::new(move |chunk: &str| {
+        sink.lock().unwrap().push_str(chunk);
+    }));
+
+    let mut e = Engine::new();
+    let initial = json!({ "w": 4.5e-7, "label": "silicon", "count": 2 });
+    let src = "print('w=', params['w'], params['label'])\nprint('count=', params['count'])\nparams['count'] + 1";
+    let out =
+        host::run_with_params(&mut e, "p7.nys", src, &initial, &Limits::default(), &o).unwrap();
+    assert_eq!(out.value, json!(3));
+    assert_eq!(
+        out.printed,
+        vec!["w= 4.5e-07 silicon".to_string(), "count= 2".to_string()]
+    );
+    let got = streamed.lock().unwrap().clone();
+    assert!(
+        got.contains("w= 4.5e-07 silicon") && got.contains("count= 2"),
+        "streamed: {got:?}"
+    );
     let _ = std::fs::remove_dir_all(&r);
 }

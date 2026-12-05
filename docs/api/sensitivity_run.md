@@ -2,32 +2,15 @@
 
 **Compute discrete adjoint sensitivities** · access `expensive`: starts a mesh build or a solve, or writes files
 
-Evaluates the scalar objective `J(p)` and its exact discrete adjoint, modal, or analytical Redheffer EME sensitivity gradient `dJ/dp` across named CAD parameters (`param_var`, via harmonic mesh-velocity extension), scalar material properties (`material_scalar`), EME segment lengths (`eme_segment_length`, via `dP_c/dL_c = -j beta_c P_c`), and Helmholtz-filtered SIMP/RAMP/optical cellwise densities (`topology_density`) without finite-difference solve loops (ADR 140, ADR 142).
+Evaluates the scalar or composite (`weighted_sum`, `smooth_min`) objective `J(p)` and its exact discrete adjoint, modal, or analytical Redheffer EME sensitivity gradient `dJ/dp` across named CAD parameters (`param_var`, via harmonic mesh-velocity extension), scalar material properties (`material_scalar`), EME segment lengths (`eme_segment_length`, via `dP_c/dL_c = -j beta_c P_c`), and Helmholtz-filtered SIMP/RAMP/optical cellwise densities (`topology_density`) without finite-difference solve loops (ADR 140, ADR 142). Pass `fd_check` (`true` or `{ step, params? }`) to spot-check central finite differences against the adjoint gradient.
 
 ## Arguments
 
 | Argument | Type | Required | Default | What it is |
 |---|---|---|---|---|
+| `fd_check` | true or false or object | no |  | optional central finite-difference spot-check against the adjoint gradient |
 | `include_densities` | true or false | no |  | include projected physical densities in the reply when topology parameters are present, default true |
-| `objective` | object | yes |  | scalar objective differentiated by discrete adjoint or modal sensitivity (`eigenfrequency`, `effective_index`, `quality_factor`, `transmission`, `splitter_balance`, `capacitance`, `compliance`, `target_temperature`, or `field_power`) |
-| `objective.domain` | text | no |  | region name or pattern for target_temperature or field_power |
-| `objective.freq_index` | integer | no |  | optional 0-based driven frequency index (omit to average across all sweep frequencies) |
-| `objective.in_port` | integer | no |  | 0-based excited input port index for transmission, splitter_balance, or field_power (default 0) |
-| `objective.inverse` | true or false | no |  | for quality_factor: differentiate loss tangent 1/Q instead of Q, default false |
-| `objective.kind` | text: `eigenfrequency`, `effective_index`, `quality_factor`, `transmission`, `splitter_balance`, `capacitance`, `compliance`, `target_temperature`, `field_power` | yes |  | objective family |
-| `objective.mode` | integer | no |  | 0-based eigenmode index (default 0) |
-| `objective.out_port` | integer | no |  | 0-based output port index for transmission (default 1) |
-| `objective.out_ports` | list of integer | no |  | 0-based output port indices for splitter_balance |
-| `objective.p_norm` | number | no |  | optional smooth L_p peak norm exponent (>= 1) for target_temperature |
-| `objective.scale_hz` | number | no |  | optional normalization scale in Hz (> 0) for target_hz mismatch |
-| `objective.target` | number | no |  | optional target transmission or compliance value (switches to squared mismatch) |
-| `objective.target_f` | number | no |  | optional target capacitance in farads (switches to squared mismatch) |
-| `objective.target_hz` | number | no |  | optional target resonant frequency in Hz (switches objective to normalized squared mismatch) |
-| `objective.target_k` | number | no |  | optional target temperature in kelvin for squared tracking error |
-| `objective.target_neff` | number | no |  | optional target effective or Bloch index (switches objective to 0.5 * (neff - target_neff)^2) |
-| `objective.targets` | list of number | no |  | target power fractions per output port in splitter_balance |
-| `objective.term_i` | integer | no |  | 0-based row terminal index for capacitance C_{ij} (default 0) |
-| `objective.term_j` | integer | no |  | 0-based column terminal index for capacitance C_{ij} (default 0) |
+| `objective` | object | yes |  | scalar or composite objective (`weighted_sum`, `smooth_min`) differentiated by discrete adjoint or modal sensitivity |
 | `params` | list of object | yes |  | design parameters differentiated or optimized (`param_var`, `material_scalar`, `eme_segment_length`, or `topology_density`). each item: one scalar CAD, scalar material, EME segment-length, or cellwise topology-density design parameter |
 | `params[].beta` | number | no |  | Heaviside tanh projection sharpness beta (>= 0, default 1.0) |
 | `params[].densities` | list of number | no |  | optional explicit per-cell raw densities in [0, 1] |

@@ -629,7 +629,7 @@ impl Engine {
         let cells: Vec<std::sync::Arc<crate::reuse::WarmCell>> =
             (0..n_pts).map(|_| crate::reuse::WarmCell::new()).collect();
         // a host that records (the MCP server) gets its workflow before the first run, as a solve does
-        if self.auto_store && self.link.is_none() && self.workspace.is_some() {
+        if self.should_auto_store() {
             self.save_to_workspace(None)?;
         }
         self.next_sweep += 1;
@@ -695,7 +695,7 @@ impl Engine {
         checkpoint_lzf: bool,
     ) -> Result<Value, Error> {
         let resolved_targets = targets.unwrap_or_else(|| self.default_targets());
-        if self.auto_store && self.link.is_none() && self.workspace.is_some() {
+        if self.should_auto_store() {
             self.save_to_workspace(None)?;
         }
         self.next_sweep += 1;
@@ -1286,6 +1286,7 @@ fn run_streaming_qmc_job(
                 retain_amr_data,
                 path_roots: path_roots.clone(),
                 job_root: job_root.clone(),
+                seed: None,
             };
             let done = crate::worker::run_remote(&spec, &progress)?;
             if done.failed.is_none() && !done.results.is_empty() {
@@ -1305,6 +1306,7 @@ fn run_streaming_qmc_job(
             let order: Vec<String> = crate::solve::project_solve_order(
                 &registry,
                 &sample_eng.project,
+                Some(&library),
                 &chain.iter().map(String::as_str).collect::<Vec<_>>(),
             )
             .unwrap_or_else(|_| chain.clone());
@@ -1360,6 +1362,7 @@ fn run_streaming_qmc_job(
                 let order: Vec<String> = crate::solve::project_solve_order(
                     &registry,
                     &sample_eng.project,
+                    Some(&library),
                     &chain.iter().map(String::as_str).collect::<Vec<_>>(),
                 )
                 .unwrap_or_else(|_| chain.clone());

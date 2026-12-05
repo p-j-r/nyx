@@ -15,7 +15,7 @@
 //! labels of an interface, `pml_materials` the stretching of every absorbing piece from the data of the `Pml` feature.
 
 use crate::mesh::{Mesh, SimplexMesh};
-use crate::meshing::mesher::{mesh_chains, Chain, Fill, MeshParams};
+use crate::meshing::mesher::{mesh_chains, Chain, Fill, MeshParams, PeriodicEdge2};
 use crate::props::{Pml, PmlCoord, PmlDir};
 use geom::eval::{Evaluated, Tier};
 use geom::labels::LabelMap;
@@ -330,6 +330,618 @@ pub fn mesh_geom_2d(ev: Evaluated, opts: &GeomMeshOpts) -> Result<MeshedGeom, St
     mesh_geom_2d_with_skip(ev, opts, &[])
 }
 
+/// Discretizes parameter interval `[t0, t1]` of `c` with chord length `<= max_len` and curve deviation `<= max_dev`,
+/// returning points in 2D via `to2`.
+fn discretize_curve_interval_2d(
+    c: &geom::curve::Curve,
+    t0: f64,
+    t1: f64,
+    max_len: f64,
+    max_dev: f64,
+    mut to2: impl FnMut([f64; 3]) -> [f64; 2],
+) -> Vec<[f64; 2]> {
+    let sweep = t1 - t0;
+    let len_est = match c {
+        geom::curve::Curve::Line { .. } => {
+            let p0 = c.eval(t0);
+            let p1 = c.eval(t1);
+            (p1[0] - p0[0]).hypot(p1[1] - p0[1])
+        }
+        geom::curve::Curve::Circle { r, .. } => r * sweep.abs(),
+        _ => {
+            let mut acc = 0.0;
+            let mut prev = c.eval(t0);
+            for k in 1..=8 {
+                let cur = c.eval(t0 + sweep * (k as f64) / 8.0);
+                acc += (cur[0] - prev[0]).hypot(cur[1] - prev[1]);
+                prev = cur;
+            }
+            acc
+        }
+    };
+    let mut n = (len_est / max_len.max(1e-30)).ceil().max(1.0) as usize;
+    match c {
+        geom::curve::Curve::Line { .. } => {}
+        geom::curve::Curve::Circle { r, .. } => {
+            let half = (1.0 - max_dev / r.max(1e-30)).clamp(-1.0, 1.0).acos();
+            n = n
+                .max((sweep.abs() / (2.0 * half).max(1e-3)).ceil() as usize)
+                .max((sweep.abs() / std::f64::consts::FRAC_PI_2).ceil() as usize);
+        }
+        geom::curve::Curve::Ellipse { .. } => {
+            n = n.max((sweep.abs() / (std::f64::consts::PI / 8.0)).ceil() as usize)
+        }
+        geom::curve::Curve::QuadraticBezier { .. } | geom::curve::Curve::CubicBezier { .. } => {
+            n = n.max(8)
+        }
+    }
+    let mut ts: Vec<f64> = (0..=n).map(|k| t0 + sweep * k as f64 / n as f64).collect();
+    if matches!(
+        c,
+        geom::curve::Curve::Ellipse { .. }
+            | geom::curve::Curve::QuadraticBezier { .. }
+            | geom::curve::Curve::CubicBezier { .. }
+    ) {
+        let mut k = 0;
+        while k + 1 < ts.len() && ts.len() < 100_000 {
+            let ta = ts[k];
+            let tb = ts[k + 1];
+            let pa = c.eval(ta);
+            let pb = c.eval(tb);
+            let pm = c.eval(0.5 * (ta + tb));
+            let mid = [0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1])];
+            let dev = (pm[0] - mid[0]).hypot(pm[1] - mid[1]);
+            let chord = (pb[0] - pa[0]).hypot(pb[1] - pa[1]);
+            if dev > max_dev || chord > max_len {
+                ts.insert(k + 1, 0.5 * (ta + tb));
+            } else {
+                k += 1;
+            }
+        }
+    }
+    let last = ts.len() - 1;
+    ts.iter()
+        .enumerate()
+        .map(|(k, &t)| {
+            let p = c.eval(if k == last { t1 } else { t });
+            to2([p[0], p[1], 0.0])
+        })
+        .collect()
+}
+
+pub(crate) struct PeriodicFrame2d {
+    pub vert_to2: fn([f64; 3]) -> [f64; 2],
+    pub curve_to2: fn(&geom::complex::Complex, [f64; 3]) -> [f64; 2],
+    pub from2: fn(&geom::complex::Complex, [f64; 2]) -> [f64; 2],
+}
+
+/// Synchronizes edge sizes, corner positions, and sample points across periodic edge pairs (both
+/// symmetric 1-to-1 split walls and asymmetrically split congruent walls) for any 2D `geom::complex::Complex`.
+pub(crate) struct SynchronizedPeriodicChains2d {
+    pub(crate) chains: Vec<Option<Vec<[f64; 2]>>>,
+    pub(crate) periodic_copy: Vec<Option<(usize, [f64; 2])>>,
+}
+
+pub(crate) fn synchronize_periodic_chains_2d(
+    cx: &geom::complex::Complex,
+    frame: PeriodicFrame2d,
+    pair_sets: &[(Vec<u32>, Vec<u32>, [f64; 2])],
+    edge_h: &mut [Option<f64>],
+    max_dev: f64,
+    b_extent: f64,
+) -> SynchronizedPeriodicChains2d {
+    let PeriodicFrame2d {
+        vert_to2,
+        curve_to2,
+        from2,
+    } = frame;
+    let ne = cx.edges.len();
+    let nv = cx.vertices.len();
+    let match_tol = 1e-4 * b_extent.max(1e-12);
+    let dist2 = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]);
+
+    let orig_vert_pos: Vec<[f64; 2]> = cx.vertices.iter().map(|v| vert_to2(v.p)).collect();
+    let mid2 = |ei: u32| -> [f64; 2] {
+        let ed = &cx.edges[ei as usize];
+        curve_to2(cx, cx.edge_point(ei, 0.5 * (ed.t0 + ed.t1)))
+    };
+
+    // Pass 1: Bijective 1-to-1 matching by world-frame midpoint AND endpoints (fixes `BUG-OMC-1` z-zeroing + duplicate matches).
+    let mut periodic_copy: Vec<Option<(usize, [f64; 2])>> = vec![None; ne];
+    let mut pair_matched_a: Vec<Vec<bool>> = vec![Vec::new(); pair_sets.len()];
+    for (pi, (a_ids, b_ids, t2_ref)) in pair_sets.iter().enumerate() {
+        let t2 = *t2_ref;
+        let mut used_a = vec![false; ne];
+        for &eb in b_ids {
+            let eb_u = eb as usize;
+            if eb_u >= ne || edge_h[eb_u].is_none() || periodic_copy[eb_u].is_some() {
+                continue;
+            }
+            let ed_b = &cx.edges[eb_u];
+            let pb0 = orig_vert_pos[ed_b.v0 as usize];
+            let pb1 = orig_vert_pos[ed_b.v1 as usize];
+            let mb = mid2(eb);
+            let mut best: Option<(f64, usize)> = None;
+            for &ea in a_ids {
+                let ea_u = ea as usize;
+                if ea_u >= ne || edge_h[ea_u].is_none() || ea_u == eb_u || used_a[ea_u] {
+                    continue;
+                }
+                let ed_a = &cx.edges[ea_u];
+                let pa0 = orig_vert_pos[ed_a.v0 as usize];
+                let pa1 = orig_vert_pos[ed_a.v1 as usize];
+                let ma = mid2(ea);
+                let d_mid = dist2(mb, [ma[0] + t2[0], ma[1] + t2[1]]);
+                if d_mid > match_tol {
+                    continue;
+                }
+                let d_fwd = dist2(pb0, [pa0[0] + t2[0], pa0[1] + t2[1]])
+                    .max(dist2(pb1, [pa1[0] + t2[0], pa1[1] + t2[1]]));
+                let d_rev = dist2(pb0, [pa1[0] + t2[0], pa1[1] + t2[1]])
+                    .max(dist2(pb1, [pa0[0] + t2[0], pa0[1] + t2[1]]));
+                let d_end = d_fwd.min(d_rev);
+                if d_end <= 2.0 * match_tol {
+                    let score = d_mid + d_end;
+                    if best.is_none_or(|(bs, be)| {
+                        score.total_cmp(&bs).then_with(|| ea_u.cmp(&be)) == std::cmp::Ordering::Less
+                    }) {
+                        best = Some((score, ea_u));
+                    }
+                }
+            }
+            if let Some((_, ea_u)) = best {
+                periodic_copy[eb_u] = Some((ea_u, t2));
+                used_a[ea_u] = true;
+            }
+        }
+        pair_matched_a[pi] = used_a;
+    }
+
+    // Detect any periodic pairs with unmatched active edges (asymmetrically split periodic walls).
+    let mut is_asym_edge = vec![false; ne];
+    let mut asym_pairs: Vec<usize> = Vec::new();
+    for (pi, (a_ids, b_ids, _)) in pair_sets.iter().enumerate() {
+        let has_unmatched_b = b_ids.iter().any(|&eb| {
+            (eb as usize) < ne
+                && edge_h[eb as usize].is_some()
+                && periodic_copy[eb as usize].is_none()
+        });
+        let has_unmatched_a = a_ids.iter().any(|&ea| {
+            (ea as usize) < ne && edge_h[ea as usize].is_some() && !pair_matched_a[pi][ea as usize]
+        });
+        if has_unmatched_b || has_unmatched_a {
+            asym_pairs.push(pi);
+            for &e in a_ids.iter().chain(b_ids.iter()) {
+                let eu = e as usize;
+                if eu < ne && edge_h[eu].is_some() {
+                    is_asym_edge[eu] = true;
+                    // Handle the whole pair symmetrically via Pass 2 so sub-intervals agree everywhere.
+                    periodic_copy[eu] = None;
+                }
+            }
+        }
+    }
+
+    // Resolve transitive periodic edge chains for 1-to-1 pairs and synchronize `edge_h`.
+    for i in 0..ne {
+        if periodic_copy[i].is_none() {
+            continue;
+        }
+        let mut root = i;
+        let mut acc = [0.0f64; 2];
+        let mut hops = 0usize;
+        while let Some((src, sh)) = periodic_copy[root] {
+            if src == i || hops > ne {
+                periodic_copy[i] = None;
+                root = i;
+                break;
+            }
+            acc[0] += sh[0];
+            acc[1] += sh[1];
+            root = src;
+            hops += 1;
+        }
+        if root != i {
+            periodic_copy[i] = Some((root, acc));
+            if let (Some(hr), Some(hi)) = (edge_h[root], edge_h[i]) {
+                let h_sync = hr.min(hi);
+                edge_h[root] = Some(h_sync);
+                edge_h[i] = Some(h_sync);
+            }
+        }
+    }
+    for i in 0..ne {
+        if let Some((root, _)) = periodic_copy[i] {
+            edge_h[i] = edge_h[root];
+        }
+    }
+
+    // Synchronize `edge_h` across overlapping segments of asymmetric periodic pairs.
+    let point_on_edge = |ei: u32, q2: [f64; 2]| -> Option<(f64, [f64; 2])> {
+        let (t, qc_cx) = cx.edge_closest(ei, from2(cx, q2));
+        let qc = curve_to2(cx, [qc_cx[0], qc_cx[1], 0.0]);
+        if dist2(qc, q2) <= match_tol {
+            Some((t, qc))
+        } else {
+            None
+        }
+    };
+    for &pi in &asym_pairs {
+        let (a_ids, b_ids, t2) = &pair_sets[pi];
+        let t2 = *t2;
+        for &ea in a_ids {
+            let ea_u = ea as usize;
+            let Some(ha) = edge_h[ea_u] else { continue };
+            let ma = mid2(ea);
+            let ma_shifted = [ma[0] + t2[0], ma[1] + t2[1]];
+            for &eb in b_ids {
+                let eb_u = eb as usize;
+                let Some(hb) = edge_h[eb_u] else { continue };
+                let mb = mid2(eb);
+                let mb_back = [mb[0] - t2[0], mb[1] - t2[1]];
+                if point_on_edge(eb, ma_shifted).is_some() || point_on_edge(ea, mb_back).is_some() {
+                    let hs = ha.min(hb);
+                    edge_h[ea_u] = Some(hs);
+                    edge_h[eb_u] = Some(hs);
+                }
+            }
+        }
+    }
+
+    // Canonicalize periodic corner vertex positions (`BUG-OMC-1`).
+    let mut vert_pos = orig_vert_pos.clone();
+    let has_any_periodic = periodic_copy.iter().any(|x| x.is_some()) || !asym_pairs.is_empty();
+    if has_any_periodic {
+        let mut adj: Vec<Vec<(usize, [f64; 2])>> = vec![Vec::new(); nv];
+        let mut is_child_vert = vec![false; nv];
+        for (i, ed) in cx.edges.iter().enumerate() {
+            let Some((src_e, t2)) = periodic_copy[i] else {
+                continue;
+            };
+            let src_ed = &cx.edges[src_e];
+            let (a0, a1) = (src_ed.v0 as usize, src_ed.v1 as usize);
+            let (b0, b1) = (ed.v0 as usize, ed.v1 as usize);
+            let (pa0, pa1) = (orig_vert_pos[a0], orig_vert_pos[a1]);
+            let (pb0, pb1) = (orig_vert_pos[b0], orig_vert_pos[b1]);
+            let d_fwd = dist2(pb0, [pa0[0] + t2[0], pa0[1] + t2[1]])
+                + dist2(pb1, [pa1[0] + t2[0], pa1[1] + t2[1]]);
+            let d_rev = dist2(pb0, [pa1[0] + t2[0], pa1[1] + t2[1]])
+                + dist2(pb1, [pa0[0] + t2[0], pa0[1] + t2[1]]);
+            let pairs = if d_rev < d_fwd {
+                [(a1, b0), (a0, b1)]
+            } else {
+                [(a0, b0), (a1, b1)]
+            };
+            for (av, bv) in pairs {
+                if av != bv {
+                    let pa = orig_vert_pos[av];
+                    let pb = orig_vert_pos[bv];
+                    if dist2(pb, [pa[0] + t2[0], pa[1] + t2[1]]) <= match_tol {
+                        adj[av].push((bv, t2));
+                        adj[bv].push((av, [-t2[0], -t2[1]]));
+                        is_child_vert[bv] = true;
+                    }
+                }
+            }
+        }
+        // Also link endpoint pairs from asymmetric periodic walls.
+        for &pi in &asym_pairs {
+            let (a_ids, b_ids, t2) = &pair_sets[pi];
+            let t2 = *t2;
+            let mut a_verts = Vec::new();
+            for &ea in a_ids {
+                if let Some(ed) = cx.edges.get(ea as usize) {
+                    if edge_h[ea as usize].is_some() {
+                        a_verts.push(ed.v0 as usize);
+                        a_verts.push(ed.v1 as usize);
+                    }
+                }
+            }
+            let mut b_verts = Vec::new();
+            for &eb in b_ids {
+                if let Some(ed) = cx.edges.get(eb as usize) {
+                    if edge_h[eb as usize].is_some() {
+                        b_verts.push(ed.v0 as usize);
+                        b_verts.push(ed.v1 as usize);
+                    }
+                }
+            }
+            a_verts.sort_unstable();
+            a_verts.dedup();
+            b_verts.sort_unstable();
+            b_verts.dedup();
+            for &av in &a_verts {
+                let pa = orig_vert_pos[av];
+                let shifted = [pa[0] + t2[0], pa[1] + t2[1]];
+                for &bv in &b_verts {
+                    if av != bv && dist2(orig_vert_pos[bv], shifted) <= match_tol {
+                        adj[av].push((bv, t2));
+                        adj[bv].push((av, [-t2[0], -t2[1]]));
+                        is_child_vert[bv] = true;
+                    }
+                }
+            }
+        }
+        for list in &mut adj {
+            list.sort_by_key(|&(v, _)| v);
+            list.dedup_by_key(|&mut (v, _)| v);
+        }
+        let mut visited = vec![false; nv];
+        for start in 0..nv {
+            if visited[start] || adj[start].is_empty() {
+                continue;
+            }
+            let mut comp = vec![start];
+            visited[start] = true;
+            let mut head = 0;
+            while head < comp.len() {
+                let u = comp[head];
+                head += 1;
+                for &(w, _) in &adj[u] {
+                    if !visited[w] {
+                        visited[w] = true;
+                        comp.push(w);
+                    }
+                }
+            }
+            comp.sort_unstable();
+            let root = comp
+                .iter()
+                .copied()
+                .find(|&v| !is_child_vert[v])
+                .unwrap_or(comp[0]);
+            let mut dist_done = vec![false; nv];
+            let mut acc_shift = vec![[0.0f64; 2]; nv];
+            let mut queue = std::collections::VecDeque::new();
+            dist_done[root] = true;
+            queue.push_back(root);
+            while let Some(u) = queue.pop_front() {
+                let su = acc_shift[u];
+                for &(w, sh) in &adj[u] {
+                    if !dist_done[w] {
+                        dist_done[w] = true;
+                        let sw = [su[0] + sh[0], su[1] + sh[1]];
+                        acc_shift[w] = sw;
+                        vert_pos[w] = [
+                            orig_vert_pos[root][0] + sw[0],
+                            orig_vert_pos[root][1] + sw[1],
+                        ];
+                        queue.push_back(w);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut chain_pts_by_edge: Vec<Option<Vec<[f64; 2]>>> = vec![None; ne];
+    for (i, ed) in cx.edges.iter().enumerate() {
+        if periodic_copy[i].is_some() || is_asym_edge[i] {
+            continue;
+        }
+        let Some(h) = edge_h[i] else { continue };
+        let mut pts: Vec<[f64; 2]> = cx
+            .discretize_edge(
+                i as u32,
+                DiscretizeOpts {
+                    max_dev,
+                    max_len: h,
+                },
+            )
+            .into_iter()
+            .map(|(_, p)| curve_to2(cx, p))
+            .collect();
+        let last = pts.len() - 1;
+        pts[0] = vert_pos[ed.v0 as usize];
+        pts[last] = vert_pos[ed.v1 as usize];
+        chain_pts_by_edge[i] = Some(pts);
+    }
+
+    // Discretize asymmetrically split periodic pairs by partitioning both sides at the union of all projected vertices.
+    for &pi in &asym_pairs {
+        let (a_ids, b_ids, t2) = &pair_sets[pi];
+        let t2 = *t2;
+        let collect_splits =
+            |target_edges: &[u32], opp_edges: &[u32], shift_to_target: [f64; 2]| {
+                let mut opp_pts: Vec<[f64; 2]> = Vec::new();
+                for &oe in opp_edges {
+                    let oeu = oe as usize;
+                    if oeu < ne && edge_h[oeu].is_some() {
+                        let ed = &cx.edges[oeu];
+                        for v in [ed.v0 as usize, ed.v1 as usize] {
+                            let pv = vert_pos[v];
+                            opp_pts.push([pv[0] + shift_to_target[0], pv[1] + shift_to_target[1]]);
+                        }
+                    }
+                }
+                let mut map: BTreeMap<usize, Vec<f64>> = BTreeMap::new();
+                for &te in target_edges {
+                    let teu = te as usize;
+                    if teu >= ne || edge_h[teu].is_none() {
+                        continue;
+                    }
+                    let ed = &cx.edges[teu];
+                    let p0 = vert_pos[ed.v0 as usize];
+                    let p1 = vert_pos[ed.v1 as usize];
+                    let mut ts = vec![ed.t0, ed.t1];
+                    for &q in &opp_pts {
+                        if let Some((t, qc)) = point_on_edge(te, q) {
+                            if t > ed.t0.min(ed.t1)
+                                && t < ed.t0.max(ed.t1)
+                                && dist2(qc, p0) > match_tol
+                                && dist2(qc, p1) > match_tol
+                            {
+                                ts.push(t);
+                            }
+                        }
+                    }
+                    ts.sort_by(|a, b| a.total_cmp(b));
+                    let dt_tol = (ed.t1 - ed.t0).abs() * 1e-9 + 1e-12;
+                    ts.dedup_by(|a, b| (*a - *b).abs() <= dt_tol);
+                    map.insert(teu, ts);
+                }
+                map
+            };
+        let splits_a = collect_splits(a_ids, b_ids, [-t2[0], -t2[1]]);
+        let splits_b = collect_splits(b_ids, a_ids, t2);
+
+        struct SubPiece {
+            mid: [f64; 2],
+            pts: Vec<[f64; 2]>,
+        }
+        let mut a_pieces: Vec<SubPiece> = Vec::new();
+        for &ea in a_ids {
+            let ea_u = ea as usize;
+            let Some(ts) = splits_a.get(&ea_u) else {
+                continue;
+            };
+            let ed = &cx.edges[ea_u];
+            let (curve, _, _) = cx.curve_of(ea);
+            let h_base = edge_h[ea_u].unwrap_or(max_dev * 50.0);
+            let mut full_pts: Vec<[f64; 2]> = Vec::new();
+            for w in ts.windows(2) {
+                let (ta, tb) = (w[0], w[1]);
+                let p_mid = {
+                    let pm = curve.eval(0.5 * (ta + tb));
+                    curve_to2(cx, [pm[0], pm[1], 0.0])
+                };
+                // Use the synced h across whichever B edge overlaps this sub-piece's midpoint.
+                let mut h_piece = h_base;
+                let pm_shift = [p_mid[0] + t2[0], p_mid[1] + t2[1]];
+                for &eb in b_ids {
+                    let eb_u = eb as usize;
+                    if let Some(hb) = edge_h.get(eb_u).and_then(|&x| x) {
+                        if point_on_edge(eb, pm_shift).is_some() {
+                            h_piece = h_piece.min(hb);
+                        }
+                    }
+                }
+                let sub = discretize_curve_interval_2d(curve, ta, tb, h_piece, max_dev, |p| {
+                    curve_to2(cx, p)
+                });
+                if full_pts.is_empty() {
+                    full_pts.extend(sub.iter().copied());
+                } else {
+                    full_pts.extend(sub.iter().skip(1).copied());
+                }
+                a_pieces.push(SubPiece {
+                    mid: p_mid,
+                    pts: sub,
+                });
+            }
+            if let Some(first) = full_pts.first_mut() {
+                *first = vert_pos[ed.v0 as usize];
+            }
+            if let Some(last) = full_pts.last_mut() {
+                *last = vert_pos[ed.v1 as usize];
+            }
+            chain_pts_by_edge[ea_u] = Some(full_pts);
+        }
+
+        for &eb in b_ids {
+            let eb_u = eb as usize;
+            let Some(ts) = splits_b.get(&eb_u) else {
+                continue;
+            };
+            let ed = &cx.edges[eb_u];
+            let (curve, _, _) = cx.curve_of(eb);
+            let mut full_pts: Vec<[f64; 2]> = Vec::new();
+            for w in ts.windows(2) {
+                let (ta, tb) = (w[0], w[1]);
+                let pm_b = {
+                    let pm = curve.eval(0.5 * (ta + tb));
+                    curve_to2(cx, [pm[0], pm[1], 0.0])
+                };
+                let p_ta = {
+                    let p = curve.eval(ta);
+                    curve_to2(cx, [p[0], p[1], 0.0])
+                };
+                let p_tb = {
+                    let p = curve.eval(tb);
+                    curve_to2(cx, [p[0], p[1], 0.0])
+                };
+                let best_piece = a_pieces.iter().min_by(|pa, pb| {
+                    let da = dist2(pm_b, [pa.mid[0] + t2[0], pa.mid[1] + t2[1]]);
+                    let db = dist2(pm_b, [pb.mid[0] + t2[0], pb.mid[1] + t2[1]]);
+                    da.total_cmp(&db)
+                });
+                let sub: Vec<[f64; 2]> = if let Some(sp) = best_piece.filter(|sp| {
+                    dist2(pm_b, [sp.mid[0] + t2[0], sp.mid[1] + t2[1]]) <= 2.0 * match_tol
+                }) {
+                    let s0 = [sp.pts[0][0] + t2[0], sp.pts[0][1] + t2[1]];
+                    let sl = sp.pts[sp.pts.len() - 1];
+                    let s1 = [sl[0] + t2[0], sl[1] + t2[1]];
+                    let rev = dist2(p_ta, s1) + dist2(p_tb, s0) < dist2(p_ta, s0) + dist2(p_tb, s1);
+                    if rev {
+                        sp.pts
+                            .iter()
+                            .rev()
+                            .map(|p| [p[0] + t2[0], p[1] + t2[1]])
+                            .collect()
+                    } else {
+                        sp.pts
+                            .iter()
+                            .map(|p| [p[0] + t2[0], p[1] + t2[1]])
+                            .collect()
+                    }
+                } else {
+                    let hb = edge_h[eb_u].unwrap_or(max_dev * 50.0);
+                    discretize_curve_interval_2d(curve, ta, tb, hb, max_dev, |p| curve_to2(cx, p))
+                };
+                if full_pts.is_empty() {
+                    full_pts.extend(sub);
+                } else {
+                    full_pts.extend(sub.into_iter().skip(1));
+                }
+            }
+            if let Some(first) = full_pts.first_mut() {
+                *first = vert_pos[ed.v0 as usize];
+            }
+            if let Some(last) = full_pts.last_mut() {
+                *last = vert_pos[ed.v1 as usize];
+            }
+            chain_pts_by_edge[eb_u] = Some(full_pts);
+        }
+    }
+
+    for (i, ed) in cx.edges.iter().enumerate() {
+        let Some((src_e, t2)) = periodic_copy[i] else {
+            continue;
+        };
+        let Some(src_pts) = chain_pts_by_edge[src_e].as_ref() else {
+            continue;
+        };
+        let p0 = vert_pos[ed.v0 as usize];
+        let p1 = vert_pos[ed.v1 as usize];
+        let s0 = [src_pts[0][0] + t2[0], src_pts[0][1] + t2[1]];
+        let s1 = [
+            src_pts[src_pts.len() - 1][0] + t2[0],
+            src_pts[src_pts.len() - 1][1] + t2[1],
+        ];
+        let rev = dist2(p0, s1) + dist2(p1, s0) < dist2(p0, s0) + dist2(p1, s1);
+        let mut pts: Vec<[f64; 2]> = if rev {
+            src_pts
+                .iter()
+                .rev()
+                .map(|p| [p[0] + t2[0], p[1] + t2[1]])
+                .collect()
+        } else {
+            src_pts
+                .iter()
+                .map(|p| [p[0] + t2[0], p[1] + t2[1]])
+                .collect()
+        };
+        let last = pts.len() - 1;
+        pts[0] = p0;
+        pts[last] = p1;
+        chain_pts_by_edge[i] = Some(pts);
+    }
+
+    SynchronizedPeriodicChains2d {
+        chains: chain_pts_by_edge,
+        periodic_copy,
+    }
+}
+
 /// Meshes a 2D model (the x-z cross-section) with triangles, leaving out any regions marked in `skip`
 /// (e.g. `Inward` PML domains when structured `Quad` layers will be built around the physical window).
 pub fn mesh_geom_2d_with_skip(
@@ -367,8 +979,7 @@ pub fn mesh_geom_2d_with_skip(
 
     // chains: one per active edge, with the end points of the vertices so that neighbours share them exactly;
     // periodic twin edges share the finer target size and exact translated sample points so both walls match
-    // vertex for vertex even on slanted boundaries or reversed edge parameterisations.
-    let w2 = |p: [f64; 3]| [p[0], p[2]];
+    // vertex for vertex even on split, slanted, or reversed boundary parameterisations (`BUG-OMC-1`).
     let mut edge_h: Vec<Option<f64>> = vec![None; ev.edges().len()];
     for (i, ed) in ev.edges().iter().enumerate() {
         if has_skip
@@ -394,225 +1005,42 @@ pub fn mesh_geom_2d_with_skip(
         let b = ev.bounds();
         (b.hi[0] - b.lo[0]).hypot(b.hi[2] - b.lo[2]).max(1e-12)
     };
-    let match_tol = 1e-4 * b_extent;
-    let mut periodic_copy: Vec<Option<(usize, [f64; 2])>> = vec![None; ev.edges().len()];
-    for pp in ev.periodic_pairs() {
-        if pp.a.kind != EntityKind::Edges || pp.b.kind != EntityKind::Edges {
-            continue;
-        }
-        let t2 = [pp.translation[0], pp.translation[2]];
-        let mid2 = |ei: u32| -> [f64; 2] {
-            let ed = &ev.edges()[ei as usize];
-            w2(ev.complex().edge_point(ei, 0.5 * (ed.t0 + ed.t1)))
-        };
-        for &eb in &pp.b.ids {
-            let eb_u = eb as usize;
-            if edge_h[eb_u].is_none() || periodic_copy[eb_u].is_some() {
-                continue;
-            }
-            let mb = mid2(eb);
-            let mut best: Option<(f64, usize)> = None;
-            for &ea in &pp.a.ids {
-                let ea_u = ea as usize;
-                if edge_h[ea_u].is_none() || ea_u == eb_u {
-                    continue;
-                }
-                let ma = mid2(ea);
-                let d = (mb[0] - (ma[0] + t2[0])).hypot(mb[1] - (ma[1] + t2[1]));
-                if d <= match_tol
-                    && best.is_none_or(|(bd, be)| {
-                        d.total_cmp(&bd).then_with(|| ea_u.cmp(&be)) == std::cmp::Ordering::Less
-                    })
-                {
-                    best = Some((d, ea_u));
-                }
-            }
-            if let Some((_, ea_u)) = best {
-                periodic_copy[eb_u] = Some((ea_u, t2));
-            }
-        }
-    }
-    // Resolve transitive periodic edge chains to their canonical root edge and synchronize `edge_h` across every orbit.
-    for i in 0..periodic_copy.len() {
-        if periodic_copy[i].is_none() {
-            continue;
-        }
-        let mut root = i;
-        let mut acc = [0.0f64; 2];
-        let mut hops = 0usize;
-        while let Some((src, sh)) = periodic_copy[root] {
-            if src == i || hops > periodic_copy.len() {
-                // Break any cyclic periodic specification cleanly.
-                periodic_copy[i] = None;
-                root = i;
-                break;
-            }
-            acc[0] += sh[0];
-            acc[1] += sh[1];
-            root = src;
-            hops += 1;
-        }
-        if root != i {
-            periodic_copy[i] = Some((root, acc));
-            if let (Some(hr), Some(hi)) = (edge_h[root], edge_h[i]) {
-                let h_sync = hr.min(hi);
-                edge_h[root] = Some(h_sync);
-                edge_h[i] = Some(h_sync);
-            }
-        }
-    }
-    for i in 0..periodic_copy.len() {
-        if let Some((root, _)) = periodic_copy[i] {
-            edge_h[i] = edge_h[root];
-        }
-    }
-    // Canonicalize periodic corner vertex positions (`BUG-OMC-1`): every corner on a child periodic boundary is
-    // snapped to `vert_pos[parent] + shift` in a unified vertex table used by BOTH periodic and adjacent non-periodic
-    // edges, preventing corner drift or cracks across single- and multi-axis periodic cells.
-    let orig_vert_pos: Vec<[f64; 2]> = ev.vertices().iter().map(|v| w2(v.p)).collect();
-    let mut vert_pos = orig_vert_pos.clone();
-    if periodic_copy.iter().any(|x| x.is_some()) {
-        let nv = orig_vert_pos.len();
-        let mut adj: Vec<Vec<(usize, [f64; 2])>> = vec![Vec::new(); nv];
-        let mut is_child_vert = vec![false; nv];
-        for (i, ed) in ev.edges().iter().enumerate() {
-            let Some((src_e, t2)) = periodic_copy[i] else {
-                continue;
-            };
-            let src_ed = &ev.edges()[src_e];
-            let (a0, a1) = (src_ed.v0 as usize, src_ed.v1 as usize);
-            let (b0, b1) = (ed.v0 as usize, ed.v1 as usize);
-            let (pa0, pa1) = (orig_vert_pos[a0], orig_vert_pos[a1]);
-            let (pb0, pb1) = (orig_vert_pos[b0], orig_vert_pos[b1]);
-            let d_fwd = (pb0[0] - (pa0[0] + t2[0])).hypot(pb0[1] - (pa0[1] + t2[1]))
-                + (pb1[0] - (pa1[0] + t2[0])).hypot(pb1[1] - (pa1[1] + t2[1]));
-            let d_rev = (pb0[0] - (pa1[0] + t2[0])).hypot(pb0[1] - (pa1[1] + t2[1]))
-                + (pb1[0] - (pa0[0] + t2[0])).hypot(pb1[1] - (pa0[1] + t2[1]));
-            let pairs = if d_rev < d_fwd {
-                [(a1, b0), (a0, b1)]
-            } else {
-                [(a0, b0), (a1, b1)]
-            };
-            for (av, bv) in pairs {
-                if av != bv {
-                    let pa = orig_vert_pos[av];
-                    let pb = orig_vert_pos[bv];
-                    if (pb[0] - (pa[0] + t2[0])).hypot(pb[1] - (pa[1] + t2[1])) <= match_tol {
-                        adj[av].push((bv, t2));
-                        adj[bv].push((av, [-t2[0], -t2[1]]));
-                        is_child_vert[bv] = true;
-                    }
-                }
-            }
-        }
-        for list in &mut adj {
-            list.sort_by_key(|&(v, _)| v);
-        }
-        let mut visited = vec![false; nv];
-        for start in 0..nv {
-            if visited[start] || adj[start].is_empty() {
-                continue;
-            }
-            // Collect connected periodic orbit deterministically.
-            let mut comp = vec![start];
-            visited[start] = true;
-            let mut head = 0;
-            while head < comp.len() {
-                let u = comp[head];
-                head += 1;
-                for &(w, _) in &adj[u] {
-                    if !visited[w] {
-                        visited[w] = true;
-                        comp.push(w);
-                    }
-                }
-            }
-            comp.sort_unstable();
-            // Pick canonical root: smallest non-child (source) vertex in the orbit, else smallest vertex id.
-            let root = comp
-                .iter()
-                .copied()
-                .find(|&v| !is_child_vert[v])
-                .unwrap_or(comp[0]);
-            // BFS from canonical root so every corner in the orbit has exact `orig_vert_pos[root] + shift`.
-            let mut dist_done = vec![false; nv];
-            let mut acc_shift = vec![[0.0f64; 2]; nv];
-            let mut queue = std::collections::VecDeque::new();
-            dist_done[root] = true;
-            queue.push_back(root);
-            while let Some(u) = queue.pop_front() {
-                let su = acc_shift[u];
-                for &(w, sh) in &adj[u] {
-                    if !dist_done[w] {
-                        dist_done[w] = true;
-                        let sw = [su[0] + sh[0], su[1] + sh[1]];
-                        acc_shift[w] = sw;
-                        vert_pos[w] = [
-                            orig_vert_pos[root][0] + sw[0],
-                            orig_vert_pos[root][1] + sw[1],
-                        ];
-                        queue.push_back(w);
-                    }
-                }
-            }
-        }
-    }
-    let mut chain_pts_by_edge: Vec<Option<Vec<[f64; 2]>>> = vec![None; ev.edges().len()];
-    for (i, _) in ev.edges().iter().enumerate() {
-        if periodic_copy[i].is_some() {
-            continue;
-        }
-        let Some(h) = edge_h[i] else { continue };
-        let ed = &ev.edges()[i];
-        let mut pts: Vec<[f64; 2]> = ev
-            .discretize_edge(
-                i as u32,
-                DiscretizeOpts {
-                    max_dev,
-                    max_len: h,
-                },
+    let pair_sets: Vec<(Vec<u32>, Vec<u32>, [f64; 2])> = ev
+        .periodic_pairs()
+        .iter()
+        .filter(|pp| pp.a.kind == EntityKind::Edges && pp.b.kind == EntityKind::Edges)
+        .map(|pp| {
+            (
+                pp.a.ids.clone(),
+                pp.b.ids.clone(),
+                [pp.translation[0], pp.translation[2]],
             )
-            .into_iter()
-            .map(|(_, p)| w2(p))
-            .collect();
-        let last = pts.len() - 1;
-        pts[0] = vert_pos[ed.v0 as usize];
-        pts[last] = vert_pos[ed.v1 as usize];
-        chain_pts_by_edge[i] = Some(pts);
-    }
-    for (i, ed) in ev.edges().iter().enumerate() {
-        let Some((src_e, t2)) = periodic_copy[i] else {
-            continue;
-        };
-        let Some(src_pts) = chain_pts_by_edge[src_e].as_ref() else {
-            continue;
-        };
-        let p0 = vert_pos[ed.v0 as usize];
-        let p1 = vert_pos[ed.v1 as usize];
-        let s0 = [src_pts[0][0] + t2[0], src_pts[0][1] + t2[1]];
-        let s1 = [
-            src_pts[src_pts.len() - 1][0] + t2[0],
-            src_pts[src_pts.len() - 1][1] + t2[1],
-        ];
-        let rev = (p0[0] - s1[0]).hypot(p0[1] - s1[1]) + (p1[0] - s0[0]).hypot(p1[1] - s0[1])
-            < (p0[0] - s0[0]).hypot(p0[1] - s0[1]) + (p1[0] - s1[0]).hypot(p1[1] - s1[1]);
-        let mut pts: Vec<[f64; 2]> = if rev {
-            src_pts
-                .iter()
-                .rev()
-                .map(|p| [p[0] + t2[0], p[1] + t2[1]])
-                .collect()
-        } else {
-            src_pts
-                .iter()
-                .map(|p| [p[0] + t2[0], p[1] + t2[1]])
-                .collect()
-        };
-        let last = pts.len() - 1;
-        pts[0] = p0;
-        pts[last] = p1;
-        chain_pts_by_edge[i] = Some(pts);
-    }
+        })
+        .collect();
+    let vert2_world = |p: [f64; 3]| -> [f64; 2] { [p[0], p[2]] };
+    let to2_world = |cx: &geom::complex::Complex, p: [f64; 3]| -> [f64; 2] {
+        let w = cx.wv(p);
+        [w[0], w[2]]
+    };
+    let from2_world = |cx: &geom::complex::Complex, q: [f64; 2]| -> [f64; 2] {
+        let iv = cx.iv([q[0], 0.0, q[1]]);
+        [iv[0], iv[1]]
+    };
+    let crate::meshing::geomdrive::SynchronizedPeriodicChains2d {
+        chains: mut chain_pts_by_edge,
+        periodic_copy,
+    } = synchronize_periodic_chains_2d(
+        ev.complex(),
+        PeriodicFrame2d {
+            vert_to2: vert2_world,
+            curve_to2: to2_world,
+            from2: from2_world,
+        },
+        &pair_sets,
+        &mut edge_h,
+        max_dev,
+        b_extent,
+    );
     let mut chains = Vec::with_capacity(ev.edges().len());
     for (i, ed) in ev.edges().iter().enumerate() {
         let Some(pts) = chain_pts_by_edge[i].take() else {
@@ -670,6 +1098,22 @@ pub fn mesh_geom_2d_with_skip(
         .filter(|&r| domain_of[r].is_some())
         .map(|r| region_h[r])
         .fold(opts.h, f64::min);
+    let periodic_edges: Vec<PeriodicEdge2> = periodic_copy
+        .iter()
+        .enumerate()
+        .filter_map(|(dst_e, opt)| {
+            let (src_e, shift) = (*opt)?;
+            if edge_h[src_e].is_some() && edge_h[dst_e].is_some() {
+                Some(PeriodicEdge2 {
+                    src_part: src_e,
+                    dst_part: dst_e,
+                    shift,
+                })
+            } else {
+                None
+            }
+        })
+        .collect();
     let domain_at = |c: [f64; 2]| {
         ev.classify([c[0], 0.0, c[1]])
             .and_then(|r| domain_of[r as usize])
@@ -686,6 +1130,7 @@ pub fn mesh_geom_2d_with_skip(
             max_steiner_multiplier: opts.max_steiner_multiplier,
             strict_mesh: opts.strict_mesh,
             max_cells: opts.max_cells,
+            periodic_edges,
         },
         &domain_at,
     )?;
@@ -840,14 +1285,37 @@ pub fn sort_nodes(m: &SimplexMesh) -> SimplexMesh {
         .flat_map(|&i| m.points[i * d..(i + 1) * d].iter().copied())
         .collect();
     let map = |v: &[u32]| v.iter().map(|&i| new_of[i as usize]).collect::<Vec<u32>>();
-    SimplexMesh::new(
+    let mut out = SimplexMesh::new(
         d,
         points,
         map(&m.cells),
         m.cell_labels.clone(),
         map(&m.facets),
         m.facet_labels.clone(),
-    )
+    );
+    if m.has_curved() {
+        let remapped_en: Vec<([u32; 2], [f64; 3])> = m
+            .edge_node_list()
+            .into_iter()
+            .map(|([a, b], p)| {
+                let (na, nb) = (new_of[a as usize], new_of[b as usize]);
+                ([na.min(nb), na.max(nb)], p)
+            })
+            .collect();
+        out.set_edge_nodes(&remapped_en);
+    }
+    if m.has_qp() {
+        let remapped_qp: Vec<[u32; 2]> = m
+            .qp_edge_list()
+            .into_iter()
+            .map(|[a, b]| {
+                let (na, nb) = (new_of[a as usize], new_of[b as usize]);
+                [na.min(nb), na.max(nb)]
+            })
+            .collect();
+        out.set_qp_edges(&remapped_qp);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -952,6 +1420,195 @@ mod tests {
             assert!(
                 min_d <= 1e-12,
                 "z-periodic corner/vertex drifted by {min_d:e} for {p:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn periodic_2d_bug_omc_1_split_walls_and_z_axis_match_vertex_for_vertex() {
+        let mut m = geom::model::Model::new_2d();
+        let a = 500e-9;
+        let lz = 866.0254e-9;
+        let cell = m.rect("cell", (0.0, 0.0), (a, lz));
+        let hole_l = m.circle("hole_l", (0.0, 0.5 * lz), 120e-9);
+        let hole_r = m.circle("hole_r", (a, 0.5 * lz), 120e-9);
+        let holes = m.union("holes", &[hole_l, hole_r]);
+        m.overlay_full(
+            &[
+                ("cell", cell, RegionKind::Material, None),
+                ("holes", holes, RegionKind::Hole, None),
+            ],
+            &[],
+        );
+        m.periodic(
+            "px",
+            Selector::parse("name(cell.left)").unwrap(),
+            Selector::parse("name(cell.right)").unwrap(),
+            (a, 0.0, 0.0),
+        );
+        m.periodic(
+            "pz",
+            Selector::parse("name(cell.bottom)").unwrap(),
+            Selector::parse("name(cell.top)").unwrap(),
+            (0.0, 0.0, lz),
+        );
+        // Asymmetric size rules on one wall of BOTH x and z periodic pairs.
+        m.size(
+            "fine_right",
+            Selector::parse("name(cell.right)").unwrap(),
+            Some(22e-9.into()),
+            None,
+            None,
+        );
+        m.size(
+            "fine_top",
+            Selector::parse("name(cell.top)").unwrap(),
+            Some(22e-9.into()),
+            None,
+            None,
+        );
+
+        let ev = evaluate(&m.list).expect("eval BUG-OMC-1 split-wall cell");
+        let g =
+            mesh_geom_2d(ev, &GeomMeshOpts::new(45e-9)).expect("mesh BUG-OMC-1 split-wall cell");
+        g.mesh.check().expect("2D mesh check");
+
+        let swept = crate::meshing::mesher::extrude_y(
+            &sort_nodes(&g.mesh),
+            &[crate::meshing::mesher::Layer {
+                thickness: 220e-9,
+                n: 2,
+                domain_offset: 0,
+                fill: None,
+            }],
+            0.0,
+        )
+        .expect("extrude_y BUG-OMC-1");
+
+        let collect_pts_3d = |sel: &str| -> Vec<[f64; 3]> {
+            let labs = g.select(sel).unwrap();
+            let mut vs = std::collections::BTreeSet::new();
+            for f in 0..swept.n_facets() {
+                if labs.contains(&swept.facet_labels[f]) {
+                    for &v in swept.facet(f) {
+                        vs.insert(v);
+                    }
+                }
+            }
+            vs.into_iter()
+                .map(|v| {
+                    [
+                        swept.points[3 * v as usize],
+                        swept.points[3 * v as usize + 1],
+                        swept.points[3 * v as usize + 2],
+                    ]
+                })
+                .collect()
+        };
+
+        let left = collect_pts_3d("name(cell.left)");
+        let right = collect_pts_3d("name(cell.right)");
+        assert_eq!(
+            left.len(),
+            right.len(),
+            "x split-wall 3D vertex counts must match"
+        );
+        assert!(left.len() >= 18);
+        for p in &left {
+            let target = [p[0] + a, p[1], p[2]];
+            let min_d = right
+                .iter()
+                .map(|q| {
+                    ((q[0] - target[0]).powi(2)
+                        + (q[1] - target[1]).powi(2)
+                        + (q[2] - target[2]).powi(2))
+                    .sqrt()
+                })
+                .fold(f64::INFINITY, f64::min);
+            assert!(min_d <= 1e-14, "x split-wall drifted by {min_d:e}");
+        }
+
+        let bot = collect_pts_3d("name(cell.bottom)");
+        let top = collect_pts_3d("name(cell.top)");
+        assert_eq!(
+            bot.len(),
+            top.len(),
+            "z periodic 3D vertex counts must match"
+        );
+        assert!(bot.len() >= 18);
+        for p in &bot {
+            let target = [p[0], p[1], p[2] + lz];
+            let min_d = top
+                .iter()
+                .map(|q| {
+                    ((q[0] - target[0]).powi(2)
+                        + (q[1] - target[1]).powi(2)
+                        + (q[2] - target[2]).powi(2))
+                    .sqrt()
+                })
+                .fold(f64::INFINITY, f64::min);
+            assert!(min_d <= 1e-14, "z periodic drifted by {min_d:e}");
+        }
+    }
+
+    #[test]
+    fn periodic_2d_asymmetrically_split_wall_matches_via_projection() {
+        let mut m = geom::model::Model::new_2d();
+        let cell = m.rect("cell", (0.0, 0.0), (1.0, 1.0));
+        // An interior corner notch on ONLY the left wall splits `x = 0` into two edges while `x = 1` stays whole.
+        let stub = m.rect("stub", (0.0, 0.0), (0.35, 0.4));
+        m.overlay_full(
+            &[
+                ("cell", cell, RegionKind::Material, None),
+                ("stub", stub, RegionKind::Material, None),
+            ],
+            &[],
+        );
+        m.periodic(
+            "px",
+            Selector::parse("plane(x = 0)").unwrap(),
+            Selector::parse("plane(x = 1)").unwrap(),
+            (1.0, 0.0, 0.0),
+        );
+        let ev = evaluate(&m.list).expect("eval asymmetric periodic cell");
+        let g = mesh_geom_2d(ev, &GeomMeshOpts::new(0.2)).expect("mesh asymmetric periodic cell");
+        g.mesh.check().expect("mesh check");
+
+        let collect_pts = |sel: &str| -> Vec<[f64; 2]> {
+            let labs = g.select(sel).unwrap();
+            let mut vs = std::collections::BTreeSet::new();
+            for f in 0..g.mesh.n_facets() {
+                if labs.contains(&g.mesh.facet_labels[f]) {
+                    for &v in g.mesh.facet(f) {
+                        vs.insert(v);
+                    }
+                }
+            }
+            vs.into_iter()
+                .map(|v| {
+                    [
+                        g.mesh.points[2 * v as usize],
+                        g.mesh.points[2 * v as usize + 1],
+                    ]
+                })
+                .collect()
+        };
+        let left = collect_pts("plane(x = 0)");
+        let right = collect_pts("plane(x = 1)");
+        assert_eq!(
+            left.len(),
+            right.len(),
+            "asymmetric periodic vertex counts must match"
+        );
+        assert!(left.iter().any(|p| (p[1] - 0.4).abs() < 1e-12));
+        for p in &left {
+            let min_d = right
+                .iter()
+                .map(|q| (q[0] - (p[0] + 1.0)).hypot(q[1] - p[1]))
+                .fold(f64::INFINITY, f64::min);
+            assert!(
+                min_d <= 1e-12,
+                "asymmetric periodic drifted by {min_d:e} for {p:?}"
             );
         }
     }

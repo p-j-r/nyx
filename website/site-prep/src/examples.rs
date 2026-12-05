@@ -29,8 +29,8 @@ pub struct ExamplesCatalog {
 
 pub fn generate_examples_json(repo: &Path, out_site: &Path) -> Result<usize, String> {
     let ex_dir = repo.join("examples");
-    let entries = fs::read_dir(&ex_dir)
-        .map_err(|e| format!("failed to read {}: {e}", ex_dir.display()))?;
+    let entries =
+        fs::read_dir(&ex_dir).map_err(|e| format!("failed to read {}: {e}", ex_dir.display()))?;
 
     let mut files: Vec<_> = entries
         .filter_map(Result::ok)
@@ -194,7 +194,9 @@ fn build_description(
     } else {
         String::new()
     };
-    let order_note = order.map(|o| format!(", P{o} elements")).unwrap_or_default();
+    let order_note = order
+        .map(|o| format!(", P{o} elements"))
+        .unwrap_or_default();
     let domain_note = if domains.is_empty() {
         String::new()
     } else {

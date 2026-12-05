@@ -33,11 +33,11 @@ pub fn run(args: &[String]) -> Result<(), Exit> {
                     .iter()
                     .map(|c| json!({ "name": c.name, "title": c.title, "access": c.access }))
                     .collect();
-                println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+                crate::outln!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
             } else {
                 let width = cmds.iter().map(|c| c.name.len()).max().unwrap_or(0);
                 for c in &cmds {
-                    println!(
+                    crate::outln!(
                         "{:<width$}  {:<9}  {}",
                         c.name,
                         serde_json::to_value(c.access)
@@ -67,15 +67,15 @@ pub fn run(args: &[String]) -> Result<(), Exit> {
                     "name": c.name, "title": c.title, "description": c.description, "access": c.access, "schema": c.schema,
                     "example": { "cmd": c.name, "args": apiref::example_args(c) },
                 });
-                println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+                crate::outln!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
             } else {
-                print!("{}", apiref::command_page(c));
+                crate::out!("{}", apiref::command_page(c));
             }
             Ok(())
         }
         Some("stubs") if rest.len() == 1 => {
             // the type stub of the `nyx` object of scripts, for an editor (save it as nyx.pyi next to the script) and for `nyx check`
-            print!("{}", nyx_script::stubs::nyx_pyi(&Engine::new()));
+            crate::out!("{}", nyx_script::stubs::nyx_pyi(&Engine::new()));
             Ok(())
         }
         Some("list") | Some("show") => Err(usage("wrong number of arguments")),

@@ -9,6 +9,41 @@
 //! `state` (the mesh and result on show), `examples`, `colormap`, `theme`.
 //! On Windows the program is of the GUI subsystem: no console opens with the window; the command-line modes join the terminal that started them (`console`, ADR 123).
 #![cfg_attr(windows, windows_subsystem = "windows")]
+
+/// Writes `text` to stdout, exiting cleanly with status 0 on `BrokenPipe` (`GEN-1`).
+pub(crate) fn write_stdout_str(text: &str) {
+    use std::io::Write;
+    let mut handle = std::io::stdout().lock();
+    if let Err(err) = handle
+        .write_all(text.as_bytes())
+        .and_then(|()| handle.flush())
+    {
+        if err.kind() == std::io::ErrorKind::BrokenPipe {
+            std::process::exit(0);
+        }
+        let _ = writeln!(std::io::stderr(), "nyx: stdout write failed: {err}");
+        std::process::exit(1);
+    }
+}
+
+macro_rules! out {
+    ($($arg:tt)*) => {{
+        crate::write_stdout_str(&format!($($arg)*));
+    }};
+}
+
+macro_rules! outln {
+    () => {{
+        crate::write_stdout_str("\n");
+    }};
+    ($($arg:tt)*) => {{
+        let mut s = format!($($arg)*);
+        s.push('\n');
+        crate::write_stdout_str(&s);
+    }};
+}
+pub(crate) use {out, outln};
+
 mod activity;
 mod apicmd;
 mod app;
@@ -64,12 +99,12 @@ fn main() -> eframe::Result {
         let (ws_root, ws_src) =
             nyx_engine::facade::store::workspace::resolve_workspace_root_with_source();
         let dirty = if prov.git_dirty { " (dirty)" } else { "" };
-        println!("nyx {}", env!("CARGO_PKG_VERSION"));
-        println!("commit: {}{}", prov.git_commit, dirty);
-        println!("target: {} ({})", prov.target_triple, prov.profile);
-        println!("executable: {exe}");
-        println!("origin: {}", origin.label());
-        println!(
+        outln!("nyx {}", env!("CARGO_PKG_VERSION"));
+        outln!("commit: {}{}", prov.git_commit, dirty);
+        outln!("target: {} ({})", prov.target_triple, prov.profile);
+        outln!("executable: {exe}");
+        outln!("origin: {}", origin.label());
+        outln!(
             "workspace: {} (source: {})",
             ws_root.display(),
             ws_src.as_str()
@@ -77,17 +112,18 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     if matches!(args.first().map(String::as_str), Some("--version" | "-V")) {
-        println!("nyx {}", env!("CARGO_PKG_VERSION"));
+        outln!("nyx {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
     if matches!(args.first().map(String::as_str), Some("--help" | "-h")) {
-        println!(
+        outln!(
             "nyx {} — finite-element photonics, phononics & electromagnetics\n\n\
              Usage:\n\
                nyx [FILE] [--workspace DIR]        Open the desktop application (optionally loading .nyx.json, .nyx, .nys, .h5)\n\
                nyx --batch FILE [--physics LIST]   Mesh and solve without a window\n\
                nyx check FILE [--json]             Validate a command list or .nys script without running\n\
                nyx run FILE [OPTIONS]              Execute a command list or .nys script headlessly\n\
+                 (--workspace DIR, --no-store, --isolate, --param KEY=VAL, --params JSON, --json, --seconds N, --memory MB, --calls N)\n\
                nyx api <list|show COMMAND>         Print the engine command catalog reference\n\
                nyx material <SUBCOMMAND>           Inspect, evaluate, or import materials\n\
                nyx queue <SUBCOMMAND>              Manage the shared workspace solver queue\n\

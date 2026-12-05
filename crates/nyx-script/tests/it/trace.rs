@@ -21,12 +21,13 @@ fn root() -> PathBuf {
     d
 }
 
-fn run(src: &str) -> Result<nyx_script::Outcome, String> {
+fn run(src: &str) -> Result<nyx_script::Outcome, nyx_script::RunError> {
     let r = root();
     let mut e = Engine::new();
     let o = Options {
         root: r.clone(),
         worker: Some(PathBuf::from(env!("CARGO_BIN_EXE_nyx-script-worker"))),
+        on_print: None,
     };
     let out = host::run(
         &mut e,
@@ -276,6 +277,7 @@ fn check_refuses_a_branch_and_runs_nothing_and_knows_the_formula_functions() {
     let o = Options {
         root: r.clone(),
         worker: Some(PathBuf::from(env!("CARGO_BIN_EXE_nyx-script-worker"))),
+        on_print: None,
     };
     let bad = "nyx.project_new(dim=2)\nnyx.integrate(expr=lambda p: p[\"Ex\"] if p.x else 0)\n";
     let err = host::check(&mut e, "test.nys", bad, &Limits::default(), &o).unwrap_err();
