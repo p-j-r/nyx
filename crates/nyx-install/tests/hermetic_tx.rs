@@ -1013,3 +1013,76 @@ fn multi_scope_discovery_and_path_shadowing_doctor_check_are_hermetic() {
     let st_rep = run_status(&opts, &backend, &paths).unwrap();
     assert!(!st_rep.warnings.is_empty());
 }
+
+#[test]
+fn compute_profile_persists_and_rolls_back_and_nonfatal_calibration_on_fake_bin() {
+    let sb = TempSandbox::new("compute_tx");
+    let os = TargetOs::current();
+    let paths = HostPaths::sandboxed(&sb.root, os);
+    let prefix = sb.root.join("inst_compute");
+    let worker_name = if os == TargetOs::Windows { "nyx-worker.exe" } else { "nyx-worker" };
+    let nyx_name = if os == TargetOs::Windows { "nyx.exe" } else { "nyx" };
+    let pack = build_test_nyxpack(
+        &sb.root,
+        os,
+        "0.5.0",
+        &[
+            (nyx_name, FileBase::Bin, FileRole::Binary, b"nyx-dummy"),
+            (worker_name, FileBase::Bin, FileRole::Binary, b"worker-dummy"),
+        ],
+    );
+    let backend = FakePlatformBackend::new(os);
+    let inspector = FakeProcessInspector::default();
+    let mut opts = base_tx_opts(prefix.clone());
+    opts.compute_profile = Some(nyx_store::compute::ComputeMode::Dedicated);
+    opts.calibrate = true; // dummy binary on host OS must fail/skip non-fatally!
+
+    let rep = run_install_or_upgrade(
+        "install",
+        &PayloadSource::NyxPack { path: pack.clone() },
+        &opts,
+        &backend,
+        &inspector,
+        &paths,
+        &mut |_| {},
+    )
+    .expect("non-executable fake calibrator must never fail install");
+    assert!(rep.ok);
+    let cal_check = rep
+        .doctor_checks
+        .iter()
+        .find(|c| c.name == "compute_calibration")
+        .expect("compute_calibration check emitted");
+    assert_eq!(cal_check.tier, "optional");
+    assert_eq!(cal_check.status, "info");
+
+    let cfg_env = paths.workspace_config_env(os);
+    assert_eq!(
+        nyx_store::compute::read_compute_preferences_with(&cfg_env).map(|p| p.mode),
+        Some(nyx_store::compute::ComputeMode::Dedicated)
+    );
+
+    // Failed upgrade attempting to switch profile to Interactive must roll back to Dedicated!
+    let mut fail_opts = base_tx_opts(prefix);
+    fail_opts.compute_profile = Some(nyx_store::compute::ComputeMode::Interactive);
+    fail_opts.calibrate = false;
+    backend.state.lock().unwrap().inject_fail_phase = Some("desktop");
+    assert!(run_install_or_upgrade(
+        "upgrade",
+        &PayloadSource::NyxPack { path: pack },
+        &fail_opts,
+        &backend,
+        &inspector,
+        &paths,
+        &mut |_| {},
+    )
+    .is_err());
+    assert_eq!(
+        nyx_store::compute::read_compute_preferences_with(&cfg_env).map(|p| p.mode),
+        Some(nyx_store::compute::ComputeMode::Dedicated)
+    );
+
+    let doc = run_doctor(&opts, &backend, &paths).unwrap();
+    assert!(doc.ok);
+    assert!(doc.doctor_checks.iter().any(|c| c.name == "compute_profile"));
+}

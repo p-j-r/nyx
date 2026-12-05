@@ -186,6 +186,7 @@ Every source, test, example, data and doc file of the repository maps to the ADR
 | `crates/femcore/src/rt.rs` | 120, 4, 155 | $\mathrm{RT}_0/\mathrm{RT}_1$ $H(\mathrm{div})$ elements, sheet-split vertex-patch flux equilibration, and Prager–Synge Loewner bounds |
 | `crates/femcore/src/fem.rs` | 4, 8, 82, 120 | element basics, original stack |
 | `crates/femcore/src/{fem_mixed,edge_mixed}.rs` | 128, 4, 9 | native tensor-product Lagrange ($Q_1$, serendipity $Q_2'$, full $Q_2$, curved) and Nédélec ($N_1$, $N_2$) elements plus algebraic de Rham `AMS`/`AmsP2` operators |
+| `crates/femcore/src/calibrate.rs` | 156, 11 | isolated >L3 DRAM-bandwidth saturation calibration sweep (zero global pool mutation) |
 | `crates/femcore/src/lib.rs` | 12 | module map |
 | `crates/femcore/tests/linalg_contract.rs` | 33, 19 | driver contract and closed-form checks |
 | `crates/femcore/tests/contracts.rs` | 19, 1, 4, 5, 9, 16, 51, 52, 53, 54 | |

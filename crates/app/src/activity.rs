@@ -242,6 +242,11 @@ impl App {
             return;
         }
         let activity = self.activity();
+        let runner_status = self
+            .shell
+            .ws
+            .as_ref()
+            .and_then(|ws| nyx_engine::shared_queue::SharedQueue::new(&ws.root).runner_status());
         let mut act: Vec<(Action, u64)> = vec![];
         let mut jump_to: Option<String> = None;
         let tabbar_bottom_y = ctx.data(|d| d.get_temp::<f32>(egui::Id::unique("tabbar_bottom_y")).unwrap_or(78.0));
@@ -252,6 +257,12 @@ impl App {
                 egui::Frame::popup(ui.style()).fill(theme::card(ctx)).stroke(Stroke::new(1.0, theme::edge(ctx))).inner_margin(egui::Margin::same(14)).show(ui, |ui| {
                     ui.set_width(440.0);
                     ui.label(RichText::new("Queue").strong().size(16.0));
+                    if let Some((headline, mem_tip)) = format_runner_summary(runner_status.as_ref(), activity.waiting()) {
+                        let resp = ui.label(kit::muted(ui, headline).size(12.5));
+                        if let Some(tip) = mem_tip {
+                            resp.on_hover_text(tip);
+                        }
+                    }
                     ui.add_space(4.0);
                     if activity.is_idle() {
                         ui.label(kit::muted(ui, "Nothing is running or waiting."));
@@ -266,6 +277,7 @@ impl App {
                                 kit::status(ui, State::Waiting, format!("Waiting, number {}", r.position));
                             }
                             ui.label(RichText::new(&r.label).strong());
+                            kit::readonly_chip(ui, source_label(&r.owner));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if r.cancel_requested {
                                     ui.add_enabled_ui(false, |ui| ui.small_button("Stopping…"));
@@ -452,6 +464,42 @@ pub fn validation_state(v: nyx_engine::validated::Validation) -> State {
     }
 }
 
+/// Plain-English origin label for a queue item row.
+pub fn source_label(owner: &str) -> &'static str {
+    match owner {
+        "gui" => "Desktop",
+        "ai" => "MCP",
+        "cli" | "batch" | "script" => "CLI",
+        _ => "Other",
+    }
+}
+
+fn format_runner_summary(
+    status: Option<&nyx_engine::shared_queue::RunnerStatus>,
+    waiting_count: usize,
+) -> Option<(String, Option<String>)> {
+    let st = status?;
+    let gib = 1024.0 * 1024.0 * 1024.0_f64;
+    let headline = if st.active_slots > 0 || waiting_count > 0 {
+        format!(
+            "Running {} of {} solves · {} waiting",
+            st.active_slots,
+            st.max_slots.max(1),
+            waiting_count.max(st.queue_depth)
+        )
+    } else {
+        format!("Idle · up to {} solves in parallel", st.max_slots.max(1))
+    };
+    let mem_tip = (st.ram_budget_bytes > 0).then(|| {
+        format!(
+            "Memory budget: {:.1} of {:.1} GB estimated",
+            (st.reserved_ram_bytes as f64) / gib,
+            (st.ram_budget_bytes as f64) / gib
+        )
+    });
+    Some((headline, mem_tip))
+}
+
 enum Action {
     Cancel,
     Priority(u8),
@@ -566,5 +614,30 @@ mod tests {
         assert!(act.rows[0].label.contains("Sweep 1/2"), "got {}", act.rows[0].label);
         assert!(act.chip_text().contains("Ring resonator"));
         assert!(act.chip_text().contains("Sweep 1/2"));
+    }
+
+    #[test]
+    fn source_label_and_runner_summary_are_plain_english() {
+        assert_eq!(source_label("gui"), "Desktop");
+        assert_eq!(source_label("ai"), "MCP");
+        assert_eq!(source_label("cli"), "CLI");
+        assert_eq!(source_label("batch"), "CLI");
+        assert_eq!(source_label("script"), "CLI");
+
+        let st = nyx_engine::shared_queue::RunnerStatus {
+            active_slots: 2,
+            max_slots: 3,
+            active_threads: 8,
+            thread_budget: 12,
+            reserved_ram_bytes: 4 * 1024 * 1024 * 1024,
+            ram_budget_bytes: 20 * 1024 * 1024 * 1024,
+            fast_lane_active: false,
+            queue_depth: 5,
+            slots: vec![],
+            updated_ms: 0,
+        };
+        let (headline, tip) = format_runner_summary(Some(&st), 5).expect("summary");
+        assert_eq!(headline, "Running 2 of 3 solves · 5 waiting");
+        assert_eq!(tip.as_deref(), Some("Memory budget: 4.0 of 20.0 GB estimated"));
     }
 }

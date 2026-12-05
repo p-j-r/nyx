@@ -581,14 +581,14 @@ mod tests {
     fn same_band_estimate_unlocks_concurrency_after_one_run() {
         let r1 = row(10_000, 2.0);
         // Tight band [0.85..=1.25] hits cleanly
-        let est = estimate_same_band(&[r1.clone()], "ems", 3, 10_000).expect("exact cells hit");
+        let est = estimate_same_band(std::slice::from_ref(&r1), "ems", 3, 10_000).expect("exact cells hit");
         assert!(!est.extrapolated);
         assert_eq!(est.runs, 1);
         assert_eq!(est.bytes, 2_000_000_000);
         assert_eq!(est.bytes_with_margin, 2_500_000_000);
-        assert!(estimate_same_band(&[r1.clone()], "ems", 3, 11_000).is_some());
+        assert!(estimate_same_band(std::slice::from_ref(&r1), "ems", 3, 11_000).is_some());
         // Outside 0.85..=1.25 band rejects single-point estimation
-        assert!(estimate_same_band(&[r1.clone()], "ems", 3, 20_000).is_none());
+        assert!(estimate_same_band(std::slice::from_ref(&r1), "ems", 3, 20_000).is_none());
         assert!(estimate_same_band(&[r1], "ems", 3, 6_000).is_none());
     }
 }

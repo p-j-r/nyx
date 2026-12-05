@@ -1873,6 +1873,7 @@ pub fn run_queue(workspace: &Path, o: &RunnerOptions) -> Result<(), String> {
     let mut served_session: BTreeMap<(String, Option<String>), u64> = BTreeMap::new();
     let mut tick: u64 = 0;
     let mut idle_since = Instant::now();
+    let mut idle_recal_tried = false;
     let mut active_slots: Vec<ActiveSlot> = Vec::new();
     let mut in_flight: BTreeSet<String> = BTreeSet::new();
     let mut memory_wait_since: BTreeMap<String, Instant> = BTreeMap::new();
@@ -2181,17 +2182,28 @@ pub fn run_queue(workspace: &Path, o: &RunnerOptions) -> Result<(), String> {
             idle_since = Instant::now();
         } else if !active_slots.is_empty() || !waiting.is_empty() {
             idle_since = Instant::now();
-        } else if idle_since.elapsed() >= o.idle_exit {
-            let _ = std::fs::remove_file(q.root.join("runner_status.json"));
-            lease.release();
-            if q.items().iter().any(|i| i.state.is_none() && !i.cancel_requested && !i.held) {
-                if let Some(again) = Lease::take(&q) {
-                    lease = again;
-                    idle_since = Instant::now();
-                    continue;
+        } else {
+            if !idle_recal_tried
+                && idle_since.elapsed() >= Duration::from_secs(2)
+                && std::env::var_os("NYX_NO_USER_CONFIG").is_none()
+            {
+                idle_recal_tried = true;
+                if !maybe_idle_recalibrate(&q, &mut lease, &o.worker) {
+                    return Ok(());
                 }
             }
-            return Ok(());
+            if idle_since.elapsed() >= o.idle_exit {
+                let _ = std::fs::remove_file(q.root.join("runner_status.json"));
+                lease.release();
+                if q.items().iter().any(|i| i.state.is_none() && !i.cancel_requested && !i.held) {
+                    if let Some(again) = Lease::take(&q) {
+                        lease = again;
+                        idle_since = Instant::now();
+                        continue;
+                    }
+                }
+                return Ok(());
+            }
         }
 
         if active_slots.is_empty() {
@@ -2219,6 +2231,131 @@ pub fn run_queue(workspace: &Path, o: &RunnerOptions) -> Result<(), String> {
             }
         }
     }
+}
+
+const IDLE_RECAL_ENV_SCRUB: &[&str] = &[
+    "NYX_THREADS",
+    "NYX_FACTOR_THREADS",
+    "NYX_MAX_CONCURRENT_SOLVES",
+    "NYX_MEMORY_FRACTION",
+    "NYX_BW_KNEE_THREADS",
+    "NYX_COMPUTE_MODE",
+    "NYX_NO_CALIBRATE",
+    "RAYON_NUM_THREADS",
+    "OMP_NUM_THREADS",
+];
+
+fn idle_recal_attempt_needed(cal: &nyx_store::compute::BandwidthCalibration) -> bool {
+    cal.confidence == nyx_store::compute::CalibrationConfidence::Noisy && cal.idle_recal_attempts < 3
+}
+
+fn merge_idle_recal_result(
+    prefs: &mut nyx_store::compute::ComputePreferences,
+    prev_attempts: u32,
+    outcome: Option<nyx_store::compute::BandwidthCalibration>,
+) {
+    let next_attempts = prev_attempts.saturating_add(1);
+    match outcome {
+        Some(mut cal) => {
+            cal.idle_recal_attempts = next_attempts;
+            prefs.calibration = Some(cal);
+        }
+        None => {
+            if let Some(cal) = prefs.calibration.as_mut() {
+                cal.idle_recal_attempts = next_attempts;
+            }
+        }
+    }
+}
+
+/// Runs at most one idle background recalibration if an earlier calibration was `Noisy`, attempts < 3,
+/// the host is on AC power, and not running in CI. Returns `false` only if the queue lease was lost.
+fn maybe_idle_recalibrate(q: &SharedQueue, lease: &mut Lease, worker: &Path) -> bool {
+    use nyx_store::compute::{read_compute_preferences, write_compute_preferences, BandwidthCalibration};
+    use nyx_store::hardware::{probe_hardware, PowerSource};
+
+    if std::env::var_os("CI").is_some() || std::env::var_os("GITHUB_ACTIONS").is_some() {
+        return true;
+    }
+    let Some(prefs) = read_compute_preferences() else {
+        return true;
+    };
+    let Some(prev_cal) = prefs.calibration.as_ref() else {
+        return true;
+    };
+    if !idle_recal_attempt_needed(prev_cal) {
+        return true;
+    }
+    if probe_hardware().power_source != PowerSource::Ac || !worker.is_file() {
+        return true;
+    }
+    if q.items().iter().any(|i| i.state.is_none() && !i.cancel_requested && !i.held) {
+        return true;
+    }
+
+    let mut cmd = std::process::Command::new(worker);
+    cmd.args(["--calibrate", "--json"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .env("NYX_NO_USER_CONFIG", "1");
+    for key in IDLE_RECAL_ENV_SCRUB {
+        cmd.env_remove(key);
+    }
+
+    let prev_attempts = prev_cal.idle_recal_attempts;
+    let Ok(mut child) = cmd.spawn() else {
+        let mut updated = read_compute_preferences().unwrap_or(prefs);
+        merge_idle_recal_result(&mut updated, prev_attempts, None);
+        let _ = write_compute_preferences(Some(&updated));
+        return true;
+    };
+
+    let stdout_handle = child.stdout.take().map(|mut s| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut s, &mut buf);
+            buf
+        })
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut parsed: Option<BandwidthCalibration> = None;
+    loop {
+        if lease.is_lost() || !lease.beat() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return false;
+        }
+        if q.items().iter().any(|i| i.state.is_none() && !i.cancel_requested && !i.held) || Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break;
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if status.success() {
+                    if let Some(h) = stdout_handle {
+                        if let Ok(bytes) = h.join() {
+                            parsed = serde_json::from_slice::<BandwidthCalibration>(&bytes).ok();
+                        }
+                    }
+                }
+                break;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(200)),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+        }
+    }
+
+    let mut updated = read_compute_preferences().unwrap_or(prefs);
+    merge_idle_recal_result(&mut updated, prev_attempts, parsed);
+    let _ = write_compute_preferences(Some(&updated));
+    true
 }
 
 /// Non-blocking watcher state for an item submitted to the workspace queue (`Lane::Shared`).
@@ -2868,8 +3005,44 @@ mod tests {
         ));
         // Forced bypasses refusal
         assert_eq!(
-            evaluate_ram_admission(&active, 30 * gib, true, 0.85, Some((32 * gib, 1 * gib)), 2, false),
+            evaluate_ram_admission(&active, 30 * gib, true, 0.85, Some((32 * gib, gib)), 2, false),
             RamAdmission::Admit
         );
+    }
+
+    #[test]
+    fn idle_recalibration_guard_respects_confidence_and_attempt_cap() {
+        use nyx_store::compute::{BandwidthCalibration, CalibrationConfidence, ComputePreferences};
+        use nyx_store::hardware::PowerSource;
+
+        let make_cal = |confidence, attempts| BandwidthCalibration {
+            schema_version: 1,
+            hardware_fingerprint: "fp".into(),
+            calibrated_at_unix_s: 1,
+            power_source: PowerSource::Ac,
+            confidence,
+            jitter_cv: 0.05,
+            bw_knee_threads: 4,
+            bw_peak_gbps: 20.0,
+            curve: vec![],
+            idle_recal_attempts: attempts,
+        };
+
+        assert!(idle_recal_attempt_needed(&make_cal(CalibrationConfidence::Noisy, 0)));
+        assert!(idle_recal_attempt_needed(&make_cal(CalibrationConfidence::Noisy, 2)));
+        assert!(!idle_recal_attempt_needed(&make_cal(CalibrationConfidence::Noisy, 3)));
+        assert!(!idle_recal_attempt_needed(&make_cal(CalibrationConfidence::High, 0)));
+
+        let mut prefs = ComputePreferences {
+            calibration: Some(make_cal(CalibrationConfidence::Noisy, 1)),
+            ..ComputePreferences::default()
+        };
+        merge_idle_recal_result(&mut prefs, 1, None);
+        assert_eq!(prefs.calibration.as_ref().unwrap().idle_recal_attempts, 2);
+
+        merge_idle_recal_result(&mut prefs, 2, Some(make_cal(CalibrationConfidence::High, 0)));
+        assert_eq!(prefs.calibration.as_ref().unwrap().confidence, CalibrationConfidence::High);
+        assert_eq!(prefs.calibration.as_ref().unwrap().idle_recal_attempts, 3);
+        assert!(!idle_recal_attempt_needed(prefs.calibration.as_ref().unwrap()));
     }
 }

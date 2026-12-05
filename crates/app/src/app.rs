@@ -32,6 +32,31 @@ pub struct NewDialog {
     pub three_d: bool,
 }
 
+/// UI state for the Settings -> COMPUTING hardware-aware performance card.
+#[derive(Debug)]
+pub struct ComputeUiState {
+    pub hw: nyx_engine::facade::store::hardware::HardwareSnapshot,
+    pub prefs: nyx_engine::facade::store::compute::ComputePreferences,
+    pub cal_rx: Option<Receiver<Result<nyx_engine::facade::store::compute::BandwidthCalibration, String>>>,
+    pub cal_error: Option<String>,
+}
+
+impl ComputeUiState {
+    pub fn detect() -> Self {
+        Self {
+            hw: nyx_engine::facade::store::hardware::probe_hardware(),
+            prefs: nyx_engine::facade::store::compute::read_compute_preferences().unwrap_or_default(),
+            cal_rx: None,
+            cal_error: None,
+        }
+    }
+
+    pub fn refresh(&mut self) {
+        self.hw = nyx_engine::facade::store::hardware::probe_hardware();
+        self.prefs = nyx_engine::facade::store::compute::read_compute_preferences().unwrap_or_default();
+    }
+}
+
 /// Work waiting for the running job to finish (the latest request wins).
 pub enum Queued {
     Open(PathBuf),
@@ -188,6 +213,8 @@ pub struct App {
     pub study_params_cache: HashMap<(String, String), Value>,
     /// whether this window runs solves in isolated child worker processes (`solve_in_child_processes`)
     pub child_workers: bool,
+    /// hardware snapshot, compute profile preferences, and calibration state for Settings
+    pub compute_ui: ComputeUiState,
     /// last seen surface / viewport state for multi-frame repaint bursts on resize, maximize, scale, or theme change
     last_inner_rect: Option<egui::Rect>,
     last_maximized: Option<bool>,
@@ -295,6 +322,7 @@ impl App {
             mat_fetch: Default::default(),
             study_params_cache: HashMap::new(),
             child_workers: false,
+            compute_ui: ComputeUiState::detect(),
             ctx,
             last_inner_rect: None,
             last_maximized: None,
@@ -332,6 +360,55 @@ impl App {
     /// Triggers an explicit user-requested update check against GitHub Releases.
     pub fn check_for_updates_now(&mut self) {
         self.updater.start_check(self.ctx.clone());
+    }
+
+    /// Persists user compute preferences (`mode` and optional manual caps) into per-user `config.json`.
+    pub fn save_compute_preferences(&mut self) {
+        if std::env::var_os("NYX_NO_USER_CONFIG").is_some() {
+            return;
+        }
+        if let Err(e) = nyx_engine::facade::store::compute::write_compute_preferences(Some(&self.compute_ui.prefs)) {
+            self.compute_ui.cal_error = Some(format!("Could not save settings: {e}"));
+        } else {
+            self.compute_ui.cal_error = None;
+        }
+    }
+
+    /// Runs the 2-second memory bandwidth check in the background without blocking the UI thread.
+    pub fn start_compute_calibration(&mut self) {
+        if self.compute_ui.cal_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = channel();
+        self.compute_ui.cal_rx = Some(rx);
+        self.compute_ui.cal_error = None;
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let res = nyx_engine::run_hardware_calibration(Some(1500), true);
+            let _ = tx.send(res);
+            ctx.request_repaint();
+        });
+    }
+
+    pub(crate) fn poll_compute_calibration(&mut self) {
+        let Some(rx) = self.compute_ui.cal_rx.as_ref() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(cal)) => {
+                self.compute_ui.cal_rx = None;
+                self.compute_ui.prefs.calibration = Some(cal);
+                self.compute_ui.cal_error = None;
+            }
+            Ok(Err(e)) => {
+                self.compute_ui.cal_rx = None;
+                self.compute_ui.cal_error = Some(e);
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.compute_ui.cal_rx = None;
+            }
+        }
     }
 
     // ------------------------------------------------------------- the engine
@@ -818,6 +895,7 @@ impl App {
     pub(crate) fn poll(&mut self) {
         self.poll_sweep();
         self.poll_material_fetch();
+        self.poll_compute_calibration();
         if let Some(checked_at) = self.updater.poll() {
             if let Some(ws) = &mut self.shell.ws {
                 ws.settings.last_update_check_secs = Some(checked_at);

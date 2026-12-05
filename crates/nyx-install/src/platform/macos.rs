@@ -126,6 +126,34 @@ pub fn render_info_plist(
     )
 }
 
+/// Returns `true` when a macOS `.app` bundle must be re-signed ad-hoc:
+/// missing `_CodeSignature`, failed `codesign --verify`, or any non-Developer-ID signature
+/// (such as a previous ad-hoc signature invalidated by replacing binaries on upgrade).
+pub fn should_adhoc_resign_bundle(has_code_signature: bool, verify_ok: bool, is_developer_id: bool) -> bool {
+    !has_code_signature || !verify_ok || !is_developer_id
+}
+
+#[cfg(target_os = "macos")]
+fn bundle_signature_state(app: &Path) -> (bool, bool, bool) {
+    let has_sig = app.join("Contents/_CodeSignature").exists();
+    if !has_sig {
+        return (false, false, false);
+    }
+    let verify_ok = Command::new("/usr/bin/codesign")
+        .args(["--verify", "--deep", "--strict"])
+        .arg(app)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    let is_dev_id = Command::new("/usr/bin/codesign")
+        .args(["-dv", "--verbose=2"])
+        .arg(app)
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stderr).contains("Authority=Developer ID"))
+        .unwrap_or(false);
+    (true, verify_ok, is_dev_id)
+}
+
 /// Ensures unsigned local/CI `.app` bundles carry `Contents/Info.plist` and `Contents/Resources/Nyx.icns`,
 /// returning `ManifestFile` records for any newly synthesized metadata files so uninstall cleans the entire bundle.
 /// Skips mutating any bundle that already has `Contents/_CodeSignature`.
@@ -380,8 +408,9 @@ impl PlatformBackend for MacosBackend {
         let added = ensure_bundle_metadata(app, &manifest.nyx_version)?;
         #[cfg(target_os = "macos")]
         {
-            if !app.join("Contents/_CodeSignature").exists() {
-                // Apple Silicon kills unsigned copied Mach-O binaries; apply inside-out ad-hoc codesign cleanly.
+            let (has_sig, verify_ok, is_dev_id) = bundle_signature_state(app);
+            if should_adhoc_resign_bundle(has_sig, verify_ok, is_dev_id) {
+                // Apple Silicon kills unsigned or stale-signed copied Mach-O binaries; apply inside-out ad-hoc codesign cleanly.
                 let macos_dir = app.join("Contents/MacOS");
                 if let Ok(rd) = std::fs::read_dir(&macos_dir) {
                     for e in rd.filter_map(Result::ok) {
@@ -496,5 +525,19 @@ impl PlatformBackend for MacosBackend {
             }
         }
         checks
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_adhoc_resign_bundle;
+
+    #[test]
+    fn adhoc_resign_policy_preserves_valid_developer_id_and_resigns_stale_or_adhoc_upgrades() {
+        assert!(should_adhoc_resign_bundle(false, false, false));
+        assert!(should_adhoc_resign_bundle(true, false, false));
+        assert!(should_adhoc_resign_bundle(true, false, true));
+        assert!(should_adhoc_resign_bundle(true, true, false));
+        assert!(!should_adhoc_resign_bundle(true, true, true));
     }
 }

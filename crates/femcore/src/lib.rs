@@ -40,6 +40,7 @@ pub mod rt;
 pub mod fields;
 pub mod material;
 pub mod adapt;
+pub mod calibrate;
 pub mod mesh;
 pub mod meshing;
 pub mod par;

@@ -85,10 +85,14 @@ fn main() -> eframe::Result {
                nyx api <list|show COMMAND>         Print the engine command catalog reference\n\
                nyx material <SUBCOMMAND>           Inspect, evaluate, or import materials\n\
                nyx queue <SUBCOMMAND>              Manage the shared workspace solver queue\n\
+               nyx --calibrate [--json] [--save]   Measure memory bandwidth and update system profile\n\
                nyx --version | -VV | --help        Print version, verbose binary/workspace info, or this help message",
             env!("CARGO_PKG_VERSION")
         );
         return Ok(());
+    }
+    if matches!(args.first().map(String::as_str), Some("--calibrate" | "calibrate")) {
+        std::process::exit(nyx_engine::cli_calibrate(&args[1..]));
     }
     // started by an engine as its worker (`--job FOLDER`, see `nyx_engine::worker`): solve, answer on stdout, never open a window
     if args.first().map(String::as_str) == Some("--job") {
