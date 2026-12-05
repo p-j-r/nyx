@@ -1,11 +1,11 @@
 ﻿// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-nyx-Commercial
 // Copyright (C) 2026 p-j-r
-//! Interface contracts of geom (docs/architecture/adr/0002 and 0003).
+//! Interface contracts of geom (`docs/knowledge/decisions/0002-named-feature-list.md`, `0003-geom-lean-kernel.md`).
 //!
 //! * `geom_depends_on_serde_only`: the dependency direction `app -> femcore -> geom` is kept by this test, not by convention.
 //! * `golden_feature_lists_round_trip_key_for_key`: a saved feature list read and written again is the same JSON value. `goldens.rs` already
-//!   checks that the list equals the builder's; this also catches a field that serde would silently drop or default (ROUGH_SPOTS R20).
-//! * `feature_list_top_level_keys`: the keys saved files carry today. There is no format-version key yet (ADR 19 proposes `format`).
+//!   checks that the list equals the builder's; this also catches a field that serde would silently drop or default.
+//! * `feature_list_top_level_keys`: the versioned `format: 1` envelope keys saved files carry.
 use geom::model::FeatureList;
 use serde_json::Value;
 use std::path::PathBuf;

@@ -49,9 +49,8 @@ build_workers() {
 }
 
 run_tier1() {
-  run_step "ADR governance (check_code_to_adr.sh)" bash docs/architecture/check_code_to_adr.sh
-  run_step "ADR 65 formatting (7 crates)" \
-    cargo fmt --check -p geom -p nyx-physics -p nyx-dfs -p nyx-sms -p nyx-ems -p nyx-analysis -p nyx-engine
+  run_step "Workspace formatting (cargo fmt --all)" \
+    cargo fmt --all -- --check
 
   if [ "$EXCLUDE_NYX" -eq 1 ]; then
     run_step "Clippy (--release, --exclude nyx)" \

@@ -1,0 +1,33 @@
+---
+type: reference
+status: active
+crate: femcore
+owned_files:
+  - crates/femcore/src/meshing
+  - crates/femcore/src/mesh
+  - crates/femcore/src/fem.rs
+do_not_touch:
+  - crates/geom/src
+  - crates/nyx-dfs/src
+tests:
+  - cargo test --release -p femcore --locked --test contracts --test option15_joint_acceptance
+  - cargo test --release -p femcore --locked --features testkit --test meshing --test periodic_mesh3d --test sheet_mesh3d --test curved --test singularity_qp
+decisions:
+  - ../decisions/0001-wafer-frame.md
+  - ../decisions/0054-mesh-request-contract.md
+  - ../decisions/0128-native-mixed-pml.md
+---
+# Meshing & Native Mesh Representation (`cdt3d`, `mesher3d`, `sheet3d`)
+
+## Entry Points
+- `crates/femcore/src/meshing/{mod,request,geomdrive,geomdrive3,mesher,mesher3d,cdt3d,adapt3d,curve3,singularity,physics_size,refine3d}.rs`
+- `crates/femcore/src/meshing/sheet3d/mod.rs` · `crates/femcore/src/mesh/{cells,mixed,exchange,mod}.rs`
+
+## Invariants
+- Canonical exchange mesh: `femcore::mesh::Mesh` (`CellMesh<D>`, 1-based domain & boundary labels, sparse `edge_nodes` / `quad_face_nodes` / `qp_edges`).
+- Curved non-QP tets pass 20-coeff Bernstein scaled-Jacobian certification (`> 0.10`); QP elements pass interior Q8 positivity (`> 0`).
+- `strict_mesh` defaults to `true`; `max_cells` and `z_coarsen` cap runaway allocations cleanly.
+
+## Known Limits
+- Periodic 3D models route through `mesher3d` rather than `cdt3d`.
+- Public `femcore::mesh::SimplexMesh` legacy bridge is slated for retirement in Phase 3 (keeping internal `adapt::work::Work2/Work3`).

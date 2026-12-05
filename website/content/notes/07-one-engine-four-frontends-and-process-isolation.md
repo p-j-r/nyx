@@ -20,7 +20,7 @@ Before the restructure, `nyx-store` pulled in the entire Finite Element Method (
 
 One architectural rule is enforced strictly in CI: **`geom` must never depend on `femcore`** (`geom_depends_on_serde_and_optional_rayon_only`). Because parametric formulas run in both geometry construction (`geom::expr`) and field post-processing (`femcore::expr`), `crates/femcore/tests/expr_grammar.rs` feeds the same expression corpus into both parsers to ensure identical acceptance, error messages, and bit-for-bit numbers.
 
-Every file in the repository also maps to a row in `docs/architecture/CODE_TO_ADR.md`, checked automatically by `check_code_to_adr.sh`.
+Architectural boundaries and crate rules are tracked in `docs/knowledge/index.md` and verified automatically by `crates/nyx-engine/tests/layering.rs`.
 
 {{ <interactive_figure src="figures/interactive/geometry_domains.html" number="FIG 01" title="Interactive Colorfigure: Geometry Evaluation Without FEM Dependencies" meta="Colorfigures · 3D Orbit" caption="Inside `geom` (isolated from `femcore`), ordered features resolve into integer domains, split into PML sub-regions, or sweep along `+y` before any mesh or solver crate touches the model." height="560" /> }}
 

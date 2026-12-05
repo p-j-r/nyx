@@ -74,10 +74,14 @@ jobs:
               - 'tools/vvuq_telemetry.py'
               - '.github/workflows/release.yml'
               - '.github/workflows/vvuq-ci.yml'
-              - 'docs/architecture/ADR_INDEX.md'
-              - 'docs/architecture/CODE_TO_ADR.md'
+              - 'docs/knowledge/**'
               - 'website/site-prep/**'
               - 'website/data/api.json'
+            site_prep:
+              - 'website/**'
+              - 'docs/api/**'
+              - 'docs/ux/tokens.json'
+              - 'materials/**'
 
       - name: Install pinned Rust toolchain (1.99.1)
         if: github.event_name != 'pull_request' || steps.changes.outputs.rust == 'true'
@@ -100,10 +104,6 @@ jobs:
       - name: Cache Cargo artifacts
         if: github.event_name != 'pull_request' || steps.changes.outputs.rust == 'true'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-
-      - name: ADR governance check (Linux)
-        if: runner.os == 'Linux'
-        run: bash docs/architecture/check_code_to_adr.sh
 
       - name: Supply-chain dependency ban check (cargo tree)
         if: github.event_name != 'pull_request' || steps.changes.outputs.rust == 'true'
@@ -130,9 +130,9 @@ jobs:
           cargo deny check
           cargo audit
 
-      - name: ADR 65 formatting check (7 crates)
+      - name: Workspace formatting check (cargo fmt --all)
         if: github.event_name != 'pull_request' || steps.changes.outputs.rust == 'true'
-        run: cargo fmt --check -p geom -p nyx-physics -p nyx-dfs -p nyx-sms -p nyx-ems -p nyx-analysis -p nyx-engine
+        run: cargo fmt --all -- --check
 
       - name: Clippy (--release, warnings denied)
         if: github.event_name != 'pull_request'
@@ -164,7 +164,10 @@ jobs:
           cargo test --release -p femcore --test contracts --test linalg_contract --test material_contract
           cargo test --release -p geom -p nyx-physics -p nyx-dfs -p nyx-sms -p nyx-ems -p nyx-store -p nyx-mcp -p nyx-connect -p nyx-install --test contracts
           cargo test --release -p nyx-script --test contract
-          cargo run --release --manifest-path website/site-prep/Cargo.toml -- --check
+
+      - name: Website site-prep validation (--check)
+        if: github.event_name != 'pull_request' || steps.changes.outputs.site_prep == 'true'
+        run: cargo run --release --manifest-path website/site-prep/Cargo.toml -- --check
 
       - name: Soundness, SSRF, finite_guard, telemetry dry-run & deterministic proptest/bolero regressions
         if: github.event_name != 'pull_request' || steps.changes.outputs.rust == 'true'

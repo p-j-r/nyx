@@ -1,0 +1,40 @@
+---
+type: reference
+status: active
+crate: nyx-ems
+owned_files:
+  - crates/nyx-ems/src/modes.rs
+  - crates/nyx-ems/src/modes_complex.rs
+  - crates/nyx-ems/src/axisym.rs
+  - crates/nyx-ems/src/cavity.rs
+  - crates/nyx-ems/src/driven.rs
+  - crates/nyx-ems/src/ports.rs
+  - crates/nyx-ems/src/ibc.rs
+  - crates/nyx-ems/src/rom.rs
+  - crates/nyx-ems/src/excitation.rs
+  - crates/nyx-ems/src/floquet_port.rs
+  - crates/nyx-ems/src/problem.rs
+  - crates/nyx-ems/src/lib.rs
+do_not_touch:
+  - crates/nyx-dfs/src
+  - crates/nyx-sms/src
+tests:
+  - cargo test --release -p nyx-ems --locked --test contracts --test closed_forms --test driven_prom --test kicq_cpw_bcs
+decisions:
+  - ../decisions/0001-wafer-frame.md
+  - ../decisions/0010-golden-and-vvuq-oracles.md
+  - ../decisions/0128-native-mixed-pml.md
+---
+# EM Frequency-Domain: Modes, Axisymmetric, Cavity & Driven PROM (`nyx-ems`)
+
+## Entry Points
+- Modes & axisym: `crates/nyx-ems/src/{modes,modes_complex,axisym}.rs`
+- 3D Cavity & Driven: `crates/nyx-ems/src/{cavity,driven,ports,rom,ibc,excitation,floquet_port}.rs`
+
+## Invariants
+- Explicit study selection (`modes`, `axisymmetric_modes`, `cavity`, `driven`); non-reciprocal gyrotropic/Hall problems dispatch automatically to general `LuColamd` + biorthogonal left eigenvectors.
+- Hermite Tangential Galerkin + isometric-QR `ImageProm` (`rom.rs`, `driven.rs`) reuses octave sub-band factorizations.
+- Native mixed Nédélec (`edge_mixed`) preserves `||K G||_inf < 1e-13` and `C_4v` doublet degeneracy.
+
+## Known Limits
+- `cavity.rs` `assemble_complex_6` chunked `CCsr` merge and `Ned3::cell_dofs` allocation cliff are critical Phase 2 fixes.

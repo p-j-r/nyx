@@ -45,8 +45,8 @@ function Build-Workers {
 try {
     switch ($Tier) {
         1 {
-            Invoke-Checked "ADR 65 formatting (7 crates)" {
-                cargo fmt --check -p geom -p nyx-physics -p nyx-dfs -p nyx-sms -p nyx-ems -p nyx-analysis -p nyx-engine
+            Invoke-Checked "Workspace formatting (cargo fmt --all)" {
+                cargo fmt --all -- --check
             }
             if ($ExcludeNyx) {
                 Invoke-Checked "Clippy (--release, --exclude nyx)" {

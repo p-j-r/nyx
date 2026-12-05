@@ -146,8 +146,6 @@ if [ "$MODE" = "check" ]; then
         else
           echo "OK [rebuilt]   $name: EXACT .text match (${rebuilt_tsha:0:12}); non-.text metadata differs (${rebuilt_esha:0:12})"
         fi
-      elif [ "$REPO_ROOT" != "/home/robin/nyx-fv" ] && [ "$name" = "nyx-fv-mixed" ]; then
-        echo "WARN [rebuilt] $name: checkout path '$REPO_ROOT' shifted panic-path .rodata/.text layout (committed=${lock_tsha:0:12}, rebuilt=${rebuilt_tsha:0:12})"
       else
         echo "error: $name rebuilt .text ($rebuilt_tsha/$rebuilt_tbytes B) != lock ($lock_tsha/$lock_tbytes B)" >&2
         exit 1
@@ -173,7 +171,8 @@ if [ "$MODE" = "repair" ]; then
     unset RUSTFLAGS || true
     (
       cd "$harness_abs"
-      cargo build --release --target aarch64-unknown-linux-musl --locked
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C codegen-units=1 -C relocation-model=static -C target-cpu=generic -C no-vectorize-slp -C no-vectorize-loops --remap-path-prefix=$REPO_ROOT=/nyx" \
+        cargo build --release --target aarch64-unknown-linux-musl --locked
     )
     rebuilt_elf="$harness_abs/target/aarch64-unknown-linux-musl/release/$bin"
     cp "$rebuilt_elf" "$elf_abs"

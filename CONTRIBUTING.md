@@ -4,8 +4,8 @@ Thank you for your interest in contributing to `nyx`.
 
 ## Before Opening a Pull Request
 
-1. **Read the conventions:** See `README.md`, `AGENTS.md` / `CLAUDE.md`, and `docs/architecture/ADR_INDEX.md` for crate layering and architecture decisions.
-2. **Keep architecture mappings up to date:** Every new tracked file must match a row in `docs/architecture/CODE_TO_ADR.md` (`bash docs/architecture/check_code_to_adr.sh`).
+1. **Read the conventions:** See `README.md`, `AGENTS.md` / `CLAUDE.md`, and [`docs/knowledge/index.md`](docs/knowledge/index.md) for crate layering, architectural decisions, and feature ownership.
+2. **Keep feature cards & contracts up to date:** Update the matching OKF Feature Card in `docs/knowledge/features/` when changing a subsystem (`cargo test --release -p nyx-engine --test layering` checks all paths & links).
 3. **Do not silently edit golden test baselines** (`**/tests/golden/**`, `crates/geom/golden/**`) without explaining the numerical cause and verification in the PR description.
 4. **Always test in `--release` mode** — debug builds of the FEM solvers are too slow for the test suite.
 
@@ -24,8 +24,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\vvuq_ci.ps1 -Tier 1
 Or run the core checks individually:
 
 ```bash
-bash docs/architecture/check_code_to_adr.sh
-cargo fmt --check -p geom -p nyx-physics -p nyx-dfs -p nyx-sms -p nyx-ems -p nyx-analysis -p nyx-engine
+cargo fmt --all -- --check
 cargo clippy --release --workspace --all-targets --no-deps -- -D warnings
 cargo test --release --workspace
 ```
@@ -40,6 +39,6 @@ cargo test --release --workspace
 
 ## Licensing of Contributions
 
-`nyx` is dual-licensed under **AGPL-3.0-only OR LicenseRef-nyx-Commercial** (see `LICENSE` and `NOTICE`), while `crates/geom` and ported solver/mesher modules in `crates/femcore` remain under BSD-2-Clause.
+`nyx` is dual-licensed under **AGPL-3.0-only OR LicenseRef-nyx-Commercial** (see `LICENSE` and `NOTICE`), while ported solver/mesher modules in `crates/femcore` remain under BSD-2-Clause.
 
 By submitting a pull request, you confirm that your contribution is your original work (or that you have the right to submit it) and agree that it may be distributed under the repository's dual licence (AGPL-3.0-only and commercial licences offered by the copyright holder), or BSD-2-Clause for files under BSD-2-Clause modules.
