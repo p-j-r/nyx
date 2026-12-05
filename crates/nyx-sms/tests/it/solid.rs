@@ -32,7 +32,7 @@ fn planes() -> [(Plane, &'static str); 2] {
 fn plane_modulus(plane: Plane, e: f64, nu: f64) -> f64 {
     match plane {
         Plane::Stress => e,
-        Plane::Strain => e / (1.0 - nu * nu),
+        Plane::Strain | Plane::Generalized => e / (1.0 - nu * nu),
     }
 }
 

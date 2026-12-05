@@ -59,6 +59,9 @@ pub fn compute_sensitivity(
     match base_problem.study {
         Study::Static if base_problem.uses_piezoelectric() => piezo_static_sensitivity(mesh, ctx, &base_problem, req),
         Study::Static => static_sensitivity(mesh, ctx, &base_problem, req),
+        Study::AxisymmetricStatic => {
+            Err(Error::Unsupported("adjoint sensitivity is not yet supported for 'axisymmetric_static'".into()))
+        }
         Study::Eigenfrequency { .. } if base_problem.uses_piezoelectric() => {
             piezo_eigen_sensitivity(mesh, ctx, &base_problem, req)
         }

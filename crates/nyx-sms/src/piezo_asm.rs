@@ -17,10 +17,10 @@ use crate::pml::{
 };
 use crate::problem::{BcKind, ConductorRole, Plane, Problem, Study, ThermalSource};
 use crate::solid::{
-    add_boundary_load_mixed, assemble_exponential_ie_robin_ref, assemble_solid_mixed_ref, assemble_solid_ref,
-    assemble_static_sym, b_matrix, collect_exponential_ie_faces, d_matrix_into, eval_raw_face_jacobian,
-    flatten_u32_dofs, mixed_cell_tensor, mixed_check_boundary_labels, raw_face_dofs, thermal_strain, ResolvedIeDomains,
-    Thermal,
+    add_boundary_load_mixed, add_load_bcs_mixed, add_load_bcs_simplex, assemble_exponential_ie_robin_ref,
+    assemble_solid_mixed_ref, assemble_solid_ref, assemble_static_sym, b_matrix, collect_exponential_ie_faces,
+    d_matrix_into, eval_raw_face_jacobian, flatten_u32_dofs, mixed_cell_tensor, mixed_check_boundary_labels,
+    raw_face_dofs, thermal_strain, ResolvedIeDomains, Thermal,
 };
 use femcore::fem::{
     add_boundary_load, assemble_mass, boundary_dofs, check_boundary_labels, geometry, quad_rule, shape,
@@ -658,7 +658,11 @@ fn build_piezo_constraints(
                     }
                 }
             }
-            BcKind::Fixed { .. } | BcKind::Symmetry { .. } | BcKind::Load(_) | BcKind::LowReflecting => {}
+            BcKind::Fixed { .. }
+            | BcKind::Symmetry { .. }
+            | BcKind::Load(_)
+            | BcKind::LoadExpr(_)
+            | BcKind::LowReflecting => {}
         }
     }
 
@@ -1050,7 +1054,7 @@ fn accumulate_piezo_thermal_qp(
                     }
                 }
             }
-            Plane::Strain => {
+            Plane::Strain | Plane::Generalized => {
                 for i in 0..nd {
                     let mut fu = 0.0;
                     for (s_in, &row_idx) in [0usize, 1, 3].iter().enumerate() {
@@ -1741,6 +1745,9 @@ pub fn assemble_piezo_static_simplex(mesh: &SimplexMesh, spec: &Problem) -> Resu
     if !matches!(spec.study, Study::Static) {
         return Err("assemble_piezo_static requires Study::Static".into());
     }
+    if spec.plane == Plane::Generalized {
+        return Err("unsupported: plane = 'generalized' with piezoelectric coupling is not supported".into());
+    }
     check_labels_simplex(mesh, spec)?;
     check_static_mech_support(spec, false)?;
     let mut spec_owned = None;
@@ -1775,22 +1782,13 @@ pub fn assemble_piezo_static_simplex(mesh: &SimplexMesh, spec: &Problem) -> Resu
     let k_red = congruence_real(&constraints.red_all, &k_full)?;
 
     let mut f_full_nodes = vec![0.0; (d + 1) * n1];
-    let axes = wafer_axes(d);
+    add_load_bcs_simplex(mesh, &spec.bcs, thk, order, &mut f_full_nodes)?;
     for bc in &spec.bcs {
-        match &bc.kind {
-            BcKind::Load(t) => {
-                for (comp, &w) in axes.iter().enumerate() {
-                    if t[w] != 0.0 {
-                        let tc = t[w] * thk;
-                        add_boundary_load(mesh, &bc.labels, &|_| tc, order, &mut f_full_nodes, d + 1, comp);
-                    }
-                }
-            }
-            BcKind::SurfaceCharge(sigma_s) if *sigma_s != 0.0 => {
+        if let BcKind::SurfaceCharge(sigma_s) = &bc.kind {
+            if *sigma_s != 0.0 {
                 let qc = -sigma_s * thk;
                 add_boundary_load(mesh, &bc.labels, &|_| qc, order, &mut f_full_nodes, d + 1, d);
             }
-            _ => {}
         }
     }
     let mut f_mech_elec = constraints.restrict_full_vec(&f_full_nodes);
@@ -1852,6 +1850,9 @@ pub fn assemble_piezo_static_mixed(
     if !matches!(spec.study, Study::Static) {
         return Err("assemble_piezo_static_mixed requires Study::Static".into());
     }
+    if spec.plane == Plane::Generalized {
+        return Err("unsupported: plane = 'generalized' with piezoelectric coupling is not supported".into());
+    }
     mixed_check_boundary_labels(mixed, &spec.bcs)?;
 
     let d = mixed.dim;
@@ -1912,22 +1913,13 @@ pub fn assemble_piezo_static_mixed(
     let k_red = congruence_real(&constraints.red_all, &k_full)?;
 
     let mut f_full_nodes = vec![0.0; (d + 1) * n1];
-    let axes = wafer_axes(d);
+    add_load_bcs_mixed(mixed, dof_map, &spec.bcs, thk, &mut f_full_nodes)?;
     for bc in &spec.bcs {
-        match &bc.kind {
-            BcKind::Load(t) => {
-                for (comp, &w) in axes.iter().enumerate() {
-                    if t[w] != 0.0 {
-                        let tc = t[w] * thk;
-                        add_boundary_load_mixed(mixed, dof_map, &bc.labels, tc, &mut f_full_nodes, comp);
-                    }
-                }
-            }
-            BcKind::SurfaceCharge(sigma_s) if *sigma_s != 0.0 => {
+        if let BcKind::SurfaceCharge(sigma_s) = &bc.kind {
+            if *sigma_s != 0.0 {
                 let qc = -sigma_s * thk;
                 add_boundary_load_mixed(mixed, dof_map, &bc.labels, qc, &mut f_full_nodes[d * n1..(d + 1) * n1], 0);
             }
-            _ => {}
         }
     }
     let mut f_mech_elec = constraints.restrict_full_vec(&f_full_nodes);

@@ -116,7 +116,7 @@ pub(crate) fn cell_constitutive_blocks(mat: &PiezoCellMat, dim: usize, plane: Pl
     debug_assert_eq!(dim, 2, "cell_constitutive_blocks 2D helper called with dim={dim}");
     match plane {
         Plane::Stress => condense_plane_stress(&mat.c6, &mat.e, &mat.eps_re, &mat.eps_im),
-        Plane::Strain => {
+        Plane::Strain | Plane::Generalized => {
             let mut d_uu = [0.0; 9];
             for (a, &ia) in INPLANE_2D.iter().enumerate() {
                 for (b, &ib) in INPLANE_2D.iter().enumerate() {
@@ -230,7 +230,7 @@ pub fn eval_piezo_point(
     let g_xz = grad_u[0][1] + grad_u[1][0] - eth[3];
     let s_yy_strain = -eth[2];
     let s_yy_eff = match plane {
-        Plane::Strain => s_yy_strain,
+        Plane::Strain | Plane::Generalized => s_yy_strain,
         Plane::Stress => {
             if !mat.mech_active || mat.c6[2][2].abs() <= 1e-30 {
                 0.0

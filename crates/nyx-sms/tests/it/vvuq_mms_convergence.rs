@@ -78,7 +78,7 @@ fn mms_forcing_2d(
     for a in 0..3 {
         for b in 0..3 {
             d_mat[a][b] = match plane {
-                Plane::Strain => c_plane[INP[a]][INP[b]],
+                Plane::Strain | Plane::Generalized => c_plane[INP[a]][INP[b]],
                 Plane::Stress => c_plane[INP[a]][INP[b]] - c_plane[INP[a]][2] * c_plane[2][INP[b]] / c_plane[2][2],
             };
         }
@@ -99,7 +99,7 @@ fn mms_forcing_2d(
         let e = eth6(v);
         let mut s = [0.0; 3];
         match plane {
-            Plane::Strain => {
+            Plane::Strain | Plane::Generalized => {
                 for a in 0..3 {
                     s[a] = (0..6).map(|j| c_plane[INP[a]][j] * e[j]).sum();
                 }

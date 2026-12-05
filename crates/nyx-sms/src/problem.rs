@@ -26,6 +26,92 @@ pub(crate) fn check_simplex_straight(mesh: &femcore::mesh::SimplexMesh) -> Resul
 pub enum Plane {
     Strain,
     Stress,
+    /// 2D generalized plane strain: one global out-of-plane normal strain scalar `eps_z` enforcing `int sigma_zz dA = 0`.
+    Generalized,
+}
+
+/// One component of a boundary traction vector: either a constant value (Pa) or a spatial formula string in `(x, y, z, r)`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TractionComp {
+    Const(f64),
+    Expr(String),
+}
+
+/// Compiled boundary traction evaluator for one component (`O4-2`).
+#[derive(Clone, Debug)]
+pub(crate) enum CompiledTraction {
+    Const(f64),
+    Tree(femcore::fieldexpr::Tree),
+}
+
+impl CompiledTraction {
+    #[inline]
+    pub(crate) fn is_zero(&self) -> bool {
+        matches!(self, Self::Const(v) if *v == 0.0)
+    }
+
+    #[inline]
+    pub(crate) fn is_expr(&self) -> bool {
+        matches!(self, Self::Tree(_))
+    }
+
+    #[inline]
+    pub(crate) fn eval(&self, x: f64, y: f64, z: f64, r: f64) -> Result<f64, String> {
+        match self {
+            Self::Const(v) => Ok(*v),
+            Self::Tree(tree) => {
+                use femcore::linalg::csr::C;
+                let leaves = [C::new(x, 0.0), C::new(y, 0.0), C::new(z, 0.0), C::new(r, 0.0)];
+                let val = tree.eval(&leaves).re;
+                if !val.is_finite() {
+                    return Err(format!(
+                        "load traction formula evaluated to non-finite value {val} at ({x}, {y}, {z}, r={r})"
+                    ));
+                }
+                Ok(val)
+            }
+        }
+    }
+}
+
+struct TractionCoordNames;
+
+impl femcore::formula::Names for TractionCoordNames {
+    fn name(&mut self, name: &str) -> Result<Option<femcore::formula::Named>, String> {
+        use femcore::fieldexpr::Tree;
+        use femcore::formula::Named;
+        Ok(match name {
+            "x" => Some(Named::Scalar(Tree::Leaf(0))),
+            "y" => Some(Named::Scalar(Tree::Leaf(1))),
+            "z" => Some(Named::Scalar(Tree::Leaf(2))),
+            "r" => Some(Named::Scalar(Tree::Leaf(3))),
+            _ => None,
+        })
+    }
+
+    fn material(&mut self, name: &str) -> Result<femcore::fieldexpr::Tree, String> {
+        Err(format!("material('{name}') is not supported in load traction formulas"))
+    }
+
+    fn region(&mut self, name: &str) -> Result<femcore::fieldexpr::Tree, String> {
+        Err(format!("region('{name}') is not supported in load traction formulas"))
+    }
+
+    fn known(&self) -> String {
+        "x, y, z, r".into()
+    }
+}
+
+/// Parses and validates a spatial load traction formula string in `(x, y, z, r)` (`O4-2`).
+pub(crate) fn parse_traction_formula(expr: &str) -> Result<femcore::fieldexpr::Tree, String> {
+    let mut names = TractionCoordNames;
+    let tree = femcore::formula::parse(expr, &mut names)?;
+    let real_leaves = [false; 4];
+    tree.check(&real_leaves)?;
+    if !tree.is_real_valued(&real_leaves) {
+        return Err(format!("load traction formula '{expr}' must evaluate to a real value"));
+    }
+    Ok(tree)
 }
 
 /// Mirror symmetry parity across an axis-aligned plane (`x`, `y`, or `z` normal) in solid mechanics (`P8-3`).
@@ -93,6 +179,8 @@ pub enum BcKind {
     Symmetry { parity: SymmetryParity },
     /// boundary load (force per area), in wafer axes
     Load([f64; 3]),
+    /// spatially varying boundary load (force per area) in wafer axes; components may be constants or formulas in `(x, y, z, r)` (`O4-2`)
+    LoadExpr([TractionComp; 3]),
     /// absorbing traction for outgoing pressure and shear waves (eigenfrequency/driven studies: complex frequencies, Q, damping)
     LowReflecting,
     /// Grounded electrical boundary (`phi = 0 V`)
@@ -114,7 +202,7 @@ impl BcKind {
         match self {
             BcKind::Fixed { .. } => "Fixed constraint",
             BcKind::Symmetry { .. } => "Mirror symmetry plane",
-            BcKind::Load(_) => "Boundary load",
+            BcKind::Load(_) | BcKind::LoadExpr(_) => "Boundary load",
             BcKind::LowReflecting => "Low-reflecting boundary",
             BcKind::Ground => "Ground",
             BcKind::Potential(_) => "Electric potential",
@@ -122,6 +210,37 @@ impl BcKind {
             BcKind::FloatingPotential { .. } => "Floating potential",
             BcKind::Terminal { .. } => "Terminal",
             BcKind::Conductor { .. } => "Conductor",
+        }
+    }
+
+    /// True if this boundary condition is a constant or spatially varying traction load.
+    pub(crate) fn is_load(&self) -> bool {
+        matches!(self, BcKind::Load(_) | BcKind::LoadExpr(_))
+    }
+
+    /// Compiles constant or formula-expression traction components for assembly (`O4-2`).
+    pub(crate) fn compile_load(&self) -> Result<Option<[CompiledTraction; 3]>, String> {
+        match self {
+            BcKind::Load(t) => {
+                Ok(Some([CompiledTraction::Const(t[0]), CompiledTraction::Const(t[1]), CompiledTraction::Const(t[2])]))
+            }
+            BcKind::LoadExpr(comps) => {
+                let mut out =
+                    [CompiledTraction::Const(0.0), CompiledTraction::Const(0.0), CompiledTraction::Const(0.0)];
+                for (k, c) in comps.iter().enumerate() {
+                    out[k] = match c {
+                        TractionComp::Const(v) => {
+                            if !v.is_finite() {
+                                return Err(format!("boundary load traction[{k}] is non-finite ({v})"));
+                            }
+                            CompiledTraction::Const(*v)
+                        }
+                        TractionComp::Expr(s) => CompiledTraction::Tree(parse_traction_formula(s)?),
+                    };
+                }
+                Ok(Some(out))
+            }
+            _ => Ok(None),
         }
     }
 
@@ -217,6 +336,8 @@ pub const DRIVEN_SOLVER_CHOICES: [&str; 4] = ["auto", "direct", "lblt", "blr"];
 #[derive(Clone, Debug, PartialEq)]
 pub enum Study {
     Static,
+    /// axisymmetric static linear elasticity on the `(r, z)` half plane (`mesh x = r >= 0`, `mesh y = z`, `O4-1`)
+    AxisymmetricStatic,
     /// eigenfrequencies; `f_search` > 0 finds modes near that frequency (Hz)
     Eigenfrequency {
         n_modes: usize,
@@ -254,6 +375,7 @@ impl Study {
     pub fn kind(&self) -> &'static str {
         match self {
             Study::Static => "static",
+            Study::AxisymmetricStatic => "axisymmetric_static",
             Study::Eigenfrequency { .. } => "eigenfrequency",
             Study::AxisymmetricEigenfrequency { .. } => "axisymmetric_eigenfrequency",
             Study::Modes { .. } => "modes",
@@ -274,7 +396,7 @@ impl Study {
     /// Reference frequency (Hz) used when evaluating frequency-dependent dielectric loss.
     pub fn reference_freq(&self) -> f64 {
         match *self {
-            Study::Static => 0.0,
+            Study::Static | Study::AxisymmetricStatic => 0.0,
             Study::Eigenfrequency { f_search, .. }
             | Study::AxisymmetricEigenfrequency { f_search, .. }
             | Study::Modes { f_search, .. } => f_search,
@@ -313,9 +435,12 @@ pub struct Problem {
     pub infinite_elements: BTreeMap<i32, InfiniteElement>,
     /// Coupled piezoelectric activation mode (`Auto`, `On`, or `Off`)
     pub piezoelectric: PiezoMode,
-    /// When `true` on `Study::Eigenfrequency` or `Study::Modes`, computes initial static Cauchy stress (from loads,
+    /// When `true` on `Study::Eigenfrequency`, `Study::AxisymmetricEigenfrequency`, or `Study::Modes`, computes initial static Cauchy stress (from loads,
     /// thermal expansion, prescribed displacements, and `residual_stress`) and solves `(K + K_sigma) phi = omega^2 M phi`.
     pub prestress: bool,
+    /// When `true` on `Study::Static`, augments equilibrium with zero-mean translation and rotation Lagrange multipliers
+    /// (`int u dV = 0`, `int (x - x_c) x u dV = 0`) so floating bodies solve uniquely without artificial `fixed` clamps (`G4-1`).
+    pub rigid_body_removal: bool,
     /// whether field extraction builds un-averaged per-cell `Solution::cell_fields` (`Ctx::compute_cell_fields`, default `true`)
     pub compute_cell_fields: bool,
     /// Canonical domain name per domain label, used for domain-filtered cross-mesh temperature transfer.
@@ -358,6 +483,7 @@ impl Problem {
             infinite_elements: BTreeMap::new(),
             piezoelectric: PiezoMode::Auto,
             prestress: false,
+            rigid_body_removal: false,
             compute_cell_fields: true,
             domain_names: BTreeMap::new(),
             stiffness_curves: BTreeMap::new(),
@@ -378,9 +504,15 @@ impl Problem {
             || self.materials.aniso.values().any(|a| a.stiffness_t.is_some() || a.viscosity_t.is_some())
     }
 
-    /// Enables or disables linearized prestressed modal analysis (`(K + K_sigma) phi = omega^2 M phi`) on `Study::Eigenfrequency` / `Study::Modes`.
+    /// Enables or disables linearized prestressed modal analysis (`(K + K_sigma) phi = omega^2 M phi`) on `Study::Eigenfrequency`, `Study::AxisymmetricEigenfrequency`, or `Study::Modes`.
     pub fn with_prestress(mut self, prestress: bool) -> Self {
         self.prestress = prestress;
+        self
+    }
+
+    /// Enables or disables zero-mean translation and rotation Lagrange-multiplier constraints (`rigid_body_removal`) on `Study::Static`.
+    pub fn with_rigid_body_removal(mut self, rigid_body_removal: bool) -> Self {
+        self.rigid_body_removal = rigid_body_removal;
         self
     }
 
@@ -451,6 +583,25 @@ impl Problem {
             let vals: Vec<f64> = match &bc.kind {
                 BcKind::Fixed { values, .. } => values.to_vec(),
                 BcKind::Load(f) => f.to_vec(),
+                BcKind::LoadExpr(comps) => {
+                    let mut v = Vec::new();
+                    for (k, c) in comps.iter().enumerate() {
+                        match c {
+                            TractionComp::Const(x) => v.push(*x),
+                            TractionComp::Expr(s) => {
+                                parse_traction_formula(s).map_err(|e| {
+                                    format!(
+                                        "boundary condition {} ({} on boundaries {:?}) traction[{k}]: {e}",
+                                        i + 1,
+                                        bc.kind.name(),
+                                        bc.labels
+                                    )
+                                })?;
+                            }
+                        }
+                    }
+                    v
+                }
                 BcKind::LowReflecting | BcKind::Ground | BcKind::Symmetry { .. } => vec![],
                 BcKind::Potential(v) | BcKind::SurfaceCharge(v) | BcKind::FloatingPotential { charge: v } => vec![*v],
                 BcKind::Terminal { z0_ohm, .. } => vec![*z0_ohm],
@@ -661,7 +812,7 @@ impl Problem {
                         }
                     }
                 }
-                BcKind::Load(_) if driven => {
+                BcKind::Load(_) | BcKind::LoadExpr(_) if driven => {
                     return Err(Error::invalid("a boundary load belongs to the static study, not to 'driven'"));
                 }
                 BcKind::Fixed { fixed, values } if driven && (0..3).any(|k| fixed[k] && values[k] != 0.0) => {
@@ -680,83 +831,130 @@ impl Problem {
         Ok(())
     }
 
-    /// The rules of the axisymmetric study that do not need the mesh (ADR 68): no boundary load, no Floquet pair,
-    /// only zero constraints, and a layer cannot absorb towards the axis. A problem of another study passes. The mesh
-    /// rule (the half plane lies in `x >= 0`) is checked by `cross_section::solve_axisymmetric`.
+    /// The rules of the axisymmetric studies (`axisymmetric_static` and `axisymmetric_eigenfrequency`).
     pub fn check_axisymmetric(&self) -> Result<(), Error> {
         self.check_study_open_domains()?;
-        let Study::AxisymmetricEigenfrequency { azimuthal_order, .. } = self.study else {
-            return Ok(());
-        };
-        if !self.periodic.is_empty() {
-            return Err(Error::invalid(
-                "a Floquet-periodic pair has no meaning in an axisymmetric model (no translation to repeat)",
-            ));
-        }
-        for bc in &self.bcs {
-            match &bc.kind {
-                BcKind::Load(_) => return Err(Error::invalid("a boundary load belongs to the static study")),
-                BcKind::Fixed { fixed, values } => {
-                    if (0..3).any(|k| fixed[k] && values[k] != 0.0) {
+        match self.study {
+            Study::AxisymmetricStatic => {
+                if !self.periodic.is_empty() {
+                    return Err(Error::invalid(
+                        "a Floquet-periodic pair has no meaning in an axisymmetric model (no translation to repeat)",
+                    ));
+                }
+                if !self.materials.pml.is_empty() {
+                    return Err(Error::invalid(
+                        "a perfectly matched layer is used with eigenfrequency or driven studies, not axisymmetric_static",
+                    ));
+                }
+                if !self.infinite_elements.is_empty() {
+                    return Err(Error::Unsupported(
+                        "infinite_element domains are not supported in 'axisymmetric_static'".into(),
+                    ));
+                }
+                if self.uses_piezoelectric() {
+                    return Err(Error::Unsupported(
+                        "piezoelectric coupling is not supported in 'axisymmetric_static'".into(),
+                    ));
+                }
+                for bc in &self.bcs {
+                    if matches!(bc.kind, BcKind::LowReflecting) {
                         return Err(Error::invalid(
-                            "an eigenfrequency study takes zero constraints only: a fixed displacement must be 0",
+                            "a low-reflecting boundary is used with eigenfrequency or driven studies, not axisymmetric_static",
                         ));
                     }
                 }
-                BcKind::FloatingPotential { .. } | BcKind::Conductor { role: ConductorRole::Floating, .. }
-                    if azimuthal_order != 0 =>
-                {
+                Ok(())
+            }
+            Study::AxisymmetricEigenfrequency { azimuthal_order, .. } => {
+                if !self.periodic.is_empty() {
                     return Err(Error::invalid(
-                        "floating equipotential electrodes are only defined for axisymmetric azimuthal order m = 0",
+                        "a Floquet-periodic pair has no meaning in an axisymmetric model (no translation to repeat)",
                     ));
                 }
-                BcKind::LowReflecting
-                | BcKind::Symmetry { .. }
-                | BcKind::Ground
-                | BcKind::Potential(_)
-                | BcKind::SurfaceCharge(_)
-                | BcKind::FloatingPotential { .. }
-                | BcKind::Terminal { .. }
-                | BcKind::Conductor { .. } => {}
+                if self.prestress {
+                    if !self.materials.pml.is_empty() {
+                        return Err(Error::Unsupported(
+                            "prestressed axisymmetric_eigenfrequency is not supported with 'pml' domains".into(),
+                        ));
+                    }
+                    if self.uses_piezoelectric() {
+                        return Err(Error::Unsupported(
+                            "prestressed axisymmetric_eigenfrequency with piezoelectric coupling is not supported"
+                                .into(),
+                        ));
+                    }
+                }
+                for bc in &self.bcs {
+                    match &bc.kind {
+                        BcKind::Load(_) | BcKind::LoadExpr(_) if !self.prestress => {
+                            return Err(Error::invalid("a boundary load belongs to the static study"));
+                        }
+                        BcKind::Fixed { fixed, values } => {
+                            if !self.prestress && (0..3).any(|k| fixed[k] && values[k] != 0.0) {
+                                return Err(Error::invalid(
+                                    "an eigenfrequency study takes zero constraints only: a fixed displacement must be 0",
+                                ));
+                            }
+                        }
+                        BcKind::FloatingPotential { .. } | BcKind::Conductor { role: ConductorRole::Floating, .. }
+                            if azimuthal_order != 0 =>
+                        {
+                            return Err(Error::invalid(
+                                "floating equipotential electrodes are only defined for axisymmetric azimuthal order m = 0",
+                            ));
+                        }
+                        BcKind::LowReflecting
+                        | BcKind::Load(_)
+                        | BcKind::LoadExpr(_)
+                        | BcKind::Symmetry { .. }
+                        | BcKind::Ground
+                        | BcKind::Potential(_)
+                        | BcKind::SurfaceCharge(_)
+                        | BcKind::FloatingPotential { .. }
+                        | BcKind::Terminal { .. }
+                        | BcKind::Conductor { .. } => {}
+                    }
+                }
+                for (d, p) in &self.materials.pml {
+                    match p.coord {
+                        PmlCoord::Cartesian => {
+                            if p.x == PmlDir::Minus {
+                                return Err(Error::invalid(format!(
+                                    "the perfectly matched layer of domain {d} absorbs towards the axis (x = minus): a layer cannot absorb towards the axis, use plus"
+                                )));
+                            }
+                        }
+                        PmlCoord::Spherical { center, r_in, thickness } => {
+                            let scale = r_in.abs().max(thickness.abs()).max(1.0);
+                            if center[0].abs() > 1e-9 * scale {
+                                return Err(Error::invalid(format!(
+                                    "axisymmetric spherical PML on domain {d} must have its center on the symmetry axis r = 0 (got r_center = {})",
+                                    center[0]
+                                )));
+                            }
+                        }
+                        PmlCoord::Cylindrical { center, axis, r_in, r_thickness, .. } => {
+                            let scale = r_in.abs().max(r_thickness.abs()).max(1.0);
+                            if center[0].abs() > 1e-9 * scale {
+                                return Err(Error::invalid(format!(
+                                    "axisymmetric cylindrical PML on domain {d} must be centered on the symmetry axis r = 0 (got r_center = {})",
+                                    center[0]
+                                )));
+                            }
+                            let ax_xy = axis[0].hypot(axis[1]);
+                            let ax_n = (ax_xy * ax_xy + axis[2] * axis[2]).sqrt();
+                            if ax_n > 1e-30 && ax_xy > 1e-9 * ax_n {
+                                return Err(Error::invalid(format!(
+                                    "axisymmetric cylindrical PML on domain {d} must align its axis with z = [0, 0, +-1] (got {axis:?})"
+                                )));
+                            }
+                        }
+                    }
+                }
+                Ok(())
             }
+            _ => Ok(()),
         }
-        for (d, p) in &self.materials.pml {
-            match p.coord {
-                PmlCoord::Cartesian => {
-                    if p.x == PmlDir::Minus {
-                        return Err(Error::invalid(format!(
-                            "the perfectly matched layer of domain {d} absorbs towards the axis (x = minus): a layer cannot absorb towards the axis, use plus"
-                        )));
-                    }
-                }
-                PmlCoord::Spherical { center, r_in, thickness } => {
-                    let scale = r_in.abs().max(thickness.abs()).max(1.0);
-                    if center[0].abs() > 1e-9 * scale {
-                        return Err(Error::invalid(format!(
-                            "axisymmetric spherical PML on domain {d} must have its center on the symmetry axis r = 0 (got r_center = {})",
-                            center[0]
-                        )));
-                    }
-                }
-                PmlCoord::Cylindrical { center, axis, r_in, r_thickness, .. } => {
-                    let scale = r_in.abs().max(r_thickness.abs()).max(1.0);
-                    if center[0].abs() > 1e-9 * scale {
-                        return Err(Error::invalid(format!(
-                            "axisymmetric cylindrical PML on domain {d} must be centered on the symmetry axis r = 0 (got r_center = {})",
-                            center[0]
-                        )));
-                    }
-                    let ax_xy = axis[0].hypot(axis[1]);
-                    let ax_n = (ax_xy * ax_xy + axis[2] * axis[2]).sqrt();
-                    if ax_n > 1e-30 && ax_xy > 1e-9 * ax_n {
-                        return Err(Error::invalid(format!(
-                            "axisymmetric cylindrical PML on domain {d} must align its axis with z = [0, 0, +-1] (got {axis:?})"
-                        )));
-                    }
-                }
-            }
-        }
-        Ok(())
     }
 
     /// The rules of the waveguide modes study: no boundary load unless `prestress = true`, and non-zero wavevector
@@ -774,10 +972,10 @@ impl Problem {
         }
         for bc in &self.bcs {
             match &bc.kind {
-                BcKind::Load(_) if !self.prestress => {
+                BcKind::Load(_) | BcKind::LoadExpr(_) if !self.prestress => {
                     return Err(Error::invalid("a boundary load belongs to the static study"));
                 }
-                BcKind::LowReflecting | BcKind::Load(_) => {}
+                BcKind::LowReflecting | BcKind::Load(_) | BcKind::LoadExpr(_) => {}
                 BcKind::Fixed { fixed, values } => {
                     if !self.prestress && (0..3).any(|k| fixed[k] && values[k] != 0.0) {
                         return Err(Error::invalid(
@@ -792,6 +990,41 @@ impl Problem {
                 | BcKind::FloatingPotential { .. }
                 | BcKind::Terminal { .. }
                 | BcKind::Conductor { .. } => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Validates `plane = 'generalized'` (`G5-1`) and `rigid_body_removal` (`G4-1`) study/option compatibility.
+    pub fn check_static_options(&self) -> Result<(), Error> {
+        if self.plane == Plane::Generalized {
+            if !matches!(self.study, Study::Static) {
+                return Err(Error::invalid("plane = 'generalized' is only supported on the 2D 'static' study"));
+            }
+            if self.has_infinite_elements() {
+                return Err(Error::Unsupported(
+                    "plane = 'generalized' with infinite_element domains is not supported".into(),
+                ));
+            }
+            if self.uses_piezoelectric() {
+                return Err(Error::Unsupported(
+                    "plane = 'generalized' with piezoelectric coupling is not supported".into(),
+                ));
+            }
+        }
+        if self.rigid_body_removal {
+            if !matches!(self.study, Study::Static) {
+                return Err(Error::invalid("rigid_body_removal is only supported on the 'static' study"));
+            }
+            if self.has_infinite_elements() {
+                return Err(Error::invalid(
+                    "rigid_body_removal cannot be used with infinite_element domains (unbounded domain volume)",
+                ));
+            }
+            if self.uses_piezoelectric() {
+                return Err(Error::Unsupported(
+                    "rigid_body_removal with coupled piezoelectric static solves is not supported".into(),
+                ));
             }
         }
         Ok(())
@@ -857,6 +1090,81 @@ fn decode_coord_and_bounds(p: &Params, what: &str) -> Result<(PmlCoord, Option<(
     Ok((coord, bounds))
 }
 
+/// Parses `"load"` boundary condition JSON parameters into `BcKind::Load` or `BcKind::LoadExpr` (`O4-2`).
+pub(crate) fn parse_load_params_json(params: &serde_json::Value) -> Result<BcKind, Error> {
+    if params.is_null() {
+        return Ok(BcKind::Load([0.0, 0.0, 0.0]));
+    }
+    let obj = params.as_object().ok_or_else(|| Error::invalid("condition 'load': parameters must be an object"))?;
+    for k in obj.keys() {
+        if k != "traction" {
+            return Err(Error::invalid(format!("unknown parameter '{k}'")));
+        }
+    }
+    let Some(tv) = obj.get("traction").filter(|v| !v.is_null()) else {
+        return Ok(BcKind::Load([0.0, 0.0, 0.0]));
+    };
+    let arr = tv.as_array().ok_or_else(|| Error::invalid("parameter 'traction' must be a 3-element vector"))?;
+    if arr.len() != 3 {
+        return Err(Error::invalid(format!(
+            "parameter 'traction' expects 3 components [fx, fy, fz], got {}",
+            arr.len()
+        )));
+    }
+    let mut comps = [TractionComp::Const(0.0), TractionComp::Const(0.0), TractionComp::Const(0.0)];
+    let mut all_const = [0.0_f64; 3];
+    let mut has_expr = false;
+    for (i, item) in arr.iter().enumerate() {
+        if let Some(val) = item.as_f64() {
+            if !val.is_finite() {
+                return Err(Error::invalid(format!("parameter 'traction[{i}]' must be finite (got {val})")));
+            }
+            comps[i] = TractionComp::Const(val);
+            all_const[i] = val;
+        } else if let Some(expr) = item.as_str() {
+            parse_traction_formula(expr)
+                .map_err(|e| Error::invalid(format!("parameter 'traction[{i}]' formula '{expr}': {e}")))?;
+            comps[i] = TractionComp::Expr(expr.to_owned());
+            has_expr = true;
+        } else {
+            return Err(Error::invalid(format!(
+                "parameter 'traction[{i}]' must be a number or formula string in (x, y, z, r)"
+            )));
+        }
+    }
+    Ok(if has_expr { BcKind::LoadExpr(comps) } else { BcKind::Load(all_const) })
+}
+
+/// Validates `"load"` formula strings in a `ProblemSpec` and replaces string entries inside `load.traction`
+/// with `0.0` in a cloned spec so `nyx_physics::validate_spec` can validate the numeric `ParamKind::Vector` schema (`O4-2`).
+pub(crate) fn sanitize_spec_for_validate<'a>(
+    spec: &'a ProblemSpec,
+) -> Result<std::borrow::Cow<'a, ProblemSpec>, Error> {
+    let mut cloned: Option<ProblemSpec> = None;
+    for (idx, bc) in spec.bcs.iter().enumerate() {
+        if bc.kind != "load" {
+            continue;
+        }
+        parse_load_params_json(&bc.params)?;
+        if let Some(arr) = bc.params.get("traction").and_then(|v| v.as_array()) {
+            if arr.iter().any(|item| item.is_string()) {
+                let s = cloned.get_or_insert_with(|| spec.clone());
+                if let Some(target_arr) = s.bcs[idx].params.get_mut("traction").and_then(|v| v.as_array_mut()) {
+                    for item in target_arr.iter_mut() {
+                        if item.is_string() {
+                            *item = serde_json::json!(0.0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(match cloned {
+        Some(s) => std::borrow::Cow::Owned(s),
+        None => std::borrow::Cow::Borrowed(spec),
+    })
+}
+
 /// Reads the envelope. The structural checks against the descriptors (`validate_spec`) are the engine's job; this resolves names and
 /// selectors with `ctx.resolver`, takes the imported temperature from `ctx.inputs` and refuses combinations that need the study (a
 /// perfectly matched layer in a static study, or an infinite element in a dynamic study).
@@ -870,6 +1178,7 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
     let sp = Params::new(&spec.study.params, &sd.params);
     let study = match sd.kind.as_str() {
         "static" => Study::Static,
+        "axisymmetric_static" => Study::AxisymmetricStatic,
         "eigenfrequency" => {
             Study::Eigenfrequency { n_modes: sp.integer("n_modes")?.max(0) as usize, f_search: sp.number("f_search")? }
         }
@@ -957,8 +1266,12 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
     };
     let eigen = study.is_eigen();
     let driven = study.is_driven();
-    let prestress =
-        if matches!(sd.kind.as_str(), "eigenfrequency" | "modes") { sp.boolean("prestress")? } else { false };
+    let prestress = if matches!(sd.kind.as_str(), "eigenfrequency" | "axisymmetric_eigenfrequency" | "modes") {
+        sp.boolean("prestress")?
+    } else {
+        false
+    };
+    let rigid_body_removal = if sd.kind == "static" { sp.boolean("rigid_body_removal")? } else { false };
     let (damping, min_freq_hz, eigen_solver) =
         if matches!(sd.kind.as_str(), "eigenfrequency" | "axisymmetric_eigenfrequency" | "modes") {
             let dmp = match sp.text("damping")?.as_str() {
@@ -990,7 +1303,16 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
         };
     let params = sms.params();
     let pp = Params::new(&spec.params, &params);
-    let plane = if pp.text("plane")? == "stress" { Plane::Stress } else { Plane::Strain };
+    let plane = match pp.text("plane")?.as_str() {
+        "strain" | "" => Plane::Strain,
+        "stress" => Plane::Stress,
+        "generalized" => Plane::Generalized,
+        other => {
+            return Err(Error::invalid(format!(
+                "unknown plane assumption '{other}' (expected 'strain', 'stress', or 'generalized')"
+            )));
+        }
+    };
     let thermal = match pp.text("thermal")?.as_str() {
         "uniform" => Some(ThermalExpansion {
             source: ThermalSource::Uniform(pp.number("temperature")?),
@@ -1104,11 +1426,10 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                 bcs.push(Bc { labels: r.labels, kind: BcKind::Symmetry { parity } });
             }
             "load" => {
-                if !(matches!(study, Study::Static) || prestress) {
+                if !(matches!(study, Study::Static | Study::AxisymmetricStatic) || prestress) {
                     return Err(Error::invalid("a boundary load belongs to the static study"));
                 }
-                let t = p.vector("traction")?;
-                bcs.push(Bc { labels: r.labels, kind: BcKind::Load([t[0], t[1], t[2]]) });
+                bcs.push(Bc { labels: r.labels, kind: parse_load_params_json(&r.params)? });
             }
             "low_reflecting" => {
                 only_dynamic("a low-reflecting boundary")?;
@@ -1247,6 +1568,7 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
         infinite_elements,
         piezoelectric,
         prestress,
+        rigid_body_removal,
         compute_cell_fields: ctx.compute_cell_fields,
         domain_names,
         stiffness_curves,
@@ -1262,5 +1584,6 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
     problem.check_electrical()?;
     problem.check_axisymmetric()?;
     problem.check_modes()?;
+    problem.check_static_options()?;
     Ok(problem)
 }

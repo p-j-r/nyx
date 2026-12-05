@@ -2073,6 +2073,7 @@ fn build_eigen_result(
     d: usize,
     asm: &PiezoEigenAssembly,
     solved: &PiezoModeSolved,
+    m1_l2: Option<&femcore::linalg::csr::RCsr>,
     t0: Instant,
     energy_fn: &dyn Fn(&[C], &[C]) -> (f64, f64),
     fields_fn: &dyn Fn(&[C], &[C], bool) -> (Vec<Field>, Vec<CellField>),
@@ -2219,6 +2220,9 @@ fn build_eigen_result(
             format!("electrical energy share {}", j + 1),
             Scalar::Num(elec_share),
         );
+        if let Some(m1) = m1_l2 {
+            crate::solid::push_directional_shares(m1, d, n1, &u_norm, &mut scalars, &mut mode_scalars, j);
+        }
 
         solutions.push(Solution {
             label,
@@ -2370,6 +2374,10 @@ pub fn solve_piezo(mesh: &Discretisation, spec: &Problem) -> Result<SolveResult,
             lap(&mut tl, "assembly (piezo eigenfrequency)");
             let solved = solve_piezo_eigen_modes(&asm)?;
             lap(&mut tl, "Schur eigensolve");
+            let pml_cells: Vec<bool> = mesh.cell_labels.iter().map(|&l| asm.resolved_pml.contains(l)).collect();
+            let inactive_mech: Vec<i32> =
+                asm.by_dom.iter().filter(|(_, m)| !m.mech_active).map(|(&dom, _)| dom).collect();
+            let m1_l2 = crate::solid::assemble_unit_l2_mass_simplex(mesh, order, &inactive_mech, Some(&pml_cells));
             let n1 = asm.constraints.n1;
             let energy_fn = |u: &[C], p: &[C]| {
                 cell_energies_simplex(mesh, &asm.mats, order, spec.plane, spec.thickness, u, p, &asm.resolved_pml, n1)
@@ -2378,7 +2386,7 @@ pub fn solve_piezo(mesh: &Discretisation, spec: &Problem) -> Result<SolveResult,
                 let (f, c) = push_eigen_mode_fields_simplex(mesh, order, d, n1, u, p, complex_mode);
                 (f, cell_fields_of(&c))
             };
-            build_eigen_result(order, d, &asm, &solved, t0, &energy_fn, &fields_fn)
+            build_eigen_result(order, d, &asm, &solved, Some(&m1_l2), t0, &energy_fn, &fields_fn)
         }
         _ => return Err(format!("piezoelectric solver does not handle study '{}'", spec.study.kind())),
     };
@@ -2475,6 +2483,10 @@ pub fn solve_piezo_mixed(_raw_mesh: &Mesh, mixed: &MixedDiscretisation, spec: &P
             lap(&mut tl, "assembly (piezo mixed eigenfrequency)");
             let solved = solve_piezo_eigen_modes(&asm)?;
             lap(&mut tl, "Schur eigensolve");
+            let pml_cells: Vec<bool> = mixed.cell_labels.iter().map(|&l| asm.resolved_pml.contains(l)).collect();
+            let inactive_mech: Vec<i32> =
+                asm.by_dom.iter().filter(|(_, m)| !m.mech_active).map(|(&dom, _)| dom).collect();
+            let m1_l2 = crate::solid::assemble_unit_l2_mass_mixed(mixed, &dof_map, &inactive_mech, Some(&pml_cells));
             let n1 = asm.constraints.n1;
             let energy_fn = |u: &[C], p: &[C]| {
                 cell_energies_mixed(mixed, &dof_map, &asm.mats, spec.plane, spec.thickness, u, p, &asm.resolved_pml)
@@ -2482,7 +2494,7 @@ pub fn solve_piezo_mixed(_raw_mesh: &Mesh, mixed: &MixedDiscretisation, spec: &P
             let fields_fn = |u: &[C], p: &[C], complex_mode: bool| {
                 push_eigen_mode_fields_mixed(mixed, &dof_map, order, d, n1, u, p, complex_mode)
             };
-            build_eigen_result(order, d, &asm, &solved, t0, &energy_fn, &fields_fn)
+            build_eigen_result(order, d, &asm, &solved, Some(&m1_l2), t0, &energy_fn, &fields_fn)
         }
         _ => return Err(format!("piezoelectric solver does not handle study '{}'", spec.study.kind())),
     };

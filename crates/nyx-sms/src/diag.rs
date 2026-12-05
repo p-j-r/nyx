@@ -307,15 +307,19 @@ pub(crate) fn zero_search_shift<T: LinalgScalar>(k: &Csr<T>, m: &Csr<T>) -> f64 
 }
 
 /// Emits `"ignored_residual_stress"` warning whenever `residual_stress` is set on `problem` while
-/// linearized prestress (`prestress = true` on `eigenfrequency` / `modes`) is inactive.
+/// linearized prestress (`prestress = true` on `eigenfrequency` / `modes` / `axisymmetric_eigenfrequency`) is inactive.
 pub(crate) fn maybe_warn_ignored_residual_stress(problem: &crate::problem::Problem, result: &mut SolveResult) {
     let prestress_active = problem.prestress
-        && matches!(problem.study, crate::problem::Study::Eigenfrequency { .. } | crate::problem::Study::Modes { .. });
+        && matches!(
+            problem.study,
+            crate::problem::Study::Eigenfrequency { .. }
+                | crate::problem::Study::Modes { .. }
+                | crate::problem::Study::AxisymmetricEigenfrequency { .. }
+        );
     if !prestress_active && problem.has_residual_stress() {
         let diag = result.diagnostics.get_or_insert_with(SolverDiagnostics::default);
         if !diag.warnings.iter().any(|w| w.code == "ignored_residual_stress") {
-            let msg =
-                "material property 'residual_stress' is ignored without prestress = true on 'eigenfrequency' (or 'modes')";
+            let msg = "material property 'residual_stress' is ignored without prestress = true on 'eigenfrequency', 'modes', or 'axisymmetric_eigenfrequency'";
             diag.warnings.push(DiagnosticWarning {
                 code: "ignored_residual_stress".into(),
                 severity: DiagnosticSeverity::Warning,
