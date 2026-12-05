@@ -20,7 +20,7 @@ decisions:
 
 ## Entry Points
 - Binary & shell: `crates/app/src/{main,console,app,shell,calm,wfview,sheets,menu,batch}.rs`
-- Tabs, forms & 3D view: `crates/app/src/{forms,tabs,geomui,viewport,scene,state,feedback,sweepui,script,regions,tokens,theme,cvd,colormap}.rs`
+- Tabs, forms & 3D view: `crates/app/src/{forms,tabs,geomui,viewport,scene,state,feedback,picker,sweepui,tamagotchi,script,regions,tokens,theme,cvd,colormap}.rs`
 
 ## Invariants
 - UI physics/geometry forms derive dynamically from `Engine` descriptors (`forms.rs`); GUI never auto-solves or blocks on HDF5 I/O.
@@ -28,4 +28,4 @@ decisions:
 - Windows `windows_subsystem = "windows"` joins parent console cleanly on CLI flags (`--batch`, `--job`, `--worker`, `--script`).
 
 ## Known Limits
-- Phases 1 & 3 fix 60–144 Hz `open-request.json` focus-inverted polling, gate WSLg repaint bursts to `is_wslg`, cache per-generation CSG eval & undo hashes, make `ResultView::flat_fields` lazy, and read native mixed `CellMesh` viewports.
+- Phases 1 & 3 fix 60–144 Hz `open-request.json` focus-inverted polling, gate WSLg repaint bursts to `is_wslg`, cache per-generation CSG eval & undo hashes, make `ResultView::flat_fields` lazy, read native mixed `CellMesh` viewports, and pair HDF5 `ResultsPreview` / 2D `SweepPreviewCache` click-to-preview with collapsible `wf_picker` & blank-canvas `tamagotchi` critters.

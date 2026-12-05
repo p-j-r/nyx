@@ -500,8 +500,48 @@ impl App {
     /// The validated state of the result on show (productivity plan P6, ADR 91): a glyph and a word (Exploratory, Checked, Check not affordable),
     /// the engine's reason, and for a result that is not checked a button for the check with the factor and tolerance of the Study tab. Nothing
     /// is drawn for a stale result (the band above says it, and a stale result is never checked) or for a result read from a file.
+    /// Renders a calm pill banner when previewing a sweep or recorded run point so users can return to live results.
+    pub fn preview_banner(&mut self, ui: &mut egui::Ui) {
+        if !self.is_previewing() {
+            return;
+        }
+        let Some(label) = self
+            .current
+            .and_then(|i| self.results.get(i))
+            .and_then(|rv| rv.preview_label().map(str::to_string))
+        else {
+            return;
+        };
+        let ctx = ui.ctx().clone();
+        let mut back = false;
+        egui::Frame::new()
+            .fill(theme::tint(&ctx))
+            .stroke(Stroke::new(1.0, theme::accent(&ctx)))
+            .corner_radius(8)
+            .inner_margin(egui::Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.label(
+                        RichText::new(format!("Previewing: {label}"))
+                            .strong()
+                            .color(theme::accent(&ctx)),
+                    );
+                    if ui.small_button("Return to live").clicked() {
+                        back = true;
+                    }
+                });
+            });
+        if back {
+            self.return_to_live_results();
+        }
+    }
+
     pub fn validated_line(&mut self, ui: &mut egui::Ui) {
         let Some(cur) = self.current else { return };
+        if self.results[cur].is_preview() {
+            return;
+        }
         let Some(physics) = self.results[cur].physics.clone() else {
             return;
         };
@@ -656,6 +696,7 @@ mod tests {
                     error: None,
                     mesh_cells: None,
                     mesh_hash: None,
+                    run_id: None,
                     recorded: true,
                 },
                 crate::sweepui::Pt {
@@ -670,6 +711,7 @@ mod tests {
                     error: None,
                     mesh_cells: None,
                     mesh_hash: None,
+                    run_id: None,
                     recorded: false,
                 },
             ],

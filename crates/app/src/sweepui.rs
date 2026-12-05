@@ -227,6 +227,7 @@ pub struct Pt {
     pub error: Option<String>,
     pub mesh_cells: Option<u64>,
     pub mesh_hash: Option<String>,
+    pub run_id: Option<String>,
     pub recorded: bool,
 }
 
@@ -825,6 +826,7 @@ impl App {
                 error: None,
                 mesh_cells: None,
                 mesh_hash: None,
+                run_id: None,
                 recorded: false,
             })
             .collect();
@@ -889,30 +891,48 @@ impl App {
         }
         for i in finished_now {
             let Some(a) = self.sweep.as_ref() else { return };
-            let (wf, exp) = (a.wf_id.clone(), a.exp.clone());
+            let (wf, exp, a_id) = (a.wf_id.clone(), a.exp.clone(), a.id);
             let rec = a.record_of(i);
-            if let Some((rec, spec)) = rec {
-                self.record_sweep_run(&wf, &exp, rec, &spec);
+            let saved_id = if let Some((rec, spec)) = rec {
+                self.record_sweep_run(&wf, &exp, rec, &spec)
+            } else {
+                None
+            };
+            if let Some(ref rid) = saved_id {
+                if let Some(w) = self.shell.open.get_mut(&wf) {
+                    w.run_sweep_map.insert(rid.clone(), (a_id, i));
+                }
             }
             if let Some(p) = self.sweep.as_mut().and_then(|a| a.points.get_mut(i)) {
+                if saved_id.is_some() {
+                    p.run_id = saved_id;
+                }
                 p.recorded = true;
             }
         }
     }
 
-    fn record_sweep_run(&mut self, wf: &str, exp: &str, rec: RunRecord, spec: &str) {
-        let Some(w) = self.shell.open.get_mut(wf) else {
-            return;
-        };
-        let Some(d) = w.dir.as_mut() else { return };
+    fn record_sweep_run(
+        &mut self,
+        wf: &str,
+        exp: &str,
+        rec: RunRecord,
+        spec: &str,
+    ) -> Option<String> {
+        let w = self.shell.open.get_mut(wf)?;
+        let d = w.dir.as_mut()?;
         match d.record_run(exp, rec, spec) {
-            Ok(_) => {
+            Ok(saved) => {
                 if w.exp == exp {
                     w.reload_runs();
                 }
                 self.refresh_entries();
+                Some(saved.id)
             }
-            Err(e) => self.set_error(format!("Could not record a point of the sweep: {e}")),
+            Err(e) => {
+                self.set_error(format!("Could not record a point of the sweep: {e}"));
+                None
+            }
         }
     }
 
@@ -1218,7 +1238,7 @@ impl App {
             });
         if a.finished() > 0 {
             ui.add_space(6.0);
-            self.sweep_chart(ui, w);
+            self.sweep_chart(ui, w, acts);
         }
         if !a.complete() {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
@@ -1226,12 +1246,17 @@ impl App {
     }
 
     /// One chart of a metric against a swept parameter, a marker for every finished point.
-    fn sweep_chart(&self, ui: &mut egui::Ui, w: &mut OpenWf) {
+    fn sweep_chart(&self, ui: &mut egui::Ui, w: &mut OpenWf, acts: &mut Vec<crate::wfview::Act>) {
         let Some(a) = self.sweep.as_ref() else { return };
-        let done: Vec<&Pt> = a.points.iter().filter(|p| p.state == "done").collect();
+        let done: Vec<(usize, &Pt)> = a
+            .points
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.state == "done")
+            .collect();
         let mut keys: Vec<&String> = done
             .iter()
-            .flat_map(|p| p.metrics.keys())
+            .flat_map(|(_, p)| p.metrics.keys())
             .filter(|k| !matches!(k.as_str(), "dofs" | "n_solutions" | "seconds"))
             .collect();
         keys.sort();
@@ -1239,7 +1264,7 @@ impl App {
         let varies = |k: &str| {
             let v: Vec<f64> = done
                 .iter()
-                .filter_map(|p| p.metrics.get(k).copied())
+                .filter_map(|(_, p)| p.metrics.get(k).copied())
                 .collect();
             v.windows(2)
                 .any(|p| (p[0] - p[1]).abs() > 1e-12 * p[0].abs().max(1e-300))
@@ -1292,15 +1317,31 @@ impl App {
             .get(x_idx)
             .map(|(t, _)| t.name().to_string())
             .unwrap_or_else(|| a.param.clone());
-        let pts: Vec<[f64; 2]> = done
+        let mode_idx = w
+            .sweep
+            .metric
+            .strip_prefix("neff_re_")
+            .and_then(|s| s.parse::<usize>().ok())
+            .map_or(0, |k| k.saturating_sub(1));
+        struct SweepCand<'a> {
+            pt_idx: usize,
+            pt: &'a Pt,
+            coords: [f64; 2],
+        }
+        let cands: Vec<SweepCand<'_>> = done
             .iter()
-            .filter_map(|p| {
+            .filter_map(|&(pt_idx, p)| {
                 let x = p.values.get(x_idx).copied().unwrap_or(p.value);
-                p.metrics.get(&w.sweep.metric).map(|y| [x, *y])
+                p.metrics.get(&w.sweep.metric).map(|&y| SweepCand {
+                    pt_idx,
+                    pt: p,
+                    coords: [x, y],
+                })
             })
             .collect();
+        let pts: Vec<[f64; 2]> = cands.iter().map(|c| c.coords).collect();
         let c = theme::accent(ui.ctx());
-        egui_plot::Plot::new(("sweep_plot", &w.id))
+        let out = egui_plot::Plot::new(("sweep_plot", &w.id))
             .height(180.0)
             .x_axis_label(x_label)
             .allow_scroll(false)
@@ -1318,6 +1359,50 @@ impl App {
                         .shape(egui_plot::MarkerShape::Circle),
                 );
             });
+        let locked = self.busy.is_some();
+        let dragged = out.response.dragged();
+        let clicked_pos = (!dragged && out.response.clicked() && !locked)
+            .then(|| out.response.interact_pointer_pos())
+            .flatten();
+        let hovered = if dragged {
+            None
+        } else {
+            crate::wfview::pick_screen_point(
+                out.response.hover_pos(),
+                &out.transform,
+                cands.iter().map(|cand| cand.coords),
+                14.0,
+            )
+        };
+        if let Some((hi, screen_pos)) = hovered {
+            ui.painter()
+                .with_clip_rect(out.response.rect)
+                .circle_stroke(screen_pos, 8.5, egui::Stroke::new(2.0, c));
+            let cand = &cands[hi];
+            let tip = format!(
+                "{}\nmode {} · {} -> {}\nClick to preview fields",
+                cand.pt.label,
+                mode_idx + 1,
+                fmt::si(cand.coords[0], ""),
+                fmt::si(cand.coords[1], "")
+            );
+            out.response.on_hover_text(tip);
+        }
+        if let Some((ci, _)) = crate::wfview::pick_screen_point(
+            clicked_pos,
+            &out.transform,
+            cands.iter().map(|cand| cand.coords),
+            14.0,
+        ) {
+            let cand = &cands[ci];
+            acts.push(crate::wfview::Act::PreviewRunPoint {
+                label: cand.pt.label.clone(),
+                run_id: cand.pt.run_id.clone(),
+                sweep: Some((a.id, cand.pt_idx)),
+                mode_idx,
+            });
+        }
+        crate::wfview::render_preview_miss_cta(ui, w, acts, locked);
     }
 }
 
@@ -1408,6 +1493,7 @@ mod tests {
                 error: None,
                 mesh_cells: Some(1234),
                 mesh_hash: Some("deadbeef".into()),
+                run_id: None,
                 recorded: false,
             }],
         };
@@ -1515,6 +1601,7 @@ mod tests {
                 error: None,
                 mesh_cells: Some(900),
                 mesh_hash: Some("abc".into()),
+                run_id: None,
                 recorded: false,
             }],
         };
