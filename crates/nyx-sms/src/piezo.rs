@@ -262,20 +262,124 @@ pub(crate) struct PiezoComplexEigenSolved {
     pub backend: FactorBackend,
 }
 
+fn build_complex_schur_dense(
+    n_u: usize,
+    n_tot: usize,
+    k_red: &CCsr,
+    k_pp: &CCsr,
+    k_pu: &CCsr,
+) -> Result<femcore::linalg::dense::Dense<C64>, String> {
+    let mut basis = Vec::with_capacity(n_u);
+    for j in 0..n_u {
+        let mut e = vec![C64::ZERO; n_u];
+        e[j] = C64::ONE;
+        basis.push(e);
+    }
+    let p_cols = recover_phi_complex(k_pp, k_pu, &basis)?;
+    let mut k_schur = femcore::linalg::dense::Dense::zeros(n_u, n_u);
+    let mut xr = Vec::with_capacity(n_tot);
+    let mut col_buf = vec![C64::ZERO; n_tot];
+    for j in 0..n_u {
+        xr.clear();
+        xr.extend_from_slice(&basis[j]);
+        xr.extend_from_slice(&p_cols[j]);
+        k_red.spmv(&xr, &mut col_buf);
+        for i in 0..n_u {
+            k_schur[(i, j)] = col_buf[i];
+        }
+    }
+    Ok(k_schur)
+}
+
 pub(crate) fn solve_piezo_complex_schur(input: &PiezoComplexEigenInput<'_>) -> Result<PiezoComplexEigenSolved, String> {
     let (n_u, n_tot, nev, f_search) = (input.n_u, input.n_tot, input.n_modes, input.f_search);
-    if n_u == 0 {
-        return Err("no free mechanical degrees of freedom remain".into());
-    }
-    if nev < 1 || nev + 1 >= n_u {
-        return Err(format!("number of modes ({nev}) must be between 1 and free mechanical dofs - 2 ({n_u})"));
-    }
+    crate::diag::check_mode_count_for_dofs(nev, n_u, "free mechanical dofs")?;
     let k_red = input.k_red;
     let m_uu = input.m_uu_red;
     let k_pp = input.k_pp_red;
     let k_pu = input.k_pu_red;
 
     let Some(c_uu) = input.c_uu_red else {
+        if crate::diag::use_small_dense_gep(n_u, nev) {
+            let k_schur = build_complex_schur_dense(n_u, n_tot, k_red, k_pp, k_pu)?;
+            let mut m_dense = femcore::linalg::dense::Dense::zeros(n_u, n_u);
+            for i in 0..n_u {
+                let (cols, vals) = m_uu.row(i);
+                for (&col, &val) in cols.iter().zip(vals) {
+                    let j = col as usize;
+                    m_dense[(i, j)] += val;
+                }
+            }
+            let (lams, ur) = femcore::linalg::faer_glue::generalized_eig_c64(&k_schur, &m_dense)
+                .map_err(|e| format!("dense complex coupled piezo eigensolver failed: {e:?}"))?;
+            let mut raw_lams = Vec::with_capacity(n_u);
+            let mut u_raws = Vec::with_capacity(n_u);
+            for (j, &lam) in lams.iter().enumerate() {
+                if !lam.re.is_finite() || !lam.im.is_finite() {
+                    continue;
+                }
+                let mut u: Vec<C64> = (0..n_u).map(|i| ur[(i, j)]).collect();
+                let un = norm2_vec(&u);
+                if un <= 1e-300 || !un.is_finite() {
+                    continue;
+                }
+                for z in &mut u {
+                    *z /= un;
+                }
+                raw_lams.push(lam);
+                u_raws.push(u);
+            }
+            let p_vecs = recover_phi_complex(k_pp, k_pu, &u_raws)?;
+            let k_diag_scale = k_red.diagonal()[..n_u].iter().map(|z| z.norm()).fold(0.0_f64, f64::max).max(1.0);
+            let mut ku_buf = vec![C64::ZERO; n_tot];
+            let mut mu_buf = vec![C64::ZERO; n_u];
+            let mut pairs: Vec<(C64, Vec<C64>, f64)> = Vec::with_capacity(raw_lams.len());
+            for (i, &lam) in raw_lams.iter().enumerate() {
+                let mut f = lam.sqrt() / (2.0 * PI);
+                if f.re < 0.0 {
+                    f = -f;
+                }
+                let mut x_red = Vec::with_capacity(n_tot);
+                x_red.extend_from_slice(&u_raws[i]);
+                x_red.extend_from_slice(&p_vecs[i]);
+                k_red.spmv(&x_red, &mut ku_buf);
+                m_uu.spmv(&u_raws[i], &mut mu_buf);
+                let r_norm: f64 = (0..n_u).map(|r| (ku_buf[r] - lam * mu_buf[r]).norm_sqr()).sum::<f64>().sqrt();
+                let u_norm = norm2_vec(&u_raws[i]);
+                let denom =
+                    norm2_vec(&ku_buf[..n_u]) + lam.norm() * norm2_vec(&mu_buf) + k_diag_scale * u_norm * 1e-4 + 1e-300;
+                let rel_i = r_norm / denom;
+                if input.n_pairs > 0 && rel_i >= 1e-5 {
+                    continue;
+                }
+                pairs.push((f, x_red, rel_i));
+            }
+            if f_search > 0.0 {
+                pairs.sort_by(|a, b| (a.0.re - f_search).abs().total_cmp(&(b.0.re - f_search).abs()));
+            } else {
+                pairs.sort_by(|a, b| a.0.re.total_cmp(&b.0.re));
+            }
+            pairs.truncate(nev);
+            pairs.sort_by(|a, b| a.0.re.total_cmp(&b.0.re));
+            if pairs.is_empty() {
+                return Err("no eigenfrequencies converged near the shift".into());
+            }
+            return Ok(PiezoComplexEigenSolved {
+                freqs: pairs.iter().map(|(f, _, _)| *f).collect(),
+                residuals: pairs.iter().map(|(_, _, r)| *r).collect(),
+                reduced_vecs: pairs.into_iter().map(|(_, xr, _)| xr).collect(),
+                restarts: 0,
+                solver_kind: if input.is_hermitian {
+                    "schur_shift_invert_hermitian"
+                } else {
+                    "schur_shift_invert_complex"
+                },
+                dim: n_u,
+                converged: true,
+                backend: FactorBackend::default(),
+            });
+        }
+
         let sigma_phys = if f_search > 0.0 { (2.0 * PI * f_search).powi(2) } else { -1.0 };
         let lam_scale = if f_search > 0.0 {
             (2.0 * PI * f_search).powi(2).max(1.0)
@@ -379,66 +483,117 @@ pub(crate) fn solve_piezo_complex_schur(input: &PiezoComplexEigenInput<'_>) -> R
 
     let a1_uu = c_uu.map(|v| v * c(0.0, omega_0));
     let a2_uu = m_uu.map(|v| v * c(-omega_0 * omega_0, 0.0));
-    let p_prime_uu = Csr::axpby(c(1.0, 0.0), &a1_uu, s0 * 2.0, &a2_uu);
-
-    let pad_uu = |blk: &CCsr| -> CCsr {
-        let mut coo = femcore::linalg::csr::CCoo::new(n_tot, n_tot);
-        for r in 0..n_u {
-            let (cols, vals) = blk.row(r);
-            for (&col, &val) in cols.iter().zip(vals) {
-                coo.push(r, col as usize, val);
-            }
-        }
-        coo.to_csr()
-    };
-    let a1_full = pad_uu(&a1_uu);
-    let a2_full = pad_uu(&a2_uu);
-    let p_s0 = Csr::axpby(c(1.0, 0.0), &Csr::axpby(c(1.0, 0.0), k_red, s0, &a1_full), s0 * s0, &a2_full);
-
-    let d_scale = compute_piezo_complex_scaling(
-        n_tot,
-        n_u,
-        &p_s0,
-        &[(k_red, 1.0), (&a1_full, s0.norm().max(1.0)), (&a2_full, (s0 * s0).norm().max(1.0))],
-    );
-    let p_s0_hat = scale_symmetric(&p_s0, &d_scale);
-
-    let mut fac = ShiftedFactorization::new(&p_s0_hat, None, Definiteness::General)
-        .map_err(|e| format!("damped piezo QEP factorisation failed: {e}"))?;
-    fac.set_shift(C64::ZERO).map_err(|e| format!("damped piezo QEP shift failed: {e}"))?;
-
-    let nev_q = if f_search > 0.0 { nev } else { (2 * nev).min(2 * n_u - 1).max(nev) };
-    let block = nev_q.min(8).min(2 * n_u).max(1);
-    let eps = EpsOptions { which: Which::LargestMagnitude, tol: 1e-9, block_size: block, ..EpsOptions::general(nev_q) };
-    let op = SchurQepShiftInvertOp { n_u, n_tot, a2_uu: &a2_uu, p_prime_uu: &p_prime_uu, fac: &fac, d_scale: &d_scale };
-    let res = catching_cancel(|| krylov_schur(&op, None, None, &eps))?
-        .map_err(|e| format!("damped piezo QEP eigensolver failed: {e}"))?;
-
-    let th_max = res.values.iter().map(|v| v.norm()).fold(0.0_f64, f64::max);
-    let th_cut = 1e-15 * th_max;
-    let mut r0 = vec![C64::ZERO; n_u];
-    let mut r1 = vec![C64::ZERO; n_u];
-    let mut r2 = vec![C64::ZERO; n_u];
     let k_uu = crate::piezo_asm::sub_csr(k_red, 0, n_u, 0, n_u);
     let k_up = crate::piezo_asm::sub_csr(k_red, 0, n_u, n_u, n_tot);
 
-    let mut raw_modes: Vec<(C64, Vec<C64>)> = Vec::with_capacity(res.values.len());
-    for (i, &th) in res.values.iter().enumerate() {
-        if th.norm() == 0.0 || th.norm() < th_cut {
-            continue;
+    let (raw_modes, qep_restarts, qep_dim, qep_converged, qep_backend): (
+        Vec<(C64, Vec<C64>)>,
+        usize,
+        usize,
+        bool,
+        FactorBackend,
+    ) = if crate::diag::use_small_dense_gep(n_u, nev) {
+        let k_schur = build_complex_schur_dense(n_u, n_tot, k_red, k_pp, k_pu)?;
+        let n2 = 2 * n_u;
+        let mut a_comp = femcore::linalg::dense::Dense::zeros(n2, n2);
+        let mut b_comp = femcore::linalg::dense::Dense::zeros(n2, n2);
+        for i in 0..n_u {
+            a_comp[(i, n_u + i)] = C64::ONE;
+            b_comp[(i, i)] = C64::ONE;
+            for j in 0..n_u {
+                a_comp[(n_u + i, j)] = -k_schur[(i, j)];
+            }
+            let (c1, v1) = a1_uu.row(i);
+            for (&col, &val) in c1.iter().zip(v1) {
+                let j = col as usize;
+                a_comp[(n_u + i, n_u + j)] -= val;
+            }
+            let (c2, v2) = a2_uu.row(i);
+            for (&col, &val) in c2.iter().zip(v2) {
+                let j = col as usize;
+                b_comp[(n_u + i, n_u + j)] += val;
+            }
         }
-        let s = s0 + C64::ONE / th;
-        if !s.is_finite() {
-            continue;
+        let (lams, ur) = femcore::linalg::faer_glue::generalized_eig_c64(&a_comp, &b_comp)
+            .map_err(|e| format!("dense damped piezo QEP eigensolver failed: {e:?}"))?;
+        let mut modes = Vec::with_capacity(n2);
+        for (j, &s) in lams.iter().enumerate() {
+            if !s.re.is_finite() || !s.im.is_finite() {
+                continue;
+            }
+            let mut u: Vec<C64> = (0..n_u).map(|i| ur[(i, j)]).collect();
+            let un = norm2_vec(&u);
+            if un <= 1e-300 || !un.is_finite() {
+                continue;
+            }
+            for z in &mut u {
+                *z /= un;
+            }
+            modes.push((s, u));
         }
-        let u_raw = &res.vectors.col(i)[..n_u];
-        let un = norm2_vec(u_raw);
-        if un <= 1e-300 {
-            continue;
+        (modes, 0, n2, true, FactorBackend::default())
+    } else {
+        let p_prime_uu = Csr::axpby(c(1.0, 0.0), &a1_uu, s0 * 2.0, &a2_uu);
+        let pad_uu = |blk: &CCsr| -> CCsr {
+            let mut coo = femcore::linalg::csr::CCoo::new(n_tot, n_tot);
+            for r in 0..n_u {
+                let (cols, vals) = blk.row(r);
+                for (&col, &val) in cols.iter().zip(vals) {
+                    coo.push(r, col as usize, val);
+                }
+            }
+            coo.to_csr()
+        };
+        let a1_full = pad_uu(&a1_uu);
+        let a2_full = pad_uu(&a2_uu);
+        let p_s0 = Csr::axpby(c(1.0, 0.0), &Csr::axpby(c(1.0, 0.0), k_red, s0, &a1_full), s0 * s0, &a2_full);
+
+        let d_scale = compute_piezo_complex_scaling(
+            n_tot,
+            n_u,
+            &p_s0,
+            &[(k_red, 1.0), (&a1_full, s0.norm().max(1.0)), (&a2_full, (s0 * s0).norm().max(1.0))],
+        );
+        let p_s0_hat = scale_symmetric(&p_s0, &d_scale);
+
+        let mut fac = ShiftedFactorization::new(&p_s0_hat, None, Definiteness::General)
+            .map_err(|e| format!("damped piezo QEP factorisation failed: {e}"))?;
+        fac.set_shift(C64::ZERO).map_err(|e| format!("damped piezo QEP shift failed: {e}"))?;
+
+        let nev_q = if f_search > 0.0 { nev } else { (2 * nev).min(2 * n_u - 1).max(nev) };
+        let block = nev_q.min(8).min(2 * n_u).max(1);
+        let eps =
+            EpsOptions { which: Which::LargestMagnitude, tol: 1e-9, block_size: block, ..EpsOptions::general(nev_q) };
+        let op =
+            SchurQepShiftInvertOp { n_u, n_tot, a2_uu: &a2_uu, p_prime_uu: &p_prime_uu, fac: &fac, d_scale: &d_scale };
+        let res = catching_cancel(|| krylov_schur(&op, None, None, &eps))?
+            .map_err(|e| format!("damped piezo QEP eigensolver failed: {e}"))?;
+
+        let th_max = res.values.iter().map(|v| v.norm()).fold(0.0_f64, f64::max);
+        let th_cut = 1e-15 * th_max;
+        let mut modes: Vec<(C64, Vec<C64>)> = Vec::with_capacity(res.values.len());
+        for (i, &th) in res.values.iter().enumerate() {
+            if th.norm() == 0.0 || th.norm() < th_cut {
+                continue;
+            }
+            let s = s0 + C64::ONE / th;
+            if !s.is_finite() {
+                continue;
+            }
+            let u_raw = &res.vectors.col(i)[..n_u];
+            let un = norm2_vec(u_raw);
+            if un <= 1e-300 {
+                continue;
+            }
+            let u: Vec<C64> = u_raw.iter().map(|&z| z / un).collect();
+            modes.push((s, u));
         }
-        let u: Vec<C64> = u_raw.iter().map(|&z| z / un).collect();
-        raw_modes.push((s, u));
-    }
+        (modes, res.iterations, res.ncv, res.reason == EpsReason::Converged, fac.stats().backend)
+    };
+
+    let mut r0 = vec![C64::ZERO; n_u];
+    let mut r1 = vec![C64::ZERO; n_u];
+    let mut r2 = vec![C64::ZERO; n_u];
     let u_batch: Vec<Vec<C64>> = raw_modes.iter().map(|(_, u)| u.clone()).collect();
     let p_batch = recover_phi_complex(k_pp, k_pu, &u_batch)?;
 
@@ -501,11 +656,11 @@ pub(crate) fn solve_piezo_complex_schur(input: &PiezoComplexEigenInput<'_>) -> R
         freqs: candidates.iter().map(|(f, _, _)| *f).collect(),
         residuals: candidates.iter().map(|(_, _, r)| *r).collect(),
         reduced_vecs: candidates.into_iter().map(|(_, xr, _)| xr).collect(),
-        restarts: res.iterations,
+        restarts: qep_restarts,
         solver_kind: "schur_shift_invert_qep",
-        dim: res.ncv,
-        converged: res.reason == EpsReason::Converged,
-        backend: fac.stats().backend,
+        dim: qep_dim,
+        converged: qep_converged,
+        backend: qep_backend,
     })
 }
 
@@ -530,54 +685,110 @@ pub(crate) fn solve_piezo_eigen_modes(asm: &PiezoEigenAssembly) -> Result<PiezoM
     if !asm.is_complex {
         let k_red = asm.k_red_real.as_ref().expect("real K_red");
         let m_uu = asm.m_uu_red_real.as_ref().expect("real M_uu_red");
-        let sigma_phys = if f_search > 0.0 { (2.0 * PI * f_search).powi(2) } else { -1.0 };
-        let lam_scale = if f_search > 0.0 {
-            (2.0 * PI * f_search).powi(2).max(1.0)
-        } else {
-            estimate_omega2_scale(k_red, m_uu, n_u)
-        };
-        let sigma_dimless = if f_search > 0.0 { sigma_phys / lam_scale } else { -1e-4 };
-        let m_uu_scaled = m_uu.map(|v| v * lam_scale);
-        let mut m_full_coo = femcore::linalg::csr::Coo::new(n_tot, n_tot);
-        for r in 0..n_u {
-            let (cols, vals) = m_uu_scaled.row(r);
-            for (&col, &val) in cols.iter().zip(vals) {
-                m_full_coo.push(r, col as usize, val);
-            }
-        }
-        let m_full = m_full_coo.to_csr();
-        let d_scale =
-            compute_piezo_real_scaling(n_tot, n_u, k_red, &[(k_red, 1.0), (&m_full, sigma_dimless.abs().max(1.0))]);
-        let k_hat = scale_symmetric(k_red, &d_scale);
-        let m_hat = scale_symmetric(&m_full, &d_scale);
+        let (mut modes, restarts, kdim, converged, backend): (Vec<(f64, Vec<f64>)>, usize, usize, bool, FactorBackend) =
+            if crate::diag::use_small_dense_gep(n_u, nev) {
+                let k_pp = asm.k_pp_red_real.as_ref().expect("real K_pp_red");
+                let k_pu = asm.k_pu_red_real.as_ref().expect("real K_pu_red");
+                let mut basis = Vec::with_capacity(n_u);
+                for j in 0..n_u {
+                    let mut e = vec![0.0; n_u];
+                    e[j] = 1.0;
+                    basis.push(e);
+                }
+                let p_cols = recover_phi_real(k_pp, k_pu, &basis)?;
+                let mut k_schur = vec![0.0; n_u * n_u];
+                let mut xr = Vec::with_capacity(n_tot);
+                let mut col_buf = vec![0.0; n_tot];
+                for j in 0..n_u {
+                    xr.clear();
+                    xr.extend_from_slice(&basis[j]);
+                    xr.extend_from_slice(&p_cols[j]);
+                    k_red.spmv(&xr, &mut col_buf);
+                    for i in 0..n_u {
+                        k_schur[i * n_u + j] = col_buf[i];
+                    }
+                }
+                for i in 0..n_u {
+                    for j in (i + 1)..n_u {
+                        let avg = 0.5 * (k_schur[i * n_u + j] + k_schur[j * n_u + i]);
+                        k_schur[i * n_u + j] = avg;
+                        k_schur[j * n_u + i] = avg;
+                    }
+                }
+                let mut m_dense = vec![0.0; n_u * n_u];
+                for i in 0..n_u {
+                    let (cols, vals) = m_uu.row(i);
+                    for (&col, &val) in cols.iter().zip(vals) {
+                        m_dense[i * n_u + col as usize] += val;
+                    }
+                }
+                let (vals_all, vecs_all) = femcore::linalg::driver::dense_gen_eigh(&k_schur, &m_dense, n_u)?;
+                let modes: Vec<(f64, Vec<f64>)> = vals_all
+                    .into_iter()
+                    .zip(vecs_all)
+                    .filter(|(lam, _)| lam.is_finite())
+                    .map(|(lam, u)| (lam.max(0.0).sqrt() / (2.0 * PI), u))
+                    .collect();
+                (modes, 0, n_u, true, FactorBackend::default())
+            } else {
+                let sigma_phys = if f_search > 0.0 { (2.0 * PI * f_search).powi(2) } else { -1.0 };
+                let lam_scale = if f_search > 0.0 {
+                    (2.0 * PI * f_search).powi(2).max(1.0)
+                } else {
+                    estimate_omega2_scale(k_red, m_uu, n_u)
+                };
+                let sigma_dimless = if f_search > 0.0 { sigma_phys / lam_scale } else { -1e-4 };
+                let m_uu_scaled = m_uu.map(|v| v * lam_scale);
+                let mut m_full_coo = femcore::linalg::csr::Coo::new(n_tot, n_tot);
+                for r in 0..n_u {
+                    let (cols, vals) = m_uu_scaled.row(r);
+                    for (&col, &val) in cols.iter().zip(vals) {
+                        m_full_coo.push(r, col as usize, val);
+                    }
+                }
+                let m_full = m_full_coo.to_csr();
+                let d_scale = compute_piezo_real_scaling(
+                    n_tot,
+                    n_u,
+                    k_red,
+                    &[(k_red, 1.0), (&m_full, sigma_dimless.abs().max(1.0))],
+                );
+                let k_hat = scale_symmetric(k_red, &d_scale);
+                let m_hat = scale_symmetric(&m_full, &d_scale);
 
-        let mut fac = ShiftedFactorization::new(&k_hat, Some(&m_hat), Definiteness::General)
-            .map_err(|e| format!("coupled piezo factorisation failed: {e}"))?;
-        fac.set_shift(sigma_dimless).map_err(|e| format!("coupled piezo shifted factorisation failed: {e}"))?;
+                let mut fac = ShiftedFactorization::new(&k_hat, Some(&m_hat), Definiteness::General)
+                    .map_err(|e| format!("coupled piezo factorisation failed: {e}"))?;
+                fac.set_shift(sigma_dimless).map_err(|e| format!("coupled piezo shifted factorisation failed: {e}"))?;
 
-        let block = nev.min(8).min(n_u);
-        let eps =
-            EpsOptions { which: Which::LargestMagnitude, tol: 1e-10, block_size: block, ..EpsOptions::hermitian(nev) };
-        let op = SchurShiftInvertOp { n_u, n_tot, m_uu_scaled: &m_uu_scaled, fac: &fac, d_scale: &d_scale };
-        let weight: Option<&dyn LinearOperator<f64>> = Some(&m_uu_scaled);
-        let res = catching_cancel(|| krylov_schur(&op, weight, None, &eps))?
-            .map_err(|e| format!("coupled piezo eigensolver failed: {e}"))?;
+                let block = nev.min(8).min(n_u);
+                let eps = EpsOptions {
+                    which: Which::LargestMagnitude,
+                    tol: 1e-10,
+                    block_size: block,
+                    ..EpsOptions::hermitian(nev)
+                };
+                let op = SchurShiftInvertOp { n_u, n_tot, m_uu_scaled: &m_uu_scaled, fac: &fac, d_scale: &d_scale };
+                let weight: Option<&dyn LinearOperator<f64>> = Some(&m_uu_scaled);
+                let res = catching_cancel(|| krylov_schur(&op, weight, None, &eps))?
+                    .map_err(|e| format!("coupled piezo eigensolver failed: {e}"))?;
 
-        let th_max = res.values.iter().map(|v| v.norm()).fold(0.0_f64, f64::max);
-        let th_cut = 1e-15 * th_max;
-        let mut modes: Vec<(f64, Vec<f64>)> = Vec::with_capacity(res.values.len());
-        for (i, &th) in res.values.iter().enumerate() {
-            if th.norm() == 0.0 || th.norm() < th_cut {
-                continue;
-            }
-            let mu = sigma_dimless + 1.0 / th.re;
-            if !mu.is_finite() {
-                continue;
-            }
-            let lam = mu * lam_scale;
-            let f = lam.max(0.0).sqrt() / (2.0 * PI);
-            modes.push((f, res.vectors.col(i).to_vec()));
-        }
+                let th_max = res.values.iter().map(|v| v.norm()).fold(0.0_f64, f64::max);
+                let th_cut = 1e-15 * th_max;
+                let mut modes: Vec<(f64, Vec<f64>)> = Vec::with_capacity(res.values.len());
+                for (i, &th) in res.values.iter().enumerate() {
+                    if th.norm() == 0.0 || th.norm() < th_cut {
+                        continue;
+                    }
+                    let mu = sigma_dimless + 1.0 / th.re;
+                    if !mu.is_finite() {
+                        continue;
+                    }
+                    let lam = mu * lam_scale;
+                    let f = lam.max(0.0).sqrt() / (2.0 * PI);
+                    modes.push((f, res.vectors.col(i).to_vec()));
+                }
+                (modes, res.iterations, res.ncv, res.reason == EpsReason::Converged, fac.stats().backend)
+            };
         if f_search > 0.0 {
             modes.sort_by(|a, b| (a.0 - f_search).abs().total_cmp(&(b.0 - f_search).abs()));
         } else {
@@ -621,11 +832,11 @@ pub(crate) fn solve_piezo_eigen_modes(asm: &PiezoEigenAssembly) -> Result<PiezoM
             reduced_vecs,
             full_vecs,
             residuals,
-            restarts: res.iterations,
+            restarts,
             solver_kind: "schur_shift_invert_hermitian",
-            dim: res.ncv,
-            converged: res.reason == EpsReason::Converged,
-            backend: fac.stats().backend,
+            dim: kdim,
+            converged,
+            backend,
         });
     }
 
@@ -2034,7 +2245,13 @@ fn build_eigen_result(
             Scalar::Num(elec_share),
         );
 
-        solutions.push(Solution { label, fields, cell_fields, value: Some(val_f), ..Default::default() });
+        solutions.push(Solution {
+            label,
+            fields,
+            cell_fields,
+            value: Some(val_f),
+            eigenvalue: Some([val_f, if report_complex { raw_f.im } else { 0.0 }]),
+        });
     }
 
     let mut log = asm.diagnostics.clone();
@@ -2083,6 +2300,8 @@ fn build_eigen_result(
     let (diagnostics, error_budget) = diag.finish();
 
     SolveResult {
+        physics: "sms".into(),
+        study: "eigenfrequency".into(),
         order: order as u8,
         dim: d as u8,
         solutions,
@@ -2093,7 +2312,6 @@ fn build_eigen_result(
         dofs: asm.constraints.n_tot,
         diagnostics: Some(diagnostics),
         error_budget: Some(error_budget),
-        ..Default::default()
     }
 }
 
@@ -2106,7 +2324,7 @@ pub fn solve_piezo(mesh: &Discretisation, spec: &Problem) -> Result<SolveResult,
     let mut tl = t0;
     let order = spec.order;
     let d = mesh.dim;
-    match &spec.study {
+    let mut res = match &spec.study {
         crate::problem::Study::Static => {
             let asm = {
                 let _s = progress::stage("coupled piezoelectric static assembly (simplex)");
@@ -2156,7 +2374,9 @@ pub fn solve_piezo(mesh: &Discretisation, spec: &Problem) -> Result<SolveResult,
                 solver_desc
             ));
             let (diagnostics, error_budget) = diag.finish();
-            Ok(SolveResult {
+            SolveResult {
+                physics: "sms".into(),
+                study: "static".into(),
                 order: order as u8,
                 dim: d as u8,
                 solutions: vec![Solution { label: "static".into(), fields, cell_fields, ..Default::default() }],
@@ -2167,7 +2387,7 @@ pub fn solve_piezo(mesh: &Discretisation, spec: &Problem) -> Result<SolveResult,
                 diagnostics: Some(diagnostics),
                 error_budget: Some(error_budget),
                 ..Default::default()
-            })
+            }
         }
         crate::problem::Study::Eigenfrequency { .. } => {
             let asm = assemble_piezo_eigen_simplex(mesh, spec)?;
@@ -2182,10 +2402,12 @@ pub fn solve_piezo(mesh: &Discretisation, spec: &Problem) -> Result<SolveResult,
                 let (f, c) = push_eigen_mode_fields_simplex(mesh, order, d, n1, u, p, complex_mode);
                 (f, cell_fields_of(&c))
             };
-            Ok(build_eigen_result(order, d, &asm, &solved, t0, &energy_fn, &fields_fn))
+            build_eigen_result(order, d, &asm, &solved, t0, &energy_fn, &fields_fn)
         }
-        _ => Err(format!("piezoelectric solver does not handle study '{}'", spec.study.kind())),
-    }
+        _ => return Err(format!("piezoelectric solver does not handle study '{}'", spec.study.kind())),
+    };
+    crate::diag::finalize_sms_result(spec, &mut res);
+    Ok(res)
 }
 
 /// Solves a coupled piezoelectric static or eigenfrequency problem natively on [`MixedDiscretisation`].
@@ -2201,7 +2423,7 @@ pub fn solve_piezo_mixed(raw_mesh: &Mesh, mixed: &MixedDiscretisation, spec: &Pr
     let dof_map = MixedLagrangeDofMap::new(mixed, space);
     let (simplex, proj) = MixedToSimplexProjector::from_mesh(raw_mesh, mixed).map_err(|e| e.to_string())?;
 
-    match &spec.study {
+    let mut res = match &spec.study {
         crate::problem::Study::Static => {
             if spec.solver == LinearSolver::Iterative {
                 return Err(
@@ -2258,7 +2480,9 @@ pub fn solve_piezo_mixed(raw_mesh: &Mesh, mixed: &MixedDiscretisation, spec: &Pr
             let mut diag = crate::diag::SmsDiag::new(chk.solver_kind);
             diag.absorb_direct(&chk);
             let (diagnostics, error_budget) = diag.finish();
-            Ok(SolveResult {
+            SolveResult {
+                physics: "sms".into(),
+                study: "static".into(),
                 order: order as u8,
                 dim: d as u8,
                 solutions: vec![Solution { label: "static".into(), fields, cell_fields, ..Default::default() }],
@@ -2269,7 +2493,7 @@ pub fn solve_piezo_mixed(raw_mesh: &Mesh, mixed: &MixedDiscretisation, spec: &Pr
                 diagnostics: Some(diagnostics),
                 error_budget: Some(error_budget),
                 ..Default::default()
-            })
+            }
         }
         crate::problem::Study::Eigenfrequency { .. } => {
             let asm = assemble_piezo_eigen_mixed(mixed, &dof_map, spec)?;
@@ -2283,10 +2507,12 @@ pub fn solve_piezo_mixed(raw_mesh: &Mesh, mixed: &MixedDiscretisation, spec: &Pr
             let fields_fn = |u: &[C], p: &[C], complex_mode: bool| {
                 push_eigen_mode_fields_mixed(mixed, &dof_map, &simplex, &proj, order, d, n1, u, p, complex_mode)
             };
-            Ok(build_eigen_result(order, d, &asm, &solved, t0, &energy_fn, &fields_fn))
+            build_eigen_result(order, d, &asm, &solved, t0, &energy_fn, &fields_fn)
         }
-        _ => Err(format!("piezoelectric solver does not handle study '{}'", spec.study.kind())),
-    }
+        _ => return Err(format!("piezoelectric solver does not handle study '{}'", spec.study.kind())),
+    };
+    crate::diag::finalize_sms_result(spec, &mut res);
+    Ok(res)
 }
 
 #[cfg(test)]

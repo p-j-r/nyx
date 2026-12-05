@@ -80,6 +80,7 @@ pub fn solve_axisymmetric(mesh: &Discretisation, problem: &Problem) -> Result<So
     if problem.plane != Plane::Strain || problem.thickness != 1.0 {
         result.log.push("axisymmetric study: the 2D parameters plane and thickness are not used".into());
     }
+    crate::diag::finalize_sms_result(problem, &mut result);
     Ok(result)
 }
 
@@ -103,6 +104,7 @@ pub fn solve_axisymmetric_mixed(
     if problem.plane != Plane::Strain || problem.thickness != 1.0 {
         result.log.push("axisymmetric study: the 2D parameters plane and thickness are not used".into());
     }
+    crate::diag::finalize_sms_result(problem, &mut result);
     Ok(result)
 }
 
@@ -122,6 +124,7 @@ pub fn solve_waveguide_modes(mesh: &Discretisation, problem: &Problem) -> Result
     if problem.plane != Plane::Strain || problem.thickness != 1.0 {
         result.log.push("waveguide modes study: the 2D parameters plane and thickness are not used".into());
     }
+    crate::diag::finalize_sms_result(problem, &mut result);
     Ok(result)
 }
 
@@ -144,6 +147,7 @@ pub fn solve_waveguide_modes_mixed(
     if problem.plane != Plane::Strain || problem.thickness != 1.0 {
         result.log.push("waveguide modes study: the 2D parameters plane and thickness are not used".into());
     }
+    crate::diag::finalize_sms_result(problem, &mut result);
     Ok(result)
 }
 
@@ -324,20 +328,13 @@ pub fn solve_cross_section_mixed(
             relations.extend(mixed_nodal_relations(mixed, &dof_map, 3, p)?);
         }
     }
-    let c_lrb = if lrb_labels.is_empty() {
+    let c_lrb_real = if lrb_labels.is_empty() {
         None
     } else {
-        Some(to_complex(&crate::lrb::damping_matrix_mixed_weighted(
-            mixed,
-            &dof_map,
-            &c6,
-            &rho,
-            &lrb_labels,
-            3,
-            1.0,
-            is_axisym,
-        )))
+        Some(crate::lrb::damping_matrix_mixed_weighted(mixed, &dof_map, &c6, &rho, &lrb_labels, 3, 1.0, is_axisym))
     };
+    let c_lrb = c_lrb_real.as_ref().map(to_complex);
+    let has_visc_c = c_visc.is_some();
     let c_full = match (c_visc, c_lrb) {
         (Some(cv), Some(cl)) => Some(CCsr::axpby(c(1.0, 0.0), &cv, c(1.0, 0.0), &cl)),
         (Some(cv), None) => Some(cv),
@@ -353,8 +350,9 @@ pub fn solve_cross_section_mixed(
         let pm = red.prolong();
         let kf = femcore::periodic::congruence(&pm, &k);
         let mf = femcore::periodic::congruence(&pm, &mc);
+        let cf = if !has_visc_c { c_lrb_real.as_ref().and_then(|cl| red.congruence_real(cl).ok()) } else { None };
         let cf_complex = c_full.as_ref().map(|cf| femcore::periodic::congruence(&pm, cf));
-        (vec![], kf, mf, None, cf_complex, Some(red))
+        (vec![], kf, mf, cf, cf_complex, Some(red))
     } else {
         let free = free_dofs(n, &fixed);
         if n_modes < 1 || n_modes + 1 >= free.len() {
@@ -362,8 +360,9 @@ pub fn solve_cross_section_mixed(
         }
         let kf = k.submatrix(&free, &free);
         let mf = mc.submatrix(&free, &free);
+        let cf = if !has_visc_c { c_lrb_real.as_ref().map(|cl| cl.submatrix(&free, &free)) } else { None };
         let cf_complex = c_full.as_ref().map(|cf| cf.submatrix(&free, &free));
-        (free, kf, mf, None, cf_complex, None)
+        (free, kf, mf, cf, cf_complex, None)
     };
 
     let has_loss = pml_cells.iter().any(|&p| p) || !lrb_labels.is_empty() || has_sloss || has_visc;
@@ -561,13 +560,15 @@ pub fn assemble_cross_section(
             relations.extend(femcore::periodic::nodal_relations(mesh, order, 3, &mt, p.phase)?);
         }
     }
-    let c_lrb = if lrb_labels.is_empty() {
+    let c_lrb_real = if lrb_labels.is_empty() {
         None
     } else if is_axisym {
-        Some(to_complex(&crate::lrb::damping_matrix_axisym(mesh, &c6, &rho, &lrb_labels, order, 3)))
+        Some(crate::lrb::damping_matrix_axisym(mesh, &c6, &rho, &lrb_labels, order, 3))
     } else {
-        Some(to_complex(&crate::lrb::damping_matrix(mesh, &c6, &rho, &lrb_labels, order, 3)))
+        Some(crate::lrb::damping_matrix(mesh, &c6, &rho, &lrb_labels, order, 3))
     };
+    let c_lrb = c_lrb_real.as_ref().map(to_complex);
+    let has_visc_c = c_visc.is_some();
     let c_full = match (c_visc, c_lrb) {
         (Some(cv), Some(cl)) => Some(CCsr::axpby(c(1.0, 0.0), &cv, c(1.0, 0.0), &cl)),
         (Some(cv), None) => Some(cv),
@@ -582,8 +583,9 @@ pub fn assemble_cross_section(
         let pm = red.prolong();
         let kf = femcore::periodic::congruence(&pm, &k);
         let mf = femcore::periodic::congruence(&pm, &mc);
+        let cf = if !has_visc_c { c_lrb_real.as_ref().and_then(|cl| red.congruence_real(cl).ok()) } else { None };
         let cf_complex = c_full.as_ref().map(|cf| femcore::periodic::congruence(&pm, cf));
-        (vec![], kf, mf, None, cf_complex, Some(red))
+        (vec![], kf, mf, cf, cf_complex, Some(red))
     } else {
         let free = free_dofs(n, &fixed);
         if n_modes < 1 || n_modes + 1 >= free.len() {
@@ -591,8 +593,9 @@ pub fn assemble_cross_section(
         }
         let kf = k.submatrix(&free, &free);
         let mf = mc.submatrix(&free, &free);
+        let cf = if !has_visc_c { c_lrb_real.as_ref().map(|cl| cl.submatrix(&free, &free)) } else { None };
         let cf_complex = c_full.as_ref().map(|cf| cf.submatrix(&free, &free));
-        (free, kf, mf, None, cf_complex, None)
+        (free, kf, mf, cf, cf_complex, None)
     };
     let has_loss = pml_cells.iter().any(|&p| p) || !lrb_labels.is_empty() || has_sloss || has_visc;
     let diagnostics = resolved.map_or_else(Vec::new, |r| r.diagnostics);

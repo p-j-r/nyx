@@ -431,7 +431,17 @@ pub fn resolve_domain_mats_with_u_domains(
             (er, ei)
         };
 
-        let eta_s_eff = if mech_active { an.map_or(0.0, material::Anisotropy::effective_loss_factor) } else { 0.0 };
+        let eta_s_eff = if mech_active {
+            let an_loss = an.map_or(0.0, material::Anisotropy::effective_loss_factor);
+            let scalar_eta = if an.is_some_and(|a| a.loss_factor.is_some()) {
+                0.0
+            } else {
+                materials.get(dom, "eta_s").or_else(|| materials.get(dom, "loss_factor")).unwrap_or(0.0).max(0.0)
+            };
+            an_loss + scalar_eta
+        } else {
+            0.0
+        };
         out.insert(dom, PiezoCellMat { c6, e, eps_re, eps_im, eta, eta_s_eff, rho, mech_active, elec_active });
     }
     Ok(out)
