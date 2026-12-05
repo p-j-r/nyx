@@ -4,62 +4,124 @@
 {% block description %}{{ section.description | default(value=config.description) }}{% endblock description %}
 
 {% block content %}
-<div class="container">
-  <header class="page-head">
-    <div class="kicker">
-      <span class="kicker-rule" aria-hidden="true"></span>
-      <span>{{ section.extra.kicker | default(value="ENGINEERING NOTES") }}</span>
+{% set note_count = section.pages | length %}
+
+<div class="container" data-filter-root>
+  <header class="page-head tutorials-head">
+    <div class="tutorials-head-top">
+      <div>
+        <div class="kicker">
+          <span class="kicker-rule" aria-hidden="true"></span>
+          <span>{{ section.extra.kicker | default(value="ENGINEERING NOTES · SOLVER ARCHITECTURE & V&V") }}</span>
+        </div>
+        <h1>{{ section.title }}</h1>
+        {% if section.description %}
+          <p class="lead">{{ section.description }}</p>
+        {% endif %}
+      </div>
+      <div class="tutorials-head-meta tabular">
+        <span>{{ note_count }} Engineering Notes</span>
+        <span class="tutorials-filter-count" data-filter-count aria-live="polite">{{ note_count }} / {{ note_count }}</span>
+      </div>
     </div>
-    <h1>{{ section.title }}</h1>
-    {% if section.description %}
-      <p class="lead">{{ section.description }}</p>
+
+    {% if note_count > 0 %}
+      <div class="filter-pills" role="group" aria-label="Filter engineering notes by topic">
+        <button type="button" class="filter-pill" data-filter-btn data-filter-group="topic" data-filter-value="all" aria-pressed="true">All · {{ note_count }}</button>
+        <button type="button" class="filter-pill" data-filter-btn data-filter-group="topic" data-filter-value="ems" aria-pressed="false">Electromagnetics &amp; cQED</button>
+        <button type="button" class="filter-pill" data-filter-btn data-filter-group="topic" data-filter-value="sms" aria-pressed="false">Mechanics &amp; PML</button>
+        <button type="button" class="filter-pill" data-filter-btn data-filter-group="topic" data-filter-value="core" aria-pressed="false">Linear Algebra &amp; Core</button>
+        <button type="button" class="filter-pill" data-filter-btn data-filter-group="topic" data-filter-value="vv" aria-pressed="false">V&amp;V &amp; Bounds</button>
+      </div>
     {% endif %}
   </header>
 
-  {% if section.content %}
-    <div class="prose" style="margin-bottom: 2rem;">
-      {{ section.content | safe }}
-    </div>
-  {% endif %}
+  {% if note_count > 0 %}
+    {% set ordered_notes = section.pages | sort(attribute="extra.note_number") %}
+    <section class="tutorials-band tutorials-band--last" data-filter-section>
+      <div class="section-head tutorials-band-head">
+        <div class="kicker" style="margin-bottom: 0;">
+          <span class="kicker-rule" aria-hidden="true"></span>
+          <span>TECHNICAL MONOGRAPHS · NOTE 01–{% if note_count < 10 %}0{% endif %}{{ note_count }}</span>
+        </div>
+        <span class="section-index">Equations · Benchmarks · Source modules · Honest limits</span>
+      </div>
 
-  {% if section.pages | length > 0 %}
-    <div>
-      {% for note in section.pages %}
-        <article class="note-list-item">
-          <div class="note-list-index tabular">
-            <div>NOTE {% if loop.index < 10 %}0{% endif %}{{ loop.index }}</div>
-            {% if note.date %}
-              <div>{{ note.date | date(format="%Y-%m-%d") }}</div>
+      <div class="tutorial-list">
+        <div class="tutorial-list-inner">
+          {% for note in ordered_notes %}
+            {% set note_num = note.extra.note_number | default(value="") %}
+            {% if note_num == "" %}
+              {% if loop.index < 10 %}{% set note_num = "0" ~ loop.index %}{% else %}{% set note_num = "" ~ loop.index %}{% endif %}
             {% endif %}
-            <div>{{ note.reading_time }} min read</div>
-          </div>
-          <div>
-            {% if note.extra.kicker %}
-              <div class="kicker" style="margin-bottom: 0.35rem;">
-                <span>{{ note.extra.kicker }}</span>
+            {% set crates_str = note.extra.crates | default(value="") %}
+            {% set blob = (note.title ~ " " ~ note.description | default(value="") ~ " " ~ crates_str) | lower %}
+            {% set_global topics = "" %}
+            {% if "nyx-ems" in blob or "nyx-dfs" in blob or "electrostatic" in blob or "waveguide" in blob or "cavity" in blob or "cqed" in blob or "fluxonium" in blob or "hamiltonian" in blob %}
+              {% set_global topics = topics ~ " ems" %}
+            {% endif %}
+            {% if "nyx-sms" in blob or "anchor" in blob or "pml" in blob or "elastic" in blob or "mixed" in blob %}
+              {% set_global topics = topics ~ " sms" %}
+            {% endif %}
+            {% if "linalg" in blob or "nyx-engine" in blob or "nyx-storage" in blob or "nyx-script" in blob or "nyx-mcp" in blob or "meshing" in blob or "femcore::par" in blob %}
+              {% set_global topics = topics ~ " core" %}
+            {% endif %}
+            {% if "vvuq" in blob or "asme" in blob or "prager" in blob or "bounds" in blob or "survived" in blob %}
+              {% set_global topics = topics ~ " vv" %}
+            {% endif %}
+
+            <article class="tutorial-row"
+                     data-filter-item
+                     data-topic="{{ topics | trim }}"
+                     data-search="{{ note.title }} {{ note.description | default(value='') }} {{ crates_str }}">
+              <div class="tutorial-row-meta tabular">
+                <div class="tutorial-row-num">NOTE {{ note_num }}</div>
+                <div class="tutorial-row-sub">
+                  {% if note.date %}{{ note.date | date(format="%Y-%m-%d") }} · {% endif %}{% if note.extra.reading_time is defined %}{{ note.extra.reading_time }}{% else %}{{ note.reading_time }} min{% endif %}
+                </div>
               </div>
-            {% endif %}
-            <h2 style="margin-bottom: 0.45rem;">
-              <a href="{{ note.permalink }}" style="text-decoration: none; color: var(--color-text);">{{ note.title }}</a>
-            </h2>
-            {% if note.description %}
-              <p style="color: var(--color-muted); max-width: 64ch; margin-bottom: 0.65rem;">{{ note.description }}</p>
-            {% endif %}
-            <div style="display: flex; flex-wrap: wrap; gap: 0.4rem; align-items: center;">
-              <a class="btn btn-mono" href="{{ note.permalink }}">Read note →</a>
-              {% if note.taxonomies.tags is defined %}
-                {% for tag in note.taxonomies.tags %}
-                  <span class="chip">{{ tag }}</span>
-                {% endfor %}
-              {% endif %}
-            </div>
-          </div>
-        </article>
-      {% endfor %}
+
+              <div class="tutorial-row-body">
+                <h2 class="tutorial-row-title">
+                  <a href="{{ note.permalink }}">{{ note.title }}</a>
+                </h2>
+                {% if note.description %}
+                  <p class="tutorial-row-desc">{{ note.description }}</p>
+                {% endif %}
+                {% if crates_str != "" %}
+                  <div class="tutorial-row-chips">
+                    {% for crate_name in crates_str | split(pat=" · ") %}
+                      {% if loop.index <= 4 %}
+                        <span class="chip">{{ crate_name }}</span>
+                      {% endif %}
+                    {% endfor %}
+                  </div>
+                {% endif %}
+              </div>
+
+              <div class="tutorial-row-action">
+                <a class="btn btn-mono tutorial-start-btn"
+                   href="{{ note.permalink }}"
+                   aria-label="Read Note {{ note_num }}: {{ note.title }}">Read <span aria-hidden="true">→</span></a>
+              </div>
+            </article>
+          {% endfor %}
+        </div>
+      </div>
+    </section>
+
+    <div class="empty-state" data-filter-empty hidden>
+      No engineering notes match the selected filter.
     </div>
   {% else %}
     <div class="empty-state">
       No engineering notes published yet.
+    </div>
+  {% endif %}
+
+  {% if section.content %}
+    <div class="tutorials-intro-note">
+      {{ section.content | safe }}
     </div>
   {% endif %}
 </div>

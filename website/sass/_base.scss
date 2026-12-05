@@ -32,8 +32,8 @@
   --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   --font-mono: "IBM Plex Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 
-  --radius-hairline: 2px;
-  --radius-card: 3px;
+  --radius-hairline: 5px;
+  --radius-card: 10px;
   --shadow-offset: 3px 3px 0 var(--color-brand-shadow);
   --shadow-offset-sm: 2px 2px 0 var(--color-brand-shadow);
 
@@ -257,6 +257,22 @@ pre {
   padding: 0.25rem 0;
 }
 
+.katex .katex-mathml {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+picture {
+  display: contents;
+}
+
 pre code {
   background: transparent;
   border: 0;
@@ -304,4 +320,29 @@ svg {
   clip: rect(0, 0, 0, 0);
   white-space: nowrap;
   border: 0;
+}
+
+// Progressive enhancement: G2 continuous-curvature squircle corners where supported
+@supports (corner-shape: squircle) {
+  .card,
+  .specimen-card,
+  .specimen-plate,
+  .plate-slideshow,
+  .solver-log,
+  .dest-card,
+  .tutorial-list,
+  .filter-toolbar,
+  .spec-ledger,
+  .callout,
+  .platform-tabs,
+  .vv-banner,
+  .search-input,
+  .btn:not(.tutorial-start-btn),
+  .theme-toggle,
+  .nav-toggle,
+  .chip,
+  .app-note-plate,
+  pre {
+    corner-shape: squircle;
+  }
 }

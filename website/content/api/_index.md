@@ -1,17 +1,17 @@
 +++
-title = "Engine API & 118 Commands"
-description = "One versioned JSON-Schema command catalog powering the desktop GUI, Monty scripts, headless CLI batches, and the MCP server."
+title = "Engine API & 127 Commands"
+description = "One versioned JSON-Schema command catalog powering the desktop GUI, *.nys scripts, headless CLI batches, and the MCP server."
 template = "api.html"
 +++
 
 Every step in `nyx`—building geometry, importing GDSII layouts, meshing, running sweeps, quantising superconducting circuits, or exporting HDF5 files—calls one command registered in `Engine::catalog()` (`crates/nyx-engine`).
 
-The catalog currently defines **118 commands** (`b3:a8b691974525e2b6bdfad5a8f085c0f3`), each backed by a JSON Schema and a generated reference page in `docs/api/`. Because the desktop window, `.nys` Monty scripts (`nyx-script`), JSON command lists (`nyx run`), and the MCP server (`nyx-mcp`) all route through `Engine::call`, interactive GUI work replays identically in headless automation.
+The catalog currently defines **127 commands** (`b3:606b8f98d4886ce5f6493d0d42f20fa6`), each backed by a JSON Schema and a generated reference page in `docs/api/`. Because the desktop window, `*.nys` scripts (`nyx-script`), JSON command lists (`nyx run`), and the MCP server (`nyx-mcp`) all route through `Engine::call`, interactive GUI work replays identically in headless automation.
 
 ## Inspecting the Catalog from the Terminal
 
 ```sh
-nyx api list                 # list all 118 commands and their access tier
+nyx api list                 # list all 127 commands and their access tier
 nyx api show figure          # inspect schema, defaults, and examples for `figure`
 nyx api show solve_run --json
 ```
