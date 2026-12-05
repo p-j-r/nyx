@@ -559,7 +559,7 @@ impl SparseDrivenSolver {
         match self {
             Self::Direct { solver, .. } | Self::Mixed { solver } => {
                 let s = solver.as_ref().ok_or("Direct solver has not been factorized yet")?;
-                Ok(s.solve_many(rhs_cols))
+                s.try_solve_many(rhs_cols)
             }
             Self::Blr { solver, tol } => {
                 let s = solver.as_ref().ok_or("BLR solver has not been factorized yet")?;
@@ -584,7 +584,7 @@ impl SparseDrivenSolver {
         match self {
             Self::Direct { solver, .. } | Self::Mixed { solver } => {
                 let s = solver.as_ref().ok_or("Direct solver has not been factorized yet")?;
-                Ok(s.solve_many_checked(a_mat, rhs_cols))
+                s.try_solve_many_checked(a_mat, rhs_cols)
             }
             Self::Blr { solver, .. } => {
                 let s = solver.as_ref().ok_or("BLR solver has not been factorized yet")?;

@@ -135,7 +135,7 @@ impl AxiMaterial {
 /// Modes of one azimuthal order.
 pub struct AxiModes {
     pub m: f64,
-    /// real parts of the frequencies (Hz), sorted in ascending order
+    /// real parts of the frequencies (Hz), sorted by distance to `f_target` (ascending `Re(f)` tie-breaker)
     pub freqs: Vec<f64>,
     /// complex frequencies (Hz): the imaginary part is the radiation loss (with absorbing layers), `Q = Re / (2 |Im|)`
     pub freqs_c: Vec<C>,
@@ -835,9 +835,10 @@ pub fn solve_axisym_pairs(asm: &AxiAssembly, f_target: f64, nev: usize) -> Resul
         }
     }
 
-    modes.sort_by(|a, b| (a.0.re - f_target).abs().total_cmp(&(b.0.re - f_target).abs()));
+    modes.sort_by(|a, b| {
+        (a.0.re - f_target).abs().total_cmp(&(b.0.re - f_target).abs()).then_with(|| a.0.re.total_cmp(&b.0.re))
+    });
     modes.truncate(nev);
-    modes.sort_by(|a, b| a.0.re.total_cmp(&b.0.re));
     if modes.is_empty() {
         return Err("no mode converged near the target frequency".into());
     }

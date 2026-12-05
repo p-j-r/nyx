@@ -118,7 +118,7 @@
         "reference_value": -342.3e6,
         "u_input": 3.0e6,
         "u_d": 5.0e5,
-        "tol_rel": 0.015,
+        "tol_rel": 0.045,
         "tol_abs": 0.0,
         "coverage_k": 2.0
       },

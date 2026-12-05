@@ -22,6 +22,11 @@
           "description": "2 (x-z cross-section, the default) or 3",
           "type": "integer"
         },
+        "ephemeral": {
+          "default": false,
+          "description": "when true, marks the project ephemeral so automatic workspace storage (`auto_store`) is suppressed",
+          "type": "boolean"
+        },
         "h": {
           "description": "global element size in metres",
           "type": "number"
@@ -7006,19 +7011,27 @@
     "schema": {
       "additionalProperties": false,
       "properties": {
+        "feature_name": {
+          "description": "optional name for the Tag feature in the feature list; default `tag1`, `tag2`, ...",
+          "type": "string"
+        },
         "name": {
-          "description": "a name for the feature; default the kind and a number (`rect1`)",
+          "description": "the boundary group tag name delivered to Op::Tag (or pass `tag`)",
+          "title": "the tag",
           "type": "string"
         },
         "sel": {
           "description": "selector text, e.g. `outer & plane(x = 0)`",
           "title": "what to tag",
           "type": "string"
+        },
+        "tag": {
+          "description": "alias for `name`: the boundary group tag name",
+          "type": "string"
         }
       },
       "required": [
-        "sel",
-        "name"
+        "sel"
       ],
       "type": "object"
     },

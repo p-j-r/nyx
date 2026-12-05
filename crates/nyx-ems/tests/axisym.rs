@@ -96,8 +96,8 @@ fn a_whispering_gallery_mode_with_positive_azimuthal_order_carries_power_along_p
 }
 
 /// O1-1 & O1-2: Lossless PEC pillbox cavity (`m = 0`, `f_search = 1.3e9`, `n_modes = 5`) returns 5 modes
-/// strictly sorted by ascending `f.re` via the Hermitian shift-invert path, and recovers all 5 sorted modes
-/// even when `f_search` sits directly on a discrete cavity eigenvalue.
+/// deterministically sorted by distance to `f_search` (`Re(f)` tie-breaker) via the Hermitian shift-invert path,
+/// and recovers all 5 sorted modes even when `f_search` sits directly on a discrete cavity eigenvalue.
 #[test]
 fn pillbox_axisym_modes_at_1p3ghz_returns_five_sorted_modes_and_survives_eigenvalue_hit() {
     let (rr, h) = (0.12, 0.18);
@@ -120,9 +120,8 @@ fn pillbox_axisym_modes_at_1p3ghz_returns_five_sorted_modes_and_survives_eigenva
     exact.sort_by(|a, b| a.total_cmp(b));
     let expected_5: Vec<f64> = {
         let mut by_dist = exact.clone();
-        by_dist.sort_by(|a, b| (a - 1.3e9).abs().total_cmp(&(b - 1.3e9).abs()));
+        by_dist.sort_by(|a, b| (a - 1.3e9).abs().total_cmp(&(b - 1.3e9).abs()).then_with(|| a.total_cmp(b)));
         by_dist.truncate(5);
-        by_dist.sort_by(|a, b| a.total_cmp(b));
         by_dist
     };
 
@@ -138,23 +137,37 @@ fn pillbox_axisym_modes_at_1p3ghz_returns_five_sorted_modes_and_survives_eigenva
 
     let got: Vec<f64> = res.solutions.iter().map(|s| s.value.unwrap()).collect();
     for w in got.windows(2) {
-        assert!(w[0] < w[1], "axisymmetric modes must be sorted by ascending f.re: {got:?}");
+        assert!(
+            (w[0] - 1.3e9).abs() <= (w[1] - 1.3e9).abs(),
+            "axisymmetric modes must be sorted by distance to f_search: {got:?}"
+        );
     }
     for (&g, &e) in got.iter().zip(&expected_5) {
         let rel = (g - e).abs() / e;
         assert!(rel < 2e-3, "got {got:?} vs expected {expected_5:?} (rel {rel:.2e})");
     }
 
-    // O1-2: Place f_search directly on the exact discrete eigenfrequency got[1] (~1.268 GHz) so (A - sigma B) is singular.
-    prob.study = nyx_ems::Study::AxisymmetricModes { azimuthal_order: 0, f_search: got[1], n_modes: 5 };
+    // O1-2: Place f_search directly on the exact discrete eigenfrequency got[0] (~1.268 GHz) so (A - sigma B) is singular.
+    let f_hit = got[0];
+    prob.study = nyx_ems::Study::AxisymmetricModes { azimuthal_order: 0, f_search: f_hit, n_modes: 5 };
     let res_hit = common::solve(&mesh, &prob).unwrap();
     assert_eq!(res_hit.solutions.len(), 5, "eigenvalue-hit retry must still return all 5 modes");
     let got_hit: Vec<f64> = res_hit.solutions.iter().map(|s| s.value.unwrap()).collect();
     for w in got_hit.windows(2) {
-        assert!(w[0] < w[1], "retried modes must be sorted by ascending f.re: {got_hit:?}");
+        assert!(
+            (w[0] - f_hit).abs() <= (w[1] - f_hit).abs(),
+            "retried modes must be sorted by distance to f_search: {got_hit:?}"
+        );
     }
-    for (&gh, &g0) in got_hit.iter().zip(&got) {
-        let rel = (gh - g0).abs() / g0;
-        assert!(rel < 1e-6, "retried mode mismatch: {got_hit:?} vs {got:?}");
+    assert!((got_hit[0] - f_hit).abs() / f_hit < 1e-6, "eigenvalue-hit nearest mode mismatch: {got_hit:?} vs {f_hit}");
+    let expected_hit: Vec<f64> = {
+        let mut by_dist = exact;
+        by_dist.sort_by(|a, b| (a - f_hit).abs().total_cmp(&(b - f_hit).abs()).then_with(|| a.total_cmp(b)));
+        by_dist.truncate(5);
+        by_dist
+    };
+    for (&gh, &eh) in got_hit.iter().zip(&expected_hit) {
+        let rel = (gh - eh).abs() / eh;
+        assert!(rel < 2e-3, "retried mode mismatch: {got_hit:?} vs {expected_hit:?}");
     }
 }

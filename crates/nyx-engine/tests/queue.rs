@@ -444,16 +444,20 @@ fn the_queue_commands_submit_list_hold_and_wait_with_a_timeout() {
 fn a_failed_physics_keeps_the_ones_solved_before_it() {
     let mut e = Engine::new();
     e.call("project_open", &json!({ "path": example("04_thermal_bar") })).unwrap();
-    // the solid problem names a boundary the mesh does not have: it fails after the heat problem was solved
+    // the solid problem names a material the project/library does not have: it passes pre-check and fails after heat solved
     let mut sms = serde_json::to_value(e.project().spec("sms").expect("example 04 has a solid problem")).unwrap();
-    sms["bcs"] = json!([{ "on": "no_such_boundary", "kind": "fixed", "params": {} }]);
+    let mats = sms["materials"].as_object_mut().expect("sms materials map");
+    assert!(!mats.is_empty(), "expected at least one region in sms materials");
+    for v in mats.values_mut() {
+        *v = json!("no_such_material");
+    }
     if e.call("set_problem", &json!({ "physics": "sms", "problem": sms })).is_err() {
         panic!("set_problem refused the broken problem: this test needs another way to fail the second physics");
     }
     let id = e.start_solve(Some(vec!["dfs".into(), "sms".into()])).unwrap();
     let r = e.wait(id);
     let why = r.expect_err("the solid problem must fail").to_string();
-    assert!(why.contains("no_such_boundary"), "it failed for another reason than the one the test made: {why}");
+    assert!(why.contains("no_such_material"), "it failed for another reason than the one the test made: {why}");
     assert!(e.result("dfs").is_some(), "the heat result that was solved before the failure is kept");
     assert!(e.result("sms").is_none());
 }

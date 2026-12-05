@@ -408,12 +408,12 @@ fn ems_cavity_pml_dwr_amr_reduces_q_error_with_pml_share() {
 
 #[test]
 fn ems_driven_pml_dwr_amr_reduces_s21_error_with_pml_share() {
-    let mut e_ref = setup_ems_driven_pml_engine(0.0016, None);
+    let mut e_ref = setup_ems_driven_pml_engine(0.00125, None);
     c(&mut e_ref, "solve_run", json!({}));
     let res_ref = e_ref.result("ems").unwrap().0;
     let s21_ref = s21_mag(res_ref);
 
-    let mut e_amr = setup_ems_driven_pml_engine(0.0045, Some(3));
+    let mut e_amr = setup_ems_driven_pml_engine(0.0026, Some(3));
     c(&mut e_amr, "solve_run", json!({ "retain_amr_data": true }));
     let res_amr = e_amr.result("ems").unwrap().0;
     let ind = CellErrorIndicator::of(res_amr).expect("driven DWR CellErrorIndicator");
@@ -422,7 +422,7 @@ fn ems_driven_pml_dwr_amr_reduces_s21_error_with_pml_share() {
     assert!(ind.includes_pml && ind.pml_share > 0.0, "expected PML DWR contribution: {ind:?}");
     assert!(res_amr.log.iter().any(|l| l.contains("Maxwell driven DWR AMR pass")), "{:?}", res_amr.log);
 
-    let mut e_uni = setup_ems_driven_pml_engine(0.0021, None);
+    let mut e_uni = setup_ems_driven_pml_engine(0.0016, None);
     c(&mut e_uni, "solve_run", json!({}));
     let res_uni = e_uni.result("ems").unwrap().0;
     let s21_uni = s21_mag(res_uni);

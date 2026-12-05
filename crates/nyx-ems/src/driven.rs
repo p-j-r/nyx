@@ -549,7 +549,8 @@ fn is_c3_real_part_spd(t: &C3) -> bool {
 }
 
 /// EGM-safe gating for resolving `solver == "auto"` to `"ams_fgmres"` in 3D driven solves (`G8-1`):
-/// requires 3D, `free > 50_000`, no periodic BCs, no `diffraction_port`, symmetric materials/sheets,
+/// requires 3D, `free > 50_000`, electrically compact domain (`<= 3.0` wavelengths at `f_max`),
+/// no periodic BCs, no `diffraction_port`, symmetric materials/sheets,
 /// and positive-definite `Re(eps_r) > 0` and `Re(mu_r) > 0`.
 pub(crate) fn should_auto_select_ams_fgmres(
     dim: usize,
@@ -559,9 +560,22 @@ pub(crate) fn should_auto_select_ams_fgmres(
     eps_cells: &[C3],
     mu_inv_cells: &[C3],
     mur_phys: &[f64],
+    max_extent_m: f64,
+    f_max: f64,
 ) -> bool {
+    let max_eps_re = eps_cells.iter().map(|t| t[0][0].re.max(t[1][1].re).max(t[2][2].re)).fold(0.0_f64, f64::max);
+    let max_mu_re = mur_phys.iter().copied().fold(0.0_f64, f64::max);
+    let n_max = (max_eps_re * max_mu_re).max(1.0).sqrt();
+    let electrical_wavelengths = max_extent_m * n_max * f_max / C0;
+
     dim == 3
         && free_dofs > 50_000
+        && max_extent_m.is_finite()
+        && max_extent_m >= 0.0
+        && f_max.is_finite()
+        && f_max > 0.0
+        && electrical_wavelengths.is_finite()
+        && electrical_wavelengths <= 3.0
         && problem.periodic.is_empty()
         && problem.diffraction_ports.is_empty()
         && !is_non_symmetric
@@ -735,7 +749,20 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
     let mut init_warnings: Vec<DiagnosticWarning> = Vec::new();
     let mut auto_ams_fallback = false;
     let mut solver = solver;
-    if solver == "auto" && should_auto_select_ams_fgmres(mesh.dim, nred, problem, is_non_symmetric, &eps, &mu_inv, &mur)
+    let (lo, hi) = mesh.bbox();
+    let max_extent_m = (hi[0] - lo[0]).max(hi[1] - lo[1]).max(hi[2] - lo[2]).max(0.0);
+    if solver == "auto"
+        && should_auto_select_ams_fgmres(
+            mesh.dim,
+            nred,
+            problem,
+            is_non_symmetric,
+            &eps,
+            &mu_inv,
+            &mur,
+            max_extent_m,
+            f_max,
+        )
     {
         solver = "ams_fgmres".to_string();
         auto_ams_fallback = true;
@@ -1285,7 +1312,7 @@ impl DrivenLinearSolver {
                         let mut opts = AmsFgmresOptions {
                             rtol: 1e-8,
                             atol: 1e-30,
-                            max_it: asm.ams_max_it_override.unwrap_or(800),
+                            max_it: asm.ams_max_it_override.unwrap_or(if asm.auto_ams_fallback { 200 } else { 800 }),
                             restart: 100,
                             flexible: true,
                             ..AmsFgmresOptions::default()
@@ -3191,6 +3218,8 @@ pub fn assemble_emw_driven_mixed(
     let mut init_warnings: Vec<DiagnosticWarning> = Vec::new();
     let mut auto_ams_fallback = false;
     let mut solver = solver;
+    let (lo, hi) = mesh.bbox();
+    let max_extent_m = (hi[0] - lo[0]).max(hi[1] - lo[1]).max(hi[2] - lo[2]).max(0.0);
     if solver == "auto"
         && should_auto_select_ams_fgmres(
             mesh.dim,
@@ -3200,6 +3229,8 @@ pub fn assemble_emw_driven_mixed(
             &mats.eps_0,
             &mats.mu_inv_0,
             &mats.mur_phys,
+            max_extent_m,
+            f_max,
         )
     {
         solver = "ams_fgmres".to_string();
@@ -3516,14 +3547,18 @@ mod tests {
         let mu_inv_ok = vec![diag_c3(c(1.0, 0.0), c(1.0, 0.0), c(1.0, 0.0))];
         let mur_ok = vec![1.0];
 
-        assert!(should_auto_select_ams_fgmres(3, 50_001, &prob, false, &eps_ok, &mu_inv_ok, &mur_ok));
-        assert!(!should_auto_select_ams_fgmres(2, 60_000, &prob, false, &eps_ok, &mu_inv_ok, &mur_ok));
-        assert!(!should_auto_select_ams_fgmres(3, 50_000, &prob, false, &eps_ok, &mu_inv_ok, &mur_ok));
-        assert!(!should_auto_select_ams_fgmres(3, 60_000, &prob, true, &eps_ok, &mu_inv_ok, &mur_ok));
+        assert!(should_auto_select_ams_fgmres(3, 50_001, &prob, false, &eps_ok, &mu_inv_ok, &mur_ok, 0.03, 11.0e9));
+        assert!(!should_auto_select_ams_fgmres(2, 60_000, &prob, false, &eps_ok, &mu_inv_ok, &mur_ok, 0.03, 11.0e9));
+        assert!(!should_auto_select_ams_fgmres(3, 50_000, &prob, false, &eps_ok, &mu_inv_ok, &mur_ok, 0.03, 11.0e9));
+        assert!(!should_auto_select_ams_fgmres(3, 60_000, &prob, true, &eps_ok, &mu_inv_ok, &mur_ok, 0.03, 11.0e9));
+        // Electrically long domain (0.20 m * sqrt(2.2) * 11 GHz / c_0 ~ 10.9 wavelengths > 3.0) stays on sparse direct
+        assert!(!should_auto_select_ams_fgmres(3, 60_000, &prob, false, &eps_ok, &mu_inv_ok, &mur_ok, 0.20, 11.0e9));
 
         let mut prob_per = prob.clone();
         prob_per.periodic.push(Periodic { source: vec![1], dest: vec![6], phase: 0.0 });
-        assert!(!should_auto_select_ams_fgmres(3, 60_000, &prob_per, false, &eps_ok, &mu_inv_ok, &mur_ok));
+        assert!(!should_auto_select_ams_fgmres(
+            3, 60_000, &prob_per, false, &eps_ok, &mu_inv_ok, &mur_ok, 0.03, 11.0e9
+        ));
 
         let mut prob_diff = prob.clone();
         prob_diff.diffraction_ports.push(DiffractionPortBc {
@@ -3532,14 +3567,16 @@ mod tests {
             m_max: Some(0),
             n_max: Some(0),
         });
-        assert!(!should_auto_select_ams_fgmres(3, 60_000, &prob_diff, false, &eps_ok, &mu_inv_ok, &mur_ok));
+        assert!(!should_auto_select_ams_fgmres(
+            3, 60_000, &prob_diff, false, &eps_ok, &mu_inv_ok, &mur_ok, 0.03, 11.0e9
+        ));
 
         // Negative-permittivity plasmonic / hyperbolic metamaterials must stay on direct solver
         let eps_eng = vec![diag_c3(c(-2.0, -0.1), c(-2.0, -0.1), c(-2.0, -0.1))];
-        assert!(!should_auto_select_ams_fgmres(3, 60_000, &prob, false, &eps_eng, &mu_inv_ok, &mur_ok));
+        assert!(!should_auto_select_ams_fgmres(3, 60_000, &prob, false, &eps_eng, &mu_inv_ok, &mur_ok, 0.03, 11.0e9));
         let eps_hyp = vec![diag_c3(c(4.0, 0.0), c(4.0, 0.0), c(-0.5, 0.0))];
-        assert!(!should_auto_select_ams_fgmres(3, 60_000, &prob, false, &eps_hyp, &mu_inv_ok, &mur_ok));
-        assert!(!should_auto_select_ams_fgmres(3, 60_000, &prob, false, &eps_ok, &mu_inv_ok, &[-1.0]));
+        assert!(!should_auto_select_ams_fgmres(3, 60_000, &prob, false, &eps_hyp, &mu_inv_ok, &mur_ok, 0.03, 11.0e9));
+        assert!(!should_auto_select_ams_fgmres(3, 60_000, &prob, false, &eps_ok, &mu_inv_ok, &[-1.0], 0.03, 11.0e9));
 
         // Verify real >50,000 free-DOF 3D waveguide assembly resolves "auto" -> "ams_fgmres"
         let big_mesh = femcore::testkit::block(0.02286, 0.03, 0.01016, 12, 10, 10);

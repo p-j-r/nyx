@@ -613,6 +613,11 @@ pub fn solve_mode_pairs_complex(asm: &ModeAssemblyC, n_target: C, k: usize) -> R
         let db = (neff[b] - n_target).norm();
         da.total_cmp(&db).then_with(|| neff[b].re.total_cmp(&neff[a].re))
     });
+    let converged = if asm.a1.is_some() {
+        neff.len() >= k && res_all.iter().take(k).all(|&r| r.is_finite() && r <= 1e-8)
+    } else {
+        pairs.converged
+    };
     Ok(ModesC {
         neff: idx.iter().map(|&i| neff[i]).collect(),
         et: idx.iter().map(|&i| et_all[i].clone()).collect(),
@@ -624,7 +629,7 @@ pub fn solve_mode_pairs_complex(asm: &ModeAssemblyC, n_target: C, k: usize) -> R
         residuals: idx.iter().map(|&i| res_all[i]).collect(),
         restarts: pairs.restarts + extra_restarts,
         matvecs: pairs.matvecs + extra_matvecs,
-        converged: pairs.converged,
+        converged,
     })
 }
 

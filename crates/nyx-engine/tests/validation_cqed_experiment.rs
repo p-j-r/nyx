@@ -427,6 +427,15 @@ fn solve_q1_r1_gds_via_engine(gds_path: &str, sec: &Q1R1Section, h_mesh: f64) ->
             "params": { "basis": "normal_fock", "fock_trunc": g.fock_trunc }
         }),
     );
+    let ham_conv = cmd(
+        &mut e,
+        "analyse",
+        json!({
+            "analysis": "hamiltonian",
+            "physics": "ems",
+            "params": { "basis": "normal_fock", "fock_trunc": [14, 6] }
+        }),
+    );
     let _ = EV_TO_J;
     let _ = scalar_exact;
 
@@ -434,6 +443,13 @@ fn solve_q1_r1_gds_via_engine(gds_path: &str, sec: &Q1R1Section, h_mesh: f64) ->
     let f_q1 = f01[0].as_f64().unwrap();
     let f_r1 = f01[1].as_f64().unwrap();
     let alpha_1 = ham["alpha_Hz"][0].as_f64().unwrap();
+    let alpha_conv = ham_conv["alpha_Hz"][0].as_f64().unwrap();
+    let rel_fock = (alpha_1 - alpha_conv).abs() / alpha_conv.abs();
+    assert!(
+        rel_fock <= 0.015,
+        "normal_fock [7, 5] vs converged [14, 6] alpha_1 diff {:.3}% exceeds 1.5%",
+        rel_fock * 100.0
+    );
     let chi_q1r1 = ham["chi_matrix_Hz"][0][1].as_f64().unwrap();
     (n_cells, f_q1, alpha_1, f_r1, chi_q1r1)
 }

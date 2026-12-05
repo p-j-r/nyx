@@ -4686,6 +4686,12 @@
                     "description": "Dispersive QNM solver. solve split-term frequency-dependent Drude/Lorentz/Sellmeier and rational-PML Maxwell nonlinear eigenproblem via TOAR-NLEIGS with unconjugated Sauvan/Lalanne QNM normalization",
                     "type": "boolean"
                   },
+                  "f_min": {
+                    "default": 0.0,
+                    "description": "Minimum frequency [Hz]. optional minimum frequency cutoff in Hz to filter static DC / low-frequency modes (0 or null keeps all modes)",
+                    "minimum": 0.0,
+                    "type": "number"
+                  },
                   "f_search": {
                     "default": 10000000000.0,
                     "description": "Search around [Hz]",
@@ -5815,6 +5821,19 @@
           "label": "Search around",
           "name": "f_search",
           "required": true,
+          "unit": "Hz"
+        },
+        {
+          "doc": "optional minimum frequency cutoff in Hz to filter static DC / low-frequency modes (0 or null keeps all modes)",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Minimum frequency",
+          "name": "f_min",
+          "required": false,
           "unit": "Hz"
         },
         {
