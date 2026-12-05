@@ -86,6 +86,7 @@ pub enum LobpcgError {
     InvalidArgument(&'static str),
     Dense(DenseError),
     DeviceError(String),
+    Solver(crate::linalg::direct::SolverError),
 }
 
 impl std::fmt::Display for LobpcgError {
@@ -94,6 +95,7 @@ impl std::fmt::Display for LobpcgError {
             LobpcgError::InvalidArgument(m) => write!(f, "invalid argument: {m}"),
             LobpcgError::Dense(e) => write!(f, "dense step failed: {e}"),
             LobpcgError::DeviceError(m) => write!(f, "device operator error: {m}"),
+            LobpcgError::Solver(e) => write!(f, "preconditioner linear solver failed: {e}"),
         }
     }
 }
@@ -145,10 +147,47 @@ fn orth_column<T: Scalar>(v: &mut [T], bv: &mut [T], against: &[&Vec<(Vec<T>, Ve
     true
 }
 
+#[inline]
+fn hybrid_pencil_residual(
+    r_norm: f64,
+    ax_norm: f64,
+    bx_norm: f64,
+    x_norm: f64,
+    lam_abs: f64,
+    a_fro: f64,
+    b_fro: f64,
+) -> f64 {
+    let vec_denom = ax_norm + lam_abs * bx_norm;
+    let rg_scale = (a_fro + lam_abs * b_fro) * x_norm;
+    if vec_denom < 1e-10 * rg_scale {
+        r_norm / (rg_scale + 1e-30)
+    } else {
+        r_norm / (vec_denom + 1e-30)
+    }
+}
+
 /// LOBPCG. `x0`: optional starting block (`n`-vectors; random if absent). `constraints`: vectors (not
 /// necessarily orthonormal) to stay `B`-orthogonal to. `pc` approximates `(A − σB)⁻¹` for a shift below the wanted part of the
 /// spectrum (identity if `None`).
 pub fn lobpcg<T: FaerScalar>(
+    a: &(impl LinearOperator<T> + ?Sized),
+    b: Option<&Csr<T>>,
+    pc: Option<&dyn Preconditioner<T>>,
+    x0: Option<&[Vec<T>]>,
+    constraints: &[Vec<T>],
+    opts: &LobpcgOptions,
+) -> Result<LobpcgResult<T>, LobpcgError> {
+    use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+    match catch_unwind(AssertUnwindSafe(|| lobpcg_inner(a, b, pc, x0, constraints, opts))) {
+        Ok(res) => res,
+        Err(payload) => match payload.downcast::<crate::linalg::direct::SolverUnwind>() {
+            Ok(su) => Err(LobpcgError::Solver(su.0)),
+            Err(payload) => resume_unwind(payload),
+        },
+    }
+}
+
+fn lobpcg_inner<T: FaerScalar>(
     a: &(impl LinearOperator<T> + ?Sized),
     b: Option<&Csr<T>>,
     pc: Option<&dyn Preconditioner<T>>,
@@ -201,6 +240,19 @@ pub fn lobpcg<T: FaerScalar>(
         })
         .collect();
     let mut matvecs = m;
+    let b_fro = b.map_or_else(|| (n as f64).sqrt(), Csr::frobenius);
+    let a_fro = a.frobenius_norm().unwrap_or_else(|| {
+        let mean_sq = x
+            .iter()
+            .zip(&ax)
+            .map(|((v, _), av)| {
+                let vn = norm2(v);
+                if vn > 0.0 { (norm2(av) / vn).powi(2) } else { 0.0 }
+            })
+            .sum::<f64>()
+            / (m.max(1) as f64);
+        ((n as f64) * mean_sq).sqrt()
+    });
     let ident: Box<dyn Preconditioner<T>>;
     let pcr: &dyn Preconditioner<T> = match pc {
         Some(p) => p,
@@ -234,8 +286,15 @@ pub fn lobpcg<T: FaerScalar>(
             for (ri, bi) in rj.iter_mut().zip(&x[j].1) {
                 *ri -= bi.scale(lambda[j]);
             }
-            let scale = norm2(&ax[j]) + lambda[j].abs() * norm2(&x[j].1);
-            residual[j] = norm2(&rj) / (scale + 1e-30);
+            residual[j] = hybrid_pencil_residual(
+                norm2(&rj),
+                norm2(&ax[j]),
+                norm2(&x[j].1),
+                norm2(&x[j].0),
+                lambda[j].abs(),
+                a_fro,
+                b_fro,
+            );
             r.push(rj);
         }
         let wanted_ok = residual.iter().take(opts.nev).all(|&e| e <= opts.tol);
@@ -348,7 +407,15 @@ pub fn lobpcg<T: FaerScalar>(
         for (ri, bi) in rj.iter_mut().zip(&x[j].1) {
             *ri -= bi.scale(lambda[j]);
         }
-        residuals.push(norm2(&rj) / (norm2(&ax[j]) + lambda[j].abs() * norm2(&x[j].1) + 1e-30));
+        residuals.push(hybrid_pencil_residual(
+            norm2(&rj),
+            norm2(&ax[j]),
+            norm2(&x[j].1),
+            norm2(&x[j].0),
+            lambda[j].abs(),
+            a_fro,
+            b_fro,
+        ));
         vectors.push(x[j].0.clone());
     }
     Ok(LobpcgResult { values: lambda[..nev].to_vec(), vectors, residuals, iterations, reason, matvecs, active_history })

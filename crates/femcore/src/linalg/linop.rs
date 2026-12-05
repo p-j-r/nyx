@@ -48,6 +48,11 @@ pub trait LinearOperator<T: Scalar> {
     fn apply_block_with_bx(&self, x: &[T], _bx: &[T], y: &mut [T], nrhs: usize) {
         self.apply_block(x, y, nrhs)
     }
+
+    /// Optional Frobenius norm `‖A‖_F` when the operator is backed by an explicit matrix.
+    fn frobenius_norm(&self) -> Option<f64> {
+        None
+    }
 }
 
 impl<T: Scalar, O: LinearOperator<T> + ?Sized> LinearOperator<T> for &O {
@@ -68,6 +73,9 @@ impl<T: Scalar, O: LinearOperator<T> + ?Sized> LinearOperator<T> for &O {
     }
     fn apply_block_with_bx(&self, x: &[T], bx: &[T], y: &mut [T], nrhs: usize) {
         (**self).apply_block_with_bx(x, bx, y, nrhs)
+    }
+    fn frobenius_norm(&self) -> Option<f64> {
+        (**self).frobenius_norm()
     }
 }
 
