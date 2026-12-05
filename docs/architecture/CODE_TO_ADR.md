@@ -229,6 +229,7 @@ Every source, test, example, data and doc file of the repository maps to the ADR
 | `crates/app/tests/colour_literals.rs` | 88 | the ratchet: colour literals in the window code only go down |
 | `crates/app/src/{feedback,spans}.rs` | 92, 130 | the problem and size lines of an edit (`Feedback::is_busy`), the polarization thread, and the timing spans of the frame log |
 | `crates/app/src/{shell,wfview,sheets,dashboard,calm}.rs` | 14, 23, 124, 130 | the workflow view & Calm Instrument shell (`calm.rs`): floating overview/decision ledger, hideable drawer & detached floating sub-cards, viewport display HUD, domain-shaded cards, guardrails, high-DPI scaling/persistence, non-overlapping toolbars |
+| `crates/app/src/{picker,tamagotchi}.rs` | 23, 88, 124, 130 | third collapsible selection sidebar (`wf_picker`) for features, materials, conditions, and fields/colormaps, and automatic base-free default 2D/2.5D/3D Nyxling critters for blank experiments |
 | `crates/app/src/app_tests/*.rs` | 23, 130 | extracted end-to-end GUI application tests |
 | `crates/app/src/*` | 23, 130, 133, 147, 152 | window startup/WSLg backend selection, `nyx-gui.lock` (`flock` / `QueryFullProcessImageNameW`), gated `open-request.json` IPC, `App::reveal` guard, `nyx run --sandbox` / `--strict-paths`, repaint bursts, opaque clear, pointer/zoom handling, mode plot integer ticks, Study validation/AMR controls (`mesh_settings_args` `adapt_goal`), Results error-budget/diagnostic/tier UI, shell `--script` driver |
 | `crates/app/*` | 23, 130, 147 | |

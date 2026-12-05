@@ -67,6 +67,7 @@ pub use project::{
     BrillouinLoopConfig, CoupledLoopConfig, MeshSettings, PmlModeRequest, Project, SweepAxis, SweepLayer,
 };
 pub use queue::QueueOpts;
+pub use results_file::ResultsPreview;
 
 use nyx_physics::{Error, Registry};
 #[allow(unused_imports)]
@@ -101,7 +102,7 @@ pub fn init_thread_pool() -> usize {
 /// the window and the MCP server name only `nyx-engine` (restructure phase 7; the layering table has no other edge for them).
 pub mod facade {
     /// The mesh as the plots read it (vertices, edges, P2 dofs), the surface that is drawn and the nodal fields drawn on it.
-    pub use femcore::fields::Display;
+    pub use femcore::fields::{node_average, Display};
     pub use femcore::mesh::view::ViewMesh;
     pub use femcore::mesh::SimplexMesh;
     /// Evaluation of a feature list (what the geometry editor previews).

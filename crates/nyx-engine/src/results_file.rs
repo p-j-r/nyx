@@ -199,7 +199,67 @@ pub(crate) fn read_and_mesh(
     }
 }
 
+/// Immutable, read-only results loaded from an HDF5 results file without re-meshing or modifying the active project.
+pub struct ResultsPreview {
+    pub mesh: femcore::mesh::SimplexMesh,
+    pub results: Vec<(String, std::sync::Arc<nyx_physics::SolveResult>)>,
+    pub project: crate::project::Project,
+}
+
 impl Engine {
+    /// Reads stored fields and mesh from `path` in read-only preview mode without re-meshing or mutating the active project.
+    pub fn read_results_preview(&self, path: &std::path::Path) -> Result<ResultsPreview, Error> {
+        let raw = path.to_str().ok_or_else(|| Error::invalid("results path is not valid UTF-8"))?;
+        let confined = crate::path_guard::check_path(&self.path_roots, "read_results_preview", "path", raw)?;
+        let mut partial_os = confined.as_os_str().to_os_string();
+        partial_os.push(".partial");
+        let partial = std::path::PathBuf::from(partial_os);
+        if partial.exists() {
+            return Err(Error::invalid(format!(
+                "{} is still being written ({} exists); try again in a moment",
+                confined.display(),
+                partial.display()
+            )));
+        }
+        if !confined.exists() {
+            return Err(Error::invalid(format!("{} does not exist", confined.display())));
+        }
+        #[cfg(feature = "hdf5")]
+        {
+            if let Ok(meta) = std::fs::symlink_metadata(&confined) {
+                if crate::path_guard::is_reparse_or_symlink(&meta) {
+                    return Err(Error::invalid(format!(
+                        "refusing to read results from symbolic link {}",
+                        confined.display()
+                    )));
+                }
+            }
+            let stored = crate::h5io::read_results(&confined).map_err(Error::invalid)?;
+            if !stored.fields_saved {
+                return Err(Error::invalid(format!(
+                    "{} recorded scalars only (fields were not saved)",
+                    confined.display()
+                )));
+            }
+            if stored.results.is_empty() {
+                return Err(Error::invalid(format!("{} contains no solved results", confined.display())));
+            }
+            let project = crate::project::Project::from_json(&stored.project)?;
+            Ok(ResultsPreview {
+                mesh: stored.mesh,
+                results: stored.results.into_iter().map(|(k, r)| (k, std::sync::Arc::new(r))).collect(),
+                project,
+            })
+        }
+        #[cfg(not(feature = "hdf5"))]
+        {
+            let _ = confined;
+            Err(Error::Unsupported(
+                "this build of nyx was made without HDF5 support (rebuild nyx-engine with the `hdf5` feature)".into(),
+            ))
+        }
+    }
+
     /// The project, the mesh and the latest result of every solved physics, to be written to a file (`write_snapshot`).
     pub fn results_snapshot(&self) -> Result<Snapshot, Error> {
         let model = self.model().ok_or_else(|| Error::invalid("there is no mesh; solve first"))?.clone();
