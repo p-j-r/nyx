@@ -238,6 +238,8 @@
 .section-band {
   padding: 2.75rem 0;
   border-top: 1px solid var(--color-separator);
+  content-visibility: auto;
+  contain-intrinsic-size: auto 360px;
 }
 
 .section-band--flush-top {
