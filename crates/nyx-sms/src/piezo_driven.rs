@@ -286,7 +286,7 @@ impl PiezoDrivenAssembly {
 
         let phi_solver = DirectSolver::new(&self.k_pp_neg_sub, false)?;
         let rhs_phi: Vec<Vec<C>> = self.b_drive_unscaled.iter().map(|b| b[n_u_red..].to_vec()).collect();
-        let (phi_sols, chk) = phi_solver.solve_many_checked(&self.k_pp_neg_sub, &rhs_phi);
+        let (phi_sols, chk) = phi_solver.try_solve_many_checked(&self.k_pp_neg_sub, &rhs_phi)?;
         for p in 0..p_ports {
             let b_recv_p = self.b_recv_unscaled.as_ref().map_or(&self.b_drive_unscaled[p], |v| &v[p]);
             let b_phi = &b_recv_p[n_u_red..];

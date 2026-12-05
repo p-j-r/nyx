@@ -328,7 +328,7 @@ fn solve_cross_section(mesh: &Discretisation, spec: &Problem) -> Result<SolveRes
     let kff = k.submatrix(&free, &free);
     let rhs_free_list: Vec<Vec<f64>> = rhs_full_list.iter().map(|r| free.iter().map(|&i| r[i]).collect()).collect();
     let solver = DirectSolver::new(&kff, true)?;
-    let (sols_free, chk) = solver.solve_many_checked(&kff, &rhs_free_list);
+    let (sols_free, chk) = solver.try_solve_many_checked(&kff, &rhs_free_list)?;
     let mut diag = DfsDiag::new(chk.solver_kind);
     diag.absorb_direct(&chk);
     let log = vec![format!(
@@ -1365,7 +1365,7 @@ where
                     (sols, vec![note], diag)
                 } else if solver_pref == LinearSolver::Auto {
                     let solver = DirectSolver::new(&kff, true)?;
-                    let (sols_dir, chk) = solver.solve_many_checked(&kff, &rhs_w_free_list);
+                    let (sols_dir, chk) = solver.try_solve_many_checked(&kff, &rhs_w_free_list)?;
                     let mut diag = DfsDiag::new(chk.solver_kind);
                     diag.absorb_direct(&chk);
                     diag.push_warning(
@@ -1400,7 +1400,7 @@ where
             }
             Err(err) if solver_pref == LinearSolver::Auto => {
                 let solver = DirectSolver::new(&kff, true)?;
-                let (sols_dir, chk) = solver.solve_many_checked(&kff, &rhs_w_free_list);
+                let (sols_dir, chk) = solver.try_solve_many_checked(&kff, &rhs_w_free_list)?;
                 let mut diag = DfsDiag::new(chk.solver_kind);
                 diag.absorb_direct(&chk);
                 diag.push_warning(
@@ -1416,7 +1416,7 @@ where
         }
     } else {
         let solver = DirectSolver::new(&kff, true)?;
-        let (sols, chk) = solver.solve_many_checked(&kff, &rhs_w_free_list);
+        let (sols, chk) = solver.try_solve_many_checked(&kff, &rhs_w_free_list)?;
         let mut diag = DfsDiag::new(chk.solver_kind);
         diag.absorb_direct(&chk);
         let note = format!(
@@ -1905,7 +1905,7 @@ fn solve_mixed_3d_impl<S: SourceField<3>>(
             let kx = if fixed.is_empty() { vec![0.0; n_free] } else { kfx.matvec(&fixed_vals) };
             let rhs_free: Vec<f64> = free.iter().enumerate().map(|(a, &i)| rhs[i] - kx[a]).collect();
             let solver = DirectSolver::new(&kff, true)?;
-            let (sol, chk) = solver.solve_checked(&kff, &rhs_free);
+            let (sol, chk) = solver.try_solve_checked(&kff, &rhs_free)?;
             diag.absorb_direct(&chk);
             for (a, &i) in free.iter().enumerate() {
                 u[i] = sol[a];
@@ -2263,7 +2263,7 @@ fn solve_cross_section_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult,
     let kff = k.submatrix(&free, &free);
     let rhs_free_list: Vec<Vec<f64>> = rhs_full_list.iter().map(|r| free.iter().map(|&i| r[i]).collect()).collect();
     let solver = DirectSolver::new(&kff, true)?;
-    let (sols_free, chk) = solver.solve_many_checked(&kff, &rhs_free_list);
+    let (sols_free, chk) = solver.try_solve_many_checked(&kff, &rhs_free_list)?;
     let mut diag = DfsDiag::new(chk.solver_kind);
     diag.absorb_direct(&chk);
     let log = vec![format!(

@@ -24,7 +24,7 @@ use femcore::fem_mixed::{
 use femcore::fields::{node_average, CellFields};
 use femcore::linalg::amg_elastic::AmgOptions;
 use femcore::linalg::csr::{c, CCsr, Csr, RCsr, C};
-use femcore::linalg::direct::{Definiteness, FactorBackend, ShiftedFactorization, ShiftedSolver};
+use femcore::linalg::direct::{Definiteness, FactorBackend, ShiftedFactorization, ShiftedSolver, SolverError};
 use femcore::linalg::driver::{cancel_point, catching_cancel, DirectSolver};
 use femcore::linalg::eps::{krylov_schur, EpsOptions, EpsReason, Which};
 use femcore::linalg::equilibrate::{ruiz_symmetric, scale_symmetric, scale_vec};
@@ -45,6 +45,48 @@ use std::time::Instant;
 
 // ------------------------------------------------------------------ Stage 2 Schur operators
 
+struct PiezoSolverUnwind(String);
+
+fn raise_piezo_solver_err(err: SolverError) -> ! {
+    if err == SolverError::Cancelled {
+        cancel_point();
+        std::panic::resume_unwind(Box::new(PiezoSolverUnwind(progress::CANCELLED.into())));
+    }
+    std::panic::resume_unwind(Box::new(PiezoSolverUnwind(format!("coupled piezo linear solve failed: {err}"))))
+}
+
+fn solve_fac_block<T: FaerScalar>(fac: &ShiftedFactorization<T>, rhs: &mut [T], n_tot: usize, nrhs: usize) {
+    let par = nrhs > 1 && n_tot >= 10_000 && femcore::par::threads() > 1;
+    if !par {
+        if let Err(e) = fac.solve_block_in_place(rhs, nrhs) {
+            raise_piezo_solver_err(e);
+        }
+    } else {
+        let err_slot: std::sync::Mutex<Option<SolverError>> = std::sync::Mutex::new(None);
+        femcore::par::for_chunks_mut(rhs, n_tot, true, |_, col| {
+            if let Err(e) = fac.solve_block_in_place(col, 1) {
+                let mut g = err_slot.lock().unwrap();
+                if g.is_none() {
+                    *g = Some(e);
+                }
+            }
+        });
+        if let Some(e) = err_slot.into_inner().unwrap() {
+            raise_piezo_solver_err(e);
+        }
+    }
+}
+
+fn catching_piezo_cancel<R>(f: impl FnOnce() -> R) -> Result<R, String> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| catching_cancel(f))) {
+        Ok(res) => res,
+        Err(payload) => match payload.downcast::<PiezoSolverUnwind>() {
+            Ok(u) => Err(u.0),
+            Err(payload) => std::panic::resume_unwind(payload),
+        },
+    }
+}
+
 /// Shift-and-invert Schur operator acting strictly on reduced mechanical displacement DOFs `u` (`dim = n_u`),
 /// internally solving the equilibrated monolithic `(u, phi)` saddle-point factorization `(K - sigma M) y = [M_u x; 0]`.
 pub struct SchurShiftInvertOp<'a, T: FaerScalar> {
@@ -57,14 +99,7 @@ pub struct SchurShiftInvertOp<'a, T: FaerScalar> {
 
 impl<T: FaerScalar> SchurShiftInvertOp<'_, T> {
     fn solve_full_rhs(&self, rhs: &mut [T], nrhs: usize) {
-        let par = nrhs > 1 && self.n_tot >= 10_000 && femcore::par::threads() > 1;
-        if !par {
-            self.fac.solve_block_in_place(rhs, nrhs).expect("SchurShiftInvertOp solver must be factored before apply");
-        } else {
-            femcore::par::for_chunks_mut(rhs, self.n_tot, true, |_, col| {
-                self.fac.solve_block_in_place(col, 1).expect("SchurShiftInvertOp solver must be factored before apply");
-            });
-        }
+        solve_fac_block(self.fac, rhs, self.n_tot, nrhs);
     }
 }
 
@@ -148,17 +183,7 @@ impl LinearOperator<C64> for SchurQepShiftInvertOp<'_> {
                 dst[i] = -(a2u[i] + ppw[i]) * self.d_scale[i];
             }
         }
-        if nrhs <= 1 || self.n_tot < 10_000 || femcore::par::threads() <= 1 {
-            self.fac
-                .solve_block_in_place(&mut rhs, nrhs)
-                .expect("SchurQepShiftInvertOp solver must be factored before apply");
-        } else {
-            femcore::par::for_chunks_mut(&mut rhs, self.n_tot, true, |_, col| {
-                self.fac
-                    .solve_block_in_place(col, 1)
-                    .expect("SchurQepShiftInvertOp solver must be factored before apply");
-            });
-        }
+        solve_fac_block(self.fac, &mut rhs, self.n_tot, nrhs);
         for c_idx in 0..nrhs {
             let src = &rhs[c_idx * self.n_tot..c_idx * self.n_tot + self.n_u];
             let dst = &mut y[c_idx * n2 + self.n_u..(c_idx + 1) * n2];
@@ -204,7 +229,8 @@ fn recover_phi_real(k_pp: &RCsr, k_pu: &RCsr, u_vecs: &[Vec<f64>]) -> Result<Vec
         let pu = k_pu.matvec(u);
         let rhs: Vec<f64> = pu.iter().map(|&v| -v).collect();
         let rhs_hat = scale_vec(&rhs, &d_p);
-        let (p_hat, chk) = solver.solve_checked(&k_pp_hat, &rhs_hat);
+        let (p_hat, chk) =
+            solver.try_solve_checked(&k_pp_hat, &rhs_hat).map_err(|e| format!("electrical Schur solve failed: {e}"))?;
         if !chk.algebraic_residual.is_finite() || chk.algebraic_residual > 1e-3 {
             return Err(format!("electrical Schur solve backward residual too large: {:.3e}", chk.algebraic_residual));
         }
@@ -226,7 +252,8 @@ pub(crate) fn recover_phi_complex(k_pp: &CCsr, k_pu: &CCsr, u_vecs: &[Vec<C64>])
         let pu = k_pu.matvec(u);
         let rhs: Vec<C64> = pu.iter().map(|&v| -v).collect();
         let rhs_hat = scale_vec(&rhs, &d_p);
-        let (p_hat, chk) = solver.solve_checked(&k_pp_hat, &rhs_hat);
+        let (p_hat, chk) =
+            solver.try_solve_checked(&k_pp_hat, &rhs_hat).map_err(|e| format!("electrical Schur solve failed: {e}"))?;
         if !chk.algebraic_residual.is_finite() || chk.algebraic_residual > 1e-3 {
             return Err(format!("electrical Schur solve backward residual too large: {:.3e}", chk.algebraic_residual));
         }
@@ -414,7 +441,7 @@ pub(crate) fn solve_piezo_complex_schur(input: &PiezoComplexEigenInput<'_>) -> R
         };
         let op = SchurShiftInvertOp { n_u, n_tot, m_uu_scaled: &m_uu_scaled, fac: &fac, d_scale: &d_scale };
         let weight: Option<&dyn LinearOperator<C64>> = if input.is_hermitian { Some(&m_uu_scaled) } else { None };
-        let res = catching_cancel(|| krylov_schur(&op, weight, None, &eps))?
+        let res = catching_piezo_cancel(|| krylov_schur(&op, weight, None, &eps))?
             .map_err(|e| format!("complex coupled piezo eigensolver failed: {e}"))?;
 
         let th_max = res.values.iter().map(|v| v.norm()).fold(0.0_f64, f64::max);
@@ -566,7 +593,7 @@ pub(crate) fn solve_piezo_complex_schur(input: &PiezoComplexEigenInput<'_>) -> R
             EpsOptions { which: Which::LargestMagnitude, tol: 1e-9, block_size: block, ..EpsOptions::general(nev_q) };
         let op =
             SchurQepShiftInvertOp { n_u, n_tot, a2_uu: &a2_uu, p_prime_uu: &p_prime_uu, fac: &fac, d_scale: &d_scale };
-        let res = catching_cancel(|| krylov_schur(&op, None, None, &eps))?
+        let res = catching_piezo_cancel(|| krylov_schur(&op, None, None, &eps))?
             .map_err(|e| format!("damped piezo QEP eigensolver failed: {e}"))?;
 
         let th_max = res.values.iter().map(|v| v.norm()).fold(0.0_f64, f64::max);
@@ -769,7 +796,7 @@ pub(crate) fn solve_piezo_eigen_modes(asm: &PiezoEigenAssembly) -> Result<PiezoM
                 };
                 let op = SchurShiftInvertOp { n_u, n_tot, m_uu_scaled: &m_uu_scaled, fac: &fac, d_scale: &d_scale };
                 let weight: Option<&dyn LinearOperator<f64>> = Some(&m_uu_scaled);
-                let res = catching_cancel(|| krylov_schur(&op, weight, None, &eps))?
+                let res = catching_piezo_cancel(|| krylov_schur(&op, weight, None, &eps))?
                     .map_err(|e| format!("coupled piezo eigensolver failed: {e}"))?;
 
                 let th_max = res.values.iter().map(|v| v.norm()).fold(0.0_f64, f64::max);
@@ -1794,7 +1821,14 @@ impl PhiPc {
     fn solve_neg(&self, r_p: &[f64]) -> Vec<f64> {
         let neg_rp: Vec<f64> = r_p.iter().map(|&v| -v).collect();
         match self {
-            PhiPc::Direct(ds) => ds.solve(&neg_rp),
+            PhiPc::Direct(ds) => match ds.try_solve(&neg_rp) {
+                Ok(sol) => sol,
+                Err(e) if e == progress::CANCELLED => {
+                    cancel_point();
+                    std::panic::resume_unwind(Box::new(PiezoSolverUnwind(e)));
+                }
+                Err(e) => std::panic::resume_unwind(Box::new(PiezoSolverUnwind(e))),
+            },
             PhiPc::Amg(sys) => sys.precondition_free(&neg_rp),
         }
     }
@@ -1847,14 +1881,15 @@ fn solve_static_equilibrated_checked(
     let n_u_red = asm.constraints.n_u_red;
     if asm.k_red.nrows() == 0 {
         let zero_a = RCsr::zeros(0, 0);
-        let dummy = DirectSolver::new(&RCsr::from_triplets(1, 1, &[(0, 0, 1.0)]).unwrap(), false)?;
-        let (_, chk) = dummy.solve_checked(&RCsr::from_triplets(1, 1, &[(0, 0, 1.0)]).unwrap(), &[0.0]);
+        let one = RCsr::from_triplets(1, 1, &[(0, 0, 1.0)]).unwrap();
+        let dummy = DirectSolver::new(&one, false)?;
+        let (_, chk) = dummy.try_solve_checked(&one, &[0.0])?;
         let _ = zero_a;
         return Ok((asm.constraints.g_all.iter().map(|z| z.re).collect(), FactorBackend::None, chk));
     }
     let (k_hat, rhs_hat, d_scale) = equilibrate_real(&asm.k_red, &asm.rhs_red, n_u_red);
     let solver = DirectSolver::new(&k_hat, false)?;
-    let (x_hat, chk) = solver.solve_checked(&k_hat, &rhs_hat);
+    let (x_hat, chk) = solver.try_solve_checked(&k_hat, &rhs_hat)?;
     let x_red = unscale_solution(&x_hat, &d_scale);
     let g_real: Vec<f64> = asm.constraints.g_all.iter().map(|z| z.re).collect();
     let x_full = asm.constraints.red_all.expand_with(&x_red, &g_real);
@@ -1874,18 +1909,18 @@ pub(crate) fn solve_static_with_adjoint_rhs(
     let (k_hat, rhs_hat, d_scale) = equilibrate_real(&asm.k_red, &asm.rhs_red, asm.constraints.n_u_red);
     let adj_hat: Vec<f64> = adj_rhs_red.iter().zip(&d_scale).map(|(&r, &d)| d * r).collect();
     let solver = DirectSolver::new_general_lu(&k_hat)?;
-    let refine = |rhs: &[f64]| -> Vec<f64> {
-        let mut sol = solver.solve(rhs);
+    let refine = |rhs: &[f64]| -> Result<Vec<f64>, String> {
+        let mut sol = solver.try_solve(rhs)?;
         let ax = k_hat.matvec(&sol);
         let res: Vec<f64> = rhs.iter().zip(&ax).map(|(&r, &v)| r - v).collect();
-        let dx = solver.solve(&res);
+        let dx = solver.try_solve(&res)?;
         for (s, &d) in sol.iter_mut().zip(&dx) {
             *s += d;
         }
-        sol
+        Ok(sol)
     };
-    let x_hat = refine(&rhs_hat);
-    let lam_hat = refine(&adj_hat);
+    let x_hat = refine(&rhs_hat)?;
+    let lam_hat = refine(&adj_hat)?;
     let x_red = unscale_solution(&x_hat, &d_scale);
     let lam_red = unscale_solution(&lam_hat, &d_scale);
     let x_full = asm.constraints.red_all.expand_with(&x_red, &g_real);
@@ -2023,7 +2058,7 @@ fn solve_static_iterative_with_phi_threshold(
     };
     let mut gmres = Gmres::<f64>::new(opts);
     let mut x_hat = vec![0.0; n_tot_red];
-    let info = catching_cancel(|| gmres.solve(&k_hat, &pc, &rhs_hat, &mut x_hat))?;
+    let info = catching_piezo_cancel(|| gmres.solve(&k_hat, &pc, &rhs_hat, &mut x_hat))?;
 
     let mut kx = vec![0.0; n_tot_red];
     k_hat.spmv(&x_hat, &mut kx);

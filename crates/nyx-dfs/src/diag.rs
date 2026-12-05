@@ -45,7 +45,7 @@ impl DfsDiag {
     }
 }
 
-/// Solves a Dirichlet-constrained SPD linear system via `DirectSolver::solve_many_checked`.
+/// Solves a Dirichlet-constrained SPD linear system via `DirectSolver::try_solve_checked`.
 pub(crate) fn solve_spd_direct_checked(
     k: &Csr,
     f: &[f64],
@@ -82,7 +82,7 @@ pub(crate) fn solve_spd_direct_checked(
         free.iter().enumerate().map(|(a, &i)| f[i] - kx[a]).collect()
     };
     let solver = DirectSolver::new(&kff, true)?;
-    let (u_free, chk) = solver.solve_checked(&kff, &rhs);
+    let (u_free, chk) = solver.try_solve_checked(&kff, &rhs)?;
     for (a, &i) in free.iter().enumerate() {
         u[i] = u_free[a];
     }
@@ -166,7 +166,7 @@ fn solve_spd_with_amg_or_direct(
         }
         if solver_pref == LinearSolver::Auto || n_free <= 50_000 {
             let direct_solver = DirectSolver::new(&kff, true)?;
-            let (u_free, chk) = direct_solver.solve_checked(&kff, &rhs_free);
+            let (u_free, chk) = direct_solver.try_solve_checked(&kff, &rhs_free)?;
             let mut u = vec![0.0; n];
             for (&d, &v) in fixed.iter().zip(values) {
                 u[d] = v;

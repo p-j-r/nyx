@@ -318,9 +318,9 @@ fn static_sensitivity(
             let kx = kfx.matvec(&st.vals);
             let rhs: Vec<f64> = free.iter().enumerate().map(|(a, &gi)| f_vec[gi] - kx[a]).collect();
             let solver = DirectSolver::new(&kff, true).map_err(Error::from_kernel)?;
-            let uf = solver.solve(&rhs);
+            let uf = solver.try_solve(&rhs).map_err(Error::from_kernel)?;
             let gf: Vec<f64> = free.iter().map(|&gi| f_vec[gi]).collect();
-            let lf = solver.solve(&gf);
+            let lf = solver.try_solve(&gf).map_err(Error::from_kernel)?;
             for (a, &gi) in free.iter().enumerate() {
                 u_full[gi] = uf[a];
                 lam_full[gi] = lf[a];
@@ -1810,13 +1810,13 @@ fn piezo_driven_sensitivity(
         let omega = 2.0 * PI * all_freqs[fi];
         let a_hat = asm.assemble_hat_at(omega);
         let fac = DirectSolver::new(&a_hat, false).map_err(Error::from_kernel)?;
-        let x_hat_cols = fac.solve_many(&asm.b_drive_hat);
+        let x_hat_cols = fac.try_solve_many(&asm.b_drive_hat).map_err(Error::from_kernel)?;
         let z_hat_rows = if asm.b_recv_hat.is_none() {
             x_hat_cols.clone()
         } else {
             let a_hat_t = transpose_ccsr(&a_hat);
             let fac_t = DirectSolver::new(&a_hat_t, false).map_err(Error::from_kernel)?;
-            fac_t.solve_many(&recv_hat)
+            fac_t.try_solve_many(&recv_hat).map_err(Error::from_kernel)?
         };
         let x_cols: Vec<Vec<C>> =
             x_hat_cols.into_iter().map(|xh| xh.into_iter().zip(&asm.d_ruiz).map(|(v, &d)| v * d).collect()).collect();
