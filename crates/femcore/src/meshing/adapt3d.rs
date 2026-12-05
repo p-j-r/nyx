@@ -1387,7 +1387,7 @@ mod tests {
         );
         let ev = evaluate(&m.list).expect("eval box with edge & vertex rules");
         let opts = GeomMeshOpts::new(0.4);
-        let (start, _, _) = mesh_geom_3d_with(ev, &opts, &Sizes3::default()).expect("initial mesh");
+        let (start, _) = mesh_geom_3d_with(ev, &opts, &Sizes3::default()).expect("initial mesh");
         let a = Adaptive {
             scale: 1.0,
             grade: 0.4,

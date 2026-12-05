@@ -11,7 +11,6 @@
 //! no cells. What geom can evaluate in 3D is a prismatic stack, curved bodies inside a prismatic host, or a polyhedral model; this adapter
 //! meshes whatever it evaluates and adds no restriction of its own.
 
-use crate::mesh::cells::CellMesh;
 use crate::mesh::SimplexMesh;
 use crate::meshing::bvh3::{Aabb3, Bvh3};
 use crate::meshing::curve3::curve_boundary_edges;
@@ -998,11 +997,11 @@ pub fn mesh_geom_3d(ev: Evaluated, opts: &GeomMeshOpts) -> Result<MeshedGeom, St
     mesh_geom_3d_report(ev, opts).map(|x| x.0)
 }
 
-/// Like `mesh_geom_3d`, with the report of the mesher and the native mesh (all tetrahedra) the solver mesh was made from.
+/// Like `mesh_geom_3d`, with the report of the mesher.
 pub fn mesh_geom_3d_report(
     ev: Evaluated,
     opts: &GeomMeshOpts,
-) -> Result<(MeshedGeom, Report3d, CellMesh<3>), String> {
+) -> Result<(MeshedGeom, Report3d), String> {
     mesh_geom_3d_with(ev, opts, &Sizes3::default())
 }
 
@@ -1026,7 +1025,7 @@ pub fn mesh_geom_3d_with(
     ev: Evaluated,
     opts: &GeomMeshOpts,
     sizes: &Sizes3,
-) -> Result<(MeshedGeom, Report3d, CellMesh<3>), String> {
+) -> Result<(MeshedGeom, Report3d), String> {
     if ev.list.dim != 3 {
         return Err("mesh_geom_3d needs a 3D model".into());
     }
@@ -1066,13 +1065,12 @@ pub fn mesh_geom_3d_with(
     Ok((
         MeshedGeom {
             mesh,
-            cells: Some(crate::mesh::Mesh::D3(cells.clone())),
+            cells: Some(crate::mesh::Mesh::D3(cells)),
             labels,
             eval: std::sync::Arc::new(ev),
             warnings: vec![],
         },
         report,
-        cells,
     ))
 }
 

@@ -554,3 +554,18 @@ fn piezo_pml_viscous_damping_assembles_complex_stretched_c_uu() {
         "PML-stretched viscous damping matrix c_uu_red_c must have nonzero imaginary entries"
     );
 }
+
+#[test]
+fn prepared_mesh_builds_mixed_at_most_once() {
+    use std::sync::Arc;
+    let mesh = femcore::testkit::rect(1.0, 0.2, 10, 3);
+    let prepared = Arc::new(PreparedMesh::new(Arc::new(exchange(&mesh))));
+    let mut spec = bar_spec("static");
+    spec.bcs.push(BcSpec { on: "right".into(), kind: "load".into(), params: json!({ "traction": [0.0, 0.0, -1e5] }) });
+    let _pinned = prepared.check_and_mixed().unwrap();
+    Sms.validate_prepared(&spec, &prepared).unwrap();
+    let table = Table;
+    let mut ctx = Ctx::new(&table);
+    Sms.solve_prepared(&prepared, &spec, &mut ctx).unwrap();
+    assert_eq!(prepared.mixed_build_count(), 1);
+}

@@ -209,8 +209,14 @@ fn solve_spec_with_inputs(
     }
     let p = physics_for(registry, &spec.physics)?;
     validate_spec(p, spec)?;
-    p.validate(spec, model.mesh())?;
+    let _pin_mixed = if !matches!(spec.study.kind.as_str(), "fdtd" | "dgtd" | "eme") {
+        Some(model.prepared().check_and_mixed()?)
+    } else {
+        None
+    };
+    p.validate_prepared(spec, model.prepared())?;
     let mut ctx = build_solve_ctx(registry, model, p, spec, library, progress, done)?;
+    ctx.prepared_mesh = Some(model.prepared().clone());
     for ex in extra_inputs {
         if ex.role == "temperature" {
             let (mut sum, mut count) = (0.0_f64, 0usize);
@@ -258,7 +264,7 @@ fn solve_spec_with_inputs(
         }
     }
     let pre_audit = crate::material_warnings::preflight(p, spec, &ctx, project.strict_material_range)?;
-    let mut result = p.solve(model.mesh(), spec, &mut ctx)?;
+    let mut result = p.solve_prepared(model.prepared(), spec, &mut ctx)?;
     name_domains(&mut result, model);
     crate::material_warnings::finalize(&mut result, p, spec, &ctx, project.strict_material_range, pre_audit)?;
     Ok(result)

@@ -550,6 +550,32 @@ impl Physics for Sms {
         Ok(())
     }
 
+    fn validate_prepared(&self, spec: &ProblemSpec, mesh: &PreparedMesh) -> Result<(), Error> {
+        if !(1..=2).contains(&spec.order) {
+            return Err(Error::Unsupported(format!("sms supports element order 1 and 2, not {}", spec.order)));
+        }
+        mesh.check()?;
+        if mesh_has_qp(mesh.mesh()) {
+            return Err(Error::Unsupported(
+                "sms does not support Barsoum quarter-point singular edges (`qp_edges`); use smooth curved elements without quarter-point shifts"
+                    .into(),
+            ));
+        }
+        if spec.study.kind == "axisymmetric_eigenfrequency" && mesh.dim() != 2 {
+            return Err(Error::invalid(format!(
+                "the study 'axisymmetric_eigenfrequency' needs a 2D mesh (the (r, z) half plane), this one is {}D",
+                mesh.dim()
+            )));
+        }
+        if spec.study.kind == "modes" && mesh.dim() != 2 {
+            return Err(Error::invalid(format!(
+                "the study 'modes' needs a 2D mesh (the (x, z) cross-section), this one is {}D",
+                mesh.dim()
+            )));
+        }
+        Ok(())
+    }
+
     fn sizing(&self, spec: &ProblemSpec, library: Option<&std::sync::Arc<femcore::material::Library>>) -> Sizing {
         use femcore::material::{
             coupled::EPSILON_0, isotropic_stiffness, piezo_e_global, stiffness_global, tensor_global,
@@ -630,9 +656,10 @@ impl Physics for Sms {
 
     fn solve(&self, mesh: &Mesh, spec: &ProblemSpec, ctx: &mut Ctx) -> Result<SolveResult, Error> {
         validate_spec(self, spec)?;
-        self.validate(spec, mesh)?;
+        let prepared = ctx.ensure_prepared(mesh);
+        self.validate_prepared(spec, &prepared)?;
         let problem = decode(spec, ctx)?;
-        run(mesh, &problem, &ctx.progress)
+        run_prepared(&prepared, &problem, &ctx.progress)
     }
 
     fn sensitivity(
@@ -650,6 +677,16 @@ impl Physics for Sms {
 /// non-simplex (`Quad`/`Prism`/`Hex`), curved, or static infinite-element cells are present (while
 /// preserving the `SimplexMesh` fast path on straight pure-simplex meshes), and appends the stage log.
 pub fn run(mesh: &Mesh, problem: &Problem, progress: &Arc<Progress>) -> Result<SolveResult, Error> {
+    let prepared = PreparedMesh::from_mesh(mesh.clone());
+    run_prepared(&prepared, problem, progress)
+}
+
+/// Cached variant of [`run`] reusing one-time validation and `MixedDiscretisation` from [`PreparedMesh`].
+pub fn run_prepared(
+    prepared: &PreparedMesh,
+    problem: &Problem,
+    progress: &Arc<Progress>,
+) -> Result<SolveResult, Error> {
     let _installed = progress::install(progress);
     let first_line = progress.log().len();
     if !(1..=2).contains(&problem.order) {
@@ -658,7 +695,7 @@ pub fn run(mesh: &Mesh, problem: &Problem, progress: &Arc<Progress>) -> Result<S
     if progress.is_cancelled() {
         return Err(Error::Cancelled);
     }
-    check_mesh(mesh)?;
+    let mesh = prepared.mesh();
     if mesh_has_qp(mesh) {
         return Err(Error::Unsupported(
             "sms does not support Barsoum quarter-point singular edges (`qp_edges`); use smooth curved elements without quarter-point shifts"
@@ -671,7 +708,7 @@ pub fn run(mesh: &Mesh, problem: &Problem, progress: &Arc<Progress>) -> Result<S
     let mut result = {
         let _s =
             progress::stage(format!("solving solid mechanics on a {}D mesh of {} cells", mesh.dim(), mesh.n_cells()));
-        let mixed = discretise_mixed(mesh)?;
+        let mixed = prepared.check_and_mixed()?;
         problem.check_wafer(mixed.dim).map_err(Error::invalid)?;
         let use_mixed = !mixed.is_pure_simplex() || mixed.has_curved() || problem.has_infinite_elements();
         if matches!(problem.study, Study::AxisymmetricEigenfrequency { .. }) {

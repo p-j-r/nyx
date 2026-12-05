@@ -465,7 +465,7 @@ fn structured_layers_keep_the_physical_vertex_and_cell_numbers_and_have_the_aske
     for p in ev.pml_regions() {
         skip[p.region as usize] = true;
     }
-    let (phys, _, _) = mesh_geom_3d_with(
+    let (phys, _) = mesh_geom_3d_with(
         evaluate(&m.list).unwrap(),
         &opts,
         &Sizes3 {

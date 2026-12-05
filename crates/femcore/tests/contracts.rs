@@ -721,7 +721,7 @@ fn mesh_geom3d_structured_pml_keeps_the_physical_vertex_and_cell_numbers() {
     for p in ev.pml_regions() {
         skip[p.region as usize] = true;
     }
-    let (phys, _, _) = mesh_geom_3d_with(
+    let (phys, _) = mesh_geom_3d_with(
         ev,
         &GeomMeshOpts::new(0.5),
         &Sizes3 {

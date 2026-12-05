@@ -189,3 +189,20 @@ fn result_shape_exemplar_is_stable() {
     let got = json!({ "electrostatic": run(&es), "heat_stationary": run(&heat), "heat_transient": run(&transient) });
     contract::check_exemplar(env!("CARGO_MANIFEST_DIR"), "physics_dfs_result.v1.json", &got);
 }
+
+#[test]
+fn prepared_mesh_builds_mixed_at_most_once() {
+    let mesh = std::sync::Arc::new(Mesh::from_solver_mesh(&femcore::testkit::rect(1.0, 0.5, 6, 3)).unwrap());
+    let prepared = std::sync::Arc::new(PreparedMesh::new(mesh));
+    let mut spec = ProblemSpec::new("dfs", 2, "electrostatic");
+    spec.materials.insert("plate".into(), MaterialAssign::Props([("eps_r".to_string(), 4.2)].into()));
+    spec.bcs.push(BcSpec { on: "left".into(), kind: "potential".into(), params: json!({ "value": 1.0 }) });
+    spec.bcs.push(BcSpec { on: "right".into(), kind: "ground".into(), params: json!({}) });
+
+    let _pinned = prepared.check_and_mixed().unwrap();
+    Dfs.validate_prepared(&spec, &prepared).unwrap();
+    let table = Table;
+    let mut ctx = Ctx::new(&table);
+    Dfs.solve_prepared(&prepared, &spec, &mut ctx).unwrap();
+    assert_eq!(prepared.mixed_build_count(), 1);
+}

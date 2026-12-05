@@ -568,7 +568,7 @@ fn topology_7_3d_spherical_thin_curved_prism_shells_preserve_ids_and_jacobian() 
     }
     let mut opts = GeomMeshOpts::new(0.45);
     opts.curved = true;
-    let (phys, _, _) = mesh_geom_3d_with(
+    let (phys, _) = mesh_geom_3d_with(
         ev,
         &opts,
         &Sizes3 {

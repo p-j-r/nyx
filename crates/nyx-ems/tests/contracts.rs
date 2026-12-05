@@ -410,3 +410,54 @@ fn cavity_dielectric_loss_tangent_and_bcs_surface_impedance_give_expected_q_and_
     let eig = r_wg.solutions[0].eigenvalue.expect("complex waveguide mode must have complex neff");
     assert!(eig[0] > 1.0 && eig[1] < -1e-4, "expected passive complex neff (Re > 1, Im < 0), got {eig:?}");
 }
+
+#[test]
+fn prepared_mesh_counts_fem_once_and_fdtd_dgtd_eme_zero() {
+    use std::sync::Arc;
+    let table = Table;
+
+    // 1. FEM modes study builds MixedDiscretisation at most once when pinned across validate + solve.
+    let m2 = Arc::new(Mesh::from_solver_mesh(&femcore::testkit::rect(0.03, 0.015, 6, 3)).unwrap());
+    let pm_fem = Arc::new(PreparedMesh::new(m2));
+    let mut modes_spec = ProblemSpec::new("ems", 2, "modes");
+    modes_spec.study.params = json!({ "freq": 10e9, "n_target": 1.0, "evanescent": false, "n_modes": 1 });
+    modes_spec.materials.insert("guide".into(), MaterialAssign::Props([("eps_r".to_string(), 4.0)].into()));
+    let _pin = pm_fem.check_and_mixed().unwrap();
+    Ems.validate_prepared(&modes_spec, &pm_fem).unwrap();
+    let mut ctx = Ctx::new(&table);
+    Ems.solve_prepared(&pm_fem, &modes_spec, &mut ctx).unwrap();
+    assert_eq!(pm_fem.mixed_build_count(), 1);
+
+    // 2. DGTD, EME, and FDTD skip MixedDiscretisation completely (0 builds across validate + solve).
+    let m3 = Arc::new(Mesh::from_solver_mesh(&common::block(0.04, 0.03, 0.02, 2, 2, 2)).unwrap());
+
+    let pm_dgtd = Arc::new(PreparedMesh::new(m3.clone()));
+    let mut dgtd_spec = ProblemSpec::new("ems", 1, "dgtd");
+    dgtd_spec.study.params = json!({ "t_final": 1.0e-12, "freqs_hz": [10.0e9] });
+    dgtd_spec.materials.insert("guide".into(), MaterialAssign::Props([("eps_r".to_string(), 4.0)].into()));
+    Ems.validate_prepared(&dgtd_spec, &pm_dgtd).unwrap();
+    let mut ctx = Ctx::new(&table);
+    Ems.solve_prepared(&pm_dgtd, &dgtd_spec, &mut ctx).unwrap();
+    assert_eq!(pm_dgtd.mixed_build_count(), 0);
+
+    let pm_eme = Arc::new(PreparedMesh::new(m3.clone()));
+    let mut eme_spec = ProblemSpec::new("ems", 1, "eme");
+    eme_spec.study.params = json!({ "freq": 10.0e9, "n_modes": 1 });
+    eme_spec.materials.insert("guide".into(), MaterialAssign::Props([("eps_r".to_string(), 4.0)].into()));
+    Ems.validate_prepared(&eme_spec, &pm_eme).unwrap();
+    let mut ctx = Ctx::new(&table);
+    Ems.solve_prepared(&pm_eme, &eme_spec, &mut ctx).unwrap();
+    assert_eq!(pm_eme.mixed_build_count(), 0);
+
+    let mut fdtd_cfg = nyx_ems::FdtdStudyConfig { max_steps: 6, ..Default::default() };
+    fdtd_cfg.grid.auto.wavelength_min_m = 0.03;
+    fdtd_cfg.grid.auto.min_steps_per_wave = 6.0;
+    let pm_fdtd = Arc::new(PreparedMesh::new(m3));
+    let mut fdtd_spec = ProblemSpec::new("ems", 1, "fdtd");
+    fdtd_spec.study.params = json!({ "config_json": serde_json::to_string(&fdtd_cfg).unwrap() });
+    fdtd_spec.materials.insert("guide".into(), MaterialAssign::Props([("eps_r".to_string(), 1.0)].into()));
+    Ems.validate_prepared(&fdtd_spec, &pm_fdtd).unwrap();
+    let mut ctx = Ctx::new(&table);
+    Ems.solve_prepared(&pm_fdtd, &fdtd_spec, &mut ctx).unwrap();
+    assert_eq!(pm_fdtd.mixed_build_count(), 0);
+}

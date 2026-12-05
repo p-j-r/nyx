@@ -447,7 +447,7 @@ impl Engine {
                 if pure_eme_lengths {
                     // Solve the 2D cross-section eigenmodes & interface overlaps ONCE: subsequent optimizer steps evaluate
                     // Redheffer star products & analytical dP/dL tangents directly from `EmeData` in microseconds!
-                    let solved0 = p_phys.solve(base_model.mesh(), &base_spec, &mut ctx0)?;
+                    let solved0 = p_phys.solve_prepared(base_model.prepared(), &base_spec, &mut ctx0)?;
                     if let Some(edata) = nyx_ems::EmeData::of(&solved0) {
                         base_eme_lengths = edata.segment_lengths();
                         cached_eme_data = Some(edata);
@@ -1101,7 +1101,7 @@ impl Engine {
             )?;
             // If only scalar/shape parameters exist, run `p_phys.solve` so fields reflect the optimized design;
             // if topology densities exist, run `p_phys.solve` and attach the projected `"topology_density"` cell field.
-            if let Ok(mut solved) = p_phys.solve(final_model.mesh(), &final_spec, &mut ctx_solve) {
+            if let Ok(mut solved) = p_phys.solve_prepared(final_model.prepared(), &final_spec, &mut ctx_solve) {
                 crate::solve::name_domains(&mut solved, &final_model);
                 solved.scalars.push(("opt_initial_objective".into(), Scalar::Num(init_obj)));
                 solved.scalars.push(("opt_final_objective".into(), Scalar::Num(final_report.objective)));

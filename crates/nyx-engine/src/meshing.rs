@@ -24,6 +24,7 @@ fn sweep_end_names(axis: geom::model::Axis) -> (&'static str, &'static str) {
 
 pub struct MeshedModel {
     mesh: Arc<Mesh>,
+    prepared: Arc<nyx_physics::PreparedMesh>,
     eval: Arc<Evaluated>,
     labels: LabelMap,
     /// the axis along which a swept 2D or 3D model was extruded (`None` when not swept)
@@ -106,8 +107,11 @@ impl MeshedModel {
         } else {
             (None, None)
         };
+        let mesh = Arc::new(mesh);
+        let prepared = Arc::new(nyx_physics::PreparedMesh::new(mesh.clone()));
         Ok(MeshedModel {
-            mesh: Arc::new(mesh),
+            mesh,
+            prepared,
             eval,
             labels,
             sweep_axis,
@@ -162,6 +166,11 @@ impl MeshedModel {
 
     pub fn mesh(&self) -> &Arc<Mesh> {
         &self.mesh
+    }
+
+    /// Immutable prepared mesh handle caching one-time validation and `Weak<MixedDiscretisation>`.
+    pub fn prepared(&self) -> &Arc<nyx_physics::PreparedMesh> {
+        &self.prepared
     }
 
     /// The mesh in the numbering the plots read (vertices, edges, P2 dofs): the exchange mesh cut into simplices, as every solve sees it.
@@ -498,7 +507,6 @@ impl FemcoreMesher {
         s: &MeshSettings,
         sizing: Option<&Sizing>,
     ) -> Result<MeshedModel, Error> {
-        use femcore::meshing::request::mesh_request_native;
         let req = build_mesh_request(s, sizing)?;
         if let Some(layers) = &s.sweep {
             let sweep_axis = s.resolved_sweep_axis();
@@ -520,7 +528,7 @@ impl FemcoreMesher {
                         "outward absorbing layers have no inline CAD cells; use PmlMode::Auto or PmlMode::Structured",
                     ));
                 }
-                let use_structured_pml = pml_mode != PmlModeRequest::Inline && !ev.pml_regions().is_empty();
+                let mut use_structured_pml = pml_mode != PmlModeRequest::Inline && !ev.pml_regions().is_empty();
                 let pml_relax = if pml_mode == PmlModeRequest::Inline { 1.5 } else { 1.0 };
                 let labels = ev.label_map().map_err(|e| Error::invalid(e.to_string()))?;
                 let ls = resolve_sweep_layers(layers, &labels)?;
@@ -545,6 +553,41 @@ impl FemcoreMesher {
                 if use_structured_pml {
                     for p in ev.pml_regions() {
                         skip[p.region as usize] = true;
+                    }
+                }
+                if let Some(active) = &s.active_domains {
+                    let mut keep_ids = Vec::new();
+                    let mut all_ok = true;
+                    for pattern in active {
+                        match resolve_domains(&labels, pattern) {
+                            Ok(ids) => keep_ids.extend(ids),
+                            Err(_) => {
+                                all_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if all_ok && !keep_ids.is_empty() {
+                        let mut keep_regions = Vec::new();
+                        for d in &labels.domains {
+                            if keep_ids.contains(&d.id) {
+                                keep_regions.push(d.region as usize);
+                            }
+                        }
+                        if !use_structured_pml || ev.pml_regions().is_empty() {
+                            for (r, slot) in skip.iter_mut().enumerate().take(nr) {
+                                if !keep_regions.contains(&r) {
+                                    *slot = true;
+                                }
+                            }
+                        } else if !ev.pml_regions().iter().any(|p| keep_regions.contains(&(p.region as usize))) {
+                            use_structured_pml = false;
+                            for (r, slot) in skip.iter_mut().enumerate().take(nr) {
+                                if !keep_regions.contains(&r) {
+                                    *slot = true;
+                                }
+                            }
+                        }
                     }
                 }
                 let sizes = femcore::meshing::geomdrive3::Sizes3 { region_h, skip };
@@ -585,7 +628,8 @@ impl FemcoreMesher {
         // the stage a job reports while it meshes (its log gets the mesher's laps below it)
         let _stage = femcore::progress::stage(format!("meshing the geometry (element size {} m)", s.h));
         let (mesh, labels, eval, _adapt, report, _warnings) =
-            mesh_request_native(geometry, &req).map_err(mesh_error)?;
+            femcore::meshing::request::mesh_request_native_active(geometry, &req, s.active_domains.as_deref())
+                .map_err(mesh_error)?;
         if let Some(layers) = &s.sweep {
             let sweep_axis = s.resolved_sweep_axis();
             let ls = resolve_sweep_layers(layers, &labels)?;
@@ -614,6 +658,7 @@ impl MeshedModel {
         }
         MeshedModel {
             mesh: self.mesh.clone(),
+            prepared: self.prepared.clone(),
             eval: self.eval.clone(),
             labels: self.labels.clone(),
             sweep_axis: self.sweep_axis,
@@ -757,8 +802,11 @@ impl MeshedModel {
                 }
             }
         }
+        let mesh = Arc::new(mesh);
+        let prepared = Arc::new(nyx_physics::PreparedMesh::new(mesh.clone()));
         Ok(MeshedModel {
-            mesh: Arc::new(mesh),
+            mesh,
+            prepared,
             eval: self.eval,
             labels: self.labels,
             sweep_axis: self.sweep_axis,

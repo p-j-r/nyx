@@ -123,6 +123,8 @@ pub struct Ctx<'a> {
     /// imported fields by role that were solved on another mesh (per-physics meshing, ADR 135), with that mesh; empty when every physics of
     /// the chain shares one mesh. `inputs` still holds the same roles sampled on this solve's mesh
     pub transferred_inputs: BTreeMap<String, TransferredField>,
+    /// optional immutable prepared mesh handle sharing one-time validation & cached `MixedDiscretisation`
+    pub prepared_mesh: Option<Arc<crate::PreparedMesh>>,
 }
 
 impl<'a> Ctx<'a> {
@@ -136,7 +138,22 @@ impl<'a> Ctx<'a> {
             temperature: None,
             inputs: BTreeMap::new(),
             transferred_inputs: BTreeMap::new(),
+            prepared_mesh: None,
         }
+    }
+
+    /// Returns a matching [`PreparedMesh`] from `self.prepared_mesh` or wraps and caches `mesh`.
+    pub fn ensure_prepared(&mut self, mesh: &Mesh) -> Arc<crate::PreparedMesh> {
+        if let Some(existing) = &self.prepared_mesh {
+            if std::ptr::eq(Arc::as_ptr(existing.mesh()), mesh as *const Mesh)
+                || femcore::transfer::same_exchange_mesh(existing.mesh(), mesh)
+            {
+                return existing.clone();
+            }
+        }
+        let prepared = Arc::new(crate::PreparedMesh::from_mesh(mesh.clone()));
+        self.prepared_mesh = Some(prepared.clone());
+        prepared
     }
 
     /// `Err(Cancelled)` when the run was cancelled; kernels call it between stages.
@@ -179,10 +196,24 @@ pub trait Physics: Send + Sync {
 
     /// Checks the physics-specific part of a problem against `mesh`; the structural checks against the descriptors are `validate_spec`.
     fn validate(&self, spec: &ProblemSpec, mesh: &Mesh) -> Result<(), Error>;
+    /// Cached variant of [`Physics::validate`] taking an immutable [`PreparedMesh`].
+    fn validate_prepared(&self, spec: &ProblemSpec, mesh: &crate::PreparedMesh) -> Result<(), Error> {
+        self.validate(spec, mesh.mesh())
+    }
     /// What the mesher needs to size the elements before any solution exists.
     fn sizing(&self, spec: &ProblemSpec, library: Option<&Arc<femcore::material::Library>>) -> Sizing;
     /// Solves the problem on `mesh`.
     fn solve(&self, mesh: &Mesh, spec: &ProblemSpec, ctx: &mut Ctx) -> Result<SolveResult, Error>;
+    /// Cached variant of [`Physics::solve`] taking an immutable [`PreparedMesh`].
+    fn solve_prepared(
+        &self,
+        mesh: &Arc<crate::PreparedMesh>,
+        spec: &ProblemSpec,
+        ctx: &mut Ctx,
+    ) -> Result<SolveResult, Error> {
+        ctx.prepared_mesh = Some(mesh.clone());
+        self.solve(mesh.mesh(), spec, ctx)
+    }
 
     /// Evaluates a scalar design objective and its exact discrete adjoint / eigenvalue gradients
     /// on `mesh` with respect to [`SensitivityRequest::params`] (ADR 142).

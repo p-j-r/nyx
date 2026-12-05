@@ -237,10 +237,31 @@ fn a_cavity_meshed_from_its_physics_reproduces_the_first_modes() {
     }
 }
 
+fn apply_pml_box_materials(
+    layout: &femcore::meshing::pml_box::PmlMesh<3>,
+    pml: &std::collections::BTreeMap<i32, femcore::props::Pml>,
+    materials: &mut femcore::props::Materials,
+) {
+    for r in &layout.regions {
+        for &(material, label) in &r.labels {
+            if let Some(m) = materials.domains.get(&material).cloned() {
+                materials.domains.insert(label, m);
+            }
+            if let Some(a) = materials.aniso.get(&material).cloned() {
+                materials.aniso.insert(label, a);
+            }
+            if let Some(p) = pml.get(&label) {
+                materials.pml.insert(label, p.clone());
+            }
+        }
+    }
+}
+
 #[test]
 fn a_real_stretch_layer_on_an_adapted_cavity_equals_the_longer_cavity() {
-    use femcore::meshing::pml3::{add_pml_3d, apply_materials};
-    use femcore::meshing::pml_box::PmlSpec;
+    use femcore::adapt::work::simplex_to_adapt;
+    use femcore::meshing::pml_box::{build_pml, pml_domains, PmlSpec};
+    use femcore::progress::Progress;
     // PML with the real stretch 2 over a layer of d/2 on the +z end equals a cavity of length d + 2 * d / 2 = 2d. The physical block is
     // first adapted to the physics; its box faces, edges and corners stay exact, so the layers can be swept from it
     let (a, b, d) = (0.04, 0.03, 0.02);
@@ -255,30 +276,33 @@ fn a_real_stretch_layer_on_an_adapted_cavity_equals_the_longer_cavity() {
     pspec.thickness[2][1] = 0.5 * d;
     pspec.layers[2][1] = 3;
     pspec.outer_label = Some(4);
-    let pb = add_pml_3d(&phys, &pspec, 0.0, 0.0, 2.0).unwrap();
-    assert!(
-        pb.layout.mesh.types.contains(&femcore::mesh::cells::CellType::Prism) && pb.split.prisms > 0,
-        "the face layer is prisms"
-    );
-    apply_materials(&pb, &mut spec.materials);
+    let phys_work = simplex_to_adapt::<3>(&phys).unwrap();
+    let layout = build_pml(&phys_work, &pspec).unwrap();
+    assert!(layout.mesh.types.contains(&femcore::mesh::cells::CellType::Prism), "the face layer is prisms");
+    let pml = pml_domains(&layout, 0.0, 0.0, 2.0);
+    apply_pml_box_materials(&layout, &pml, &mut spec.materials);
     // PML cells of the face region carry a z stretch only
-    assert!(pb.pml.values().all(|p| p.z != femcore::props::PmlDir::Off && p.x == femcore::props::PmlDir::Off));
-    let r = common::solve_spec(&pb.mesh, &spec).unwrap();
+    assert!(pml.values().all(|p| p.z != femcore::props::PmlDir::Off && p.x == femcore::props::PmlDir::Off));
+    let n_prisms = layout.mesh.types.iter().filter(|&&t| t == femcore::mesh::cells::CellType::Prism).count();
+    let n_cells = layout.mesh.n_cells();
+    let exchange = nyx_physics::Mesh::D3(layout.mesh);
+    let r = nyx_ems::run(&exchange, &spec.problem(), &Progress::new()).unwrap();
     let got: Vec<f64> = r.solutions.iter().map(|s| s.value.unwrap()).collect();
     let worst = got.iter().zip(&exact).map(|(g, e)| (g / e - 1.0).abs()).fold(0.0, f64::max);
     eprintln!(
-        "adapted block {} tets + layers = {} tets ({} prisms cut), worst of 4 modes {worst:.2e}",
+        "adapted block {} tets + layers = {} native cells ({} prisms), worst of 4 modes {worst:.2e}",
         phys.n_cells(),
-        pb.mesh.n_cells(),
-        pb.split.prisms
+        n_cells,
+        n_prisms
     );
     assert!(worst < 5e-3, "{got:?} vs {exact:?}");
 }
 
 #[test]
 fn layers_on_all_six_sides_with_a_unit_stretch_equal_the_bigger_cavity() {
-    use femcore::meshing::pml3::{add_pml_3d, apply_materials};
-    use femcore::meshing::pml_box::PmlSpec;
+    use femcore::adapt::work::simplex_to_adapt;
+    use femcore::meshing::pml_box::{build_pml, pml_domains, PmlSpec};
+    use femcore::progress::Progress;
     // re = 1 and no loss: the layers are plain vacuum. Faces are prisms, edges and corners hexahedra; all 26 layer domains are in play
     let (a, b, d, t) = (0.04, 0.03, 0.02, 0.01);
     let exact = cavity_modes(a + 2.0 * t, b + 2.0 * t, d + 2.0 * t, 20e9);
@@ -289,27 +313,29 @@ fn layers_on_all_six_sides_with_a_unit_stretch_equal_the_bigger_cavity() {
     spec.study = Study::Cavity { n_modes: 4, f_search: 0.9 * exact[0] };
     let mut pspec = PmlSpec::<3>::uniform(t, 2);
     pspec.outer_label = Some(1);
-    let pb = add_pml_3d(&phys, &pspec, 0.0, 0.0, 1.0).unwrap();
-    assert_eq!(pb.pml.len(), 26);
-    assert!(pb.split.hexes > 0 && pb.split.prisms > 0);
-    apply_materials(&pb, &mut spec.materials);
-    let r = common::solve_spec(&pb.mesh, &spec).unwrap();
+    let phys_work = simplex_to_adapt::<3>(&phys).unwrap();
+    let layout = build_pml(&phys_work, &pspec).unwrap();
+    let pml = pml_domains(&layout, 0.0, 0.0, 1.0);
+    assert_eq!(pml.len(), 26);
+    let n_hexes = layout.mesh.types.iter().filter(|&&t| t == femcore::mesh::cells::CellType::Hex).count();
+    let n_prisms = layout.mesh.types.iter().filter(|&&t| t == femcore::mesh::cells::CellType::Prism).count();
+    let n_cells = layout.mesh.n_cells();
+    assert!(n_hexes > 0 && n_prisms > 0);
+    apply_pml_box_materials(&layout, &pml, &mut spec.materials);
+    let exchange = nyx_physics::Mesh::D3(layout.mesh);
+    let r = nyx_ems::run(&exchange, &spec.problem(), &Progress::new()).unwrap();
     let got: Vec<f64> = r.solutions.iter().map(|s| s.value.unwrap()).collect();
     let worst = got.iter().zip(&exact).map(|(g, e)| (g / e - 1.0).abs()).fold(0.0, f64::max);
-    eprintln!(
-        "{} tets ({} hexes, {} prisms cut): worst of 4 modes {worst:.2e}",
-        pb.mesh.n_cells(),
-        pb.split.hexes,
-        pb.split.prisms
-    );
+    eprintln!("{n_cells} native cells ({n_hexes} hexes, {n_prisms} prisms): worst of 4 modes {worst:.2e}");
     assert!(worst < 6e-3, "{got:?} vs {exact:?}");
 }
 
 /// Lowest three complex frequencies (Hz, as (Re f, Im f)) of the guide a x b closed by a PEC wall at z = 0 and by PML layers beyond
 /// z = d, on a block with `n` cells along x and `layers` PML layers (the other directions scale with it).
 fn pml_end_modes(n: usize, layers: usize, strength: f64, t: f64) -> Vec<(f64, f64)> {
-    use femcore::meshing::pml3::{add_pml_3d, apply_materials};
-    use femcore::meshing::pml_box::PmlSpec;
+    use femcore::adapt::work::simplex_to_adapt;
+    use femcore::meshing::pml_box::{build_pml, pml_domains, PmlSpec};
+    use femcore::progress::Progress;
     let (a, b, d) = (0.04, 0.03, 0.02);
     let phys = common::block(a, b, d, n, n * 3 / 4, n * 3 / 4);
     let mut spec = common::Spec::emw();
@@ -321,9 +347,12 @@ fn pml_end_modes(n: usize, layers: usize, strength: f64, t: f64) -> Vec<(f64, f6
     pspec.thickness[2][1] = t;
     pspec.layers[2][1] = layers;
     pspec.outer_label = Some(4);
-    let pb = add_pml_3d(&phys, &pspec, strength, 2.0, 1.0).unwrap();
-    apply_materials(&pb, &mut spec.materials);
-    let r = common::solve_spec(&pb.mesh, &spec).unwrap();
+    let phys_work = simplex_to_adapt::<3>(&phys).unwrap();
+    let layout = build_pml(&phys_work, &pspec).unwrap();
+    let pml = pml_domains(&layout, strength, 2.0, 1.0);
+    apply_pml_box_materials(&layout, &pml, &mut spec.materials);
+    let exchange = nyx_physics::Mesh::D3(layout.mesh);
+    let r = nyx_ems::run(&exchange, &spec.problem(), &Progress::new()).unwrap();
     (1..=r.solutions.len())
         .map(|j| {
             let f = r.solutions[j - 1].value.unwrap();

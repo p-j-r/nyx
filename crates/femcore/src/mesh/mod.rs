@@ -590,7 +590,28 @@ impl SimplexMesh {
                 }
             }
         }
-        let mut facet_cells: HashMap<[u32; 3], Vec<(usize, i32)>> =
+        #[derive(Clone, Copy, Default)]
+        struct FaceIncidence {
+            count: u8,
+            cells: [(usize, i32); 2],
+        }
+        impl FaceIncidence {
+            #[inline]
+            fn push(&mut self, cell: usize, label: i32) -> Result<(), usize> {
+                if (self.count as usize) < 2 {
+                    self.cells[self.count as usize] = (cell, label);
+                    self.count += 1;
+                    Ok(())
+                } else {
+                    Err(self.count as usize + 1)
+                }
+            }
+            #[inline]
+            fn as_slice(&self) -> &[(usize, i32)] {
+                &self.cells[..self.count as usize]
+            }
+        }
+        let mut facet_cells: HashMap<[u32; 3], FaceIncidence> =
             HashMap::with_capacity(n_cells.saturating_mul(nloc) / 2);
         let facet_key = |vs: &[u32]| -> [u32; 3] {
             if vs.len() == 2 {
@@ -661,11 +682,10 @@ impl SimplexMesh {
                 }
                 let key = facet_key(&fbuf[..self.dim]);
                 let entry = facet_cells.entry(key).or_default();
-                entry.push((c, lab));
-                if entry.len() > 2 {
+                if let Err(incident_cells) = entry.push(c, lab) {
                     return Err(MeshIntegrityError::NonManifoldFacet {
                         vertices: key_verts(key),
-                        incident_cells: entry.len(),
+                        incident_cells,
                     });
                 }
             }
@@ -694,12 +714,13 @@ impl SimplexMesh {
             }
             let key = facet_key(fv);
             let lab = self.facet_labels[f];
-            let Some(cs) = facet_cells.get(&key) else {
+            let Some(cs_entry) = facet_cells.get(&key) else {
                 return Err(MeshIntegrityError::FacetNotInAnyCell {
                     facet: f,
                     vertices: key_verts(key),
                 });
             };
+            let cs = cs_entry.as_slice();
             if let Some(&prev_lab) = seen_facets.get(&key) {
                 return Err(MeshIntegrityError::InconsistentFacetTag {
                     vertices: key_verts(key),

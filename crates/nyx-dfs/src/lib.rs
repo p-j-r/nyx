@@ -590,6 +590,14 @@ impl Physics for Dfs {
         Ok(())
     }
 
+    fn validate_prepared(&self, spec: &ProblemSpec, mesh: &PreparedMesh) -> Result<(), Error> {
+        if !(1..=2).contains(&spec.order) {
+            return Err(Error::Unsupported(format!("dfs supports element order 1 and 2, not {}", spec.order)));
+        }
+        mesh.check()?;
+        Ok(())
+    }
+
     fn sizing(&self, spec: &ProblemSpec, _library: Option<&std::sync::Arc<femcore::material::Library>>) -> Sizing {
         // diffusion has no wavelength to resolve; geometry rules size the mesh
         Sizing { order: spec.order, headroom: 1.0, wavelengths: Default::default() }
@@ -597,14 +605,15 @@ impl Physics for Dfs {
 
     fn solve(&self, mesh: &Mesh, spec: &ProblemSpec, ctx: &mut Ctx) -> Result<SolveResult, Error> {
         validate_spec(self, spec)?;
-        self.validate(spec, mesh)?;
+        let prepared = ctx.ensure_prepared(mesh);
+        self.validate_prepared(spec, &prepared)?;
         if ctx.frequency.is_none() && spec.study.kind == "electrostatic" {
             ctx.frequency =
                 spec.study.params.get("freq").and_then(|v| v.as_f64()).filter(|&f| f > 0.0 && f.is_finite());
         }
         let mut problem = decode(spec, ctx)?;
         apply_transferred_inputs_dfs(mesh, &mut problem, ctx)?;
-        run(mesh, &problem, &ctx.progress)
+        run_prepared(&prepared, &problem, &ctx.progress)
     }
 
     fn sensitivity(
@@ -697,16 +706,33 @@ fn apply_transferred_inputs_dfs(mesh: &Mesh, problem: &mut Problem, ctx: &Ctx) -
     Ok(())
 }
 
-fn mesh_has_curved_edges(mesh: &Mesh) -> bool {
+fn mesh_has_curved(mesh: &Mesh) -> bool {
     match mesh {
-        Mesh::D2(m) => !m.edge_nodes.is_empty(),
-        Mesh::D3(m) => !m.edge_nodes.is_empty(),
+        Mesh::D2(m) => !m.edge_nodes.is_empty() || !m.quad_face_nodes.is_empty(),
+        Mesh::D3(m) => !m.edge_nodes.is_empty() || !m.quad_face_nodes.is_empty(),
+    }
+}
+
+fn mesh_has_qp(mesh: &Mesh) -> bool {
+    match mesh {
+        Mesh::D2(m) => !m.qp_edges.is_empty(),
+        Mesh::D3(m) => !m.qp_edges.is_empty(),
     }
 }
 
 /// Solves a typed problem: checks the numbers, runs the kernel of the study under `progress` (stage log, cancellation) and appends the
 /// stage log to the result. `Physics::solve` is this after `decode`; code that already has mesh numbers calls it directly.
 pub fn run(mesh: &Mesh, problem: &Problem, progress: &Arc<Progress>) -> Result<SolveResult, Error> {
+    let prepared = PreparedMesh::from_mesh(mesh.clone());
+    run_prepared(&prepared, problem, progress)
+}
+
+/// Cached variant of [`run`] reusing one-time validation and `MixedDiscretisation` from [`PreparedMesh`].
+pub fn run_prepared(
+    prepared: &PreparedMesh,
+    problem: &Problem,
+    progress: &Arc<Progress>,
+) -> Result<SolveResult, Error> {
     let _installed = progress::install(progress);
     let first_line = progress.log().len();
     if !(1..=2).contains(&problem.order) {
@@ -715,10 +741,10 @@ pub fn run(mesh: &Mesh, problem: &Problem, progress: &Arc<Progress>) -> Result<S
     if progress.is_cancelled() {
         return Err(Error::Cancelled);
     }
-    check_mesh(mesh)?;
     problem.check_finite().map_err(Error::NonFinite)?;
-    let d = discretise(mesh)?;
-    if mesh_has_curved_edges(mesh) || d.has_curved() {
+    let mesh = prepared.mesh();
+    let mixed = prepared.check_and_mixed()?;
+    if mesh_has_curved(mesh) || mixed.has_curved() {
         match &problem.study {
             Study::Conduction | Study::HeatStationary | Study::HeatTransient { .. } if mesh.is_pure_simplex() => {
                 return Err(Error::Unsupported(
@@ -751,15 +777,17 @@ pub fn run(mesh: &Mesh, problem: &Problem, progress: &Arc<Progress>) -> Result<S
         let need_rt =
             problem.flux_bounds != "none" || (problem.adapt_passes > 1 && problem.adapt_estimator == "prager_synge");
         if need_rt {
-            if problem.singular_edges == "quarter_point" || (problem.order >= 2 && d.has_qp()) {
+            if problem.singular_edges == "quarter_point"
+                || (problem.order >= 2 && (mesh_has_qp(mesh) || mixed.has_qp()))
+            {
                 return Err(Error::invalid(
                     "flux_bounds / prager_synge cannot be combined with singular_edges='quarter_point': contravariant Piola-mapped Raviart-Thomas fluxes have divergent L^2 energy on singular quarter-point (det J -> 0) CurvedTets",
                 ));
             }
             let has_rho = problem
                 .materials
-                .cell_values(&d, "rho_v", Some(0.0))
-                .map(|v| v.iter().any(|&x| x.abs() > 0.0))
+                .domain_values(&mixed.cell_labels, "rho_v", Some(0.0))
+                .map(|t| t.to_cell_vec(&mixed.cell_labels).iter().any(|&x| x.abs() > 0.0))
                 .unwrap_or(false);
             let has_sigma_s = problem.bcs.iter().any(|bc| matches!(bc.kind, BcKind::SurfaceCharge(s) if s.abs() > 0.0));
             if has_rho || has_sigma_s {
@@ -784,6 +812,7 @@ pub fn run(mesh: &Mesh, problem: &Problem, progress: &Arc<Progress>) -> Result<S
                     "planar_bem is a 2D boundary-element formulation and does not support 3D volumetric Prager-Synge 'flux_bounds'".into(),
                 ));
             }
+            let d = discretise(mesh)?;
             if planar_bem::has_thick_sheet_or_trench_geometry(&d, problem) {
                 return Err(Error::Unsupported(
                     "planar_bem requires zero-thickness planar conductor sheets on a flat interface and does not support finite sheet thickness > 0 or substrate etch_depth > 0".into(),
@@ -794,34 +823,20 @@ pub fn run(mesh: &Mesh, problem: &Problem, progress: &Arc<Progress>) -> Result<S
     let use_mixed = !mesh.is_pure_simplex() || problem.has_infinite_element();
     let mut result = {
         let _s = progress::stage(format!("solving diffusion on a {}D mesh of {} cells", mesh.dim(), mesh.n_cells()));
-        match problem.study {
-            Study::Electrostatic => {
-                if use_mixed {
-                    solve_electrostatics_mixed(mesh, problem)
-                } else {
-                    solve_electrostatics(&d, problem)
-                }
+        if use_mixed {
+            match problem.study {
+                Study::Electrostatic => solve_electrostatics_mixed(mesh, problem),
+                Study::Conduction => solve_conduction_mixed(mesh, problem),
+                Study::Magnetostatic { .. } => solve_magnetostatics_mixed(mesh, problem),
+                Study::HeatStationary | Study::HeatTransient { .. } => solve_heat_mixed(mesh, problem),
             }
-            Study::Conduction => {
-                if use_mixed {
-                    solve_conduction_mixed(mesh, problem)
-                } else {
-                    solve_conduction(&d, problem)
-                }
-            }
-            Study::Magnetostatic { .. } => {
-                if use_mixed {
-                    solve_magnetostatics_mixed(mesh, problem)
-                } else {
-                    solve_magnetostatics(&d, problem)
-                }
-            }
-            Study::HeatStationary | Study::HeatTransient { .. } => {
-                if use_mixed {
-                    solve_heat_mixed(mesh, problem)
-                } else {
-                    solve_heat(&d, problem)
-                }
+        } else {
+            let d = discretise(mesh)?;
+            match problem.study {
+                Study::Electrostatic => solve_electrostatics(&d, problem),
+                Study::Conduction => solve_conduction(&d, problem),
+                Study::Magnetostatic { .. } => solve_magnetostatics(&d, problem),
+                Study::HeatStationary | Study::HeatTransient { .. } => solve_heat(&d, problem),
             }
         }
         .map_err(Error::from_kernel)?

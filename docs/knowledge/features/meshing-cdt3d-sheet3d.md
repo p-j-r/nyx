@@ -25,6 +25,8 @@ decisions:
 
 ## Invariants
 - Canonical exchange mesh: `femcore::mesh::Mesh` (`CellMesh<D>`, 1-based domain & boundary labels, sparse `edge_nodes` / `quad_face_nodes` / `qp_edges`).
+- `mesh_request_native_active` / `mesh_for_sizing_native_with_active` pre-filter inactive 3D domains before volumetric meshing (`skip` mask) and omit `WorkMesh`/`TaggedTopo3` construction under `Mesher::Simple`.
+- `pml_box` provides structured 3D Cartesian PML sweeps directly over native `CellMesh<3>` (legacy `pml3.rs` wrapper retired in Stage 3A).
 - Curved non-QP tets pass 20-coeff Bernstein scaled-Jacobian certification (`> 0.10`); QP elements pass interior Q8 positivity (`> 0`).
 - `strict_mesh` defaults to `true`; `max_cells` and `z_coarsen` cap runaway allocations cleanly.
 

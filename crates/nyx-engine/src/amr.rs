@@ -663,7 +663,7 @@ pub(crate) fn solve_ems_cavity_with_amr(
         if progress.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        p.validate(spec, current_model.mesh())?;
+        p.validate_prepared(spec, current_model.prepared())?;
         let ctx = crate::solve::build_solve_ctx(registry, &current_model, p, spec, library, progress, done)?;
         let pre_audit = crate::material_warnings::preflight(p, spec, &ctx, project.strict_material_range)?;
         let problem = nyx_ems::decode(spec, &ctx)?;
