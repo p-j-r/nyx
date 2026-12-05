@@ -11,8 +11,9 @@ use crate::circuit::bounds::compute_spectral_bounds;
 use crate::circuit::deprit::{analyze_circuit_deprit, DepritRequest};
 use crate::circuit::dynamics::{optimize_circuit_krotov, time_evolve_circuit, KrotovOptions, TimeEvolveRequest};
 use crate::circuit::effective::{
-    analyze_spectrum, compute_csm_multi_block, compute_matrix_elements, compute_spectral_derivatives, CsmBlockSpec,
-    DerivativeResult, InspectOperatorKind, InspectOperatorTarget, SpectralSummary,
+    analyze_bare_and_dissipation, analyze_spectrum, compute_csm_multi_block, compute_matrix_elements,
+    compute_spectral_derivatives, CsmBlockSpec, DerivativeResult, InspectOperatorKind, InspectOperatorTarget,
+    SpectralSummary,
 };
 use crate::circuit::floquet::{compute_floquet_analysis, FloquetRequest};
 use crate::circuit::hd::{
@@ -33,6 +34,10 @@ use serde_json::{json, Value};
 const MAX_SUMMARY_BYTES: usize = 48 * 1024;
 const TARGET_SUMMARY_BYTES: usize = 16 * 1024;
 
+fn default_chi_convention() -> String {
+    "full_shift_2chi".to_string()
+}
+
 /// Summary report produced by `quantize_circuit`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CircuitQuantizeReport {
@@ -48,6 +53,16 @@ pub struct CircuitQuantizeReport {
     pub adaptive_retried: bool,
     pub transform: TransformSummary,
     pub spectrum: SpectralSummary,
+    #[serde(default)]
+    pub bare_freqs_hz: Vec<f64>,
+    #[serde(default)]
+    pub g_matrix_hz: Vec<Vec<f64>>,
+    #[serde(default)]
+    pub kappa_hz: Vec<f64>,
+    #[serde(default)]
+    pub t1_purcell_s: Option<f64>,
+    #[serde(default = "default_chi_convention")]
+    pub chi_convention: String,
 }
 
 impl CircuitQuantizeReport {
@@ -295,6 +310,7 @@ fn solve_once(
 
     let mut spectrum = analyze_spectrum(&bases, &ir, &solution, hd_root.as_ref())?;
     spectrum.warnings.extend(extra_warnings);
+    let lin_diss = analyze_bare_and_dissipation(tc, &spectrum)?;
 
     let report = CircuitQuantizeReport {
         circuit_name: spec.name.clone(),
@@ -308,6 +324,11 @@ fn solve_once(
         adaptive_retried,
         transform: tc.summary.clone(),
         spectrum,
+        bare_freqs_hz: lin_diss.bare_freqs_hz,
+        g_matrix_hz: lin_diss.g_matrix_hz,
+        kappa_hz: lin_diss.kappa_hz,
+        t1_purcell_s: lin_diss.t1_purcell_s,
+        chi_convention: default_chi_convention(),
     };
 
     let state =
@@ -563,12 +584,44 @@ fn apply_sweep_param(spec: &mut CircuitSpec, param_kind: &str, param_key: &str, 
                             found = true;
                             break;
                         }
-                        CircuitBranchKind::Inductor { .. } => {}
+                        CircuitBranchKind::Inductor { .. }
+                        | CircuitBranchKind::Resistor { .. }
+                        | CircuitBranchKind::Port { .. } => {}
                     }
                 }
             }
             if !found {
                 return Err(Error::invalid(format!("capacitive branch '{param_key}' not found in sweep")));
+            }
+        }
+        "r_ohm" => {
+            let mut found = false;
+            for b in &mut spec.branches {
+                if b.name == param_key {
+                    if let CircuitBranchKind::Resistor { r_ohm } = &mut b.kind {
+                        *r_ohm = val;
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            if !found {
+                return Err(Error::invalid(format!("resistor branch '{param_key}' not found in sweep")));
+            }
+        }
+        "z0_ohm" => {
+            let mut found = false;
+            for b in &mut spec.branches {
+                if b.name == param_key {
+                    if let CircuitBranchKind::Port { z0_ohm } = &mut b.kind {
+                        *z0_ohm = val;
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            if !found {
+                return Err(Error::invalid(format!("port branch '{param_key}' not found in sweep")));
             }
         }
         "l_h" => {

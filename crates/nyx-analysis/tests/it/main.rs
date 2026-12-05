@@ -13,6 +13,7 @@ mod fr39_optomechanics;
 mod macromodel_vf;
 mod park2026_transmon_benchmark;
 mod pce_sobol;
+mod pr2_analysis_capabilities;
 mod result_samples;
 mod squadds_smoke;
 mod tls_benchmark;
