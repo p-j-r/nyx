@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-nyx-Commercial
-// Copyright (C) 2026 p-j-r
+// Copyright (C) 2026 p-j-
 //! Quantitative verification of Milestone 5 (`Study::Driven`, `lumped_port`, `waveport`, and
 //! Hermite Tangential Galerkin PROM fast frequency sweep) and Acceptance Benchmark Test 6.
 
@@ -400,7 +400,7 @@ fn test_6_driven_coupled_resonator_feedline_prom_and_bbq_admittance() {
     }
     eprintln!(
         "500-point 2-port+JJ max reciprocity error |S21 - S12| = {:.3e}, max unitarity error ||S_col|^2 - 1| = {:.3e}",
-        max_recip_err, max_unitarity_err
+        max_recip_err, max_unitarity_er
     );
     assert!(max_recip_err < 1e-12, "reciprocity error {max_recip_err:e} >= 1e-12");
     assert!(max_unitarity_err < 1e-10, "lossless unitarity error {max_unitarity_err:e} >= 1e-10");
@@ -1719,6 +1719,17 @@ fn driven_mixed_lu_and_monotonic_ams_gcrodr_match_direct() {
     let d_dir = DrivenPortData::of(&r_dir).unwrap();
     let d_mix = DrivenPortData::of(&r_mix).unwrap();
     let d_ams = DrivenPortData::of(&r_ams).unwrap();
+    for (tag, r) in [("direct", &r_dir), ("mixed", &r_mix), ("ams_fgmres", &r_ams)] {
+        assert_eq!(
+            r.solutions.len(),
+            freqs.len(),
+            "{tag}: expected {} solutions for <= 8 port-only freqs",
+            freqs.len()
+        );
+        for (k, &f) in freqs.iter().enumerate() {
+            assert_eq!(r.solutions[k].value, Some(f), "{tag}: solution[{k}].value mismatch");
+        }
+    }
     for k in 0..freqs.len() {
         for p in 0..2 {
             for q in 0..2 {
@@ -1730,4 +1741,49 @@ fn driven_mixed_lu_and_monotonic_ams_gcrodr_match_direct() {
             }
         }
     }
+}
+
+#[test]
+fn driven_retains_port_fields_up_to_8_freqs_mixed_and_caps_above_8() {
+    use femcore::mesh::MixedDiscretisation;
+    use nyx_ems::{solve_driven, solve_driven_mixed, Problem, Study, WavePortBc};
+
+    let sm = femcore::testkit::block(22.86e-3, 18.0e-3, 10.16e-3, 2, 3, 2);
+    let md = MixedDiscretisation::from_simplex_mesh(&sm).unwrap();
+    let ex = Mesh::from_solver_mesh(&sm).unwrap();
+
+    let make = |freqs: Vec<f64>| {
+        let mut prob = Problem::new(
+            Study::Driven {
+                f_min: freqs[0],
+                f_max: *freqs.last().unwrap(),
+                n_points: freqs.len(),
+                freqs_hz: Some(freqs),
+                prom_tol: None,
+                max_hdm_solves: 12,
+                strict_prom_tol: false,
+                seed_freqs_hz: Vec::new(),
+                solver: "direct".into(),
+                blr_tol: 1e-6,
+            },
+            1,
+        );
+        prob.materials.set(1, "eps_r", 1.0);
+        prob.waveports = vec![
+            WavePortBc { labels: vec![2], name: "wp_in".into(), mode: 1, n_eff_guess: None, z0_ohm: None },
+            WavePortBc { labels: vec![5], name: "wp_out".into(), mode: 1, n_eff_guess: None, z0_ohm: None },
+        ];
+        prob
+    };
+
+    let freqs_3 = vec![7.5e9, 8.0e9, 8.5e9];
+    let r_mix_3 = solve_driven_mixed(&ex, &md, &make(freqs_3.clone())).expect("mixed 3-freq solve");
+    assert_eq!(r_mix_3.solutions.len(), 3);
+    for (k, &f) in freqs_3.iter().enumerate() {
+        assert_eq!(r_mix_3.solutions[k].value, Some(f));
+    }
+
+    let freqs_9: Vec<f64> = (0..9).map(|k| 7.5e9 + 0.1e9 * k as f64).collect();
+    let r_cap = solve_driven(&sm, &make(freqs_9)).expect("simplex 9-freq solve");
+    assert_eq!(r_cap.solutions.len(), 1);
 }

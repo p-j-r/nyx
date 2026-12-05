@@ -469,6 +469,9 @@ pub fn decode_dgtd(sp: &Params, ctx: &Ctx) -> Result<DgtdConfig, Error> {
                 )));
             }
         }
+        if fs.windows(2).any(|w| w[1] < w[0]) {
+            return Err(Error::invalid("dgtd study requires 'freqs_hz' to be monotonically ascending"));
+        }
         fs
     } else {
         let f_min = sp.number("f_min")?;

@@ -172,7 +172,8 @@ loss_tangent = 0.04
 
     let (a, l, b) = (6.0e-3, 8.0e-3, 3.0e-3);
     let freq = 6.5e9;
-    let source_scale = 120.0;
+    // With 1 W peak-phasor ports (twice the old 0.5 W RMS-free scaling), source_scale = 60.0 preserves 60 W * (1 - |S11|^2)
+    let source_scale = 60.0;
 
     let mut e = Engine::new();
     call(&mut e, "project_new", json!({ "title": "photothermal-stub", "dim": 3, "h": 3.2e-3 }));
@@ -257,15 +258,15 @@ loss_tangent = 0.04
     assert!(rel_res <= 1e-7, "photothermal coupled_rel_residual {rel_res:.3e} > 1e-7");
     assert!(t_max > 305.0, "expected measurable photothermal heating above 300 K, got T_max = {t_max}");
 
-    // Check EM Poynting power balance: P_loss_unit == 0.5 * (1 - |S11|^2)
+    // Check EM Poynting power balance: P_loss_unit == 1.0 - |S11|^2 (1 W peak-phasor ports)
     let hot_em = e.result("ems").unwrap().0.clone();
     let hot_s11 = DrivenPortData::of(&hot_em).unwrap().s_matrix[0][0][0];
     let s11_sq = hot_s11[0] * hot_s11[0] + hot_s11[1] * hot_s11[1];
-    let p_in_em = 0.5 * (1.0 - s11_sq);
+    let p_in_em = 1.0 - s11_sq;
     let em_bal_err = (p_loss_unit - p_in_em).abs() / p_in_em.max(1e-30);
     assert!(
         em_bal_err < 1e-4,
-        "EM Poynting power balance error {em_bal_err:.3e}: P_loss = {p_loss_unit:.6e} vs 0.5*(1-|S11|^2) = {p_in_em:.6e}"
+        "EM Poynting power balance error {em_bal_err:.3e}: P_loss = {p_loss_unit:.6e} vs 1-|S11|^2 = {p_in_em:.6e}"
     );
 
     // Check thermo-optic shift moved S11 measurably from cold S11

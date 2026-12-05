@@ -144,8 +144,8 @@ impl AssembledFloquetPort {
         let dsq = 0.5 * h1 / sq;
         let d2sq = 0.5 * h2 / sq - 0.25 * h1 * h1 / (g * sq);
         let y = self.admittance(h, omega).re.max(1e-300);
-        // z used by the S formula: S = a sqrt(Re Y / 2) - delta  <=>  z = 2 / Re Y
-        (2.0 / y, c(0.0, 2.0 * sq), c(0.0, 2.0 * dsq), c(0.0, 2.0 * d2sq))
+        // 1 W peak-phasor convention: z_wave = 1 / Re Y; `s` above already carries the factor of 2
+        (1.0 / y, c(0.0, 2.0 * sq), c(0.0, 2.0 * dsq), c(0.0, 2.0 * d2sq))
     }
 
     /// Name of the channel of harmonic `h` (`port:(m,n)TE`).

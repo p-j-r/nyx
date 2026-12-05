@@ -180,9 +180,18 @@ impl DrivenPortEntry {
             _ => true,
         }
     }
+}
 
-    /// Returns `(z0_p(omega), gamma_p(omega), d(gamma_p)/d(omega), d^2(gamma_p)/d(omega)^2)` at angular frequency `omega` (rad/s),
-    /// where $\text{RHS}_p(\omega) = \gamma_p(\omega) \hat{\mathbf{b}}_p$ and $\gamma_p(\omega) = 2 i \omega \mu_0 Z_{0,p}(\omega)^{-1/2}$.
+/// Converts physical port wave impedance `z_wave` (Ohm) to the 1 W peak-phasor
+/// wave-amplitude normalization factor `1 / sqrt(2 * z_wave)`.
+#[inline]
+pub(crate) fn inv_sqrt_2z(z_wave: f64) -> f64 {
+    1.0 / (2.0 * z_wave.max(1e-30)).sqrt()
+}
+
+impl DrivenPortEntry {
+    /// Port excitation multiplier and omega derivatives `(Z_wave_p, gamma_p, gamma_p', gamma_p'')`
+    /// under the unified 1 W peak-phasor convention: $\gamma_p(\omega) = 2 i \omega \mu_0 \sqrt{2 / Z_{w,p}(\omega)}$.
     #[inline]
     pub fn excitation_coeffs(
         &self,
@@ -193,19 +202,21 @@ impl DrivenPortEntry {
         match self.kind {
             DrivenPortKind::Lumped { z0 } => {
                 let c_scale = 2.0 * MU0 * z0.max(1e-30).sqrt().recip();
-                (z0, c(0.0, omega * c_scale), c(0.0, c_scale), c(0.0, 0.0))
+                let s2 = std::f64::consts::SQRT_2;
+                (z0, c(0.0, s2 * omega * c_scale), c(0.0, s2 * c_scale), c(0.0, 0.0))
             }
             DrivenPortKind::Floquet { port, harmonic } => floquet[port].excitation(harmonic, omega),
             DrivenPortKind::Wave { wave_index } => {
                 let (beta, dbeta, d2beta, z0) = waveports[wave_index].beta_and_derivs(omega);
-                // omega * mu_0 * Z_{0,p}^(-1/2) = sqrt(omega * mu_0 * beta)
+                // omega * mu_0 * sqrt(2 / Z_0) = sqrt(2 * omega * mu_0 * beta)
                 let g = (omega * MU0 * beta).max(1e-30);
                 let dg = MU0 * (beta + omega * dbeta);
                 let d2g = MU0 * (2.0 * dbeta + omega * d2beta);
                 let sqrt_g = g.sqrt();
                 let d_sqrt_g = 0.5 * dg / sqrt_g;
                 let d2_sqrt_g = 0.5 * d2g / sqrt_g - 0.25 * dg * dg / (g * sqrt_g);
-                (z0, c(0.0, 2.0 * sqrt_g), c(0.0, 2.0 * d_sqrt_g), c(0.0, 2.0 * d2_sqrt_g))
+                let two_s2 = 2.0 * std::f64::consts::SQRT_2;
+                (z0, c(0.0, two_s2 * sqrt_g), c(0.0, two_s2 * d_sqrt_g), c(0.0, two_s2 * d2_sqrt_g))
             }
         }
     }
@@ -217,10 +228,9 @@ impl DrivenPortEntry {
         match self.kind {
             DrivenPortKind::Lumped { z0 } => z0,
             DrivenPortKind::Wave { wave_index } => waveports[wave_index].bc.z0_ohm.unwrap_or(z_wave),
-            // the S formula uses z = 2 / Re(Y); the reported wave impedance is 1 / Re(Y)
             DrivenPortKind::Floquet { .. } => {
                 if z_wave.is_finite() {
-                    0.5 * z_wave
+                    z_wave
                 } else {
                     1e30
                 }
@@ -1430,7 +1440,8 @@ fn compute_driven_pml_metrics(asm: &DrivenAssembly, freq_hz: f64, x_red: &[C]) -
     for i in 0..x_red.len() {
         quad_im += (x_red[i].conj() * (kx[i] - mx[i] * k0_2)).im;
     }
-    let p_pml_w = (quad_im / (omega * MU0)).max(0.0);
+    // Peak-phasor time-average absorbed power: P = 1/2 * Im(E^H (K - k0^2 M) E) / (omega * mu_0)
+    let p_pml_w = (quad_im / (2.0 * omega * MU0)).max(0.0);
 
     let quad_real = |mat: &RCsr| -> f64 {
         let mut acc = 0.0;
@@ -1483,7 +1494,10 @@ struct DrivenSweepCoreOut {
     rom_sweep_seconds: f64,
     s21_min_db: f64,
     f_res_hz: f64,
+    rep_freq_idx: usize,
     rep_x_red: Vec<C>,
+    /// All port-driven frequency solutions `(freq_idx, x_red)` retained when `n_ports > 0 && n_exc == 0 && n_freq <= 8`.
+    port_fields: Vec<(usize, Vec<C>)>,
     diag: crate::diag::EmsDiag,
     /// `exc_records[freq][excitation]` (FR-36).
     exc_records: Vec<Vec<ExcitationRecord>>,
@@ -1888,6 +1902,8 @@ fn eval_driven_sweep_pass(
 
     let n_exc = asm.excitations.len();
     let field_freqs = excitation_field_freqs(freqs_hz, n_exc);
+    let keep_all_port_fields = p_ports > 0 && n_exc == 0 && n_points <= 8;
+    let mut port_fields: Vec<(usize, Vec<C>)> = Vec::with_capacity(if keep_all_port_fields { n_points } else { 0 });
     let mut exc_records: Vec<Vec<ExcitationRecord>> = Vec::with_capacity(if n_exc > 0 { n_points } else { 0 });
     let exc_mesh = match (n_exc > 0, mesh) {
         (true, Some(m)) => Some(m),
@@ -1932,7 +1948,7 @@ fn eval_driven_sweep_pass(
                             let b_recv = prom.b_r_recv();
                             let mut s_k = vec![vec![c(0.0, 0.0); p_ports]; p_ports];
                             for p in 0..p_ports {
-                                let inv_sqrt_z_wave_p = 1.0 / z_wave_k[p].max(1e-30).sqrt();
+                                let inv_sqrt_z_wave_p = inv_sqrt_2z(z_wave_k[p]);
                                 for q in 0..p_ports {
                                     let mut v_pq = c(0.0, 0.0);
                                     for i in 0..b_dim {
@@ -1958,6 +1974,9 @@ fn eval_driven_sweep_pass(
                         min_s_metric = metric;
                         rep_freq_idx = band.start + k_loc;
                         band_best_local = Some(k_loc);
+                    }
+                    if keep_all_port_fields {
+                        port_fields.push((band.start + k_loc, prom.reconstruct_unscaled(&xr_band[k_loc][0])));
                     }
                     any_conv_reg |= rep.used_regularization;
                     any_conv_sing |= rep.singular_fallback;
@@ -2061,7 +2080,7 @@ fn eval_driven_sweep_pass(
 
             let mut s_k = vec![vec![c(0.0, 0.0); p_ports]; p_ports];
             for p in 0..p_ports {
-                let inv_sqrt_z_wave_p = 1.0 / z_wave_k[p].max(1e-30).sqrt();
+                let inv_sqrt_z_wave_p = inv_sqrt_2z(z_wave_k[p]);
                 for q in 0..p_ports {
                     let v_pq = asm.ports[p].recv_dot(&y_cols[q]);
                     let delta = if p == q { c(1.0, 0.0) } else { c(0.0, 0.0) };
@@ -2074,10 +2093,16 @@ fn eval_driven_sweep_pass(
                 1 => s_k[0][0].norm(),
                 _ => s_k[1][0].norm(),
             };
-            if p_ports > 0 && metric < min_s_metric {
-                min_s_metric = metric;
-                rep_freq_idx = k;
-                rep_x_red = y_cols[0].iter().zip(&asm.d_ruiz).map(|(&yi, &di)| yi * di).collect();
+            if p_ports > 0 && (metric < min_s_metric || keep_all_port_fields) {
+                let x_red_k: Vec<C> = y_cols[0].iter().zip(&asm.d_ruiz).map(|(&yi, &di)| yi * di).collect();
+                if metric < min_s_metric {
+                    min_s_metric = metric;
+                    rep_freq_idx = k;
+                    rep_x_red = x_red_k.clone();
+                }
+                if keep_all_port_fields {
+                    port_fields.push((k, x_red_k));
+                }
             }
             let (pass_k, recip_k) = s_matrix_passivity_and_reciprocity(&s_k);
             max_passivity = max_passivity.max(pass_k);
@@ -2177,7 +2202,9 @@ fn eval_driven_sweep_pass(
         rom_sweep_seconds,
         s21_min_db,
         f_res_hz,
+        rep_freq_idx,
         rep_x_red,
+        port_fields,
         diag,
         exc_records,
         circuit_rom,
@@ -2271,41 +2298,48 @@ pub fn solve_driven_with_options(
     let f_ibc_def = 0.5 * (asm.f_min + asm.f_max);
     let mut solutions = Vec::new();
     let mut p_loss_opt = None;
-    if !asm.ports.is_empty() {
-        let mut rep_sol = build_driven_solution(
-            mesh,
-            &asm,
-            out.f_res_hz,
-            &out.rep_x_red,
-            format!("driven ({}): {:.6} GHz", asm.ports[0].name, out.f_res_hz / 1e9),
-        );
-        if asm.has_loss {
-            let x_full = asm.red.expand(&out.rep_x_red);
-            let (q_opt, p_loss_w) = crate::heat_source::compute_3d_heat_source_simplex_ext(
-                mesh,
-                &asm.ned,
-                &x_full,
-                out.f_res_hz,
-                &asm.pml_cells,
-                asm.eps_phys_im.as_ref(),
-                asm.mur_phys.as_ref(),
-                &asm.pec_labels,
-                &asm.surface_impedance,
-                f_ibc_def,
-                &[],
-                0.0,
-                &asm.sheet_2d,
-                asm.imported_potential.as_deref(),
-                asm.temperature_field.as_deref(),
-                None,
-                asm.order,
-            )?;
-            rep_sol.fields.push(Field::scalar("Q_opt", "W/m^3", q_opt));
-            p_loss_opt = Some(p_loss_w);
-        }
-        solutions.push(rep_sol);
-    }
     let freqs_out = out.driven_data.freqs_hz.clone();
+    if !asm.ports.is_empty() {
+        let fallback_rep = [(out.rep_freq_idx, out.rep_x_red.clone())];
+        let port_list = if !out.port_fields.is_empty() { &out.port_fields[..] } else { &fallback_rep[..] };
+        for (fk, x_red) in port_list {
+            let f_hz = freqs_out[*fk];
+            let mut sol = build_driven_solution(
+                mesh,
+                &asm,
+                f_hz,
+                x_red,
+                format!("driven ({}): {:.6} GHz", asm.ports[0].name, f_hz / 1e9),
+            );
+            if asm.has_loss {
+                let x_full = asm.red.expand(x_red);
+                let (q_opt, p_loss_w) = crate::heat_source::compute_3d_heat_source_simplex_ext(
+                    mesh,
+                    &asm.ned,
+                    &x_full,
+                    f_hz,
+                    &asm.pml_cells,
+                    asm.eps_phys_im.as_ref(),
+                    asm.mur_phys.as_ref(),
+                    &asm.pec_labels,
+                    &asm.surface_impedance,
+                    f_ibc_def,
+                    &[],
+                    0.0,
+                    &asm.sheet_2d,
+                    asm.imported_potential.as_deref(),
+                    asm.temperature_field.as_deref(),
+                    None,
+                    asm.order,
+                )?;
+                sol.fields.push(Field::scalar("Q_opt", "W/m^3", q_opt));
+                if *fk == out.rep_freq_idx || p_loss_opt.is_none() {
+                    p_loss_opt = Some(p_loss_w);
+                }
+            }
+            solutions.push(sol);
+        }
+    }
     for (k, recs) in out.exc_records.iter().enumerate() {
         for (e, rec) in recs.iter().enumerate() {
             if let Some(x_red) = &rec.x_red {
@@ -2634,39 +2668,49 @@ pub fn solve_driven_mixed_with_options(
     let out = run_driven_sweep_core(None, &asm, opts)?;
     let (p_pml_w, layer_fraction) = compute_driven_pml_metrics(&asm, out.f_res_hz, &out.rep_x_red);
 
-    let mut rep_sol = build_driven_solution_mixed(
-        mixed,
-        &ned_mixed,
-        &asm,
-        out.f_res_hz,
-        &out.rep_x_red,
-        format!("driven ({}): {:.6} GHz", asm.ports[0].name, out.f_res_hz / 1e9),
-    );
-    let p_loss_opt = if asm.has_loss {
-        let x_full = asm.red.expand(&out.rep_x_red);
-        let f_ibc_def = 0.5 * (asm.f_min + asm.f_max);
-        let (q_opt, p_loss_w) = crate::heat_source::compute_3d_heat_source_mixed_ext(
-            mixed,
-            &ned_mixed,
-            &x_full,
-            out.f_res_hz,
-            &asm.pml_cells,
-            asm.eps_phys_im.as_ref(),
-            &asm.pec_labels,
-            &asm.surface_impedance,
-            f_ibc_def,
-            0.0,
-            &[],
-            &asm.sheet_2d,
-            asm.imported_potential.as_deref(),
-            asm.temperature_field.as_deref(),
-            asm.order,
-        )?;
-        rep_sol.fields.push(Field::scalar("Q_opt", "W/m^3", q_opt));
-        Some(p_loss_w)
-    } else {
-        None
-    };
+    let mut solutions = Vec::new();
+    let mut p_loss_opt = None;
+    let f_ibc_def = 0.5 * (asm.f_min + asm.f_max);
+    if !asm.ports.is_empty() {
+        let fallback_rep = [(out.rep_freq_idx, out.rep_x_red.clone())];
+        let port_list = if !out.port_fields.is_empty() { &out.port_fields[..] } else { &fallback_rep[..] };
+        for (fk, x_red) in port_list {
+            let f_hz = out.driven_data.freqs_hz[*fk];
+            let mut sol = build_driven_solution_mixed(
+                mixed,
+                &ned_mixed,
+                &asm,
+                f_hz,
+                x_red,
+                format!("driven ({}): {:.6} GHz", asm.ports[0].name, f_hz / 1e9),
+            );
+            if asm.has_loss {
+                let x_full = asm.red.expand(x_red);
+                let (q_opt, p_loss_w) = crate::heat_source::compute_3d_heat_source_mixed_ext(
+                    mixed,
+                    &ned_mixed,
+                    &x_full,
+                    f_hz,
+                    &asm.pml_cells,
+                    asm.eps_phys_im.as_ref(),
+                    &asm.pec_labels,
+                    &asm.surface_impedance,
+                    f_ibc_def,
+                    0.0,
+                    &[],
+                    &asm.sheet_2d,
+                    asm.imported_potential.as_deref(),
+                    asm.temperature_field.as_deref(),
+                    asm.order,
+                )?;
+                sol.fields.push(Field::scalar("Q_opt", "W/m^3", q_opt));
+                if *fk == out.rep_freq_idx || p_loss_opt.is_none() {
+                    p_loss_opt = Some(p_loss_w);
+                }
+            }
+            solutions.push(sol);
+        }
+    }
 
     let n_points = out.driven_data.freqs_hz.len();
     let p_ports = asm.ports.len();
@@ -2725,7 +2769,7 @@ pub fn solve_driven_mixed_with_options(
         study: "driven".into(),
         order: asm.order as u8,
         dim: 3,
-        solutions: vec![rep_sol],
+        solutions,
         scalars,
         mode_scalars: Vec::new(),
         log,

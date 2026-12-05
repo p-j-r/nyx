@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-nyx-Commercial
-// Copyright (C) 2026 p-j-r
+// Copyright (C) 2026 p-j-
 //! Pillars (d) & (e) Verification: Conservation Laws & Symmetries / Invariances (§4.5–§4.6).
 //!
 //! 1. Weak Gauss law `div(eps E) = 0` (`< 1e-10`) & `div(mu H) = 0` (`< 1e-10`) on source-free
@@ -311,7 +311,7 @@ fn poynting_power_balance_driven_cavity() {
     let res = common::solve(&mesh, &p).unwrap();
     let data = DrivenPortData::of(&res).unwrap();
     let s11 = c(data.s_matrix[0][0][0][0], data.s_matrix[0][0][0][1]);
-    let p_in = 0.5 * (1.0 - s11.norm_sqr());
+    let p_in = 1.0 - s11.norm_sqr();
 
     let sol = &res.solutions[0];
     let ex = find_cfield(sol, "Ex");
@@ -413,6 +413,141 @@ fn poynting_power_balance_driven_cavity() {
     let rel = (p_diss - p_in).abs() / p_in.max(1e-30);
     eprintln!("Poynting balance: P_in={p_in:.6e}, P_vol={p_vol:.6e}, P_ibc={p_ibc:.6e}, rel={rel:.3e}");
     assert!(rel < 1e-3, "Poynting power mismatch: P_in={p_in:.6e}, P_diss={p_diss:.6e}, rel={rel:.3e}");
+}
+
+#[test]
+fn poynting_power_balance_1w_waveport_section() {
+    let (a, l, b) = (22.86e-3, 25.0e-3, 10.16e-3);
+    let mesh = common::block(a, l, b, 8, 10, 2);
+    let (eps_r, eps_im) = (2.2_f64, 0.11_f64);
+    let freq = 10.0e9;
+
+    let mut p = Problem::new(
+        Study::Driven {
+            f_min: freq,
+            f_max: freq,
+            n_points: 1,
+            freqs_hz: Some(vec![freq]),
+            prom_tol: None,
+            max_hdm_solves: 5,
+            strict_prom_tol: false,
+            seed_freqs_hz: Vec::new(),
+            solver: "direct".into(),
+            blr_tol: 1e-6,
+        },
+        2,
+    );
+    p.materials.default.insert("eps_r".into(), eps_r);
+    p.materials.default.insert("eps_r_im".into(), eps_im);
+    p.waveports.push(WavePortBc { labels: vec![2], name: "p1".into(), mode: 1, n_eff_guess: None, z0_ohm: None });
+    p.waveports.push(WavePortBc { labels: vec![5], name: "p2".into(), mode: 1, n_eff_guess: None, z0_ohm: None });
+
+    let res = common::solve(&mesh, &p).unwrap();
+    let data = DrivenPortData::of(&res).unwrap();
+    let s11 = c(data.s_matrix[0][0][0][0], data.s_matrix[0][0][0][1]);
+    let s21 = c(data.s_matrix[0][1][0][0], data.s_matrix[0][1][0][1]);
+    // 1 W peak-phasor normalization: incident = 1 W, reflected = |S11|^2, transmitted = |S21|^2
+    let p_in_net = 1.0 - s11.norm_sqr() - s21.norm_sqr();
+    let p_loss_scalar = res.scalar("P_loss (W)").expect("P_loss (W) scalar");
+
+    let sol = &res.solutions[0];
+    let ex = find_cfield(sol, "Ex");
+    let ey = find_cfield(sol, "Ey");
+    let ez = find_cfield(sol, "Ez");
+    let hx = find_cfield(sol, "Hx");
+    let hz = find_cfield(sol, "Hz");
+
+    let geo = geometry(&mesh);
+    let quad3 = quad_rule(3, 4);
+    let n3: Vec<Vec<f64>> = quad3.lam.iter().map(|l| shape(l, 2).0).collect();
+    let mut e2_vol = 0.0_f64;
+    for (ci, &vol_c) in geo.vol.iter().enumerate().take(mesh.n_cells()) {
+        let base = ci * 10;
+        for (q, wq_ref) in quad3.w.iter().enumerate() {
+            let nv = &n3[q];
+            let eval =
+                |comp: (&[f64], &[f64])| -> C { (0..10).map(|k| c(comp.0[base + k], comp.1[base + k]) * nv[k]).sum() };
+            let e2 = eval(ex).norm_sqr() + eval(ey).norm_sqr() + eval(ez).norm_sqr();
+            e2_vol += (wq_ref * vol_c) * e2;
+        }
+    }
+    let omega = 2.0 * PI * freq;
+    let p_vol = 0.5 * omega * EPS0 * eps_im * e2_vol;
+
+    assert!(
+        (p_vol - p_in_net).abs() / p_in_net < 5e-3,
+        "1 W waveport volume power mismatch: P_vol={p_vol:.6e} vs 1-|S11|^2-|S21|^2={p_in_net:.6e}"
+    );
+    assert!(
+        (p_loss_scalar - p_in_net).abs() / p_in_net < 5e-3,
+        "1 W waveport P_loss scalar mismatch: P_loss={p_loss_scalar:.6e} vs {p_in_net:.6e}"
+    );
+
+    // Peak-phasor Poynting flux 0.5 * Re(int (E x H*) . +y dA) across input (y=0, lbl 2) and output (y=L, lbl 5)
+    let mut face_to_cell: BTreeMap<[u32; 3], usize> = BTreeMap::new();
+    const FACES: [[usize; 3]; 4] = [[1, 2, 3], [0, 2, 3], [0, 1, 3], [0, 1, 2]];
+    for ci in 0..mesh.n_cells() {
+        let cv = mesh.cell(ci);
+        for f in &FACES {
+            let mut tri = [cv[f[0]], cv[f[1]], cv[f[2]]];
+            tri.sort_unstable();
+            face_to_cell.entry(tri).or_insert(ci);
+        }
+    }
+    let quad2 = quad_rule(2, 4);
+    let port_flux_y = |lbl: i32| -> f64 {
+        let mut total = 0.0;
+        for fi in 0..mesh.n_facets() {
+            if mesh.facet_labels[fi] != lbl {
+                continue;
+            }
+            let fv = mesh.facet(fi);
+            let mut tri = [fv[0], fv[1], fv[2]];
+            tri.sort_unstable();
+            let ci = face_to_cell[&tri];
+            let cv = mesh.cell(ci);
+            let p0 = mesh.point(fv[0] as usize);
+            let p1 = mesh.point(fv[1] as usize);
+            let p2 = mesh.point(fv[2] as usize);
+            let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+            let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+            let cross = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]];
+            let area = 0.5 * (cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2]).sqrt();
+            let base = ci * 10;
+            for (q, &wq_ref) in quad2.w.iter().enumerate() {
+                let b2 = &quad2.lam[q];
+                let mut lam3 = [0.0; 4];
+                for j in 0..4 {
+                    if let Some(m) = fv.iter().position(|&v| v == cv[j]) {
+                        lam3[j] = b2[m];
+                    }
+                }
+                let nv = shape(&lam3, 2).0;
+                let eval = |comp: (&[f64], &[f64])| -> C {
+                    (0..10).map(|k| c(comp.0[base + k], comp.1[base + k]) * nv[k]).sum()
+                };
+                let (evx, evz) = (eval(ex), eval(ez));
+                let (hvx, hvz) = (eval(hx), eval(hz));
+                // (E x H*)_y = Ez * Hx* - Ex * Hz*
+                let sy = 0.5 * (evz * hvx.conj() - evx * hvz.conj()).re;
+                total += (wq_ref * area) * sy;
+            }
+        }
+        total
+    };
+
+    let flux_in = port_flux_y(2);
+    let flux_out = port_flux_y(5);
+    assert!(
+        (flux_in - (1.0 - s11.norm_sqr())).abs() < 5e-2,
+        "input port peak-phasor Poynting flux {flux_in:.6e} vs 1-|S11|^2={:.6e}",
+        1.0 - s11.norm_sqr()
+    );
+    assert!(
+        (flux_out - s21.norm_sqr()).abs() < 5e-2,
+        "output port peak-phasor Poynting flux {flux_out:.6e} vs |S21|^2={:.6e}",
+        s21.norm_sqr()
+    );
 }
 
 fn check_passivity_and_reciprocity(s_mat: &[Vec<[f64; 2]>]) {
@@ -612,7 +747,7 @@ fn rigid_euclidean_invariance_mesh_and_geometry_remesh() {
         assert!(rel < 1e-10, "rigid Euclidean cavity mode {i}: {f0} vs {f1} (rel {rel:.3e})");
     }
 
-    // Also driven port S11 with rotated direction vector
+    // Also driven port S11 with rotated direction vecto
     let d0 = [0.0, 0.0, 1.0];
     let d1 = rotate_vec3(&r_eucl, d0);
     let make_drv = |euler: [f64; 3], dir: [f64; 3]| -> Problem {
