@@ -896,7 +896,7 @@ fn accumulate_piezo_qp_complex(
             for r in 0..3 {
                 for j in 0..nd {
                     let db_rj: C = (0..3).fold(c(0.0, 0.0), |acc, t| acc + bc[t * nd + j] * blk.d_uu[r * 3 + t]);
-                    let wb = w_k * db_rj;
+                    let wb = w_k * c(1.0, mat.eta_s_eff) * db_rj;
                     for i in 0..=j {
                         ke_uu[i * nd + j] += bc[r * nd + i] * wb;
                     }
@@ -934,7 +934,7 @@ fn accumulate_piezo_qp_complex(
             for r in 0..ns {
                 for j in 0..nd {
                     let db_rj: C = (0..ns).fold(c(0.0, 0.0), |acc, t| acc + bc[t * nd + j] * mat.c6[r][t]);
-                    let wb = w_k * db_rj;
+                    let wb = w_k * c(1.0, mat.eta_s_eff) * db_rj;
                     for i in 0..=j {
                         ke_uu[i * nd + j] += bc[r * nd + i] * wb;
                     }
@@ -2723,10 +2723,11 @@ pub fn assemble_piezo_eigen_simplex(mesh: &SimplexMesh, spec: &Problem) -> Resul
         .collect();
     let has_visc = mats.iter().any(|m| m.mech_active && m.eta.iter().flatten().any(|&v| v != 0.0));
     let has_damping = has_visc || !lrb_labels.is_empty();
+    let has_structural_loss = mats.iter().any(|m| m.mech_active && m.eta_s_eff > 0.0);
     let has_dielectric_loss = mats.iter().any(|m| m.elec_active && m.eps_im.iter().flatten().any(|&v| v.abs() > 0.0));
     let has_periodic = !spec.periodic.is_empty();
-    let is_hermitian = !any_pml && !has_dielectric_loss && !has_damping;
-    let is_complex = any_pml || has_dielectric_loss || has_damping || has_periodic;
+    let is_hermitian = !any_pml && !has_dielectric_loss && !has_damping && !has_structural_loss;
+    let is_complex = any_pml || has_dielectric_loss || has_damping || has_structural_loss || has_periodic;
 
     let outer_clamped =
         if any_pml { outer_clamped_dofs_simplex(mesh, order, spec, &resolved_pml, false, 0.0) } else { Vec::new() };
@@ -2889,10 +2890,11 @@ pub fn assemble_piezo_eigen_mixed(
         .collect();
     let has_visc = mats.iter().any(|m| m.mech_active && m.eta.iter().flatten().any(|&v| v != 0.0));
     let has_damping = has_visc || !lrb_labels.is_empty();
+    let has_structural_loss = mats.iter().any(|m| m.mech_active && m.eta_s_eff > 0.0);
     let has_dielectric_loss = mats.iter().any(|m| m.elec_active && m.eps_im.iter().flatten().any(|&v| v.abs() > 0.0));
     let has_periodic = !spec.periodic.is_empty();
-    let is_hermitian = !any_pml && !has_dielectric_loss && !has_damping;
-    let is_complex = any_pml || has_dielectric_loss || has_damping || has_periodic;
+    let is_hermitian = !any_pml && !has_dielectric_loss && !has_damping && !has_structural_loss;
+    let is_complex = any_pml || has_dielectric_loss || has_damping || has_structural_loss || has_periodic;
 
     let outer_clamped =
         if any_pml { outer_clamped_dofs_mixed(mixed, dof_map, spec, &resolved_pml, false, 0.0) } else { Vec::new() };

@@ -366,19 +366,22 @@ pub fn assemble_stiffness_axisym(
     Ok(coo.to_csr())
 }
 
-/// Quadrature-point curvilinear `(K, M)` assembly for 2D axisymmetric models on [`SimplexMesh`]
-/// (supports Cartesian, Cylindrical, and Spherical PMLs touching `r = 0` with full `2x2` `(r, z)` coupling).
-pub(crate) fn assemble_axisym_pml_simplex(
+/// Damped 2D axisymmetric assembly returning `(K^*, M, Option<C_visc>)` on [`Discretisation`] (`SimplexMesh`).
+pub(crate) fn assemble_axisym_damped_simplex(
     mesh: &Discretisation,
     c6: &[M6],
+    eta_s: &[f64],
+    eta6: &[M6],
     rho: &[f64],
     order: usize,
     m: f64,
-    resolved: &ResolvedPmlDomains,
+    resolved: Option<&ResolvedPmlDomains>,
     inactive: &[i32],
-) -> Result<(CCsr, CCsr), String> {
+) -> Result<(CCsr, CCsr, Option<CCsr>), String> {
     crate::problem::check_simplex_straight(mesh)?;
-    let re = RefElement::new(2, order, 2 * order + 4);
+    let has_pml = resolved.is_some();
+    let has_eta = crate::solid::has_any_viscosity(eta6);
+    let re = RefElement::new(2, order, if has_pml { 2 * order + 4 } else { 2 * order + 2 });
     let geo = geometry(mesh);
     let nloc = re.nloc;
     let nd = 3 * nloc;
@@ -387,6 +390,7 @@ pub(crate) fn assemble_axisym_pml_simplex(
     let tol = axis_tolerance(mesh);
     let mut kc = CCoo::new(n, n);
     let mut mc = CCoo::new(n, n);
+    let mut cc = if has_eta { Some(CCoo::new(n, n)) } else { None };
     let (mut scratch, mut full) = (Vec::new(), Vec::new());
     let mut grad = vec![0.0; nloc * 2];
     let mut gr_gz = vec![(c(0.0, 0.0), c(0.0, 0.0)); nloc];
@@ -395,6 +399,7 @@ pub(crate) fn assemble_axisym_pml_simplex(
     let mut b2 = vec![0.0; 6 * nd];
     let mut db = vec![c(0.0, 0.0); 6 * nd];
     let mut ke = vec![c(0.0, 0.0); nd * nd];
+    let mut ce = vec![c(0.0, 0.0); if has_eta { nd * nd } else { 0 }];
     let mut me = vec![c(0.0, 0.0); nloc * nloc];
     let mut mblock = vec![c(0.0, 0.0); 9 * nloc * nloc];
 
@@ -414,8 +419,14 @@ pub(crate) fn assemble_axisym_pml_simplex(
         }
 
         ke.iter_mut().for_each(|x| *x = c(0.0, 0.0));
-        me.iter_mut().for_each(|x| *x = c(0.0, 0.0));
         let dm = &c6[ci];
+        let eta_cell = eta_s.get(ci).copied().unwrap_or(0.0);
+        let visc_m = eta6.get(ci);
+        let cell_has_eta = visc_m.is_some_and(|m| m.iter().flatten().any(|&v| v != 0.0));
+        if cell_has_eta {
+            ce.iter_mut().for_each(|x| *x = c(0.0, 0.0));
+        }
+        me.iter_mut().for_each(|x| *x = c(0.0, 0.0));
         let vol = geo.vol[ci];
 
         for q in 0..re.w.len() {
@@ -428,7 +439,10 @@ pub(crate) fn assemble_axisym_pml_simplex(
                     "cell {ci} of an axisymmetric problem has no extent in r (all vertices on the axis)"
                 ));
             }
-            let (jac, loss) = resolved.eval_jacobian(dom, [r, 0.0, z], 2, true);
+            let (jac, loss) = match resolved {
+                Some(res) => res.eval_jacobian(dom, [r, 0.0, z], 2, true),
+                None => (femcore::pml::PmlJacobian::identity(), c(1.0, 0.0)),
+            };
             let ist = c(1.0, 0.0) / jac.s_theta;
             for a in 0..nloc {
                 let (dr, dz) = (grad[a * 2], grad[a * 2 + 1]);
@@ -436,10 +450,18 @@ pub(crate) fn assemble_axisym_pml_simplex(
                 let gz = jac.j_inv[0][1] * dr + jac.j_inv[1][1] * dz;
                 gr_gz[a] = (gr, gz);
             }
-            let w_k = jac.det * loss * (re.w[q] * vol);
+            let w_eta = jac.det * (re.w[q] * vol);
+            let w_k = w_eta * loss * c(1.0, eta_cell);
             accumulate_axisym_qpoint(
                 nloc, dm, m, r, ist, w_k, &re.n[q], &gr_gz, &mut b0, &mut b1, &mut b2, &mut db, &mut ke,
             );
+            if cell_has_eta {
+                if let Some(em) = visc_m {
+                    accumulate_axisym_qpoint(
+                        nloc, em, m, r, ist, w_eta, &re.n[q], &gr_gz, &mut b0, &mut b1, &mut b2, &mut db, &mut ce,
+                    );
+                }
+            }
             let w_mr = jac.det * (re.w[q] * vol * rho[ci] * r);
             let nv = &re.n[q];
             for a in 0..nloc {
@@ -456,6 +478,11 @@ pub(crate) fn assemble_axisym_pml_simplex(
             full.extend(scratch.iter().map(|&d| d + k * n1));
         }
         kc.push_block(&full, &full, &ke);
+        if cell_has_eta {
+            if let Some(ref mut ccoo) = cc {
+                ccoo.push_block(&full, &full, &ce);
+            }
+        }
 
         mblock.iter_mut().for_each(|x| *x = c(0.0, 0.0));
         for k in 0..3 {
@@ -467,26 +494,30 @@ pub(crate) fn assemble_axisym_pml_simplex(
         }
         mc.push_block(&full, &full, &mblock[..nd * nd]);
     }
-    Ok((kc.to_csr(), mc.to_csr()))
+    Ok((kc.to_csr(), mc.to_csr(), cc.map(|x| x.to_csr())))
 }
 
-/// Native mixed-cell (`Tri` + `Quad`, straight and curved) `(K, M)` assembly for 2D axisymmetric models.
-pub(crate) fn assemble_axisym_mixed(
+/// Damped mixed-cell 2D axisymmetric assembly returning `(K^*, M, Option<C_visc>)`.
+pub(crate) fn assemble_axisym_damped_mixed(
     mixed: &MixedDiscretisation,
     dof_map: &MixedLagrangeDofMap,
     c6: &[M6],
+    eta_s: &[f64],
+    eta6: &[M6],
     rho: &[f64],
     m: f64,
     resolved: Option<&ResolvedPmlDomains>,
     inactive: &[i32],
-) -> Result<(CCsr, CCsr), String> {
+) -> Result<(CCsr, CCsr, Option<CCsr>), String> {
     let space = dof_map.space;
     let order = space.order();
     let n1 = dof_map.n_dofs;
     let n = 3 * n1;
     let tol = axis_tolerance_mixed(mixed);
+    let has_eta = crate::solid::has_any_viscosity(eta6);
     let mut kc = CCoo::new(n, n);
     let mut mc = CCoo::new(n, n);
+    let mut cc = if has_eta { Some(CCoo::new(n, n)) } else { None };
 
     let mut vals = Vec::new();
     let mut dxi = Vec::new();
@@ -498,6 +529,7 @@ pub(crate) fn assemble_axisym_mixed(
     let mut b2 = Vec::new();
     let mut db = Vec::new();
     let mut ke = Vec::new();
+    let mut ce = Vec::new();
     let mut me = Vec::new();
     let mut full = Vec::new();
 
@@ -522,6 +554,9 @@ pub(crate) fn assemble_axisym_mixed(
         let nloc = cdofs.len();
         let nd = 3 * nloc;
         let dm = &c6[ci];
+        let eta_cell = eta_s.get(ci).copied().unwrap_or(0.0);
+        let visc_m = eta6.get(ci);
+        let cell_has_eta = visc_m.is_some_and(|m| m.iter().flatten().any(|&v| v != 0.0));
 
         gr_gz.resize(nloc, (c(0.0, 0.0), c(0.0, 0.0)));
         b0.resize(6 * nd, c(0.0, 0.0));
@@ -530,6 +565,10 @@ pub(crate) fn assemble_axisym_mixed(
         db.resize(6 * nd, c(0.0, 0.0));
         ke.clear();
         ke.resize(nd * nd, c(0.0, 0.0));
+        if cell_has_eta {
+            ce.clear();
+            ce.resize(nd * nd, c(0.0, 0.0));
+        }
         me.clear();
         me.resize(nloc * nloc, c(0.0, 0.0));
 
@@ -555,10 +594,18 @@ pub(crate) fn assemble_axisym_mixed(
                 gr_gz[a] = (gr, gz);
             }
             let w_da = wq * jg.det.abs();
-            let w_k = jac.det * loss * w_da;
+            let w_eta = jac.det * w_da;
+            let w_k = w_eta * loss * c(1.0, eta_cell);
             accumulate_axisym_qpoint(
                 nloc, dm, m, r, ist, w_k, &vals, &gr_gz, &mut b0, &mut b1, &mut b2, &mut db, &mut ke,
             );
+            if cell_has_eta {
+                if let Some(em) = visc_m {
+                    accumulate_axisym_qpoint(
+                        nloc, em, m, r, ist, w_eta, &vals, &gr_gz, &mut b0, &mut b1, &mut b2, &mut db, &mut ce,
+                    );
+                }
+            }
             let w_mr = jac.det * (w_da * rho[ci] * r);
             for a in 0..nloc {
                 let wa = w_mr * vals[a];
@@ -573,12 +620,17 @@ pub(crate) fn assemble_axisym_mixed(
             full.extend(cdofs.iter().map(|&gd| gd + k * n1));
         }
         kc.push_block(&full, &full, &ke);
+        if cell_has_eta {
+            if let Some(ref mut ccoo) = cc {
+                ccoo.push_block(&full, &full, &ce);
+            }
+        }
         for k in 0..3 {
             let comp_dofs: Vec<usize> = cdofs.iter().map(|&gd| gd + k * n1).collect();
             mc.push_block(&comp_dofs, &comp_dofs, &me);
         }
     }
-    Ok((kc.to_csr(), mc.to_csr()))
+    Ok((kc.to_csr(), mc.to_csr(), cc.map(|x| x.to_csr())))
 }
 
 pub(crate) fn assemble_mass_axisym_mixed(
@@ -914,7 +966,19 @@ fn accumulate_axisym_piezo_qpoint(
 
     if mat.mech_active {
         fill_axisym_b_blocks(nloc, vals, gr_gz, b0, b1, b2);
-        accum_axisym_mech_tensor(nd, &mat.c6, beta, beta_h, inv_r, w_kr, b0, b1, b2, db, ke_uu);
+        accum_axisym_mech_tensor(
+            nd,
+            &mat.c6,
+            beta,
+            beta_h,
+            inv_r,
+            w_kr * c(1.0, mat.eta_s_eff),
+            b0,
+            b1,
+            b2,
+            db,
+            ke_uu,
+        );
         if let Some(ce) = ce_uu {
             if mat.eta.iter().flatten().any(|&v| v != 0.0) {
                 accum_axisym_mech_tensor(nd, &mat.eta, beta, beta_h, inv_r, w_cr, b0, b1, b2, db, ce);

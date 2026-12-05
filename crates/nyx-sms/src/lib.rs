@@ -234,6 +234,12 @@ impl Physics for Sms {
                         0.0,
                         "wavevector q along +y; the displacement goes as exp(-j q y)",
                     ),
+                    ParamDesc::boolean(
+                        "prestress",
+                        "Prestressed modal",
+                        false,
+                        "include static Cauchy stress and material residual_stress via geometric stiffness K_sigma in (K + K_sigma) phi = omega^2 M phi",
+                    ),
                 ],
             },
             StudyDesc {
@@ -403,13 +409,13 @@ impl Physics for Sms {
             PropDesc::new("rho", "Density", "kg/m^3", Scalar, &["eigenfrequency"], None),
             PropDesc::new("alpha", "Thermal expansion", "1/K", Tensor, &["static"], Some(0.0)),
             PropDesc::new("eps_r", "Relative permittivity (clamped)", "", Tensor, &[], Some(1.0)),
-            PropDesc::new("eta", "Mechanical viscosity", "Pa*s", Scalar, &["eigenfrequency"], Some(0.0)),
+            PropDesc::new("eta", "Mechanical viscosity", "Pa*s", Scalar, &["eigenfrequency", "modes", "axisymmetric_eigenfrequency"], Some(0.0)),
             PropDesc::new(
                 "residual_stress",
                 "Initial / residual Cauchy stress tensor",
                 "Pa",
                 Tensor,
-                &["eigenfrequency"],
+                &["eigenfrequency", "modes"],
                 Some(0.0),
             ),
             PropDesc::new("piezo_e", "Piezoelectric stress-charge tensor", "C/m^2", Matrix3x6, &[], None),
@@ -652,7 +658,8 @@ impl Physics for Sms {
     fn solve(&self, mesh: &Mesh, spec: &ProblemSpec, ctx: &mut Ctx) -> Result<SolveResult, Error> {
         validate_spec(self, spec)?;
         self.validate(spec, mesh)?;
-        let problem = decode(spec, ctx)?;
+        let mut problem = decode(spec, ctx)?;
+        apply_transferred_inputs_sms(mesh, &mut problem, ctx)?;
         run(mesh, &problem, &ctx.progress)
     }
 
@@ -680,6 +687,14 @@ pub fn run(mesh: &Mesh, problem: &Problem, progress: &Arc<Progress>) -> Result<S
         return Err(Error::Cancelled);
     }
     check_mesh(mesh)?;
+    let mut owned_problem;
+    let problem = if problem.temperature_cells.is_none() && problem.has_temp_curves() {
+        owned_problem = problem.clone();
+        resolve_cell_temperatures_from_inputs(mesh, &mut owned_problem)?;
+        &owned_problem
+    } else {
+        problem
+    };
     if mesh_has_qp(mesh) {
         return Err(Error::Unsupported(
             "sms does not support Barsoum quarter-point singular edges (`qp_edges`); use smooth curved elements without quarter-point shifts"
@@ -750,4 +765,95 @@ pub fn run(mesh: &Mesh, problem: &Problem, progress: &Arc<Progress>) -> Result<S
     }
     result.log.extend(progress.log().into_iter().skip(first_line));
     Ok(result)
+}
+
+fn apply_transferred_inputs_sms(mesh: &Mesh, problem: &mut Problem, ctx: &Ctx) -> Result<(), Error> {
+    if problem.has_temp_curves() {
+        if let Some(tf) = ctx.transferred_inputs.get("temperature") {
+            if !tf.is_same_mesh(mesh) {
+                let mixed = discretise_mixed(mesh)?;
+                let (simplex, proj) = MixedToSimplexProjector::from_mesh(mesh, &mixed)?;
+                let sampled = tf.sample_cell_nodes(&simplex, &problem.domain_names, 1)?;
+                let fallback = problem.uniform_temp_k.or(ctx.temperature).unwrap_or(293.15);
+                let nsc = simplex.n_cells();
+                let nloc1 = simplex.dim + 1;
+                let nmc = mixed.n_cells();
+                let mut sums = vec![0.0_f64; nmc];
+                let mut counts = vec![0usize; nmc];
+                for sc in 0..nsc {
+                    let base = sc * nloc1;
+                    let mut sc_sum = 0.0_f64;
+                    let mut sc_cnt = 0usize;
+                    for a in 0..nloc1 {
+                        if sampled.found[base + a] {
+                            let val = sampled.values[base + a];
+                            if !val.is_finite() {
+                                return Err(Error::NonFinite(
+                                    "transferred 'temperature' field for sms contains NaN or infinity".into(),
+                                ));
+                            }
+                            sc_sum += val;
+                            sc_cnt += 1;
+                        }
+                    }
+                    let t_sc = if sc_cnt > 0 { sc_sum / sc_cnt as f64 } else { fallback };
+                    let mc = proj.parent_cell(sc);
+                    sums[mc] += t_sc;
+                    counts[mc] += 1;
+                }
+                let mut cells = vec![fallback; nmc];
+                for mc in 0..nmc {
+                    if counts[mc] > 0 {
+                        cells[mc] = sums[mc] / counts[mc] as f64;
+                    }
+                }
+                problem.temperature_cells = Some(cells);
+                return Ok(());
+            } else if problem.imported_temp.is_none() {
+                problem.imported_temp = Some(tf.values.clone());
+            }
+        }
+    }
+    resolve_cell_temperatures_from_inputs(mesh, problem)
+}
+
+fn resolve_cell_temperatures_from_inputs(mesh: &Mesh, problem: &mut Problem) -> Result<(), Error> {
+    if problem.temperature_cells.is_some() || !problem.has_temp_curves() {
+        return Ok(());
+    }
+    let nc = mesh.n_cells();
+    let nodal = problem.imported_temp.as_deref().or_else(|| match &problem.thermal {
+        Some(ThermalExpansion { source: ThermalSource::Imported(v), .. }) => Some(v.as_slice()),
+        _ => None,
+    });
+    if let Some(vals) = nodal {
+        if vals.iter().any(|t| !t.is_finite()) {
+            return Err(Error::NonFinite("temperature input field contains NaN or infinity".into()));
+        }
+        if vals.len() == nc {
+            problem.temperature_cells = Some(vals.to_vec());
+            return Ok(());
+        }
+        let mixed = discretise_mixed(mesh)?;
+        let fallback = problem.uniform_temp_k.unwrap_or(293.15);
+        let mut cells = Vec::with_capacity(nc);
+        for ci in 0..nc {
+            let cv = mixed.cell(ci);
+            let mut sum = 0.0_f64;
+            let mut cnt = 0usize;
+            for &v in cv {
+                if let Some(&t) = vals.get(v as usize) {
+                    sum += t;
+                    cnt += 1;
+                }
+            }
+            cells.push(if cnt > 0 { sum / cnt as f64 } else { fallback });
+        }
+        problem.temperature_cells = Some(cells);
+        return Ok(());
+    }
+    if let Some(t_uni) = problem.uniform_temp_k {
+        problem.temperature_cells = Some(vec![t_uni; nc]);
+    }
+    Ok(())
 }

@@ -5,9 +5,10 @@
 //! code that already has mesh numbers (tests, the legacy window bridge of the engine).
 
 use crate::Sms;
+use femcore::material::{Elastic, Viscoelastic};
 use femcore::props::{LinearSolver, Materials, Periodic, Pml, PmlCoord, PmlDir, PmlProfile, PmlStabilization};
 use nyx_physics::decode::{materials_by_label, resolve_conditions, Params};
-use nyx_physics::{Ctx, Error, Physics, ProblemSpec};
+use nyx_physics::{Ctx, Error, MaterialAssign, Physics, ProblemSpec};
 use std::collections::BTreeMap;
 
 /// Refuses curved or quarter-point `SimplexMesh` inputs on affine simplex fast paths (`R32`).
@@ -279,9 +280,24 @@ pub struct Problem {
     pub infinite_elements: BTreeMap<i32, InfiniteElement>,
     /// Coupled piezoelectric activation mode (`Auto`, `On`, or `Off`)
     pub piezoelectric: PiezoMode,
-    /// When `true` on `Study::Eigenfrequency`, computes initial static Cauchy stress (from loads,
+    /// When `true` on `Study::Eigenfrequency` or `Study::Modes`, computes initial static Cauchy stress (from loads,
     /// thermal expansion, prescribed displacements, and `residual_stress`) and solves `(K + K_sigma) phi = omega^2 M phi`.
     pub prestress: bool,
+    /// Canonical domain name per domain label, used for domain-filtered cross-mesh temperature transfer.
+    pub domain_names: BTreeMap<i32, String>,
+    /// Temperature-dependent elastic stiffness scaling definitions (`[elastic].c_T`) by domain label (`format = 2`),
+    /// paired with Bunge Euler angles (deg) for un-double-scaled per-cell evaluation against `temperature_cells`.
+    pub stiffness_curves: BTreeMap<i32, (Elastic, [f64; 3])>,
+    /// Temperature-dependent viscoelastic viscosity definitions (`[viscoelastic].viscosity_T`) by domain label (`format = 2`),
+    /// paired with Bunge Euler angles (deg) for per-cell evaluation against `temperature_cells`.
+    pub viscosity_curves: BTreeMap<i32, (Viscoelastic, [f64; 3])>,
+    /// Optional uniform temperature (K) from `thermal = "uniform"` or `ctx.temperature`.
+    pub uniform_temp_k: Option<f64>,
+    /// Optional imported nodal/DOF temperature vector (K) from `ctx.inputs["temperature"]`.
+    pub imported_temp: Option<Vec<f64>>,
+    /// Per-cell temperature field (K, length `n_cells`) populated from `temperature` inputs or `uniform_temp_k`
+    /// when temperature-dependent elastic or viscous curves are active.
+    pub temperature_cells: Option<Vec<f64>>,
 }
 
 impl Problem {
@@ -301,10 +317,23 @@ impl Problem {
             infinite_elements: BTreeMap::new(),
             piezoelectric: PiezoMode::Auto,
             prestress: false,
+            domain_names: BTreeMap::new(),
+            stiffness_curves: BTreeMap::new(),
+            viscosity_curves: BTreeMap::new(),
+            uniform_temp_k: None,
+            imported_temp: None,
+            temperature_cells: None,
         }
     }
 
-    /// Enables or disables linearized prestressed modal analysis (`(K + K_sigma) phi = omega^2 M phi`) on `Study::Eigenfrequency`.
+    /// True if any domain carries a temperature-dependent elastic stiffness curve (`c_T`) or viscosity curve (`viscosity_T`).
+    pub fn has_temp_curves(&self) -> bool {
+        !self.stiffness_curves.is_empty()
+            || !self.viscosity_curves.is_empty()
+            || self.materials.aniso.values().any(|a| a.stiffness_t.is_some() || a.viscosity_t.is_some())
+    }
+
+    /// Enables or disables linearized prestressed modal analysis (`(K + K_sigma) phi = omega^2 M phi`) on `Study::Eigenfrequency` / `Study::Modes`.
     pub fn with_prestress(mut self, prestress: bool) -> Self {
         self.prestress = prestress;
         self
@@ -410,6 +439,15 @@ impl Problem {
         }
         if !self.thickness.is_finite() {
             return Err("the 2D thickness is NaN or infinite".into());
+        }
+        if self.uniform_temp_k.is_some_and(|t| !t.is_finite()) {
+            return Err("the uniform temperature is NaN or infinite".into());
+        }
+        if self.imported_temp.as_ref().is_some_and(|v| v.iter().any(|t| !t.is_finite())) {
+            return Err("the imported temperature field contains a NaN or infinite number".into());
+        }
+        if self.temperature_cells.as_ref().is_some_and(|v| v.iter().any(|t| !t.is_finite())) {
+            return Err("the cell temperature field contains a NaN or infinite number".into());
         }
         // everything else (tensors, PML/IE data, thermal expansion, Floquet phases): scan the printed form for the words NaN and inf
         let text =
@@ -665,20 +703,27 @@ impl Problem {
         Ok(())
     }
 
-    /// The rules of the waveguide modes study: no boundary load, and only zero constraints. Periodic lateral pairs and
-    /// absorbing layers in the cross-section plane (x and z; y is refused by `check_wafer(2)`) are allowed.
+    /// The rules of the waveguide modes study: no boundary load unless `prestress = true`, and non-zero wavevector
+    /// prestress requires `plane = 'strain'`. Periodic lateral pairs and absorbing layers in `(x, z)` are allowed.
     pub fn check_modes(&self) -> Result<(), Error> {
         self.check_study_open_domains()?;
         self.check_electrical()?;
-        if !matches!(self.study, Study::Modes { .. }) {
+        let Study::Modes { wavevector, .. } = self.study else {
             return Ok(());
+        };
+        if self.prestress && wavevector != 0.0 && self.plane == Plane::Stress {
+            return Err(Error::invalid(
+                "prestressed waveguide modes with non-zero wavevector q != 0 require plane = 'strain' (plane stress zeros out-of-plane stress sigma_yy)",
+            ));
         }
         for bc in &self.bcs {
             match &bc.kind {
-                BcKind::Load(_) => return Err(Error::invalid("a boundary load belongs to the static study")),
-                BcKind::LowReflecting => {}
+                BcKind::Load(_) if !self.prestress => {
+                    return Err(Error::invalid("a boundary load belongs to the static study"));
+                }
+                BcKind::LowReflecting | BcKind::Load(_) => {}
                 BcKind::Fixed { fixed, values } => {
-                    if (0..3).any(|k| fixed[k] && values[k] != 0.0) {
+                    if !self.prestress && (0..3).any(|k| fixed[k] && values[k] != 0.0) {
                         return Err(Error::invalid(
                             "an eigenfrequency study takes zero constraints only: a fixed displacement must be 0",
                         ));
@@ -855,7 +900,7 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
     };
     let eigen = study.is_eigen();
     let driven = study.is_driven();
-    let prestress = if sd.kind == "eigenfrequency" { sp.boolean("prestress")? } else { false };
+    let prestress = if matches!(sd.kind.as_str(), "eigenfrequency" | "modes") { sp.boolean("prestress")? } else { false };
     let params = sms.params();
     let pp = Params::new(&spec.params, &params);
     let plane = if pp.text("plane")? == "stress" { Plane::Stress } else { Plane::Strain };
@@ -893,6 +938,43 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
     ctx_eff.inputs = ctx.inputs.clone();
     ctx_eff.progress = ctx.progress.clone();
     let mut materials = materials_by_label(spec, &ctx_eff, &sms.properties())?;
+    let mut domain_names = BTreeMap::new();
+    let mut stiffness_curves = BTreeMap::new();
+    let mut viscosity_curves = BTreeMap::new();
+    for (region, assign) in &spec.materials {
+        let labels = ctx.resolver.domains(region)?;
+        for &l in &labels {
+            domain_names.insert(l, region.clone());
+        }
+        let (mat_name, euler) = match assign {
+            MaterialAssign::Named(n) => (Some(n.as_str()), [0.0; 3]),
+            MaterialAssign::Oriented { material, euler_deg } => (Some(material.as_str()), *euler_deg),
+            MaterialAssign::Props(_) | MaterialAssign::PropsTensor(_) => (None, [0.0; 3]),
+        };
+        if let (Some(name), Some(lib)) = (mat_name, ctx.library.as_ref()) {
+            if let Ok(mat) = lib.require(name) {
+                if let Some(ref el) = mat.elastic {
+                    if el.c_t.is_some() {
+                        for &l in &labels {
+                            stiffness_curves.insert(l, (el.clone(), euler));
+                        }
+                    }
+                }
+                if let Some(ref ve) = mat.viscoelastic {
+                    if ve.viscosity_t.is_some() {
+                        for &l in &labels {
+                            viscosity_curves.insert(l, (ve.clone(), euler));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let uniform_temp_k = match &thermal {
+        Some(ThermalExpansion { source: ThermalSource::Uniform(t), .. }) => Some(*t),
+        _ => ctx.temperature,
+    };
+    let imported_temp = ctx.inputs.get("temperature").cloned();
     let kinds = sms.bc_kinds();
     let mut bcs = vec![];
     let mut periodic = vec![];
@@ -1066,6 +1148,12 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
         infinite_elements,
         piezoelectric,
         prestress,
+        domain_names,
+        stiffness_curves,
+        viscosity_curves,
+        uniform_temp_k,
+        imported_temp,
+        temperature_cells: None,
     };
     problem.check_study_open_domains()?;
     problem.check_electrical()?;

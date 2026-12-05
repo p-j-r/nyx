@@ -1505,6 +1505,10 @@
             }
           ]
         },
+        "c_T": {
+          "$ref": "#/$defs/temp_curve",
+          "description": "temperature-dependent dimensionless stiffness scaling multiplier c(T) > 0"
+        },
         "class": {
           "enum": [
             "isotropic",
@@ -1525,6 +1529,11 @@
         "compliance_unit": {
           "description": "unit of compliance values, for example \"1/GPa\"",
           "type": "string"
+        },
+        "cryo_qm_floor": {
+          "description": "cryogenic mechanical quality factor floor Q_m > 0 contributing 1/Q_m to structural loss",
+          "exclusiveMinimum": 0,
+          "type": "number"
         },
         "lambda": {
           "description": "isotropic constant",
@@ -1551,6 +1560,11 @@
               "type": "object"
             }
           ]
+        },
+        "loss_factor": {
+          "description": "dimensionless structural damping loss factor eta_s >= 0 (C* = C(1 + i eta_s))",
+          "minimum": 0,
+          "type": "number"
         },
         "matrix": {
           "description": "stiffness in Voigt order 1=xx 2=yy 3=zz 4=yz 5=xz 6=xy (engineering shear): 6 rows of 6, or the upper triangle as rows of 6, 5, 4, 3, 2, 1 entries",
@@ -8201,6 +8215,14 @@
         },
         "unit": {
           "description": "dynamic viscosity unit, e.g. mPa*s or Pa*s",
+          "type": "string"
+        },
+        "viscosity_T": {
+          "$ref": "#/$defs/temp_curve",
+          "description": "temperature-dependent dynamic viscosity curve eta(T), Pa*s"
+        },
+        "viscosity_T_unit": {
+          "description": "unit of viscosity_T values, e.g. Pa*s or mPa*s",
           "type": "string"
         }
       },

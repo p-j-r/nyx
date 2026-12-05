@@ -778,8 +778,16 @@ pub fn solve_axisymmetric(mesh: &Discretisation, problem: &Problem) -> Result<So
     let mut solutions = vec![];
     let mut scalars = vec![];
     let mut mode_scalars = vec![];
+    let q_opt_modes = if problem.has_loss() {
+        Some(crate::heat_source::compute_2d_axisym_heat_source_simplex(mesh, problem, &mat, &modes)?)
+    } else {
+        None
+    };
     for (j, f) in modes.freqs_c.iter().enumerate() {
-        let (fields, cells) = axisym_fields_cells(mesh, &mat, &modes, j);
+        let (mut fields, cells) = axisym_fields_cells(mesh, &mat, &modes, j);
+        if let Some(ref qs) = q_opt_modes {
+            fields.push(Field::scalar("Q_opt", "W/m^3", qs[j].0.clone()));
+        }
         let lossy = f.im.abs() > 1e-12 * f.re.abs().max(1.0);
         let label = if lossy {
             format!("mode {}: {:.6e} {:+.3e}i Hz (Q = {:.3e})", j + 1, f.re, f.im, f.re / (2.0 * f.im.abs()))
@@ -876,8 +884,18 @@ pub fn solve_axisymmetric_mixed(
     let mut solutions = Vec::with_capacity(modes.freqs_c.len());
     let mut scalars = Vec::new();
     let mut mode_scalars = Vec::new();
+    let q_opt_modes = if problem.has_loss() {
+        Some(crate::heat_source::compute_2d_axisym_heat_source_mixed(
+            mixed, &ned, &phi_map, &simplex, problem, &modes,
+        )?)
+    } else {
+        None
+    };
     for (j, f) in modes.freqs_c.iter().enumerate() {
-        let (fields, cells) = axisym_fields_cells_mixed(mixed, &ned, &phi_map, &simplex, &proj, &modes, j);
+        let (mut fields, cells) = axisym_fields_cells_mixed(mixed, &ned, &phi_map, &simplex, &proj, &modes, j);
+        if let Some(ref qs) = q_opt_modes {
+            fields.push(Field::scalar("Q_opt", "W/m^3", qs[j].0.clone()));
+        }
         let lossy = f.im.abs() > 1e-12 * f.re.abs().max(1.0);
         let label = if lossy {
             format!("mode {}: {:.6e} {:+.3e}i Hz (Q = {:.3e})", j + 1, f.re, f.im, f.re / (2.0 * f.im.abs()))

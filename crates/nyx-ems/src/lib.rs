@@ -1236,13 +1236,13 @@ impl Physics for Ems {
 
     fn study_exports(&self, study: &str) -> Vec<FieldLink> {
         match study {
-            "modes" | "cavity" => vec![
+            "modes" | "cavity" | "axisymmetric_modes" => vec![
                 FieldLink::new("ems.E", "optical_field").with_default_solution(nyx_physics::DefaultSolution::First),
                 FieldLink::new("ems.Q_opt", "heat_source")
                     .with_default_solution(nyx_physics::DefaultSolution::First)
                     .with_combine(nyx_physics::CombineOp::Sum),
             ],
-            "bloch" | "axisymmetric_modes" => vec![
+            "bloch" => vec![
                 FieldLink::new("ems.E", "optical_field").with_default_solution(nyx_physics::DefaultSolution::First),
             ],
             "eme" | "nonlinear_driven" | "nonlinear_modes" | "dgtd" | "fdtd" => {

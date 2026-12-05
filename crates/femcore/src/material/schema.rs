@@ -128,7 +128,7 @@ fn model_v2() -> Value {
     })
 }
 
-fn elastic_props() -> serde_json::Map<String, Value> {
+fn elastic_props_v1() -> serde_json::Map<String, Value> {
     let mut elastic_props = serde_json::Map::new();
     elastic_props.insert("source".into(), source_ref());
     elastic_props.insert("unit".into(), json!({ "type": "string", "description": "unit of the stiffness values written as bare numbers, for example \"GPa\"" }));
@@ -150,6 +150,14 @@ fn elastic_props() -> serde_json::Map<String, Value> {
     elastic_props
 }
 
+fn elastic_props_v2() -> serde_json::Map<String, Value> {
+    let mut elastic_props = elastic_props_v1();
+    elastic_props.insert("loss_factor".into(), json!({ "type": "number", "minimum": 0, "description": "dimensionless structural damping loss factor eta_s >= 0 (C* = C(1 + i eta_s))" }));
+    elastic_props.insert("cryo_qm_floor".into(), json!({ "type": "number", "exclusiveMinimum": 0, "description": "cryogenic mechanical quality factor floor Q_m > 0 contributing 1/Q_m to structural loss" }));
+    elastic_props.insert("c_T".into(), json!({ "$ref": "#/$defs/temp_curve", "description": "temperature-dependent dimensionless stiffness scaling multiplier c(T) > 0" }));
+    elastic_props
+}
+
 /// The JSON Schema (draft 2020-12) of legacy format 1 (retained verbatim for v1 contract tests).
 pub fn material_schema_v1() -> Value {
     let mut optical_props = model_v1()["properties"].as_object().cloned().unwrap();
@@ -159,7 +167,7 @@ pub fn material_schema_v1() -> Value {
     for axis in ["ordinary", "extraordinary", "x", "y", "z"] {
         optical_props.insert(axis.into(), json!({ "$ref": "#/$defs/model", "description": "model along this crystal axis (ordinary/extraordinary: uniaxial about z; x/y/z: biaxial)" }));
     }
-    let elastic = elastic_props();
+    let elastic = elastic_props_v1();
     json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "$id": "https://nyx.local/schemas/material.v1.json",
@@ -496,6 +504,8 @@ pub fn material_schema() -> Value {
     ve_props.insert("unit".into(), json!({ "type": "string", "description": "dynamic viscosity unit, e.g. mPa*s or Pa*s" }));
     ve_props.insert("matrix".into(), json!({ "type": "array", "description": "symmetric 6x6 phonon viscosity matrix eta_IJ" }));
     ve_props.insert("cryo_qm_floor".into(), json!({ "type": "number", "exclusiveMinimum": 0 }));
+    ve_props.insert("viscosity_T".into(), json!({ "$ref": "#/$defs/temp_curve", "description": "temperature-dependent dynamic viscosity curve eta(T), Pa*s" }));
+    ve_props.insert("viscosity_T_unit".into(), json!({ "type": "string", "description": "unit of viscosity_T values, e.g. Pa*s or mPa*s" }));
     for i in 1..=6 {
         for j in i..=6 {
             ve_props.insert(format!("eta{i}{j}"), quantity("viscosity entry, Pa*s"));
@@ -503,7 +513,7 @@ pub fn material_schema() -> Value {
     }
 
     let pg_enum: Vec<&str> = PointGroup::ALL.iter().map(|p| p.as_str()).collect();
-    let elastic = elastic_props();
+    let elastic = elastic_props_v2();
 
     let mut top = serde_json::Map::new();
     top.insert("format".into(), json!({ "const": super::spec::FORMAT }));
