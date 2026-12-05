@@ -18,7 +18,7 @@ Desktop and headless multiphysics simulation workbench for photonics, phononics,
 | `crates/app` | the `egui` desktop application (package and binary `nyx`; on Windows a GUI-subsystem program that joins the parent terminal on CLI invocations, ADR 123; workflow window layout per ADR 124): a front-end of `nyx-engine`; Study, Physics, and Materials tabs generated from physics descriptors (`forms.rs`) |
 | `crates/nyx-script` | scripts, a third front-end of `nyx-engine` (ADR 93): Python syntax (`*.nys`, not `.py`, which is git-ignored) run by Monty in a **worker process** (`nyx-script-worker`, built from this package, must sit next to `nyx`; `NYX_SCRIPT_WORKER` names it); its `kernel` is one session that outlives a script (ADR 94). `nyx check FILE.nys`, `nyx run FILE.nys`, `nyx api stubs`. `nyx-engine::path_guard` confines script file arguments inside one folder. `monty-*` crates are pinned with `=` and `Cargo.lock` pins `salsa` to `0.28.2` |
 | `crates/nyx-mcp`, `nyx-connect` | the AI interface (stdio MCP server with four script tools: `script_run`, `script_wait`, `script_check`, `api`, over one script kernel of `nyx-script`: no tool per command, ADR 94, amends ADR 57; needs `nyx-script-worker` next to it, so `cargo build --release -p nyx-script` before `cargo test -p nyx-mcp`; one-click host connection) |
-| `examples/`, `materials/` | example projects (`*.nyx.json`, written by `crates/nyx-engine/tests/make_examples.rs`) and the material library (`*.toml`), found next to the program or in a parent folder |
+| `examples/`, `materials/` | example projects (`*.nyx.json`, written by `crates/nyx-engine/tests/it/make_examples.rs`) and the material library (`*.toml`), found next to the program or in a parent folder |
 | `docs/` | `HOW_IT_WORKS.md`, `MATERIALS.md`, `HOST_SETUP.md`, generated command reference `api/`, `knowledge/` (OKF decisions, feature cards, concepts), `architecture/contracts/`, `vvuq/`, `scripting-samples/`; `history/` holds earlier plans, status logs, and frozen historical ADRs (read-only archive) |
 | `docs/knowledge/` | Live OKF knowledge base (`index.md` + Mermaid DAG verified by `layering.rs`), `decisions/` (enduring architectural decisions), `features/` (crate/feature tracker cards), and `concepts/` (uncapped, grows organically). Interface contracts live in `docs/architecture/contracts/` |
 | `website/` | Zola static project hub and standalone `website/site-prep` extractor generating sanitized JSON data and theme tokens from repo sources (ADR 134); `website/public/` and `website/site-prep/target/` are git-ignored |
@@ -34,12 +34,12 @@ Dependency rules are in `crates/nyx-engine/tests/layering.rs` (the list of tempo
 ```sh
 cargo run --release -p nyx                                  # the application
 cargo test --release --workspace                            # everything; a few minutes
-cargo test --release --workspace -- --ignored               # slow tests (solver library); `-p nyx-engine --test make_examples -- --ignored` rewrites examples/*.nyx.json
+cargo test --release --workspace -- --ignored               # slow tests (solver library); `-p nyx-engine --test it -- make_examples:: --ignored` rewrites examples/*.nyx.json
 cargo clippy --release --workspace --all-targets --no-deps -- -D warnings   # workspace clippy gate (ADR 65)
 cargo fmt --all -- --check                                  # workspace-wide rustfmt check
 cargo test --release -p femcore -p geom -p nyx-store -p nyx-mcp -p nyx-physics -p nyx-dfs -p nyx-sms -p nyx-ems -p nyx-engine --test contracts --test layering   # interface contracts & OKF check
 bash formal/scripts/verify.sh                                 # Lean 4 Core (--paranoid), AArch64 Binary, Mathlib, ELF digests & vector checks (ADR 155)
-cargo test --release -p nyx-engine --test h5                 # results files (no external HDF5 library needed, ADR 107; NYX_REQUIRE_H5PY=1 makes h5py cross-check mandatory)
+cargo test --release -p nyx-engine --test it -- h5::          # results files (no external HDF5 library needed, ADR 107; NYX_REQUIRE_H5PY=1 makes h5py cross-check mandatory)
 cargo run --manifest-path website/site-prep/Cargo.toml -- --repo . --out website --check   # website data extraction & confidentiality check (ADR 134)
 zola --root website check && zola --root website build      # static site link & build verification
 ```
@@ -63,9 +63,7 @@ Always use `--release`: the solvers are unusably slow unoptimised. The toolchain
 
 ## State of the checks
 
-CI is the record: `.github/workflows/vvuq-ci.yml` (Tier 1 on every pull request; Tier 2 and 3 on `main`, tags, and nightly) and `.github/workflows/pages.yml` (website validation and GitHub Pages deploy). Test counts are not tracked in this file. The toolchain is Rust `1.99.1`. Earlier numbers and restructure timings are in `docs/history/RESTRUCTURE_STATUS.md`. Two SOI-wire goldens pass at G2 tolerances (`5e-5` relative on `n_eff`, `1e-3` on field maxima; `nyx-ems/tests/golden`); a geom area property test can be flaky. Do not regenerate a golden to hide a difference.
-
-Note (next PR): raise `tier1_pr_fast` `timeout-minutes` in `.github/workflows/vvuq-ci.yml` from `90` to `120` (cold-cache `windows-latest` PR runs compile both `[profile.dev]` and `--release` and time out at 90 min during Step 17).
+CI is the record: `.github/workflows/vvuq-ci.yml` (Tier 1 on every pull request with `[profile.ci]` and 29 consolidated test binaries; Tier 2 and 3 on `main`, `release.yml` tags via `workflow_call`, and nightly) and `.github/workflows/pages.yml` (website validation and GitHub Pages deploy). Test counts are not tracked in this file. The toolchain is Rust `1.99.1`. Earlier numbers and restructure timings are in `docs/history/RESTRUCTURE_STATUS.md`. Two SOI-wire goldens pass at G2 tolerances (`5e-5` relative on `n_eff`, `1e-3` on field maxima; `nyx-ems/tests/it/golden.rs`); a geom area property test can be flaky. Do not regenerate a golden to hide a difference.
 
 ## Version control
 

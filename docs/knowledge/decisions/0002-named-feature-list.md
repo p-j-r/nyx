@@ -15,4 +15,4 @@ Geometry is a serializable `geom::model::FeatureList` evaluated deterministicall
 ## Constraints & Rules
 - Every `Op` variant in `geom::model` has an exhaustive descriptor in `nyx-engine::geomdesc::kind_of` generating schemas, MCP/engine commands, and GUI forms identically.
 - Selectors and compiled `LabelMap`s survive parameter edits across GUI, `.nys` scripts, and headless workers.
-- Pinned by `crates/nyx-engine/tests/geomdesc.rs` and `crates/geom/tests/contracts.rs`.
+- Pinned by `crates/nyx-engine/tests/it/geomdesc.rs` and `crates/geom/tests/contracts.rs`.

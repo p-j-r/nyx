@@ -8,7 +8,7 @@ owned_files:
   - Cargo.toml
   - crates/geom/Cargo.toml
   - crates/femcore/Cargo.toml
-  - crates/nyx-install/tests/license_audit.rs
+  - crates/nyx-install/tests/it/license_audit.rs
 ---
 # 0100: Dual Licensing (`AGPL-3.0-only` or Commercial) & BSD-2-Clause Ports
 
@@ -18,4 +18,4 @@ All 15 workspace crates — **including `crates/geom` (`license.workspace = true
 ## Constraints & Rules
 - Preserve `BSD-2-Clause` copyright and PETSc/SLEPc attribution notices in `docs/ports/*/THIRD_PARTY_NOTICES.md` and `NOTICE`.
 - Preserve bundled font notices (`egui` / `epaint_default_fonts`: `OFL-1.1`, `Ubuntu-font-1.0`, etc.) and interactive AGPL §5(d) notices in `crates/app/src/sheets.rs` and `nyx-setup`.
-- Every distribution bundle must ship `LICENSE`, `NOTICE`, and offline-generated `THIRD_PARTY_NOTICES.txt` (`cargo test --release -p nyx-install --test license_audit`).
+- Every distribution bundle must ship `LICENSE`, `NOTICE`, and offline-generated `THIRD_PARTY_NOTICES.txt` (`cargo test --release -p nyx-install --test it -- license_audit::`).
