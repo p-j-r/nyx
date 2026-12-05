@@ -4,6 +4,10 @@
 //! (`nyx-analysis`, ADR 56). The window draws the typed `ModeAnalysis`; the MCP server gets the same through `analyse`, as plain JSON.
 
 use crate::engine::Engine;
+use crate::meshing::MeshedModel;
+use femcore::material::{isotropic_stiffness, rotate_m6_textbook, stiffness_global, Anisotropy, Library, M6};
+use femcore::optical::C0;
+use femcore::transfer::same_simplex_mesh;
 use nyx_analysis::{
     fit_pce, network_with_params, optomechanics_with_stokes_meshes, tls_participation_quasi_electrostatic,
     uq_cqed_with_companion_and_params, Analysis, BeamOverlapAnalysis, CapacitanceMatrixAnalysis, EprAnalysis,
@@ -11,8 +15,272 @@ use nyx_analysis::{
     OptomechanicsAnalysis, OptomechanicsDomainMat, OptomechanicsOptions, PceDistribution, PceOptions, PceParamSpec,
     PiezoResonatorAnalysis, PolarizationAnalysis, TlsParticipationAnalysis, UqCqedAnalysis,
 };
-use nyx_physics::{CapacitanceMatrixData, CircuitRom, Ctx, Error};
+use nyx_physics::{
+    CapacitanceMatrixData, CircuitRom, Ctx, Error, LabelResolver, ProblemSpec, Registry, SolveResult,
+    TransferredField,
+};
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+#[inline]
+fn solver_to_textbook_m6(m: &M6) -> M6 {
+    const TO_SOLVER: [usize; 6] = [0, 1, 2, 4, 5, 3];
+    let mut out = [[0.0_f64; 6]; 6];
+    for i in 0..6 {
+        for j in 0..6 {
+            out[i][j] = m[TO_SOLVER[i]][TO_SOLVER[j]];
+        }
+    }
+    out
+}
+
+fn infer_spec_opt_freq_hz(spec: &ProblemSpec) -> Option<f64> {
+    spec.study
+        .params
+        .get("freq")
+        .or_else(|| spec.study.params.get("f_search"))
+        .or_else(|| spec.params.get("freq"))
+        .or_else(|| spec.params.get("f_search"))
+        .and_then(Value::as_f64)
+        .filter(|f| *f > 0.0 && f.is_finite())
+}
+
+fn extract_dfs_temperature_values(dfs_res: &SolveResult) -> Option<Vec<f64>> {
+    let sol = dfs_res.solutions.first()?;
+    if let Some(v) = sol.flat("temperature") {
+        return Some(v);
+    }
+    sol.fields
+        .iter()
+        .find(|f| matches!(f.name.as_str(), "temperature" | "T" | "t"))
+        .or_else(|| sol.fields.first())
+        .map(|f| f.values.clone())
+}
+
+/// Populates [`OptomechanicsOptions`] domain maps, temperature bath field `T(x)` from an optional
+/// `dfs` thermal solve, and full optical + mechanical stiffness (`c6`), phonon viscosity (`eta6`),
+/// structural loss factor, and PML flags (`is_pml`) in textbook Voigt order for both `Engine::analyse_with`
+/// and `solve.rs`'s Brillouin-thermal coupled loop.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn populate_optomechanics_options_from_specs(
+    registry: &Registry,
+    library: Option<&Arc<Library>>,
+    opt_model: &MeshedModel,
+    opt_spec: Option<&ProblemSpec>,
+    opt_result: &SolveResult,
+    mech_model: &MeshedModel,
+    mech_spec: Option<&ProblemSpec>,
+    mech_result: &SolveResult,
+    dfs_pair: Option<(&MeshedModel, &SolveResult)>,
+    explicit_mat_keys: &BTreeSet<String>,
+    opts: &mut OptomechanicsOptions,
+) {
+    if opts.opt_domain_names.is_empty() {
+        opts.opt_domain_names = opt_model.domain_name_map();
+    }
+    if opts.opt_boundary_names.is_empty() {
+        opts.opt_boundary_names = opt_model.boundary_name_map();
+    }
+    if opts.mech_domain_names.is_empty() {
+        opts.mech_domain_names = mech_model.domain_name_map();
+    }
+    if opts.mech_boundary_names.is_empty() {
+        opts.mech_boundary_names = mech_model.boundary_name_map();
+    }
+
+    if opts.temperature_field.is_none() && opts.temperature_k.is_none() {
+        if let Some((dfs_model, dfs_res)) = dfs_pair {
+            if let Some(t_vals) = extract_dfs_temperature_values(dfs_res) {
+                let same_mesh = same_simplex_mesh(&dfs_model.solver_mesh(), &mech_model.solver_mesh());
+                let target_order = mech_result.field_sample_order();
+                if same_mesh && t_vals.len() == mech_model.solver_mesh().n_dofs(target_order) {
+                    opts.temperature_field = Some(t_vals);
+                } else {
+                    let tf = TransferredField {
+                        physics: "dfs".into(),
+                        field: "temperature".into(),
+                        mesh: dfs_model.mesh().clone(),
+                        discretisation: Some(dfs_model.solver_mesh()),
+                        domain_names: dfs_model.domain_name_map(),
+                        boundary_names: dfs_model.boundary_name_map(),
+                        order: dfs_res.field_sample_order(),
+                        components: 1,
+                        values: t_vals,
+                        cell_fields: vec![],
+                    };
+                    if let Ok(sampled) = tf.sample_dofs(&mech_model.solver_mesh(), &mech_model.domain_name_map(), 1) {
+                        if !sampled.values.is_empty() && sampled.found.iter().any(|&ok| ok) {
+                            opts.temperature_field = Some(sampled.values);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let t_ref_k = opts
+        .temperature_field
+        .as_ref()
+        .and_then(|tf| {
+            let (mut sum, mut cnt) = (0.0_f64, 0usize);
+            for &v in tf {
+                if v.is_finite() && v > 0.0 {
+                    sum += v;
+                    cnt += 1;
+                }
+            }
+            (cnt > 0).then(|| sum / (cnt as f64))
+        })
+        .or(opts.temperature_k)
+        .filter(|t| t.is_finite() && *t > 0.0)
+        .unwrap_or(293.15);
+
+    if let Some(opt_spec) = opt_spec {
+        if opts.optical_freq_hz.is_none() {
+            let solved_freq = matches!(opt_result.study.as_str(), "cavity" | "axisymmetric_modes" | "driven")
+                .then(|| {
+                    opt_result.solutions.get(opts.optical_mode_index).and_then(|sol| {
+                        sol.value
+                            .filter(|f| *f > 0.0 && f.is_finite())
+                            .or_else(|| sol.eigenvalue.map(|e| e[0]).filter(|f| *f > 0.0 && f.is_finite()))
+                    })
+                })
+                .flatten();
+            if let Some(f) = solved_freq.or_else(|| infer_spec_opt_freq_hz(opt_spec)) {
+                opts.optical_freq_hz = Some(f);
+            }
+        }
+        let mut ctx = Ctx::new(opt_model);
+        ctx.library = library.cloned();
+        ctx.temperature = Some(t_ref_k);
+        ctx.wavelength = opts.optical_freq_hz.filter(|f| *f > 0.0).map(|f| C0 / f);
+        let props = registry.get(&opt_spec.physics).map(|p| p.properties()).unwrap_or_default();
+        if let Ok(mats) = nyx_physics::decode::materials_by_label(opt_spec, &ctx, &props) {
+            for d in &opt_model.labels().domains {
+                if explicit_mat_keys.contains(&d.name) {
+                    continue;
+                }
+                let eps_r = if let Some(t) = mats.aniso.get(&d.id).and_then(|an| an.permittivity.as_ref()) {
+                    let an = &mats.aniso[&d.id];
+                    femcore::material::tensor_global(t, an.euler_deg)
+                } else {
+                    femcore::material::iso_tensor(mats.get(d.id, "eps_r").unwrap_or(1.0))
+                };
+                let pe = mats.aniso.get(&d.id).and_then(|an| {
+                    an.photoelastic
+                        .as_ref()
+                        .map(|p| femcore::material::coupled::photoelastic_global(p, an.euler_deg))
+                });
+                let entry = opts.domain_materials.entry(d.name.clone()).or_insert_with(|| OptomechanicsDomainMat {
+                    eps_r,
+                    photoelastic: pe,
+                    rho: 0.0,
+                    ..Default::default()
+                });
+                entry.eps_r = eps_r;
+                if entry.photoelastic.is_none() {
+                    entry.photoelastic = pe;
+                }
+            }
+        }
+    }
+
+    if let Some(mech_spec) = mech_spec {
+        if opts.acoustic_wavevector.is_none() && mech_result.scalar("wavevector").is_none() {
+            if let Some(q) = mech_spec.study.params.get("wavevector").and_then(Value::as_f64) {
+                opts.acoustic_wavevector = Some(q);
+            }
+        }
+        if opts.mechanical_azimuthal_order.is_none() && mech_result.scalar("azimuthal_order").is_none() {
+            if let Some(m) = mech_spec.study.params.get("azimuthal_order").and_then(Value::as_i64) {
+                opts.mechanical_azimuthal_order = Some(m);
+            }
+        }
+        let mut pml_domains = BTreeSet::new();
+        for bc in &mech_spec.bcs {
+            if bc.kind == "pml" {
+                if let Ok(ids) = LabelResolver::domains(mech_model, &bc.on) {
+                    pml_domains.extend(ids);
+                }
+            }
+        }
+        let mut ctx = Ctx::new(mech_model);
+        ctx.library = library.cloned();
+        ctx.temperature = Some(t_ref_k);
+        let props = registry.get(&mech_spec.physics).map(|p| p.properties()).unwrap_or_default();
+        if let Ok(mats) = nyx_physics::decode::materials_by_label(mech_spec, &ctx, &props) {
+            for d in &mech_model.labels().domains {
+                if explicit_mat_keys.contains(&d.name) {
+                    continue;
+                }
+                let rho = mats.get(d.id, "rho").unwrap_or(0.0);
+                let an = mats.aniso.get(&d.id);
+                let pe = an.and_then(|a| {
+                    a.photoelastic
+                        .as_ref()
+                        .map(|p| femcore::material::coupled::photoelastic_global(p, a.euler_deg))
+                });
+                let scale = an.map_or(1.0, |a| a.stiffness_scale_at(t_ref_k));
+                let c6 = if let Some(st) = an.and_then(|a| a.stiffness.as_ref()) {
+                    let c_sol = stiffness_global(st, an.map_or([0.0; 3], |a| a.euler_deg));
+                    let mut c_tb = solver_to_textbook_m6(&c_sol);
+                    for row in &mut c_tb {
+                        for v in row {
+                            *v *= scale;
+                        }
+                    }
+                    Some(c_tb)
+                } else if let (Some(e), Some(nu)) = (mats.get(d.id, "E"), mats.get(d.id, "nu")) {
+                    let c_sol = isotropic_stiffness(e * scale, nu);
+                    Some(solver_to_textbook_m6(&c_sol))
+                } else {
+                    None
+                };
+                let eta6 = if let Some(v_cryst) = an.and_then(|a| a.viscosity_at(t_ref_k)) {
+                    let euler = an.map_or([0.0; 3], |a| a.euler_deg);
+                    Some(rotate_m6_textbook(&v_cryst, euler))
+                } else if let Some(eta_s) = mats.get(d.id, "eta").filter(|&x| x.is_finite() && x > 0.0) {
+                    Some(solver_to_textbook_m6(&isotropic_stiffness(eta_s, 0.0)))
+                } else {
+                    None
+                };
+                let loss_factor = an
+                    .map_or(0.0, Anisotropy::effective_loss_factor)
+                    .max(mats.get(d.id, "loss_factor").unwrap_or(0.0).max(0.0));
+                let is_pml = pml_domains.contains(&d.id);
+
+                let entry = opts.domain_materials.entry(d.name.clone()).or_insert_with(|| OptomechanicsDomainMat {
+                    eps_r: femcore::material::iso_tensor(1.0),
+                    photoelastic: pe,
+                    rho,
+                    c6,
+                    eta6,
+                    loss_factor,
+                    is_pml,
+                });
+                if rho > 0.0 {
+                    entry.rho = rho;
+                }
+                if entry.photoelastic.is_none() {
+                    entry.photoelastic = pe;
+                }
+                if entry.c6.is_none() {
+                    entry.c6 = c6;
+                }
+                if entry.eta6.is_none() {
+                    entry.eta6 = eta6;
+                }
+                if entry.loss_factor <= 0.0 && loss_factor > 0.0 {
+                    entry.loss_factor = loss_factor;
+                }
+                if is_pml {
+                    entry.is_pml = true;
+                }
+            }
+        }
+    }
+}
 
 /// The analyses of this build.
 pub fn analyses() -> Vec<Box<dyn Analysis>> {
@@ -675,6 +943,7 @@ impl Engine {
                         eps_r,
                         photoelastic: pe,
                         rho: 0.0,
+                        ..Default::default()
                     });
                     entry.eps_r = eps_r;
                     if entry.photoelastic.is_none() {
@@ -720,46 +989,22 @@ impl Engine {
             }
         }
 
+        let opt_spec_ref = opt_spec_saved.as_ref().or_else(|| self.project.spec(&opt_phys));
         let mech_spec_ref = mech_spec_saved.as_ref().or_else(|| self.project.spec(&mech_phys));
-        if let Some(mech_spec) = mech_spec_ref {
-            if opts.acoustic_wavevector.is_none() && mech_result.scalar("wavevector").is_none() {
-                if let Some(q) = mech_spec.study.params.get("wavevector").and_then(Value::as_f64) {
-                    opts.acoustic_wavevector = Some(q);
-                }
-            }
-            if opts.mechanical_azimuthal_order.is_none() && mech_result.scalar("azimuthal_order").is_none() {
-                if let Some(m) = mech_spec.study.params.get("azimuthal_order").and_then(Value::as_i64) {
-                    opts.mechanical_azimuthal_order = Some(m);
-                }
-            }
-            let mut ctx = Ctx::new(mech_model.as_ref());
-            ctx.library = lib.clone();
-            let props = self.registry.get(&mech_phys).map(|p| p.properties()).unwrap_or_default();
-            if let Ok(mats) = nyx_physics::decode::materials_by_label(mech_spec, &ctx, &props) {
-                for d in &mech_model.labels().domains {
-                    if explicit_mat_keys.contains(&d.name) {
-                        continue;
-                    }
-                    let rho = mats.get(d.id, "rho").unwrap_or(0.0);
-                    let pe = mats.aniso.get(&d.id).and_then(|an| {
-                        an.photoelastic
-                            .as_ref()
-                            .map(|p| femcore::material::coupled::photoelastic_global(p, an.euler_deg))
-                    });
-                    let entry = opts.domain_materials.entry(d.name.clone()).or_insert_with(|| OptomechanicsDomainMat {
-                        eps_r: femcore::material::iso_tensor(1.0),
-                        photoelastic: pe,
-                        rho,
-                    });
-                    if rho > 0.0 {
-                        entry.rho = rho;
-                    }
-                    if entry.photoelastic.is_none() {
-                        entry.photoelastic = pe;
-                    }
-                }
-            }
-        }
+        let dfs_pair = self.results.get("dfs").map(|s| (s.model.as_ref(), s.result.as_ref()));
+        populate_optomechanics_options_from_specs(
+            &self.registry,
+            lib.as_ref(),
+            opt_model.as_ref(),
+            opt_spec_ref,
+            &opt_result,
+            mech_model.as_ref(),
+            mech_spec_ref,
+            &mech_result,
+            dfs_pair,
+            &explicit_mat_keys,
+            &mut opts,
+        );
 
         let stokes_pair = stokes_slot.as_ref().map(|(_, sm, sr, _)| (sm.mesh().as_ref(), sr.as_ref()));
         let rep = optomechanics_with_stokes_meshes(

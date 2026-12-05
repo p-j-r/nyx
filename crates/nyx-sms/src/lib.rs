@@ -542,7 +542,10 @@ impl Physics for Sms {
                 FieldLink::new("sms.S", "strain").with_default_solution(nyx_physics::DefaultSolution::First),
                 FieldLink::new("sms.E", "electric_field").with_default_solution(nyx_physics::DefaultSolution::First),
             ],
-            "modes" | "axisymmetric_eigenfrequency" => vec![],
+            "modes" | "axisymmetric_eigenfrequency" => vec![
+                FieldLink::new("sms.u", "displacement").with_default_solution(nyx_physics::DefaultSolution::First),
+                FieldLink::new("sms.S", "strain").with_default_solution(nyx_physics::DefaultSolution::First),
+            ],
             _ => self.exports(),
         }
     }

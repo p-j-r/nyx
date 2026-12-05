@@ -310,10 +310,10 @@ fn optomechanics_cross_mesh_vs_exact_closed_form_integrals() {
     };
     opts.domain_materials.insert(
         "core".into(),
-        OptomechanicsDomainMat { eps_r: iso_tensor(eps1), photoelastic: Some(pe_mat), rho: rho_si },
+        OptomechanicsDomainMat { eps_r: iso_tensor(eps1), photoelastic: Some(pe_mat), rho: rho_si, ..Default::default() },
     );
     opts.domain_materials
-        .insert("clad".into(), OptomechanicsDomainMat { eps_r: iso_tensor(eps2), photoelastic: None, rho: 0.0 });
+        .insert("clad".into(), OptomechanicsDomainMat { eps_r: iso_tensor(eps2), photoelastic: None, rho: 0.0, ..Default::default() });
 
     let rep = optomechanics_with_meshes(&opt_mesh, &opt_res, &mech_mesh, &mech_res, &opts)
         .expect("cross-mesh optomechanics analysis");

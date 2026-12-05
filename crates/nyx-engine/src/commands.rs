@@ -407,7 +407,7 @@ impl Engine {
             cmd(
                 "set_coupled_loop",
                 "Configure two-way Anderson coupled loop",
-                "Configures or disables an explicit opt-in two-way Anderson-accelerated self-consistent coupled loop (`femcore::linalg::snes::anderson`, default history depth `m = 5`) for photothermal (`ems` <-> `dfs` `heat_stationary`) or electrothermal (`dfs` `conduction` `auxiliary` <-> `dfs` `heat_stationary`) convergence (`||T^{k+1} - T^k||_inf / max(1, ||T^k||_inf) <= rtol`). Pass `enabled: false` to clear.",
+                "Configures or disables an explicit opt-in two-way Anderson-accelerated self-consistent coupled loop (`femcore::linalg::snes::anderson`, default history depth `m = 5`) for photothermal (`ems` <-> `dfs` `heat_stationary`), electrothermal (`dfs` `conduction` `auxiliary` <-> `dfs` `heat_stationary`), or Brillouin-thermal (`ems` + `sms` <-> `dfs` `heat_stationary`) convergence (`||T^{k+1} - T^k||_inf / max(1, ||T^k||_inf) <= rtol`). Pass `enabled: false` to clear.",
                 Edit,
                 schema(
                     vec![
@@ -417,6 +417,8 @@ impl Engine {
                         ("anderson_m", int("Anderson type-II history depth m (0..=64; 0 is Picard), default 5")),
                         ("source_scale", number("non-negative multiplier applied to exported heat_source before thermal assembly (e.g. input optical power in W), default 1.0")),
                         ("auxiliary", json!({ "type": ["object", "null"], "description": "optional auxiliary source ProblemSpec (e.g. dfs conduction problem for intra-physics electrothermal V <-> T coupling); null clears auxiliary" })),
+                        ("picard_damping", json!({ "type": ["number", "null"], "description": "optional relaxation damping factor beta in (0, 1] used for automatic damped-Picard fallback when Anderson stalls; null clears" })),
+                        ("brillouin", json!({ "type": ["object", "null"], "description": "optional Brillouin phonon-heating coupling object ({ pump_power_w, stokes_power_w, optical_mode, stokes_mode, mechanical_mode, scattering, length_m, q_mech_override, f_visc_override, anti_stokes, track_mode }) for ems + sms <-> dfs self-consistent heating; null clears" })),
                     ],
                     &[],
                 ),
@@ -1747,9 +1749,30 @@ impl Engine {
                         cfg.auxiliary = Some(spec);
                     }
                 }
+                "picard_damping" => {
+                    if v.is_null() {
+                        cfg.picard_damping = None;
+                    } else {
+                        let beta = v
+                            .as_f64()
+                            .filter(|&x| x > 0.0 && x <= 1.0 && x.is_finite())
+                            .ok_or_else(|| Error::invalid("`picard_damping` must be a finite number in (0, 1]"))?;
+                        cfg.picard_damping = Some(beta);
+                    }
+                }
+                "brillouin" => {
+                    if v.is_null() {
+                        cfg.brillouin = None;
+                    } else {
+                        let b: crate::project::BrillouinLoopConfig = serde_json::from_value(v.clone())
+                            .map_err(|e| Error::invalid(format!("`brillouin` is not a valid BrillouinLoopConfig: {e}")))?;
+                        crate::project::validate_brillouin_loop_config(&b)?;
+                        cfg.brillouin = Some(b);
+                    }
+                }
                 other => {
                     return Err(Error::invalid(format!(
-                        "set_coupled_loop has no field '{other}' (enabled, max_iters, rtol, anderson_m, source_scale, auxiliary)"
+                        "set_coupled_loop has no field '{other}' (enabled, max_iters, rtol, anderson_m, source_scale, auxiliary, picard_damping, brillouin)"
                     )));
                 }
             }

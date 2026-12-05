@@ -670,15 +670,63 @@ fn apply_transferred_inputs_dfs(mesh: &Mesh, problem: &mut Problem, ctx: &Ctx) -
     if matches!(problem.study, Study::HeatStationary | Study::HeatTransient { .. }) {
         if let Some(tlist) = ctx.transferred_input_lists.get("heat_source").filter(|v| !v.is_empty()) {
             let mut cross: Vec<(&nyx_physics::TransferredField, f64)> = Vec::new();
+            let mut same_cell_acc: Option<Vec<f64>> = None;
             for (tf, scale) in tlist {
                 if !scale.is_finite() {
                     return Err(Error::NonFinite("imported 'heat_source' scale is non-finite".into()));
                 }
                 if tf.is_same_mesh(mesh) {
-                    if tf.values.iter().any(|v| !v.is_finite()) {
-                        return Err(Error::NonFinite("imported 'heat_source' field contains NaN or infinity".into()));
+                    if let Some(cf) =
+                        tf.cell_fields.iter().find(|c| c.name == tf.field && c.name == "Q_sbs" && !c.re.is_empty())
+                    {
+                        let tgt_disc = build_target_simplex()?;
+                        let nc = tgt_disc.n_cells();
+                        let nloc_p1 = tgt_disc.dim + 1;
+                        let nloc_tgt = tgt_disc.nloc(problem.order);
+                        let nv = tgt_disc.n_points();
+                        let edges = tgt_disc.edges();
+                        let slot = same_cell_acc.get_or_insert_with(|| vec![0.0_f64; nc * nloc_tgt]);
+                        if cf.re.len() == nc * nloc_tgt && cf.nloc == nloc_tgt {
+                            for (dst, &val) in slot.iter_mut().zip(&cf.re) {
+                                *dst += scale * val;
+                            }
+                        } else if cf.re.len() == nc * nloc_p1 && cf.nloc == nloc_p1 {
+                            let mut dofs = Vec::new();
+                            for ci in 0..nc {
+                                let cv = tgt_disc.cell(ci);
+                                tgt_disc.cell_dofs(ci, problem.order, &mut dofs);
+                                for (a, &gd) in dofs.iter().take(nloc_tgt).enumerate() {
+                                    let val = if gd < nv {
+                                        let Some(pos) = cv.iter().position(|&v| v as usize == gd) else { continue };
+                                        cf.re[ci * nloc_p1 + pos]
+                                    } else {
+                                        let (va, vb) = edges[gd - nv];
+                                        let (Some(pa), Some(pb)) =
+                                            (cv.iter().position(|&v| v == va), cv.iter().position(|&v| v == vb))
+                                        else {
+                                            continue;
+                                        };
+                                        0.5 * (cf.re[ci * nloc_p1 + pa] + cf.re[ci * nloc_p1 + pb])
+                                    };
+                                    slot[ci * nloc_tgt + a] += scale * val;
+                                }
+                            }
+                        } else {
+                            if tf.values.iter().any(|v| !v.is_finite()) {
+                                return Err(Error::NonFinite(
+                                    "imported 'heat_source' field contains NaN or infinity".into(),
+                                ));
+                            }
+                            problem.heat_source_extra.push((tf.values.clone(), *scale));
+                        }
+                    } else {
+                        if tf.values.iter().any(|v| !v.is_finite()) {
+                            return Err(Error::NonFinite(
+                                "imported 'heat_source' field contains NaN or infinity".into(),
+                            ));
+                        }
+                        problem.heat_source_extra.push((tf.values.clone(), *scale));
                     }
-                    problem.heat_source_extra.push((tf.values.clone(), *scale));
                 } else {
                     cross.push((tf, *scale));
                 }
@@ -704,6 +752,16 @@ fn apply_transferred_inputs_dfs(mesh: &Mesh, problem: &mut Problem, ctx: &Ctx) -
                     }
                 }
                 problem.heat_source_cell_nodes = acc;
+            }
+            if let Some(sc) = same_cell_acc {
+                match problem.heat_source_cell_nodes.as_mut() {
+                    Some(existing) if existing.len() == sc.len() => {
+                        for (e, v) in existing.iter_mut().zip(sc) {
+                            *e += v;
+                        }
+                    }
+                    _ => problem.heat_source_cell_nodes = Some(sc),
+                }
             }
         } else if let Some(tf) = ctx.transferred_inputs.get("heat_source") {
             if !tf.is_same_mesh(mesh) {

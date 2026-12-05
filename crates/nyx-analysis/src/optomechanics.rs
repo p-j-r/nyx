@@ -26,6 +26,9 @@ use std::f64::consts::PI;
 /// Reduced Planck constant $\hbar$ ($\text{J}\cdot\text{s}$, CODATA 2018 exact).
 pub const HBAR: f64 = 1.054_571_817e-34;
 
+/// Boltzmann constant $k_B$ ($\text{J}/\text{K}$, CODATA 2018 exact).
+pub const KB: f64 = 1.380_649e-23;
+
 /// Textbook Voigt `(xx, yy, zz, yz, xz, xy)` index pairs in `(0=x, 1=y, 2=z)`.
 const TEXTBOOK_VOIGT_PAIRS: [(usize, usize); 6] = [(0, 0), (1, 1), (2, 2), (1, 2), (0, 2), (0, 1)];
 
@@ -95,7 +98,7 @@ pub fn average_photoelastic_about_z(p_tb: &M6) -> M6 {
     out
 }
 
-/// Per-domain optical, photoelastic, and mass-density properties in the global wafer frame.
+/// Per-domain optical, photoelastic, mechanical stiffness/damping, and mass-density properties in the global wafer frame.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OptomechanicsDomainMat {
     /// Relative permittivity tensor $\boldsymbol{\varepsilon}_r$ in global wafer axes `(x, y, z)`.
@@ -104,11 +107,27 @@ pub struct OptomechanicsDomainMat {
     pub photoelastic: Option<M6>,
     /// Mass density $\rho$ ($\text{kg/m}^3$, `0.0` for vacuum/air cladding).
     pub rho: f64,
+    /// Optional elastic stiffness tensor $C_{IJ}$ in global wafer axes (**textbook Voigt order** `(xx, yy, zz, yz, xz, xy)`, $\text{Pa}$).
+    pub c6: Option<M6>,
+    /// Optional dynamic phonon viscosity tensor $\eta_{IJ}$ in global wafer axes (**textbook Voigt order**, $\text{Pa}\cdot\text{s}$).
+    pub eta6: Option<M6>,
+    /// Combined dimensionless structural + cryogenic floor loss factor $\eta_{s,\text{eff}} = \eta_s + 1/Q_{m,\text{floor}} \ge 0$.
+    pub loss_factor: f64,
+    /// True if this domain represents an artificial absorbing layer (`Pml`) whose strain/dissipation must not contribute physical heating.
+    pub is_pml: bool,
 }
 
 impl Default for OptomechanicsDomainMat {
     fn default() -> Self {
-        Self { eps_r: iso_tensor(1.0), photoelastic: None, rho: 0.0 }
+        Self {
+            eps_r: iso_tensor(1.0),
+            photoelastic: None,
+            rho: 0.0,
+            c6: None,
+            eta6: None,
+            loss_factor: 0.0,
+            is_pml: false,
+        }
     }
 }
 
@@ -163,6 +182,10 @@ pub struct OptomechanicsOptions {
     pub domain_materials: BTreeMap<String, OptomechanicsDomainMat>,
     /// Fallback material properties keyed by numeric domain label when region names are omitted.
     pub domain_materials_by_id: BTreeMap<i32, OptomechanicsDomainMat>,
+    /// Optional uniform effective temperature $T$ ($\text{K}$) for Bose-Einstein phonon bath telemetry $n_{\text{th}}(T_{\text{eff}})$.
+    pub temperature_k: Option<f64>,
+    /// Optional nodal/cellwise temperature field $T(\mathbf{x})$ ($\text{K}$) on `mech_mesh` for acoustic kinetic-energy-weighted $T_{\text{eff}}$.
+    pub temperature_field: Option<Vec<f64>>,
 }
 
 impl Default for OptomechanicsOptions {
@@ -192,6 +215,8 @@ impl Default for OptomechanicsOptions {
             mech_boundary_names: BTreeMap::new(),
             domain_materials: BTreeMap::new(),
             domain_materials_by_id: BTreeMap::new(),
+            temperature_k: None,
+            temperature_field: None,
         }
     }
 }
@@ -395,6 +420,27 @@ impl OptomechanicsOptions {
                 .as_bool()
                 .ok_or_else(|| Error::invalid("parameter 'average_photoelastic_axisym' must be a boolean"))?;
         }
+        if let Some(v) = obj.get("temperature_k").filter(|v| !v.is_null()) {
+            let tk = v
+                .as_f64()
+                .filter(|&x| x >= 0.0 && x.is_finite())
+                .ok_or_else(|| Error::invalid("parameter 'temperature_k' must be a non-negative finite number"))?;
+            opts.temperature_k = Some(tk);
+        }
+        if let Some(v) = obj.get("temperature_field").filter(|v| !v.is_null()) {
+            let arr = v
+                .as_array()
+                .ok_or_else(|| Error::invalid("parameter 'temperature_field' must be an array of numbers"))?;
+            let mut tf = Vec::with_capacity(arr.len());
+            for (i, item) in arr.iter().enumerate() {
+                let x = item
+                    .as_f64()
+                    .filter(|&val| val >= 0.0 && val.is_finite())
+                    .ok_or_else(|| Error::invalid(format!("temperature_field[{i}] must be a finite number >= 0")))?;
+                tf.push(x);
+            }
+            opts.temperature_field = Some(tf);
+        }
         if let Some(dm) = obj.get("domain_materials").and_then(Value::as_object) {
             for (k, mv) in dm {
                 let Some(mobj) = mv.as_object() else {
@@ -414,7 +460,17 @@ impl OptomechanicsOptions {
                     _ => None,
                 };
                 let rho = mobj.get("rho").and_then(Value::as_f64).unwrap_or(0.0);
-                let mat = OptomechanicsDomainMat { eps_r, photoelastic, rho };
+                let loss_factor = mobj.get("loss_factor").and_then(Value::as_f64).unwrap_or(0.0).max(0.0);
+                let is_pml = mobj.get("is_pml").and_then(Value::as_bool).unwrap_or(false);
+                let c6 = match mobj.get("c6").filter(|v| !v.is_null()) {
+                    Some(cv) => Some(parse_m6_value(cv, &format!("domain_materials['{k}'].c6"))?),
+                    None => None,
+                };
+                let eta6 = match mobj.get("eta6").filter(|v| !v.is_null()) {
+                    Some(ev) => Some(parse_m6_value(ev, &format!("domain_materials['{k}'].eta6"))?),
+                    None => None,
+                };
+                let mat = OptomechanicsDomainMat { eps_r, photoelastic, rho, c6, eta6, loss_factor, is_pml };
                 if let Ok(id) = k.parse::<i32>() {
                     opts.domain_materials_by_id.insert(id, mat.clone());
                 }
@@ -445,20 +501,20 @@ impl OptomechanicsOptions {
         self.resolve_opt_mat(dom_id)
     }
 
-    fn resolve_mech_rho(&self, dom_id: i32) -> f64 {
+    fn resolve_mech_mat(&self, dom_id: i32) -> OptomechanicsDomainMat {
         if let Some(name) = self.mech_domain_names.get(&dom_id) {
             if let Some(m) = self.domain_materials.get(name) {
-                if m.rho > 0.0 {
-                    return m.rho;
-                }
+                return m.clone();
             }
         }
         if let Some(m) = self.domain_materials_by_id.get(&dom_id) {
-            if m.rho > 0.0 {
-                return m.rho;
-            }
+            return m.clone();
         }
-        0.0
+        OptomechanicsDomainMat::default()
+    }
+
+    fn resolve_mech_rho(&self, dom_id: i32) -> f64 {
+        self.resolve_mech_mat(dom_id).rho
     }
 }
 
@@ -531,6 +587,18 @@ pub struct OptomechanicsReport {
     pub pe_mb_phase_deg: Option<f64>,
     /// Mechanical quality factor $Q_m$ used for Brillouin gain.
     pub q_mech: f64,
+    /// Brillouin acoustic decay linewidth $\Gamma_B = \Omega_m / Q_m$ ($\text{rad/s}$).
+    pub gamma_b_rad_s: Option<f64>,
+    /// Brillouin acoustic full-width half-maximum linewidth $\Delta\nu_B = \Gamma_B / (2\pi)$ ($\text{Hz}$).
+    pub gamma_b_hz: Option<f64>,
+    /// Intrinsic material quality factor $Q_{\text{visc}}$ on non-PML physical domains from structural + cryogenic + viscous damping (`None` when lossless).
+    pub q_visc: Option<f64>,
+    /// Fraction $f_{\text{visc}} = \operatorname{clamp}(Q_m / Q_{\text{visc}}, 0, 1)$ of acoustic energy damped locally into heat vs lost to PML/anchor radiation.
+    pub f_visc: Option<f64>,
+    /// Acoustic kinetic-energy-weighted effective phonon bath temperature $T_{\text{eff}}$ ($\text{K}$) on non-PML physical domains.
+    pub t_eff_k: Option<f64>,
+    /// Thermal Bose-Einstein phonon occupation $n_{\text{th}}(T_{\text{eff}}) = (\exp(\hbar\Omega_m / k_B T_{\text{eff}}) - 1)^{-1}$ (telemetry only).
+    pub n_th_phonons: Option<f64>,
     /// Stimulated Brillouin scattering gain $G_B$ ($\text{W}^{-1}\text{m}^{-1}$) for 2D waveguides / rings.
     pub sbs_gain_w_inv_m_inv: Option<f64>,
     /// Photoelastic-only Brillouin gain $G_{B,\text{PE}}$ ($\text{W}^{-1}\text{m}^{-1}$).
@@ -616,6 +684,24 @@ impl OptomechanicsReport {
             }
             if let Some(qm) = self.q_mb_um2_inv {
                 o.insert("q_mb_um2_inv".into(), json!(qm));
+            }
+            if let Some(gb) = self.gamma_b_rad_s {
+                o.insert("gamma_b_rad_s".into(), json!(gb));
+            }
+            if let Some(gh) = self.gamma_b_hz {
+                o.insert("gamma_b_hz".into(), json!(gh));
+            }
+            if let Some(qv) = self.q_visc {
+                o.insert("q_visc".into(), json!(qv));
+            }
+            if let Some(fv) = self.f_visc {
+                o.insert("f_visc".into(), json!(fv));
+            }
+            if let Some(teff) = self.t_eff_k {
+                o.insert("t_eff_k".into(), json!(teff));
+            }
+            if let Some(nth) = self.n_th_phonons {
+                o.insert("n_th_phonons".into(), json!(nth));
             }
         }
         v
@@ -762,14 +848,16 @@ fn exact_scalar(res: &SolveResult, key: &str) -> Option<f64> {
     })
 }
 
-fn infer_q_mech(mech_result: &SolveResult, mode_idx: usize, opts: &OptomechanicsOptions) -> f64 {
+/// Returns `(q_mech, inferred_from_loss)` where `inferred_from_loss` is `true` if `q_mech` came from
+/// explicit options or solver imaginary frequency / `Q` scalar, and `false` for the lossless `1000.0` default.
+fn infer_q_mech(mech_result: &SolveResult, mode_idx: usize, opts: &OptomechanicsOptions) -> (f64, bool) {
     if let Some(q) = opts.q_mech.filter(|&q| q > 0.0 && q.is_finite()) {
-        return q;
+        return (q, true);
     }
     let m1 = mode_idx + 1;
     let q_key = format!("Q{m1}");
     if let Some(q) = exact_scalar(mech_result, &q_key).filter(|&q| q > 0.0 && q < 1.0e9 && q.is_finite()) {
-        return q;
+        return (q, true);
     }
     let f_re = exact_scalar(mech_result, &format!("f re {m1}"))
         .or_else(|| exact_scalar(mech_result, &format!("f{m1} (Hz)")))
@@ -778,10 +866,60 @@ fn infer_q_mech(mech_result: &SolveResult, mode_idx: usize, opts: &Optomechanics
     if f_re > 0.0 && f_im.abs() > 5.0e-10 * f_re {
         let q = f_re / (2.0 * f_im.abs());
         if q > 0.0 && q < 1.0e9 && q.is_finite() {
-            return q;
+            return (q, true);
         }
     }
-    1000.0
+    if let Some([re, im]) = mech_result.solutions.get(mode_idx).and_then(|s| s.eigenvalue) {
+        if re > 0.0 && im.abs() > 5.0e-10 * re {
+            let q = re / (2.0 * im.abs());
+            if q > 0.0 && q < 1.0e9 && q.is_finite() {
+                return (q, true);
+            }
+        }
+    }
+    (1000.0, false)
+}
+
+#[inline]
+fn quad_form_m6_re(m: &M6, s_tb: &[C; 6]) -> f64 {
+    let mut acc = 0.0_f64;
+    for a in 0..6 {
+        let sc = s_tb[a].conj();
+        for b in 0..6 {
+            acc += m[a][b] * (sc * s_tb[b]).re;
+        }
+    }
+    acc.max(0.0)
+}
+
+#[inline]
+fn bose_einstein_occupation(omega_rad_s: f64, temp_k: f64) -> f64 {
+    if !(omega_rad_s > 0.0 && temp_k > 0.0 && temp_k.is_finite()) {
+        return 0.0;
+    }
+    let x = (HBAR * omega_rad_s) / (KB * temp_k);
+    if x > 700.0 {
+        0.0
+    } else if x < 1.0e-8 {
+        (1.0 / x) - 0.5 + x / 12.0
+    } else {
+        1.0 / x.exp_m1()
+    }
+}
+
+#[inline]
+fn prolongate_p1_to_order(mesh: &Discretisation, q_p1: Vec<f64>, target_order: usize) -> Vec<f64> {
+    if target_order <= 1 {
+        return q_p1;
+    }
+    let nv = mesh.n_points();
+    let edges = mesh.edges();
+    let mut out = Vec::with_capacity(nv + edges.len());
+    out.extend_from_slice(&q_p1);
+    for &(a, b) in edges {
+        out.push(0.5 * (q_p1[a as usize] + q_p1[b as usize]));
+    }
+    out
 }
 
 fn infer_v_g(
@@ -968,6 +1106,31 @@ pub fn optomechanics_with_stokes_meshes(
     mech_result: &SolveResult,
     opts: &OptomechanicsOptions,
 ) -> Result<OptomechanicsReport, Error> {
+    Ok(optomechanics_with_stokes_meshes_core(opt_mesh, opt_result, stokes, mech_mesh, mech_result, opts)?.0)
+}
+
+#[derive(Clone, Debug)]
+struct MechDissipationData {
+    b_diss_p1: Vec<f64>,
+    b_kin_p1: Vec<f64>,
+    m_v_p1: Vec<f64>,
+    phys_cells: Vec<bool>,
+    d_mat_tot: f64,
+    w_el_tot: f64,
+    m_eff_phys: f64,
+    q_from_loss: bool,
+    l_eff: f64,
+    dim: usize,
+}
+
+fn optomechanics_with_stokes_meshes_core(
+    opt_mesh: &Mesh,
+    opt_result: &SolveResult,
+    stokes: Option<(&Mesh, &SolveResult)>,
+    mech_mesh: &Mesh,
+    mech_result: &SolveResult,
+    opts: &OptomechanicsOptions,
+) -> Result<(OptomechanicsReport, MechDissipationData), Error> {
     let opt_disc = discretise(opt_mesh)?;
     let mech_disc = discretise(mech_mesh)?;
     if opt_disc.dim != mech_disc.dim {
@@ -1281,7 +1444,29 @@ pub fn optomechanics_with_stokes_meshes(
         u[2] *= norm_scale;
     }
 
-    // 2. Compute modal effective mass m_eff = \int \rho |\tilde{u}|^2 dV, int |\tilde{u}|^2 dV, and x_zpf
+    // 2. Compute modal effective mass m_eff = \int \rho |\tilde{u}|^2 dV, int |\tilde{u}|^2 dV, x_zpf,
+    //    and non-PML physical domain mechanical dissipation + kinetic-energy-weighted bath temperature T_eff
+    let nv_mech = mech_disc.n_points();
+    let ndof_mech = mech_disc.n_dofs(mech_order);
+    let temp_field_len = opts.temperature_field.as_ref().map(Vec::len);
+    if let Some(len) = temp_field_len {
+        if len != nv_mech && len != ndof_mech && len != nc_mech {
+            return Err(Error::invalid(format!(
+                "temperature_field length {len} does not match mechanical P1 nodes ({nv_mech}), P{mech_order} DOFs ({ndof_mech}), or cells ({nc_mech})"
+            )));
+        }
+    }
+    let mut t_dofs_buf = Vec::new();
+    let mut b_diss_p1 = vec![0.0_f64; nv_mech];
+    let mut b_kin_p1 = vec![0.0_f64; nv_mech];
+    let mut m_v_p1 = vec![0.0_f64; nv_mech];
+    let mut phys_cells = vec![false; nc_mech];
+    let mut d_mat_tot = 0.0_f64;
+    let mut w_el_tot = 0.0_f64;
+    let mut m_eff_phys = 0.0_f64;
+    let mut t_eff_num = 0.0_f64;
+    let mut t_eff_den = 0.0_f64;
+
     let mut m_eff = 0.0_f64;
     let mut int_u2_vol = 0.0_f64;
     for ci in 0..nc_mech {
@@ -1289,20 +1474,29 @@ pub fn optomechanics_with_stokes_meshes(
         if mech_outside.contains(&dom) {
             continue;
         }
-        let rho = opts.resolve_mech_rho(dom);
+        let mmat = opts.resolve_mech_mat(dom);
+        let rho = mmat.rho;
         if rho <= 0.0 {
             continue;
         }
+        let is_physical_diss = !mmat.is_pml;
+        if is_physical_diss {
+            phys_cells[ci] = true;
+        }
+        let has_mat_tensor = is_physical_diss && (mmat.c6.is_some() || mmat.eta6.is_some());
+        if is_physical_diss && temp_field_len == Some(ndof_mech) && ndof_mech != nv_mech {
+            mech_disc.cell_dofs(ci, mech_order, &mut t_dofs_buf);
+        }
         let cv = mech_disc.cell(ci);
         for (q, (lam, &wq)) in mech_q_lam.iter().zip(&mech_q_w).enumerate() {
-            let mut r_q = 1.0_f64;
-            if is_axisym {
-                r_q = 0.0;
-                for (v_i, &v) in cv.iter().enumerate() {
-                    r_q += lam[v_i] * mech_disc.point(v as usize)[0];
+            let mut x_q = [0.0_f64; 3];
+            for (v_i, &v) in cv.iter().enumerate() {
+                let p = mech_disc.point(v as usize);
+                for (k, xk) in x_q.iter_mut().enumerate().take(dim) {
+                    *xk += lam[v_i] * p[k];
                 }
-                r_q = r_q.max(0.0);
             }
+            let r_q = if is_axisym { x_q[0].max(0.0) } else { 1.0 };
             let mut u_q = [c(0.0, 0.0); 3];
             for a in 0..nloc_mech {
                 let na = mech_q_n[q][a];
@@ -1313,8 +1507,58 @@ pub fn optomechanics_with_stokes_meshes(
             }
             let u_norm_sq = u_q[0].norm_sqr() + u_q[1].norm_sqr() + u_q[2].norm_sqr();
             let vol_q = mech_geo.vol[ci] * wq * if is_axisym { 2.0 * PI * r_q } else { ly };
-            m_eff += rho * vol_q * u_norm_sq;
-            int_u2_vol += vol_q * u_norm_sq;
+            if is_physical_diss {
+                let e_kin_q = rho * u_norm_sq;
+                let (w_el_q, d_loc) = if has_mat_tensor {
+                    let s_w = eval_complex_strain_at(
+                        &mech_disc,
+                        &mech_geo,
+                        mech_order,
+                        &u_cell,
+                        ci,
+                        lam,
+                        is_axisym,
+                        q_ac,
+                        m_mech,
+                        &x_q,
+                    );
+                    let s_tb = [s_w[0], s_w[1], s_w[2], s_w[4], s_w[5], s_w[3]];
+                    let s_c_s = mmat.c6.as_ref().map_or(0.0, |c6| quad_form_m6_re(c6, &s_tb));
+                    let s_eta_s = mmat.eta6.as_ref().map_or(0.0, |eta6| quad_form_m6_re(eta6, &s_tb));
+                    let w_e = 0.25 * s_c_s;
+                    let d_l = 0.5 * omega_mech * (mmat.loss_factor * s_c_s + omega_mech * s_eta_s);
+                    (w_e, d_l)
+                } else {
+                    (0.0, 0.0)
+                };
+                w_el_tot += vol_q * w_el_q;
+                d_mat_tot += vol_q * d_loc;
+                m_eff_phys += vol_q * e_kin_q;
+                for (v_i, &v) in cv.iter().enumerate() {
+                    let w_v = vol_q * lam[v_i];
+                    let vid = v as usize;
+                    m_v_p1[vid] += w_v;
+                    b_diss_p1[vid] += w_v * d_loc;
+                    b_kin_p1[vid] += w_v * e_kin_q;
+                }
+                let t_q = if let Some(tf) = opts.temperature_field.as_ref() {
+                    if tf.len() == ndof_mech && ndof_mech != nv_mech {
+                        Some((0..nloc_mech).map(|a| mech_q_n[q][a] * tf[t_dofs_buf[a]]).sum::<f64>())
+                    } else if tf.len() == nv_mech {
+                        Some((0..=dim).map(|v_i| lam[v_i] * tf[cv[v_i] as usize]).sum::<f64>())
+                    } else {
+                        Some(tf[ci])
+                    }
+                } else {
+                    opts.temperature_k
+                };
+                if let Some(tq) = t_q.filter(|x| x.is_finite() && *x >= 0.0) {
+                    t_eff_num += vol_q * e_kin_q * tq;
+                    t_eff_den += vol_q * e_kin_q;
+                }
+                m_eff += rho * vol_q * u_norm_sq;
+                int_u2_vol += vol_q * u_norm_sq;
+            }
         }
     }
     if !(m_eff > 0.0 && m_eff.is_finite()) {
@@ -1980,7 +2224,16 @@ pub fn optomechanics_with_stokes_meshes(
         None
     };
 
-    let q_mech = infer_q_mech(mech_result, opts.mechanical_mode_index, opts);
+    let (q_mech, q_from_loss) = infer_q_mech(mech_result, opts.mechanical_mode_index, opts);
+    let gamma_b_rad_s = (q_from_loss && q_mech > 0.0).then_some(omega_mech / q_mech);
+    let gamma_b_hz = gamma_b_rad_s.map(|g| g / (2.0 * PI));
+    let w_ref = if w_el_tot > 0.0 { w_el_tot } else { 0.25 * omega_mech * omega_mech * m_eff_phys };
+    let q_visc =
+        (w_ref > 0.0 && d_mat_tot > 0.0).then(|| 2.0 * omega_mech * w_ref / d_mat_tot).filter(|&q| q > 0.0 && q.is_finite());
+    let f_visc = q_visc.and_then(|qv| q_from_loss.then(|| (q_mech / qv).clamp(0.0, 1.0)));
+    let t_eff_k = if t_eff_den > 0.0 { Some(t_eff_num / t_eff_den) } else { opts.temperature_k };
+    let n_th_phonons = t_eff_k.map(|t| bose_einstein_occupation(omega_mech, t));
+
     let vg1 = infer_v_g(opt_result, opt_sol, opts.optical_mode_index, opts);
     let vg2 = infer_v_g(stokes_result, stokes_sol, stokes_idx, opts).or(vg1);
     let l_eff = if is_axisym { 2.0 * PI * r_eff_m.unwrap_or(1.0) } else { ly };
@@ -2016,7 +2269,7 @@ pub fn optomechanics_with_stokes_meshes(
         (None, None)
     };
 
-    Ok(OptomechanicsReport {
+    let report = OptomechanicsReport {
         optical_mode: opts.optical_mode_index + 1,
         stokes_mode: stokes_idx + 1,
         mechanical_mode: opts.mechanical_mode_index + 1,
@@ -2050,6 +2303,12 @@ pub fn optomechanics_with_stokes_meshes(
         g_0_abs_hz,
         pe_mb_phase_deg,
         q_mech,
+        gamma_b_rad_s,
+        gamma_b_hz,
+        q_visc,
+        f_visc,
+        t_eff_k,
+        n_th_phonons,
         sbs_gain_w_inv_m_inv,
         sbs_gain_pe_w_inv_m_inv,
         sbs_gain_mb_w_inv_m_inv,
@@ -2058,7 +2317,414 @@ pub fn optomechanics_with_stokes_meshes(
         active_core_cells,
         interface_facets,
         cross_mesh: is_cross_mesh,
+    };
+    let diss = MechDissipationData {
+        b_diss_p1,
+        b_kin_p1,
+        m_v_p1,
+        phys_cells,
+        d_mat_tot,
+        w_el_tot,
+        m_eff_phys,
+        q_from_loss,
+        l_eff,
+        dim,
+    };
+    Ok((report, diss))
+}
+
+/// Parameters for computing spatially resolved Brillouin phonon heating $Q_{\text{SBS}}(\mathbf{x})$
+/// from [`compute_brillouin_phonon_heating`].
+#[derive(Clone, Debug, Default)]
+pub struct BrillouinHeatingParams {
+    /// Optical pump power $P_p$ ($\text{W}$). Must be `> 0` for non-zero heating.
+    pub pump_power_w: f64,
+    /// Optical Stokes (or anti-Stokes) power $P_s$ ($\text{W}$). Must be `> 0` for non-zero heating.
+    pub stokes_power_w: f64,
+    /// Interaction length $L$ ($\text{m}$) for 2D planar waveguide pump-depletion cap (defaults to `1.0` m when omitted).
+    pub length_m: Option<f64>,
+    /// Optional explicit total mechanical quality factor $Q_m$ override (uses solver loss when `None`, never silent `1000.0`).
+    pub q_mech_override: Option<f64>,
+    /// Optional explicit local viscous heating fraction $f_{\text{visc}} \in [0, 1]$ override.
+    pub f_visc_override: Option<f64>,
+    /// When `true`, evaluates coherent anti-Stokes phonon annihilation (cooling), clamped by $n_{\text{mech}} \ge 0$.
+    pub anti_stokes: bool,
+}
+
+/// Spatially resolved Brillouin phonon heat source $Q_{\text{SBS}}$ on the mechanical mesh plus Manley-Rowe telemetry.
+#[derive(Clone, Debug)]
+pub struct BrillouinHeatingField {
+    /// Volumetric heat source density $Q_{\text{SBS}}(\mathbf{x})$ ($\text{W/m}^3$) at `mech_mesh` P1 vertices.
+    pub q_sbs_p1: Vec<f64>,
+    /// Discontinuous per-cell P1 corner heat source density (`nc * (dim + 1)`, $\text{W/m}^3$), zero on PML/outside cells.
+    pub q_sbs_cell_p1: Vec<f64>,
+    /// Total Brillouin acoustic power $P_{\text{SBS}}$ ($\text{W}$ in axisymmetric; $\text{W}$ over `length_m` in 2D planar).
+    pub p_sbs_w: f64,
+    /// Total Brillouin acoustic linear power $P'_{\text{SBS}}$ ($\text{W/m}$) in 2D planar waveguide; `None` in axisymmetric.
+    pub p_sbs_w_per_m: Option<f64>,
+    /// Local lattice heat power $P_{\text{heat}} = f_{\text{visc}} P_{\text{SBS}}$ ($\text{W}$).
+    pub p_heat_w: f64,
+    /// Local lattice linear heat power $P'_{\text{heat}} = f_{\text{visc}} P'_{\text{SBS}}$ ($\text{W/m}$) in 2D planar; `None` in axisymmetric.
+    pub p_heat_w_per_m: Option<f64>,
+    /// Effective stimulated Brillouin gain $G_B$ ($\text{W}^{-1}\text{m}^{-1}$) used.
+    pub sbs_gain_w_inv_m_inv: f64,
+    /// Total mechanical quality factor $Q_m$ used (`0.0` when lossless without override).
+    pub q_mech_total: f64,
+    /// Intrinsic material viscous/structural quality factor $Q_{\text{visc}}$ on physical non-PML domains.
+    pub q_visc: Option<f64>,
+    /// Fraction $f_{\text{visc}} = \operatorname{clamp}(Q_m / Q_{\text{visc}}, 0, 1)$ dissipated into physical heat.
+    pub f_visc: f64,
+    /// Brillouin acoustic decay linewidth $\Gamma_B = \Omega_m / Q_m$ ($\text{rad/s}$).
+    pub gamma_b_rad_s: f64,
+    /// Brillouin acoustic FWHM linewidth $\Delta\nu_B = \Gamma_B / (2\pi)$ ($\text{Hz}$).
+    pub gamma_b_hz: f64,
+    /// Kinetic-energy-weighted effective phonon bath temperature $T_{\text{eff}}$ ($\text{K}$).
+    pub t_eff_k: Option<f64>,
+    /// Thermal Bose-Einstein phonon occupation $n_{\text{th}}(T_{\text{eff}})$ (telemetry only).
+    pub n_th_phonons: Option<f64>,
+    /// Maximum magnitude $\max_v |Q_{\text{SBS}}(v)|$ ($\text{W/m}^3$) across mechanical P1 nodes.
+    pub peak_q_sbs_w_per_m3: f64,
+    /// Full optomechanics & Brillouin coupling report from the same evaluation.
+    pub report: OptomechanicsReport,
+}
+
+impl BrillouinHeatingField {
+    /// Prolongates `q_sbs_p1` from P1 vertices to `target_order` nodal DOFs on `mech_mesh`.
+    pub fn prolongate_to_order(&self, mech_mesh: &Mesh, target_order: usize) -> Result<Vec<f64>, Error> {
+        let disc = discretise(mech_mesh)?;
+        Ok(prolongate_p1_to_order(&disc, self.q_sbs_p1.clone(), target_order))
+    }
+
+    /// Prolongates `q_sbs_cell_p1` (zero on PML/outside cells) to `nc * disc.nloc(target_order)` per-cell DOFs.
+    pub fn prolongate_cell_to_order(&self, mech_mesh: &Mesh, target_order: usize) -> Result<Vec<f64>, Error> {
+        if target_order <= 1 {
+            return Ok(self.q_sbs_cell_p1.clone());
+        }
+        let disc = discretise(mech_mesh)?;
+        let nc = disc.n_cells();
+        let nloc_p1 = disc.dim + 1;
+        let nloc_tgt = disc.nloc(target_order);
+        let nv = disc.n_points();
+        let edges = disc.edges();
+        let mut out = vec![0.0_f64; nc * nloc_tgt];
+        let mut dofs = Vec::new();
+        for ci in 0..nc {
+            let src = &self.q_sbs_cell_p1[ci * nloc_p1..(ci + 1) * nloc_p1];
+            if src.iter().all(|&v| v == 0.0) {
+                continue;
+            }
+            let cv = disc.cell(ci);
+            disc.cell_dofs(ci, target_order, &mut dofs);
+            for (a, &gd) in dofs.iter().take(nloc_tgt).enumerate() {
+                out[ci * nloc_tgt + a] = if gd < nv {
+                    cv.iter().position(|&v| v as usize == gd).map_or(0.0, |pos| src[pos])
+                } else {
+                    let (va, vb) = edges[gd - nv];
+                    match (cv.iter().position(|&v| v == va), cv.iter().position(|&v| v == vb)) {
+                        (Some(pa), Some(pb)) => 0.5 * (src[pa] + src[pb]),
+                        _ => 0.0,
+                    }
+                };
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Evaluates cross-mesh Brillouin optomechanical coupling together with the spatially resolved
+/// phonon heat source $Q_{\text{SBS}}(\mathbf{x})$ ($\text{W/m}^3$) on non-PML physical domains of `mech_mesh`.
+///
+/// Enforces the 2nd law of thermodynamics (`Q_SBS = 0` identically when `pump_power_w <= 0`,
+/// `stokes_power_w <= 0`, or material + solve are lossless without explicit override), exact
+/// Manley-Rowe phonon-to-photon energy partitioning with pump-depletion cap, and anti-Stokes
+/// ground-state positivity clamping ($n_{\text{mech}} \ge 0$).
+pub fn compute_brillouin_phonon_heating(
+    opt_mesh: &Mesh,
+    opt_result: &SolveResult,
+    stokes: Option<(&Mesh, &SolveResult)>,
+    mech_mesh: &Mesh,
+    mech_result: &SolveResult,
+    opts: &OptomechanicsOptions,
+    params: &BrillouinHeatingParams,
+) -> Result<BrillouinHeatingField, Error> {
+    let (mut report, diss) = optomechanics_with_stokes_meshes_core(
+        opt_mesh,
+        opt_result,
+        stokes,
+        mech_mesh,
+        mech_result,
+        opts,
+    )?;
+    let mech_disc = discretise(mech_mesh)?;
+    let nv = diss.m_v_p1.len();
+    let nc = diss.phys_cells.len();
+    let nloc_p1 = diss.dim + 1;
+
+    let Some(g_b_report) = report.sbs_gain_w_inv_m_inv.filter(|&g| g.is_finite() && g >= 0.0) else {
+        return Err(Error::invalid(
+            "Brillouin phonon heating requires a 2D waveguide or axisymmetric study with finite SBS gain G_B",
+        ));
+    };
+
+    let q_ov = params.q_mech_override.filter(|&q| q > 0.0 && q.is_finite());
+    let has_total_q = diss.q_from_loss || q_ov.is_some();
+    let omega_pump = 2.0 * PI * report.optical_freq_hz;
+    let omega_stokes = 2.0 * PI * report.stokes_freq_hz;
+    let omega_mech = 2.0 * PI * report.mechanical_freq_hz;
+
+    let zero_field = |q_mech_total: f64, f_visc: f64, g_b: f64, gamma_b: f64, rep: OptomechanicsReport| {
+        BrillouinHeatingField {
+            q_sbs_p1: vec![0.0_f64; nv],
+            q_sbs_cell_p1: vec![0.0_f64; nc * nloc_p1],
+            p_sbs_w: 0.0,
+            p_sbs_w_per_m: (!rep.axisymmetric).then_some(0.0),
+            p_heat_w: 0.0,
+            p_heat_w_per_m: (!rep.axisymmetric).then_some(0.0),
+            sbs_gain_w_inv_m_inv: g_b,
+            q_mech_total,
+            q_visc: rep.q_visc,
+            f_visc,
+            gamma_b_rad_s: gamma_b,
+            gamma_b_hz: gamma_b / (2.0 * PI),
+            t_eff_k: rep.t_eff_k,
+            n_th_phonons: rep.n_th_phonons,
+            peak_q_sbs_w_per_m3: 0.0,
+            report: rep,
+        }
+    };
+
+    if !has_total_q {
+        report.gamma_b_rad_s = None;
+        report.gamma_b_hz = None;
+        report.f_visc = Some(0.0);
+        return Ok(zero_field(0.0, 0.0, 0.0, 0.0, report));
+    }
+
+    let q_total = q_ov.unwrap_or(report.q_mech);
+    let g_b_eff = if report.q_mech > 0.0 { g_b_report * (q_total / report.q_mech) } else { 0.0 };
+    let gamma_b = omega_mech / q_total;
+    report.q_mech = q_total;
+    report.gamma_b_rad_s = Some(gamma_b);
+    report.gamma_b_hz = Some(gamma_b / (2.0 * PI));
+    report.sbs_gain_w_inv_m_inv = Some(g_b_eff);
+
+    let f_visc = if let Some(fv) = params.f_visc_override.filter(|x| x.is_finite()) {
+        fv.clamp(0.0, 1.0)
+    } else if let Some(qv) = report.q_visc.filter(|&q| q > 0.0 && q.is_finite()) {
+        (q_total / qv).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    report.f_visc = Some(f_visc);
+
+    let p_p = params.pump_power_w;
+    let p_s = params.stokes_power_w;
+    if !(p_p > 0.0 && p_p.is_finite() && p_s > 0.0 && p_s.is_finite()) || f_visc <= 0.0 || g_b_eff <= 0.0 {
+        return Ok(zero_field(q_total, f_visc, g_b_eff, gamma_b, report));
+    }
+
+    let shape_diss_sum: f64 = diss.b_diss_p1.iter().sum();
+    let (shape_p1, shape_sum) = if shape_diss_sum > 0.0 && shape_diss_sum.is_finite() {
+        (&diss.b_diss_p1, shape_diss_sum)
+    } else if params.f_visc_override.is_some() {
+        let kin_sum: f64 = diss.b_kin_p1.iter().sum();
+        if !(kin_sum > 0.0 && kin_sum.is_finite()) {
+            return Ok(zero_field(q_total, 0.0, g_b_eff, gamma_b, report));
+        }
+        (&diss.b_kin_p1, kin_sum)
+    } else {
+        return Ok(zero_field(q_total, 0.0, g_b_eff, gamma_b, report));
+    };
+
+    let p_mr_cap_w = ((omega_mech / omega_pump) * p_p).max(0.0);
+    let (p_sbs_w, p_sbs_w_per_m, p_heat_w, p_heat_w_per_m, q_vol_target) = if report.axisymmetric {
+        let l_loop = diss.l_eff;
+        let p_raw_w = (omega_mech / omega_stokes) * g_b_eff * p_p * p_s * l_loop;
+        let p_signed_w = if params.anti_stokes {
+            let n_th = report.n_th_phonons.unwrap_or(0.0).max(0.0);
+            let p_cool_max = (HBAR * omega_mech * gamma_b * n_th).max(0.0);
+            -p_raw_w.min(p_cool_max).min(p_mr_cap_w).max(0.0)
+        } else {
+            p_raw_w.min(p_mr_cap_w).max(0.0)
+        };
+        let p_h_w = f_visc * p_signed_w;
+        (p_signed_w, None, p_h_w, None, p_h_w)
+    } else {
+        let l_int = params.length_m.filter(|&l| l > 0.0 && l.is_finite()).unwrap_or(1.0);
+        let p_raw_per_m = (omega_mech / omega_stokes) * g_b_eff * p_p * p_s;
+        let p_cap_per_m = p_mr_cap_w / l_int;
+        let p_signed_per_m = if params.anti_stokes {
+            let n_th = report.n_th_phonons.unwrap_or(0.0).max(0.0);
+            let p_cool_max_per_m = (HBAR * omega_mech * gamma_b * n_th).max(0.0) / l_int;
+            -p_raw_per_m.min(p_cool_max_per_m).min(p_cap_per_m).max(0.0)
+        } else {
+            p_raw_per_m.min(p_cap_per_m).max(0.0)
+        };
+        let p_h_per_m = f_visc * p_signed_per_m;
+        let p_tot_w = p_signed_per_m * l_int;
+        let p_h_tot_w = p_h_per_m * l_int;
+        // Scale by `diss.l_eff` so cancelling against `m_v_p1` yields 2D areal integral = `p_h_per_m`.
+        (p_tot_w, Some(p_signed_per_m), p_h_tot_w, Some(p_h_per_m), p_h_per_m * diss.l_eff)
+    };
+
+    let mut q_sbs_p1 = vec![0.0_f64; nv];
+    let mut peak_q = 0.0_f64;
+    let inv_sum = 1.0 / shape_sum;
+    for vid in 0..nv {
+        let mv = diss.m_v_p1[vid];
+        if mv > 0.0 {
+            let qv = q_vol_target * (shape_p1[vid] * inv_sum) / mv;
+            q_sbs_p1[vid] = qv;
+            peak_q = peak_q.max(qv.abs());
+        }
+    }
+    let mut q_sbs_cell_p1 = vec![0.0_f64; nc * nloc_p1];
+    for ci in 0..nc {
+        if diss.phys_cells[ci] {
+            let cv = mech_disc.cell(ci);
+            for (a, &v) in cv.iter().take(nloc_p1).enumerate() {
+                q_sbs_cell_p1[ci * nloc_p1 + a] = q_sbs_p1[v as usize];
+            }
+        }
+    }
+    let _ = diss.d_mat_tot + diss.w_el_tot + diss.m_eff_phys;
+
+    Ok(BrillouinHeatingField {
+        q_sbs_p1,
+        q_sbs_cell_p1,
+        p_sbs_w,
+        p_sbs_w_per_m,
+        p_heat_w,
+        p_heat_w_per_m,
+        sbs_gain_w_inv_m_inv: g_b_eff,
+        q_mech_total: q_total,
+        q_visc: report.q_visc,
+        f_visc,
+        gamma_b_rad_s: gamma_b,
+        gamma_b_hz: gamma_b / (2.0 * PI),
+        t_eff_k: report.t_eff_k,
+        n_th_phonons: report.n_th_phonons,
+        peak_q_sbs_w_per_m3: peak_q,
+        report,
     })
+}
+
+/// Tracks the mode in `candidate` whose spatial eigenfield has the largest complex inner-product
+/// overlap $O_j = |\langle \mathbf{F}_{\text{ref}}, \mathbf{F}_j \rangle|^2 / (\|\mathbf{F}_{\text{ref}}\|^2 \|\mathbf{F}_j\|^2)$
+/// with mode `ref_mode_idx` in `reference` on the same mesh, returning `(best_mode_index, overlap)`.
+pub fn track_mode_index(
+    mesh: &Mesh,
+    reference: &SolveResult,
+    ref_mode_idx: usize,
+    candidate: &SolveResult,
+) -> Result<(usize, f64), Error> {
+    let ref_sol = reference.solutions.get(ref_mode_idx).ok_or_else(|| {
+        Error::invalid(format!(
+            "track_mode_index: reference mode {} out of bounds ({} solution(s))",
+            ref_mode_idx + 1,
+            reference.solutions.len()
+        ))
+    })?;
+    if candidate.solutions.is_empty() {
+        return Err(Error::invalid("track_mode_index: candidate SolveResult has no solutions"));
+    }
+
+    let disc = discretise(mesh)?;
+    let geo = geometry(&disc);
+    let nc = disc.n_cells();
+    let ref_order = reference.field_sample_order();
+    let cand_order = candidate.field_sample_order();
+    let outside: BTreeSet<i32> = FieldFrame::of(reference).map(|f| f.outside.into_iter().collect()).unwrap_or_default();
+
+    let extract_vec_cell = |res: &SolveResult, sol: &Solution, order: usize| -> Result<Vec<[C; 3]>, Error> {
+        if res.physics == "sms" {
+            extract_mechanical_cell_u(&disc, order, sol)
+        } else if res.physics == "ems" {
+            let is_real_wg =
+                res.study == "modes" && sol.cell_fields.iter().find(|f| f.name == "Ey").is_some_and(|f| f.im.is_empty());
+            extract_optical_cell_e(&disc, order, sol, is_real_wg)
+        } else {
+            let nloc = disc.nloc(order);
+            let total = nc * nloc;
+            if let Some(cf) = sol.cell_fields.first() {
+                if cf.re.len() == total {
+                    return Ok((0..total)
+                        .map(|i| [c(cf.re[i], cf.im.get(i).copied().unwrap_or(0.0)), c(0.0, 0.0), c(0.0, 0.0)])
+                        .collect());
+                }
+            }
+            if let Some(f) = sol.fields.first() {
+                if f.values.len() == disc.n_dofs(order) {
+                    let cv = femcore::fem::cell_values_at_nodes(&disc, &f.values, order);
+                    return Ok(cv.into_iter().map(|v| [c(v, 0.0), c(0.0, 0.0), c(0.0, 0.0)]).collect());
+                }
+            }
+            Err(Error::invalid(format!("track_mode_index: unsupported physics '{}'", res.physics)))
+        }
+    };
+
+    let ref_cell = extract_vec_cell(reference, ref_sol, ref_order)?;
+    let nloc_ref = disc.nloc(ref_order);
+    let nloc_cand = disc.nloc(cand_order);
+    let q_order = (ref_order + cand_order).max(2);
+    let qr = quad_rule(disc.dim, q_order);
+    let n_ref: Vec<Vec<f64>> = qr.lam.iter().map(|l| shape(l, ref_order).0).collect();
+    let n_cand: Vec<Vec<f64>> = qr.lam.iter().map(|l| shape(l, cand_order).0).collect();
+
+    let eval_mode_pts = |cell_vals: &[[C; 3]], nloc: usize, basis: &[Vec<f64>]| -> (Vec<[C; 3]>, Vec<f64>, f64) {
+        let nq = qr.w.len();
+        let mut pts = Vec::with_capacity(nc * nq);
+        let mut wts = Vec::with_capacity(nc * nq);
+        let mut norm_sq = 0.0_f64;
+        for ci in 0..nc {
+            if outside.contains(&disc.cell_labels[ci]) {
+                continue;
+            }
+            let base = ci * nloc;
+            for (q, &wq) in qr.w.iter().enumerate() {
+                let mut v = [c(0.0, 0.0); 3];
+                for a in 0..nloc {
+                    let na = basis[q][a];
+                    let ca = cell_vals[base + a];
+                    v[0] += ca[0] * na;
+                    v[1] += ca[1] * na;
+                    v[2] += ca[2] * na;
+                }
+                let wt = geo.vol[ci] * wq;
+                norm_sq += wt * (v[0].norm_sqr() + v[1].norm_sqr() + v[2].norm_sqr());
+                pts.push(v);
+                wts.push(wt);
+            }
+        }
+        (pts, wts, norm_sq)
+    };
+
+    let (ref_pts, wts, ref_norm_sq) = eval_mode_pts(&ref_cell, nloc_ref, &n_ref);
+    if !(ref_norm_sq > 0.0 && ref_norm_sq.is_finite()) {
+        return Ok((ref_mode_idx.min(candidate.solutions.len() - 1), 0.0));
+    }
+
+    let mut best_idx = 0usize;
+    let mut best_overlap = -1.0_f64;
+    for (j, cand_sol) in candidate.solutions.iter().enumerate() {
+        let cand_cell = extract_vec_cell(candidate, cand_sol, cand_order)?;
+        let (cand_pts, _, cand_norm_sq) = eval_mode_pts(&cand_cell, nloc_cand, &n_cand);
+        if !(cand_norm_sq > 0.0 && cand_norm_sq.is_finite()) {
+            continue;
+        }
+        let mut ip = c(0.0, 0.0);
+        for ((rv, cv), &wt) in ref_pts.iter().zip(&cand_pts).zip(&wts) {
+            let dot = rv[0].conj() * cv[0] + rv[1].conj() * cv[1] + rv[2].conj() * cv[2];
+            ip += dot * wt;
+        }
+        let overlap = (ip.norm_sqr() / (ref_norm_sq * cand_norm_sq)).clamp(0.0, 1.0);
+        if overlap > best_overlap {
+            best_overlap = overlap;
+            best_idx = j;
+        }
+    }
+
+    Ok((best_idx, best_overlap.max(0.0)))
 }
 
 /// True when [`OptomechanicsAnalysis`] can run on `result`.
