@@ -251,7 +251,8 @@ pub(crate) fn solve_floquet_with_loss(
     if n_modes < 1 || n_modes + 1 >= nred {
         return Err("number of modes must be between 1 and the number of free dofs".into());
     }
-    let k_complex = crate::solid::structural_loss_k_complex_simplex(mesh, &st.c6, &eta_s, order, spec.plane, spec.thickness, k);
+    let k_complex =
+        crate::solid::structural_loss_k_complex_simplex(mesh, &st.c6, &eta_s, order, spec.plane, spec.thickness, k);
     let kc = congruence(&pm, &k_complex);
     let mc = congruence(&pm, &to_complex(m));
     let prefix = format!(
@@ -368,8 +369,16 @@ pub(crate) fn solve_floquet_mixed_with_loss(
     if n_modes < 1 || n_modes + 1 >= nred {
         return Err("number of modes must be between 1 and the number of free dofs".into());
     }
-    let k_complex =
-        crate::solid::structural_loss_k_complex_mixed(mixed, dof_map, &st.c6, &eta_s, spec.plane, spec.thickness, &spec.inactive, k);
+    let k_complex = crate::solid::structural_loss_k_complex_mixed(
+        mixed,
+        dof_map,
+        &st.c6,
+        &eta_s,
+        spec.plane,
+        spec.thickness,
+        &spec.inactive,
+        k,
+    );
     let kc = congruence(&pm, &k_complex);
     let mc = congruence(&pm, &to_complex(m));
     let (_simplex, proj) = MixedToSimplexProjector::from_mesh(raw_mesh, mixed).map_err(|e| e.to_string())?;
@@ -379,8 +388,14 @@ pub(crate) fn solve_floquet_mixed_with_loss(
     );
     if has_visc {
         let eta6: Vec<_> = eta6_raw.iter().map(|e| femcore::section::plane_stiffness(e, d)).collect();
-        let c_visc =
-            crate::solid::assemble_solid_mixed_inactive(mixed, dof_map, &eta6, spec.plane, spec.thickness, &spec.inactive);
+        let c_visc = crate::solid::assemble_solid_mixed_inactive(
+            mixed,
+            dof_map,
+            &eta6,
+            spec.plane,
+            spec.thickness,
+            &spec.inactive,
+        );
         let cc = congruence(&pm, &to_complex(&c_visc));
         let q = crate::solid::solve_qep_normalized(&kc, &cc, &mc, f_search, n_modes, 1e-10)?;
         let freqs: Vec<C> = q.omegas.iter().map(|w| *w / (2.0 * std::f64::consts::PI)).collect();

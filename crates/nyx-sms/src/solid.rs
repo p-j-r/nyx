@@ -292,14 +292,7 @@ pub(crate) fn solve_qep_normalized(
         vectors.push(u);
         residuals.push(r);
     }
-    Ok(QepModes {
-        omegas,
-        vectors,
-        residuals,
-        restarts: pairs.restarts,
-        converged: pairs.converged,
-        dim: pairs.dim,
-    })
+    Ok(QepModes { omegas, vectors, residuals, restarts: pairs.restarts, converged: pairs.converged, dim: pairs.dim })
 }
 
 /// Complex stiffness `K^* = K_re + i K_im` for structural + cryogenic loss factor `eta_s`.
@@ -391,14 +384,7 @@ where
         } else {
             format!("mode {}: {:.6e} {:+.3e}i Hz (Q = {:.3e})", j + 1, f.re, f.im, q)
         };
-        solutions.push(Solution {
-            label,
-            fields,
-            cell_fields,
-            value: Some(f.re),
-            eigenvalue: Some([f.re, f.im]),
-            ..Default::default()
-        });
+        solutions.push(Solution { label, fields, cell_fields, value: Some(f.re), eigenvalue: Some([f.re, f.im]) });
         if f.im.abs() > 0.0 {
             nyx_physics::push_mode_scalar(
                 &mut scalars,
@@ -452,10 +438,7 @@ where
     }
     let mut log = Vec::new();
     if let Some(prefix) = note_prefix {
-        log.push(format!(
-            "{prefix}, Krylov dimension {kdim}{}",
-            if converged { "" } else { " (not fully converged)" }
-        ));
+        log.push(format!("{prefix}, Krylov dimension {kdim}{}", if converged { "" } else { " (not fully converged)" }));
     } else if kdim > 0 {
         log.push(format!("Krylov dimension {kdim}{}", if converged { "" } else { " (not fully converged)" }));
     }
@@ -516,7 +499,8 @@ fn solve_damped_eigenfrequency_simplex(
     if n_modes < 1 || n_modes + 1 >= free.len() {
         return Err("number of modes must be between 1 and the number of free dofs".into());
     }
-    let k_complex = structural_loss_k_complex_simplex(mesh, &st.c6, eta_s, spec.order, spec.plane, spec.thickness, k_re);
+    let k_complex =
+        structural_loss_k_complex_simplex(mesh, &st.c6, eta_s, spec.order, spec.plane, spec.thickness, k_re);
     let kf = k_complex.submatrix(&free, &free);
     let mf = m.submatrix(&free, &free).to_complex();
     let has_visc = has_any_viscosity(eta6_raw);
@@ -626,7 +610,16 @@ fn solve_damped_eigenfrequency_mixed(
     if n_modes < 1 || n_modes + 1 >= free.len() {
         return Err("number of modes must be between 1 and the number of free dofs".into());
     }
-    let k_complex = structural_loss_k_complex_mixed(mixed, dof_map, &st.c6, eta_s, spec.plane, spec.thickness, &spec.inactive, k_re);
+    let k_complex = structural_loss_k_complex_mixed(
+        mixed,
+        dof_map,
+        &st.c6,
+        eta_s,
+        spec.plane,
+        spec.thickness,
+        &spec.inactive,
+        k_re,
+    );
     let kf = k_complex.submatrix(&free, &free);
     let mf = m.submatrix(&free, &free).to_complex();
     let has_visc = has_any_viscosity(eta6_raw);
@@ -639,7 +632,8 @@ fn solve_damped_eigenfrequency_mixed(
         };
         if has_visc {
             let eta6: Vec<M6> = eta6_raw.iter().map(|e| femcore::section::plane_stiffness(e, d)).collect();
-            let c_visc = assemble_solid_mixed_inactive(mixed, dof_map, &eta6, spec.plane, spec.thickness, &spec.inactive);
+            let c_visc =
+                assemble_solid_mixed_inactive(mixed, dof_map, &eta6, spec.plane, spec.thickness, &spec.inactive);
             cfull = if cfull.nnz() == 0 { c_visc } else { cfull.add_scaled(&c_visc, 1.0) };
         }
         let cf = cfull.submatrix(&free, &free).to_complex();
@@ -763,7 +757,8 @@ pub(crate) fn assemble_waveguide_prestress_simplex(
     let has_nonzero_dirichlet = st.vals.iter().any(|&v| v != 0.0);
     let has_res = sigma_res.iter().any(|m| m.iter().flatten().any(|&v| v != 0.0));
     let (u0, thermal0) = if has_load || has_thermal || has_nonzero_dirichlet || (has_res && !st.fixed.is_empty()) {
-        let mut asm0 = assemble_static_with_source::<2, UniformSource>(mesh, &static_spec, &st, k_stat, &UniformSource)?;
+        let mut asm0 =
+            assemble_static_with_source::<2, UniformSource>(mesh, &static_spec, &st, k_stat, &UniformSource)?;
         if has_res {
             let f_res = residual_stress_load(mesh, &sigma_res, order, thk, &spec.inactive);
             asm0.f.iter_mut().zip(&f_res).for_each(|(a, b)| *a += b);
@@ -4180,7 +4175,17 @@ fn solve_variant_mixed_with_source<const D: usize, S: SourceField<D>>(
             let m = Csr::block_diag(&blocks);
             if !spec.periodic.is_empty() {
                 return crate::floquet::solve_floquet_mixed_with_loss(
-                    raw_mesh, mixed, &dof_map, spec, &st, &k, &m, *n_modes, *f_search, prestress_vm, t0,
+                    raw_mesh,
+                    mixed,
+                    &dof_map,
+                    spec,
+                    &st,
+                    &k,
+                    &m,
+                    *n_modes,
+                    *f_search,
+                    prestress_vm,
+                    t0,
                 );
             }
             let lrb_labels: Vec<i32> = spec
@@ -4438,7 +4443,17 @@ fn solve_variant_with_source<const D: usize, S: SourceField<D>>(
             let blocks: Vec<&Csr> = (0..d).map(|_| &m1).collect();
             let m = Csr::block_diag(&blocks);
             if !spec.periodic.is_empty() {
-                return crate::floquet::solve_floquet_with_loss(mesh, spec, &st, &k, &m, *n_modes, *f_search, prestress_vm, t0);
+                return crate::floquet::solve_floquet_with_loss(
+                    mesh,
+                    spec,
+                    &st,
+                    &k,
+                    &m,
+                    *n_modes,
+                    *f_search,
+                    prestress_vm,
+                    t0,
+                );
             }
             let lrb_labels: Vec<i32> = spec
                 .bcs

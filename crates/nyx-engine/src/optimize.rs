@@ -330,8 +330,16 @@ impl Engine {
             .ok_or_else(|| Error::invalid(format!("the project has no problem for '{target}'")))?;
         validate_spec(p, spec)?;
         let report = {
-            let mut ctx =
-                crate::solve::build_solve_ctx(&self.registry, &model, p, spec, &library, &progress, &done, &chain_models)?;
+            let mut ctx = crate::solve::build_solve_ctx(
+                &self.registry,
+                &model,
+                p,
+                spec,
+                &library,
+                &progress,
+                &done,
+                &chain_models,
+            )?;
             p.sensitivity(model.mesh(), spec, &mut ctx, &req)?
         };
         report.check_finite()?;

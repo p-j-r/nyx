@@ -44,10 +44,7 @@ pub struct CoupledSolveOutput {
     pub rel_residual: f64,
 }
 
-fn select_solution<'r>(
-    result: &'r SolveResult,
-    slot: nyx_physics::DefaultSolution,
-) -> Option<&'r nyx_physics::Solution> {
+fn select_solution(result: &SolveResult, slot: nyx_physics::DefaultSolution) -> Option<&nyx_physics::Solution> {
     match slot {
         nyx_physics::DefaultSolution::First => result.solutions.first(),
         nyx_physics::DefaultSolution::Last => result.solutions.last(),
@@ -235,8 +232,8 @@ fn solve_spec_with_inputs(
             || femcore::transfer::same_simplex_mesh(&ex.src_model.solver_mesh(), &model.solver_mesh());
         if same {
             if ex.role == "heat_source" {
-                let has_cell_q = ex.field.name == "Q_sbs"
-                    && ex.cell_fields.iter().any(|c| c.name == "Q_sbs" && !c.re.is_empty());
+                let has_cell_q =
+                    ex.field.name == "Q_sbs" && ex.cell_fields.iter().any(|c| c.name == "Q_sbs" && !c.re.is_empty());
                 if has_cell_q {
                     let tf = TransferredField {
                         physics: ex.owner.to_string(),
@@ -359,6 +356,7 @@ struct ConvergedMultiState {
     rel_inf: f64,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn solve_coupled_models(
     registry: &Registry,
     project: &Project,
@@ -393,9 +391,10 @@ pub(crate) fn solve_coupled_models(
         done_before,
         chain_models,
     )?;
-    let source_result = out.aux_result.or(out.ems_result).ok_or_else(|| {
-        Error::Solver("coupled loop did not produce a source SolveResult".into())
-    })?;
+    let source_result = out
+        .aux_result
+        .or(out.ems_result)
+        .ok_or_else(|| Error::Solver("coupled loop did not produce a source SolveResult".into()))?;
     Ok(CoupledSolveOutput {
         source_result,
         heat_result: out.heat_result,
@@ -453,9 +452,7 @@ fn solve_coupled_multi_models(
     }
     if let Some(b) = &cfg.brillouin {
         if ems_src.is_none() || sms_src.is_none() {
-            return Err(Error::invalid(
-                "coupled_loop.brillouin requires both 'ems' and 'sms' alongside 'dfs'",
-            ));
+            return Err(Error::invalid("coupled_loop.brillouin requires both 'ems' and 'sms' alongside 'dfs'"));
         }
         crate::project::validate_brillouin_loop_config(b)?;
     }
@@ -489,8 +486,8 @@ fn solve_coupled_multi_models(
         &loop_models,
         &[],
     )?;
-    let (_, init_sol, t0_field) = exported_entry(registry, &heat_spec.physics, &heat_init, "temperature")
-        .ok_or_else(|| {
+    let (_, init_sol, t0_field) =
+        exported_entry(registry, &heat_spec.physics, &heat_init, "temperature").ok_or_else(|| {
             Error::invalid(format!(
                 "coupled thermal problem '{}' ('{}') did not export a 'temperature' field",
                 heat_spec.physics, heat_spec.study.kind
@@ -528,9 +525,8 @@ fn solve_coupled_multi_models(
     };
     let u0: Vec<f64> = t0.iter().map(|&tk| psi_from_kelvin(tk)).collect();
 
-    let run_pass = |depth: usize,
-                    beta: f64|
-     -> Result<(ConvergedMultiState, Vec<f64>), (Option<Error>, Option<f64>, usize)> {
+    type MultiPassResult = Result<(ConvergedMultiState, Vec<f64>), (Option<Error>, Option<f64>, usize)>;
+    let run_pass = |depth: usize, beta: f64| -> MultiPassResult {
         let captured_err: RefCell<Option<Error>> = RefCell::new(None);
         let converged_state: RefCell<Option<ConvergedMultiState>> = RefCell::new(None);
         let last_rel: RefCell<Option<f64>> = RefCell::new(None);
@@ -784,20 +780,20 @@ fn solve_coupled_multi_models(
                 };
                 drop(ts);
 
-                let mut opts = OptomechanicsOptions::default();
-                opts.optical_mode_index = opt_idx;
-                opts.stokes_mode_index = stokes_idx;
-                opts.mechanical_mode_index = mech_idx;
-                if let Some(l) = b_cfg.length_m {
-                    opts.length_m = l;
-                }
-                opts.scattering = if matches!(
-                    b_cfg.scattering.trim().to_ascii_lowercase().as_str(),
-                    "forward" | "fwd" | "fsbs"
-                ) {
-                    ScatteringDirection::Forward
-                } else {
-                    ScatteringDirection::Backward
+                let scattering =
+                    if matches!(b_cfg.scattering.trim().to_ascii_lowercase().as_str(), "forward" | "fwd" | "fsbs") {
+                        ScatteringDirection::Forward
+                    } else {
+                        ScatteringDirection::Backward
+                    };
+                let dflt = OptomechanicsOptions::default();
+                let mut opts = OptomechanicsOptions {
+                    optical_mode_index: opt_idx,
+                    stokes_mode_index: stokes_idx,
+                    mechanical_mode_index: mech_idx,
+                    length_m: b_cfg.length_m.unwrap_or(dflt.length_m),
+                    scattering,
+                    ..dflt
                 };
 
                 let mut temp_res = heat_init.clone();
@@ -828,22 +824,15 @@ fn solve_coupled_multi_models(
                     f_visc_override: b_cfg.f_visc_override,
                     anti_stokes: b_cfg.anti_stokes,
                 };
-                let b_field = match compute_brillouin_phonon_heating(
-                    em.mesh(),
-                    er,
-                    None,
-                    sm.mesh(),
-                    sr,
-                    &opts,
-                    &b_params,
-                ) {
-                    Ok(bf) => bf,
-                    Err(e) => {
-                        *captured_err.borrow_mut() = Some(e);
-                        gu.fill(f64::NAN);
-                        return;
-                    }
-                };
+                let b_field =
+                    match compute_brillouin_phonon_heating(em.mesh(), er, None, sm.mesh(), sr, &opts, &b_params) {
+                        Ok(bf) => bf,
+                        Err(e) => {
+                            *captured_err.borrow_mut() = Some(e);
+                            gu.fill(f64::NAN);
+                            return;
+                        }
+                    };
                 let same_sms_heat = std::ptr::eq(Arc::as_ptr(sm), Arc::as_ptr(heat_model))
                     || same_simplex_mesh(&sm.solver_mesh(), &heat_model.solver_mesh());
                 let (q_sbs_for_input, q_sbs_order) = if same_sms_heat && heat_target_order > 1 {
@@ -948,13 +937,7 @@ fn solve_coupled_multi_models(
             }
         };
 
-        let fp_opts = FixedPointOptions {
-            rtol: 0.0,
-            atol: 0.0,
-            max_it: cfg.max_iters.saturating_sub(1),
-            beta,
-            depth,
-        };
+        let fp_opts = FixedPointOptions { rtol: 0.0, atol: 0.0, max_it: cfg.max_iters.saturating_sub(1), beta, depth };
         let _anderson_out = anderson(&mut g_map, &u0, &fp_opts);
 
         let steps = *eval_counter.borrow();
@@ -1170,7 +1153,8 @@ fn coupled_plan<'a>(project: &'a Project, targets: &[String]) -> Result<Option<C
     };
     let has_dfs = targets.iter().any(|t| t == "dfs");
     if !has_dfs {
-        if cfg.brillouin.is_some() && targets.iter().any(|t| t == "ems" || t == "sms") && project.spec("dfs").is_none() {
+        if cfg.brillouin.is_some() && targets.iter().any(|t| t == "ems" || t == "sms") && project.spec("dfs").is_none()
+        {
             return Ok(None);
         }
         return Ok(None);
@@ -1514,6 +1498,7 @@ fn run_chain_core(
 
 /// Builds a [`Ctx`] with imported fields from previously solved physics in `done`. An import solved on another mesh than `model` (per-physics
 /// meshing) is transferred by canonical region name: `inputs` gets it sampled at the dofs of `model`, `transferred_inputs` the field itself.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_solve_ctx<'a>(
     registry: &Registry,
     model: &'a MeshedModel,
@@ -1653,6 +1638,7 @@ pub(crate) fn build_solve_ctx<'a>(
 }
 
 /// One physics of a chain, with the fields of the physics solved before it.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn solve_one_single(
     registry: &Registry,
     project: &Project,

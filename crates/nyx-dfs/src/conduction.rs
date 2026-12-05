@@ -462,7 +462,11 @@ pub fn solve_conduction_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult
                                         cnt += 1;
                                     }
                                 }
-                                if cnt > 0 { sum / (cnt as f64) } else { 293.15 }
+                                if cnt > 0 {
+                                    sum / (cnt as f64)
+                                } else {
+                                    293.15
+                                }
                             })
                             .collect()
                     })
@@ -470,7 +474,8 @@ pub fn solve_conduction_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult
             })
         })
         .flatten();
-    let has_temp_sigma = !spec.sigma_curves.is_empty() && (spec.temperature_field.is_some() || corner_temps_opt.is_some());
+    let has_temp_sigma =
+        !spec.sigma_curves.is_empty() && (spec.temperature_field.is_some() || corner_temps_opt.is_some());
     let tf = spec.temperature_field.as_deref().unwrap_or(&[]);
 
     // Prolongate simplex nodal temperature onto mixed DOFs if present
@@ -608,9 +613,9 @@ pub fn solve_conduction_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult
                     let n_c = ct_cells[c].len().max(1);
                     Some(ct_cells[c].iter().sum::<f64>() / (n_c as f64))
                 } else {
-                    t_mixed_opt.as_ref().map(|tm| {
-                        cdofs.iter().map(|&d| tm[d]).sum::<f64>() / (cdofs.len().max(1) as f64)
-                    })
+                    t_mixed_opt
+                        .as_ref()
+                        .map(|tm| cdofs.iter().map(|&d| tm[d]).sum::<f64>() / (cdofs.len().max(1) as f64))
                 };
                 sigma_cell[c] = eval_sigma_at_simplex_point(dim, dom, &base_sigma[c], spec, tk_mid);
             }

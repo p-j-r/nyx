@@ -38,8 +38,7 @@ use crate::ibc::{EPS0, MU0};
 use crate::modes::C0;
 use crate::modes_complex::{
     assemble_modes_complex_with_bcs_and_symmetry_and_sheets_with_temp, mode_fields_complex_cells,
-    solve_mode_pairs_complex,
-    ModeAssemblyC, ModesC,
+    solve_mode_pairs_complex, ModeAssemblyC, ModesC,
 };
 use crate::problem::{Problem, Study};
 use femcore::edge::{cell_data, edge_basis, tri_g};

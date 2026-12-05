@@ -409,7 +409,14 @@ impl Physics for Sms {
             PropDesc::new("rho", "Density", "kg/m^3", Scalar, &["eigenfrequency"], None),
             PropDesc::new("alpha", "Thermal expansion", "1/K", Tensor, &["static"], Some(0.0)),
             PropDesc::new("eps_r", "Relative permittivity (clamped)", "", Tensor, &[], Some(1.0)),
-            PropDesc::new("eta", "Mechanical viscosity", "Pa*s", Scalar, &["eigenfrequency", "modes", "axisymmetric_eigenfrequency"], Some(0.0)),
+            PropDesc::new(
+                "eta",
+                "Mechanical viscosity",
+                "Pa*s",
+                Scalar,
+                &["eigenfrequency", "modes", "axisymmetric_eigenfrequency"],
+                Some(0.0),
+            ),
             PropDesc::new(
                 "residual_stress",
                 "Initial / residual Cauchy stress tensor",
@@ -825,7 +832,7 @@ fn resolve_cell_temperatures_from_inputs(mesh: &Mesh, problem: &mut Problem) -> 
         return Ok(());
     }
     let nc = mesh.n_cells();
-    let nodal = problem.imported_temp.as_deref().or_else(|| match &problem.thermal {
+    let nodal = problem.imported_temp.as_deref().or(match &problem.thermal {
         Some(ThermalExpansion { source: ThermalSource::Imported(v), .. }) => Some(v.as_slice()),
         _ => None,
     });

@@ -1849,14 +1849,8 @@ pub fn assemble_sheet2d_3d_mixed_with_temp(
                         None
                     }
                 });
-                let local_t = crate::ibc::eval_temp_facet_mixed(
-                    mesh,
-                    &fn1,
-                    fv,
-                    Some(ci),
-                    temperature_field,
-                    cell_temperatures,
-                );
+                let local_t =
+                    crate::ibc::eval_temp_facet_mixed(mesh, &fn1, fv, Some(ci), temperature_field, cell_temperatures);
                 let sig = bc.eval_tensor_at(f_eval, local_t, local_v)?;
                 if q == 0 {
                     sig_rep = sig;

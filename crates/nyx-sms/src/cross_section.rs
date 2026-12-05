@@ -221,7 +221,9 @@ pub fn solve_cross_section_mixed(
     }
     let has_visc = crate::solid::has_any_viscosity(&eta6);
     if has_visc && f_search <= 0.0 {
-        return Err("viscous damping needs a positive search frequency (the problem is quadratic in the frequency)".into());
+        return Err(
+            "viscous damping needs a positive search frequency (the problem is quadratic in the frequency)".into()
+        );
     }
     let rho = crate::solid::mixed_cell_rho(&spec.materials, mixed, &spec.inactive)?;
 
@@ -457,7 +459,9 @@ pub fn assemble_cross_section(
     }
     let has_visc = crate::solid::has_any_viscosity(&eta6);
     if has_visc && f_search <= 0.0 {
-        return Err("viscous damping needs a positive search frequency (the problem is quadratic in the frequency)".into());
+        return Err(
+            "viscous damping needs a positive search frequency (the problem is quadratic in the frequency)".into()
+        );
     }
     let rho = crate::solid::cell_rho(&spec.materials, mesh, &spec.inactive)?;
 
@@ -631,34 +635,33 @@ pub fn solve_cross_section_modes(asm: &CrossAssembly) -> Result<CrossSolve, Stri
     let (kf, mf) = (&asm.kf, &asm.mf);
     let sigma = if f_search > 0.0 { (2.0 * std::f64::consts::PI * f_search).powi(2) } else { -1.0 };
     type Found = (Vec<(C, usize)>, Vec<Vec<C>>, &'static str, Vec<f64>, usize, bool, usize);
-    let (mut modes, vectors, solver_kind, raw_res, restarts, converged, kdim): Found = if let Some(cf_c) =
-        asm.cf_complex.as_ref()
-    {
-        let q = crate::solid::solve_qep_normalized(kf, cf_c, mf, f_search, n_modes, 1e-10)?;
-        let modes = q.omegas.iter().enumerate().map(|(i, w)| (*w / (2.0 * std::f64::consts::PI), i)).collect();
-        (modes, q.vectors, "shift_invert_qep", q.residuals, q.restarts, q.converged, q.dim)
-    } else if let Some(cf) = asm.cf.as_ref() {
-        let q = crate::solid::solve_qep_normalized(kf, &to_complex(cf), mf, f_search, n_modes, 1e-10)?;
-        let modes = q.omegas.iter().enumerate().map(|(i, w)| (*w / (2.0 * std::f64::consts::PI), i)).collect();
-        (modes, q.vectors, "shift_invert_qep", q.residuals, q.restarts, q.converged, q.dim)
-    } else {
-        let pairs = femcore::linalg::driver::eigs_complex(kf, mf, c(sigma, 0.0), n_modes, 1e-9, 400)?;
-        let rg_res = crate::diag::rigal_gaches_complex_residuals(kf, mf, &pairs.values, &pairs.vectors);
-        let modes = pairs
-            .values
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| rg_res.get(*i).is_none_or(|r| *r < 1e-6))
-            .map(|(i, l)| {
-                let mut f = l.sqrt() / (2.0 * std::f64::consts::PI);
-                if f.re < 0.0 {
-                    f = -f;
-                }
-                (f, i)
-            })
-            .collect();
-        (modes, pairs.vectors.clone(), "shift_invert_complex", rg_res, pairs.restarts, pairs.converged, pairs.dim)
-    };
+    let (mut modes, vectors, solver_kind, raw_res, restarts, converged, kdim): Found =
+        if let Some(cf_c) = asm.cf_complex.as_ref() {
+            let q = crate::solid::solve_qep_normalized(kf, cf_c, mf, f_search, n_modes, 1e-10)?;
+            let modes = q.omegas.iter().enumerate().map(|(i, w)| (*w / (2.0 * std::f64::consts::PI), i)).collect();
+            (modes, q.vectors, "shift_invert_qep", q.residuals, q.restarts, q.converged, q.dim)
+        } else if let Some(cf) = asm.cf.as_ref() {
+            let q = crate::solid::solve_qep_normalized(kf, &to_complex(cf), mf, f_search, n_modes, 1e-10)?;
+            let modes = q.omegas.iter().enumerate().map(|(i, w)| (*w / (2.0 * std::f64::consts::PI), i)).collect();
+            (modes, q.vectors, "shift_invert_qep", q.residuals, q.restarts, q.converged, q.dim)
+        } else {
+            let pairs = femcore::linalg::driver::eigs_complex(kf, mf, c(sigma, 0.0), n_modes, 1e-9, 400)?;
+            let rg_res = crate::diag::rigal_gaches_complex_residuals(kf, mf, &pairs.values, &pairs.vectors);
+            let modes = pairs
+                .values
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| rg_res.get(*i).is_none_or(|r| *r < 1e-6))
+                .map(|(i, l)| {
+                    let mut f = l.sqrt() / (2.0 * std::f64::consts::PI);
+                    if f.re < 0.0 {
+                        f = -f;
+                    }
+                    (f, i)
+                })
+                .collect();
+            (modes, pairs.vectors.clone(), "shift_invert_complex", rg_res, pairs.restarts, pairs.converged, pairs.dim)
+        };
     modes.sort_by(|a, b| a.0.re.partial_cmp(&b.0.re).unwrap());
     let mut out_freqs: Vec<C> = vec![];
     let mut out_vectors: Vec<Vec<C>> = vec![];
@@ -1586,7 +1589,8 @@ fn solve_cross_section_piezo_common(inp: CrossPiezoSolveInput<'_>) -> Result<(Cr
     let has_dielectric_loss = inp.mats.iter().any(|m| m.eps_im.iter().flatten().any(|&v| v != 0.0));
     let has_structural_loss = inp.mats.iter().any(|m| m.mech_active && m.eta_s_eff > 0.0);
     let has_damping = inp.c_uu_full.is_some();
-    let has_loss = inp.has_pml || !inp.lrb_labels.is_empty() || has_dielectric_loss || has_damping || has_structural_loss;
+    let has_loss =
+        inp.has_pml || !inp.lrb_labels.is_empty() || has_dielectric_loss || has_damping || has_structural_loss;
     let is_hermitian = !inp.has_pml && !has_dielectric_loss && !has_damping && !has_structural_loss;
 
     let (free_out, red_out, n_u_red, n_tot_red, k_red, m_uu_red, c_uu_red) = if rel_all.is_empty() {

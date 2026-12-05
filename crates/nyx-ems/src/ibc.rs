@@ -1323,8 +1323,7 @@ pub fn assemble_sheet2d_3d_with_temp(
             for (q, &wq) in weights.iter().enumerate() {
                 let l2 = &quad2.lam[q];
                 let local_v = eval_potential_tri_3d(mesh, key, l2, imported_potential);
-                let local_t =
-                    eval_temp_tri_3d(mesh, key, l2, owner_cell, temperature_field, cell_temperatures);
+                let local_t = eval_temp_tri_3d(mesh, key, l2, owner_cell, temperature_field, cell_temperatures);
                 let sig = bc.eval_tensor_at(f_ref, local_t, local_v)?;
                 if q == 0 {
                     sigma_rep = sig;

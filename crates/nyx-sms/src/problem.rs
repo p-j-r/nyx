@@ -900,7 +900,8 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
     };
     let eigen = study.is_eigen();
     let driven = study.is_driven();
-    let prestress = if matches!(sd.kind.as_str(), "eigenfrequency" | "modes") { sp.boolean("prestress")? } else { false };
+    let prestress =
+        if matches!(sd.kind.as_str(), "eigenfrequency" | "modes") { sp.boolean("prestress")? } else { false };
     let params = sms.params();
     let pp = Params::new(&spec.params, &params);
     let plane = if pp.text("plane")? == "stress" { Plane::Stress } else { Plane::Strain };

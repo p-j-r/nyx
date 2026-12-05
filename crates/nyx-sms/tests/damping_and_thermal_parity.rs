@@ -10,12 +10,8 @@ mod common;
 use femcore::material::{isotropic_stiffness, Anisotropy, Library, Stiffness, TempCurve};
 use femcore::mesh::SimplexMesh;
 use femcore::props::{Periodic, Pml, PmlDir, PmlStabilization};
-use nyx_physics::{
-    Ctx, LabelResolver, MaterialAssign, Mesh, Physics, ProblemSpec, Scalar, TransferredField,
-};
-use nyx_sms::{
-    solve_solid_axisym, Bc, BcKind, Plane, Problem, Sms, Study,
-};
+use nyx_physics::{Ctx, LabelResolver, MaterialAssign, Mesh, Physics, ProblemSpec, Scalar, TransferredField};
+use nyx_sms::{solve_solid_axisym, Bc, BcKind, Plane, Problem, Sms, Study};
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
 use std::sync::Arc;
@@ -40,7 +36,14 @@ fn isotropic_cubic(e: f64, nu: f64) -> Stiffness {
 fn shifted_x(mesh: &SimplexMesh, dx: f64) -> SimplexMesh {
     let mut pts = mesh.points.clone();
     pts.chunks_mut(2).for_each(|p| p[0] += dx);
-    SimplexMesh::new(2, pts, mesh.cells.clone(), mesh.cell_labels.clone(), mesh.facets.clone(), mesh.facet_labels.clone())
+    SimplexMesh::new(
+        2,
+        pts,
+        mesh.cells.clone(),
+        mesh.cell_labels.clone(),
+        mesh.facets.clone(),
+        mesh.facet_labels.clone(),
+    )
 }
 
 #[test]
@@ -85,11 +88,7 @@ fn structural_loss_and_cryo_floor_give_consistent_q_across_studies() {
     p_modes.study = Study::Modes { n_modes: 1, f_search: f0, wavevector: q_ac };
     p_modes.materials.aniso.insert(
         1,
-        Anisotropy {
-            stiffness: Some(isotropic_cubic(e, nu)),
-            loss_factor: Some(1.0e-3),
-            ..Default::default()
-        },
+        Anisotropy { stiffness: Some(isotropic_cubic(e, nu)), loss_factor: Some(1.0e-3), ..Default::default() },
     );
     let r_modes = common::solve(&cs, &p_modes);
     let ev_m = r_modes.solutions[0].eigenvalue.expect("lossy waveguide mode must emit complex eigenvalue");
@@ -104,11 +103,7 @@ fn structural_loss_and_cryo_floor_give_consistent_q_across_studies() {
     p_ax.materials.default.insert("rho".into(), rho);
     p_ax.materials.aniso.insert(
         1,
-        Anisotropy {
-            stiffness: Some(isotropic_cubic(e, nu)),
-            loss_factor: Some(2.0e-3),
-            ..Default::default()
-        },
+        Anisotropy { stiffness: Some(isotropic_cubic(e, nu)), loss_factor: Some(2.0e-3), ..Default::default() },
     );
     p_ax.bcs = vec![fixed_bc(vec![2])];
     let (_, cm) = solve_solid_axisym(&ring, &p_ax, 2.0).unwrap();
@@ -144,7 +139,8 @@ fn viscous_eta_produces_finite_positive_q_in_modes_axisym_pml_and_floquet() {
 
     // 2. Axisymmetric eigenfrequency + viscous eta
     let ring = shifted_x(&common::rect(0.4e-3, 0.2e-3, 6, 3), 1.0e-3);
-    let mut p_ax0 = Problem::new(Study::AxisymmetricEigenfrequency { n_modes: 1, f_search: 0.0, azimuthal_order: 2 }, 2);
+    let mut p_ax0 =
+        Problem::new(Study::AxisymmetricEigenfrequency { n_modes: 1, f_search: 0.0, azimuthal_order: 2 }, 2);
     p_ax0.plane = Plane::Strain;
     p_ax0.materials.set(1, "E", e);
     p_ax0.materials.set(1, "nu", nu);
@@ -337,11 +333,8 @@ fn modes_prestress_stiffens_and_rejects_plane_stress_nonzero_q() {
     let sigma_yy = 2.0e9;
 
     let make = |plane: Plane, prestress: bool| {
-        let mut p = Problem::new(
-            Study::Modes { n_modes: 1, f_search: 0.0, wavevector: q_ac },
-            2,
-        )
-        .with_prestress(prestress);
+        let mut p =
+            Problem::new(Study::Modes { n_modes: 1, f_search: 0.0, wavevector: q_ac }, 2).with_prestress(prestress);
         p.plane = plane;
         p.materials.set(1, "E", 250e9);
         p.materials.set(1, "nu", 0.25);

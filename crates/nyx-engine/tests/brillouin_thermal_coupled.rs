@@ -85,8 +85,22 @@ fn synthetic_2d_wg_fixture(
             eigenvalue: Some([1.45, 0.0]),
             cell_fields: vec![
                 CellField { name: "Ex".into(), unit: "V/m".into(), nloc, re: ex_c, im: vec![], sample_order: None },
-                CellField { name: "Ey".into(), unit: "V/m".into(), nloc, re: zero.clone(), im: vec![], sample_order: None },
-                CellField { name: "Ez".into(), unit: "V/m".into(), nloc, re: zero.clone(), im: vec![], sample_order: None },
+                CellField {
+                    name: "Ey".into(),
+                    unit: "V/m".into(),
+                    nloc,
+                    re: zero.clone(),
+                    im: vec![],
+                    sample_order: None,
+                },
+                CellField {
+                    name: "Ez".into(),
+                    unit: "V/m".into(),
+                    nloc,
+                    re: zero.clone(),
+                    im: vec![],
+                    sample_order: None,
+                },
             ],
             ..Default::default()
         }],
@@ -110,7 +124,14 @@ fn synthetic_2d_wg_fixture(
             value: Some(f_mech),
             cell_fields: vec![
                 CellField { name: "ux".into(), unit: "m".into(), nloc, re: ux_re, im: vec![], sample_order: None },
-                CellField { name: "uy".into(), unit: "m".into(), nloc, re: zero.clone(), im: zero.clone(), sample_order: None },
+                CellField {
+                    name: "uy".into(),
+                    unit: "m".into(),
+                    nloc,
+                    re: zero.clone(),
+                    im: zero.clone(),
+                    sample_order: None,
+                },
                 CellField { name: "uz".into(), unit: "m".into(), nloc, re: zero, im: vec![], sample_order: None },
             ],
             ..Default::default()
@@ -119,9 +140,8 @@ fn synthetic_2d_wg_fixture(
         ..Default::default()
     };
 
-    let mut opts = OptomechanicsOptions::default();
-    opts.scattering = ScatteringDirection::Backward;
-    opts.temperature_k = temp_k;
+    let mut opts =
+        OptomechanicsOptions { scattering: ScatteringDirection::Backward, temperature_k: temp_k, ..Default::default() };
     opts.domain_materials_by_id.insert(1, mat);
     (mesh, opt_res, mech_res, opts)
 }
@@ -175,15 +195,8 @@ fn second_law_lossless_and_zero_power_produce_exact_zero_brillouin_heating() {
 
     // Case 1: Completely lossless solve & material (`q_mech_scalar = None`, `loss_factor = 0`)
     // Must NOT fall back to silent Q_m = 1000!
-    let (mesh, opt_res, mech_res, opts) = synthetic_2d_wg_fixture(
-        1.0e-6,
-        0.5e-6,
-        1.2e7,
-        10.5e9,
-        None,
-        lossless_mat.clone(),
-        Some(300.0),
-    );
+    let (mesh, opt_res, mech_res, opts) =
+        synthetic_2d_wg_fixture(1.0e-6, 0.5e-6, 1.2e7, 10.5e9, None, lossless_mat.clone(), Some(300.0));
     let hf_lossless = compute_brillouin_phonon_heating(
         &mesh,
         &opt_res,
@@ -191,11 +204,7 @@ fn second_law_lossless_and_zero_power_produce_exact_zero_brillouin_heating() {
         &mesh,
         &mech_res,
         &opts,
-        &BrillouinHeatingParams {
-            pump_power_w: 0.5,
-            stokes_power_w: 0.2,
-            ..Default::default()
-        },
+        &BrillouinHeatingParams { pump_power_w: 0.5, stokes_power_w: 0.2, ..Default::default() },
     )
     .unwrap();
     assert_eq!(hf_lossless.p_sbs_w, 0.0);
@@ -271,8 +280,22 @@ fn manley_rowe_conservation_f_visc_partition_and_pml_isolation() {
             eigenvalue: Some([1.45, 0.0]),
             cell_fields: vec![
                 CellField { name: "Ex".into(), unit: "V/m".into(), nloc, re: ex_c, im: vec![], sample_order: None },
-                CellField { name: "Ey".into(), unit: "V/m".into(), nloc, re: zero.clone(), im: vec![], sample_order: None },
-                CellField { name: "Ez".into(), unit: "V/m".into(), nloc, re: zero.clone(), im: vec![], sample_order: None },
+                CellField {
+                    name: "Ey".into(),
+                    unit: "V/m".into(),
+                    nloc,
+                    re: zero.clone(),
+                    im: vec![],
+                    sample_order: None,
+                },
+                CellField {
+                    name: "Ez".into(),
+                    unit: "V/m".into(),
+                    nloc,
+                    re: zero.clone(),
+                    im: vec![],
+                    sample_order: None,
+                },
             ],
             ..Default::default()
         }],
@@ -293,7 +316,14 @@ fn manley_rowe_conservation_f_visc_partition_and_pml_isolation() {
             value: Some(10.0e9),
             cell_fields: vec![
                 CellField { name: "ux".into(), unit: "m".into(), nloc, re: ux_re, im: vec![], sample_order: None },
-                CellField { name: "uy".into(), unit: "m".into(), nloc, re: zero.clone(), im: zero.clone(), sample_order: None },
+                CellField {
+                    name: "uy".into(),
+                    unit: "m".into(),
+                    nloc,
+                    re: zero.clone(),
+                    im: zero.clone(),
+                    sample_order: None,
+                },
                 CellField { name: "uz".into(), unit: "m".into(), nloc, re: zero, im: vec![], sample_order: None },
             ],
             ..Default::default()
@@ -334,11 +364,7 @@ fn manley_rowe_conservation_f_visc_partition_and_pml_isolation() {
         &mesh,
         &mech_res,
         &opts,
-        &BrillouinHeatingParams {
-            pump_power_w: 0.2,
-            stokes_power_w: 0.05,
-            ..Default::default()
-        },
+        &BrillouinHeatingParams { pump_power_w: 0.2, stokes_power_w: 0.05, ..Default::default() },
     )
     .unwrap();
 
@@ -436,12 +462,7 @@ fn anti_stokes_cooling_clamps_phonon_occupation_above_zero() {
         &mesh,
         &mech0,
         &opts0,
-        &BrillouinHeatingParams {
-            pump_power_w: 1.0,
-            stokes_power_w: 1.0,
-            anti_stokes: true,
-            ..Default::default()
-        },
+        &BrillouinHeatingParams { pump_power_w: 1.0, stokes_power_w: 1.0, anti_stokes: true, ..Default::default() },
     )
     .unwrap();
     assert_eq!(hf_zero_t.p_sbs_w, 0.0);
@@ -659,7 +680,10 @@ specific_heat = "700 J/(kg*K)"
     // Check exact Q_sbs energy conservation on same-mesh P2 thermal solve via integrate("Q_sbs")!
     let q_int = call(&mut eng, "integrate", json!({ "physics": "dfs", "expr": "Q_sbs" }))["value"].as_f64().unwrap();
     let rel_int_err = (q_int - p_heat_per_m).abs() / p_heat_per_m;
-    assert!(rel_int_err < 1e-10, "same-mesh Q_sbs integral {q_int:.12e} vs p_heat_per_m {p_heat_per_m:.12e} (rel={rel_int_err:.3e})");
+    assert!(
+        rel_int_err < 1e-10,
+        "same-mesh Q_sbs integral {q_int:.12e} vs p_heat_per_m {p_heat_per_m:.12e} (rel={rel_int_err:.3e})"
+    );
 
     // Check `Engine::analyse_with("optomechanics")` automatically inherits dfs temperature_field and damping metrics
     let post_rep = eng

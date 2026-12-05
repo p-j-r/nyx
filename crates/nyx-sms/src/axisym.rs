@@ -966,19 +966,7 @@ fn accumulate_axisym_piezo_qpoint(
 
     if mat.mech_active {
         fill_axisym_b_blocks(nloc, vals, gr_gz, b0, b1, b2);
-        accum_axisym_mech_tensor(
-            nd,
-            &mat.c6,
-            beta,
-            beta_h,
-            inv_r,
-            w_kr * c(1.0, mat.eta_s_eff),
-            b0,
-            b1,
-            b2,
-            db,
-            ke_uu,
-        );
+        accum_axisym_mech_tensor(nd, &mat.c6, beta, beta_h, inv_r, w_kr * c(1.0, mat.eta_s_eff), b0, b1, b2, db, ke_uu);
         if let Some(ce) = ce_uu {
             if mat.eta.iter().flatten().any(|&v| v != 0.0) {
                 accum_axisym_mech_tensor(nd, &mat.eta, beta, beta_h, inv_r, w_cr, b0, b1, b2, db, ce);

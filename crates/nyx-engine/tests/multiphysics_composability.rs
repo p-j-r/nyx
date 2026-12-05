@@ -125,7 +125,11 @@ loss_tangent = 0.05
             );
             call(&mut e, "set_material", json!({ "physics": "ems", "region": "core", "material": "const_lossy_slab" }));
             call(&mut e, "add_condition", json!({ "physics": "ems", "on": "outer & plane(x = 0)", "kind": "pmc" }));
-            call(&mut e, "add_condition", json!({ "physics": "ems", "on": format!("outer & plane(x = {lx})"), "kind": "pmc" }));
+            call(
+                &mut e,
+                "add_condition",
+                json!({ "physics": "ems", "on": format!("outer & plane(x = {lx})"), "kind": "pmc" }),
+            );
             call(
                 &mut e,
                 "add_condition",
@@ -366,5 +370,8 @@ specific_heat = "700 J/(kg*K)"
     // Cross-mesh integrated heat on dfs mesh vs conservative Manley-Rowe linear power (W/m)
     let q_int = call(&mut eng, "integrate", json!({ "physics": "dfs", "expr": "Q_sbs" }))["value"].as_f64().unwrap();
     let rel_diff = (q_int - p_heat_per_m).abs() / p_heat_per_m;
-    assert!(rel_diff < 1e-4, "cross-mesh Q_sbs integral {q_int:.6e} vs p_heat_per_m {p_heat_per_m:.6e} (rel={rel_diff:.3e})");
+    assert!(
+        rel_diff < 1e-4,
+        "cross-mesh Q_sbs integral {q_int:.6e} vs p_heat_per_m {p_heat_per_m:.6e} (rel={rel_diff:.3e})"
+    );
 }

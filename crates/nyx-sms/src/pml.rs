@@ -1621,7 +1621,6 @@ pub fn pml_fields(mesh: &Discretisation, asm: &PmlAssembly, solved: &PmlSolve) -
             cell_fields: cell_fields_of(&cells),
             value: Some(f_re),
             eigenvalue: Some([f_re, raw_f.im]),
-            ..Default::default()
         });
     }
     let log = finish_pml_log(asm, solved, unstable_count, &mut scalars);
@@ -1696,14 +1695,7 @@ fn pml_fields_mixed(
             &mut mode_scalars,
             &mut unstable_count,
         );
-        solutions.push(Solution {
-            label,
-            fields,
-            cell_fields,
-            value: Some(f_re),
-            eigenvalue: Some([f_re, raw_f.im]),
-            ..Default::default()
-        });
+        solutions.push(Solution { label, fields, cell_fields, value: Some(f_re), eigenvalue: Some([f_re, raw_f.im]) });
     }
     let log = finish_pml_log(asm, solved, unstable_count, &mut scalars);
     let mut diag = crate::diag::SmsDiag::new("shift_invert_complex");

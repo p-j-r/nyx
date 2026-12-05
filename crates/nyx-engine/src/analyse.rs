@@ -16,8 +16,7 @@ use nyx_analysis::{
     PiezoResonatorAnalysis, PolarizationAnalysis, TlsParticipationAnalysis, UqCqedAnalysis,
 };
 use nyx_physics::{
-    CapacitanceMatrixData, CircuitRom, Ctx, Error, LabelResolver, ProblemSpec, Registry, SolveResult,
-    TransferredField,
+    CapacitanceMatrixData, CircuitRom, Ctx, Error, LabelResolver, ProblemSpec, Registry, SolveResult, TransferredField,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -168,9 +167,7 @@ pub(crate) fn populate_optomechanics_options_from_specs(
                     femcore::material::iso_tensor(mats.get(d.id, "eps_r").unwrap_or(1.0))
                 };
                 let pe = mats.aniso.get(&d.id).and_then(|an| {
-                    an.photoelastic
-                        .as_ref()
-                        .map(|p| femcore::material::coupled::photoelastic_global(p, an.euler_deg))
+                    an.photoelastic.as_ref().map(|p| femcore::material::coupled::photoelastic_global(p, an.euler_deg))
                 });
                 let entry = opts.domain_materials.entry(d.name.clone()).or_insert_with(|| OptomechanicsDomainMat {
                     eps_r,
@@ -217,9 +214,7 @@ pub(crate) fn populate_optomechanics_options_from_specs(
                 let rho = mats.get(d.id, "rho").unwrap_or(0.0);
                 let an = mats.aniso.get(&d.id);
                 let pe = an.and_then(|a| {
-                    a.photoelastic
-                        .as_ref()
-                        .map(|p| femcore::material::coupled::photoelastic_global(p, a.euler_deg))
+                    a.photoelastic.as_ref().map(|p| femcore::material::coupled::photoelastic_global(p, a.euler_deg))
                 });
                 let scale = an.map_or(1.0, |a| a.stiffness_scale_at(t_ref_k));
                 let c6 = if let Some(st) = an.and_then(|a| a.stiffness.as_ref()) {
@@ -240,10 +235,10 @@ pub(crate) fn populate_optomechanics_options_from_specs(
                 let eta6 = if let Some(v_cryst) = an.and_then(|a| a.viscosity_at(t_ref_k)) {
                     let euler = an.map_or([0.0; 3], |a| a.euler_deg);
                     Some(rotate_m6_textbook(&v_cryst, euler))
-                } else if let Some(eta_s) = mats.get(d.id, "eta").filter(|&x| x.is_finite() && x > 0.0) {
-                    Some(solver_to_textbook_m6(&isotropic_stiffness(eta_s, 0.0)))
                 } else {
-                    None
+                    mats.get(d.id, "eta")
+                        .filter(|&x| x.is_finite() && x > 0.0)
+                        .map(|eta_s| solver_to_textbook_m6(&isotropic_stiffness(eta_s, 0.0)))
                 };
                 let loss_factor = an
                     .map_or(0.0, Anisotropy::effective_loss_factor)

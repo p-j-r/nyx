@@ -1785,13 +1785,7 @@ fn solve_nonlinear_heat_states_simplex<const D: usize, S: SourceField<D>>(
                     let (f_step, d_next) = if source.is_uniform() {
                         (sys.f.clone(), sys.vals.clone())
                     } else {
-                        assemble_heat_forcing_and_dirichlet_at::<D, S>(
-                            mesh,
-                            spec,
-                            source,
-                            t_time,
-                            &dirichlet_labels,
-                        )?
+                        assemble_heat_forcing_and_dirichlet_at::<D, S>(mesh, spec, source, t_time, &dirichlet_labels)?
                     };
                     // BDF1 on step 1: alpha_0 = 1.0, u_hist = u_cur; BDF2 on step >= 2: alpha_0 = 1.5, u_hist = 2 u_cur - 0.5 u_prev
                     let alpha_0 = if step == 1 { 1.0 } else { 1.5 };

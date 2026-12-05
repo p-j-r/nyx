@@ -1449,11 +1449,8 @@ fn axisym_finalize_heat_source(
             let omega = (2.0 * PI * modes.freqs[j]).max(1e-300);
             let flux_ref = (omega * u_em[j]).max(p_loss_raw[j]).max(1e-300);
             let has_circulating_flux = modes.m.abs() > 1e-9 && p_theta[j].abs() > 1e-10 * flux_ref;
-            let norm_power = if has_circulating_flux {
-                p_theta[j].abs()
-            } else {
-                p_loss_raw[j].max(u_em[j]).max(1e-300)
-            };
+            let norm_power =
+                if has_circulating_flux { p_theta[j].abs() } else { p_loss_raw[j].max(u_em[j]).max(1e-300) };
             let scale = 1.0 / norm_power;
             let q_p1: Vec<f64> =
                 (0..nv).map(|v| if m_v[v] > 1e-300 { (bm[v] * scale / m_v[v]).max(0.0) } else { 0.0 }).collect();
@@ -1580,11 +1577,8 @@ pub fn compute_2d_axisym_heat_source_simplex(
                 let sign = if dx > 1e-12 || (dx.abs() <= 1e-12 && dz >= 0.0) { 1.0 } else { -1.0 };
                 let tau = [sign * dx / len, sign * dz / len];
                 for (xi_f, &wf) in frule.pts.iter().zip(&frule.w) {
-                    let (fn1, _) = facet_lagrange_shape(
-                        FacetType::Edge2,
-                        femcore::fem_mixed::LagrangeSpace::Order1,
-                        xi_f,
-                    );
+                    let (fn1, _) =
+                        facet_lagrange_shape(FacetType::Edge2, femcore::fem_mixed::LagrangeSpace::Order1, xi_f);
                     let mut l = [0.0; 3];
                     l[la] = fn1[0];
                     l[lb] = fn1[1];
@@ -1625,11 +1619,8 @@ pub fn compute_2d_axisym_heat_source_simplex(
                 let sign = if dx > 1e-12 || (dx.abs() <= 1e-12 && dz >= 0.0) { 1.0 } else { -1.0 };
                 let tau = [sign * dx / len, sign * dz / len];
                 for (xi_f, &wf) in frule.pts.iter().zip(&frule.w) {
-                    let (fn1, _) = facet_lagrange_shape(
-                        FacetType::Edge2,
-                        femcore::fem_mixed::LagrangeSpace::Order1,
-                        xi_f,
-                    );
+                    let (fn1, _) =
+                        facet_lagrange_shape(FacetType::Edge2, femcore::fem_mixed::LagrangeSpace::Order1, xi_f);
                     let mut l = [0.0; 3];
                     l[la] = fn1[0];
                     l[lb] = fn1[1];
@@ -1724,7 +1715,13 @@ pub fn compute_2d_axisym_heat_source_mixed(
             let da = wq * jac.det.abs();
             let r = jac.x[0].max(0.0);
             let dv = 2.0 * PI * r * da;
-            lagrange_shape_into(iso.cell_type, femcore::fem_mixed::LagrangeSpace::Order1, xi, &mut p1_vals, &mut p1_dxi);
+            lagrange_shape_into(
+                iso.cell_type,
+                femcore::fem_mixed::LagrangeSpace::Order1,
+                xi,
+                &mut p1_vals,
+                &mut p1_dxi,
+            );
             for a in 0..p1_vals.len() {
                 let vid = cv[a] as usize;
                 if vid < nv_s {
@@ -1866,11 +1863,8 @@ pub fn compute_2d_axisym_heat_source_mixed(
                 let sign = if dx > 1e-12 || (dx.abs() <= 1e-12 && dz >= 0.0) { 1.0 } else { -1.0 };
                 let tau = [sign * dx / len, sign * dz / len];
                 for (xi_f, &wf) in frule.pts.iter().zip(&frule.w) {
-                    let (fn1, _) = facet_lagrange_shape(
-                        FacetType::Edge2,
-                        femcore::fem_mixed::LagrangeSpace::Order1,
-                        xi_f,
-                    );
+                    let (fn1, _) =
+                        facet_lagrange_shape(FacetType::Edge2, femcore::fem_mixed::LagrangeSpace::Order1, xi_f);
                     let xi_cell = [
                         fn1[0] * corners_ref[la][0] + fn1[1] * corners_ref[lb][0],
                         fn1[0] * corners_ref[la][1] + fn1[1] * corners_ref[lb][1],
@@ -1942,11 +1936,8 @@ pub fn compute_2d_axisym_heat_source_mixed(
                 let sign = if dx > 1e-12 || (dx.abs() <= 1e-12 && dz >= 0.0) { 1.0 } else { -1.0 };
                 let tau = [sign * dx / len, sign * dz / len];
                 for (xi_f, &wf) in frule.pts.iter().zip(&frule.w) {
-                    let (fn1, _) = facet_lagrange_shape(
-                        FacetType::Edge2,
-                        femcore::fem_mixed::LagrangeSpace::Order1,
-                        xi_f,
-                    );
+                    let (fn1, _) =
+                        facet_lagrange_shape(FacetType::Edge2, femcore::fem_mixed::LagrangeSpace::Order1, xi_f);
                     let xi_cell = [
                         fn1[0] * corners_ref[la][0] + fn1[1] * corners_ref[lb][0],
                         fn1[0] * corners_ref[la][1] + fn1[1] * corners_ref[lb][1],

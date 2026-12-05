@@ -885,9 +885,7 @@ pub fn solve_axisymmetric_mixed(
     let mut scalars = Vec::new();
     let mut mode_scalars = Vec::new();
     let q_opt_modes = if problem.has_loss() {
-        Some(crate::heat_source::compute_2d_axisym_heat_source_mixed(
-            mixed, &ned, &phi_map, &simplex, problem, &modes,
-        )?)
+        Some(crate::heat_source::compute_2d_axisym_heat_source_mixed(mixed, &ned, &phi_map, &simplex, problem, &modes)?)
     } else {
         None
     };

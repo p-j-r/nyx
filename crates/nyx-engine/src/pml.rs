@@ -761,10 +761,7 @@ impl Engine {
         };
         let mut out = vec![active.clone()];
         if let Some(p) = self.registry.get(&active) {
-            let imps = self
-                .project
-                .spec(&active)
-                .map_or_else(|| p.imports(), |sp| p.study_imports(&sp.study.kind));
+            let imps = self.project.spec(&active).map_or_else(|| p.imports(), |sp| p.study_imports(&sp.study.kind));
             for imp in imps {
                 for s in &self.project.physics {
                     if s.physics != active

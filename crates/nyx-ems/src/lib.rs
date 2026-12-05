@@ -1242,9 +1242,9 @@ impl Physics for Ems {
                     .with_default_solution(nyx_physics::DefaultSolution::First)
                     .with_combine(nyx_physics::CombineOp::Sum),
             ],
-            "bloch" => vec![
-                FieldLink::new("ems.E", "optical_field").with_default_solution(nyx_physics::DefaultSolution::First),
-            ],
+            "bloch" => {
+                vec![FieldLink::new("ems.E", "optical_field").with_default_solution(nyx_physics::DefaultSolution::First)]
+            }
             "eme" | "nonlinear_driven" | "nonlinear_modes" | "dgtd" | "fdtd" => {
                 vec![FieldLink::new("ems.E", "optical_field")]
             }

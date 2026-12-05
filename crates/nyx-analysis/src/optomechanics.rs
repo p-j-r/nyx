@@ -1511,16 +1511,7 @@ fn optomechanics_with_stokes_meshes_core(
                 let e_kin_q = rho * u_norm_sq;
                 let (w_el_q, d_loc) = if has_mat_tensor {
                     let s_w = eval_complex_strain_at(
-                        &mech_disc,
-                        &mech_geo,
-                        mech_order,
-                        &u_cell,
-                        ci,
-                        lam,
-                        is_axisym,
-                        q_ac,
-                        m_mech,
-                        &x_q,
+                        &mech_disc, &mech_geo, mech_order, &u_cell, ci, lam, is_axisym, q_ac, m_mech, &x_q,
                     );
                     let s_tb = [s_w[0], s_w[1], s_w[2], s_w[4], s_w[5], s_w[3]];
                     let s_c_s = mmat.c6.as_ref().map_or(0.0, |c6| quad_form_m6_re(c6, &s_tb));
@@ -2228,8 +2219,9 @@ fn optomechanics_with_stokes_meshes_core(
     let gamma_b_rad_s = (q_from_loss && q_mech > 0.0).then_some(omega_mech / q_mech);
     let gamma_b_hz = gamma_b_rad_s.map(|g| g / (2.0 * PI));
     let w_ref = if w_el_tot > 0.0 { w_el_tot } else { 0.25 * omega_mech * omega_mech * m_eff_phys };
-    let q_visc =
-        (w_ref > 0.0 && d_mat_tot > 0.0).then(|| 2.0 * omega_mech * w_ref / d_mat_tot).filter(|&q| q > 0.0 && q.is_finite());
+    let q_visc = (w_ref > 0.0 && d_mat_tot > 0.0)
+        .then(|| 2.0 * omega_mech * w_ref / d_mat_tot)
+        .filter(|&q| q > 0.0 && q.is_finite());
     let f_visc = q_visc.and_then(|qv| q_from_loss.then(|| (q_mech / qv).clamp(0.0, 1.0)));
     let t_eff_k = if t_eff_den > 0.0 { Some(t_eff_num / t_eff_den) } else { opts.temperature_k };
     let n_th_phonons = t_eff_k.map(|t| bose_einstein_occupation(omega_mech, t));
@@ -2447,14 +2439,8 @@ pub fn compute_brillouin_phonon_heating(
     opts: &OptomechanicsOptions,
     params: &BrillouinHeatingParams,
 ) -> Result<BrillouinHeatingField, Error> {
-    let (mut report, diss) = optomechanics_with_stokes_meshes_core(
-        opt_mesh,
-        opt_result,
-        stokes,
-        mech_mesh,
-        mech_result,
-        opts,
-    )?;
+    let (mut report, diss) =
+        optomechanics_with_stokes_meshes_core(opt_mesh, opt_result, stokes, mech_mesh, mech_result, opts)?;
     let mech_disc = discretise(mech_mesh)?;
     let nv = diss.m_v_p1.len();
     let nc = diss.phys_cells.len();
@@ -2472,8 +2458,8 @@ pub fn compute_brillouin_phonon_heating(
     let omega_stokes = 2.0 * PI * report.stokes_freq_hz;
     let omega_mech = 2.0 * PI * report.mechanical_freq_hz;
 
-    let zero_field = |q_mech_total: f64, f_visc: f64, g_b: f64, gamma_b: f64, rep: OptomechanicsReport| {
-        BrillouinHeatingField {
+    let zero_field =
+        |q_mech_total: f64, f_visc: f64, g_b: f64, gamma_b: f64, rep: OptomechanicsReport| BrillouinHeatingField {
             q_sbs_p1: vec![0.0_f64; nv],
             q_sbs_cell_p1: vec![0.0_f64; nc * nloc_p1],
             p_sbs_w: 0.0,
@@ -2490,8 +2476,7 @@ pub fn compute_brillouin_phonon_heating(
             n_th_phonons: rep.n_th_phonons,
             peak_q_sbs_w_per_m3: 0.0,
             report: rep,
-        }
-    };
+        };
 
     if !has_total_q {
         report.gamma_b_rad_s = None;
@@ -2640,8 +2625,8 @@ pub fn track_mode_index(
         if res.physics == "sms" {
             extract_mechanical_cell_u(&disc, order, sol)
         } else if res.physics == "ems" {
-            let is_real_wg =
-                res.study == "modes" && sol.cell_fields.iter().find(|f| f.name == "Ey").is_some_and(|f| f.im.is_empty());
+            let is_real_wg = res.study == "modes"
+                && sol.cell_fields.iter().find(|f| f.name == "Ey").is_some_and(|f| f.im.is_empty());
             extract_optical_cell_e(&disc, order, sol, is_real_wg)
         } else {
             let nloc = disc.nloc(order);

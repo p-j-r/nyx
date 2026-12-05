@@ -631,7 +631,9 @@ fn apply_transferred_inputs_dfs(mesh: &Mesh, problem: &mut Problem, ctx: &Ctx) -
             Ok(simplex)
         }
     };
-    let project_one = |tf: &nyx_physics::TransferredField, tgt_idx: &femcore::transfer::TransferIndex| -> Result<Vec<f64>, Error> {
+    let project_one = |tf: &nyx_physics::TransferredField,
+                       tgt_idx: &femcore::transfer::TransferIndex|
+     -> Result<Vec<f64>, Error> {
         let src_disc_owned;
         let src_disc: &Discretisation = match &tf.discretisation {
             Some(d) => d.as_ref(),
@@ -646,11 +648,8 @@ fn apply_transferred_inputs_dfs(mesh: &Mesh, problem: &mut Problem, ctx: &Ctx) -
             femcore::transfer::TransferOptions::default(),
         )
         .map_err(|e| Error::from_kernel(e.to_string()))?;
-        let src_field = femcore::transfer::SourceField::Nodal {
-            values: &tf.values,
-            ncomp: tf.components.max(1),
-            order: tf.order,
-        };
+        let src_field =
+            femcore::transfer::SourceField::Nodal { values: &tf.values, ncomp: tf.components.max(1), order: tf.order };
         let proj = femcore::transfer::project_scalar_conservative(
             &src_idx,
             &src_field,

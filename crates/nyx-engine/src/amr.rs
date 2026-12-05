@@ -9,7 +9,6 @@
 
 use crate::meshing::{build_mesh_request, MeshedModel};
 use crate::project::Project;
-use std::collections::BTreeMap;
 use femcore::adapt::dwr::{dwr_indicator_metrics_2d, dwr_indicator_metrics_3d};
 use femcore::adapt::electro::{
     electro_metrics_3d, electro_overlay_metrics_2d, project_indicators_to_overlay_2d, ElectroMetric2dOptions,
@@ -27,6 +26,7 @@ use nyx_physics::{
     Registry, Scalar, SolveResult, TlsMeta, CAPACITANCE_KEY,
 };
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -195,6 +195,7 @@ pub(crate) fn solve_dfs_with_amr(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn solve_dfs_with_amr_opts(
     registry: &Registry,
     project: &Project,
@@ -644,6 +645,7 @@ fn finalize_amr_indicators(
 
 /// Runs multi-pass goal-oriented Maxwell residual (`femcore::adapt::maxwell`) or DWR (`nyx_ems::dwr`) AMR on 3D `ems::cavity`.
 #[cfg(feature = "ems")]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn solve_ems_cavity_with_amr(
     registry: &Registry,
     project: &Project,
@@ -704,7 +706,8 @@ pub(crate) fn solve_ems_cavity_with_amr(
             return Err(Error::Cancelled);
         }
         p.validate(spec, current_model.mesh())?;
-        let ctx = crate::solve::build_solve_ctx(registry, &current_model, p, spec, library, progress, done, chain_models)?;
+        let ctx =
+            crate::solve::build_solve_ctx(registry, &current_model, p, spec, library, progress, done, chain_models)?;
         let pre_audit = crate::material_warnings::preflight(p, spec, &ctx, project.strict_material_range)?;
         let problem = nyx_ems::decode(spec, &ctx)?;
         let sm_cur = current_model.solver_mesh();
@@ -850,6 +853,7 @@ pub(crate) fn solve_ems_cavity_with_amr(
 }
 
 #[cfg(not(feature = "ems"))]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn solve_ems_cavity_with_amr(
     registry: &Registry,
     project: &Project,
@@ -860,14 +864,23 @@ pub(crate) fn solve_ems_cavity_with_amr(
     chain_models: &BTreeMap<String, Arc<MeshedModel>>,
     retain_amr_data: bool,
 ) -> Result<(Arc<MeshedModel>, SolveResult), Error> {
-    let mut r =
-        crate::solve::solve_one_single(registry, project, &initial_model, "ems", library, progress, done, chain_models)?;
+    let mut r = crate::solve::solve_one_single(
+        registry,
+        project,
+        &initial_model,
+        "ems",
+        library,
+        progress,
+        done,
+        chain_models,
+    )?;
     finalize_amr_indicators(&mut r, None, retain_amr_data || project.mesh.retain_amr_data)?;
     Ok((initial_model, r))
 }
 
 /// Runs multi-pass goal-oriented DWR AMR (`nyx_ems::dwr`) on 3D `ems::driven` studies including PML cells.
 #[cfg(feature = "ems")]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn solve_ems_driven_with_amr_opts(
     registry: &Registry,
     project: &Project,
@@ -942,7 +955,8 @@ pub(crate) fn solve_ems_driven_with_amr_opts(
                 chain_models,
             )?
         };
-        let ctx = crate::solve::build_solve_ctx(registry, &current_model, p, spec, library, progress, done, chain_models)?;
+        let ctx =
+            crate::solve::build_solve_ctx(registry, &current_model, p, spec, library, progress, done, chain_models)?;
         let problem = nyx_ems::decode(spec, &ctx)?;
         let asm = nyx_ems::assemble_emw_driven(&sm_cur, &problem).map_err(Error::from_kernel)?;
         let f_rep = problem.study.reference_freq();
@@ -1001,6 +1015,7 @@ pub(crate) fn solve_ems_driven_with_amr_opts(
 }
 
 #[cfg(not(feature = "ems"))]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn solve_ems_driven_with_amr_opts(
     registry: &Registry,
     project: &Project,
@@ -1011,13 +1026,22 @@ pub(crate) fn solve_ems_driven_with_amr_opts(
     chain_models: &BTreeMap<String, Arc<MeshedModel>>,
     retain_amr_data: bool,
 ) -> Result<(Arc<MeshedModel>, SolveResult), Error> {
-    let mut r =
-        crate::solve::solve_one_single(registry, project, &initial_model, "ems", library, progress, done, chain_models)?;
+    let mut r = crate::solve::solve_one_single(
+        registry,
+        project,
+        &initial_model,
+        "ems",
+        library,
+        progress,
+        done,
+        chain_models,
+    )?;
     finalize_amr_indicators(&mut r, None, retain_amr_data || project.mesh.retain_amr_data)?;
     Ok((initial_model, r))
 }
 
 /// Runs multi-pass recovered-Hessian (`femcore::adapt::{estimate, estimate3}`) or goal-oriented DWR (`nyx_sms::dwr`) AMR for `sms`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn solve_sms_with_amr(
     registry: &Registry,
     project: &Project,

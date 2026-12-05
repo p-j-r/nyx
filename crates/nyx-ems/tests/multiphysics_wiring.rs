@@ -15,9 +15,7 @@ use femcore::meshing::{mesh_model, MeshPlan};
 use femcore::optical::C0;
 use geom::model::Model;
 use nyx_ems::{AxiMaterial, Ems, Problem, Study};
-use nyx_physics::{
-    CombineOp, Ctx, DefaultSolution, LabelResolver, MaterialAssign, Mesh, Physics, ProblemSpec, Scalar,
-};
+use nyx_physics::{CombineOp, Ctx, DefaultSolution, LabelResolver, MaterialAssign, Mesh, Physics, ProblemSpec, Scalar};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
@@ -63,10 +61,7 @@ fn axisymmetric_modes_lossy_ring_emits_q_opt_matching_analytic_loss_and_q() {
     let mesh = common::parts_mesh(&[common::part(r_in, 0.0, r_out, h, 1, Some(0.02))], 0.02);
     let eps_r = 4.0;
     let tan_delta = 1.0e-3;
-    let mut prob = Problem::new(
-        Study::AxisymmetricModes { f_search: 1.5e9, azimuthal_order: 2, n_modes: 1 },
-        2,
-    );
+    let mut prob = Problem::new(Study::AxisymmetricModes { f_search: 1.5e9, azimuthal_order: 2, n_modes: 1 }, 2);
     prob.materials.set(1, "eps_r", eps_r);
     prob.materials.set(1, "eps_r_im", eps_r * tan_delta);
     prob.materials.set(1, "mu_r", 1.0);
@@ -111,10 +106,7 @@ fn axisymmetric_modes_lossy_ring_emits_q_opt_matching_analytic_loss_and_q() {
     let res0 = common::solve(&mesh, &prob_m0).unwrap();
     let q0 = res0.solutions[0].field("Q_opt").expect("m=0 Q_opt");
     let p_tot_0 = integrate_axisym_q_opt(&mesh, &q0.values);
-    assert!(
-        (p_tot_0 - 1.0).abs() < 1e-4,
-        "m=0 Q_opt must normalize integrated power to 1.0 W, got {p_tot_0:.6}"
-    );
+    assert!((p_tot_0 - 1.0).abs() < 1e-4, "m=0 Q_opt must normalize integrated power to 1.0 W, got {p_tot_0:.6}");
 }
 
 #[test]

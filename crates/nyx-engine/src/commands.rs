@@ -1764,8 +1764,10 @@ impl Engine {
                     if v.is_null() {
                         cfg.brillouin = None;
                     } else {
-                        let b: crate::project::BrillouinLoopConfig = serde_json::from_value(v.clone())
-                            .map_err(|e| Error::invalid(format!("`brillouin` is not a valid BrillouinLoopConfig: {e}")))?;
+                        let b: crate::project::BrillouinLoopConfig =
+                            serde_json::from_value(v.clone()).map_err(|e| {
+                                Error::invalid(format!("`brillouin` is not a valid BrillouinLoopConfig: {e}"))
+                            })?;
                         crate::project::validate_brillouin_loop_config(&b)?;
                         cfg.brillouin = Some(b);
                     }
