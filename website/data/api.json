@@ -1,6 +1,6 @@
 {
-  "command_count": 129,
-  "catalog_hash": "b3:16c32fadb10ff5ffdaa0d5c8c3a86a2d",
+  "command_count": 130,
+  "catalog_hash": "b3:9da2c64d8c9359097bd9186b7e6463b6",
   "categories": [
     "Analyses & Fields",
     "Discovery & Reference",
@@ -5253,7 +5253,7 @@
           "type": "text",
           "required": false,
           "default": null,
-          "description": "explicit read-only post-solve command name (analyse, eme_sweep, integrate, confinement, extremum, probe, line_cut, overlap, result_info, result_field, list_analyses, field, field_op)"
+          "description": "explicit read-only post-solve command name (analyse, eme_sweep, integrate, confinement, extremum, probe, line_cut, slice_grid, overlap, result_info, result_field, list_analyses, field, field_op)"
         },
         {
           "name": "post_analyses[].label",
@@ -6385,6 +6385,102 @@
       "doc_file": "docs/api/set_study.md"
     },
     {
+      "name": "slice_grid",
+      "category": "Engine",
+      "access": "read",
+      "summary": "Values of an expression on a 2D regular grid",
+      "description": "Evaluates an expression across a regular `ny x nx` grid in mesh coordinates (2D wafer `(x, z)` or a 2D slice plane in 3D via `plane`/`offset` or `origin`/`u`/`v`), returning `values` in row-major `[ny, nx]` order with coordinates and an `inside` mask.",
+      "signature": "slice_grid(expr: text or number or object or list of any, [bounds: list of 2 (list of 2 (number))], [nx: integer], [ny: integer], [offset: number], [origin: list of number], [physics: text: `dfs`, `ems`, `sms`], [plane: text: `xy`, `xz`, `yz`], [solution: integer], [u: list of number], [v: list of number], [wavelength: number])",
+      "arguments": [
+        {
+          "name": "bounds",
+          "type": "list of 2 (list of 2 (number))",
+          "required": false,
+          "default": null,
+          "description": "optional [[u0, v0], [u1, v1]] corners (metres) clipping the 2D plane"
+        },
+        {
+          "name": "expr",
+          "type": "text or number or object or list of any",
+          "required": true,
+          "default": null,
+          "description": "a formula text such as \"abs2(Ex)\" (see integrate), a handle, a field name, a number or {op, args}"
+        },
+        {
+          "name": "nx",
+          "type": "integer",
+          "required": false,
+          "default": null,
+          "description": "number of grid samples along u (default 64, 2 to 1024)"
+        },
+        {
+          "name": "ny",
+          "type": "integer",
+          "required": false,
+          "default": null,
+          "description": "number of grid samples along v (default 64, 2 to 1024)"
+        },
+        {
+          "name": "offset",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": "on a 3D mesh with `plane`, coordinate along the plane normal in metres (default mid-plane of mesh bounds)"
+        },
+        {
+          "name": "origin",
+          "type": "list of number",
+          "required": false,
+          "default": null,
+          "description": "explicit slice origin point in mesh coordinates (must be paired with `u` and `v`)"
+        },
+        {
+          "name": "physics",
+          "type": "text: `dfs`, `ems`, `sms`",
+          "required": false,
+          "default": null,
+          "description": "the three-letter code of the physics"
+        },
+        {
+          "name": "plane",
+          "type": "text: `xy`, `xz`, `yz`",
+          "required": false,
+          "default": null,
+          "description": "on a 3D mesh, slice plane orientation (default \"xy\")"
+        },
+        {
+          "name": "solution",
+          "type": "integer",
+          "required": false,
+          "default": null,
+          "description": "default 0"
+        },
+        {
+          "name": "u",
+          "type": "list of number",
+          "required": false,
+          "default": null,
+          "description": "explicit slice u-axis span vector in mesh coordinates"
+        },
+        {
+          "name": "v",
+          "type": "list of number",
+          "required": false,
+          "default": null,
+          "description": "explicit slice v-axis span vector in mesh coordinates"
+        },
+        {
+          "name": "wavelength",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": "metres: where the material values of a formula (eps_r of a dispersive model) are read; default the wavelength of the study. The fields stay those of the solve"
+        }
+      ],
+      "example": "{\"cmd\":\"slice_grid\",\"args\":{\"expr\":\"<expr>\"}}",
+      "doc_file": "docs/api/slice_grid.md"
+    },
+    {
       "name": "solve_run",
       "category": "Solving & Sweeps",
       "access": "expensive",
@@ -6446,7 +6542,7 @@
           "type": "text",
           "required": false,
           "default": null,
-          "description": "explicit read-only post-solve command name (analyse, eme_sweep, integrate, confinement, extremum, probe, line_cut, overlap, result_info, result_field, list_analyses, field, field_op)"
+          "description": "explicit read-only post-solve command name (analyse, eme_sweep, integrate, confinement, extremum, probe, line_cut, slice_grid, overlap, result_info, result_field, list_analyses, field, field_op)"
         },
         {
           "name": "post_analyses[].label",
@@ -6760,7 +6856,7 @@
           "type": "text",
           "required": false,
           "default": null,
-          "description": "explicit read-only post-solve command name (analyse, eme_sweep, integrate, confinement, extremum, probe, line_cut, overlap, result_info, result_field, list_analyses, field, field_op)"
+          "description": "explicit read-only post-solve command name (analyse, eme_sweep, integrate, confinement, extremum, probe, line_cut, slice_grid, overlap, result_info, result_field, list_analyses, field, field_op)"
         },
         {
           "name": "post_analyses[].label",

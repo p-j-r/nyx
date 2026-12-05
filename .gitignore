@@ -13,6 +13,19 @@ temp_untitled_*
 *.py
 !/tools/vvuq_telemetry.py
 !/tools/verify_tutorials_and_benchmarks.py
+# Python stdio RPC client package & tests (AGPL-3.0-only OR LicenseRef-nyx-Commercial)
+!/python/pyproject.toml
+!/python/README.md
+!/python/src/nyx/*.py
+!/python/src/nyx/*.pyi
+!/python/src/nyx/py.typed
+!/python/tests/**/*.py
+__pycache__/
+*.py[cod]
+/python/.pytest_cache/
+/python/build/
+/python/dist/
+/python/src/*.egg-info/
 *.tmp
 
 # outputs of the photonic example programs (run from the repository folder)

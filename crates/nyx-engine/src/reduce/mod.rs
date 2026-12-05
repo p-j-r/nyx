@@ -58,6 +58,38 @@ use crate::meshing::MeshedModel;
 
 type R = Result<Value, Error>;
 
+/// Raw binary field or mesh array produced for out-of-band length-prefixed RPC transfers.
+pub(crate) struct BinaryArray {
+    pub bytes: Vec<u8>,
+    pub dtype: &'static str,
+    pub shape: Vec<usize>,
+    pub meta: Value,
+}
+
+struct SampledPoints {
+    re: Vec<f64>,
+    im: Option<Vec<f64>>,
+    inside: Vec<bool>,
+    cells: Vec<Option<usize>>,
+    complex: bool,
+}
+
+/// Evaluates `slice_grid` on a `ny x nx` plane before formatting as JSON or binary bytes.
+pub(crate) struct SliceGridData {
+    pub re: Vec<f64>,
+    pub im: Option<Vec<f64>>,
+    pub inside: Vec<bool>,
+    pub nx: usize,
+    pub ny: usize,
+    pub u_coords: Vec<f64>,
+    pub v_coords: Vec<f64>,
+    pub origin: Vec<f64>,
+    pub u: Vec<f64>,
+    pub v: Vec<f64>,
+    pub complex: bool,
+    pub meta: Value,
+}
+
 /// Consecutive cells summed together before the blocks are added in order.
 pub const BLOCK: usize = 2048;
 /// Barycentric slack for "the point is inside the cell".
@@ -1418,12 +1450,17 @@ impl Engine {
         Ok(out)
     }
 
-    fn sample(&self, p: &Prep, tree: &Tree, points: &[Vec<f64>]) -> Value {
+    /// Sample points on `p.mesh` once; outside points store `NaN`.
+    fn sample_raw(&self, p: &Prep, tree: &Tree, points: &[Vec<f64>]) -> SampledPoints {
         let loc = Locator::new(&p.mesh);
         let nloc = p.nloc;
         let flags = p.complex_flags();
-        let real = tree.is_real_valued(&flags);
-        let (mut re, mut im, mut inside, mut cells) = (vec![], vec![], vec![], vec![]);
+        let complex = !tree.is_real_valued(&flags);
+        let n = points.len();
+        let mut re = Vec::with_capacity(n);
+        let mut im = if complex { Some(Vec::with_capacity(n)) } else { None };
+        let mut inside = Vec::with_capacity(n);
+        let mut cells = Vec::with_capacity(n);
         let mut local = vec![C::new(0.0, 0.0); p.leaves.len() * nloc];
         let mut work = Vec::with_capacity(p.leaves.len());
         let (mut sh, mut dxi) = (Vec::with_capacity(27), Vec::with_capacity(27));
@@ -1433,22 +1470,40 @@ impl Engine {
                     p.gather(l.cell, &mut local);
                     lagrange_shape_into(p.mesh.cell_type(l.cell), p.space, &l.xi, &mut sh, &mut dxi);
                     let v = p.at_point(tree, &local, &sh, None, &mut work);
-                    re.push(json!(v.re));
-                    im.push(json!(v.im));
+                    re.push(v.re);
+                    if let Some(ref mut imv) = im {
+                        imv.push(v.im);
+                    }
                     inside.push(true);
-                    cells.push(json!(l.cell));
+                    cells.push(Some(l.cell));
                 }
                 None => {
-                    re.push(Value::Null);
-                    im.push(Value::Null);
+                    re.push(f64::NAN);
+                    if let Some(ref mut imv) = im {
+                        imv.push(f64::NAN);
+                    }
                     inside.push(false);
-                    cells.push(Value::Null);
+                    cells.push(None);
                 }
             }
         }
-        let mut out = json!({ "values": re, "inside": inside, "cells": cells, "complex": !real });
-        if !real {
-            out["im"] = json!(im);
+        SampledPoints { re, im, inside, cells, complex }
+    }
+
+    fn sample(&self, p: &Prep, tree: &Tree, points: &[Vec<f64>]) -> Value {
+        let sampled = self.sample_raw(p, tree, points);
+        let json_vals = |vals: &[f64]| -> Vec<Value> {
+            vals.iter().zip(&sampled.inside).map(|(&v, &ins)| if ins { json!(v) } else { Value::Null }).collect()
+        };
+        let cell_vals: Vec<Value> = sampled.cells.into_iter().map(|c| c.map_or(Value::Null, |i| json!(i))).collect();
+        let mut out = json!({
+            "values": json_vals(&sampled.re),
+            "inside": sampled.inside,
+            "cells": cell_vals,
+            "complex": sampled.complex,
+        });
+        if let Some(imv) = sampled.im {
+            out["im"] = json!(json_vals(&imv));
         }
         out
     }
@@ -1496,6 +1551,334 @@ impl Engine {
         out["to"] = json!(to);
         self.decorate(&mut out, &p);
         Ok(out)
+    }
+
+    pub(crate) fn eval_slice_grid(&self, args: &Value, max_points: usize) -> Result<SliceGridData, Error> {
+        let parse_grid_dim = |key: &str| -> Result<usize, Error> {
+            match args.get(key) {
+                None | Some(Value::Null) => Ok(64),
+                Some(v) => {
+                    let n = v
+                        .as_u64()
+                        .and_then(|u| usize::try_from(u).ok())
+                        .filter(|&u| (2..=1024).contains(&u))
+                        .ok_or_else(|| Error::invalid(format!("`{key}` must be an integer from 2 to 1024")))?;
+                    Ok(n)
+                }
+            }
+        };
+        let nx = parse_grid_dim("nx")?;
+        let ny = parse_grid_dim("ny")?;
+        if nx.saturating_mul(ny) > max_points {
+            return invalid(format!("grid size {nx} x {ny} exceeds the limit of {max_points} points"));
+        }
+
+        let (tree, p) = self.one_expr(args, "expr")?;
+        p.reject_normal()?;
+        let dim = p.mesh.dim;
+        let (lo, hi) = p.mesh.bbox();
+
+        let has_origin = args.get("origin").is_some_and(|v| !v.is_null());
+        let has_u = args.get("u").is_some_and(|v| !v.is_null());
+        let has_v = args.get("v").is_some_and(|v| !v.is_null());
+        let has_bounds = args.get("bounds").is_some_and(|v| !v.is_null());
+        let has_plane = args.get("plane").is_some_and(|v| !v.is_null());
+        let has_offset = args.get("offset").is_some_and(|v| !v.is_null());
+
+        let (origin, u, v, u_coords, v_coords) = if has_origin || has_u || has_v {
+            if !(has_origin && has_u && has_v) {
+                return invalid("give all three of `origin`, `u`, and `v`, or none of them");
+            }
+            if has_bounds || has_plane || has_offset {
+                return invalid("`origin`/`u`/`v` cannot be combined with `bounds`, `plane`, or `offset`");
+            }
+            let o = number_array(args.get("origin").unwrap_or(&Value::Null), "origin", dim)?;
+            let uv = number_array(args.get("u").unwrap_or(&Value::Null), "u", dim)?;
+            let vv = number_array(args.get("v").unwrap_or(&Value::Null), "v", dim)?;
+            let u_len = uv.iter().map(|x| x * x).sum::<f64>().sqrt();
+            let v_len = vv.iter().map(|x| x * x).sum::<f64>().sqrt();
+            if u_len <= 1e-30 || v_len <= 1e-30 {
+                return invalid("`u` and `v` vectors must be non-zero");
+            }
+            let uc: Vec<f64> = (0..nx).map(|i| u_len * (i as f64 / (nx - 1) as f64)).collect();
+            let vc: Vec<f64> = (0..ny).map(|j| v_len * (j as f64 / (ny - 1) as f64)).collect();
+            (o, uv, vv, uc, vc)
+        } else {
+            let parse_bounds = || -> Result<([f64; 2], [f64; 2]), Error> {
+                let arr = args
+                    .get("bounds")
+                    .and_then(Value::as_array)
+                    .filter(|a| a.len() == 2)
+                    .ok_or_else(|| Error::invalid("`bounds` must be [[u0, v0], [u1, v1]]"))?;
+                let b0 = number_array(&arr[0], "bounds[0]", 2)?;
+                let b1 = number_array(&arr[1], "bounds[1]", 2)?;
+                if (b1[0] - b0[0]).abs() <= 1e-30 || (b1[1] - b0[1]).abs() <= 1e-30 {
+                    return invalid("`bounds` must span a non-zero width and height");
+                }
+                Ok(([b0[0], b0[1]], [b1[0], b1[1]]))
+            };
+
+            let linspace = |a: f64, b: f64, count: usize| -> Vec<f64> {
+                (0..count).map(|k| a + (b - a) * (k as f64 / (count - 1) as f64)).collect()
+            };
+
+            if dim == 2 {
+                if has_plane || has_offset {
+                    return invalid("2D meshes only slice in the (x, z) plane; omit `plane` and `offset`");
+                }
+                let ([x0, z0], [x1, z1]) = if has_bounds {
+                    parse_bounds()?
+                } else {
+                    if (hi[0] - lo[0]).abs() <= 1e-30 || (hi[1] - lo[1]).abs() <= 1e-30 {
+                        return invalid("mesh bounding box has zero span");
+                    }
+                    ([lo[0], lo[1]], [hi[0], hi[1]])
+                };
+                (vec![x0, z0], vec![x1 - x0, 0.0], vec![0.0, z1 - z0], linspace(x0, x1, nx), linspace(z0, z1, ny))
+            } else {
+                let plane_str = match args.get("plane").filter(|val| !val.is_null()) {
+                    None => "xy".to_string(),
+                    Some(val) => val
+                        .as_str()
+                        .map(|s| s.to_ascii_lowercase())
+                        .ok_or_else(|| Error::invalid("`plane` must be \"xy\", \"xz\", or \"yz\""))?,
+                };
+                let (ax_u, ax_v, ax_n) = match plane_str.as_str() {
+                    "xy" => (0usize, 1usize, 2usize),
+                    "xz" => (0usize, 2usize, 1usize),
+                    "yz" => (1usize, 2usize, 0usize),
+                    _ => return invalid("`plane` must be \"xy\", \"xz\", or \"yz\""),
+                };
+                let offset = match args.get("offset").filter(|val| !val.is_null()) {
+                    None => 0.5 * (lo[ax_n] + hi[ax_n]),
+                    Some(val) => val
+                        .as_f64()
+                        .filter(|x| x.is_finite())
+                        .ok_or_else(|| Error::invalid("`offset` must be a finite number in metres"))?,
+                };
+                let ([u0, v0], [u1, v1]) = if has_bounds {
+                    parse_bounds()?
+                } else {
+                    if (hi[ax_u] - lo[ax_u]).abs() <= 1e-30 || (hi[ax_v] - lo[ax_v]).abs() <= 1e-30 {
+                        return invalid("mesh bounding box has zero in-plane span");
+                    }
+                    ([lo[ax_u], lo[ax_v]], [hi[ax_u], hi[ax_v]])
+                };
+                let mut o = vec![0.0; 3];
+                o[ax_u] = u0;
+                o[ax_v] = v0;
+                o[ax_n] = offset;
+                let mut uv = vec![0.0; 3];
+                uv[ax_u] = u1 - u0;
+                let mut vv = vec![0.0; 3];
+                vv[ax_v] = v1 - v0;
+                (o, uv, vv, linspace(u0, u1, nx), linspace(v0, v1, ny))
+            }
+        };
+
+        let mut points = Vec::with_capacity(nx * ny);
+        for j in 0..ny {
+            let tv = j as f64 / (ny - 1) as f64;
+            for i in 0..nx {
+                let tu = i as f64 / (nx - 1) as f64;
+                points.push((0..dim).map(|k| origin[k] + tu * u[k] + tv * v[k]).collect());
+            }
+        }
+        let SampledPoints { re, im, inside, complex, .. } = self.sample_raw(&p, &tree, &points);
+        let mut meta = Value::Object(serde_json::Map::new());
+        self.decorate(&mut meta, &p);
+        Ok(SliceGridData { re, im, inside, nx, ny, u_coords, v_coords, origin, u, v, complex, meta })
+    }
+
+    pub(crate) fn cmd_slice_grid(&self, args: &Value) -> R {
+        let grid = self.eval_slice_grid(args, 16_384)?;
+        let json_vals = |vals: &[f64]| -> Vec<Value> {
+            vals.iter().zip(&grid.inside).map(|(&val, &ins)| if ins { json!(val) } else { Value::Null }).collect()
+        };
+        let inside_count = grid.inside.iter().filter(|&&b| b).count();
+        let mut out = grid.meta;
+        out["shape"] = json!([grid.ny, grid.nx]);
+        out["values"] = json!(json_vals(&grid.re));
+        if let Some(imv) = &grid.im {
+            out["im"] = json!(json_vals(imv));
+        }
+        out["inside"] = json!(grid.inside);
+        out["inside_count"] = json!(inside_count);
+        out["total_points"] = json!(grid.nx * grid.ny);
+        out["u_coords"] = json!(grid.u_coords);
+        out["v_coords"] = json!(grid.v_coords);
+        out["origin"] = json!(grid.origin);
+        out["u"] = json!(grid.u);
+        out["v"] = json!(grid.v);
+        out["complex"] = json!(grid.complex);
+        Ok(out)
+    }
+
+    pub(crate) fn eval_slice_grid_binary(&self, args: &Value) -> Result<BinaryArray, Error> {
+        let grid = self.eval_slice_grid(args, 262_144)?;
+        let total = grid.nx * grid.ny;
+        let inside_count = grid.inside.iter().filter(|&&b| b).count();
+        let (dtype, bytes) = match &grid.im {
+            None => {
+                let mut buf = Vec::with_capacity(total * 8);
+                for &x in &grid.re {
+                    buf.extend_from_slice(&x.to_le_bytes());
+                }
+                ("<f8", buf)
+            }
+            Some(imv) => {
+                let mut buf = Vec::with_capacity(total * 16);
+                for (&r, &i) in grid.re.iter().zip(imv) {
+                    buf.extend_from_slice(&r.to_le_bytes());
+                    buf.extend_from_slice(&i.to_le_bytes());
+                }
+                ("<c16", buf)
+            }
+        };
+        let mut meta = grid.meta;
+        meta["u_coords"] = json!(grid.u_coords);
+        meta["v_coords"] = json!(grid.v_coords);
+        meta["origin"] = json!(grid.origin);
+        meta["u"] = json!(grid.u);
+        meta["v"] = json!(grid.v);
+        meta["complex"] = json!(grid.complex);
+        meta["inside_count"] = json!(inside_count);
+        meta["total_points"] = json!(total);
+        meta["all_inside"] = json!(inside_count == total);
+        Ok(BinaryArray { bytes, dtype, shape: vec![grid.ny, grid.nx], meta })
+    }
+
+    pub(crate) fn extract_field_array_binary(&self, args: &Value) -> Result<BinaryArray, Error> {
+        let d = self.defaults(args)?;
+        let physics = d.physics.ok_or_else(|| {
+            Error::invalid(format!(
+                "give `physics` (the results are: {})",
+                self.results.keys().cloned().collect::<Vec<_>>().join(", ")
+            ))
+        })?;
+        let stored = self
+            .results
+            .get(&physics)
+            .ok_or_else(|| Error::invalid(format!("there is no result for '{physics}' yet; solve first")))?;
+        let sol = stored.result.solutions.get(d.solution).ok_or_else(|| {
+            Error::invalid(format!(
+                "the result has {} solutions; there is no {}",
+                stored.result.solutions.len(),
+                d.solution
+            ))
+        })?;
+        let name = args
+            .get("field")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| Error::invalid("`field` is required: the field name, e.g. \"Ex\""))?;
+        let cell_pref = match args.get("cell") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_bool().ok_or_else(|| Error::invalid("`cell` must be true or false"))?),
+        };
+
+        let nodal = if cell_pref != Some(true) { sol.field(name) } else { None };
+        let cell = if nodal.is_none() && cell_pref != Some(false) {
+            sol.cell_fields.iter().find(|cf| cf.name == name)
+        } else {
+            None
+        };
+
+        if let Some(f) = nodal {
+            let comps = f.components.len().max(1);
+            let n_pts = f.values.len().checked_div(comps).unwrap_or(0);
+            let shape = if comps > 1 { vec![n_pts, comps] } else { vec![n_pts] };
+            let mut bytes = Vec::with_capacity(f.values.len() * 8);
+            for &x in &f.values {
+                bytes.extend_from_slice(&x.to_le_bytes());
+            }
+            let mut meta = json!({
+                "field": f.name,
+                "unit": f.unit,
+                "kind": "nodal",
+                "components": f.components,
+                "complex": false,
+                "solution": d.solution,
+                "sample_order": f.sample_order,
+            });
+            self.decorate_physics(&mut meta, std::slice::from_ref(&physics));
+            return Ok(BinaryArray { bytes, dtype: "<f8", shape, meta });
+        }
+
+        if let Some(cf) = cell {
+            let nloc = cf.nloc.max(1);
+            let n_cells = cf.re.len().checked_div(nloc).unwrap_or(0);
+            let complex = !cf.im.is_empty();
+            let (dtype, bytes) = if complex {
+                let mut buf = Vec::with_capacity(cf.re.len() * 16);
+                for (&r, &i) in cf.re.iter().zip(&cf.im) {
+                    buf.extend_from_slice(&r.to_le_bytes());
+                    buf.extend_from_slice(&i.to_le_bytes());
+                }
+                ("<c16", buf)
+            } else {
+                let mut buf = Vec::with_capacity(cf.re.len() * 8);
+                for &r in &cf.re {
+                    buf.extend_from_slice(&r.to_le_bytes());
+                }
+                ("<f8", buf)
+            };
+            let mut meta = json!({
+                "field": cf.name,
+                "unit": cf.unit,
+                "kind": "cell",
+                "nloc": cf.nloc,
+                "complex": complex,
+                "solution": d.solution,
+                "sample_order": cf.sample_order,
+            });
+            self.decorate_physics(&mut meta, std::slice::from_ref(&physics));
+            return Ok(BinaryArray { bytes, dtype, shape: vec![n_cells, cf.nloc], meta });
+        }
+
+        let avail_nodal: Vec<&str> = sol.fields.iter().map(|f| f.name.as_str()).collect();
+        let avail_cell: Vec<&str> = sol.cell_fields.iter().map(|f| f.name.as_str()).collect();
+        invalid(format!(
+            "'{physics}' solution {} has no matching field '{name}' (nodal: [{}], cell: [{}])",
+            d.solution,
+            avail_nodal.join(", "),
+            avail_cell.join(", ")
+        ))
+    }
+
+    pub(crate) fn extract_mesh_points_binary(&self, args: &Value) -> Result<BinaryArray, Error> {
+        let phys = match args.get("physics") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.as_str()),
+            Some(o) => return invalid(format!("`physics` must be text, not {o}")),
+        };
+        let model = match phys {
+            Some(p) => self
+                .results
+                .get(p)
+                .ok_or_else(|| Error::invalid(format!("there is no result for '{p}' yet; solve first")))?
+                .model
+                .clone(),
+            None => self
+                .model()
+                .ok_or_else(|| Error::invalid("there is no mesh yet; call mesh_build or solve_run first"))?
+                .clone(),
+        };
+        let mesh = model.mixed_mesh();
+        let np = mesh.n_points();
+        let dim = mesh.dim;
+        let (lo, hi) = mesh.bbox();
+        let mut bytes = Vec::with_capacity(np * dim * 8);
+        for &coord in &mesh.points[..np * dim] {
+            bytes.extend_from_slice(&coord.to_le_bytes());
+        }
+        let meta = json!({
+            "dim": dim,
+            "n_points": np,
+            "n_cells": mesh.n_cells(),
+            "bbox": { "min": lo[..dim], "max": hi[..dim] },
+        });
+        Ok(BinaryArray { bytes, dtype: "<f8", shape: vec![np, dim], meta })
     }
 
     /// The expressions of a list argument (`a`, `b`, `fields`): one expression, or a list of components.
@@ -1803,5 +2186,71 @@ mod tests {
         assert!((br_mz["value"].as_f64().unwrap() - br_area).abs() < 1e-11 * br_area);
         assert!((br_pz["value"].as_f64().unwrap() + br_area).abs() < 1e-11 * br_area);
         assert!((br_vac["value"].as_f64().unwrap() - br_area).abs() < 1e-11 * br_area);
+    }
+
+    #[test]
+    fn slice_grid_and_binary_extractors_match_probe_and_fields() {
+        let mut e = Engine::new();
+        let mut call =
+            |cmd: &str, args: Value| -> Value { e.call(cmd, &args).unwrap_or_else(|err| panic!("{cmd}: {err}")) };
+        call("project_new", json!({ "title": "SliceGrid 2D", "dim": 2, "h": 0.25 }));
+        call("add_rect", json!({ "name": "box", "min": [0.0, 0.0], "max": [1.0, 1.0] }));
+        call("add_overlay", json!({ "regions": [{ "name": "dom", "input": "box" }] }));
+        call("add_physics", json!({ "physics": "dfs", "study": "heat_stationary", "order": 1 }));
+        call("set_material", json!({ "physics": "dfs", "region": "dom", "material": { "k": 1.0 } }));
+        call(
+            "add_condition",
+            json!({ "physics": "dfs", "on": "box.bottom", "kind": "temperature", "params": { "value": 0.0 } }),
+        );
+        call(
+            "add_condition",
+            json!({ "physics": "dfs", "on": "box.top", "kind": "temperature", "params": { "value": 10.0 } }),
+        );
+        call("solve_run", json!({}));
+
+        let grid_json =
+            call("slice_grid", json!({ "expr": "T", "nx": 5, "ny": 4, "bounds": [[0.1, 0.1], [0.9, 0.9]] }));
+        assert_eq!(grid_json["shape"], json!([4, 5]));
+        assert_eq!(grid_json["complex"], json!(false));
+        let uc = grid_json["u_coords"].as_array().unwrap();
+        let vc = grid_json["v_coords"].as_array().unwrap();
+        let vals = grid_json["values"].as_array().unwrap();
+        assert_eq!(vals.len(), 20);
+        for (j, yv) in vc.iter().enumerate() {
+            let z = yv.as_f64().unwrap();
+            for (i, xv) in uc.iter().enumerate() {
+                let x = xv.as_f64().unwrap();
+                let pr = call("probe", json!({ "expr": "T", "points": [[x, z]] }));
+                let expected = pr["values"][0].as_f64().unwrap();
+                let got = vals[j * 5 + i].as_f64().unwrap();
+                assert!((got - expected).abs() < 1e-11, "mismatch at ({x}, {z}): got {got} expected {expected}");
+            }
+        }
+
+        // Binary real slice_grid and complex slice_grid expression
+        let bin = e
+            .eval_slice_grid_binary(&json!({ "expr": "T", "nx": 5, "ny": 4, "bounds": [[0.1, 0.1], [0.9, 0.9]] }))
+            .unwrap();
+        assert_eq!(bin.dtype, "<f8");
+        assert_eq!(bin.shape, vec![4, 5]);
+        assert_eq!(bin.bytes.len(), 20 * 8);
+        for (k, val) in vals.iter().enumerate().take(20) {
+            let v = f64::from_le_bytes(bin.bytes[k * 8..(k + 1) * 8].try_into().unwrap());
+            assert!((v - val.as_f64().unwrap()).abs() < 1e-13);
+        }
+
+        let bin_c = e.eval_slice_grid_binary(&json!({ "expr": "T + 2j * z", "nx": 3, "ny": 3 })).unwrap();
+        assert_eq!(bin_c.dtype, "<c16");
+        assert_eq!(bin_c.shape, vec![3, 3]);
+        assert_eq!(bin_c.bytes.len(), 9 * 16);
+
+        // Full untruncated field and mesh points
+        let fbin = e.extract_field_array_binary(&json!({ "physics": "dfs", "field": "T" })).unwrap();
+        assert_eq!(fbin.dtype, "<f8");
+        assert!(fbin.bytes.len() == fbin.shape.iter().product::<usize>() * 8);
+        let mbin = e.extract_mesh_points_binary(&json!({})).unwrap();
+        assert_eq!(mbin.dtype, "<f8");
+        assert_eq!(mbin.shape[1], 2);
+        assert_eq!(mbin.bytes.len(), mbin.shape[0] * mbin.shape[1] * 8);
     }
 }

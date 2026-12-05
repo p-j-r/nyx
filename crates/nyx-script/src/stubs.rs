@@ -42,8 +42,10 @@ fn method(c: &CommandDesc) -> String {
         .get("additionalProperties")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let mut prop_entries: Vec<(&String, &Value)> = props.into_iter().flatten().collect();
+    prop_entries.sort_by_key(|(k, _)| k.as_str());
     let mut docs = Vec::new();
-    for (key, def) in props.into_iter().flatten() {
+    for (key, def) in &prop_entries {
         let d = def.get("description").and_then(Value::as_str).unwrap_or("");
         docs.push(format!("{key}: {}", doc_line(d)));
         if KEYWORDS.contains(&key.as_str())
@@ -55,7 +57,7 @@ fn method(c: &CommandDesc) -> String {
         }
     }
     // required first, then the optional ones (a keyword-only parameter may follow another without a default, but keeping the order is clearer)
-    for (key, _) in props.into_iter().flatten() {
+    for (key, _) in &prop_entries {
         if !required.contains(&key.as_str())
             && !KEYWORDS.contains(&key.as_str())
             && key.chars().all(|ch| ch.is_alphanumeric() || ch == '_')
@@ -130,6 +132,130 @@ pub fn nyx_pyi(engine: &Engine) -> String {
     }
     s.push_str("\nnyx: _Nyx\nparams: dict[str, Any]  # the values given to the script (script_run params); a script reads params.get(\"w\", 500e-9)\n");
     s.push_str(&crate::trace::stub());
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, s.clone());
+    s
+}
+
+/// Type stub (`__init__.pyi`) for the external CPython [`nyx.Session`] RPC client (`nyx api stubs --client`).
+/// Shares [`Engine::catalog()`] method signatures without Monty-only globals (`nyx.aio`, `params`, or traced DSL helpers).
+pub fn nyx_client_pyi(engine: &Engine) -> String {
+    static CLIENT_CACHE: OnceLock<Mutex<BTreeMap<Vec<String>, String>>> = OnceLock::new();
+    let key: Vec<String> = engine
+        .registry()
+        .ids()
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let cache = CLIENT_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+    if let Some(cached) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return cached.clone();
+    }
+    let mut s = String::from(concat!(
+        "# SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-nyx-Commercial\n",
+        "# Copyright (C) 2026 p-j-r\n",
+        "# __init__.pyi -- generated from Engine::catalog(); do not edit (`nyx api stubs --client`).\n",
+        "from __future__ import annotations\n\n",
+        "import contextlib\n",
+        "import os\n",
+        "from collections.abc import Iterator, Sequence\n",
+        "from dataclasses import dataclass\n",
+        "from pathlib import Path\n",
+        "from typing import Any\n\n",
+        "__version__: str\n\n",
+        "class NyxError(Exception):\n",
+        "    message: str\n",
+        "    code: int | None\n",
+        "    data: Any\n",
+        "    stderr_tail: str\n",
+        "    def __init__(self, message: str, *, code: int | None = ..., data: Any = ..., stderr_tail: str = ...) -> None: ...\n\n",
+        "class NyxNotFoundError(NyxError): ...\n",
+        "class NyxProtocolMismatchError(NyxError): ...\n\n",
+        "class NyxCommandError(NyxError):\n",
+        "    cmd: str | None\n",
+        "    def __init__(self, message: str, *, cmd: str | None = ..., code: int | None = ..., data: Any = ..., stderr_tail: str = ...) -> None: ...\n\n",
+        "class NyxCancelledError(NyxError): ...\n\n",
+        "class NyxProcessCrashedError(NyxError):\n",
+        "    returncode: int | None\n",
+        "    def __init__(self, message: str, *, returncode: int | None = ..., stderr_tail: str = ...) -> None: ...\n\n",
+        "def find_nyx_binary(executable: str | os.PathLike[str] | None = ...) -> tuple[list[str], Path]: ...\n\n",
+        "@dataclass\n",
+        "class SliceGrid:\n",
+        "    values: Any\n",
+        "    u_coords: list[float]\n",
+        "    v_coords: list[float]\n",
+        "    origin: list[float]\n",
+        "    u: list[float]\n",
+        "    v: list[float]\n",
+        "    complex: bool\n",
+        "    shape: tuple[int, int]\n",
+        "    inside_count: int\n",
+        "    total_points: int\n",
+        "    stale: bool\n",
+        "    age_s: float | None\n",
+        "    validated: Any\n",
+        "    physics: list[str]\n",
+        "    meta: dict[str, Any]\n",
+        "    @property\n",
+        "    def extent(self) -> list[float]: ...\n\n",
+        "class Session:\n",
+        "    server_info: dict[str, Any]\n",
+        "    executable: Path\n",
+        "    def __init__(\n",
+        "        self,\n",
+        "        *,\n",
+        "        executable: str | os.PathLike[str] | None = ...,\n",
+        "        workspace: str | os.PathLike[str] | None = ...,\n",
+        "        store: bool = ...,\n",
+        "        sandbox: str | os.PathLike[str] | None = ...,\n",
+        "        isolate: bool = ...,\n",
+        "        owner: str = ...,\n",
+        "        ephemeral: bool = ...,\n",
+        "    ) -> None: ...\n",
+        "    def __enter__(self) -> Session: ...\n",
+        "    def __exit__(self, *exc: Any) -> None: ...\n",
+        "    def close(self) -> None: ...\n",
+        "    def ping(self) -> dict[str, Any]: ...\n",
+        "    def commands(self) -> list[dict[str, Any]]: ...\n",
+        "    def call(self, name: str, args: dict[str, Any] | None = ..., /, **kwargs: Any) -> Any:\n",
+        "        \"\"\"Invoke any nyx engine command by name.\"\"\"\n",
+        "        ...\n",
+        "    def batch(self, calls: Sequence[tuple[str, dict[str, Any]]]) -> list[Any]: ...\n",
+        "    def slice_grid_array(\n",
+        "        self,\n",
+        "        expr: Any,\n",
+        "        *,\n",
+        "        nx: int = ...,\n",
+        "        ny: int = ...,\n",
+        "        bounds: Any = ...,\n",
+        "        origin: Any = ...,\n",
+        "        u: Any = ...,\n",
+        "        v: Any = ...,\n",
+        "        plane: str | None = ...,\n",
+        "        offset: float | None = ...,\n",
+        "        physics: str | None = ...,\n",
+        "        solution: int = ...,\n",
+        "        wavelength: float | None = ...,\n",
+        "    ) -> SliceGrid: ...\n",
+        "    def field_array(\n",
+        "        self,\n",
+        "        physics: str,\n",
+        "        field: str,\n",
+        "        *,\n",
+        "        solution: int = ...,\n",
+        "        cell: bool | None = ...,\n",
+        "    ) -> tuple[Any, dict[str, Any]]: ...\n",
+        "    def mesh_points(self, *, physics: str | None = ...) -> tuple[Any, dict[str, Any]]: ...\n",
+        "    @contextlib.contextmanager\n",
+        "    def ephemeral_loop(self) -> Iterator[None]: ...\n",
+        "    def export_nys(self, path: str | os.PathLike[str] | None = ...) -> str: ...\n",
+        "    def open_h5(self, path: str | os.PathLike[str]) -> Any: ...\n",
+    ));
+    for c in engine.catalog() {
+        s.push_str(&method(&c));
+    }
     cache
         .lock()
         .unwrap_or_else(|e| e.into_inner())

@@ -92,6 +92,13 @@ jobs:
               - 'docs/api/**'
               - 'docs/ux/tokens.json'
               - 'materials/**'
+            python:
+              - 'python/**'
+              - 'crates/app/**'
+              - 'crates/nyx-engine/src/rpc.rs'
+              - 'crates/nyx-engine/src/commands.rs'
+              - 'crates/nyx-script/src/stubs.rs'
+              - 'crates/nyx-mcp/**'
 
       - name: Install pinned Rust toolchain (1.99.1)
         if: github.event_name != 'pull_request' || steps.changes.outputs.rust == 'true'
@@ -101,7 +108,7 @@ jobs:
           components: clippy, rustfmt
 
       - name: Set up Python 3.12
-        if: github.event_name != 'pull_request' || steps.changes.outputs.rust == 'true'
+        if: github.event_name != 'pull_request' || steps.changes.outputs.rust == 'true' || steps.changes.outputs.python == 'true'
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
@@ -187,6 +194,21 @@ jobs:
           cargo test ${PROFILE_ARGS} -p geom -p nyx-physics -p nyx-dfs -p nyx-sms -p nyx-ems -p nyx-store -p nyx-mcp -p nyx-connect -p nyx-install --test contracts
           cargo test ${PROFILE_ARGS} -p nyx-script --test contract
 
+      - name: Python RPC unit tests
+        if: github.event_name != 'pull_request' || steps.changes.outputs.rust == 'true' || steps.changes.outputs.python == 'true'
+        shell: bash
+        run: PYTHONPATH=python/src python -m unittest discover -s python/tests/unit -v
+
+      - name: Engine RPC, stub parity & live Python RPC integration tests
+        if: github.event_name != 'pull_request' || steps.changes.outputs.rust == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test ${PROFILE_ARGS} -p nyx-engine --lib -- slice_grid cooperative_cancel rpc_
+          cargo test ${PROFILE_ARGS} -p nyx-script --test it -- stub python_client_stub
+          cargo build ${PROFILE_ARGS} -p nyx-mcp --bin nyx-mcp
+          NYX_REQUIRE_RPC_BIN=1 PYTHONPATH=python/src python -m unittest discover -s python/tests/integration -v
+
       - name: Website site-prep validation (--check)
         if: github.event_name != 'pull_request' || steps.changes.outputs.site_prep == 'true'
         run: cargo run --release --manifest-path website/site-prep/Cargo.toml -- --check
@@ -257,6 +279,15 @@ jobs:
           cargo test --release -p geom -p femcore -p nyx-physics -p nyx-dfs -p nyx-analysis -p nyx-store -p nyx-storage -p nyx-mcp -p nyx-script -p nyx-connect -p nyx-install -p nyx
           cargo test --release -p femcore --features portable-kernels --test it -- portable_kernels:: linalg_contract::
           cargo test --release -p femcore --features extra-solvers --lib --test linalg
+
+      - name: Run Tier 2 Python RPC unit & live integration tests
+        if: matrix.shard == 'core'
+        shell: bash
+        run: |
+          set -euo pipefail
+          PYTHONPATH=python/src python -m unittest discover -s python/tests/unit -v
+          cargo build --release -p nyx-mcp --bin nyx-mcp
+          NYX_REQUIRE_RPC_BIN=1 PYTHONPATH=python/src python -m unittest discover -s python/tests/integration -v
 
       - name: Run Tier 2 solver & engine workspace tests (nyx-sms, nyx-ems, nyx-engine)
         if: matrix.shard == 'solvers'

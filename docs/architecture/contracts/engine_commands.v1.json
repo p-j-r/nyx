@@ -2875,6 +2875,90 @@
   },
   {
     "access": "read",
+    "name": "slice_grid",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "bounds": {
+          "items": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 2,
+            "minItems": 2,
+            "type": "array"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "type": "array"
+        },
+        "expr": {
+          "type": [
+            "string",
+            "number",
+            "object",
+            "array"
+          ]
+        },
+        "nx": {
+          "type": "integer"
+        },
+        "ny": {
+          "type": "integer"
+        },
+        "offset": {
+          "type": "number"
+        },
+        "origin": {
+          "items": {
+            "type": "number"
+          },
+          "type": "array"
+        },
+        "physics": {
+          "enum": [
+            "dfs",
+            "ems",
+            "sms"
+          ],
+          "type": "string"
+        },
+        "plane": {
+          "enum": [
+            "xy",
+            "xz",
+            "yz"
+          ],
+          "type": "string"
+        },
+        "solution": {
+          "type": "integer"
+        },
+        "u": {
+          "items": {
+            "type": "number"
+          },
+          "type": "array"
+        },
+        "v": {
+          "items": {
+            "type": "number"
+          },
+          "type": "array"
+        },
+        "wavelength": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "expr"
+      ],
+      "type": "object"
+    },
+    "title": "Values of an expression on a 2D regular grid"
+  },
+  {
+    "access": "read",
     "name": "overlap",
     "schema": {
       "additionalProperties": false,

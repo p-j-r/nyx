@@ -14,15 +14,24 @@ pub type Exit = (i32, String);
 fn usage(what: &str) -> Exit {
     (
         2,
-        format!("{what}\nusage: nyx api list [--json]\n       nyx api show COMMAND [--json]"),
+        format!(
+            "{what}\nusage: nyx api list [--json]\n       nyx api show COMMAND [--json]\n       nyx api stubs [--client]\n       nyx api python"
+        ),
     )
 }
 
 pub fn run(args: &[String]) -> Result<(), Exit> {
     let json = args.iter().any(|a| a == "--json");
-    let rest: Vec<&String> = args.iter().filter(|a| *a != "--json").collect();
+    let client = args.iter().any(|a| a == "--client");
+    let rest: Vec<&String> = args
+        .iter()
+        .filter(|a| *a != "--json" && *a != "--client")
+        .collect();
     if let Some(o) = rest.iter().find(|a| a.starts_with("--")) {
         return Err(usage(&format!("unknown option {o}")));
+    }
+    if client && rest.first().map(|s| s.as_str()) != Some("stubs") {
+        return Err(usage("unknown option --client"));
     }
     let mut cmds = Engine::new().catalog();
     cmds.sort_by(|a, b| a.name.cmp(&b.name));
@@ -74,11 +83,27 @@ pub fn run(args: &[String]) -> Result<(), Exit> {
             Ok(())
         }
         Some("stubs") if rest.len() == 1 => {
-            // the type stub of the `nyx` object of scripts, for an editor (save it as nyx.pyi next to the script) and for `nyx check`
-            crate::out!("{}", nyx_script::stubs::nyx_pyi(&Engine::new()));
+            if json {
+                return Err(usage("unknown option --json"));
+            }
+            if client {
+                crate::out!("{}", nyx_script::stubs::nyx_client_pyi(&Engine::new()));
+            } else {
+                // the type stub of the `nyx` object of scripts, for an editor (save it as nyx.pyi next to the script) and for `nyx check`
+                crate::out!("{}", nyx_script::stubs::nyx_pyi(&Engine::new()));
+            }
             Ok(())
         }
-        Some("list") | Some("show") => Err(usage("wrong number of arguments")),
+        Some("python") if rest.len() == 1 => {
+            if json {
+                return Err(usage("unknown option --json"));
+            }
+            crate::out!("{}", include_str!("../../../python/src/nyx/_client.py"));
+            Ok(())
+        }
+        Some("list") | Some("show") | Some("stubs") | Some("python") => {
+            Err(usage("wrong number of arguments"))
+        }
         Some(other) => Err(usage(&format!("unknown subcommand '{other}'"))),
         None => Err(usage("no subcommand")),
     }
