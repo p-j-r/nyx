@@ -157,6 +157,40 @@ fn a_strip_a_rib_and_a_ring_can_be_rebuilt_from_descriptors_alone() {
     geom::eval::Evaluator::new().eval(&list, geom::eval::Tier::Complex).unwrap();
 }
 
+#[test]
+fn sheet_2d_and_open_polygon_segment_rebuild_from_descriptors() {
+    use geom::model::FeatureList;
+    use nyx_engine::geomdesc::{build_op, find, schema};
+
+    let sheet_d = find("Sheet").unwrap();
+    assert_eq!(sheet_d.dims, &[2, 3]);
+    let poly_d = find("Polygon").unwrap();
+    let poly_schema = schema(&poly_d);
+    assert_eq!(poly_schema["properties"]["pts"]["minItems"], 2);
+
+    let mut list = FeatureList::new(2);
+    let add = |list: &mut FeatureList, name: &str, kind: &str, args: Value| {
+        let op = build_op(list, kind, &args).unwrap();
+        let id = list.features.iter().map(|f| f.id).max().map_or(1, |m| m + 1);
+        list.features.push(geom::model::Feature {
+            id,
+            name: name.into(),
+            op,
+            suppressed: false,
+            origin: geom::model::Origin::Code,
+            tags: vec![],
+        });
+    };
+    add(&mut list, "air", "Rect", json!({ "min": [-2e-6, -2e-6], "max": [2e-6, 2e-6] }));
+    add(&mut list, "wire", "Polygon", json!({ "pts": [[-1e-6, 0.0], [1e-6, 0.0]], "names": ["strip"] }));
+    add(&mut list, "strip_sheet", "Sheet", json!({ "input": "wire" }));
+    add(&mut list, "regions", "Overlay", json!({ "regions": [{ "name": "Air", "input": "air" }] }));
+    list.validate().unwrap();
+    let ev = geom::eval::Evaluator::new().eval(&list, geom::eval::Tier::Complex).unwrap();
+    assert!(ev.complex().has_sheets());
+    assert_eq!(ev.complex().sheet_names(), vec!["strip_sheet".to_string()]);
+}
+
 /// The exemplar `docs/architecture/contracts/geom_operations.v1.json` pins the descriptors (ADR 38, ADR 19). Rewrite it with
 /// `NYX_WRITE_CONTRACT=1` together with a line in `contracts/VERSIONS.md`.
 #[test]

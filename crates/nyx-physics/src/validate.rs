@@ -293,13 +293,15 @@ pub fn check_params(value: &Value, descs: &[ParamDesc], what: &str) -> Result<()
                     return Err(Error::invalid(format!("{what}: parameter '{}' ({}) is required", d.name, d.label)));
                 }
             }
-            Some(v) => check_value(v, d).map_err(|m| Error::invalid(format!("{what}: parameter '{}': {m}", d.name)))?,
+            Some(v) => {
+                check_value(v, d, what).map_err(|m| Error::invalid(format!("{what}: parameter '{}': {m}", d.name)))?
+            }
         }
     }
     Ok(())
 }
 
-fn check_value(v: &Value, d: &ParamDesc) -> Result<(), String> {
+fn check_value(v: &Value, d: &ParamDesc, what: &str) -> Result<(), String> {
     match &d.kind {
         ParamKind::Number { min, max, .. } => {
             let x = v.as_f64().filter(|x| x.is_finite()).ok_or("must be a finite number")?;
@@ -332,7 +334,15 @@ fn check_value(v: &Value, d: &ParamDesc) -> Result<(), String> {
         }
         ParamKind::Vector { len, .. } => {
             let a = v.as_array().ok_or("must be a list of numbers")?;
-            if a.len() != *len || a.iter().any(|x| !x.as_f64().is_some_and(f64::is_finite)) {
+            if what == "condition 'load'" && d.name == "traction" {
+                let valid = a.len() == *len
+                    && a.iter().all(|x| {
+                        x.as_f64().is_some_and(f64::is_finite) || x.as_str().is_some_and(|s| !s.trim().is_empty())
+                    });
+                if !valid {
+                    return Err(format!("must be {len} finite numbers or non-empty formula strings"));
+                }
+            } else if a.len() != *len || a.iter().any(|x| !x.as_f64().is_some_and(f64::is_finite)) {
                 return Err(format!("must be {len} finite numbers"));
             }
         }
@@ -367,8 +377,8 @@ fn cell_field_nonfinite_counts(
                 let stride = cf.nloc;
                 let has_im = cf.im.len() == cf.re.len();
                 let (mut bad_re, mut bad_im) = (0usize, 0usize);
-                for mc in 0..m.n_cells() {
-                    let nloc = femcore::fem_mixed::lagrange_nloc(m.cell_types[mc], space);
+                for (mc, &ct) in m.cell_types.iter().enumerate().take(m.n_cells()) {
+                    let nloc = femcore::fem_mixed::lagrange_nloc(ct, space);
                     let base = mc * stride;
                     for a in 0..nloc {
                         if !cf.re[base + a].is_finite() {
@@ -617,5 +627,99 @@ mod tests {
         let mut bad_pad_inf_im = valid_im;
         bad_pad_inf_im[6] = f64::INFINITY;
         assert!(check_result_finite_mixed(&make_res(valid_re, bad_pad_inf_im), &mixed).is_err());
+    }
+
+    #[test]
+    fn o4_2_load_traction_allows_formula_strings_while_other_vectors_stay_strict() {
+        use crate::{
+            Applies, BcDesc, BcSpec, Ctx, Dims, Error, FieldDesc, FieldLink, Mesh, ParamDesc, Physics, ProblemSpec,
+            PropDesc, Sizing, StudyDesc,
+        };
+        use std::sync::Arc;
+
+        struct TractionMock;
+        impl Physics for TractionMock {
+            fn id(&self) -> &'static str {
+                "tm"
+            }
+            fn name(&self) -> &'static str {
+                "Traction Mock"
+            }
+            fn studies(&self) -> Vec<StudyDesc> {
+                vec![StudyDesc {
+                    kind: "static".into(),
+                    name: "Static".into(),
+                    doc: "".into(),
+                    dims: Dims::Two,
+                    params: vec![],
+                }]
+            }
+            fn bc_kinds(&self) -> Vec<BcDesc> {
+                vec![
+                    BcDesc {
+                        kind: "load".into(),
+                        name: "Load".into(),
+                        doc: "".into(),
+                        applies: Applies::Boundary,
+                        params: vec![ParamDesc::vector("traction", "Traction", "Pa", 3, "")],
+                    },
+                    BcDesc {
+                        kind: "spring".into(),
+                        name: "Spring".into(),
+                        doc: "".into(),
+                        applies: Applies::Boundary,
+                        params: vec![ParamDesc::vector("stiffness", "Stiffness", "N/m", 3, "")],
+                    },
+                ]
+            }
+            fn properties(&self) -> Vec<PropDesc> {
+                vec![]
+            }
+            fn params(&self) -> Vec<ParamDesc> {
+                vec![]
+            }
+            fn fields(&self, _study: &str) -> Vec<FieldDesc> {
+                vec![]
+            }
+            fn exports(&self) -> Vec<FieldLink> {
+                vec![]
+            }
+            fn imports(&self) -> Vec<FieldLink> {
+                vec![]
+            }
+            fn validate(&self, _spec: &ProblemSpec, _mesh: &Mesh) -> Result<(), Error> {
+                Ok(())
+            }
+            fn sizing(&self, _spec: &ProblemSpec, _lib: Option<&Arc<femcore::material::Library>>) -> Sizing {
+                Sizing::default()
+            }
+            fn solve(&self, _mesh: &Mesh, _spec: &ProblemSpec, _ctx: &mut Ctx) -> Result<SolveResult, Error> {
+                unreachable!()
+            }
+        }
+
+        let mut spec_formula = ProblemSpec::new("tm", 1, "static");
+        spec_formula.bcs = vec![BcSpec {
+            on: "outer".into(),
+            kind: "load".into(),
+            params: serde_json::json!({ "traction": ["100.0 * sin(pi * z)", 0.0, "0.0"] }),
+        }];
+        assert!(validate_spec(&TractionMock, &spec_formula).is_ok());
+
+        // Empty formula string in `load.traction` is rejected.
+        spec_formula.bcs[0].params = serde_json::json!({ "traction": ["  ", 0.0, 0.0] });
+        assert!(validate_spec(&TractionMock, &spec_formula).is_err());
+
+        // Wrong vector length in `load.traction` is rejected.
+        spec_formula.bcs[0].params = serde_json::json!({ "traction": ["1.0", 0.0] });
+        assert!(validate_spec(&TractionMock, &spec_formula).is_err());
+
+        // Non-traction `ParamKind::Vector` stays strict: string elements rejected.
+        spec_formula.bcs = vec![BcSpec {
+            on: "outer".into(),
+            kind: "spring".into(),
+            params: serde_json::json!({ "stiffness": ["100.0", 0.0, 0.0] }),
+        }];
+        assert!(validate_spec(&TractionMock, &spec_formula).is_err());
     }
 }

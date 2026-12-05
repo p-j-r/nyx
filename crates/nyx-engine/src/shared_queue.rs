@@ -480,6 +480,7 @@ impl SharedQueue {
         &self.root
     }
 
+    #[cfg_attr(not(unix), allow(clippy::needless_bool))]
     fn shared_group_mode(&self) -> bool {
         if std::env::var("NYX_SHARED_GROUP").as_deref() == Ok("1") {
             return true;

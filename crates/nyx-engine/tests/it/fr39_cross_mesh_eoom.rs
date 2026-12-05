@@ -172,8 +172,8 @@ fn cross_mesh_si_waveguide_optomechanics_vs_fd_oracle_and_unified_mesh() {
     let sms_res = eng_cross.result("sms").unwrap().0.clone();
     let mut breath_idx = 0usize;
     let mut best_g0 = -1.0_f64;
-    for idx in 0..sms_res.solutions.len() {
-        let f_mode = sms_res.solutions[idx].value.unwrap_or(0.0);
+    for (idx, sol) in sms_res.solutions.iter().enumerate() {
+        let f_mode = sol.value.unwrap_or(0.0);
         if f_mode < 5.0e9 {
             continue;
         }
@@ -678,8 +678,8 @@ data = [[0.80, 3.48], [1.55, 3.4757], [3.00, 3.45]]
     let sms_res = eng.result("sms").unwrap().0.clone();
     let mut best_rep: Option<Value> = None;
     let mut best_g0 = -1.0_f64;
-    for idx in 0..sms_res.solutions.len() {
-        let f_mech = sms_res.solutions[idx].value.unwrap_or(0.0);
+    for (idx, sol) in sms_res.solutions.iter().enumerate() {
+        let f_mech = sol.value.unwrap_or(0.0);
         if f_mech < 1.0e9 {
             continue;
         }

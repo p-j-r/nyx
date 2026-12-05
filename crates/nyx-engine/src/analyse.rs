@@ -9,11 +9,12 @@ use femcore::material::{isotropic_stiffness, rotate_m6_textbook, stiffness_globa
 use femcore::optical::C0;
 use nyx_analysis::{
     fit_pce, network_with_params, optomechanics_scan_modes, optomechanics_with_stokes_meshes,
-    tls_participation_quasi_electrostatic, uq_cqed_with_companion_and_params, Analysis, BeamOverlapAnalysis,
-    CapacitanceMatrixAnalysis, EprAnalysis, FarFieldAnalysis, HamiltonianAnalysis, InductanceMatrixAnalysis,
-    ModeAnalysis, ModeVolumeAnalysis, NetworkAnalysis, OptomechanicsAnalysis, OptomechanicsDomainMat,
-    OptomechanicsOptions, PceDistribution, PceOptions, PceParamSpec, PiezoResonatorAnalysis, PolarizationAnalysis,
-    ThermoOpticAnalysis, TlsParticipationAnalysis, UqCqedAnalysis,
+    tls_participation_quasi_electrostatic, transmission_line_with_vacuum_and_params, uq_cqed_with_companion_and_params,
+    Analysis, BeamOverlapAnalysis, CapacitanceMatrixAnalysis, CavityMetricsAnalysis, DissipationAnalysis, EprAnalysis,
+    FarFieldAnalysis, HamiltonianAnalysis, InductanceMatrixAnalysis, ModeAnalysis, ModeVolumeAnalysis, NetworkAnalysis,
+    OptomechanicsAnalysis, OptomechanicsDomainMat, OptomechanicsOptions, PceDistribution, PceOptions, PceParamSpec,
+    PiezoResonatorAnalysis, PolarizationAnalysis, ThermoOpticAnalysis, TlsParticipationAnalysis,
+    TransmissionLineAnalysis, UqCqedAnalysis, WallLossAnalysis,
 };
 use nyx_physics::{
     CapacitanceMatrixData, CircuitRom, Ctx, Error, LabelResolver, MaterialAssign, ProblemSpec, Registry, SolveResult,
@@ -303,6 +304,7 @@ pub fn analyses() -> Vec<Box<dyn Analysis>> {
         Box::new(PolarizationAnalysis),
         Box::new(CapacitanceMatrixAnalysis),
         Box::new(InductanceMatrixAnalysis),
+        Box::new(TransmissionLineAnalysis),
         Box::new(EprAnalysis),
         Box::new(HamiltonianAnalysis),
         Box::new(TlsParticipationAnalysis),
@@ -313,8 +315,22 @@ pub fn analyses() -> Vec<Box<dyn Analysis>> {
         Box::new(BeamOverlapAnalysis),
         Box::new(ThermoOpticAnalysis),
         Box::new(ModeVolumeAnalysis),
+        Box::new(WallLossAnalysis),
+        Box::new(CavityMetricsAnalysis),
+        Box::new(DissipationAnalysis),
         Box::new(OptomechanicsAnalysis),
     ]
+}
+
+/// True when `params` carries tabulated `Y(w)` or Touchstone `.s1p` data for standalone `network` analysis.
+pub(crate) fn has_tabulated_network_inputs(params: &Value) -> bool {
+    let Some(obj) = params.as_object() else { return false };
+    let has_ts = ["touchstone", "s1p", "touchstone_s1p"].iter().any(|k| obj.get(*k).is_some_and(|v| !v.is_null()));
+    let has_y = obj.get("freqs_hz").is_some_and(|v| !v.is_null())
+        && (obj.get("y_re").is_some_and(|v| !v.is_null())
+            || obj.get("y_im").is_some_and(|v| !v.is_null())
+            || obj.get("y").is_some_and(|v| !v.is_null()));
+    has_ts || has_y
 }
 
 fn parse_f64_vec(v: &Value, name: &str) -> Result<Vec<f64>, Error> {
@@ -671,7 +687,30 @@ impl Engine {
         {
             return self.run_optomechanics_analysis(physics, params);
         }
+        if analysis == "network" && !self.results.contains_key(physics) && has_tabulated_network_inputs(params) {
+            let placeholder = SolveResult::default();
+            let mut v = network_with_params(&placeholder, params)?.to_json();
+            if let Some(o) = v.as_object_mut() {
+                o.insert("analysis".into(), json!(analysis));
+                o.insert("physics".into(), json!(physics));
+                o.insert("stale".into(), json!(false));
+                o.insert("age_s".into(), Value::Null);
+                o.insert("validated".into(), self.validated_json(physics));
+            }
+            return Ok(v);
+        }
         let (model, result) = self.analysis_inputs(physics)?;
+        if analysis == "network" && !a.applies_to(&result) && has_tabulated_network_inputs(params) {
+            let mut v = network_with_params(&result, params)?.to_json();
+            if let Some(o) = v.as_object_mut() {
+                o.insert("analysis".into(), json!(analysis));
+                o.insert("physics".into(), json!(physics));
+                o.insert("stale".into(), json!(self.is_stale(physics)));
+                o.insert("age_s".into(), json!(self.result_age(physics)));
+                o.insert("validated".into(), self.validated_json(physics));
+            }
+            return Ok(v);
+        }
         if analysis == "tls_participation"
             && (params
                 .get("electrostatic_physics")
@@ -717,14 +756,21 @@ impl Engine {
                 result.study
             )));
         }
-        let enriched_params;
-        let effective_params = if matches!(analysis, "thermo_optic" | "mode_volume") {
-            enriched_params = self.populate_optical_post_params(analysis, physics, &model, &result, params);
-            &enriched_params
+        let mut v = if analysis == "transmission_line" {
+            self.run_transmission_line_analysis(physics, &model, &result, params)?
         } else {
-            params
+            let enriched_params;
+            let effective_params = if matches!(
+                analysis,
+                "thermo_optic" | "mode_volume" | "wall_loss" | "cavity_metrics" | "dissipation"
+            ) {
+                enriched_params = self.populate_post_params(analysis, physics, &model, &result, params);
+                &enriched_params
+            } else {
+                params
+            };
+            a.run_with_params(model.mesh(), &result, effective_params)?
         };
-        let mut v = a.run_with_params(model.mesh(), &result, effective_params)?;
         if let Some(o) = v.as_object_mut() {
             o.insert("analysis".into(), json!(analysis));
             o.insert("physics".into(), json!(physics));
@@ -1354,7 +1400,81 @@ impl Engine {
         serde_json::to_value(&report).map_err(|e| Error::invalid(format!("serialize PceReport: {e}")))
     }
 
-    fn populate_optical_post_params(
+    fn run_transmission_line_analysis(
+        &self,
+        physics: &str,
+        model: &MeshedModel,
+        result: &SolveResult,
+        params: &Value,
+    ) -> Result<Value, Error> {
+        let want_vacuum = match params.get("vacuum_solve").filter(|v| !v.is_null()) {
+            Some(v) => {
+                v.as_bool().ok_or_else(|| Error::invalid("transmission_line: 'vacuum_solve' must be a boolean"))?
+            }
+            None => false,
+        };
+        let stripped;
+        let forwarded = if let Some(obj) = params.as_object() {
+            let mut m = obj.clone();
+            m.remove("vacuum_solve");
+            stripped = Value::Object(m);
+            &stripped
+        } else {
+            params
+        };
+        let has_ref = forwarded.get("c0_per_m").is_some_and(|v| !v.is_null())
+            || forwarded.get("vacuum_result").is_some_and(|v| !v.is_null());
+        let vac_res =
+            if want_vacuum && !has_ref { Some(self.solve_electrostatic_vacuum(physics, model)?) } else { None };
+        let rep = transmission_line_with_vacuum_and_params(model.mesh(), result, vac_res.as_ref(), forwarded)?;
+        serde_json::to_value(rep).map_err(|e| Error::invalid(format!("transmission_line serialize: {e}")))
+    }
+
+    fn solve_electrostatic_vacuum(&self, physics: &str, model: &MeshedModel) -> Result<SolveResult, Error> {
+        #[cfg(not(feature = "dfs"))]
+        {
+            let _ = (physics, model);
+            Err(Error::Unsupported(
+                "transmission_line vacuum_solve requires nyx-engine built with the `dfs` physics feature".into(),
+            ))
+        }
+        #[cfg(feature = "dfs")]
+        {
+            let spec = self
+                .project
+                .spec(physics)
+                .ok_or_else(|| Error::invalid(format!("no problem specification stored for '{physics}'")))?
+                .clone();
+            let mut ctx = Ctx::new(model);
+            ctx.library = self.library().ok();
+            ctx.temperature = spec.params.get("temperature").and_then(Value::as_f64);
+            let mut problem = nyx_dfs::decode(&spec, &ctx)?;
+            problem.adapt_passes = 1;
+            problem.materials.default.insert("eps_r".into(), 1.0);
+            problem.materials.default.remove("eps_r_im");
+            problem.materials.default.remove("tan_delta");
+            for d in &model.labels().domains {
+                let props = problem.materials.domains.entry(d.id).or_default();
+                props.insert("eps_r".into(), 1.0);
+                props.remove("eps_r_im");
+                props.remove("tan_delta");
+            }
+            for props in problem.materials.domains.values_mut() {
+                props.insert("eps_r".into(), 1.0);
+                props.remove("eps_r_im");
+                props.remove("tan_delta");
+            }
+            for an in problem.materials.aniso.values_mut() {
+                an.permittivity = None;
+                an.permittivity_im = None;
+            }
+            let progress = femcore::progress::current().unwrap_or_else(femcore::progress::Progress::new);
+            let _guard = femcore::progress::install(&progress);
+            nyx_dfs::run(model.mesh(), &problem, &progress)
+        }
+    }
+
+    fn populate_post_params(
         &self,
         analysis: &str,
         physics: &str,
@@ -1370,8 +1490,21 @@ impl Engine {
                 dn_map.entry(id.to_string()).or_insert_with(|| json!(name));
             }
         }
+        if matches!(analysis, "wall_loss" | "cavity_metrics") {
+            let bn_entry = obj.entry("boundary_names").or_insert_with(|| json!({}));
+            if let Some(bn_map) = bn_entry.as_object_mut() {
+                for (id, name) in model.boundary_name_map() {
+                    bn_map.entry(id.to_string()).or_insert_with(|| json!(name));
+                }
+            }
+        }
 
         let spec_opt = self.project.spec(physics);
+        if analysis == "dissipation" {
+            self.populate_dissipation_post_params(physics, model, result, spec_opt, &mut obj);
+            return Value::Object(obj);
+        }
+
         let sol_idx = obj.get("solution").and_then(Value::as_u64).unwrap_or(0) as usize;
         let is_freq_eig =
             matches!(result.study.as_str(), "cavity" | "axisymmetric_modes" | "bloch_bands" | "eigenfrequency");
@@ -1398,9 +1531,55 @@ impl Engine {
                         .or_else(|| infer_spec_opt_freq_hz(s).map(|f| C0 / f))
                 })
             });
-        if !obj.contains_key("wavelength_m") && !obj.contains_key("wavelength_um") {
+        if matches!(analysis, "thermo_optic" | "mode_volume")
+            && !obj.contains_key("wavelength_m")
+            && !obj.contains_key("wavelength_um")
+        {
             if let Some(lam) = inferred_lam.filter(|w| w.is_finite() && *w > 0.0) {
                 obj.insert("wavelength_m".into(), json!(lam));
+            }
+        }
+        if matches!(analysis, "wall_loss" | "cavity_metrics") {
+            if !obj.contains_key("freq_hz") && !obj.contains_key("f_hz") {
+                if let Some(f_hz) = spec_opt.and_then(infer_spec_opt_freq_hz) {
+                    let has_sol_freq = result
+                        .solutions
+                        .get(sol_idx)
+                        .and_then(|s| s.eigenvalue.map(|e| e[0]).or(s.value))
+                        .is_some_and(|f| f.is_finite() && f > 0.0);
+                    if !has_sol_freq {
+                        obj.insert("freq_hz".into(), json!(f_hz));
+                    }
+                } else if !obj.contains_key("wavelength_m") && !obj.contains_key("wavelength_um") {
+                    if let Some(lam) = inferred_lam.filter(|w| w.is_finite() && *w > 0.0) {
+                        obj.insert("wavelength_m".into(), json!(lam));
+                    }
+                }
+            }
+            if !obj.contains_key("axisymmetric") {
+                let is_axisym = result.study == "axisymmetric_modes"
+                    || spec_opt.is_some_and(|s| {
+                        s.study.kind == "axisymmetric_modes"
+                            || s.study.params.get("axisymmetric").and_then(Value::as_bool) == Some(true)
+                    });
+                if is_axisym {
+                    obj.insert("axisymmetric".into(), json!(true));
+                } else if model.mesh().dim() == 3 {
+                    obj.insert("axisymmetric".into(), json!(false));
+                }
+            }
+            if !obj.contains_key("azimuthal_order") {
+                if let Some(m_az) = result.scalar("azimuthal_order").or_else(|| {
+                    spec_opt.and_then(|s| {
+                        s.study
+                            .params
+                            .get("azimuthal_order")
+                            .or_else(|| s.study.params.get("m"))
+                            .and_then(Value::as_f64)
+                    })
+                }) {
+                    obj.insert("azimuthal_order".into(), json!(m_az));
+                }
             }
         }
 
@@ -1423,37 +1602,39 @@ impl Engine {
                 .unwrap_or(293.15);
 
             let mut dn_dt_by_id: std::collections::BTreeMap<i32, f64> = std::collections::BTreeMap::new();
-            for (region, assign) in &spec.materials {
-                let Ok(ids) = LabelResolver::domains(model, region) else { continue };
-                match assign {
-                    MaterialAssign::Named(name) | MaterialAssign::Oriented { material: name, .. } => {
-                        if let Some(lib_ref) = lib.as_ref() {
-                            if let Ok(mat) = lib_ref.require(name) {
-                                if let Some(opt) = mat.optical.as_ref() {
-                                    mat_ref_temp.get_or_insert(opt.reference_temperature);
-                                    let lam = inferred_lam.unwrap_or(1.55e-6);
-                                    let slope = match (
-                                        opt.nk(0, lam, Some(t_eval + 0.5)),
-                                        opt.nk(0, lam, Some(t_eval - 0.5)),
-                                    ) {
-                                        (Ok(hi), Ok(lo)) => hi.0 - lo.0,
-                                        _ => opt.axes.model(0).dn_dt,
-                                    };
-                                    for id in ids {
-                                        dn_dt_by_id.insert(id, slope);
+            if matches!(analysis, "thermo_optic" | "mode_volume") {
+                for (region, assign) in &spec.materials {
+                    let Ok(ids) = LabelResolver::domains(model, region) else { continue };
+                    match assign {
+                        MaterialAssign::Named(name) | MaterialAssign::Oriented { material: name, .. } => {
+                            if let Some(lib_ref) = lib.as_ref() {
+                                if let Ok(mat) = lib_ref.require(name) {
+                                    if let Some(opt) = mat.optical.as_ref() {
+                                        mat_ref_temp.get_or_insert(opt.reference_temperature);
+                                        let lam = inferred_lam.unwrap_or(1.55e-6);
+                                        let slope = match (
+                                            opt.nk(0, lam, Some(t_eval + 0.5)),
+                                            opt.nk(0, lam, Some(t_eval - 0.5)),
+                                        ) {
+                                            (Ok(hi), Ok(lo)) => hi.0 - lo.0,
+                                            _ => opt.axes.model(0).dn_dt,
+                                        };
+                                        for id in ids {
+                                            dn_dt_by_id.insert(id, slope);
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
-                    MaterialAssign::Props(m) => {
-                        if let Some(&slope) = m.get("dn_dT").or_else(|| m.get("dn_dt")) {
-                            for id in ids {
-                                dn_dt_by_id.insert(id, slope);
+                        MaterialAssign::Props(m) => {
+                            if let Some(&slope) = m.get("dn_dT").or_else(|| m.get("dn_dt")) {
+                                for id in ids {
+                                    dn_dt_by_id.insert(id, slope);
+                                }
                             }
                         }
+                        MaterialAssign::PropsTensor(_) => {}
                     }
-                    MaterialAssign::PropsTensor(_) => {}
                 }
             }
 
@@ -1483,6 +1664,21 @@ impl Engine {
                             }
                             if is_pml {
                                 mobj.entry("is_pml").or_insert_with(|| json!(true));
+                            }
+                        }
+                    }
+                }
+                if matches!(analysis, "wall_loss" | "cavity_metrics") {
+                    for d in &model.labels().domains {
+                        if let Some(mu_r) =
+                            mats.get(d.id, "mu_r").filter(|m| m.is_finite() && *m > 0.0 && (*m - 1.0).abs() > 1e-12)
+                        {
+                            let doms = obj.entry("domains").or_insert_with(|| json!({}));
+                            if let Some(dmap) = doms.as_object_mut() {
+                                let entry = dmap.entry(d.name.clone()).or_insert_with(|| json!({}));
+                                if let Some(mobj) = entry.as_object_mut() {
+                                    mobj.entry("mu_r").or_insert_with(|| json!(mu_r));
+                                }
                             }
                         }
                     }
@@ -1518,6 +1714,156 @@ impl Engine {
         }
 
         Value::Object(obj)
+    }
+
+    fn populate_dissipation_post_params(
+        &self,
+        physics: &str,
+        model: &MeshedModel,
+        result: &SolveResult,
+        spec_opt: Option<&ProblemSpec>,
+        obj: &mut serde_json::Map<String, Value>,
+    ) {
+        let Some(spec) = spec_opt else { return };
+        if !obj.contains_key("temperature_k") && !obj.contains_key("T_K") && !obj.contains_key("t_k") {
+            if let Some(t_k) = spec
+                .params
+                .get("temperature")
+                .or_else(|| spec.study.params.get("temperature"))
+                .and_then(Value::as_f64)
+                .filter(|t| t.is_finite() && *t > 0.0)
+            {
+                obj.insert("temperature_k".into(), json!(t_k));
+            }
+        }
+        if !obj.contains_key("freq_hz") && !obj.contains_key("f_hz") {
+            if let Some(f_hz) = spec
+                .study
+                .params
+                .get("freq_hz")
+                .or_else(|| spec.study.params.get("freq"))
+                .or_else(|| spec.params.get("freq_hz"))
+                .and_then(Value::as_f64)
+                .or_else(|| result.scalar("frequency"))
+                .filter(|f| f.is_finite() && *f > 0.0)
+            {
+                obj.insert("freq_hz".into(), json!(f_hz));
+            }
+        }
+        if !obj.contains_key("axisymmetric") {
+            let is_axisym = result.study.contains("axisym")
+                || spec.study.kind.contains("axisym")
+                || spec.study.params.get("axisymmetric").and_then(Value::as_bool) == Some(true);
+            if is_axisym {
+                obj.insert("axisymmetric".into(), json!(true));
+            }
+        }
+        if !obj.contains_key("plane") {
+            if let Some(p) = spec.study.params.get("plane").and_then(Value::as_str) {
+                obj.insert("plane".into(), json!(p));
+            }
+        }
+        if !obj.contains_key("thickness_m") && !obj.contains_key("thickness") {
+            if let Some(th) =
+                spec.study.params.get("thickness").and_then(Value::as_f64).filter(|x| x.is_finite() && *x > 0.0)
+            {
+                obj.insert("thickness_m".into(), json!(th));
+            }
+        }
+        if !obj.contains_key("inactive") {
+            let mut inact = BTreeSet::new();
+            for bc in &spec.bcs {
+                if matches!(bc.kind.as_str(), "pml" | "infinite_element" | "inactive") {
+                    if let Ok(ids) = LabelResolver::domains(model, &bc.on) {
+                        inact.extend(ids);
+                    }
+                }
+            }
+            if !inact.is_empty() {
+                obj.insert("inactive".into(), json!(inact.into_iter().collect::<Vec<_>>()));
+            }
+        }
+
+        let has_top_e = ["e_pa", "E", "youngs_modulus_pa"].iter().any(|k| obj.get(*k).is_some_and(|v| !v.is_null()));
+        let has_top_nu = ["nu", "sigma", "poisson_ratio"].iter().any(|k| obj.get(*k).is_some_and(|v| !v.is_null()));
+        let has_top_phi =
+            ["phi", "loss_angle", "loss_angles"].iter().any(|k| obj.get(*k).is_some_and(|v| !v.is_null()));
+
+        let lib = self.library().ok();
+        let mut inline_phi: std::collections::BTreeMap<i32, f64> = std::collections::BTreeMap::new();
+        for (region, assign) in &spec.materials {
+            if let MaterialAssign::Props(m) = assign {
+                if let Some(&phi) = m
+                    .get("phi")
+                    .or_else(|| m.get("loss_angle"))
+                    .or_else(|| m.get("loss_factor"))
+                    .filter(|p| p.is_finite() && **p >= 0.0)
+                {
+                    if let Ok(ids) = LabelResolver::domains(model, region) {
+                        for id in ids {
+                            inline_phi.insert(id, phi);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut ctx = Ctx::new(model);
+        ctx.library = lib;
+        ctx.temperature = obj.get("temperature_k").and_then(Value::as_f64);
+        let props = self.registry.get(physics).map(|p| p.properties()).unwrap_or_default();
+        if let Ok(mats) = nyx_physics::decode::materials_by_label(spec, &ctx, &props) {
+            for d in &model.labels().domains {
+                let id_key = d.id.to_string();
+                let user_dom = obj.get("domains").and_then(Value::as_object);
+                let user_has_key = |keys: &[&str]| -> bool {
+                    user_dom.is_some_and(|dm| {
+                        [id_key.as_str(), d.name.as_str()].iter().any(|k| {
+                            dm.get(*k)
+                                .and_then(Value::as_object)
+                                .is_some_and(|m| keys.iter().any(|pk| m.contains_key(*pk)))
+                        })
+                    })
+                };
+                let e_opt = if !has_top_e && !user_has_key(&["e_pa", "E", "youngs_modulus_pa"]) {
+                    mats.get(d.id, "E").filter(|x| x.is_finite() && *x > 0.0)
+                } else {
+                    None
+                };
+                let nu_opt = if !has_top_nu && !user_has_key(&["nu", "sigma", "poisson_ratio"]) {
+                    mats.get(d.id, "nu").filter(|x| x.is_finite() && *x > -1.0 && *x < 0.5)
+                } else {
+                    None
+                };
+                let phi_opt = if !has_top_phi && !user_has_key(&["phi", "loss_angle"]) {
+                    mats.aniso
+                        .get(&d.id)
+                        .and_then(|an| an.loss_factor)
+                        .or_else(|| inline_phi.get(&d.id).copied())
+                        .filter(|p| p.is_finite() && *p >= 0.0)
+                } else {
+                    None
+                };
+                if e_opt.is_none() && nu_opt.is_none() && phi_opt.is_none() {
+                    continue;
+                }
+                let doms = obj.entry("domains").or_insert_with(|| json!({}));
+                if let Some(dmap) = doms.as_object_mut() {
+                    let entry = dmap.entry(d.name.clone()).or_insert_with(|| json!({}));
+                    if let Some(mobj) = entry.as_object_mut() {
+                        if let Some(e) = e_opt {
+                            mobj.entry("e_pa").or_insert_with(|| json!(e));
+                        }
+                        if let Some(nu) = nu_opt {
+                            mobj.entry("nu").or_insert_with(|| json!(nu));
+                        }
+                        if let Some(phi) = phi_opt {
+                            mobj.entry("phi").or_insert_with(|| json!(phi));
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

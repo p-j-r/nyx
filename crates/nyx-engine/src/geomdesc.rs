@@ -146,8 +146,8 @@ pub fn all() -> Vec<OpDesc> {
             req("radii", Exprs(2), "semi-axes along the rotated x and z"),
             opt("angle_deg", Expr, "rotation in degrees", json!(0.0)),
         ]),
-        d("Polygon", "Polygon", "A closed polygon in the x-z cross-section; counter-clockwise or clockwise. Edge i goes from point i to point i+1.", Shape, &[2], vec![
-            req("pts", Points(2), "the corners (x, z)"),
+        d("Polygon", "Polygon", "A closed polygon or open polyline/segment in the x-z cross-section. Use >= 3 points for a closed domain polygon, or >= 2 points as an open wire input to 2D `Sheet`. Edge i goes from point i to point i+1.", Shape, &[2], vec![
+            req("pts", Points(2), "the vertices (x, z)"),
             opt("names", TextList, "role names of the edges (default e0, e1, ...), used in boundary names", json!([])),
         ]),
         d("Polygons", "Polygon batch", "A batch of outer polygon rings and optional hole rings in 2D or 3D, with Ramer-Douglas-Peucker closed-ring simplification (shared corners pinned), 1-DOF endpoint-anchored circular arc fitting, and minimum hole area filtering.", Shape, &[2, 3], vec![
@@ -212,11 +212,11 @@ pub fn all() -> Vec<OpDesc> {
             opt("axis", Axis, "optional axis when sections are ordered along a coordinate axis", Value::Null),
             opt("interp", LoftInterp, "axial interpolation law (`Linear`, `CatmullRom`, `CubicSplineC2`, `SmoothStepC2`)", json!("CatmullRom")),
         ]),
-        d("Sheet", "2D sheet or conformal slab in 3D", "Embeds a 2D profile or boolean feature at plane z (3D) as a zero-thickness conductive sheet (default) or a conformal finite-thickness conductor slab (`thickness > 0`) with optional substrate over-etch trench (`etch_depth > 0`).", Build, &[3], vec![
-            req("input", Feature, "the 2D profile or boolean feature"),
-            opt("z", Expr, "z coordinate of the sheet plane in metres", json!(0.0)),
-            opt("thickness", Expr, "conformal metal film thickness above z in metres (0 for zero-thickness sheet)", json!(0.0)),
-            opt("etch_depth", Expr, "substrate over-etch trench depth below z in metres (0 for unetched interface)", json!(0.0)),
+        d("Sheet", "Zero-thickness sheet or conformal slab", "Embeds a 2D open/closed wire or profile at offset z in 2D (`dim = 2`, zero-thickness interior/boundary 1D sheet edges with `thickness = 0`, `etch_depth = 0`), or embeds a 2D profile/boolean at plane z in 3D (`dim = 3`) as a zero-thickness conductive sheet (`thickness = 0`) or a conformal finite-thickness conductor slab (`thickness > 0`) with optional substrate over-etch trench (`etch_depth > 0`).", Build, &[2, 3], vec![
+            req("input", Feature, "the 2D profile, open polygon/polyline, or boolean feature"),
+            opt("z", Expr, "z coordinate of the 3D sheet plane, or 2D local z shift, in metres", json!(0.0)),
+            opt("thickness", Expr, "3D conformal metal film thickness above z in metres (must be 0 in 2D or for zero-thickness sheets)", json!(0.0)),
+            opt("etch_depth", Expr, "3D substrate over-etch trench depth below z in metres (0 for unetched interface)", json!(0.0)),
         ]),
         d("Transform", "Transform", "Moves, rotates, mirrors or scales a feature; the steps apply in order.", Build, &[2, 3], vec![
             req("input", Feature, "the feature to transform"),
@@ -338,7 +338,7 @@ fn ty_schema(t: Ty) -> Value {
         Ty::Expr => expr_schema(),
         Ty::Exprs(n) => json!({ "type": "array", "items": expr_schema(), "minItems": n, "maxItems": n }),
         Ty::Points(n) => {
-            json!({ "type": "array", "items": { "type": "array", "items": expr_schema(), "minItems": n, "maxItems": n }, "minItems": 3 })
+            json!({ "type": "array", "items": { "type": "array", "items": expr_schema(), "minItems": n, "maxItems": n }, "minItems": 2 })
         }
         Ty::Rings(n) => {
             json!({ "type": "array", "items": { "type": "array", "items": { "type": "array", "items": expr_schema(), "minItems": n, "maxItems": n }, "minItems": 3 } })

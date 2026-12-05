@@ -165,10 +165,10 @@ fn integrate_cell_p1_2d(mesh: &Mesh, q_cell_p1: &[f64]) -> f64 {
     let disc = discretise(mesh).unwrap();
     let geo = femcore::fem::geometry(&disc);
     let mut tot = 0.0_f64;
-    for ci in 0..disc.n_cells() {
+    for (ci, &vol) in geo.vol.iter().enumerate().take(disc.n_cells()) {
         let base = ci * 3;
         let avg = (q_cell_p1[base] + q_cell_p1[base + 1] + q_cell_p1[base + 2]) / 3.0;
-        tot += geo.vol[ci] * avg;
+        tot += vol * avg;
     }
     tot
 }

@@ -634,10 +634,13 @@ fn reduce_p2_interior_extremum_and_quadrature_warning() {
         "{int_ans}"
     );
 
-    // Quadrature warning: degree-2 polynomial `p` emits no warnings; non-poly/deg-6 formulas warn without double pass.
-    let exact_int = c(&mut e, "integrate", json!({ "expr": "p", "physics": "pik" }));
-    assert!(exact_int.get("warnings").is_none(), "{exact_int}");
-    for expr in ["sqrt(p)", "p * p * p", "p / (p + 2.0)"] {
+    // Quadrature warning: degree-2 `p` and degree-6 `p * p * p` (O1-5 degree-6 rule on 2D Tri) emit no warnings;
+    // degree > 8 and non-polynomial formulas still emit `low_quadrature_order_for_formula` without double pass.
+    for expr in ["p", "p * p * p"] {
+        let exact_int = c(&mut e, "integrate", json!({ "expr": expr, "physics": "pik" }));
+        assert!(exact_int.get("warnings").is_none(), "{expr}: {exact_int}");
+    }
+    for expr in ["sqrt(p)", "p * p * p * p * p", "p / (p + 2.0)"] {
         let non_poly = c(&mut e, "integrate", json!({ "expr": expr, "physics": "pik" }));
         assert_eq!(non_poly["warnings"][0]["code"], "low_quadrature_order_for_formula", "{expr}: {non_poly}");
     }
