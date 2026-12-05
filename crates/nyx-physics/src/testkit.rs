@@ -107,6 +107,17 @@ pub fn golden(dir: &std::path::Path, name: &str, r: &SolveResult, tol: f64) {
         "Ex share ",
         "Ey share ",
         "Ez share ",
+        "x share ",
+        "y share ",
+        "z share ",
+        "x variation share ",
+        "parity ",
+        "elastic energy share ",
+        "geometric energy share ",
+        "dilution factor ",
+        "P_in",
+        "mechanical energy share ",
+        "electrical energy share ",
         "share in domain ",
         "layer fraction ",
         "f re ",
@@ -247,8 +258,8 @@ pub fn cell_fields_reproduce_the_plot_fields_mixed(mixed: &femcore::mesh::mixed:
             assert_eq!(f.nloc, stride, "{}", f.name);
             assert_eq!(f.re.len(), mixed.n_cells() * stride, "{}", f.name);
             assert!(f.im.is_empty() || f.im.len() == f.re.len(), "{}", f.name);
-            for mc in 0..mixed.n_cells() {
-                let nloc = femcore::fem_mixed::lagrange_nloc(mixed.cell_types[mc], space);
+            for (mc, &ct) in mixed.cell_types.iter().enumerate().take(mixed.n_cells()) {
+                let nloc = femcore::fem_mixed::lagrange_nloc(ct, space);
                 for a in 0..nloc {
                     let idx = mc * stride + a;
                     assert!(f.re[idx].is_finite(), "{} cell {mc} slot {a} re non-finite", f.name);
