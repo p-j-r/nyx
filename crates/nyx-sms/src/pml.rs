@@ -1748,6 +1748,8 @@ pub fn pml_fields(mesh: &Discretisation, asm: &PmlAssembly, solved: &PmlSolve) -
     );
     let (diagnostics, error_budget) = diag.finish();
     Ok(SolveResult {
+        physics: "sms".into(),
+        study: "eigenfrequency".into(),
         order: order as u8,
         dim: d as u8,
         solutions,
@@ -1821,6 +1823,8 @@ fn pml_fields_mixed(
     );
     let (diagnostics, error_budget) = diag.finish();
     Ok(SolveResult {
+        physics: "sms".into(),
+        study: "eigenfrequency".into(),
         order: order as u8,
         dim: d as u8,
         solutions,

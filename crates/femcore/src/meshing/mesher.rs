@@ -49,6 +49,15 @@ pub(crate) struct Fill<'a> {
     pub owner: Box<dyn Fn([f64; 2]) -> bool + 'a>,
 }
 
+/// 2D periodic chain-part pair `(src_part, dst_part, shift)` (`p_dst = p_src + shift`) mirrored
+/// deterministically after Spade Ruppert refinement (`G7-2`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PeriodicEdge2 {
+    pub src_part: usize,
+    pub dst_part: usize,
+    pub shift: [f64; 2],
+}
+
 pub(crate) struct MeshParams {
     /// global element size (the area limit of the refinement)
     pub h: f64,
@@ -64,6 +73,8 @@ pub(crate) struct MeshParams {
     pub strict_mesh: bool,
     /// optional upper cap on 2D cell / additional vertex budget
     pub max_cells: Option<usize>,
+    /// paired 2D periodic boundary chain parts mirrored after Ruppert refinement
+    pub periodic_edges: Vec<PeriodicEdge2>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -350,7 +361,7 @@ impl OctaveFillGrid {
         let by_lo = self.base_cell(p[1] - r_pad);
         let by_hi = self.base_cell(p[1] + r_pad);
 
-        // 1. Active octaves `m >= k`: window `(cx_lo..=cx_hi) x (cy_lo..=cy_hi)` is guaranteed <= 5x5 cells
+        // 1. Active octaves `m >= k`: window `(cx_lo..=cx_hi) x (cy_lo..=cy_hi)` spans <= 6x6 cells (exact power-of-two `h` with `r_pad`)
         for m in k..self.levels.len() {
             let lvl = &self.levels[m];
             if lvl.pts.is_empty() {
@@ -358,7 +369,7 @@ impl OctaveFillGrid {
             }
             let (cx_lo, cx_hi) = (bx_lo >> m, bx_hi >> m);
             let (cy_lo, cy_hi) = (by_lo >> m, by_hi >> m);
-            debug_assert!(cx_hi - cx_lo <= 4 && cy_hi - cy_lo <= 4);
+            debug_assert!(cx_hi - cx_lo <= 5 && cy_hi - cy_lo <= 5);
             for cx in cx_lo..=cx_hi {
                 for cy in cy_lo..=cy_hi {
                     if let Some(bucket) = lvl.pts.get(&(cx, cy)) {
@@ -742,6 +753,172 @@ pub(crate) fn mesh_chains_with_seeds(
         crate::progress::note(format!(
             "2D cross-terminal bridging guard split {bridging_splits_total} bridging edge(s)"
         ));
+    }
+
+    // G7-2: Deterministically mirror any Ruppert-split vertices along 2D periodic constraint edges
+    // onto their paired periodic edge in a convergence loop before extracting the 2D mesh.
+    if !mp.periodic_edges.is_empty() {
+        let mut active_parts: HashSet<usize> = HashSet::new();
+        for pe in &mp.periodic_edges {
+            active_parts.insert(pe.src_part);
+            active_parts.insert(pe.dst_part);
+        }
+        let part_tol_phys = (1e-6 * scale).max(1e-15 * scale);
+        let pair_tol_nrm = 1e-8_f64;
+        let pair_tol_nrm2 = pair_tol_nrm * pair_tol_nrm;
+        let seg_tol_nrm = 1e-6_f64;
+        let mut cand_segs: Vec<usize> = Vec::new();
+        for _mirror_pass in 0..16 {
+            let nv = cdt.num_vertices();
+            let mut on_constraint = vec![false; nv];
+            for e in cdt.undirected_edges() {
+                if e.is_constraint_edge() {
+                    let [va, vb] = e.vertices();
+                    on_constraint[va.fix().index()] = true;
+                    on_constraint[vb.fix().index()] = true;
+                }
+            }
+            let mut pts_by_part: HashMap<usize, Vec<[f64; 2]>> = HashMap::new();
+            for (vi, &is_c) in on_constraint.iter().enumerate() {
+                if !is_c {
+                    continue;
+                }
+                let vp = cdt
+                    .vertex(spade::handles::FixedVertexHandle::from_index(vi))
+                    .position();
+                let pn = [vp.x, vp.y];
+                let p_phys = den(pn);
+                seg_bvh.candidates_within(p_phys, part_tol_phys, &mut cand_segs);
+                for &si in &cand_segs {
+                    let s = &seg_bvh.segs[si];
+                    if active_parts.contains(&s.part)
+                        && dist_point_segment(p_phys, s.a, s.b) <= part_tol_phys
+                    {
+                        let list = pts_by_part.entry(s.part).or_default();
+                        if !list.iter().any(|q| {
+                            (q[0] - pn[0]).powi(2) + (q[1] - pn[1]).powi(2) <= pair_tol_nrm2
+                        }) {
+                            list.push(pn);
+                        }
+                    }
+                }
+            }
+            let mut missing: Vec<(usize, [f64; 2])> = Vec::new();
+            for pe in &mp.periodic_edges {
+                let shift_nrm = [pe.shift[0] / scale, pe.shift[1] / scale];
+                if let Some(src_pts) = pts_by_part.get(&pe.src_part) {
+                    let dst_pts = pts_by_part.get(&pe.dst_part);
+                    for &ps in src_pts {
+                        let want = [ps[0] + shift_nrm[0], ps[1] + shift_nrm[1]];
+                        let exists = dst_pts.is_some_and(|dp| {
+                            dp.iter().any(|q| {
+                                (q[0] - want[0]).powi(2) + (q[1] - want[1]).powi(2) <= pair_tol_nrm2
+                            })
+                        });
+                        if !exists {
+                            let want_phys = den(want);
+                            seg_bvh.candidates_within(want_phys, part_tol_phys, &mut cand_segs);
+                            if cand_segs.iter().any(|&si| {
+                                let s = &seg_bvh.segs[si];
+                                s.part == pe.dst_part
+                                    && dist_point_segment(want_phys, s.a, s.b) <= part_tol_phys
+                            }) {
+                                missing.push((pe.dst_part, want));
+                            }
+                        }
+                    }
+                }
+                if let Some(dst_pts) = pts_by_part.get(&pe.dst_part) {
+                    let src_pts = pts_by_part.get(&pe.src_part);
+                    for &pd in dst_pts {
+                        let want = [pd[0] - shift_nrm[0], pd[1] - shift_nrm[1]];
+                        let exists = src_pts.is_some_and(|sp| {
+                            sp.iter().any(|q| {
+                                (q[0] - want[0]).powi(2) + (q[1] - want[1]).powi(2) <= pair_tol_nrm2
+                            })
+                        });
+                        if !exists {
+                            let want_phys = den(want);
+                            seg_bvh.candidates_within(want_phys, part_tol_phys, &mut cand_segs);
+                            if cand_segs.iter().any(|&si| {
+                                let s = &seg_bvh.segs[si];
+                                s.part == pe.src_part
+                                    && dist_point_segment(want_phys, s.a, s.b) <= part_tol_phys
+                            }) {
+                                missing.push((pe.src_part, want));
+                            }
+                        }
+                    }
+                }
+            }
+            if missing.is_empty() {
+                break;
+            }
+            missing.sort_by(|a, b| {
+                a.1[0]
+                    .total_cmp(&b.1[0])
+                    .then_with(|| a.1[1].total_cmp(&b.1[1]))
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            let mut deduped: Vec<[f64; 2]> = Vec::with_capacity(missing.len());
+            for &(_, p) in &missing {
+                if !deduped
+                    .iter()
+                    .any(|q| (q[0] - p[0]).powi(2) + (q[1] - p[1]).powi(2) <= pair_tol_nrm2)
+                {
+                    deduped.push(p);
+                }
+            }
+            let mut any_inserted = false;
+            for want in deduped {
+                // Locate the constraint edge containing `want` (if any) and split it cleanly so
+                // sub-ULP rounding offsets never trap a micro-sliver alongside an unsplit constraint.
+                let mut host_edge = None;
+                let mut best_d = seg_tol_nrm;
+                for e in cdt.undirected_edges() {
+                    if !e.is_constraint_edge() {
+                        continue;
+                    }
+                    let [va, vb] = e.vertices();
+                    let (pa, pb) = (va.position(), vb.position());
+                    let (a, b) = ([pa.x, pa.y], [pb.x, pb.y]);
+                    let da = (want[0] - a[0]).powi(2) + (want[1] - a[1]).powi(2);
+                    let db = (want[0] - b[0]).powi(2) + (want[1] - b[1]).powi(2);
+                    if da <= pair_tol_nrm2 || db <= pair_tol_nrm2 {
+                        host_edge = None;
+                        best_d = -1.0;
+                        break;
+                    }
+                    let d = dist_point_segment(want, a, b);
+                    if d < best_d {
+                        best_d = d;
+                        host_edge = Some((e.fix(), va.fix(), vb.fix()));
+                    }
+                }
+                if best_d < 0.0 {
+                    continue;
+                }
+                if let Some((eh, va, vb)) = host_edge {
+                    cdt.remove_constraint_edge(eh);
+                    if let Ok(vn) = cdt.insert(Point2::new(want[0], want[1])) {
+                        if vn != va {
+                            cdt.add_constraint_and_split(va, vn, |p| p);
+                        }
+                        if vn != vb {
+                            cdt.add_constraint_and_split(vn, vb, |p| p);
+                        }
+                        any_inserted = true;
+                    } else {
+                        cdt.add_constraint_and_split(va, vb, |p| p);
+                    }
+                } else if cdt.insert(Point2::new(want[0], want[1])).is_ok() {
+                    any_inserted = true;
+                }
+            }
+            if !any_inserted {
+                break;
+            }
+        }
     }
 
     // cells: faces whose centroid is inside some shape (the last containing shape wins)
@@ -1352,6 +1529,112 @@ pub fn sweep_model_3d_axis(
     let md = max_dev.unwrap_or(h_global / 50.0);
     let has_any_fill = layers.iter().any(|(l, _)| l.fill.is_some());
 
+    // Lateral periodic translations projected onto the 2D `(au, av)` sweep section (`G7-2`).
+    let lateral_shifts: Vec<[f64; 2]> = ev
+        .periodic_pairs()
+        .iter()
+        .filter_map(|pp| {
+            if pp.translation[axis_idx].abs() > tol {
+                return None;
+            }
+            let s2 = [pp.translation[au], pp.translation[av]];
+            (s2[0].hypot(s2[1]) > tol).then_some(s2)
+        })
+        .collect();
+    let sync_periodic_chains = |chains: &mut [Chain]| -> Vec<PeriodicEdge2> {
+        if lateral_shifts.is_empty() {
+            return Vec::new();
+        }
+        let pair_tol = 64.0 * tol;
+        let mut pairs: Vec<PeriodicEdge2> = Vec::new();
+        let nc = chains.len();
+        let mut dst_taken = vec![false; nc];
+        for &s2 in &lateral_shifts {
+            for si in 0..nc {
+                if dst_taken[si] || chains[si].pts.len() < 2 {
+                    continue;
+                }
+                let sa = chains[si].pts[0];
+                let sb = *chains[si].pts.last().unwrap();
+                let sm = chains[si].pts[chains[si].pts.len() / 2];
+                let (ta, tb, tm) = (
+                    [sa[0] + s2[0], sa[1] + s2[1]],
+                    [sb[0] + s2[0], sb[1] + s2[1]],
+                    [sm[0] + s2[0], sm[1] + s2[1]],
+                );
+                for di in 0..nc {
+                    if di == si || dst_taken[di] || chains[di].pts.len() < 2 {
+                        continue;
+                    }
+                    let da = chains[di].pts[0];
+                    let db = *chains[di].pts.last().unwrap();
+                    let dm = chains[di].pts[chains[di].pts.len() / 2];
+                    let fwd = (da[0] - ta[0]).hypot(da[1] - ta[1]) <= pair_tol
+                        && (db[0] - tb[0]).hypot(db[1] - tb[1]) <= pair_tol;
+                    let rev = (da[0] - tb[0]).hypot(da[1] - tb[1]) <= pair_tol
+                        && (db[0] - ta[0]).hypot(db[1] - ta[1]) <= pair_tol;
+                    if (fwd || rev)
+                        && (dm[0] - tm[0]).hypot(dm[1] - tm[1]) <= 4.0 * h_global.max(pair_tol)
+                    {
+                        let eh_min = {
+                            let ls = (sb[0] - sa[0]).hypot(sb[1] - sa[1]);
+                            let ns = (chains[si].pts.len() - 1).max(chains[di].pts.len() - 1);
+                            if ns > chains[si].pts.len() - 1 && ls > tol {
+                                // Destination asked for finer sampling: adopt destination count on source first
+                                let mut rev_pts: Vec<[f64; 2]> = if rev {
+                                    chains[di]
+                                        .pts
+                                        .iter()
+                                        .rev()
+                                        .map(|p| [p[0] - s2[0], p[1] - s2[1]])
+                                        .collect()
+                                } else {
+                                    chains[di]
+                                        .pts
+                                        .iter()
+                                        .map(|p| [p[0] - s2[0], p[1] - s2[1]])
+                                        .collect()
+                                };
+                                let last_s = rev_pts.len() - 1;
+                                rev_pts[0] = sa;
+                                rev_pts[last_s] = sb;
+                                chains[si].pts = rev_pts;
+                            }
+                            ls
+                        };
+                        let _ = eh_min;
+                        let mut new_dst: Vec<[f64; 2]> = if rev {
+                            chains[si]
+                                .pts
+                                .iter()
+                                .rev()
+                                .map(|p| [p[0] + s2[0], p[1] + s2[1]])
+                                .collect()
+                        } else {
+                            chains[si]
+                                .pts
+                                .iter()
+                                .map(|p| [p[0] + s2[0], p[1] + s2[1]])
+                                .collect()
+                        };
+                        let last_d = new_dst.len() - 1;
+                        new_dst[0] = da;
+                        new_dst[last_d] = db;
+                        chains[di].pts = new_dst;
+                        dst_taken[di] = true;
+                        pairs.push(PeriodicEdge2 {
+                            src_part: chains[si].part,
+                            dst_part: chains[di].part,
+                            shift: s2,
+                        });
+                        break;
+                    }
+                }
+            }
+        }
+        pairs
+    };
+
     // Build combined 2D (u, v) cross-section mesh in the internal sweep frame (perm[0], perm[1])
     let m2_raw = if ev.complex().axis == axis_idx && ev.complex().stack.is_some() {
         let st = ev.complex().stack.as_ref().unwrap();
@@ -1423,6 +1706,7 @@ pub fn sweep_model_3d_axis(
                 }
             })
             .collect();
+        let periodic_edges = sync_periodic_chains(&mut chains);
         let h_fine_min = cell_h
             .iter()
             .copied()
@@ -1441,6 +1725,7 @@ pub fn sweep_model_3d_axis(
                 max_steiner_multiplier: None,
                 strict_mesh: true,
                 max_cells: None,
+                periodic_edges,
             },
             &|cen| {
                 let c = ov.locate(cen)?;
@@ -1607,6 +1892,7 @@ pub fn sweep_model_3d_axis(
                 None
             }
         };
+        let periodic_edges = sync_periodic_chains(&mut chains);
         mesh_chains(
             &chains,
             &fills,
@@ -1619,6 +1905,7 @@ pub fn sweep_model_3d_axis(
                 max_steiner_multiplier: None,
                 strict_mesh: true,
                 max_cells: None,
+                periodic_edges,
             },
             &locate_grid,
         )?
@@ -1703,6 +1990,55 @@ pub fn sweep_model_3d_axis(
     };
     let sub3 = |a: [f64; 3], b: [f64; 3]| -> [f64; 3] { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] };
 
+    let dompierre_rank: Vec<usize> = {
+        let mut rank: Vec<usize> = (0..n2).collect();
+        if !lateral_shifts.is_empty() {
+            let match_tol = 1e-6 * h_global.max(tol);
+            let mut direct_parent: Vec<Option<u32>> = vec![None; n2];
+            for &s2 in &lateral_shifts {
+                for dv in 0..n2 {
+                    let pd = [m2.points[2 * dv], m2.points[2 * dv + 1]];
+                    let want = [pd[0] - s2[0], pd[1] - s2[1]];
+                    let mut best: Option<(f64, u32)> = None;
+                    for sv in 0..n2 {
+                        if sv == dv {
+                            continue;
+                        }
+                        let ps = [m2.points[2 * sv], m2.points[2 * sv + 1]];
+                        let d = (ps[0] - want[0]).hypot(ps[1] - want[1]);
+                        if d <= match_tol && best.is_none_or(|b| d < b.0) {
+                            best = Some((d, sv as u32));
+                        }
+                    }
+                    if let Some((_, sv)) = best {
+                        direct_parent[dv].get_or_insert(sv);
+                    }
+                }
+            }
+            let max_hops = lateral_shifts.len().min(6);
+            let mut order: Vec<(u32, u32)> = (0..n2 as u32)
+                .map(|v| {
+                    let mut cur = v;
+                    for _ in 0..max_hops {
+                        if let Some(pv) = direct_parent[cur as usize] {
+                            if pv == cur {
+                                break;
+                            }
+                            cur = pv;
+                        } else {
+                            break;
+                        }
+                    }
+                    (cur, v)
+                })
+                .collect();
+            order.sort_unstable();
+            for (r, &(_, v)) in order.iter().enumerate() {
+                rank[v as usize] = r;
+            }
+        }
+        rank
+    };
     let mut cells: Vec<u32> = Vec::new();
     let mut cell_labels: Vec<i32> = Vec::new();
     let mut cell_regions: Vec<u32> = Vec::new();
@@ -1712,7 +2048,7 @@ pub fn sweep_model_3d_axis(
                 continue;
             };
             let mut v = [m2.cell(ti)[0], m2.cell(ti)[1], m2.cell(ti)[2]];
-            v.sort_unstable();
+            v.sort_by_key(|&w| dompierre_rank[w as usize]);
             let (b0, b1, b2) = (vid(v[0], k), vid(v[1], k), vid(v[2], k));
             let (t0, t1, t2) = (vid(v[0], k + 1), vid(v[1], k + 1), vid(v[2], k + 1));
             for mut tet in [[b0, b1, b2, t2], [b0, b1, t1, t2], [b0, t0, t1, t2]] {
@@ -1902,6 +2238,7 @@ mod tests {
                 max_steiner_multiplier: None,
                 strict_mesh: true,
                 max_cells: None,
+                periodic_edges: Vec::new(),
             };
             mesh_chains(&chains, &fills, &mp, &|p| {
                 if p[0] < 0.0 || p[0] > 1.0 || p[1] < 0.0 || p[1] > 1.0 {
@@ -2390,6 +2727,79 @@ mod tests {
         assert!(
             err_wrap.contains("overflow") || err_wrap.contains("exceed"),
             "got: {err_wrap}"
+        );
+    }
+
+    #[test]
+    fn g7_2_mesh_chains_periodic_mirror_convergence_splits_paired_constraint_edges() {
+        use crate::periodic::match_vertices;
+        use crate::props::Periodic;
+
+        // `part = 0` (`x = 0`) starts unsplit with 2 endpoints, while `part = 1` (`x = 1`) carries
+        // 3 interior split vertices; `periodic_edges` mirrors all 3 splits onto `x = 0` and splits
+        // its constraint segments so `match_vertices` succeeds with 5 bijective vertex pairs.
+        let chains = vec![
+            Chain {
+                pts: vec![[0.0, 0.0], [0.0, 1.0]],
+                label: 1,
+                part: 0,
+            },
+            Chain {
+                pts: vec![
+                    [1.0, 0.0],
+                    [1.0, 0.17],
+                    [1.0, 0.43],
+                    [1.0, 0.79],
+                    [1.0, 1.0],
+                ],
+                label: 2,
+                part: 1,
+            },
+            Chain {
+                pts: vec![[0.0, 0.0], [1.0, 0.0]],
+                label: 3,
+                part: 2,
+            },
+            Chain {
+                pts: vec![[0.0, 1.0], [1.0, 1.0]],
+                label: 4,
+                part: 3,
+            },
+        ];
+        let mp = MeshParams {
+            h: 0.5,
+            h_fine_min: 0.5,
+            min_angle_deg: 25.0,
+            lo: [0.0, 0.0],
+            hi: [1.0, 1.0],
+            max_steiner_multiplier: None,
+            strict_mesh: true,
+            max_cells: None,
+            periodic_edges: vec![PeriodicEdge2 {
+                src_part: 0,
+                dst_part: 1,
+                shift: [1.0, 0.0],
+            }],
+        };
+        let (m, rep) = mesh_chains(&chains, &[], &mp, &|p| {
+            (p[0] > 0.0 && p[0] < 1.0 && p[1] > 0.0 && p[1] < 1.0).then_some(1)
+        })
+        .unwrap();
+        assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
+        m.check().unwrap();
+        let matched = match_vertices(
+            &m,
+            &Periodic {
+                source: vec![1],
+                dest: vec![2],
+                phase: 0.0,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            matched.map.len(),
+            5,
+            "all 3 split vertices must mirror onto x = 0"
         );
     }
 }

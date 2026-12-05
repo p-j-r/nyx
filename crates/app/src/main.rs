@@ -88,6 +88,7 @@ fn main() -> eframe::Result {
                nyx --batch FILE [--physics LIST]   Mesh and solve without a window\n\
                nyx check FILE [--json]             Validate a command list or .nys script without running\n\
                nyx run FILE [OPTIONS]              Execute a command list or .nys script headlessly\n\
+                 (--workspace DIR, --no-store, --isolate, --param KEY=VAL, --params JSON, --json, --seconds N, --memory MB, --calls N)\n\
                nyx api <list|show COMMAND>         Print the engine command catalog reference\n\
                nyx material <SUBCOMMAND>           Inspect, evaluate, or import materials\n\
                nyx queue <SUBCOMMAND>              Manage the shared workspace solver queue\n\

@@ -32,7 +32,7 @@ fn kernel(e: &Engine, limits: Limits) -> Kernel {
 }
 
 /// Runs to the end (no time limit) and returns the value.
-fn go(k: &mut Kernel, e: &mut Engine, src: &str) -> Result<Value, String> {
+fn go(k: &mut Kernel, e: &mut Engine, src: &str) -> Result<Value, nyx_script::RunError> {
     match k.run(e, "t.nys", src, None, None, true)? {
         Step::Done(o) => Ok(o.value),
         Step::Running(p) => panic!("still running, waiting for {}", p.waiting),
@@ -851,4 +851,72 @@ fn kernel_extra_roots_allows_additional_roots_and_restores_prior_engine_roots() 
     for d in [pre_root, main_root, extra_root, outside_root] {
         let _ = std::fs::remove_dir_all(&d);
     }
+}
+
+#[test]
+fn run_error_preserves_printed_lines_on_soft_and_fatal_failures_and_run_with_params_forwards_params(
+) {
+    let mut e = Engine::new();
+    let r = root("print-err");
+    let opts = Options {
+        root: r.clone(),
+        worker: Some(PathBuf::from(env!("CARGO_BIN_EXE_nyx-script-worker"))),
+    };
+
+    // 1. Soft runtime error preserves earlier print() lines and call count
+    let err_soft = nyx_script::host::run(
+        &mut e,
+        "fail.nys",
+        "print('alpha')\nnyx.project_info()\nprint('beta')\nraise ValueError('boom')",
+        &Limits::default(),
+        &opts,
+    )
+    .unwrap_err();
+    assert_eq!(
+        err_soft.printed,
+        vec!["alpha".to_string(), "beta".to_string()]
+    );
+    assert_eq!(err_soft.calls, 1);
+    assert!(
+        err_soft.message.contains("ValueError") && err_soft.message.contains("boom"),
+        "{err_soft}"
+    );
+
+    // 2. Fatal call-limit failure in Kernel::settle_session also preserves printed lines
+    let mut k = Kernel::new(
+        &e,
+        Limits {
+            calls: 1,
+            ..Limits::default()
+        },
+        opts.clone(),
+    )
+    .unwrap();
+    let err_fatal = k
+        .run(
+            &mut e,
+            "fatal.nys",
+            "print('before-limit')\nnyx.project_info()\nnyx.project_info()",
+            None,
+            None,
+            true,
+        )
+        .unwrap_err();
+    assert_eq!(err_fatal.printed, vec!["before-limit".to_string()]);
+    assert!(err_fatal.message.contains("call limit"), "{err_fatal}");
+
+    // 3. host::run_with_params forwards `Some(params)` to `Kernel::run`
+    let out = nyx_script::host::run_with_params(
+        &mut e,
+        "params.nys",
+        "print(f\"k={params['k']}\")\n[params['n'] * 2, params['s']]",
+        &json!({ "k": "ok", "n": 21, "s": "hi" }),
+        &Limits::default(),
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(out.printed, vec!["k=ok".to_string()]);
+    assert_eq!(out.value, json!([42, "hi"]));
+
+    let _ = std::fs::remove_dir_all(&r);
 }

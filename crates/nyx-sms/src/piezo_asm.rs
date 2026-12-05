@@ -2811,9 +2811,7 @@ pub fn assemble_piezo_eigen_simplex(mesh: &SimplexMesh, spec: &Problem) -> Resul
         periodic_rels,
     )?;
 
-    if n_modes < 1 || n_modes + 1 >= constraints.n_u_red {
-        return Err("number of modes must be between 1 and the number of free mechanical dofs".into());
-    }
+    crate::diag::check_mode_count_for_dofs(n_modes, constraints.n_u_red, "free mechanical dofs")?;
 
     let diagnostics = resolved_pml.diagnostics.clone();
     let n_u_red = constraints.n_u_red;
@@ -2991,9 +2989,7 @@ pub fn assemble_piezo_eigen_mixed(
         periodic_rels,
     )?;
 
-    if n_modes < 1 || n_modes + 1 >= constraints.n_u_red {
-        return Err("number of modes must be between 1 and the number of free mechanical dofs".into());
-    }
+    crate::diag::check_mode_count_for_dofs(n_modes, constraints.n_u_red, "free mechanical dofs")?;
 
     let diagnostics = resolved_pml.diagnostics.clone();
     let n_u_red = constraints.n_u_red;

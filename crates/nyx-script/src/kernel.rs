@@ -141,6 +141,52 @@ pub enum Step {
     Running(Progress),
 }
 
+/// What a failed script gave back: its error message/traceback together with every line printed before the failure.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunError {
+    pub message: String,
+    pub printed: Vec<String>,
+    pub calls: u64,
+}
+
+impl RunError {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            printed: Vec::new(),
+            calls: 0,
+        }
+    }
+}
+
+impl std::fmt::Display for RunError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for RunError {}
+
+impl From<String> for RunError {
+    fn from(message: String) -> Self {
+        Self::new(message)
+    }
+}
+
+impl From<&str> for RunError {
+    fn from(message: &str) -> Self {
+        Self::new(message)
+    }
+}
+
+impl std::ops::Deref for RunError {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.message
+    }
+}
+
 /// What kind of background work `Poll` tracks.
 enum PollKind {
     Job(u64),
@@ -588,15 +634,15 @@ impl Kernel {
         params: Option<&Value>,
         wait: Option<Duration>,
         allow_destructive: bool,
-    ) -> Result<Step, String> {
+    ) -> Result<Step, RunError> {
         let src = src.strip_prefix('\u{feff}').unwrap_or(src);
         // a branch on a value of the point in a function given as a formula (S6): refused before anything runs, with the line. It reads this
         // script only: a function defined by an earlier script and given as a formula here is not seen
         trace::guard(name, src)?;
         lint::check(name, src, engine)
-            .map_err(|e| format!("the script failed the static check:\n{e}"))?;
+            .map_err(|e| RunError::new(format!("the script failed the static check:\n{e}")))?;
         if let Some(w) = self.waiting() {
-            return Err(format!("a script is still running, waiting for {w}: continue it with script_wait, or abandon it with script_wait cancel"));
+            return Err(RunError::new(format!("a script is still running, waiting for {w}: continue it with script_wait, or abandon it with script_wait cancel")));
         }
         self.active_script_name = name.to_string();
         self.calls = 0;
@@ -622,13 +668,13 @@ impl Kernel {
     }
 
     /// Continues the script that is waiting; at the end of `wait` it may still be.
-    pub fn wait(&mut self, engine: &mut Engine, wait: Option<Duration>) -> Result<Step, String> {
+    pub fn wait(&mut self, engine: &mut Engine, wait: Option<Duration>) -> Result<Step, RunError> {
         if self.paused.is_none() {
-            return Err("no script is running".to_string());
+            return Err(RunError::new("no script is running"));
         }
         let deadline = wait.map(|w| Instant::now() + w);
         let Some(mut s) = self.session.take() else {
-            return Err("the script's session is gone".to_string());
+            return Err(RunError::new("the script's session is gone"));
         };
         let r = self.advance(&mut s, engine, Next::Resume, deadline);
         let r = self.settle_session(s, r);
@@ -762,7 +808,7 @@ impl Kernel {
         src: &str,
         params: &Value,
         deadline: Option<Instant>,
-    ) -> Result<Step, String> {
+    ) -> Result<Step, RunError> {
         self.calls = 0;
         let session_cap = session_suspension_cap(&self.limits) as u64;
         if self.session.is_some()
@@ -790,7 +836,7 @@ impl Kernel {
     }
 
     /// Puts the session back (a script that finished also updates the dump), or drops it when the worker is gone.
-    fn settle_session(&mut self, mut s: Checkout, r: Result<Step, Fail>) -> Result<Step, String> {
+    fn settle_session(&mut self, mut s: Checkout, r: Result<Step, Fail>) -> Result<Step, RunError> {
         match r {
             Ok(step) => {
                 if matches!(step, Step::Done(_)) {
@@ -802,10 +848,16 @@ impl Kernel {
                 Ok(step)
             }
             Err(Fail::Soft(m)) => {
+                let printed = self.take_printed();
                 self.session = Some(s);
-                Err(m)
+                Err(RunError {
+                    message: m,
+                    printed,
+                    calls: self.calls,
+                })
             }
             Err(Fail::Fatal(m)) => {
+                let printed = self.take_printed();
                 let _ = s.terminate();
                 self.paused = None;
                 self.session_suspensions = 0;
@@ -814,13 +866,17 @@ impl Kernel {
                 } else {
                     ""
                 };
-                Err(format!("{m}{back}"))
+                Err(RunError {
+                    message: format!("{m}{back}"),
+                    printed,
+                    calls: self.calls,
+                })
             }
         }
     }
 
     /// Once a script has finished, failed or been abandoned: what it started is cancelled and the engine's globals are put back.
-    fn after(&mut self, engine: &mut Engine, r: &Result<Step, String>) {
+    fn after(&mut self, engine: &mut Engine, r: &Result<Step, RunError>) {
         if !matches!(r, Ok(Step::Running(_))) {
             self.paused = None;
             self.cancel_futures(engine);

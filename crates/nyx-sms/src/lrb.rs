@@ -493,9 +493,7 @@ pub fn assemble_lrb(
     let (d, n1) = (st.d, st.n1);
     let n = d * n1;
     let free = free_dofs(n, &st.fixed);
-    if n_modes < 1 || n_modes + 1 >= free.len() {
-        return Err("number of modes must be between 1 and the number of free dofs".into());
-    }
+    crate::diag::check_mode_count_for_dofs(n_modes, free.len(), "free dofs")?;
     let kf = to_complex(&k.submatrix(&free, &free));
     let mf = to_complex(&m.submatrix(&free, &free));
     let mut cfull = if labels.is_empty() {
@@ -562,7 +560,7 @@ pub fn lrb_fields(mesh: &Discretisation, asm: &LrbAssembly, solved: &LrbSolve) -
             fields,
             cell_fields: cell_fields_of(&cells),
             value: Some(f.re),
-            ..Default::default()
+            eigenvalue: Some([f.re, f.im]),
         });
         nyx_physics::push_mode_scalar(
             &mut scalars,
@@ -572,6 +570,24 @@ pub fn lrb_fields(mesh: &Discretisation, asm: &LrbAssembly, solved: &LrbSolve) -
             "Hz",
             format!("f{} (Hz)", j + 1),
             Scalar::Text(format!("{:.8e} {:+.4e}i", f.re, f.im)),
+        );
+        nyx_physics::push_mode_scalar(
+            &mut scalars,
+            &mut mode_scalars,
+            j,
+            "f re",
+            "Hz",
+            format!("f re {} (Hz)", j + 1),
+            Scalar::Num(f.re),
+        );
+        nyx_physics::push_mode_scalar(
+            &mut scalars,
+            &mut mode_scalars,
+            j,
+            "f im",
+            "Hz",
+            format!("f im {} (Hz)", j + 1),
+            Scalar::Num(f.im),
         );
         if q.is_finite() {
             nyx_physics::push_mode_scalar(
@@ -598,6 +614,8 @@ pub fn lrb_fields(mesh: &Discretisation, asm: &LrbAssembly, solved: &LrbSolve) -
     diag.record_mode_residuals("shift_invert_qep", solved.residuals.clone(), solved.converged, Some(solved.restarts));
     let (diagnostics, error_budget) = diag.finish();
     Ok(SolveResult {
+        physics: "sms".into(),
+        study: "eigenfrequency".into(),
         order: asm.order as u8,
         dim: d as u8,
         solutions,

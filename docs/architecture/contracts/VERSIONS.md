@@ -245,3 +245,6 @@ The file name carries the major version (`.v1.`). A breaking change adds `.v2.` 
 | engine_commands | `engine_commands.v1.json` | 1.53 | 2026-12-05 | additive (ADR 156): `set_coupled_loop` adds `picard_damping` and `brillouin` (`BrillouinLoopConfig` fields) and regenerates `docs/api/{README,set_coupled_loop}.md` |
 | physics_dfs | `physics_dfs.v1.json` | 1.11 | 2026-12-05 | additive (ADR 156): marks `dfs.Q_joule` (`heat_source`) export with `combine: "sum"` for multi-source heat superposition |
 | physics_ems | `physics_ems.v1.json` | 1.17 | 2026-12-05 | additive (ADR 156): marks `ems.Q_opt` (`heat_source`) export with `combine: "sum"` for multi-source heat superposition |
+| physics_ems | `physics_ems.v1.json` | 1.18 | 2026-12-05 | additive (`G6-1`): `cavity` adds optional `f_min` (`>= 0` Hz) parameter to filter static DC / low-frequency modes |
+| physics_sms_result | `physics_sms_result.v1.json` | 1.9 | 2026-12-05 | fix (`O5-2`): populates `physics: "sms"` and `study: "static"` on the `piezo_static` result exemplar |
+| engine_commands | `engine_commands.v1.json` | 1.54 | 2026-12-05 | additive/fix (`O5-1`, `UX-S1-4`): `project_new` adds optional `ephemeral` (`bool`, default `false`) to suppress `auto_store`; `add_tag` exposes `name`, `tag` alias, and optional `feature_name` (`required: ["sel"]`), regenerating `docs/api/{README,add_tag,project_new}.md` |

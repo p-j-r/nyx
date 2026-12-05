@@ -286,7 +286,7 @@ impl PiezoDrivenAssembly {
 
         let phi_solver = DirectSolver::new(&self.k_pp_neg_sub, false)?;
         let rhs_phi: Vec<Vec<C>> = self.b_drive_unscaled.iter().map(|b| b[n_u_red..].to_vec()).collect();
-        let (phi_sols, chk) = phi_solver.solve_many_checked(&self.k_pp_neg_sub, &rhs_phi);
+        let (phi_sols, chk) = phi_solver.try_solve_many_checked(&self.k_pp_neg_sub, &rhs_phi)?;
         for p in 0..p_ports {
             let b_recv_p = self.b_recv_unscaled.as_ref().map_or(&self.b_drive_unscaled[p], |v| &v[p]);
             let b_phi = &b_recv_p[n_u_red..];
@@ -788,7 +788,9 @@ pub fn solve_piezo_driven(mesh: &SimplexMesh, spec: &Problem) -> Result<SolveRes
         &p_norm,
         complex_mode,
     );
-    Ok(finish_driven_result(&asm, out, fields, cell_fields_of(&cells), &u_full_unscaled, t0, spec.order))
+    let mut res = finish_driven_result(&asm, out, fields, cell_fields_of(&cells), &u_full_unscaled, t0, spec.order);
+    crate::diag::finalize_sms_result(spec, &mut res);
+    Ok(res)
 }
 
 /// Solves a coupled piezoelectric `Study::Driven` frequency sweep natively on [`MixedDiscretisation`].
@@ -817,5 +819,7 @@ pub fn solve_piezo_driven_mixed(
         &p_norm,
         complex_mode,
     );
-    Ok(finish_driven_result(&asm, out, fields, cell_fields, &u_full_unscaled, t0, spec.order))
+    let mut res = finish_driven_result(&asm, out, fields, cell_fields, &u_full_unscaled, t0, spec.order);
+    crate::diag::finalize_sms_result(spec, &mut res);
+    Ok(res)
 }

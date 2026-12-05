@@ -365,7 +365,12 @@ impl Engine {
         let mut c = vec![
             cmd("list_commands", "List the commands", "Every command with its title, access and schema.", Read, schema(vec![], &[])),
             cmd("project_new", "New project", "Starts an empty project (dropping the current one, its mesh and results).", Edit,
-                schema(vec![("title", text("project title")), ("dim", int("2 (x-z cross-section, the default) or 3")), ("h", number("global element size in metres"))], &[])),
+                schema(vec![
+                    ("title", text("project title")),
+                    ("dim", int("2 (x-z cross-section, the default) or 3")),
+                    ("h", number("global element size in metres")),
+                    ("ephemeral", json!({ "type": "boolean", "default": false, "description": "when true, marks the project ephemeral so automatic workspace storage (`auto_store`) is suppressed" })),
+                ], &[])),
             cmd("project_info", "Project summary", "Title, geometry size, the problem of each physics, the mesh, the results (and whether they are stale), the store binding and the jobs.", Read, schema(vec![], &[])),
             cmd("project_json", "Project as JSON", "The whole project as JSON text (the file that is saved).", Read, schema(vec![], &[])),
             cmd("project_script", "Project as a script", "The project as a script (Python, `.nys`) that rebuilds it: project_new, set_param (each parameter reads `params`), one add_* per feature, set_mesh, add_material, set_problem, set_active. It does not solve. It is replayed on a scratch engine and offered only when it gives the same project; `form` says how it is written: `commands`, `geometry_json` (the geometry as one set_geometry, for ids and pins that must be kept) or `project_json` (one project_load of the whole project: exact, not readable). Starts with project_new, so over MCP it needs allow_destructive.", Read, schema(vec![], &[])),
@@ -844,7 +849,24 @@ impl Engine {
         ];
         for d in gd::all() {
             let mut s = gd::schema(&d);
-            if let Some(p) = s.get_mut("properties").and_then(Value::as_object_mut) {
+            if d.kind == "Tag" {
+                if let Some(p) = s.get_mut("properties").and_then(Value::as_object_mut) {
+                    p.insert(
+                        "name".into(),
+                        json!({
+                            "type": "string",
+                            "title": "the tag",
+                            "description": "the boundary group tag name delivered to Op::Tag (or pass `tag`)"
+                        }),
+                    );
+                    p.insert("tag".into(), text("alias for `name`: the boundary group tag name"));
+                    p.insert(
+                        "feature_name".into(),
+                        text("optional name for the Tag feature in the feature list; default `tag1`, `tag2`, ..."),
+                    );
+                }
+                s["required"] = json!(["sel"]);
+            } else if let Some(p) = s.get_mut("properties").and_then(Value::as_object_mut) {
                 p.insert("name".into(), text("a name for the feature; default the kind and a number (`rect1`)"));
             }
             c.push(cmd(
@@ -869,6 +891,58 @@ impl Engine {
         let args = &Value::Object(a.clone());
         if let Some(kind) = geom_kind(name) {
             let mut fields = a.clone();
+            if kind == "Tag" {
+                let raw_name = match fields.remove("name") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(s)) => Some(s),
+                    _ => return Err(Error::invalid("`name` must be text")),
+                };
+                let raw_tag = match fields.remove("tag") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(s)) => Some(s),
+                    _ => return Err(Error::invalid("`tag` must be text")),
+                };
+                let raw_feat = match fields.remove("feature_name") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(s)) => Some(s),
+                    _ => return Err(Error::invalid("`feature_name` must be text")),
+                };
+                let (op_tag_name, feat_name) = match (raw_name, raw_tag, raw_feat) {
+                    (Some(n), None, feat) => (Some(n), feat),
+                    (None, Some(t), feat) => (Some(t), feat),
+                    (Some(n), Some(t), None) => {
+                        if n == t {
+                            (Some(t), None)
+                        } else {
+                            (Some(t), Some(n))
+                        }
+                    }
+                    (Some(n), Some(t), Some(f)) => {
+                        if n == t {
+                            (Some(t), Some(f))
+                        } else {
+                            return Err(Error::invalid(
+                                "`add_tag`: pass `name` (or `tag`) for the tag name and `feature_name` for the feature name, not conflicting `name` and `tag`",
+                            ));
+                        }
+                    }
+                    (None, None, feat) => (None, feat),
+                };
+                if let Some(ref t) = op_tag_name {
+                    fields.insert("name".into(), Value::String(t.clone()));
+                }
+                let n = geometry::add_feature(
+                    &mut self.project.geometry,
+                    kind,
+                    feat_name.as_deref(),
+                    &Value::Object(fields),
+                )?;
+                return Ok(json!({
+                    "name": n,
+                    "tag": op_tag_name,
+                    "features": self.project.geometry.features.len()
+                }));
+            }
             let given = fields.remove("name");
             let n = geometry::add_feature(
                 &mut self.project.geometry,
@@ -885,7 +959,13 @@ impl Engine {
                 if dim != 2 && dim != 3 {
                     return Err(Error::invalid("`dim` is 2 or 3"));
                 }
+                let ephemeral = match args.get("ephemeral") {
+                    None | Some(Value::Null) => false,
+                    Some(Value::Bool(b)) => *b,
+                    _ => return Err(Error::invalid("`ephemeral` must be true or false")),
+                };
                 let mut p = Project::new(opt_str(args, "title").unwrap_or("Untitled"), dim as u8);
+                p.ephemeral = ephemeral;
                 if let Some(h) = args.get("h").and_then(Value::as_f64) {
                     p.mesh.h = h;
                 }
@@ -928,7 +1008,22 @@ impl Engine {
                 ok()
             }
             "update_feature" => {
-                geometry::update_feature(&mut self.project.geometry, get_str(args, "name")?, args.get("fields").unwrap_or(&Value::Null))?;
+                let target_name = get_str(args, "name")?;
+                let mut fields_val = args.get("fields").cloned().unwrap_or(Value::Null);
+                let is_tag = self
+                    .project
+                    .geometry
+                    .features
+                    .iter()
+                    .any(|f| f.name == target_name && matches!(f.op, geom::model::Op::Tag { .. }));
+                if is_tag {
+                    if let Some(obj) = fields_val.as_object_mut() {
+                        if let Some(tag_v) = obj.remove("tag") {
+                            obj.entry("name".to_string()).or_insert(tag_v);
+                        }
+                    }
+                }
+                geometry::update_feature(&mut self.project.geometry, target_name, &fields_val)?;
                 ok()
             }
             "remove_feature" => {
@@ -983,16 +1078,7 @@ impl Engine {
                 self.project.need_spec(get_str(args, "physics")?)?.materials.insert(region, m);
                 ok()
             }
-            "add_condition" => {
-                let bc = BcSpec {
-                    on: get_str(args, "on")?.into(),
-                    kind: get_str(args, "kind")?.into(),
-                    params: args.get("params").cloned().unwrap_or(Value::Null),
-                };
-                let spec = self.project.need_spec(get_str(args, "physics")?)?;
-                spec.bcs.push(bc);
-                Ok(json!({ "index": spec.bcs.len() - 1 }))
-            }
+            "add_condition" => self.add_condition(args),
             "remove_condition" => {
                 let i = get_u64(args, "index")? as usize;
                 let spec = self.project.need_spec(get_str(args, "physics")?)?;
@@ -1360,6 +1446,194 @@ impl Engine {
             "the geometry has no region '{region}' (the regions are: {}); add the overlay first",
             names.join(", ")
         )))
+    }
+
+    fn add_condition(&mut self, args: &Value) -> R {
+        let physics_id = get_str(args, "physics")?.to_string();
+        let on_raw = get_str(args, "on")?.to_string();
+        let kind = get_str(args, "kind")?.to_string();
+        let params = args.get("params").cloned().unwrap_or(Value::Null);
+        let on_trim = on_raw.trim();
+        if on_trim.is_empty() {
+            return Err(Error::invalid("`on` cannot be empty: pass a boundary name, tag, or selector"));
+        }
+        if self.project.spec(&physics_id).is_none() {
+            self.project.need_spec(&physics_id)?;
+        }
+        let p = crate::physics_for(&self.registry, &physics_id)?;
+        let applies = p
+            .bc_kinds()
+            .into_iter()
+            .find(|d| d.kind == kind)
+            .map(|d| d.applies)
+            .unwrap_or(nyx_physics::Applies::Boundary);
+
+        let mut matched: Option<usize> = None;
+        let mut warning: Option<String> = None;
+
+        match applies {
+            nyx_physics::Applies::Domain => {
+                self.check_region(on_trim)?;
+                let has_overlay = self
+                    .project
+                    .geometry
+                    .features
+                    .iter()
+                    .any(|f| !f.suppressed && matches!(f.op, geom::model::Op::Overlay { .. }));
+                if has_overlay {
+                    let ev = femcore::meshing::geomdrive::evaluate(&self.project.geometry)
+                        .map_err(|e| Error::invalid(format!("geometry: {e}")))?;
+                    let labels = ev.label_map().map_err(|e| Error::invalid(format!("geometry: {e}")))?;
+                    let doms = crate::meshing::resolve_domains(&labels, on_trim)?;
+                    matched = Some(doms.len());
+                }
+            }
+            nyx_physics::Applies::Boundary => {
+                let has_overlay = self
+                    .project
+                    .geometry
+                    .features
+                    .iter()
+                    .any(|f| !f.suppressed && matches!(f.op, geom::model::Op::Overlay { .. }));
+                if has_overlay {
+                    let ev = femcore::meshing::geomdrive::evaluate(&self.project.geometry)
+                        .map_err(|e| Error::invalid(format!("geometry: {e}")))?;
+                    let labels = ev.label_map().map_err(|e| Error::invalid(format!("geometry: {e}")))?;
+                    let mesh_settings = self.project.mesh_for(&physics_id);
+
+                    if crate::meshing::is_sweep_cap_name(on_trim) {
+                        if mesh_settings.sweep.is_some() {
+                            let n = crate::meshing::check_boundary_selector(on_trim, &ev, &labels, mesh_settings)?;
+                            matched = Some(n);
+                        } else {
+                            let named = labels.boundary(on_trim);
+                            if !named.is_empty() {
+                                matched = Some(named.len());
+                            } else {
+                                matched = Some(0);
+                                warning = Some(format!(
+                                    "'{on_trim}' names a swept end cap; configure `sweep` layers in `set_mesh` before meshing or solving"
+                                ));
+                            }
+                        }
+                    } else {
+                        let named = labels.boundary(on_trim);
+                        let swapped = on_trim.split_once('|').and_then(|(lhs, rhs)| {
+                            if !lhs.contains('(') && !rhs.contains('(') && !lhs.contains('|') && !rhs.contains('|') {
+                                let sw = format!("{}|{}", rhs.trim(), lhs.trim());
+                                let v = labels.boundary(&sw);
+                                (!v.is_empty()).then_some(v)
+                            } else {
+                                None
+                            }
+                        });
+                        if !named.is_empty() {
+                            matched = Some(named.len());
+                        } else if let Some(sw) = swapped {
+                            matched = Some(sw.len());
+                        } else {
+                            let sel = geom::select::Selector::parse(on_trim).map_err(|e| {
+                                if labels.domain(on_trim).is_some() {
+                                    Error::invalid(format!(
+                                        "selector '{on_trim}': {e} ('{on_trim}' is a region name; use `boundary(region({on_trim}))` to select its boundary)"
+                                    ))
+                                } else if ev.list.dim == 3
+                                    && on_trim
+                                        .split_once('.')
+                                        .is_some_and(|(_, side)| matches!(side, "bottom" | "top" | "left" | "right"))
+                                {
+                                    Error::invalid(format!(
+                                        "selector '{on_trim}': {e} (in 3D, box faces use `.xmin`, `.xmax`, `.ymin`, `.ymax`, `.zmin`, `.zmax`)"
+                                    ))
+                                } else {
+                                    Error::invalid(format!("selector '{on_trim}': {e}"))
+                                }
+                            })?;
+                            let r =
+                                ev.resolve(&sel).map_err(|e| Error::invalid(format!("selector '{on_trim}': {e}")))?;
+                            match r.set.kind {
+                                geom::select::EntityKind::Regions => {
+                                    matched = Some(r.set.ids.len());
+                                    if r.set.ids.is_empty() {
+                                        warning = Some(format!("selector '{on_trim}' matched 0 regions of this model"));
+                                    }
+                                }
+                                geom::select::EntityKind::Vertices => {
+                                    return Err(Error::invalid(format!(
+                                        "'{on_trim}' selects vertices, which carry no condition"
+                                    )));
+                                }
+                                geom::select::EntityKind::Edges if ev.complex().dim == 3 => {
+                                    return Err(Error::invalid(format!(
+                                        "'{on_trim}' selects 3D edges, which carry no boundary face condition"
+                                    )));
+                                }
+                                _ => {
+                                    let mut v: Vec<i32> =
+                                        r.set.ids.iter().filter_map(|&e| labels.label_of_edge(e)).collect();
+                                    v.sort_unstable();
+                                    v.dedup();
+                                    matched = Some(v.len());
+                                    if v.is_empty() {
+                                        warning = Some(format!(
+                                            "selector '{on_trim}' currently matches 0 boundaries of this model"
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if kind == "periodic" {
+                        if let Some(dest) = params.get("dest").and_then(Value::as_str) {
+                            let dest_trim = dest.trim();
+                            if dest_trim.is_empty() {
+                                return Err(Error::invalid("`periodic` condition `dest` selector cannot be empty"));
+                            }
+                            if !crate::meshing::is_sweep_cap_name(dest_trim) && labels.boundary(dest_trim).is_empty() {
+                                let swapped_ok = dest_trim.split_once('|').is_some_and(|(lhs, rhs)| {
+                                    !labels.boundary(&format!("{}|{}", rhs.trim(), lhs.trim())).is_empty()
+                                });
+                                if !swapped_ok {
+                                    let sel = geom::select::Selector::parse(dest_trim).map_err(|e| {
+                                        Error::invalid(format!("periodic `dest` selector '{dest_trim}': {e}"))
+                                    })?;
+                                    ev.resolve(&sel).map_err(|e| {
+                                        Error::invalid(format!("periodic `dest` selector '{dest_trim}': {e}"))
+                                    })?;
+                                }
+                            }
+                        }
+                    }
+                } else if !crate::meshing::is_sweep_cap_name(on_trim)
+                    && !crate::project::looks_like_bare_boundary_name(on_trim, self.project.geometry.dim)
+                {
+                    if self.project.geometry.dim == 3 {
+                        if let Some((feat, side)) = on_trim.split_once('.') {
+                            if matches!(side, "bottom" | "top" | "left" | "right") {
+                                return Err(Error::invalid(format!(
+                                    "selector '{on_trim}': 2D side '.{side}' is not valid in 3D; use '{feat}.zmin', '{feat}.zmax', '{feat}.xmin', '{feat}.xmax', '{feat}.ymin', or '{feat}.ymax'"
+                                )));
+                            }
+                        }
+                    }
+                    geom::select::Selector::parse(on_trim)
+                        .map_err(|e| Error::invalid(format!("selector '{on_trim}': {e}")))?;
+                }
+            }
+        }
+
+        let bc = BcSpec { on: on_raw, kind, params };
+        let spec = self.project.need_spec(&physics_id)?;
+        spec.bcs.push(bc);
+        let mut reply = json!({ "index": spec.bcs.len() - 1 });
+        if let Some(n) = matched {
+            reply["matched_boundaries"] = json!(n);
+        }
+        if let Some(w) = warning {
+            reply["warning"] = json!(w);
+        }
+        Ok(reply)
     }
 
     fn set_mesh(&mut self, args: &Value) -> R {

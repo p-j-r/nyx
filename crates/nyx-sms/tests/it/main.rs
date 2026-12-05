@@ -30,6 +30,7 @@ mod piezo_axisym;
 mod piezo_driven;
 mod piezo_waveguide;
 mod pml_floquet;
+mod pr1_sms_fixes;
 mod prestressed_modal;
 mod ring_frame;
 mod solid;

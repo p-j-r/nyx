@@ -539,4 +539,496 @@ mod tests {
         let s_sum: f64 = ssq.iter().sum();
         assert!((tr_re - s_sum).abs() < 1e-12);
     }
+
+    struct FailingShiftedSolver {
+        n: usize,
+    }
+
+    impl ShiftedSolver<C64> for FailingShiftedSolver {
+        fn dim(&self) -> usize {
+            self.n
+        }
+        fn set_shift(&mut self, _sigma: C64) -> Result<(), crate::linalg::direct::SolverError> {
+            Ok(())
+        }
+        fn solve_block_in_place(
+            &self,
+            _rhs: &mut [C64],
+            _nrhs: usize,
+        ) -> Result<(), crate::linalg::direct::SolverError> {
+            Err(crate::linalg::direct::SolverError::Singular)
+        }
+        fn stats(&self) -> FactorStats {
+            FactorStats {
+                analyse_secs: 0.0,
+                symbolic_count: 0,
+                numeric_secs_total: 0.0,
+                numeric_secs_last: 0.0,
+                numeric_count: 0,
+                assemble_secs_last: 0.0,
+                used: Used::None,
+                backend: FactorBackend::None,
+                cholesky_fallbacks: 0,
+                solves: 0,
+                factor_nnz: 0,
+                solve_secs_total: 0.0,
+            }
+        }
+    }
+
+    #[test]
+    fn try_solve_and_operator_unwinds_return_err_without_panicking() {
+        use crate::linalg::direct::{
+            ShiftInvertOperator, ShiftedFactorization, ShiftedSolvePreconditioner, SolverError,
+        };
+        use crate::linalg::eps::{krylov_schur, EpsError, EpsOptions};
+        use crate::linalg::jd::{jacobi_davidson, JdError, JdOptions};
+        use crate::linalg::lobpcg::{lobpcg, LobpcgError, LobpcgOptions};
+        use crate::linalg::mixed::MixedPrecisionLu;
+
+        // 1. Singular matrix rejected directly at `new` / `new_mixed` / `set_shift` (never Empty Ok).
+        let zero = RCsr::zeros(4, 4);
+        assert!(DirectSolver::new(&zero, false).is_err());
+        assert!(DirectSolver::new_mixed(&zero).is_err());
+        let mut mixed_zero = MixedPrecisionLu::new(&zero, None).unwrap();
+        assert_eq!(mixed_zero.set_shift(0.0), Err(SolverError::Singular));
+
+        // Subnormal/underflowing pivot in f32 (`1e-40_f64 as f32 == 0.0_f32`) fails f32 LU probe and falls back
+        // immediately to double-precision `ShiftedFactorization` inside `set_shift` (never leaving `MixedState::Empty`):
+        let underflow_f32 =
+            RCsr::from_triplets(3, 3, &[(0, 0, 1e-40), (1, 1, 2.0), (2, 2, 3.0)]).unwrap();
+        let mut mixed_fb = MixedPrecisionLu::new(&underflow_f32, None).unwrap();
+        mixed_fb.set_shift(0.0).unwrap();
+        assert!(
+            !mixed_fb.low_factor_active(),
+            "MixedState::Empty/Low must immediately fall back to Exact in set_shift"
+        );
+        assert_eq!(mixed_fb.mixed_stats().low_factor_failures, 1);
+        let mut rhs_fb = vec![1e-40, 4.0, 9.0];
+        mixed_fb.solve_block_in_place(&mut rhs_fb, 1).unwrap();
+        assert!(
+            (rhs_fb[0] - 1.0).abs() < 1e-12
+                && (rhs_fb[1] - 2.0).abs() < 1e-12
+                && (rhs_fb[2] - 3.0).abs() < 1e-12
+        );
+
+        // 2. DirectSolver::try_solve, try_solve_checked, try_solve_many_checked
+        let a = crate::linalg::csr::laplacian_1d(12);
+        let solver = DirectSolver::new(&a, true).unwrap();
+        let b = vec![1.0; 12];
+        let (x, chk) = solver.try_solve_checked(&a, &b).unwrap();
+        assert!(chk.algebraic_residual < 1e-13);
+        let (xs, chk_m) = solver
+            .try_solve_many_checked(&a, &[b.clone(), vec![2.0; 12]])
+            .unwrap();
+        assert_eq!(xs[0], x);
+        assert!(chk_m.algebraic_residual < 1e-13);
+        assert!(
+            solver.try_solve(&[1.0; 5]).is_err(),
+            "mismatched RHS length must return Err"
+        );
+
+        // 3. Unfactored / failing ShiftedSolver inside ShiftInvertOperator, ShiftedSolvePreconditioner, JD, LOBPCG, Krylov-Schur
+        let ac = crate::linalg::csr::laplacian_1d(30).to_complex();
+        let unfactored = ShiftedFactorization::new(&ac, None, Definiteness::General).unwrap();
+        let si_op = ShiftInvertOperator::new(&unfactored, None);
+        let ks_err = krylov_schur(&si_op, None, None, &EpsOptions::general(2)).unwrap_err();
+        assert_eq!(ks_err, EpsError::Solver(SolverError::NotFactored));
+        assert_eq!(si_op.last_error(), Some(SolverError::NotFactored));
+
+        let fail_solver = FailingShiftedSolver { n: 30 };
+        let pc_fail = ShiftedSolvePreconditioner::new(&fail_solver);
+        let jd_err = jacobi_davidson(
+            &ac,
+            None,
+            &pc_fail,
+            None,
+            &JdOptions::new(2, C64::new(1.0, 0.0), true),
+        )
+        .unwrap_err();
+        assert_eq!(jd_err, JdError::Solver(SolverError::Singular));
+        assert_eq!(pc_fail.last_error(), Some(SolverError::Singular));
+
+        let lob_err =
+            lobpcg(&ac, None, Some(&pc_fail), None, &[], &LobpcgOptions::new(2)).unwrap_err();
+        assert_eq!(lob_err, LobpcgError::Solver(SolverError::Singular));
+
+        // 4. ParShiftInvert sequential & parallel error propagation via `eigs_near_with_solver_diag`
+        let bc = CCsr::identity(30);
+        let err_seq = eigs::eigs_near(
+            &CCsr::zeros(30, 30),
+            &CCsr::zeros(30, 30),
+            C64::ZERO,
+            2,
+            Symmetry::General,
+            Definiteness::General,
+            &EigenOptions {
+                par_solve_min_n: 1,
+                ..Default::default()
+            },
+            None,
+        );
+        assert!(err_seq.is_err());
+        let _ = bc;
+    }
+
+    #[test]
+    fn small_n_dense_fallback_covers_real_complex_mixed_general_and_qep() {
+        // 1. Real Hermitian SPD B (`dense_gen_eigh` path): n = 5, nev = 5 (nev == n) and n = 6, nev = 4 (n < nev + block + 1)
+        let a5 = crate::linalg::csr::laplacian_1d(5);
+        let b5 = crate::linalg::csr::mass_1d(5, 1.0);
+        let p5 = eigs_near(
+            &a5,
+            &b5,
+            2.0,
+            5,
+            Symmetry::Hermitian,
+            Definiteness::General,
+            &EigenOptions::default(),
+            None,
+        )
+        .unwrap();
+        assert!(p5.converged);
+        assert_eq!(p5.values.len(), 5);
+        assert!(
+            p5.residuals.iter().all(|&r| r < 1e-12),
+            "residuals={:?}",
+            p5.residuals
+        );
+        // Nearest to sigma = 2.0 first
+        assert!(p5
+            .values
+            .windows(2)
+            .all(|w| (w[0].re - 2.0).abs() <= (w[1].re - 2.0).abs() + 1e-12));
+        // B-orthonormality
+        for (i, vi) in p5.vectors.iter().enumerate() {
+            let bi = b5.matvec(vi);
+            for (j, vj) in p5.vectors.iter().enumerate() {
+                let d: f64 = bi.iter().zip(vj).map(|(x, y)| x * y).sum();
+                let want = if i == j { 1.0 } else { 0.0 };
+                assert!((d - want).abs() < 1e-11, "B-orth ({i},{j}) = {d}");
+            }
+        }
+
+        // 2. Mixed-precision small-n fallback: n = 6, nev = 4 (6 < 4 + 4 + 1)
+        let a6 = crate::linalg::csr::laplacian_1d(6);
+        let b6 = RCsr::identity(6);
+        let pm = eigs_near_mixed(
+            &a6,
+            &b6,
+            1.5,
+            4,
+            Symmetry::Hermitian,
+            &EigenOptions::default(),
+            None,
+        )
+        .unwrap();
+        assert!(pm.converged && pm.values.len() == 4);
+        assert!(pm.residuals.iter().all(|&r| r < 1e-12));
+
+        // 3. eigs_real_general_near small-n fallback: n = 6, 1 complex pair (1 +- 0.5i) + 4 real eigenvalues (10, 11, 12, 13), nev = 4
+        let mut gt = vec![(0, 0, 1.0), (0, 1, -0.5), (1, 0, 0.5), (1, 1, 1.0)];
+        for k in 2..6 {
+            gt.push((k, k, 8.0 + k as f64));
+        }
+        let ag = RCsr::from_triplets(6, 6, &gt).unwrap();
+        let pg = eigs_real_general_near(&ag, &RCsr::identity(6), 11.2, 4, &EigenOptions::default())
+            .unwrap();
+        assert!(pg.converged && pg.values.len() == 4);
+        assert!((pg.values[0].re - 11.0).abs() < 1e-12 && (pg.values[1].re - 12.0).abs() < 1e-12);
+        assert!(pg.residuals.iter().all(|&r| r < 1e-12));
+
+        // 4. eigs_quadratic_complex small-n fallback (n = 4, nev = 5, with singular A2 row on coord 3!)
+        let lp = C64::new(2.5, -0.2);
+        let lm = C64::new(-1.5, 0.1);
+        let (mut t0, mut t1, mut t2) = (vec![], vec![], vec![]);
+        for i in 0..2 {
+            t0.push((i, i, lp * lm));
+            t1.push((i, i, -(lp + lm)));
+            t2.push((i, i, C64::ONE));
+        }
+        // Coord 2: roots +- 4.0
+        t0.push((2, 2, C64::new(-16.0, 0.0)));
+        t2.push((2, 2, C64::ONE));
+        // Coord 3: singular A2 = 0, single finite root at 7.0 - 0.3i (plus 1 infinite root)
+        let lin_root = C64::new(7.0, -0.3);
+        t0.push((3, 3, -lin_root));
+        t1.push((3, 3, C64::ONE));
+        let qa0 = CCsr::from_triplets(4, 4, &t0).unwrap();
+        let qa1 = CCsr::from_triplets(4, 4, &t1).unwrap();
+        let qa2 = CCsr::from_triplets(4, 4, &t2).unwrap();
+        // Total finite roots = 2*2 + 2 + 1 = 7 (out of 2n = 8). Ask for nev = 5 near sigma = 3.0.
+        let pq = eigs_quadratic_complex(&qa0, &qa1, &qa2, C64::new(3.0, 0.0), 5, 1e-11).unwrap();
+        assert!(pq.converged && pq.values.len() == 5);
+        assert!((pq.values[0] - lp).norm() < 1e-11 && (pq.values[1] - lp).norm() < 1e-11);
+        assert!((pq.values[2] - C64::new(4.0, 0.0)).norm() < 1e-11);
+        assert!((pq.values[3] - lin_root).norm() < 1e-11);
+        assert!(
+            pq.residuals.iter().all(|&r| r < 1e-11),
+            "qep residuals={:?}",
+            pq.residuals
+        );
+
+        // 5. n > 256 with oversized block shrinks block automatically instead of failing
+        let n_big = 260;
+        let a_big = crate::linalg::csr::laplacian_1d(n_big);
+        let b_big = RCsr::identity(n_big);
+        let p_big = eigs_near(
+            &a_big,
+            &b_big,
+            -0.01,
+            3,
+            Symmetry::Hermitian,
+            Definiteness::PositiveDefinite,
+            &EigenOptions {
+                block: 258,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert!(p_big.converged && p_big.values.len() >= 3);
+    }
+
+    #[test]
+    fn th_cutoff_never_reports_converged_when_fewer_than_nev_modes_returned() {
+        // Rank-1 mass matrix B on n = 20 at sigma = 0.0 (|sigma| == 0 so O1-1 never detunes):
+        // only 1 finite eigenvalue exists (lambda = 5.0), while 19 modes have B x = 0 (theta = 0).
+        // Requesting nev = 3 must NEVER report converged = true when values.len() < 3!
+        let n = 20;
+        let a = RCsr::from_triplets(
+            n,
+            n,
+            &(0..n).map(|i| (i, i, 5.0 + i as f64)).collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let b = RCsr::from_triplets(n, n, &[(0, 0, 1.0)]).unwrap();
+        let p = eigs_near(
+            &a,
+            &b,
+            0.0,
+            3,
+            Symmetry::Hermitian,
+            Definiteness::PositiveDefinite,
+            &EigenOptions::default(),
+            None,
+        )
+        .unwrap();
+        assert!(
+            p.values.len() < 3,
+            "expected < 3 finite eigenvalues, got {:?}",
+            p.values
+        );
+        assert!(
+            !p.converged,
+            "H2-1: converged must be false when values.len() ({}) < nev (3)",
+            p.values.len()
+        );
+    }
+
+    #[test]
+    fn zero_mode_residual_uses_rigal_gaches_while_soft_mode_keeps_vectorwise() {
+        // 1. Free-free 1D chain stiffness (exact nullspace mode [1, 1, ..., 1] with K*1 = 0, lambda = 0)
+        let n = 32;
+        let mut kt = Vec::new();
+        for i in 0..n {
+            let d = if i == 0 || i == n - 1 { 1e6 } else { 2e6 };
+            kt.push((i, i, d));
+            if i + 1 < n {
+                kt.push((i, i + 1, -1e6));
+                kt.push((i + 1, i, -1e6));
+            }
+        }
+        let k_free = RCsr::from_triplets(n, n, &kt).unwrap();
+        let m_id = RCsr::identity(n);
+
+        let ps = eigs_sym(&k_free, &m_id, -1.0, 3, &EigOpts::default(), None).unwrap();
+        assert!(ps.converged);
+        assert!(
+            ps.values[0].abs() < 1e-8,
+            "expected rigid-body zero mode, got {}",
+            ps.values[0]
+        );
+        assert!(
+            ps.residuals[0] < 1e-12,
+            "H3-3: zero-mode residual must be ~1e-15, got {:e}",
+            ps.residuals[0]
+        );
+        assert!(ps.residuals[1] < 1e-10 && ps.residuals[2] < 1e-10);
+
+        let pl = lobpcg_guarded(&k_free, &m_id, 2, 2, &|r| r.to_vec(), 1e-10, 400, false).unwrap();
+        assert!(pl.converged);
+        assert!(pl.values[0].abs() < 1e-7);
+        assert!(
+            pl.residuals[0] < 1e-11,
+            "H3-3 LOBPCG zero-mode residual must be tiny, got {:e}",
+            pl.residuals[0]
+        );
+
+        // 2. Soft flexural mode (`lambda_0 = 1.0` while `||K||_F ~ 1e7`, so `1.0 / 1e7 = 1e-7 > 1e-10`):
+        //    Check via dense_eigs_near / eigs_sym and verify a corrupted soft vector is NOT masked by ||K||_F!
+        let mut soft_t = vec![(0, 0, 1.0_f64)];
+        for i in 1..20 {
+            soft_t.push((i, i, 1e7 * (i as f64)));
+        }
+        let k_soft = RCsr::from_triplets(20, 20, &soft_t).unwrap();
+        let m_soft = RCsr::identity(20);
+        // Perturb true soft mode e_0 by 1e-6 in stiff component e_1: K x - 1.0 x has norm ~10, while ||K x|| + |lam|||x|| ~ 11,
+        // whereas Rigal-Gaches would falsely report 10 / 1e8 = 1e-7!
+        let mut x_bad = vec![0.0; 20];
+        x_bad[0] = 1.0;
+        x_bad[1] = 1e-6;
+        let ax_bad = k_soft.matvec(&x_bad);
+        let r_norm = ((ax_bad[0] - x_bad[0]).powi(2) + (ax_bad[1] - x_bad[1]).powi(2)).sqrt();
+        let vec_denom =
+            crate::linalg::vecops::norm2(&ax_bad) + crate::linalg::vecops::norm2(&x_bad);
+        let rg_scale =
+            (k_soft.frobenius() + m_soft.frobenius()) * crate::linalg::vecops::norm2(&x_bad);
+        assert!(
+            vec_denom >= 1e-10 * rg_scale,
+            "soft mode must stay in vectorwise regime"
+        );
+        assert!(
+            r_norm / vec_denom > 0.5,
+            "corrupted soft mode must report O(1) residual"
+        );
+    }
+
+    #[test]
+    fn shift_on_exact_eigenvalue_detunes_recovers_all_nev_modes_and_is_deterministic() {
+        let n = 80;
+        let a = crate::linalg::csr::laplacian_1d(n);
+        let b = crate::linalg::csr::mass_1d(n, 1.0);
+        let exact: Vec<f64> = (1..=n)
+            .map(|k| {
+                let c = (k as f64 * std::f64::consts::PI / (n as f64 + 1.0)).cos();
+                6.0 * (1.0 - c) / (2.0 + c)
+            })
+            .collect();
+        // Hit an interior eigenvalue right on the nose (and within 1e-16 so unperturbed LU has th_0 / th_1 > 1e14!)
+        for &sigma in &[exact[5], exact[5] * (1.0 + 1e-16)] {
+            let run_in = |nt: usize| {
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(nt)
+                    .build()
+                    .unwrap()
+                    .install(|| {
+                        eigs_near(
+                            &a,
+                            &b,
+                            sigma,
+                            4,
+                            Symmetry::Hermitian,
+                            Definiteness::General,
+                            &EigenOptions::default(),
+                            None,
+                        )
+                        .unwrap()
+                    })
+            };
+            let p1 = run_in(1);
+            let p4 = run_in(4);
+            assert!(
+                p1.converged,
+                "O1-1 must converge at sigma={sigma:e}, got {:?}",
+                p1.values
+            );
+            assert!(
+                p1.values.len() >= 4,
+                "expected >= 4 modes, got {}",
+                p1.values.len()
+            );
+            assert!(
+                p1.residuals.iter().take(4).all(|&r| r < 1e-8),
+                "residuals={:?}",
+                p1.residuals
+            );
+
+            let mut want = exact.clone();
+            want.sort_by(|x, y| (x - sigma).abs().total_cmp(&(y - sigma).abs()));
+            want.truncate(4);
+            for (k, (got, &w)) in p1.values.iter().zip(&want).enumerate() {
+                assert!(
+                    (got.re - w).abs() < 1e-9 * w.max(1.0),
+                    "mode {k}: got {} vs want {w}",
+                    got.re
+                );
+            }
+            // Bit-identical across 1 vs 4 threads (ADR 11)
+            assert_eq!(p1.values, p4.values);
+            assert_eq!(p1.residuals, p4.residuals);
+        }
+
+        // Extreme SI-scaled eigenvalue hit (`1e7 * laplacian_1d(81)` at exact middle mode `2e7 * (1 + 2e-16)`)
+        // where `th_max / th_next > 1e15` causes `th_cutoff` to discard modes 1..3 on Run 0, exercising H2-1 + O1-1 detuning!
+        let a_si = crate::linalg::csr::laplacian_1d(81).map(|v| v * 1e7);
+        let b_si = RCsr::identity(81);
+        let sigma_si = 2.0e7 * (1.0 + 2.0 * f64::EPSILON);
+        let p_si = eigs_near(
+            &a_si,
+            &b_si,
+            sigma_si,
+            4,
+            Symmetry::Hermitian,
+            Definiteness::General,
+            &EigenOptions::default(),
+            None,
+        )
+        .unwrap();
+        assert!(
+            p_si.converged && p_si.values.len() >= 4,
+            "SI outlier detune failed: {:?}",
+            p_si.values
+        );
+        assert!(
+            (p_si.values[0].re - 2.0e7).abs() < 1e-4,
+            "nearest mode must be 2e7, got {}",
+            p_si.values[0].re
+        );
+        assert!(
+            p_si.residuals.iter().take(4).all(|&r| r < 1e-10),
+            "SI residuals={:?}",
+            p_si.residuals
+        );
+
+        // Also test doubly-degenerate eigenvalue hit on 2D Laplacian (10 x 10, n = 100)
+        let a2d = crate::linalg::csr::laplacian_2d(10, 10);
+        let b2d = RCsr::identity(100);
+        // Eigenvalue (1, 2) and (2, 1): (2 - 2 cos(pi/11)) + (2 - 2 cos(2*pi/11))
+        let l1 = 2.0 - 2.0 * (std::f64::consts::PI / 11.0).cos();
+        let l2 = 2.0 - 2.0 * (2.0 * std::f64::consts::PI / 11.0).cos();
+        let sigma_deg = (l1 + l2) * (1.0 + 1e-16);
+        let p_deg = eigs_near(
+            &a2d,
+            &b2d,
+            sigma_deg,
+            4,
+            Symmetry::Hermitian,
+            Definiteness::General,
+            &EigenOptions::default(),
+            None,
+        )
+        .unwrap();
+        assert!(
+            p_deg.converged && p_deg.values.len() >= 4,
+            "degenerate 2D Laplacian failed: converged={} values={:?} residuals={:?} errors={:?} restarts={} dim={}",
+            p_deg.converged,
+            p_deg.values,
+            p_deg.residuals,
+            p_deg.errors,
+            p_deg.restarts,
+            p_deg.dim
+        );
+        assert!((p_deg.values[0].re - (l1 + l2)).abs() < 1e-10);
+        assert!((p_deg.values[1].re - (l1 + l2)).abs() < 1e-10);
+        let dot01: f64 = p_deg.vectors[0]
+            .iter()
+            .zip(&p_deg.vectors[1])
+            .map(|(x, y)| x * y)
+            .sum();
+        assert!(
+            dot01.abs() < 1e-7,
+            "degenerate eigenvectors must be orthogonal, got dot={dot01:e}"
+        );
+    }
 }

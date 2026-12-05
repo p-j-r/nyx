@@ -76,6 +76,7 @@ pub enum JdError {
     Dense(DenseError),
     InvalidArgument(&'static str),
     Unsupported(&'static str),
+    Solver(crate::linalg::direct::SolverError),
 }
 
 impl std::fmt::Display for JdError {
@@ -84,6 +85,7 @@ impl std::fmt::Display for JdError {
             JdError::Dense(e) => write!(f, "projected problem failed: {e}"),
             JdError::InvalidArgument(m) => write!(f, "invalid argument: {m}"),
             JdError::Unsupported(m) => write!(f, "unsupported: {m}"),
+            JdError::Solver(e) => write!(f, "preconditioner linear solver failed: {e}"),
         }
     }
 }
@@ -223,6 +225,25 @@ pub fn jacobi_davidson(
 
 /// Matrix-free Jacobi–Davidson interior eigensolver over arbitrary [`LinearOperator<C64>`] instances.
 pub fn jacobi_davidson_op(
+    a: &dyn LinearOperator<C64>,
+    b: Option<&dyn LinearOperator<C64>>,
+    pc: &dyn Preconditioner<C64>,
+    start: Option<&[C64]>,
+    opts: &JdOptions,
+) -> Result<JdResult, JdError> {
+    use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+    match catch_unwind(AssertUnwindSafe(|| {
+        jacobi_davidson_op_inner(a, b, pc, start, opts)
+    })) {
+        Ok(res) => res,
+        Err(payload) => match payload.downcast::<crate::linalg::direct::SolverUnwind>() {
+            Ok(su) => Err(JdError::Solver(su.0)),
+            Err(payload) => resume_unwind(payload),
+        },
+    }
+}
+
+fn jacobi_davidson_op_inner(
     a: &dyn LinearOperator<C64>,
     b: Option<&dyn LinearOperator<C64>>,
     pc: &dyn Preconditioner<C64>,

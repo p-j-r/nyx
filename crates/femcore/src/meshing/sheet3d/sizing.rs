@@ -25,6 +25,7 @@ pub(super) struct Sheet3dSizing {
     pub(super) eff_max_cells: Option<usize>,
     pub(super) meshable: Vec<bool>,
     pub(super) region_h: Vec<f64>,
+    pub(super) region_min_layers: Vec<f64>,
     pub(super) face_h: Vec<f64>,
     pub(super) edge3_h: Vec<f64>,
     pub(super) cell_h: Vec<f64>,
@@ -37,6 +38,7 @@ pub(super) struct Sheet3dSizing {
     pub(super) sheet_local_gap_by_z: Vec<(f64, f64)>,
     pub(super) sharp_corners_by_z: Vec<(f64, Vec<crate::meshing::singularity::SheetCorner>)>,
     pub(super) all_sharp_corners: Vec<crate::meshing::singularity::SheetCorner>,
+    pub(super) sizing_warnings: Vec<String>,
 }
 
 pub(super) fn validate_sheet_plan_opts(plan: &MeshPlan) -> Result<(), String> {
@@ -154,6 +156,7 @@ pub(super) fn compute_sheet3d_sizing(
     let mut face_h = vec![f64::INFINITY; nf];
     let ne3 = cx.edges3.len();
     let mut edge3_h = vec![f64::INFINITY; ne3];
+    let mut region_min_layers = vec![0.0_f64; nr];
 
     for rule in ev.size_rules() {
         match rule.entities.kind {
@@ -161,6 +164,13 @@ pub(super) fn compute_sheet3d_sizing(
                 if let Some(rh) = rule.h {
                     for &r in &rule.entities.ids {
                         region_h[r as usize] = region_h[r as usize].min(rh * scale_factor);
+                    }
+                }
+                if let Some(ml) = rule.min_layers.filter(|&m| m > 0.0 && m.is_finite()) {
+                    for &r in &rule.entities.ids {
+                        if (r as usize) < nr {
+                            region_min_layers[r as usize] = region_min_layers[r as usize].max(ml);
+                        }
                     }
                 }
             }
@@ -292,6 +302,7 @@ pub(super) fn compute_sheet3d_sizing(
     let mut gap_zones: Vec<GapZone> = Vec::new();
     let mut gap_seeds: Vec<(V2, f64)> = Vec::new();
     let mut sheet_local_gap_by_z: Vec<(f64, f64)> = Vec::new();
+    let mut sizing_warnings: Vec<String> = Vec::new();
 
     if !sheet_zs.is_empty() {
         struct RimEdge<'a> {
@@ -314,6 +325,14 @@ pub(super) fn compute_sheet3d_sizing(
         } else {
             0.35 * h_global
         };
+        let warn_ungraded_gaps =
+            cx.has_sheets() && plan.opts.gap_cells.is_none() && plan.opts.singular_edges.is_none();
+        let bvh_query_r = if warn_ungraded_gaps {
+            search_r.max(0.5 * h_global)
+        } else {
+            search_r
+        };
+        let mut min_ungraded_gap: Option<f64> = None;
         // Respect explicit `eff_gap_cells` when provided; default to `2.0` for automatic narrow-gap detection (FR-28).
         let auto_gc = eff_gap_cells.unwrap_or(2.0);
 
@@ -405,7 +424,7 @@ pub(super) fn compute_sheet3d_sizing(
             let mut auto_clamps: Vec<(usize, f64, f64, V2, V2)> = Vec::new();
             let mut raw_centerlines: Vec<(V2, V2, f64, usize, usize)> = Vec::new();
             for (i, ra) in rims.iter().enumerate() {
-                rim_bvh.for_each_within_box(&ra.bbox, search_r, |j| {
+                rim_bvh.for_each_within_box(&ra.bbox, bvh_query_r, |j| {
                     if j <= i {
                         return;
                     }
@@ -425,7 +444,7 @@ pub(super) fn compute_sheet3d_sizing(
                     let Some((d, pa, pb, na, nb)) = best else {
                         return;
                     };
-                    if !(d > 1e-15 * h_global && d < search_r) {
+                    if !(d > 1e-15 * h_global && d < bvh_query_r) {
                         return;
                     }
                     let dp = [pb[0] - pa[0], pb[1] - pa[1]];
@@ -433,6 +452,21 @@ pub(super) fn compute_sheet3d_sizing(
                     let dot_b = -dp[0] * nb[0] - dp[1] * nb[1];
                     let dot_nn = na[0] * nb[0] + na[1] * nb[1];
                     if !(dot_a > 0.15 * d && dot_b > 0.15 * d && dot_nn < 0.25) {
+                        return;
+                    }
+                    if warn_ungraded_gaps
+                        && ra.sheet != rb.sheet
+                        && d < 0.5 * h_global * (1.0 - 1e-9)
+                    {
+                        let pm_best = [0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1])];
+                        if ov
+                            .locate(pm_best)
+                            .is_some_and(|c| cell_sheet[c as usize].is_none())
+                        {
+                            min_ungraded_gap = Some(min_ungraded_gap.map_or(d, |prev| prev.min(d)));
+                        }
+                    }
+                    if d >= search_r {
                         return;
                     }
                     if d < 0.25 * h_global {
@@ -585,6 +619,12 @@ pub(super) fn compute_sheet3d_sizing(
                 .then_with(|| a.1.total_cmp(&b.1))
         });
         gap_seeds.dedup_by(|a, b| dist2(a.0, b.0) <= 1e-12 * a.1.min(b.1));
+        if let Some(d_min) = min_ungraded_gap {
+            sizing_warnings.push(format!(
+                "narrow coplanar sheet gap ({d_min:.3e} m < 0.5 * h = {:.3e} m) detected with default ungraded sheet settings; consider setting gap_cells=2.5, z_coarsen=True, singular_edges=\"quarter_point\"",
+                0.5 * h_global
+            ));
+        }
     }
 
     let mut sharp_corners_by_z = Vec::new();
@@ -607,6 +647,7 @@ pub(super) fn compute_sheet3d_sizing(
         eff_max_cells,
         meshable,
         region_h,
+        region_min_layers,
         face_h,
         edge3_h,
         cell_h,
@@ -619,6 +660,7 @@ pub(super) fn compute_sheet3d_sizing(
         sheet_local_gap_by_z,
         sharp_corners_by_z,
         all_sharp_corners,
+        sizing_warnings,
     })
 }
 
@@ -1006,12 +1048,15 @@ pub(super) fn build_overlay_mesh_2d_with_sizing(
             max_steiner_multiplier: plan.opts.max_steiner_multiplier,
             strict_mesh: plan.opts.strict_mesh,
             max_cells: max_cells_2d,
+            periodic_edges: Vec::new(),
         },
         &domain_at,
         Some(&extras),
     )?;
     drop(fills);
-    Ok((m2, mc_rep.warnings))
+    let mut warnings = sz.sizing_warnings.clone();
+    warnings.extend(mc_rep.warnings);
+    Ok((m2, warnings))
 }
 
 /// Builds the sized 2D conformal overlay triangulation `m2` (`cell_labels = ov_cell + 1`, boundary

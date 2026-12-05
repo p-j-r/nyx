@@ -251,6 +251,7 @@ impl Physics for Ems {
                 params: vec![
                     ParamDesc::integer("n_modes", "Number of modes", 6, 1, ""),
                     ParamDesc::number("f_search", "Search around", "Hz", 10e9, "").required().range(Some(f64::MIN_POSITIVE), None),
+                    ParamDesc::number("f_min", "Minimum frequency", "Hz", 0.0, "optional minimum frequency cutoff in Hz to filter static DC / low-frequency modes (0 or null keeps all modes)").range(Some(0.0), None),
                     ParamDesc::boolean("dispersive", "Dispersive QNM solver", false, "solve split-term frequency-dependent Drude/Lorentz/Sellmeier and rational-PML Maxwell nonlinear eigenproblem via TOAR-NLEIGS with unconjugated Sauvan/Lalanne QNM normalization"),
                     ParamDesc::number("qnm_radius_frac", "QNM search radius fraction", "", 0.25, "fractional search radius Delta_omega / omega_0 in (0, 0.95) for TOAR-NLEIGS when dispersive = true").range(Some(0.01), Some(0.94)),
                     ParamDesc::numbers("qnm_probe", "QNM probe position", "m", "optional [x, y, z] probe location in m for complex mode volume V_eff and Purcell factor F_P"),

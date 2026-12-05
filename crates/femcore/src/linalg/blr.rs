@@ -544,6 +544,7 @@ pub fn factor_numeric<T: FaerScalar>(
     opts: &BlrOptions,
 ) -> Result<BlrFactors<T>, SolverError> {
     let t0 = Instant::now();
+    crate::progress::check().map_err(|_| SolverError::Cancelled)?;
     let n = sym.n;
     if a.nrows() != n || a.ncols() != n {
         return Err(SolverError::InvalidArgument(
@@ -561,6 +562,7 @@ pub fn factor_numeric<T: FaerScalar>(
         ..Default::default()
     };
     for (t, node) in sym.nodes.iter().enumerate() {
+        crate::progress::check().map_err(|_| SolverError::Cancelled)?;
         let (start, end) = (node.start, node.end);
         let (p, u) = (end - start, node.strct.len());
         let m = p + u;

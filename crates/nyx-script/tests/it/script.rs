@@ -33,11 +33,11 @@ fn opts(root: &std::path::Path) -> Options {
     }
 }
 
-fn run(src: &str) -> Result<nyx_script::Outcome, String> {
+fn run(src: &str) -> Result<nyx_script::Outcome, nyx_script::RunError> {
     run_with(src, &Limits::default())
 }
 
-fn run_with(src: &str, limits: &Limits) -> Result<nyx_script::Outcome, String> {
+fn run_with(src: &str, limits: &Limits) -> Result<nyx_script::Outcome, nyx_script::RunError> {
     let r = root("run");
     let mut e = Engine::new();
     let out = host::run(&mut e, "test.nys", src, limits, &opts(&r));

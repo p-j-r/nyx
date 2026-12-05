@@ -725,6 +725,8 @@ pub struct Problem {
     pub dispersive_qnm: Option<crate::qnm::DispersiveQnmConfig>,
     /// per-domain analytic dispersion models (`DrudeLorentz`, `Sellmeier`, etc.) used by dispersive QNMs (`ADR 0154`)
     pub domain_dispersions: BTreeMap<i32, crate::qnm::DomainDispersion>,
+    /// optional minimum frequency cutoff (Hz) for `Study::Cavity` to filter static DC / low-frequency modes
+    pub f_min: Option<f64>,
     /// whether field extraction builds un-averaged per-cell `Solution::cell_fields` (`Ctx::compute_cell_fields`, default `true`)
     pub compute_cell_fields: bool,
 }
@@ -765,8 +767,15 @@ impl Problem {
             transferred_strain: None,
             dispersive_qnm: None,
             domain_dispersions: BTreeMap::new(),
+            f_min: None,
             compute_cell_fields: true,
         }
+    }
+
+    /// Sets the optional minimum frequency cutoff `f_min` (Hz) for `Study::Cavity`.
+    pub fn with_f_min(mut self, f_min: f64) -> Self {
+        self.f_min = (f_min > 0.0).then_some(f_min);
+        self
     }
 
     /// True when physical dielectric, surface-impedance, or 2D sheet electromagnetic dissipation is active.
@@ -1513,6 +1522,11 @@ impl Problem {
         if let Some(what) = study_bad {
             return Err(format!("the study's {what} is NaN or infinite"));
         }
+        if let Some(fm) = self.f_min {
+            if !fm.is_finite() {
+                return Err("the study's minimum frequency is NaN or infinite".into());
+            }
+        }
         for ibc in &self.surface_impedance {
             for (k, v) in [
                 ("L_k_sq", ibc.l_k_sq),
@@ -2095,6 +2109,18 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
         Symmetry::parse(&sp.text("symmetry")?).map_err(Error::invalid)?
     } else {
         Symmetry::None
+    };
+
+    let cavity_f_min = if sd.kind == "cavity" {
+        match sp.optional_number("f_min")? {
+            Some(v) if !v.is_finite() || v < 0.0 => {
+                return Err(Error::invalid(format!("cavity study requires finite f_min >= 0 (got {v})")));
+            }
+            Some(v) if v > 0.0 => Some(v),
+            _ => None,
+        }
+    } else {
+        None
     };
 
     let dispersive_qnm = if sd.kind == "cavity" && sp.boolean("dispersive")? {
@@ -2906,6 +2932,7 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
         transferred_strain: None,
         dispersive_qnm,
         domain_dispersions,
+        f_min: cavity_f_min,
         compute_cell_fields: ctx.compute_cell_fields,
     })
 }

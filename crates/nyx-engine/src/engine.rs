@@ -651,6 +651,15 @@ impl Engine {
         Ok(())
     }
 
+    /// True when the active project is marked ephemeral (`project_new(ephemeral=true)`), suppressing automatic workspace storage.
+    pub fn is_ephemeral(&self) -> bool {
+        self.project.ephemeral
+    }
+
+    pub(crate) fn should_auto_store(&self) -> bool {
+        self.auto_store && !self.project.ephemeral && self.link.is_none() && self.workspace.is_some()
+    }
+
     /// The mesh if one has been built for the current geometry and settings.
     pub fn model(&self) -> Option<&Arc<MeshedModel>> {
         self.model.as_ref().filter(|(k, _)| *k == self.mesh_key()).map(|(_, m)| m)
@@ -769,7 +778,7 @@ impl Engine {
             }
             s.project.check(&s.registry)?;
         }
-        if matches!(purpose, Purpose::Current) && self.auto_store && self.link.is_none() && self.workspace.is_some() {
+        if matches!(purpose, Purpose::Current) && self.should_auto_store() {
             self.save_to_workspace(None)?;
         }
         let s = src.unwrap_or(&*self);
@@ -1351,6 +1360,7 @@ impl Engine {
         match (pending, outcome) {
             (Pending::Mesh { key, generation }, Ok(JobOutput::Mesh(m))) => {
                 let info = m.info();
+                let warnings = m.warnings();
                 if generation != self.generation {
                     return Err(Error::invalid(
                         "the project was replaced while the mesh was built; the mesh was dropped",
@@ -1360,9 +1370,15 @@ impl Engine {
                 let current = self.install_model(key, m);
                 // what a solve on this mesh is expected to cost, so a script can decide before it starts one (L3)
                 let cost = self.cost_json(&self.default_targets(), dim, cells);
-                Ok(
-                    json!({ "job": id, "state": "done", "mesh": info, "seconds": seconds, "current": current, "cost": cost }),
-                )
+                Ok(json!({
+                    "job": id,
+                    "state": "done",
+                    "mesh": info,
+                    "warnings": warnings,
+                    "seconds": seconds,
+                    "current": current,
+                    "cost": cost
+                }))
             }
             (Pending::Solve { generation, .. }, Ok(JobOutput::Solved { .. })) if generation != self.generation => {
                 Err(Error::invalid("the project was replaced while this solve ran; its results were dropped"))
@@ -1372,7 +1388,7 @@ impl Engine {
                 Ok(JobOutput::Solved {
                     model,
                     models,
-                    results,
+                    mut results,
                     failed,
                     worker,
                     fields_saved,
@@ -1381,6 +1397,10 @@ impl Engine {
                     ..
                 }),
             ) => {
+                for r in &mut results {
+                    let m = models.get(&r.physics).unwrap_or(&model);
+                    crate::solve::append_mesh_warnings(r, m);
+                }
                 let (cells, dim) = (model.mesh().n_cells() as u64, model.mesh().dim() as u8);
                 let mesh = {
                     let refs: Vec<(String, &SolveResult)> = results.iter().map(|r| (r.physics.clone(), r)).collect();

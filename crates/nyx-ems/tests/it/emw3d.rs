@@ -215,3 +215,87 @@ fn a_magnetic_wall_is_the_mirror_plane_of_the_doubled_box() {
         got[0]
     );
 }
+
+/// G6-1: Parallel-plate / patch cavity (`PEC` at `z = 0, d` and `PMC` at `x = 0, a, y = 0, b`) has `k = 2`
+/// disconnected PEC conductor components and 1 static `0 Hz` `TM00` cohomology mode below `[TM10, TM01, TM11, TM20]`.
+/// Without `f_min`, the retained DC mode is flagged with `static_dc_cohomology_mode` warning and `static_dc_modes = 1`;
+/// with `f_min = 1e8`, `solve_emw_modes` oversamples `n_ask` by `k - 1 = 1`, filters `TM00`, and recovers all 4 physical
+/// `TM10..TM20` modes.
+#[test]
+fn parallel_plate_cavity_dc_cohomology_warning_and_f_min_recovers_tm10_to_tm20() {
+    use nyx_ems::Ems;
+    use nyx_physics::{BcSpec, Ctx, Error, LabelResolver, MaterialAssign, Mesh, Physics, ProblemSpec, Scalar};
+    use serde_json::json;
+
+    let (a, b, d) = (0.12, 0.08, 0.02);
+    let mesh = common::block(a, b, d, 6, 4, 2);
+    let expected = [
+        0.5 * C0 / a,                                              // TM10 = 1.2491 GHz
+        0.5 * C0 / b,                                              // TM01 = 1.8737 GHz
+        0.5 * C0 * ((1.0 / a).powi(2) + (1.0 / b).powi(2)).sqrt(), // TM11 = 2.2519 GHz
+        C0 / a,                                                    // TM20 = 2.4983 GHz
+    ];
+
+    // 1. Without f_min: retains static DC TM00 mode (~0 Hz) and flags it clearly
+    let mut prob = spec(2, 1.2e9, 4);
+    prob.pmc = vec![1, 2, 5, 6];
+    let asm = nyx_ems::assemble_emw_eigen(&mesh, &prob).unwrap();
+    assert_eq!(asm.pec_components, 2, "top and bottom PEC plates must form 2 disconnected components");
+
+    let r_no_fmin = common::solve(&mesh, &prob).unwrap();
+    assert_eq!(r_no_fmin.solutions.len(), 4);
+    assert!(r_no_fmin.solutions[0].value.unwrap() < 1e6, "expected ~0 Hz TM00 DC mode first");
+    let diag_no_fmin = r_no_fmin.diagnostics.as_ref().expect("diagnostics");
+    assert!(
+        diag_no_fmin.warnings.iter().any(|w| w.code == "static_dc_cohomology_mode"),
+        "expected static_dc_cohomology_mode warning, got {:?}",
+        diag_no_fmin.warnings
+    );
+    assert!(
+        r_no_fmin.scalars.iter().any(|(k, v)| k == "static_dc_modes" && *v == Scalar::Num(1.0)),
+        "expected static_dc_modes = 1 scalar, got {:?}",
+        r_no_fmin.scalars
+    );
+
+    // 2. With f_min = 100 MHz (typed API): oversamples by (k - 1) = 1, filters TM00, returns TM10..TM20
+    let prob_fmin = prob.with_f_min(1.0e8);
+    let r_fmin = common::solve(&mesh, &prob_fmin).unwrap();
+    assert_eq!(r_fmin.solutions.len(), 4);
+    let got: Vec<f64> = r_fmin.solutions.iter().map(|s| s.value.unwrap()).collect();
+    for (&g, &e) in got.iter().zip(&expected) {
+        let rel = (g - e).abs() / e;
+        assert!(rel < 2e-3, "got {got:?} vs expected TM10..TM20 {expected:?} (rel {rel:.2e})");
+    }
+    assert!(
+        !r_fmin.diagnostics.as_ref().unwrap().warnings.iter().any(|w| w.code == "static_dc_cohomology_mode"),
+        "filtered DC mode must not emit retained-DC warning"
+    );
+
+    // 3. Also verify ProblemSpec JSON decoding of additive `f_min` parameter
+    struct PatchResolver;
+    impl LabelResolver for PatchResolver {
+        fn domains(&self, region: &str) -> Result<Vec<i32>, Error> {
+            match region {
+                "air" => Ok(vec![1]),
+                _ => Err(Error::invalid(region)),
+            }
+        }
+        fn boundaries(&self, selector: &str) -> Result<Vec<i32>, Error> {
+            match selector {
+                "sides" => Ok(vec![1, 2, 5, 6]),
+                _ => Err(Error::invalid(selector)),
+            }
+        }
+    }
+    let exchange = Mesh::from_solver_mesh(&mesh).unwrap();
+    let mut ps = ProblemSpec::new("ems", 2, "cavity");
+    ps.study.params = json!({ "n_modes": 4, "f_search": 1.2e9, "f_min": 1.0e8 });
+    ps.materials.insert("air".into(), MaterialAssign::Props([("eps_r".to_string(), 1.0)].into()));
+    ps.bcs.push(BcSpec { on: "sides".into(), kind: "pmc".into(), params: json!({}) });
+    let r_json = Ems.solve(&exchange, &ps, &mut Ctx::new(&PatchResolver)).unwrap();
+    let got_json: Vec<f64> = r_json.solutions.iter().map(|s| s.value.unwrap()).collect();
+    assert_eq!(got_json.len(), 4);
+    for (&gj, &gt) in got_json.iter().zip(&got) {
+        assert!((gj - gt).abs() <= 1e-9 * gt, "{got_json:?} vs {got:?}");
+    }
+}

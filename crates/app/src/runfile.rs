@@ -3,8 +3,8 @@
 //! Command lists from the command line (productivity plan S1), without a window:
 //!
 //! ```text
-//! nyx check FILE [--json]
-//! nyx run FILE [--workspace DIR] [--no-check] [--full] [--json] [--seconds N] [--memory MB] [--calls N]
+//! nyx check FILE [--json] [--sandbox] [--help]
+//! nyx run FILE [--workspace DIR] [--no-store] [--isolate] [--param KEY=VAL] [--params JSON] [--sandbox] [--no-check] [--full] [--json] [--seconds N] [--memory MB] [--calls N] [--help]
 //! ```
 //!
 //! FILE is a JSON-lines list of engine commands (`{"cmd": ..., "args": {...}}`, see `nyx_engine::commandlist`). `check` reads it, checks every
@@ -20,57 +20,186 @@
 
 use nyx_engine::commandlist::{self, Problem};
 use nyx_engine::Engine;
-use serde_json::json;
+use serde_json::{json, Value};
 
 pub type Exit = (i32, String);
 
+const USAGE_BODY: &str = "\
+usage: nyx check FILE [--json] [--sandbox] [--help]
+       nyx run FILE [--workspace DIR] [--no-store] [--isolate] [--param KEY=VAL] [--params JSON]
+                    [--sandbox] [--strict-paths] [--no-check] [--full] [--json]
+                    [--seconds N] [--memory MB] [--calls N] [--help]
+       (FILE.nys is a Python script, any other file a JSON-lines command list)";
+
+fn help_text(is_run: bool) -> String {
+    if is_run {
+        format!(
+            "{USAGE_BODY}\n\n\
+             Options:\n  \
+               --workspace DIR   Confine file paths to DIR and store solves as workflow runs in DIR\n  \
+               --no-store        Keep DIR as the path-guard root without auto-storing workflow runs\n  \
+               --isolate         Run solver jobs in isolated worker subprocesses\n  \
+               --param KEY=VAL   Set script `params[KEY]` (parsed as JSON, falling back to string; repeatable)\n  \
+               --params JSON     Merge a JSON object into script `params`\n  \
+               --sandbox         Enforce path-guard sandboxing on JSON-lines command lists\n  \
+               --no-check        Skip static pre-check on JSON-lines command lists\n  \
+               --full            Print untruncated command replies\n  \
+               --json            Emit machine-readable JSON output\n  \
+               --seconds N       Script CPU time limit in seconds (excluding engine solve time)\n  \
+               --memory MB       Script worker memory limit in MiB\n  \
+               --calls N         Maximum engine commands allowed in the script run\n  \
+               -h, --help        Show this help message and exit"
+        )
+    } else {
+        format!(
+            "{USAGE_BODY}\n\n\
+             Options:\n  \
+               --json            Emit machine-readable JSON validation output\n  \
+               --sandbox         Enforce path-guard sandboxing during validation\n  \
+               --seconds N       Script static-check timeout in seconds\n  \
+               --memory MB       Script worker memory limit in MiB\n  \
+               --calls N         Script call limit metadata\n  \
+               -h, --help        Show this help message and exit"
+        )
+    }
+}
+
 fn usage(what: &str) -> Exit {
-    (2, format!("{what}\nusage: nyx check FILE [--json] [--sandbox]\n       nyx run FILE [--workspace DIR] [--sandbox] [--strict-paths] [--no-check] [--full] [--json] [--seconds N] [--memory MB] [--calls N]\n       (FILE.nys is a script, any other file a JSON-lines command list; the limits apply to scripts)"))
+    (2, format!("{what}\n{USAGE_BODY}"))
 }
 
 struct Opts {
     file: String,
     workspace: Option<String>,
+    no_store: bool,
+    isolate: bool,
     sandbox: bool,
     no_check: bool,
     full: bool,
     json: bool,
+    params: serde_json::Map<String, Value>,
+    limits: nyx_script::Limits,
+}
+
+fn parse_param_kv(kv: &str, out: &mut serde_json::Map<String, Value>) -> Result<(), Exit> {
+    let Some((key, raw_val)) = kv.split_once('=') else {
+        return Err(usage("--param needs KEY=VAL"));
+    };
+    if key.is_empty() {
+        return Err(usage("--param key must not be empty"));
+    }
+    let val = serde_json::from_str::<Value>(raw_val)
+        .unwrap_or_else(|_| Value::String(raw_val.to_string()));
+    out.insert(key.to_string(), val);
+    Ok(())
+}
+
+fn parse_params_json(raw: &str, out: &mut serde_json::Map<String, Value>) -> Result<(), Exit> {
+    match serde_json::from_str::<Value>(raw) {
+        Ok(Value::Object(map)) => {
+            for (k, v) in map {
+                out.insert(k, v);
+            }
+            Ok(())
+        }
+        _ => Err(usage("--params needs a JSON object")),
+    }
 }
 
 fn options(args: &[String]) -> Result<Opts, Exit> {
     let mut o = Opts {
         file: String::new(),
         workspace: None,
+        no_store: false,
+        isolate: false,
         sandbox: false,
         no_check: false,
         full: false,
         json: false,
+        params: serde_json::Map::new(),
+        limits: nyx_script::Limits::default(),
     };
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "--workspace" => {
-                i += 1;
-                o.workspace = Some(
-                    args.get(i)
-                        .ok_or_else(|| usage("--workspace needs a folder"))?
-                        .clone(),
-                );
+        let arg = args[i].as_str();
+        if let Some(v) = arg.strip_prefix("--workspace=") {
+            if v.is_empty() {
+                return Err(usage("--workspace needs a folder"));
             }
-            "--sandbox" | "--strict-paths" => o.sandbox = true,
-            "--no-check" => o.no_check = true,
-            // limits of a script run; their values are read by `script_limits`
-            "--seconds" | "--memory" | "--calls" => {
-                i += 1;
-                if i >= args.len() {
-                    return Err(usage(&format!("{} needs a number", args[i - 1])));
+            o.workspace = Some(v.to_string());
+        } else if let Some(v) = arg.strip_prefix("--param=") {
+            parse_param_kv(v, &mut o.params)?;
+        } else if let Some(v) = arg.strip_prefix("--params=") {
+            parse_params_json(v, &mut o.params)?;
+        } else if let Some(v) = arg.strip_prefix("--seconds=") {
+            o.limits.seconds = v.parse().map_err(|_| usage("--seconds needs a number"))?;
+        } else if let Some(v) = arg.strip_prefix("--memory=") {
+            o.limits.memory_bytes = v
+                .parse::<usize>()
+                .map_err(|_| usage("--memory needs a number of megabytes"))?
+                << 20;
+        } else if let Some(v) = arg.strip_prefix("--calls=") {
+            o.limits.calls = v
+                .parse()
+                .map_err(|_| usage("--calls needs a whole number"))?;
+        } else {
+            match arg {
+                "--workspace" => {
+                    i += 1;
+                    o.workspace = Some(
+                        args.get(i)
+                            .ok_or_else(|| usage("--workspace needs a folder"))?
+                            .clone(),
+                    );
                 }
+                "--no-store" => o.no_store = true,
+                "--isolate" => o.isolate = true,
+                "--param" => {
+                    i += 1;
+                    let kv = args.get(i).ok_or_else(|| usage("--param needs KEY=VAL"))?;
+                    parse_param_kv(kv, &mut o.params)?;
+                }
+                "--params" => {
+                    i += 1;
+                    let raw = args
+                        .get(i)
+                        .ok_or_else(|| usage("--params needs a JSON object"))?;
+                    parse_params_json(raw, &mut o.params)?;
+                }
+                "--sandbox" | "--strict-paths" => o.sandbox = true,
+                "--no-check" => o.no_check = true,
+                "--seconds" => {
+                    i += 1;
+                    let v = args
+                        .get(i)
+                        .ok_or_else(|| usage("--seconds needs a number"))?;
+                    o.limits.seconds = v.parse().map_err(|_| usage("--seconds needs a number"))?;
+                }
+                "--memory" => {
+                    i += 1;
+                    let v = args
+                        .get(i)
+                        .ok_or_else(|| usage("--memory needs a number"))?;
+                    o.limits.memory_bytes = v
+                        .parse::<usize>()
+                        .map_err(|_| usage("--memory needs a number of megabytes"))?
+                        << 20;
+                }
+                "--calls" => {
+                    i += 1;
+                    let v = args.get(i).ok_or_else(|| usage("--calls needs a number"))?;
+                    o.limits.calls = v
+                        .parse()
+                        .map_err(|_| usage("--calls needs a whole number"))?;
+                }
+                "--full" => o.full = true,
+                "--json" => o.json = true,
+                a if a.starts_with('-') && a.len() > 1 => {
+                    return Err(usage(&format!("unknown option {a}")))
+                }
+                a if o.file.is_empty() => o.file = a.to_string(),
+                a => return Err(usage(&format!("one file only, not also {a}"))),
             }
-            "--full" => o.full = true,
-            "--json" => o.json = true,
-            a if a.starts_with("--") => return Err(usage(&format!("unknown option {a}"))),
-            a if o.file.is_empty() => o.file = a.to_string(),
-            a => return Err(usage(&format!("one file only, not also {a}"))),
         }
         i += 1;
     }
@@ -97,42 +226,6 @@ fn is_script(file: &str) -> bool {
     file.ends_with(".nys")
 }
 
-/// The limits of a script run: the strict defaults, raised per run by `--seconds N`, `--memory MB` and `--calls N`.
-fn script_limits(args: &[String]) -> Result<nyx_script::Limits, Exit> {
-    let mut l = nyx_script::Limits::default();
-    let mut i = 0;
-    while i < args.len() {
-        let want = |i: usize| {
-            args.get(i + 1)
-                .ok_or_else(|| usage(&format!("{} needs a number", args[i])))
-        };
-        match args[i].as_str() {
-            "--seconds" => {
-                l.seconds = want(i)?
-                    .parse()
-                    .map_err(|_| usage("--seconds needs a number"))?
-            }
-            "--memory" => {
-                l.memory_bytes = want(i)?
-                    .parse::<usize>()
-                    .map_err(|_| usage("--memory needs a number of megabytes"))?
-                    << 20
-            }
-            "--calls" => {
-                l.calls = want(i)?
-                    .parse()
-                    .map_err(|_| usage("--calls needs a whole number"))?
-            }
-            _ => {
-                i += 1;
-                continue;
-            }
-        }
-        i += 2;
-    }
-    Ok(l)
-}
-
 /// Where a script may read and write files: the workspace when one is given, else the folder of the script.
 fn script_root(o: &Opts) -> std::path::PathBuf {
     match &o.workspace {
@@ -145,48 +238,72 @@ fn script_root(o: &Opts) -> std::path::PathBuf {
     }
 }
 
-fn check_script(o: &Opts, text: &str, args: &[String]) -> Result<(), Exit> {
+fn check_script(o: &Opts, text: &str) -> Result<(), Exit> {
     let mut engine = Engine::new();
     let opts = nyx_script::Options::new(script_root(o));
-    nyx_script::host::check(&mut engine, &o.file, text, &script_limits(args)?, &opts).map_err(
-        |e| {
-            (
-                2,
-                format!(
-                    "{}\n{}: the script failed the check; nothing was run",
-                    e, o.file
-                ),
-            )
-        },
-    )?;
+    nyx_script::host::check(&mut engine, &o.file, text, &o.limits, &opts).map_err(|e| {
+        (
+            2,
+            format!(
+                "{}\n{}: the script failed the check; nothing was run",
+                e, o.file
+            ),
+        )
+    })?;
     println!("{}: parses and matches the nyx commands; nothing was run (a script's plan, which commands it sends and what they cost, depends on its results and is known only by running it)", o.file);
     Ok(())
 }
 
-fn run_script(o: &Opts, text: &str, args: &[String]) -> Result<(), Exit> {
+fn run_script(o: &Opts, text: &str) -> Result<(), Exit> {
     let mut engine = Engine::new();
-    engine.set_self_as_worker(false);
+    engine.set_self_as_worker(o.isolate);
     engine.set_memory_wait_timeout(Some(30.0));
     for n in &engine.library_notes {
         eprintln!("library: {n}");
     }
     if let Some(w) = &o.workspace {
-        engine.set_workspace(std::path::PathBuf::from(w), true);
+        engine.set_workspace(std::path::PathBuf::from(w), !o.no_store);
     }
     let opts = nyx_script::Options::new(script_root(o));
     let started = std::time::Instant::now();
     // a script that fails the static check is a wrong script (2, as for a bad command list); one that fails while running is a failed run (1)
-    let out = nyx_script::host::run(&mut engine, &o.file, text, &script_limits(args)?, &opts)
-        .map_err(|e| {
-            (
-                if e.starts_with("the script failed the static check") {
-                    2
-                } else {
-                    1
-                },
-                e,
-            )
-        })?;
+    let params_val = Value::Object(o.params.clone());
+    let run_res = if o.params.is_empty() {
+        nyx_script::host::run(&mut engine, &o.file, text, &o.limits, &opts)
+    } else {
+        nyx_script::host::run_with_params(&mut engine, &o.file, text, &params_val, &o.limits, &opts)
+    };
+    let out = match run_res {
+        Ok(out) => out,
+        Err(err) => {
+            let code = if err
+                .message
+                .starts_with("the script failed the static check")
+            {
+                2
+            } else {
+                1
+            };
+            if o.json {
+                println!(
+                    "{}",
+                    json!({
+                        "status": "error",
+                        "error": err.message,
+                        "printed": err.printed,
+                        "calls": err.calls,
+                        "seconds": started.elapsed().as_secs_f64(),
+                    })
+                );
+            } else {
+                for l in &err.printed {
+                    println!("{l}");
+                }
+            }
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+            return Err((code, err.message));
+        }
+    };
     if o.json {
         println!(
             "{}",
@@ -213,10 +330,14 @@ fn run_script(o: &Opts, text: &str, args: &[String]) -> Result<(), Exit> {
 
 /// `nyx check FILE`.
 pub fn check(args: &[String]) -> Result<(), Exit> {
+    if args.iter().any(|a| matches!(a.as_str(), "--help" | "-h")) {
+        println!("{}", help_text(false));
+        return Ok(());
+    }
     let o = options(args)?;
     let text = read(&o.file)?;
     if is_script(&o.file) {
-        return check_script(&o, &text, args);
+        return check_script(&o, &text);
     }
     let mut engine = Engine::new();
     if o.sandbox {
@@ -259,13 +380,17 @@ pub fn check(args: &[String]) -> Result<(), Exit> {
 
 /// `nyx run FILE`.
 pub fn run(args: &[String]) -> Result<(), Exit> {
+    if args.iter().any(|a| matches!(a.as_str(), "--help" | "-h")) {
+        println!("{}", help_text(true));
+        return Ok(());
+    }
     let o = options(args)?;
     let text = read(&o.file)?;
     if is_script(&o.file) {
-        return run_script(&o, &text, args);
+        return run_script(&o, &text);
     }
     let mut engine = Engine::new();
-    engine.set_self_as_worker(false);
+    engine.set_self_as_worker(o.isolate);
     engine.set_memory_wait_timeout(Some(30.0));
     if o.sandbox {
         let root = script_root(&o);
@@ -309,7 +434,7 @@ pub fn run(args: &[String]) -> Result<(), Exit> {
             .map_err(|e| (2, format!("sandbox root '{}': {e}", root.display())))?;
     }
     if let Some(w) = &o.workspace {
-        engine.set_workspace(std::path::PathBuf::from(w), true);
+        engine.set_workspace(std::path::PathBuf::from(w), !o.no_store);
     }
     let started = std::time::Instant::now();
     let result = commandlist::run(&mut engine, &lines, &mut |d| {
@@ -356,4 +481,160 @@ pub fn run(args: &[String]) -> Result<(), Exit> {
         );
     }
     result.map_err(|e| (1, e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vec_s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn help_flags_exit_cleanly_for_run_and_check() {
+        assert!(run(&vec_s(&["--help"])).is_ok());
+        assert!(run(&vec_s(&["-h"])).is_ok());
+        assert!(run(&vec_s(&["script.nys", "--help"])).is_ok());
+        assert!(check(&vec_s(&["--help"])).is_ok());
+        assert!(check(&vec_s(&["-h"])).is_ok());
+    }
+
+    #[test]
+    fn options_parses_param_params_no_store_and_isolate() {
+        let o = options(&vec_s(&[
+            "job.nys",
+            "--workspace",
+            "/tmp/ws",
+            "--no-store",
+            "--isolate",
+            "--params",
+            "{\"w\": 5e-7, \"mat\": \"silica\"}",
+            "--param",
+            "mat=silicon",
+            "--param",
+            "n_modes=4",
+            "--param",
+            "flag=true",
+            "--param",
+            "tag=a=b",
+            "--seconds",
+            "45",
+            "--memory",
+            "512",
+            "--calls",
+            "1234",
+        ]))
+        .unwrap();
+        assert_eq!(o.file, "job.nys");
+        assert_eq!(o.workspace.as_deref(), Some("/tmp/ws"));
+        assert!(o.no_store);
+        assert!(o.isolate);
+        assert_eq!(script_root(&o), std::path::PathBuf::from("/tmp/ws"));
+        assert_eq!(o.params.get("w"), Some(&json!(5e-7)));
+        assert_eq!(o.params.get("mat"), Some(&json!("silicon")));
+        assert_eq!(o.params.get("n_modes"), Some(&json!(4)));
+        assert_eq!(o.params.get("flag"), Some(&json!(true)));
+        assert_eq!(o.params.get("tag"), Some(&json!("a=b")));
+        assert_eq!(o.limits.seconds, 45.0);
+        assert_eq!(o.limits.memory_bytes, 512 << 20);
+        assert_eq!(o.limits.calls, 1234);
+
+        assert!(options(&vec_s(&["job.nys", "--param", "missing_eq"])).is_err());
+        assert!(options(&vec_s(&["job.nys", "--param", "=bad"])).is_err());
+        assert!(options(&vec_s(&["job.nys", "--params", "[1,2,3]"])).is_err());
+    }
+
+    #[test]
+    fn no_store_keeps_workspace_path_guard_while_disabling_auto_store() {
+        let base = std::env::temp_dir().join(format!("nyx-runfile-nostore-{}", std::process::id()));
+        let ws = base.join("ws");
+        let outside = base.join("outside.nyx.json");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let cmd_file = base.join("solve.jsonl");
+        std::fs::write(
+            &cmd_file,
+            "{\"cmd\":\"project_new\",\"args\":{\"dim\":2,\"title\":\"nostore\",\"h\":1.0e-6}}\n\
+             {\"cmd\":\"add_rect\",\"args\":{\"name\":\"box\",\"min\":[-1.0e-6,-1.0e-6],\"max\":[1.0e-6,1.0e-6]}}\n\
+             {\"cmd\":\"add_overlay\",\"args\":{\"regions\":[{\"name\":\"vac\",\"input\":\"box\"}]}}\n\
+             {\"cmd\":\"add_physics\",\"args\":{\"physics\":\"dfs\",\"study\":\"electrostatic\",\"order\":1}}\n\
+             {\"cmd\":\"set_material\",\"args\":{\"physics\":\"dfs\",\"region\":\"vac\",\"material\":{\"eps_r\":1.0}}}\n\
+             {\"cmd\":\"add_condition\",\"args\":{\"physics\":\"dfs\",\"on\":\"box.left\",\"kind\":\"terminal\",\"params\":{\"name\":\"p1\"}}}\n\
+             {\"cmd\":\"add_condition\",\"args\":{\"physics\":\"dfs\",\"on\":\"box.right\",\"kind\":\"ground\"}}\n\
+             {\"cmd\":\"solve_run\",\"args\":{}}\n",
+        )
+        .unwrap();
+
+        run(&vec_s(&[
+            cmd_file.to_str().unwrap(),
+            "--workspace",
+            ws.to_str().unwrap(),
+            "--no-store",
+            "--sandbox",
+        ]))
+        .unwrap();
+
+        let entries: Vec<_> = std::fs::read_dir(&ws).unwrap().collect();
+        assert!(
+            entries.is_empty(),
+            "--no-store must not create workflow directories in workspace, found {entries:?}"
+        );
+
+        let escape_file = base.join("escape.jsonl");
+        std::fs::write(
+            &escape_file,
+            format!(
+                "{{\"cmd\":\"project_new\",\"args\":{{\"dim\":2,\"title\":\"esc\"}}}}\n\
+                 {{\"cmd\":\"project_save\",\"args\":{{\"path\":{:?}}}}}\n",
+                outside.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        let err = run(&vec_s(&[
+            escape_file.to_str().unwrap(),
+            "--workspace",
+            ws.to_str().unwrap(),
+            "--no-store",
+            "--sandbox",
+        ]));
+        assert!(
+            err.is_err(),
+            "path outside --workspace must still be blocked under --no-store"
+        );
+
+        if nyx_script::find_worker().is_some() {
+            let nys_ok = base.join("param_test.nys");
+            std::fs::write(
+                &nys_ok,
+                "assert params['k'] == 42 and params['label'] == 'raw_str'\nprint('nys-ok')\nparams['k']\n",
+            )
+            .unwrap();
+            run(&vec_s(&[
+                nys_ok.to_str().unwrap(),
+                "--workspace",
+                ws.to_str().unwrap(),
+                "--no-store",
+                "--param",
+                "k=42",
+                "--param",
+                "label=raw_str",
+                "--json",
+            ]))
+            .unwrap();
+
+            let nys_fail = base.join("fail_print.nys");
+            std::fs::write(
+                &nys_fail,
+                "print('before-crash')\nraise RuntimeError('kaboom')\n",
+            )
+            .unwrap();
+            let (code, msg) = run(&vec_s(&[nys_fail.to_str().unwrap(), "--json"])).unwrap_err();
+            assert_eq!(code, 1);
+            assert!(msg.contains("kaboom"), "{msg}");
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
