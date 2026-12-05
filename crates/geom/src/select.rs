@@ -98,6 +98,7 @@ pub enum Selector {
     Normal(NormalSpec, Option<Expr>),
     Extreme(Axis, bool),
     InBox([Expr; 3], [Expr; 3], BoxMode),
+    InBox2([Expr; 2], [Expr; 2], BoxMode),
     Adjacent(Box<Selector>),
     Id(i32),
     Union(Box<Selector>, Box<Selector>),
@@ -172,6 +173,44 @@ fn parse_vec3(s: &str) -> GeomResult<[Expr; 3]> {
         return bad(format!("a vector needs three components, found '{t}'"));
     }
     Ok([parse_expr(&parts[0]), parse_expr(&parts[1]), parse_expr(&parts[2])])
+}
+
+fn parse_box_vec(s: &str) -> GeomResult<Vec<Expr>> {
+    let t = s.trim();
+    let inner = t
+        .strip_prefix('[')
+        .and_then(|x| x.strip_suffix(']'))
+        .ok_or_else(|| GeomError(format!("expected a vector like [x, y, z] or [x, z], found '{t}'")))?;
+    let parts = split_top(inner);
+    if parts.len() != 2 && parts.len() != 3 {
+        return bad(format!(
+            "a vector needs three components [x, y, z] (or two components [x, z] in 2D in_box), found '{t}'"
+        ));
+    }
+    Ok(parts.iter().map(|p| parse_expr(p)).collect())
+}
+
+fn is_selector_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "name"
+            | "tag"
+            | "region"
+            | "boundary"
+            | "adjacent"
+            | "creases"
+            | "edges"
+            | "interface"
+            | "from"
+            | "kind"
+            | "radius"
+            | "area"
+            | "plane"
+            | "normal"
+            | "extreme"
+            | "in_box"
+            | "id"
+    )
 }
 
 /// Splits at top-level commas (not inside () or []).
@@ -272,7 +311,41 @@ impl Parser<'_> {
             return Ok(Selector::Name(format!("{word}:edge")));
         }
         if self.peek() != Some('(') {
-            return bad(format!("'{word}' needs arguments in parentheses, like {word}(...)"));
+            if is_selector_keyword(word) {
+                return bad(format!("'{word}' needs arguments in parentheses, like {word}(...)"));
+            }
+            // Check for dotted bare identifiers like `box.top` or `src.bottom` (without advancing past whitespace).
+            let mut end = st + word.len();
+            while self.s[end..].starts_with('.') {
+                let seg_st = end + 1;
+                let mut seg_end = seg_st;
+                while self.s[seg_end..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
+                    seg_end += 1;
+                }
+                if seg_end == seg_st {
+                    break;
+                }
+                end = seg_end;
+            }
+            let bare = &self.s[st..end];
+            if let Some(prefix) = bare.strip_suffix(".bottom") {
+                return bad(format!(
+                    "bare identifier '{bare}' is not a valid selector; did you mean name({bare}), name({prefix}.zmin) (3D boxes use .zmin/.zmax rather than .bottom/.top), or tag({bare})?"
+                ));
+            }
+            if let Some(prefix) = bare.strip_suffix(".top") {
+                return bad(format!(
+                    "bare identifier '{bare}' is not a valid selector; did you mean name({bare}), name({prefix}.zmax) (3D boxes use .zmin/.zmax rather than .bottom/.top), or tag({bare})?"
+                ));
+            }
+            if bare.contains('.') {
+                return bad(format!(
+                    "bare identifier '{bare}' is not a valid selector; did you mean name({bare}) or tag({bare})?"
+                ));
+            }
+            return bad(format!(
+                "bare identifier '{word}' is not a valid selector; did you mean region({word}), name({word}), or tag({word})?"
+            ));
         }
         self.i += 1;
         let (st, mut depth) = (self.i, 1);
@@ -419,7 +492,22 @@ impl Parser<'_> {
                     Some("touching") => BoxMode::Touching,
                     Some(o) => return bad(format!("in_box mode must be within or touching, found '{o}'")),
                 };
-                Selector::InBox(parse_vec3(&args[0])?, parse_vec3(&args[1])?, mode)
+                let v0 = parse_box_vec(&args[0])?;
+                let v1 = parse_box_vec(&args[1])?;
+                match (v0.len(), v1.len()) {
+                    (3, 3) => Selector::InBox(
+                        [v0[0].clone(), v0[1].clone(), v0[2].clone()],
+                        [v1[0].clone(), v1[1].clone(), v1[2].clone()],
+                        mode,
+                    ),
+                    (2, 2) => Selector::InBox2([v0[0].clone(), v0[1].clone()], [v1[0].clone(), v1[1].clone()], mode),
+                    _ => {
+                        return bad(format!(
+                            "in_box(...) vectors in selector must have matching dimensions ([x, y, z] or 2D [x, z]), found '{}' and '{}'",
+                            args[0], args[1]
+                        ))
+                    }
+                }
             }
             "id" => {
                 need(1, 1)?;
@@ -516,6 +604,17 @@ impl std::fmt::Display for Selector {
                     if *m == BoxMode::Within { "within" } else { "touching" }
                 )
             }
+            Selector::InBox2(lo, hi, m) => {
+                write!(
+                    f,
+                    "in_box([{}, {}], [{}, {}], {})",
+                    pe(&lo[0]),
+                    pe(&lo[1]),
+                    pe(&hi[0]),
+                    pe(&hi[1]),
+                    if *m == BoxMode::Within { "within" } else { "touching" }
+                )
+            }
             Selector::Adjacent(s) => write!(f, "adjacent({s})"),
             Selector::Id(i) => write!(f, "id({i})"),
             Selector::Union(a, b) => bin(f, a, "|", b),
@@ -582,7 +681,30 @@ impl Ctx<'_> {
 
     fn empty_warn(&mut self, atom: &Selector, set: EntitySet) -> EntitySet {
         if set.ids.is_empty() {
-            self.warnings.push(format!("'{atom}' matches nothing"));
+            let mut msg = format!("'{atom}' matches nothing");
+            if self.ev.list.dim == 3 {
+                match atom {
+                    Selector::Name(n) => {
+                        if let Some(prefix) = n.strip_suffix(".bottom") {
+                            msg.push_str(&format!(
+                                " (hint: 3D boxes use '.zmin' and '.zmax' rather than '.bottom' and '.top'; did you mean 'name({prefix}.zmin)'?)"
+                            ));
+                        } else if let Some(prefix) = n.strip_suffix(".top") {
+                            msg.push_str(&format!(
+                                " (hint: 3D boxes use '.zmin' and '.zmax' rather than '.bottom' and '.top'; did you mean 'name({prefix}.zmax)'?)"
+                            ));
+                        }
+                    }
+                    Selector::From(f, role) if role == "bottom" || role == "top" => {
+                        let zrole = if role == "bottom" { "zmin" } else { "zmax" };
+                        msg.push_str(&format!(
+                            " (hint: 3D boxes use 'zmin' and 'zmax' rather than 'bottom' and 'top'; did you mean 'from({f}, {zrole})'?)"
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            self.warnings.push(msg);
         }
         set
     }
@@ -610,7 +732,7 @@ impl Ctx<'_> {
 
     fn is_polymorphic_box(s: &Selector) -> bool {
         match s {
-            Selector::InBox(..) => true,
+            Selector::InBox(..) | Selector::InBox2(..) => true,
             Selector::Not(a) => Self::is_polymorphic_box(a),
             Selector::Union(a, b) | Selector::Inter(a, b) | Selector::Diff(a, b) => {
                 Self::is_polymorphic_box(a) && Self::is_polymorphic_box(b)
@@ -663,6 +785,147 @@ impl Ctx<'_> {
             out.push(EntitySet::new(self.facets(), ids));
         }
         Ok(())
+    }
+
+    fn face_matches_box(&self, fi: u32, bx: &Aabb, mode: BoxMode) -> bool {
+        let cx = self.ev.complex();
+        let fb = cx.facet_bbox(fi);
+        match mode {
+            BoxMode::Within => {
+                if !fb.overlaps(bx) {
+                    return false;
+                }
+                if (0..3).all(|k| fb.lo[k] >= bx.lo[k] && fb.hi[k] <= bx.hi[k])
+                    && cx.facet_samples(fi).into_iter().all(|p| bx.contains(p))
+                {
+                    return true;
+                }
+                for k in 0..3 {
+                    let mut dir = [0.0; 3];
+                    dir[k] = 1.0;
+                    let (lo_k, hi_k) = facet_proj_range(cx, fi, dir);
+                    if lo_k < bx.lo[k] || hi_k > bx.hi[k] {
+                        return false;
+                    }
+                }
+                cx.facet_samples(fi).into_iter().all(|p| bx.contains(p))
+            }
+            BoxMode::Touching => {
+                if !fb.overlaps(bx) {
+                    return false;
+                }
+                if cx.facet_samples(fi).into_iter().any(|p| bx.contains(p)) {
+                    return true;
+                }
+                let center = bx.center();
+                for (ei, e) in cx.edges3.iter().enumerate() {
+                    if e.faces.contains(&fi) && e.bbox.overlaps(bx) {
+                        let (q, _) = self.ev.edge3_closest(ei as u32, center);
+                        if bx.contains(q) {
+                            return true;
+                        }
+                    }
+                }
+                // Alternating projection (PocS) between the trimmed CAD face (`facet_project`) and `bx`
+                // seeded on the 3x3x3 grid of the clamped overlap box `fb ∩ bx`.
+                let ib_lo = [fb.lo[0].max(bx.lo[0]), fb.lo[1].max(bx.lo[1]), fb.lo[2].max(bx.lo[2])];
+                let ib_hi = [fb.hi[0].min(bx.hi[0]), fb.hi[1].min(bx.hi[1]), fb.hi[2].min(bx.hi[2])];
+                if (0..3).any(|k| ib_lo[k] > ib_hi[k]) {
+                    return false;
+                }
+                for tx in [0.5, 0.0, 1.0] {
+                    for ty in [0.5, 0.0, 1.0] {
+                        for tz in [0.5, 0.0, 1.0] {
+                            let mut q = [
+                                ib_lo[0] + tx * (ib_hi[0] - ib_lo[0]),
+                                ib_lo[1] + ty * (ib_hi[1] - ib_lo[1]),
+                                ib_lo[2] + tz * (ib_hi[2] - ib_lo[2]),
+                            ];
+                            for _ in 0..4 {
+                                let p = cx.facet_project(fi, q);
+                                if bx.contains(p) {
+                                    return true;
+                                }
+                                q = [
+                                    p[0].clamp(bx.lo[0], bx.hi[0]),
+                                    p[1].clamp(bx.lo[1], bx.hi[1]),
+                                    p[2].clamp(bx.lo[2], bx.hi[2]),
+                                ];
+                            }
+                        }
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    fn eval_in_box(&mut self, s: &Selector, universe: Option<&EntitySet>, a: V3, b: V3, mode: BoxMode) -> EntitySet {
+        let cx = self.ev.complex();
+        let facets = self.facets();
+        let (lo, hi) =
+            ([a[0].min(b[0]), a[1].min(b[1]), a[2].min(b[2])], [a[0].max(b[0]), a[1].max(b[1]), a[2].max(b[2])]);
+        let t = self.gtol();
+        let bx = Aabb::new(lo, hi).pad(t);
+        let two_d = self.ev.list.dim == 2;
+        let kind = universe.map_or(facets, |u| u.kind);
+        let pool: Vec<u32> = match universe {
+            Some(u) if u.kind == kind => u.ids.clone(),
+            _ => self.all_of_kind(kind).ids,
+        };
+        let matches_box = |mut b: Aabb| -> bool {
+            if two_d {
+                // y is out of the x-z cross-section: ignore it
+                b.lo[1] = lo[1];
+                b.hi[1] = hi[1];
+            }
+            match mode {
+                BoxMode::Within => (0..3).all(|k| b.lo[k] >= bx.lo[k] && b.hi[k] <= bx.hi[k]),
+                BoxMode::Touching => b.overlaps(&bx),
+            }
+        };
+        let ids: Vec<u32> = pool
+            .into_iter()
+            .filter(|&i| match kind {
+                EntityKind::Faces if !two_d => self.face_matches_box(i, &bx, mode),
+                k if k == facets => matches_box(cx.facet_bbox(i)),
+                EntityKind::Edges => {
+                    let e = &cx.edges3[i as usize];
+                    let p0 = cx.vertices[e.v0 as usize].p;
+                    let p1 = cx.vertices[e.v1 as usize].p;
+                    let pm = self.ev.edge3_eval(i, 0.5);
+                    let mut b = e.bbox;
+                    b.grow(p0);
+                    b.grow(p1);
+                    b.grow(pm);
+                    match mode {
+                        BoxMode::Within => {
+                            (0..3).all(|k| b.lo[k] >= bx.lo[k] && b.hi[k] <= bx.hi[k])
+                                && bx.contains(p0)
+                                && bx.contains(p1)
+                                && bx.contains(pm)
+                        }
+                        BoxMode::Touching => {
+                            b.overlaps(&bx)
+                                && (bx.contains(p0)
+                                    || bx.contains(p1)
+                                    || bx.contains(pm)
+                                    || bx.contains(self.ev.edge3_closest(i, bx.center()).0))
+                        }
+                    }
+                }
+                EntityKind::Regions => matches_box(cx.regions[i as usize].bbox),
+                EntityKind::Vertices => {
+                    let mut p = cx.vertices[i as usize].p;
+                    if two_d {
+                        p[1] = lo[1];
+                    }
+                    bx.contains(p)
+                }
+                _ => false,
+            })
+            .collect();
+        self.empty_warn(s, EntitySet::new(kind, ids))
     }
 
     fn go(&mut self, s: &Selector, universe: Option<&EntitySet>) -> GeomResult<EntitySet> {
@@ -933,70 +1196,19 @@ impl Ctx<'_> {
                     ])
                 };
                 let (a, b) = (ev3(lo)?, ev3(hi)?);
-                let (lo, hi) = (
-                    [a[0].min(b[0]), a[1].min(b[1]), a[2].min(b[2])],
-                    [a[0].max(b[0]), a[1].max(b[1]), a[2].max(b[2])],
-                );
-                let t = self.gtol();
-                let bx = Aabb::new(lo, hi).pad(t);
-                let two_d = self.ev.list.dim == 2;
-                let kind = universe.map_or(facets, |u| u.kind);
-                let pool: Vec<u32> = match universe {
-                    Some(u) if u.kind == kind => u.ids.clone(),
-                    _ => self.all_of_kind(kind).ids,
+                self.eval_in_box(s, universe, a, b, *mode)
+            }
+            Selector::InBox2(lo, hi, mode) => {
+                if self.ev.list.dim != 2 {
+                    return bad(
+                        "2-component [x, z] vectors in in_box(...) selector are only valid for 2D models; in 3D use [x, y, z]",
+                    );
+                }
+                let ev2 = |v: &[Expr; 2]| -> GeomResult<V3> {
+                    Ok([num(self.ev, &v[0], "in_box()")?, 0.0, num(self.ev, &v[1], "in_box()")?])
                 };
-                let matches_box = |mut b: Aabb| -> bool {
-                    if two_d {
-                        // y is out of the x-z cross-section: ignore it
-                        b.lo[1] = lo[1];
-                        b.hi[1] = hi[1];
-                    }
-                    match mode {
-                        BoxMode::Within => (0..3).all(|k| b.lo[k] >= bx.lo[k] && b.hi[k] <= bx.hi[k]),
-                        BoxMode::Touching => b.overlaps(&bx),
-                    }
-                };
-                let ids: Vec<u32> = pool
-                    .into_iter()
-                    .filter(|&i| match kind {
-                        k if k == facets => matches_box(cx.facet_bbox(i)),
-                        EntityKind::Edges => {
-                            let e = &cx.edges3[i as usize];
-                            let p0 = cx.vertices[e.v0 as usize].p;
-                            let p1 = cx.vertices[e.v1 as usize].p;
-                            let pm = self.ev.edge3_eval(i, 0.5);
-                            let mut b = e.bbox;
-                            b.grow(p0);
-                            b.grow(p1);
-                            b.grow(pm);
-                            match mode {
-                                BoxMode::Within => {
-                                    (0..3).all(|k| b.lo[k] >= bx.lo[k] && b.hi[k] <= bx.hi[k])
-                                        && bx.contains(p0)
-                                        && bx.contains(p1)
-                                        && bx.contains(pm)
-                                }
-                                BoxMode::Touching => {
-                                    b.overlaps(&bx)
-                                        && (bx.contains(p0)
-                                            || bx.contains(p1)
-                                            || bx.contains(pm)
-                                            || bx.contains(self.ev.edge3_closest(i, bx.center()).0))
-                                }
-                            }
-                        }
-                        EntityKind::Regions => matches_box(cx.regions[i as usize].bbox),
-                        EntityKind::Vertices => {
-                            let mut p = cx.vertices[i as usize].p;
-                            if two_d {
-                                p[1] = lo[1];
-                            }
-                            bx.contains(p)
-                        }
-                        _ => false,
-                    })
-                    .collect();
-                self.empty_warn(s, EntitySet::new(kind, ids))
+                let (a, b) = (ev2(lo)?, ev2(hi)?);
+                self.eval_in_box(s, universe, a, b, *mode)
             }
             Selector::Adjacent(inner) => {
                 let r = self.go(inner, None)?;

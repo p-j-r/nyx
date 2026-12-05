@@ -229,6 +229,7 @@ struct V {
     canon_id: u64,
     plane_mask: u8,
     p: [f64; 3],
+    p_canon: [f64; 3],
     cl: SurfaceSigns,
     reg: i32,
 }
@@ -447,6 +448,7 @@ fn par_blocks<T: Send, F: Fn(std::ops::Range<usize>) -> T + Sync>(n: usize, min_
 struct Surfaces<'a> {
     dom: &'a dyn Domain3,
     ns: usize,
+    hmin: f64,
 }
 
 /// A point found by bisection on a segment: the middle of the final bracket, and the two ends of the bracket (on either side).
@@ -456,6 +458,35 @@ struct Cut {
     inside: [f64; 3],
     outside: [f64; 3],
 }
+
+const STENCIL26: [[f64; 3]; 26] = [
+    [-1.0, 0.0, 0.0],
+    [1.0, 0.0, 0.0],
+    [0.0, -1.0, 0.0],
+    [0.0, 1.0, 0.0],
+    [0.0, 0.0, -1.0],
+    [0.0, 0.0, 1.0],
+    [-1.0, -1.0, 0.0],
+    [-1.0, 1.0, 0.0],
+    [1.0, -1.0, 0.0],
+    [1.0, 1.0, 0.0],
+    [-1.0, 0.0, -1.0],
+    [-1.0, 0.0, 1.0],
+    [1.0, 0.0, -1.0],
+    [1.0, 0.0, 1.0],
+    [0.0, -1.0, -1.0],
+    [0.0, -1.0, 1.0],
+    [0.0, 1.0, -1.0],
+    [0.0, 1.0, 1.0],
+    [-1.0, -1.0, -1.0],
+    [-1.0, -1.0, 1.0],
+    [-1.0, 1.0, -1.0],
+    [-1.0, 1.0, 1.0],
+    [1.0, -1.0, -1.0],
+    [1.0, -1.0, 1.0],
+    [1.0, 1.0, -1.0],
+    [1.0, 1.0, 1.0],
+];
 
 impl Surfaces<'_> {
     fn sign(&self, s: usize, region: i32) -> i8 {
@@ -478,27 +509,88 @@ impl Surfaces<'_> {
         self.sign(s, self.region(p))
     }
     /// Point on the segment `p0`-`p1` where the side of surface `s` changes (bisection); `inside` is the end of the final bracket on the
-    /// side of `p0`.
+    /// side of `p0`. When `s > 0` and `(p0, p1)` lies on the outer solid boundary (`region < 0` on the unnudged boundary), bisects along a
+    /// canonical inward-nudged parallel segment determined solely by `(p0, p1)` while placing `Cut::p` on `[p0, p1]`.
     fn bisect(&self, s: usize, p0: [f64; 3], p1: [f64; 3]) -> Cut {
-        let c0 = self.class(s, p0);
+        let mut nudge = [0.0f64; 3];
+        if s > 0 && (self.region(p0) < 0 || self.region(p1) < 0 || self.class(s, p0) == self.class(s, p1)) {
+            let eps = 1e-9 * self.hmin;
+            let mut sum = [0.0f64; 3];
+            let mut found_opp = None;
+            for &d in &STENCIL26 {
+                let q0 = [p0[0] + eps * d[0], p0[1] + eps * d[1], p0[2] + eps * d[2]];
+                let q1 = [p1[0] + eps * d[0], p1[1] + eps * d[1], p1[2] + eps * d[2]];
+                let (r0, r1) = (self.region(q0), self.region(q1));
+                if r0 >= 0 && r1 >= 0 {
+                    sum[0] += d[0];
+                    sum[1] += d[1];
+                    sum[2] += d[2];
+                    if found_opp.is_none() && self.sign(s, r0) != self.sign(s, r1) {
+                        found_opp = Some([eps * d[0], eps * d[1], eps * d[2]]);
+                    }
+                }
+            }
+            let sl = len3(sum);
+            if sl > 0.0 {
+                let cand = [eps * sum[0] / sl, eps * sum[1] / sl, eps * sum[2] / sl];
+                let q0 = [p0[0] + cand[0], p0[1] + cand[1], p0[2] + cand[2]];
+                let q1 = [p1[0] + cand[0], p1[1] + cand[1], p1[2] + cand[2]];
+                if self.class(s, q0) != self.class(s, q1) {
+                    nudge = cand;
+                } else if let Some(opp) = found_opp {
+                    nudge = opp;
+                }
+            } else if let Some(opp) = found_opp {
+                nudge = opp;
+            }
+        }
+        let q0 = [p0[0] + nudge[0], p0[1] + nudge[1], p0[2] + nudge[2]];
+        let q1 = [p1[0] + nudge[0], p1[1] + nudge[1], p1[2] + nudge[2]];
+        let c0 = self.class(s, q0);
         let (mut lo, mut hi) = (0.0f64, 1.0f64);
-        let at = |t: f64| [p0[0] + t * (p1[0] - p0[0]), p0[1] + t * (p1[1] - p0[1]), p0[2] + t * (p1[2] - p0[2])];
+        let at_q = |t: f64| [q0[0] + t * (q1[0] - q0[0]), q0[1] + t * (q1[1] - q0[1]), q0[2] + t * (q1[2] - q0[2])];
+        let at_p = |t: f64| [p0[0] + t * (p1[0] - p0[0]), p0[1] + t * (p1[1] - p0[1]), p0[2] + t * (p1[2] - p0[2])];
         for _ in 0..44 {
             let mid = 0.5 * (lo + hi);
-            if self.class(s, at(mid)) == c0 {
+            if self.class(s, at_q(mid)) == c0 {
                 lo = mid;
             } else {
                 hi = mid;
             }
         }
         let t = 0.5 * (lo + hi);
-        Cut { t, p: at(t), inside: at(lo), outside: at(hi) }
+        Cut { t, p: at_p(t), inside: at_q(lo), outside: at_q(hi) }
     }
     /// Classes of a point found on a bracket: zero for every surface whose side changes across it (the surface it was found on, and any
-    /// other that coincides there, such as the second boundary of an interface), the side for the others.
+    /// other that coincides there, such as the second boundary of an interface), the side for the others. On the outer solid boundary
+    /// (`ra < 0` vs `rb >= 0`), interior region surfaces `s >= 1` take the sign of the adjacent solid region unless another solid region
+    /// meets at a triple curve within `1e-8 * hmin` of `c.p`.
     fn cut_classes(&self, c: &Cut) -> SurfaceSigns {
         let (ra, rb) = (self.region(c.inside), self.region(c.outside));
         let mut cl = SurfaceSigns::zeros(self.ns);
+        if self.ns > 1 && ((ra < 0) != (rb < 0)) {
+            let r_solid = ra.max(rb);
+            cl.set(0, 0);
+            let eps = 1e-8 * self.hmin;
+            let mut touch_other = false;
+            for s in 1..self.ns {
+                cl.set(s, self.sign(s, r_solid));
+            }
+            for &d in &STENCIL26 {
+                let q = [c.p[0] + eps * d[0], c.p[1] + eps * d[1], c.p[2] + eps * d[2]];
+                let rq = self.region(q);
+                if rq >= 0 && rq != r_solid {
+                    touch_other = true;
+                    if 1 + (rq as usize) < self.ns {
+                        cl.set(1 + rq as usize, 0);
+                    }
+                }
+            }
+            if touch_other && 1 + (r_solid as usize) < self.ns {
+                cl.set(1 + r_solid as usize, 0);
+            }
+            return cl;
+        }
         for (s, slot) in cl.as_mut_slice(self.ns).iter_mut().enumerate() {
             let (a, b) = (self.sign(s, ra), self.sign(s, rb));
             *slot = if a == b { a } else { 0 };
@@ -564,8 +656,8 @@ pub fn mesh_3d(dom: &dyn Domain3, spec: &Spec3d) -> Result<(CellMesh<3>, Report3
     let has_periodic = per_axis.iter().any(|x| x.is_some());
     let nv = lat.n_vertices();
     let ns = if nreg >= 2 { 1 + nreg } else { 1 };
-    let sf = Surfaces { dom, ns };
     let hmin = hh[0].min(hh[1]).min(hh[2]);
+    let sf = Surfaces { dom, ns, hmin };
     let alpha = spec.alpha;
     let mut tl = std::time::Instant::now();
     let mut lap = |what: &str| {
@@ -596,8 +688,15 @@ pub fn mesh_3d(dom: &dyn Domain3, spec: &Spec3d) -> Result<(CellMesh<3>, Report3
         let mut nb = Vec::with_capacity(14);
         for v in r {
             let vu = v as u32;
-            if has_periodic && lat.parent_corner(vu).0 != vu {
-                continue;
+            if has_periodic {
+                if lat.parent_corner(vu).0 != vu {
+                    continue;
+                }
+                if let Some(cijk) = lat.center_ijk(vu) {
+                    if (0..3).any(|a| per_axis[a].is_some() && (cijk[a] == 0 || cijk[a] + 1 == n[a])) {
+                        continue;
+                    }
+                }
             }
             let pmask = if has_periodic { (lat.plane_mask(vu) >> 3) & 0b111 } else { 0 };
             let pv = lat.pos(vu);
@@ -609,19 +708,61 @@ pub fn mesh_3d(dom: &dyn Domain3, spec: &Spec3d) -> Result<(CellMesh<3>, Report3
                     }
                 }
                 let r_in = sf.region(pv_in);
+                lat.neighbours(vu, &mut nb);
+                nb.retain(|&w| {
+                    let Some(w_ijk) = lat.corner_ijk(w) else { return false };
+                    (0..3).all(|a| (pmask & (1 << a)) == 0 || w_ijk[a] == 1)
+                });
                 if r_in >= 0 {
-                    let mut cl = SurfaceSigns::zeros(ns);
-                    cl.set(0, 0);
-                    for (s, slot) in cl.as_mut_slice(ns).iter_mut().enumerate().skip(1) {
-                        *slot = if s == 1 + r_in as usize { 0 } else { 1 };
+                    let mut best: Option<(f64, Cut)> = None;
+                    if ns > 1 {
+                        let s_own = 1 + r_in as usize;
+                        for &w in &nb {
+                            let mut pw_in = lat.pos(w);
+                            for a in 0..3 {
+                                if (pmask & (1 << a)) != 0 {
+                                    pw_in[a] = per_axis[a].unwrap().0 + 1e-11 * hh[a];
+                                }
+                            }
+                            let rw = sf.region(pw_in);
+                            if rw == r_in {
+                                continue;
+                            }
+                            let elen = len3(sub3(pw_in, pv_in));
+                            let pa = [
+                                pv_in[0] + alpha * (pw_in[0] - pv_in[0]),
+                                pv_in[1] + alpha * (pw_in[1] - pv_in[1]),
+                                pv_in[2] + alpha * (pw_in[2] - pv_in[2]),
+                            ];
+                            if sf.class(s_own, pa) != -1 {
+                                let c = sf.bisect(s_own, pv_in, pw_in);
+                                if c.t < alpha {
+                                    let d = c.t * elen;
+                                    if best.as_ref().is_none_or(|(bd, _)| d < *bd) {
+                                        best = Some((d, c));
+                                    }
+                                }
+                            }
+                        }
                     }
-                    out.push((vu, pv, cl));
+                    if let Some((_, mut c)) = best {
+                        let mut cl = sf.cut_classes(&c);
+                        cl.set(0, 0);
+                        for a in 0..3 {
+                            if (pmask & (1 << a)) != 0 {
+                                c.p[a] = per_axis[a].unwrap().0;
+                            }
+                        }
+                        out.push((vu, c.p, cl));
+                    } else {
+                        let mut cl = SurfaceSigns::zeros(ns);
+                        cl.set(0, 0);
+                        for (s, slot) in cl.as_mut_slice(ns).iter_mut().enumerate().skip(1) {
+                            *slot = sf.sign(s, r_in);
+                        }
+                        out.push((vu, pv, cl));
+                    }
                 } else {
-                    lat.neighbours(vu, &mut nb);
-                    nb.retain(|&w| {
-                        let Some(w_ijk) = lat.corner_ijk(w) else { return false };
-                        (0..3).all(|a| (pmask & (1 << a)) == 0 || w_ijk[a] == 1)
-                    });
                     let mut best: Option<(f64, Cut)> = None;
                     for &w in &nb {
                         let mut pw_in = lat.pos(w);
@@ -634,7 +775,11 @@ pub fn mesh_3d(dom: &dyn Domain3, spec: &Spec3d) -> Result<(CellMesh<3>, Report3
                             continue;
                         }
                         let elen = len3(sub3(pw_in, pv_in));
-                        let pa = [pv_in[0] + alpha * (pw_in[0] - pv_in[0]), pv_in[1] + alpha * (pw_in[1] - pv_in[1]), pv_in[2] + alpha * (pw_in[2] - pv_in[2])];
+                        let pa = [
+                            pv_in[0] + alpha * (pw_in[0] - pv_in[0]),
+                            pv_in[1] + alpha * (pw_in[1] - pv_in[1]),
+                            pv_in[2] + alpha * (pw_in[2] - pv_in[2]),
+                        ];
                         if sf.class(0, pa) != 1 {
                             let c = sf.bisect(0, pv_in, pw_in);
                             if c.t < alpha {
@@ -792,7 +937,13 @@ pub fn mesh_3d(dom: &dyn Domain3, spec: &Spec3d) -> Result<(CellMesh<3>, Report3
                     for a in 0..3 {
                         if per_axis[a].is_some() {
                             let mut t = ijk;
-                            if ijk[a] == 1 {
+                            if ijk[a] == 0 {
+                                t[a] = n[a] - 1;
+                                twins.push(lat.center(t[0], t[1], t[2]));
+                            } else if ijk[a] + 1 == n[a] {
+                                t[a] = 0;
+                                twins.push(lat.center(t[0], t[1], t[2]));
+                            } else if ijk[a] == 1 {
                                 t[a] = n[a] - 2;
                                 twins.push(lat.center(t[0], t[1], t[2]));
                             } else if ijk[a] + 2 == n[a] {
@@ -823,13 +974,20 @@ pub fn mesh_3d(dom: &dyn Domain3, spec: &Spec3d) -> Result<(CellMesh<3>, Report3
             }
             for c in 0..(n[0] * n[1] * n[2]) {
                 let ijk = [c % n[0], (c / n[0]) % n[1], c / (n[0] * n[1])];
-                if ijk[a] != 1 {
+                let mate_idx = if ijk[a] == 0 {
+                    Some(n[a] - 1)
+                } else if ijk[a] == 1 {
+                    Some(n[a] - 2)
+                } else {
+                    None
+                };
+                let Some(ma) = mate_idx else {
                     continue;
-                }
+                };
                 let mut t = ijk;
-                t[a] = n[a] - 2;
+                t[a] = ma;
                 let (c_lo, c_hi) = (lat.center(ijk[0], ijk[1], ijk[2]), lat.center(t[0], t[1], t[2]));
-                if (cls[0][c_lo as usize] >= 0) != (cls[0][c_hi as usize] >= 0) {
+                if (0..ns).any(|s| cls[s][c_lo as usize] != cls[s][c_hi as usize]) {
                     for w in [c_lo, c_hi] {
                         warped.remove(&w);
                         for (s, col) in cls.iter_mut().enumerate() {
@@ -866,8 +1024,13 @@ pub fn mesh_3d(dom: &dyn Domain3, spec: &Spec3d) -> Result<(CellMesh<3>, Report3
             *slot = cls[s][v as usize];
         }
         let pmask = if has_periodic { lat.plane_mask(v) } else { 0 };
-        let canon_id = if pmask != 0 { lat.parent_corner(v).0 as u64 } else { v as u64 };
-        V { id: v as u64, canon_id, plane_mask: pmask, p: pos_of(v), cl, reg: known_region(v) }
+        let (canon_id, p_canon) = if pmask != 0 {
+            let (vp, _) = lat.parent_corner(v);
+            (vp as u64, pos_of(vp))
+        } else {
+            (v as u64, pos_of(v))
+        };
+        V { id: v as u64, canon_id, plane_mask: pmask, p: pos_of(v), p_canon, cl, reg: known_region(v) }
     };
     let parts = par_blocks(n[0] * n[1] * n[2], 4_000, |range| {
         let mut part = Part { inner: vec![], surf: vec![], cuts: vec![] };
@@ -978,6 +1141,32 @@ pub fn mesh_3d(dom: &dyn Domain3, spec: &Spec3d) -> Result<(CellMesh<3>, Report3
     // not depend on how the lattice was divided into blocks, that is on the number of threads (ADR 11)
     cut_list.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1[0].total_cmp(&b.1[0]).then_with(|| a.1[1].total_cmp(&b.1[1])).then_with(|| a.1[2].total_cmp(&b.1[2]))));
     cut_list.dedup_by_key(|c| c.0);
+    if has_periodic {
+        let mut parent_cut_pos: HashMap<u64, [f64; 3]> = HashMap::new();
+        for &(_, p, ckey, pmask) in &cut_list {
+            if pmask != 0 && (pmask & 0b111) == 0 {
+                parent_cut_pos.insert(ckey, p);
+            }
+        }
+        for entry in &mut cut_list {
+            let pmask = entry.3;
+            if (pmask & 0b111) != 0 {
+                if let Some(&pp) = parent_cut_pos.get(&entry.2) {
+                    let mut p = pp;
+                    for a in 0..3 {
+                        if let Some((plo, phi)) = per_axis[a] {
+                            if (pmask & (1 << a)) != 0 {
+                                p[a] = phi;
+                            } else if (pmask & (1 << (a + 3))) != 0 {
+                                p[a] = plo;
+                            }
+                        }
+                    }
+                    entry.1 = p;
+                }
+            }
+        }
+    }
     let n_cuts = cut_list.len();
     let mut remap = vec![u32::MAX; nv];
     let mut points: Vec<[f64; 3]> = Vec::new();
@@ -1079,24 +1268,37 @@ pub fn mesh_3d(dom: &dyn Domain3, spec: &Spec3d) -> Result<(CellMesh<3>, Report3
                     by_canon.entry(v_canon_key[u as usize]).or_default().push(u);
                 }
             }
+            // Propagate welds across `v_canon_key` equivalence classes so periodic twin edges never collapse asymmetrically,
+            // including multi-periodic corner-to-face pairs where child-bit masks differ (`(ma & mb) != 0` + proximity).
             let mut extra_pairs: Vec<(u32, u32)> = Vec::new();
+            let twin_eps2 = 16.0 * eps2;
             for &(a, b) in &weld_pairs {
                 let (ma, mb) = (v_plane_mask[a as usize], v_plane_mask[b as usize]);
                 if (ma & mb) == 0 {
                     continue;
                 }
-                let (Some(ta), Some(tb)) = (by_canon.get(&v_canon_key[a as usize]), by_canon.get(&v_canon_key[b as usize])) else {
+                let (ca, cb) = (v_canon_key[a as usize], v_canon_key[b as usize]);
+                let (Some(ta), Some(tb)) = (by_canon.get(&ca), by_canon.get(&cb)) else {
                     continue;
                 };
                 for &ua in ta {
                     for &ub in tb {
-                        if ua != ub && (v_plane_mask[ua as usize] & 0b111) == (v_plane_mask[ub as usize] & 0b111) {
+                        if ua == ub || (v_plane_mask[ua as usize] & v_plane_mask[ub as usize]) == 0 {
+                            continue;
+                        }
+                        let (pa, pb) = (points[ua as usize], points[ub as usize]);
+                        let d2 = (pa[0] - pb[0]).powi(2) + (pa[1] - pb[1]).powi(2) + (pa[2] - pb[2]).powi(2);
+                        if d2 < twin_eps2
+                            || (v_plane_mask[ua as usize] & 0b111) == (v_plane_mask[ub as usize] & 0b111)
+                        {
                             extra_pairs.push((ua.min(ub), ua.max(ub)));
                         }
                     }
                 }
             }
             weld_pairs.extend(extra_pairs);
+            weld_pairs.sort_unstable();
+            weld_pairs.dedup();
         }
         let plane_rank = |u: u32| -> u8 {
             let m = v_plane_mask[u as usize];
@@ -1420,18 +1622,19 @@ fn clip_piece(
                 if (cp.t - 0.5).abs() <= 1e-5 {
                     let (plo, phi) = lat.per_axis[axis].unwrap();
                     cp.p[axis] = plo;
+                    let p_canon = cp.p;
                     let cl = sf.cut_classes(&cp);
                     let canon_id = cut_id(c0 as u64, c1 as u64, 0);
                     let id = cut_id(a.id, b.id, 0);
                     let (p, pmask) = if is_child {
-                        let mut q = [cp.p[0] + shift[0], cp.p[1] + shift[1], cp.p[2] + shift[2]];
+                        let mut q = [p_canon[0] + shift[0], p_canon[1] + shift[1], p_canon[2] + shift[2]];
                         q[axis] = phi;
                         (q, 1u8 << axis)
                     } else {
-                        (cp.p, 1u8 << (axis + 3))
+                        (p_canon, 1u8 << (axis + 3))
                     };
                     cuts.push((id, p, canon_id, pmask));
-                    return V { id, canon_id, plane_mask: pmask, p, cl, reg: -2 };
+                    return V { id, canon_id, plane_mask: pmask, p, p_canon, cl, reg: -2 };
                 }
             }
         }
@@ -1444,50 +1647,18 @@ fn clip_piece(
         } else {
             id
         };
-        if shared_child != 0 {
-            let mut shift = [0.0; 3];
+        if shared_planes != 0 {
+            // Bisect strictly once in canonical parent-plane coordinates (`lo.p_canon`..`hi.p_canon`),
+            // then derive child periodic coordinates via `p_child = p_parent + exact_shift` (`p[axis] = phi`).
+            let mut p0 = lo.p_canon;
+            let mut p1 = hi.p_canon;
+            let active_axes = (shared_planes | (shared_planes >> 3)) & 0b111;
             for k in 0..3 {
-                if (shared_child & (1 << k)) != 0 {
-                    let (plo, phi) = lat.per_axis[k].unwrap();
-                    shift[k] = phi - plo;
-                }
-            }
-            let mut p0 = sub3(lo.p, shift);
-            let mut p1 = sub3(hi.p, shift);
-            for k in 0..3 {
-                if ((shared_planes & ((1 << k) | (1 << (k + 3)))) != 0) && lat.per_axis[k].is_some() {
-                    let plo = lat.per_axis[k].unwrap().0;
-                    p0[k] = plo + 1e-11 * lat.h[k];
-                    p1[k] = plo + 1e-11 * lat.h[k];
-                }
-            }
-            let c = sf.bisect(s, p0, p1);
-            let mut cl = sf.cut_classes(&c);
-            for (s2, slot) in cl.as_mut_slice(sf.ns).iter_mut().enumerate() {
-                if lo.cl.get(s2) == 0 && hi.cl.get(s2) == 0 {
-                    *slot = 0;
-                }
-            }
-            let mut p = [c.p[0] + shift[0], c.p[1] + shift[1], c.p[2] + shift[2]];
-            for k in 0..3 {
-                if let Some((plo, phi)) = lat.per_axis[k] {
-                    if (shared_child & (1 << k)) != 0 {
-                        p[k] = phi;
-                    } else if (shared_planes & (1 << (k + 3))) != 0 {
-                        p[k] = plo;
+                if (active_axes & (1 << k)) != 0 {
+                    if let Some((plo, _)) = lat.per_axis[k] {
+                        p0[k] = plo + 1e-11 * lat.h[k];
+                        p1[k] = plo + 1e-11 * lat.h[k];
                     }
-                }
-            }
-            cuts.push((id, p, canon_id, shared_planes));
-            V { id, canon_id, plane_mask: shared_planes, p, cl, reg: -2 }
-        } else if shared_planes != 0 {
-            let mut p0 = lo.p;
-            let mut p1 = hi.p;
-            for k in 0..3 {
-                if (shared_planes & (1 << (k + 3))) != 0 {
-                    let plo = lat.per_axis[k].unwrap().0;
-                    p0[k] = plo + 1e-11 * lat.h[k];
-                    p1[k] = plo + 1e-11 * lat.h[k];
                 }
             }
             let mut c = sf.bisect(s, p0, p1);
@@ -1498,17 +1669,37 @@ fn clip_piece(
                 }
             }
             for k in 0..3 {
-                if (shared_planes & (1 << (k + 3))) != 0 {
-                    c.p[k] = lat.per_axis[k].unwrap().0;
+                if (active_axes & (1 << k)) != 0 {
+                    if let Some((plo, _)) = lat.per_axis[k] {
+                        c.p[k] = plo;
+                    }
+                }
+            }
+            let p_canon = c.p;
+            let mut p = p_canon;
+            if shared_child != 0 {
+                for k in 0..3 {
+                    if let Some((plo, phi)) = lat.per_axis[k] {
+                        if (shared_child & (1 << k)) != 0 {
+                            p[k] = phi;
+                        } else if (shared_planes & (1 << (k + 3))) != 0 {
+                            p[k] = plo;
+                        }
+                    }
+                }
+            }
+            cuts.push((id, p, canon_id, shared_planes));
+            V { id, canon_id, plane_mask: shared_planes, p, p_canon, cl, reg: -2 }
+        } else {
+            let c = sf.bisect(s, lo.p, hi.p);
+            let mut cl = sf.cut_classes(&c);
+            for (s2, slot) in cl.as_mut_slice(sf.ns).iter_mut().enumerate() {
+                if lo.cl.get(s2) == 0 && hi.cl.get(s2) == 0 {
+                    *slot = 0;
                 }
             }
             cuts.push((id, c.p, canon_id, shared_planes));
-            V { id, canon_id, plane_mask: shared_planes, p: c.p, cl, reg: -2 }
-        } else {
-            let c = sf.bisect(s, lo.p, hi.p);
-            let cl = sf.cut_classes(&c);
-            cuts.push((id, c.p, canon_id, shared_planes));
-            V { id, canon_id, plane_mask: shared_planes, p: c.p, cl, reg: -2 }
+            V { id, canon_id, plane_mask: shared_planes, p: c.p, p_canon: c.p, cl, reg: -2 }
         }
     };
     let mut tmp: Vec<[V; 4]> = vec![];

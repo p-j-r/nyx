@@ -15,7 +15,7 @@
 //! labels of an interface, `pml_materials` the stretching of every absorbing piece from the data of the `Pml` feature.
 
 use crate::mesh::{Mesh, SimplexMesh};
-use crate::meshing::mesher::{mesh_chains, Chain, Fill, MeshParams};
+use crate::meshing::mesher::{mesh_chains, Chain, Fill, MeshParams, PeriodicEdge2};
 use crate::props::{Pml, PmlCoord, PmlDir};
 use geom::eval::{Evaluated, Tier};
 use geom::labels::LabelMap;
@@ -596,6 +596,18 @@ pub fn mesh_geom_2d_with_skip(
         .filter(|&r| domain_of[r].is_some())
         .map(|r| region_h[r])
         .fold(opts.h, f64::min);
+    let periodic_edges: Vec<PeriodicEdge2> = periodic_copy
+        .iter()
+        .enumerate()
+        .filter_map(|(dst_e, opt)| {
+            let (src_e, shift) = (*opt)?;
+            if edge_h[src_e].is_some() && edge_h[dst_e].is_some() {
+                Some(PeriodicEdge2 { src_part: src_e, dst_part: dst_e, shift })
+            } else {
+                None
+            }
+        })
+        .collect();
     let domain_at = |c: [f64; 2]| ev.classify([c[0], 0.0, c[1]]).and_then(|r| domain_of[r as usize]);
     let (mesh, mc_rep) = mesh_chains(
         &chains,
@@ -609,6 +621,7 @@ pub fn mesh_geom_2d_with_skip(
             max_steiner_multiplier: opts.max_steiner_multiplier,
             strict_mesh: opts.strict_mesh,
             max_cells: opts.max_cells,
+            periodic_edges,
         },
         &domain_at,
     )?;

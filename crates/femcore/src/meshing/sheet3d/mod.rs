@@ -217,21 +217,47 @@ fn extrude_overlay_2d_inner(
     };
 
     let z_ratio = plan.opts.z_growth_ratio.unwrap_or(1.35);
-    // (layer_idx, z0, z1, dz0, dz1, has_sheet_z0, has_sheet_z1, h_layer, is_thin_sheet_slab)
-    type ActiveLayerSpec = (usize, f64, f64, f64, f64, bool, bool, f64, bool);
+    let auto_stack_z_coarsen = !cx.has_sheets()
+        && ev.periodic_pairs().is_empty()
+        && region_h.iter().enumerate().any(|(r, &rh)| meshable[r] && rh < 0.5 * h_global)
+        && st.layers.iter().any(|l| {
+            l.region_of.iter().flatten().any(|&r| meshable[r as usize])
+                && l.region_of.iter().flatten().all(|&r| !meshable[r as usize] || region_h[r as usize] >= 0.5 * h_global)
+        });
+    let use_z_coarsen = plan.opts.z_coarsen || auto_stack_z_coarsen;
+    // (layer_idx, z0, z1, dz0, dz1, has_sheet_z0, has_sheet_z1, h_layer, is_thin_sheet_slab, min_subslabs)
+    type ActiveLayerSpec = (usize, f64, f64, f64, f64, bool, bool, f64, bool, usize);
     let mut active_layers: Vec<ActiveLayerSpec> = Vec::new();
     for (k, l) in st.layers.iter().enumerate() {
         let active_in_layer = l.region_of.iter().flatten().any(|&r| meshable[r as usize]);
         if !active_in_layer {
             continue;
         }
-        let h_layer = l
+        let span = (l.z1 - l.z0).max(0.0);
+        let h_layer_xy = l
             .region_of
             .iter()
             .flatten()
             .filter(|&&r| meshable[r as usize])
             .map(|&r| region_h[r as usize])
             .fold(h_global, f64::min);
+        let max_min_layers = l
+            .region_of
+            .iter()
+            .flatten()
+            .filter(|&&r| meshable[r as usize])
+            .map(|&r| sz.region_min_layers.get(r as usize).copied().unwrap_or(0.0))
+            .fold(0.0_f64, f64::max);
+        let min_subslabs = if max_min_layers > 0.0 {
+            max_min_layers.ceil().max(1.0) as usize
+        } else {
+            0
+        };
+        let h_layer = if min_subslabs > 0 && span > 0.0 {
+            h_layer_xy.min(span / (min_subslabs as f64))
+        } else {
+            h_layer_xy
+        };
         let is_thin_sheet_slab = has_thick_or_etch
             && (l.is_conductor_cavity.iter().any(|&b| b)
                 || scene_sheets.iter().any(|sh| {
@@ -242,7 +268,40 @@ fn extrude_overlay_2d_inner(
         let sdz1 = sheet_dz_at(l.z1, h_layer);
         let dz0 = sdz0.unwrap_or(h_layer);
         let dz1 = sdz1.unwrap_or(h_layer);
-        active_layers.push((k, l.z0, l.z1, dz0, dz1, sdz0.is_some(), sdz1.is_some(), h_layer, is_thin_sheet_slab));
+        active_layers.push((
+            k,
+            l.z0,
+            l.z1,
+            dz0,
+            dz1,
+            sdz0.is_some(),
+            sdz1.is_some(),
+            h_layer,
+            is_thin_sheet_slab,
+            min_subslabs,
+        ));
+    }
+    if !cx.has_sheets() && active_layers.len() >= 2 {
+        let dz_floor = (1e-3 * h_global).max(plan.opts.dz_min.unwrap_or(0.0));
+        for i in 0..active_layers.len() - 1 {
+            let z_hi = active_layers[i].2;
+            let z_lo = active_layers[i + 1].1;
+            if (z_hi - z_lo).abs() <= tol {
+                let span_a = (active_layers[i].2 - active_layers[i].1).max(0.0);
+                let span_b = (active_layers[i + 1].2 - active_layers[i + 1].1).max(0.0);
+                let dz_a = active_layers[i].7.min(span_a).max(dz_floor);
+                let dz_b = active_layers[i + 1].7.min(span_b).max(dz_floor);
+                let shared = dz_a.min(dz_b);
+                if shared < active_layers[i].4 {
+                    active_layers[i].4 = shared;
+                    active_layers[i].6 = true;
+                }
+                if shared < active_layers[i + 1].3 {
+                    active_layers[i + 1].3 = shared;
+                    active_layers[i + 1].5 = true;
+                }
+            }
+        }
     }
     if active_layers.is_empty() {
         return Err("the 3D model has no active layers to mesh".into());
@@ -261,14 +320,14 @@ fn extrude_overlay_2d_inner(
     let build_layer_zs = |alpha: f64, preserve_sheet_dz: bool| -> Vec<(usize, Vec<f64>)> {
         active_layers
             .iter()
-            .map(|&(k, z0, z1, dz0, dz1, has_s0, has_s1, h_layer, is_thin_sheet_slab)| {
-                if is_thin_sheet_slab {
+            .map(|&(k, z0, z1, dz0, dz1, has_s0, has_s1, h_layer, is_thin_sheet_slab, min_subslabs)| {
+                if is_thin_sheet_slab && min_subslabs <= 1 {
                     return (k, vec![z0, z1]);
                 }
+                let span = (z1 - z0).max(0.0);
                 let (d0, d1, hl, rt) = if alpha <= 1.0 {
                     (dz0, dz1, h_layer, z_ratio)
                 } else if preserve_sheet_dz {
-                    let span = (z1 - z0).max(0.0);
                     let bulk_alpha = if !has_s0 && !has_s1 { alpha * alpha } else { alpha };
                     let d0_eff = if has_s0 { dz0.min(span) } else { (dz0 * bulk_alpha).min(span) };
                     let d1_eff = if has_s1 { dz1.min(span) } else { (dz1 * bulk_alpha).min(span) };
@@ -276,7 +335,6 @@ fn extrude_overlay_2d_inner(
                     let rt_eff = (z_ratio * alpha.powf(0.45)).min(8.0);
                     (d0_eff, d1_eff, hl_eff, rt_eff)
                 } else {
-                    let span = (z1 - z0).max(0.0);
                     (
                         (dz0 * alpha).min(span),
                         (dz1 * alpha).min(span),
@@ -284,11 +342,24 @@ fn extrude_overlay_2d_inner(
                         (z_ratio + 0.15 * (alpha - 1.0)).min(8.0),
                     )
                 };
-                let zs = if plan.opts.z_coarsen {
+                let mut zs = if use_z_coarsen {
                     subdivide_z_interval_far(z0, z1, d0, d1, hl, rt)
                 } else {
                     subdivide_z_interval(z0, z1, d0, d1, hl, rt)
                 };
+                if min_subslabs > 1 && zs.len().saturating_sub(1) < min_subslabs && span > 0.0 {
+                    zs = (0..=min_subslabs)
+                        .map(|i| {
+                            if i == 0 {
+                                z0
+                            } else if i == min_subslabs {
+                                z1
+                            } else {
+                                z0 + span * (i as f64) / (min_subslabs as f64)
+                            }
+                        })
+                        .collect();
+                }
                 (k, zs)
             })
             .collect()
@@ -348,7 +419,7 @@ fn extrude_overlay_2d_inner(
                     if zs.len() <= 2 {
                         continue;
                     }
-                    let (_, _, _, _, _, has_s0, has_s1, _, _) = active_layers[li];
+                    let (_, _, _, _, _, has_s0, has_s1, _, _, _) = active_layers[li];
                     for zi in 1..(zs.len() - 1) {
                         // Prefer dropping bulk planes over the first near-sheet plane
                         let near_sheet = (has_s0 && zi == 1) || (has_s1 && zi + 2 == zs.len());
@@ -547,7 +618,7 @@ fn extrude_overlay_2d_inner(
         rank
     };
 
-    if !plan.opts.z_coarsen {
+    if !use_z_coarsen {
         let max_cells = eff_max_cells.unwrap_or_else(crate::meshing::mesher::effective_max_extrusion_tets);
         let mut projected_tets: u128 = 0;
         for &layer_opt in &slab_layer {
@@ -718,7 +789,7 @@ fn extrude_overlay_2d_inner(
         return Ok(g);
     }
 
-    // `z_coarsen = true`: Conforming pure-tetrahedral vertical coarsening away from sheet planes
+    // `z_coarsen = true`: Conforming pure-tetrahedral vertical coarsening away from sheet / fine-region planes
     let mut sheet_plane_info: Vec<(usize, f64, f64, f64)> = Vec::new();
     for (zp, &z) in z_planes.iter().enumerate() {
         if let Some(hs) = sheet_dz_at(z, h_global) {
@@ -728,6 +799,29 @@ fn extrude_overlay_2d_inner(
                 .find(|&&(zs, _)| (zs - z).abs() <= tol)
                 .map_or(0.0, |&(_, g)| g);
             sheet_plane_info.push((zp, z, hs, h_local_gap));
+        }
+    }
+    if sheet_plane_info.is_empty() {
+        let mut fine_plane = vec![None::<f64>; nz];
+        for (s, &layer_opt) in slab_layer.iter().enumerate() {
+            let Some(k) = layer_opt else { continue };
+            let l = &st.layers[k];
+            let min_rh = l
+                .region_of
+                .iter()
+                .flatten()
+                .filter(|&&r| meshable[r as usize])
+                .map(|&r| region_h[r as usize])
+                .fold(h_global, f64::min);
+            if min_rh < 0.5 * h_global {
+                fine_plane[s] = Some(fine_plane[s].map_or(min_rh, |prev| prev.min(min_rh)));
+                fine_plane[s + 1] = Some(fine_plane[s + 1].map_or(min_rh, |prev| prev.min(min_rh)));
+            }
+        }
+        for (zp, hs_opt) in fine_plane.into_iter().enumerate() {
+            if let Some(hs) = hs_opt {
+                sheet_plane_info.push((zp, z_planes[zp], hs, 0.0));
+            }
         }
     }
 

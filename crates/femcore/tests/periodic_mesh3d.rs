@@ -310,3 +310,160 @@ fn periodic_3d_meshing_is_deterministic_across_thread_counts() {
     assert!(!b1.is_empty());
     assert_eq!(b1, b4, "periodic 3D mesh must be 0-ULP bit-identical for NYX_THREADS=1 and 4");
 }
+
+#[test]
+fn g7_1_scale_invariant_3d_periodic_and_cad_translation_matching() {
+    use femcore::periodic::{cad_periodic_translation, match_vertices_for_eval};
+
+    // 1. Scale invariance across 9 orders of magnitude (`1e-9` nm to `1.0` m) on a 2-axis `(x, y)`
+    //    periodic unit cell with an internal grating pillar touching one periodic face (`y = 0`).
+    let build_xy_periodic = |scale: f64| -> geom::model::FeatureList {
+        let px = 0.50 * scale;
+        let py = 0.40 * scale;
+        let hz = 0.30 * scale;
+        let mut m = Model::new_3d();
+        let host = m.box_("host", (0.0, 0.0, -hz), (px, py, hz));
+        let core = m.box_("core", (0.10 * scale, 0.0, -0.08 * scale), (0.35 * scale, py, 0.08 * scale));
+        let stub = m.box_("stub", (0.35 * scale, 0.05 * py, -0.08 * scale), (0.44 * scale, 0.55 * py, 0.08 * scale));
+        m.overlay(&[("Clad", host), ("Core", core), ("Stub", stub)]);
+        m.size("sz_core", Selector::parse("region(Core) | region(Stub)").unwrap(), Some((0.06 * scale).into()), None, None);
+        m.periodic(
+            "px",
+            Selector::parse("outer & plane(x = 0)").unwrap(),
+            Selector::parse(&format!("outer & plane(x = {px:e})")).unwrap(),
+            (px, 0.0, 0.0),
+        );
+        m.periodic(
+            "py",
+            Selector::parse("outer & plane(y = 0)").unwrap(),
+            Selector::parse(&format!("outer & plane(y = {py:e})")).unwrap(),
+            (0.0, py, 0.0),
+        );
+        m.list
+    };
+
+    // Decimal scales from 1 m down to 1 nm all satisfy full vertex/edge/triangle congruence
+    for scale in [1.0, 1e-3, 1e-6, 1e-9] {
+        let px = 0.50 * scale;
+        let py = 0.40 * scale;
+        let list = build_xy_periodic(scale);
+        let g = mesh_model(&list, &MeshPlan::simple(0.16 * scale)).unwrap();
+        assert_periodic_congruence(
+            &g,
+            "outer & plane(x = 0)",
+            &format!("outer & plane(x = {px:e})"),
+            [px, 0.0, 0.0],
+        );
+        assert_periodic_congruence(
+            &g,
+            "outer & plane(y = 0)",
+            &format!("outer & plane(y = {py:e})"),
+            [0.0, py, 0.0],
+        );
+
+        // Verify `cad_periodic_translation` & `match_vertices_for_eval` use exact declared CAD shift
+        let per_x = Periodic {
+            source: g.select("outer & plane(x = 0)").unwrap(),
+            dest: g.select(&format!("outer & plane(x = {px:e})")).unwrap(),
+            phase: 0.0,
+        };
+        let cad_tx = cad_periodic_translation(&g.eval, &g.labels, &per_x).expect("declared CAD translation");
+        assert_eq!(cad_tx, vec![px, 0.0, 0.0]);
+        let matched_x = match_vertices_for_eval(&g.mesh, &per_x, &g.eval, &g.labels).unwrap();
+        assert_eq!(matched_x.shift, vec![px, 0.0, 0.0]);
+    }
+
+    // Dyadic scales (`2^0` down to `2^-30`, ~1 nm) preserve identical IEEE mantissas and exact cell/facet counts
+    let mut ref_counts: Option<(usize, usize)> = None;
+    for exp in [0i32, -10, -20, -30] {
+        let scale = 2.0_f64.powi(exp);
+        let list = build_xy_periodic(scale);
+        let g = mesh_model(&list, &MeshPlan::simple(0.16 * scale)).unwrap();
+        let counts = (g.mesh.n_cells(), g.mesh.n_facets());
+        if let Some(rc) = ref_counts {
+            assert_eq!(counts, rc, "dyadic scale 2^{exp} ({scale:e}) cell/facet counts drifted from 1.0 m reference");
+        } else {
+            ref_counts = Some(counts);
+        }
+    }
+}
+
+#[test]
+fn g7_2_2d_and_swept_3d_periodic_mirror_asymmetric_ruppert_splits() {
+    use femcore::meshing::geomdrive::mesh_geom_2d;
+    use femcore::meshing::mesher::sweep_model_3d_axis;
+    use femcore::periodic::match_vertices_for_eval;
+    use geom::expr::Expr;
+    use geom::model::Axis;
+
+    // 1. 2D periodic cell (`h = 0.50 um` -> 3 coarse segments without rule) with an asymmetric
+    //    fine `SizeRule` (`50 nm`) applied ONLY to `outer & plane(x = 0)`, verifying symmetric
+    //    propagation and post-Ruppert mirror bijection (`21` vertices on both `x = 0` and `x = pitch`).
+    let pitch = 1.0e-6;
+    let mut m2 = Model::new_2d();
+    let host2 = m2.rect("host", (0.0, -0.5e-6), (pitch, 0.5e-6));
+    let speck2 = m2.rect("speck", (0.02e-6, -0.10e-6), (0.12e-6, 0.10e-6));
+    m2.overlay(&[("Host", host2), ("Speck", speck2)]);
+    m2.size(
+        "sz_left",
+        Selector::parse("outer & plane(x = 0)").unwrap(),
+        Some(Expr::Num(0.05e-6)),
+        None,
+        None,
+    );
+    m2.periodic(
+        "px",
+        Selector::parse("outer & plane(x = 0)").unwrap(),
+        Selector::parse(&format!("outer & plane(x = {pitch:e})")).unwrap(),
+        (pitch, 0.0, 0.0),
+    );
+    let ev2 = evaluate(&m2.list).unwrap();
+    let g2 = mesh_geom_2d(ev2, &GeomMeshOpts::new(0.50e-6)).unwrap();
+    let per2 = Periodic {
+        source: g2.select("outer & plane(x = 0)").unwrap(),
+        dest: g2.select(&format!("outer & plane(x = {pitch:e})")).unwrap(),
+        phase: 0.0,
+    };
+    let matched2 = match_vertices_for_eval(&g2.mesh, &per2, &g2.eval, &g2.labels)
+        .expect("2D periodic mirror loop must keep x=0 and x=pitch vertices bijective");
+    assert!(
+        matched2.map.len() >= 20,
+        "expected fine periodic splits mirrored across x=0 and x=pitch, got {} vertices",
+        matched2.map.len()
+    );
+
+    // 2. 3D swept periodic cell (`sweep_model_3d_axis` along Z) with asymmetric fine inclusion near `x = 0`:
+    //    verifies 2D periodic mirror convergence + Dompierre wall diagonal congruence in 3D!
+    let mut m3 = Model::new_3d();
+    let host3 = m3.box_("host", (0.0, -0.5e-6, 0.0), (pitch, 0.5e-6, 0.4e-6));
+    let speck3 = m3.box_("speck", (0.015e-6, -0.04e-6, 0.0), (0.075e-6, 0.04e-6, 0.4e-6));
+    m3.overlay(&[("Host", host3), ("Speck", speck3)]);
+    m3.size("sz_speck", Selector::Region("Speck".into()), Some(Expr::Num(0.018e-6)), None, None);
+    m3.periodic(
+        "px",
+        Selector::parse("outer & plane(x = 0)").unwrap(),
+        Selector::parse(&format!("outer & plane(x = {pitch:e})")).unwrap(),
+        (pitch, 0.0, 0.0),
+    );
+    let ev3 = evaluate(&m3.list).unwrap();
+    let labels3 = ev3.label_map().unwrap();
+    let sizes3 = femcore::meshing::geomdrive3::Sizes3::default();
+    let layers3 = vec![(
+        femcore::meshing::mesher::Layer { thickness: 0.4e-6, n: 2, domain_offset: 0, fill: None },
+        std::collections::BTreeMap::new(),
+    )];
+    let m3_swept = sweep_model_3d_axis(&ev3, &labels3, 0.30e-6, None, 25.0, &sizes3, &layers3, Axis::Z).unwrap();
+    let g3 = MeshedGeom {
+        mesh: m3_swept,
+        cells: None,
+        labels: labels3,
+        eval: std::sync::Arc::new(ev3),
+        warnings: Vec::new(),
+    };
+    assert_periodic_congruence(
+        &g3,
+        "outer & plane(x = 0)",
+        &format!("outer & plane(x = {pitch:e})"),
+        [pitch, 0.0, 0.0],
+    );
+}
