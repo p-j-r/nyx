@@ -18,7 +18,7 @@ nyx-setup uninstall --purge-cache              # remove binaries & cache; keep D
 
 ## Headless Batch & Script CLI
 
-Every installed or source-built `nyx` binary runs batch files and Monty scripts using the same engine as the desktop GUI:
+Every installed or source-built `nyx` binary runs batch files and *.nys scripts using the same engine as the desktop GUI:
 
 ```sh
 nyx --batch model.nyx.json [--physics ems,sms]

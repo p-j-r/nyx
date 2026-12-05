@@ -25,7 +25,7 @@
           </div>
           <div class="spec-ledger-cell">
             <span class="spec-ledger-label">Script &amp; CLI API</span>
-            <span class="spec-ledger-value">{{ config.extra.command_count | default(value=118) }} JSON-Schema commands</span>
+            <span class="spec-ledger-value">{{ config.extra.command_count | default(value=127) }} JSON-Schema commands</span>
           </div>
           <div class="spec-ledger-cell">
             <span class="spec-ledger-label">Open Materials</span>
@@ -43,7 +43,7 @@
         {% if slides | length > 0 %}
           {% set first = slides[0] %}
           {% set total_slides = slides | length %}
-          <nyx-slideshow aria-label="Capability specimen plate slideshow">
+          <nyx-slideshow role="region" aria-roledescription="carousel" aria-label="Capability specimen plate slideshow">
             <div class="plate-slideshow">
               <div class="plate-stage" data-slide-stage>
                 <div class="plate-hud-top" aria-hidden="true">
@@ -54,10 +54,23 @@
                 {% for slide in slides %}
                   {% set img_meta = get_image_metadata(path=slide.image, allow_missing=true) %}
                   <div class="plate-slide" data-slide {% if not loop.first %}hidden{% endif %}>
-                    <img src="{{ get_url(path=slide.image) }}"
-                         alt="{{ slide.alt | default(value=slide.title | default(value='nyx capability plate')) }}"
-                         {% if img_meta %}width="{{ img_meta.width }}" height="{{ img_meta.height }}"{% endif %}
-                         {% if loop.first %}fetchpriority="high"{% else %}loading="lazy"{% endif %}>
+                    {% if img_meta %}
+                      {% set slide_webp = resize_image(path=slide.image, width=1100, op="fit_width", format="webp", quality=82) %}
+                      <picture>
+                        <source type="image/webp" srcset="{{ slide_webp.url }}">
+                        <img src="{{ get_url(path=slide.image) }}"
+                             alt="{{ slide.alt | default(value=slide.title | default(value='nyx capability plate')) }}"
+                             width="{{ img_meta.width }}"
+                             height="{{ img_meta.height }}"
+                             decoding="async"
+                             {% if loop.first %}fetchpriority="high"{% else %}loading="lazy"{% endif %}>
+                      </picture>
+                    {% else %}
+                      <img src="{{ get_url(path=slide.image) }}"
+                           alt="{{ slide.alt | default(value=slide.title | default(value='nyx capability plate')) }}"
+                           decoding="async"
+                           {% if loop.first %}fetchpriority="high"{% else %}loading="lazy"{% endif %}>
+                    {% endif %}
                     <script type="application/json" data-slide-json>{{ slide | json_encode | safe }}</script>
                   </div>
                 {% endfor %}
@@ -129,7 +142,7 @@
         <div class="kicker"><span class="kicker-rule" aria-hidden="true"></span><span>01 · ARCHITECTURE</span></div>
         <h2>Three front-ends driving one deterministic engine</h2>
       </div>
-      <a class="btn btn-mono" href="{{ get_url(path='/api/') }}">Browse {{ config.extra.command_count | default(value=118) }} commands →</a>
+      <a class="btn btn-mono" href="{{ get_url(path='/api/') }}">Browse {{ config.extra.command_count | default(value=127) }} commands →</a>
     </div>
 
     <div class="grid-3">
@@ -145,7 +158,7 @@
 
       <article class="card">
         <div class="card-kicker"><span>CRATE · nyx-script</span><span>SANDBOXED</span></div>
-        <h3 class="card-title">Monty-Run <code>*.nys</code> Scripts</h3>
+        <h3 class="card-title">Sandboxed <code>*.nys</code> Scripts</h3>
         <p class="card-desc">Python-syntax scripts running inside an isolated worker process with memory caps and directory locks via <code>nyx check</code> and <code>nyx run</code>.</p>
         <div class="card-meta-row">
           <span class="chip">nyx check FILE.nys</span>
@@ -175,35 +188,177 @@
     </div>
 
     <div class="grid-3">
-      <article class="card">
-        <div class="card-kicker"><span>nyx-dfs</span><span>DIFFUSION &amp; ELECTROSTATICS</span></div>
-        <h3 class="card-title">Electrostatics, Magnetostatics &amp; Heat</h3>
-        <p class="card-desc">2D/3D electrostatics with Prager–Synge $H(\mathrm{div})$ flux bounds, 3-layer planar BEM, spherical-harmonic far field, and steady/transient heat transfer.</p>
-        <div class="card-meta-row">
-          <span class="chip chip--accent">0.000e0 thread drift</span>
-          <span class="chip">P1 / P2 + quarter-point</span>
+      <article class="card kernel-card">
+        <div class="kernel-diagram">
+          <svg width="240" height="96" viewBox="0 0 280 116" aria-hidden="true">
+            <rect x="34" y="24" width="12" height="68" rx="2" fill="none" stroke="currentColor" stroke-width="1.6"/>
+            <rect x="234" y="24" width="12" height="68" rx="2" fill="none" stroke="currentColor" stroke-width="1.6"/>
+            <path d="M46 34 C96 14, 184 14, 234 34" fill="none" stroke="var(--color-accent)" stroke-width="1.5"/>
+            <path d="M46 46 C100 32, 180 32, 234 46" fill="none" stroke="var(--color-accent)" stroke-width="1.5"/>
+            <line x1="46" y1="58" x2="234" y2="58" stroke="var(--color-accent)" stroke-width="1.8"/>
+            <path d="M46 70 C100 84, 180 84, 234 70" fill="none" stroke="var(--color-accent)" stroke-width="1.5"/>
+            <path d="M46 82 C96 102, 184 102, 234 82" fill="none" stroke="var(--color-accent)" stroke-width="1.5"/>
+          </svg>
+        </div>
+        <div class="kernel-body">
+          <div class="card-kicker"><span class="kernel-num">P01</span><span>nyx-dfs · DIFFUSION &amp; ELECTROSTATICS</span></div>
+          <h3 class="card-title">Electrostatics, Magnetostatics &amp; Heat</h3>
+          <p class="card-desc">2D/3D electrostatics with Prager–Synge $H(\mathrm{div})$ flux bounds, 3-layer planar BEM, spherical-harmonic far field, and steady/transient heat transfer.</p>
+          <div class="card-meta-row">
+            <span class="chip chip--accent">0.000e0 thread drift</span>
+            <span class="chip">P1 / P2 + quarter-point</span>
+          </div>
+        </div>
+        <a class="kernel-foot" href="{{ get_url(path='@/notes/01-prager-synge-dual-bounds.md') }}">
+          <span>READ NOTE 01</span>
+          <span aria-hidden="true">↘</span>
+        </a>
+      </article>
+
+      <article class="card kernel-card">
+        <div class="kernel-diagram">
+          <svg width="240" height="96" viewBox="0 0 280 116" aria-hidden="true">
+            <path d="M26 78 H92 V102" fill="none" stroke="currentColor" stroke-opacity="0.7" stroke-width="1.5"/>
+            <path d="M44 52 C110 52, 168 38, 240 24" fill="none" stroke="var(--color-accent)" stroke-width="2.2" stroke-linecap="round"/>
+            <path d="M44 58 C110 58, 168 46, 242 33" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+            <rect x="26" y="42" width="18" height="36" rx="2" fill="none" stroke="currentColor" stroke-width="1.5"/>
+            <path d="M92 84 H244 M92 94 H244" fill="none" stroke="var(--color-accent)" stroke-opacity="0.6" stroke-dasharray="5 5"/>
+          </svg>
+        </div>
+        <div class="kernel-body">
+          <div class="card-kicker"><span class="kernel-num">P02</span><span>nyx-sms · SOLID MECHANICS</span></div>
+          <h3 class="card-title">Elasticity, Piezoelectrics &amp; Anchor Loss</h3>
+          <p class="card-desc">Static, eigenfrequency, axisymmetric, driven, and 2.5D elastic modes with full anisotropic tensors, Perfectly Matched Layers, and Floquet pairs.</p>
+          <div class="card-meta-row">
+            <span class="chip">Euler Z-X-Z</span>
+            <span class="chip">PML &amp; Floquet</span>
+          </div>
+        </div>
+        <a class="kernel-foot" href="{{ get_url(path='@/notes/04-anchor-loss-and-pml-elasticity.md') }}">
+          <span>READ NOTE 04</span>
+          <span aria-hidden="true">↘</span>
+        </a>
+      </article>
+
+      <article class="card kernel-card">
+        <div class="kernel-diagram">
+          <svg width="240" height="96" viewBox="0 0 280 116" aria-hidden="true">
+            <line x1="20" y1="88" x2="260" y2="88" stroke="currentColor" stroke-opacity="0.35" stroke-dasharray="4 4"/>
+            <rect x="86" y="28" width="108" height="60" rx="4" fill="none" stroke="currentColor" stroke-width="1.6"/>
+            <ellipse cx="140" cy="58" rx="46" ry="24" fill="none" stroke="var(--color-accent)" stroke-opacity="0.6" stroke-width="1.3"/>
+            <ellipse cx="140" cy="58" rx="30" ry="15" fill="none" stroke="var(--color-accent)" stroke-width="1.6"/>
+            <ellipse cx="140" cy="58" rx="15" ry="8" fill="none" stroke="var(--color-accent)" stroke-width="2"/>
+          </svg>
+        </div>
+        <div class="kernel-body">
+          <div class="card-kicker"><span class="kernel-num">P03</span><span>nyx-ems · cQED &amp; PHOTONICS</span></div>
+          <h3 class="card-title">Waveguides, Cavities &amp; Driven ROM</h3>
+          <p class="card-desc">Vector Nédélec(2)+P2 waveguides with Stokes polarisation, 3D cavities with BCS surface impedance, Craig–Bampton BBQ, EPR, and Loewner/PROM sweeps.</p>
+          <div class="card-meta-row">
+            <span class="chip">Nédélec deg 1 &amp; 2</span>
+            <span class="chip">Block shift-invert</span>
+          </div>
+        </div>
+        <a class="kernel-foot" href="{{ get_url(path='@/notes/02-vector-p2-soi-waveguides.md') }}">
+          <span>READ NOTE 02</span>
+          <span aria-hidden="true">↘</span>
+        </a>
+      </article>
+    </div>
+  </section>
+
+  <section class="section-band">
+    <div class="section-head">
+      <div>
+        <div class="kicker"><span class="kicker-rule" aria-hidden="true"></span><span>03 · INTERACTIVE LAB</span></div>
+        <h2>Drag, orbit, and slice the physics yourself</h2>
+      </div>
+      <a class="btn btn-mono" href="{{ get_url(path='/tutorials/') }}">All interactive tutorials →</a>
+    </div>
+
+    <div class="grid-3">
+      <article class="card lab-card">
+        <div class="lab-diagram">
+          <svg width="240" height="112" viewBox="0 0 320 150" aria-hidden="true">
+            <line x1="24" y1="112" x2="296" y2="112" stroke="#ECE7EF" stroke-opacity="0.25" stroke-dasharray="4 4"/>
+            <rect x="96" y="42" width="128" height="70" rx="4" fill="none" stroke="#ECE7EF" stroke-opacity="0.72" stroke-width="1.5"/>
+            <ellipse cx="160" cy="77" rx="54" ry="28" fill="none" stroke="#D96AA4" stroke-opacity="0.55" stroke-width="1.3"/>
+            <ellipse cx="160" cy="77" rx="36" ry="18" fill="none" stroke="#D96AA4" stroke-width="1.6"/>
+            <ellipse cx="160" cy="77" rx="18" ry="9" fill="none" stroke="#FFBD59" stroke-width="2"/>
+          </svg>
+          <span class="lab-badge">SLICEABLE</span>
+        </div>
+        <div class="lab-body">
+          <h3 class="card-title">Waveguide Mode Field</h3>
+          <p class="card-desc">Inspect transverse $E_x$, $E_z$, and longitudinal $E_y$ profiles across a high-contrast SOI core.</p>
+          <a class="lab-link"
+             href="{{ get_url(path='figures/interactive/mode_field.html') }}"
+             target="_blank"
+             rel="noopener"
+             aria-label="Launch interactive figure: Waveguide Mode Field (opens in new tab)">Launch interactive figure <span aria-hidden="true">↗</span></a>
         </div>
       </article>
 
-      <article class="card">
-        <div class="card-kicker"><span>nyx-sms</span><span>SOLID MECHANICS</span></div>
-        <h3 class="card-title">Elasticity, Piezoelectrics &amp; Anchor Loss</h3>
-        <p class="card-desc">Static, eigenfrequency, axisymmetric, driven, and 2.5D elastic modes with full anisotropic tensors, Perfectly Matched Layers, and Floquet pairs.</p>
-        <div class="card-meta-row">
-          <span class="chip">Euler Z-X-Z</span>
-          <span class="chip">PML &amp; Floquet</span>
+      <article class="card lab-card">
+        <div class="lab-diagram">
+          <svg width="240" height="112" viewBox="0 0 320 150" aria-hidden="true">
+            <polygon points="160,24 212,50 212,100 160,126 108,100 108,50" fill="none" stroke="#ECE7EF" stroke-opacity="0.45" stroke-width="1.3"/>
+            <line x1="160" y1="36" x2="160" y2="114" stroke="#ECE7EF" stroke-opacity="0.35"/>
+            <circle cx="80" cy="75" r="14" fill="none" stroke="#D96AA4" stroke-width="1.4" stroke-dasharray="3 3"/>
+            <circle cx="240" cy="75" r="14" fill="none" stroke="#D96AA4" stroke-width="1.4" stroke-dasharray="3 3"/>
+            <circle cx="160" cy="75" r="24" fill="none" stroke="#D96AA4" stroke-width="1.6"/>
+            <circle cx="160" cy="75" r="10" fill="none" stroke="#FFBD59" stroke-width="2"/>
+          </svg>
+          <span class="lab-badge">3D ORBIT</span>
+        </div>
+        <div class="lab-body">
+          <h3 class="card-title">OMC Snowflake Cavity</h3>
+          <p class="card-desc">Orbit the 3D optomechanical crystal lattice and slice co-localized optical and mechanical modes.</p>
+          <a class="lab-link"
+             href="{{ get_url(path='figures/interactive/omc_snowflake_cavity.html') }}"
+             target="_blank"
+             rel="noopener"
+             aria-label="Launch interactive figure: OMC Snowflake Cavity (opens in new tab)">Launch interactive figure <span aria-hidden="true">↗</span></a>
         </div>
       </article>
 
-      <article class="card">
-        <div class="card-kicker"><span>nyx-ems</span><span>ELECTROMAGNETICS &amp; cQED</span></div>
-        <h3 class="card-title">Waveguides, Cavities &amp; Driven ROM</h3>
-        <p class="card-desc">Vector Nédélec(2)+P2 waveguides with Stokes polarisation, 3D cavities with BCS surface impedance, Craig–Bampton BBQ, EPR, and Loewner/PROM sweeps.</p>
-        <div class="card-meta-row">
-          <span class="chip">Nédélec deg 1 &amp; 2</span>
-          <span class="chip">Block shift-invert</span>
+      <article class="card lab-card">
+        <div class="lab-diagram">
+          <svg width="240" height="112" viewBox="0 0 320 150" aria-hidden="true">
+            <circle cx="160" cy="75" r="52" fill="none" stroke="#ECE7EF" stroke-opacity="0.6" stroke-width="1.4"/>
+            <ellipse cx="160" cy="75" rx="52" ry="18" fill="none" stroke="#D96AA4" stroke-opacity="0.7" stroke-width="1.3"/>
+            <ellipse cx="160" cy="75" rx="18" ry="52" fill="none" stroke="#ECE7EF" stroke-opacity="0.3" stroke-dasharray="3 4"/>
+            <line x1="160" y1="75" x2="196" y2="44" stroke="#FFBD59" stroke-width="2.2" stroke-linecap="round"/>
+            <circle cx="196" cy="44" r="4" fill="#FFBD59"/>
+          </svg>
+          <span class="lab-badge">STOKES S1–S3</span>
+        </div>
+        <div class="lab-body">
+          <h3 class="card-title">Poincaré Polarization Sphere</h3>
+          <p class="card-desc">Rotate the Stokes vector $(S_1, S_2, S_3)$ to map hybrid waveguide polarization states and purity.</p>
+          <a class="lab-link"
+             href="{{ get_url(path='figures/interactive/polarization_sphere.html') }}"
+             target="_blank"
+             rel="noopener"
+             aria-label="Launch interactive figure: Poincaré Polarization Sphere (opens in new tab)">Launch interactive figure <span aria-hidden="true">↗</span></a>
         </div>
       </article>
+    </div>
+
+    <div class="grid-2 dest-grid">
+      <a class="dest-card dest-card--accent" href="{{ get_url(path='/tutorials/') }}">
+        <span class="dest-kicker">HANDS-ON WORKFLOWS</span>
+        <span class="dest-title">Tutorials &amp; App Notes</span>
+        <span class="dest-desc">Step-by-step desktop and <code>*.nys</code> walkthroughs covering geometry, meshing, PML cavities, optomechanics, and cQED.</span>
+        <span class="dest-cta">Start learning <span aria-hidden="true">→</span></span>
+      </a>
+
+      <a class="dest-card dest-card--plate" href="{{ get_url(path='/api/') }}">
+        <span class="dest-kicker">COMMAND CATALOGUE</span>
+        <span class="dest-title">{{ config.extra.command_count | default(value=127) }} JSON-Schema Commands</span>
+        <span class="dest-desc">Explore every typed solver, mesh, material, and post-processing command shared by the GUI, CLI, scripts, and MCP.</span>
+        <span class="dest-cta">Browse API reference <span aria-hidden="true">→</span></span>
+      </a>
     </div>
   </section>
 
