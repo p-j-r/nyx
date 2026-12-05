@@ -2264,6 +2264,10 @@ impl App {
         let mut do_install_update = false;
         let mut open_release_url: Option<String> = None;
         let mut open_feedback = false;
+        let active_solves_busy = self.job.is_some() || !self.activity().is_idle();
+        let mut compute_prefs_changed = false;
+        let mut start_compute_cal = false;
+        let compute_ui = &mut self.compute_ui;
         let update_status = self.updater.status.clone();
         let update_install_note = self.updater.install_note.clone();
         let (auto_base, eff_zoom) = crate::shell::resolve_effective_scale(
@@ -2358,13 +2362,180 @@ impl App {
                     });
                     ui.add_space(10.0);
                     kit::plain_card(ui, |ui| {
+                        use nyx_engine::facade::store::compute::{
+                            derive_compute_plan, CalibrationConfidence, ComputeEnvOverrides, ComputeMode,
+                        };
+                        use nyx_engine::facade::store::hardware::{format_hardware_summary, PowerSource};
+
                         ui.set_width(ui.available_width());
-                        ui.label(RichText::new("COMPUTING").size(12.5).strong());
                         ui.horizontal(|ui| {
-                            ui.label("Run at once");
-                            kit::readonly_chip(ui, "1 experiment");
+                            ui.label(RichText::new("COMPUTING").size(12.5).strong());
+                            if compute_ui.prefs.has_manual_overrides() {
+                                kit::readonly_chip(ui, "Custom");
+                            }
                         });
-                        ui.label(kit::muted(ui, "One solve runs at a time: the solvers already use every core.").size(12.5));
+                        ui.label(kit::muted(ui, format_hardware_summary(&compute_ui.hw)).size(12.5));
+                        ui.add_space(4.0);
+
+                        for (mode, title) in [
+                            (ComputeMode::Interactive, "Keep PC Smooth"),
+                            (ComputeMode::Balanced, "Balanced (Recommended)"),
+                            (ComputeMode::Dedicated, "Max Performance"),
+                        ] {
+                            if ui.radio_value(&mut compute_ui.prefs.mode, mode, title).changed() {
+                                compute_prefs_changed = true;
+                            }
+                            ui.horizontal(|ui| {
+                                ui.add_space(20.0);
+                                ui.label(kit::muted(ui, mode.description()).size(12.0));
+                            });
+                        }
+
+                        let env_overrides = ComputeEnvOverrides::detect();
+                        let plan = derive_compute_plan(&compute_ui.hw, Some(&compute_ui.prefs), &env_overrides);
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(compute_plan_sentence(&plan)).size(12.5));
+
+                        ui.add_space(4.0);
+                        let cal_running = compute_ui.cal_rx.is_some();
+                        ui.horizontal_wrapped(|ui| {
+                            let btn_text = if cal_running { "Calibrating…" } else { "Calibrate (~2s)" };
+                            let resp = ui.add_enabled(!cal_running && !active_solves_busy, egui::Button::new(btn_text));
+                            let resp = if active_solves_busy {
+                                resp.on_disabled_hover_text("Finish or cancel active solves before measuring memory speed.")
+                            } else {
+                                resp.on_hover_text("Runs a 2-second memory bandwidth check to tune parallel solves for your hardware.")
+                            };
+                            if resp.clicked() {
+                                start_compute_cal = true;
+                            }
+                            let cal_note = if cal_running {
+                                "Checking system memory speed..."
+                            } else if let Some(ref cal) = compute_ui.prefs.calibration {
+                                match (cal.confidence, cal.power_source) {
+                                    (CalibrationConfidence::High, _) => "Calibrated",
+                                    (CalibrationConfidence::Noisy, PowerSource::Battery) => {
+                                        "Calibrated on battery — will re-check automatically on AC power"
+                                    }
+                                    (CalibrationConfidence::Noisy, _) => {
+                                        "Noisy check — will re-check automatically when idle"
+                                    }
+                                    (CalibrationConfidence::TopologyOnly, _) => "Automatic (topology-based)",
+                                }
+                            } else {
+                                "Automatic (not yet calibrated)"
+                            };
+                            ui.label(kit::muted(ui, cal_note).size(12.0));
+                        });
+                        if let Some(ref err) = compute_ui.cal_error {
+                            ui.label(RichText::new(err).color(theme::danger(&ctx)).size(12.0));
+                        }
+
+                        let active_env: Vec<String> = plan
+                            .active_overrides
+                            .iter()
+                            .filter(|o| !o.source.starts_with("Settings"))
+                            .map(|o| format!("{}={}", o.source, o.value))
+                            .collect();
+                        if !active_env.is_empty() {
+                            ui.label(
+                                RichText::new(format!("Environment override active: {}", active_env.join(", ")))
+                                    .color(theme::accent(&ctx))
+                                    .size(12.0),
+                            );
+                        }
+
+                        ui.collapsing("Technical details", |ui| {
+                            let total_gb = (compute_ui.hw.total_ram_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
+                            let free_gb = (compute_ui.hw.avail_ram_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
+                            let budget_gb = (plan.memory_budget_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
+                            ui.label(
+                                kit::muted(
+                                    ui,
+                                    format!(
+                                        "Topology: {} logical CPUs, {} physical cores, {} NUMA node(s)",
+                                        compute_ui.hw.logical_cpus, compute_ui.hw.physical_cores, compute_ui.hw.numa_nodes
+                                    ),
+                                )
+                                .size(12.0),
+                            );
+                            ui.label(
+                                kit::muted(
+                                    ui,
+                                    format!("Memory: {total_gb:.1} GB total, {free_gb:.1} GB free, {budget_gb:.1} GB queue budget"),
+                                )
+                                .size(12.0),
+                            );
+                            ui.label(
+                                kit::muted(
+                                    ui,
+                                    format!(
+                                        "Effective plan: {} parallel slots, {} solo threads ({} solver factor threads), {} threads/slot",
+                                        plan.max_concurrent_solves,
+                                        plan.single_job_threads,
+                                        plan.single_job_factor_threads,
+                                        plan.slot_threads
+                                    ),
+                                )
+                                .size(12.0),
+                            );
+                            if let Some(ref cal) = compute_ui.prefs.calibration {
+                                ui.label(
+                                    kit::muted(
+                                        ui,
+                                        format!(
+                                            "Bandwidth measurement: peak {:.1} GB/s, sweet spot {} threads, jitter {:.1}%",
+                                            cal.bw_peak_gbps,
+                                            cal.bw_knee_threads,
+                                            cal.jitter_cv * 100.0
+                                        ),
+                                    )
+                                    .size(12.0),
+                                );
+                            }
+                        });
+
+                        ui.collapsing("Advanced overrides", |ui| {
+                            let max_cap = compute_ui.hw.logical_cpus.clamp(1, 32);
+                            let mut custom_slots = compute_ui.prefs.max_concurrent_solves.is_some();
+                            ui.horizontal(|ui| {
+                                ui.label("Max parallel solves");
+                                if ui.checkbox(&mut custom_slots, "Custom").changed() {
+                                    compute_ui.prefs.max_concurrent_solves =
+                                        if custom_slots { Some(plan.max_concurrent_solves.clamp(1, 8)) } else { None };
+                                    compute_prefs_changed = true;
+                                }
+                                if let Some(ref mut v) = compute_ui.prefs.max_concurrent_solves {
+                                    if ui.add(egui::DragValue::new(v).range(1..=8)).changed() {
+                                        compute_prefs_changed = true;
+                                    }
+                                } else {
+                                    kit::readonly_chip(ui, "Automatic");
+                                }
+                            });
+                            let mut custom_threads = compute_ui.prefs.max_threads.is_some();
+                            ui.horizontal(|ui| {
+                                ui.label("Max CPU threads per solve");
+                                if ui.checkbox(&mut custom_threads, "Custom").changed() {
+                                    compute_ui.prefs.max_threads =
+                                        if custom_threads { Some(plan.single_job_threads.clamp(1, max_cap)) } else { None };
+                                    compute_prefs_changed = true;
+                                }
+                                if let Some(ref mut v) = compute_ui.prefs.max_threads {
+                                    if ui.add(egui::DragValue::new(v).range(1..=max_cap)).changed() {
+                                        compute_prefs_changed = true;
+                                    }
+                                } else {
+                                    kit::readonly_chip(ui, "Automatic");
+                                }
+                            });
+                            if compute_ui.prefs.has_manual_overrides() && kit::ghost(ui, "Reset to automatic").clicked() {
+                                compute_ui.prefs.max_concurrent_solves = None;
+                                compute_ui.prefs.max_threads = None;
+                                compute_ui.prefs.factor_threads = None;
+                                compute_prefs_changed = true;
+                            }
+                        });
                     });
                     ui.add_space(10.0);
                     kit::plain_card(ui, |ui| {
@@ -2600,6 +2771,12 @@ impl App {
         });
         if reveal_root {
             self.reveal(&root);
+        }
+        if compute_prefs_changed {
+            self.save_compute_preferences();
+        }
+        if start_compute_cal {
+            self.start_compute_calibration();
         }
         if pick_workspace {
             if let Some(dir) = rfd::FileDialog::new().pick_folder() {
@@ -3511,6 +3688,20 @@ fn human(b: u64) -> String {
     }
 }
 
+fn compute_plan_sentence(plan: &nyx_engine::facade::store::compute::ResolvedComputePlan) -> String {
+    if plan.max_concurrent_solves > 1 {
+        format!(
+            "Currently runs up to {} experiments at once (~{} CPU threads each when sharing, ~{} when solo).",
+            plan.max_concurrent_solves, plan.slot_threads, plan.single_job_threads
+        )
+    } else {
+        format!(
+            "Currently runs 1 experiment at a time (~{} CPU threads).",
+            plan.single_job_threads
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3860,5 +4051,27 @@ mod tests {
         assert_eq!(grouped[3].1[1].0, "Global element size");
         assert_eq!(grouped[4].0, "General");
         assert_eq!(grouped[4].1[0].0, "Workflow title");
+    }
+
+    #[test]
+    fn compute_plan_sentence_is_plain_english() {
+        let hw = nyx_engine::facade::store::hardware::probe_hardware();
+        let env = nyx_engine::facade::store::compute::ComputeEnvOverrides::default();
+        for mode in [
+            nyx_engine::facade::store::compute::ComputeMode::Interactive,
+            nyx_engine::facade::store::compute::ComputeMode::Balanced,
+            nyx_engine::facade::store::compute::ComputeMode::Dedicated,
+        ] {
+            let prefs = nyx_engine::facade::store::compute::ComputePreferences {
+                mode,
+                ..Default::default()
+            };
+            let plan =
+                nyx_engine::facade::store::compute::derive_compute_plan(&hw, Some(&prefs), &env);
+            let s = compute_plan_sentence(&plan);
+            assert!(s.starts_with("Currently runs "));
+            assert!(!s.contains("bw_knee"));
+            assert!(!s.contains("Kingman"));
+        }
     }
 }

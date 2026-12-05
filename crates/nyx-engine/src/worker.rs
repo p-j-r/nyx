@@ -165,6 +165,16 @@ fn error_from(code: &str, message: String) -> Error {
 
 // ------------------------------------------------------------------------------------------------------------------ the worker
 
+/// Parses a newline-delimited coordinator command sent over stdin (`{"cmd":"budget","threads":N}`).
+pub(crate) fn parse_stdin_budget_cmd(line: &str) -> Option<usize> {
+    let v: Value = serde_json::from_str(line.trim()).ok()?;
+    if v.get("cmd").and_then(Value::as_str) != Some("budget") {
+        return None;
+    }
+    let t = v.get("threads").and_then(Value::as_u64)?;
+    usize::try_from(t).ok()
+}
+
 /// The worker program: `nyx-worker --job FOLDER` solves one job; `nyx-worker --worker WORKSPACE` is the queue worker of a workspace (Q3,
 /// `shared_queue::run_queue`). Returns the exit code (0 when it ran, whatever the solve's outcome: the outcome is in the `done` message).
 pub fn serve(args: &[String]) -> i32 {
@@ -181,16 +191,23 @@ pub fn serve(args: &[String]) -> i32 {
             return 2;
         }
     };
-    // the process that started this one is gone when its end of our standard input closes: stop, so no solve runs on for nobody
+    // the process that started this one is gone when its end of our standard input closes: stop, so no solve runs on for nobody.
+    // Also listen for coordinator budget commands `{"cmd":"budget","threads":N}`.
     std::thread::spawn(|| {
-        let mut sink = [0u8; 256];
-        let mut stdin = std::io::stdin();
-        while let Ok(n) = std::io::Read::read(&mut stdin, &mut sink) {
-            if n == 0 {
-                std::process::exit(3);
+        use std::io::BufRead;
+        let mut reader = std::io::BufReader::new(std::io::stdin());
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => std::process::exit(3),
+                Ok(_) => {
+                    if let Some(threads) = parse_stdin_budget_cmd(&line) {
+                        femcore::par::set_active_budget(threads);
+                    }
+                }
             }
         }
-        std::process::exit(3);
     });
     match serve_job(&dir) {
         Ok(()) => 0,
@@ -321,6 +338,11 @@ fn serve_job(dir: &Path) -> Result<(), String> {
                     let changed = log.len() != sent_log || log.last().map(String::as_str) != Some(sent_last.as_str());
                     let mut m =
                         json!({ "stage": st.stage, "stage_seconds": st.stage_seconds, "fraction": st.fraction });
+                    if let Some((peak_ws, _peak_commit)) = crate::process::peak_memory() {
+                        let rss = crate::process::current_rss_bytes().unwrap_or(peak_ws);
+                        m["rss_bytes"] = json!(rss);
+                        m["peak_rss_bytes"] = json!(peak_ws);
+                    }
                     if changed {
                         sent_log = log.len();
                         sent_last = log.last().cloned().unwrap_or_default();
@@ -568,18 +590,52 @@ where
     out
 }
 
+/// Applies explicit coordinator environment overrides after [`build_clean_worker_env`],
+/// deduplicating existing keys (case-insensitively on Windows).
+#[cfg(any(feature = "hdf5", test))]
+pub(crate) fn apply_env_overrides(
+    mut base: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    overrides: &[(&str, String)],
+) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    use std::ffi::OsString;
+    if overrides.is_empty() {
+        return base;
+    }
+    base.retain(|(existing_k, _)| {
+        let Some(ks) = existing_k.to_str() else {
+            return true;
+        };
+        !overrides.iter().any(|(ok, _)| {
+            #[cfg(windows)]
+            {
+                ks.eq_ignore_ascii_case(ok)
+            }
+            #[cfg(not(windows))]
+            {
+                ks == *ok
+            }
+        })
+    });
+    for (k, v) in overrides {
+        base.push((OsString::from(*k), OsString::from(v)));
+    }
+    base
+}
+
 /// Runs `worker --job dir` as a child and waits for it. Every `status` message goes to `on_status`; `on_spawn` gets the child's process id once
 /// it runs; when `cancelled` says so the child is killed at once (the whole point of a worker: no factorisation has to be waited for) and the
-/// answer is `Cancelled`. This is the one place a worker is started, for the in-process isolated solve and for the queue worker alike.
+/// answer is `Cancelled`. Optional `env_overrides` inject per-slot thread budgets and `budget_rx` streams mid-solve `{"cmd":"budget","threads":N}` commands.
 #[cfg(feature = "hdf5")]
 pub(crate) fn run_child(
     worker: &Path,
     dir: &Path,
+    env_overrides: &[(&str, String)],
+    budget_rx: Option<std::sync::mpsc::Receiver<usize>>,
     on_status: &mut dyn FnMut(&Value),
     on_spawn: &mut dyn FnMut(u32),
     cancelled: &dyn Fn() -> bool,
 ) -> Result<ChildEnd, Error> {
-    use std::io::BufRead;
+    use std::io::{BufRead, Write};
     use std::process::{Command, Stdio};
     use std::sync::mpsc;
     use std::time::Duration;
@@ -597,7 +653,9 @@ pub(crate) fn run_child(
     let in_hpc = crate::process::in_hpc_job();
     let mut cmd = Command::new(worker);
     cmd.arg("--job").arg(dir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::from(stderr)).env_clear();
-    for (k, v) in build_clean_worker_env(std::env::vars_os(), &abs_dir, &worker_tmp) {
+    let clean_env =
+        apply_env_overrides(build_clean_worker_env(std::env::vars_os(), &abs_dir, &worker_tmp), env_overrides);
+    for (k, v) in clean_env {
         cmd.env(k, v);
     }
     #[cfg(windows)]
@@ -644,11 +702,11 @@ pub(crate) fn run_child(
     })?;
     #[cfg(windows)]
     let _child_job = if !in_hpc { crate::process::ChildJob::kill_on_close_for(&child) } else { None };
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, unix)))]
     let _ = in_hpc;
     on_spawn(child.id());
-    // keeping this end open is what tells the worker its parent is alive
-    let _alive = child.stdin.take();
+    // keeping this end open is what tells the worker its parent is alive, and delivers optional budget updates
+    let mut alive_stdin = child.stdin.take();
     let stdout = child.stdout.take().ok_or_else(|| Error::Solver("the worker has no output".into()))?;
     let (tx, rx) = mpsc::channel::<String>();
     std::thread::spawn(move || {
@@ -660,6 +718,16 @@ pub(crate) fn run_child(
     });
     let mut done: Option<Value> = None;
     loop {
+        if let Some(ref brx) = budget_rx {
+            while let Ok(threads) = brx.try_recv() {
+                if let Some(ref mut stdin) = alive_stdin {
+                    let msg = format!("{{\"cmd\":\"budget\",\"threads\":{threads}}}\n");
+                    if stdin.write_all(msg.as_bytes()).is_err() || stdin.flush().is_err() {
+                        alive_stdin = None;
+                    }
+                }
+            }
+        }
         match rx.recv_timeout(Duration::from_millis(40)) {
             Ok(line) => {
                 if let Some(Ok(m)) = line.strip_prefix(PREFIX).map(serde_json::from_str::<Value>) {
@@ -677,6 +745,20 @@ pub(crate) fn run_child(
             #[cfg(windows)]
             if let Some(ref job) = _child_job {
                 job.terminate(1);
+            }
+            #[cfg(unix)]
+            if !in_hpc {
+                extern "C" {
+                    fn kill(pid: i32, sig: i32) -> i32;
+                }
+                if let Ok(pgid) = i32::try_from(child.id()) {
+                    if pgid > 1 {
+                        // SAFETY: child was spawned into its own process group (`process_group(0)`); `-pgid` kills only that group.
+                        unsafe {
+                            let _ = kill(-pgid, 9);
+                        }
+                    }
+                }
             }
             let _ = child.kill();
             let _ = child.wait();
@@ -759,6 +841,8 @@ pub(crate) fn run_remote(spec: &RemoteSpec, progress: &Arc<Progress>) -> Result<
     let end = run_child(
         &spec.worker,
         &dir.0,
+        &[],
+        None,
         &mut |s| {
             let log = s.get("log").and_then(|l| serde_json::from_value::<Vec<String>>(l.clone()).ok()).map(|l| {
                 let mut all = base.clone();
@@ -915,6 +999,7 @@ mod tests {
 
         let out = build_clean_worker_env(input, &job_dir.0, &tmp_dir);
         let map: std::collections::BTreeMap<String, String> = out
+            .clone()
             .into_iter()
             .map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned()))
             .collect();
@@ -930,5 +1015,24 @@ mod tests {
         for k in ["TEMP", "TMP", "TMPDIR"] {
             assert_eq!(map.get(k).map(String::as_str), Some(tmp_dir.to_string_lossy().as_ref()));
         }
+
+        let overridden =
+            apply_env_overrides(out, &[("NYX_THREADS", "6".to_string()), ("NYX_FACTOR_THREADS", "4".to_string())]);
+        let ov_map: std::collections::BTreeMap<String, String> = overridden
+            .into_iter()
+            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned()))
+            .collect();
+        assert!(!ov_map.contains_key("AWS_SECRET_ACCESS_KEY"));
+        assert_eq!(ov_map.get("NYX_THREADS").map(String::as_str), Some("6"));
+        assert_eq!(ov_map.get("NYX_FACTOR_THREADS").map(String::as_str), Some("4"));
+        assert_eq!(ov_map.get("OMP_NUM_THREADS").map(String::as_str), Some("1"));
+    }
+
+    #[test]
+    fn stdin_budget_command_parser_accepts_valid_json_and_ignores_other_input() {
+        assert_eq!(parse_stdin_budget_cmd(r#"{"cmd":"budget","threads":4}"#), Some(4));
+        assert_eq!(parse_stdin_budget_cmd("  {\"cmd\":\"budget\",\"threads\":0}\n"), Some(0));
+        assert_eq!(parse_stdin_budget_cmd(r#"{"cmd":"other","threads":4}"#), None);
+        assert_eq!(parse_stdin_budget_cmd("not json"), None);
     }
 }

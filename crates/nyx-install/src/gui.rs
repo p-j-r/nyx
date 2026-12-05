@@ -94,6 +94,10 @@ struct WizardApp {
     error: Option<(TxFailureKind, String)>,
     copied_snippet: Option<String>,
     allow_root_user: bool,
+    hw: nyx_store::hardware::HardwareSnapshot,
+    compute_mode: nyx_store::compute::ComputeMode,
+    run_speed_check: bool,
+    cancel_calibration: Arc<std::sync::atomic::AtomicBool>,
 }
 
 fn load_icon() -> Option<egui::IconData> {
@@ -170,6 +174,15 @@ pub fn run_wizard(
         }
     }
 
+    let hw = nyx_store::hardware::probe_hardware();
+    let compute_mode = parsed
+        .tx
+        .compute_profile
+        .or_else(|| nyx_store::compute::read_compute_preferences_with(&cfg_env).map(|p| p.mode))
+        .unwrap_or(nyx_store::compute::ComputeMode::Balanced);
+    let run_speed_check = parsed.tx.calibrate;
+    let cancel_calibration = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
     let app = WizardApp {
         mode,
         step: Step::Welcome,
@@ -209,6 +222,10 @@ pub fn run_wizard(
         error: None,
         copied_snippet: None,
         allow_root_user: parsed.tx.allow_root_user,
+        hw,
+        compute_mode,
+        run_speed_check,
+        cancel_calibration,
     };
 
     let mut viewport = egui::ViewportBuilder::default()
@@ -225,6 +242,29 @@ pub fn run_wizard(
     };
     eframe::run_native("nyx Setup", native_opts, Box::new(|_cc| Ok(Box::new(app))))
         .map_err(|e| anyhow::anyhow!("GUI startup failed: {e}"))
+}
+
+fn preview_plan_sentence(
+    hw: &nyx_store::hardware::HardwareSnapshot,
+    mode: nyx_store::compute::ComputeMode,
+) -> String {
+    let prefs = nyx_store::compute::ComputePreferences {
+        mode,
+        ..Default::default()
+    };
+    let env = nyx_store::compute::ComputeEnvOverrides::detect();
+    let plan = nyx_store::compute::derive_compute_plan(hw, Some(&prefs), &env);
+    if plan.max_concurrent_solves > 1 {
+        format!(
+            "Runs up to {} experiments at once ({} CPU threads each when sharing, {} when solo).",
+            plan.max_concurrent_solves, plan.slot_threads, plan.single_job_threads
+        )
+    } else {
+        format!(
+            "Runs 1 experiment at a time using up to {} CPU threads.",
+            plan.single_job_threads
+        )
+    }
 }
 
 fn choose_install_prefix_for(picked: &Path, nyx_exe_name: &str) -> PathBuf {
@@ -466,6 +506,11 @@ impl WizardApp {
         opts.force_foreign_symlinks = self.force_foreign_symlinks;
         opts.allow_root_user = self.allow_root_user;
         opts.connect_policy = connect_policy;
+        self.cancel_calibration
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        opts.compute_profile = Some(self.compute_mode);
+        opts.calibrate = self.run_speed_check;
+        opts.cancel_calibration = Some(self.cancel_calibration.clone());
         let source = self.source.clone();
         let ctx_clone = ctx.clone();
 
@@ -1130,6 +1175,61 @@ impl eframe::App for WizardApp {
                             .inner_margin(Margin::same(14))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
+                                ui.label(
+                                    RichText::new("PERFORMANCE & SYSTEM SETUP")
+                                        .size(12.0)
+                                        .strong()
+                                        .color(muted),
+                                );
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(nyx_store::hardware::format_hardware_summary(&self.hw))
+                                        .size(12.5)
+                                        .color(text_col),
+                                );
+                                ui.add_space(6.0);
+                                if self.scope == InstallScope::System {
+                                    ui.label(
+                                        RichText::new(
+                                            "System-wide installs leave each user's performance profile automatic; adjust later in Nyx Settings.",
+                                        )
+                                        .size(12.0)
+                                        .color(muted),
+                                    );
+                                } else {
+                                    for (mode, title) in [
+                                        (nyx_store::compute::ComputeMode::Interactive, "Keep PC Smooth"),
+                                        (nyx_store::compute::ComputeMode::Balanced, "Balanced (Recommended)"),
+                                        (nyx_store::compute::ComputeMode::Dedicated, "Max Performance"),
+                                    ] {
+                                        ui.radio_value(&mut self.compute_mode, mode, title);
+                                        ui.horizontal(|ui| {
+                                            ui.add_space(22.0);
+                                            ui.label(RichText::new(mode.description()).size(11.5).color(muted));
+                                        });
+                                    }
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new(preview_plan_sentence(&self.hw, self.compute_mode))
+                                            .size(12.0)
+                                            .color(text_col),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.checkbox(
+                                        &mut self.run_speed_check,
+                                        "Run a 2-second speed check after installing to tune Nyx for this PC",
+                                    );
+                                }
+                            });
+                        ui.add_space(10.0);
+
+                        egui::Frame::new()
+                            .fill(card_fill)
+                            .stroke(Stroke::new(1.0, sep))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::same(14))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
                                 ui.label(RichText::new("AI HOSTS (MCP SERVER)").size(12.0).strong().color(muted));
                                 for (id, name, status, _cfg) in &self.host_rows {
                                     match status {
@@ -1166,6 +1266,20 @@ impl eframe::App for WizardApp {
                         ui.label(RichText::new(&self.progress_label).strong().color(text_col));
                         ui.add_space(8.0);
                         ui.add(egui::ProgressBar::new(self.progress).show_percentage());
+                        if self.progress_label.contains("memory speed") {
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                if ui.small_button("Skip speed check").clicked() {
+                                    self.cancel_calibration
+                                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                                }
+                                ui.label(
+                                    RichText::new("Automatic system defaults will be kept.")
+                                        .size(12.0)
+                                        .color(muted),
+                                );
+                            });
+                        }
                         ui.add_space(8.0);
                         ui.checkbox(&mut self.show_logs, "Show transaction log");
                         if self.show_logs {
@@ -1357,6 +1471,34 @@ impl eframe::App for WizardApp {
                                     RichText::new(format!("Workspace: {}", self.workspace_dir))
                                         .monospace(),
                                 );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Performance profile: {}",
+                                        self.compute_mode.label()
+                                    ))
+                                    .size(12.5)
+                                    .color(text_col),
+                                );
+                                if let Some(cal) = rep
+                                    .doctor_checks
+                                    .iter()
+                                    .find(|c| c.name == "compute_calibration")
+                                {
+                                    ui.label(
+                                        RichText::new(format!("Speed check: {}", cal.detail))
+                                            .size(12.0)
+                                            .color(muted),
+                                    );
+                                }
+                                if self.hw.power_source
+                                    == nyx_store::hardware::PowerSource::Battery
+                                {
+                                    ui.label(
+                                        RichText::new("Note: on battery power — Nyx will re-check memory speed automatically next time it sits idle on AC power.")
+                                            .size(12.0)
+                                            .color(muted),
+                                    );
+                                }
                             }
                             if !rep.warnings.is_empty() {
                                 ui.add_space(8.0);
@@ -1447,5 +1589,21 @@ mod tests {
             TargetOs::Linux,
         );
         assert_eq!(lin_cmd, "sudo /tmp/nyx-setup uninstall --system --cli");
+    }
+
+    #[test]
+    fn preview_plan_sentence_is_plain_english_and_jargon_free() {
+        let hw = nyx_store::hardware::probe_hardware();
+        for mode in [
+            nyx_store::compute::ComputeMode::Interactive,
+            nyx_store::compute::ComputeMode::Balanced,
+            nyx_store::compute::ComputeMode::Dedicated,
+        ] {
+            let line = preview_plan_sentence(&hw, mode);
+            assert!(!line.is_empty());
+            assert!(!line.contains("bw_knee"));
+            assert!(!line.contains("factor_threads"));
+            assert!(!line.contains("Kingman"));
+        }
     }
 }

@@ -81,6 +81,8 @@ pub fn print_help(prog_name: &str) {
            --system               Install system-wide (requires Admin/root)\n\
            --prefix DIR           Install into custom directory DIR\n\
            --workspace DIR        Set per-user projects/runs workspace DIR (not valid with --system)\n\
+           --compute-profile MODE Performance profile: interactive | balanced | dedicated\n\
+           --no-calibrate         Skip the post-install memory bandwidth speed check\n\
            --bundle FILE          Install from .nyxpack or .zip bundle instead of embedded payload\n\
            --from-dir DIR         Install from unpacked distribution directory\n\
            --from-app APP         Install macOS app bundle from existing Nyx.app\n\
@@ -165,6 +167,18 @@ pub fn parse_args(args: &[String]) -> Result<ParsedArgs> {
                 tx.workspace_dir = Some(PathBuf::from(need_val(i, "--workspace")?));
                 i += 1;
             }
+            "--compute-profile" => {
+                let raw = need_val(i, "--compute-profile")?;
+                let mode = nyx_store::compute::ComputeMode::parse_str(&raw).ok_or_else(|| {
+                    ExitError::new(
+                        2,
+                        format!("invalid --compute-profile '{raw}' (expected interactive, balanced, or dedicated)"),
+                    )
+                })?;
+                tx.compute_profile = Some(mode);
+                i += 1;
+            }
+            "--no-calibrate" => tx.calibrate = false,
             "--bundle" => {
                 bundle = Some(PathBuf::from(need_val(i, "--bundle")?));
                 i += 1;
@@ -460,6 +474,22 @@ pub fn entry() -> i32 {
     }
     let _ = (has_gui_display(&paths), evacuate_to_temp_and_relaunch);
 
+    if matches!(
+        resolved_action,
+        Action::Install | Action::Upgrade | Action::Update
+    ) && parsed.tx.compute_profile.is_none()
+    {
+        let cfg_env = paths.workspace_config_env(backend.os());
+        if nyx_store::compute::read_compute_preferences_with(&cfg_env).is_none() {
+            let non_interactive = !std::io::stdin().is_terminal()
+                || parsed.cli_only
+                || parsed.yes
+                || parsed.quiet
+                || parsed.json;
+            parsed.tx.compute_profile = Some(default_cli_compute_profile(non_interactive));
+        }
+    }
+
     let inspector = OsProcessInspector;
     let mut progress_printer = |p: TxProgress| {
         if !parsed.quiet && !parsed.json {
@@ -719,6 +749,31 @@ pub fn entry() -> i32 {
                 print_human_report(&report, parsed.quiet);
                 if resolved_action == Action::Status && !parsed.quiet {
                     println!("  workspace:       {}", resolved_workspace_display(&paths));
+                    let cfg_env = paths.workspace_config_env(backend.os());
+                    let hw = nyx_store::hardware::probe_hardware();
+                    let prefs = nyx_store::compute::read_compute_preferences_with(&cfg_env);
+                    let env = nyx_store::compute::ComputeEnvOverrides::detect();
+                    let plan = nyx_store::compute::derive_compute_plan(&hw, prefs.as_ref(), &env);
+                    println!(
+                        "  hardware:        {}",
+                        nyx_store::hardware::format_hardware_summary(&hw)
+                    );
+                    println!(
+                        "  compute profile: {} (up to {} parallel solves, {} threads solo, {} per slot)",
+                        plan.mode.label(),
+                        plan.max_concurrent_solves,
+                        plan.single_job_threads,
+                        plan.slot_threads,
+                    );
+                    let env_vars: Vec<String> = plan
+                        .active_overrides
+                        .iter()
+                        .filter(|o| !o.source.starts_with("Settings"))
+                        .map(|o| format!("{}={}", o.source, o.value))
+                        .collect();
+                    if !env_vars.is_empty() {
+                        println!("  env overrides:   {}", env_vars.join(", "));
+                    }
                     let all = crate::discovery::discover_all_installations(
                         parsed.tx.prefix.as_deref(),
                         Some(&current_exe),
@@ -784,6 +839,14 @@ pub fn entry() -> i32 {
     }
 }
 
+fn default_cli_compute_profile(non_interactive: bool) -> nyx_store::compute::ComputeMode {
+    if non_interactive {
+        nyx_store::compute::ComputeMode::Dedicated
+    } else {
+        nyx_store::compute::ComputeMode::Balanced
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -803,5 +866,37 @@ mod tests {
             Some(PathBuf::from("D:/research/nyx-ws"))
         );
         assert!(parsed.yes);
+    }
+
+    #[test]
+    fn parse_args_handles_compute_profile_and_no_calibrate() {
+        let parsed = parse_args(&[
+            "install".into(),
+            "--compute-profile".into(),
+            "interactive".into(),
+            "--no-calibrate".into(),
+        ])
+        .expect("parse compute flags");
+        assert_eq!(
+            parsed.tx.compute_profile,
+            Some(nyx_store::compute::ComputeMode::Interactive)
+        );
+        assert!(!parsed.tx.calibrate);
+
+        let err = parse_args(&[
+            "install".into(),
+            "--compute-profile".into(),
+            "turbo_ultra".into(),
+        ])
+        .unwrap_err();
+        assert_eq!(exit_code_of(&err), 2);
+        assert_eq!(
+            default_cli_compute_profile(true),
+            nyx_store::compute::ComputeMode::Dedicated
+        );
+        assert_eq!(
+            default_cli_compute_profile(false),
+            nyx_store::compute::ComputeMode::Balanced
+        );
     }
 }

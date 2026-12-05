@@ -49,6 +49,57 @@ pub fn opt_out_of_power_throttling() -> bool {
     }
 }
 
+/// Temporarily lowers a solver child's OS scheduling priority without enabling power-efficiency throttling,
+/// giving interactive priority-1 jobs immediate CPU precedence during borrowable fast-lane execution.
+#[allow(dead_code)]
+pub(crate) fn demote_child_priority(pid: u32) {
+    set_child_priority(pid, true);
+}
+
+/// Restores normal OS scheduling priority on a previously demoted solver child.
+#[allow(dead_code)]
+pub(crate) fn restore_child_priority(pid: u32) {
+    set_child_priority(pid, false);
+}
+
+fn set_child_priority(pid: u32, below_normal: bool) {
+    if pid == 0 {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        const PROCESS_SET_INFORMATION: u32 = 0x0200;
+        const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+        const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut std::ffi::c_void;
+            fn SetPriorityClass(process: *mut std::ffi::c_void, priority_class: u32) -> i32;
+            fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+        }
+        // SAFETY: opens `pid` purely to adjust scheduling priority class, and closes the handle immediately.
+        unsafe {
+            let h = OpenProcess(PROCESS_SET_INFORMATION, 0, pid);
+            if !h.is_null() {
+                let class = if below_normal { BELOW_NORMAL_PRIORITY_CLASS } else { NORMAL_PRIORITY_CLASS };
+                let _ = SetPriorityClass(h, class);
+                let _ = CloseHandle(h);
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        const PRIO_PROCESS: i32 = 0;
+        extern "C" {
+            fn setpriority(which: i32, who: u32, prio: i32) -> i32;
+        }
+        // SAFETY: `PRIO_PROCESS` with target PID adjusts scheduling niceness cleanly (best-effort).
+        unsafe {
+            let _ = setpriority(PRIO_PROCESS, pid, if below_normal { 5 } else { 0 });
+        }
+    }
+}
+
 /// The most memory this process has used so far, in bytes: `(peak working set, peak commit)`. The working set is what was in RAM, the commit what
 /// was promised to the process (RAM plus paging file), and the number that decides whether another program fits next to it. Windows keeps both
 /// exactly; on Linux the second is the peak of the virtual size. `None` where the system gives neither. A worker process (`worker.rs`) reports it
@@ -80,13 +131,81 @@ pub fn peak_memory() -> Option<(u64, u64)> {
         let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
         (ok != 0).then_some((c.peak_working_set as u64, c.peak_pagefile_usage as u64))
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        #[repr(C)]
+        #[derive(Default)]
+        struct TimeVal {
+            tv_sec: isize,
+            tv_usec: i32,
+            _pad: i32,
+        }
+        #[repr(C)]
+        #[derive(Default)]
+        struct Rusage {
+            ru_utime: TimeVal,
+            ru_stime: TimeVal,
+            ru_maxrss: isize,
+            ru_rest: [isize; 13],
+        }
+        extern "C" {
+            fn getrusage(who: i32, usage: *mut Rusage) -> i32;
+        }
+        const RUSAGE_SELF: i32 = 0;
+        let mut ru = Rusage::default();
+        // SAFETY: `ru` is a zeroed out-parameter matching Darwin `struct rusage`. Note Darwin `ru_maxrss` is already in BYTES.
+        let rc = unsafe { getrusage(RUSAGE_SELF, &mut ru) };
+        (rc == 0 && ru.ru_maxrss > 0).then_some((ru.ru_maxrss as u64, ru.ru_maxrss as u64))
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let text = std::fs::read_to_string("/proc/self/status").ok()?;
         let kb = |key: &str| -> Option<u64> {
             text.lines().find(|l| l.starts_with(key))?.split_whitespace().nth(1)?.parse::<u64>().ok().map(|k| k * 1024)
         };
         Some((kb("VmHWM:")?, kb("VmPeak:")?))
+    }
+}
+
+/// Instantaneous resident memory (working set / RSS) of the current process in bytes, used for live admission telemetry.
+pub fn current_rss_bytes() -> Option<u64> {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        #[derive(Default)]
+        struct Counters {
+            cb: u32,
+            page_fault_count: u32,
+            peak_working_set: usize,
+            working_set: usize,
+            quota_peak_paged_pool: usize,
+            quota_paged_pool: usize,
+            quota_peak_nonpaged_pool: usize,
+            quota_nonpaged_pool: usize,
+            pagefile_usage: usize,
+            peak_pagefile_usage: usize,
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentProcess() -> *mut std::ffi::c_void;
+            fn K32GetProcessMemoryInfo(process: *mut std::ffi::c_void, counters: *mut Counters, cb: u32) -> i32;
+        }
+        let mut c = Counters { cb: std::mem::size_of::<Counters>() as u32, ..Counters::default() };
+        // SAFETY: pseudo handle + valid initialized `Counters` buffer.
+        let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+        (ok != 0 && c.working_set > 0).then_some(c.working_set as u64)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let text = std::fs::read_to_string("/proc/self/status").ok()?;
+        let kb = |key: &str| -> Option<u64> {
+            text.lines().find(|l| l.starts_with(key))?.split_whitespace().nth(1)?.parse::<u64>().ok().map(|k| k * 1024)
+        };
+        kb("VmRSS:").or_else(|| kb("VmHWM:"))
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        peak_memory().map(|(ws, _)| ws)
     }
 }
 
@@ -365,6 +484,22 @@ mod win_job {
 #[cfg(windows)]
 pub(crate) use win_job::ChildJob;
 
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn macos_available_bytes_from_counts(
+    total: u64,
+    page_size: u64,
+    free: u32,
+    inactive: u32,
+    purgeable: u32,
+    speculative: u32,
+) -> u64 {
+    let avail_pages = (free as u64)
+        .saturating_add(inactive as u64)
+        .saturating_add(purgeable as u64)
+        .saturating_sub(speculative as u64);
+    avail_pages.saturating_mul(page_size).min(total)
+}
+
 /// The memory of the machine and what is available now without paging, in bytes: `(total, available)`,
 /// clamped to the tightest active limit across physical RAM, Linux cgroups (v2/v1), Slurm allocations,
 /// and Windows Job Object limits. `None` where the system does not say.
@@ -403,7 +538,85 @@ pub fn system_memory() -> Option<(u64, u64)> {
             let ok = unsafe { GlobalMemoryStatusEx(&mut s) };
             (ok != 0).then_some((s.total_phys, s.avail_phys))?
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        {
+            use std::ffi::{c_void, CString};
+
+            #[repr(C)]
+            #[derive(Default)]
+            struct VmStatistics64 {
+                free_count: u32,
+                active_count: u32,
+                inactive_count: u32,
+                wire_count: u32,
+                zero_fill_count: u64,
+                reactivations: u64,
+                pageins: u64,
+                pageouts: u64,
+                faults: u64,
+                cow_faults: u64,
+                lookups: u64,
+                hits: u64,
+                purges: u64,
+                purgeable_count: u32,
+                speculative_count: u32,
+                decompressions: u64,
+                compressions: u64,
+                swapins: u64,
+                swapouts: u64,
+                compressor_page_count: u32,
+                throttled_count: u32,
+                external_page_count: u32,
+                internal_page_count: u32,
+                total_uncompressed_pages_in_compressor: u64,
+            }
+
+            extern "C" {
+                fn sysctlbyname(
+                    name: *const i8,
+                    oldp: *mut c_void,
+                    oldlenp: *mut usize,
+                    newp: *const c_void,
+                    newlen: usize,
+                ) -> i32;
+                fn mach_host_self() -> u32;
+                fn host_statistics64(host: u32, flavor: i32, info: *mut u32, count: *mut u32) -> i32;
+                fn sysconf(name: i32) -> isize;
+            }
+            const HOST_VM_INFO64: i32 = 4;
+            const _SC_PAGESIZE: i32 = 29;
+
+            let cname = CString::new("hw.memsize").ok()?;
+            let mut total: u64 = 0;
+            let mut len = std::mem::size_of::<u64>();
+            // SAFETY: valid CString pointer and properly sized 64-bit output buffer.
+            let rc = unsafe { sysctlbyname(cname.as_ptr(), (&raw mut total).cast(), &mut len, std::ptr::null(), 0) };
+            if rc != 0 || total == 0 {
+                return None;
+            }
+            // SAFETY: valid POSIX sysconf selector.
+            let ps = unsafe { sysconf(_SC_PAGESIZE) };
+            let page_size = if ps > 0 { ps as u64 } else { 16_384 };
+
+            let mut vm = VmStatistics64::default();
+            let mut count = (std::mem::size_of::<VmStatistics64>() / std::mem::size_of::<u32>()) as u32;
+            // SAFETY: `vm` matches Darwin `HOST_VM_INFO64` (38 integer_t words) and `count` matches its size.
+            let hrc = unsafe { host_statistics64(mach_host_self(), HOST_VM_INFO64, (&raw mut vm).cast(), &mut count) };
+            let avail = if hrc == 0 {
+                macos_available_bytes_from_counts(
+                    total,
+                    page_size,
+                    vm.free_count,
+                    vm.inactive_count,
+                    vm.purgeable_count,
+                    vm.speculative_count,
+                )
+            } else {
+                total / 2
+            };
+            (total, avail.max(1))
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
         {
             let text = std::fs::read_to_string("/proc/meminfo").ok()?;
             let kb = |key: &str| -> Option<u64> {
@@ -1009,17 +1222,21 @@ pub fn apply_worker_sandbox(job_dir: &std::path::Path) -> Result<(), String> {
 mod tests {
     #[test]
     fn the_machine_says_how_much_memory_it_has_and_how_much_is_free() {
-        if cfg!(any(windows, target_os = "linux")) {
+        if cfg!(any(windows, target_os = "linux", target_os = "macos")) {
             let (total, free) = super::system_memory().expect("the system gives it");
             assert!(total > 1_000_000_000 && free <= total && free > 0, "{total} {free}");
         }
+        assert_eq!(
+            super::macos_available_bytes_from_counts(64 * 1024 * 1024 * 1024, 16_384, 50_000, 900_000, 100_000, 50_000),
+            1_000_000 * 16_384
+        );
     }
 
     #[test]
     fn this_process_has_a_peak_memory() {
-        if cfg!(any(windows, target_os = "linux")) {
+        if cfg!(any(windows, target_os = "linux", target_os = "macos")) {
             let (ws, commit) = super::peak_memory().expect("the system gives it");
-            assert!(ws > 1_000_000 && commit > 0, "{ws} {commit}");
+            assert!(ws > 1_000_000 && ws < 64 * 1024 * 1024 * 1024 && commit > 0, "{ws} {commit}");
         }
     }
 

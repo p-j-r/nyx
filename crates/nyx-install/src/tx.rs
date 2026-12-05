@@ -145,6 +145,9 @@ pub struct TxOptions {
     pub run_mcp_smoke: bool,
     pub uninstaller_stub: Option<PathBuf>,
     pub testing_reg_root: Option<String>,
+    pub compute_profile: Option<nyx_store::compute::ComputeMode>,
+    pub calibrate: bool,
+    pub cancel_calibration: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl TxOptions {
@@ -170,6 +173,9 @@ impl TxOptions {
             run_mcp_smoke: true,
             uninstaller_stub: None,
             testing_reg_root: None,
+            compute_profile: None,
+            calibrate: true,
+            cancel_calibration: None,
         }
     }
 
@@ -257,6 +263,10 @@ enum JournalOp {
         ids: Vec<String>,
     },
     EditedWorkspaceConfig {
+        path: String,
+        previous_bytes: Option<Vec<u8>>,
+    },
+    EditedComputeConfig {
         path: String,
         previous_bytes: Option<Vec<u8>>,
     },
@@ -403,6 +413,10 @@ fn replay_rollback_ops(
     for op in ops.iter().rev() {
         match op {
             JournalOp::EditedWorkspaceConfig {
+                path,
+                previous_bytes,
+            }
+            | JournalOp::EditedComputeConfig {
                 path,
                 previous_bytes,
             } => {
@@ -1278,6 +1292,16 @@ pub fn run_install_or_upgrade(
                 }
             }
         }
+        if effective_scope != InstallScope::System {
+            if let Some(mode) = opts.compute_profile {
+                let mut prefs =
+                    nyx_store::compute::read_compute_preferences_with(&cfg_env).unwrap_or_default();
+                if prefs.mode != mode {
+                    prefs.mode = mode;
+                    record_and_write_compute_prefs(&cfg_env, &prefs, &mut journal)?;
+                }
+            }
+        }
 
         if opts.add_path {
             let (_, sw) = collect_shadow_warnings(&layout.bin_dir, effective_scope, backend, paths);
@@ -1344,6 +1368,17 @@ pub fn run_install_or_upgrade(
                 }
             }
         }
+
+        let cal_check = maybe_run_install_calibration(
+            opts,
+            effective_scope,
+            backend.os(),
+            &layout.bin_dir,
+            &cfg_env,
+            &mut journal,
+            on_progress,
+        );
+        report.doctor_checks.push(cal_check);
 
         let _ = std::fs::remove_dir_all(&stage_dir);
         let _ = std::fs::remove_dir_all(&backup_dir);
@@ -1589,6 +1624,233 @@ pub fn run_status(
     Ok(report)
 }
 
+const CALIBRATE_ENV_SCRUB: &[&str] = &[
+    "NYX_THREADS",
+    "NYX_FACTOR_THREADS",
+    "NYX_MAX_CONCURRENT_SOLVES",
+    "NYX_MEMORY_FRACTION",
+    "NYX_BW_KNEE_THREADS",
+    "NYX_COMPUTE_PROFILE",
+    "NYX_COMPUTE_MODE",
+    "NYX_NO_CALIBRATE",
+    "RAYON_NUM_THREADS",
+    "OMP_NUM_THREADS",
+];
+
+fn record_and_write_compute_prefs(
+    cfg_env: &nyx_store::workspace::WorkspaceConfigEnv,
+    prefs: &nyx_store::compute::ComputePreferences,
+    journal: &mut Journal,
+) -> Result<()> {
+    if let Some(cfg_path) = nyx_store::workspace::user_config_path_with(cfg_env) {
+        let prev_bytes = std::fs::symlink_metadata(&cfg_path)
+            .ok()
+            .filter(|m| !is_symlink_or_reparse(m) && m.is_file())
+            .and_then(|_| std::fs::read(&cfg_path).ok());
+        nyx_store::compute::write_compute_preferences_with(cfg_env, Some(prefs))
+            .map_err(anyhow::Error::msg)?;
+        journal.record(JournalOp::EditedComputeConfig {
+            path: cfg_path.display().to_string(),
+            previous_bytes: prev_bytes,
+        })?;
+    }
+    Ok(())
+}
+
+fn info_cal_check(detail: impl Into<String>) -> DoctorCheck {
+    DoctorCheck {
+        name: "compute_calibration".into(),
+        tier: "optional".into(),
+        status: "info".into(),
+        detail: detail.into(),
+    }
+}
+
+fn maybe_run_install_calibration(
+    opts: &TxOptions,
+    effective_scope: InstallScope,
+    target_os: TargetOs,
+    bin_dir: &Path,
+    cfg_env: &nyx_store::workspace::WorkspaceConfigEnv,
+    journal: &mut Journal,
+    on_progress: &mut dyn FnMut(TxProgress),
+) -> DoctorCheck {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    if !opts.calibrate {
+        return info_cal_check("skipped (--no-calibrate)");
+    }
+    if effective_scope == InstallScope::System {
+        return info_cal_check("skipped for system-wide scope (per-user config unchanged)");
+    }
+    if target_os != TargetOs::current() {
+        return info_cal_check("skipped (target OS differs from host OS)");
+    }
+    if std::env::var_os("NYX_NO_CALIBRATE").is_some() {
+        return info_cal_check("skipped (NYX_NO_CALIBRATE is set)");
+    }
+    if std::env::var_os("NYX_NO_USER_CONFIG").is_some() {
+        return info_cal_check("skipped (NYX_NO_USER_CONFIG is set)");
+    }
+
+    let worker_bin = bin_dir.join(exe_filename("nyx-worker", target_os));
+    let nyx_bin = bin_dir.join(exe_filename("nyx", target_os));
+    let bin = if worker_bin.is_file() {
+        worker_bin
+    } else if nyx_bin.is_file() {
+        nyx_bin
+    } else {
+        return info_cal_check("skipped (no calibrator executable found)");
+    };
+
+    if opts
+        .cancel_calibration
+        .as_ref()
+        .is_some_and(|c| c.load(Ordering::Relaxed))
+    {
+        return info_cal_check("skipped (cancelled by user)");
+    }
+
+    emit_progress(
+        on_progress,
+        6,
+        0.95,
+        "Checking system memory speed (takes ~2 seconds)...",
+    );
+
+    let mut cmd = Command::new(&bin);
+    cmd.args(["--calibrate", "--json"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .env("NYX_NO_USER_CONFIG", "1");
+    for k in CALIBRATE_ENV_SCRUB {
+        cmd.env_remove(k);
+    }
+
+    let Ok(mut child) = cmd.spawn() else {
+        return info_cal_check(format!("skipped (could not launch {})", bin.display()));
+    };
+
+    let stdout_handle = child.stdout.take().map(|mut s| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = s.read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if opts
+            .cancel_calibration
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::Relaxed))
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            return info_cal_check("skipped (cancelled by user)");
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return info_cal_check("skipped (timed out after 10s; automatic defaults kept)");
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return info_cal_check(format!(
+                        "skipped (calibration exited with status {}; automatic defaults kept)",
+                        status
+                    ));
+                }
+                let bytes = stdout_handle
+                    .and_then(|h| h.join().ok())
+                    .unwrap_or_default();
+                let Ok(cal) =
+                    serde_json::from_slice::<nyx_store::compute::BandwidthCalibration>(&bytes)
+                else {
+                    return info_cal_check(
+                        "skipped (unreadable calibration output; automatic defaults kept)",
+                    );
+                };
+                let mut prefs =
+                    nyx_store::compute::read_compute_preferences_with(cfg_env).unwrap_or_default();
+                prefs.calibration = Some(cal.clone());
+                let _ = record_and_write_compute_prefs(cfg_env, &prefs, journal);
+                return DoctorCheck {
+                    name: "compute_calibration".into(),
+                    tier: "optional".into(),
+                    status: "ok".into(),
+                    detail: format!(
+                        "{} CPU threads optimal, {:.1} GB/s peak ({:?})",
+                        cal.bw_knee_threads, cal.bw_peak_gbps, cal.confidence
+                    ),
+                };
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return info_cal_check(format!("skipped ({e}; automatic defaults kept)"));
+            }
+        }
+    }
+}
+
+fn build_compute_doctor_check(cfg_env: &nyx_store::workspace::WorkspaceConfigEnv) -> DoctorCheck {
+    let hw = nyx_store::hardware::probe_hardware();
+    let prefs = nyx_store::compute::read_compute_preferences_with(cfg_env);
+    let env = nyx_store::compute::ComputeEnvOverrides::detect();
+    let plan = nyx_store::compute::derive_compute_plan(&hw, prefs.as_ref(), &env);
+    let hw_summary = nyx_store::hardware::format_hardware_summary(&hw);
+    let cal_status = if plan.calibration_used {
+        "calibrated"
+    } else if plan.needs_recalibration {
+        "recalibration suggested"
+    } else {
+        "automatic (uncalibrated)"
+    };
+    let env_note = if plan
+        .active_overrides
+        .iter()
+        .any(|o| !o.source.starts_with("Settings"))
+    {
+        let vars: Vec<String> = plan
+            .active_overrides
+            .iter()
+            .filter(|o| !o.source.starts_with("Settings"))
+            .map(|o| format!("{}={}", o.source, o.value))
+            .collect();
+        format!("; env overrides: {}", vars.join(", "))
+    } else {
+        String::new()
+    };
+    DoctorCheck {
+        name: "compute_profile".into(),
+        tier: "optional".into(),
+        status: if plan.needs_recalibration {
+            "info"
+        } else {
+            "ok"
+        }
+        .into(),
+        detail: format!(
+            "{} · profile={} · up to {} parallel solves ({} threads solo, {} per slot) · {}{}",
+            hw_summary,
+            plan.mode.label(),
+            plan.max_concurrent_solves,
+            plan.single_job_threads,
+            plan.slot_threads,
+            cal_status,
+            env_note,
+        ),
+    }
+}
+
 /// Runs verification checks across installed files (BLAKE3), OS integration, MCP handshake, and GUI libs.
 pub fn run_doctor(
     opts: &TxOptions,
@@ -1710,6 +1972,14 @@ pub fn run_doctor(
                     .join("; ")
             },
         });
+    }
+
+    // Check compute profile & hardware sizing for the user environment.
+    {
+        let cfg_env = paths.workspace_config_env(backend.os());
+        report
+            .doctor_checks
+            .push(build_compute_doctor_check(&cfg_env));
     }
 
     // Check which hosts currently see nyx.

@@ -15,6 +15,7 @@ decisions:
   - ../decisions/0013-pure-rust-default.md
   - ../decisions/0100-dual-license.md
   - ../decisions/0122-installer-packaging.md
+  - ../decisions/0157-compute-profiles-and-multi-slot-queue.md
 ---
 # Cross-Platform Installer & Bundle Packager (`nyx-install`)
 
