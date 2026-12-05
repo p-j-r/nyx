@@ -924,9 +924,6 @@ fn mesh_3d_physical_interior(
 fn layer_has_union_hole(st: &geom::stack::LayerStack) -> bool {
     use std::collections::{BTreeMap, VecDeque};
 
-    if st.overlay.regions.iter().any(|r| r.loops.len() > 1) {
-        return true;
-    }
     let n_reg = st.overlay.regions.len();
     if n_reg == 0 {
         return false;
