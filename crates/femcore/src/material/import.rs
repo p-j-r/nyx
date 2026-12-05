@@ -29,9 +29,14 @@ impl ImportFormat {
         match s.trim().to_ascii_lowercase().as_str() {
             "rii" | "refractiveindex" | "refractiveindex.info" => Ok(Self::RefractiveIndexInfo),
             "aflow" => Ok(Self::Aflow),
-            "mp" | "materials_project" | "materials-project" | "materialsproject" => Ok(Self::MaterialsProject),
+            "mp" | "materials_project" | "materials-project" | "materialsproject" => {
+                Ok(Self::MaterialsProject)
+            }
             "numbat" => Ok(Self::Numbat),
-            other => Err(err("format", format!("unknown import format '{other}'; use rii, aflow, mp or numbat"))),
+            other => Err(err(
+                "format",
+                format!("unknown import format '{other}'; use rii, aflow, mp or numbat"),
+            )),
         }
     }
 
@@ -111,7 +116,8 @@ pub const REMOTE_CATALOG: &[CatalogEntry] = &[
         format: ImportFormat::RefractiveIndexInfo,
         target: "main/SiC/nk/Wang-4H-o",
         extends: None,
-        summary: "4H-SiC ordinary Sellmeier for integrated SiC-on-insulator (Wang 2013, 0.40-2.32 um)",
+        summary:
+            "4H-SiC ordinary Sellmeier for integrated SiC-on-insulator (Wang 2013, 0.40-2.32 um)",
     },
     CatalogEntry {
         id: "tio2_rutile_o",
@@ -143,7 +149,8 @@ pub const REMOTE_CATALOG: &[CatalogEntry] = &[
         format: ImportFormat::RefractiveIndexInfo,
         target: "organic/(C5H8O2)n - poly(methyl methacrylate)/nk/Sultanova",
         extends: None,
-        summary: "PMMA polymer Sellmeier for e-beam resist / cladding (Sultanova 2009, 0.44-1.05 um)",
+        summary:
+            "PMMA polymer Sellmeier for e-beam resist / cladding (Sultanova 2009, 0.44-1.05 um)",
     },
     CatalogEntry {
         id: "hfo2_alkuhaili",
@@ -231,7 +238,8 @@ pub const REMOTE_CATALOG: &[CatalogEntry] = &[
         format: ImportFormat::Numbat,
         target: "SiO2_2021_Poulton",
         extends: None,
-        summary: "NumBAT calibrated fused silica elastic, photoelastic and acoustic viscosity notes",
+        summary:
+            "NumBAT calibrated fused silica elastic, photoelastic and acoustic viscosity notes",
     },
     CatalogEntry {
         id: "numbat_as2s3_poulton",
@@ -269,11 +277,17 @@ pub const REMOTE_CATALOG: &[CatalogEntry] = &[
 
 pub fn catalog_entry(id: &str) -> Option<&'static CatalogEntry> {
     let id = id.trim();
-    REMOTE_CATALOG.iter().find(|c| c.id.eq_ignore_ascii_case(id))
+    REMOTE_CATALOG
+        .iter()
+        .find(|c| c.id.eq_ignore_ascii_case(id))
 }
 
 fn err(path: &str, msg: impl Into<String>) -> MaterialError {
-    MaterialError { material: "import".into(), path: path.into(), message: msg.into() }
+    MaterialError {
+        material: "import".into(),
+        path: path.into(),
+        message: msg.into(),
+    }
 }
 
 fn encode_url_path(path: &str) -> String {
@@ -350,15 +364,17 @@ pub fn resolve_url(format: ImportFormat, target: &str) -> Result<String, Materia
 }
 
 const WINDOWS_RESERVED_STEMS: &[&str] = &[
-    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9", "lpt1", "lpt2",
-    "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
+    "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
 ];
 
 /// Validates an `extends` base material identifier (1..=64 ASCII `[A-Za-z0-9_-]`, excluding Windows device stems).
 pub fn validate_extends_name(s: &str) -> Result<(), MaterialError> {
     if s.is_empty()
         || s.len() > 64
-        || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
     {
         return Err(err(
             "extends",
@@ -375,9 +391,16 @@ pub fn validate_extends_name(s: &str) -> Result<(), MaterialError> {
 }
 
 /// Converts raw text from an external database format into validated `format = 1` material TOML text.
-pub fn import_to_toml(format: ImportFormat, raw: &str, opts: &ImportOptions<'_>) -> Result<String, MaterialError> {
+pub fn import_to_toml(
+    format: ImportFormat,
+    raw: &str,
+    opts: &ImportOptions<'_>,
+) -> Result<String, MaterialError> {
     if opts.name.trim().is_empty() || opts.name.contains(['/', '\\', '*', ',']) {
-        return Err(err("name", "a material name is plain text without slashes, commas or stars"));
+        return Err(err(
+            "name",
+            "a material name is plain text without slashes, commas or stars",
+        ));
     }
     if let Some(ext) = opts.extends {
         validate_extends_name(ext)?;
@@ -394,7 +417,9 @@ pub fn import_to_toml(format: ImportFormat, raw: &str, opts: &ImportOptions<'_>)
 
 fn validate_converted(opts: &ImportOptions<'_>, toml_text: &str) -> Result<(), MaterialError> {
     if opts.extends.is_some() {
-        let mut table: toml::Table = toml_text.parse().map_err(|e: toml::de::Error| err("toml", e.to_string()))?;
+        let mut table: toml::Table = toml_text
+            .parse()
+            .map_err(|e: toml::de::Error| err("toml", e.to_string()))?;
         table.remove("extends");
         MaterialSpec::from_table(&table, opts.name)?;
     } else {
@@ -404,7 +429,11 @@ fn validate_converted(opts: &ImportOptions<'_>, toml_text: &str) -> Result<(), M
 }
 
 /// Validates converted TOML together with an optional base `Library` (for `extends` checks in `nyx-engine`).
-pub fn validate_against_library(lib: &Library, name: &str, toml_text: &str) -> Result<MaterialSpec, MaterialError> {
+pub fn validate_against_library(
+    lib: &Library,
+    name: &str,
+    toml_text: &str,
+) -> Result<MaterialSpec, MaterialError> {
     lib.read(toml_text, name)
 }
 
@@ -435,16 +464,21 @@ fn strip_html(s: &str) -> String {
 }
 
 fn extract_doi(s: &str) -> Option<String> {
-    for seg in s.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']' | ',' | ';')) {
+    for seg in s.split(|c: char| {
+        c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']' | ',' | ';')
+    }) {
         let trimmed = seg.trim_end_matches('.');
         if !trimmed.contains('/') {
             continue;
         }
-        let bad_end = [trimmed.rfind("xx.xx").map(|i| i + 5), trimmed.rfind("XXXX").map(|i| i + 4)]
-            .into_iter()
-            .flatten()
-            .max()
-            .unwrap_or(0);
+        let bad_end = [
+            trimmed.rfind("xx.xx").map(|i| i + 5),
+            trimmed.rfind("XXXX").map(|i| i + 4),
+        ]
+        .into_iter()
+        .flatten()
+        .max()
+        .unwrap_or(0);
         if let Some(rel) = trimmed[bad_end..].find("10.") {
             let token = &trimmed[bad_end + rel..];
             if let Some((_, rhs)) = token.split_once('/') {
@@ -462,13 +496,23 @@ fn clean_http_url(s: &str) -> Option<String> {
     (s.starts_with("https://") || s.starts_with("http://")).then(|| s.to_string())
 }
 
-fn push_common_header(t: &mut toml::Table, opts: &ImportOptions<'_>, description: &str, notes: Option<&str>, source: Source) {
+fn push_common_header(
+    t: &mut toml::Table,
+    opts: &ImportOptions<'_>,
+    description: &str,
+    notes: Option<&str>,
+    source: Source,
+) {
     t.insert("format".into(), toml::Value::Integer(FORMAT));
     t.insert("name".into(), opts.name.to_string().into());
     if let Some(ext) = opts.extends {
         t.insert("extends".into(), ext.to_string().into());
     }
-    let desc = opts.description.map(|s| s.trim()).filter(|s| !s.is_empty()).unwrap_or(description);
+    let desc = opts
+        .description
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(description);
     if !desc.is_empty() {
         t.insert("description".into(), desc.to_string().into());
     }
@@ -497,8 +541,15 @@ fn render_toml_table(t: &toml::Table) -> Result<String, MaterialError> {
     toml::to_string_pretty(t).map_err(|e| err("toml", e.to_string()))
 }
 
-fn build_spec_toml(spec: &MaterialSpec, extends: Option<&str>, notes: Option<&str>) -> Result<String, MaterialError> {
-    let mut t: toml::Table = spec.to_toml().parse().map_err(|e: toml::de::Error| err("toml", e.to_string()))?;
+fn build_spec_toml(
+    spec: &MaterialSpec,
+    extends: Option<&str>,
+    notes: Option<&str>,
+) -> Result<String, MaterialError> {
+    let mut t: toml::Table = spec
+        .to_toml()
+        .parse()
+        .map_err(|e: toml::de::Error| err("toml", e.to_string()))?;
     if let Some(ext) = extends {
         t.insert("extends".into(), ext.to_string().into());
     }
@@ -616,18 +667,25 @@ fn eval_rii_n(kind: &str, coeffs: &[f64], x: f64) -> Option<f64> {
                 c[i] = *v;
             }
             let l = 1.0 / (x2 - 0.028);
-            let n = c[0] + c[1] * l + c[2] * l * l + c[3] * x2 + c[4] * x2 * x2 + c[5] * x2 * x2 * x2;
+            let n =
+                c[0] + c[1] * l + c[2] * l * l + c[3] * x2 + c[4] * x2 * x2 + c[5] * x2 * x2 * x2;
             (n > 0.0).then_some(n)
         }
         _ => None,
     }
 }
 
-fn rii_block_to_dispersion(block: &RiiBlock, range_out: &mut Option<(f64, f64)>) -> Result<Dispersion, MaterialError> {
+fn rii_block_to_dispersion(
+    block: &RiiBlock,
+    range_out: &mut Option<(f64, f64)>,
+) -> Result<Dispersion, MaterialError> {
     let k = block.kind.as_str();
     if k.starts_with("tabulated") {
         if block.rows.len() < 2 {
-            return Err(err("optical.data", "refractiveindex.info tabulated block has fewer than 2 valid rows"));
+            return Err(err(
+                "optical.data",
+                "refractiveindex.info tabulated block has fewer than 2 valid rows",
+            ));
         }
         let mut lambda = Vec::with_capacity(block.rows.len());
         let mut n = Vec::with_capacity(block.rows.len());
@@ -644,19 +702,32 @@ fn rii_block_to_dispersion(block: &RiiBlock, range_out: &mut Option<(f64, f64)>)
             kv.push(r[2]);
         }
         if lambda.len() < 2 {
-            return Err(err("optical.data", "tabulated rows must have increasing positive wavelengths and positive n"));
+            return Err(err(
+                "optical.data",
+                "tabulated rows must have increasing positive wavelengths and positive n",
+            ));
         }
         *range_out = Some((lambda[0], *lambda.last().unwrap()));
-        return Ok(Dispersion::Tabulated { lambda, n, k: kv, interpolation: Interp::Pchip, extrapolate: Extrapolate::Error });
+        return Ok(Dispersion::Tabulated {
+            lambda,
+            n,
+            k: kv,
+            interpolation: Interp::Pchip,
+            extrapolate: Extrapolate::Error,
+        });
     }
 
-    let range = block.range.ok_or_else(|| err("optical.range", format!("RII `{k}` lacks wavelength_range")))?;
+    let range = block
+        .range
+        .ok_or_else(|| err("optical.range", format!("RII `{k}` lacks wavelength_range")))?;
     *range_out = Some(range);
     let c = &block.coeffs;
 
     match k {
         "formula 1" => {
-            let mut a = 1.0 + *c.first().ok_or_else(|| err("optical", "missing formula 1 coefficients"))?;
+            let mut a = 1.0
+                + *c.first()
+                    .ok_or_else(|| err("optical", "missing formula 1 coefficients"))?;
             let (mut b, mut l0) = (Vec::new(), Vec::new());
             for p in c[1..].as_chunks::<2>().0 {
                 if p[1] == 0.0 {
@@ -666,13 +737,19 @@ fn rii_block_to_dispersion(block: &RiiBlock, range_out: &mut Option<(f64, f64)>)
                     l0.push(p[1] * p[1]);
                 }
             }
-            if !b.is_empty() && l0.iter().all(|ci| *ci > 0.0 && !(ci.sqrt() >= range.0 && ci.sqrt() <= range.1)) {
+            if !b.is_empty()
+                && l0
+                    .iter()
+                    .all(|ci| *ci > 0.0 && !(ci.sqrt() >= range.0 && ci.sqrt() <= range.1))
+            {
                 return Ok(Dispersion::Sellmeier { a, b, c: l0 });
             }
             sample_formula_to_table(k, c, range)
         }
         "formula 2" => {
-            let mut a = 1.0 + *c.first().ok_or_else(|| err("optical", "missing formula 2 coefficients"))?;
+            let mut a = 1.0
+                + *c.first()
+                    .ok_or_else(|| err("optical", "missing formula 2 coefficients"))?;
             let (mut b, mut cv) = (Vec::new(), Vec::new());
             for p in c[1..].as_chunks::<2>().0 {
                 if p[1] == 0.0 {
@@ -682,21 +759,35 @@ fn rii_block_to_dispersion(block: &RiiBlock, range_out: &mut Option<(f64, f64)>)
                     cv.push(p[1]);
                 }
             }
-            if !b.is_empty() && cv.iter().all(|ci| *ci > 0.0 && !(ci.sqrt() >= range.0 && ci.sqrt() <= range.1)) {
+            if !b.is_empty()
+                && cv
+                    .iter()
+                    .all(|ci| *ci > 0.0 && !(ci.sqrt() >= range.0 && ci.sqrt() <= range.1))
+            {
                 return Ok(Dispersion::Sellmeier { a, b, c: cv });
             }
             sample_formula_to_table(k, c, range)
         }
         "formula 3" => {
             // Check exact Schott exponents: c0, c1, +2, c3, -2, c5, -4, c7, -6, c9, -8
-            if c.len() == 11 && [2.0, -2.0, -4.0, -6.0, -8.0].iter().enumerate().all(|(idx, exp)| (c[2 + 2 * idx] - exp).abs() < 1e-12) {
-                return Ok(Dispersion::Schott { coefficients: vec![c[0], c[1], c[3], c[5], c[7], c[9]] });
+            if c.len() == 11
+                && [2.0, -2.0, -4.0, -6.0, -8.0]
+                    .iter()
+                    .enumerate()
+                    .all(|(idx, exp)| (c[2 + 2 * idx] - exp).abs() < 1e-12)
+            {
+                return Ok(Dispersion::Schott {
+                    coefficients: vec![c[0], c[1], c[3], c[5], c[7], c[9]],
+                });
             }
             sample_formula_to_table(k, c, range)
         }
         "formula 7" => {
             if c.is_empty() || c.len() > 6 {
-                return Err(err("optical", "RII formula 7 (Herzberger) expects 1..6 coefficients"));
+                return Err(err(
+                    "optical",
+                    "RII formula 7 (Herzberger) expects 1..6 coefficients",
+                ));
             }
             let mut out = vec![0.0; 6];
             for (i, v) in c.iter().enumerate() {
@@ -708,23 +799,36 @@ fn rii_block_to_dispersion(block: &RiiBlock, range_out: &mut Option<(f64, f64)>)
             if c.is_empty() {
                 return Err(err("optical", "missing RII formula 4 coefficients"));
             }
-            let _ = eval_rii_n(k, c, 0.5 * (range.0 + range.1))
-                .ok_or_else(|| err("optical", "RII formula 4 fails to evaluate cleanly in wavelength_range"))?;
-            Ok(Dispersion::RiiFormula4 { coefficients: c.to_vec() })
+            let _ = eval_rii_n(k, c, 0.5 * (range.0 + range.1)).ok_or_else(|| {
+                err(
+                    "optical",
+                    "RII formula 4 fails to evaluate cleanly in wavelength_range",
+                )
+            })?;
+            Ok(Dispersion::RiiFormula4 {
+                coefficients: c.to_vec(),
+            })
         }
         "formula 5" => {
             if c.is_empty() || c.len() % 2 != 1 {
                 return Err(err("optical", "RII formula 5 expects 1 + 2*m coefficients"));
             }
-            Ok(Dispersion::RiiFormula5 { coefficients: c.to_vec() })
+            Ok(Dispersion::RiiFormula5 {
+                coefficients: c.to_vec(),
+            })
         }
         "formula 6" => {
             if c.is_empty() || c.len() % 2 != 1 {
                 return Err(err("optical", "RII formula 6 expects 1 + 2*m coefficients"));
             }
-            Ok(Dispersion::RiiFormula6 { coefficients: c.to_vec() })
+            Ok(Dispersion::RiiFormula6 {
+                coefficients: c.to_vec(),
+            })
         }
-        other => Err(err("optical", format!("unsupported refractiveindex.info DATA type `{other}`"))),
+        other => Err(err(
+            "optical",
+            format!("unsupported refractiveindex.info DATA type `{other}`"),
+        )),
     }
 }
 
@@ -751,23 +855,37 @@ fn extract_k_data(k_block: &RiiBlock, n_range: Option<(f64, f64)>) -> Option<(Ve
     (kl.len() >= 2).then_some((kl, kv))
 }
 
-fn sample_formula_to_table(kind: &str, coeffs: &[f64], range: (f64, f64)) -> Result<Dispersion, MaterialError> {
+fn sample_formula_to_table(
+    kind: &str,
+    coeffs: &[f64],
+    range: (f64, f64),
+) -> Result<Dispersion, MaterialError> {
     let n_pts = 81_usize;
     let (lo, hi) = range;
     if lo <= 0.0 || hi <= lo {
-        return Err(err("optical.range", format!("invalid wavelength_range [{lo}, {hi}]")));
+        return Err(err(
+            "optical.range",
+            format!("invalid wavelength_range [{lo}, {hi}]"),
+        ));
     }
     let mut lambda = Vec::with_capacity(n_pts);
     let mut n = Vec::with_capacity(n_pts);
     for i in 0..n_pts {
         let t = i as f64 / (n_pts - 1) as f64;
         let x = lo * (hi / lo).powf(t);
-        let nv = eval_rii_n(kind, coeffs, x).ok_or_else(|| err("optical", format!("cannot evaluate `{kind}` at {x} um")))?;
+        let nv = eval_rii_n(kind, coeffs, x)
+            .ok_or_else(|| err("optical", format!("cannot evaluate `{kind}` at {x} um")))?;
         lambda.push(x);
         n.push(nv);
     }
     let k = vec![0.0; n_pts];
-    Ok(Dispersion::Tabulated { lambda, n, k, interpolation: Interp::Pchip, extrapolate: Extrapolate::Error })
+    Ok(Dispersion::Tabulated {
+        lambda,
+        n,
+        k,
+        interpolation: Interp::Pchip,
+        extrapolate: Extrapolate::Error,
+    })
 }
 
 fn import_rii_yaml(raw: &str, opts: &ImportOptions<'_>) -> Result<String, MaterialError> {
@@ -833,14 +951,22 @@ fn import_rii_yaml(raw: &str, opts: &ImportOptions<'_>) -> Result<String, Materi
                         if k.trim() == "type" {
                             let cur = blocks.last_mut().unwrap();
                             cur.kind = v.trim().to_ascii_lowercase();
-                            cur.has_n = cur.kind.contains("formula") || cur.kind.ends_with("nk") || cur.kind.ends_with(" n");
+                            cur.has_n = cur.kind.contains("formula")
+                                || cur.kind.ends_with("nk")
+                                || cur.kind.ends_with(" n");
                             cur.has_k = cur.kind.ends_with("nk") || cur.kind.ends_with(" k");
                         }
                     }
                     continue;
                 }
-                let Some(cur) = blocks.last_mut() else { continue };
-                if in_block_data && !trimmed.starts_with("type:") && !trimmed.starts_with("wavelength_range:") && !trimmed.starts_with("coefficients:") {
+                let Some(cur) = blocks.last_mut() else {
+                    continue;
+                };
+                if in_block_data
+                    && !trimmed.starts_with("type:")
+                    && !trimmed.starts_with("wavelength_range:")
+                    && !trimmed.starts_with("coefficients:")
+                {
                     let parts: Vec<&str> = trimmed.split_whitespace().collect();
                     let parse = |idx: usize| parts.get(idx).and_then(|s| s.parse::<f64>().ok());
                     if cur.kind == "tabulated nk" {
@@ -865,17 +991,25 @@ fn import_rii_yaml(raw: &str, opts: &ImportOptions<'_>) -> Result<String, Materi
                     match key {
                         "type" => {
                             cur.kind = val.to_ascii_lowercase();
-                            cur.has_n = cur.kind.contains("formula") || cur.kind.ends_with("nk") || cur.kind.ends_with(" n");
+                            cur.has_n = cur.kind.contains("formula")
+                                || cur.kind.ends_with("nk")
+                                || cur.kind.ends_with(" n");
                             cur.has_k = cur.kind.ends_with("nk") || cur.kind.ends_with(" k");
                         }
                         "wavelength_range" => {
-                            let nums: Vec<f64> = val.split_whitespace().filter_map(|s| s.parse().ok()).collect();
+                            let nums: Vec<f64> = val
+                                .split_whitespace()
+                                .filter_map(|s| s.parse().ok())
+                                .collect();
                             if nums.len() >= 2 {
                                 cur.range = Some((nums[0], nums[1]));
                             }
                         }
                         "coefficients" => {
-                            cur.coeffs = val.split_whitespace().filter_map(|s| s.parse().ok()).collect();
+                            cur.coeffs = val
+                                .split_whitespace()
+                                .filter_map(|s| s.parse().ok())
+                                .collect();
                         }
                         "data" => {
                             in_block_data = true;
@@ -889,10 +1023,18 @@ fn import_rii_yaml(raw: &str, opts: &ImportOptions<'_>) -> Result<String, Materi
     }
 
     if blocks.is_empty() {
-        return Err(err("optical", "no DATA blocks found in refractiveindex.info YAML"));
+        return Err(err(
+            "optical",
+            "no DATA blocks found in refractiveindex.info YAML",
+        ));
     }
 
-    let n_block = blocks.iter().find(|b| b.has_n).ok_or_else(|| err("optical", "refractiveindex.info file has no refractive index (`n` or `formula`) DATA block"))?;
+    let n_block = blocks.iter().find(|b| b.has_n).ok_or_else(|| {
+        err(
+            "optical",
+            "refractiveindex.info file has no refractive index (`n` or `formula`) DATA block",
+        )
+    })?;
     let k_only_block = blocks.iter().find(|b| !b.has_n && b.has_k);
 
     let mut range = None;
@@ -908,11 +1050,22 @@ fn import_rii_yaml(raw: &str, opts: &ImportOptions<'_>) -> Result<String, Materi
     } else {
         format!("{clean_ref} — UNVERIFIED automatic import from refractiveindex.info")
     };
-    let src = Source { cite, url, doi, verified: None };
+    let src = Source {
+        cite,
+        url,
+        doi,
+        verified: None,
+    };
 
-    let mut desc = format!("Optical model {} imported from refractiveindex.info", n_block.kind);
+    let mut desc = format!(
+        "Optical model {} imported from refractiveindex.info",
+        n_block.kind
+    );
     if !clean_cmt.is_empty() {
-        desc.push_str(&format!(" ({})", clean_cmt.chars().take(110).collect::<String>()));
+        desc.push_str(&format!(
+            " ({})",
+            clean_cmt.chars().take(110).collect::<String>()
+        ));
     }
 
     let spec = MaterialSpec {
@@ -944,7 +1097,11 @@ fn import_rii_yaml(raw: &str, opts: &ImportOptions<'_>) -> Result<String, Materi
 // ------------------------------------------------------------------ 2. shared elastic matrix importer
 
 fn symmetrize_6x6_gpa(raw: &[[f64; 6]; 6], label: &str) -> Result<Elastic, MaterialError> {
-    let max_val = raw.iter().flatten().fold(0.0_f64, |m, v| m.max(v.abs())).max(1e-12);
+    let max_val = raw
+        .iter()
+        .flatten()
+        .fold(0.0_f64, |m, v| m.max(v.abs()))
+        .max(1e-12);
     let mut max_asym = 0.0_f64;
     let mut sym = [[0.0; 6]; 6];
     for i in 0..6 {
@@ -955,24 +1112,36 @@ fn symmetrize_6x6_gpa(raw: &[[f64; 6]; 6], label: &str) -> Result<Elastic, Mater
         }
     }
     if max_asym > 0.05 {
-        return Err(err("elastic.matrix", format!("{label} stiffness tensor asymmetry exceeds 5% ({max_asym:.3})")));
+        return Err(err(
+            "elastic.matrix",
+            format!("{label} stiffness tensor asymmetry exceeds 5% ({max_asym:.3})"),
+        ));
     }
     Elastic::from_matrix(sym).map_err(|e| err("elastic.matrix", e))
 }
 
 fn parse_6x6_json(v: &Value, path: &str) -> Result<[[f64; 6]; 6], MaterialError> {
-    let rows = v.as_array().ok_or_else(|| err(path, "expected a 6x6 array"))?;
+    let rows = v
+        .as_array()
+        .ok_or_else(|| err(path, "expected a 6x6 array"))?;
     if rows.len() != 6 {
         return Err(err(path, format!("expected 6 rows, found {}", rows.len())));
     }
     let mut out = [[0.0; 6]; 6];
     for (i, row) in rows.iter().enumerate() {
-        let cols = row.as_array().ok_or_else(|| err(path, format!("row {i} is not an array")))?;
+        let cols = row
+            .as_array()
+            .ok_or_else(|| err(path, format!("row {i} is not an array")))?;
         if cols.len() != 6 {
-            return Err(err(path, format!("row {i} has {} entries, expected 6", cols.len())));
+            return Err(err(
+                path,
+                format!("row {i} has {} entries, expected 6", cols.len()),
+            ));
         }
         for (j, val) in cols.iter().enumerate() {
-            out[i][j] = val.as_f64().ok_or_else(|| err(path, format!("non-numeric entry [{i}][{j}]")))?;
+            out[i][j] = val
+                .as_f64()
+                .ok_or_else(|| err(path, format!("non-numeric entry [{i}][{j}]")))?;
         }
     }
     Ok(out)
@@ -999,25 +1168,40 @@ fn matrix_gpa_toml(c_pa: &M6) -> toml::Value {
 
 fn pick_aflow_entry(v: &Value) -> Result<&Value, MaterialError> {
     if let Some(arr) = v.as_array() {
-        return arr.first().ok_or_else(|| err("aflow", "empty AFLOW response array"));
+        return arr
+            .first()
+            .ok_or_else(|| err("aflow", "empty AFLOW response array"));
     }
     if let Some(obj) = v.as_object() {
-        if obj.contains_key("ael_stiffness_tensor") || obj.contains_key("compound") || obj.contains_key("auid") {
+        if obj.contains_key("ael_stiffness_tensor")
+            || obj.contains_key("compound")
+            || obj.contains_key("auid")
+        {
             return Ok(v);
         }
         if let Some((_, first)) = obj.iter().find(|(_, item)| item.is_object()) {
             return Ok(first);
         }
     }
-    Err(err("aflow", "unrecognized AFLOW JSON structure (expected object, array or {\"1 of N\": {...}})"))
+    Err(err(
+        "aflow",
+        "unrecognized AFLOW JSON structure (expected object, array or {\"1 of N\": {...}})",
+    ))
 }
 
 fn import_aflow_json(raw: &str, opts: &ImportOptions<'_>) -> Result<String, MaterialError> {
-    let root: Value = serde_json::from_str(raw).map_err(|e| err("json", format!("invalid AFLOW JSON: {e}")))?;
+    let root: Value =
+        serde_json::from_str(raw).map_err(|e| err("json", format!("invalid AFLOW JSON: {e}")))?;
     let entry = pick_aflow_entry(&root)?;
 
-    let compound = entry.get("compound").and_then(Value::as_str).unwrap_or("unknown");
-    let auid = entry.get("auid").and_then(Value::as_str).unwrap_or("aflow:unknown");
+    let compound = entry
+        .get("compound")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let auid = entry
+        .get("auid")
+        .and_then(Value::as_str)
+        .unwrap_or("aflow:unknown");
     let sg = entry.get("spacegroup_relax").and_then(Value::as_u64);
 
     let mut t = toml::Table::new();
@@ -1027,7 +1211,10 @@ fn import_aflow_json(raw: &str, opts: &ImportOptions<'_>) -> Result<String, Mate
     );
     let src = Source {
         cite: cite.clone(),
-        url: opts.source_url.and_then(clean_http_url).or_else(|| Some("https://aflow.org/".into())),
+        url: opts
+            .source_url
+            .and_then(clean_http_url)
+            .or_else(|| Some("https://aflow.org/".into())),
         doi: Some("10.1016/j.commatsci.2012.02.005".into()),
         verified: None,
     };
@@ -1035,8 +1222,15 @@ fn import_aflow_json(raw: &str, opts: &ImportOptions<'_>) -> Result<String, Mate
     let notes = "0 K DFT AEL/AGL calculation (Volumetric thermal expansion divided by 3 for linear isotropic coefficient; thin-film stress, grain boundaries and finite temperatures are excluded).";
     push_common_header(&mut t, opts, &desc, Some(notes), src.clone());
 
-    if let Some(rho_gcc) = entry.get("density").and_then(Value::as_f64).filter(|d| *d > 0.0) {
-        t.insert("density".into(), format!("{:.2} kg/m^3", rho_gcc * 1000.0).into());
+    if let Some(rho_gcc) = entry
+        .get("density")
+        .and_then(Value::as_f64)
+        .filter(|d| *d > 0.0)
+    {
+        t.insert(
+            "density".into(),
+            format!("{:.2} kg/m^3", rho_gcc * 1000.0).into(),
+        );
     }
 
     if let Some(tensor) = entry.get("ael_stiffness_tensor").filter(|v| !v.is_null()) {
@@ -1048,18 +1242,29 @@ fn import_aflow_json(raw: &str, opts: &ImportOptions<'_>) -> Result<String, Mate
         e_tab.insert("source".into(), source_to_toml(&src));
         t.insert("elastic".into(), toml::Value::Table(e_tab));
     } else if opts.extends.is_none() {
-        return Err(err("ael_stiffness_tensor", "AFLOW entry has no `ael_stiffness_tensor`"));
+        return Err(err(
+            "ael_stiffness_tensor",
+            "AFLOW entry has no `ael_stiffness_tensor`",
+        ));
     }
 
-    let k_300 = entry.get("agl_thermal_conductivity_300K").and_then(Value::as_f64).filter(|x| *x > 0.0);
-    let a_300 = entry.get("agl_thermal_expansion_300K").and_then(Value::as_f64);
+    let k_300 = entry
+        .get("agl_thermal_conductivity_300K")
+        .and_then(Value::as_f64)
+        .filter(|x| *x > 0.0);
+    let a_300 = entry
+        .get("agl_thermal_expansion_300K")
+        .and_then(Value::as_f64);
     if k_300.is_some() || a_300.is_some() {
         let mut th = toml::Table::new();
         if let Some(k) = k_300 {
             th.insert("conductivity".into(), format!("{k:.4} W/(m*K)").into());
         }
         if let Some(a_vol) = a_300 {
-            th.insert("expansion".into(), format!("{:.6e} 1/K", a_vol / 3.0).into());
+            th.insert(
+                "expansion".into(),
+                format!("{:.6e} 1/K", a_vol / 3.0).into(),
+            );
         }
         th.insert("source".into(), source_to_toml(&src));
         t.insert("thermal".into(), toml::Value::Table(th));
@@ -1072,7 +1277,11 @@ fn import_aflow_json(raw: &str, opts: &ImportOptions<'_>) -> Result<String, Mate
 
 fn mp_3x3_toml(arr: &Value) -> Option<toml::Value> {
     let diel = arr.as_array()?;
-    if diel.len() != 3 || !diel.iter().all(|r| r.as_array().is_some_and(|c| c.len() == 3)) {
+    if diel.len() != 3
+        || !diel
+            .iter()
+            .all(|r| r.as_array().is_some_and(|c| c.len() == 3))
+    {
         return None;
     }
     let mut m = [[0.0; 3]; 3];
@@ -1107,7 +1316,11 @@ fn mp_3x3_toml(arr: &Value) -> Option<toml::Value> {
         toml::Value::Float(s)
     } else if off_zero && iso_xx_yy {
         let mut uni = toml::Table::new();
-        let perp = if m[0][0] == m[1][1] { m[0][0] } else { 0.5 * (m[0][0] + m[1][1]) };
+        let perp = if m[0][0] == m[1][1] {
+            m[0][0]
+        } else {
+            0.5 * (m[0][0] + m[1][1])
+        };
         uni.insert("perp".into(), toml::Value::Float(perp));
         uni.insert("par".into(), toml::Value::Float(m[2][2]));
         toml::Value::Table(uni)
@@ -1118,12 +1331,17 @@ fn mp_3x3_toml(arr: &Value) -> Option<toml::Value> {
             toml::Value::Float(m[2][2]),
         ])
     } else {
-        toml::Value::Array(m.iter().map(|r| toml::Value::Array(r.iter().map(|v| toml::Value::Float(*v)).collect())).collect())
+        toml::Value::Array(
+            m.iter()
+                .map(|r| toml::Value::Array(r.iter().map(|v| toml::Value::Float(*v)).collect()))
+                .collect(),
+        )
     })
 }
 
 fn import_mp_json(raw: &str, opts: &ImportOptions<'_>) -> Result<String, MaterialError> {
-    let root: Value = serde_json::from_str(raw).map_err(|e| err("json", format!("invalid Materials Project JSON: {e}")))?;
+    let root: Value = serde_json::from_str(raw)
+        .map_err(|e| err("json", format!("invalid Materials Project JSON: {e}")))?;
     let doc = root
         .get("data")
         .and_then(Value::as_array)
@@ -1131,13 +1349,23 @@ fn import_mp_json(raw: &str, opts: &ImportOptions<'_>) -> Result<String, Materia
         .or_else(|| root.as_array().and_then(|a| a.first()))
         .unwrap_or(&root);
 
-    let mp_id = doc.get("material_id").and_then(Value::as_str).unwrap_or("mp-unknown");
-    let formula = doc.get("formula_pretty").and_then(Value::as_str).unwrap_or(opts.name);
+    let mp_id = doc
+        .get("material_id")
+        .and_then(Value::as_str)
+        .unwrap_or("mp-unknown");
+    let formula = doc
+        .get("formula_pretty")
+        .and_then(Value::as_str)
+        .unwrap_or(opts.name);
 
     let cite = format!("UNVERIFIED automatic 0 K DFT import from Materials Project ({formula}, {mp_id}); single-crystal PBE IEEE Voigt tensor, not calibrated for thin films or room-temperature anharmonicity");
     let src = Source {
         cite,
-        url: opts.source_url.and_then(clean_http_url).or_else(|| Some(format!("https://next-gen.materialsproject.org/materials/{mp_id}"))),
+        url: opts.source_url.and_then(clean_http_url).or_else(|| {
+            Some(format!(
+                "https://next-gen.materialsproject.org/materials/{mp_id}"
+            ))
+        }),
         doi: Some("10.1038/sdata.2015.9".into()),
         verified: None,
     };
@@ -1156,8 +1384,15 @@ fn import_mp_json(raw: &str, opts: &ImportOptions<'_>) -> Result<String, Materia
         t.insert("point_group".into(), p.as_str().into());
     }
 
-    if let Some(rho) = doc.get("density").and_then(Value::as_f64).filter(|d| *d > 0.0) {
-        t.insert("density".into(), format!("{:.2} kg/m^3", rho * 1000.0).into());
+    if let Some(rho) = doc
+        .get("density")
+        .and_then(Value::as_f64)
+        .filter(|d| *d > 0.0)
+    {
+        t.insert(
+            "density".into(),
+            format!("{:.2} kg/m^3", rho * 1000.0).into(),
+        );
     }
 
     let el_node = doc.get("elasticity").unwrap_or(doc);
@@ -1165,7 +1400,10 @@ fn import_mp_json(raw: &str, opts: &ImportOptions<'_>) -> Result<String, Materia
         .get("elastic_tensor")
         .and_then(|et| et.get("ieee_format").or_else(|| et.get("raw")).or(Some(et)))
         .filter(|v| v.is_array())
-        .or_else(|| doc.get("homogeneous_elastic_tensor").filter(|v| v.is_array()));
+        .or_else(|| {
+            doc.get("homogeneous_elastic_tensor")
+                .filter(|v| v.is_array())
+        });
 
     if let Some(tv) = tensor_val {
         let raw6 = parse_6x6_json(tv, "elastic.matrix")?;
@@ -1178,8 +1416,12 @@ fn import_mp_json(raw: &str, opts: &ImportOptions<'_>) -> Result<String, Materia
     }
 
     let diel_node = doc.get("dielectric");
-    let e_total = diel_node.and_then(|d| d.get("e_total")).and_then(mp_3x3_toml);
-    let e_elec = diel_node.and_then(|d| d.get("e_electronic")).and_then(mp_3x3_toml);
+    let e_total = diel_node
+        .and_then(|d| d.get("e_total"))
+        .and_then(mp_3x3_toml);
+    let e_elec = diel_node
+        .and_then(|d| d.get("e_electronic"))
+        .and_then(mp_3x3_toml);
     let dfpt_src = Source {
         cite: format!("UNVERIFIED DFPT dielectric tensor from Materials Project ({mp_id})"),
         url: src.url.clone(),
@@ -1210,7 +1452,11 @@ fn import_mp_json(raw: &str, opts: &ImportOptions<'_>) -> Result<String, Materia
             .and_then(|p| p.get("total").or_else(|| p.get("e_ij")).or(Some(p)))
             .and_then(Value::as_array)
         {
-            if pz_arr.len() == 3 && pz_arr.iter().all(|r| r.as_array().is_some_and(|c| c.len() == 6)) {
+            if pz_arr.len() == 3
+                && pz_arr
+                    .iter()
+                    .all(|r| r.as_array().is_some_and(|c| c.len() == 6))
+            {
                 let rows: Vec<toml::Value> = pz_arr
                     .iter()
                     .map(|r| {
@@ -1233,8 +1479,12 @@ fn import_mp_json(raw: &str, opts: &ImportOptions<'_>) -> Result<String, Materia
         }
     }
 
-    if !t.contains_key("elastic") && !t.contains_key("electrical") && !t.contains_key("dielectric") {
-        return Err(err("mp", "Materials Project JSON contained neither `elastic_tensor` nor `dielectric.e_total`"));
+    if !t.contains_key("elastic") && !t.contains_key("electrical") && !t.contains_key("dielectric")
+    {
+        return Err(err(
+            "mp",
+            "Materials Project JSON contained neither `elastic_tensor` nor `dielectric.e_total`",
+        ));
     }
     render_toml_table(&t)
 }
@@ -1278,17 +1528,29 @@ pub fn strip_jsonc_comments(s: &str) -> String {
 
 fn import_numbat_json(raw: &str, opts: &ImportOptions<'_>) -> Result<String, MaterialError> {
     let clean = strip_jsonc_comments(raw);
-    let doc: Value = serde_json::from_str(&clean).map_err(|e| err("json", format!("invalid NumBAT JSON: {e}")))?;
+    let doc: Value = serde_json::from_str(&clean)
+        .map_err(|e| err("json", format!("invalid NumBAT JSON: {e}")))?;
 
-    let chem = doc.get("chemical").and_then(Value::as_str).unwrap_or(opts.name);
-    let author = doc.get("author").and_then(Value::as_str).unwrap_or("NumBAT");
+    let chem = doc
+        .get("chemical")
+        .and_then(Value::as_str)
+        .unwrap_or(opts.name);
+    let author = doc
+        .get("author")
+        .and_then(Value::as_str)
+        .unwrap_or("NumBAT");
     let date = doc.get("date").and_then(Value::as_str).unwrap_or("");
     let raw_doi = doc.get("doi").and_then(Value::as_str).unwrap_or("");
     let doi = extract_doi(raw_doi);
 
     let src = Source {
-        cite: format!("UNVERIFIED automatic import from NumBAT material_data ({chem}, {author} {date})"),
-        url: opts.source_url.and_then(clean_http_url).or_else(|| Some("https://github.com/bjornsturmberg/NumBAT".into())),
+        cite: format!(
+            "UNVERIFIED automatic import from NumBAT material_data ({chem}, {author} {date})"
+        ),
+        url: opts
+            .source_url
+            .and_then(clean_http_url)
+            .or_else(|| Some("https://github.com/bjornsturmberg/NumBAT".into())),
         doi,
         verified: None,
     };
@@ -1296,7 +1558,9 @@ fn import_numbat_json(raw: &str, opts: &ImportOptions<'_>) -> Result<String, Mat
     let get_opt = |k: &str| doc.get(k).and_then(Value::as_f64);
     let mut notes_parts: Vec<String> = vec![format!("Imported from NumBAT ({chem}).")];
     let mut pe: Vec<String> = vec![];
-    for k in ["p_11", "p_12", "p_13", "p_14", "p_31", "p_33", "p_44", "p_66"] {
+    for k in [
+        "p_11", "p_12", "p_13", "p_14", "p_31", "p_33", "p_44", "p_66",
+    ] {
         if let Some(v) = get_opt(k) {
             pe.push(format!("{k}={v}"));
         }
@@ -1316,7 +1580,13 @@ fn import_numbat_json(raw: &str, opts: &ImportOptions<'_>) -> Result<String, Mat
 
     let mut t = toml::Table::new();
     let desc = format!("NumBAT calibrated Brillouin dataset ({chem}, {author} {date}) — single-wavelength n & bulk stiffness.");
-    push_common_header(&mut t, opts, &desc, Some(&notes_parts.join(" ")), src.clone());
+    push_common_header(
+        &mut t,
+        opts,
+        &desc,
+        Some(&notes_parts.join(" ")),
+        src.clone(),
+    );
 
     if let Some(rho) = get_opt("s").filter(|d| *d > 0.0) {
         t.insert("density".into(), format!("{rho} kg/m^3").into());
@@ -1329,7 +1599,11 @@ fn import_numbat_json(raw: &str, opts: &ImportOptions<'_>) -> Result<String, Mat
         let c13 = get_opt("c_13").unwrap_or(c12);
         let c23 = get_opt("c_23").unwrap_or(c13);
         let c55 = get_opt("c_55").unwrap_or(c44);
-        let c66 = get_opt("c_66").unwrap_or(if c13 == c12 && c33 == c11 { c44 } else { 0.5 * (c11 - c12) });
+        let c66 = get_opt("c_66").unwrap_or(if c13 == c12 && c33 == c11 {
+            c44
+        } else {
+            0.5 * (c11 - c12)
+        });
         m[0][0] = c11;
         m[1][1] = c22;
         m[2][2] = c33;
@@ -1388,7 +1662,12 @@ fn import_numbat_json(raw: &str, opts: &ImportOptions<'_>) -> Result<String, Mat
             [0.0, 0.0, 0.0, 0.0, p44, p41],
             [0.0, 0.0, 0.0, 0.0, p14, p66],
         ];
-        if p14 == 0.0 && p41 == 0.0 && (p31 - p12).abs() < 1e-12 && (p33 - p11).abs() < 1e-12 && p66 == p44 {
+        if p14 == 0.0
+            && p41 == 0.0
+            && (p31 - p12).abs() < 1e-12
+            && (p33 - p11).abs() < 1e-12
+            && p66 == p44
+        {
             // Cubic or isotropic exact zeros
             pm[3][0] = 0.0;
         }
@@ -1506,9 +1785,15 @@ DATA:
                 source_url: None,
             };
             let res = import_to_toml(ImportFormat::RefractiveIndexInfo, SAMPLE_RII, &opts);
-            assert!(res.is_err(), "expected error for extends={bad_ext:?}, got {res:?}");
+            assert!(
+                res.is_err(),
+                "expected error for extends={bad_ext:?}, got {res:?}"
+            );
             let e = res.unwrap_err();
-            assert_eq!(e.path, "extends", "expected extends error for {bad_ext:?}, got {e}");
+            assert_eq!(
+                e.path, "extends",
+                "expected extends error for {bad_ext:?}, got {e}"
+            );
         }
     }
 
@@ -1523,19 +1808,40 @@ DATA:
         let injected_notes = "note\"\n[electrical]\npermittivity = 42.0";
         let rendered = build_spec_toml(&spec, Some(injected_ext), Some(injected_notes)).unwrap();
         let parsed: toml::Table = rendered.parse().expect("rendered TOML must remain valid");
-        assert_eq!(parsed.get("extends").and_then(toml::Value::as_str), Some(injected_ext));
-        assert_eq!(parsed.get("notes").and_then(toml::Value::as_str), Some(injected_notes));
-        assert!(!parsed.contains_key("thermal"), "injected [thermal] table must not exist: {rendered}");
-        assert!(!parsed.contains_key("electrical"), "injected [electrical] table must not exist: {rendered}");
+        assert_eq!(
+            parsed.get("extends").and_then(toml::Value::as_str),
+            Some(injected_ext)
+        );
+        assert_eq!(
+            parsed.get("notes").and_then(toml::Value::as_str),
+            Some(injected_notes)
+        );
+        assert!(
+            !parsed.contains_key("thermal"),
+            "injected [thermal] table must not exist: {rendered}"
+        );
+        assert!(
+            !parsed.contains_key("electrical"),
+            "injected [electrical] table must not exist: {rendered}"
+        );
     }
 
     #[test]
     fn extract_doi_is_linear_and_extracts_valid_dois() {
-        assert_eq!(extract_doi("doi:10.1364/OE.25.026896."), Some("10.1364/OE.25.026896".into()));
-        assert_eq!(extract_doi("https://doi.org/10.xx.xx/foo 10.1000/xyz123,"), Some("10.1000/xyz123".into()));
+        assert_eq!(
+            extract_doi("doi:10.1364/OE.25.026896."),
+            Some("10.1364/OE.25.026896".into())
+        );
+        assert_eq!(
+            extract_doi("https://doi.org/10.xx.xx/foo 10.1000/xyz123,"),
+            Some("10.1000/xyz123".into())
+        );
         let repeated = "10.".repeat(50_000);
         assert_eq!(extract_doi(&repeated), None);
         let suffix_slash = format!("{repeated}xx.xx/foo 10.1103/PhysRevB.1");
-        assert_eq!(extract_doi(&suffix_slash), Some("10.1103/PhysRevB.1".into()));
+        assert_eq!(
+            extract_doi(&suffix_slash),
+            Some("10.1103/PhysRevB.1".into())
+        );
     }
 }

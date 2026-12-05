@@ -78,7 +78,11 @@ impl Feedback {
 
     /// A project was adopted (loaded, new, an example): the edits are the project's own, ask again.
     pub fn reset(&mut self) {
-        *self = Feedback { generation: self.generation + 1, slow_limit: self.slow_limit, ..Default::default() };
+        *self = Feedback {
+            generation: self.generation + 1,
+            slow_limit: self.slow_limit,
+            ..Default::default()
+        };
     }
 }
 
@@ -88,7 +92,11 @@ impl App {
         let f = &mut self.feedback;
         f.generation += 1;
         f.seeded = true;
-        f.problem = self.engine.check_edits(&self.geom_edit, &self.mesh_edit).err().map(|e| e.to_string());
+        f.problem = self
+            .engine
+            .check_edits(&self.geom_edit, &self.mesh_edit)
+            .err()
+            .map(|e| e.to_string());
         if f.problem.is_some() {
             f.size = SizeView::None;
             f.due = None;
@@ -118,7 +126,10 @@ impl App {
 
     /// Starts the trial mesh of the edits on its own thread (also what the "Estimate size" button does after a slow one).
     pub fn start_size_preview(&mut self) {
-        let task = match self.engine.size_preview(self.geom_edit.clone(), self.mesh_edit.clone()) {
+        let task = match self
+            .engine
+            .size_preview(self.geom_edit.clone(), self.mesh_edit.clone())
+        {
             Ok(t) => t,
             Err(e) => {
                 self.feedback.size = SizeView::Refused(e.to_string());
@@ -152,18 +163,36 @@ impl App {
 
     /// The polarization of the result that was just taken, computed beside the frame and handed back through the window's channel.
     pub fn start_polarization(&mut self, physics: &str) {
-        let Some((result, task)) = self.engine.polarization_task(physics) else { return };
+        let Some((result, task)) = self.engine.polarization_task(physics) else {
+            return;
+        };
         let (tx, ctx, physics) = (self.tx.clone(), self.ctx.clone(), physics.to_string());
         std::thread::spawn(move || {
             let analysis = task().map_err(|e| e.to_string());
-            let _ = tx.send((0, Msg::Polarization { physics, result, analysis }));
+            let _ = tx.send((
+                0,
+                Msg::Polarization {
+                    physics,
+                    result,
+                    analysis,
+                },
+            ));
             ctx.request_repaint();
         });
     }
 
     /// The analysis arrived: it belongs to the result view that holds the very result it was made from, if that is still on screen.
-    pub fn take_polarization(&mut self, physics: &str, result: &std::sync::Arc<nyx_engine::facade::physics::SolveResult>, analysis: Result<nyx_engine::analysis::ModeAnalysis, String>) {
-        let Some(rv) = self.results.iter_mut().find(|r| r.physics.as_deref() == Some(physics) && std::sync::Arc::ptr_eq(&r.result, result)) else { return };
+    pub fn take_polarization(
+        &mut self,
+        physics: &str,
+        result: &std::sync::Arc<nyx_engine::facade::physics::SolveResult>,
+        analysis: Result<nyx_engine::analysis::ModeAnalysis, String>,
+    ) {
+        let Some(rv) = self.results.iter_mut().find(|r| {
+            r.physics.as_deref() == Some(physics) && std::sync::Arc::ptr_eq(&r.result, result)
+        }) else {
+            return;
+        };
         match analysis {
             Ok(a) => rv.analysis = Some(a),
             Err(e) => self.status = format!("Polarization: {e}"),
@@ -197,7 +226,16 @@ impl App {
                 }
                 SizeView::Slow(s) => {
                     ui.horizontal_wrapped(|ui| {
-                        wrapped(ui, muted(ui, format!("The trial mesh took {}: the preview waits for you.", crate::fmt::seconds(s))));
+                        wrapped(
+                            ui,
+                            muted(
+                                ui,
+                                format!(
+                                    "The trial mesh took {}: the preview waits for you.",
+                                    crate::fmt::seconds(s)
+                                ),
+                            ),
+                        );
                         ask = ui.small_button("Estimate size").clicked();
                     });
                 }
@@ -225,7 +263,11 @@ fn status_failed(ui: &mut Ui, label: String) {
 
 /// "About 2,442 cells, 2D".
 pub fn size_line(p: &SizePreview) -> String {
-    format!("About {} cells, {}D (a trial mesh of these settings, not built)", group(p.cells), p.dim)
+    format!(
+        "About {} cells, {}D (a trial mesh of these settings, not built)",
+        group(p.cells),
+        p.dim
+    )
 }
 
 /// What a solve of that size costs on this machine, from its own history, or why there is no number.
@@ -233,7 +275,10 @@ pub fn cost_line(p: &SizePreview) -> String {
     match &p.estimate {
         None => "No cost estimate yet: it needs two earlier solves of different sizes.".into(),
         Some(e) => {
-            let mut s = format!("A solve needs about {} of memory", crate::fmt::si(e.bytes as f64, "B"));
+            let mut s = format!(
+                "A solve needs about {} of memory",
+                crate::fmt::si(e.bytes as f64, "B")
+            );
             if let Some(t) = e.seconds {
                 s += &format!(" and about {}", crate::fmt::seconds(t));
             }
@@ -488,7 +533,11 @@ impl FeedbackForm {
             let _ = write!(out, "\n### Quick note\n{}\n", self.quick_note.trim());
         }
         if !self.trying_to_do.trim().is_empty() {
-            let _ = write!(out, "\n### What I was trying to accomplish\n{}\n", self.trying_to_do.trim());
+            let _ = write!(
+                out,
+                "\n### What I was trying to accomplish\n{}\n",
+                self.trying_to_do.trim()
+            );
         }
         if !self.hesitation.trim().is_empty() {
             let _ = write!(
@@ -500,7 +549,11 @@ impl FeedbackForm {
         if self.include_app_os {
             out.push_str("\n### App & OS info\n");
             let _ = writeln!(out, "- **Version:** nyx v{}", ctx.app_version);
-            let _ = writeln!(out, "- **Platform:** {}/{} ({})", ctx.os, ctx.arch, ctx.compute_feature);
+            let _ = writeln!(
+                out,
+                "- **Platform:** {}/{} ({})",
+                ctx.os, ctx.arch, ctx.compute_feature
+            );
             let _ = writeln!(
                 out,
                 "- **Display:** theme={}, contrast={}, scale={}",
@@ -509,7 +562,11 @@ impl FeedbackForm {
         }
         if self.include_signals {
             out.push_str("\n### Anonymous session friction summary\n");
-            let _ = writeln!(out, "- **Active view:** page={}, tab={}", ctx.active_page, ctx.active_tab);
+            let _ = writeln!(
+                out,
+                "- **Active view:** page={}, tab={}",
+                ctx.active_page, ctx.active_tab
+            );
             let _ = writeln!(
                 out,
                 "- **Activity:** tab_switches={}, undo={}, cancelled_jobs={}, slow_frames(>33ms)={}",
@@ -549,7 +606,12 @@ impl FeedbackForm {
             params.push(format!("mood={}", percent_encode(m.slug())));
         }
         if !self.areas.is_empty() {
-            let joined = self.areas.iter().map(|a| a.label()).collect::<Vec<_>>().join(",");
+            let joined = self
+                .areas
+                .iter()
+                .map(|a| a.label())
+                .collect::<Vec<_>>()
+                .join(",");
             params.push(format!("area={}", percent_encode(&joined)));
         }
         let note_trim = self.quick_note.trim();
@@ -571,7 +633,13 @@ impl FeedbackForm {
         if self.include_app_os {
             ctx_parts.push(format!(
                 "nyx v{} ({}/{}, {}, theme={}, contrast={}, scale={})",
-                ctx.app_version, ctx.os, ctx.arch, ctx.compute_feature, ctx.theme, ctx.contrast, ctx.scale
+                ctx.app_version,
+                ctx.os,
+                ctx.arch,
+                ctx.compute_feature,
+                ctx.theme,
+                ctx.contrast,
+                ctx.scale
             ));
         }
         if self.include_signals {
@@ -644,7 +712,8 @@ impl FeedbackForm {
         if encoded_full.len() <= remaining {
             return format!("{prefix}{encoded_full}");
         }
-        const TRUNC_NOTE: &str = "\n\n_(truncated to fit URL limit; use Copy Markdown for full text)_";
+        const TRUNC_NOTE: &str =
+            "\n\n_(truncated to fit URL limit; use Copy Markdown for full text)_";
         let encoded_note = percent_encode(TRUNC_NOTE);
         let budget = remaining.saturating_sub(encoded_note.len());
         let mut encoded_body = String::with_capacity(remaining);
@@ -686,12 +755,24 @@ impl App {
         let settings = self.shell.settings();
         let look = theme::look(ctx);
         let theme_desc = if settings.theme == "system" {
-            if look.dark { "system (dark)".into() } else { "system (light)".into() }
+            if look.dark {
+                "system (dark)".into()
+            } else {
+                "system (light)".into()
+            }
         } else {
             settings.theme.clone()
         };
-        let contrast_desc = if look.high_contrast { "high".into() } else { settings.contrast.clone() };
-        let scale_desc = format!("{} ({:.0}%)", settings.scale_mode, ctx.zoom_factor() * 100.0);
+        let contrast_desc = if look.high_contrast {
+            "high".into()
+        } else {
+            settings.contrast.clone()
+        };
+        let scale_desc = format!(
+            "{} ({:.0}%)",
+            settings.scale_mode,
+            ctx.zoom_factor() * 100.0
+        );
         let active_page = if !self.shell.active() {
             "Classic"
         } else {
@@ -804,7 +885,10 @@ impl App {
                         .hint_text("e.g. Find TE modes of a silicon waveguide and sweep width"),
                 );
                 ui.add_space(6.0);
-                ui.label(RichText::new("Where did you hesitate, retry, or expect something else?").size(12.5));
+                ui.label(
+                    RichText::new("Where did you hesitate, retry, or expect something else?")
+                        .size(12.5),
+                );
                 ui.add(
                     egui::TextEdit::multiline(&mut self.user_feedback.hesitation)
                         .desired_rows(2)
@@ -825,7 +909,12 @@ impl App {
                 &mut self.user_feedback.include_app_os,
                 format!(
                     "App & OS info (nyx v{}, {}/{}, {}, theme {}, scale {})",
-                    fb_ctx.app_version, fb_ctx.os, fb_ctx.arch, fb_ctx.compute_feature, fb_ctx.theme, fb_ctx.scale
+                    fb_ctx.app_version,
+                    fb_ctx.os,
+                    fb_ctx.arch,
+                    fb_ctx.compute_feature,
+                    fb_ctx.theme,
+                    fb_ctx.scale
                 ),
             );
             ui.checkbox(
@@ -844,7 +933,9 @@ impl App {
             );
 
             ui.add_space(6.0);
-            let markdown = self.user_feedback.format_markdown(&self.session_signals, &fb_ctx);
+            let markdown = self
+                .user_feedback
+                .format_markdown(&self.session_signals, &fb_ctx);
             egui::Frame::new()
                 .fill(theme::page(&ctx))
                 .stroke(egui::Stroke::new(1.0, theme::line(&ctx)))
@@ -865,7 +956,9 @@ impl App {
         ui.add_space(10.0);
 
         // Actions
-        let markdown = self.user_feedback.format_markdown(&self.session_signals, &fb_ctx);
+        let markdown = self
+            .user_feedback
+            .format_markdown(&self.session_signals, &fb_ctx);
         ui.horizontal_wrapped(|ui| {
             if kit::primary(ui, "Open Feedback Form (Yakforms / Web)")
                 .on_hover_text("Copies the full markdown to your clipboard and opens nyxart.org/feedback/ with client-side #fragment prefill")
@@ -960,7 +1053,13 @@ mod tests {
         assert_eq!(s.recent_error_kinds.len(), 5);
         assert_eq!(
             s.recent_error_kinds.iter().copied().collect::<Vec<_>>(),
-            vec!["solver", "script_check", "script_run", "validation", "mesh_build"]
+            vec![
+                "solver",
+                "script_check",
+                "script_run",
+                "validation",
+                "mesh_build"
+            ]
         );
     }
 
@@ -988,7 +1087,10 @@ mod tests {
         assert!(md.contains("tab_switches=1"));
         assert!(md.contains("mesh=1, solve=1"));
         assert!(md.contains("mesh_build, solver"));
-        assert!(!md.contains("Active physics & study kind"), "physics snapshot is OFF by default");
+        assert!(
+            !md.contains("Active physics & study kind"),
+            "physics snapshot is OFF by default"
+        );
         assert!(!md.contains("C:\\") && !md.contains("/home/") && !md.contains("/Users/"));
 
         form.include_physics = true;
@@ -1017,12 +1119,22 @@ mod tests {
 
         let yak = form.yakforms_url(&s, &ctx);
         assert!(yak.starts_with("https://nyxart.org/feedback/#"));
-        assert!(!yak.contains('?'), "Yakforms params must stay client-side in #fragment");
+        assert!(
+            !yak.contains('?'),
+            "Yakforms params must stay client-side in #fragment"
+        );
         assert!(yak.len() <= 2000);
 
         let gh = form.github_issue_url(&s, &ctx);
-        assert!(gh.starts_with("https://github.com/p-j-r/nyx/issues/new?template=feedback.yml&labels=feedback&title="));
-        assert!(gh.len() <= MAX_GITHUB_ISSUE_URL_LEN, "GitHub URL length {} exceeded {}", gh.len(), MAX_GITHUB_ISSUE_URL_LEN);
+        assert!(gh.starts_with(
+            "https://github.com/p-j-r/nyx/issues/new?template=feedback.yml&labels=feedback&title="
+        ));
+        assert!(
+            gh.len() <= MAX_GITHUB_ISSUE_URL_LEN,
+            "GitHub URL length {} exceeded {}",
+            gh.len(),
+            MAX_GITHUB_ISSUE_URL_LEN
+        );
         // Ensure truncation never left a broken percent-escape at the tail
         assert!(!gh.ends_with('%'));
         if gh.len() >= 2 {

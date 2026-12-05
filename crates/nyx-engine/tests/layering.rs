@@ -134,7 +134,7 @@ fn no_physics_depends_on_another_physics_and_only_the_engine_names_them() {
     assert!(g["femcore"].iter().all(|d| !d.starts_with("nyx-")), "femcore must not depend on a nyx crate");
 }
 
-/// `geom` is a lean kernel (ADR 3; ROUGH_SPOTS R18): besides no workspace crate (the table above) it has no external dependency but `serde`
+/// `geom` is a lean kernel (ADR 3; `docs/knowledge/decisions/0003-geom-lean-kernel.md`): besides no workspace crate (the table above) it has no external dependency but `serde`
 /// and the optional `rayon`. A new dependency is a decision: change this list in the same commit and say why.
 #[test]
 fn geom_depends_on_serde_and_optional_rayon_only() {
@@ -160,4 +160,225 @@ fn geom_depends_on_serde_and_optional_rayon_only() {
         vec![("rayon".to_string(), true), ("serde".to_string(), false)],
         "the normal dependencies of geom"
     );
+}
+
+fn repo_root() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().expect("canonicalize repo root")
+}
+
+fn split_frontmatter(text: &str) -> (Option<String>, &str) {
+    let norm = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let Some(rest) = norm.strip_prefix("---\n").or_else(|| norm.strip_prefix("---\r\n")) else {
+        return (None, text);
+    };
+    if let Some(idx) = rest.find("\n---") {
+        let fm = &rest[..idx];
+        let after = &rest[idx + 4..];
+        let body = after.strip_prefix("\r\n").or_else(|| after.strip_prefix('\n')).unwrap_or(after);
+        return (Some(fm.to_string()), body);
+    }
+    (None, text)
+}
+
+fn yaml_scalar<'a>(fm: &'a str, key: &str) -> Option<&'a str> {
+    let prefix = format!("{key}:");
+    for line in fm.lines() {
+        let t = line.trim();
+        if let Some(val) = t.strip_prefix(&prefix) {
+            let v = val.trim().trim_matches('"').trim_matches('\'');
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn yaml_list(fm: &str, key: &str) -> Vec<String> {
+    let mut out = vec![];
+    let mut in_key = false;
+    let prefix = format!("{key}:");
+    for line in fm.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if !line.starts_with(' ') && !line.starts_with('\t') {
+            in_key = trimmed == prefix || trimmed.starts_with(&prefix);
+            continue;
+        }
+        if in_key {
+            if let Some(item) = trimmed.strip_prefix("- ") {
+                out.push(item.trim().trim_matches('"').trim_matches('\'').to_string());
+            } else if !trimmed.starts_with('-') {
+                in_key = false;
+            }
+        }
+    }
+    out
+}
+
+fn extract_relative_md_links(text: &str) -> Vec<String> {
+    let mut links = vec![];
+    let mut in_code = false;
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.starts_with("```") {
+            in_code = !in_code;
+            continue;
+        }
+        if in_code {
+            continue;
+        }
+        let bytes = raw_line.as_bytes();
+        let mut i = 0usize;
+        while i + 3 < bytes.len() {
+            if bytes[i] == b']' && bytes[i + 1] == b'(' {
+                // Skip image syntax `![...](...)` if outside links, or check anyway.
+                if let Some(rel_end) = raw_line[i + 2..].find(')') {
+                    let target = raw_line[i + 2..i + 2 + rel_end].trim();
+                    let target = target.split_whitespace().next().unwrap_or("");
+                    if !target.is_empty()
+                        && !target.starts_with('#')
+                        && !target.starts_with("http://")
+                        && !target.starts_with("https://")
+                        && !target.starts_with("mailto:")
+                        && !target.starts_with("file://")
+                    {
+                        links.push(target.to_string());
+                    }
+                    i += 2 + rel_end + 1;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+    links
+}
+
+#[test]
+fn docs_knowledge_is_valid_okf_and_matches_layering_dag() {
+    let root = repo_root();
+    let okf_root = root.join("docs/knowledge");
+    let root_index_path = okf_root.join("index.md");
+    let root_index = std::fs::read_to_string(&root_index_path)
+        .unwrap_or_else(|e| panic!("missing {}: {e}", root_index_path.display()));
+
+    let (root_fm, root_body) = split_frontmatter(&root_index);
+    let root_fm = root_fm.expect("docs/knowledge/index.md must have YAML frontmatter with okf_version");
+    assert!(yaml_scalar(&root_fm, "okf_version").is_some(), "docs/knowledge/index.md must declare okf_version");
+
+    // 1. Verify Mermaid crate DAG in docs/knowledge/index.md matches ALLOWED edges exact set-for-set.
+    let mut in_mermaid = false;
+    let mut dag_edges: BTreeSet<(String, String)> = BTreeSet::new();
+    for raw in root_body.lines() {
+        let t = raw.trim();
+        if t == "```mermaid" {
+            in_mermaid = true;
+            continue;
+        }
+        if in_mermaid && t == "```" {
+            break;
+        }
+        if !in_mermaid || t.starts_with("%%") || t.starts_with("flowchart ") || t.starts_with("graph ") || t.is_empty()
+        {
+            continue;
+        }
+        if let Some((lhs, rhs)) = t.split_once("-->") {
+            let from = lhs.trim().to_string();
+            for dep in rhs.split('&') {
+                let to = dep.trim().to_string();
+                if !to.is_empty() {
+                    dag_edges.insert((from.clone(), to));
+                }
+            }
+        }
+    }
+    let allowed_edges: BTreeSet<(String, String)> =
+        ALLOWED.iter().flat_map(|(c, deps)| deps.iter().map(move |d| (c.to_string(), d.to_string()))).collect();
+    assert_eq!(dag_edges, allowed_edges, "docs/knowledge/index.md Mermaid crate DAG drifted from layering.rs::ALLOWED");
+
+    // 2. Verify sub-indexes, OKF frontmatter types, owned_files, relative links, and full crate coverage (uncapped).
+    let mut all_md_files = vec![root_index_path.clone()];
+    let mut feature_crates = BTreeSet::new();
+
+    for (subdir, expected_types) in
+        [("decisions", &["decision"][..]), ("features", &["reference"][..]), ("concepts", &["concept", "howto"][..])]
+    {
+        let dir = okf_root.join(subdir);
+        let sub_idx_path = dir.join("index.md");
+        let sub_idx = std::fs::read_to_string(&sub_idx_path)
+            .unwrap_or_else(|e| panic!("missing {}: {e}", sub_idx_path.display()));
+        let (sub_fm, _) = split_frontmatter(&sub_idx);
+        assert!(sub_fm.is_none(), "{} must NOT have YAML frontmatter per OKF sub-index rule", sub_idx_path.display());
+        assert!(
+            root_body.contains(&format!("{subdir}/index.md")),
+            "docs/knowledge/index.md must link to {subdir}/index.md"
+        );
+        all_md_files.push(sub_idx_path);
+
+        let mut entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap_or_else(|e| panic!("read_dir {}: {e}", dir.display()))
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("md"))
+            .collect();
+        entries.sort();
+
+        for path in entries {
+            let fname = path.file_name().and_then(|n| n.to_str()).unwrap();
+            if fname == "index.md" {
+                continue;
+            }
+            all_md_files.push(path.clone());
+            let content = std::fs::read_to_string(&path).unwrap();
+            let (fm, _) = split_frontmatter(&content);
+            let fm = fm.unwrap_or_else(|| panic!("{} missing OKF YAML frontmatter", path.display()));
+            let ty =
+                yaml_scalar(&fm, "type").unwrap_or_else(|| panic!("{} missing `type:` in frontmatter", path.display()));
+            assert!(
+                expected_types.contains(&ty),
+                "{} has type '{ty}', expected one of {:?}",
+                path.display(),
+                expected_types
+            );
+            assert!(sub_idx.contains(fname), "{} is not indexed in {}/index.md", fname, subdir);
+            for owned in yaml_list(&fm, "owned_files") {
+                let target = root.join(&owned);
+                assert!(target.exists(), "{}: owned_files entry '{}' does not exist on disk", path.display(), owned);
+            }
+            if subdir == "features" {
+                if let Some(c) = yaml_scalar(&fm, "crate") {
+                    feature_crates.insert(c.to_string());
+                }
+            }
+        }
+    }
+
+    // Check every crate in ALLOWED has at least one feature card.
+    for (crate_name, _) in ALLOWED {
+        assert!(
+            feature_crates.contains(*crate_name),
+            "workspace crate '{crate_name}' has no OKF feature card in docs/knowledge/features/"
+        );
+    }
+
+    // 3. Verify every relative Markdown link in docs/knowledge/**/*.md resolves on disk.
+    for md_path in all_md_files {
+        let dir = md_path.parent().unwrap();
+        let text = std::fs::read_to_string(&md_path).unwrap();
+        for rel in extract_relative_md_links(&text) {
+            let file_part = rel.split('#').next().unwrap_or("");
+            if file_part.is_empty() {
+                continue;
+            }
+            let dest = dir.join(file_part);
+            assert!(
+                dest.exists(),
+                "broken link in {}: '{}' -> {} does not exist",
+                md_path.display(),
+                rel,
+                dest.display()
+            );
+        }
+    }
 }

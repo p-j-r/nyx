@@ -1,4 +1,4 @@
-use super::{ConvTest, ConvergedReason, SolveInfo, Tolerances, ensure_len};
+use super::{ensure_len, ConvTest, ConvergedReason, SolveInfo, Tolerances};
 use crate::linalg::basis::Basis;
 use crate::linalg::linop::{LinearOperator, Preconditioner};
 use crate::linalg::scalar::Scalar;
@@ -83,7 +83,14 @@ fn givens<T: Scalar>(a: T, b: T) -> (f64, T) {
 
 impl<T: Scalar> Gmres<T> {
     pub fn new(opts: GmresOptions) -> Self {
-        Self { opts, v: None, zb: None, r: Vec::new(), t: Vec::new(), u: Vec::new() }
+        Self {
+            opts,
+            v: None,
+            zb: None,
+            r: Vec::new(),
+            t: Vec::new(),
+            u: Vec::new(),
+        }
     }
 
     pub fn solve<A: LinearOperator<T> + ?Sized, M: Preconditioner<T> + ?Sized>(
@@ -99,10 +106,19 @@ impl<T: Scalar> Gmres<T> {
         let opts = self.opts.clone();
         let flexible = opts.flexible;
         let left = opts.side == PcSide::Left && !flexible;
-        if self.v.as_ref().is_none_or(|v| v.len() != n || v.capacity() != restart + 1) {
+        if self
+            .v
+            .as_ref()
+            .is_none_or(|v| v.len() != n || v.capacity() != restart + 1)
+        {
             self.v = Some(Basis::new(n, restart + 1));
         }
-        if flexible && self.zb.as_ref().is_none_or(|v| v.len() != n || v.capacity() != restart) {
+        if flexible
+            && self
+                .zb
+                .as_ref()
+                .is_none_or(|v| v.len() != n || v.capacity() != restart)
+        {
             self.zb = Some(Basis::new(n, restart));
         }
         for v in [&mut self.r, &mut self.t, &mut self.u] {
@@ -163,7 +179,11 @@ impl<T: Scalar> Gmres<T> {
                     } else {
                         vecops::norm2(b)
                     };
-                    if s == 0.0 { res } else { s }
+                    if s == 0.0 {
+                        res
+                    } else {
+                        s
+                    }
                 } else {
                     res
                 };
@@ -306,7 +326,12 @@ impl<T: Scalar> Gmres<T> {
 }
 
 /// Orthogonalise `v[k+1]` against `v[0..=k]`, filling `h[0..=k]`; returns the remaining norm.
-fn orthogonalize<T: Scalar>(v: &mut Basis<T>, k: usize, kind: Orthogonalization, h: &mut [T]) -> f64 {
+fn orthogonalize<T: Scalar>(
+    v: &mut Basis<T>,
+    k: usize,
+    kind: Orthogonalization,
+    h: &mut [T],
+) -> f64 {
     let (head, tail) = v.split_cols_mut(k + 1);
     let w = &mut tail[..head.len()];
     match kind {

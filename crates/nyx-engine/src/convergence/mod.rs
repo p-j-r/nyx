@@ -556,6 +556,7 @@ impl ConvergenceJob {
                         post_analyses: Vec::new(),
                         retain_amr_data: false,
                         path_roots: scratch.path_roots.clone(),
+                        job_root: None,
                     };
                     let done = crate::worker::run_remote(&spec, progress)?;
                     if let Some(err) = done.failed {
@@ -585,7 +586,7 @@ impl ConvergenceJob {
             }
         }
 
-        let result = self.solve_on(project, &model, targets, physics, progress)?;
+        let result = self.solve_on(project, &model, targets, physics, progress, save_fields)?;
         Ok((model, result, false))
     }
 
@@ -597,10 +598,24 @@ impl ConvergenceJob {
         targets: &[String],
         physics: &str,
         progress: &Arc<Progress>,
+        save_fields: bool,
     ) -> Result<Arc<SolveResult>, Error> {
         let scratch = self.scratch(project.clone());
         let library = scratch.library()?;
-        let results = crate::solve::run_chain(&self.registry, &project, model, targets, &library, progress.clone())?;
+        let (results, failed) = crate::solve::run_chain_partial_opts(
+            &self.registry,
+            &project,
+            model,
+            targets,
+            &library,
+            progress.clone(),
+            project.mesh.retain_amr_data,
+            save_fields,
+            false,
+        );
+        if let Some(err) = failed {
+            return Err(err);
+        }
         let result = results
             .into_iter()
             .find(|r| r.physics == physics)

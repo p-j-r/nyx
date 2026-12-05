@@ -377,7 +377,8 @@ fn probe_windows(snap: &mut HardwareSnapshot) {
         }
         let mut buf = vec![0u8; len as usize];
         // SAFETY: `buf` is uniquely owned and `len` matches `buf.len()`.
-        let ok2 = unsafe { GetLogicalProcessorInformationEx(rel, buf.as_mut_ptr().cast(), &mut len) };
+        let ok2 =
+            unsafe { GetLogicalProcessorInformationEx(rel, buf.as_mut_ptr().cast(), &mut len) };
         if ok2 == 0 {
             return None;
         }
@@ -395,9 +396,8 @@ fn probe_windows(snap: &mut HardwareSnapshot) {
         let mut offset = 0usize;
         while offset + std::mem::size_of::<EntryHeader>() <= buf.len() {
             // SAFETY: `offset + size_of::<EntryHeader> <= buf.len()`, read unaligned safely.
-            let hdr = unsafe {
-                std::ptr::read_unaligned(buf.as_ptr().add(offset).cast::<EntryHeader>())
-            };
+            let hdr =
+                unsafe { std::ptr::read_unaligned(buf.as_ptr().add(offset).cast::<EntryHeader>()) };
             let size = hdr.size as usize;
             if size < std::mem::size_of::<EntryHeader>() + std::mem::size_of::<ProcessorRelHead>()
                 || offset + size > buf.len()
@@ -405,7 +405,10 @@ fn probe_windows(snap: &mut HardwareSnapshot) {
                 break;
             }
             if hdr.relationship == RELATION_PROCESSOR_CORE {
-                let rel_ptr = unsafe { buf.as_ptr().add(offset + std::mem::size_of::<EntryHeader>()) };
+                let rel_ptr = unsafe {
+                    buf.as_ptr()
+                        .add(offset + std::mem::size_of::<EntryHeader>())
+                };
                 // SAFETY: bounded above by `size`.
                 let pre = unsafe { std::ptr::read_unaligned(rel_ptr.cast::<ProcessorRelHead>()) };
                 let groups_off = offset
@@ -420,7 +423,11 @@ fn probe_windows(snap: &mut HardwareSnapshot) {
                 for g in 0..count {
                     // SAFETY: within `offset + size <= buf.len()`.
                     let ga = unsafe {
-                        std::ptr::read_unaligned(buf.as_ptr().add(groups_off + g * ga_size).cast::<GroupAffinity>())
+                        std::ptr::read_unaligned(
+                            buf.as_ptr()
+                                .add(groups_off + g * ga_size)
+                                .cast::<GroupAffinity>(),
+                        )
                     };
                     let bits = ga.mask.count_ones() as usize;
                     total_logical_from_cores += bits;
@@ -454,9 +461,8 @@ fn probe_windows(snap: &mut HardwareSnapshot) {
         let mut offset = 0usize;
         while offset + std::mem::size_of::<EntryHeader>() <= buf.len() {
             // SAFETY: checked bounds.
-            let hdr = unsafe {
-                std::ptr::read_unaligned(buf.as_ptr().add(offset).cast::<EntryHeader>())
-            };
+            let hdr =
+                unsafe { std::ptr::read_unaligned(buf.as_ptr().add(offset).cast::<EntryHeader>()) };
             let size = hdr.size as usize;
             if size < std::mem::size_of::<EntryHeader>() + std::mem::size_of::<CacheRelHead>()
                 || offset + size > buf.len()
@@ -464,7 +470,10 @@ fn probe_windows(snap: &mut HardwareSnapshot) {
                 break;
             }
             if hdr.relationship == RELATION_CACHE {
-                let rel_ptr = unsafe { buf.as_ptr().add(offset + std::mem::size_of::<EntryHeader>()) };
+                let rel_ptr = unsafe {
+                    buf.as_ptr()
+                        .add(offset + std::mem::size_of::<EntryHeader>())
+                };
                 // SAFETY: checked bounds.
                 let cache = unsafe { std::ptr::read_unaligned(rel_ptr.cast::<CacheRelHead>()) };
                 // CacheType: 0 = Unified, 2 = Data
@@ -486,7 +495,9 @@ fn probe_windows(snap: &mut HardwareSnapshot) {
                             // SAFETY: within `offset + size <= buf.len()`.
                             let ga = unsafe {
                                 std::ptr::read_unaligned(
-                                    buf.as_ptr().add(groups_off + g * ga_size).cast::<GroupAffinity>(),
+                                    buf.as_ptr()
+                                        .add(groups_off + g * ga_size)
+                                        .cast::<GroupAffinity>(),
                                 )
                             };
                             shared_logical += ga.mask.count_ones() as usize;
@@ -522,9 +533,8 @@ fn probe_windows(snap: &mut HardwareSnapshot) {
         let mut offset = 0usize;
         while offset + std::mem::size_of::<EntryHeader>() <= buf.len() {
             // SAFETY: checked bounds.
-            let hdr = unsafe {
-                std::ptr::read_unaligned(buf.as_ptr().add(offset).cast::<EntryHeader>())
-            };
+            let hdr =
+                unsafe { std::ptr::read_unaligned(buf.as_ptr().add(offset).cast::<EntryHeader>()) };
             let size = hdr.size as usize;
             if size < std::mem::size_of::<EntryHeader>() || offset + size > buf.len() {
                 break;
@@ -633,9 +643,14 @@ fn probe_linux(snap: &mut HardwareSnapshot) {
         let mut cap_by_core: std::collections::BTreeMap<(usize, usize), u32> =
             std::collections::BTreeMap::new();
         for (&cpu, &pair) in &cpu_to_core {
-            if let Ok(text) = std::fs::read_to_string(cpu_root.join(format!("cpu{cpu}/cpu_capacity"))) {
+            if let Ok(text) =
+                std::fs::read_to_string(cpu_root.join(format!("cpu{cpu}/cpu_capacity")))
+            {
                 if let Ok(cap) = text.trim().parse::<u32>() {
-                    cap_by_core.entry(pair).and_modify(|v| *v = (*v).max(cap)).or_insert(cap);
+                    cap_by_core
+                        .entry(pair)
+                        .and_modify(|v| *v = (*v).max(cap))
+                        .or_insert(cap);
                 }
             }
         }
@@ -715,9 +730,17 @@ fn probe_linux(snap: &mut HardwareSnapshot) {
         let mut any_online = false;
         for ent in rd.filter_map(Result::ok) {
             let p = ent.path();
-            if std::fs::read_to_string(p.join("type")).unwrap_or_default().trim() == "Mains" {
+            if std::fs::read_to_string(p.join("type"))
+                .unwrap_or_default()
+                .trim()
+                == "Mains"
+            {
                 saw_ac = true;
-                if std::fs::read_to_string(p.join("online")).unwrap_or_default().trim() == "1" {
+                if std::fs::read_to_string(p.join("online"))
+                    .unwrap_or_default()
+                    .trim()
+                    == "1"
+                {
                     any_online = true;
                 }
             }
@@ -849,12 +872,21 @@ mod tests {
         );
 
         // Symmetric CPU (all EfficiencyClass == 0) is NOT hybrid.
-        assert_eq!(classify_efficiency_classes(&[0, 0, 0, 0]), (false, None, None));
+        assert_eq!(
+            classify_efficiency_classes(&[0, 0, 0, 0]),
+            (false, None, None)
+        );
         // Intel/Apple hybrid (6 P-cores class 1 + 8 E-cores class 0).
         let mut hybrid = vec![1; 6];
         hybrid.extend(vec![0; 8]);
-        assert_eq!(classify_efficiency_classes(&hybrid), (true, Some(6), Some(8)));
+        assert_eq!(
+            classify_efficiency_classes(&hybrid),
+            (true, Some(6), Some(8))
+        );
         // 3-tier heterogeneous ARM/mobile (2 prime + 4 perf + 2 eff -> top tier = 2, rest = 6).
-        assert_eq!(classify_efficiency_classes(&[2, 2, 1, 1, 1, 1, 0, 0]), (true, Some(2), Some(6)));
+        assert_eq!(
+            classify_efficiency_classes(&[2, 2, 1, 1, 1, 1, 0, 0]),
+            (true, Some(2), Some(6))
+        );
     }
 }

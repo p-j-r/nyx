@@ -30,14 +30,16 @@
 use crate::linalg::basis::Basis;
 use crate::linalg::contour::Ellipse;
 use crate::linalg::csr::Csr;
-use crate::linalg::dense::{Dense, reorder, schur, triangular_eigenvector};
+use crate::linalg::dense::{reorder, schur, triangular_eigenvector, Dense};
 use crate::linalg::direct::{Definiteness, ShiftedFactorization, ShiftedSolver};
 use crate::linalg::eps::Which;
 use crate::linalg::faer_glue::{generalized_eig_c64, thin_svd_uv_c64};
 use crate::linalg::linop::LinearOperator;
-use crate::linalg::nep::{NepError, NepTerm, NonlinearEigenProblem, RiiOptions, residual_inverse_iteration};
+use crate::linalg::nep::{
+    residual_inverse_iteration, NepError, NepTerm, NonlinearEigenProblem, RiiOptions,
+};
 use crate::linalg::rng::random_vector;
-use crate::linalg::scalar::{C64, Scalar};
+use crate::linalg::scalar::{Scalar, C64};
 use crate::linalg::vecops::{axpy, norm2, norm2_sq, scale_real};
 
 /// Points `from + direction·r_k` with `r_k` growing geometrically from `r_min` to `r_max` (and `from` itself):
@@ -46,7 +48,11 @@ pub fn ray_samples(from: C64, direction: C64, r_min: f64, r_max: f64, count: usi
     let dir = direction / direction.norm();
     let mut v = vec![from];
     for k in 0..count {
-        let t = if count > 1 { k as f64 / (count - 1) as f64 } else { 0.0 };
+        let t = if count > 1 {
+            k as f64 / (count - 1) as f64
+        } else {
+            0.0
+        };
         v.push(from + dir.scale(r_min * (r_max / r_min).powf(t)));
     }
     v
@@ -58,14 +64,20 @@ pub fn ray_samples(from: C64, direction: C64, r_min: f64, r_max: f64, count: usi
 pub enum NullspaceDeflation {
     /// Projects every spatial Krylov vector `z_0` onto the `M_ref`-orthogonal complement of `range(G)`:
     /// `z_0 ← z_0 − G (Gᴴ M_ref G)⁻¹ Gᴴ M_ref z_0`.
-    Projector { g: Csr<C64>, g_h: Csr<C64>, m_ref: Csr<C64> },
+    Projector {
+        g: Csr<C64>,
+        g_h: Csr<C64>,
+        m_ref: Csr<C64>,
+    },
 }
 
 impl NullspaceDeflation {
     /// Constructs [`NullspaceDeflation::Projector`] from `(G, M_ref)`, computing `Gᴴ` automatically.
     pub fn projector(g: Csr<C64>, m_ref: Csr<C64>) -> Result<Self, NepError> {
         if g.nrows() != m_ref.nrows() || m_ref.nrows() != m_ref.ncols() {
-            return Err(NepError::InvalidArgument("nullspace projector dimensions do not match"));
+            return Err(NepError::InvalidArgument(
+                "nullspace projector dimensions do not match",
+            ));
         }
         let g_h = csr_conj_transpose(&g);
         Ok(Self::Projector { g, g_h, m_ref })
@@ -100,24 +112,33 @@ pub fn curl_curl_saddle_point_nep(
 ) -> Result<NonlinearEigenProblem, NepError> {
     let n = m_spd.nrows();
     if m_spd.ncols() != n || g.nrows() != n || g_h.ncols() != n || g_h.nrows() != g.ncols() {
-        return Err(NepError::InvalidArgument("saddle-point NEP dimensions do not match"));
+        return Err(NepError::InvalidArgument(
+            "saddle-point NEP dimensions do not match",
+        ));
     }
     let ng = g.ncols();
     for t in &k_terms {
         if t.matrix.nrows() != n || t.matrix.ncols() != n {
-            return Err(NepError::InvalidArgument("saddle-point K term dimension mismatch"));
+            return Err(NepError::InvalidArgument(
+                "saddle-point K term dimension mismatch",
+            ));
         }
     }
     for t in &m_terms {
         if t.matrix.nrows() != n || t.matrix.ncols() != n {
-            return Err(NepError::InvalidArgument("saddle-point M term dimension mismatch"));
+            return Err(NepError::InvalidArgument(
+                "saddle-point M term dimension mismatch",
+            ));
         }
     }
     if ng == 0 {
         let mut terms = Vec::with_capacity(k_terms.len() + m_terms.len());
         terms.extend(k_terms);
         for m in m_terms {
-            terms.push(NepTerm { matrix: m.matrix, f: m.f_mass });
+            terms.push(NepTerm {
+                matrix: m.matrix,
+                f: m.f_mass,
+            });
         }
         return NonlinearEigenProblem::new(terms);
     }
@@ -126,7 +147,10 @@ pub fn curl_curl_saddle_point_nep(
     let alpha = C64::new(scale_k0_sq, 0.0);
     let mut terms = Vec::with_capacity(k_terms.len() + 2 * m_terms.len() + 1);
     for kt in k_terms {
-        terms.push(NepTerm { matrix: csr_embed(&kt.matrix, ntot, ntot, 0, 0, C64::ONE), f: kt.f });
+        terms.push(NepTerm {
+            matrix: csr_embed(&kt.matrix, ntot, ntot, 0, 0, C64::ONE),
+            f: kt.f,
+        });
     }
     let m_spd_g = csr_mul_c64(m_spd, g);
     terms.push(NepTerm {
@@ -135,8 +159,14 @@ pub fn curl_curl_saddle_point_nep(
     });
     for mt in m_terms {
         let gh_m = csr_mul_c64(g_h, &mt.matrix);
-        terms.push(NepTerm { matrix: csr_embed(&mt.matrix, ntot, ntot, 0, 0, C64::ONE), f: mt.f_mass });
-        terms.push(NepTerm { matrix: csr_embed(&gh_m, ntot, ntot, n, 0, alpha), f: mt.f_div });
+        terms.push(NepTerm {
+            matrix: csr_embed(&mt.matrix, ntot, ntot, 0, 0, C64::ONE),
+            f: mt.f_mass,
+        });
+        terms.push(NepTerm {
+            matrix: csr_embed(&gh_m, ntot, ntot, n, 0, alpha),
+            f: mt.f_div,
+        });
     }
     NonlinearEigenProblem::new(terms)
 }
@@ -250,7 +280,10 @@ impl RationalInterpolant {
 
     /// The interpolant of term `t` at `z`.
     pub fn eval(&self, t: usize, z: C64) -> C64 {
-        self.basis(z).iter().zip(&self.coef[t]).fold(C64::ZERO, |s, (b, c)| s + *b * *c)
+        self.basis(z)
+            .iter()
+            .zip(&self.coef[t])
+            .fold(C64::ZERO, |s, (b, c)| s + *b * *c)
     }
 }
 
@@ -267,7 +300,13 @@ fn leja_bagby(
     let mut b_s = vec![C64::ONE; sigma_hat.len()];
     let mut b_x = vec![C64::ONE; xi_hat.len()];
     let argmax = |v: &[C64]| {
-        v.iter().enumerate().fold((0, -1.0f64), |m, (i, x)| if x.norm() > m.1 { (i, x.norm()) } else { m }).0
+        v.iter()
+            .enumerate()
+            .fold(
+                (0, -1.0f64),
+                |m, (i, x)| if x.norm() > m.1 { (i, x.norm()) } else { m },
+            )
+            .0
     };
     let mut sigma = vec![sigma_hat[0]];
     let mut inv_xi = vec![C64::ZERO];
@@ -279,12 +318,22 @@ fn leja_bagby(
             let k = b_x
                 .iter()
                 .enumerate()
-                .fold((0, f64::INFINITY), |m, (i, x)| if x.norm() < m.1 { (i, x.norm()) } else { m })
+                .fold((0, f64::INFINITY), |m, (i, x)| {
+                    if x.norm() < m.1 {
+                        (i, x.norm())
+                    } else {
+                        m
+                    }
+                })
                 .0;
             C64::ONE / xi_hat[k]
         };
         let ratio = |z: C64| (z - sigma[j]) / (C64::ONE - z * inv);
-        let r_s: Vec<C64> = sigma_hat.iter().zip(&b_s).map(|(z, b)| *b * ratio(*z)).collect();
+        let r_s: Vec<C64> = sigma_hat
+            .iter()
+            .zip(&b_s)
+            .map(|(z, b)| *b * ratio(*z))
+            .collect();
         let bt = r_s.iter().map(|x| x.norm()).fold(0.0, f64::max);
         if !(bt.is_finite() && bt > 0.0) {
             return None;
@@ -302,7 +351,13 @@ fn leja_bagby(
         beta.push(bt);
         sigma.push(sigma_hat[argmax(&b_s)]);
     }
-    let mut it = RationalInterpolant { center, sigma, inv_xi, beta, coef: Vec::new() };
+    let mut it = RationalInterpolant {
+        center,
+        sigma,
+        inv_xi,
+        beta,
+        coef: Vec::new(),
+    };
     // lower-triangular system  f(σ_i) = Σ_{k ≤ i} c_k b_k(σ_i)
     let basis_at_nodes: Vec<Vec<C64>> = it.sigma.iter().map(|s| it.basis(*s + it.center)).collect();
     for f in funcs {
@@ -355,19 +410,41 @@ pub fn build_interpolant(
             tests.push(region.center + C64::new(r * region.a * th.cos(), r * region.b * th.sin()));
         }
     }
-    let funcs: Vec<&dyn Fn(C64) -> C64> = p.terms.iter().map(|t| &*t.f as &dyn Fn(C64) -> C64).collect();
-    let scale: Vec<f64> =
-        funcs.iter().map(|f| tests.iter().map(|z| f(*z).norm()).fold(0.0, f64::max).max(1e-300)).collect();
-    let mut degrees: Vec<usize> =
-        [4usize, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128].into_iter().filter(|&d| d < max_degree).collect();
+    let funcs: Vec<&dyn Fn(C64) -> C64> = p
+        .terms
+        .iter()
+        .map(|t| &*t.f as &dyn Fn(C64) -> C64)
+        .collect();
+    let scale: Vec<f64> = funcs
+        .iter()
+        .map(|f| {
+            tests
+                .iter()
+                .map(|z| f(*z).norm())
+                .fold(0.0, f64::max)
+                .max(1e-300)
+        })
+        .collect();
+    let mut degrees: Vec<usize> = [4usize, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128]
+        .into_iter()
+        .filter(|&d| d < max_degree)
+        .collect();
     degrees.push(max_degree.max(3));
     let mut best: Option<(RationalInterpolant, f64)> = None;
     for d in degrees {
-        let Some(it) = leja_bagby(region.center, &sigma_hat, singularities, d, &funcs) else { continue };
+        let Some(it) = leja_bagby(region.center, &sigma_hat, singularities, d, &funcs) else {
+            continue;
+        };
         let err = funcs
             .iter()
             .enumerate()
-            .map(|(t, f)| tests.iter().map(|z| (it.eval(t, *z) - f(*z)).norm()).fold(0.0, f64::max) / scale[t])
+            .map(|(t, f)| {
+                tests
+                    .iter()
+                    .map(|z| (it.eval(t, *z) - f(*z)).norm())
+                    .fold(0.0, f64::max)
+                    / scale[t]
+            })
             .fold(0.0, f64::max);
         let better = best.as_ref().is_none_or(|b| err < b.1);
         if better {
@@ -377,7 +454,9 @@ pub fn build_interpolant(
             break;
         }
     }
-    best.ok_or(NepError::InvalidArgument("rational interpolation failed (degenerate nodes)"))
+    best.ok_or(NepError::InvalidArgument(
+        "rational interpolation failed (degenerate nodes)",
+    ))
 }
 
 /// The operator `(𝐁 − s𝐀)⁻¹ 𝐀` of the NLEIGS linearisation, applied through one factorisation of `T̃(s)`.
@@ -394,16 +473,25 @@ pub struct NleigsOperator<'a> {
 }
 
 impl<'a> NleigsOperator<'a> {
-    pub fn new(p: &'a NonlinearEigenProblem, it: RationalInterpolant, s: C64) -> Result<Self, NepError> {
+    pub fn new(
+        p: &'a NonlinearEigenProblem,
+        it: RationalInterpolant,
+        s: C64,
+    ) -> Result<Self, NepError> {
         let d = it.degree();
         if d < 2 {
-            return Err(NepError::InvalidArgument("interpolation degree must be at least 2"));
+            return Err(NepError::InvalidArgument(
+                "interpolation degree must be at least 2",
+            ));
         }
         let bs = it.basis(s);
         // T̃(s) = Σ_t (Σ_k b_k(s) c_{t,k}) A_t
         let mut acc: Option<Csr<C64>> = None;
         for (t, term) in p.terms.iter().enumerate() {
-            let ft = bs.iter().zip(&it.coef[t]).fold(C64::ZERO, |a, (b, c)| a + *b * *c);
+            let ft = bs
+                .iter()
+                .zip(&it.coef[t])
+                .fold(C64::ZERO, |a, (b, c)| a + *b * *c);
             acc = Some(match acc {
                 None => Csr::axpby(C64::ZERO, &term.matrix, ft, &term.matrix),
                 Some(a) => Csr::axpby(C64::ONE, &a, ft, &term.matrix),
@@ -413,7 +501,15 @@ impl<'a> NleigsOperator<'a> {
         let mut fac = ShiftedFactorization::new(&ts, None, Definiteness::General)?;
         fac.set_shift(C64::ZERO)?;
         let s = s - it.center;
-        Ok(Self { p, it, s, n: p.dim(), d, bs, fac })
+        Ok(Self {
+            p,
+            it,
+            s,
+            n: p.dim(),
+            d,
+            bs,
+            fac,
+        })
     }
 
     pub fn interpolant(&self) -> &RationalInterpolant {
@@ -452,10 +548,22 @@ impl<'a> NleigsOperator<'a> {
             put(&mut b, 0, j, &dk(j), -C64::ONE);
         }
         put(&mut b, 0, d - 1, &dk(d - 1), -C64::ONE);
-        put(&mut b, 0, d - 1, &dd, it.sigma[d - 1].scale(1.0 / it.beta[d]));
+        put(
+            &mut b,
+            0,
+            d - 1,
+            &dd,
+            it.sigma[d - 1].scale(1.0 / it.beta[d]),
+        );
         for j in 0..d - 1 {
             put(&mut a, j + 1, j, &eye, C64::ONE);
-            put(&mut a, j + 1, j + 1, &eye, it.inv_xi[j + 1].scale(it.beta[j + 1]));
+            put(
+                &mut a,
+                j + 1,
+                j + 1,
+                &eye,
+                it.inv_xi[j + 1].scale(it.beta[j + 1]),
+            );
             put(&mut b, j + 1, j, &eye, it.sigma[j]);
             put(&mut b, j + 1, j + 1, &eye, C64::new(it.beta[j + 1], 0.0));
         }
@@ -512,7 +620,8 @@ impl LinearOperator<C64> for NleigsOperator<'_> {
             for j in 1..d - 1 {
                 axpy(it.coef[t][j], blk_of(&c, j, n), &mut u);
             }
-            let last = it.coef[t][d - 1] + it.coef[t][d] * (s - it.sigma[d - 1]).scale(1.0 / it.beta[d]);
+            let last =
+                it.coef[t][d - 1] + it.coef[t][d] * (s - it.sigma[d - 1]).scale(1.0 / it.beta[d]);
             axpy(last, blk_of(&c, d - 1, n), &mut u);
             self.p.terms[t].matrix.spmv(&u, &mut tmp);
             axpy(-C64::ONE, &tmp, &mut rhs);
@@ -537,8 +646,14 @@ impl LinearOperator<C64> for NleigsOperator<'_> {
 fn csr_conj_transpose(a: &Csr<C64>) -> Csr<C64> {
     let t = a.transpose();
     let vals: Vec<C64> = t.values().iter().map(|v| v.conj()).collect();
-    Csr::try_new(t.nrows(), t.ncols(), t.indptr().to_vec(), t.indices().to_vec(), vals)
-        .expect("conjugate transpose preserves CSR invariants")
+    Csr::try_new(
+        t.nrows(),
+        t.ncols(),
+        t.indptr().to_vec(),
+        t.indices().to_vec(),
+        vals,
+    )
+    .expect("conjugate transpose preserves CSR invariants")
 }
 
 fn csr_mul_c64(a: &Csr<C64>, b: &Csr<C64>) -> Csr<C64> {
@@ -585,7 +700,14 @@ fn csr_mul_c64(a: &Csr<C64>, b: &Csr<C64>) -> Csr<C64> {
     Csr::try_new(nrows, ncols, indptr, indices, values).expect("valid sparse product CSR")
 }
 
-fn csr_embed(a: &Csr<C64>, nrows: usize, ncols: usize, row_off: usize, col_off: usize, scale: C64) -> Csr<C64> {
+fn csr_embed(
+    a: &Csr<C64>,
+    nrows: usize,
+    ncols: usize,
+    row_off: usize,
+    col_off: usize,
+    scale: C64,
+) -> Csr<C64> {
     assert!(row_off + a.nrows() <= nrows && col_off + a.ncols() <= ncols);
     let mut indptr = Vec::with_capacity(nrows + 1);
     let mut indices = Vec::with_capacity(a.nnz());
@@ -693,13 +815,17 @@ impl ToarBasis {
         let new_cap = (self.q_cap * 2).min(self.n).max(self.r + 1);
         let mut new_q = Basis::<C64>::new(self.n, new_cap);
         if self.r > 0 {
-            new_q.cols_mut(0, self.r).copy_from_slice(self.q.cols(0, self.r));
+            new_q
+                .cols_mut(0, self.r)
+                .copy_from_slice(self.q.cols(0, self.r));
         }
         let mut new_u = vec![C64::ZERO; self.max_cols * self.d * new_cap];
         for c in 0..cur_cols.min(self.max_cols) {
             for j in 0..self.d {
-                let src = &self.u[(c * self.d + j) * self.q_cap..(c * self.d + j) * self.q_cap + self.r];
-                new_u[(c * self.d + j) * new_cap..(c * self.d + j) * new_cap + self.r].copy_from_slice(src);
+                let src =
+                    &self.u[(c * self.d + j) * self.q_cap..(c * self.d + j) * self.q_cap + self.r];
+                new_u[(c * self.d + j) * new_cap..(c * self.d + j) * new_cap + self.r]
+                    .copy_from_slice(src);
             }
         }
         self.q = new_q;
@@ -867,7 +993,8 @@ impl ToarBasis {
         // lift to TOAR blocks and orthogonalise against U[:, 0..k], setting H[k, j0] = 0.
         let mut scratch_h = vec![C64::ZERO; k];
         for attempt in 0..8u64 {
-            let mut z_rand = random_vector::<C64>(self.n, seed.wrapping_add(attempt * 0x9E37_79B9_7F4A_7C15));
+            let mut z_rand =
+                random_vector::<C64>(self.n, seed.wrapping_add(attempt * 0x9E37_79B9_7F4A_7C15));
             if let Some(ref mut d) = defl {
                 d.project(&mut z_rand)?;
             }
@@ -911,7 +1038,13 @@ impl ToarBasis {
 
     /// Restart `U[:, nconv..nconv+cols] ← U[:, nconv..nv] · Q_sel`, move `U[:, nv]` to `U[:, new_kept]`,
     /// and compress `Q_r` via thin SVD of the unfolded block-coefficient matrix `[U_0 … U_{d−1}]`.
-    fn restart_and_compress(&mut self, nconv: usize, nv: usize, cols: usize, q_sel: &[C64]) -> Result<(), NepError> {
+    fn restart_and_compress(
+        &mut self,
+        nconv: usize,
+        nv: usize,
+        cols: usize,
+        q_sel: &[C64],
+    ) -> Result<(), NepError> {
         let m = nv - nconv;
         let new_kept = nconv + cols;
         if cols > 0 {
@@ -1013,21 +1146,36 @@ struct ProjectedRitz {
     s: Dense<C64>,
 }
 
-fn solve_projected_general(t: &Dense<C64>, nconv: usize, nv: usize) -> Result<ProjectedRitz, NepError> {
+fn solve_projected_general(
+    t: &Dense<C64>,
+    nconv: usize,
+    nv: usize,
+) -> Result<ProjectedRitz, NepError> {
     let m = nv - nconv;
     let tact = Dense::<C64>::from_fn(m, m, |i, j| t[(nconv + i, nconv + j)]);
     let (mut s, mut z) = schur(&tact)?;
     reorder(&mut s, &mut z, m, |c| Which::LargestMagnitude.key(c));
-    let fz = Dense::<C64>::from_fn(1, m, |_r, c| (0..m).fold(C64::ZERO, |a, i| a + t[(nv, nconv + i)] * z[(i, c)]));
+    let fz = Dense::<C64>::from_fn(1, m, |_r, c| {
+        (0..m).fold(C64::ZERO, |a, i| a + t[(nv, nconv + i)] * z[(i, c)])
+    });
     let mut rho = vec![0.0; m];
     for (p, rho_p) in rho.iter_mut().enumerate() {
         let y = triangular_eigenvector(&s, m, p);
         let ynorm = y.iter().map(|c| c.norm_sqr()).sum::<f64>().sqrt();
         let val = (0..=p).fold(C64::ZERO, |a, i| a + fz[(0, i)] * y[i]);
-        *rho_p = if ynorm > 0.0 { val.norm() / ynorm } else { f64::MAX };
+        *rho_p = if ynorm > 0.0 {
+            val.norm() / ynorm
+        } else {
+            f64::MAX
+        };
     }
     let theta = (0..m).map(|p| s[(p, p)]).collect();
-    Ok(ProjectedRitz { theta, rho, q: z, s })
+    Ok(ProjectedRitz {
+        theta,
+        rho,
+        q: z,
+        s,
+    })
 }
 
 struct KrylovOutputs {
@@ -1086,7 +1234,10 @@ fn solve_small_dense_fallback(
     })
 }
 
-fn toar_krylov_schur(op: &NleigsOperator<'_>, opts: &NleigsOptions) -> Result<KrylovOutputs, NepError> {
+fn toar_krylov_schur(
+    op: &NleigsOperator<'_>,
+    opts: &NleigsOptions,
+) -> Result<KrylovOutputs, NepError> {
     let n = op.n;
     let d = op.d;
     let big = d * n;
@@ -1117,7 +1268,9 @@ fn toar_krylov_schur(op: &NleigsOperator<'_>, opts: &NleigsOptions) -> Result<Kr
     }
     let nq0 = norm2(&q0);
     if !nq0.is_finite() || nq0 == 0.0 {
-        return Err(NepError::InvalidArgument("NLEIGS start vector vanishes after nullspace projection"));
+        return Err(NepError::InvalidArgument(
+            "NLEIGS start vector vanishes after nullspace projection",
+        ));
     }
     scale_real(1.0 / nq0, &mut q0);
     basis.expand_q(&q0, 0);
@@ -1194,7 +1347,8 @@ fn toar_krylov_schur(op: &NleigsOperator<'_>, opts: &NleigsOptions) -> Result<Kr
                         *uh += c_tj * ch;
                     }
                 }
-                let last = it.coef[t][d - 1] + it.coef[t][d] * (s - it.sigma[d - 1]).scale(1.0 / it.beta[d]);
+                let last = it.coef[t][d - 1]
+                    + it.coef[t][d] * (s - it.sigma[d - 1]).scale(1.0 / it.beta[d]);
                 for (uh, &ch) in u_hat_t.iter_mut().zip(&c_hat[d - 1]) {
                     *uh += last * ch;
                 }
@@ -1334,7 +1488,11 @@ fn toar_krylov_schur(op: &NleigsOperator<'_>, opts: &NleigsOptions) -> Result<Kr
     // Reconstruct block-0 spatial eigenvectors x_p = Q_r (U_0 Y)[:, p]
     let mut vectors = Vec::with_capacity(nconv);
     if nconv > 0 {
-        let tc = Dense::<C64>::from_fn(nconv, nconv, |i, j| if i <= j { h[(i, j)] } else { C64::ZERO });
+        let tc = Dense::<C64>::from_fn(
+            nconv,
+            nconv,
+            |i, j| if i <= j { h[(i, j)] } else { C64::ZERO },
+        );
         let r = basis.r;
         let mut u0_p = vec![C64::ZERO; r];
         for p in 0..nconv {
@@ -1385,7 +1543,12 @@ pub fn nleigs(p: &NonlinearEigenProblem, opts: &NleigsOptions) -> Result<NleigsR
     let op = NleigsOperator::new(p, it, s)?;
     let res = toar_krylov_schur(&op, opts)?;
     let mut found: Vec<(C64, Vec<C64>, f64)> = Vec::new();
-    for (i, theta) in res.values.iter().enumerate().take(res.nconv.min(res.values.len())) {
+    for (i, theta) in res
+        .values
+        .iter()
+        .enumerate()
+        .take(res.nconv.min(res.values.len()))
+    {
         if theta.norm() == 0.0 {
             continue;
         }
@@ -1407,13 +1570,20 @@ pub fn nleigs(p: &NonlinearEigenProblem, opts: &NleigsOptions) -> Result<NleigsR
         let mut r = p.relative_residual(lambda, &x);
         let (mut lam, mut xv) = (lambda, x);
         if opts.polish {
-            let ropts = RiiOptions { tol: 1e-13, max_it: 30, lambda0: Some(lam), ..Default::default() };
-            let polished = residual_inverse_iteration(p, lam, Some(&xv), &ropts).ok().filter(|pol| {
-                pol.residual < r
-                    && opts.region.contains(pol.value)
-                    && opts.min_abs_lambda.is_none_or(|m| pol.value.norm() >= m)
-                    && (pol.value - lam).norm() < 1e-3 * (1.0 + lam.norm())
-            });
+            let ropts = RiiOptions {
+                tol: 1e-13,
+                max_it: 30,
+                lambda0: Some(lam),
+                ..Default::default()
+            };
+            let polished = residual_inverse_iteration(p, lam, Some(&xv), &ropts)
+                .ok()
+                .filter(|pol| {
+                    pol.residual < r
+                        && opts.region.contains(pol.value)
+                        && opts.min_abs_lambda.is_none_or(|m| pol.value.norm() >= m)
+                        && (pol.value - lam).norm() < 1e-3 * (1.0 + lam.norm())
+                });
             if let Some(pol) = polished {
                 lam = pol.value;
                 xv = pol.vector;

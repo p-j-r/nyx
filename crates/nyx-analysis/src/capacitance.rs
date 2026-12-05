@@ -29,12 +29,12 @@
 #![allow(clippy::needless_range_loop)]
 
 use crate::epr::{EPS0, E_CHARGE, PLANCK_H};
-use crate::samples::tet_curved_ct;
-use crate::tls::{detect_sheet_perimeter_3d, pt3, subdivided_tet_quad, EFieldAccessor};
+use crate::tls::{detect_sheet_perimeter_3d, pt3, subdivided_cell_quad, EFieldAccessor};
 use crate::Analysis;
-use femcore::fem::{geometry, quad_rule, shape};
+use femcore::fem_mixed::{lagrange_shape, quad_rules_mixed_table, IsoparametricCell};
 use femcore::linalg::driver::dense_eigh;
-use nyx_physics::{discretise, CapacitanceMatrixData, Error, InductanceMatrixData, Mesh, SolveResult, TlsMeta};
+use femcore::mesh::cells::CellType;
+use nyx_physics::{CapacitanceMatrixData, Error, InductanceMatrixData, Mesh, SolveResult, TlsMeta};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::PI;
@@ -568,7 +568,7 @@ pub(crate) fn prepare_3d_thickness_gram(
         ),
     };
 
-    let disc = discretise(mesh)?;
+    let disc = crate::resolve_result_mixed(mesh, result)?;
     if disc.dim != 3 {
         return Err(Error::invalid(format!("metal_thickness_m requires a 3D mesh, got {}D", disc.dim)));
     }
@@ -584,38 +584,50 @@ pub(crate) fn prepare_3d_thickness_gram(
 
     let mut accessors = Vec::with_capacity(n_term);
     for i in 0..n_term {
-        accessors.push(EFieldAccessor::new(&result.solutions[i], 3, nc)?);
+        accessors.push(EFieldAccessor::new(&result.solutions[i], &disc)?);
     }
-    let order = accessors[0].order;
+    let space = accessors[0].space;
+    if accessors.iter().any(|a| a.space != space) {
+        return Err(Error::invalid("terminal electric-field solutions have mismatched finite-element spaces"));
+    }
 
     let meta = TlsMeta::of(result).unwrap_or_default();
     let cell_eps: Vec<f64> =
         (0..nc).map(|ci| meta.domain_eps_r.get(&disc.cell_labels[ci]).copied().unwrap_or(1.0)).collect();
-    let geo = geometry(&disc);
-    let quad3 = quad_rule(3, 4);
-    let shapes3: Vec<Vec<f64>> = quad3.lam.iter().map(|l| shape(l, order).0).collect();
+    let rules3 = quad_rules_mixed_table(4);
+    let mut shapes3_by_ct: [Vec<Vec<f64>>; 5] = Default::default();
+    for ct in [CellType::Tet, CellType::Prism, CellType::Hex] {
+        let idx = ct.code() as usize;
+        shapes3_by_ct[idx] = rules3[idx].pts.iter().map(|xi| lagrange_shape(ct, space, xi).0).collect();
+    }
 
     // Guard against dummy boundary-only fields (e.g. stripped-log planar_bem):
     // In planar_bem, V is 1 on terminal boundary vertices and 0 on all free interior vertices, so every cell
     // disjoint from terminal vertices has identically zero electric field AND volumetric energy != C_{00}.
+    let mut sn = Vec::new();
+    let mut sdn = Vec::new();
+    let mut cell_vol = vec![0.0; nc];
     let mut c00_vol = 0.0;
     let mut non_zero_cells = 0usize;
     for ci in 0..nc {
-        let ct_opt = tet_curved_ct(&disc, ci);
+        let ct = disc.cell_type(ci);
+        let idx = ct.code() as usize;
+        let rule = &rules3[idx];
+        let shapes = &shapes3_by_ct[idx];
+        let iso = IsoparametricCell::from_mesh(&disc, ci);
         let mut cell_e2 = 0.0;
         let mut cell_e2_vol = 0.0;
-        for (q, sh) in shapes3.iter().enumerate() {
+        let mut vol_acc = 0.0;
+        for (q, sh) in shapes.iter().enumerate() {
             let e = accessors[0].eval_real_with_shapes(ci, sh);
             let e2 = e[0] * e[0] + e[1] * e[1] + e[2] * e[2];
-            cell_e2 += quad3.w[q] * e2;
-            let vol = if let Some(ct) = &ct_opt {
-                let p = &quad3.lam[q];
-                ct.jacobian(&[p[0], p[1], p[2], p[3]]).1.abs() / 6.0
-            } else {
-                geo.vol[ci]
-            };
-            cell_e2_vol += quad3.w[q] * vol * e2;
+            let jac = iso.eval_into(&rule.pts[q], &mut sn, &mut sdn);
+            let dvol = rule.w[q] * jac.det.abs();
+            vol_acc += dvol;
+            cell_e2 += rule.w[q] * e2;
+            cell_e2_vol += dvol * e2;
         }
+        cell_vol[ci] = vol_acc;
         if cell_e2 > 0.0 {
             non_zero_cells += 1;
         }
@@ -636,8 +648,14 @@ pub(crate) fn prepare_3d_thickness_gram(
 
     let r0 = edge_cutoff_opt.unwrap_or_else(|| (1.15 * perim.h_edge_mean).max(4.0 * t_metal_nom));
     let r0_sq = r0 * r0;
-    let sub_tet = subdivided_tet_quad(4);
-    let sub_tet_shapes: Vec<Vec<f64>> = sub_tet.iter().map(|(l, _)| shape(l, order).0).collect();
+    let mut sub_cell_by_ct: [Vec<([f64; 3], f64)>; 5] = Default::default();
+    let mut sub_shapes_by_ct: [Vec<Vec<f64>>; 5] = Default::default();
+    for ct in [CellType::Tet, CellType::Prism, CellType::Hex] {
+        let idx = ct.code() as usize;
+        let pts = subdivided_cell_quad(ct, 4);
+        sub_shapes_by_ct[idx] = pts.iter().map(|(xi, _)| lagrange_shape(ct, space, xi).0).collect();
+        sub_cell_by_ct[idx] = pts;
+    }
 
     // Integrate n_term x n_term edge-tube Gram matrix:
     // I_tilde_{ij} = (1 / R_0) * int_{r <= R_0} eps_0 * eps_r(x) * E^(i)(x) . E^(j)(x) dV
@@ -645,30 +663,42 @@ pub(crate) fn prepare_3d_thickness_gram(
     let mut e_at_q = vec![[0.0; 3]; n_term];
 
     for ci in 0..nc {
+        let ct = disc.cell_type(ci);
+        let idx = ct.code() as usize;
         let v = disc.cell(ci);
-        let pts = [pt3(&disc, v[0]), pt3(&disc, v[1]), pt3(&disc, v[2]), pt3(&disc, v[3])];
         let mut d_min = f64::INFINITY;
         let mut d_max = 0.0_f64;
-        for &pt in &pts {
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        for &vi in v {
+            let pt = pt3(&disc, vi);
             let d = perim.bvh.min_dist(pt);
             d_min = d_min.min(d);
             d_max = d_max.max(d);
+            for k in 0..3 {
+                lo[k] = lo[k].min(pt[k]);
+                hi[k] = hi[k].max(pt[k]);
+            }
         }
-        let h_tet = (6.0 * geo.vol[ci]).cbrt();
-        if d_min > r0 + h_tet {
+        let h_cell = if ct == CellType::Tet {
+            (6.0 * cell_vol[ci]).cbrt()
+        } else {
+            let dx = hi[0] - lo[0];
+            let dy = hi[1] - lo[1];
+            let dz = hi[2] - lo[2];
+            (dx * dx + dy * dy + dz * dz).sqrt()
+        };
+        if d_min > r0 + h_cell {
             continue;
         }
-        let ct_opt = tet_curved_ct(&disc, ci);
+        let iso = IsoparametricCell::from_mesh(&disc, ci);
         let base_scale = (EPS0 * cell_eps[ci]) / r0;
         if d_max <= r0 {
-            for (q, sh) in shapes3.iter().enumerate() {
-                let vol = if let Some(ct) = &ct_opt {
-                    let p = &quad3.lam[q];
-                    ct.jacobian(&[p[0], p[1], p[2], p[3]]).1.abs() / 6.0
-                } else {
-                    geo.vol[ci]
-                };
-                let w = base_scale * vol * quad3.w[q];
+            let rule = &rules3[idx];
+            let shapes = &shapes3_by_ct[idx];
+            for (q, sh) in shapes.iter().enumerate() {
+                let jac = iso.eval_into(&rule.pts[q], &mut sn, &mut sdn);
+                let w = base_scale * jac.det.abs() * rule.w[q];
                 for t_idx in 0..n_term {
                     e_at_q[t_idx] = accessors[t_idx].eval_real_with_shapes(ci, sh);
                 }
@@ -681,22 +711,13 @@ pub(crate) fn prepare_3d_thickness_gram(
                 }
             }
         } else {
-            for (q, &(l4, w_ref)) in sub_tet.iter().enumerate() {
-                let (x, vol) = if let Some(ct) = &ct_opt {
-                    (ct.position(&l4), ct.jacobian(&l4).1.abs() / 6.0)
-                } else {
-                    (
-                        [
-                            l4[0] * pts[0][0] + l4[1] * pts[1][0] + l4[2] * pts[2][0] + l4[3] * pts[3][0],
-                            l4[0] * pts[0][1] + l4[1] * pts[1][1] + l4[2] * pts[2][1] + l4[3] * pts[3][1],
-                            l4[0] * pts[0][2] + l4[1] * pts[1][2] + l4[2] * pts[2][2] + l4[3] * pts[3][2],
-                        ],
-                        geo.vol[ci],
-                    )
-                };
-                if perim.bvh.min_dist_sq(x) <= r0_sq {
-                    let w = base_scale * vol * w_ref;
-                    let sh = &sub_tet_shapes[q];
+            let sub_pts = &sub_cell_by_ct[idx];
+            let sub_shapes = &sub_shapes_by_ct[idx];
+            for (q, &(xi, w_ref)) in sub_pts.iter().enumerate() {
+                let jac = iso.eval_into(&xi, &mut sn, &mut sdn);
+                if perim.bvh.min_dist_sq(jac.x) <= r0_sq {
+                    let w = base_scale * jac.det.abs() * w_ref;
+                    let sh = &sub_shapes[q];
                     for t_idx in 0..n_term {
                         e_at_q[t_idx] = accessors[t_idx].eval_real_with_shapes(ci, sh);
                     }
@@ -1762,5 +1783,111 @@ mod tests {
         let c_ctrl = q["C_eff_F"]["ctrl"].as_f64().unwrap();
         // With signed c_sk = -0.5 fF and c_bk = +0.5 fF and c_ss = c_bb: |0.5 - (-0.5)| / 2 = 0.5 fF (old .abs() gave 0.0!).
         assert!((c_ctrl - 0.5e-15).abs() < 1e-28, "expected signed C_eff_F['ctrl'] = 0.5 fF, got {c_ctrl:e}");
+    }
+
+    #[test]
+    fn fr11_mixed_3d_hex_prism_thickness_gram_succeeds_with_poison_padding() {
+        use femcore::fem_mixed::{lagrange_nloc, LagrangeSpace};
+        use femcore::mesh::cells::CellMesh;
+        use femcore::mesh::mixed::MixedDiscretisation;
+        use nyx_physics::{CellField, Solution};
+
+        let mut cm = CellMesh::<3>::new();
+        let vid = |i: usize, j: usize, k: usize| (k * 16 + j * 4 + i) as u32;
+        for k in 0..=2 {
+            let z = -10.0e-6 + 10.0e-6 * (k as f64);
+            for j in 0..=3 {
+                let y = 10.0e-6 * (j as f64);
+                for i in 0..=3 {
+                    cm.points.push([10.0e-6 * (i as f64), y, z]);
+                }
+            }
+        }
+        for k in 0..2 {
+            let dom = if k == 0 { 1 } else { 2 };
+            for j in 0..3 {
+                for i in 0..3 {
+                    let b = [vid(i, j, k), vid(i + 1, j, k), vid(i + 1, j + 1, k), vid(i, j + 1, k)];
+                    let t = [vid(i, j, k + 1), vid(i + 1, j, k + 1), vid(i + 1, j + 1, k + 1), vid(i, j + 1, k + 1)];
+                    if j < 2 {
+                        cm.push_cell(CellType::Hex, &[b[0], b[1], b[2], b[3], t[0], t[1], t[2], t[3]], dom);
+                    } else {
+                        cm.push_cell(CellType::Prism, &[b[0], b[1], b[2], t[0], t[1], t[2]], dom);
+                        cm.push_cell(CellType::Prism, &[b[0], b[2], b[3], t[0], t[2], t[3]], dom);
+                    }
+                }
+            }
+        }
+        cm.push_facet(&[vid(1, 1, 1), vid(2, 1, 1), vid(2, 2, 1), vid(1, 2, 1)], 77);
+        let md = MixedDiscretisation::from_cell_mesh(&cm).unwrap();
+        let stride = md.max_lagrange_nloc(LagrangeSpace::Order1);
+        let nc = md.n_cells();
+        let make_term_sol = |vx: f64, vy: f64, vz: f64| -> Solution {
+            let fill = |val: f64| -> Vec<f64> {
+                let mut v = vec![f64::NAN; nc * stride];
+                for ci in 0..nc {
+                    for a in 0..lagrange_nloc(md.cell_type(ci), LagrangeSpace::Order1) {
+                        v[ci * stride + a] = val;
+                    }
+                }
+                v
+            };
+            Solution {
+                cell_fields: vec![
+                    CellField {
+                        name: "Ex".into(),
+                        unit: "V/m".into(),
+                        nloc: stride,
+                        re: fill(vx),
+                        im: vec![],
+                        sample_order: Some(1),
+                    },
+                    CellField {
+                        name: "Ey".into(),
+                        unit: "V/m".into(),
+                        nloc: stride,
+                        re: fill(vy),
+                        im: vec![],
+                        sample_order: Some(1),
+                    },
+                    CellField {
+                        name: "Ez".into(),
+                        unit: "V/m".into(),
+                        nloc: stride,
+                        re: fill(vz),
+                        im: vec![],
+                        sample_order: Some(1),
+                    },
+                ],
+                ..Default::default()
+            }
+        };
+        let cap = CapacitanceMatrixData {
+            terminals: vec!["pad1".into(), "pad2".into()],
+            maxwell_matrix_f: vec![vec![90.0e-15, -20.0e-15], vec![-20.0e-15, 95.0e-15]],
+            ..Default::default()
+        };
+        let meta = TlsMeta {
+            domain_eps_r: [(1, 11.45), (2, 1.0)].into_iter().collect(),
+            sheet_labels: vec![77],
+            conductor_labels: vec![77],
+            ..Default::default()
+        };
+        let res = SolveResult {
+            physics: "dfs".into(),
+            study: "electrostatic".into(),
+            dim: 3,
+            order: 1,
+            solutions: vec![make_term_sol(1.0e5, 0.0, 2.0e5), make_term_sol(-0.5e5, 1.0e5, -1.5e5)],
+            scalars: vec![cap.scalar(), meta.scalar()],
+            ..Default::default()
+        };
+        let mesh = Mesh::D3(cm);
+        let out =
+            capacitance_matrix_with_mesh_and_params(&mesh, &res, &json!({ "metal_thickness_m": 50.0e-9 })).unwrap();
+        let tc = &out["thickness_correction"];
+        assert!((tc["perimeter_len_m"].as_f64().unwrap() - 40.0e-6).abs() < 1e-12);
+        assert!(tc["s_eff_m"].as_f64().unwrap() > 50.0e-9);
+        assert!(out["ec_matrix_Hz"][0][0].as_f64().unwrap() > 0.0);
     }
 }

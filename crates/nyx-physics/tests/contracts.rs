@@ -140,6 +140,7 @@ fn solve_result_v2_exemplar_is_stable() {
             alg_below_disc_ratio: Some(1e-8),
         }),
         mode_scalars: Vec::new(),
+        extensions: None,
     };
     check_exemplar("solve_result.v2.json", &serde_json::to_value(&r).unwrap());
     let back: SolveResult = serde_json::from_value(serde_json::to_value(&r).unwrap()).unwrap();
@@ -322,4 +323,98 @@ fn solve_result_v2_2_sample_order_and_mode_scalars_round_trip() {
     let back: SolveResult = serde_json::from_value(json_val).unwrap();
     assert_eq!(back, r);
     assert_eq!(back.field_sample_order(), 2);
+}
+
+#[test]
+fn solve_result_v2_3_typed_extensions_prefer_structured_over_scalar_text() {
+    use nyx_physics::{
+        DgtdData, DgtdTimeSeries, EmeCascadeNode, EmeData, PronyResonance, SolveExtensions, DGTD_DATA_KEY, EME_DATA_KEY,
+    };
+
+    assert!(SolveExtensions::default().is_empty());
+
+    let eme_ext = EmeData {
+        freq_hz: 193.4e12,
+        y_range_m: [0.0, 10.0e-6],
+        total_segments: 1,
+        total_periodic_subgrids: 0,
+        unique_slices: Vec::new(),
+        tree: EmeCascadeNode::Segment {
+            segment_index: 0,
+            unique_slice: 0,
+            length_m: 10.0e-6,
+            n_modes: 2,
+            bend_radius_m: None,
+        },
+        interfaces: Vec::new(),
+        input_port_overlap: None,
+        output_port_overlap: None,
+        port_channels: Vec::new(),
+        ports: vec!["in".into(), "out".into()],
+        port_z0_ohm: vec![50.0, 50.0],
+    };
+    let eme_legacy = EmeData { freq_hz: 228.8e12, ..eme_ext.clone() };
+    let r_both = SolveResult {
+        physics: "ems".into(),
+        study: "eme".into(),
+        scalars: vec![(EME_DATA_KEY.into(), Scalar::Text(serde_json::to_string(&eme_legacy).unwrap()))],
+        extensions: Some(SolveExtensions { eme: Some(eme_ext.clone()), dgtd: None }),
+        ..Default::default()
+    };
+    assert_eq!(EmeData::of(&r_both).as_ref(), Some(&eme_ext));
+
+    let r_legacy = SolveResult {
+        physics: "ems".into(),
+        study: "eme".into(),
+        scalars: vec![(EME_DATA_KEY.into(), Scalar::Text(serde_json::to_string(&eme_legacy).unwrap()))],
+        extensions: None,
+        ..Default::default()
+    };
+    assert_eq!(EmeData::of(&r_legacy).as_ref(), Some(&eme_legacy));
+
+    let dgtd_ext = DgtdData {
+        basis_order: 2,
+        n_cells: 12,
+        total_dofs: 120,
+        dt_min_s: 1e-15,
+        dt_max_s: 2e-15,
+        h_min_m: 1e-7,
+        h_max_m: 2e-7,
+        n_lts_tiers: 2,
+        cells_per_tier: vec![6, 6],
+        n_macro_steps: 10,
+        n_finest_steps: 20,
+        total_element_updates: 180,
+        equivalent_uniform_updates: 240,
+        lts_work_speedup: 240.0 / 180.0,
+        solve_time_s: 0.1,
+        times_s: vec![0.0, 1e-15],
+        energy_j: vec![1e-12, 0.9e-12],
+        pulse_spectrum: vec![[1.0, 0.0]],
+        time_monitors: vec![DgtdTimeSeries {
+            position: [0.0, 0.0, 0.0],
+            cell_index: 0,
+            e_t: vec![[1.0, 0.0, 0.0], [0.5, 0.0, 0.0]],
+            h_t: vec![[0.0, 0.0, 0.0]; 2],
+            resonances: vec![PronyResonance {
+                freq_hz: 200e12,
+                q_factor: 6283.0,
+                decay_rate_rad_s: 1e11,
+                amplitude: 1.0,
+                phase_rad: 0.0,
+                rel_error: 1e-6,
+            }],
+        }],
+        flux_monitors: Vec::new(),
+    };
+    let r_dgtd = SolveResult {
+        physics: "ems".into(),
+        study: "dgtd".into(),
+        scalars: vec![(DGTD_DATA_KEY.into(), Scalar::Text("not valid json".into()))],
+        extensions: Some(SolveExtensions { eme: None, dgtd: Some(dgtd_ext.clone()) }),
+        ..Default::default()
+    };
+    assert_eq!(DgtdData::of(&r_dgtd).as_ref(), Some(&dgtd_ext));
+    let round: SolveResult = serde_json::from_value(serde_json::to_value(&r_dgtd).unwrap()).unwrap();
+    assert_eq!(round, r_dgtd);
 }

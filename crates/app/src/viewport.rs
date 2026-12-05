@@ -8,8 +8,10 @@ use crate::scene::{Colors, DepthMask, Scene, SceneData};
 use crate::theme::{rgb, with_alpha, Ink};
 use crate::tokens;
 use eframe::egui::epaint::{Mesh, Vertex, WHITE_UV};
-use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Role, Sense, Shape, Stroke, Ui, Vec2, WidgetInfo};
-use nyx_engine::facade::{Display, SimplexMesh, ViewMesh};
+use eframe::egui::{
+    self, Align2, Color32, FontId, Pos2, Rect, Role, Sense, Shape, Stroke, Ui, Vec2, WidgetInfo,
+};
+use nyx_engine::facade::{CellType, Display, MixedDiscretisation, ViewMesh};
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -35,7 +37,15 @@ pub struct Camera {
 
 impl Default for Camera {
     fn default() -> Self {
-        Camera { yaw: -0.7, pitch: 0.5, zoom: 1.0, pan: Vec2::ZERO, center: [0.0; 3], base_scale: 100.0, is3d: false }
+        Camera {
+            yaw: -0.7,
+            pitch: 0.5,
+            zoom: 1.0,
+            pan: Vec2::ZERO,
+            center: [0.0; 3],
+            base_scale: 100.0,
+            is3d: false,
+        }
     }
 }
 
@@ -44,7 +54,11 @@ impl Camera {
         let size = Vec2::new((size.x - margin_right).max(50.0), size.y);
         let (lo, hi) = bbox;
         self.is3d = is3d;
-        self.center = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0];
+        self.center = [
+            (lo[0] + hi[0]) / 2.0,
+            (lo[1] + hi[1]) / 2.0,
+            (lo[2] + hi[2]) / 2.0,
+        ];
         let ext = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
         let radius = if is3d {
             0.5 * (ext[0] * ext[0] + ext[1] * ext[1] + ext[2] * ext[2]).sqrt()
@@ -70,7 +84,11 @@ impl Camera {
 
     #[inline]
     pub fn project(&self, p: [f32; 3], c: Pos2) -> (Pos2, f32) {
-        let q = [p[0] - self.center[0], p[1] - self.center[1], p[2] - self.center[2]];
+        let q = [
+            p[0] - self.center[0],
+            p[1] - self.center[1],
+            p[2] - self.center[2],
+        ];
         let (sy, cy) = self.yaw.sin_cos();
         let (sp, cp) = self.pitch.sin_cos();
         let xr = cy * q[0] - sy * q[1];
@@ -78,19 +96,29 @@ impl Camera {
         let up = q[2] * cp + yr * sp;
         let depth = yr * cp - q[2] * sp;
         let s = self.base_scale * self.zoom;
-        (Pos2::new(c.x + self.pan.x + xr * s, c.y + self.pan.y - up * s), depth)
+        (
+            Pos2::new(c.x + self.pan.x + xr * s, c.y + self.pan.y - up * s),
+            depth,
+        )
     }
 
     /// World (x, y) under a screen position in 2D mode.
     pub fn unproject_2d(&self, s: Pos2, c: Pos2) -> [f32; 2] {
         let k = self.base_scale * self.zoom;
-        [self.center[0] + (s.x - c.x - self.pan.x) / k, self.center[1] - (s.y - c.y - self.pan.y) / k]
+        [
+            self.center[0] + (s.x - c.x - self.pan.x) / k,
+            self.center[1] - (s.y - c.y - self.pan.y) / k,
+        ]
     }
 
     pub(crate) fn signed_view_normal_z(&self, a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> f32 {
         let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
         let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
-        let n = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]];
+        let n = [
+            e1[1] * e2[2] - e1[2] * e2[1],
+            e1[2] * e2[0] - e1[0] * e2[2],
+            e1[0] * e2[1] - e1[1] * e2[0],
+        ];
         let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-30);
         let (sy, cy) = self.yaw.sin_cos();
         let (sp, cp) = self.pitch.sin_cos();
@@ -199,7 +227,7 @@ pub struct Viewport {
     /// 3D surface opacity (`0.0..=1.0`, default `1.0`)
     pub surface_alpha: f32,
     /// optional interior volume mesh & nodal values for cross-section slicing on the clip plane
-    pub slice_mesh: Option<Arc<SimplexMesh>>,
+    pub slice_mesh: Option<Arc<MixedDiscretisation>>,
     pub slice_values: Option<Arc<Vec<f32>>>,
     /// deformation exaggeration scale badge & undeformed wireframe toggle
     pub deformation_scale: Option<f32>,
@@ -317,7 +345,12 @@ impl Default for Viewport {
 /// Shades a colour by the cosine `k` between the face normal and the view direction.
 pub(crate) fn shade(c: Color32, k: f32) -> Color32 {
     let f = 0.35 + 0.65 * k;
-    Color32::from_rgba_unmultiplied((c.r() as f32 * f) as u8, (c.g() as f32 * f) as u8, (c.b() as f32 * f) as u8, c.a())
+    Color32::from_rgba_unmultiplied(
+        (c.r() as f32 * f) as u8,
+        (c.g() as f32 * f) as u8,
+        (c.b() as f32 * f) as u8,
+        c.a(),
+    )
 }
 
 pub(crate) fn point_in_tri(p: Pos2, a: Pos2, b: Pos2, c: Pos2) -> Option<[f32; 3]> {
@@ -338,14 +371,31 @@ pub(crate) fn point_in_tri(p: Pos2, a: Pos2, b: Pos2, c: Pos2) -> Option<[f32; 3
 
 fn dist_to_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
     let ab = b - a;
-    let t = if ab.length_sq() > 0.0 { ((p - a).dot(ab) / ab.length_sq()).clamp(0.0, 1.0) } else { 0.0 };
+    let t = if ab.length_sq() > 0.0 {
+        ((p - a).dot(ab) / ab.length_sq()).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     (a + ab * t - p).length()
 }
 
-fn text_halo(painter: &egui::Painter, pos: Pos2, text: &str, color: Color32, halo: Color32, size: f32) {
+fn text_halo(
+    painter: &egui::Painter,
+    pos: Pos2,
+    text: &str,
+    color: Color32,
+    halo: Color32,
+    size: f32,
+) {
     let font = FontId::proportional(size);
     for (dx, dy) in [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)] {
-        painter.text(pos + Vec2::new(dx, dy), Align2::CENTER_CENTER, text, font.clone(), halo);
+        painter.text(
+            pos + Vec2::new(dx, dy),
+            Align2::CENTER_CENTER,
+            text,
+            font.clone(),
+            halo,
+        );
     }
     painter.text(pos, Align2::CENTER_CENTER, text, font, color);
 }
@@ -371,7 +421,13 @@ fn pos_sample_hash(pts: &[[f32; 3]]) -> u64 {
     let mut h = mix(0x9e37_79b9_7f4a_7c15, pts.len() as u64);
     let step = (pts.len() / 16).max(1);
     for p in pts.iter().step_by(step) {
-        h = mix(h, mix(p[0].to_bits() as u64, mix(p[1].to_bits() as u64, p[2].to_bits() as u64)));
+        h = mix(
+            h,
+            mix(
+                p[0].to_bits() as u64,
+                mix(p[1].to_bits() as u64, p[2].to_bits() as u64),
+            ),
+        );
     }
     h
 }
@@ -406,6 +462,8 @@ fn edge_limit(is3d: bool) -> usize {
     }
 }
 
+type SlicePolyVert = ([f32; 3], f32, usize, usize);
+
 impl Viewport {
     pub fn set_view_preset(&mut self, preset: ViewPreset) {
         if self.cam.is3d {
@@ -417,7 +475,11 @@ impl Viewport {
         self.cam.zoom = (self.cam.zoom * factor).clamp(0.02, 1e5);
     }
 
-    fn clip_plane_params(&self, bbox: ([f32; 3], [f32; 3]), is3d: bool) -> Option<(usize, f32, bool, f32)> {
+    fn clip_plane_params(
+        &self,
+        bbox: ([f32; 3], [f32; 3]),
+        is3d: bool,
+    ) -> Option<(usize, f32, bool, f32)> {
         if !is3d {
             return None;
         }
@@ -434,13 +496,21 @@ impl Viewport {
         Some((ax, cut, self.clip_invert, span))
     }
 
-    pub fn show(&mut self, ui: &mut Ui, content: Content<'_>, picking: bool, ink: &Ink) -> ViewOutput {
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        content: Content<'_>,
+        picking: bool,
+        ink: &Ink,
+    ) -> ViewOutput {
         let size = ui.available_size().max(Vec2::splat(50.0));
         let (resp, painter) = ui.allocate_painter(size, Sense::click_and_drag());
         let rect = resp.rect;
         painter.rect_filled(rect, 0.0, ink.bg);
         let (bbox, is3d, has_content) = match &content {
-            Content::Mesh { view, .. } | Content::Field { view, .. } => (view.bbox, view.dim == 3, true),
+            Content::Mesh { view, .. } | Content::Field { view, .. } => {
+                (view.bbox, view.dim == 3, true)
+            }
             Content::Empty => (([0.0; 3], [1.0; 3]), false, false),
         };
         if ui.input(|i| i.pointer.secondary_pressed()) {
@@ -466,9 +536,23 @@ impl Viewport {
             self.pick_cycle_idx = 0;
         }
         if !has_content {
-            let msg = if self.meshing_active { "Meshing…" } else { "Build a geometry or open a file (File > Open, or drop it here)" };
-            let col = if self.meshing_active { ink.text } else { ink.muted };
-            painter.text(rect.center(), Align2::CENTER_CENTER, msg, FontId::proportional(15.0), col);
+            let msg = if self.meshing_active {
+                "Meshing…"
+            } else {
+                "Build a geometry or open a file (File > Open, or drop it here)"
+            };
+            let col = if self.meshing_active {
+                ink.text
+            } else {
+                ink.muted
+            };
+            painter.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                msg,
+                FontId::proportional(15.0),
+                col,
+            );
             return out;
         }
         if self.last_fit != self.fit_token || self.cam.is3d != is3d {
@@ -499,7 +583,9 @@ impl Viewport {
             } else {
                 self.cam.pan += d;
             }
-        } else if resp.dragged_by(egui::PointerButton::Middle) || resp.dragged_by(egui::PointerButton::Secondary) {
+        } else if resp.dragged_by(egui::PointerButton::Middle)
+            || resp.dragged_by(egui::PointerButton::Secondary)
+        {
             self.cam.pan += resp.drag_delta();
         }
         if resp.hovered() {
@@ -531,11 +617,24 @@ impl Viewport {
 
         match content {
             Content::Empty => {}
-            Content::Mesh { view, bc_colors, selected, show_edges, show_numbers, paint } => {
+            Content::Mesh {
+                view,
+                bc_colors,
+                selected,
+                show_edges,
+                show_numbers,
+                paint,
+            } => {
                 let view_key = if self.mesh_gen != 0 {
-                    mix(mix(0x1, self.mesh_gen), (view.tris.len() * 31 + view.points.len()) as u64)
+                    mix(
+                        mix(0x1, self.mesh_gen),
+                        (view.tris.len() * 31 + view.points.len()) as u64,
+                    )
                 } else {
-                    mix(mix(0x1, (view.tris.len() * 31 + view.points.len()) as u64), pos_sample_hash(&view.points))
+                    mix(
+                        mix(0x1, (view.tris.len() * 31 + view.points.len()) as u64),
+                        pos_sample_hash(&view.points),
+                    )
                 };
                 if self.isolate_view != view_key {
                     // another mesh: the isolated row of the legend belongs to the old one
@@ -549,7 +648,10 @@ impl Viewport {
                 let iso = self.isolate;
                 let mut key = view_key;
                 key = mix(key, is3d as u64);
-                key = mix(mix(mix(key, ink.mode as u64 + 11), paint.hash), iso.map_or(0, |s| s as u64 + 1));
+                key = mix(
+                    mix(mix(key, ink.mode as u64 + 11), paint.hash),
+                    iso.map_or(0, |s| s as u64 + 1),
+                );
                 let mut cs = 0u64;
                 for (l, c) in bc_colors {
                     cs = cs.wrapping_add(mix(*l as u64, u32::from_le_bytes(c.to_array()) as u64));
@@ -565,7 +667,10 @@ impl Viewport {
                     key = mix(key, *l as u64 + 3000);
                 }
                 if let Some((ax, cut, inv, _)) = clip {
-                    key = mix(mix(key, ax as u64 + 17), mix(cut.to_bits() as u64, inv as u64 + 3));
+                    key = mix(
+                        mix(key, ax as u64 + 17),
+                        mix(cut.to_bits() as u64, inv as u64 + 3),
+                    );
                     if let Some(sm) = &self.slice_mesh {
                         let sm_key = if self.slice_mesh_gen != 0 {
                             self.slice_mesh_gen
@@ -582,15 +687,49 @@ impl Viewport {
                         let base_colors: Vec<Color32> = view
                             .tri_label
                             .par_iter()
-                            .map(|&lab| mesh_tri_color(lab, is3d, bc_colors, selected, &self.ext_highlight_boundaries, &self.ext_highlight_domains, iso, paint, ink, accent_col))
+                            .map(|&lab| {
+                                mesh_tri_color(
+                                    lab,
+                                    is3d,
+                                    bc_colors,
+                                    selected,
+                                    &self.ext_highlight_boundaries,
+                                    &self.ext_highlight_domains,
+                                    iso,
+                                    paint,
+                                    ink,
+                                    accent_col,
+                                )
+                            })
                             .collect();
-                        self.rebuild_clip_mesh(&view.points, &view.tris, &base_colors, ax, cut, invert, span, self.slice_mesh.clone(), Some((paint, iso, ink)));
+                        self.rebuild_clip_mesh(
+                            &view.points,
+                            &view.tris,
+                            &base_colors,
+                            ax,
+                            cut,
+                            invert,
+                            span,
+                            self.slice_mesh.clone(),
+                            Some((paint, iso, ink)),
+                        );
                         self.clip_cache_key = ckey;
                     }
                     let pts = self.clip_pts.clone();
                     let cols = self.clip_tri_colors.clone();
                     let tris_slice = &self.clip_tris;
-                    let times = self.scene.update_opts(key, || SceneData { pos: pts, colors: Colors::PerTri(cols) }, tris_slice, &cam, center, alpha, false);
+                    let times = self.scene.update_opts(
+                        key,
+                        || SceneData {
+                            pos: pts,
+                            colors: Colors::PerTri(cols),
+                        },
+                        tris_slice,
+                        &cam,
+                        center,
+                        alpha,
+                        false,
+                    );
                     let _ = times;
                 } else {
                     let times = self.scene.update_opts(
@@ -599,9 +738,25 @@ impl Viewport {
                             let colors: Vec<Color32> = view
                                 .tri_label
                                 .par_iter()
-                                .map(|&lab| mesh_tri_color(lab, is3d, bc_colors, selected, &self.ext_highlight_boundaries, &self.ext_highlight_domains, iso, paint, ink, accent_col))
+                                .map(|&lab| {
+                                    mesh_tri_color(
+                                        lab,
+                                        is3d,
+                                        bc_colors,
+                                        selected,
+                                        &self.ext_highlight_boundaries,
+                                        &self.ext_highlight_domains,
+                                        iso,
+                                        paint,
+                                        ink,
+                                        accent_col,
+                                    )
+                                })
                                 .collect();
-                            SceneData { pos: Arc::new(view.points.clone()), colors: Colors::PerTri(Arc::new(colors)) }
+                            SceneData {
+                                pos: Arc::new(view.points.clone()),
+                                colors: Colors::PerTri(Arc::new(colors)),
+                            }
                         },
                         &view.tris,
                         &cam,
@@ -613,12 +768,27 @@ impl Viewport {
                         eprintln!("VIEWPORT mesh: {} tris, passes (ms) data {:?} rotation {:?} camera {:?}, total {:.2} ms", view.tris.len(), times.data.map(|x| (x * 10.0).round() / 10.0), times.rotation.map(|x| (x * 10.0).round() / 10.0), times.camera.map(|x| (x * 10.0).round() / 10.0), t_frame.elapsed().as_secs_f64() * 1e3);
                     }
                 }
-                let active_tris: &[[u32; 3]] = if clip.is_some() { &self.clip_tris } else { &view.tris };
+                let active_tris: &[[u32; 3]] = if clip.is_some() {
+                    &self.clip_tris
+                } else {
+                    &view.tris
+                };
                 painter.add(Shape::mesh(self.scene.mesh()));
                 let screen = self.scene.screen();
                 let depth = self.scene.depth();
-                let zmask = if is3d && (show_edges || show_numbers || !selected.is_empty() || !self.ext_highlight_boundaries.is_empty()) {
-                    Some(DepthMask::build(screen, depth, active_tris, self.scene.order(), rect))
+                let zmask = if is3d
+                    && (show_edges
+                        || show_numbers
+                        || !selected.is_empty()
+                        || !self.ext_highlight_boundaries.is_empty())
+                {
+                    Some(DepthMask::build(
+                        screen,
+                        depth,
+                        active_tris,
+                        self.scene.order(),
+                        rect,
+                    ))
                 } else {
                     None
                 };
@@ -628,9 +798,12 @@ impl Viewport {
                     if is3d {
                         if let Some((t_idx, _, _)) = self.scene.pick(active_tris, h) {
                             if clip.is_some() {
-                                if let Some(orig) = self.clip_orig_tri.get(t_idx).copied().flatten() {
+                                if let Some(orig) = self.clip_orig_tri.get(t_idx).copied().flatten()
+                                {
                                     self.hover_boundary = Some(view.tri_label[orig]);
-                                } else if let Some(dom) = self.clip_slice_domain.get(t_idx).copied().flatten() {
+                                } else if let Some(dom) =
+                                    self.clip_slice_domain.get(t_idx).copied().flatten()
+                                {
                                     self.hover_domain = Some(dom);
                                 }
                             } else {
@@ -649,27 +822,50 @@ impl Viewport {
                 }
 
                 // the hatch of slots 9 to 16 and of the absorbing layers (2D): thin diagonal lines over the solid fill
-                let hatched = |lab: i32| matches!(paint.style(lab), Style::Hatched(_) | Style::Pml(_)) && iso.is_none_or(|s| paint.slot(lab) == Some(s));
+                let hatched = |lab: i32| {
+                    matches!(paint.style(lab), Style::Hatched(_) | Style::Pml(_))
+                        && iso.is_none_or(|s| paint.slot(lab) == Some(s))
+                };
                 let has_hatch = !is3d && view.tri_label.iter().any(|&l| hatched(l));
                 if show_edges || has_hatch {
                     let limit = edge_limit(is3d);
-                    let vis = self.scene.visible_tris(active_tris, rect.min, rect.max, limit + 1);
+                    let vis = self
+                        .scene
+                        .visible_tris(active_tris, rect.min, rect.max, limit + 1);
                     if vis.len() <= limit {
                         if has_hatch {
                             let stroke = Stroke::new(1.0, with_alpha(ink.text, 200));
                             for &t in vis.iter().filter(|&&t| hatched(view.tri_label[t])) {
                                 let tri = view.tris[t];
-                                hatch_triangle(&painter, [screen[tri[0] as usize], screen[tri[1] as usize], screen[tri[2] as usize]], HATCH_SPACING, stroke);
+                                hatch_triangle(
+                                    &painter,
+                                    [
+                                        screen[tri[0] as usize],
+                                        screen[tri[1] as usize],
+                                        screen[tri[2] as usize],
+                                    ],
+                                    HATCH_SPACING,
+                                    stroke,
+                                );
                             }
                         }
                         if show_edges {
-                            let ekey = if clip.is_some() { self.clip_cache_key } else { view_key };
+                            let ekey = if clip.is_some() {
+                                self.clip_cache_key
+                            } else {
+                                view_key
+                            };
                             if self.mesh_edges_key != ekey {
-                                let filter = clip.is_some().then_some(self.clip_orig_tri.as_slice());
+                                let filter =
+                                    clip.is_some().then_some(self.clip_orig_tri.as_slice());
                                 self.mesh_edges = dedup_tri_edges(active_tris, filter);
                                 self.mesh_edges_key = ekey;
                             }
-                            let edge_alpha = if is3d { (45.0 * alpha).round() as u8 } else { 70 };
+                            let edge_alpha = if is3d {
+                                (45.0 * alpha).round() as u8
+                            } else {
+                                70
+                            };
                             let stroke = Stroke::new(0.5, with_alpha(ink.text, edge_alpha));
                             let dspan = zmask.as_ref().map_or(1.0, |m| m.depth_span());
                             for &[va_u, vb_u] in &self.mesh_edges {
@@ -710,7 +906,14 @@ impl Viewport {
                         }
                     }
                     if !hl_labs.is_empty() {
-                        draw_boundary_outline_3d(&painter, view, screen, depth, zmask.as_ref(), &hl_labs);
+                        draw_boundary_outline_3d(
+                            &painter,
+                            view,
+                            screen,
+                            depth,
+                            zmask.as_ref(),
+                            &hl_labs,
+                        );
                     }
                 }
                 if !is3d {
@@ -722,15 +925,33 @@ impl Viewport {
                             self.outline_key = okey;
                         }
                         for e in &self.outline {
-                            painter.line_segment([screen[e[0] as usize], screen[e[1] as usize]], Stroke::new(2.0, ink.line));
+                            painter.line_segment(
+                                [screen[e[0] as usize], screen[e[1] as usize]],
+                                Stroke::new(2.0, ink.line),
+                            );
                         }
                     }
                     for (seg, &lab) in view.segs.iter().zip(&view.seg_label) {
                         let (a, b) = (screen[seg[0] as usize], screen[seg[1] as usize]);
                         let sel = selected.contains(&lab);
-                        let hl = self.hover_boundary == Some(lab) || self.ext_highlight_boundaries.contains(&lab);
-                        let width = if sel { 4.0 } else if hl { 3.5 } else if bc_colors.contains_key(&lab) { 3.0 } else { 1.6 };
-                        let col = if sel { accent_col } else if hl { ink.line } else { bc_colors.get(&lab).copied().unwrap_or(ink.muted) };
+                        let hl = self.hover_boundary == Some(lab)
+                            || self.ext_highlight_boundaries.contains(&lab);
+                        let width = if sel {
+                            4.0
+                        } else if hl {
+                            3.5
+                        } else if bc_colors.contains_key(&lab) {
+                            3.0
+                        } else {
+                            1.6
+                        };
+                        let col = if sel {
+                            accent_col
+                        } else if hl {
+                            ink.line
+                        } else {
+                            bc_colors.get(&lab).copied().unwrap_or(ink.muted)
+                        };
                         // a casing in the canvas colour keeps a condition's line apart from a region fill of the same hue
                         if sel || hl || bc_colors.contains_key(&lab) {
                             painter.line_segment([a, b], Stroke::new(width + 2.0, ink.bg));
@@ -771,7 +992,10 @@ impl Viewport {
                             .anchors
                             .iter()
                             .map(|&(lab, p)| {
-                                let prio = if selected.contains(&lab) || self.hover_boundary == Some(lab) || self.ext_highlight_boundaries.contains(&lab) {
+                                let prio = if selected.contains(&lab)
+                                    || self.hover_boundary == Some(lab)
+                                    || self.ext_highlight_boundaries.contains(&lab)
+                                {
                                     0
                                 } else if bc_colors.contains_key(&lab) {
                                     1
@@ -821,7 +1045,11 @@ impl Viewport {
                             let mut labels: Vec<i32> = Vec::new();
                             for (t_idx, _, _) in hits {
                                 let lab = if clip.is_some() {
-                                    self.clip_orig_tri.get(t_idx).copied().flatten().map(|o| view.tri_label[o])
+                                    self.clip_orig_tri
+                                        .get(t_idx)
+                                        .copied()
+                                        .flatten()
+                                        .map(|o| view.tri_label[o])
                                 } else {
                                     Some(view.tri_label[t_idx])
                                 };
@@ -832,7 +1060,10 @@ impl Viewport {
                                 }
                             }
                             if !labels.is_empty() {
-                                if self.pick_cycle_pos.is_some_and(|prev| (p - prev).length() <= 4.0) {
+                                if self
+                                    .pick_cycle_pos
+                                    .is_some_and(|prev| (p - prev).length() <= 4.0)
+                                {
                                     self.pick_cycle_idx = (self.pick_cycle_idx + 1) % labels.len();
                                 } else {
                                     self.pick_cycle_pos = Some(p);
@@ -850,30 +1081,53 @@ impl Viewport {
                 }
                 if let Some(h) = hover {
                     if let Some(l) = self.hover_boundary {
-                        let bname = self.boundary_names.get(&l).map(|s| s.as_str()).filter(|s| !s.is_empty());
+                        let bname = self
+                            .boundary_names
+                            .get(&l)
+                            .map(|s| s.as_str())
+                            .filter(|s| !s.is_empty());
                         out.probe = Some(match bname {
                             Some(n) => format!("{n} (boundary {l})"),
                             None => format!("boundary {l}"),
                         });
                     } else if let Some(d) = self.hover_domain {
-                        let dname = self.domain_names.get(&d).map(|s| s.as_str()).filter(|s| !s.is_empty());
+                        let dname = self
+                            .domain_names
+                            .get(&d)
+                            .map(|s| s.as_str())
+                            .filter(|s| !s.is_empty());
                         let prefix = match dname {
                             Some(n) => format!("{n} (region {d})"),
                             None => format!("region {d}"),
                         };
                         if view.dim == 2 {
                             let w = cam.unproject_2d(h, center);
-                            out.probe = Some(format!("{prefix}  ({}, {})", format_coord(w[0]), format_coord(w[1])));
+                            out.probe = Some(format!(
+                                "{prefix}  ({}, {})",
+                                format_coord(w[0]),
+                                format_coord(w[1])
+                            ));
                         } else {
                             out.probe = Some(prefix);
                         }
                     } else if !view.tris.is_empty() && view.dim == 2 {
                         let w = cam.unproject_2d(h, center);
-                        out.probe = Some(format!("({}, {})", format_coord(w[0]), format_coord(w[1])));
+                        out.probe =
+                            Some(format!("({}, {})", format_coord(w[0]), format_coord(w[1])));
                     }
                 }
             }
-            Content::Field { display, view, values, range, cmap, unit, title, warp, show_edges } => {
+            Content::Field {
+                display,
+                view,
+                values,
+                range,
+                cmap,
+                unit,
+                title,
+                warp,
+                show_edges,
+            } => {
                 let (lo, hi) = range;
                 if let Some((_, s)) = warp {
                     if s > 0.0 {
@@ -890,7 +1144,11 @@ impl Viewport {
                             painter.line_segment([a, b], u_stroke);
                         }
                     } else {
-                        let ukey = if self.mesh_gen != 0 { mix(0x0D3F, self.mesh_gen) } else { mix(0x0D3F, pos_sample_hash(&view.points)) };
+                        let ukey = if self.mesh_gen != 0 {
+                            mix(0x0D3F, self.mesh_gen)
+                        } else {
+                            mix(0x0D3F, pos_sample_hash(&view.points))
+                        };
                         if self.undeformed_edges_key != ukey {
                             self.undeformed_edges = undeformed_edges_3d(view);
                             self.undeformed_edges_key = ukey;
@@ -907,11 +1165,21 @@ impl Viewport {
                 }
 
                 let disp_key = if self.result_gen != 0 {
-                    mix(mix(0x2, self.result_gen), (display.tris.len() * 31 + display.points.len()) as u64)
+                    mix(
+                        mix(0x2, self.result_gen),
+                        (display.tris.len() * 31 + display.points.len()) as u64,
+                    )
                 } else {
-                    mix(mix(0x2, (display.tris.len() * 31 + display.points.len()) as u64), pos_sample_hash(&display.points))
+                    mix(
+                        mix(0x2, (display.tris.len() * 31 + display.points.len()) as u64),
+                        pos_sample_hash(&display.points),
+                    )
                 };
-                let val_key = if self.values_gen != 0 { mix(self.values_gen, values.len() as u64) } else { sample_hash(values) };
+                let val_key = if self.values_gen != 0 {
+                    mix(self.values_gen, values.len() as u64)
+                } else {
+                    sample_hash(values)
+                };
                 let mut key = mix(disp_key, val_key);
                 key = mix(mix(key, lo.to_bits() as u64), hi.to_bits() as u64);
                 key = mix(key, cmap as u64);
@@ -919,7 +1187,10 @@ impl Viewport {
                     key = mix(mix(key, sample_hash(d)), s.to_bits() as u64);
                 }
                 if let Some((ax, cut, inv, _)) = clip {
-                    key = mix(mix(key, ax as u64 + 17), mix(cut.to_bits() as u64, inv as u64 + 3));
+                    key = mix(
+                        mix(key, ax as u64 + 17),
+                        mix(cut.to_bits() as u64, inv as u64 + 3),
+                    );
                     if let Some(sm) = &self.slice_mesh {
                         let sm_key = if self.slice_mesh_gen != 0 {
                             self.slice_mesh_gen
@@ -937,30 +1208,84 @@ impl Viewport {
                     let ckey = mix(key, 0xF1E1);
                     if self.clip_cache_key != ckey {
                         let pos: Vec<[f32; 3]> = match warp {
-                            Some((d, s)) => display.points.par_iter().enumerate().map(|(i, p)| [p[0] + s * d[3 * i], p[1] + s * d[3 * i + 1], p[2] + s * d[3 * i + 2]]).collect(),
+                            Some((d, s)) => display
+                                .points
+                                .par_iter()
+                                .enumerate()
+                                .map(|(i, p)| {
+                                    [
+                                        p[0] + s * d[3 * i],
+                                        p[1] + s * d[3 * i + 1],
+                                        p[2] + s * d[3 * i + 2],
+                                    ]
+                                })
+                                .collect(),
                             None => display.points.clone(),
                         };
                         let span = if hi > lo { hi - lo } else { 1.0 };
-                        let colors: Vec<Color32> = values.par_iter().map(|&v| cmap.sample((v - lo) / span)).collect();
-                        self.rebuild_clip_field(&pos, &display.tris, values, &colors, ax, cut, invert, span_clip, lo, span, cmap);
+                        let colors: Vec<Color32> = values
+                            .par_iter()
+                            .map(|&v| cmap.sample((v - lo) / span))
+                            .collect();
+                        self.rebuild_clip_field(
+                            &pos,
+                            &display.tris,
+                            values,
+                            &colors,
+                            ax,
+                            cut,
+                            invert,
+                            span_clip,
+                            lo,
+                            span,
+                            cmap,
+                        );
                         self.clip_cache_key = ckey;
                     }
                     let pts = self.clip_pts.clone();
                     let cols = self.clip_vert_colors.clone();
                     let tris_slice = &self.clip_tris;
-                    let times = self.scene.update_opts(key, || SceneData { pos: pts, colors: Colors::PerVertex(cols) }, tris_slice, &cam, center, alpha, false);
+                    let times = self.scene.update_opts(
+                        key,
+                        || SceneData {
+                            pos: pts,
+                            colors: Colors::PerVertex(cols),
+                        },
+                        tris_slice,
+                        &cam,
+                        center,
+                        alpha,
+                        false,
+                    );
                     let _ = times;
                 } else {
                     let times = self.scene.update_opts(
                         key,
                         || {
                             let pos: Vec<[f32; 3]> = match warp {
-                                Some((d, s)) => display.points.par_iter().enumerate().map(|(i, p)| [p[0] + s * d[3 * i], p[1] + s * d[3 * i + 1], p[2] + s * d[3 * i + 2]]).collect(),
+                                Some((d, s)) => display
+                                    .points
+                                    .par_iter()
+                                    .enumerate()
+                                    .map(|(i, p)| {
+                                        [
+                                            p[0] + s * d[3 * i],
+                                            p[1] + s * d[3 * i + 1],
+                                            p[2] + s * d[3 * i + 2],
+                                        ]
+                                    })
+                                    .collect(),
                                 None => display.points.clone(),
                             };
                             let span = if hi > lo { hi - lo } else { 1.0 };
-                            let colors: Vec<Color32> = values.par_iter().map(|&v| cmap.sample((v - lo) / span)).collect();
-                            SceneData { pos: Arc::new(pos), colors: Colors::PerVertex(Arc::new(colors)) }
+                            let colors: Vec<Color32> = values
+                                .par_iter()
+                                .map(|&v| cmap.sample((v - lo) / span))
+                                .collect();
+                            SceneData {
+                                pos: Arc::new(pos),
+                                colors: Colors::PerVertex(Arc::new(colors)),
+                            }
                         },
                         &display.tris,
                         &cam,
@@ -972,7 +1297,11 @@ impl Viewport {
                         eprintln!("VIEWPORT field: {} tris, passes (ms) data {:?} rotation {:?} camera {:?}, total {:.2} ms", display.tris.len(), times.data.map(|x| (x * 10.0).round() / 10.0), times.rotation.map(|x| (x * 10.0).round() / 10.0), times.camera.map(|x| (x * 10.0).round() / 10.0), t_frame.elapsed().as_secs_f64() * 1e3);
                     }
                 }
-                let active_tris: &[[u32; 3]] = if clip.is_some() { &self.clip_tris } else { &display.tris };
+                let active_tris: &[[u32; 3]] = if clip.is_some() {
+                    &self.clip_tris
+                } else {
+                    &display.tris
+                };
                 painter.add(Shape::mesh(self.scene.mesh()));
                 let screen = self.scene.screen();
                 let depth = self.scene.depth();
@@ -991,7 +1320,11 @@ impl Viewport {
                     if self.field_edges_key != vkey {
                         let mut mapped = Vec::with_capacity(view.tris.len());
                         for tri in &view.tris {
-                            let (a, b, c) = (self.vmap[tri[0] as usize], self.vmap[tri[1] as usize], self.vmap[tri[2] as usize]);
+                            let (a, b, c) = (
+                                self.vmap[tri[0] as usize],
+                                self.vmap[tri[1] as usize],
+                                self.vmap[tri[2] as usize],
+                            );
                             if a != u32::MAX && b != u32::MAX && c != u32::MAX {
                                 mapped.push([a, b, c]);
                             }
@@ -1001,7 +1334,17 @@ impl Viewport {
                     }
                     let limit = edge_limit(is3d);
                     let stroke = Stroke::new(0.6, Color32::from_black_alpha(110));
-                    let zmask = if is3d { Some(DepthMask::build(screen, depth, active_tris, self.scene.order(), rect)) } else { None };
+                    let zmask = if is3d {
+                        Some(DepthMask::build(
+                            screen,
+                            depth,
+                            active_tris,
+                            self.scene.order(),
+                            rect,
+                        ))
+                    } else {
+                        None
+                    };
                     let dspan = zmask.as_ref().map_or(1.0, |m| m.depth_span());
                     let scene_pos = self.scene.pos();
                     let mut drawn = 0usize;
@@ -1012,7 +1355,10 @@ impl Viewport {
                         if !(rect.contains(sa) || rect.contains(sb)) {
                             continue;
                         }
-                        if clip.is_some() && !(point_kept_by_clip(scene_pos[ia], clip) && point_kept_by_clip(scene_pos[ib], clip)) {
+                        if clip.is_some()
+                            && !(point_kept_by_clip(scene_pos[ia], clip)
+                                && point_kept_by_clip(scene_pos[ib], clip))
+                        {
                             continue;
                         }
                         drawn += 1;
@@ -1036,36 +1382,68 @@ impl Viewport {
                 if let Some(h) = hover {
                     if let Some((t_idx, l, _)) = self.scene.pick(active_tris, h) {
                         let tri = active_tris[t_idx];
-                        let val_slice: &[f32] = if clip.is_some() { &self.clip_vert_vals } else { values };
-                        let v = l[0] * val_slice[tri[0] as usize] + l[1] * val_slice[tri[1] as usize] + l[2] * val_slice[tri[2] as usize];
+                        let val_slice: &[f32] = if clip.is_some() {
+                            &self.clip_vert_vals
+                        } else {
+                            values
+                        };
+                        let v = l[0] * val_slice[tri[0] as usize]
+                            + l[1] * val_slice[tri[1] as usize]
+                            + l[2] * val_slice[tri[2] as usize];
                         let scene_pos = self.scene.pos();
                         let wp = [
-                            l[0] * scene_pos[tri[0] as usize][0] + l[1] * scene_pos[tri[1] as usize][0] + l[2] * scene_pos[tri[2] as usize][0],
-                            l[0] * scene_pos[tri[0] as usize][1] + l[1] * scene_pos[tri[1] as usize][1] + l[2] * scene_pos[tri[2] as usize][1],
-                            l[0] * scene_pos[tri[0] as usize][2] + l[1] * scene_pos[tri[1] as usize][2] + l[2] * scene_pos[tri[2] as usize][2],
+                            l[0] * scene_pos[tri[0] as usize][0]
+                                + l[1] * scene_pos[tri[1] as usize][0]
+                                + l[2] * scene_pos[tri[2] as usize][0],
+                            l[0] * scene_pos[tri[0] as usize][1]
+                                + l[1] * scene_pos[tri[1] as usize][1]
+                                + l[2] * scene_pos[tri[2] as usize][1],
+                            l[0] * scene_pos[tri[0] as usize][2]
+                                + l[1] * scene_pos[tri[1] as usize][2]
+                                + l[2] * scene_pos[tri[2] as usize][2],
                         ];
-                        let orig = if clip.is_some() { self.clip_orig_tri.get(t_idx).copied().flatten() } else { Some(t_idx) };
+                        let orig = if clip.is_some() {
+                            self.clip_orig_tri.get(t_idx).copied().flatten()
+                        } else {
+                            Some(t_idx)
+                        };
                         let region_suffix = if let Some(ot) = orig {
                             if let Some(&lab) = display.tri_label.get(ot) {
                                 if is3d {
                                     self.hover_boundary = Some(lab);
-                                    self.boundary_names.get(&lab).filter(|s| !s.is_empty()).map(|s| format!(" · {s}"))
+                                    self.boundary_names
+                                        .get(&lab)
+                                        .filter(|s| !s.is_empty())
+                                        .map(|s| format!(" · {s}"))
                                 } else {
                                     self.hover_domain = Some(lab);
-                                    self.domain_names.get(&lab).filter(|s| !s.is_empty()).map(|s| format!(" · {s}"))
+                                    self.domain_names
+                                        .get(&lab)
+                                        .filter(|s| !s.is_empty())
+                                        .map(|s| format!(" · {s}"))
                                 }
                             } else {
                                 None
                             }
-                        } else if let Some(dom) = self.clip_slice_domain.get(t_idx).copied().flatten() {
+                        } else if let Some(dom) =
+                            self.clip_slice_domain.get(t_idx).copied().flatten()
+                        {
                             self.hover_domain = Some(dom);
-                            self.domain_names.get(&dom).filter(|s| !s.is_empty()).map(|s| format!(" · {s}"))
+                            self.domain_names
+                                .get(&dom)
+                                .filter(|s| !s.is_empty())
+                                .map(|s| format!(" · {s}"))
                         } else {
                             None
                         };
                         let val_str = format_probe_val(v, unit);
                         let coords = if is3d {
-                            format!("({}, {}, {})", format_coord(wp[0]), format_coord(wp[1]), format_coord(wp[2]))
+                            format!(
+                                "({}, {}, {})",
+                                format_coord(wp[0]),
+                                format_coord(wp[1]),
+                                format_coord(wp[2])
+                            )
                         } else {
                             format!("({}, {})", format_coord(wp[0]), format_coord(wp[1]))
                         };
@@ -1088,24 +1466,51 @@ impl Viewport {
         // Top canvas banners (picking, preview stale, deformation exaggeration)
         let mut banner_y = 12.0;
         if picking {
-            draw_banner(&painter, rect, banner_y, "Click a boundary in the model · Esc to cancel", accent_col, ink);
+            draw_banner(
+                &painter,
+                rect,
+                banner_y,
+                "Click a boundary in the model · Esc to cancel",
+                accent_col,
+                ink,
+            );
             banner_y += 28.0;
         }
         if self.preview_stale {
-            draw_banner(&painter, rect, banner_y, "Preview (not meshed) · Build mesh", rgb(tokens::ACTIVITY.get(ink.mode)), ink);
+            draw_banner(
+                &painter,
+                rect,
+                banner_y,
+                "Preview (not meshed) · Build mesh",
+                rgb(tokens::ACTIVITY.get(ink.mode)),
+                ink,
+            );
             banner_y += 28.0;
         }
         if let Some(scale) = deform_badge_scale {
             let _ = banner_y;
-            draw_banner(&painter, rect, banner_y, &format!("Deformation ×{} (exaggerated)", format_scale(scale)), accent_col, ink);
+            draw_banner(
+                &painter,
+                rect,
+                banner_y,
+                &format!("Deformation ×{} (exaggerated)", format_scale(scale)),
+                accent_col,
+                ink,
+            );
         }
 
         if let Some(text) = &out.probe {
             if let Some(h) = hover {
-                let galley = painter.layout_no_wrap(text.clone(), FontId::monospace(12.0), ink.text);
+                let galley =
+                    painter.layout_no_wrap(text.clone(), FontId::monospace(12.0), ink.text);
                 let r = clamp_tooltip_rect(h, galley.size() + Vec2::new(10.0, 6.0), rect);
                 painter.rect_filled(r, 4.0, with_alpha(ink.chip, 235));
-                painter.rect_stroke(r, 4.0, Stroke::new(1.0, with_alpha(ink.text, 90)), egui::StrokeKind::Inside);
+                painter.rect_stroke(
+                    r,
+                    4.0,
+                    Stroke::new(1.0, with_alpha(ink.text, 90)),
+                    egui::StrokeKind::Inside,
+                );
                 painter.galley(r.min + Vec2::new(5.0, 3.0), galley, ink.text);
             }
         }
@@ -1115,12 +1520,134 @@ impl Viewport {
             } else {
                 "drag: pan · right-click: menu · wheel: zoom · dbl-click: fit"
             };
-            painter.text(rect.left_bottom() + Vec2::new(8.0, -6.0), Align2::LEFT_BOTTOM, hint, FontId::proportional(11.0), ink.muted);
+            painter.text(
+                rect.left_bottom() + Vec2::new(8.0, -6.0),
+                Align2::LEFT_BOTTOM,
+                hint,
+                FontId::proportional(11.0),
+                ink.muted,
+            );
         }
         out
     }
 
-    fn ensure_tet_bounds(&mut self, sm: &SimplexMesh) -> Arc<Vec<[f32; 6]>> {
+    fn mixed_cell_corners_and_edges(ct: CellType) -> Option<(usize, &'static [[usize; 2]])> {
+        const TET_EDGES: [[usize; 2]; 6] = [[0, 1], [0, 2], [0, 3], [1, 2], [1, 3], [2, 3]];
+        const PRISM_EDGES: [[usize; 2]; 9] = [
+            [0, 1],
+            [1, 2],
+            [2, 0],
+            [3, 4],
+            [4, 5],
+            [5, 3],
+            [0, 3],
+            [1, 4],
+            [2, 5],
+        ];
+        const HEX_EDGES: [[usize; 2]; 12] = [
+            [0, 1],
+            [1, 2],
+            [2, 3],
+            [3, 0],
+            [4, 5],
+            [5, 6],
+            [6, 7],
+            [7, 4],
+            [0, 4],
+            [1, 5],
+            [2, 6],
+            [3, 7],
+        ];
+        match ct {
+            CellType::Tet => Some((4, &TET_EDGES)),
+            CellType::Prism => Some((6, &PRISM_EDGES)),
+            CellType::Hex => Some((8, &HEX_EDGES)),
+            _ => None,
+        }
+    }
+
+    fn slice_mixed_cell_polygon(
+        sm: &MixedDiscretisation,
+        cell_idx: usize,
+        cut: f32,
+        ax: usize,
+    ) -> Option<Vec<SlicePolyVert>> {
+        let (n_corners, edges) = Self::mixed_cell_corners_and_edges(sm.cell_type(cell_idx))?;
+        let vs = sm.cell(cell_idx);
+        if vs.len() < n_corners {
+            return None;
+        }
+        let corners = &vs[..n_corners];
+        let mut pts = [[0.0_f32; 3]; 8];
+        let mut ds = [0.0_f32; 8];
+        let (mut has_neg, mut has_pos) = (false, false);
+        for (i, &v) in corners.iter().enumerate() {
+            let vi = v as usize;
+            let p = [
+                sm.points[3 * vi] as f32,
+                sm.points[3 * vi + 1] as f32,
+                sm.points[3 * vi + 2] as f32,
+            ];
+            let d = p[ax] - cut;
+            pts[i] = p;
+            ds[i] = d;
+            if d < 0.0 {
+                has_neg = true;
+            } else {
+                has_pos = true;
+            }
+        }
+        if !has_neg || !has_pos {
+            return None;
+        }
+        let mut max_edge_sq = 0.0_f32;
+        for &[eu, ev] in edges {
+            let (pu, pv) = (pts[eu], pts[ev]);
+            let dx = pu[0] - pv[0];
+            let dy = pu[1] - pv[1];
+            let dz = pu[2] - pv[2];
+            max_edge_sq = max_edge_sq.max(dx * dx + dy * dy + dz * dz);
+        }
+        let eps_sq = (1e-10 * max_edge_sq).max(1e-24);
+        let mut poly: Vec<SlicePolyVert> = Vec::with_capacity(6);
+        for &[eu, ev] in edges {
+            if (ds[eu] < 0.0) == (ds[ev] < 0.0) {
+                continue;
+            }
+            let (u, v) = (corners[eu] as usize, corners[ev] as usize);
+            let t = ds[eu] / (ds[eu] - ds[ev]);
+            let (pu, pv) = (pts[eu], pts[ev]);
+            let pt = [
+                pu[0] + t * (pv[0] - pu[0]),
+                pu[1] + t * (pv[1] - pu[1]),
+                pu[2] + t * (pv[2] - pu[2]),
+            ];
+            if poly.iter().any(|(q, _, _, _)| {
+                let dx = pt[0] - q[0];
+                let dy = pt[1] - q[1];
+                let dz = pt[2] - q[2];
+                dx * dx + dy * dy + dz * dz <= eps_sq
+            }) {
+                continue;
+            }
+            poly.push((pt, t, u, v));
+        }
+        if poly.len() < 3 {
+            return None;
+        }
+        let (a1, a2) = ((ax + 1) % 3, (ax + 2) % 3);
+        let inv_k = 1.0 / (poly.len() as f32);
+        let c1: f32 = poly.iter().map(|(p, _, _, _)| p[a1]).sum::<f32>() * inv_k;
+        let c2: f32 = poly.iter().map(|(p, _, _, _)| p[a2]).sum::<f32>() * inv_k;
+        poly.sort_by(|(pa, _, _, _), (pb, _, _, _)| {
+            let ang_a = (pa[a2] - c2).atan2(pa[a1] - c1);
+            let ang_b = (pb[a2] - c2).atan2(pb[a1] - c1);
+            ang_a.total_cmp(&ang_b)
+        });
+        Some(poly)
+    }
+
+    fn ensure_cell_bounds(&mut self, sm: &MixedDiscretisation) -> Arc<Vec<[f32; 6]>> {
         let sm_key = if self.slice_mesh_gen != 0 {
             self.slice_mesh_gen
         } else {
@@ -1132,8 +1659,8 @@ impl Viewport {
                 .map(|c| {
                     let mut lo = [f32::INFINITY; 3];
                     let mut hi = [f32::NEG_INFINITY; 3];
-                    for k in 0..4 {
-                        let vi = sm.cells[4 * c + k] as usize;
+                    for &vi in sm.cell(c) {
+                        let vi = vi as usize;
                         for d in 0..3 {
                             let x = sm.points[3 * vi + d] as f32;
                             lo[d] = lo[d].min(x);
@@ -1159,7 +1686,7 @@ impl Viewport {
         cut: f32,
         invert: bool,
         span: f32,
-        slice_mesh: Option<Arc<SimplexMesh>>,
+        slice_mesh: Option<Arc<MixedDiscretisation>>,
         slice_paint: Option<(&Paint, Option<usize>, &Ink)>,
     ) {
         let mut out_pts = pts.to_vec();
@@ -1169,10 +1696,20 @@ impl Viewport {
         let mut out_dom = Vec::with_capacity(tris.len());
         let eps = 1e-6 * span;
         let sd = |p: &[f32; 3]| if invert { cut - p[ax] } else { p[ax] - cut };
-        let lerp_p = |a: [f32; 3], b: [f32; 3], t: f32| [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1]), a[2] + t * (b[2] - a[2])];
+        let lerp_p = |a: [f32; 3], b: [f32; 3], t: f32| {
+            [
+                a[0] + t * (b[0] - a[0]),
+                a[1] + t * (b[1] - a[1]),
+                a[2] + t * (b[2] - a[2]),
+            ]
+        };
 
         for (t_idx, &tri) in tris.iter().enumerate() {
-            let ds = [sd(&pts[tri[0] as usize]), sd(&pts[tri[1] as usize]), sd(&pts[tri[2] as usize])];
+            let ds = [
+                sd(&pts[tri[0] as usize]),
+                sd(&pts[tri[1] as usize]),
+                sd(&pts[tri[2] as usize]),
+            ];
             let inside = [ds[0] <= eps, ds[1] <= eps, ds[2] <= eps];
             let n_in = inside.iter().filter(|&&b| b).count();
             let col = tri_colors[t_idx];
@@ -1224,7 +1761,7 @@ impl Viewport {
         if let (Some(sm), Some((paint, iso, ink))) = (slice_mesh, slice_paint) {
             if sm.dim == 3 {
                 type FlatSliceTri = ([f32; 3], [f32; 3], [f32; 3], i32, Color32);
-                let bounds = self.ensure_tet_bounds(&sm);
+                let bounds = self.ensure_cell_bounds(&sm);
                 let cell_indices: Vec<usize> = (0..sm.n_cells()).collect();
                 let chunks: Vec<Vec<FlatSliceTri>> = cell_indices
                     .par_chunks(1024)
@@ -1235,38 +1772,19 @@ impl Viewport {
                             if b[ax + 3] < cut || b[ax] >= cut {
                                 continue;
                             }
-                            let vs = [sm.cells[4 * c] as usize, sm.cells[4 * c + 1] as usize, sm.cells[4 * c + 2] as usize, sm.cells[4 * c + 3] as usize];
-                            let mut neg = [(0usize, [0.0f32; 3], 0.0f32); 4];
-                            let mut pos = [(0usize, [0.0f32; 3], 0.0f32); 4];
-                            let (mut nn, mut np_cnt) = (0, 0);
-                            for &v in &vs {
-                                let p = [sm.points[3 * v] as f32, sm.points[3 * v + 1] as f32, sm.points[3 * v + 2] as f32];
-                                let d = p[ax] - cut;
-                                if d < 0.0 {
-                                    neg[nn] = (v, p, d);
-                                    nn += 1;
-                                } else {
-                                    pos[np_cnt] = (v, p, d);
-                                    np_cnt += 1;
-                                }
-                            }
-                            if nn == 0 || np_cnt == 0 {
+                            let Some(poly) = Self::slice_mixed_cell_polygon(&sm, c, cut, ax) else {
                                 continue;
-                            }
-                            let lab = sm.cell_labels[c];
-                            let base = regions::fill(paint.style(lab), ink.mode);
-                            let col = if iso.is_some() && paint.slot(lab) != iso { dim(base, ink.bg) } else { base };
-                            let edge = |u: (usize, [f32; 3], f32), v: (usize, [f32; 3], f32)| -> [f32; 3] {
-                                let t = u.2 / (u.2 - v.2);
-                                lerp_p(u.1, v.1, t)
                             };
-                            if nn == 1 || np_cnt == 1 {
-                                let (a, b0, b1, b2) = if nn == 1 { (neg[0], pos[0], pos[1], pos[2]) } else { (pos[0], neg[0], neg[1], neg[2]) };
-                                local.push((edge(a, b0), edge(a, b1), edge(a, b2), lab, col));
+                            let lab = sm.cell_labels[c];
+                            let base_col = regions::fill(paint.style(lab), ink.mode);
+                            let col = if iso.is_some() && paint.slot(lab) != iso {
+                                dim(base_col, ink.bg)
                             } else {
-                                let (p0, p1, p2, p3) = (edge(neg[0], pos[0]), edge(neg[1], pos[0]), edge(neg[1], pos[1]), edge(neg[0], pos[1]));
-                                local.push((p0, p1, p2, lab, col));
-                                local.push((p0, p2, p3, lab, col));
+                                base_col
+                            };
+                            let p0 = poly[0].0;
+                            for i in 1..(poly.len() - 1) {
+                                local.push((p0, poly[i].0, poly[i + 1].0, lab, col));
                             }
                         }
                         local
@@ -1331,10 +1849,20 @@ impl Viewport {
         let mut out_dom = Vec::with_capacity(tris.len());
         let eps = 1e-6 * span_clip;
         let sd = |p: &[f32; 3]| if invert { cut - p[ax] } else { p[ax] - cut };
-        let lerp_p = |a: [f32; 3], b: [f32; 3], t: f32| [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1]), a[2] + t * (b[2] - a[2])];
+        let lerp_p = |a: [f32; 3], b: [f32; 3], t: f32| {
+            [
+                a[0] + t * (b[0] - a[0]),
+                a[1] + t * (b[1] - a[1]),
+                a[2] + t * (b[2] - a[2]),
+            ]
+        };
 
         for (t_idx, &tri) in tris.iter().enumerate() {
-            let ds = [sd(&pts[tri[0] as usize]), sd(&pts[tri[1] as usize]), sd(&pts[tri[2] as usize])];
+            let ds = [
+                sd(&pts[tri[0] as usize]),
+                sd(&pts[tri[1] as usize]),
+                sd(&pts[tri[2] as usize]),
+            ];
             let inside = [ds[0] <= eps, ds[1] <= eps, ds[2] <= eps];
             let n_in = inside.iter().filter(|&&b| b).count();
             match n_in {
@@ -1395,7 +1923,7 @@ impl Viewport {
             let np = sm.n_points();
             if sm.dim == 3 && sv.len() >= np {
                 type FieldSliceTri = ([f32; 3], f32, [f32; 3], f32, [f32; 3], f32, i32);
-                let bounds = self.ensure_tet_bounds(&sm);
+                let bounds = self.ensure_cell_bounds(&sm);
                 let cell_indices: Vec<usize> = (0..sm.n_cells()).collect();
                 let chunks: Vec<Vec<FieldSliceTri>> = cell_indices
                     .par_chunks(1024)
@@ -1406,39 +1934,18 @@ impl Viewport {
                             if b[ax + 3] < cut || b[ax] >= cut {
                                 continue;
                             }
-                            let vs = [sm.cells[4 * c] as usize, sm.cells[4 * c + 1] as usize, sm.cells[4 * c + 2] as usize, sm.cells[4 * c + 3] as usize];
-                            let mut neg = [(0usize, [0.0f32; 3], 0.0f32, 0.0f32); 4];
-                            let mut pos = [(0usize, [0.0f32; 3], 0.0f32, 0.0f32); 4];
-                            let (mut nn, mut np_cnt) = (0, 0);
-                            for &v in &vs {
-                                let p = [sm.points[3 * v] as f32, sm.points[3 * v + 1] as f32, sm.points[3 * v + 2] as f32];
-                                let d = p[ax] - cut;
-                                let val = sv[v];
-                                if d < 0.0 {
-                                    neg[nn] = (v, p, d, val);
-                                    nn += 1;
-                                } else {
-                                    pos[np_cnt] = (v, p, d, val);
-                                    np_cnt += 1;
-                                }
-                            }
-                            if nn == 0 || np_cnt == 0 {
+                            let Some(poly) = Self::slice_mixed_cell_polygon(&sm, c, cut, ax) else {
                                 continue;
-                            }
-                            let lab = sm.cell_labels[c];
-                            let edge = |u: (usize, [f32; 3], f32, f32), v: (usize, [f32; 3], f32, f32)| -> ([f32; 3], f32) {
-                                let t = u.2 / (u.2 - v.2);
-                                (lerp_p(u.1, v.1, t), u.3 + t * (v.3 - u.3))
                             };
-                            if nn == 1 || np_cnt == 1 {
-                                let (a, b0, b1, b2) = if nn == 1 { (neg[0], pos[0], pos[1], pos[2]) } else { (pos[0], neg[0], neg[1], neg[2]) };
-                                let ((p0, v0), (p1, v1), (p2, v2)) = (edge(a, b0), edge(a, b1), edge(a, b2));
+                            let lab = sm.cell_labels[c];
+                            let eval_v = |(pt, t, u, v): SlicePolyVert| -> ([f32; 3], f32) {
+                                (pt, sv[u] + t * (sv[v] - sv[u]))
+                            };
+                            let (p0, v0) = eval_v(poly[0]);
+                            for i in 1..(poly.len() - 1) {
+                                let (p1, v1) = eval_v(poly[i]);
+                                let (p2, v2) = eval_v(poly[i + 1]);
                                 local.push((p0, v0, p1, v1, p2, v2, lab));
-                            } else {
-                                let ((p0, v0), (p1, v1), (p2, v2), (p3, v3)) =
-                                    (edge(neg[0], pos[0]), edge(neg[1], pos[0]), edge(neg[1], pos[1]), edge(neg[0], pos[1]));
-                                local.push((p0, v0, p1, v1, p2, v2, lab));
-                                local.push((p0, v0, p2, v2, p3, v3, lab));
                             }
                         }
                         local
@@ -1490,12 +1997,26 @@ impl Viewport {
     }
 
     /// One row of the legend in `r`: swatch (hatch included), material, the region numbers; a click isolates the row (or brings everything back).
-    fn legend_row(&mut self, ui: &mut Ui, painter: &egui::Painter, r: Rect, row: &regions::Row, ink: &Ink, salt: &str) {
+    fn legend_row(
+        &mut self,
+        ui: &mut Ui,
+        painter: &egui::Painter,
+        r: Rect,
+        row: &regions::Row,
+        ink: &Ink,
+        salt: &str,
+    ) {
         let id = egui::Id::unique(salt).with(row.slot);
         let resp = ui.interact(r, id, Sense::click());
         let on = self.isolate == Some(row.slot);
-        let label = if row.labels.len() == 1 { row.name.clone() } else { format!("{} ({} regions)", row.name, row.labels.len()) };
-        resp.widget_info(|| WidgetInfo::selected(Role::Button, true, on, format!("Show only {label}")));
+        let label = if row.labels.len() == 1 {
+            row.name.clone()
+        } else {
+            format!("{} ({} regions)", row.name, row.labels.len())
+        };
+        resp.widget_info(|| {
+            WidgetInfo::selected(Role::Button, true, on, format!("Show only {label}"))
+        });
         if resp.clicked() {
             self.isolate = if on { None } else { Some(row.slot) };
         }
@@ -1506,37 +2027,101 @@ impl Viewport {
             painter.rect_stroke(r, 4.0, Stroke::new(2.0, ink.line), egui::StrokeKind::Inside);
         }
         // the swatch is drawn the way the canvas draws the slot, hatch included
-        let sw = Rect::from_min_size(r.min + Vec2::new(6.0, (r.height() - 14.0) / 2.0), Vec2::splat(14.0));
+        let sw = Rect::from_min_size(
+            r.min + Vec2::new(6.0, (r.height() - 14.0) / 2.0),
+            Vec2::splat(14.0),
+        );
         let style = row.style;
         painter.rect_filled(sw, 2.0, regions::fill(style, ink.mode));
         if matches!(style, Style::Hatched(_) | Style::Pml(_)) {
             let p = painter.with_clip_rect(sw);
-            hatch_triangle(&p, [sw.left_top(), sw.right_top(), sw.left_bottom()], 4.0, Stroke::new(1.0, ink.text));
-            hatch_triangle(&p, [sw.right_top(), sw.right_bottom(), sw.left_bottom()], 4.0, Stroke::new(1.0, ink.text));
+            hatch_triangle(
+                &p,
+                [sw.left_top(), sw.right_top(), sw.left_bottom()],
+                4.0,
+                Stroke::new(1.0, ink.text),
+            );
+            hatch_triangle(
+                &p,
+                [sw.right_top(), sw.right_bottom(), sw.left_bottom()],
+                4.0,
+                Stroke::new(1.0, ink.text),
+            );
         }
-        painter.rect_stroke(sw, 2.0, Stroke::new(1.0, with_alpha(ink.text, 120)), egui::StrokeKind::Inside);
-        let ids = row.labels.iter().take(4).map(|l| l.to_string()).collect::<Vec<_>>().join(", ") + if row.labels.len() > 4 { "…" } else { "" };
+        painter.rect_stroke(
+            sw,
+            2.0,
+            Stroke::new(1.0, with_alpha(ink.text, 120)),
+            egui::StrokeKind::Inside,
+        );
+        let ids = row
+            .labels
+            .iter()
+            .take(4)
+            .map(|l| l.to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+            + if row.labels.len() > 4 { "…" } else { "" };
         let name = crate::fmt::ellipsize(&row.name, 16);
-        painter.text(Pos2::new(sw.right() + 8.0, r.center().y), Align2::LEFT_CENTER, name, FontId::proportional(12.5), ink.text);
-        painter.text(Pos2::new(r.right() - 6.0, r.center().y), Align2::RIGHT_CENTER, ids, FontId::monospace(11.0), ink.muted);
-        let _ = resp.on_hover_text(format!("{label}: region {}\nClick to show only this; click again to show all.", row.labels.iter().map(|l| l.to_string()).collect::<Vec<_>>().join(", ")));
+        painter.text(
+            Pos2::new(sw.right() + 8.0, r.center().y),
+            Align2::LEFT_CENTER,
+            name,
+            FontId::proportional(12.5),
+            ink.text,
+        );
+        painter.text(
+            Pos2::new(r.right() - 6.0, r.center().y),
+            Align2::RIGHT_CENTER,
+            ids,
+            FontId::monospace(11.0),
+            ink.muted,
+        );
+        let _ = resp.on_hover_text(format!(
+            "{label}: region {}\nClick to show only this; click again to show all.",
+            row.labels
+                .iter()
+                .map(|l| l.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
     }
 
     /// Every row of the legend in a window that scrolls (the card of the canvas shows 12 and "N more"): the same rows, the same click to isolate.
     fn legend_list(&mut self, ui: &mut Ui, rect: Rect, paint: &Paint, ink: &Ink) {
         let mut open = true;
         let max_h = (rect.height() - 90.0).max(120.0);
-        egui::Window::new("All regions").open(&mut open).collapsible(false).resizable(false).default_pos(Pos2::new((rect.right() - 280.0).max(rect.left() + 8.0), rect.top() + 10.0)).show(ui.ctx(), |ui| {
-            ui.set_width(260.0);
-            ui.label(egui::RichText::new(format!("{} colour rows; click one to show only it", paint.rows.len())).weak().size(12.0));
-            egui::ScrollArea::vertical().max_height(max_h).show(ui, |ui| {
-                for row in &paint.rows {
-                    let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), Sense::hover());
-                    let painter = ui.painter().clone();
-                    self.legend_row(ui, &painter, r, row, ink, "nyx-legend-list-row");
-                }
+        egui::Window::new("All regions")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_pos(Pos2::new(
+                (rect.right() - 280.0).max(rect.left() + 8.0),
+                rect.top() + 10.0,
+            ))
+            .show(ui.ctx(), |ui| {
+                ui.set_width(260.0);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} colour rows; click one to show only it",
+                        paint.rows.len()
+                    ))
+                    .weak()
+                    .size(12.0),
+                );
+                egui::ScrollArea::vertical()
+                    .max_height(max_h)
+                    .show(ui, |ui| {
+                        for row in &paint.rows {
+                            let (r, _) = ui.allocate_exact_size(
+                                Vec2::new(ui.available_width(), 22.0),
+                                Sense::hover(),
+                            );
+                            let painter = ui.painter().clone();
+                            self.legend_row(ui, &painter, r, row, ink, "nyx-legend-list-row");
+                        }
+                    });
             });
-        });
         if !open {
             self.legend_all = false;
         }
@@ -1544,7 +2129,14 @@ impl Viewport {
 
     /// The legend of the regions at the top right of the canvas (2D): one row per colour slot with the regions that share it. A click on a row
     /// isolates it (the others fade, the row keeps an outline); a click on the same row, or on the empty canvas, brings everything back.
-    fn legend(&mut self, ui: &mut Ui, canvas: &egui::Response, rect: Rect, paint: &Paint, ink: &Ink) {
+    fn legend(
+        &mut self,
+        ui: &mut Ui,
+        canvas: &egui::Response,
+        rect: Rect,
+        paint: &Paint,
+        ink: &Ink,
+    ) {
         const ROW: f32 = 22.0;
         const SHOWN: usize = 12;
         let shown = paint.rows.len().min(SHOWN);
@@ -1554,26 +2146,52 @@ impl Viewport {
             return;
         }
         let height = (shown as f32 + if more > 0 { 1.0 } else { 0.0 }) * ROW + 8.0;
-        let card = Rect::from_min_size(Pos2::new(rect.right() - width - 10.0, rect.top() + 10.0), Vec2::new(width, height.min(rect.height() - 20.0)));
+        let card = Rect::from_min_size(
+            Pos2::new(rect.right() - width - 10.0, rect.top() + 10.0),
+            Vec2::new(width, height.min(rect.height() - 20.0)),
+        );
         let painter = ui.painter_at(rect);
         painter.rect_filled(card, 6.0, with_alpha(ink.chip, 235));
-        painter.rect_stroke(card, 6.0, Stroke::new(1.0, with_alpha(ink.text, 90)), egui::StrokeKind::Inside);
+        painter.rect_stroke(
+            card,
+            6.0,
+            Stroke::new(1.0, with_alpha(ink.text, 90)),
+            egui::StrokeKind::Inside,
+        );
         for (i, row) in paint.rows.iter().take(shown).enumerate() {
-            let r = Rect::from_min_size(card.min + Vec2::new(4.0, 4.0 + i as f32 * ROW), Vec2::new(width - 8.0, ROW));
+            let r = Rect::from_min_size(
+                card.min + Vec2::new(4.0, 4.0 + i as f32 * ROW),
+                Vec2::new(width - 8.0, ROW),
+            );
             if r.bottom() > card.bottom() {
                 break;
             }
             self.legend_row(ui, &painter, r, row, ink, "nyx-legend-row");
         }
         if more > 0 {
-            let r = Rect::from_min_size(card.min + Vec2::new(4.0, 4.0 + shown as f32 * ROW), Vec2::new(width - 8.0, ROW));
+            let r = Rect::from_min_size(
+                card.min + Vec2::new(4.0, 4.0 + shown as f32 * ROW),
+                Vec2::new(width - 8.0, ROW),
+            );
             if r.bottom() <= card.bottom() {
                 let resp = ui.interact(r, egui::Id::unique("nyx-legend-more"), Sense::click());
-                resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Show all {} colour rows", paint.rows.len())));
+                resp.widget_info(|| {
+                    WidgetInfo::labeled(
+                        Role::Button,
+                        true,
+                        format!("Show all {} colour rows", paint.rows.len()),
+                    )
+                });
                 if resp.hovered() {
                     painter.rect_filled(r, 4.0, with_alpha(ink.text, 20));
                 }
-                painter.text(Pos2::new(r.left() + 8.0, r.center().y), Align2::LEFT_CENTER, format!("{more} more…"), FontId::proportional(12.5), ink.text);
+                painter.text(
+                    Pos2::new(r.left() + 8.0, r.center().y),
+                    Align2::LEFT_CENTER,
+                    format!("{more} more…"),
+                    FontId::proportional(12.5),
+                    ink.text,
+                );
                 if resp.clicked() {
                     self.legend_all = true;
                 }
@@ -1584,7 +2202,12 @@ impl Viewport {
             self.legend_list(ui, rect, paint, ink);
         }
         // a click on the empty canvas (not on a row) clears the isolation
-        if canvas.clicked() && self.isolate.is_some() && canvas.interact_pointer_pos().is_some_and(|p| !card.contains(p)) {
+        if canvas.clicked()
+            && self.isolate.is_some()
+            && canvas
+                .interact_pointer_pos()
+                .is_some_and(|p| !card.contains(p))
+        {
             self.isolate = None;
         }
     }
@@ -1604,12 +2227,22 @@ fn chip(painter: &egui::Painter, at: Pos2, text: &str, ink: &Ink) {
     let galley = painter.layout_no_wrap(text.to_string(), FontId::proportional(12.0), ink.text);
     let r = Rect::from_center_size(at, Vec2::new(galley.size().x.max(10.0) + 10.0, 18.0));
     painter.rect_filled(r, 9.0, ink.chip);
-    painter.rect_stroke(r, 9.0, Stroke::new(1.0, with_alpha(ink.text, 140)), egui::StrokeKind::Inside);
+    painter.rect_stroke(
+        r,
+        9.0,
+        Stroke::new(1.0, with_alpha(ink.text, 140)),
+        egui::StrokeKind::Inside,
+    );
     painter.galley(r.center() - galley.size() / 2.0, galley, ink.text);
 }
 
 /// 1 px lines at 45 degrees, `spacing` apart on one grid for the whole canvas (so neighbouring triangles join their lines), clipped to the triangle.
-pub(crate) fn hatch_triangle(painter: &egui::Painter, tri: [Pos2; 3], spacing: f32, stroke: Stroke) {
+pub(crate) fn hatch_triangle(
+    painter: &egui::Painter,
+    tri: [Pos2; 3],
+    spacing: f32,
+    stroke: Stroke,
+) {
     for s in hatch_segments(tri, spacing) {
         painter.line_segment(s, stroke);
     }
@@ -1661,7 +2294,11 @@ fn slot_outline(view: &ViewMesh, paint: &Paint, slot: usize) -> Vec<[u32; 2]> {
             *c = c.saturating_add(1);
         }
     }
-    let mut out: Vec<[u32; 2]> = count.into_iter().filter(|(_, c)| *c == 1).map(|((p, q), _)| [p, q]).collect();
+    let mut out: Vec<[u32; 2]> = count
+        .into_iter()
+        .filter(|(_, c)| *c == 1)
+        .map(|((p, q), _)| [p, q])
+        .collect();
     out.sort_unstable();
     out
 }
@@ -1670,8 +2307,16 @@ fn slot_outline(view: &ViewMesh, paint: &Paint, slot: usize) -> Vec<[u32; 2]> {
 fn region_anchors(view: &ViewMesh) -> Vec<(i32, [f32; 3])> {
     let mut acc: HashMap<i32, Vec<[f32; 3]>> = HashMap::new();
     for (tri, &lab) in view.tris.iter().zip(&view.tri_label) {
-        let (a, b, c) = (view.points[tri[0] as usize], view.points[tri[1] as usize], view.points[tri[2] as usize]);
-        acc.entry(lab).or_default().push([(a[0] + b[0] + c[0]) / 3.0, (a[1] + b[1] + c[1]) / 3.0, (a[2] + b[2] + c[2]) / 3.0]);
+        let (a, b, c) = (
+            view.points[tri[0] as usize],
+            view.points[tri[1] as usize],
+            view.points[tri[2] as usize],
+        );
+        acc.entry(lab).or_default().push([
+            (a[0] + b[0] + c[0]) / 3.0,
+            (a[1] + b[1] + c[1]) / 3.0,
+            (a[2] + b[2] + c[2]) / 3.0,
+        ]);
     }
     nearest_to_mean(acc)
 }
@@ -1682,13 +2327,25 @@ fn label_anchors(view: &ViewMesh) -> Vec<(i32, [f32; 3])> {
     let mut acc: HashMap<i32, Vec<[f32; 3]>> = HashMap::new();
     if view.dim == 3 {
         for (tri, &lab) in view.tris.iter().zip(&view.tri_label) {
-            let (a, b, c) = (view.points[tri[0] as usize], view.points[tri[1] as usize], view.points[tri[2] as usize]);
-            acc.entry(lab).or_default().push([(a[0] + b[0] + c[0]) / 3.0, (a[1] + b[1] + c[1]) / 3.0, (a[2] + b[2] + c[2]) / 3.0]);
+            let (a, b, c) = (
+                view.points[tri[0] as usize],
+                view.points[tri[1] as usize],
+                view.points[tri[2] as usize],
+            );
+            acc.entry(lab).or_default().push([
+                (a[0] + b[0] + c[0]) / 3.0,
+                (a[1] + b[1] + c[1]) / 3.0,
+                (a[2] + b[2] + c[2]) / 3.0,
+            ]);
         }
     } else {
         for (seg, &lab) in view.segs.iter().zip(&view.seg_label) {
             let (a, b) = (view.points[seg[0] as usize], view.points[seg[1] as usize]);
-            acc.entry(lab).or_default().push([(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0, (a[2] + b[2]) / 2.0]);
+            acc.entry(lab).or_default().push([
+                (a[0] + b[0]) / 2.0,
+                (a[1] + b[1]) / 2.0,
+                (a[2] + b[2]) / 2.0,
+            ]);
         }
     }
     nearest_to_mean(acc)
@@ -1700,9 +2357,17 @@ fn nearest_to_mean(acc: HashMap<i32, Vec<[f32; 3]>>) -> Vec<(i32, [f32; 3])> {
         .into_iter()
         .map(|(lab, pts)| {
             let n = pts.len() as f32;
-            let mean = pts.iter().fold([0.0f32; 3], |s, p| [s[0] + p[0] / n, s[1] + p[1] / n, s[2] + p[2] / n]);
-            let d2 = |p: &[f32; 3]| (p[0] - mean[0]).powi(2) + (p[1] - mean[1]).powi(2) + (p[2] - mean[2]).powi(2);
-            let best = pts.iter().min_by(|a, b| d2(a).total_cmp(&d2(b))).copied().unwrap_or(mean);
+            let mean = pts.iter().fold([0.0f32; 3], |s, p| {
+                [s[0] + p[0] / n, s[1] + p[1] / n, s[2] + p[2] / n]
+            });
+            let d2 = |p: &[f32; 3]| {
+                (p[0] - mean[0]).powi(2) + (p[1] - mean[1]).powi(2) + (p[2] - mean[2]).powi(2)
+            };
+            let best = pts
+                .iter()
+                .min_by(|a, b| d2(a).total_cmp(&d2(b)))
+                .copied()
+                .unwrap_or(mean);
             (lab, best)
         })
         .collect();
@@ -1742,7 +2407,11 @@ fn mesh_tri_color(
             Some(c) => *c,
             None => {
                 let c = regions::fill(paint.style(lab), ink.mode);
-                if iso.is_some() && paint.slot(lab) != iso { dim(c, ink.bg) } else { c }
+                if iso.is_some() && paint.slot(lab) != iso {
+                    dim(c, ink.bg)
+                } else {
+                    c
+                }
             }
         };
         if selected.contains(&lab) {
@@ -1754,7 +2423,11 @@ fn mesh_tri_color(
         }
     } else {
         let c = regions::fill(paint.style(lab), ink.mode);
-        let c = if iso.is_some() && paint.slot(lab) != iso { dim(c, ink.bg) } else { c };
+        let c = if iso.is_some() && paint.slot(lab) != iso {
+            dim(c, ink.bg)
+        } else {
+            c
+        };
         if ext_hl_dom.contains(&lab) {
             blend_color(c, ink.text, 0.18)
         } else {
@@ -1788,7 +2461,13 @@ fn draw_boundary_outline_3d(
             if cnt == 1 {
                 let (ua, va) = (u as usize, v as usize);
                 if let Some(zm) = zmask {
-                    if !zm.is_edge_visible(screen[ua], depth[ua], screen[va], depth[va], 0.015 * dspan) {
+                    if !zm.is_edge_visible(
+                        screen[ua],
+                        depth[ua],
+                        screen[va],
+                        depth[va],
+                        0.015 * dspan,
+                    ) {
                         continue;
                     }
                 }
@@ -1815,7 +2494,11 @@ fn undeformed_edges_3d(view: &ViewMesh) -> Vec<[u32; 2]> {
                 .or_insert((lab, 0));
         }
     }
-    let mut out: Vec<[u32; 2]> = edge_labs.into_iter().filter(|(_, (_, kind))| *kind == 0 || *kind == 2).map(|((u, v), _)| [u, v]).collect();
+    let mut out: Vec<[u32; 2]> = edge_labs
+        .into_iter()
+        .filter(|(_, (_, kind))| *kind == 0 || *kind == 2)
+        .map(|((u, v), _)| [u, v])
+        .collect();
     if out.is_empty() && view.tris.len() <= 2000 {
         for tri in &view.tris {
             for (a, b) in [(0, 1), (1, 2), (2, 0)] {
@@ -1897,10 +2580,20 @@ fn clamp_tooltip_rect(h: Pos2, size: Vec2, rect: Rect) -> Rect {
     Rect::from_min_size(pos, size)
 }
 
-fn draw_banner(painter: &egui::Painter, rect: Rect, y_offset: f32, text: &str, border: Color32, ink: &Ink) {
+fn draw_banner(
+    painter: &egui::Painter,
+    rect: Rect,
+    y_offset: f32,
+    text: &str,
+    border: Color32,
+    ink: &Ink,
+) {
     let galley = painter.layout_no_wrap(text.to_string(), FontId::proportional(12.5), ink.text);
     let sz = galley.size() + Vec2::new(18.0, 8.0);
-    let x = (rect.center().x - sz.x * 0.5).clamp(rect.left() + 8.0, (rect.right() - sz.x - 8.0).max(rect.left() + 8.0));
+    let x = (rect.center().x - sz.x * 0.5).clamp(
+        rect.left() + 8.0,
+        (rect.right() - sz.x - 8.0).max(rect.left() + 8.0),
+    );
     let y = (rect.top() + y_offset).min((rect.bottom() - sz.y - 8.0).max(rect.top() + 4.0));
     let r = Rect::from_min_size(Pos2::new(x, y), sz);
     painter.rect_filled(r, 12.0, with_alpha(ink.chip, 240));
@@ -1908,9 +2601,20 @@ fn draw_banner(painter: &egui::Painter, rect: Rect, y_offset: f32, text: &str, b
     painter.galley(r.min + Vec2::new(9.0, 4.0), galley, ink.text);
 }
 
-fn draw_colorbar(painter: &egui::Painter, rect: Rect, range: (f32, f32), cmap: Colormap, unit: &str, title: &str, ink: &Ink) {
+fn draw_colorbar(
+    painter: &egui::Painter,
+    rect: Rect,
+    range: (f32, f32),
+    cmap: Colormap,
+    unit: &str,
+    title: &str,
+    ink: &Ink,
+) {
     let w = 16.0;
-    let bar = Rect::from_min_max(Pos2::new(rect.right() - 90.0, rect.top() + 40.0), Pos2::new(rect.right() - 90.0 + w, rect.bottom() - 60.0));
+    let bar = Rect::from_min_max(
+        Pos2::new(rect.right() - 90.0, rect.top() + 40.0),
+        Pos2::new(rect.right() - 90.0 + w, rect.bottom() - 60.0),
+    );
     if bar.height() < 40.0 {
         return;
     }
@@ -1920,26 +2624,59 @@ fn draw_colorbar(painter: &egui::Painter, rect: Rect, range: (f32, f32), cmap: C
         let t = i as f32 / n as f32;
         let y = bar.bottom() - t * bar.height();
         let c = cmap.sample(t);
-        mesh.vertices.push(Vertex { pos: Pos2::new(bar.left(), y), uv: WHITE_UV, color: c });
-        mesh.vertices.push(Vertex { pos: Pos2::new(bar.right(), y), uv: WHITE_UV, color: c });
+        mesh.vertices.push(Vertex {
+            pos: Pos2::new(bar.left(), y),
+            uv: WHITE_UV,
+            color: c,
+        });
+        mesh.vertices.push(Vertex {
+            pos: Pos2::new(bar.right(), y),
+            uv: WHITE_UV,
+            color: c,
+        });
         if i > 0 {
             let b = (2 * i) as u32;
-            mesh.indices.extend_from_slice(&[b - 2, b - 1, b, b - 1, b + 1, b]);
+            mesh.indices
+                .extend_from_slice(&[b - 2, b - 1, b, b - 1, b + 1, b]);
         }
     }
     painter.add(Shape::mesh(mesh));
-    painter.rect_stroke(bar, 0.0, Stroke::new(1.0, ink.muted), egui::StrokeKind::Outside);
+    painter.rect_stroke(
+        bar,
+        0.0,
+        Stroke::new(1.0, ink.muted),
+        egui::StrokeKind::Outside,
+    );
     let font = FontId::monospace(11.0);
     let txt = ink.text;
     for (i, t) in [0.0f32, 0.25, 0.5, 0.75, 1.0].iter().enumerate() {
         let v = range.0 + (range.1 - range.0) * t;
         let y = bar.bottom() - t * bar.height();
-        painter.line_segment([Pos2::new(bar.right(), y), Pos2::new(bar.right() + 4.0, y)], Stroke::new(1.0, txt));
+        painter.line_segment(
+            [Pos2::new(bar.right(), y), Pos2::new(bar.right() + 4.0, y)],
+            Stroke::new(1.0, txt),
+        );
         let _ = i;
-        painter.text(Pos2::new(bar.right() + 6.0, y), Align2::LEFT_CENTER, format_value(v), font.clone(), txt);
+        painter.text(
+            Pos2::new(bar.right() + 6.0, y),
+            Align2::LEFT_CENTER,
+            format_value(v),
+            font.clone(),
+            txt,
+        );
     }
-    let header = if unit.is_empty() { title.to_string() } else { format!("{title} [{unit}]") };
-    painter.text(Pos2::new(bar.left(), bar.top() - 18.0), Align2::LEFT_BOTTOM, header, FontId::proportional(12.0), ink.text);
+    let header = if unit.is_empty() {
+        title.to_string()
+    } else {
+        format!("{title} [{unit}]")
+    };
+    painter.text(
+        Pos2::new(bar.left(), bar.top() - 18.0),
+        Align2::LEFT_BOTTOM,
+        header,
+        FontId::proportional(12.0),
+        ink.text,
+    );
 }
 
 pub fn format_value(v: f32) -> String {
@@ -1970,12 +2707,25 @@ fn draw_arrow(painter: &egui::Painter, from: Pos2, to: Pos2, stroke: Stroke, hea
 
 fn draw_axes_2d(painter: &egui::Painter, rect: Rect, ink: &Ink) {
     let o = rect.left_bottom() + Vec2::new(22.0, -34.0);
-    for (dir, idx, name) in [(Vec2::new(28.0, 0.0), 0, "x"), (Vec2::new(0.0, -28.0), 2, "z")] {
+    for (dir, idx, name) in [
+        (Vec2::new(28.0, 0.0), 0, "x"),
+        (Vec2::new(0.0, -28.0), 2, "z"),
+    ] {
         let base_col = crate::theme::axis_colour(idx);
-        let col = if ink.mode == crate::tokens::Mode::Light { shade(base_col, 0.4) } else { base_col };
+        let col = if ink.mode == crate::tokens::Mode::Light {
+            shade(base_col, 0.4)
+        } else {
+            base_col
+        };
         let tip = o + dir;
         draw_arrow(painter, o, tip, Stroke::new(1.8, col), 6.0);
-        painter.text(tip + dir.normalized() * 8.0, Align2::CENTER_CENTER, name, FontId::proportional(12.0), col);
+        painter.text(
+            tip + dir.normalized() * 8.0,
+            Align2::CENTER_CENTER,
+            name,
+            FontId::proportional(12.0),
+            col,
+        );
     }
 }
 
@@ -1986,14 +2736,28 @@ fn draw_triad(painter: &egui::Painter, rect: Rect, cam: &Camera, ink: &Ink) {
     c2.pan = Vec2::ZERO;
     c2.zoom = 1.0;
     c2.base_scale = 30.0;
-    for (axis, col, name) in [([1.0, 0.0, 0.0], crate::theme::axis_colour(0), "x"), ([0.0, 1.0, 0.0], crate::theme::axis_colour(1), "y"), ([0.0, 0.0, 1.0], crate::theme::axis_colour(2), "z")] {
+    for (axis, col, name) in [
+        ([1.0, 0.0, 0.0], crate::theme::axis_colour(0), "x"),
+        ([0.0, 1.0, 0.0], crate::theme::axis_colour(1), "y"),
+        ([0.0, 0.0, 1.0], crate::theme::axis_colour(2), "z"),
+    ] {
         // the axis colours are the convention (x red, y green, z blue); on a light canvas they are darkened to stay readable
-        let col = if ink.mode == crate::tokens::Mode::Light { shade(col, 0.4) } else { col };
+        let col = if ink.mode == crate::tokens::Mode::Light {
+            shade(col, 0.4)
+        } else {
+            col
+        };
         let (p, _) = c2.project(axis, Pos2::ZERO);
         let tip = o + p.to_vec2();
         draw_arrow(painter, o, tip, Stroke::new(2.0, col), 6.0);
         if p.to_vec2().length() > 1e-3 {
-            painter.text(tip + (p.to_vec2().normalized() * 8.0), Align2::CENTER_CENTER, name, FontId::proportional(12.0), col);
+            painter.text(
+                tip + (p.to_vec2().normalized() * 8.0),
+                Align2::CENTER_CENTER,
+                name,
+                FontId::proportional(12.0),
+                col,
+            );
         }
     }
 }
@@ -2028,8 +2792,21 @@ fn draw_scale_bar(painter: &egui::Painter, rect: Rect, cam: &Camera, ink: &Ink) 
     let stroke = Stroke::new(1.5, ink.text);
     painter.line_segment([Pos2::new(x0, y), Pos2::new(x0 + bar_px, y)], stroke);
     painter.line_segment([Pos2::new(x0, y - 4.0), Pos2::new(x0, y + 4.0)], stroke);
-    painter.line_segment([Pos2::new(x0 + bar_px, y - 4.0), Pos2::new(x0 + bar_px, y + 4.0)], stroke);
-    text_halo(painter, Pos2::new(x0 + bar_px * 0.5, y - 10.0), &label, ink.text, ink.bg, 11.0);
+    painter.line_segment(
+        [
+            Pos2::new(x0 + bar_px, y - 4.0),
+            Pos2::new(x0 + bar_px, y + 4.0),
+        ],
+        stroke,
+    );
+    text_halo(
+        painter,
+        Pos2::new(x0 + bar_px * 0.5, y - 10.0),
+        &label,
+        ink.text,
+        ink.bg,
+        11.0,
+    );
 }
 
 #[cfg(test)]
@@ -2039,23 +2816,34 @@ mod tests {
     #[test]
     fn picking_finds_boundaries_in_2d_and_3d() {
         let p = femcore::meshing::geomdrive::plate(2.0, 1.0, 0.5).unwrap();
-        let view = ViewMesh::from_simplex(&p.mesh);
+        let pm = MixedDiscretisation::from_simplex_mesh(&p.mesh).unwrap();
+        let view = ViewMesh::from_mixed(&pm);
         let mut cam = Camera::default();
         cam.fit(view.bbox, Vec2::new(800.0, 600.0), false, 0.0);
         let c = Pos2::new(400.0, 300.0);
         let mut sc = Scene::default();
-        let data = |v: &ViewMesh| SceneData { pos: Arc::new(v.points.clone()), colors: Colors::PerTri(Arc::new(vec![Color32::GRAY; v.tris.len()])) };
+        let data = |v: &ViewMesh| SceneData {
+            pos: Arc::new(v.points.clone()),
+            colors: Colors::PerTri(Arc::new(vec![Color32::GRAY; v.tris.len()])),
+        };
         sc.update(1, || data(&view), &view.tris, &cam, c);
         // a point on the left edge (x = 0, second axis 0.5) is the boundary of x = 0, the bottom edge midpoint the boundary of z = 0
         let left = cam.project([0.0, 0.5, 0.0], c).0;
-        assert_eq!(pick_boundary(&sc, &view, left + Vec2::new(3.0, 0.0)), Some(p.xmin[0]));
+        assert_eq!(
+            pick_boundary(&sc, &view, left + Vec2::new(3.0, 0.0)),
+            Some(p.xmin[0])
+        );
         let bottom = cam.project([1.0, 0.0, 0.0], c).0;
-        assert_eq!(pick_boundary(&sc, &view, bottom + Vec2::new(0.0, -3.0)), Some(p.zmin[0]));
+        assert_eq!(
+            pick_boundary(&sc, &view, bottom + Vec2::new(0.0, -3.0)),
+            Some(p.zmin[0])
+        );
         let far = cam.project([1.0, 0.5, 0.0], c).0;
         assert_eq!(pick_boundary(&sc, &view, far), None);
 
         let b = femcore::meshing::geomdrive::block(1.0, 1.0, 1.0, 0.5, 2).unwrap();
-        let v3 = ViewMesh::from_simplex(&b.mesh);
+        let bm = MixedDiscretisation::from_simplex_mesh(&b.mesh).unwrap();
+        let v3 = ViewMesh::from_mixed(&bm);
         let mut cam = Camera::default();
         cam.fit(v3.bbox, Vec2::new(800.0, 600.0), true, 0.0);
         // looking from above (pitch 90 deg) the nearest facet at the centre is the top face (z = lz)
@@ -2070,11 +2858,12 @@ mod tests {
     #[test]
     fn label_anchors_sit_on_the_boundaries() {
         let p = femcore::meshing::geomdrive::plate(2.0, 1.0, 0.5).unwrap();
-        let view = ViewMesh::from_simplex(&p.mesh);
+        let pm = MixedDiscretisation::from_simplex_mesh(&p.mesh).unwrap();
+        let view = ViewMesh::from_mixed(&pm);
         let a = label_anchors(&view);
         let mut labels: Vec<i32> = a.iter().map(|x| x.0).collect();
         labels.sort();
-        assert_eq!(labels, p.mesh.boundary_labels());
+        assert_eq!(labels, pm.boundary_labels());
         // the boundary of x = 0 is anchored at x = 0, the boundary of x = lx at x = lx
         let at = |l: i32| a.iter().find(|x| x.0 == l).unwrap().1;
         assert!(at(p.xmin[0])[0].abs() < 1e-6 && (at(p.xmax[0])[0] - 2.0).abs() < 1e-6);
@@ -2087,7 +2876,11 @@ mod region_tests {
     use crate::tokens::Mode;
 
     fn tri() -> [Pos2; 3] {
-        [Pos2::new(10.0, 10.0), Pos2::new(70.0, 14.0), Pos2::new(30.0, 60.0)]
+        [
+            Pos2::new(10.0, 10.0),
+            Pos2::new(70.0, 14.0),
+            Pos2::new(30.0, 60.0),
+        ]
     }
 
     #[test]
@@ -2102,11 +2895,18 @@ mod region_tests {
                 let u = (p.x + p.y) * std::f32::consts::FRAC_1_SQRT_2 / 6.0;
                 assert!((u - u.round()).abs() < 1e-3, "{p:?} is off the grid ({u})");
                 // and on the triangle (barycentric coordinates are not negative)
-                assert!(point_in_tri(*p, t[0], t[1], t[2]).is_some(), "{p:?} is outside the triangle");
+                assert!(
+                    point_in_tri(*p, t[0], t[1], t[2]).is_some(),
+                    "{p:?} is outside the triangle"
+                );
             }
         }
         // a tiny triangle between two lines has none
-        let tiny = [Pos2::new(10.0, 10.0), Pos2::new(11.0, 10.0), Pos2::new(10.0, 11.0)];
+        let tiny = [
+            Pos2::new(10.0, 10.0),
+            Pos2::new(11.0, 10.0),
+            Pos2::new(10.0, 11.0),
+        ];
         assert!(hatch_segments(tiny, 6.0).len() <= 1);
         // a degenerate or non-finite triangle never panics
         assert!(hatch_segments([Pos2::new(f32::NAN, 0.0); 3], 6.0).is_empty());
@@ -2115,14 +2915,22 @@ mod region_tests {
     #[test]
     fn two_triangles_that_share_an_edge_join_their_hatch() {
         // a square cut along its diagonal: each line crossing the diagonal ends at the same point in both halves
-        let (a, b, c, d) = (Pos2::new(0.0, 0.0), Pos2::new(60.0, 0.0), Pos2::new(60.0, 60.0), Pos2::new(0.0, 60.0));
+        let (a, b, c, d) = (
+            Pos2::new(0.0, 0.0),
+            Pos2::new(60.0, 0.0),
+            Pos2::new(60.0, 60.0),
+            Pos2::new(0.0, 60.0),
+        );
         let s1 = hatch_segments([a, b, c], 6.0);
         let s2 = hatch_segments([a, c, d], 6.0);
         let near = |p: Pos2, q: Pos2| (p - q).length() < 0.01;
         let on_diag = |p: Pos2| (p.x - p.y).abs() < 0.01;
         for s in &s1 {
             for p in s.iter().filter(|p| on_diag(**p)) {
-                assert!(s2.iter().flatten().any(|q| near(*p, *q)), "{p:?} has no partner in the other triangle");
+                assert!(
+                    s2.iter().flatten().any(|q| near(*p, *q)),
+                    "{p:?} has no partner in the other triangle"
+                );
             }
         }
     }
@@ -2132,7 +2940,13 @@ mod region_tests {
         // two triangles of slot 0 forming a square, one triangle of slot 1 beside it
         let view = ViewMesh {
             dim: 2,
-            points: vec![[0.0; 3], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0], [2.0, 0.0, 0.0]],
+            points: vec![
+                [0.0; 3],
+                [1.0, 0.0, 0.0],
+                [1.0, 1.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [2.0, 0.0, 0.0],
+            ],
             tris: vec![[0, 1, 2], [0, 2, 3], [1, 4, 2]],
             tri_label: vec![1, 1, 2],
             segs: vec![],
@@ -2160,7 +2974,10 @@ mod region_tests {
         let c = Color32::from_rgb(0xC8, 0x32, 0x20);
         let d = dim(c, bg);
         assert_eq!(d.a(), 255);
-        assert!((i32::from(d.r()) - i32::from(bg.r())).abs() < (i32::from(c.r()) - i32::from(bg.r())).abs());
+        assert!(
+            (i32::from(d.r()) - i32::from(bg.r())).abs()
+                < (i32::from(c.r()) - i32::from(bg.r())).abs()
+        );
     }
 
     #[test]
@@ -2170,7 +2987,13 @@ mod region_tests {
             let (r, g, b) = (f32::from(c.r()), f32::from(c.g()), f32::from(c.b()));
             let (mx, mn) = (r.max(g).max(b), r.min(g).min(b));
             let d = mx - mn;
-            let h = if mx == r { ((g - b) / d).rem_euclid(6.0) } else if mx == g { (b - r) / d + 2.0 } else { (r - g) / d + 4.0 };
+            let h = if mx == r {
+                ((g - b) / d).rem_euclid(6.0)
+            } else if mx == g {
+                (b - r) / d + 2.0
+            } else {
+                (r - g) / d + 4.0
+            };
             h * 60.0
         };
         for mode in [Mode::Dark, Mode::Light] {
@@ -2179,7 +3002,12 @@ mod region_tests {
                 for k in [0.2, 0.6, 1.0] {
                     let s = shade(c, k);
                     let dh = (hue(c) - hue(s)).abs();
-                    assert!(dh.min(360.0 - dh) < 3.0, "{mode:?} slot {i} at {k}: hue {} -> {}", hue(c), hue(s));
+                    assert!(
+                        dh.min(360.0 - dh) < 3.0,
+                        "{mode:?} slot {i} at {k}: hue {} -> {}",
+                        hue(c),
+                        hue(s)
+                    );
                 }
             }
         }
@@ -2211,22 +3039,191 @@ mod region_tests {
     #[test]
     fn clip_and_interior_slice_generates_cut_cavity_tris() {
         let b = femcore::meshing::geomdrive::block(1.0, 1.0, 1.0, 0.5, 2).unwrap();
-        let view = ViewMesh::from_simplex(&b.mesh);
-        let mut vp = Viewport { clip_axis: Some(0), clip_offset: 0.5, ..Default::default() };
+        let bm = Arc::new(MixedDiscretisation::from_simplex_mesh(&b.mesh).unwrap());
+        let view = ViewMesh::from_mixed(&bm);
+        let mut vp = Viewport {
+            clip_axis: Some(0),
+            clip_offset: 0.5,
+            ..Default::default()
+        };
         let paint = regions::assign(&view.boundary_labels, |l| l.to_string(), false);
         let ink = crate::theme::ink_of(Mode::Dark);
-        let colors: Vec<Color32> = view.tri_label.iter().map(|&l| regions::fill(paint.style(l), ink.mode)).collect();
-        vp.rebuild_clip_mesh(&view.points, &view.tris, &colors, 0, 0.5, false, 1.0, Some(Arc::new(b.mesh.clone())), Some((&paint, None, &ink)));
+        let colors: Vec<Color32> = view
+            .tri_label
+            .iter()
+            .map(|&l| regions::fill(paint.style(l), ink.mode))
+            .collect();
+        vp.rebuild_clip_mesh(
+            &view.points,
+            &view.tris,
+            &colors,
+            0,
+            0.5,
+            false,
+            1.0,
+            Some(bm),
+            Some((&paint, None, &ink)),
+        );
         assert!(!vp.clip_tris.is_empty());
-        assert!(vp.clip_tris.iter().flatten().all(|&vi| vp.clip_pts[vi as usize][0] <= 0.5 + 1e-4));
-        assert!(vp.clip_orig_tri.iter().any(|o| o.is_none()), "interior slice triangles emitted");
-        assert!(vp.clip_slice_domain.iter().any(|d| d.is_some()), "interior slice domain recorded");
+        assert!(vp
+            .clip_tris
+            .iter()
+            .flatten()
+            .all(|&vi| vp.clip_pts[vi as usize][0] <= 0.5 + 1e-4));
+        assert!(
+            vp.clip_orig_tri.iter().any(|o| o.is_none()),
+            "interior slice triangles emitted"
+        );
+        assert!(
+            vp.clip_slice_domain.iter().any(|d| d.is_some()),
+            "interior slice domain recorded"
+        );
+    }
+
+    #[test]
+    fn clip_and_interior_slice_mixed_hex_prism_tet() {
+        let mut cm = femcore::mesh::cells::CellMesh::<3>::new();
+        cm.points = vec![
+            [0.0, 0.0, 0.0],  // 0
+            [1.0, 0.0, 0.0],  // 1
+            [1.0, 1.0, 0.0],  // 2
+            [0.0, 1.0, 0.0],  // 3
+            [0.0, 0.0, 1.0],  // 4
+            [1.0, 0.0, 1.0],  // 5
+            [1.0, 1.0, 1.0],  // 6
+            [0.0, 1.0, 1.0],  // 7
+            [2.0, 0.0, 0.0],  // 8
+            [2.0, 0.0, 1.0],  // 9
+            [-1.0, 0.0, 0.0], // 10
+            [-1.0, 1.0, 0.0], // 11
+        ];
+        cm.push_cell(CellType::Hex, &[0, 1, 2, 3, 4, 5, 6, 7], 1);
+        cm.push_cell(CellType::Prism, &[1, 8, 2, 5, 9, 6], 2);
+        cm.push_cell(CellType::Tet, &[0, 11, 10, 4], 3);
+        cm.push_facet(&[0, 3, 2, 1], 10);
+        cm.push_facet(&[4, 5, 6, 7], 11);
+        let mm = Arc::new(MixedDiscretisation::from_cell_mesh(&cm).unwrap());
+        let view = ViewMesh::from_mixed(&mm);
+
+        let mut vp = Viewport {
+            clip_axis: Some(2),
+            clip_offset: 0.5,
+            ..Default::default()
+        };
+        let paint = regions::assign(&view.boundary_labels, |l| l.to_string(), false);
+        let ink = crate::theme::ink_of(Mode::Dark);
+        let colors: Vec<Color32> = view
+            .tri_label
+            .iter()
+            .map(|&l| regions::fill(paint.style(l), ink.mode))
+            .collect();
+        vp.rebuild_clip_mesh(
+            &view.points,
+            &view.tris,
+            &colors,
+            2,
+            0.5,
+            false,
+            2.0,
+            Some(mm.clone()),
+            Some((&paint, None, &ink)),
+        );
+
+        let tri_area_xy = |t: [u32; 3]| -> f32 {
+            let a = vp.clip_pts[t[0] as usize];
+            let b = vp.clip_pts[t[1] as usize];
+            let c = vp.clip_pts[t[2] as usize];
+            0.5 * ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])).abs()
+        };
+        let mut area_by_dom = [0.0_f32; 4];
+        let mut slice_tris = 0usize;
+        for (idx, &tri) in vp.clip_tris.iter().enumerate() {
+            if let Some(dom) = vp.clip_slice_domain[idx] {
+                assert!(vp.clip_orig_tri[idx].is_none());
+                slice_tris += 1;
+                area_by_dom[dom as usize] += tri_area_xy(tri);
+            }
+        }
+        assert_eq!(
+            slice_tris, 4,
+            "expected 4 slice tris (2 hex + 1 prism + 1 tet), got {slice_tris}"
+        );
+        assert!(
+            (area_by_dom[1] - 1.0).abs() < 1e-4,
+            "hex slice area {}",
+            area_by_dom[1]
+        );
+        assert!(
+            (area_by_dom[2] - 0.5).abs() < 1e-4,
+            "prism slice area {}",
+            area_by_dom[2]
+        );
+        assert!(
+            (area_by_dom[3] - 0.125).abs() < 1e-4,
+            "tet slice area {}",
+            area_by_dom[3]
+        );
+
+        // Linear field slice test via rebuild_clip_field
+        let eval_lin = |x: f32, y: f32, z: f32| -> f32 { 2.0 * x - 3.0 * y + 5.0 * z + 1.0 };
+        let nodal_vals: Vec<f32> = (0..mm.n_points())
+            .map(|i| {
+                eval_lin(
+                    mm.points[3 * i] as f32,
+                    mm.points[3 * i + 1] as f32,
+                    mm.points[3 * i + 2] as f32,
+                )
+            })
+            .collect();
+        vp.slice_mesh = Some(mm);
+        vp.slice_values = Some(Arc::new(nodal_vals));
+        let cmap = crate::colormap::Colormap::Viridis;
+        let view_vals: Vec<f32> = view
+            .points
+            .iter()
+            .map(|p| eval_lin(p[0], p[1], p[2]))
+            .collect();
+        let vert_colors: Vec<Color32> = view_vals
+            .iter()
+            .map(|&v| cmap.sample((v + 10.0) / 20.0))
+            .collect();
+        vp.rebuild_clip_field(
+            &view.points,
+            &view.tris,
+            &view_vals,
+            &vert_colors,
+            2,
+            0.5,
+            false,
+            2.0,
+            -10.0,
+            20.0,
+            cmap,
+        );
+        let mut checked_slice_verts = 0usize;
+        for (idx, &tri) in vp.clip_tris.iter().enumerate() {
+            if vp.clip_slice_domain[idx].is_some() {
+                for &vi in &tri {
+                    let p = vp.clip_pts[vi as usize];
+                    let v = vp.clip_vert_vals[vi as usize];
+                    assert!((p[2] - 0.5).abs() < 1e-4, "slice z = {}", p[2]);
+                    assert!(
+                        (v - eval_lin(p[0], p[1], p[2])).abs() < 1e-4,
+                        "interpolated field {v} vs exact {}",
+                        eval_lin(p[0], p[1], p[2])
+                    );
+                    checked_slice_verts += 1;
+                }
+            }
+        }
+        assert!(checked_slice_verts > 0);
     }
 
     #[test]
     fn scene_pick_all_orders_front_to_back_for_cycling() {
         let b = femcore::meshing::geomdrive::block(1.0, 1.0, 1.0, 0.5, 2).unwrap();
-        let v3 = ViewMesh::from_simplex(&b.mesh);
+        let bm = MixedDiscretisation::from_simplex_mesh(&b.mesh).unwrap();
+        let v3 = ViewMesh::from_mixed(&bm);
         let mut cam = Camera::default();
         cam.fit(v3.bbox, Vec2::new(800.0, 600.0), true, 0.0);
         cam.pitch = std::f32::consts::FRAC_PI_2;
@@ -2234,10 +3231,23 @@ mod region_tests {
         let c = Pos2::new(400.0, 300.0);
         let mut sc = Scene::default();
         let ink = crate::theme::ink_of(Mode::Dark);
-        sc.update(1, || SceneData { pos: Arc::new(v3.points.clone()), colors: Colors::PerTri(Arc::new(vec![ink.text; v3.tris.len()])) }, &v3.tris, &cam, c);
+        sc.update(
+            1,
+            || SceneData {
+                pos: Arc::new(v3.points.clone()),
+                colors: Colors::PerTri(Arc::new(vec![ink.text; v3.tris.len()])),
+            },
+            &v3.tris,
+            &cam,
+            c,
+        );
         let mid = cam.project([0.5, 0.5, 1.0], c).0;
         let hits = sc.pick_all(&v3.tris, mid);
-        assert!(hits.len() >= 2, "expected front and back hits, got {}", hits.len());
+        assert!(
+            hits.len() >= 2,
+            "expected front and back hits, got {}",
+            hits.len()
+        );
         assert!(hits.windows(2).all(|w| w[0].2 <= w[1].2));
         assert_eq!(v3.tri_label[hits[0].0], b.zmax[0]);
         assert_eq!(v3.tri_label[hits.last().unwrap().0], b.zmin[0]);

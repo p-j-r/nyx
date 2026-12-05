@@ -11,7 +11,9 @@ use std::ops::Range;
 use nyx_engine::Engine;
 use ruff_python_ast::token::TokenKind;
 use ruff_python_ast::visitor::{self, Visitor};
-use ruff_python_ast::{Comprehension, Decorator, ExceptHandler, Expr, Parameters, Pattern, PySourceType, Stmt};
+use ruff_python_ast::{
+    Comprehension, Decorator, ExceptHandler, Expr, Parameters, Pattern, PySourceType, Stmt,
+};
 use ruff_text_size::{Ranged, TextRange};
 
 /// Semantic token class for `.nys` syntax highlighting.
@@ -93,7 +95,11 @@ pub fn highlight(src: &str, nyx_commands: Option<&HashSet<String>>) -> Highlight
         let r = tok.range();
         let start = r.start().to_usize() + bom_offset;
         let end = r.end().to_usize() + bom_offset;
-        if start < end && end <= src.len() && src.is_char_boundary(start) && src.is_char_boundary(end) {
+        if start < end
+            && end <= src.len()
+            && src.is_char_boundary(start)
+            && src.is_char_boundary(end)
+        {
             token_map.insert((start, end), class);
         }
     }
@@ -116,9 +122,14 @@ pub fn highlight(src: &str, nyx_commands: Option<&HashSet<String>>) -> Highlight
         let start = r.start().to_usize() + bom_offset;
         let end = r.end().to_usize() + bom_offset;
         let range = clamp_diagnostic_range(src, start, end);
-        diagnostics.push(DiagnosticSpan { range, message: err.error.to_string() });
+        diagnostics.push(DiagnosticSpan {
+            range,
+            message: err.error.to_string(),
+        });
     }
-    diagnostics.sort_by(|a, b| (a.range.start, a.range.end, &a.message).cmp(&(b.range.start, b.range.end, &b.message)));
+    diagnostics.sort_by(|a, b| {
+        (a.range.start, a.range.end, &a.message).cmp(&(b.range.start, b.range.end, &b.message))
+    });
     diagnostics.dedup();
 
     // Finalize spans: strictly sorted, non-overlapping, non-empty, UTF-8 char boundaries
@@ -127,7 +138,10 @@ pub fn highlight(src: &str, nyx_commands: Option<&HashSet<String>>) -> Highlight
     for ((start, end), class) in token_map {
         let s = start.max(last_end);
         if s < end && end <= src.len() && src.is_char_boundary(s) && src.is_char_boundary(end) {
-            spans.push(HighlightSpan { range: s..end, class });
+            spans.push(HighlightSpan {
+                range: s..end,
+                class,
+            });
             last_end = end;
         }
     }
@@ -219,8 +233,10 @@ fn is_all_caps(name: &str) -> bool {
 }
 
 fn is_nyx_builtin(name: &str) -> bool {
-    matches!(name, "where" | "material" | "region" | "trace" | "lnot" | "Sym")
-        || crate::trace::FUNCS_1.contains(&name)
+    matches!(
+        name,
+        "where" | "material" | "region" | "trace" | "lnot" | "Sym"
+    ) || crate::trace::FUNCS_1.contains(&name)
         || crate::trace::FUNCS_2.iter().any(|(n, _)| *n == name)
         || crate::trace::CONDS.iter().any(|(n, _)| *n == name)
 }
@@ -378,7 +394,12 @@ enum ScopeBinding {
 
 fn collect_param_names(params: &Parameters) -> HashSet<String> {
     let mut names = HashSet::new();
-    for p in params.posonlyargs.iter().chain(params.args.iter()).chain(params.kwonlyargs.iter()) {
+    for p in params
+        .posonlyargs
+        .iter()
+        .chain(params.args.iter())
+        .chain(params.kwonlyargs.iter())
+    {
         names.insert(p.parameter.name.to_string());
     }
     if let Some(v) = &params.vararg {
@@ -482,7 +503,11 @@ fn collect_scope_locals(stmts: &[Stmt]) -> HashSet<String> {
     locals
 }
 
-fn collect_stmts_bindings(stmts: &[Stmt], out: &mut HashSet<String>, excluded: &mut HashSet<String>) {
+fn collect_stmts_bindings(
+    stmts: &[Stmt],
+    out: &mut HashSet<String>,
+    excluded: &mut HashSet<String>,
+) {
     for stmt in stmts {
         match stmt {
             Stmt::FunctionDef(f) => {
@@ -568,7 +593,14 @@ fn collect_stmts_bindings(stmts: &[Stmt], out: &mut HashSet<String>, excluded: &
                         .asname
                         .as_ref()
                         .map(|a| a.as_str())
-                        .unwrap_or_else(|| alias.name.as_str().split('.').next().unwrap_or(alias.name.as_str()));
+                        .unwrap_or_else(|| {
+                            alias
+                                .name
+                                .as_str()
+                                .split('.')
+                                .next()
+                                .unwrap_or(alias.name.as_str())
+                        });
                     out.insert(bound.to_string());
                 }
             }
@@ -577,7 +609,11 @@ fn collect_stmts_bindings(stmts: &[Stmt], out: &mut HashSet<String>, excluded: &
                     if alias.name.as_str() == "*" {
                         continue;
                     }
-                    let bound = alias.asname.as_ref().map(|a| a.as_str()).unwrap_or(alias.name.as_str());
+                    let bound = alias
+                        .asname
+                        .as_ref()
+                        .map(|a| a.as_str())
+                        .unwrap_or(alias.name.as_str());
                     out.insert(bound.to_string());
                 }
             }
@@ -681,7 +717,10 @@ impl<'a> SemanticOverlay<'a> {
 
     fn visit_module_body(&mut self, body: &'a [Stmt]) {
         let locals = collect_scope_locals(body);
-        self.scopes.push(Scope { params: HashSet::new(), locals });
+        self.scopes.push(Scope {
+            params: HashSet::new(),
+            locals,
+        });
         self.mark_leading_docstring(body);
         for stmt in body {
             self.visit_stmt(stmt);
@@ -713,7 +752,12 @@ impl<'a> SemanticOverlay<'a> {
     }
 
     fn visit_parameters_in_enclosing_scope(&mut self, params: &'a Parameters) {
-        for p in params.posonlyargs.iter().chain(params.args.iter()).chain(params.kwonlyargs.iter()) {
+        for p in params
+            .posonlyargs
+            .iter()
+            .chain(params.args.iter())
+            .chain(params.kwonlyargs.iter())
+        {
             self.upgrade_token(p.parameter.name.range(), TokenClass::Parameter);
             if let Some(ann) = &p.parameter.annotation {
                 self.visit_expr(ann);
@@ -767,14 +811,21 @@ impl<'a> SemanticOverlay<'a> {
         }
     }
 
-    fn visit_comprehension_expr(&mut self, generators: &'a [Comprehension], visit_body: impl FnOnce(&mut Self)) {
+    fn visit_comprehension_expr(
+        &mut self,
+        generators: &'a [Comprehension],
+        visit_body: impl FnOnce(&mut Self),
+    ) {
         if let Some((first, rest)) = generators.split_first() {
             self.visit_expr(&first.iter);
             let mut locals = HashSet::new();
             for gen in generators {
                 collect_target_bindings(&gen.target, &mut locals);
             }
-            self.scopes.push(Scope { params: HashSet::new(), locals });
+            self.scopes.push(Scope {
+                params: HashSet::new(),
+                locals,
+            });
             self.visit_expr(&first.target);
             for cond in &first.ifs {
                 self.visit_expr(cond);
@@ -830,7 +881,10 @@ impl<'a> Visitor<'a> for SemanticOverlay<'a> {
                     self.visit_call_arguments(args);
                 }
                 let locals = collect_scope_locals(&c.body);
-                self.scopes.push(Scope { params: HashSet::new(), locals });
+                self.scopes.push(Scope {
+                    params: HashSet::new(),
+                    locals,
+                });
                 self.mark_leading_docstring(&c.body);
                 for s in &c.body {
                     self.visit_stmt(s);
@@ -850,7 +904,10 @@ impl<'a> Visitor<'a> for SemanticOverlay<'a> {
                 } else {
                     HashSet::new()
                 };
-                self.scopes.push(Scope { params, locals: HashSet::new() });
+                self.scopes.push(Scope {
+                    params,
+                    locals: HashSet::new(),
+                });
                 self.visit_expr(&l.body);
                 self.scopes.pop();
             }
@@ -878,7 +935,11 @@ impl<'a> Visitor<'a> for SemanticOverlay<'a> {
                         if let Expr::Name(n) = &*outer.value {
                             if n.id.as_str() == "nyx" && !self.is_shadowed("nyx") {
                                 self.upgrade_token(n.range(), TokenClass::NyxNamespace);
-                                self.classify_nyx_cmd_call(outer.attr.range(), outer.attr.as_str(), false);
+                                self.classify_nyx_cmd_call(
+                                    outer.attr.range(),
+                                    outer.attr.as_str(),
+                                    false,
+                                );
                                 return;
                             }
                         } else if let Expr::Attribute(inner) = &*outer.value {
@@ -886,8 +947,15 @@ impl<'a> Visitor<'a> for SemanticOverlay<'a> {
                                 if let Expr::Name(n) = &*inner.value {
                                     if n.id.as_str() == "nyx" && !self.is_shadowed("nyx") {
                                         self.upgrade_token(n.range(), TokenClass::NyxNamespace);
-                                        self.upgrade_token(inner.attr.range(), TokenClass::NyxNamespace);
-                                        self.classify_nyx_cmd_call(outer.attr.range(), outer.attr.as_str(), true);
+                                        self.upgrade_token(
+                                            inner.attr.range(),
+                                            TokenClass::NyxNamespace,
+                                        );
+                                        self.classify_nyx_cmd_call(
+                                            outer.attr.range(),
+                                            outer.attr.as_str(),
+                                            true,
+                                        );
                                         return;
                                     }
                                 }
@@ -938,7 +1006,10 @@ impl<'a> Visitor<'a> for SemanticOverlay<'a> {
                                 self.upgrade_token(n.range(), TokenClass::NyxNamespace);
                                 self.upgrade_token(inner.attr.range(), TokenClass::NyxNamespace);
                                 let name = attr.attr.as_str();
-                                let class = if self.nyx_commands.is_some_and(|cmds| cmds.contains(name) && name != "aio") {
+                                let class = if self
+                                    .nyx_commands
+                                    .is_some_and(|cmds| cmds.contains(name) && name != "aio")
+                                {
                                     TokenClass::NyxCommand
                                 } else {
                                     TokenClass::Property

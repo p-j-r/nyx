@@ -54,6 +54,7 @@ pub fn runtime_provenance(created_utc: impl Into<String>) -> RuntimeProvenance {
         cpu_arch: std::env::consts::ARCH.to_string(),
         nyx_threads: resolved_nyx_threads(),
         nyx_factor_threads: resolved_nyx_factor_threads(),
+        determinism_mode: femcore::linalg::direct::determinism_mode().to_string(),
         created_utc: created_utc.into(),
     }
 }

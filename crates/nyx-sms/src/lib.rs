@@ -587,6 +587,32 @@ impl Physics for Sms {
         Ok(())
     }
 
+    fn validate_prepared(&self, spec: &ProblemSpec, mesh: &PreparedMesh) -> Result<(), Error> {
+        if !(1..=2).contains(&spec.order) {
+            return Err(Error::Unsupported(format!("sms supports element order 1 and 2, not {}", spec.order)));
+        }
+        mesh.check()?;
+        if mesh_has_qp(mesh.mesh()) {
+            return Err(Error::Unsupported(
+                "sms does not support Barsoum quarter-point singular edges (`qp_edges`); use smooth curved elements without quarter-point shifts"
+                    .into(),
+            ));
+        }
+        if spec.study.kind == "axisymmetric_eigenfrequency" && mesh.dim() != 2 {
+            return Err(Error::invalid(format!(
+                "the study 'axisymmetric_eigenfrequency' needs a 2D mesh (the (r, z) half plane), this one is {}D",
+                mesh.dim()
+            )));
+        }
+        if spec.study.kind == "modes" && mesh.dim() != 2 {
+            return Err(Error::invalid(format!(
+                "the study 'modes' needs a 2D mesh (the (x, z) cross-section), this one is {}D",
+                mesh.dim()
+            )));
+        }
+        Ok(())
+    }
+
     fn sizing(&self, spec: &ProblemSpec, library: Option<&std::sync::Arc<femcore::material::Library>>) -> Sizing {
         use femcore::material::{
             coupled::EPSILON_0, isotropic_stiffness, piezo_e_global, stiffness_global, tensor_global,
@@ -667,10 +693,11 @@ impl Physics for Sms {
 
     fn solve(&self, mesh: &Mesh, spec: &ProblemSpec, ctx: &mut Ctx) -> Result<SolveResult, Error> {
         validate_spec(self, spec)?;
-        self.validate(spec, mesh)?;
+        let prepared = ctx.ensure_prepared(mesh);
+        self.validate_prepared(spec, &prepared)?;
         let mut problem = decode(spec, ctx)?;
         apply_transferred_inputs_sms(mesh, &mut problem, ctx)?;
-        run(mesh, &problem, &ctx.progress)
+        run_prepared(&prepared, &problem, &ctx.progress)
     }
 
     fn sensitivity(
@@ -688,6 +715,16 @@ impl Physics for Sms {
 /// non-simplex (`Quad`/`Prism`/`Hex`), curved, or static infinite-element cells are present (while
 /// preserving the `SimplexMesh` fast path on straight pure-simplex meshes), and appends the stage log.
 pub fn run(mesh: &Mesh, problem: &Problem, progress: &Arc<Progress>) -> Result<SolveResult, Error> {
+    let prepared = PreparedMesh::from_mesh(mesh.clone());
+    run_prepared(&prepared, problem, progress)
+}
+
+/// Cached variant of [`run`] reusing one-time validation and `MixedDiscretisation` from [`PreparedMesh`].
+pub fn run_prepared(
+    prepared: &PreparedMesh,
+    problem: &Problem,
+    progress: &Arc<Progress>,
+) -> Result<SolveResult, Error> {
     let _installed = progress::install(progress);
     let first_line = progress.log().len();
     if !(1..=2).contains(&problem.order) {
@@ -696,7 +733,7 @@ pub fn run(mesh: &Mesh, problem: &Problem, progress: &Arc<Progress>) -> Result<S
     if progress.is_cancelled() {
         return Err(Error::Cancelled);
     }
-    check_mesh(mesh)?;
+    let mesh = prepared.mesh();
     let mut owned_problem;
     let problem = if problem.temperature_cells.is_none() && problem.has_temp_curves() {
         owned_problem = problem.clone();
@@ -714,13 +751,13 @@ pub fn run(mesh: &Mesh, problem: &Problem, progress: &Arc<Progress>) -> Result<S
     problem.check_finite().map_err(Error::NonFinite)?;
     problem.check_study_open_domains()?;
     problem.check_electrical()?;
-    let mut result = {
+    let (mixed, mut result) = {
         let _s =
             progress::stage(format!("solving solid mechanics on a {}D mesh of {} cells", mesh.dim(), mesh.n_cells()));
-        let mixed = discretise_mixed(mesh)?;
+        let mixed = prepared.check_and_mixed()?;
         problem.check_wafer(mixed.dim).map_err(Error::invalid)?;
         let use_mixed = !mixed.is_pure_simplex() || mixed.has_curved() || problem.has_infinite_elements();
-        if matches!(problem.study, Study::AxisymmetricEigenfrequency { .. }) {
+        let res = if matches!(problem.study, Study::AxisymmetricEigenfrequency { .. }) {
             if mixed.dim != 2 {
                 return Err(Error::invalid("the axisymmetric study needs a 2D mesh (the (r, z) half plane)"));
             }
@@ -761,9 +798,16 @@ pub fn run(mesh: &Mesh, problem: &Problem, progress: &Arc<Progress>) -> Result<S
         } else {
             let d = discretise(mesh)?;
             solve_solid(&d, problem).map_err(kernel_err)?
-        }
+        };
+        (mixed, res)
     };
-    check_result_finite(&result)?;
+    check_result_finite_mixed(&result, &mixed)?;
+    if !problem.compute_cell_fields {
+        for sol in &mut result.solutions {
+            sol.cell_fields.clear();
+            sol.cell_fields.shrink_to_fit();
+        }
+    }
     if !problem.uses_piezoelectric()
         && problem.piezoelectric == PiezoMode::Auto
         && problem.materials.has_piezoelectric()
@@ -782,19 +826,18 @@ fn apply_transferred_inputs_sms(mesh: &Mesh, problem: &mut Problem, ctx: &Ctx) -
         if let Some(tf) = ctx.transferred_inputs.get("temperature") {
             if !tf.is_same_mesh(mesh) {
                 let mixed = discretise_mixed(mesh)?;
-                let (simplex, proj) = MixedToSimplexProjector::from_mesh(mesh, &mixed)?;
-                let sampled = tf.sample_cell_nodes(&simplex, &problem.domain_names, 1)?;
+                let space = femcore::fem_mixed::LagrangeSpace::Order1;
+                let sampled = tf.sample_cell_nodes_mixed(&mixed, &problem.domain_names, space)?;
+                let stride = mixed.max_lagrange_nloc(space);
                 let fallback = problem.uniform_temp_k.or(ctx.temperature).unwrap_or(293.15);
-                let nsc = simplex.n_cells();
-                let nloc1 = simplex.dim + 1;
-                let nmc = mixed.n_cells();
-                let mut sums = vec![0.0_f64; nmc];
-                let mut counts = vec![0usize; nmc];
-                for sc in 0..nsc {
-                    let base = sc * nloc1;
-                    let mut sc_sum = 0.0_f64;
-                    let mut sc_cnt = 0usize;
-                    for a in 0..nloc1 {
+                let nc = mixed.n_cells();
+                let mut cells = Vec::with_capacity(nc);
+                for ci in 0..nc {
+                    let nloc_c = mixed.cell(ci).len();
+                    let base = ci * stride;
+                    let mut sum = 0.0_f64;
+                    let mut cnt = 0usize;
+                    for a in 0..nloc_c {
                         if sampled.found[base + a] {
                             let val = sampled.values[base + a];
                             if !val.is_finite() {
@@ -802,20 +845,11 @@ fn apply_transferred_inputs_sms(mesh: &Mesh, problem: &mut Problem, ctx: &Ctx) -
                                     "transferred 'temperature' field for sms contains NaN or infinity".into(),
                                 ));
                             }
-                            sc_sum += val;
-                            sc_cnt += 1;
+                            sum += val;
+                            cnt += 1;
                         }
                     }
-                    let t_sc = if sc_cnt > 0 { sc_sum / sc_cnt as f64 } else { fallback };
-                    let mc = proj.parent_cell(sc);
-                    sums[mc] += t_sc;
-                    counts[mc] += 1;
-                }
-                let mut cells = vec![fallback; nmc];
-                for mc in 0..nmc {
-                    if counts[mc] > 0 {
-                        cells[mc] = sums[mc] / counts[mc] as f64;
-                    }
+                    cells.push(if cnt > 0 { sum / cnt as f64 } else { fallback });
                 }
                 problem.temperature_cells = Some(cells);
                 return Ok(());

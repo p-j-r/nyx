@@ -1244,10 +1244,7 @@ fn classify_mac_contents_rel(rel: &str) -> Result<(FileBase, String, FileRole, u
         return Ok((FileBase::Bin, rest.to_string(), role, 0o755));
     }
     if let Some(rest) = rel.strip_prefix("Resources/") {
-        let role = if matches!(
-            rest,
-            "LICENSE" | "NOTICE" | "THIRD_PARTY_NOTICES.txt"
-        ) {
+        let role = if matches!(rest, "LICENSE" | "NOTICE" | "THIRD_PARTY_NOTICES.txt") {
             FileRole::License
         } else {
             FileRole::Asset

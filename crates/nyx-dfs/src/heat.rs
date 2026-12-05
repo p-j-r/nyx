@@ -8,10 +8,10 @@
 use crate::common::{
     assemble_boundary_load_field, assemble_boundary_load_mixed, assemble_boundary_mass_mixed,
     assemble_farfield_robin_mixed, assemble_ie_outer_robin_mixed, assemble_laplace_ie_mixed, assemble_source_field,
-    assemble_source_mixed, cell_tensor_gradient, cell_tensor_mixed, cell_values_mixed, check_boundary_labels_mixed,
-    classify_ie_outer_facets_mixed, components, dirichlet_constraints_field, farfield_centroid_mixed,
-    mesh_has_curved_edges, minmax, plane_tensors, plane_tensors_mixed, resolve_ie_domains_mixed,
-    sample_mixed_gradients_on_simplex,
+    assemble_source_mixed, cell_tensor_gradient, cell_tensor_mixed, cell_values_at_nodes_mixed, cell_values_mixed,
+    check_boundary_labels_mixed, classify_ie_outer_facets_mixed, components, dirichlet_constraints_field,
+    farfield_centroid_mixed, mesh_has_curved_edges, minmax, plane_tensors, plane_tensors_mixed,
+    resolve_ie_domains_mixed, sample_mixed_gradients_at_nodes,
 };
 use crate::diag::{amg_solve_free_checked, solve_spd_checked, solve_spd_mixed_checked, DfsDiag};
 use crate::problem::{BcKind, Problem, Study, SIGMA_SB};
@@ -21,7 +21,7 @@ use femcore::fem_mixed::{
     assemble_mass_mixed, eval_facet_jacobian, facet_lagrange_shape, facet_rule_mixed, lagrange_shape_into,
     quad_rule_mixed, IsoparametricCell, LagrangeSpace, MixedLagrangeDofMap,
 };
-use femcore::fields::{gradients_at_nodes, node_average, CellFields};
+use femcore::fields::{gradients_at_nodes, node_average, node_average_mixed, CellFields};
 use femcore::linalg::csr::RCsr as Csr;
 use femcore::linalg::direct::Definiteness;
 use femcore::linalg::driver::{backward_residual, backward_residual_many, dense_gen_eigh as gen_eigh, DirectSolver};
@@ -32,8 +32,7 @@ use femcore::mesh::mixed::MixedDiscretisation;
 use femcore::props::{LinearSolver, TensorKind};
 use femcore::vvuq::{SourceField, UniformSource};
 use nyx_physics::{
-    cell_fields_of, discretise, discretise_mixed, Discretisation, Field, Mesh, MixedToSimplexProjector, Scalar,
-    Solution, SolveResult,
+    cell_fields_of, discretise, discretise_mixed, CellField, Discretisation, Field, Mesh, Scalar, Solution, SolveResult,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
@@ -779,126 +778,73 @@ pub(crate) fn assemble_imported_heat_source_simplex(
     }
 }
 
-/// Integrates a domain-wise conservatively projected per-cell heat source `cv` (`simplex.n_cells() * simplex.nloc(order)`)
-/// directly from each sub-simplex `sc` into its parent mixed cell `mc` without a global `M_simplex^{-1}` smoothing solve,
-/// preserving exact interface discontinuities and domain integrals across `Quad`, `Prism`, and `Hex` cells.
 fn assemble_imported_cell_heat_source_mixed(
     mixed: &MixedDiscretisation,
     dof_map: &MixedLagrangeDofMap,
-    simplex: &Discretisation,
-    proj: &MixedToSimplexProjector,
-    order: usize,
     cv: &[f64],
 ) -> Result<Vec<f64>, String> {
-    let nsc = simplex.n_cells();
-    let nloc = simplex.nloc(order);
-    if cv.len() != nsc * nloc {
+    let space = dof_map.space;
+    let stride = mixed.max_lagrange_nloc(space);
+    let nc = mixed.n_cells();
+    let expected = nc * stride;
+    if cv.len() != expected {
         return Err(format!(
-            "projected per-cell 'heat_source' length {} does not match simplex cells * nloc ({} * {} = {})",
-            cv.len(),
-            nsc,
-            nloc,
-            nsc * nloc
+            "imported mixed cell 'heat_source' has {} values; expected {expected} ({nc} cells * {stride} stride)",
+            cv.len()
         ));
     }
-    let dim = mixed.dim;
-    let space = dof_map.space;
-    let deg = (2 * order).max(2);
-    let qrule = quad_rule(dim, deg);
-    let re = RefElement::new(dim, order, deg);
-    let mut out = vec![0.0; dof_map.n_dofs];
-    let mut nv_sh = Vec::new();
-    let mut dxi_sh = Vec::new();
+    let order = space.order();
+    let mut f = vec![0.0; dof_map.n_dofs];
+    let mut vals = Vec::new();
+    let mut dxi = Vec::new();
     let mut sn = Vec::new();
     let mut sdn = Vec::new();
-    let nv1 = dim + 1;
-    for sc in 0..nsc {
-        let mc = proj.parent_cell(sc);
-        let ct = mixed.cell_type(mc);
-        let iso = IsoparametricCell::from_mesh(mixed, mc);
-        let mc_dofs = dof_map.cell_dofs(mc);
-        let ref_pts = proj.sub_simplex_ref_points(mixed, sc, 1);
-        let ref_measure = if dim == 2 {
-            let e1 = [ref_pts[1][0] - ref_pts[0][0], ref_pts[1][1] - ref_pts[0][1]];
-            let e2 = [ref_pts[2][0] - ref_pts[0][0], ref_pts[2][1] - ref_pts[0][1]];
-            0.5 * (e1[0] * e2[1] - e1[1] * e2[0]).abs()
-        } else {
-            let e1 = [ref_pts[1][0] - ref_pts[0][0], ref_pts[1][1] - ref_pts[0][1], ref_pts[1][2] - ref_pts[0][2]];
-            let e2 = [ref_pts[2][0] - ref_pts[0][0], ref_pts[2][1] - ref_pts[0][1], ref_pts[2][2] - ref_pts[0][2]];
-            let e3 = [ref_pts[3][0] - ref_pts[0][0], ref_pts[3][1] - ref_pts[0][1], ref_pts[3][2] - ref_pts[0][2]];
-            let cx = e2[1] * e3[2] - e2[2] * e3[1];
-            let cy = e2[2] * e3[0] - e2[0] * e3[2];
-            let cz = e2[0] * e3[1] - e2[1] * e3[0];
-            (e1[0] * cx + e1[1] * cy + e1[2] * cz).abs() / 6.0
-        };
-        let base = sc * nloc;
-        for q in 0..re.w.len() {
-            let lam = &qrule.lam[q];
-            let mut q_val = 0.0;
-            for b in 0..nloc {
-                q_val += re.n[q][b] * cv[base + b];
-            }
-            let mut xi = [0.0; 3];
-            for k in 0..nv1 {
-                for ax in 0..dim {
-                    xi[ax] += lam[k] * ref_pts[k][ax];
-                }
-            }
-            let jac = iso.eval_into(&xi, &mut sn, &mut sdn);
-            lagrange_shape_into(ct, space, &xi, &mut nv_sh, &mut dxi_sh);
-            let wq = re.w[q] * ref_measure * jac.det.abs() * q_val;
-            for (a, &gd) in mc_dofs.iter().enumerate() {
-                out[gd] += wq * nv_sh[a];
+    for c in 0..nc {
+        let ct = mixed.cell_type(c);
+        let iso = IsoparametricCell::from_mesh(mixed, c);
+        let qrule = quad_rule_mixed(ct, (2 * order).max(2));
+        let cdofs = dof_map.cell_dofs(c);
+        let nloc_c = cdofs.len();
+        let row = &cv[c * stride..c * stride + nloc_c];
+        for (xi, &wq_ref) in qrule.pts.iter().zip(&qrule.w) {
+            let jac = iso.eval_into(xi, &mut sn, &mut sdn);
+            lagrange_shape_into(ct, space, xi, &mut vals, &mut dxi);
+            let wq = wq_ref * jac.det.abs();
+            let q_qp: f64 = vals[..nloc_c].iter().zip(row).map(|(&na, &qv)| na * qv).sum();
+            for (a, &gd) in cdofs.iter().enumerate() {
+                f[gd] += wq * q_qp * vals[a];
             }
         }
     }
-    Ok(out)
+    Ok(f)
 }
 
 fn assemble_imported_heat_source_mixed(
     mixed: &MixedDiscretisation,
     dof_map: &MixedLagrangeDofMap,
-    simplex: &Discretisation,
     hs: &[f64],
 ) -> Result<Vec<f64>, String> {
     let n = dof_map.n_dofs;
     let nv = mixed.n_points();
     let nc = mixed.n_cells();
-    let n_simp2 = simplex.n_dofs(2);
     if hs.len() == n {
         let m1 = assemble_mass_mixed(mixed, dof_map, &vec![1.0; nc]);
         Ok(m1.matvec(hs))
     } else if hs.len() == nc {
         Ok(assemble_source_mixed(mixed, dof_map, hs))
-    } else if hs.len() == nv || hs.len() == n_simp2 {
-        // Integrate simplex P1/P2 nodal heat_source on `simplex` to get total & vertex-prolongated load on `mixed`
-        let order_s = if hs.len() == n_simp2 && n_simp2 > nv { 2 } else { 1 };
-        let m1_s = assemble_mass(simplex, order_s, &vec![1.0; simplex.n_cells()]);
-        let total_p: f64 = m1_s.matvec(hs).iter().sum();
+    } else if hs.len() == nv {
         let mut qm = vec![0.0; n];
         qm[..nv].copy_from_slice(&hs[..nv]);
         for (e, &(a, b)) in mixed.edges.iter().enumerate() {
             if nv + e < n {
-                if order_s == 2 {
-                    if let Ok(se) = simplex.edges().binary_search(&(a.min(b), a.max(b))) {
-                        qm[nv + e] = hs[nv + se];
-                        continue;
-                    }
-                }
                 qm[nv + e] = 0.5 * (hs[a as usize] + hs[b as usize]);
             }
         }
-        let m1_m = assemble_mass_mixed(mixed, dof_map, &vec![1.0; nc]);
-        let mut fm = m1_m.matvec(&qm);
-        let sum_m: f64 = fm.iter().sum();
-        if sum_m.abs() > 1e-30 && total_p.abs() > 0.0 {
-            let sc = total_p / sum_m;
-            fm.iter_mut().for_each(|v| *v *= sc);
-        }
-        Ok(fm)
+        let m1 = assemble_mass_mixed(mixed, dof_map, &vec![1.0; nc]);
+        Ok(m1.matvec(&qm))
     } else {
         Err(format!(
-            "imported 'heat_source' length {} does not match mixed DOFs ({n}), vertices ({nv}), P2 simplex DOFs ({n_simp2}), or cells ({nc})",
+            "imported 'heat_source' length {} does not match mixed DOFs ({n}), vertices ({nv}), or cells ({nc})",
             hs.len()
         ))
     }
@@ -910,9 +856,9 @@ fn heat_fields_with_spec(
     t: &[f64],
     ktensor: &[M3],
     order: usize,
-) -> (Vec<Field>, CellFields) {
+) -> (Vec<Field>, Vec<CellField>) {
     if spec.k_curves.is_empty() {
-        return heat_fields(mesh, t, ktensor, order);
+        return heat_fields_inner(mesh, t, ktensor, order, spec.compute_cell_fields);
     }
     let d = mesh.dim;
     let nc = mesh.n_cells();
@@ -938,10 +884,15 @@ fn heat_fields_with_spec(
     let qc = components(&q, d);
     let names = femcore::section::component_names(d);
     let fields = vec![Field::scalar("T", "K", t.to_vec()), Field::vector("q", "W/m^2", names, &qc)];
-    let mut cf = CellFields::new(mesh, order);
-    cf.push_real("T", "K", cell_values_at_nodes(mesh, t, order));
-    cf.push_components("q", names, "W/m^2", &g);
-    (fields, cf)
+    let cell_fields = if spec.compute_cell_fields {
+        let mut cf = CellFields::new(mesh, order);
+        cf.push_real("T", "K", cell_values_at_nodes(mesh, t, order));
+        cf.push_components("q", names, "W/m^2", &g);
+        cell_fields_of(&cf)
+    } else {
+        Vec::new()
+    };
+    (fields, cell_fields)
 }
 
 fn radiation_facet_rule(facet_dim: usize) -> Quad {
@@ -2020,6 +1971,29 @@ fn solve_nonlinear_heat_states_simplex<const D: usize, S: SourceField<D>>(
     }
 }
 
+fn heat_fields_inner(
+    mesh: &Discretisation,
+    t: &[f64],
+    ktensor: &[M3],
+    order: usize,
+    compute_cf: bool,
+) -> (Vec<Field>, Vec<CellField>) {
+    let qcell = cell_tensor_gradient(mesh, t, order, ktensor, -1.0);
+    let q = node_average(mesh, &qcell, mesh.dim, order);
+    let qc = components(&q, mesh.dim);
+    let names = femcore::section::component_names(mesh.dim);
+    let fields = vec![Field::scalar("T", "K", t.to_vec()), Field::vector("q", "W/m^2", names, &qc)];
+    let cell_fields = if compute_cf {
+        let mut cf = CellFields::new(mesh, order);
+        cf.push_real("T", "K", cell_values_at_nodes(mesh, t, order));
+        cf.push_components("q", femcore::section::component_names(mesh.dim), "W/m^2", &qcell);
+        cell_fields_of(&cf)
+    } else {
+        Vec::new()
+    };
+    (fields, cell_fields)
+}
+
 /// Stage 3 of heat transfer: `T` and `q` (flat names `|q|`, `qx`, `qz` come from `Solution::flat_fields`) and the same per cell without
 /// averaging.
 pub fn heat_fields(mesh: &Discretisation, t: &[f64], ktensor: &[M3], order: usize) -> (Vec<Field>, CellFields) {
@@ -2732,13 +2706,7 @@ pub fn solve_heat_bdf2_with_source<const D: usize, S: SourceField<D>>(
             Some(&t) => (format!("t = {:.6} s", t).replace(".000000", ""), Some(t)),
             None => ("stationary".to_string(), None),
         };
-        solutions.push(Solution {
-            label,
-            fields,
-            cell_fields: cell_fields_of(&cell_fields),
-            value,
-            ..Default::default()
-        });
+        solutions.push(Solution { label, fields, cell_fields, value, ..Default::default() });
     }
     Ok(SolveResult {
         physics: "dfs".into(),
@@ -2753,6 +2721,7 @@ pub fn solve_heat_bdf2_with_source<const D: usize, S: SourceField<D>>(
         dofs: sys.k.nrows(),
         diagnostics: Some(diagnostics),
         error_budget: Some(error_budget),
+        extensions: None,
     })
 }
 
@@ -2773,13 +2742,7 @@ pub fn solve_heat(mesh: &Discretisation, spec: &Problem) -> Result<SolveResult, 
             Some(&t) => (format!("t = {:.6} s", t).replace(".000000", ""), Some(t)),
             None => ("stationary".to_string(), None),
         };
-        solutions.push(Solution {
-            label,
-            fields,
-            cell_fields: cell_fields_of(&cell_fields),
-            value,
-            ..Default::default()
-        });
+        solutions.push(Solution { label, fields, cell_fields, value, ..Default::default() });
     }
     Ok(SolveResult {
         physics: "dfs".into(),
@@ -2794,29 +2757,38 @@ pub fn solve_heat(mesh: &Discretisation, spec: &Problem) -> Result<SolveResult, 
         dofs: sys.k.nrows(),
         diagnostics: Some(diagnostics),
         error_budget: Some(error_budget),
+        extensions: None,
     })
 }
 
 fn heat_fields_mixed(
     mixed: &MixedDiscretisation,
     dof_map: &MixedLagrangeDofMap,
-    simplex: &Discretisation,
-    proj: &MixedToSimplexProjector,
     t_mixed: &[f64],
     ktensor: &[M3],
     order: usize,
-) -> (Vec<Field>, CellFields, Vec<f64>) {
-    let t_simplex = proj.project_lagrange_blocks(mixed, dof_map, t_mixed, 1, order);
+    compute_cf: bool,
+) -> (Vec<Field>, Vec<CellField>) {
+    let space = if order <= 1 {
+        femcore::fem_mixed::LagrangeSpace::Order1
+    } else {
+        femcore::fem_mixed::LagrangeSpace::Order2Serendipity
+    };
     let scale = vec![-1.0; mixed.n_cells()];
-    let qcell = sample_mixed_gradients_on_simplex(mixed, dof_map, proj, t_mixed, Some(ktensor), &scale, order);
-    let q = node_average(simplex, &qcell, simplex.dim, order);
-    let qc = components(&q, simplex.dim);
-    let names = femcore::section::component_names(simplex.dim);
-    let fields = vec![Field::scalar("T", "K", t_simplex.clone()), Field::vector("q", "W/m^2", names, &qc)];
-    let mut cf = CellFields::new(simplex, order);
-    cf.push_real("T", "K", cell_values_at_nodes(simplex, &t_simplex, order));
-    cf.push_components("q", names, "W/m^2", &qcell);
-    (fields, cf, t_simplex)
+    let qcell = sample_mixed_gradients_at_nodes(mixed, dof_map, t_mixed, Some(ktensor), &scale);
+    let q = node_average_mixed(mixed, &qcell, mixed.dim, space);
+    let qc = components(&q, mixed.dim);
+    let names = femcore::section::component_names(mixed.dim);
+    let fields = vec![Field::scalar("T", "K", t_mixed.to_vec()), Field::vector("q", "W/m^2", names, &qc)];
+    let cell_fields = if compute_cf {
+        let mut cf = CellFields::new_mixed(mixed, order);
+        cf.push_real("T", "K", cell_values_at_nodes_mixed(mixed, dof_map, t_mixed));
+        cf.push_components("q", names, "W/m^2", &qcell);
+        cell_fields_of(&cf)
+    } else {
+        Vec::new()
+    };
+    (fields, cell_fields)
 }
 
 /// Solves stationary or transient heat transfer natively on a mixed mesh (`Quad`, `Prism`, `Hex`)
@@ -2837,7 +2809,6 @@ pub fn solve_heat_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult, Stri
     let t0 = Instant::now();
     let order = spec.order;
     let mixed = discretise_mixed(mesh).map_err(|e| e.to_string())?;
-    let (simplex, proj) = MixedToSimplexProjector::from_mesh(mesh, &mixed).map_err(|e| e.to_string())?;
     let space = if order == 1 { LagrangeSpace::Order1 } else { LagrangeSpace::Order2Serendipity };
     let dof_map = MixedLagrangeDofMap::new(&mixed, space);
 
@@ -2860,19 +2831,19 @@ pub fn solve_heat_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult, Stri
     let q = cell_values_mixed(&spec.materials, &mixed, "Q", Some(0.0))?;
     let mut f = if q.iter().any(|&x| x != 0.0) { assemble_source_mixed(&mixed, &dof_map, &q) } else { vec![0.0; n] };
     if let Some(ref cv) = spec.heat_source_cell_nodes {
-        let f_imp = assemble_imported_cell_heat_source_mixed(&mixed, &dof_map, &simplex, &proj, order, cv)?;
+        let f_imp = assemble_imported_cell_heat_source_mixed(&mixed, &dof_map, cv)?;
         for (fi, &bi) in f.iter_mut().zip(&f_imp) {
             *fi += bi;
         }
     }
     if let Some(ref hs) = spec.heat_source {
-        let f_imp = assemble_imported_heat_source_mixed(&mixed, &dof_map, &simplex, hs)?;
+        let f_imp = assemble_imported_heat_source_mixed(&mixed, &dof_map, hs)?;
         for (fi, &bi) in f.iter_mut().zip(&f_imp) {
             *fi += bi;
         }
     }
     for (hs, scale) in &spec.heat_source_extra {
-        let f_imp = assemble_imported_heat_source_mixed(&mixed, &dof_map, &simplex, hs)?;
+        let f_imp = assemble_imported_heat_source_mixed(&mixed, &dof_map, hs)?;
         for (fi, &bi) in f.iter_mut().zip(&f_imp) {
             *fi += bi * *scale;
         }
@@ -2990,9 +2961,7 @@ pub fn solve_heat_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult, Stri
     }
 
     if spec.is_nonlinear_heat() {
-        return solve_nonlinear_heat_mixed_impl(
-            t0, &mixed, &dof_map, &simplex, &proj, &ie_map, spec, &k, &f, &ktensor, &fixed, &vals,
-        );
+        return solve_nonlinear_heat_mixed_impl(t0, &mixed, &dof_map, &ie_map, spec, &k, &f, &ktensor, &fixed, &vals);
     }
 
     let mut log = Vec::new();
@@ -3158,22 +3127,15 @@ pub fn solve_heat_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult, Stri
     let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
     let mut solutions = Vec::with_capacity(temps_mixed.len());
     for (j, row) in temps_mixed.iter().enumerate() {
-        let (fields, cell_fields, t_simplex) =
-            heat_fields_mixed(&mixed, &dof_map, &simplex, &proj, row, &ktensor, order);
-        let (a, b) = minmax(&t_simplex);
+        let (fields, cell_fields) = heat_fields_mixed(&mixed, &dof_map, row, &ktensor, order, spec.compute_cell_fields);
+        let (a, b) = minmax(row);
         lo = lo.min(a);
         hi = hi.max(b);
         let (label, value) = match times.get(j) {
             Some(&t) => (format!("t = {:.6} s", t).replace(".000000", ""), Some(t)),
             None => ("stationary".to_string(), None),
         };
-        solutions.push(Solution {
-            label,
-            fields,
-            cell_fields: cell_fields_of(&cell_fields),
-            value,
-            ..Default::default()
-        });
+        solutions.push(Solution { label, fields, cell_fields, value, ..Default::default() });
     }
 
     Ok(SolveResult {
@@ -3189,6 +3151,7 @@ pub fn solve_heat_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult, Stri
         dofs: n,
         diagnostics: Some(diagnostics),
         error_budget: Some(error_budget),
+        extensions: None,
     })
 }
 
@@ -3197,8 +3160,6 @@ fn solve_nonlinear_heat_mixed_impl(
     t0: Instant,
     mixed: &MixedDiscretisation,
     dof_map: &MixedLagrangeDofMap,
-    simplex: &Discretisation,
-    proj: &MixedToSimplexProjector,
     ie_map: &BTreeMap<i32, crate::common::ResolvedIeDomain>,
     spec: &Problem,
     k_base: &Csr,
@@ -3939,21 +3900,15 @@ fn solve_nonlinear_heat_mixed_impl(
             None
         };
         let k_for_q = k_eval_opt.as_deref().unwrap_or(ktensor);
-        let (fields, cell_fields, t_simplex) = heat_fields_mixed(mixed, dof_map, simplex, proj, row, k_for_q, order);
-        let (a, b) = minmax(&t_simplex);
+        let (fields, cell_fields) = heat_fields_mixed(mixed, dof_map, row, k_for_q, order, spec.compute_cell_fields);
+        let (a, b) = minmax(row);
         lo = lo.min(a);
         hi = hi.max(b);
         let (label, value) = match times.get(j) {
             Some(&t) => (format!("t = {:.6} s", t).replace(".000000", ""), Some(t)),
             None => ("stationary".to_string(), None),
         };
-        solutions.push(Solution {
-            label,
-            fields,
-            cell_fields: cell_fields_of(&cell_fields),
-            value,
-            ..Default::default()
-        });
+        solutions.push(Solution { label, fields, cell_fields, value, ..Default::default() });
     }
     Ok(SolveResult {
         physics: "dfs".into(),
@@ -3968,5 +3923,6 @@ fn solve_nonlinear_heat_mixed_impl(
         dofs: n,
         diagnostics: Some(diagnostics),
         error_budget: Some(error_budget),
+        extensions: None,
     })
 }

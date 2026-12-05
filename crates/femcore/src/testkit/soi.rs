@@ -42,7 +42,14 @@ pub enum SlabPol {
 
 /// Effective index of mode `m` of a symmetric slab of index `n_core` and thickness `t` in a cladding `n_clad`:
 /// `k_x t = m pi + 2 atan(p gamma / k_x)` with `p = 1` (TE) or `(n_core / n_clad)^2` (TM). `None` if the slab does not guide the mode.
-pub fn slab_neff(n_core: f64, n_clad: f64, t: f64, wavelength: f64, pol: SlabPol, m: usize) -> Option<f64> {
+pub fn slab_neff(
+    n_core: f64,
+    n_clad: f64,
+    t: f64,
+    wavelength: f64,
+    pol: SlabPol,
+    m: usize,
+) -> Option<f64> {
     let k0 = 2.0 * std::f64::consts::PI / wavelength;
     let p = match pol {
         SlabPol::Te => 1.0,
@@ -137,7 +144,10 @@ impl SoiWire {
             .param("margin", self.margin)
             .param("boxt", self.box_thickness)
             .param("zone", 0.5 * self.width + 0.4e-6);
-        let (right, left) = (self.sidewall_deg, self.sidewall_left_deg.unwrap_or(self.sidewall_deg));
+        let (right, left) = (
+            self.sidewall_deg,
+            self.sidewall_left_deg.unwrap_or(self.sidewall_deg),
+        );
         m.param("ar", right).param("al", left);
         let clad = m.rect("clad", ("-w/2-margin", "-boxt"), ("w/2+margin", "t+margin"));
         let bx = m.rect("box", ("-w/2-margin", "-boxt"), ("w/2+margin", 0.0));
@@ -148,7 +158,13 @@ impl SoiWire {
         let core = if vertical {
             m.rect("core", ("-w/2", "slab"), ("w/2", "t"))
         } else {
-            let inset = |a: &str| if (if a == "ar" { right } else { left }) < 90.0 { format!("(t-slab)/tan({a}*pi/180)") } else { "0".to_string() };
+            let inset = |a: &str| {
+                if (if a == "ar" { right } else { left }) < 90.0 {
+                    format!("(t-slab)/tan({a}*pi/180)")
+                } else {
+                    "0".to_string()
+                }
+            };
             let pts: [(String, String); 4] = [
                 ("-w/2".into(), "slab".into()),
                 ("w/2".into(), "slab".into()),
@@ -157,7 +173,12 @@ impl SoiWire {
             ];
             m.polygon_named("core", &pts, &["bottom", "right", "top", "left"])
         };
-        let mut regions = vec![("clad", clad), ("BOX", bx), ("BOX_near", box_near), ("clad_near", clad_near)];
+        let mut regions = vec![
+            ("clad", clad),
+            ("BOX", bx),
+            ("BOX_near", box_near),
+            ("clad_near", clad_near),
+        ];
         let mut near = "region(BOX_near) | region(clad_near)".to_string();
         if self.slab > 0.0 {
             let slab = m.rect("slab_rect", ("-w/2-margin", 0.0), ("w/2+margin", "slab"));
@@ -166,8 +187,20 @@ impl SoiWire {
         }
         regions.push(("Si", core));
         m.overlay(&regions);
-        m.size("size_near", Selector::parse(&near).expect("a valid selector"), Some(self.h_near.into()), None, None);
-        m.size("size_core", Selector::parse("region(Si)").expect("a valid selector"), Some(self.h_core.into()), None, None);
+        m.size(
+            "size_near",
+            Selector::parse(&near).expect("a valid selector"),
+            Some(self.h_near.into()),
+            None,
+            None,
+        );
+        m.size(
+            "size_core",
+            Selector::parse("region(Si)").expect("a valid selector"),
+            Some(self.h_core.into()),
+            None,
+            None,
+        );
         m
     }
 
@@ -179,6 +212,13 @@ impl SoiWire {
 
     /// The same silicon thickness as an infinite slab: reference for very wide wires.
     pub fn slab_reference(&self, pol: SlabPol) -> Option<f64> {
-        slab_neff(self.n_si, self.n_sio2, self.thickness, self.wavelength, pol, 0)
+        slab_neff(
+            self.n_si,
+            self.n_sio2,
+            self.thickness,
+            self.wavelength,
+            pol,
+            0,
+        )
     }
 }

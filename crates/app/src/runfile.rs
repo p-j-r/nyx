@@ -38,13 +38,24 @@ struct Opts {
 }
 
 fn options(args: &[String]) -> Result<Opts, Exit> {
-    let mut o = Opts { file: String::new(), workspace: None, sandbox: false, no_check: false, full: false, json: false };
+    let mut o = Opts {
+        file: String::new(),
+        workspace: None,
+        sandbox: false,
+        no_check: false,
+        full: false,
+        json: false,
+    };
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--workspace" => {
                 i += 1;
-                o.workspace = Some(args.get(i).ok_or_else(|| usage("--workspace needs a folder"))?.clone());
+                o.workspace = Some(
+                    args.get(i)
+                        .ok_or_else(|| usage("--workspace needs a folder"))?
+                        .clone(),
+                );
             }
             "--sandbox" | "--strict-paths" => o.sandbox = true,
             "--no-check" => o.no_check = true,
@@ -91,11 +102,27 @@ fn script_limits(args: &[String]) -> Result<nyx_script::Limits, Exit> {
     let mut l = nyx_script::Limits::default();
     let mut i = 0;
     while i < args.len() {
-        let want = |i: usize| args.get(i + 1).ok_or_else(|| usage(&format!("{} needs a number", args[i])));
+        let want = |i: usize| {
+            args.get(i + 1)
+                .ok_or_else(|| usage(&format!("{} needs a number", args[i])))
+        };
         match args[i].as_str() {
-            "--seconds" => l.seconds = want(i)?.parse().map_err(|_| usage("--seconds needs a number"))?,
-            "--memory" => l.memory_bytes = want(i)?.parse::<usize>().map_err(|_| usage("--memory needs a number of megabytes"))? << 20,
-            "--calls" => l.calls = want(i)?.parse().map_err(|_| usage("--calls needs a whole number"))?,
+            "--seconds" => {
+                l.seconds = want(i)?
+                    .parse()
+                    .map_err(|_| usage("--seconds needs a number"))?
+            }
+            "--memory" => {
+                l.memory_bytes = want(i)?
+                    .parse::<usize>()
+                    .map_err(|_| usage("--memory needs a number of megabytes"))?
+                    << 20
+            }
+            "--calls" => {
+                l.calls = want(i)?
+                    .parse()
+                    .map_err(|_| usage("--calls needs a whole number"))?
+            }
             _ => {
                 i += 1;
                 continue;
@@ -110,14 +137,28 @@ fn script_limits(args: &[String]) -> Result<nyx_script::Limits, Exit> {
 fn script_root(o: &Opts) -> std::path::PathBuf {
     match &o.workspace {
         Some(w) => std::path::PathBuf::from(w),
-        None => std::path::Path::new(&o.file).parent().filter(|p| !p.as_os_str().is_empty()).map(std::path::Path::to_path_buf).unwrap_or_else(|| std::path::PathBuf::from(".")),
+        None => std::path::Path::new(&o.file)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_else(|| std::path::PathBuf::from(".")),
     }
 }
 
 fn check_script(o: &Opts, text: &str, args: &[String]) -> Result<(), Exit> {
     let mut engine = Engine::new();
     let opts = nyx_script::Options::new(script_root(o));
-    nyx_script::host::check(&mut engine, &o.file, text, &script_limits(args)?, &opts).map_err(|e| (2, format!("{}\n{}: the script failed the check; nothing was run", e, o.file)))?;
+    nyx_script::host::check(&mut engine, &o.file, text, &script_limits(args)?, &opts).map_err(
+        |e| {
+            (
+                2,
+                format!(
+                    "{}\n{}: the script failed the check; nothing was run",
+                    e, o.file
+                ),
+            )
+        },
+    )?;
     println!("{}: parses and matches the nyx commands; nothing was run (a script's plan, which commands it sends and what they cost, depends on its results and is known only by running it)", o.file);
     Ok(())
 }
@@ -135,17 +176,37 @@ fn run_script(o: &Opts, text: &str, args: &[String]) -> Result<(), Exit> {
     let opts = nyx_script::Options::new(script_root(o));
     let started = std::time::Instant::now();
     // a script that fails the static check is a wrong script (2, as for a bad command list); one that fails while running is a failed run (1)
-    let out = nyx_script::host::run(&mut engine, &o.file, text, &script_limits(args)?, &opts).map_err(|e| (if e.starts_with("the script failed the static check") { 2 } else { 1 }, e))?;
+    let out = nyx_script::host::run(&mut engine, &o.file, text, &script_limits(args)?, &opts)
+        .map_err(|e| {
+            (
+                if e.starts_with("the script failed the static check") {
+                    2
+                } else {
+                    1
+                },
+                e,
+            )
+        })?;
     if o.json {
-        println!("{}", json!({ "value": out.value, "printed": out.printed, "calls": out.calls, "seconds": started.elapsed().as_secs_f64() }));
+        println!(
+            "{}",
+            json!({ "value": out.value, "printed": out.printed, "calls": out.calls, "seconds": started.elapsed().as_secs_f64() })
+        );
     } else {
         for l in &out.printed {
             println!("{l}");
         }
         if !out.value.is_null() {
-            println!("{}", serde_json::to_string_pretty(&out.value).unwrap_or_default());
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&out.value).unwrap_or_default()
+            );
         }
-        println!("{} engine commands in {:.2} s", out.calls, started.elapsed().as_secs_f64());
+        println!(
+            "{} engine commands in {:.2} s",
+            out.calls,
+            started.elapsed().as_secs_f64()
+        );
     }
     Ok(())
 }
@@ -161,7 +222,9 @@ pub fn check(args: &[String]) -> Result<(), Exit> {
     if o.sandbox {
         let root = script_root(&o);
         if root.exists() {
-            engine.set_path_root(Some(&root)).map_err(|e| (2, format!("sandbox root '{}': {e}", root.display())))?;
+            engine
+                .set_path_root(Some(&root))
+                .map_err(|e| (2, format!("sandbox root '{}': {e}", root.display())))?;
         }
     }
     let r = engine.check_list(&text);
@@ -183,7 +246,14 @@ pub fn check(args: &[String]) -> Result<(), Exit> {
         if !o.json {
             print_problems(&r.problems);
         }
-        Err((2, format!("{}: {} problem(s); nothing was run", o.file, r.problems.len())))
+        Err((
+            2,
+            format!(
+                "{}: {} problem(s); nothing was run",
+                o.file,
+                r.problems.len()
+            ),
+        ))
     }
 }
 
@@ -200,28 +270,43 @@ pub fn run(args: &[String]) -> Result<(), Exit> {
     if o.sandbox {
         let root = script_root(&o);
         if root.exists() {
-            engine.set_path_root(Some(&root)).map_err(|e| (2, format!("sandbox root '{}': {e}", root.display())))?;
+            engine
+                .set_path_root(Some(&root))
+                .map_err(|e| (2, format!("sandbox root '{}': {e}", root.display())))?;
         }
     }
     if !o.no_check {
         let r = engine.check_list(&text);
         if !r.ok() {
             print_problems(&r.problems);
-            return Err((2, format!("{}: {} problem(s); nothing was run (--no-check skips the check)", o.file, r.problems.len())));
+            return Err((
+                2,
+                format!(
+                    "{}: {} problem(s); nothing was run (--no-check skips the check)",
+                    o.file,
+                    r.problems.len()
+                ),
+            ));
         }
     }
     let (lines, problems) = commandlist::parse(&text);
     if !problems.is_empty() {
         print_problems(&problems);
-        return Err((2, format!("{}: {} problem(s); nothing was run", o.file, problems.len())));
+        return Err((
+            2,
+            format!("{}: {} problem(s); nothing was run", o.file, problems.len()),
+        ));
     }
     for n in &engine.library_notes {
         eprintln!("library: {n}");
     }
     if o.sandbox && engine.path_root().is_none() {
         let root = script_root(&o);
-        std::fs::create_dir_all(&root).map_err(|e| (1, format!("sandbox root '{}': {e}", root.display())))?;
-        engine.set_path_root(Some(&root)).map_err(|e| (2, format!("sandbox root '{}': {e}", root.display())))?;
+        std::fs::create_dir_all(&root)
+            .map_err(|e| (1, format!("sandbox root '{}': {e}", root.display())))?;
+        engine
+            .set_path_root(Some(&root))
+            .map_err(|e| (2, format!("sandbox root '{}': {e}", root.display())))?;
     }
     if let Some(w) = &o.workspace {
         engine.set_workspace(std::path::PathBuf::from(w), true);
@@ -244,12 +329,31 @@ pub fn run(args: &[String]) -> Result<(), Exit> {
             Err(e) => (format!("error {}", e.code()), e.to_string()),
         };
         let note = d.line.note.as_deref().unwrap_or("");
-        println!("{:>4}  {:<18} {:>8.3} s  {}{}", d.line.number, d.line.cmd, d.seconds, status, if note.is_empty() { String::new() } else { format!("  ({note})") });
-        let shown = if o.full || reply.chars().count() <= 240 { reply } else { format!("{}...", reply.chars().take(240).collect::<String>()) };
+        println!(
+            "{:>4}  {:<18} {:>8.3} s  {}{}",
+            d.line.number,
+            d.line.cmd,
+            d.seconds,
+            status,
+            if note.is_empty() {
+                String::new()
+            } else {
+                format!("  ({note})")
+            }
+        );
+        let shown = if o.full || reply.chars().count() <= 240 {
+            reply
+        } else {
+            format!("{}...", reply.chars().take(240).collect::<String>())
+        };
         println!("        {shown}");
     });
     if !o.json {
-        println!("{} commands in {:.2} s", lines.len(), started.elapsed().as_secs_f64());
+        println!(
+            "{} commands in {:.2} s",
+            lines.len(),
+            started.elapsed().as_secs_f64()
+        );
     }
     result.map_err(|e| (1, e.to_string()))
 }

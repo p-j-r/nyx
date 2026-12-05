@@ -8,7 +8,10 @@ use crate::app::App;
 use crate::colormap::Colormap;
 use crate::forms;
 use crate::theme;
-use eframe::egui::{self, Align2, CornerRadius, Id, Key, Margin, Order, Pos2, RichText, Sense, Stroke, TextEdit, Vec2};
+use eframe::egui::{
+    self, Align2, CornerRadius, Id, Key, Margin, Order, Pos2, RichText, Sense, Stroke, TextEdit,
+    Vec2,
+};
 use nyx_engine::facade::geom::model::Op;
 use nyx_engine::facade::physics::{BcSpec, MaterialAssign, PropKind};
 use serde_json::Value;
@@ -37,8 +40,14 @@ impl PickerKind {
     pub fn title(&self) -> String {
         match self {
             Self::AddFeature => "Add Feature".into(),
-            Self::Material { target_region: Some(r), .. } => format!("Material · {r}"),
-            Self::Material { target_region: None, .. } => "Apply Material (All)".into(),
+            Self::Material {
+                target_region: Some(r),
+                ..
+            } => format!("Material · {r}"),
+            Self::Material {
+                target_region: None,
+                ..
+            } => "Apply Material (All)".into(),
             Self::ConditionKind { .. } => "Add Condition".into(),
             Self::FieldAndColormap => "Field & Colormap".into(),
         }
@@ -151,7 +160,10 @@ pub fn render_floating_area(
 
     let screen = ctx.content_rect();
     let max_x = (screen.right() - PICKER_WIDTH - 8.0).max(8.0);
-    let pos = Pos2::new(anchor.x.clamp(8.0, max_x), anchor.y.clamp(8.0, (screen.bottom() - 240.0).max(8.0)));
+    let pos = Pos2::new(
+        anchor.x.clamp(8.0, max_x),
+        anchor.y.clamp(8.0, (screen.bottom() - 240.0).max(8.0)),
+    );
     let max_h = (screen.bottom() - pos.y - 8.0).clamp(220.0, 680.0);
     let salt = w_id.unwrap_or("classic");
 
@@ -176,7 +188,10 @@ pub fn render_floating_area(
 
     if !pinned && !is_opening_frame {
         let clicked_outside = ctx.input(|i| {
-            i.pointer.primary_pressed() && i.pointer.interact_pos().is_some_and(|p| !area.response.rect.contains(p))
+            i.pointer.primary_pressed()
+                && i.pointer
+                    .interact_pos()
+                    .is_some_and(|p| !area.response.rect.contains(p))
         });
         if clicked_outside {
             picker_mut(app, w_id).close();
@@ -205,7 +220,13 @@ fn put_picker(app: &mut App, w_id: Option<&str>, state: PickerState) {
     *picker_mut(app, w_id) = state;
 }
 
-fn render_inner(app: &mut App, ui: &mut egui::Ui, w_id: Option<&str>, ctx: &egui::Context, can_dock: bool) {
+fn render_inner(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    w_id: Option<&str>,
+    ctx: &egui::Context,
+    can_dock: bool,
+) {
     let mut picker = take_picker(app, w_id);
     let Some(kind) = picker.open.clone() else {
         put_picker(app, w_id, picker);
@@ -216,7 +237,11 @@ fn render_inner(app: &mut App, ui: &mut egui::Ui, w_id: Option<&str>, ctx: &egui
     ui.horizontal(|ui| {
         ui.label(RichText::new(kind.title()).strong().size(13.5));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.small_button("×").on_hover_text("Close picker (Esc)").clicked() {
+            if ui
+                .small_button("×")
+                .on_hover_text("Close picker (Esc)")
+                .clicked()
+            {
                 close = true;
             }
             let pin_lbl = if picker.pinned { "Pinned" } else { "Pin" };
@@ -226,7 +251,10 @@ fn render_inner(app: &mut App, ui: &mut egui::Ui, w_id: Option<&str>, ctx: &egui
                 "Docking needs >= 720 px stage width"
             };
             if ui
-                .add_enabled(can_dock || picker.pinned, egui::Button::selectable(picker.pinned, pin_lbl))
+                .add_enabled(
+                    can_dock || picker.pinned,
+                    egui::Button::selectable(picker.pinned, pin_lbl),
+                )
                 .on_hover_text(pin_tip)
                 .clicked()
             {
@@ -238,7 +266,11 @@ fn render_inner(app: &mut App, ui: &mut egui::Ui, w_id: Option<&str>, ctx: &egui
     ui.add_space(4.0);
     let sr = ui.add(
         TextEdit::singleline(&mut picker.query)
-            .id(ui.make_persistent_id(("wf_picker_search", w_id.unwrap_or("classic"), kind.search_hint())))
+            .id(ui.make_persistent_id((
+                "wf_picker_search",
+                w_id.unwrap_or("classic"),
+                kind.search_hint(),
+            )))
             .hint_text(kind.search_hint())
             .desired_width(f32::INFINITY),
     );
@@ -258,7 +290,11 @@ fn render_inner(app: &mut App, ui: &mut egui::Ui, w_id: Option<&str>, ctx: &egui
         .max_height((ui.available_height() - 6.0).max(140.0))
         .show(ui, |ui| match &kind {
             PickerKind::AddFeature => {
-                let has_overlay = app.geom_edit.features.iter().any(|f| matches!(f.op, Op::Overlay { .. }));
+                let has_overlay = app
+                    .geom_edit
+                    .features
+                    .iter()
+                    .any(|f| matches!(f.op, Op::Overlay { .. }));
                 let mut any = false;
                 for (group, items) in crate::geomui::GROUPS {
                     let matching: Vec<&str> = items
@@ -272,16 +308,36 @@ fn render_inner(app: &mut App, ui: &mut egui::Ui, w_id: Option<&str>, ctx: &egui
                         continue;
                     }
                     any = true;
-                    ui.label(RichText::new(group).small().strong().color(theme::muted(ctx)));
+                    ui.label(
+                        RichText::new(group)
+                            .small()
+                            .strong()
+                            .color(theme::muted(ctx)),
+                    );
                     for fkind in matching {
-                        let ok = crate::geomui::default_op(fkind, &app.geom_edit, app.geom_ui.eval_ref()).is_some();
+                        let ok = crate::geomui::default_op(
+                            fkind,
+                            &app.geom_edit,
+                            app.geom_ui.eval_ref(),
+                        )
+                        .is_some();
                         let glyph = crate::geomui::kind_glyph(fkind);
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(glyph).color(if ok { theme::accent(ctx) } else { theme::muted(ctx) }));
+                            ui.label(RichText::new(glyph).color(if ok {
+                                theme::accent(ctx)
+                            } else {
+                                theme::muted(ctx)
+                            }));
                             let resp = ui
                                 .add_enabled(ok, egui::Button::selectable(false, fkind))
                                 .on_disabled_hover_text(crate::geomui::prerequisite_hint(fkind));
-                            if resp.clicked() && crate::geomui::insert_default_feature(&mut app.geom_ui, &mut app.geom_edit, fkind) {
+                            if resp.clicked()
+                                && crate::geomui::insert_default_feature(
+                                    &mut app.geom_ui,
+                                    &mut app.geom_edit,
+                                    fkind,
+                                )
+                            {
                                 app.geometry_dirty = true;
                                 app.migrate_and_prune_materials(&[]);
                                 app.edits_changed(ctx);
@@ -295,7 +351,11 @@ fn render_inner(app: &mut App, ui: &mut egui::Ui, w_id: Option<&str>, ctx: &egui
                     ui.weak("No matching features");
                 }
             }
-            PickerKind::Material { target_region, physics_id, allow_custom } => {
+            PickerKind::Material {
+                target_region,
+                physics_id,
+                allow_custom,
+            } => {
                 if *allow_custom {
                     if let Some(reg_key) = target_region {
                         let is_props = app
@@ -313,9 +373,17 @@ fn render_inner(app: &mut App, ui: &mut egui::Ui, w_id: Option<&str>, ctx: &egui
                                     .properties()
                                     .into_iter()
                                     .filter(|p| p.kind != PropKind::Matrix3x6)
-                                    .map(|p| (p.name.clone(), p.default.unwrap_or_else(|| crate::examples::typical(&p.name))))
+                                    .map(|p| {
+                                        (
+                                            p.name.clone(),
+                                            p.default.unwrap_or_else(|| {
+                                                crate::examples::typical(&p.name)
+                                            }),
+                                        )
+                                    })
                                     .collect();
-                                spec.materials.insert(reg_key.clone(), MaterialAssign::Props(map));
+                                spec.materials
+                                    .insert(reg_key.clone(), MaterialAssign::Props(map));
                                 app.set_problem(physics_id, &spec);
                             }
                             picked = true;
@@ -325,19 +393,36 @@ fn render_inner(app: &mut App, ui: &mut egui::Ui, w_id: Option<&str>, ctx: &egui
                 }
                 let entries = crate::tabs::build_material_catalog(&app.engine);
                 let recent_id = Id::unique("recent_materials");
-                let mut recent: Vec<String> = ctx.data(|d| d.get_temp::<Vec<String>>(recent_id).unwrap_or_default());
+                let mut recent: Vec<String> =
+                    ctx.data(|d| d.get_temp::<Vec<String>>(recent_id).unwrap_or_default());
                 let mut chosen: Option<String> = None;
 
                 if query.is_empty() && !recent.is_empty() {
-                    ui.label(RichText::new("Recent").small().strong().color(theme::muted(ctx)));
+                    ui.label(
+                        RichText::new("Recent")
+                            .small()
+                            .strong()
+                            .color(theme::muted(ctx)),
+                    );
                     for rname in &recent {
                         if let Some(ent) = entries.iter().find(|e| &e.name == rname) {
                             ui.horizontal(|ui| {
-                                if ui.selectable_label(false, &ent.display_name).on_hover_text(&ent.description).clicked() {
+                                if ui
+                                    .selectable_label(false, &ent.display_name)
+                                    .on_hover_text(&ent.description)
+                                    .clicked()
+                                {
                                     chosen = Some(ent.name.clone());
                                 }
                                 if ui
-                                    .add(egui::Label::new(RichText::new(&ent.name).small().color(theme::muted(ctx))).sense(Sense::click()))
+                                    .add(
+                                        egui::Label::new(
+                                            RichText::new(&ent.name)
+                                                .small()
+                                                .color(theme::muted(ctx)),
+                                        )
+                                        .sense(Sense::click()),
+                                    )
                                     .clicked()
                                 {
                                     chosen = Some(ent.name.clone());
@@ -370,14 +455,18 @@ fn render_inner(app: &mut App, ui: &mut egui::Ui, w_id: Option<&str>, ctx: &egui
                         let row_r = ui.horizontal_wrapped(|ui| {
                             let b = ui.selectable_label(false, &ent.display_name);
                             let stem = ui.add(
-                                egui::Label::new(RichText::new(&ent.name).small().color(theme::muted(ctx)))
-                                    .sense(Sense::click()),
+                                egui::Label::new(
+                                    RichText::new(&ent.name).small().color(theme::muted(ctx)),
+                                )
+                                .sense(Sense::click()),
                             );
                             if b.clicked() || stem.clicked() {
                                 chosen = Some(ent.name.clone());
                             }
                             if !ent.preview.is_empty() {
-                                ui.label(RichText::new(&ent.preview).small().color(theme::muted(ctx)));
+                                ui.label(
+                                    RichText::new(&ent.preview).small().color(theme::muted(ctx)),
+                                );
                             }
                         });
                         if !ent.description.is_empty() {
@@ -397,12 +486,14 @@ fn render_inner(app: &mut App, ui: &mut egui::Ui, w_id: Option<&str>, ctx: &egui
                     if let Some(mut spec) = app.engine.project().spec(physics_id).cloned() {
                         match target_region {
                             Some(reg) => {
-                                let key = crate::tabs::resolve_material_key(&app.material_regions(), reg);
+                                let key =
+                                    crate::tabs::resolve_material_key(&app.material_regions(), reg);
                                 spec.materials.insert(key, MaterialAssign::Named(mat_name));
                             }
                             None => {
                                 for (_, key) in app.material_regions() {
-                                    spec.materials.insert(key, MaterialAssign::Named(mat_name.clone()));
+                                    spec.materials
+                                        .insert(key, MaterialAssign::Named(mat_name.clone()));
                                 }
                             }
                         }
@@ -413,7 +504,12 @@ fn render_inner(app: &mut App, ui: &mut egui::Ui, w_id: Option<&str>, ctx: &egui
             }
             PickerKind::ConditionKind { physics_id } => {
                 let dim = app.doc.dim();
-                let kinds = app.engine.registry().get(physics_id).map(|p| p.bc_kinds()).unwrap_or_default();
+                let kinds = app
+                    .engine
+                    .registry()
+                    .get(physics_id)
+                    .map(|p| p.bc_kinds())
+                    .unwrap_or_default();
                 let spec_opt = app.engine.project().spec(physics_id).cloned();
                 if let Some(mut spec) = spec_opt {
                     let mut any = false;
@@ -425,18 +521,28 @@ fn render_inner(app: &mut App, ui: &mut egui::Ui, w_id: Option<&str>, ctx: &egui
                             continue;
                         }
                         any = true;
-                        let reason = crate::tabs::bc_compatibility_reason(physics_id, &spec.study.kind, dim, &k.kind);
+                        let reason = crate::tabs::bc_compatibility_reason(
+                            physics_id,
+                            &spec.study.kind,
+                            dim,
+                            &k.kind,
+                        );
                         let lbl = match reason {
                             Some(why) => format!("{} ({why})", k.name),
                             None => k.name.clone(),
                         };
-                        let resp = ui.add_enabled(reason.is_none(), egui::Button::selectable(false, lbl));
+                        let resp =
+                            ui.add_enabled(reason.is_none(), egui::Button::selectable(false, lbl));
                         if let Some(why) = reason {
                             resp.on_disabled_hover_text(why);
                         } else if resp.clicked() {
                             let mut params = Value::Null;
                             forms::fill_required(&k.params, &mut params);
-                            spec.bcs.push(BcSpec { on: String::new(), kind: k.kind.clone(), params });
+                            spec.bcs.push(BcSpec {
+                                on: String::new(),
+                                kind: k.kind.clone(),
+                                params,
+                            });
                             app.set_problem(physics_id, &spec);
                             app.rules_dirty = true;
                             picked = true;
@@ -452,9 +558,16 @@ fn render_inner(app: &mut App, ui: &mut egui::Ui, w_id: Option<&str>, ctx: &egui
                     if let Some(rv) = app.results.get_mut(cur) {
                         let sol = rv.sol.min(rv.sols.len().saturating_sub(1));
                         if let Some(s) = rv.sols.get(sol) {
-                            ui.label(RichText::new("Fields").small().strong().color(theme::muted(ctx)));
+                            ui.label(
+                                RichText::new("Fields")
+                                    .small()
+                                    .strong()
+                                    .color(theme::muted(ctx)),
+                            );
                             for (idx, f) in s.fields.iter().enumerate() {
-                                if !query.is_empty() && !f.name.to_ascii_lowercase().contains(&query) {
+                                if !query.is_empty()
+                                    && !f.name.to_ascii_lowercase().contains(&query)
+                                {
                                     continue;
                                 }
                                 let lbl = if f.unit.is_empty() {
@@ -473,24 +586,38 @@ fn render_inner(app: &mut App, ui: &mut egui::Ui, w_id: Option<&str>, ctx: &egui
                         }
                     }
                 }
-                ui.label(RichText::new("Colormaps").small().strong().color(theme::muted(ctx)));
+                ui.label(
+                    RichText::new("Colormaps")
+                        .small()
+                        .strong()
+                        .color(theme::muted(ctx)),
+                );
                 for cm in Colormap::ALL {
                     if !query.is_empty() && !cm.name().to_ascii_lowercase().contains(&query) {
                         continue;
                     }
                     ui.horizontal(|ui| {
-                        let (swatch_rect, _) = ui.allocate_exact_size(Vec2::new(68.0, 12.0), Sense::hover());
+                        let (swatch_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(68.0, 12.0), Sense::hover());
                         let steps = 16usize;
                         let step_w = swatch_rect.width() / steps as f32;
                         for i in 0..steps {
                             let t = (i as f32 + 0.5) / steps as f32;
                             let seg = egui::Rect::from_min_size(
-                                Pos2::new(swatch_rect.left() + i as f32 * step_w, swatch_rect.top()),
+                                Pos2::new(
+                                    swatch_rect.left() + i as f32 * step_w,
+                                    swatch_rect.top(),
+                                ),
                                 Vec2::new(step_w + 0.5, swatch_rect.height()),
                             );
                             ui.painter().rect_filled(seg, 0.0, cm.sample(t));
                         }
-                        ui.painter().rect_stroke(swatch_rect, 2.0, Stroke::new(1.0, theme::line(ctx)), egui::StrokeKind::Inside);
+                        ui.painter().rect_stroke(
+                            swatch_rect,
+                            2.0,
+                            Stroke::new(1.0, theme::line(ctx)),
+                            egui::StrokeKind::Inside,
+                        );
                         if ui.selectable_label(app.colormap == cm, cm.name()).clicked() {
                             app.colormap = cm;
                             picked = true;

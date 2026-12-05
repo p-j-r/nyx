@@ -7,7 +7,7 @@
 //! Results are checked against `faer`'s general eigensolver in the tests.
 
 use super::{Dense, DenseError};
-use crate::linalg::scalar::{C64, Scalar};
+use crate::linalg::scalar::{Scalar, C64};
 
 pub(crate) struct Givens {
     c: f64,
@@ -17,14 +17,23 @@ pub(crate) struct Givens {
 /// Rotation `G = [c s; −s̄ c]` with `G·[a; b] = [r; 0]`.
 pub(crate) fn givens(a: C64, b: C64) -> Givens {
     if b == C64::ZERO {
-        return Givens { c: 1.0, s: C64::ZERO };
+        return Givens {
+            c: 1.0,
+            s: C64::ZERO,
+        };
     }
     if a == C64::ZERO {
-        return Givens { c: 0.0, s: b.conj().scale(1.0 / b.norm()) };
+        return Givens {
+            c: 0.0,
+            s: b.conj().scale(1.0 / b.norm()),
+        };
     }
     let (na, nb) = (a.norm(), b.norm());
     let norm = na.hypot(nb);
-    Givens { c: na / norm, s: (a.scale(1.0 / na) * b.conj()).scale(1.0 / norm) }
+    Givens {
+        c: na / norm,
+        s: (a.scale(1.0 / na) * b.conj()).scale(1.0 / norm),
+    }
 }
 
 impl Givens {
@@ -57,7 +66,11 @@ fn hessenberg(h: &mut Dense<C64>, z: &mut Dense<C64>) {
             continue;
         }
         let beta = (x[0].norm_sqr() + tail).sqrt();
-        let phase = if x[0] == C64::ZERO { C64::ONE } else { x[0].scale(1.0 / x[0].norm()) };
+        let phase = if x[0] == C64::ZERO {
+            C64::ONE
+        } else {
+            x[0].scale(1.0 / x[0].norm())
+        };
         let mut v = x;
         v[0] += phase.scale(beta); // x − α e₁ with α = −phase·β
         let vn = v.iter().map(|c| c.norm_sqr()).sum::<f64>().sqrt();
@@ -90,8 +103,16 @@ fn hessenberg(h: &mut Dense<C64>, z: &mut Dense<C64>) {
 fn wilkinson(a: C64, b: C64, c: C64, d: C64) -> C64 {
     let p = (a - d).scale(0.5);
     let disc = (p * p + b * c).sqrt();
-    let denom = if (p.conj() * disc).re >= 0.0 { p + disc } else { p - disc };
-    if denom == C64::ZERO { d } else { d - b * c / denom }
+    let denom = if (p.conj() * disc).re >= 0.0 {
+        p + disc
+    } else {
+        p - disc
+    };
+    if denom == C64::ZERO {
+        d
+    } else {
+        d - b * c / denom
+    }
 }
 
 /// Schur decomposition `A = Z T Zᴴ` with `T` upper triangular and `Z` unitary.
@@ -132,9 +153,22 @@ pub fn schur(a: &Dense<C64>) -> Result<(Dense<C64>, Dense<C64>), DenseError> {
         }
         let mu = if iter % 10 == 0 {
             // Exceptional shift to break rare cycles.
-            C64::new(h[(hi, hi - 1)].norm() + if hi >= 2 { h[(hi - 1, hi - 2)].norm() } else { 0.0 }, 0.0)
+            C64::new(
+                h[(hi, hi - 1)].norm()
+                    + if hi >= 2 {
+                        h[(hi - 1, hi - 2)].norm()
+                    } else {
+                        0.0
+                    },
+                0.0,
+            )
         } else {
-            wilkinson(h[(hi - 1, hi - 1)], h[(hi - 1, hi)], h[(hi, hi - 1)], h[(hi, hi)])
+            wilkinson(
+                h[(hi - 1, hi - 1)],
+                h[(hi - 1, hi)],
+                h[(hi, hi - 1)],
+                h[(hi, hi)],
+            )
         };
         for i in l..=hi {
             h[(i, i)] -= mu;
@@ -179,7 +213,12 @@ fn swap_adjacent(t: &mut Dense<C64>, z: &mut Dense<C64>, q: usize) {
 /// Reorders the Schur form so the diagonal follows `key` (ascending: smaller key first).
 /// Operates on the leading `m × m` block of `t` (with `z` carrying the same `m` columns), and
 /// returns the permutation applied (`perm[p]` = original position of the entry now at `p`).
-pub fn reorder(t: &mut Dense<C64>, z: &mut Dense<C64>, m: usize, key: impl Fn(C64) -> f64) -> Vec<usize> {
+pub fn reorder(
+    t: &mut Dense<C64>,
+    z: &mut Dense<C64>,
+    m: usize,
+    key: impl Fn(C64) -> f64,
+) -> Vec<usize> {
     let mut ids: Vec<usize> = (0..m).collect();
     for p in 0..m {
         let mut best = p;
@@ -293,8 +332,20 @@ mod tests {
                 C64::ZERO
             }
         });
-        let diag = Dense::from_fn(6, 6, |i, j| if i == j { C64::new((i / 2) as f64, 0.0) } else { C64::ZERO });
-        let perm = Dense::from_fn(7, 7, |i, j| if j == (i + 1) % 7 { C64::ONE } else { C64::ZERO });
+        let diag = Dense::from_fn(6, 6, |i, j| {
+            if i == j {
+                C64::new((i / 2) as f64, 0.0)
+            } else {
+                C64::ZERO
+            }
+        });
+        let perm = Dense::from_fn(7, 7, |i, j| {
+            if j == (i + 1) % 7 {
+                C64::ONE
+            } else {
+                C64::ZERO
+            }
+        });
         for a in [Dense::identity(4), zero, jordan, diag, perm] {
             let (t, z) = schur(&a).unwrap();
             assert!(residual(&a, &t, &z) < 1e-12);
@@ -332,9 +383,18 @@ mod tests {
         for i in 0..n {
             let y = triangular_eigenvector(&t, n, i);
             // x = Z y is an eigenvector of A.
-            let x: Vec<C64> = (0..n).map(|r| (0..n).fold(C64::ZERO, |s, k| s + z[(r, k)] * y[k])).collect();
-            let ax: Vec<C64> = (0..n).map(|r| (0..n).fold(C64::ZERO, |s, k| s + a[(r, k)] * x[k])).collect();
-            let res: f64 = ax.iter().zip(&x).map(|(p, q)| (*p - t[(i, i)] * *q).norm_sqr()).sum::<f64>().sqrt();
+            let x: Vec<C64> = (0..n)
+                .map(|r| (0..n).fold(C64::ZERO, |s, k| s + z[(r, k)] * y[k]))
+                .collect();
+            let ax: Vec<C64> = (0..n)
+                .map(|r| (0..n).fold(C64::ZERO, |s, k| s + a[(r, k)] * x[k]))
+                .collect();
+            let res: f64 = ax
+                .iter()
+                .zip(&x)
+                .map(|(p, q)| (*p - t[(i, i)] * *q).norm_sqr())
+                .sum::<f64>()
+                .sqrt();
             let nx: f64 = x.iter().map(|c| c.norm_sqr()).sum::<f64>().sqrt();
             assert!(res < 1e-10 * nx * a.frobenius(), "i={i} res={res}");
         }
@@ -360,7 +420,9 @@ mod tests {
         }
         assert!(diff.frobenius() < 1e-12 * h.frobenius());
         // The same for a real symmetric matrix.
-        let rs = Dense::from_fn(n, n, |i, j| ((i + j) as f64).sin() + if i == j { 3.0 } else { 0.0 });
+        let rs = Dense::from_fn(n, n, |i, j| {
+            ((i + j) as f64).sin() + if i == j { 3.0 } else { 0.0 }
+        });
         let (w, q) = crate::linalg::dense::hermitian_eig(&rs).unwrap();
         for (k, wk) in w.iter().enumerate() {
             let col = q.col(k);

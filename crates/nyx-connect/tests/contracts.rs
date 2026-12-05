@@ -19,7 +19,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn contract_file(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/architecture/contracts").join(name)
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../docs/architecture/contracts")
+        .join(name)
 }
 
 /// Compares `got` with the checked-in file as values; with `NYX_WRITE_CONTRACT` set, writes it instead.
@@ -46,7 +48,12 @@ fn hosts_table() -> Value {
     let exe = Path::new("/x/nyx-mcp");
     let mut by_os = serde_json::Map::new();
     for os in [Os::Windows, Os::Mac, Os::Linux] {
-        let env = Env { home: PathBuf::from("/h"), appdata: Some(PathBuf::from("/h/AppData/Roaming")), local_appdata: Some(PathBuf::from("/nonexistent/Local")), os };
+        let env = Env {
+            home: PathBuf::from("/h"),
+            appdata: Some(PathBuf::from("/h/AppData/Roaming")),
+            local_appdata: Some(PathBuf::from("/nonexistent/Local")),
+            os,
+        };
         let rows: Vec<Value> = hosts(&env)
             .iter()
             .map(|h| {
@@ -80,7 +87,12 @@ fn connect_hosts_v1_what_a_host_reads_back_is_the_entry_of_the_table() {
         connect(&env, h.id, &exe).unwrap();
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&h.config).unwrap()).unwrap();
         assert_eq!(v[h.servers_key()][ENTRY], h.entry(&exe), "{}", h.id);
-        assert_eq!(v.as_object().unwrap().len(), 1, "{}: nothing but the servers object is written into an empty file", h.id);
+        assert_eq!(
+            v.as_object().unwrap().len(),
+            1,
+            "{}: nothing but the servers object is written into an empty file",
+            h.id
+        );
     }
 }
 
@@ -91,13 +103,35 @@ fn connect_hosts_v1_what_a_host_reads_back_is_the_entry_of_the_table() {
 /// A small JSON Schema validator for the keywords `report::schema` uses (`$ref`, `oneOf`, `const`, `enum`, `type`, `required`, `properties`,
 /// `additionalProperties: false`, `items`). Unknown keywords make the test fail, so the schema cannot grow past the validator unnoticed.
 fn validate(root: &Value, schema: &Value, inst: &Value, at: &str, errs: &mut Vec<String>) {
-    const KNOWN: [&str; 14] = ["$schema", "$id", "title", "$defs", "$ref", "oneOf", "const", "enum", "type", "required", "properties", "additionalProperties", "items", "description"];
+    const KNOWN: [&str; 14] = [
+        "$schema",
+        "$id",
+        "title",
+        "$defs",
+        "$ref",
+        "oneOf",
+        "const",
+        "enum",
+        "type",
+        "required",
+        "properties",
+        "additionalProperties",
+        "items",
+        "description",
+    ];
     let obj = schema.as_object().expect("a schema is an object");
     for k in obj.keys() {
-        assert!(KNOWN.contains(&k.as_str()), "the test validator does not know the schema keyword {k}");
+        assert!(
+            KNOWN.contains(&k.as_str()),
+            "the test validator does not know the schema keyword {k}"
+        );
     }
     if let Some(r) = obj.get("$ref") {
-        let name = r.as_str().unwrap().strip_prefix("#/$defs/").expect("only #/$defs refs");
+        let name = r
+            .as_str()
+            .unwrap()
+            .strip_prefix("#/$defs/")
+            .expect("only #/$defs refs");
         return validate(root, &root["$defs"][name], inst, at, errs);
     }
     if let Some(alts) = obj.get("oneOf") {
@@ -108,7 +142,9 @@ fn validate(root: &Value, schema: &Value, inst: &Value, at: &str, errs: &mut Vec
         });
         let n = matching.count();
         if n != 1 {
-            errs.push(format!("{at}: matches {n} of the oneOf alternatives, expected exactly 1"));
+            errs.push(format!(
+                "{at}: matches {n} of the oneOf alternatives, expected exactly 1"
+            ));
         }
     }
     if let Some(c) = obj.get("const") {
@@ -142,7 +178,12 @@ fn validate(root: &Value, schema: &Value, inst: &Value, at: &str, errs: &mut Vec
         }
     }
     if let Some(m) = inst.as_object() {
-        for k in obj.get("required").and_then(Value::as_array).into_iter().flatten() {
+        for k in obj
+            .get("required")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
             if !m.contains_key(k.as_str().unwrap()) {
                 errs.push(format!("{at}: missing key {k}"));
             }
@@ -151,7 +192,9 @@ fn validate(root: &Value, schema: &Value, inst: &Value, at: &str, errs: &mut Vec
         for (k, v) in m {
             match props.and_then(|p| p.get(k)) {
                 Some(s) => validate(root, s, v, &format!("{at}/{k}"), errs),
-                None if obj.get("additionalProperties") == Some(&json!(false)) => errs.push(format!("{at}: unexpected key {k}")),
+                None if obj.get("additionalProperties") == Some(&json!(false)) => {
+                    errs.push(format!("{at}: unexpected key {k}"))
+                }
                 None => {}
             }
         }
@@ -172,11 +215,22 @@ fn errors(inst: &Value) -> Vec<String> {
 
 fn assert_valid(inst: &Value) {
     let e = errors(inst);
-    assert!(e.is_empty(), "{}\nis not a valid report:\n{}", serde_json::to_string_pretty(inst).unwrap(), e.join("\n"));
+    assert!(
+        e.is_empty(),
+        "{}\nis not a valid report:\n{}",
+        serde_json::to_string_pretty(inst).unwrap(),
+        e.join("\n")
+    );
 }
 
 fn host_info(id: &'static str, name: &'static str, status: Status) -> HostInfo {
-    HostInfo { id, name, config: PathBuf::from(format!("/h/{id}.json")), after_connect: "Restart it to use it.", status }
+    HostInfo {
+        id,
+        name,
+        config: PathBuf::from(format!("/h/{id}.json")),
+        after_connect: "Restart it to use it.",
+        status,
+    }
 }
 
 fn report_examples() -> Vec<(&'static str, Value)> {
@@ -192,7 +246,12 @@ fn report_examples() -> Vec<(&'static str, Value)> {
             host_info("antigravity", "Antigravity", Status::Connected),
         ],
     );
-    let done = |changed, backup: Option<&str>| Done { host: "cursor", config: PathBuf::from("/h/.cursor/mcp.json"), backup: backup.map(PathBuf::from), changed };
+    let done = |changed, backup: Option<&str>| Done {
+        host: "cursor",
+        config: PathBuf::from("/h/.cursor/mcp.json"),
+        backup: backup.map(PathBuf::from),
+        changed,
+    };
     let change = change_report(
         "connect",
         vec![
@@ -201,10 +260,20 @@ fn report_examples() -> Vec<(&'static str, Value)> {
             change_row("vscode", &Err("no host 'vscode2'; valid: claude-code, claude-desktop, cursor, vscode, windsurf, antigravity".into())),
         ],
     );
-    let ok = test_report(&Ok(ServerInfo { name: "nyx-mcp".into(), version: "0.1.0".into(), protocol: "2025-06-18".into(), tools: vec!["geometry_build".into(), "solve".into()] }));
+    let ok = test_report(&Ok(ServerInfo {
+        name: "nyx-mcp".into(),
+        version: "0.1.0".into(),
+        protocol: "2025-06-18".into(),
+        tools: vec!["geometry_build".into(), "solve".into()],
+    }));
     let bad = test_report(&Err("no answer to initialize within 10 s".into()));
     // the file's own list report is only valid with `server_found` computed from disk; the example is built with a path that does not exist
-    vec![("list", list), ("change", change), ("test_ok", ok), ("test_failed", bad)]
+    vec![
+        ("list", list),
+        ("change", change),
+        ("test_ok", ok),
+        ("test_failed", bad),
+    ]
 }
 
 #[test]
@@ -215,7 +284,10 @@ fn connect_report_v1_schema_is_the_one_in_the_contract() {
 #[test]
 fn connect_report_v1_exemplar_is_stable_and_valid_against_the_schema() {
     let examples = report_examples();
-    let doc: serde_json::Map<String, Value> = examples.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
+    let doc: serde_json::Map<String, Value> = examples
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.clone()))
+        .collect();
     check_exemplar("connect_report.v1.json", &Value::Object(doc));
     for (name, v) in &examples {
         assert_valid(v);
@@ -255,7 +327,10 @@ fn connect_report_v1_the_validator_is_not_vacuous() {
     v["server"]["tools"] = json!("solve");
     cases.push(("tools not an array", v));
     for (what, inst) in cases {
-        assert!(!errors(&inst).is_empty(), "the validator accepted a report with {what}");
+        assert!(
+            !errors(&inst).is_empty(),
+            "the validator accepted a report with {what}"
+        );
     }
 }
 
@@ -270,7 +345,10 @@ fn run(sb: &Sandbox, server: &Path, args: &[&str]) -> (i32, String) {
         .env("NYX_MCP", server)
         .output()
         .expect("run nyx-connect");
-    (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned())
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+    )
 }
 
 #[test]
@@ -285,16 +363,49 @@ fn connect_report_v1_the_program_prints_valid_reports() {
     let list: Value = serde_json::from_str(&out).unwrap();
     assert_valid(&list);
     assert_eq!(list["server_found"], true);
-    let states: Vec<(&str, &str)> = list["hosts"].as_array().unwrap().iter().map(|h| (h["id"].as_str().unwrap(), h["status"]["state"].as_str().unwrap())).collect();
-    assert_eq!(states, [("claude-code", "not_connected"), ("claude-desktop", "not_installed"), ("cursor", "not_connected"), ("vscode", "not_installed"), ("windsurf", "not_installed"), ("antigravity", "not_installed")]);
+    let states: Vec<(&str, &str)> = list["hosts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| {
+            (
+                h["id"].as_str().unwrap(),
+                h["status"]["state"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        states,
+        [
+            ("claude-code", "not_connected"),
+            ("claude-desktop", "not_installed"),
+            ("cursor", "not_connected"),
+            ("vscode", "not_installed"),
+            ("windsurf", "not_installed"),
+            ("antigravity", "not_installed")
+        ]
+    );
 
     let (code, out) = run(&sb, &fake, &["connect", "all", "--json"]);
     assert_eq!(code, 0);
     let change: Value = serde_json::from_str(&out).unwrap();
     assert_valid(&change);
-    let hosts_done: Vec<&str> = change["results"].as_array().unwrap().iter().map(|r| r["host"].as_str().unwrap()).collect();
-    assert_eq!(hosts_done, ["claude-code", "cursor"], "'all' means every installed host");
-    assert!(change["results"].as_array().unwrap().iter().all(|r| r["ok"] == true && r["changed"] == true));
+    let hosts_done: Vec<&str> = change["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["host"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        hosts_done,
+        ["claude-code", "cursor"],
+        "'all' means every installed host"
+    );
+    assert!(change["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|r| r["ok"] == true && r["changed"] == true));
 
     let (_, out) = run(&sb, &fake, &["list", "--json"]);
     let list: Value = serde_json::from_str(&out).unwrap();
@@ -329,5 +440,8 @@ fn connect_report_v1_the_program_prints_valid_reports() {
     // the plain-text form keeps working and says the same
     let (code, out) = run(&sb, &fake, &["list"]);
     assert_eq!(code, 0);
-    assert!(out.contains("claude-code") && out.contains("connected"), "{out}");
+    assert!(
+        out.contains("claude-code") && out.contains("connected"),
+        "{out}"
+    );
 }

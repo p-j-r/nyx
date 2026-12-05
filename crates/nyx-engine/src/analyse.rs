@@ -7,7 +7,6 @@ use crate::engine::Engine;
 use crate::meshing::MeshedModel;
 use femcore::material::{isotropic_stiffness, rotate_m6_textbook, stiffness_global, Anisotropy, Library, M6};
 use femcore::optical::C0;
-use femcore::transfer::same_simplex_mesh;
 use nyx_analysis::{
     fit_pce, network_with_params, optomechanics_with_stokes_meshes, tls_participation_quasi_electrostatic,
     uq_cqed_with_companion_and_params, Analysis, BeamOverlapAnalysis, CapacitanceMatrixAnalysis, EprAnalysis,
@@ -91,16 +90,25 @@ pub(crate) fn populate_optomechanics_options_from_specs(
     if opts.temperature_field.is_none() && opts.temperature_k.is_none() {
         if let Some((dfs_model, dfs_res)) = dfs_pair {
             if let Some(t_vals) = extract_dfs_temperature_values(dfs_res) {
-                let same_mesh = same_simplex_mesh(&dfs_model.solver_mesh(), &mech_model.solver_mesh());
+                let dfs_mixed = dfs_model.result_mixed_mesh(dfs_res);
+                let mech_mixed = mech_model.result_mixed_mesh(mech_result);
+                let same_mesh = femcore::transfer::same_mixed_mesh(&dfs_mixed, &mech_mixed);
                 let target_order = mech_result.field_sample_order();
-                if same_mesh && t_vals.len() == mech_model.solver_mesh().n_dofs(target_order) {
+                let target_space = if target_order <= 1 {
+                    femcore::fem_mixed::LagrangeSpace::Order1
+                } else {
+                    femcore::fem_mixed::LagrangeSpace::Order2Serendipity
+                };
+                let target_ndof = femcore::fem_mixed::MixedLagrangeDofMap::new(&mech_mixed, target_space).n_dofs;
+                if same_mesh && t_vals.len() == target_ndof {
                     opts.temperature_field = Some(t_vals);
                 } else {
                     let tf = TransferredField {
                         physics: "dfs".into(),
                         field: "temperature".into(),
                         mesh: dfs_model.mesh().clone(),
-                        discretisation: Some(dfs_model.solver_mesh()),
+                        discretisation: None,
+                        mixed_discretisation: Some(dfs_mixed),
                         domain_names: dfs_model.domain_name_map(),
                         boundary_names: dfs_model.boundary_name_map(),
                         order: dfs_res.field_sample_order(),
@@ -108,7 +116,11 @@ pub(crate) fn populate_optomechanics_options_from_specs(
                         values: t_vals,
                         cell_fields: vec![],
                     };
-                    if let Ok(sampled) = tf.sample_dofs(&mech_model.solver_mesh(), &mech_model.domain_name_map(), 1) {
+                    if let Ok(sampled) = tf.sample_dofs_mixed(
+                        &mech_mixed,
+                        &mech_model.domain_name_map(),
+                        femcore::fem_mixed::LagrangeSpace::Order1,
+                    ) {
                         if !sampled.values.is_empty() && sampled.found.iter().any(|&ok| ok) {
                             opts.temperature_field = Some(sampled.values);
                         }
@@ -707,85 +719,100 @@ impl Engine {
     }
 
     /// Evaluates a zero-re-solve analytical post-solve EME sweep (`length`, `periodicity`, or `modes`)
-    /// on the cached [`nyx_ems::EmeData`] of `physics` (defaulting to `"ems"`).
+    /// on the cached `EmeData` of `physics` (defaulting to `"ems"`).
     pub fn eme_sweep(&self, args: &Value) -> Result<Value, Error> {
-        let physics = args.get("physics").and_then(Value::as_str).unwrap_or("ems");
-        let mode = args
-            .get("mode")
-            .and_then(Value::as_str)
-            .ok_or_else(|| Error::invalid("`mode` is required ('length', 'periodicity', or 'modes')"))?;
-        let (_model, result) = self.analysis_inputs(physics)?;
-        if result.study != "eme" {
-            return Err(Error::invalid(format!(
-                "eme_sweep requires a solved 'eme' result on '{physics}', found study '{}'",
-                result.study
-            )));
+        #[cfg(not(feature = "ems"))]
+        {
+            let _ = args;
+            return Err(Error::Unsupported(
+                "eme_sweep requires nyx-engine built with the `ems` physics feature".into(),
+            ));
         }
-        let data = nyx_ems::EmeData::of(&result)
-            .ok_or_else(|| Error::invalid(format!("result of '{physics}' does not carry cached EME cascade data")))?;
-
-        let report = match mode {
-            "length" => {
-                let seg = match args.get("segment").filter(|v| !v.is_null()) {
-                    None => 0usize,
-                    Some(v) => {
-                        v.as_u64().ok_or_else(|| Error::invalid("`segment` must be a non-negative integer"))? as usize
-                    }
-                };
-                let lengths_val =
-                    args.get("lengths").ok_or_else(|| Error::invalid("`lengths` is required when mode = 'length'"))?;
-                let lengths = parse_f64_vec(lengths_val, "lengths")?;
-                nyx_ems::eme_length_sweep(&data, seg, &lengths).map_err(Error::invalid)?
-            }
-            "periodicity" => {
-                let subgrid = match args.get("subgrid").filter(|v| !v.is_null()) {
-                    None => 0usize,
-                    Some(v) => {
-                        v.as_u64().ok_or_else(|| Error::invalid("`subgrid` must be a non-negative integer"))? as usize
-                    }
-                };
-                let reps_arr = args.get("reps").and_then(Value::as_array).ok_or_else(|| {
-                    Error::invalid("`reps` must be a non-empty list of positive integers when mode = 'periodicity'")
-                })?;
-                let mut reps = Vec::with_capacity(reps_arr.len());
-                for (i, rv) in reps_arr.iter().enumerate() {
-                    let r = rv
-                        .as_u64()
-                        .filter(|&n| n >= 1)
-                        .ok_or_else(|| Error::invalid(format!("parameter 'reps[{i}]' must be an integer >= 1")))?
-                        as usize;
-                    reps.push(r);
-                }
-                nyx_ems::eme_periodicity_sweep(&data, subgrid, &reps).map_err(Error::invalid)?
-            }
-            "modes" => {
-                let mc_arr = args.get("mode_counts").and_then(Value::as_array).ok_or_else(|| {
-                    Error::invalid("`mode_counts` must be a non-empty list of positive integers when mode = 'modes'")
-                })?;
-                let mut mode_counts = Vec::with_capacity(mc_arr.len());
-                for (i, mv) in mc_arr.iter().enumerate() {
-                    let m = mv.as_u64().filter(|&n| n >= 1).ok_or_else(|| {
-                        Error::invalid(format!("parameter 'mode_counts[{i}]' must be an integer >= 1"))
-                    })? as usize;
-                    mode_counts.push(m);
-                }
-                nyx_ems::eme_mode_sweep(&data, &mode_counts).map_err(Error::invalid)?
-            }
-            other => {
+        #[cfg(feature = "ems")]
+        {
+            let physics = args.get("physics").and_then(Value::as_str).unwrap_or("ems");
+            let mode = args
+                .get("mode")
+                .and_then(Value::as_str)
+                .ok_or_else(|| Error::invalid("`mode` is required ('length', 'periodicity', or 'modes')"))?;
+            let (_model, result) = self.analysis_inputs(physics)?;
+            if result.study != "eme" {
                 return Err(Error::invalid(format!(
-                    "unknown eme_sweep mode '{other}' (expected 'length', 'periodicity', or 'modes')"
+                    "eme_sweep requires a solved 'eme' result on '{physics}', found study '{}'",
+                    result.study
                 )));
             }
-        };
+            let data = nyx_ems::EmeData::of(&result).ok_or_else(|| {
+                Error::invalid(format!("result of '{physics}' does not carry cached EME cascade data"))
+            })?;
 
-        let mut v = serde_json::to_value(&report).map_err(|e| Error::invalid(e.to_string()))?;
-        if let Some(o) = v.as_object_mut() {
-            o.insert("physics".into(), json!(physics));
-            o.insert("stale".into(), json!(self.is_stale(physics)));
-            o.insert("age_s".into(), json!(self.result_age(physics)));
-            o.insert("validated".into(), self.validated_json(physics));
+            let report = match mode {
+                "length" => {
+                    let seg = match args.get("segment").filter(|v| !v.is_null()) {
+                        None => 0usize,
+                        Some(v) => {
+                            v.as_u64().ok_or_else(|| Error::invalid("`segment` must be a non-negative integer"))?
+                                as usize
+                        }
+                    };
+                    let lengths_val = args
+                        .get("lengths")
+                        .ok_or_else(|| Error::invalid("`lengths` is required when mode = 'length'"))?;
+                    let lengths = parse_f64_vec(lengths_val, "lengths")?;
+                    nyx_ems::eme_length_sweep(&data, seg, &lengths).map_err(Error::invalid)?
+                }
+                "periodicity" => {
+                    let subgrid = match args.get("subgrid").filter(|v| !v.is_null()) {
+                        None => 0usize,
+                        Some(v) => {
+                            v.as_u64().ok_or_else(|| Error::invalid("`subgrid` must be a non-negative integer"))?
+                                as usize
+                        }
+                    };
+                    let reps_arr = args.get("reps").and_then(Value::as_array).ok_or_else(|| {
+                        Error::invalid("`reps` must be a non-empty list of positive integers when mode = 'periodicity'")
+                    })?;
+                    let mut reps = Vec::with_capacity(reps_arr.len());
+                    for (i, rv) in reps_arr.iter().enumerate() {
+                        let r =
+                            rv.as_u64().filter(|&n| n >= 1).ok_or_else(|| {
+                                Error::invalid(format!("parameter 'reps[{i}]' must be an integer >= 1"))
+                            })? as usize;
+                        reps.push(r);
+                    }
+                    nyx_ems::eme_periodicity_sweep(&data, subgrid, &reps).map_err(Error::invalid)?
+                }
+                "modes" => {
+                    let mc_arr = args.get("mode_counts").and_then(Value::as_array).ok_or_else(|| {
+                        Error::invalid(
+                            "`mode_counts` must be a non-empty list of positive integers when mode = 'modes'",
+                        )
+                    })?;
+                    let mut mode_counts = Vec::with_capacity(mc_arr.len());
+                    for (i, mv) in mc_arr.iter().enumerate() {
+                        let m = mv.as_u64().filter(|&n| n >= 1).ok_or_else(|| {
+                            Error::invalid(format!("parameter 'mode_counts[{i}]' must be an integer >= 1"))
+                        })? as usize;
+                        mode_counts.push(m);
+                    }
+                    nyx_ems::eme_mode_sweep(&data, &mode_counts).map_err(Error::invalid)?
+                }
+                other => {
+                    return Err(Error::invalid(format!(
+                        "unknown eme_sweep mode '{other}' (expected 'length', 'periodicity', or 'modes')"
+                    )));
+                }
+            };
+
+            let mut v = serde_json::to_value(&report).map_err(|e| Error::invalid(e.to_string()))?;
+            if let Some(o) = v.as_object_mut() {
+                o.insert("physics".into(), json!(physics));
+                o.insert("stale".into(), json!(self.is_stale(physics)));
+                o.insert("age_s".into(), json!(self.result_age(physics)));
+                o.insert("validated".into(), self.validated_json(physics));
+            }
+            Ok(v)
         }
-        Ok(v)
     }
 
     fn run_optomechanics_analysis(&self, physics: &str, params: &Value) -> Result<Value, Error> {

@@ -355,11 +355,53 @@ fn check_value(v: &Value, d: &ParamDesc) -> Result<(), String> {
     Ok(())
 }
 
-/// Every field and scalar solution metric of the result must be finite, with one physical
-/// exception: `SolveResult::scalars` allows `+inf` (for example lossless cavity `Q = inf`), while
-/// still rejecting `NaN` in scalars and any non-finite value in fields, cell fields, eigenvalues,
-/// or solution scalar values.
-pub fn check_result_finite(result: &crate::result::SolveResult) -> Result<(), Error> {
+fn cell_field_nonfinite_counts(
+    cf: &crate::result::CellField,
+    order: u8,
+    mixed: Option<&femcore::mesh::mixed::MixedDiscretisation>,
+) -> (usize, usize) {
+    if let Some(m) = mixed.filter(|m| !m.is_pure_simplex()) {
+        if cf.nloc > 0 && cf.re.len() == m.n_cells() * cf.nloc {
+            let space = femcore::fields::mixed_lagrange_space_for_stride(m, cf.effective_order(order), cf.nloc);
+            if cf.nloc == m.max_lagrange_nloc(space) {
+                let stride = cf.nloc;
+                let has_im = cf.im.len() == cf.re.len();
+                let (mut bad_re, mut bad_im) = (0usize, 0usize);
+                for mc in 0..m.n_cells() {
+                    let nloc = femcore::fem_mixed::lagrange_nloc(m.cell_types[mc], space);
+                    let base = mc * stride;
+                    for a in 0..nloc {
+                        if !cf.re[base + a].is_finite() {
+                            bad_re += 1;
+                        }
+                        if has_im && !cf.im[base + a].is_finite() {
+                            bad_im += 1;
+                        }
+                    }
+                    // Trailing slots `nloc..stride` on heterogeneous mixed meshes hold NaN padding, never Inf.
+                    for a in nloc..stride {
+                        if cf.re[base + a].is_infinite() {
+                            bad_re += 1;
+                        }
+                        if has_im && cf.im[base + a].is_infinite() {
+                            bad_im += 1;
+                        }
+                    }
+                }
+                if !cf.im.is_empty() && !has_im {
+                    bad_im = cf.im.iter().filter(|v| !v.is_finite()).count();
+                }
+                return (bad_re, bad_im);
+            }
+        }
+    }
+    (cf.re.iter().filter(|v| !v.is_finite()).count(), cf.im.iter().filter(|v| !v.is_finite()).count())
+}
+
+fn check_result_finite_impl(
+    result: &crate::result::SolveResult,
+    mixed: Option<&femcore::mesh::mixed::MixedDiscretisation>,
+) -> Result<(), Error> {
     for (k, sol) in result.solutions.iter().enumerate() {
         if let Some(v) = sol.value {
             if !v.is_finite() {
@@ -392,8 +434,7 @@ pub fn check_result_finite(result: &crate::result::SolveResult) -> Result<(), Er
             }
         }
         for cf in &sol.cell_fields {
-            let bad_re = cf.re.iter().filter(|v| !v.is_finite()).count();
-            let bad_im = cf.im.iter().filter(|v| !v.is_finite()).count();
+            let (bad_re, bad_im) = cell_field_nonfinite_counts(cf, result.order, mixed);
             if bad_re > 0 || bad_im > 0 {
                 return Err(Error::NonFinite(format!(
                     "the solution is not finite: cell field '{}' of solution {} ('{}') has {bad_re}/{} bad real and {bad_im}/{} bad imaginary values; check materials, boundary conditions and the mesh",
@@ -420,6 +461,25 @@ pub fn check_result_finite(result: &crate::result::SolveResult) -> Result<(), Er
         }
     }
     Ok(())
+}
+
+/// Every field and scalar solution metric of the result must be finite, with one physical
+/// exception: `SolveResult::scalars` allows `+inf` (for example lossless cavity `Q = inf`), while
+/// still rejecting `NaN` in scalars and any non-finite value in fields, cell fields, eigenvalues,
+/// or solution scalar values.
+pub fn check_result_finite(result: &crate::result::SolveResult) -> Result<(), Error> {
+    check_result_finite_impl(result, None)
+}
+
+/// Variant of [`check_result_finite`] for native [`femcore::mesh::mixed::MixedDiscretisation`]
+/// results whose per-cell `CellField` arrays pad trailing inactive slots `nloc..stride` with
+/// `f64::NAN`. Active slots `0..nloc` still require strict finiteness and padding slots reject
+/// `+/-inf`.
+pub fn check_result_finite_mixed(
+    result: &crate::result::SolveResult,
+    mixed: &femcore::mesh::mixed::MixedDiscretisation,
+) -> Result<(), Error> {
+    check_result_finite_impl(result, Some(mixed))
 }
 
 #[cfg(test)]
@@ -454,6 +514,7 @@ mod tests {
             diagnostics: None,
             error_budget: None,
             mode_scalars: Vec::new(),
+            extensions: None,
         }
     }
 
@@ -507,5 +568,54 @@ mod tests {
         assert!(bad_cap.try_scalar().is_err());
         r.scalars.push(bad_cap.scalar());
         assert!(check_result_finite(&r).is_err());
+    }
+
+    #[test]
+    fn check_result_finite_mixed_allows_trailing_nan_padding_and_rejects_active_nan_or_inf() {
+        use femcore::mesh::cells::{CellMesh, CellType};
+        use femcore::mesh::mixed::MixedDiscretisation;
+
+        let mut cm = CellMesh::<2>::new();
+        cm.points = vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [2.0, 0.0], [2.0, 1.0]];
+        cm.push_cell(CellType::Tri, &[0, 1, 2], 1); // Order2Serendipity: 6 active slots, 2 trailing padding slots
+        cm.push_cell(CellType::Quad, &[1, 4, 5, 2], 1); // Order2Serendipity: 8 active slots
+        let mixed = MixedDiscretisation::from_cell_mesh(&cm).unwrap();
+
+        let make_res = |re: Vec<f64>, im: Vec<f64>| {
+            let mut r = base_result();
+            r.order = 2;
+            r.dim = 2;
+            r.solutions[0].cell_fields =
+                vec![CellField { name: "ux".into(), unit: "m".into(), nloc: 8, re, im, sample_order: None }];
+            r
+        };
+
+        // Valid NaN padding in Tri trailing slots 6..8 passes
+        let mut valid_re = vec![1.0; 16];
+        valid_re[6] = f64::NAN;
+        valid_re[7] = f64::NAN;
+        let mut valid_im = vec![0.5; 16];
+        valid_im[6] = f64::NAN;
+        valid_im[7] = f64::NAN;
+        assert!(check_result_finite_mixed(&make_res(valid_re.clone(), valid_im.clone()), &mixed).is_ok());
+
+        // Active slot NaN in Tri (0..6) or Quad (8..16) fails
+        let mut bad_active = valid_re.clone();
+        bad_active[3] = f64::NAN;
+        assert!(check_result_finite_mixed(&make_res(bad_active, valid_im.clone()), &mixed).is_err());
+
+        // Active slot Inf fails
+        let mut bad_inf = valid_re.clone();
+        bad_inf[10] = f64::INFINITY;
+        assert!(check_result_finite_mixed(&make_res(bad_inf, valid_im.clone()), &mixed).is_err());
+
+        // Trailing padding slot Inf in Tri 6..8 still fails
+        let mut bad_pad_inf_re = valid_re.clone();
+        bad_pad_inf_re[7] = f64::NEG_INFINITY;
+        assert!(check_result_finite_mixed(&make_res(bad_pad_inf_re, valid_im.clone()), &mixed).is_err());
+
+        let mut bad_pad_inf_im = valid_im;
+        bad_pad_inf_im[6] = f64::INFINITY;
+        assert!(check_result_finite_mixed(&make_res(valid_re, bad_pad_inf_im), &mixed).is_err());
     }
 }

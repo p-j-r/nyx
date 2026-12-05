@@ -83,12 +83,17 @@ fn dissect(
     out: &mut Vec<usize>,
     tree: &mut Vec<NdNode>,
 ) -> Vec<usize> {
-    let leaf_node = |nodes: Vec<usize>, out: &mut Vec<usize>, tree: &mut Vec<NdNode>| -> Vec<usize> {
-        let start = out.len();
-        out.extend(nodes);
-        tree.push(NdNode { start, end: out.len(), children: Vec::new() });
-        vec![tree.len() - 1]
-    };
+    let leaf_node =
+        |nodes: Vec<usize>, out: &mut Vec<usize>, tree: &mut Vec<NdNode>| -> Vec<usize> {
+            let start = out.len();
+            out.extend(nodes);
+            tree.push(NdNode {
+                start,
+                end: out.len(),
+                children: Vec::new(),
+            });
+            vec![tree.len() - 1]
+        };
     if nodes.len() <= leaf {
         // BFS order inside a leaf keeps neighbours close
         return leaf_node(nodes, out, tree);
@@ -99,7 +104,11 @@ fn dissect(
         sc.member[v] = id;
     }
     let first = bfs_levels(adj, sc, id, nodes[0]);
-    let far = first.last().and_then(|l| l.first()).copied().unwrap_or(nodes[0]);
+    let far = first
+        .last()
+        .and_then(|l| l.first())
+        .copied()
+        .unwrap_or(nodes[0]);
     let levels = bfs_levels(adj, sc, id, far);
     let reached: usize = levels.iter().map(Vec::len).sum();
     if reached < nodes.len() {
@@ -137,7 +146,11 @@ fn dissect(
     children.extend(dissect(adj, b, leaf, sc, out, tree));
     let start = out.len();
     out.extend(sep);
-    tree.push(NdNode { start, end: out.len(), children });
+    tree.push(NdNode {
+        start,
+        end: out.len(),
+        children,
+    });
     vec![tree.len() - 1]
 }
 
@@ -149,12 +162,29 @@ pub fn nested_dissection(adj: &[Vec<u32>], leaf: usize) -> Vec<usize> {
 /// [`nested_dissection`] together with its assembly tree (for multifrontal factorisations, see [`crate::linalg::blr`]).
 pub fn nested_dissection_tree(adj: &[Vec<u32>], leaf: usize) -> NdTree {
     let n = adj.len();
-    let mut sc = Scratch { member: vec![0; n], seen: vec![0; n], level: vec![0; n], stamp: 0, next_id: 0 };
+    let mut sc = Scratch {
+        member: vec![0; n],
+        seen: vec![0; n],
+        level: vec![0; n],
+        stamp: 0,
+        next_id: 0,
+    };
     let mut order = Vec::with_capacity(n);
     let mut nodes = Vec::new();
-    let roots = dissect(adj, (0..n).collect(), leaf.max(2), &mut sc, &mut order, &mut nodes);
+    let roots = dissect(
+        adj,
+        (0..n).collect(),
+        leaf.max(2),
+        &mut sc,
+        &mut order,
+        &mut nodes,
+    );
     debug_assert_eq!(order.len(), n);
-    NdTree { order, nodes, roots }
+    NdTree {
+        order,
+        nodes,
+        roots,
+    }
 }
 
 /// Symmetric adjacency lists from a lower-triangular CSC pattern (diagonal ignored).
@@ -208,7 +238,10 @@ mod tests {
         // two disconnected 15×15 grids
         let g = grid_adj(15, 15);
         let mut adj = g.clone();
-        adj.extend(g.iter().map(|l| l.iter().map(|&v| v + 225).collect::<Vec<_>>()));
+        adj.extend(
+            g.iter()
+                .map(|l| l.iter().map(|&v| v + 225).collect::<Vec<_>>()),
+        );
         let o = nested_dissection(&adj, 10);
         let mut s = o.clone();
         s.sort_unstable();
@@ -233,7 +266,11 @@ mod tests {
         }
         assert!(covered.iter().all(|&c| c == 1));
         let child_count: usize = t.nodes.iter().map(|n| n.children.len()).sum();
-        assert_eq!(child_count + t.roots.len(), t.nodes.len(), "every node is a child or a root");
+        assert_eq!(
+            child_count + t.roots.len(),
+            t.nodes.len(),
+            "every node is a child or a root"
+        );
         assert_eq!(t.roots.len(), 1);
     }
 
@@ -242,7 +279,13 @@ mod tests {
         // on a 1-D chain the separator of the first split is a single middle node and it is eliminated last
         let n = 101usize;
         let adj: Vec<Vec<u32>> = (0..n)
-            .map(|i| [i.wrapping_sub(1), i + 1].into_iter().filter(|&v| v < n).map(|v| v as u32).collect())
+            .map(|i| {
+                [i.wrapping_sub(1), i + 1]
+                    .into_iter()
+                    .filter(|&v| v < n)
+                    .map(|v| v as u32)
+                    .collect()
+            })
             .collect();
         let o = nested_dissection(&adj, 4);
         let last = *o.last().unwrap();

@@ -4,7 +4,7 @@ pub use crate::linalg::ams::{AmsP2, AmsP2Options, AmsP2Topology};
 use crate::linalg::csr::Csr;
 use crate::linalg::direct::{FactorBackend, FactorStats, ShiftedSolver};
 use crate::linalg::faer_glue::FaerScalar;
-use crate::linalg::scalar::{C64, Scalar};
+use crate::linalg::scalar::{Scalar, C64};
 use crate::linalg::vecops::norm2;
 use crate::progress;
 
@@ -50,7 +50,10 @@ pub struct IterativeSolveReport<T: Scalar> {
     pub preconditioner_nnz: usize,
 }
 
-struct CancelPc<'a, T: Scalar, P: crate::linalg::linop::Preconditioner<T>>(&'a P, std::marker::PhantomData<T>);
+struct CancelPc<'a, T: Scalar, P: crate::linalg::linop::Preconditioner<T>>(
+    &'a P,
+    std::marker::PhantomData<T>,
+);
 
 impl<T: Scalar, P: crate::linalg::linop::Preconditioner<T>> crate::linalg::linop::Preconditioner<T>
     for CancelPc<'_, T, P>
@@ -77,15 +80,23 @@ pub fn solve_curl_curl_p2_iterative<T: FaerScalar>(
     use crate::linalg::ksp::{Gmres, GmresOptions, Orthogonalization, PcSide, Tolerances};
     let n = a.nrows();
     if n == 0 || a.ncols() != n || rhs.len() != n {
-        return Err("solve_curl_curl_p2_iterative: matrix must be square and match rhs length".into());
+        return Err(
+            "solve_curl_curl_p2_iterative: matrix must be square and match rhs length".into(),
+        );
     }
     progress::check()?;
     let _stage = progress::stage(format!("iterative P2 curl-curl FGMRES+AMS ({n} unknowns)"));
     let pc_mat = pc_matrix.unwrap_or(a);
-    let ams = AmsP2::new(pc_mat, topo, &opts.ams).map_err(|e| format!("AmsP2 setup failed: {e}"))?;
+    let ams =
+        AmsP2::new(pc_mat, topo, &opts.ams).map_err(|e| format!("AmsP2 setup failed: {e}"))?;
     let preconditioner_nnz = ams.nnz_storage();
     let gmres_opts = GmresOptions {
-        tol: Tolerances { rtol: opts.rtol, atol: opts.atol, max_it: opts.max_it, ..Default::default() },
+        tol: Tolerances {
+            rtol: opts.rtol,
+            atol: opts.atol,
+            max_it: opts.max_it,
+            ..Default::default()
+        },
         restart: opts.restart.max(2),
         side: PcSide::Right,
         orthog: Orthogonalization::ClassicalGramSchmidtIfNeeded,
@@ -99,13 +110,19 @@ pub fn solve_curl_curl_p2_iterative<T: FaerScalar>(
     let mut ax = vec![T::ZERO; n];
     a.spmv(&x, &mut ax);
     let b_norm = norm2(rhs).max(1e-300);
-    let r_norm = ax.iter().zip(rhs).map(|(p, q)| (*p - *q).modulus_sq()).sum::<f64>().sqrt();
+    let r_norm = ax
+        .iter()
+        .zip(rhs)
+        .map(|(p, q)| (*p - *q).modulus_sq())
+        .sum::<f64>()
+        .sqrt();
     let relative_residual = r_norm / b_norm;
     Ok(IterativeSolveReport {
         x,
         iterations: info.iterations,
         relative_residual,
-        converged: info.reason.is_converged() && relative_residual <= (opts.rtol * 10.0).max(opts.atol),
+        converged: info.reason.is_converged()
+            && relative_residual <= (opts.rtol * 10.0).max(opts.atol),
         preconditioner_nnz,
     })
 }
@@ -121,7 +138,7 @@ pub fn eigs_curl_curl_p2_jd(
     tol: f64,
     max_it: usize,
 ) -> Result<CEigPairs, String> {
-    use crate::linalg::jd::{JdOptions, jacobi_davidson};
+    use crate::linalg::jd::{jacobi_davidson, JdOptions};
     let n = k.nrows();
     if n == 0 || k.ncols() != n || m.nrows() != n || m.ncols() != n {
         return Err("eigs_curl_curl_p2_jd: K and M must be square of identical dimension".into());
@@ -130,10 +147,13 @@ pub fn eigs_curl_curl_p2_jd(
         return Err("eigs_curl_curl_p2_jd: nev must be between 1 and n-1".into());
     }
     progress::check()?;
-    let _stage = progress::stage(format!("P2 curl-curl Jacobi–Davidson + AMS ({nev} modes, {n} unknowns)"));
+    let _stage = progress::stage(format!(
+        "P2 curl-curl Jacobi–Davidson + AMS ({nev} modes, {n} unknowns)"
+    ));
     let beta = target.norm().max(1.0);
     let spd = Csr::axpby(C64::ONE, k, C64::new(beta, 0.0), m);
-    let ams = AmsP2::new(&spd, topo, &AmsP2Options::default()).map_err(|e| format!("AmsP2 setup failed: {e}"))?;
+    let ams = AmsP2::new(&spd, topo, &AmsP2Options::default())
+        .map_err(|e| format!("AmsP2 setup failed: {e}"))?;
     let mut opts = JdOptions::new(nev, target, true);
     opts.tol = tol;
     opts.max_it = max_it;
@@ -144,7 +164,9 @@ pub fn eigs_curl_curl_p2_jd(
     let pc = CancelPc(&ams, std::marker::PhantomData);
     let res = catching_cancel(|| jacobi_davidson(k, Some(m), &pc, None, &opts))?
         .map_err(|e| format!("Jacobi–Davidson failed: {e}"))?;
-    let vectors = (0..res.values.len()).map(|j| res.vectors.col(j).to_vec()).collect();
+    let vectors = (0..res.values.len())
+        .map(|j| res.vectors.col(j).to_vec())
+        .collect();
     Ok(CEigPairs {
         values: res.values,
         vectors,
@@ -171,7 +193,12 @@ pub struct IterativeShiftInvertP2<T: FaerScalar> {
 }
 
 impl<T: FaerScalar> IterativeShiftInvertP2<T> {
-    pub fn new(k: &Csr<T>, m: &Csr<T>, topo: AmsP2Topology, opts: IterativeCurlCurlOptions) -> Self {
+    pub fn new(
+        k: &Csr<T>,
+        m: &Csr<T>,
+        topo: AmsP2Topology,
+        opts: IterativeCurlCurlOptions,
+    ) -> Self {
         Self {
             k: k.clone(),
             m: m.clone(),
@@ -219,21 +246,32 @@ impl<T: FaerScalar> ShiftedSolver<T> for IterativeShiftInvertP2<T> {
         Ok(())
     }
 
-    fn solve_block_in_place(&self, rhs: &mut [T], nrhs: usize) -> Result<(), crate::linalg::direct::SolverError> {
+    fn solve_block_in_place(
+        &self,
+        rhs: &mut [T],
+        nrhs: usize,
+    ) -> Result<(), crate::linalg::direct::SolverError> {
         use crate::linalg::direct::SolverError;
         use crate::linalg::ksp::{Gmres, GmresOptions, Orthogonalization, PcSide, Tolerances};
         use std::sync::atomic::Ordering;
         let a = self.shifted.as_ref().ok_or(SolverError::NotFactored)?;
         let ams = self.ams.as_ref().ok_or(SolverError::NotFactored)?;
         let n = self.dim();
-        let expected = n
-            .checked_mul(nrhs)
-            .ok_or(SolverError::InvalidArgument("rhs block size overflows usize"))?;
+        let expected = n.checked_mul(nrhs).ok_or(SolverError::InvalidArgument(
+            "rhs block size overflows usize",
+        ))?;
         if rhs.len() < expected {
-            return Err(SolverError::InvalidArgument("rhs slice shorter than dim * nrhs"));
+            return Err(SolverError::InvalidArgument(
+                "rhs slice shorter than dim * nrhs",
+            ));
         }
         let mut gmres = Gmres::<T>::new(GmresOptions {
-            tol: Tolerances { rtol: self.opts.rtol, atol: self.opts.atol, max_it: self.opts.max_it, ..Default::default() },
+            tol: Tolerances {
+                rtol: self.opts.rtol,
+                atol: self.opts.atol,
+                max_it: self.opts.max_it,
+                ..Default::default()
+            },
             restart: self.opts.restart.max(2),
             side: PcSide::Right,
             orthog: Orthogonalization::ClassicalGramSchmidtIfNeeded,
@@ -255,6 +293,9 @@ impl<T: FaerScalar> ShiftedSolver<T> for IterativeShiftInvertP2<T> {
     }
 
     fn stats(&self) -> FactorStats {
-        FactorStats { solves: self.solves.load(std::sync::atomic::Ordering::Relaxed), ..self.stats }
+        FactorStats {
+            solves: self.solves.load(std::sync::atomic::Ordering::Relaxed),
+            ..self.stats
+        }
     }
 }

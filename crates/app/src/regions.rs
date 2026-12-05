@@ -79,7 +79,10 @@ impl Paint {
     pub fn style(&self, label: i32) -> Style {
         match self.pml.get(&label) {
             Some(&level) => Style::Pml(level),
-            None => style_of(self.slot_of.get(&label).copied().unwrap_or(usize::MAX), self.hatch),
+            None => style_of(
+                self.slot_of.get(&label).copied().unwrap_or(usize::MAX),
+                self.hatch,
+            ),
         }
     }
     pub fn slot(&self, label: i32) -> Option<usize> {
@@ -94,7 +97,12 @@ pub fn assign(labels: &[i32], key_of: impl Fn(i32) -> String, hatch: bool) -> Pa
 
 /// The same, with the absorbing layers: `pml` holds the strength of the layer of every region number that is one (the largest, when several
 /// physics mark it). Those regions take no slot of a material: they share the last row, and the grade of each is its strength over the largest.
-pub fn assign_with_pml(labels: &[i32], key_of: impl Fn(i32) -> String, hatch: bool, pml: &BTreeMap<i32, f64>) -> Paint {
+pub fn assign_with_pml(
+    labels: &[i32],
+    key_of: impl Fn(i32) -> String,
+    hatch: bool,
+    pml: &BTreeMap<i32, f64>,
+) -> Paint {
     let mut sorted: Vec<i32> = labels.to_vec();
     sorted.sort_unstable();
     sorted.dedup();
@@ -110,7 +118,12 @@ pub fn assign_with_pml(labels: &[i32], key_of: impl Fn(i32) -> String, hatch: bo
         let key = key_of(l);
         let slot = *slot_by_key.entry(key.clone()).or_insert_with(|| {
             let slot = rows.len();
-            rows.push(Row { slot, name: key, labels: vec![], style: style_of(slot, hatch) });
+            rows.push(Row {
+                slot,
+                name: key,
+                labels: vec![],
+                style: style_of(slot, hatch),
+            });
             slot
         });
         rows[slot].labels.push(l);
@@ -122,25 +135,48 @@ pub fn assign_with_pml(labels: &[i32], key_of: impl Fn(i32) -> String, hatch: bo
         let slot = rows.len();
         for &l in &layers {
             // the grade is the strength over the strongest layer of the model; without a positive strength every layer is the full grey
-            let grade = if top > 0.0 { (pml[&l] / top).clamp(0.0, 1.0) } else { 1.0 };
+            let grade = if top > 0.0 {
+                (pml[&l] / top).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
             grades.insert(l, (grade * 255.0).round() as u8);
             slot_of.insert(l, slot);
         }
-        rows.push(Row { slot, name: "PML".into(), labels: layers, style: Style::Pml(255) });
+        rows.push(Row {
+            slot,
+            name: "PML".into(),
+            labels: layers,
+            style: Style::Pml(255),
+        });
     }
     let mut hash = 0xcbf2_9ce4_8422_2325u64 ^ u64::from(hatch);
     for r in &rows {
         for &l in &r.labels {
-            hash = (hash ^ (l as u32 as u64 | (r.slot as u64) << 32 | u64::from(grades.get(&l).copied().unwrap_or(0)) << 48)).wrapping_mul(0x0000_0100_0000_01b3);
+            hash = (hash
+                ^ (l as u32 as u64
+                    | (r.slot as u64) << 32
+                    | u64::from(grades.get(&l).copied().unwrap_or(0)) << 48))
+                .wrapping_mul(0x0000_0100_0000_01b3);
         }
     }
-    Paint { slot_of, pml: grades, rows, hatch, hash }
+    Paint {
+        slot_of,
+        pml: grades,
+        rows,
+        hatch,
+        hash,
+    }
 }
 
 /// The key of every region number by its material: `regions` are (number, name), `materials` the region patterns of the active problem with their
 /// material (`None` for properties given as numbers: the region keeps a colour of its own). A later pattern overrides an earlier one, as in the
 /// solver (`materials_by_label`); `matches` says which numbers a pattern names.
-pub fn keys_by_material(regions: &[(i32, String)], materials: &BTreeMap<String, Option<String>>, matches: impl Fn(&str) -> Vec<i32>) -> HashMap<i32, String> {
+pub fn keys_by_material(
+    regions: &[(i32, String)],
+    materials: &BTreeMap<String, Option<String>>,
+    matches: impl Fn(&str) -> Vec<i32>,
+) -> HashMap<i32, String> {
     let mut key: HashMap<i32, String> = regions.iter().map(|(l, n)| (*l, n.clone())).collect();
     for (pattern, material) in materials {
         if let Some(m) = material {
@@ -163,14 +199,23 @@ mod tests {
     #[test]
     fn slots_follow_first_appearance_in_ascending_label_order() {
         let p = assign(&[7, 3, 5], by_id, true);
-        assert_eq!((p.slot(3), p.slot(5), p.slot(7)), (Some(0), Some(1), Some(2)));
+        assert_eq!(
+            (p.slot(3), p.slot(5), p.slot(7)),
+            (Some(0), Some(1), Some(2))
+        );
         // the same regions in another order get the same slots: nothing repaints when a list is reordered
         assert_eq!(assign(&[5, 7, 3], by_id, true), p);
     }
 
     #[test]
     fn regions_of_one_material_share_a_slot() {
-        let key = |l: i32| if l == 2 || l == 4 { "silicon".to_string() } else { by_id(l) };
+        let key = |l: i32| {
+            if l == 2 || l == 4 {
+                "silicon".to_string()
+            } else {
+                by_id(l)
+            }
+        };
         let p = assign(&[1, 2, 3, 4], key, true);
         assert_eq!(p.slot(2), p.slot(4));
         assert_ne!(p.slot(1), p.slot(2));
@@ -209,12 +254,22 @@ mod tests {
 
     #[test]
     fn material_keys_override_region_names_and_later_patterns_win() {
-        let regions = vec![(1, "core".to_string()), (2, "clad".to_string()), (3, "box".to_string())];
+        let regions = vec![
+            (1, "core".to_string()),
+            (2, "clad".to_string()),
+            (3, "box".to_string()),
+        ];
         let mut m: BTreeMap<String, Option<String>> = BTreeMap::new();
         m.insert("clad".into(), Some("silica".into()));
         m.insert("box".into(), Some("silica".into()));
         m.insert("core".into(), None); // properties as numbers: keeps its own name
-        let matches = |p: &str| regions.iter().filter(|(_, n)| n == p).map(|(l, _)| *l).collect::<Vec<_>>();
+        let matches = |p: &str| {
+            regions
+                .iter()
+                .filter(|(_, n)| n == p)
+                .map(|(l, _)| *l)
+                .collect::<Vec<_>>()
+        };
         let key = keys_by_material(&regions, &m, matches);
         assert_eq!(key[&1], "core");
         assert_eq!(key[&2], "silica");
@@ -228,7 +283,11 @@ mod tests {
     #[test]
     fn the_hash_changes_when_a_colour_would() {
         let a = assign(&[1, 2, 3], by_id, true);
-        let b = assign(&[1, 2, 3], |l| if l == 3 { "x".into() } else { by_id(l) }, true);
+        let b = assign(
+            &[1, 2, 3],
+            |l| if l == 3 { "x".into() } else { by_id(l) },
+            true,
+        );
         let c = assign(&[1, 2, 3], |_| "all".into(), true);
         assert_ne!(a.hash, c.hash);
         assert_eq!(a.hash, b.hash, "same slots, same colours");
@@ -242,7 +301,10 @@ mod tests {
         let p = assign_with_pml(&[1, 2, 3, 4], by_id, true, &pml);
         assert_eq!((p.slot(1), p.slot(2)), (Some(0), Some(1)));
         assert_eq!(p.rows.len(), 3);
-        assert_eq!((p.rows[2].name.as_str(), p.rows[2].labels.clone()), ("PML", vec![3, 4]));
+        assert_eq!(
+            (p.rows[2].name.as_str(), p.rows[2].labels.clone()),
+            ("PML", vec![3, 4])
+        );
         assert_eq!(p.slot(3), p.slot(4));
         assert_eq!((p.style(3), p.style(4)), (Style::Pml(255), Style::Pml(128)));
         // one hue: the same grey, graded; the strongest layer is the full grey, a weaker one is nearer to the canvas
@@ -261,7 +323,10 @@ mod tests {
         let key = |l: i32| format!("m{}", l.min(2));
         let without = assign_with_pml(&[1, 2], key, true, &BTreeMap::new());
         let with = assign_with_pml(&[1, 2, 7], key, true, &[(7, 3.0)].into());
-        assert_eq!((without.slot(1), without.slot(2)), (with.slot(1), with.slot(2)));
+        assert_eq!(
+            (without.slot(1), without.slot(2)),
+            (with.slot(1), with.slot(2))
+        );
         assert_eq!(with.rows.len(), 3);
         // a layer of no strength is still a layer, at the full grey
         let flat = assign_with_pml(&[1, 7], by_id, true, &[(7, 0.0)].into());

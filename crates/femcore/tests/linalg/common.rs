@@ -4,7 +4,7 @@
 #![allow(clippy::needless_range_loop)]
 //! Shared helpers for the integration tests: independent residual checks and analytic spectra.
 
-use femcore::linalg::{C64, Csr, LinearOperator, Scalar};
+use femcore::linalg::{Csr, LinearOperator, Scalar, C64};
 
 pub fn norm<T: Scalar>(v: &[T]) -> f64 {
     v.iter().map(|x| x.modulus_sq()).sum::<f64>().sqrt()
@@ -30,13 +30,18 @@ pub fn true_residual<T: Scalar>(a: &Csr<T>, b: Option<&Csr<T>>, lambda: C64, x: 
 
 /// Eigenvalues of `tridiag(-1, 2, -1)` of order `n`, ascending.
 pub fn laplacian_1d_eigenvalues(n: usize) -> Vec<f64> {
-    (1..=n).map(|k| 2.0 - 2.0 * (k as f64 * std::f64::consts::PI / (n as f64 + 1.0)).cos()).collect()
+    (1..=n)
+        .map(|k| 2.0 - 2.0 * (k as f64 * std::f64::consts::PI / (n as f64 + 1.0)).cos())
+        .collect()
 }
 
 /// Eigenvalues of the 5-point Laplacian on an `nx × ny` grid, ascending (with multiplicity).
 pub fn laplacian_2d_eigenvalues(nx: usize, ny: usize) -> Vec<f64> {
     let (ex, ey) = (laplacian_1d_eigenvalues(nx), laplacian_1d_eigenvalues(ny));
-    let mut v: Vec<f64> = ex.iter().flat_map(|a| ey.iter().map(move |b| a + b)).collect();
+    let mut v: Vec<f64> = ex
+        .iter()
+        .flat_map(|a| ey.iter().map(move |b| a + b))
+        .collect();
     v.sort_by(f64::total_cmp);
     v
 }
@@ -64,7 +69,9 @@ pub fn dense_b_inv_a(a: &Csr<f64>, b: &Csr<f64>) -> Vec<f64> {
     let n = a.nrows();
     let (mut m, mut x) = (b.to_dense(), a.to_dense());
     for k in 0..n {
-        let p = (k..n).max_by(|&i, &j| m[i * n + k].abs().total_cmp(&m[j * n + k].abs())).unwrap();
+        let p = (k..n)
+            .max_by(|&i, &j| m[i * n + k].abs().total_cmp(&m[j * n + k].abs()))
+            .unwrap();
         if p != k {
             for c in 0..n {
                 m.swap(k * n + c, p * n + c);

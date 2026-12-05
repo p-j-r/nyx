@@ -6,13 +6,16 @@ use crate::common;
 use common::*;
 use femcore::linalg::basis::Basis;
 use femcore::linalg::csr::{laplacian_1d, laplacian_2d, mass_1d};
-use femcore::linalg::direct::{Definiteness, FactorStats, ShiftInvertOperator, ShiftedFactorization, ShiftedSolver, ThreadPolicy, Used};
-use femcore::linalg::eps::{EpsOptions, EpsReason, Kind, Which, krylov_schur};
+use femcore::linalg::direct::{
+    Definiteness, FactorStats, ShiftInvertOperator, ShiftedFactorization, ShiftedSolver,
+    ThreadPolicy, Used,
+};
+use femcore::linalg::eps::{krylov_schur, EpsOptions, EpsReason, Kind, Which};
 use femcore::linalg::faer_glue::FaerScalar;
 use femcore::linalg::linop::LinearOperator;
 use femcore::linalg::problem::Symmetry;
 use femcore::linalg::vecops::norm2;
-use femcore::linalg::{C64, Csr, Scalar};
+use femcore::linalg::{Csr, Scalar, C64};
 
 struct ShiftInvertHarness<'p, T: FaerScalar> {
     a: &'p Csr<T>,
@@ -35,7 +38,12 @@ struct TestEigenPairs<T: Scalar> {
 }
 
 impl<'p, T: FaerScalar> ShiftInvertHarness<'p, T> {
-    fn new(a: &'p Csr<T>, b: Option<&'p Csr<T>>, symmetry: Symmetry, definiteness: Definiteness) -> Result<Self, String> {
+    fn new(
+        a: &'p Csr<T>,
+        b: Option<&'p Csr<T>>,
+        symmetry: Symmetry,
+        definiteness: Definiteness,
+    ) -> Result<Self, String> {
         if symmetry == Symmetry::General && !T::IS_COMPLEX {
             return Err("General symmetry needs a complex scalar".into());
         }
@@ -51,7 +59,14 @@ impl<'p, T: FaerScalar> ShiftInvertHarness<'p, T> {
                 Kind::General => EpsOptions::general(1),
             }
         };
-        Ok(Self { a, b, symmetry, solver, opts, theta_convergence: false })
+        Ok(Self {
+            a,
+            b,
+            symmetry,
+            solver,
+            opts,
+            theta_convergence: false,
+        })
     }
 
     fn set_thread_policy(&mut self, policy: ThreadPolicy) {
@@ -73,8 +88,16 @@ impl<'p, T: FaerScalar> ShiftInvertHarness<'p, T> {
             (Symmetry::Hermitian, Some(b)) => Some(b),
             _ => None,
         };
-        let original_shift = self.opts.original_shift.or(if self.theta_convergence { None } else { Some(s0) });
-        let opts = EpsOptions { nev, original_shift, ..self.opts.clone() };
+        let original_shift = self.opts.original_shift.or(if self.theta_convergence {
+            None
+        } else {
+            Some(s0)
+        });
+        let opts = EpsOptions {
+            nev,
+            original_shift,
+            ..self.opts.clone()
+        };
         let res = krylov_schur(&op, weight, None, &opts).map_err(|e| format!("{e}"))?;
         let n = self.a.nrows();
         let values: Vec<C64> = res.values.iter().map(|&th| s0 + C64::ONE / th).collect();
@@ -87,7 +110,11 @@ impl<'p, T: FaerScalar> ShiftInvertHarness<'p, T> {
                 Some(b) => b.spmv(x, &mut bx),
                 None => bx.copy_from_slice(x),
             }
-            let r2: f64 = ax.iter().zip(&bx).map(|(p, q)| (p.to_c64() - lam * q.to_c64()).norm_sqr()).sum();
+            let r2: f64 = ax
+                .iter()
+                .zip(&bx)
+                .map(|(p, q)| (p.to_c64() - lam * q.to_c64()).norm_sqr())
+                .sum();
             residuals.push(r2.sqrt() / (lam.norm() * norm2(x)));
         }
         Ok(TestEigenPairs {
@@ -124,7 +151,8 @@ fn interior_shift_real_generalised_uses_lu() {
     let a = laplacian_1d(n);
     let b = mass_1d(n, 1.0);
     let exact = fe_spectrum(n);
-    let mut s = ShiftInvertHarness::new(&a, Some(&b), Symmetry::Hermitian, Definiteness::General).unwrap();
+    let mut s =
+        ShiftInvertHarness::new(&a, Some(&b), Symmetry::Hermitian, Definiteness::General).unwrap();
     s.opts.tol = 1e-12;
     let sigma = 1.7;
     let r = s.solve_near(sigma, 5).unwrap();
@@ -136,7 +164,11 @@ fn interior_shift_real_generalised_uses_lu() {
     for (g, w) in got.iter().zip(&want) {
         assert!((g - w).abs() < 1e-10, "{g} vs {w}");
     }
-    assert!(r.residuals.iter().take(5).all(|&x| x < 1e-9), "{:?}", r.residuals);
+    assert!(
+        r.residuals.iter().take(5).all(|&x| x < 1e-9),
+        "{:?}",
+        r.residuals
+    );
     assert_eq!(r.factor_stats.used, Used::Lu);
 }
 
@@ -146,19 +178,33 @@ fn shift_below_spectrum_uses_cholesky_and_reuses_the_symbolic_analysis() {
     let a = laplacian_1d(n);
     let b = mass_1d(n, 1.0);
     let exact = fe_spectrum(n);
-    let mut s = ShiftInvertHarness::new(&a, Some(&b), Symmetry::Hermitian, Definiteness::PositiveDefinite).unwrap();
+    let mut s = ShiftInvertHarness::new(
+        &a,
+        Some(&b),
+        Symmetry::Hermitian,
+        Definiteness::PositiveDefinite,
+    )
+    .unwrap();
     s.opts.tol = 1e-12;
     for (sigma, k) in [(0.0, 4usize), (-0.5, 3), (-2.0, 3)] {
         let r = s.solve_near(sigma, k).unwrap();
         assert!(r.converged);
         for i in 0..k {
-            assert!((r.values[i].re - exact[i]).abs() < 1e-10, "σ={sigma} {i}: {} vs {}", r.values[i].re, exact[i]);
+            assert!(
+                (r.values[i].re - exact[i]).abs() < 1e-10,
+                "σ={sigma} {i}: {} vs {}",
+                r.values[i].re,
+                exact[i]
+            );
         }
         assert_eq!(r.factor_stats.used, Used::Cholesky, "σ={sigma}");
     }
     let st = s.factor_stats();
     assert_eq!(st.numeric_count, 3);
-    assert_eq!(st.symbolic_count, 1, "symbolic analysis must be done once for three shifts");
+    assert_eq!(
+        st.symbolic_count, 1,
+        "symbolic analysis must be done once for three shifts"
+    );
     assert_eq!(st.cholesky_fallbacks, 0);
 }
 
@@ -167,7 +213,13 @@ fn cholesky_falls_back_to_lu_when_the_shift_enters_the_spectrum() {
     let n = 200;
     let a = laplacian_1d(n);
     let exact = laplacian_1d_eigenvalues(n);
-    let mut s = ShiftInvertHarness::new(&a, None, Symmetry::Hermitian, Definiteness::PositiveDefinite).unwrap();
+    let mut s = ShiftInvertHarness::new(
+        &a,
+        None,
+        Symmetry::Hermitian,
+        Definiteness::PositiveDefinite,
+    )
+    .unwrap();
     s.opts.tol = 1e-12;
     let r = s.solve_near(1.013, 3).unwrap();
     assert!(r.converged);
@@ -186,9 +238,15 @@ fn cholesky_falls_back_to_lu_when_the_shift_enters_the_spectrum() {
 fn complex_symmetric_general_problem_with_complex_shift() {
     let n = 300;
     let gamma = 0.4;
-    let a = Csr::axpby(C64::ONE, &laplacian_1d(n).to_complex(), C64::new(0.0, gamma), &Csr::identity(n));
+    let a = Csr::axpby(
+        C64::ONE,
+        &laplacian_1d(n).to_complex(),
+        C64::new(0.0, gamma),
+        &Csr::identity(n),
+    );
     let exact = laplacian_1d_eigenvalues(n);
-    let mut s = ShiftInvertHarness::new(&a, None, Symmetry::General, Definiteness::General).unwrap();
+    let mut s =
+        ShiftInvertHarness::new(&a, None, Symmetry::General, Definiteness::General).unwrap();
     s.opts.tol = 1e-11;
     let sigma = C64::new(1.0, 0.1);
     let r = s.solve_near(sigma, 4).unwrap();
@@ -196,7 +254,12 @@ fn complex_symmetric_general_problem_with_complex_shift() {
     let mut want: Vec<C64> = exact.iter().map(|&e| C64::new(e, gamma)).collect();
     want.sort_by(|a, b| (a - sigma).norm().total_cmp(&(b - sigma).norm()));
     for i in 0..4 {
-        assert!((r.values[i] - want[i]).norm() < 1e-9, "{i}: {} vs {}", r.values[i], want[i]);
+        assert!(
+            (r.values[i] - want[i]).norm() < 1e-9,
+            "{i}: {} vs {}",
+            r.values[i],
+            want[i]
+        );
     }
     assert!(r.residuals.iter().all(|&x| x < 1e-8), "{:?}", r.residuals);
 }
@@ -216,9 +279,18 @@ fn complex_hermitian_generalised() {
         }
     }
     let a = Csr::from_triplets(n, n, &t).unwrap();
-    let b = Csr::axpby(C64::new(2.0, 0.0), &Csr::identity(n), C64::ZERO, &Csr::identity(n));
-    let exact: Vec<f64> = laplacian_1d_eigenvalues(n).iter().map(|e| e / 2.0).collect();
-    let mut s = ShiftInvertHarness::new(&a, Some(&b), Symmetry::Hermitian, Definiteness::General).unwrap();
+    let b = Csr::axpby(
+        C64::new(2.0, 0.0),
+        &Csr::identity(n),
+        C64::ZERO,
+        &Csr::identity(n),
+    );
+    let exact: Vec<f64> = laplacian_1d_eigenvalues(n)
+        .iter()
+        .map(|e| e / 2.0)
+        .collect();
+    let mut s =
+        ShiftInvertHarness::new(&a, Some(&b), Symmetry::Hermitian, Definiteness::General).unwrap();
     s.opts.tol = 1e-12;
     let r = s.solve_near(C64::new(0.513, 0.0), 4).unwrap();
     assert!(r.converged);
@@ -229,7 +301,10 @@ fn complex_hermitian_generalised() {
     for (g, w) in got.iter().zip(&want) {
         assert!((g - w).abs() < 1e-10, "{g} vs {w}");
     }
-    assert!(s.solve_near(C64::new(0.513, 0.1), 2).is_err(), "Hermitian problems need a real shift");
+    assert!(
+        s.solve_near(C64::new(0.513, 0.1), 2).is_err(),
+        "Hermitian problems need a real shift"
+    );
 }
 
 #[test]
@@ -237,7 +312,8 @@ fn block_size_two_finds_degenerate_pair_near_the_shift() {
     let (nx, ny) = (20, 20);
     let a = laplacian_2d(nx, ny);
     let exact = laplacian_2d_eigenvalues(nx, ny);
-    let mut s = ShiftInvertHarness::new(&a, None, Symmetry::Hermitian, Definiteness::General).unwrap();
+    let mut s =
+        ShiftInvertHarness::new(&a, None, Symmetry::Hermitian, Definiteness::General).unwrap();
     s.opts.tol = 1e-11;
     s.opts.block_size = 2;
     let sigma = 3.0;
@@ -267,8 +343,16 @@ fn solver_solves_shifted_systems_exactly() {
         for c in 0..3 {
             let mut ky = vec![C64::ZERO; n];
             k.spmv(&y[c * n..(c + 1) * n], &mut ky);
-            let err: f64 = ky.iter().zip(&x[c * n..(c + 1) * n]).map(|(p, q)| (p - q).norm_sqr()).sum::<f64>().sqrt();
-            assert!(err < 1e-10 * norm(&x[c * n..(c + 1) * n]), "σ={sigma}: {err}");
+            let err: f64 = ky
+                .iter()
+                .zip(&x[c * n..(c + 1) * n])
+                .map(|(p, q)| (p - q).norm_sqr())
+                .sum::<f64>()
+                .sqrt();
+            assert!(
+                err < 1e-10 * norm(&x[c * n..(c + 1) * n]),
+                "σ={sigma}: {err}"
+            );
         }
     }
     assert_eq!(f.stats().symbolic_count, 1);
@@ -280,18 +364,31 @@ fn original_problem_convergence_gives_tight_relative_residuals_for_small_eigenva
     let n = 1000;
     let a = laplacian_1d(n);
     let b = mass_1d(n, 1.0);
-    let mut s = ShiftInvertHarness::new(&a, Some(&b), Symmetry::Hermitian, Definiteness::PositiveDefinite).unwrap();
+    let mut s = ShiftInvertHarness::new(
+        &a,
+        Some(&b),
+        Symmetry::Hermitian,
+        Definiteness::PositiveDefinite,
+    )
+    .unwrap();
     s.opts.tol = 1e-8;
     s.opts.ncv = Some(14);
     let tight = s.solve_near(-1e-3, 4).unwrap();
     assert!(tight.converged);
-    assert!(tight.residuals.iter().take(4).all(|&r| r < 1e-7), "{:?}", tight.residuals);
+    assert!(
+        tight.residuals.iter().take(4).all(|&r| r < 1e-7),
+        "{:?}",
+        tight.residuals
+    );
     s.theta_convergence = true;
     let loose = s.solve_near(-1e-3, 4).unwrap();
     assert!(loose.converged);
     let worst_loose = loose.residuals.iter().take(4).cloned().fold(0.0, f64::max);
     let worst_tight = tight.residuals.iter().take(4).cloned().fold(0.0, f64::max);
-    assert!(worst_loose > 10.0 * worst_tight, "loose {worst_loose:e} tight {worst_tight:e}");
+    assert!(
+        worst_loose > 10.0 * worst_tight,
+        "loose {worst_loose:e} tight {worst_tight:e}"
+    );
     assert!(loose.restarts <= tight.restarts);
 }
 
@@ -301,12 +398,21 @@ fn thread_policy_changes_speed_not_results() {
     let n = 3000;
     let a = laplacian_1d(n);
     let b = mass_1d(n, 1.0);
-    let mut s = ShiftInvertHarness::new(&a, Some(&b), Symmetry::Hermitian, Definiteness::PositiveDefinite).unwrap();
+    let mut s = ShiftInvertHarness::new(
+        &a,
+        Some(&b),
+        Symmetry::Hermitian,
+        Definiteness::PositiveDefinite,
+    )
+    .unwrap();
     s.opts.tol = 1e-12;
     s.opts.block_size = 3;
     let mut results = Vec::new();
     for solve in [Threads::Sequential, Threads::Global, Threads::Fixed(2)] {
-        s.set_thread_policy(ThreadPolicy { factor: Threads::Global, solve });
+        s.set_thread_policy(ThreadPolicy {
+            factor: Threads::Global,
+            solve,
+        });
         let r = s.solve_near(-1e-3, 4).unwrap();
         assert!(r.converged && r.residuals.iter().take(4).all(|&x| x < 1e-8));
         results.push(r.values.iter().take(4).map(|v| v.re).collect::<Vec<_>>());
@@ -324,7 +430,13 @@ fn twenty_four_modes_with_a_basis_of_sixty() {
     let exact = fe_spectrum(n);
     let a = laplacian_1d(n);
     let b = mass_1d(n, 1.0);
-    let mut s = ShiftInvertHarness::new(&a, Some(&b), Symmetry::Hermitian, Definiteness::PositiveDefinite).unwrap();
+    let mut s = ShiftInvertHarness::new(
+        &a,
+        Some(&b),
+        Symmetry::Hermitian,
+        Definiteness::PositiveDefinite,
+    )
+    .unwrap();
     s.opts.tol = 1e-11;
     s.opts.ncv = Some(60);
     let sigma = -1e-5;
@@ -333,7 +445,12 @@ fn twenty_four_modes_with_a_basis_of_sixty() {
     assert!(r.ncv == 60);
     for i in 0..24 {
         let rel = (r.values[i].re - exact[i]).abs() / exact[i];
-        assert!(rel < 1e-9, "mode {i}: {} vs {} (rel {rel:e})", r.values[i].re, exact[i]);
+        assert!(
+            rel < 1e-9,
+            "mode {i}: {} vs {} (rel {rel:e})",
+            r.values[i].re,
+            exact[i]
+        );
     }
     assert!(
         r.residuals.iter().take(24).all(|&x| x < 1e-9),
@@ -342,9 +459,15 @@ fn twenty_four_modes_with_a_basis_of_sixty() {
     );
 
     let (n, gamma) = (3000usize, 0.2);
-    let a = Csr::axpby(C64::ONE, &laplacian_1d(n).to_complex(), C64::new(0.0, gamma), &Csr::identity(n));
+    let a = Csr::axpby(
+        C64::ONE,
+        &laplacian_1d(n).to_complex(),
+        C64::new(0.0, gamma),
+        &Csr::identity(n),
+    );
     let exact = laplacian_1d_eigenvalues(n);
-    let mut s = ShiftInvertHarness::new(&a, None, Symmetry::General, Definiteness::General).unwrap();
+    let mut s =
+        ShiftInvertHarness::new(&a, None, Symmetry::General, Definiteness::General).unwrap();
     s.opts.tol = 1e-11;
     s.opts.ncv = Some(60);
     let sigma = C64::new(0.0, gamma - 1e-4);
@@ -352,6 +475,11 @@ fn twenty_four_modes_with_a_basis_of_sixty() {
     assert!(r.converged && r.values.len() >= 24);
     for i in 0..24 {
         let rel = (r.values[i] - C64::new(exact[i], gamma)).norm() / r.values[i].norm();
-        assert!(rel < 1e-9, "complex mode {i}: {} vs {}", r.values[i], exact[i]);
+        assert!(
+            rel < 1e-9,
+            "complex mode {i}: {} vs {}",
+            r.values[i],
+            exact[i]
+        );
     }
 }

@@ -283,6 +283,8 @@ pub struct Problem {
     /// When `true` on `Study::Eigenfrequency` or `Study::Modes`, computes initial static Cauchy stress (from loads,
     /// thermal expansion, prescribed displacements, and `residual_stress`) and solves `(K + K_sigma) phi = omega^2 M phi`.
     pub prestress: bool,
+    /// whether field extraction builds un-averaged per-cell `Solution::cell_fields` (`Ctx::compute_cell_fields`, default `true`)
+    pub compute_cell_fields: bool,
     /// Canonical domain name per domain label, used for domain-filtered cross-mesh temperature transfer.
     pub domain_names: BTreeMap<i32, String>,
     /// Temperature-dependent elastic stiffness scaling definitions (`[elastic].c_T`) by domain label (`format = 2`),
@@ -317,6 +319,7 @@ impl Problem {
             infinite_elements: BTreeMap::new(),
             piezoelectric: PiezoMode::Auto,
             prestress: false,
+            compute_cell_fields: true,
             domain_names: BTreeMap::new(),
             stiffness_curves: BTreeMap::new(),
             viscosity_curves: BTreeMap::new(),
@@ -1149,6 +1152,7 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
         infinite_elements,
         piezoelectric,
         prestress,
+        compute_cell_fields: ctx.compute_cell_fields,
         domain_names,
         stiffness_curves,
         viscosity_curves,

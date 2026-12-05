@@ -497,8 +497,7 @@ pub fn entry() -> i32 {
         }
     };
 
-    if resolved_action == Action::CheckUpdate
-        || (resolved_action == Action::Update && parsed.check)
+    if resolved_action == Action::CheckUpdate || (resolved_action == Action::Update && parsed.check)
     {
         let current_version = locate_manifest(
             parsed.tx.prefix.as_deref(),
@@ -625,12 +624,8 @@ pub fn entry() -> i32 {
                                 .map(|p| p.display().to_string())
                         })
                         .unwrap_or_default();
-                    let mut r = InstallReport::new(
-                        "upgrade",
-                        parsed.tx.effective_scope(),
-                        root,
-                        true,
-                    );
+                    let mut r =
+                        InstallReport::new("upgrade", parsed.tx.effective_scope(), root, true);
                     r.nyx_version = Some(info.latest.clone());
                     r.previous_version = Some(info.current);
                     r.next_steps
@@ -866,7 +861,10 @@ mod tests {
         ];
         let parsed = parse_args(&args).expect("parse --workspace");
         assert_eq!(parsed.action, Some(Action::Install));
-        assert_eq!(parsed.tx.workspace_dir, Some(PathBuf::from("D:/research/nyx-ws")));
+        assert_eq!(
+            parsed.tx.workspace_dir,
+            Some(PathBuf::from("D:/research/nyx-ws"))
+        );
         assert!(parsed.yes);
     }
 

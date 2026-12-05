@@ -79,7 +79,13 @@ pub fn candidate_thread_counts(max_threads: usize) -> Vec<usize> {
     pts
 }
 
-fn stream_triad_pass(a: &mut [f64], b: &[f64], c: &[f64], pool: &rayon::ThreadPool, threads: usize) {
+fn stream_triad_pass(
+    a: &mut [f64],
+    b: &[f64],
+    c: &[f64],
+    pool: &rayon::ThreadPool,
+    threads: usize,
+) {
     let n = a.len();
     if threads <= 1 || n < 4096 {
         for i in 0..n {
@@ -183,13 +189,25 @@ mod tests {
         // Unknown L3 -> 64 MiB default
         assert_eq!(working_set_bytes(None, 32 * 1024 * MIB) as u64, 64 * MIB);
         // Huge 96 MiB X3D L3 -> clamped at 192 MiB upper bound
-        assert_eq!(working_set_bytes(Some(96 * MIB), 64 * 1024 * MIB) as u64, 192 * MIB);
+        assert_eq!(
+            working_set_bytes(Some(96 * MIB), 64 * 1024 * MIB) as u64,
+            192 * MIB
+        );
         // Tight 512 MiB container -> 512/16 = 32 MiB floor/cap
-        assert_eq!(working_set_bytes(Some(24 * MIB), 512 * MIB) as u64, 32 * MIB);
+        assert_eq!(
+            working_set_bytes(Some(24 * MIB), 512 * MIB) as u64,
+            32 * MIB
+        );
         // 1 GiB container -> 1024/16 = 64 MiB cap (below 4 * 24 MiB = 96 MiB)
-        assert_eq!(working_set_bytes(Some(24 * MIB), 1024 * MIB) as u64, 64 * MIB);
+        assert_eq!(
+            working_set_bytes(Some(24 * MIB), 1024 * MIB) as u64,
+            64 * MIB
+        );
         // Standard 16 MiB L3 -> 4x = 64 MiB (> 3x L3)
-        assert_eq!(working_set_bytes(Some(16 * MIB), 32 * 1024 * MIB) as u64, 64 * MIB);
+        assert_eq!(
+            working_set_bytes(Some(16 * MIB), 32 * 1024 * MIB) as u64,
+            64 * MIB
+        );
     }
 
     #[test]

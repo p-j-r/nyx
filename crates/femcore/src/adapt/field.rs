@@ -5,7 +5,7 @@
 //! through a uniform bucket grid. This is how a metric computed on one mesh drives the adaptation
 //! of the next one.
 
-use super::metric::{Sym, exp_sym, isotropic, log_spd, symmetrize};
+use super::metric::{exp_sym, isotropic, log_spd, symmetrize, Sym};
 use crate::adapt::work::SimplexMesh;
 
 /// A metric defined everywhere in the domain.
@@ -50,8 +50,9 @@ impl BackgroundMetric2 {
         let cell = (2.0 * area / nt as f64).sqrt().max(1e-12);
         let nx = (((bb[0][1] - bb[0][0]) / cell).ceil() as usize).max(1);
         let ny = (((bb[1][1] - bb[1][0]) / cell).ceil() as usize).max(1);
-        let tris: Vec<[u32; 3]> =
-            (0..mesh.n_cells()).map(|c| [mesh.cell(c)[0], mesh.cell(c)[1], mesh.cell(c)[2]]).collect();
+        let tris: Vec<[u32; 3]> = (0..mesh.n_cells())
+            .map(|c| [mesh.cell(c)[0], mesh.cell(c)[1], mesh.cell(c)[2]])
+            .collect();
         let mut buckets = vec![Vec::new(); nx * ny];
         for (t, tr) in tris.iter().enumerate() {
             let p: Vec<[f64; 2]> = tr.iter().map(|&v| mesh.points[v as usize]).collect();
@@ -98,7 +99,10 @@ impl BackgroundMetric2 {
         for &t in &self.buckets[iy * self.nx + ix] {
             let b = self.bary(t as usize, x);
             let m = b[0].min(b[1]).min(b[2]);
-            if best.as_ref().is_none_or(|(bm, bt, _)| m > *bm || (m == *bm && (t as usize) < *bt)) {
+            if best
+                .as_ref()
+                .is_none_or(|(bm, bt, _)| m > *bm || (m == *bm && (t as usize) < *bt))
+            {
                 *best = Some((m, t as usize, b));
             }
         }
@@ -106,7 +110,11 @@ impl BackgroundMetric2 {
 
     fn bary(&self, t: usize, x: &[f64; 2]) -> [f64; 3] {
         let tr = self.tris[t];
-        let (a, b, c) = (self.pts[tr[0] as usize], self.pts[tr[1] as usize], self.pts[tr[2] as usize]);
+        let (a, b, c) = (
+            self.pts[tr[0] as usize],
+            self.pts[tr[1] as usize],
+            self.pts[tr[2] as usize],
+        );
         let det = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
         let l1 = ((x[0] - a[0]) * (c[1] - a[1]) - (x[1] - a[1]) * (c[0] - a[0])) / det;
         let l2 = ((b[0] - a[0]) * (x[1] - a[1]) - (b[1] - a[1]) * (x[0] - a[0])) / det;
@@ -160,7 +168,11 @@ mod tests {
     #[test]
     fn graded_constructor_limits_size_growth() {
         let m = box_tri([[0.0, 1.0], [0.0, 1.0]], 20, 20);
-        let ms: Vec<_> = m.points.iter().map(|p| isotropic::<2>(if p[0] < 0.05 { 0.005 } else { 0.5 })).collect();
+        let ms: Vec<_> = m
+            .points
+            .iter()
+            .map(|p| isotropic::<2>(if p[0] < 0.05 { 0.005 } else { 0.5 }))
+            .collect();
         let bg = BackgroundMetric2::new_graded(&m, &ms, 0.5);
         let h = |x: f64| sizes(&bg.at(&[x, 0.5])).0[0];
         assert!((h(0.0) - 0.005).abs() < 1e-9);
@@ -176,9 +188,18 @@ mod tests {
         let h = |x: &[f64; 2]| (-1.0 - x[0]).exp();
         let ms: Vec<_> = m.points.iter().map(|p| isotropic::<2>(h(p))).collect();
         let bg = BackgroundMetric2::new(&m, &ms);
-        for p in [[0.123, 0.456], [0.999, 1.999], [0.0, 0.0], [0.5, 1.0], [0.77, 0.31]] {
+        for p in [
+            [0.123, 0.456],
+            [0.999, 1.999],
+            [0.0, 0.0],
+            [0.5, 1.0],
+            [0.77, 0.31],
+        ] {
             let (hh, _) = sizes(&bg.at(&p));
-            assert!((hh[0] - h(&p)).abs() < 1e-12 && (hh[1] - h(&p)).abs() < 1e-12, "{p:?}");
+            assert!(
+                (hh[0] - h(&p)).abs() < 1e-12 && (hh[1] - h(&p)).abs() < 1e-12,
+                "{p:?}"
+            );
         }
         // outside: clamped, finite
         let (hh, _) = sizes(&bg.at(&[3.0, 5.0]));

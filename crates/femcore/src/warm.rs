@@ -57,7 +57,12 @@ pub struct Warm {
 impl Warm {
     /// A context whose solve starts from `input` (empty: a cold first point that only records).
     pub fn new(input: Vec<Option<Entry>>) -> Arc<Warm> {
-        Arc::new(Warm { input, next: AtomicUsize::new(0), output: Mutex::new(vec![]), calls: Mutex::new(vec![]) })
+        Arc::new(Warm {
+            input,
+            next: AtomicUsize::new(0),
+            output: Mutex::new(vec![]),
+            calls: Mutex::new(vec![]),
+        })
     }
 
     /// The entries this solve left, in the order of its eigensolves (a solve that failed or was not made leaves a gap).
@@ -72,7 +77,11 @@ impl Warm {
 
     /// True when at least one eigensolve of this solve started from the previous solve's modes.
     pub fn was_used(&self) -> bool {
-        self.calls.lock().expect("warm calls").iter().any(|c| c.warm)
+        self.calls
+            .lock()
+            .expect("warm calls")
+            .iter()
+            .any(|c| c.warm)
     }
 }
 
@@ -120,16 +129,33 @@ pub fn begin(kind: &'static str, n: usize, nev: usize) -> Option<Ticket> {
         .input
         .get(index)
         .and_then(Option::as_ref)
-        .filter(|e| e.kind == kind && e.n == n && e.nev == nev && !e.cols.is_empty() && e.cols.iter().all(|c| c.len() == n))
+        .filter(|e| {
+            e.kind == kind
+                && e.n == n
+                && e.nev == nev
+                && !e.cols.is_empty()
+                && e.cols.iter().all(|c| c.len() == n)
+        })
         .map(|e| e.cols.clone());
-    Some(Ticket { warm, index, kind, n, nev, start })
+    Some(Ticket {
+        warm,
+        index,
+        kind,
+        n,
+        nev,
+        start,
+    })
 }
 
 impl Ticket {
     /// The columns of the previous solve's modes, one after the other (`k * n` numbers), or `None` for a cold start.
     pub fn start_columns<T: Scalar>(&self) -> Option<Vec<T>> {
         let cols = self.start.as_ref()?;
-        Some(cols.iter().flat_map(|c| c.iter().map(|z| T::from_parts(z.re, z.im))).collect())
+        Some(
+            cols.iter()
+                .flat_map(|c| c.iter().map(|z| T::from_parts(z.re, z.im)))
+                .collect(),
+        )
     }
 
     /// How many columns the start has (0 for a cold start).
@@ -138,13 +164,25 @@ impl Ticket {
     }
 
     /// Records the modes this eigensolve found (the first `nev` of them) and how it went.
-    pub fn finish<'a, T: Scalar + 'a>(self, vectors: impl Iterator<Item = &'a [T]>, iterations: usize) {
-        let cols: Vec<Vec<C64>> = vectors.take(self.nev).map(|v| v.iter().map(|z| z.to_c64()).collect()).collect();
+    pub fn finish<'a, T: Scalar + 'a>(
+        self,
+        vectors: impl Iterator<Item = &'a [T]>,
+        iterations: usize,
+    ) {
+        let cols: Vec<Vec<C64>> = vectors
+            .take(self.nev)
+            .map(|v| v.iter().map(|z| z.to_c64()).collect())
+            .collect();
         let mut out = self.warm.output.lock().expect("warm output");
         if out.len() <= self.index {
             out.resize(self.index + 1, None);
         }
-        out[self.index] = Some(Entry { kind: self.kind.to_string(), n: self.n, nev: self.nev, cols });
+        out[self.index] = Some(Entry {
+            kind: self.kind.to_string(),
+            n: self.n,
+            nev: self.nev,
+            cols,
+        });
         self.warm.calls.lock().expect("warm calls").push(Call {
             kind: self.kind.to_string(),
             n: self.n,
@@ -197,28 +235,41 @@ pub fn from_bytes(bytes: &[u8]) -> Result<Vec<Option<Entry>>, String> {
             Ok(a)
         }
         fn u64(&mut self) -> Result<u64, String> {
-            Ok(u64::from_le_bytes(self.take(8)?.try_into().map_err(|_| "bad warm-start data")?))
+            Ok(u64::from_le_bytes(
+                self.take(8)?
+                    .try_into()
+                    .map_err(|_| "bad warm-start data")?,
+            ))
         }
         fn f64(&mut self) -> Result<f64, String> {
-            Ok(f64::from_le_bytes(self.take(8)?.try_into().map_err(|_| "bad warm-start data")?))
+            Ok(f64::from_le_bytes(
+                self.take(8)?
+                    .try_into()
+                    .map_err(|_| "bad warm-start data")?,
+            ))
         }
     }
     let mut r = R(bytes);
     if r.take(8)? != MAGIC {
         return Err("the warm-start data is not of this version".into());
     }
-    let count = u32::from_le_bytes(r.take(4)?.try_into().map_err(|_| "bad warm-start data")?) as usize;
+    let count =
+        u32::from_le_bytes(r.take(4)?.try_into().map_err(|_| "bad warm-start data")?) as usize;
     let mut out = Vec::with_capacity(count.min(1024));
     for _ in 0..count {
         if r.take(1)?[0] == 0 {
             out.push(None);
             continue;
         }
-        let klen = u16::from_le_bytes(r.take(2)?.try_into().map_err(|_| "bad warm-start data")?) as usize;
+        let klen =
+            u16::from_le_bytes(r.take(2)?.try_into().map_err(|_| "bad warm-start data")?) as usize;
         let kind = String::from_utf8(r.take(klen)?.to_vec()).map_err(|_| "bad warm-start data")?;
         let (n, nev) = (r.u64()? as usize, r.u64()? as usize);
-        let ncols = u32::from_le_bytes(r.take(4)?.try_into().map_err(|_| "bad warm-start data")?) as usize;
-        if n.checked_mul(ncols).is_none_or(|t| t.checked_mul(16).is_none_or(|b| b > r.0.len())) {
+        let ncols =
+            u32::from_le_bytes(r.take(4)?.try_into().map_err(|_| "bad warm-start data")?) as usize;
+        if n.checked_mul(ncols)
+            .is_none_or(|t| t.checked_mul(16).is_none_or(|b| b > r.0.len()))
+        {
             return Err("the warm-start data is truncated".into());
         }
         let mut cols = Vec::with_capacity(ncols);
@@ -240,7 +291,18 @@ mod tests {
     use super::*;
 
     fn entry(n: usize) -> Entry {
-        Entry { kind: "k".into(), n, nev: 2, cols: (0..2).map(|j| (0..n).map(|i| C64::new(i as f64 + j as f64, -(i as f64))).collect()).collect() }
+        Entry {
+            kind: "k".into(),
+            n,
+            nev: 2,
+            cols: (0..2)
+                .map(|j| {
+                    (0..n)
+                        .map(|i| C64::new(i as f64 + j as f64, -(i as f64)))
+                        .collect()
+                })
+                .collect(),
+        }
     }
 
     #[test]
@@ -261,8 +323,16 @@ mod tests {
         let w = Warm::new(input);
         let _g = install(&w);
         assert_eq!(begin("k", 4, 2).unwrap().start_len(), 2);
-        assert_eq!(begin("other", 4, 2).unwrap().start_len(), 0, "another kind of solve");
-        assert_eq!(begin("k", 5, 2).unwrap().start_len(), 0, "another number of unknowns");
+        assert_eq!(
+            begin("other", 4, 2).unwrap().start_len(),
+            0,
+            "another kind of solve"
+        );
+        assert_eq!(
+            begin("k", 5, 2).unwrap().start_len(),
+            0,
+            "another number of unknowns"
+        );
     }
 
     #[test]
@@ -281,7 +351,11 @@ mod tests {
         a.finish([v.as_slice(), v.as_slice(), v.as_slice()].into_iter(), 7);
         let out = w.output();
         assert_eq!(out.len(), 2);
-        assert_eq!(out[0].as_ref().unwrap().cols.len(), 2, "the first nev modes");
+        assert_eq!(
+            out[0].as_ref().unwrap().cols.len(),
+            2,
+            "the first nev modes"
+        );
         assert_eq!(out[1].as_ref().unwrap().cols.len(), 1);
         assert!(!w.was_used());
         assert_eq!(w.calls().len(), 2);

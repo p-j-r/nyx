@@ -16,7 +16,10 @@ thread_local! {
 struct Lcg(u64);
 impl Lcg {
     fn next(&mut self) -> f64 {
-        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         ((self.0 >> 11) as f64) / ((1u64 << 53) as f64)
     }
 }
@@ -51,7 +54,13 @@ fn min_time<R>(reps: usize, mut f: impl FnMut() -> R) -> f64 {
 
 fn bench<const D: usize>(n: usize, reps: usize, nt: usize) {
     let (hs, vol) = field::<D>(n);
-    let opt = LpOptions { p: 2.0, target_complexity: n as f64 / 50.0, hmin: 1e-3, hmax: 10.0, ..Default::default() };
+    let opt = LpOptions {
+        p: 2.0,
+        target_complexity: n as f64 / 50.0,
+        hmin: 1e-3,
+        hmax: 10.0,
+        ..Default::default()
+    };
     // warm-up
     std::hint::black_box(lp_metrics_with_threads(&hs, &vol, &opt, 1));
     std::hint::black_box(lp_metrics_unfused(&hs, &vol, &opt));
@@ -95,7 +104,10 @@ fn main() {
     let n: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(200_000);
     let reps: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(7);
     let nt = femcore::par::threads();
-    println!("# lp_metrics: fused vs unfused ({} threads for the parallel column)\n", nt);
+    println!(
+        "# lp_metrics: fused vs unfused ({} threads for the parallel column)\n",
+        nt
+    );
     println!(
         "| dim | vertices | unfused ms | fused 1T ms | fused {nt}T ms | fused/unfused speedup | thread speedup | bit-identical across threads | fused complexity miss | unfused complexity miss |"
     );

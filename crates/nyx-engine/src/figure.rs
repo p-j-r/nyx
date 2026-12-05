@@ -5,7 +5,7 @@
 
 use crate::engine::Engine;
 use crate::meshing::MeshedModel;
-use nyx_analysis::figure::{mode_figure_on, Camera3d, ClipBox, Cmap, EdgeMode, FigureOptions, Kind, PlaneSpec};
+use nyx_analysis::figure::{mode_figure_on_mixed, Camera3d, ClipBox, Cmap, EdgeMode, FigureOptions, Kind, PlaneSpec};
 use nyx_physics::{Error, LabelResolver, Scalar, SolveResult};
 use serde_json::{json, Value};
 
@@ -215,7 +215,7 @@ fn resolve_periodic_shift_and_phase(
     engine: &Engine,
     physics: &str,
     model: &MeshedModel,
-    solver_mesh: &femcore::mesh::SimplexMesh,
+    mixed_mesh: &femcore::mesh::MixedDiscretisation,
     result: &SolveResult,
     first_mode_1based: usize,
     explicit_shift: Option<[f64; 3]>,
@@ -250,7 +250,7 @@ fn resolve_periodic_shift_and_phase(
                 t
             }
         } else {
-            let (lo, hi) = solver_mesh.bbox();
+            let (lo, hi) = mixed_mesh.bbox();
             [0.0, (hi[1] - lo[1]).max(0.0), 0.0]
         }
     });
@@ -281,11 +281,11 @@ fn resolve_periodic_shift_and_phase(
         let facet_centroid = |labels: &[i32]| -> Option<[f64; 3]> {
             let mut sum = [0.0; 3];
             let mut cnt = 0usize;
-            for f in 0..solver_mesh.n_facets() {
-                if labels.contains(&solver_mesh.facet_labels[f]) {
-                    for &v in solver_mesh.facet(f) {
-                        let p = solver_mesh.point(v as usize);
-                        for k in 0..solver_mesh.dim.min(3) {
+            for f in 0..mixed_mesh.n_facets() {
+                if labels.contains(&mixed_mesh.facet_labels[f]) {
+                    for &v in mixed_mesh.facet(f) {
+                        let p = mixed_mesh.point(v as usize);
+                        for k in 0..mixed_mesh.dim.min(3) {
                             sum[k] += p[k];
                         }
                         cnt += 1;
@@ -429,8 +429,8 @@ impl Engine {
         let scale = real(args, "scale")?.unwrap_or(2.0);
 
         let (model, result) = self.analysis_inputs(physics)?;
-        let solver_mesh = model.solver_mesh();
-        let (lo, hi) = solver_mesh.bbox();
+        let mixed_mesh = model.result_mixed_mesh(&result);
+        let (lo, hi) = mixed_mesh.bbox();
         o.plane = parse_plane(args, o.at, lo, hi)?;
 
         if o.repeat_periodic > 1 {
@@ -439,7 +439,7 @@ impl Engine {
                 self,
                 physics,
                 &model,
-                &solver_mesh,
+                &mixed_mesh,
                 &result,
                 first_mode_1based,
                 explicit_shift,
@@ -454,7 +454,7 @@ impl Engine {
             }
         }
 
-        let fig = mode_figure_on(&solver_mesh, &result, &o)?;
+        let fig = mode_figure_on_mixed(&mixed_mesh, &result, &o)?;
         let (bytes, w, h): (Vec<u8>, f64, f64) = if ext == "svg" {
             (fig.canvas.to_svg().map_err(Error::invalid)?.into_bytes(), fig.canvas.width, fig.canvas.height)
         } else {

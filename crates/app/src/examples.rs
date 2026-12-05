@@ -85,20 +85,42 @@ pub fn dirs() -> Vec<PathBuf> {
 }
 
 fn has_projects(d: &Path) -> bool {
-    std::fs::read_dir(d).map(|r| r.filter_map(|e| e.ok()).any(|e| e.file_name().to_string_lossy().ends_with(".nyx.json"))).unwrap_or(false)
+    std::fs::read_dir(d)
+        .map(|r| {
+            r.filter_map(|e| e.ok())
+                .any(|e| e.file_name().to_string_lossy().ends_with(".nyx.json"))
+        })
+        .unwrap_or(false)
 }
 
 fn load_example_meta(path: PathBuf) -> Example {
-    let filename = path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let val = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
+    let filename = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let val = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok());
     let title = val
         .as_ref()
         .and_then(|v| v.get("title").and_then(Value::as_str).map(str::to_string))
-        .unwrap_or_else(|| path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default());
+        .unwrap_or_else(|| {
+            path.file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        });
     let dim_label = match val.as_ref() {
         Some(v) => {
-            let geom_dim = v.get("geometry").and_then(|g| g.get("dim")).and_then(Value::as_u64).unwrap_or(2);
-            let swept = v.get("mesh").and_then(|m| m.get("sweep")).and_then(Value::as_array).is_some_and(|s| !s.is_empty());
+            let geom_dim = v
+                .get("geometry")
+                .and_then(|g| g.get("dim"))
+                .and_then(Value::as_u64)
+                .unwrap_or(2);
+            let swept = v
+                .get("mesh")
+                .and_then(|m| m.get("sweep"))
+                .and_then(Value::as_array)
+                .is_some_and(|s| !s.is_empty());
             if geom_dim == 3 {
                 "3D solid".to_string()
             } else if swept {
@@ -113,13 +135,27 @@ fn load_example_meta(path: PathBuf) -> Example {
     let physics = card.as_ref().map(|c| c.physics.clone()).unwrap_or_default();
     let study = card.as_ref().map(|c| c.study.clone()).unwrap_or_default();
     let materials = card.map(|c| c.materials).unwrap_or_default();
-    Example { path, filename, title, physics, study, dim_label, materials }
+    Example {
+        path,
+        filename,
+        title,
+        physics,
+        study,
+        dim_label,
+        materials,
+    }
 }
 
 fn scan_examples() -> Vec<Example> {
     for d in dirs() {
-        let Ok(rd) = std::fs::read_dir(&d) else { continue };
-        let mut files: Vec<PathBuf> = rd.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.to_string_lossy().ends_with(".nyx.json")).collect();
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        let mut files: Vec<PathBuf> = rd
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.to_string_lossy().ends_with(".nyx.json"))
+            .collect();
         if files.is_empty() {
             continue;
         }
@@ -148,7 +184,12 @@ pub fn typical(name: &str) -> f64 {
     }
 }
 
-fn build_blank(engine: &mut Engine, physics: &str, study: Option<&str>, dim: BlankDim) -> Result<(), String> {
+fn build_blank(
+    engine: &mut Engine,
+    physics: &str,
+    study: Option<&str>,
+    dim: BlankDim,
+) -> Result<(), String> {
     crate::tamagotchi::build_blank_critter(engine, physics, study, dim)
 }
 
@@ -164,7 +205,11 @@ pub fn blank_with(physics: &str, study: &str, dim: BlankDim) -> Value {
 /// Starts a blank simulation in `engine`: a unit plate (one region `plate`, x-z) or, in 3D, the unit cube made by sweeping it along y,
 /// with the physics `physics`, its first study and typical materials, and no conditions.
 pub fn blank(engine: &mut Engine, physics: &str, three_d: bool) -> Result<(), String> {
-    let dim = if three_d { BlankDim::ThreeDSwept } else { BlankDim::TwoD };
+    let dim = if three_d {
+        BlankDim::ThreeDSwept
+    } else {
+        BlankDim::TwoD
+    };
     build_blank(engine, physics, None, dim)
 }
 
@@ -190,7 +235,10 @@ mod tests {
             assert_eq!(cap.dim_label, "2D");
             assert!(!cap.materials.is_empty());
         }
-        if let Some(blk) = first.iter().find(|e| e.filename.contains("05_block_cantilever")) {
+        if let Some(blk) = first
+            .iter()
+            .find(|e| e.filename.contains("05_block_cantilever"))
+        {
             assert_eq!(blk.physics, "sms");
             assert_eq!(blk.study, "static");
             assert_eq!(blk.dim_label, "3D swept");
@@ -215,7 +263,13 @@ mod tests {
         assert_eq!(phys["study"]["kind"], "electrostatic");
         let mat = phys["materials"]["body"].as_object().unwrap();
         assert!(mat.contains_key("eps_r"));
-        assert!(!mat.contains_key("k"), "heat conductivity should not be seeded for electrostatic");
-        assert!(!mat.contains_key("mu_r"), "relative permeability should not be seeded for electrostatic");
+        assert!(
+            !mat.contains_key("k"),
+            "heat conductivity should not be seeded for electrostatic"
+        );
+        assert!(
+            !mat.contains_key("mu_r"),
+            "relative permeability should not be seeded for electrostatic"
+        );
     }
 }

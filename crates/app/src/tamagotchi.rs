@@ -102,7 +102,14 @@ fn build_2d_or_25d_model(s: &Scale2D, swept: bool) -> Model {
         (format!("{cx} - 0.33 * w"), format!("{cz} + 0.44 * h_body")),
         "r_ear",
     );
-    let ear_r = m.transform("ear_r", ear_l, vec![TStep::Mirror { axis: Axis::X, at: cx.into() }]);
+    let ear_r = m.transform(
+        "ear_r",
+        ear_l,
+        vec![TStep::Mirror {
+            axis: Axis::X,
+            at: cx.into(),
+        }],
+    );
 
     let eye_l = m.circle(
         "eye_l",
@@ -115,7 +122,12 @@ fn build_2d_or_25d_model(s: &Scale2D, swept: bool) -> Model {
         // Place ears before body in painter order so only the protruding upper crescents carry
         // the `ears` label; layer `body` then cleanly remaps `ears -> clad` with zero notch cut.
         let ears = m.union("ears_u", &[ear_l, ear_r]);
-        m.overlay(&[("clad", clad), ("ears", ears), ("body", head), ("eyes", eyes)]);
+        m.overlay(&[
+            ("clad", clad),
+            ("ears", ears),
+            ("body", head),
+            ("eyes", eyes),
+        ]);
     } else {
         let body = m.union("body_u", &[head, ear_l, ear_r]);
         m.overlay(&[("clad", clad), ("body", body), ("eyes", eyes)]);
@@ -126,12 +138,22 @@ fn build_2d_or_25d_model(s: &Scale2D, swept: bool) -> Model {
 fn build_3d_model(physics: &str) -> (Model, f64) {
     let is_ems = physics == "ems";
     let scale = if is_ems { 10.0e-3 } else { 1.0 };
-    let (ox, oy, oz) = if is_ems { (-5.0e-3, -5.0e-3, 0.0) } else { (0.0, 0.0, 0.0) };
+    let (ox, oy, oz) = if is_ems {
+        (-5.0e-3, -5.0e-3, 0.0)
+    } else {
+        (0.0, 0.0, 0.0)
+    };
     let cx = ox + 0.5 * scale;
     let cy = oy + 0.5 * scale;
 
     let mut m = Model::new_3d();
-    add_critter_params(&mut m, 0.40 * scale, 0.38 * scale, 0.085 * scale, 0.060 * scale);
+    add_critter_params(
+        &mut m,
+        0.40 * scale,
+        0.38 * scale,
+        0.085 * scale,
+        0.060 * scale,
+    );
 
     let host = m.box_(
         "host_box",
@@ -160,7 +182,14 @@ fn build_3d_model(physics: &str) -> (Model, f64) {
         "r_ear",
         0.20 * scale,
     );
-    let ear_r = m.transform("ear_r", ear_l, vec![TStep::Mirror { axis: Axis::X, at: cx.into() }]);
+    let ear_r = m.transform(
+        "ear_r",
+        ear_l,
+        vec![TStep::Mirror {
+            axis: Axis::X,
+            at: cx.into(),
+        }],
+    );
     let body = m.union("body_u", &[torso, ear_l, ear_r]);
 
     let pedestal = m.cone_along(
@@ -174,7 +203,11 @@ fn build_3d_model(physics: &str) -> (Model, f64) {
 
     let eye_l = m.sphere(
         "eye_l",
-        (format!("{cx} - 0.21 * w"), cy - 0.030 * scale, oz + 0.47 * scale),
+        (
+            format!("{cx} - 0.21 * w"),
+            cy - 0.030 * scale,
+            oz + 0.47 * scale,
+        ),
         "r_eye",
     );
     let eyes = m.linear_pattern("eyes", eye_l, ("0.42 * w", 0.0, 0.0), 2.0);
@@ -202,7 +235,11 @@ fn build_3d_model(physics: &str) -> (Model, f64) {
 fn props_material(props: &[PropDesc], chosen_study: &str, eps_override: Option<f64>) -> Value {
     let mut mat = Map::new();
     for p in props {
-        if matches!(p.kind, nyx_engine::facade::physics::PropKind::Matrix3x6 | nyx_engine::facade::physics::PropKind::Dispersive) {
+        if matches!(
+            p.kind,
+            nyx_engine::facade::physics::PropKind::Matrix3x6
+                | nyx_engine::facade::physics::PropKind::Dispersive
+        ) {
             continue;
         }
         if !p.needed_by.is_empty() && !p.needed_by.iter().any(|s| s == chosen_study) {
@@ -260,25 +297,41 @@ fn assign_region_material(
 }
 
 fn call_cmd(engine: &mut Engine, cmd: &str, args: Value) -> Result<(), String> {
-    engine.call(cmd, &args).map(|_| ()).map_err(|e| format!("{cmd}: {e}"))
+    engine
+        .call(cmd, &args)
+        .map(|_| ())
+        .map_err(|e| format!("{cmd}: {e}"))
 }
 
 /// Populates `engine` with the base-free default Nyxling critter matching `dim`, `physics`, and `study`.
-pub fn build_blank_critter(engine: &mut Engine, physics: &str, study: Option<&str>, dim: BlankDim) -> Result<(), String> {
+pub fn build_blank_critter(
+    engine: &mut Engine,
+    physics: &str,
+    study: Option<&str>,
+    dim: BlankDim,
+) -> Result<(), String> {
     let critter = CritterKind::from_dim(dim);
 
     match critter {
         CritterKind::Nyxling2D => {
             let s = scale_2d(physics);
             let m = build_2d_or_25d_model(&s, false);
-            call_cmd(engine, "project_new", json!({ "title": "New simulation", "dim": 2, "h": s.h_2d }))?;
+            call_cmd(
+                engine,
+                "project_new",
+                json!({ "title": "New simulation", "dim": 2, "h": s.h_2d }),
+            )?;
             call_cmd(engine, "set_geometry", json!({ "geometry": m.list }))?;
             call_cmd(engine, "set_mesh", json!({ "strict_mesh": true }))?;
         }
         CritterKind::Nyxling25D => {
             let s = scale_2d(physics);
             let m = build_2d_or_25d_model(&s, true);
-            call_cmd(engine, "project_new", json!({ "title": "New simulation", "dim": 2, "h": s.h_swept }))?;
+            call_cmd(
+                engine,
+                "project_new",
+                json!({ "title": "New simulation", "dim": 2, "h": s.h_swept }),
+            )?;
             call_cmd(engine, "set_geometry", json!({ "geometry": m.list }))?;
             let mut body_remap = BTreeMap::new();
             body_remap.insert("ears".to_string(), "clad".to_string());
@@ -306,17 +359,27 @@ pub fn build_blank_critter(engine: &mut Engine, physics: &str, study: Option<&st
                     regions: None,
                 },
             ];
-            call_cmd(engine, "set_mesh", json!({ "sweep": layers, "strict_mesh": true }))?;
+            call_cmd(
+                engine,
+                "set_mesh",
+                json!({ "sweep": layers, "strict_mesh": true }),
+            )?;
         }
         CritterKind::Nyxling3D => {
             let (m, h) = build_3d_model(physics);
-            call_cmd(engine, "project_new", json!({ "title": "New simulation", "dim": 3, "h": h }))?;
+            call_cmd(
+                engine,
+                "project_new",
+                json!({ "title": "New simulation", "dim": 3, "h": h }),
+            )?;
             call_cmd(engine, "set_geometry", json!({ "geometry": m.list }))?;
             call_cmd(engine, "set_mesh", json!({ "strict_mesh": true }))?;
         }
     }
 
-    let desc = engine.call("describe_physics", &json!({ "physics": physics })).map_err(|e| e.to_string())?;
+    let desc = engine
+        .call("describe_physics", &json!({ "physics": physics }))
+        .map_err(|e| e.to_string())?;
     let studies = desc["studies"].as_array().cloned().unwrap_or_default();
     let want = match dim {
         BlankDim::TwoD => "two",
@@ -353,7 +416,8 @@ pub fn build_blank_critter(engine: &mut Engine, physics: &str, study: Option<&st
         json!({ "physics": physics, "study": chosen_study, "study_params": params, "order": 2 }),
     )?;
 
-    let props: Vec<PropDesc> = serde_json::from_value(desc["properties"].clone()).map_err(|e| format!("properties: {e}"))?;
+    let props: Vec<PropDesc> = serde_json::from_value(desc["properties"].clone())
+        .map_err(|e| format!("properties: {e}"))?;
     let lib_names = library_material_names(engine);
     let mctx = MaterialCtx {
         physics,
@@ -400,9 +464,19 @@ mod tests {
 
                 {
                     let proj = e.project();
-                    assert!(proj.geometry.params.len() <= 4, "{physics} {dim:?} params={}", proj.geometry.params.len());
-                    assert!(proj.physics.iter().all(|s| s.bcs.is_empty()), "{physics} {dim:?} should have no BCs");
-                    assert!(proj.mesh.strict_mesh, "{physics} {dim:?} must keep strict_mesh");
+                    assert!(
+                        proj.geometry.params.len() <= 4,
+                        "{physics} {dim:?} params={}",
+                        proj.geometry.params.len()
+                    );
+                    assert!(
+                        proj.physics.iter().all(|s| s.bcs.is_empty()),
+                        "{physics} {dim:?} should have no BCs"
+                    );
+                    assert!(
+                        proj.mesh.strict_mesh,
+                        "{physics} {dim:?} must keep strict_mesh"
+                    );
                 }
 
                 e.call("mesh_build", &json!({}))
@@ -445,7 +519,10 @@ mod tests {
                 e2.call("mesh_build", &json!({}))
                     .unwrap_or_else(|err| panic!("reloaded mesh_build {physics} {dim:?}: {err}"));
                 let script = e.call("project_script", &json!({})).unwrap();
-                assert!(!script["script"].as_str().unwrap_or("").is_empty(), "{physics} {dim:?} script empty");
+                assert!(
+                    !script["script"].as_str().unwrap_or("").is_empty(),
+                    "{physics} {dim:?} script empty"
+                );
             }
         }
     }

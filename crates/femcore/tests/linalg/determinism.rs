@@ -3,13 +3,16 @@
 #![allow(clippy::needless_range_loop)] // index loops mirror the mathematics in these tests
 //! Results must not depend on the number of threads (fixed chunking, ordered folds).
 
-
 use femcore::linalg::csr::{laplacian_2d, mass_1d};
-use femcore::linalg::eps::{EpsOptions, krylov_schur};
-use femcore::linalg::{C64, Csr, LinearOperator, Scalar, vecops};
+use femcore::linalg::eps::{krylov_schur, EpsOptions};
+use femcore::linalg::{vecops, Csr, LinearOperator, Scalar, C64};
 
 fn in_pool<R: Send>(threads: usize, f: impl FnOnce() -> R + Send) -> R {
-    rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(f)
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build()
+        .unwrap()
+        .install(f)
 }
 
 fn run<T: Scalar + femcore::linalg::faer_glue::FaerScalar>(
@@ -18,7 +21,9 @@ fn run<T: Scalar + femcore::linalg::faer_glue::FaerScalar>(
     opts: &EpsOptions,
 ) -> (Vec<femcore::linalg::C64>, Vec<T>, usize) {
     let r = krylov_schur(a, weight, None, opts).unwrap();
-    let vecs: Vec<T> = (0..r.values.len()).flat_map(|i| r.vector(i).to_vec()).collect();
+    let vecs: Vec<T> = (0..r.values.len())
+        .flat_map(|i| r.vector(i).to_vec())
+        .collect();
     (r.values, vecs, r.matvecs)
 }
 
@@ -26,7 +31,13 @@ fn run<T: Scalar + femcore::linalg::faer_glue::FaerScalar>(
 fn krylov_schur_is_bitwise_independent_of_thread_count() {
     // n is large enough that the parallel thresholds engage.
     let a = laplacian_2d(160, 150);
-    let opts = EpsOptions { tol: 1e-4, ncv: Some(24), max_it: Some(60), block_size: 2, ..EpsOptions::hermitian(4) };
+    let opts = EpsOptions {
+        tol: 1e-4,
+        ncv: Some(24),
+        max_it: Some(60),
+        block_size: 2,
+        ..EpsOptions::hermitian(4)
+    };
     let one = in_pool(1, || run(&a, None, &opts));
     let four = in_pool(4, || run(&a, None, &opts));
     assert_eq!(one.2, four.2);
@@ -37,8 +48,18 @@ fn krylov_schur_is_bitwise_independent_of_thread_count() {
 #[test]
 fn weighted_complex_general_is_bitwise_independent_of_thread_count() {
     let n = 30_000;
-    let a = Csr::axpby(C64::ONE, &common_lap(n), C64::new(0.0, 0.1), &Csr::identity(n));
-    let opts = EpsOptions { tol: 1e-6, ncv: Some(20), max_it: Some(60), ..EpsOptions::general(3) };
+    let a = Csr::axpby(
+        C64::ONE,
+        &common_lap(n),
+        C64::new(0.0, 0.1),
+        &Csr::identity(n),
+    );
+    let opts = EpsOptions {
+        tol: 1e-6,
+        ncv: Some(20),
+        max_it: Some(60),
+        ..EpsOptions::general(3)
+    };
     let one = in_pool(1, || run(&a, None, &opts));
     let four = in_pool(4, || run(&a, None, &opts));
     assert_eq!(one.0, four.0);
@@ -46,7 +67,12 @@ fn weighted_complex_general_is_bitwise_independent_of_thread_count() {
     // Weighted Hermitian path: Op = M is trivially self-adjoint in the M inner product, which
     // keeps the test independent of a factorisation. (Trait objects are not `Send`, so each
     // run builds its own.)
-    let opts = EpsOptions { tol: 1e-6, ncv: Some(20), max_it: Some(60), ..EpsOptions::hermitian(3) };
+    let opts = EpsOptions {
+        tol: 1e-6,
+        ncv: Some(20),
+        max_it: Some(60),
+        ..EpsOptions::hermitian(3)
+    };
     let weighted = || {
         let m = mass_1d(n, 1.0).to_complex();
         let w: &dyn LinearOperator<C64> = &m;
@@ -83,7 +109,14 @@ fn reductions_are_bitwise_independent_of_thread_count() {
 fn matrix_free_operator_is_bitwise_independent_of_thread_count() {
     use femcore::linalg::matfree::{Boundary, SpectralBox};
     // 14³ elements of degree 4: 57³ = 185 193 nodes, above the parallel threshold
-    let op = SpectralBox::<f64>::uniform(4, &[14, 14, 14], &[0.1, 0.1, 0.1], 1.0, -3.0, Boundary::Dirichlet);
+    let op = SpectralBox::<f64>::uniform(
+        4,
+        &[14, 14, 14],
+        &[0.1, 0.1, 0.1],
+        1.0,
+        -3.0,
+        Boundary::Dirichlet,
+    );
     let x = femcore::linalg::rng::random_vector::<f64>(op.len(), 3);
     let run = || {
         let mut y = vec![0.0; op.len()];
@@ -92,7 +125,10 @@ fn matrix_free_operator_is_bitwise_independent_of_thread_count() {
     };
     let one = in_pool(1, run);
     let four = in_pool(4, run);
-    assert!(one == four, "matrix-free product differs between thread counts");
+    assert!(
+        one == four,
+        "matrix-free product differs between thread counts"
+    );
 }
 
 #[test]
@@ -143,7 +179,10 @@ fn dense_gevd_and_thin_svd_are_bitwise_independent_of_thread_count() {
 
     let (l1, x1) = in_pool(1, || generalized_eig_c64(&a, &b).unwrap());
     let (l4, x4) = in_pool(4, || generalized_eig_c64(&a, &b).unwrap());
-    assert!(l1.iter().all(|v| v.is_finite()), "non-finite GEVD eigenvalues: {l1:?}");
+    assert!(
+        l1.iter().all(|v| v.is_finite()),
+        "non-finite GEVD eigenvalues: {l1:?}"
+    );
     for k in 0..n {
         let mut max_ax = 0.0_f64;
         let mut max_res = 0.0_f64;
@@ -153,7 +192,10 @@ fn dense_gevd_and_thin_svd_are_bitwise_independent_of_thread_count() {
             max_ax = max_ax.max(ax.norm());
             max_res = max_res.max((ax - l1[k] * bx).norm());
         }
-        assert!(max_res < 1e-10 * (1.0 + max_ax), "GEVD residual {max_res} at col {k}");
+        assert!(
+            max_res < 1e-10 * (1.0 + max_ax),
+            "GEVD residual {max_res} at col {k}"
+        );
     }
     assert_eq!(l1, l4);
     for i in 0..n {
@@ -167,15 +209,22 @@ fn dense_gevd_and_thin_svd_are_bitwise_independent_of_thread_count() {
 fn toar_nleigs_is_bitwise_independent_of_thread_count() {
     use femcore::linalg::contour::Ellipse;
     use femcore::linalg::nep::{NepTerm, NonlinearEigenProblem};
-    use femcore::linalg::nleigs::{NleigsOptions, nleigs};
+    use femcore::linalg::nleigs::{nleigs, NleigsOptions};
 
     let n = 8_500usize;
-    let region = Ellipse { center: C64::new(1.3, -0.06), a: 0.2, b: 0.15 };
+    let region = Ellipse {
+        center: C64::new(1.3, -0.06),
+        a: 0.2,
+        b: 0.15,
+    };
     let run_once = || {
         let l = common_lap(n);
         let id = Csr::<C64>::identity(n);
         let p = NonlinearEigenProblem::new(vec![
-            NepTerm { matrix: l, f: Box::new(|_| C64::ONE) },
+            NepTerm {
+                matrix: l,
+                f: Box::new(|_| C64::ONE),
+            },
             NepTerm {
                 matrix: id,
                 f: Box::new(|z| -z * z + C64::new(1.0, 0.0) * z / (z + C64::new(0.0, 0.2))),
@@ -185,9 +234,16 @@ fn toar_nleigs_is_bitwise_independent_of_thread_count() {
         let mut opts = NleigsOptions::new(region, 6);
         opts.singularities = vec![C64::new(0.0, -0.2)];
         let r = nleigs(&p, &opts).unwrap();
-        let vals: Vec<(u64, u64)> = r.values.iter().map(|v| (v.re.to_bits(), v.im.to_bits())).collect();
-        let vecs: Vec<(u64, u64)> =
-            r.vectors.iter().flat_map(|v| v.iter().map(|z| (z.re.to_bits(), z.im.to_bits()))).collect();
+        let vals: Vec<(u64, u64)> = r
+            .values
+            .iter()
+            .map(|v| (v.re.to_bits(), v.im.to_bits()))
+            .collect();
+        let vecs: Vec<(u64, u64)> = r
+            .vectors
+            .iter()
+            .flat_map(|v| v.iter().map(|z| (z.re.to_bits(), z.im.to_bits())))
+            .collect();
         let ress: Vec<u64> = r.residuals.iter().map(|x| x.to_bits()).collect();
         (vals, vecs, ress, r.matvecs, r.basis_rank)
     };

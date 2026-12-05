@@ -302,7 +302,7 @@ pub(crate) fn solve_key(problem_key: &str, targets: &[String]) -> String {
     let mut t: Vec<&str> = targets.iter().map(String::as_str).collect();
     t.sort_unstable();
     t.dedup();
-    format!("{problem_key}|{}", t.join(","))
+    format!("{problem_key}|{}|{}", femcore::linalg::direct::determinism_mode(), t.join(","))
 }
 
 fn shared_id(args: &Value) -> Option<String> {

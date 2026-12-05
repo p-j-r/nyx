@@ -336,7 +336,9 @@ fn compare_versions_label(existing: Option<&str>, payload: &str) -> String {
         Some(old) => match (SemVer::parse(old), SemVer::parse(payload)) {
             (Ok(o), Ok(n)) if n > o => format!("Upgrade {old} → {payload}"),
             (Ok(o), Ok(n)) if n == o => format!("Same version already installed ({old})"),
-            (Ok(o), Ok(n)) if n < o => format!("Downgrade {old} → {payload} (older than installed)"),
+            (Ok(o), Ok(n)) if n < o => {
+                format!("Downgrade {old} → {payload} (older than installed)")
+            }
             _ => format!("Installed {old} → {payload}"),
         },
     }
@@ -677,7 +679,8 @@ impl eframe::App for WizardApp {
                             Step::Welcome => {
                                 let wants_uninstall = self.mode == WizardMode::InstallOrUpgrade
                                     && !self.discovered.is_empty()
-                                    && self.existing_choice == ExistingInstallChoice::UninstallFirst
+                                    && self.existing_choice
+                                        == ExistingInstallChoice::UninstallFirst
                                     && selected_has_manifest;
                                 let next_label = if self.mode == WizardMode::UninstallOrRepair
                                     || wants_uninstall
@@ -992,7 +995,7 @@ impl eframe::App for WizardApp {
                                 ));
                                 ui.label(
                                     RichText::new(
-                                        "Includes bundled BSD-2-Clause geometry/solver modules \
+                                        "Includes bundled BSD-2-Clause ported solver/mesher modules \
                                          and THIRD_PARTY_NOTICES.txt.",
                                     )
                                     .size(12.0)

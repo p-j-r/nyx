@@ -14,10 +14,11 @@
 use crate::meshing::{FemcoreMesher, MeshedModel, Mesher};
 use crate::physics_for;
 use crate::project::{CoupledLoopConfig, Project};
+use femcore::fem_mixed::LagrangeSpace;
 use femcore::linalg::snes::{anderson, FixedPointOptions};
 use femcore::progress::Progress;
 use femcore::transfer::{
-    project_scalar_conservative_weighted, same_simplex_mesh, MassKind, SourceField, SourceMesh, TransferIndex,
+    project_scalar_conservative_weighted, same_mixed_mesh, MassKind, SourceField, SourceMesh, TransferIndex,
     TransferOptions,
 };
 use nyx_analysis::{
@@ -197,7 +198,7 @@ struct ExtraCoupledInput<'a> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn solve_spec_with_inputs(
+fn solve_spec_with_inputs_opts(
     registry: &Registry,
     project: &Project,
     model: &MeshedModel,
@@ -207,14 +208,22 @@ fn solve_spec_with_inputs(
     done: &[(String, SolveResult)],
     chain_models: &BTreeMap<String, Arc<MeshedModel>>,
     extra_inputs: &[ExtraCoupledInput<'_>],
+    compute_cell_fields: bool,
 ) -> Result<SolveResult, Error> {
     if progress.is_cancelled() {
         return Err(Error::Cancelled);
     }
     let p = physics_for(registry, &spec.physics)?;
     validate_spec(p, spec)?;
-    p.validate(spec, model.mesh())?;
+    let _pin_mixed = if !matches!(spec.study.kind.as_str(), "fdtd" | "dgtd" | "eme") {
+        Some(model.prepared().check_and_mixed()?)
+    } else {
+        None
+    };
+    p.validate_prepared(spec, model.prepared())?;
     let mut ctx = build_solve_ctx(registry, model, p, spec, library, progress, done, chain_models)?;
+    ctx.prepared_mesh = Some(model.prepared().clone());
+    ctx.compute_cell_fields = compute_cell_fields;
     for ex in extra_inputs {
         if ex.role == "temperature" {
             let (mut sum, mut count) = (0.0_f64, 0usize);
@@ -228,8 +237,10 @@ fn solve_spec_with_inputs(
                 ctx.temperature = Some(sum / count as f64);
             }
         }
+        let tgt_mixed = model.mixed_mesh();
+        let src_mixed = ex.src_model.mixed_mesh();
         let same = std::ptr::eq(Arc::as_ptr(ex.src_model), model as *const MeshedModel)
-            || femcore::transfer::same_simplex_mesh(&ex.src_model.solver_mesh(), &model.solver_mesh());
+            || femcore::transfer::same_mixed_mesh(&src_mixed, &tgt_mixed);
         if same {
             if ex.role == "heat_source" {
                 let has_cell_q =
@@ -239,7 +250,8 @@ fn solve_spec_with_inputs(
                         physics: ex.owner.to_string(),
                         field: ex.field.name.clone(),
                         mesh: ex.src_model.mesh().clone(),
-                        discretisation: Some(ex.src_model.solver_mesh()),
+                        discretisation: None,
+                        mixed_discretisation: Some(src_mixed.clone()),
                         domain_names: ex.src_model.domain_name_map(),
                         boundary_names: ex.src_model.boundary_name_map(),
                         order: ex.order.clamp(1, 2),
@@ -259,7 +271,8 @@ fn solve_spec_with_inputs(
                 physics: ex.owner.to_string(),
                 field: ex.field.name.clone(),
                 mesh: ex.src_model.mesh().clone(),
-                discretisation: Some(ex.src_model.solver_mesh()),
+                discretisation: None,
+                mixed_discretisation: Some(src_mixed),
                 domain_names: ex.src_model.domain_name_map(),
                 boundary_names: ex.src_model.boundary_name_map(),
                 order: ex.order.clamp(1, 2),
@@ -268,7 +281,12 @@ fn solve_spec_with_inputs(
                 cell_fields: ex.cell_fields.clone(),
             };
             let target_order = (spec.order as usize).clamp(1, 2);
-            let sampled = tf.sample_dofs(&model.solver_mesh(), &model.domain_name_map(), target_order)?;
+            let target_space = if target_order <= 1 {
+                femcore::fem_mixed::LagrangeSpace::Order1
+            } else {
+                femcore::fem_mixed::LagrangeSpace::Order2Serendipity
+            };
+            let sampled = tf.sample_dofs_mixed(&tgt_mixed, &model.domain_name_map(), target_space)?;
             if sampled.missing > 0 && sampled.found.iter().all(|&ok| !ok) {
                 return Err(Error::invalid(format!(
                     "the {} imported from '{}' ({}) cannot be transferred to the mesh of '{}': none of its nodes lie in regions '{}' was solved on (check `active_domains` of the two meshes)",
@@ -287,7 +305,7 @@ fn solve_spec_with_inputs(
         }
     }
     let pre_audit = crate::material_warnings::preflight(p, spec, &ctx, project.strict_material_range)?;
-    let mut result = p.solve(model.mesh(), spec, &mut ctx)?;
+    let mut result = p.solve_prepared(model.prepared(), spec, &mut ctx)?;
     name_domains(&mut result, model);
     crate::material_warnings::finalize(&mut result, p, spec, &ctx, project.strict_material_range, pre_audit)?;
     Ok(result)
@@ -377,7 +395,7 @@ pub(crate) fn solve_coupled_models(
     } else {
         (Some((src_model, source_spec)), None)
     };
-    let out = solve_coupled_multi_models(
+    let out = solve_coupled_multi_models_opts(
         registry,
         project,
         aux_pair,
@@ -390,6 +408,7 @@ pub(crate) fn solve_coupled_models(
         progress,
         done_before,
         chain_models,
+        true,
     )?;
     let source_result = out
         .aux_result
@@ -427,7 +446,7 @@ fn attach_brillouin_scalars(res: &mut SolveResult, bf: &BrillouinHeatingField) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn solve_coupled_multi_models(
+fn solve_coupled_multi_models_opts(
     registry: &Registry,
     project: &Project,
     aux_src: Option<(&Arc<MeshedModel>, &ProblemSpec)>,
@@ -440,6 +459,7 @@ fn solve_coupled_multi_models(
     progress: &Arc<Progress>,
     done_before: &[(String, SolveResult)],
     chain_models: &BTreeMap<String, Arc<MeshedModel>>,
+    compute_cell_fields: bool,
 ) -> Result<MultiCoupledSolveOutput, Error> {
     if cfg.max_iters < 1 {
         return Err(Error::invalid("coupled_loop.max_iters must be >= 1"));
@@ -475,7 +495,7 @@ fn solve_coupled_multi_models(
     let heat_view = project_view(project, &heat_spec.physics);
 
     // 1. Baseline thermal solve (zero imported heat source) to establish physical initial state T^(0).
-    let heat_init = solve_spec_with_inputs(
+    let heat_init = solve_spec_with_inputs_opts(
         registry,
         &heat_view,
         heat_model,
@@ -485,6 +505,7 @@ fn solve_coupled_multi_models(
         done_before,
         &loop_models,
         &[],
+        compute_cell_fields || ems_src.is_some() || sms_src.is_some(),
     )?;
     let (_, init_sol, t0_field) =
         exported_entry(registry, &heat_spec.physics, &heat_init, "temperature").ok_or_else(|| {
@@ -562,7 +583,7 @@ fn solve_coupled_multi_models(
             };
 
             let aux_res = match (aux_src, aux_view.as_ref()) {
-                (Some((am, aspec)), Some(av)) => match solve_spec_with_inputs(
+                (Some((am, aspec)), Some(av)) => match solve_spec_with_inputs_opts(
                     registry,
                     av,
                     am,
@@ -572,6 +593,7 @@ fn solve_coupled_multi_models(
                     done_before,
                     &loop_models,
                     std::slice::from_ref(&temp_extra),
+                    true,
                 ) {
                     Ok(r) => Some(r),
                     Err(e) => {
@@ -584,7 +606,7 @@ fn solve_coupled_multi_models(
             };
 
             let ems_res = match (ems_src, ems_view.as_ref()) {
-                (Some((em, espec)), Some(ev)) => match solve_spec_with_inputs(
+                (Some((em, espec)), Some(ev)) => match solve_spec_with_inputs_opts(
                     registry,
                     ev,
                     em,
@@ -594,6 +616,7 @@ fn solve_coupled_multi_models(
                     done_before,
                     &loop_models,
                     std::slice::from_ref(&temp_extra),
+                    true,
                 ) {
                     Ok(r) => Some(r),
                     Err(e) => {
@@ -611,7 +634,7 @@ fn solve_coupled_multi_models(
                     if let Some(ref er) = ems_res {
                         sms_done.push(("ems".into(), er.clone()));
                     }
-                    match solve_spec_with_inputs(
+                    match solve_spec_with_inputs_opts(
                         registry,
                         sv,
                         sm,
@@ -621,6 +644,7 @@ fn solve_coupled_multi_models(
                         &sms_done,
                         &loop_models,
                         std::slice::from_ref(&temp_extra),
+                        compute_cell_fields || cfg.brillouin.is_some(),
                     ) {
                         Ok(r) => Some(r),
                         Err(e) => {
@@ -666,7 +690,7 @@ fn solve_coupled_multi_models(
                         order: res.field_sample_order(),
                     });
                 } else if cfg.brillouin.is_none() {
-                    let q_len = src_model.solver_mesh().n_points();
+                    let q_len = src_model.mixed_mesh().n_points();
                     out.push(OwnedHeatSource {
                         name: "Q_opt".into(),
                         owner: &spec.physics,
@@ -834,7 +858,7 @@ fn solve_coupled_multi_models(
                         }
                     };
                 let same_sms_heat = std::ptr::eq(Arc::as_ptr(sm), Arc::as_ptr(heat_model))
-                    || same_simplex_mesh(&sm.solver_mesh(), &heat_model.solver_mesh());
+                    || same_mixed_mesh(&sm.mixed_mesh(), &heat_model.mixed_mesh());
                 let (q_sbs_for_input, q_sbs_order) = if same_sms_heat && heat_target_order > 1 {
                     match b_field.prolongate_to_order(sm.mesh(), heat_target_order) {
                         Ok(v) => (v, heat_target_order),
@@ -848,7 +872,7 @@ fn solve_coupled_multi_models(
                     (b_field.q_sbs_p1.clone(), 1usize)
                 };
                 let q_sbs_cell = b_field.q_sbs_cell_p1.clone();
-                let q_sbs_nloc = sm.solver_mesh().dim + 1;
+                let q_sbs_nloc = sm.mixed_mesh().max_lagrange_nloc(LagrangeSpace::Order1);
                 brillouin_step = Some(b_field);
                 owned_sources.push(OwnedHeatSource {
                     name: "Q_sbs".into(),
@@ -879,7 +903,7 @@ fn solve_coupled_multi_models(
                 })
                 .collect();
 
-            let heat_res = match solve_spec_with_inputs(
+            let heat_res = match solve_spec_with_inputs_opts(
                 registry,
                 &heat_view,
                 heat_model,
@@ -889,6 +913,7 @@ fn solve_coupled_multi_models(
                 done_before,
                 &loop_models,
                 &heat_extras,
+                compute_cell_fields,
             ) {
                 Ok(r) => r,
                 Err(e) => {
@@ -1039,13 +1064,16 @@ fn solve_coupled_multi_models(
         if let (Some((sm, _)), Some(heat_sol)) = (sms_src, state.heat_res.solutions.last_mut()) {
             let n_expect = heat_sol.field("T").map_or(0, |f| f.values.len());
             if n_expect > 0 && !heat_sol.cell_fields.iter().any(|c| c.name == "Q_sbs") {
-                let same_sms_heat = std::ptr::eq(Arc::as_ptr(sm), Arc::as_ptr(heat_model))
-                    || same_simplex_mesh(&sm.solver_mesh(), &heat_model.solver_mesh());
-                let heat_disc = heat_model.solver_mesh();
-                let heat_nloc = heat_disc.nloc(heat_target_order);
+                let sm_mixed = sm.mixed_mesh();
+                let heat_mixed = heat_model.mixed_mesh();
+                let same_sms_heat =
+                    std::ptr::eq(Arc::as_ptr(sm), Arc::as_ptr(heat_model)) || same_mixed_mesh(&sm_mixed, &heat_mixed);
+                let heat_space =
+                    if heat_target_order <= 1 { LagrangeSpace::Order1 } else { LagrangeSpace::Order2Serendipity };
+                let heat_nloc = heat_mixed.max_lagrange_nloc(heat_space);
                 if same_sms_heat {
                     if let Ok(q_cell) = bf.prolongate_cell_to_order(sm.mesh(), heat_target_order) {
-                        if q_cell.len() == heat_disc.n_cells() * heat_nloc {
+                        if q_cell.len() == heat_mixed.n_cells() * heat_nloc {
                             heat_sol.cell_fields.push(nyx_physics::CellField {
                                 name: "Q_sbs".into(),
                                 unit: "W/m^3".into(),
@@ -1056,39 +1084,37 @@ fn solve_coupled_multi_models(
                             });
                         }
                     }
-                } else {
-                    let sm_disc = sm.solver_mesh();
-                    if let (Ok(src_idx), Ok(tgt_idx)) = (
-                        TransferIndex::new(
-                            SourceMesh::Simplex(&sm_disc),
-                            &sm.domain_name_map(),
-                            TransferOptions::default(),
-                        ),
-                        TransferIndex::new(
-                            SourceMesh::Simplex(&heat_disc),
-                            &heat_model.domain_name_map(),
-                            TransferOptions::default(),
-                        ),
+                } else if let (Ok(src_idx), Ok(tgt_idx)) = (
+                    TransferIndex::new(SourceMesh::Mixed(&sm_mixed), &sm.domain_name_map(), TransferOptions::default()),
+                    TransferIndex::new(
+                        SourceMesh::Mixed(&heat_mixed),
+                        &heat_model.domain_name_map(),
+                        TransferOptions::default(),
+                    ),
+                ) {
+                    let sm_nloc = sm_mixed.max_lagrange_nloc(LagrangeSpace::Order1);
+                    let src_field = SourceField::MixedCell {
+                        space: LagrangeSpace::Order1,
+                        nloc: sm_nloc,
+                        values: &bf.q_sbs_cell_p1,
+                    };
+                    if let Ok(proj) = project_scalar_conservative_weighted(
+                        &src_idx,
+                        &src_field,
+                        &tgt_idx,
+                        heat_target_order,
+                        MassKind::Consistent,
+                        bf.report.axisymmetric,
                     ) {
-                        let src_field = SourceField::Cell { values: &bf.q_sbs_cell_p1, order: 1 };
-                        if let Ok(proj) = project_scalar_conservative_weighted(
-                            &src_idx,
-                            &src_field,
-                            &tgt_idx,
-                            heat_target_order,
-                            MassKind::Consistent,
-                            bf.report.axisymmetric,
-                        ) {
-                            if proj.cell_values.len() == heat_disc.n_cells() * heat_nloc {
-                                heat_sol.cell_fields.push(nyx_physics::CellField {
-                                    name: "Q_sbs".into(),
-                                    unit: "W/m^3".into(),
-                                    nloc: heat_nloc,
-                                    re: proj.cell_values,
-                                    im: vec![],
-                                    sample_order: None,
-                                });
-                            }
+                        if proj.cell_values.len() == heat_mixed.n_cells() * heat_nloc {
+                            heat_sol.cell_fields.push(nyx_physics::CellField {
+                                name: "Q_sbs".into(),
+                                unit: "W/m^3".into(),
+                                nloc: heat_nloc,
+                                re: proj.cell_values,
+                                im: vec![],
+                                sample_order: None,
+                            });
                         }
                     }
                 }
@@ -1222,9 +1248,35 @@ pub(crate) fn run_chain_partial_with(
     progress: Arc<Progress>,
     retain_amr_data: bool,
 ) -> (Vec<SolveResult>, Option<Error>) {
+    run_chain_partial_opts(registry, project, model, targets, library, progress, retain_amr_data, true, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_chain_partial_opts(
+    registry: &Registry,
+    project: &Project,
+    model: &MeshedModel,
+    targets: &[String],
+    library: &Arc<femcore::material::Library>,
+    progress: Arc<Progress>,
+    retain_amr_data: bool,
+    save_fields: bool,
+    need_cell_fields_for_post: bool,
+) -> (Vec<SolveResult>, Option<Error>) {
     let base = Arc::new(model.shallow_clone());
-    let out =
-        run_chain_core(registry, project, base, targets, library, progress, retain_amr_data, false, &FemcoreMesher);
+    let out = run_chain_core_opts(
+        registry,
+        project,
+        base,
+        targets,
+        library,
+        progress,
+        retain_amr_data,
+        false,
+        save_fields,
+        need_cell_fields_for_post,
+        &FemcoreMesher,
+    );
     (out.results, out.failed)
 }
 
@@ -1250,8 +1302,34 @@ pub(crate) fn run_chain_partial_amr_with(
     progress: Arc<Progress>,
     retain_amr_data: bool,
 ) -> (Arc<MeshedModel>, Vec<SolveResult>, Option<Error>) {
-    let out =
-        run_chain_core(registry, project, model, targets, library, progress, retain_amr_data, true, &FemcoreMesher);
+    run_chain_partial_amr_opts(registry, project, model, targets, library, progress, retain_amr_data, true, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_chain_partial_amr_opts(
+    registry: &Registry,
+    project: &Project,
+    model: Arc<MeshedModel>,
+    targets: &[String],
+    library: &Arc<femcore::material::Library>,
+    progress: Arc<Progress>,
+    retain_amr_data: bool,
+    save_fields: bool,
+    need_cell_fields_for_post: bool,
+) -> (Arc<MeshedModel>, Vec<SolveResult>, Option<Error>) {
+    let out = run_chain_core_opts(
+        registry,
+        project,
+        model,
+        targets,
+        library,
+        progress,
+        retain_amr_data,
+        true,
+        save_fields,
+        need_cell_fields_for_post,
+        &FemcoreMesher,
+    );
     (out.model, out.results, out.failed)
 }
 
@@ -1267,11 +1345,39 @@ pub fn run_chain_models(
     retain_amr_data: bool,
     mesher: &dyn Mesher,
 ) -> ChainOutcome {
-    run_chain_core(registry, project, model, targets, library, progress, retain_amr_data, true, mesher)
+    run_chain_models_opts(registry, project, model, targets, library, progress, retain_amr_data, true, true, mesher)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_chain_core(
+pub(crate) fn run_chain_models_opts(
+    registry: &Registry,
+    project: &Project,
+    model: Arc<MeshedModel>,
+    targets: &[String],
+    library: &Arc<femcore::material::Library>,
+    progress: Arc<Progress>,
+    retain_amr_data: bool,
+    save_fields: bool,
+    need_cell_fields_for_post: bool,
+    mesher: &dyn Mesher,
+) -> ChainOutcome {
+    run_chain_core_opts(
+        registry,
+        project,
+        model,
+        targets,
+        library,
+        progress,
+        retain_amr_data,
+        true,
+        save_fields,
+        need_cell_fields_for_post,
+        mesher,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_chain_core_opts(
     registry: &Registry,
     project: &Project,
     mut model: Arc<MeshedModel>,
@@ -1280,6 +1386,8 @@ fn run_chain_core(
     progress: Arc<Progress>,
     retain_amr_data: bool,
     amr: bool,
+    save_fields: bool,
+    need_cell_fields_for_post: bool,
     mesher: &dyn Mesher,
 ) -> ChainOutcome {
     let mut models: BTreeMap<String, Arc<MeshedModel>> = BTreeMap::new();
@@ -1291,6 +1399,35 @@ fn run_chain_core(
         Err(e) => return ChainOutcome { model, results: vec![], models, failed: Some(e) },
     };
     let order = if let Some(plan) = plan_opt {
+        let coupled_compute_cf = {
+            let coupled_ids = [
+                plan.aux_spec.map(|s| s.physics.as_str()),
+                plan.ems_spec.map(|s| s.physics.as_str()),
+                plan.sms_spec.map(|s| s.physics.as_str()),
+                Some(plan.heat_spec.physics.as_str()),
+            ];
+            let done_ids = [
+                plan.ems_spec.map(|s| s.physics.as_str()),
+                plan.sms_spec.map(|s| s.physics.as_str()),
+                Some(plan.heat_spec.physics.as_str()),
+            ];
+            let rem: Vec<&str> = targets
+                .iter()
+                .map(String::as_str)
+                .filter(|&id| !done_ids.iter().flatten().any(|&did| did == id))
+                .collect();
+            let coupled_exported_to_rem = coupled_ids.iter().flatten().any(|&cid| {
+                registry.get(cid).is_some_and(|cp| {
+                    let exports = cp.exports();
+                    rem.iter().any(|&rid| {
+                        registry.get(rid).is_some_and(|rp| {
+                            rp.imports().iter().any(|imp| exports.iter().any(|exp| exp.role == imp.role))
+                        })
+                    })
+                })
+            });
+            save_fields || need_cell_fields_for_post || coupled_exported_to_rem
+        };
         let mut resolve_model = |phys: &str| -> Result<Arc<MeshedModel>, Error> {
             if project.has_own_mesh(phys) {
                 let _installed = femcore::progress::install(&progress);
@@ -1333,7 +1470,7 @@ fn run_chain_core(
             None
         };
 
-        let coupled_res = solve_coupled_multi_models(
+        let coupled_res = solve_coupled_multi_models_opts(
             registry,
             project,
             aux_model.as_ref().map(|(m, s)| (m, *s)),
@@ -1346,6 +1483,7 @@ fn run_chain_core(
             &progress,
             &done,
             &models,
+            coupled_compute_cf,
         );
         match coupled_res {
             Ok(mut out) => {
@@ -1398,15 +1536,15 @@ fn run_chain_core(
     };
 
     let mut failed = None;
-    for id in order {
+    for (idx, id) in order.iter().enumerate() {
         if progress.is_cancelled() {
             failed = Some(Error::Cancelled);
             break;
         }
-        let own = project.has_own_mesh(&id);
+        let own = project.has_own_mesh(id);
         let target = if own {
             let _installed = femcore::progress::install(&progress);
-            match model_for_physics(registry, project, &id, &model, library, mesher, &mut local_meshes) {
+            match model_for_physics(registry, project, id, &model, library, mesher, &mut local_meshes) {
                 Ok(m) => m,
                 Err(e) => {
                     failed = Some(e);
@@ -1416,7 +1554,16 @@ fn run_chain_core(
         } else {
             model.clone()
         };
-        let view = project_view(project, &id);
+        let exported_to_downstream = registry.get(id).is_some_and(|p| {
+            let exports = p.exports();
+            order[idx + 1..].iter().any(|later| {
+                registry
+                    .get(later)
+                    .is_some_and(|lp| lp.imports().iter().any(|imp| exports.iter().any(|exp| exp.role == imp.role)))
+            })
+        });
+        let compute_cf = save_fields || need_cell_fields_for_post || exported_to_downstream;
+        let view = project_view(project, id);
         let view: &Project = &view;
         let step = {
             let use_electro_amr = amr && crate::amr::project_uses_electro_amr(view, targets);
@@ -1468,13 +1615,15 @@ fn run_chain_core(
                     retain_amr_data,
                 )
             } else {
-                solve_one_single(registry, view, &target, &id, library, &progress, &done, &models).map(|mut r| {
-                    if !retain_amr_data {
-                        nyx_physics::ElectroAmrData::strip_from(&mut r);
-                        nyx_physics::CellErrorIndicator::strip_from(&mut r);
-                    }
-                    (target.clone(), r)
-                })
+                solve_one_single_opts(registry, view, &target, id, library, &progress, &done, &models, compute_cf).map(
+                    |mut r| {
+                        if !retain_amr_data {
+                            nyx_physics::ElectroAmrData::strip_from(&mut r);
+                            nyx_physics::CellErrorIndicator::strip_from(&mut r);
+                        }
+                        (target.clone(), r)
+                    },
+                )
             }
         };
         match step {
@@ -1485,7 +1634,7 @@ fn run_chain_core(
                     model = next_model;
                     models.insert(id.clone(), model.clone());
                 }
-                done.push((id, result));
+                done.push((id.clone(), result));
             }
             Err(e) => {
                 failed = Some(e);
@@ -1525,6 +1674,8 @@ pub(crate) fn build_solve_ctx<'a>(
         let use_sum = imp.combine == nyx_physics::CombineOp::Sum
             || matches.iter().any(|(_, _, link, _, _)| link.combine == nyx_physics::CombineOp::Sum);
         let target_order = (spec.order as usize).clamp(1, 2);
+        let tgt_mixed = model.mixed_mesh();
+        let target_space = if target_order <= 1 { LagrangeSpace::Order1 } else { LagrangeSpace::Order2Serendipity };
 
         if use_sum {
             ctx.input_lists.entry(imp.role.clone()).or_default();
@@ -1532,18 +1683,20 @@ pub(crate) fn build_solve_ctx<'a>(
                 let values = field.values.clone();
                 let other = chain_models.get(owner).filter(|sm| {
                     !std::ptr::eq(Arc::as_ptr(sm), model as *const MeshedModel)
-                        && !femcore::transfer::same_simplex_mesh(&sm.solver_mesh(), &model.solver_mesh())
+                        && !same_mixed_mesh(&sm.result_mixed_mesh(result), &tgt_mixed)
                 });
                 let Some(sm) = other else {
                     ctx.input_lists.entry(imp.role.clone()).or_default().push((values.clone(), 1.0));
                     ctx.inputs.entry(imp.role.clone()).or_insert(values);
                     continue;
                 };
+                let src_mixed = sm.result_mixed_mesh(result);
                 let tf = TransferredField {
                     physics: owner.clone(),
                     field: field.name.clone(),
                     mesh: sm.mesh().clone(),
-                    discretisation: Some(sm.solver_mesh()),
+                    discretisation: None,
+                    mixed_discretisation: Some(src_mixed),
                     domain_names: sm.domain_name_map(),
                     boundary_names: sm.boundary_name_map(),
                     order: result.field_sample_order(),
@@ -1551,7 +1704,7 @@ pub(crate) fn build_solve_ctx<'a>(
                     values,
                     cell_fields: sol.cell_fields.clone(),
                 };
-                let sampled = tf.sample_dofs(&model.solver_mesh(), &model.domain_name_map(), target_order)?;
+                let sampled = tf.sample_dofs_mixed(&tgt_mixed, &model.domain_name_map(), target_space)?;
                 let allow_partial = imp.role == "heat_source" || p.id() == "ems" || p.id() == "dfs";
                 if sampled.missing > 0 && (!allow_partial || sampled.found.iter().all(|&ok| !ok)) {
                     return Err(Error::invalid(format!(
@@ -1595,17 +1748,19 @@ pub(crate) fn build_solve_ctx<'a>(
         // the zero-cost path: the exporter was solved on this very mesh (or the chain does not say otherwise)
         let other = chain_models.get(owner).filter(|sm| {
             !std::ptr::eq(Arc::as_ptr(sm), model as *const MeshedModel)
-                && !femcore::transfer::same_simplex_mesh(&sm.solver_mesh(), &model.solver_mesh())
+                && !same_mixed_mesh(&sm.result_mixed_mesh(result), &tgt_mixed)
         });
         let Some(sm) = other else {
             ctx.inputs.insert(imp.role.clone(), values);
             continue;
         };
+        let src_mixed = sm.result_mixed_mesh(result);
         let tf = TransferredField {
             physics: owner.clone(),
             field: field.name.clone(),
             mesh: sm.mesh().clone(),
-            discretisation: Some(sm.solver_mesh()),
+            discretisation: None,
+            mixed_discretisation: Some(src_mixed),
             domain_names: sm.domain_name_map(),
             boundary_names: sm.boundary_name_map(),
             order: result.field_sample_order(),
@@ -1613,7 +1768,7 @@ pub(crate) fn build_solve_ctx<'a>(
             values,
             cell_fields: sol.cell_fields.clone(),
         };
-        let sampled = tf.sample_dofs(&model.solver_mesh(), &model.domain_name_map(), target_order)?;
+        let sampled = tf.sample_dofs_mixed(&tgt_mixed, &model.domain_name_map(), target_space)?;
         let allow_partial = imp.role == "heat_source" || p.id() == "ems" || p.id() == "dfs";
         if sampled.missing > 0 && (!allow_partial || sampled.found.iter().all(|&ok| !ok)) {
             return Err(Error::invalid(format!(
@@ -1649,6 +1804,21 @@ pub(crate) fn solve_one_single(
     done: &[(String, SolveResult)],
     chain_models: &BTreeMap<String, Arc<MeshedModel>>,
 ) -> Result<SolveResult, Error> {
+    solve_one_single_opts(registry, project, model, id, library, progress, done, chain_models, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn solve_one_single_opts(
+    registry: &Registry,
+    project: &Project,
+    model: &MeshedModel,
+    id: &str,
+    library: &Arc<femcore::material::Library>,
+    progress: &Arc<Progress>,
+    done: &[(String, SolveResult)],
+    chain_models: &BTreeMap<String, Arc<MeshedModel>>,
+    compute_cell_fields: bool,
+) -> Result<SolveResult, Error> {
     if progress.is_cancelled() {
         return Err(Error::Cancelled);
     }
@@ -1670,5 +1840,16 @@ pub(crate) fn solve_one_single(
             ));
         }
     }
-    solve_spec_with_inputs(registry, project, model, spec, library, progress, done, chain_models, &[])
+    solve_spec_with_inputs_opts(
+        registry,
+        project,
+        model,
+        spec,
+        library,
+        progress,
+        done,
+        chain_models,
+        &[],
+        compute_cell_fields,
+    )
 }

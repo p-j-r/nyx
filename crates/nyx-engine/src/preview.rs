@@ -121,10 +121,7 @@ impl Engine {
     /// The first problem of this project with `geometry` and `mesh` in place of its own, in plain words, or `Ok` when it passes
     /// `Project::check`. The engine's project is not changed.
     pub fn check_edits(&self, geometry: &FeatureList, mesh: &MeshSettings) -> Result<(), Error> {
-        let mut p = self.project.clone();
-        p.geometry = geometry.clone();
-        p.mesh = mesh.clone();
-        p.check(&self.registry)
+        self.project.check_with_geometry_and_mesh(geometry, mesh, &self.registry)
     }
 
     /// A trial mesh of the project with `geometry` and `mesh` applied, as a task that can run on any thread. Refused (with the reason, in plain

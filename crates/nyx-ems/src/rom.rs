@@ -1478,10 +1478,22 @@ pub fn rom_complex_eigenfrequencies(rom: &CircuitRom) -> Result<Vec<C>, String> 
     Ok(freqs)
 }
 
-/// Builds `TlsMeta` for dielectric TLS surface participation analysis on a 3D `ems` result.
-pub fn build_tls_meta(mesh: &Discretisation, problem: &Problem) -> TlsMeta {
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum TlsFacetKey {
+    Tri([u32; 3]),
+    Quad([u32; 4]),
+}
+
+fn build_tls_meta_with_facets<'a>(
+    domain_labels: Vec<i32>,
+    n_facets: usize,
+    exterior: &[bool],
+    facet_label: impl Fn(usize) -> i32,
+    facet_verts: impl Fn(usize) -> &'a [u32],
+    problem: &Problem,
+) -> TlsMeta {
     let mut domain_eps_r = BTreeMap::new();
-    for d in mesh.domain_labels() {
+    for d in domain_labels {
         let eps = problem
             .materials
             .get(d, "eps_r")
@@ -1497,7 +1509,6 @@ pub fn build_tls_meta(mesh: &Discretisation, problem: &Problem) -> TlsMeta {
         domain_eps_r.insert(d, eps);
     }
 
-    let exterior = mesh.exterior_facets();
     let periodic_labels: Vec<i32> =
         problem.periodic.iter().flat_map(|p| p.source.iter().chain(p.dest.iter()).copied()).collect();
     let ibc_labels: Vec<i32> = problem.surface_impedance.iter().flat_map(|b| b.labels.iter().copied()).collect();
@@ -1517,9 +1528,9 @@ pub fn build_tls_meta(mesh: &Discretisation, problem: &Problem) -> TlsMeta {
         cond_set.insert(l);
     }
 
-    let mut seen_interior_tris = BTreeSet::new();
-    for f in 0..mesh.n_facets() {
-        let l = mesh.facet_labels[f];
+    let mut seen_interior_facets = BTreeSet::new();
+    for f in 0..n_facets {
+        let l = facet_label(f);
         if exterior[f] {
             if !periodic_labels.contains(&l)
                 && !problem.pmc.contains(&l)
@@ -1532,9 +1543,15 @@ pub fn build_tls_meta(mesh: &Discretisation, problem: &Problem) -> TlsMeta {
                 cond_set.insert(l);
             }
         } else {
-            let fv = mesh.facet(f);
-            let key = sorted3(fv[0], fv[1], fv[2]);
-            if seen_interior_tris.insert(key) && (problem.pec.contains(&l) || ibc_labels.contains(&l)) {
+            let fv = facet_verts(f);
+            let key = if fv.len() == 4 {
+                let mut q = [fv[0], fv[1], fv[2], fv[3]];
+                q.sort_unstable();
+                TlsFacetKey::Quad(q)
+            } else {
+                TlsFacetKey::Tri(sorted3(fv[0], fv[1], fv[2]))
+            };
+            if seen_interior_facets.insert(key) && (problem.pec.contains(&l) || ibc_labels.contains(&l)) {
                 sheet_set.insert(l);
             }
         }
@@ -1558,4 +1575,29 @@ pub fn build_tls_meta(mesh: &Discretisation, problem: &Problem) -> TlsMeta {
         pec_labels: pec_set.into_iter().collect(),
         interfaces: problem.tls_interfaces.clone(),
     }
+}
+
+/// Builds `TlsMeta` for dielectric TLS surface participation analysis on a 3D `ems` result.
+pub fn build_tls_meta(mesh: &Discretisation, problem: &Problem) -> TlsMeta {
+    let exterior = mesh.exterior_facets();
+    build_tls_meta_with_facets(
+        mesh.domain_labels(),
+        mesh.n_facets(),
+        &exterior,
+        |f| mesh.facet_labels[f],
+        |f| mesh.facet(f),
+        problem,
+    )
+}
+
+/// Builds `TlsMeta` for dielectric TLS surface participation analysis on a native 3D [`MixedDiscretisation`].
+pub fn build_tls_meta_mixed(mixed: &MixedDiscretisation, problem: &Problem) -> TlsMeta {
+    build_tls_meta_with_facets(
+        mixed.domain_labels(),
+        mixed.n_facets(),
+        &mixed.exterior_facets,
+        |f| mixed.facet_labels[f],
+        |f| mixed.facet(f),
+        problem,
+    )
 }

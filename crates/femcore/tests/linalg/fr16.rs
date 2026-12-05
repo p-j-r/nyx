@@ -9,15 +9,15 @@ use femcore::linalg::blr::{BlrOptions, ShiftedBlrLu};
 use femcore::linalg::csr::laplacian_1d;
 use femcore::linalg::direct::{Definiteness, FactorBackend, ShiftedFactorization, ShiftedSolver};
 use femcore::linalg::driver::{
-    EigenOptions, IterativeCurlCurlOptions, IterativeShiftInvertP2, eigs_curl_curl_p2_jd, eigs_near,
-    solve_curl_curl_p2_iterative,
+    eigs_curl_curl_p2_jd, eigs_near, solve_curl_curl_p2_iterative, EigenOptions,
+    IterativeCurlCurlOptions, IterativeShiftInvertP2,
 };
 use femcore::linalg::ksp::{Cg, CgKind, CgOptions, Tolerances};
-use femcore::linalg::maxwell::{EdgeElementP2Cube, nedelec_p2_cube};
+use femcore::linalg::maxwell::{nedelec_p2_cube, EdgeElementP2Cube};
 use femcore::linalg::ordering::FillOrdering;
 use femcore::linalg::problem::Symmetry;
 use femcore::linalg::rng::random_vector;
-use femcore::linalg::{C64, Csr, Scalar};
+use femcore::linalg::{Csr, Scalar, C64};
 use std::f64::consts::PI;
 use std::sync::Mutex;
 use std::time::Instant;
@@ -37,14 +37,28 @@ fn topo_of(p: &EdgeElementP2Cube) -> AmsP2Topology {
 fn rel_residual<T: Scalar>(a: &Csr<T>, x: &[T], b: &[T]) -> f64 {
     let mut ax = vec![T::ZERO; b.len()];
     a.spmv(x, &mut ax);
-    let r = ax.iter().zip(b).map(|(p, q)| (*p - *q).modulus_sq()).sum::<f64>().sqrt();
-    let bn = b.iter().map(|v| v.modulus_sq()).sum::<f64>().sqrt().max(1e-300);
+    let r = ax
+        .iter()
+        .zip(b)
+        .map(|(p, q)| (*p - *q).modulus_sq())
+        .sum::<f64>()
+        .sqrt();
+    let bn = b
+        .iter()
+        .map(|v| v.modulus_sq())
+        .sum::<f64>()
+        .sqrt()
+        .max(1e-300);
     r / bn
 }
 
 /// Complex-symmetric lossy/PML-like 3D P2 Nédélec curl-curl matrix `K + (−σ + i γ(x)) M` with
 /// spatially varying imaginary damping (lossy absorber region).
-fn complex_symmetric_p2_curl_curl(p: &EdgeElementP2Cube, sigma: f64, gamma: f64) -> (Csr<C64>, Csr<C64>) {
+fn complex_symmetric_p2_curl_curl(
+    p: &EdgeElementP2Cube,
+    sigma: f64,
+    gamma: f64,
+) -> (Csr<C64>, Csr<C64>) {
     let n = p.stiffness.nrows();
     let kc = p.stiffness.to_complex();
     let mc = p.mass.to_complex();
@@ -54,7 +68,11 @@ fn complex_symmetric_p2_curl_curl(p: &EdgeElementP2Cube, sigma: f64, gamma: f64)
         let (cols, vals) = p.mass.row(r);
         let lr = if r >= n / 2 { gamma } else { 0.05 * gamma };
         for (&c, &v) in cols.iter().zip(vals) {
-            let lc = if (c as usize) >= n / 2 { gamma } else { 0.05 * gamma };
+            let lc = if (c as usize) >= n / 2 {
+                gamma
+            } else {
+                0.05 * gamma
+            };
             let g = 0.5 * (lr + lc);
             loss_trip.push((r, c as usize, C64::new(-sigma * v, g * v)));
         }
@@ -105,7 +123,10 @@ fn process_memory_mib() -> (f64, f64) {
     };
     let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb) };
     if ok != 0 {
-        (pmc.WorkingSetSize as f64 / (1024.0 * 1024.0), pmc.PrivateUsage as f64 / (1024.0 * 1024.0))
+        (
+            pmc.WorkingSetSize as f64 / (1024.0 * 1024.0),
+            pmc.PrivateUsage as f64 / (1024.0 * 1024.0),
+        )
     } else {
         (0.0, 0.0)
     }
@@ -123,7 +144,9 @@ fn diag_damped_1d_tridiag_accuracy() {
     let n = 200;
     let l = laplacian_1d(n).to_complex();
     let id = Csr::<C64>::identity(n);
-    let b: Vec<C64> = (0..n).map(|i| C64::new(((i * 37) % 11) as f64 - 5.0, 0.3 * ((i * 17) % 7) as f64)).collect();
+    let b: Vec<C64> = (0..n)
+        .map(|i| C64::new(((i * 37) % 11) as f64 - 5.0, 0.3 * ((i * 17) % 7) as f64))
+        .collect();
     let w = 0.25f64;
     let t = Csr::axpby(C64::ONE, &l, C64::new(-w * w, 0.02 * w), &id);
 
@@ -158,13 +181,15 @@ fn ordering_controls_indefinite_direct_backend_and_matches_eigenvalues() {
     let sigma = 2.0 * PI * PI + 0.35; // interior indefinite shift near lowest triple cavity mode 2π²
 
     // 1. Real symmetric indefinite: AMD vs ND LBL^H must report LbltAmd / LbltNd and match eigenvalues < 1e-10
-    let mut f_amd = ShiftedFactorization::new(&p.stiffness, Some(&p.mass), Definiteness::General).unwrap();
+    let mut f_amd =
+        ShiftedFactorization::new(&p.stiffness, Some(&p.mass), Definiteness::General).unwrap();
     f_amd.ordering = FillOrdering::Amd;
     f_amd.set_shift(sigma).unwrap();
     assert_eq!(f_amd.stats().backend, FactorBackend::LbltAmd);
     assert!(f_amd.stats().factor_nnz > 0);
 
-    let mut f_nd = ShiftedFactorization::new(&p.stiffness, Some(&p.mass), Definiteness::General).unwrap();
+    let mut f_nd =
+        ShiftedFactorization::new(&p.stiffness, Some(&p.mass), Definiteness::General).unwrap();
     f_nd.ordering = FillOrdering::NestedDissection;
     f_nd.set_shift(sigma).unwrap();
     assert_eq!(f_nd.stats().backend, FactorBackend::LbltNd);
@@ -207,15 +232,26 @@ fn ordering_controls_indefinite_direct_backend_and_matches_eigenvalues() {
         3,
         Symmetry::Hermitian,
         Definiteness::General,
-        &EigenOptions { tol: 1e-11, ..Default::default() },
+        &EigenOptions {
+            tol: 1e-11,
+            ..Default::default()
+        },
         None,
     )
     .unwrap();
     assert!(eigs.converged);
     for (i, &lam) in eigs.values.iter().enumerate() {
         let exact = 2.0 * PI * PI;
-        assert!((lam.re - exact).abs() / exact < 1e-2, "P2 cavity mode {i}: {} vs {exact}", lam.re);
-        assert!(eigs.residuals[i] < 1e-9, "mode {i} residual {}", eigs.residuals[i]);
+        assert!(
+            (lam.re - exact).abs() / exact < 1e-2,
+            "P2 cavity mode {i}: {} vs {exact}",
+            lam.re
+        );
+        assert!(
+            eigs.residuals[i] < 1e-9,
+            "mode {i} residual {}",
+            eigs.residuals[i]
+        );
     }
 }
 
@@ -236,7 +272,10 @@ fn nyx_ordering_env_controls_direct_and_eigs_near() {
         3,
         Symmetry::Hermitian,
         Definiteness::General,
-        &EigenOptions { tol: 1e-11, ..Default::default() },
+        &EigenOptions {
+            tol: 1e-11,
+            ..Default::default()
+        },
         None,
     )
     .unwrap();
@@ -250,7 +289,10 @@ fn nyx_ordering_env_controls_direct_and_eigs_near() {
         3,
         Symmetry::Hermitian,
         Definiteness::General,
-        &EigenOptions { tol: 1e-11, ..Default::default() },
+        &EigenOptions {
+            tol: 1e-11,
+            ..Default::default()
+        },
         None,
     )
     .unwrap();
@@ -279,7 +321,11 @@ fn ams_p2_pcg_converges_rapidly_on_3d_p2_curl_curl_with_low_memory() {
         let rhs = random_vector::<f64>(ndofs, 101 + n as u64);
         let mut x = vec![0.0; ndofs];
         let info = Cg::new(CgOptions {
-            tol: Tolerances { rtol: 1e-9, max_it: 200, ..Default::default() },
+            tol: Tolerances {
+                rtol: 1e-9,
+                max_it: 200,
+                ..Default::default()
+            },
             ..Default::default()
         })
         .solve(&a, &ams, &rhs, &mut x);
@@ -292,11 +338,18 @@ fn ams_p2_pcg_converges_rapidly_on_3d_p2_curl_curl_with_low_memory() {
         );
         assert!(info.reason.is_converged(), "n={n}: {:?}", info.reason);
         assert!(res < 1e-8, "n={n}: res={res:e}");
-        assert!(info.iterations <= 35, "n={n}: too many iters {}", info.iterations);
+        assert!(
+            info.iterations <= 35,
+            "n={n}: too many iters {}",
+            info.iterations
+        );
         its.push(info.iterations);
     }
     // Nearly mesh-independent iteration count from n=3 (162 tets) to n=5 (750 tets)
-    assert!(*its.last().unwrap() <= its[0] + 10, "iterations grew too fast: {its:?}");
+    assert!(
+        *its.last().unwrap() <= its[0] + 10,
+        "iterations grew too fast: {its:?}"
+    );
 }
 
 #[test]
@@ -312,10 +365,24 @@ fn ams_p2_fgmres_solves_3d_p2_real_and_complex_shifted_curl_curl_with_low_memory
     let a_indef = Csr::axpby(1.0, &p.stiffness, -sigma, &p.mass);
     let pc_spd = Csr::axpby(1.0, &p.stiffness, sigma, &p.mass);
     let rhs = random_vector::<f64>(ndofs, 202);
-    let opts = IterativeCurlCurlOptions { rtol: 1e-9, max_it: 150, restart: 40, flexible: true, ..Default::default() };
+    let opts = IterativeCurlCurlOptions {
+        rtol: 1e-9,
+        max_it: 150,
+        restart: 40,
+        flexible: true,
+        ..Default::default()
+    };
     let rep = solve_curl_curl_p2_iterative(&a_indef, Some(&pc_spd), &topo, &rhs, &opts).unwrap();
-    assert!(rep.converged, "indefinite P2 FGMRES failed: res={:.2e} it={}", rep.relative_residual, rep.iterations);
-    assert!(rep.relative_residual < 1e-8, "res = {:e}", rep.relative_residual);
+    assert!(
+        rep.converged,
+        "indefinite P2 FGMRES failed: res={:.2e} it={}",
+        rep.relative_residual, rep.iterations
+    );
+    assert!(
+        rep.relative_residual < 1e-8,
+        "res = {:e}",
+        rep.relative_residual
+    );
 
     // Compare memory against direct sparse factorization on the same 3D P2 matrix (even against memory-reduced LBL^T):
     let mut f_direct = ShiftedFactorization::new(&a_indef, None, Definiteness::General).unwrap();
@@ -341,27 +408,49 @@ fn ams_p2_fgmres_solves_3d_p2_real_and_complex_shifted_curl_curl_with_low_memory
 
     // 2. Complex-symmetric lossy shifted curl-curl: A = K + (-sigma + i gamma) M
     let (a_cplx, _) = complex_symmetric_p2_curl_curl(&p, 12.0, 2.5);
-    let pc_cplx = Csr::axpby(C64::ONE, &p.stiffness.to_complex(), C64::new(12.0, 2.5), &p.mass.to_complex());
+    let pc_cplx = Csr::axpby(
+        C64::ONE,
+        &p.stiffness.to_complex(),
+        C64::new(12.0, 2.5),
+        &p.mass.to_complex(),
+    );
     let rhs_c = random_vector::<C64>(ndofs, 203);
-    let rep_c = solve_curl_curl_p2_iterative(&a_cplx, Some(&pc_cplx), &topo, &rhs_c, &opts).unwrap();
+    let rep_c =
+        solve_curl_curl_p2_iterative(&a_cplx, Some(&pc_cplx), &topo, &rhs_c, &opts).unwrap();
     eprintln!(
         "3D P2 complex-symmetric: FGMRES+AmsP2 it={} res={:.2e}",
         rep_c.iterations, rep_c.relative_residual
     );
-    assert!(rep_c.converged && rep_c.relative_residual < 1e-8, "complex res={:e}", rep_c.relative_residual);
+    assert!(
+        rep_c.converged && rep_c.relative_residual < 1e-8,
+        "complex res={:e}",
+        rep_c.relative_residual
+    );
 
     // 3. COCG on complex-symmetric damped P2 matrix (verifies symmetry of AmsP2!)
-    let a_damp = Csr::axpby(C64::ONE, &p.stiffness.to_complex(), C64::new(1.0, 0.5), &p.mass.to_complex());
+    let a_damp = Csr::axpby(
+        C64::ONE,
+        &p.stiffness.to_complex(),
+        C64::new(1.0, 0.5),
+        &p.mass.to_complex(),
+    );
     let ams_c = AmsP2::new(&a_damp, &topo, &AmsP2Options::default()).unwrap();
     let mut xc = vec![C64::ZERO; ndofs];
     let info_c = Cg::new(CgOptions {
         kind: CgKind::Symmetric,
-        tol: Tolerances { rtol: 1e-9, max_it: 200, ..Default::default() },
+        tol: Tolerances {
+            rtol: 1e-9,
+            max_it: 200,
+            ..Default::default()
+        },
         ..Default::default()
     })
     .solve(&a_damp, &ams_c, &rhs_c, &mut xc);
     let res_cocg = rel_residual(&a_damp, &xc, &rhs_c);
-    eprintln!("3D P2 COCG+AmsP2: it={} res={res_cocg:.2e}", info_c.iterations);
+    eprintln!(
+        "3D P2 COCG+AmsP2: it={} res={res_cocg:.2e}",
+        info_c.iterations
+    );
     assert!(info_c.reason.is_converged() && res_cocg < 1e-7);
 }
 
@@ -373,12 +462,23 @@ fn ams_p2_jacobi_davidson_and_iterative_shift_invert_find_cavity_modes() {
     let target = C64::new(2.0 * PI * PI + 0.4, 0.0);
     let (kc, mc) = (p.stiffness.to_complex(), p.mass.to_complex());
     let jd = eigs_curl_curl_p2_jd(&kc, &mc, &topo, target, 3, 1e-7, 200).unwrap();
-    eprintln!("P2 JD+AmsP2: converged={} values={:?} residuals={:?}", jd.converged, jd.values, jd.residuals);
+    eprintln!(
+        "P2 JD+AmsP2: converged={} values={:?} residuals={:?}",
+        jd.converged, jd.values, jd.residuals
+    );
     assert!(jd.converged, "P2 JD did not converge");
     for (i, &lam) in jd.values.iter().enumerate() {
         let exact = 2.0 * PI * PI;
-        assert!((lam.re - exact).abs() / exact < 1e-2, "mode {i}: {} vs {exact}", lam.re);
-        assert!(jd.residuals[i] < 1e-6, "mode {i} residual {}", jd.residuals[i]);
+        assert!(
+            (lam.re - exact).abs() / exact < 1e-2,
+            "mode {i}: {} vs {exact}",
+            lam.re
+        );
+        assert!(
+            jd.residuals[i] < 1e-6,
+            "mode {i} residual {}",
+            jd.residuals[i]
+        );
     }
 
     // Also test IterativeShiftInvertP2 directly on a shifted linear solve
@@ -387,7 +487,11 @@ fn ams_p2_jacobi_davidson_and_iterative_shift_invert_find_cavity_modes() {
         &p.stiffness,
         &p.mass,
         topo,
-        IterativeCurlCurlOptions { rtol: 1e-10, max_it: 200, ..Default::default() },
+        IterativeCurlCurlOptions {
+            rtol: 1e-10,
+            max_it: 200,
+            ..Default::default()
+        },
     );
     it_si.set_shift(sigma).unwrap();
     let rhs = random_vector::<f64>(p.stiffness.nrows(), 303);
@@ -436,7 +540,9 @@ fn benchmark_fr16_p2_nedelec_3d_backends() {
             }
             let (ws0, priv0) = process_memory_mib();
             let t0 = Instant::now();
-            let mut f = ShiftedFactorization::new(&p.stiffness, Some(&p.mass), Definiteness::General).unwrap();
+            let mut f =
+                ShiftedFactorization::new(&p.stiffness, Some(&p.mass), Definiteness::General)
+                    .unwrap();
             f.ordering = ord;
             f.set_shift(sigma).unwrap();
             let fac_s = t0.elapsed().as_secs_f64();
@@ -465,7 +571,10 @@ fn benchmark_fr16_p2_nedelec_3d_backends() {
                 3,
                 Symmetry::Hermitian,
                 Definiteness::General,
-                &EigenOptions { tol: 1e-11, ..Default::default() },
+                &EigenOptions {
+                    tol: 1e-11,
+                    ..Default::default()
+                },
                 None,
             )
             .unwrap();
@@ -494,7 +603,11 @@ fn benchmark_fr16_p2_nedelec_3d_backends() {
         if n <= 9 {
             let (ws0, priv0) = process_memory_mib();
             let t0 = Instant::now();
-            let blr_opts = BlrOptions { tol: 0.0, leaf: 64, ..Default::default() };
+            let blr_opts = BlrOptions {
+                tol: 0.0,
+                leaf: 64,
+                ..Default::default()
+            };
             let mut f = ShiftedBlrLu::new(&p.stiffness, Some(&p.mass), &blr_opts).unwrap();
             let ok = f.set_shift(sigma).is_ok();
             let fac_s = t0.elapsed().as_secs_f64();
@@ -565,7 +678,10 @@ fn benchmark_fr16_p2_nedelec_3d_backends() {
                 3,
                 Symmetry::General,
                 Definiteness::General,
-                &EigenOptions { tol: 1e-11, ..Default::default() },
+                &EigenOptions {
+                    tol: 1e-11,
+                    ..Default::default()
+                },
                 None,
             )
             .unwrap();

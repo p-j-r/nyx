@@ -50,7 +50,10 @@ fn validate_opts(src: &str, opts: &ImportPlcOptions) -> Result<(), String> {
     if !(opts.weld_tol >= 0.0 && opts.weld_tol.is_finite()) {
         return Err("import_plc: weld_tol must be finite and >= 0".into());
     }
-    if !(opts.crease_angle_deg > 0.0 && opts.crease_angle_deg < 180.0 && opts.crease_angle_deg.is_finite()) {
+    if !(opts.crease_angle_deg > 0.0
+        && opts.crease_angle_deg < 180.0
+        && opts.crease_angle_deg.is_finite())
+    {
         return Err("import_plc: crease_angle_deg must lie in (0, 180)".into());
     }
     Ok(())
@@ -153,7 +156,9 @@ fn populate_creases_and_corners(plc: &mut PlcInput3, crease_angle_deg: f64) {
 // 1. Gmsh `.msh` v4.1 ASCII Importer
 // ============================================================================
 
-fn next_nonempty<'a>(it: &mut std::iter::Enumerate<std::str::Lines<'a>>) -> Option<(usize, &'a str)> {
+fn next_nonempty<'a>(
+    it: &mut std::iter::Enumerate<std::str::Lines<'a>>,
+) -> Option<(usize, &'a str)> {
     for (ln, raw) in it.by_ref() {
         let s = raw.trim();
         if !s.is_empty() {
@@ -192,7 +197,9 @@ pub fn parse_msh_v4_ascii(src: &str, opts: &ImportPlcOptions) -> Result<PlcInput
                     .ok_or("import_plc(.msh): truncated $MeshFormat section")?;
                 let parts: Vec<&str> = fmt_line.split_whitespace().collect();
                 if parts.len() < 3 {
-                    return Err(format!("import_plc(.msh): malformed $MeshFormat at line {fln}"));
+                    return Err(format!(
+                        "import_plc(.msh): malformed $MeshFormat at line {fln}"
+                    ));
                 }
                 let ver: f64 = parse_finite_f64(parts[0], "$MeshFormat version")?;
                 let file_type: i32 = parts[1]
@@ -207,15 +214,22 @@ pub fn parse_msh_v4_ascii(src: &str, opts: &ImportPlcOptions) -> Result<PlcInput
                     ));
                 }
                 if file_type != 0 {
-                    return Err("import_plc(.msh): only ASCII MSH v4.1 (file_type == 0) is supported".into());
+                    return Err(
+                        "import_plc(.msh): only ASCII MSH v4.1 (file_type == 0) is supported"
+                            .into(),
+                    );
                 }
                 if data_size != 8 && data_size != 4 {
-                    return Err(format!("import_plc(.msh): unsupported data_size {data_size}"));
+                    return Err(format!(
+                        "import_plc(.msh): unsupported data_size {data_size}"
+                    ));
                 }
-                let (_, end) = next_nonempty(&mut lines)
-                    .ok_or("import_plc(.msh): missing $EndMeshFormat")?;
+                let (_, end) =
+                    next_nonempty(&mut lines).ok_or("import_plc(.msh): missing $EndMeshFormat")?;
                 if end != "$EndMeshFormat" {
-                    return Err(format!("import_plc(.msh): expected $EndMeshFormat, got '{end}'"));
+                    return Err(format!(
+                        "import_plc(.msh): expected $EndMeshFormat, got '{end}'"
+                    ));
                 }
                 seen_format = true;
             }
@@ -225,19 +239,24 @@ pub fn parse_msh_v4_ascii(src: &str, opts: &ImportPlcOptions) -> Result<PlcInput
                 let cparts: Vec<usize> = counts_line
                     .split_whitespace()
                     .map(|s| {
-                        s.parse::<usize>()
-                            .map_err(|_| format!("import_plc(.msh): bad $Entities count at line {eln}"))
+                        s.parse::<usize>().map_err(|_| {
+                            format!("import_plc(.msh): bad $Entities count at line {eln}")
+                        })
                     })
                     .collect::<Result<_, _>>()?;
                 if cparts.len() < 4 {
-                    return Err(format!("import_plc(.msh): expected 4 entity counts at line {eln}"));
+                    return Err(format!(
+                        "import_plc(.msh): expected 4 entity counts at line {eln}"
+                    ));
                 }
                 let total_ent = cparts[0]
                     .saturating_add(cparts[1])
                     .saturating_add(cparts[2])
                     .saturating_add(cparts[3]);
                 if total_ent > opts.max_vertices.saturating_add(opts.max_triangles) {
-                    return Err(format!("import_plc(.msh): excessive $Entities count {total_ent}"));
+                    return Err(format!(
+                        "import_plc(.msh): excessive $Entities count {total_ent}"
+                    ));
                 }
                 // dim 0: tag x y z numPhys [phys...]
                 // dim 1..3: tag minX minY minZ maxX maxY maxZ numPhys [phys...] numBound [bound...]
@@ -250,40 +269,45 @@ pub fn parse_msh_v4_ascii(src: &str, opts: &ImportPlcOptions) -> Result<PlcInput
                         if toks.len() <= phys_col {
                             return Err(format!("import_plc(.msh): malformed entity line {lno}"));
                         }
-                        let etag: i64 = toks[0]
-                            .parse()
-                            .map_err(|_| format!("import_plc(.msh): bad entity tag at line {lno}"))?;
-                        let nphys: usize = toks[phys_col]
-                            .parse()
-                            .map_err(|_| format!("import_plc(.msh): bad physical tag count at line {lno}"))?;
+                        let etag: i64 = toks[0].parse().map_err(|_| {
+                            format!("import_plc(.msh): bad entity tag at line {lno}")
+                        })?;
+                        let nphys: usize = toks[phys_col].parse().map_err(|_| {
+                            format!("import_plc(.msh): bad physical tag count at line {lno}")
+                        })?;
                         if nphys > 0 && toks.len() > phys_col + 1 {
-                            let ptag: i64 = toks[phys_col + 1]
-                                .parse()
-                                .map_err(|_| format!("import_plc(.msh): bad physical tag at line {lno}"))?;
+                            let ptag: i64 = toks[phys_col + 1].parse().map_err(|_| {
+                                format!("import_plc(.msh): bad physical tag at line {lno}")
+                            })?;
                             if ptag >= 0 {
                                 entity_phys.insert((dim as u32, etag), ptag as u32);
                             }
                         }
                     }
                 }
-                let (_, end) = next_nonempty(&mut lines)
-                    .ok_or("import_plc(.msh): missing $EndEntities")?;
+                let (_, end) =
+                    next_nonempty(&mut lines).ok_or("import_plc(.msh): missing $EndEntities")?;
                 if end != "$EndEntities" {
-                    return Err(format!("import_plc(.msh): expected $EndEntities, got '{end}'"));
+                    return Err(format!(
+                        "import_plc(.msh): expected $EndEntities, got '{end}'"
+                    ));
                 }
             }
             "$Nodes" => {
-                let (nln, hdr) = next_nonempty(&mut lines)
-                    .ok_or("import_plc(.msh): truncated $Nodes header")?;
+                let (nln, hdr) =
+                    next_nonempty(&mut lines).ok_or("import_plc(.msh): truncated $Nodes header")?;
                 let hparts: Vec<u64> = hdr
                     .split_whitespace()
                     .map(|s| {
-                        s.parse::<u64>()
-                            .map_err(|_| format!("import_plc(.msh): bad $Nodes header at line {nln}"))
+                        s.parse::<u64>().map_err(|_| {
+                            format!("import_plc(.msh): bad $Nodes header at line {nln}")
+                        })
                     })
                     .collect::<Result<_, _>>()?;
                 if hparts.len() < 4 {
-                    return Err(format!("import_plc(.msh): expected 4 integers in $Nodes header at line {nln}"));
+                    return Err(format!(
+                        "import_plc(.msh): expected 4 integers in $Nodes header at line {nln}"
+                    ));
                 }
                 let num_blocks = hparts[0] as usize;
                 let num_nodes = hparts[1] as usize;
@@ -294,7 +318,9 @@ pub fn parse_msh_v4_ascii(src: &str, opts: &ImportPlcOptions) -> Result<PlcInput
                     ));
                 }
                 if num_blocks > num_nodes.saturating_add(1024) && num_blocks > opts.max_vertices {
-                    return Err(format!("import_plc(.msh): excessive $Nodes block count {num_blocks}"));
+                    return Err(format!(
+                        "import_plc(.msh): excessive $Nodes block count {num_blocks}"
+                    ));
                 }
                 verts.reserve(num_nodes.min(65_536));
                 for _ in 0..num_blocks {
@@ -302,14 +328,16 @@ pub fn parse_msh_v4_ascii(src: &str, opts: &ImportPlcOptions) -> Result<PlcInput
                         .ok_or("import_plc(.msh): truncated $Nodes block header")?;
                     let btoks: Vec<&str> = bhdr.split_whitespace().collect();
                     if btoks.len() < 4 {
-                        return Err(format!("import_plc(.msh): malformed $Nodes block header at line {bln}"));
+                        return Err(format!(
+                            "import_plc(.msh): malformed $Nodes block header at line {bln}"
+                        ));
                     }
-                    let _parametric: i32 = btoks[2]
-                        .parse()
-                        .map_err(|_| format!("import_plc(.msh): bad parametric flag at line {bln}"))?;
-                    let count: usize = btoks[3]
-                        .parse()
-                        .map_err(|_| format!("import_plc(.msh): bad node block count at line {bln}"))?;
+                    let _parametric: i32 = btoks[2].parse().map_err(|_| {
+                        format!("import_plc(.msh): bad parametric flag at line {bln}")
+                    })?;
+                    let count: usize = btoks[3].parse().map_err(|_| {
+                        format!("import_plc(.msh): bad node block count at line {bln}")
+                    })?;
                     if verts.len().saturating_add(count) > opts.max_vertices {
                         return Err(format!(
                             "import_plc(.msh): cumulative nodes exceed max_vertices {}",
@@ -320,9 +348,9 @@ pub fn parse_msh_v4_ascii(src: &str, opts: &ImportPlcOptions) -> Result<PlcInput
                     for _ in 0..count {
                         let (tln, tline) = next_nonempty(&mut lines)
                             .ok_or("import_plc(.msh): truncated node tags")?;
-                        let tag: u64 = tline
-                            .parse()
-                            .map_err(|_| format!("import_plc(.msh): bad node tag '{tline}' at line {tln}"))?;
+                        let tag: u64 = tline.parse().map_err(|_| {
+                            format!("import_plc(.msh): bad node tag '{tline}' at line {tln}")
+                        })?;
                         tags.push(tag);
                     }
                     for tag in tags {
@@ -337,13 +365,15 @@ pub fn parse_msh_v4_ascii(src: &str, opts: &ImportPlcOptions) -> Result<PlcInput
                         let z = parse_finite_f64(ctoks[2], "$Nodes z")?;
                         let vid = verts.len() as u32;
                         if node_map.insert(tag, vid).is_some() {
-                            return Err(format!("import_plc(.msh): duplicate node tag {tag} at line {cln}"));
+                            return Err(format!(
+                                "import_plc(.msh): duplicate node tag {tag} at line {cln}"
+                            ));
                         }
                         verts.push([x, y, z]);
                     }
                 }
-                let (_, end) = next_nonempty(&mut lines)
-                    .ok_or("import_plc(.msh): missing $EndNodes")?;
+                let (_, end) =
+                    next_nonempty(&mut lines).ok_or("import_plc(.msh): missing $EndNodes")?;
                 if end != "$EndNodes" {
                     return Err(format!("import_plc(.msh): expected $EndNodes, got '{end}'"));
                 }
@@ -355,12 +385,15 @@ pub fn parse_msh_v4_ascii(src: &str, opts: &ImportPlcOptions) -> Result<PlcInput
                 let hparts: Vec<u64> = hdr
                     .split_whitespace()
                     .map(|s| {
-                        s.parse::<u64>()
-                            .map_err(|_| format!("import_plc(.msh): bad $Elements header at line {eln}"))
+                        s.parse::<u64>().map_err(|_| {
+                            format!("import_plc(.msh): bad $Elements header at line {eln}")
+                        })
                     })
                     .collect::<Result<_, _>>()?;
                 if hparts.len() < 4 {
-                    return Err(format!("import_plc(.msh): expected 4 integers in $Elements header at line {eln}"));
+                    return Err(format!(
+                        "import_plc(.msh): expected 4 integers in $Elements header at line {eln}"
+                    ));
                 }
                 let num_blocks = hparts[0] as usize;
                 let num_elems = hparts[1] as usize;
@@ -376,7 +409,9 @@ pub fn parse_msh_v4_ascii(src: &str, opts: &ImportPlcOptions) -> Result<PlcInput
                         .ok_or("import_plc(.msh): truncated $Elements block header")?;
                     let btoks: Vec<&str> = bhdr.split_whitespace().collect();
                     if btoks.len() < 4 {
-                        return Err(format!("import_plc(.msh): malformed $Elements block header at line {bln}"));
+                        return Err(format!(
+                            "import_plc(.msh): malformed $Elements block header at line {bln}"
+                        ));
                     }
                     let edim: u32 = btoks[0]
                         .parse()
@@ -387,12 +422,14 @@ pub fn parse_msh_v4_ascii(src: &str, opts: &ImportPlcOptions) -> Result<PlcInput
                     let etype: u32 = btoks[2]
                         .parse()
                         .map_err(|_| format!("import_plc(.msh): bad elementType at line {bln}"))?;
-                    let count: usize = btoks[3]
-                        .parse()
-                        .map_err(|_| format!("import_plc(.msh): bad element count at line {bln}"))?;
+                    let count: usize = btoks[3].parse().map_err(|_| {
+                        format!("import_plc(.msh): bad element count at line {bln}")
+                    })?;
                     seen_elem = seen_elem.saturating_add(count);
                     if seen_elem > elem_cap {
-                        return Err(format!("import_plc(.msh): element count exceeds cap {elem_cap}"));
+                        return Err(format!(
+                            "import_plc(.msh): element count exceeds cap {elem_cap}"
+                        ));
                     }
                     let tag_id = entity_phys
                         .get(&(edim, etag))
@@ -406,13 +443,17 @@ pub fn parse_msh_v4_ascii(src: &str, opts: &ImportPlcOptions) -> Result<PlcInput
                             15 => {
                                 // 1-node point -> corner
                                 if rtoks.len() < 2 {
-                                    return Err(format!("import_plc(.msh): malformed point element at line {rln}"));
+                                    return Err(format!(
+                                        "import_plc(.msh): malformed point element at line {rln}"
+                                    ));
                                 }
-                                let ntag: u64 = rtoks[1]
-                                    .parse()
-                                    .map_err(|_| format!("import_plc(.msh): bad node tag at line {rln}"))?;
+                                let ntag: u64 = rtoks[1].parse().map_err(|_| {
+                                    format!("import_plc(.msh): bad node tag at line {rln}")
+                                })?;
                                 let &v = node_map.get(&ntag).ok_or_else(|| {
-                                    format!("import_plc(.msh): unknown node tag {ntag} at line {rln}")
+                                    format!(
+                                        "import_plc(.msh): unknown node tag {ntag} at line {rln}"
+                                    )
                                 })?;
                                 corners.push(PlcCorner3 {
                                     v,
@@ -423,13 +464,15 @@ pub fn parse_msh_v4_ascii(src: &str, opts: &ImportPlcOptions) -> Result<PlcInput
                             1 => {
                                 // 2-node line -> crease edge
                                 if rtoks.len() < 3 {
-                                    return Err(format!("import_plc(.msh): malformed line element at line {rln}"));
+                                    return Err(format!(
+                                        "import_plc(.msh): malformed line element at line {rln}"
+                                    ));
                                 }
                                 let mut vs = [0u32; 2];
                                 for k in 0..2 {
-                                    let ntag: u64 = rtoks[1 + k]
-                                        .parse()
-                                        .map_err(|_| format!("import_plc(.msh): bad node tag at line {rln}"))?;
+                                    let ntag: u64 = rtoks[1 + k].parse().map_err(|_| {
+                                        format!("import_plc(.msh): bad node tag at line {rln}")
+                                    })?;
                                     vs[k] = *node_map.get(&ntag).ok_or_else(|| {
                                         format!("import_plc(.msh): unknown node tag {ntag} at line {rln}")
                                     })?;
@@ -455,15 +498,17 @@ pub fn parse_msh_v4_ascii(src: &str, opts: &ImportPlcOptions) -> Result<PlcInput
                                 }
                                 let mut vs = [0u32; 3];
                                 for k in 0..3 {
-                                    let ntag: u64 = rtoks[1 + k]
-                                        .parse()
-                                        .map_err(|_| format!("import_plc(.msh): bad node tag at line {rln}"))?;
+                                    let ntag: u64 = rtoks[1 + k].parse().map_err(|_| {
+                                        format!("import_plc(.msh): bad node tag at line {rln}")
+                                    })?;
                                     vs[k] = *node_map.get(&ntag).ok_or_else(|| {
                                         format!("import_plc(.msh): unknown node tag {ntag} at line {rln}")
                                     })?;
                                 }
                                 if vs[0] == vs[1] || vs[1] == vs[2] || vs[2] == vs[0] {
-                                    return Err(format!("import_plc(.msh): degenerate triangle at line {rln}"));
+                                    return Err(format!(
+                                        "import_plc(.msh): degenerate triangle at line {rln}"
+                                    ));
                                 }
                                 tris.push(PlcTri3 {
                                     v: vs,
@@ -480,10 +525,12 @@ pub fn parse_msh_v4_ascii(src: &str, opts: &ImportPlcOptions) -> Result<PlcInput
                         }
                     }
                 }
-                let (_, end) = next_nonempty(&mut lines)
-                    .ok_or("import_plc(.msh): missing $EndElements")?;
+                let (_, end) =
+                    next_nonempty(&mut lines).ok_or("import_plc(.msh): missing $EndElements")?;
                 if end != "$EndElements" {
-                    return Err(format!("import_plc(.msh): expected $EndElements, got '{end}'"));
+                    return Err(format!(
+                        "import_plc(.msh): expected $EndElements, got '{end}'"
+                    ));
                 }
                 seen_elements = true;
             }
@@ -498,20 +545,29 @@ pub fn parse_msh_v4_ascii(src: &str, opts: &ImportPlcOptions) -> Result<PlcInput
                     }
                 }
                 if !closed {
-                    return Err(format!("import_plc(.msh): unclosed section '{s}' started at line {ln}"));
+                    return Err(format!(
+                        "import_plc(.msh): unclosed section '{s}' started at line {ln}"
+                    ));
                 }
             }
             other => {
-                return Err(format!("import_plc(.msh): unexpected token '{other}' at line {ln}"));
+                return Err(format!(
+                    "import_plc(.msh): unexpected token '{other}' at line {ln}"
+                ));
             }
         }
     }
 
     if !seen_format || !seen_nodes || !seen_elements {
-        return Err("import_plc(.msh): missing required $MeshFormat, $Nodes, or $Elements section".into());
+        return Err(
+            "import_plc(.msh): missing required $MeshFormat, $Nodes, or $Elements section".into(),
+        );
     }
     if verts.len() < 4 || tris.is_empty() {
-        return Err("import_plc(.msh): imported mesh has fewer than 4 vertices or 0 surface triangles".into());
+        return Err(
+            "import_plc(.msh): imported mesh has fewer than 4 vertices or 0 surface triangles"
+                .into(),
+        );
     }
 
     let mut plc = PlcInput3 {
@@ -566,7 +622,9 @@ pub fn parse_obj(src: &str, opts: &ImportPlcOptions) -> Result<PlcInput3, String
                 }
                 let coords: Vec<&str> = parts.collect();
                 if coords.len() < 3 {
-                    return Err(format!("import_plc(.obj): vertex at line {ln} needs 3 coordinates"));
+                    return Err(format!(
+                        "import_plc(.obj): vertex at line {ln} needs 3 coordinates"
+                    ));
                 }
                 let x = parse_finite_f64(coords[0], ".obj vertex x")?;
                 let y = parse_finite_f64(coords[1], ".obj vertex y")?;
@@ -582,11 +640,13 @@ pub fn parse_obj(src: &str, opts: &ImportPlcOptions) -> Result<PlcInput3, String
                 for tok in parts {
                     let vtok = tok.split('/').next().unwrap_or("");
                     if vtok.is_empty() {
-                        return Err(format!("import_plc(.obj): malformed face token '{tok}' at line {ln}"));
+                        return Err(format!(
+                            "import_plc(.obj): malformed face token '{tok}' at line {ln}"
+                        ));
                     }
-                    let idx: i64 = vtok
-                        .parse()
-                        .map_err(|_| format!("import_plc(.obj): invalid vertex index '{vtok}' at line {ln}"))?;
+                    let idx: i64 = vtok.parse().map_err(|_| {
+                        format!("import_plc(.obj): invalid vertex index '{vtok}' at line {ln}")
+                    })?;
                     let resolved = if idx > 0 {
                         (idx - 1) as usize
                     } else if idx < 0 {
@@ -598,7 +658,9 @@ pub fn parse_obj(src: &str, opts: &ImportPlcOptions) -> Result<PlcInput3, String
                         }
                         verts.len() - back
                     } else {
-                        return Err(format!("import_plc(.obj): zero vertex index is invalid at line {ln}"));
+                        return Err(format!(
+                            "import_plc(.obj): zero vertex index is invalid at line {ln}"
+                        ));
                     };
                     if resolved >= verts.len() {
                         return Err(format!(
@@ -609,7 +671,9 @@ pub fn parse_obj(src: &str, opts: &ImportPlcOptions) -> Result<PlcInput3, String
                     poly.push(resolved as u32);
                 }
                 if poly.len() < 3 {
-                    return Err(format!("import_plc(.obj): face at line {ln} has fewer than 3 vertices"));
+                    return Err(format!(
+                        "import_plc(.obj): face at line {ln} has fewer than 3 vertices"
+                    ));
                 }
                 // Deterministic fan triangulation `(v0, v[k], v[k+1])`.
                 for k in 1..(poly.len() - 1) {
@@ -640,7 +704,9 @@ pub fn parse_obj(src: &str, opts: &ImportPlcOptions) -> Result<PlcInput3, String
     }
 
     if verts.len() < 4 || tris.is_empty() {
-        return Err("import_plc(.obj): imported mesh has fewer than 4 vertices or 0 triangles".into());
+        return Err(
+            "import_plc(.obj): imported mesh has fewer than 4 vertices or 0 triangles".into(),
+        );
     }
     let mut plc = PlcInput3 {
         verts,
@@ -687,7 +753,9 @@ pub fn parse_stl_ascii(src: &str, opts: &ImportPlcOptions) -> Result<PlcInput3, 
             }
             "endsolid" => {
                 if !in_solid || in_facet || in_loop {
-                    return Err(format!("import_plc(.stl): unexpected 'endsolid' at line {ln}"));
+                    return Err(format!(
+                        "import_plc(.stl): unexpected 'endsolid' at line {ln}"
+                    ));
                 }
                 in_solid = false;
                 if !cur_solid_tris.is_empty() {
@@ -703,7 +771,9 @@ pub fn parse_stl_ascii(src: &str, opts: &ImportPlcOptions) -> Result<PlcInput3, 
             }
             "endfacet" => {
                 if !in_facet || in_loop {
-                    return Err(format!("import_plc(.stl): unexpected 'endfacet' at line {ln}"));
+                    return Err(format!(
+                        "import_plc(.stl): unexpected 'endfacet' at line {ln}"
+                    ));
                 }
                 if cur_tri.len() != 3 {
                     return Err(format!(
@@ -725,23 +795,31 @@ pub fn parse_stl_ascii(src: &str, opts: &ImportPlcOptions) -> Result<PlcInput3, 
             "outer" => {
                 let second = parts.next().map(|s| s.to_ascii_lowercase());
                 if !in_facet || in_loop || second.as_deref() != Some("loop") {
-                    return Err(format!("import_plc(.stl): malformed 'outer loop' at line {ln}"));
+                    return Err(format!(
+                        "import_plc(.stl): malformed 'outer loop' at line {ln}"
+                    ));
                 }
                 in_loop = true;
             }
             "endloop" => {
                 if !in_loop {
-                    return Err(format!("import_plc(.stl): unexpected 'endloop' at line {ln}"));
+                    return Err(format!(
+                        "import_plc(.stl): unexpected 'endloop' at line {ln}"
+                    ));
                 }
                 in_loop = false;
             }
             "vertex" => {
                 if !in_loop {
-                    return Err(format!("import_plc(.stl): 'vertex' outside outer loop at line {ln}"));
+                    return Err(format!(
+                        "import_plc(.stl): 'vertex' outside outer loop at line {ln}"
+                    ));
                 }
                 let coords: Vec<&str> = parts.collect();
                 if coords.len() < 3 {
-                    return Err(format!("import_plc(.stl): vertex at line {ln} needs 3 coordinates"));
+                    return Err(format!(
+                        "import_plc(.stl): vertex at line {ln} needs 3 coordinates"
+                    ));
                 }
                 let p = [
                     parse_finite_f64(coords[0], ".stl vertex x")?,
@@ -751,7 +829,9 @@ pub fn parse_stl_ascii(src: &str, opts: &ImportPlcOptions) -> Result<PlcInput3, 
                 cur_tri.push(p);
             }
             _ => {
-                return Err(format!("import_plc(.stl): unexpected keyword '{first}' at line {ln}"));
+                return Err(format!(
+                    "import_plc(.stl): unexpected keyword '{first}' at line {ln}"
+                ));
             }
         }
     }
@@ -786,7 +866,9 @@ pub fn parse_stl_ascii(src: &str, opts: &ImportPlcOptions) -> Result<PlcInput3, 
                     if let Some(bucket) = grid.get(&[gk[0] + dx, gk[1] + dy, gk[2] + dz]) {
                         for &vid in bucket {
                             let q = verts[vid as usize];
-                            let d2 = (p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2);
+                            let d2 = (p[0] - q[0]).powi(2)
+                                + (p[1] - q[1]).powi(2)
+                                + (p[2] - q[2]).powi(2);
                             if d2 <= tol2
                                 && best.is_none_or(|(bd2, bvid)| {
                                     d2.total_cmp(&bd2).then_with(|| vid.cmp(&bvid))
@@ -850,7 +932,10 @@ pub fn parse_stl_ascii(src: &str, opts: &ImportPlcOptions) -> Result<PlcInput3, 
 
     let tris: Vec<PlcTri3> = tri_map.into_values().collect();
     if verts.len() < 4 || tris.is_empty() {
-        return Err("import_plc(.stl): welded STL has fewer than 4 vertices or 0 non-degenerate triangles".into());
+        return Err(
+            "import_plc(.stl): welded STL has fewer than 4 vertices or 0 non-degenerate triangles"
+                .into(),
+        );
     }
     let mut plc = PlcInput3 {
         verts,
@@ -981,12 +1066,18 @@ f -7 -6 -2 -3
             [lo[0], hi[1], hi[2]],
         ];
         let tris = [
-            [0, 3, 2], [0, 2, 1],
-            [4, 5, 6], [4, 6, 7],
-            [0, 1, 5], [0, 5, 4],
-            [3, 7, 6], [3, 6, 2],
-            [0, 4, 7], [0, 7, 3],
-            [1, 2, 6], [1, 6, 5],
+            [0, 3, 2],
+            [0, 2, 1],
+            [4, 5, 6],
+            [4, 6, 7],
+            [0, 1, 5],
+            [0, 5, 4],
+            [3, 7, 6],
+            [3, 6, 2],
+            [0, 4, 7],
+            [0, 7, 3],
+            [1, 2, 6],
+            [1, 6, 5],
         ];
         let mut s = format!("solid {name}\n");
         for [a, b, c] in tris {
@@ -1008,14 +1099,19 @@ f -7 -6 -2 -3
         let mut stl = stl_box_text("left_box", [0.0, 0.0, 0.0], [1.0, 1.0, 1.0]);
         stl.push_str(&stl_box_text("right_box", [1.0, 0.0, 0.0], [2.0, 1.0, 1.0]));
 
-        let plc = parse_stl_ascii(&stl, &ImportPlcOptions::default()).expect("parse multi-solid .stl");
+        let plc =
+            parse_stl_ascii(&stl, &ImportPlcOptions::default()).expect("parse multi-solid .stl");
         // Two adjacent cubes share 4 vertices on x=1 -> 12 welded vertices total, 22 unique triangles (2 shared on x=1 merged).
         assert_eq!(plc.verts.len(), 12);
         assert_eq!(plc.tris.len(), 22);
 
-        let out = tetrahedralize_plc(&plc, &Cdt3dOptions::default()).expect("CDT on multi-solid .stl");
+        let out =
+            tetrahedralize_plc(&plc, &Cdt3dOptions::default()).expect("CDT on multi-solid .stl");
         out.to_simplex_mesh().expect("SimplexMesh check");
-        assert_eq!(out.report.regions, 2, "two welded solids must yield 2 volumetric regions");
+        assert_eq!(
+            out.report.regions, 2,
+            "two welded solids must yield 2 volumetric regions"
+        );
         assert!((total_volume(&out) - 2.0).abs() < 1e-9);
     }
 
@@ -1026,7 +1122,8 @@ f -7 -6 -2 -3
         assert!(parse_msh_v4_ascii(bad_ver, &ImportPlcOptions::default()).is_err());
 
         // 2. OOM node count guard in MSH
-        let oom_msh = "$MeshFormat\n4.1 0 8\n$EndMeshFormat\n$Nodes\n1 999999999 1 999999999\n$EndNodes\n";
+        let oom_msh =
+            "$MeshFormat\n4.1 0 8\n$EndMeshFormat\n$Nodes\n1 999999999 1 999999999\n$EndNodes\n";
         assert!(parse_msh_v4_ascii(oom_msh, &ImportPlcOptions::default()).is_err());
 
         // 3. Non-finite coordinate & out-of-bounds index in OBJ
@@ -1040,7 +1137,10 @@ f -7 -6 -2 -3
         assert!(parse_stl_ascii(trunc_stl, &ImportPlcOptions::default()).is_err());
 
         // 5. Input byte limit guard
-        let tiny_opts = ImportPlcOptions { max_input_bytes: 16, ..Default::default() };
+        let tiny_opts = ImportPlcOptions {
+            max_input_bytes: 16,
+            ..Default::default()
+        };
         assert!(parse_obj("v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 1\nf 1 2 3\n", &tiny_opts).is_err());
     }
 }

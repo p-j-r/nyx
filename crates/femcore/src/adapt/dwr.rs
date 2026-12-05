@@ -10,7 +10,13 @@
 
 use crate::adapt::metric::{intersect, isotropic, Sym};
 use crate::fem::geometry;
+use crate::fem_mixed::{
+    cell_measure_mixed, lagrange_nloc, lagrange_ref_nodes, lagrange_shape_into, IsoparametricCell,
+    LagrangeSpace,
+};
 use crate::linalg::csr::{c, C};
+use crate::mesh::cells::CellType;
+use crate::mesh::mixed::{cell_local_edges, MixedDiscretisation};
 use crate::mesh::SimplexMesh;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -128,6 +134,48 @@ impl RecoveredCellField {
                     }
                     idx += 1;
                 }
+            }
+        }
+    }
+}
+
+/// Per-cell Lagrange complex recovered field on a [`MixedDiscretisation`], built strictly inside
+/// each caller-supplied `cell_groups[ci]` domain.
+#[derive(Clone, Debug)]
+pub struct RecoveredMixedCellField {
+    pub dim: usize,
+    pub space: LagrangeSpace,
+    pub n_comp: usize,
+    pub cell_types: Vec<CellType>,
+    /// Per cell `ci`, flattened `[local_dof * n_comp + comp]` matching [`lagrange_ref_nodes`].
+    pub cell_vals: Vec<Vec<C>>,
+}
+
+impl RecoveredMixedCellField {
+    /// Evaluates all `n_comp` recovered components at reference coordinates `xi` inside `cell`,
+    /// writing into `out[..n_comp]`.
+    pub fn eval_into(
+        &self,
+        cell: usize,
+        xi: &[f64],
+        out: &mut [C],
+        vals_scratch: &mut Vec<f64>,
+        dxi_scratch: &mut Vec<[f64; 3]>,
+    ) {
+        lagrange_shape_into(
+            self.cell_types[cell],
+            self.space,
+            xi,
+            vals_scratch,
+            dxi_scratch,
+        );
+        let cv = &self.cell_vals[cell];
+        let n = self.n_comp;
+        out[..n].fill(c(0.0, 0.0));
+        for (a, &phi) in vals_scratch.iter().enumerate() {
+            let base = a * n;
+            for k in 0..n {
+                out[k] += cv[base + k] * phi;
             }
         }
     }
@@ -359,28 +407,22 @@ pub fn recover_spr_complex(
     )
 }
 
-/// Like [`recover_spr_complex`], isolating SPR patches by caller-supplied `cell_groups`
-/// (`len == mesh.n_cells()`) so identical-material CAD seams recover smoothly while true material
-/// and PML discontinuities stay strictly separated.
 #[allow(clippy::too_many_arguments)]
-pub fn recover_spr_complex_with_groups(
-    mesh: &SimplexMesh,
+fn validate_spr_inputs(
+    dim: usize,
+    nc: usize,
     cell_groups: &[i32],
-    order: usize,
     n_comp: usize,
     cell_sample_offsets: &[usize],
     sample_pos: &[[f64; 3]],
     sample_weight: &[f64],
     sample_vals: &[C],
-) -> Result<RecoveredCellField, String> {
-    if mesh.dim != 2 && mesh.dim != 3 {
+) -> Result<(), String> {
+    if dim != 2 && dim != 3 {
         return Err(format!(
-            "recover_spr_complex requires dim 2 or 3, got {}",
-            mesh.dim
+            "recover_spr_complex requires dim 2 or 3, got {dim}"
         ));
     }
-    let nc = mesh.n_cells();
-    let np = mesh.n_points();
     if cell_groups.len() != nc {
         return Err(format!(
             "expected {} cell_groups, got {}",
@@ -405,11 +447,24 @@ pub fn recover_spr_complex_with_groups(
     {
         return Err("recover_spr_complex sample array length mismatch".into());
     }
+    Ok(())
+}
 
-    let dim = mesh.dim;
-    let nv = dim + 1;
-    let eff_order = order.clamp(1, 2);
-    let target_deg = if eff_order >= 2 { 2 } else { 1 };
+#[allow(clippy::too_many_arguments)]
+fn fit_vertex_patches<'a>(
+    dim: usize,
+    np: usize,
+    nc: usize,
+    cell_verts: impl Fn(usize) -> &'a [u32],
+    point_3d: impl Fn(u32) -> [f64; 3],
+    cell_groups: &[i32],
+    target_deg: usize,
+    n_comp: usize,
+    cell_sample_offsets: &[usize],
+    sample_pos: &[[f64; 3]],
+    sample_weight: &[f64],
+    sample_vals: &[C],
+) -> Result<BTreeMap<(i32, u32), VertexPatchPoly>, String> {
     let min_samples_target = match (dim, target_deg) {
         (2, 1) => 4usize,
         (2, _) => 9,
@@ -421,20 +476,11 @@ pub fn recover_spr_complex_with_groups(
     let mut keys_set: BTreeSet<(i32, u32)> = BTreeSet::new();
     for ci in 0..nc {
         let grp = cell_groups[ci];
-        for &v in mesh.cell(ci) {
+        for &v in cell_verts(ci) {
             vert_to_cells[v as usize].push(ci);
             keys_set.insert((grp, v));
         }
     }
-
-    let point_3d = |v: u32| -> [f64; 3] {
-        let p = mesh.point(v as usize);
-        if dim == 2 {
-            [p[0], p[1], 0.0]
-        } else {
-            [p[0], p[1], p[2]]
-        }
-    };
 
     let mut patches: BTreeMap<(i32, u32), VertexPatchPoly> = BTreeMap::new();
     for (grp, v) in keys_set {
@@ -457,7 +503,7 @@ pub fn recover_spr_complex_with_groups(
             let frontier: Vec<usize> = cell_set.iter().copied().collect();
             let mut grew = false;
             for ci in frontier {
-                for &w in mesh.cell(ci) {
+                for &w in cell_verts(ci) {
                     for &c2 in &vert_to_cells[w as usize] {
                         if cell_groups[c2] == grp && cell_set.insert(c2) {
                             grew = true;
@@ -507,6 +553,62 @@ pub fn recover_spr_complex_with_groups(
         })?;
         patches.insert((grp, v), poly);
     }
+    Ok(patches)
+}
+
+/// Like [`recover_spr_complex`], isolating SPR patches by caller-supplied `cell_groups`
+/// (`len == mesh.n_cells()`) so identical-material CAD seams recover smoothly while true material
+/// and PML discontinuities stay strictly separated.
+#[allow(clippy::too_many_arguments)]
+pub fn recover_spr_complex_with_groups(
+    mesh: &SimplexMesh,
+    cell_groups: &[i32],
+    order: usize,
+    n_comp: usize,
+    cell_sample_offsets: &[usize],
+    sample_pos: &[[f64; 3]],
+    sample_weight: &[f64],
+    sample_vals: &[C],
+) -> Result<RecoveredCellField, String> {
+    let dim = mesh.dim;
+    let nc = mesh.n_cells();
+    let np = mesh.n_points();
+    validate_spr_inputs(
+        dim,
+        nc,
+        cell_groups,
+        n_comp,
+        cell_sample_offsets,
+        sample_pos,
+        sample_weight,
+        sample_vals,
+    )?;
+
+    let nv = dim + 1;
+    let eff_order = order.clamp(1, 2);
+    let target_deg = if eff_order >= 2 { 2 } else { 1 };
+    let point_3d = |v: u32| -> [f64; 3] {
+        let p = mesh.point(v as usize);
+        if dim == 2 {
+            [p[0], p[1], 0.0]
+        } else {
+            [p[0], p[1], p[2]]
+        }
+    };
+    let patches = fit_vertex_patches(
+        dim,
+        np,
+        nc,
+        |ci| mesh.cell(ci),
+        point_3d,
+        cell_groups,
+        target_deg,
+        n_comp,
+        cell_sample_offsets,
+        sample_pos,
+        sample_weight,
+        sample_vals,
+    )?;
 
     let nloc = if eff_order == 1 {
         nv
@@ -559,6 +661,115 @@ pub fn recover_spr_complex_with_groups(
     })
 }
 
+/// Native mixed-cell (`Tri`/`Quad`/`Tet`/`Prism`/`Hex`) complex Zienkiewicz–Zhu SPR recovery
+/// isolated by caller-supplied `cell_groups` (`len == mesh.n_cells()`).
+#[allow(clippy::too_many_arguments)]
+pub fn recover_spr_complex_with_groups_mixed(
+    mesh: &MixedDiscretisation,
+    cell_groups: &[i32],
+    space: LagrangeSpace,
+    n_comp: usize,
+    cell_sample_offsets: &[usize],
+    sample_pos: &[[f64; 3]],
+    sample_weight: &[f64],
+    sample_vals: &[C],
+) -> Result<RecoveredMixedCellField, String> {
+    let dim = mesh.dim;
+    let nc = mesh.n_cells();
+    let np = mesh.n_points();
+    validate_spr_inputs(
+        dim,
+        nc,
+        cell_groups,
+        n_comp,
+        cell_sample_offsets,
+        sample_pos,
+        sample_weight,
+        sample_vals,
+    )?;
+
+    let eff_order = space.order();
+    let target_deg = if eff_order >= 2 { 2 } else { 1 };
+    let patches = fit_vertex_patches(
+        dim,
+        np,
+        nc,
+        |ci| mesh.cell(ci),
+        |v| mesh.point3(v as usize),
+        cell_groups,
+        target_deg,
+        n_comp,
+        cell_sample_offsets,
+        sample_pos,
+        sample_weight,
+        sample_vals,
+    )?;
+
+    let mut cell_vals = Vec::with_capacity(nc);
+    for ci in 0..nc {
+        let grp = cell_groups[ci];
+        let ct = mesh.cell_type(ci);
+        let verts = mesh.cell(ci);
+        let nv = verts.len();
+        let nloc = lagrange_nloc(ct, space);
+        let mut vals = vec![c(0.0, 0.0); nloc * n_comp];
+        for a in 0..nv {
+            let pa = patches.get(&(grp, verts[a])).expect("patch exists");
+            for k in 0..n_comp {
+                vals[a * n_comp + k] = pa.coeffs[k];
+            }
+        }
+        if eff_order >= 2 {
+            let le = cell_local_edges(ct);
+            let eids = mesh.cell_edge_ids(ci);
+            for (e_idx, &(i, j)) in le.iter().enumerate() {
+                let vi = verts[i];
+                let vj = verts[j];
+                let patch_i = patches.get(&(grp, vi)).expect("patch exists");
+                let patch_j = patches.get(&(grp, vj)).expect("patch exists");
+                let mid = mesh.edge_node(eids[e_idx] as usize).unwrap_or_else(|| {
+                    let pi = mesh.point3(vi as usize);
+                    let pj = mesh.point3(vj as usize);
+                    [
+                        0.5 * (pi[0] + pj[0]),
+                        0.5 * (pi[1] + pj[1]),
+                        0.5 * (pi[2] + pj[2]),
+                    ]
+                });
+                let dst = (nv + e_idx) * n_comp;
+                for k in 0..n_comp {
+                    vals[dst + k] = 0.5 * (patch_i.eval_at(mid, k) + patch_j.eval_at(mid, k));
+                }
+            }
+            let higher_start = nv + le.len();
+            if nloc > higher_start {
+                let iso = IsoparametricCell::from_mesh(mesh, ci);
+                let ref_nodes = lagrange_ref_nodes(ct, space);
+                let inv_nv = 1.0 / (nv as f64);
+                for (node_idx, xi) in ref_nodes.iter().enumerate().take(nloc).skip(higher_start) {
+                    let pos = iso.eval(&xi[..dim]).x;
+                    let dst = node_idx * n_comp;
+                    for &va in verts {
+                        let pa = patches.get(&(grp, va)).expect("patch exists");
+                        for k in 0..n_comp {
+                            vals[dst + k] += pa.eval_at(pos, k) * inv_nv;
+                        }
+                    }
+                }
+            }
+        }
+        cell_vals.push(vals);
+    }
+
+    Ok(RecoveredMixedCellField {
+        dim,
+        space,
+        n_comp,
+        cell_types: mesh.cell_types.clone(),
+        cell_vals,
+    })
+}
+
 fn metric_floor_sizes<const D: usize>(
     floor: Option<&[Sym<D>]>,
     h_min: f64,
@@ -586,18 +797,168 @@ fn metric_floor_sizes<const D: usize>(
     )
 }
 
-fn dwr_vertex_sizes(
-    mesh: &SimplexMesh,
+#[inline]
+fn cell_unit_volume(ct: CellType) -> f64 {
+    match ct {
+        CellType::Tri | CellType::Prism => 3.0_f64.sqrt() * 0.25,
+        CellType::Quad | CellType::Hex => 1.0,
+        CellType::Tet => 2.0_f64.sqrt() / 12.0,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_dwr_vertex_sizes<'a>(
+    dim: usize,
+    np: usize,
+    nc: usize,
+    cell_v: &[f64],
+    cell_unit_vol: &[f64],
+    cell_s: &[f64],
+    cell_cap: &[f64],
+    cell_verts: impl Fn(usize) -> &'a [u32],
+    edges: &[(usize, usize, f64)],
     eta: &[f64],
     order: usize,
     h_max: f64,
-    h_min_fraction: f64,
+    h_min: f64,
     target_cells: f64,
     h_floor_vert: Option<&[f64]>,
 ) -> Result<Vec<f64>, String> {
-    let nc = mesh.n_cells();
-    let np = mesh.n_points();
-    let dim = mesh.dim;
+    let target = target_cells.max(1.0);
+    let inv_dim = 1.0 / (dim as f64);
+    let exp_alpha = 1.0 / (2.0 * (order.max(1) as f64) + (dim as f64));
+
+    let mut max_eta = 0.0_f64;
+    let mut min_pos_eta = f64::INFINITY;
+    for (ci, &e) in eta.iter().enumerate() {
+        if !e.is_finite() || e < 0.0 {
+            return Err(format!("invalid DWR indicator eta[{ci}] = {e}"));
+        }
+        if e > 0.0 {
+            max_eta = max_eta.max(e);
+            min_pos_eta = min_pos_eta.min(e);
+        }
+    }
+    if max_eta <= 0.0 {
+        return Ok((0..np)
+            .map(|vi| h_floor_vert.map_or(h_max, |hf| hf[vi]))
+            .collect());
+    }
+
+    let min_ratio = if dim == 3 { 0.25 } else { 0.125 };
+    let cell_h_for_tau = |tau: f64, ci: usize| -> f64 {
+        let e = eta[ci];
+        let cap = cell_cap[ci];
+        if e <= 0.0 || tau <= 0.0 {
+            cap
+        } else {
+            let ratio = (tau / e).powf(exp_alpha).clamp(min_ratio, 4.0);
+            (cell_s[ci] * ratio).clamp(h_min, cap)
+        }
+    };
+
+    let grade = 0.4_f64;
+    let verts_and_count = |tau: f64| -> (Vec<f64>, f64) {
+        let mut num = vec![0.0_f64; np];
+        let mut den = vec![0.0_f64; np];
+        for ci in 0..nc {
+            let v = cell_v[ci];
+            let h = cell_h_for_tau(tau, ci);
+            let inv_hd = if dim == 2 {
+                1.0 / (h * h)
+            } else {
+                1.0 / (h * h * h)
+            };
+            let w_inv = v * inv_hd;
+            for &vi in cell_verts(ci) {
+                num[vi as usize] += w_inv;
+                den[vi as usize] += v;
+            }
+        }
+        let mut h_verts: Vec<f64> = (0..np)
+            .map(|vi| {
+                let cap = h_floor_vert.map_or(h_max, |hf| hf[vi]);
+                if den[vi] > 0.0 && num[vi] > 0.0 {
+                    (den[vi] / num[vi]).powf(inv_dim).clamp(h_min, cap)
+                } else {
+                    cap
+                }
+            })
+            .collect();
+        for _ in 0..32 {
+            let mut changed = false;
+            for &(u, v, d) in edges {
+                let gd = grade * d;
+                let hu = h_verts[u];
+                let hv = h_verts[v];
+                if hu > hv + gd + 1e-15 * hu {
+                    h_verts[u] = hv + gd;
+                    changed = true;
+                } else if hv > hu + gd + 1e-15 * hv {
+                    h_verts[v] = hu + gd;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let mut sum = 0.0_f64;
+        for ci in 0..nc {
+            let vs = cell_verts(ci);
+            let mut inv_hd_sum = 0.0_f64;
+            for &vi in vs {
+                let h = h_verts[vi as usize];
+                inv_hd_sum += if dim == 2 {
+                    1.0 / (h * h)
+                } else {
+                    1.0 / (h * h * h)
+                };
+            }
+            let inv_hd_mean = inv_hd_sum / (vs.len().max(1) as f64);
+            sum += (cell_v[ci] / cell_unit_vol[ci]) * inv_hd_mean;
+        }
+        (h_verts, sum)
+    };
+
+    let mut lo = (min_pos_eta * 1e-18).max(1e-300);
+    let mut hi = (max_eta * 1e18).min(1e300);
+    let (_, n_min) = verts_and_count(hi);
+    let eff_target = if n_min >= target * 0.98 {
+        n_min * 1.15
+    } else {
+        target
+    };
+    while verts_and_count(lo).1 < eff_target && lo > 1e-290 {
+        lo *= 1e-4;
+    }
+    while verts_and_count(hi).1 > eff_target && hi < 1e290 {
+        hi *= 1e4;
+    }
+    let mut llo = lo.ln();
+    let mut lhi = hi.ln();
+    for _ in 0..64 {
+        let mid = 0.5 * (llo + lhi);
+        let (_, n_pred) = verts_and_count(mid.exp());
+        if n_pred > eff_target {
+            llo = mid;
+        } else {
+            lhi = mid;
+        }
+    }
+    let tau = (0.5 * (llo + lhi)).exp();
+    Ok(verts_and_count(tau).0)
+}
+
+fn validate_dwr_metric_args(
+    dim: usize,
+    nc: usize,
+    np: usize,
+    eta: &[f64],
+    h_max: f64,
+    h_min_fraction: f64,
+    h_floor_vert: Option<&[f64]>,
+) -> Result<f64, String> {
     if dim != 2 && dim != 3 {
         return Err(format!(
             "dwr_indicator_metrics requires dim 2 or 3, got {dim}"
@@ -614,8 +975,45 @@ fn dwr_vertex_sizes(
             return Err(format!("{} floor vertex sizes for {np} points", hf.len()));
         }
     }
-    let h_min = (h_max * h_min_fraction.clamp(1e-8, 0.5)).max(1e-18);
-    let target = target_cells.max(1.0);
+    Ok((h_max * h_min_fraction.clamp(1e-8, 0.5)).max(1e-18))
+}
+
+fn cell_cap_from_floor(
+    dim: usize,
+    vs: &[u32],
+    h_floor_vert: &[f64],
+    h_min: f64,
+    h_max: f64,
+) -> f64 {
+    let inv_dim = 1.0 / (dim as f64);
+    let mut inv_sum = 0.0_f64;
+    for &vi in vs {
+        let h = h_floor_vert[vi as usize];
+        inv_sum += if dim == 2 {
+            1.0 / (h * h)
+        } else {
+            1.0 / (h * h * h)
+        };
+    }
+    let inv_mean = inv_sum / (vs.len().max(1) as f64);
+    (1.0 / inv_mean.max(1e-300))
+        .powf(inv_dim)
+        .clamp(h_min, h_max)
+}
+
+fn dwr_vertex_sizes(
+    mesh: &SimplexMesh,
+    eta: &[f64],
+    order: usize,
+    h_max: f64,
+    h_min_fraction: f64,
+    target_cells: f64,
+    h_floor_vert: Option<&[f64]>,
+) -> Result<Vec<f64>, String> {
+    let nc = mesh.n_cells();
+    let np = mesh.n_points();
+    let dim = mesh.dim;
+    let h_min = validate_dwr_metric_args(dim, nc, np, eta, h_max, h_min_fraction, h_floor_vert)?;
 
     let geo = geometry(mesh);
     let unit_vol = if dim == 2 {
@@ -624,13 +1022,11 @@ fn dwr_vertex_sizes(
         2.0_f64.sqrt() / 12.0
     };
     let inv_dim = 1.0 / (dim as f64);
-    let exp_alpha = 1.0 / (2.0 * (order.max(1) as f64) + (dim as f64));
 
     let mut cell_s = vec![h_max; nc];
     let mut cell_v = vec![0.0_f64; nc];
+    let cell_unit_vol = vec![unit_vol; nc];
     let mut cell_cap = vec![h_max; nc];
-    let mut max_eta = 0.0_f64;
-    let mut min_pos_eta = f64::INFINITY;
     for ci in 0..nc {
         let v = geo.vol[ci].abs().max(1e-300);
         cell_v[ci] = v;
@@ -657,27 +1053,7 @@ fn dwr_vertex_sizes(
         let s_vol = (v / unit_vol).powf(inv_dim);
         cell_s[ci] = s_vol.max(0.5 * rms_edge).max(h_min);
         if let Some(hf) = h_floor_vert {
-            let mut inv_sum = 0.0_f64;
-            for &vi in vs {
-                let h = hf[vi as usize];
-                inv_sum += if dim == 2 {
-                    1.0 / (h * h)
-                } else {
-                    1.0 / (h * h * h)
-                };
-            }
-            let inv_mean = inv_sum / (vs.len().max(1) as f64);
-            cell_cap[ci] = (1.0 / inv_mean.max(1e-300))
-                .powf(inv_dim)
-                .clamp(h_min, h_max);
-        }
-        let e = eta[ci];
-        if !e.is_finite() || e < 0.0 {
-            return Err(format!("invalid DWR indicator eta[{ci}] = {e}"));
-        }
-        if e > 0.0 {
-            max_eta = max_eta.max(e);
-            min_pos_eta = min_pos_eta.min(e);
+            cell_cap[ci] = cell_cap_from_floor(dim, vs, hf, h_min, h_max);
         }
     }
 
@@ -708,115 +1084,134 @@ fn dwr_vertex_sizes(
         })
         .collect();
 
-    let min_ratio = if dim == 3 { 0.25 } else { 0.125 };
-    let cell_h_for_tau = |tau: f64, ci: usize| -> f64 {
-        let e = eta[ci];
-        let cap = cell_cap[ci];
-        if e <= 0.0 || tau <= 0.0 {
-            cap
+    solve_dwr_vertex_sizes(
+        dim,
+        np,
+        nc,
+        &cell_v,
+        &cell_unit_vol,
+        &cell_s,
+        &cell_cap,
+        |ci| mesh.cell(ci),
+        &edges,
+        eta,
+        order,
+        h_max,
+        h_min,
+        target_cells,
+        h_floor_vert,
+    )
+}
+
+fn dwr_vertex_sizes_mixed(
+    mesh: &MixedDiscretisation,
+    eta: &[f64],
+    order: usize,
+    h_max: f64,
+    h_min_fraction: f64,
+    target_cells: f64,
+    h_floor_vert: Option<&[f64]>,
+) -> Result<Vec<f64>, String> {
+    let nc = mesh.n_cells();
+    let np = mesh.n_points();
+    let dim = mesh.dim;
+    let h_min = validate_dwr_metric_args(dim, nc, np, eta, h_max, h_min_fraction, h_floor_vert)?;
+
+    let inv_dim = 1.0 / (dim as f64);
+    let mut cell_s = vec![h_max; nc];
+    let mut cell_v = vec![0.0_f64; nc];
+    let mut cell_unit_vol = vec![1.0_f64; nc];
+    let mut cell_cap = vec![h_max; nc];
+    for ci in 0..nc {
+        let ct = mesh.cell_type(ci);
+        let uvol = cell_unit_volume(ct);
+        cell_unit_vol[ci] = uvol;
+        let v = cell_measure_mixed(mesh, ci).abs().max(1e-300);
+        cell_v[ci] = v;
+        let vs = mesh.cell(ci);
+        let le = cell_local_edges(ct);
+        let mut e2_sum = 0.0_f64;
+        for &(a, b) in le {
+            let pa = mesh.point(vs[a] as usize);
+            let pb = mesh.point(vs[b] as usize);
+            let mut d2 = 0.0_f64;
+            for k in 0..dim {
+                let dk = pa[k] - pb[k];
+                d2 += dk * dk;
+            }
+            e2_sum += d2;
+        }
+        let rms_edge = if !le.is_empty() {
+            (e2_sum / (le.len() as f64)).sqrt()
         } else {
-            let ratio = (tau / e).powf(exp_alpha).clamp(min_ratio, 4.0);
-            (cell_s[ci] * ratio).clamp(h_min, cap)
+            h_min
+        };
+        let s_vol = (v / uvol).powf(inv_dim);
+        cell_s[ci] = s_vol.max(0.5 * rms_edge).max(h_min);
+        if let Some(hf) = h_floor_vert {
+            cell_cap[ci] = cell_cap_from_floor(dim, vs, hf, h_min, h_max);
         }
-    };
-
-    let grade = 0.4_f64;
-    let verts_and_count = |tau: f64| -> (Vec<f64>, f64) {
-        let mut num = vec![0.0_f64; np];
-        let mut den = vec![0.0_f64; np];
-        for ci in 0..nc {
-            let v = cell_v[ci];
-            let h = cell_h_for_tau(tau, ci);
-            let inv_hd = if dim == 2 {
-                1.0 / (h * h)
-            } else {
-                1.0 / (h * h * h)
-            };
-            let w_inv = v * inv_hd;
-            for &vi in mesh.cell(ci) {
-                num[vi as usize] += w_inv;
-                den[vi as usize] += v;
-            }
-        }
-        let mut h_verts: Vec<f64> = (0..np)
-            .map(|vi| {
-                let cap = h_floor_vert.map_or(h_max, |hf| hf[vi]);
-                if den[vi] > 0.0 && num[vi] > 0.0 {
-                    (den[vi] / num[vi]).powf(inv_dim).clamp(h_min, cap)
-                } else {
-                    cap
-                }
-            })
-            .collect();
-        for _ in 0..32 {
-            let mut changed = false;
-            for &(u, v, d) in &edges {
-                let gd = grade * d;
-                let hu = h_verts[u];
-                let hv = h_verts[v];
-                if hu > hv + gd + 1e-15 * hu {
-                    h_verts[u] = hv + gd;
-                    changed = true;
-                } else if hv > hu + gd + 1e-15 * hv {
-                    h_verts[v] = hu + gd;
-                    changed = true;
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
-        let mut sum = 0.0_f64;
-        for ci in 0..nc {
-            let vs = mesh.cell(ci);
-            let mut inv_hd_sum = 0.0_f64;
-            for &vi in vs {
-                let h = h_verts[vi as usize];
-                inv_hd_sum += if dim == 2 {
-                    1.0 / (h * h)
-                } else {
-                    1.0 / (h * h * h)
-                };
-            }
-            let inv_hd_mean = inv_hd_sum / (vs.len().max(1) as f64);
-            sum += (cell_v[ci] / unit_vol) * inv_hd_mean;
-        }
-        (h_verts, sum)
-    };
-
-    if max_eta <= 0.0 {
-        return Ok((0..np)
-            .map(|vi| h_floor_vert.map_or(h_max, |hf| hf[vi]))
-            .collect());
     }
 
-    let mut lo = (min_pos_eta * 1e-18).max(1e-300);
-    let mut hi = (max_eta * 1e18).min(1e300);
-    let (_, n_min) = verts_and_count(hi);
-    let eff_target = if n_min >= target * 0.98 {
-        n_min * 1.15
-    } else {
-        target
-    };
-    while verts_and_count(lo).1 < eff_target && lo > 1e-290 {
-        lo *= 1e-4;
-    }
-    while verts_and_count(hi).1 > eff_target && hi < 1e290 {
-        hi *= 1e4;
-    }
-    let mut llo = lo.ln();
-    let mut lhi = hi.ln();
-    for _ in 0..64 {
-        let mid = 0.5 * (llo + lhi);
-        let (_, n_pred) = verts_and_count(mid.exp());
-        if n_pred > eff_target {
-            llo = mid;
-        } else {
-            lhi = mid;
+    let mut raw_edges: Vec<(usize, usize)> = Vec::with_capacity(nc * if dim == 2 { 4 } else { 8 });
+    for ci in 0..nc {
+        let vs = mesh.cell(ci);
+        for &(a, b) in cell_local_edges(mesh.cell_type(ci)) {
+            let u = vs[a] as usize;
+            let v = vs[b] as usize;
+            raw_edges.push((u.min(v), u.max(v)));
         }
     }
-    let tau = (0.5 * (llo + lhi)).exp();
-    Ok(verts_and_count(tau).0)
+    raw_edges.sort_unstable();
+    raw_edges.dedup();
+    let edges: Vec<(usize, usize, f64)> = raw_edges
+        .into_iter()
+        .map(|(u, v)| {
+            let pu = mesh.point(u);
+            let pv = mesh.point(v);
+            let mut d2 = 0.0_f64;
+            for k in 0..dim {
+                let dk = pu[k] - pv[k];
+                d2 += dk * dk;
+            }
+            (u, v, d2.sqrt())
+        })
+        .collect();
+
+    solve_dwr_vertex_sizes(
+        dim,
+        np,
+        nc,
+        &cell_v,
+        &cell_unit_vol,
+        &cell_s,
+        &cell_cap,
+        |ci| mesh.cell(ci),
+        &edges,
+        eta,
+        order,
+        h_max,
+        h_min,
+        target_cells,
+        h_floor_vert,
+    )
+}
+
+fn metrics_from_h_verts<const D: usize>(
+    h_verts: Vec<f64>,
+    floor: Option<&[Sym<D>]>,
+) -> Vec<Sym<D>> {
+    h_verts
+        .into_iter()
+        .enumerate()
+        .map(|(vi, h)| {
+            let m = isotropic::<D>(h);
+            match floor {
+                Some(fl) => intersect(&m, &fl[vi]),
+                None => m,
+            }
+        })
+        .collect()
 }
 
 fn dwr_metrics_generic<const D: usize>(
@@ -848,17 +1243,39 @@ fn dwr_metrics_generic<const D: usize>(
         target_cells,
         h_floor.as_deref(),
     )?;
-    Ok(h_verts
-        .into_iter()
-        .enumerate()
-        .map(|(vi, h)| {
-            let m = isotropic::<D>(h);
-            match floor {
-                Some(fl) => intersect(&m, &fl[vi]),
-                None => m,
-            }
-        })
-        .collect())
+    Ok(metrics_from_h_verts(h_verts, floor))
+}
+
+fn dwr_metrics_mixed_generic<const D: usize>(
+    mesh: &MixedDiscretisation,
+    eta: &[f64],
+    order: usize,
+    h_max: f64,
+    h_min_fraction: f64,
+    target_cells: f64,
+    floor: Option<&[Sym<D>]>,
+) -> Result<Vec<Sym<D>>, String> {
+    if mesh.dim != D {
+        return Err(format!("dwr_indicator_metrics requires a {D}D mesh"));
+    }
+    let np = mesh.n_points();
+    if let Some(fl) = floor {
+        if fl.len() != np {
+            return Err(format!("{} floor metrics for {np} points", fl.len()));
+        }
+    }
+    let h_min = (h_max * h_min_fraction.clamp(1e-8, 0.5)).max(1e-18);
+    let h_floor = metric_floor_sizes(floor, h_min, h_max);
+    let h_verts = dwr_vertex_sizes_mixed(
+        mesh,
+        eta,
+        order,
+        h_max,
+        h_min_fraction,
+        target_cells,
+        h_floor.as_deref(),
+    )?;
+    Ok(metrics_from_h_verts(h_verts, floor))
 }
 
 /// Converts cellwise 2D DWR goal error indicators `eta[ci] = |delta J_K|` (not squared!)
@@ -887,6 +1304,32 @@ pub fn dwr_indicator_metrics_3d(
     floor: Option<&[Sym<3>]>,
 ) -> Result<Vec<Sym<3>>, String> {
     dwr_metrics_generic::<3>(mesh, eta, order, h_max, h_min_fraction, target_cells, floor)
+}
+
+/// Converts cellwise 2D DWR goal error indicators on a [`MixedDiscretisation`] into vertex metric tensors.
+pub fn dwr_indicator_metrics_2d_mixed(
+    mesh: &MixedDiscretisation,
+    eta: &[f64],
+    order: usize,
+    h_max: f64,
+    h_min_fraction: f64,
+    target_cells: f64,
+    floor: Option<&[Sym<2>]>,
+) -> Result<Vec<Sym<2>>, String> {
+    dwr_metrics_mixed_generic::<2>(mesh, eta, order, h_max, h_min_fraction, target_cells, floor)
+}
+
+/// Converts cellwise 3D DWR goal error indicators on a [`MixedDiscretisation`] into vertex metric tensors.
+pub fn dwr_indicator_metrics_3d_mixed(
+    mesh: &MixedDiscretisation,
+    eta: &[f64],
+    order: usize,
+    h_max: f64,
+    h_min_fraction: f64,
+    target_cells: f64,
+    floor: Option<&[Sym<3>]>,
+) -> Result<Vec<Sym<3>>, String> {
+    dwr_metrics_mixed_generic::<3>(mesh, eta, order, h_max, h_min_fraction, target_cells, floor)
 }
 
 #[cfg(test)]
@@ -1107,5 +1550,120 @@ mod tests {
         let m3_a = dwr_indicator_metrics_3d(&mesh3, &eta3, 1, 0.5, 1e-3, 256.0, None).unwrap();
         let m3_b = dwr_indicator_metrics_3d(&mesh3, &eta3, 1, 0.5, 1e-3, 256.0, None).unwrap();
         assert_eq!(m3_a, m3_b, "3D DWR metrics must be bit-identical");
+    }
+
+    #[test]
+    fn mixed_spr_recovers_quadratic_polynomial_and_metrics_are_deterministic() {
+        use crate::fem_mixed::quad_rule_mixed;
+        use crate::mesh::cells::CellMesh;
+
+        let (nx, ny) = (6usize, 6usize);
+        let mut cm = CellMesh::<2>::new();
+        for iy in 0..=ny {
+            for ix in 0..=nx {
+                cm.points
+                    .push([(ix as f64) / (nx as f64), (iy as f64) / (ny as f64)]);
+            }
+        }
+        let vid = |ix: usize, iy: usize| -> u32 { (iy * (nx + 1) + ix) as u32 };
+        for iy in 0..ny {
+            for ix in 0..nx {
+                let (v00, v10, v11, v01) = (
+                    vid(ix, iy),
+                    vid(ix + 1, iy),
+                    vid(ix + 1, iy + 1),
+                    vid(ix, iy + 1),
+                );
+                if ix < nx / 2 {
+                    cm.push_cell(CellType::Tri, &[v00, v10, v11], 1);
+                    cm.push_cell(CellType::Tri, &[v00, v11, v01], 1);
+                } else {
+                    cm.push_cell(CellType::Quad, &[v00, v10, v11, v01], 2);
+                }
+            }
+        }
+        let mixed = MixedDiscretisation::from_cell_mesh::<2>(&cm).unwrap();
+        let nc = mixed.n_cells();
+        let eval_f = |lbl: i32, x: f64, y: f64| -> C {
+            if lbl == 1 {
+                c(1.5, -0.7) * x + c(-0.8, 2.2) * y + c(3.0, 1.0) + c(0.6, 0.3) * x * x
+                    - c(1.1, 0.4) * x * y
+                    + c(0.9, -0.5) * y * y
+            } else {
+                c(-4.0, 2.5) * x
+                    + c(5.0, -1.5) * y
+                    + c(-12.0, 4.0)
+                    + c(-0.8, 0.9) * x * x
+                    + c(0.7, -0.3) * x * y
+                    - c(1.2, 0.6) * y * y
+            }
+        };
+
+        let mut offs = Vec::with_capacity(nc + 1);
+        let mut pos = Vec::new();
+        let mut w = Vec::new();
+        let mut vals = Vec::new();
+        offs.push(0);
+        let mut sn = Vec::new();
+        let mut sdn = Vec::new();
+        for ci in 0..nc {
+            let ct = mixed.cell_type(ci);
+            let rule = quad_rule_mixed(ct, 2);
+            let iso = IsoparametricCell::from_mesh(&mixed, ci);
+            let lbl = mixed.cell_labels[ci];
+            for (xi, &wq) in rule.pts.iter().zip(&rule.w) {
+                let jg = iso.eval_into(xi, &mut sn, &mut sdn);
+                pos.push(jg.x);
+                w.push(wq * jg.det.abs());
+                vals.push(eval_f(lbl, jg.x[0], jg.x[1]));
+            }
+            offs.push(pos.len());
+        }
+
+        let rec = recover_spr_complex_with_groups_mixed(
+            &mixed,
+            &mixed.cell_labels,
+            LagrangeSpace::Order2Serendipity,
+            1,
+            &offs,
+            &pos,
+            &w,
+            &vals,
+        )
+        .unwrap();
+        let mut out = [c(0.0, 0.0)];
+        let mut sv = Vec::new();
+        let mut sdv = Vec::new();
+        for ci in 0..nc {
+            let ct = mixed.cell_type(ci);
+            let xi = match ct {
+                CellType::Tri => [0.25, 0.45],
+                CellType::Quad => [0.35, -0.4],
+                _ => unreachable!(),
+            };
+            let iso = IsoparametricCell::from_mesh(&mixed, ci);
+            let p = iso.eval_into(&xi, &mut sn, &mut sdn).x;
+            rec.eval_into(ci, &xi, &mut out, &mut sv, &mut sdv);
+            let exact = eval_f(mixed.cell_labels[ci], p[0], p[1]);
+            assert!(
+                (out[0] - exact).norm() < 1e-10,
+                "mixed SPR cell {ci} ({ct:?}): got {:?} vs {exact:?}",
+                out[0]
+            );
+        }
+
+        let eta: Vec<f64> = (0..nc)
+            .map(|ci| {
+                if mixed.cell_labels[ci] == 1 {
+                    1e-2
+                } else {
+                    1e-8
+                }
+            })
+            .collect();
+        let m_a = dwr_indicator_metrics_2d_mixed(&mixed, &eta, 2, 0.5, 1e-3, 512.0, None).unwrap();
+        let m_b = dwr_indicator_metrics_2d_mixed(&mixed, &eta, 2, 0.5, 1e-3, 512.0, None).unwrap();
+        assert_eq!(m_a, m_b, "mixed 2D DWR metrics must be bit-identical");
+        assert!(m_a[0][0][0] > 10.0 * m_a[mixed.n_points() - 1][0][0]);
     }
 }

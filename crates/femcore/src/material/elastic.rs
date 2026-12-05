@@ -118,7 +118,11 @@ impl Class {
             Class::Isotropic => {
                 let mut v = diag3("c11");
                 v.extend([((0, 1), C("c12")), ((0, 2), C("c12")), ((1, 2), C("c12"))]);
-                v.extend([((3, 3), HalfDiff("c11", "c12")), ((4, 4), HalfDiff("c11", "c12")), ((5, 5), HalfDiff("c11", "c12"))]);
+                v.extend([
+                    ((3, 3), HalfDiff("c11", "c12")),
+                    ((4, 4), HalfDiff("c11", "c12")),
+                    ((5, 5), HalfDiff("c11", "c12")),
+                ]);
                 v
             }
             Class::Cubic => {
@@ -130,7 +134,11 @@ impl Class {
             Class::Hexagonal | Class::Trigonal => {
                 let mut v = vec![((0, 0), C("c11")), ((1, 1), C("c11")), ((2, 2), C("c33"))];
                 v.extend([((0, 1), C("c12")), ((0, 2), C("c13")), ((1, 2), C("c13"))]);
-                v.extend([((3, 3), C("c44")), ((4, 4), C("c44")), ((5, 5), HalfDiff("c11", "c12"))]);
+                v.extend([
+                    ((3, 3), C("c44")),
+                    ((4, 4), C("c44")),
+                    ((5, 5), HalfDiff("c11", "c12")),
+                ]);
                 if self == Class::Trigonal {
                     v.extend([((0, 3), C("c14")), ((1, 3), Neg("c14")), ((4, 5), C("c14"))]);
                 }
@@ -149,7 +157,9 @@ impl Class {
             ],
             Class::Orthotropic => {
                 let mut v = Vec::new();
-                for n in ["c11", "c22", "c33", "c12", "c13", "c23", "c44", "c55", "c66"] {
+                for n in [
+                    "c11", "c22", "c33", "c12", "c13", "c23", "c44", "c55", "c66",
+                ] {
                     v.push((pos(n), C(n)));
                 }
                 v
@@ -160,7 +170,12 @@ impl Class {
                     Unique::Y => ["c15", "c25", "c35", "c46"],
                     Unique::Z => ["c16", "c26", "c36", "c45"],
                 };
-                for n in ["c11", "c22", "c33", "c12", "c13", "c23", "c44", "c55", "c66"].into_iter().chain(extra) {
+                for n in [
+                    "c11", "c22", "c33", "c12", "c13", "c23", "c44", "c55", "c66",
+                ]
+                .into_iter()
+                .chain(extra)
+                {
                     v.push((pos(n), C(n)));
                 }
                 v
@@ -208,7 +223,10 @@ impl Class {
 
     fn rule_of(self, i: usize, j: usize) -> Option<E> {
         let (i, j) = (i.min(j), i.max(j));
-        self.layout().into_iter().find(|(p, _)| *p == (i, j)).map(|(_, e)| e)
+        self.layout()
+            .into_iter()
+            .find(|(p, _)| *p == (i, j))
+            .map(|(_, e)| e)
     }
 }
 
@@ -281,7 +299,8 @@ pub fn invert6(m: &M6) -> Option<M6> {
         row[i] = 1.0;
     }
     for col in 0..6 {
-        let piv = (col..6).max_by(|&x, &y| a[x][col].abs().partial_cmp(&a[y][col].abs()).unwrap())?;
+        let piv =
+            (col..6).max_by(|&x, &y| a[x][col].abs().partial_cmp(&a[y][col].abs()).unwrap())?;
         if a[piv][col].abs() < 1e-300 {
             return None;
         }
@@ -367,7 +386,11 @@ impl Elastic {
         let get = |n: &str| constants.iter().find(|(k, _)| *k == n).map(|(_, v)| *v);
         for n in class.constants() {
             if get(n).is_none() {
-                return Err(format!("class '{}' needs {}; missing: {n}", class.name(), class.constants().join(", ")));
+                return Err(format!(
+                    "class '{}' needs {}; missing: {n}",
+                    class.name(),
+                    class.constants().join(", ")
+                ));
             }
         }
         let c = class.expand(&|n| get(n).unwrap_or(0.0));
@@ -389,7 +412,9 @@ impl Elastic {
             return Err("Young's modulus must be positive".into());
         }
         if nu <= -1.0 || nu >= 0.5 {
-            return Err(format!("Poisson's ratio {nu} is outside the stable range -1 to 0.5"));
+            return Err(format!(
+                "Poisson's ratio {nu} is outside the stable range -1 to 0.5"
+            ));
         }
         let lam = e * nu / ((1.0 + nu) * (1.0 - 2.0 * nu));
         let mu = e / (2.0 * (1.0 + nu));
@@ -406,7 +431,11 @@ impl Elastic {
         match (temp_k, &self.c_t) {
             (Some(t), Some(curve)) => {
                 let checked = curve.eval_checked(t);
-                let s = if checked.value.is_finite() && checked.value > 0.0 { checked.value } else { 1.0 };
+                let s = if checked.value.is_finite() && checked.value > 0.0 {
+                    checked.value
+                } else {
+                    1.0
+                };
                 (s, checked.clamp)
             }
             _ => (1.0, None),
@@ -421,7 +450,10 @@ impl Elastic {
     /// Combined structural loss factor $\eta_{s,\text{eff}} = \eta_s + 1/Q_{m,\text{floor}}$ (`>= 0`).
     pub fn effective_loss_factor(&self) -> f64 {
         let eta_s = self.loss_factor.unwrap_or(0.0).max(0.0);
-        let cryo = self.cryo_qm_floor.filter(|&q| q.is_finite() && q > 0.0).map_or(0.0, |q| 1.0 / q);
+        let cryo = self
+            .cryo_qm_floor
+            .filter(|&q| q.is_finite() && q > 0.0)
+            .map_or(0.0, |q| 1.0 / q);
         eta_s + cryo
     }
 
@@ -469,7 +501,10 @@ impl Elastic {
         let keys = s.keys();
         let ckeys: Vec<&String> = keys.iter().filter(|k| is_const_key(k, 'c')).collect();
         let skeys: Vec<&String> = keys.iter().filter(|k| is_const_key(k, 's')).collect();
-        let iso_keys: Vec<&str> = ["E", "nu", "lambda", "mu", "K", "G"].into_iter().filter(|k| s.has(k)).collect();
+        let iso_keys: Vec<&str> = ["E", "nu", "lambda", "mu", "K", "G"]
+            .into_iter()
+            .filter(|k| s.has(k))
+            .collect();
         let kinds = [
             (!ckeys.is_empty(), "constants c11, c12, ..."),
             (!skeys.is_empty(), "compliance constants s11, s12, ..."),
@@ -485,28 +520,49 @@ impl Elastic {
             ));
         }
         if present.len() > 1 {
-            return Err(s.err("", format!("give the stiffness in one way only, but found {}", present.join(" and "))));
+            return Err(s.err(
+                "",
+                format!(
+                    "give the stiffness in one way only, but found {}",
+                    present.join(" and ")
+                ),
+            ));
         }
 
         let mut el = if !iso_keys.is_empty() {
             if let Some(c) = class {
                 if c != Class::Isotropic {
-                    return Err(s.err("class", format!("E and nu describe an isotropic material but the class is '{}'", c.name())));
+                    return Err(s.err(
+                        "class",
+                        format!(
+                            "E and nu describe an isotropic material but the class is '{}'",
+                            c.name()
+                        ),
+                    ));
                 }
             }
             let q = |s: &mut Section, k: &str| s.quantity(k, Dim::Pressure, unit.as_deref());
             let (lam, mu) = if s.has("E") || s.has("nu") {
                 let e = q(s, "E")?.ok_or_else(|| s.err("E", "E is given without nu"))?;
-                let nu = s.number("nu")?.ok_or_else(|| s.err("nu", "nu is missing; give E together with nu"))?;
+                let nu = s
+                    .number("nu")?
+                    .ok_or_else(|| s.err("nu", "nu is missing; give E together with nu"))?;
                 if e <= 0.0 {
                     return Err(s.err("E", "Young's modulus must be positive"));
                 }
                 if nu <= -1.0 || nu >= 0.5 {
-                    return Err(s.err("nu", format!("Poisson's ratio {nu} is outside the stable range -1 to 0.5")));
+                    return Err(s.err(
+                        "nu",
+                        format!("Poisson's ratio {nu} is outside the stable range -1 to 0.5"),
+                    ));
                 }
-                (e * nu / ((1.0 + nu) * (1.0 - 2.0 * nu)), e / (2.0 * (1.0 + nu)))
+                (
+                    e * nu / ((1.0 + nu) * (1.0 - 2.0 * nu)),
+                    e / (2.0 * (1.0 + nu)),
+                )
             } else if s.has("lambda") || s.has("mu") {
-                let l = q(s, "lambda")?.ok_or_else(|| s.err("lambda", "mu is given without lambda"))?;
+                let l =
+                    q(s, "lambda")?.ok_or_else(|| s.err("lambda", "mu is given without lambda"))?;
                 let m = q(s, "mu")?.ok_or_else(|| s.err("mu", "lambda is given without mu"))?;
                 (l, m)
             } else {
@@ -515,10 +571,18 @@ impl Elastic {
                 (k - 2.0 * g / 3.0, g)
             };
             let gpa_round = |x: f64| (x / 1e9) * 1e9;
-            Elastic::from_constants(Class::Isotropic, &[("c11", gpa_round(lam + 2.0 * mu)), ("c12", gpa_round(lam))]).map_err(|m| s.err("", m))?
+            Elastic::from_constants(
+                Class::Isotropic,
+                &[("c11", gpa_round(lam + 2.0 * mu)), ("c12", gpa_round(lam))],
+            )
+            .map_err(|m| s.err("", m))?
         } else if !ckeys.is_empty() || !skeys.is_empty() {
             let letter = if ckeys.is_empty() { 's' } else { 'c' };
-            let given: Vec<String> = if ckeys.is_empty() { skeys.iter().map(|k| k.to_string()).collect() } else { ckeys.iter().map(|k| k.to_string()).collect() };
+            let given: Vec<String> = if ckeys.is_empty() {
+                skeys.iter().map(|k| k.to_string()).collect()
+            } else {
+                ckeys.iter().map(|k| k.to_string()).collect()
+            };
             let class = class.ok_or_else(|| {
                 s.err(
                     "class",
@@ -528,7 +592,11 @@ impl Elastic {
                     ),
                 )
             })?;
-            let need: Vec<String> = class.constants().iter().map(|n| n.replacen('c', &letter.to_string(), 1)).collect();
+            let need: Vec<String> = class
+                .constants()
+                .iter()
+                .map(|n| n.replacen('c', &letter.to_string(), 1))
+                .collect();
             let missing: Vec<&String> = need.iter().filter(|n| !given.contains(n)).collect();
             if !missing.is_empty() {
                 return Err(s.err(
@@ -537,21 +605,33 @@ impl Elastic {
                         "class '{}' needs the constants {}; missing: {}",
                         class.name(),
                         need.join(", "),
-                        missing.iter().map(|m| m.as_str()).collect::<Vec<_>>().join(", ")
+                        missing
+                            .iter()
+                            .map(|m| m.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
                     ),
                 ));
             }
             // read the values in SI (stiffness in Pa, compliance in 1/Pa)
             let mut vals: Vec<(String, f64)> = Vec::new();
             for k in &given {
-                let (dim, u) = if letter == 'c' { (Dim::Pressure, unit.as_deref()) } else { (Dim::Compliance, cunit.as_deref()) };
+                let (dim, u) = if letter == 'c' {
+                    (Dim::Pressure, unit.as_deref())
+                } else {
+                    (Dim::Compliance, cunit.as_deref())
+                };
                 let v = s.quantity(k, dim, u)?.unwrap_or(0.0);
                 vals.push((k.clone(), v));
             }
             let get_cn = |cn: &str| -> f64 {
                 let key = cn.replacen('c', &letter.to_string(), 1);
                 let (i, j) = pos(cn);
-                let v = vals.iter().find(|(k, _)| *k == key).map(|(_, v)| *v).unwrap_or(0.0);
+                let v = vals
+                    .iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| *v)
+                    .unwrap_or(0.0);
                 if letter == 's' {
                     v / (shear(i) * shear(j))
                 } else {
@@ -571,7 +651,10 @@ impl Elastic {
                 let tol = CLASS_TOL * scale(&m).max(f64::MIN_POSITIVE);
                 if (got - want).abs() > tol {
                     let why = match class.rule_of(i, j) {
-                        Some(e) => format!("must equal {}", e.describe().replacen('c', &letter.to_string(), 3)),
+                        Some(e) => format!(
+                            "must equal {}",
+                            e.describe().replacen('c', &letter.to_string(), 3)
+                        ),
                         None => "must be zero".to_string(),
                     };
                     return Err(s.err(
@@ -590,7 +673,12 @@ impl Elastic {
                         *v *= shear(i) * shear(j);
                     }
                 }
-                invert6(&sm).ok_or_else(|| s.err("", "the compliance matrix is singular, so no stiffness exists"))?
+                invert6(&sm).ok_or_else(|| {
+                    s.err(
+                        "",
+                        "the compliance matrix is singular, so no stiffness exists",
+                    )
+                })?
             };
             check_matrix(&cm, Some(class)).map_err(|m| s.err("", m))?;
             Elastic {
@@ -603,13 +691,22 @@ impl Elastic {
                 c_t: None,
             }
         } else {
-            let (key, dim, u) = if s.has("matrix") { ("matrix", Dim::Pressure, unit.as_deref()) } else { ("compliance", Dim::Compliance, cunit.as_deref()) };
+            let (key, dim, u) = if s.has("matrix") {
+                ("matrix", Dim::Pressure, unit.as_deref())
+            } else {
+                ("compliance", Dim::Compliance, cunit.as_deref())
+            };
             let tree = s.quantities(key, dim, u)?.unwrap();
             let m = matrix_from_tree(s, key, &tree, key == "matrix")?;
             let c = if key == "matrix" {
                 m
             } else {
-                invert6(&m).ok_or_else(|| s.err(key, "the compliance matrix is singular, so no stiffness exists"))?
+                invert6(&m).ok_or_else(|| {
+                    s.err(
+                        key,
+                        "the compliance matrix is singular, so no stiffness exists",
+                    )
+                })?
             };
             check_matrix(&c, class).map_err(|m| s.err(key, m))?;
             Elastic {
@@ -628,20 +725,29 @@ impl Elastic {
         el.source = super::source::read_sources(s, "source")?;
         if let Some(eta_s) = s.quantity("loss_factor", Dim::Dimensionless, None)? {
             if !eta_s.is_finite() || eta_s < 0.0 {
-                return Err(s.err("loss_factor", format!("structural loss_factor must be finite and >= 0 (found {eta_s})")));
+                return Err(s.err(
+                    "loss_factor",
+                    format!("structural loss_factor must be finite and >= 0 (found {eta_s})"),
+                ));
             }
             el.loss_factor = Some(eta_s);
         }
         if let Some(q) = s.quantity("cryo_qm_floor", Dim::Dimensionless, None)? {
             if !q.is_finite() || q <= 0.0 {
-                return Err(s.err("cryo_qm_floor", format!("cryo_qm_floor must be finite and > 0 (found {q})")));
+                return Err(s.err(
+                    "cryo_qm_floor",
+                    format!("cryo_qm_floor must be finite and > 0 (found {q})"),
+                ));
             }
             el.cryo_qm_floor = Some(q);
         }
         if let Some(ct) = TempCurve::read(s, "c_T", Dim::Dimensionless, None)? {
             let sref = ct.at_ref();
             if !sref.is_finite() || sref <= 0.0 {
-                return Err(s.err("c_T", format!("c_T reference scaling factor must be finite and > 0 (found {sref})")));
+                return Err(s.err(
+                    "c_T",
+                    format!("c_T reference scaling factor must be finite and > 0 (found {sref})"),
+                ));
             }
             el.c_t = Some(ct);
         }
@@ -660,7 +766,10 @@ impl Elastic {
             (Some(class), true) => {
                 t.insert("class".into(), class.name().into());
                 if let Class::Monoclinic(u) = class {
-                    t.insert("unique_axis".into(), if u == Unique::Y { "y" } else { "z" }.into());
+                    t.insert(
+                        "unique_axis".into(),
+                        if u == Unique::Y { "y" } else { "z" }.into(),
+                    );
                 }
                 for n in class.constants() {
                     let (i, j) = pos(n);
@@ -671,10 +780,15 @@ impl Elastic {
                 if let Some(class) = self.class {
                     t.insert("class".into(), class.name().into());
                     if let Class::Monoclinic(u) = class {
-                        t.insert("unique_axis".into(), if u == Unique::Y { "y" } else { "z" }.into());
+                        t.insert(
+                            "unique_axis".into(),
+                            if u == Unique::Y { "y" } else { "z" }.into(),
+                        );
                     }
                 }
-                let rows: Vec<toml::Value> = (0..6).map(|i| toml::Value::Array((i..6).map(|j| f(self.c[i][j])).collect())).collect();
+                let rows: Vec<toml::Value> = (0..6)
+                    .map(|i| toml::Value::Array((i..6).map(|j| f(self.c[i][j])).collect()))
+                    .collect();
                 t.insert("matrix".into(), toml::Value::Array(rows));
             }
         }
@@ -701,11 +815,20 @@ fn fmt_entry(x: f64, letter: char) -> String {
 
 fn is_const_key(k: &str, letter: char) -> bool {
     let b = k.as_bytes();
-    b.len() == 3 && b[0] == letter as u8 && (b'1'..=b'6').contains(&b[1]) && (b'1'..=b'6').contains(&b[2])
+    b.len() == 3
+        && b[0] == letter as u8
+        && (b'1'..=b'6').contains(&b[1])
+        && (b'1'..=b'6').contains(&b[2])
 }
 
 fn mandel_eigenvalues(c: &M6) -> [f64; 6] {
-    let m = |i: usize| if i >= 3 { std::f64::consts::SQRT_2 } else { 1.0 };
+    let m = |i: usize| {
+        if i >= 3 {
+            std::f64::consts::SQRT_2
+        } else {
+            1.0
+        }
+    };
     let mut a = [[0.0; 6]; 6];
     for i in 0..6 {
         for j in 0..6 {
@@ -727,7 +850,13 @@ fn check_matrix(c: &M6, class: Option<Class>) -> Result<(), String> {
         });
         if let Some((i, j)) = first_difference(c, &exp, CLASS_TOL) {
             let why = match class.rule_of(i, j) {
-                Some(e) => format!("in a {} crystal {} must equal {} = {}", class.name(), cname(i, j), e.describe(), gpa(exp[i][j])),
+                Some(e) => format!(
+                    "in a {} crystal {} must equal {} = {}",
+                    class.name(),
+                    cname(i, j),
+                    e.describe(),
+                    gpa(exp[i][j])
+                ),
                 None => format!("in a {} crystal {} must be zero", class.name(), cname(i, j)),
             };
             return Err(format!(
@@ -746,7 +875,9 @@ fn check_matrix(c: &M6, class: Option<Class>) -> Result<(), String> {
             gpa(e[0])
         );
         if class == Some(Class::Cubic) || class == Some(Class::Isotropic) {
-            msg.push_str("; a cubic crystal is stable only if c11 > |c12|, c11 + 2*c12 > 0 and c44 > 0");
+            msg.push_str(
+                "; a cubic crystal is stable only if c11 > |c12|, c11 + 2*c12 > 0 and c44 > 0",
+            );
         } else if class.is_some() {
             msg.push_str("; check c11 > |c12|, c33 > 0 and the shear constants c44, c66 > 0");
         }
@@ -755,7 +886,12 @@ fn check_matrix(c: &M6, class: Option<Class>) -> Result<(), String> {
     Ok(())
 }
 
-fn matrix_from_tree(s: &Section, key: &str, tree: &Tree, symmetric_required: bool) -> Result<M6, MaterialError> {
+fn matrix_from_tree(
+    s: &Section,
+    key: &str,
+    tree: &Tree,
+    symmetric_required: bool,
+) -> Result<M6, MaterialError> {
     let rows = match tree {
         Tree::List(r) => r,
         _ => return Err(s.err(key, "must be a list of 6 rows")),
@@ -764,15 +900,23 @@ fn matrix_from_tree(s: &Section, key: &str, tree: &Tree, symmetric_required: boo
         return Err(s.err(key, format!("must have 6 rows (found {}); give all 6 x 6 entries or the upper triangle with rows of 6, 5, 4, 3, 2, 1 entries", rows.len())));
     }
     let mut m = [[f64::NAN; 6]; 6];
-    let triangle = rows.iter().enumerate().any(|(i, r)| i > 0 && matches!(r, Tree::List(l) if l.len() == 6 - i));
+    let triangle = rows
+        .iter()
+        .enumerate()
+        .any(|(i, r)| i > 0 && matches!(r, Tree::List(l) if l.len() == 6 - i));
     let full = !triangle;
     for (i, row) in rows.iter().enumerate() {
-        let Tree::List(r) = row else { return Err(s.err(key, format!("row {} must be a list of numbers", i + 1))) };
+        let Tree::List(r) = row else {
+            return Err(s.err(key, format!("row {} must be a list of numbers", i + 1)));
+        };
         let nums: Vec<f64> = r
             .iter()
             .map(|t| match t {
                 Tree::Num(x) => Ok(*x),
-                _ => Err(s.err(key, format!("row {} holds something that is not a number", i + 1))),
+                _ => Err(s.err(
+                    key,
+                    format!("row {} holds something that is not a number", i + 1),
+                )),
             })
             .collect::<Result<_, _>>()?;
         if full && nums.len() == 6 {
@@ -823,7 +967,16 @@ fn matrix_from_tree(s: &Section, key: &str, tree: &Tree, symmetric_required: boo
         for i in 0..6 {
             for j in i + 1..6 {
                 if (m[i][j] - m[j][i]).abs() > 1e-6 * sc {
-                    return Err(s.err(key, format!("the compliance matrix is not symmetric: s{}{} differs from s{}{}", i + 1, j + 1, j + 1, i + 1)));
+                    return Err(s.err(
+                        key,
+                        format!(
+                            "the compliance matrix is not symmetric: s{}{} differs from s{}{}",
+                            i + 1,
+                            j + 1,
+                            j + 1,
+                            i + 1
+                        ),
+                    ));
                 }
                 let v = 0.5 * (m[i][j] + m[j][i]);
                 m[i][j] = v;
@@ -846,7 +999,11 @@ mod tests {
 
     #[test]
     fn inverse_times_matrix_is_identity() {
-        let el = Elastic::from_constants(Class::Cubic, &[("c11", 165.7e9), ("c12", 63.9e9), ("c44", 79.6e9)]).unwrap();
+        let el = Elastic::from_constants(
+            Class::Cubic,
+            &[("c11", 165.7e9), ("c12", 63.9e9), ("c44", 79.6e9)],
+        )
+        .unwrap();
         let s = el.compliance();
         for i in 0..6 {
             for j in 0..6 {
@@ -864,15 +1021,34 @@ mod tests {
 
     #[test]
     fn detect_class_finds_the_symmetry() {
-        let hex = Elastic::from_constants(Class::Hexagonal, &[("c11", 160e9), ("c12", 60e9), ("c13", 50e9), ("c33", 180e9), ("c44", 40e9)]).unwrap();
+        let hex = Elastic::from_constants(
+            Class::Hexagonal,
+            &[
+                ("c11", 160e9),
+                ("c12", 60e9),
+                ("c13", 50e9),
+                ("c33", 180e9),
+                ("c44", 40e9),
+            ],
+        )
+        .unwrap();
         assert_eq!(hex.detect_class(), Class::Hexagonal);
-        let cubic = Elastic::from_constants(Class::Cubic, &[("c11", 165.7e9), ("c12", 63.9e9), ("c44", 79.6e9)]).unwrap();
+        let cubic = Elastic::from_constants(
+            Class::Cubic,
+            &[("c11", 165.7e9), ("c12", 63.9e9), ("c44", 79.6e9)],
+        )
+        .unwrap();
         assert_eq!(cubic.detect_class(), Class::Cubic);
     }
 
     #[test]
     fn unstable_cubic_is_refused_with_the_criteria() {
-        let e = Elastic::from_constants(Class::Cubic, &[("c11", 10e9), ("c12", 60e9), ("c44", 5e9)]).unwrap_err();
-        assert!(e.contains("not positive definite") && e.contains("c11 > |c12|"), "{e}");
+        let e =
+            Elastic::from_constants(Class::Cubic, &[("c11", 10e9), ("c12", 60e9), ("c44", 5e9)])
+                .unwrap_err();
+        assert!(
+            e.contains("not positive definite") && e.contains("c11 > |c12|"),
+            "{e}"
+        );
     }
 }

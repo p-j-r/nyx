@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 pub struct Snapshot {
     pub project: crate::project::Project,
     pub model: std::sync::Arc<crate::meshing::MeshedModel>,
+    pub own_models: std::collections::BTreeMap<String, std::sync::Arc<crate::meshing::MeshedModel>>,
     pub results: Vec<(String, std::sync::Arc<nyx_physics::SolveResult>)>,
     pub checks: std::collections::BTreeMap<String, crate::validated::Check>,
     pub materials: std::collections::BTreeMap<String, crate::provenance::MaterialProvenance>,
@@ -46,33 +47,32 @@ pub(crate) fn write_snapshot_confined(
         let refs: Vec<(String, &nyx_physics::SolveResult)> =
             snapshot.results.iter().map(|(c, r)| (c.clone(), r.as_ref())).collect();
         let p = confined.as_path();
-        let mesh = snapshot.model.solver_mesh();
+        if path_roots.is_empty() {
+            if let Ok(meta) = std::fs::symlink_metadata(p) {
+                if crate::path_guard::is_reparse_or_symlink(&meta) {
+                    return Err(Error::invalid(format!(
+                        "{path_str}: refusing to write results through a symbolic link"
+                    )));
+                }
+            }
+        }
+        let (mesh, own_mixed_meshes) =
+            crate::meshing::snapshot_mixed_mesh(&snapshot.model, &refs, &snapshot.own_models);
+        let own_mesh_refs: std::collections::BTreeMap<String, &femcore::mesh::MixedDiscretisation> =
+            own_mixed_meshes.iter().map(|(c, m)| (c.clone(), m.as_ref())).collect();
         let mode = if parallel { crate::h5io::H5Mode::Parallel } else { crate::h5io::H5Mode::Serial };
-        let atomic = atomic && !parallel;
-        let mut temp_guard = if atomic {
-            let (tmp, file) =
-                crate::path_guard::create_exclusive_temp(p).map_err(|e| Error::invalid(format!("{path_str}: {e}")))?;
-            drop(file);
-            Some(crate::path_guard::TempFileGuard::new(tmp))
-        } else {
-            None
-        };
-        let target = temp_guard.as_ref().map(|g| g.path()).unwrap_or(p);
-        let root = crate::h5io::write_results_mode_with_full_provenance(
-            target,
+        let _ = atomic;
+        let root = crate::h5io::write_results_mode_mixed(
+            p,
             mode,
             &snapshot.project,
             &mesh,
+            &own_mesh_refs,
             &refs,
             Some(&snapshot.checks),
             Some(&snapshot.materials),
         )
         .map_err(Error::invalid)?;
-        if let Some(ref mut guard) = temp_guard {
-            crate::path_guard::rename_replace(guard.path(), p)
-                .map_err(|e| Error::invalid(format!("{path_str}: {e}")))?;
-            guard.disarm();
-        }
         let physics = snapshot.results.iter().map(|(c, _)| c.clone()).collect::<Vec<_>>();
         if !root {
             // another process of an MPI run writes the XDMF file and reports
@@ -80,7 +80,7 @@ pub(crate) fn write_snapshot_confined(
                 json!({ "path": path_str, "writer": "parallel", "written_by_this_process": false, "physics": physics }),
             );
         }
-        let xdmf = crate::h5io::write_xdmf_confined(p, &mesh, &refs, path_roots).map_err(Error::invalid)?;
+        let xdmf = crate::h5io::write_xdmf_mixed_confined(p, &mesh, &refs, path_roots).map_err(Error::invalid)?;
         Ok(
             json!({ "path": path_str, "xdmf": xdmf, "bytes": crate::h5io::file_bytes(p), "physics": physics, "writer": if parallel { "parallel" } else { "serial" } }),
         )
@@ -136,21 +136,16 @@ pub(crate) fn read_and_mesh(
         let model = if !stored.fields_saved {
             model
         } else {
-            let made = model.solver_mesh();
-            let s = &stored.mesh;
-            if made.dim != s.dim
-                || made.points != s.points
-                || made.cells != s.cells
-                || made.cell_labels != s.cell_labels
-                || made.facets != s.facets
-                || made.facet_labels != s.facet_labels
-                || made.edge_node_list() != s.edge_node_list()
-                || made.qp_edge_list() != s.qp_edge_list()
-            {
+            let made = model.mixed_mesh();
+            let s = stored.mixed_mesh.ok_or_else(|| {
+                Error::invalid(format!("{path}: results file is missing a stored mesh despite fields_saved=true"))
+            })?;
+            let matches_native = crate::worker::same_mixed_mesh(&s, &made);
+            if !matches_native {
                 if s.n_cells() > 0 && crate::amr::project_has_amr(&project) && made.dim == s.dim {
                     std::sync::Arc::new(
-                        crate::meshing::MeshedModel::new_swept(
-                            stored.mesh,
+                        crate::meshing::MeshedModel::from_mixed_swept(
+                            s,
                             model.evaluated().clone(),
                             model.labels().clone(),
                             project.mesh.sweep.as_ref().map(|_| project.mesh.resolved_sweep_axis()),
@@ -201,7 +196,7 @@ pub(crate) fn read_and_mesh(
 
 /// Immutable, read-only results loaded from an HDF5 results file without re-meshing or modifying the active project.
 pub struct ResultsPreview {
-    pub mesh: femcore::mesh::SimplexMesh,
+    pub mesh: femcore::mesh::MixedDiscretisation,
     pub results: Vec<(String, std::sync::Arc<nyx_physics::SolveResult>)>,
     pub project: crate::project::Project,
 }
@@ -245,8 +240,12 @@ impl Engine {
                 return Err(Error::invalid(format!("{} contains no solved results", confined.display())));
             }
             let project = crate::project::Project::from_json(&stored.project)?;
+            let mesh = match stored.mixed_mesh {
+                Some(m) => m,
+                None => femcore::mesh::MixedDiscretisation::from_simplex_mesh(&stored.mesh).map_err(Error::invalid)?,
+            };
             Ok(ResultsPreview {
-                mesh: stored.mesh,
+                mesh,
                 results: stored.results.into_iter().map(|(k, r)| (k, std::sync::Arc::new(r))).collect(),
                 project,
             })
@@ -264,9 +263,15 @@ impl Engine {
     pub fn results_snapshot(&self) -> Result<Snapshot, Error> {
         let model = self.model().ok_or_else(|| Error::invalid("there is no mesh; solve first"))?.clone();
         let mut results = vec![];
+        let mut own_models = std::collections::BTreeMap::new();
         for s in &self.project.physics {
             if let Some((r, _)) = self.result(&s.physics) {
                 results.push((s.physics.clone(), r.clone()));
+                if self.project.has_own_mesh(&s.physics) {
+                    if let Some(m) = self.result_model(&s.physics) {
+                        own_models.insert(s.physics.clone(), m.clone());
+                    }
+                }
             }
         }
         if results.is_empty() {
@@ -279,7 +284,14 @@ impl Engine {
             .unwrap_or_else(|| {
                 crate::provenance::resolve_materials_for_project(&self.project, Some(self.base_library()))
             });
-        Ok(Snapshot { project: self.project.clone(), model, results, checks: self.checks.clone(), materials })
+        Ok(Snapshot {
+            project: self.project.clone(),
+            model,
+            own_models,
+            results,
+            checks: self.checks.clone(),
+            materials,
+        })
     }
 
     /// Writes the project, the mesh and the latest result of every solved physics into an HDF5 file, and waits for it. With `parallel` the file

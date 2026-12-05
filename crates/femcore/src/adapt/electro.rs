@@ -12,7 +12,10 @@
 use crate::adapt::metric::{
     elements_for_complexity, from_sizes, grade, identity, intersect, isotropic, map_eig, sizes, Sym,
 };
-use crate::fem::{build_face_to_cells_3d, facet_rule, geometry, quad_rule, quad_rule_collapsed, shape, CurvedTet, TET_EDGES};
+use crate::fem::{
+    build_face_to_cells_3d, facet_rule, geometry, quad_rule, quad_rule_collapsed, shape, CurvedTet,
+    TET_EDGES,
+};
 use crate::material::M3;
 use crate::mesh::SimplexMesh;
 use crate::par;
@@ -78,7 +81,9 @@ impl<'a> Permittivity<'a> {
     fn mean_scalar(&self, c: usize, dim: usize) -> f64 {
         match *self {
             Permittivity::Scalar(s) => s[c],
-            Permittivity::Tensor(t) => ((0..dim).map(|k| t[c][k][k]).sum::<f64>() / dim as f64).max(1e-300),
+            Permittivity::Tensor(t) => {
+                ((0..dim).map(|k| t[c][k][k]).sum::<f64>() / dim as f64).max(1e-300)
+            }
         }
     }
 
@@ -167,7 +172,11 @@ fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
 
 #[inline]
 fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
 }
 
 #[inline]
@@ -199,7 +208,11 @@ pub fn kunert_h_min_tet(p: &[[f64; 3]; 4], vol: f64) -> f64 {
         let a = 0.5 * norm3(cross3(sub3(p[j], p[i]), sub3(p[k], p[i])));
         max_area = max_area.max(a);
     }
-    if max_area > 1e-300 { 3.0 * vol.abs() / max_area } else { 0.0 }
+    if max_area > 1e-300 {
+        3.0 * vol.abs() / max_area
+    } else {
+        0.0
+    }
 }
 
 /// Kunert minimum altitude `h_{min,T} = 2 * A / max_edge_len` of a 2D triangle.
@@ -208,7 +221,11 @@ pub fn kunert_h_min_tri(p: &[[f64; 2]; 3], area: f64) -> f64 {
     for (i, j) in [(0, 1), (1, 2), (2, 0)] {
         max_len = max_len.max((p[j][0] - p[i][0]).hypot(p[j][1] - p[i][1]));
     }
-    if max_len > 1e-300 { 2.0 * area.abs() / max_len } else { 0.0 }
+    if max_len > 1e-300 {
+        2.0 * area.abs() / max_len
+    } else {
+        0.0
+    }
 }
 
 /// Constant reference Hessian `d^2 f / d xi_k d xi_m` (`3x3`, with `xi_k = lambda_{k+1}`) of a P2
@@ -245,7 +262,10 @@ pub fn electro_term_indicators(
         return Err(format!("unsupported mesh dimension {}", mesh.dim));
     }
     if opt.order != 1 && opt.order != 2 {
-        return Err(format!("electro_term_indicators supports order 1 or 2, got {}", opt.order));
+        return Err(format!(
+            "electro_term_indicators supports order 1 or 2, got {}",
+            opt.order
+        ));
     }
     if !(opt.eps0 > 0.0 && opt.eps0.is_finite()) {
         return Err("eps0 must be positive and finite".into());
@@ -254,7 +274,10 @@ pub fn electro_term_indicators(
     let nf = mesh.n_facets();
     opt.permittivity.validate(nc, mesh.dim)?;
     if opt.dirichlet_facets.len() != nf {
-        return Err(format!("dirichlet_facets mask length {} != n_facets {nf}", opt.dirichlet_facets.len()));
+        return Err(format!(
+            "dirichlet_facets mask length {} != n_facets {nf}",
+            opt.dirichlet_facets.len()
+        ));
     }
     if let Some(ra) = opt.robin_alpha {
         if ra.len() != nf {
@@ -268,7 +291,10 @@ pub fn electro_term_indicators(
     let n_term = potentials.len();
     for (ti, v) in potentials.iter().enumerate() {
         if v.len() != ndofs {
-            return Err(format!("potential[{ti}] has {} dofs, expected {ndofs}", v.len()));
+            return Err(format!(
+                "potential[{ti}] has {} dofs, expected {ndofs}",
+                v.len()
+            ));
         }
     }
     if n_term == 0 || nc == 0 {
@@ -298,7 +324,8 @@ fn electro_term_indicators_3d(
     let geo = geometry(mesh);
     let cquad = quad_rule_collapsed(6);
     let cshapes_dn: Vec<Vec<f64>> = cquad.lam.iter().map(|lam| shape(lam, order).1).collect();
-    let live_cell = |c: usize| -> bool { opt.skip_domain.is_none_or(|sk| !sk(mesh.cell_labels[c])) };
+    let live_cell =
+        |c: usize| -> bool { opt.skip_domain.is_none_or(|sk| !sk(mesh.cell_labels[c])) };
 
     // 1. Precompute Kunert minimum cell heights and cell volumes (curved-aware).
     let cell_idx: Vec<usize> = (0..nc).collect();
@@ -307,10 +334,19 @@ fn electro_term_indicators_3d(
         let mut dofs = Vec::with_capacity(nloc);
         for &c in slice {
             let v = mesh.cell(c);
-            let p4 = [pt3(mesh, v[0]), pt3(mesh, v[1]), pt3(mesh, v[2]), pt3(mesh, v[3])];
+            let p4 = [
+                pt3(mesh, v[0]),
+                pt3(mesh, v[1]),
+                pt3(mesh, v[2]),
+                pt3(mesh, v[3]),
+            ];
             let straight_vol = geo.vol[c];
             let curved = mesh.cell_is_curved(c);
-            let vol = if curved { CurvedTet::new(mesh.cell_geometry_nodes(c)).volume() } else { straight_vol };
+            let vol = if curved {
+                CurvedTet::new(mesh.cell_geometry_nodes(c)).volume()
+            } else {
+                straight_vol
+            };
             let h_min = kunert_h_min_tet(&p4, vol);
             let mut terms = vec![0.0_f64; n_term];
             if live_cell(c) && vol > 1e-300 && h_min > 0.0 {
@@ -320,7 +356,9 @@ fn electro_term_indicators_3d(
                 if curved {
                     let x_nodes = mesh.cell_geometry_nodes(c);
                     let ct = CurvedTet::new(x_nodes);
-                    let det0 = CurvedTet::straight(p4).jacobian(&[0.25, 0.25, 0.25, 0.25]).1;
+                    let det0 = CurvedTet::straight(p4)
+                        .jacobian(&[0.25, 0.25, 0.25, 0.25])
+                        .1;
                     let mut hx = [[[0.0_f64; 3]; 3]; 3];
                     for coord in 0..3 {
                         let vals: [f64; 10] = std::array::from_fn(|a| x_nodes[a][coord]);
@@ -336,16 +374,29 @@ fn electro_term_indicators_3d(
                         }
                     }
                     for q in 0..cquad.w.len() {
-                        let lam = [cquad.lam[q][0], cquad.lam[q][1], cquad.lam[q][2], cquad.lam[q][3]];
+                        let lam = [
+                            cquad.lam[q][0],
+                            cquad.lam[q][1],
+                            cquad.lam[q][2],
+                            cquad.lam[q][3],
+                        ];
                         let (gq, det) = ct.jacobian(&lam);
                         let det_abs = det.abs();
                         if !(det_abs > 1e-14 * det0.abs() && det_abs.is_finite()) {
                             continue;
                         }
-                        let det_ratio = if det0.abs() > 1e-300 { det_abs / det0.abs() } else { 1.0 };
+                        let det_ratio = if det0.abs() > 1e-300 {
+                            det_abs / det0.abs()
+                        } else {
+                            1.0
+                        };
                         // Guard Barsoum quarter-point cells (`det_ratio < 0.05` near singular rim)
                         // with local Jacobian size scaling while keeping smooth curved cells (`>= 0.10`) exact.
-                        let h_loc = if det_ratio < 0.05 { h_min * (det_ratio / 0.05) } else { h_min };
+                        let h_loc = if det_ratio < 0.05 {
+                            h_min * (det_ratio / 0.05)
+                        } else {
+                            h_min
+                        };
                         let wq = cquad.w[q] * det_abs / 6.0;
                         let dn = &cshapes_dn[q];
                         for ti in 0..n_term {
@@ -487,7 +538,13 @@ fn electro_term_indicators_3d(
             ct_ref.jacobian(lam4).0
         } else {
             let base = c * 12;
-            std::array::from_fn(|b| [geo.g[base + b * 3], geo.g[base + b * 3 + 1], geo.g[base + b * 3 + 2]])
+            std::array::from_fn(|b| {
+                [
+                    geo.g[base + b * 3],
+                    geo.g[base + b * 3 + 1],
+                    geo.g[base + b * 3 + 2],
+                ]
+            })
         };
         let mut gv = [0.0_f64; 3];
         for a in 0..nloc {
@@ -522,7 +579,11 @@ fn electro_term_indicators_3d(
             let (c1, lf1) = cs[0];
             let opp1 = 6 - lf1[0] - lf1[1] - lf1[2];
             let p_opp1 = pt3(mesh, mesh.cell(c1)[opp1]);
-            let sign1 = if dot3(n_straight_raw, sub3(p_opp1, p0)) > 0.0 { -1.0 } else { 1.0 };
+            let sign1 = if dot3(n_straight_raw, sub3(p_opp1, p0)) > 0.0 {
+                -1.0
+            } else {
+                1.0
+            };
             let n_straight = [
                 sign1 * n_straight_raw[0] / straight_len,
                 sign1 * n_straight_raw[1] / straight_len,
@@ -534,8 +595,12 @@ fn electro_term_indicators_3d(
                 if !live_cell(c1) || !live_cell(c2) {
                     continue;
                 }
-                let ct1 = mesh.cell_is_curved(c1).then(|| CurvedTet::new(mesh.cell_geometry_nodes(c1)));
-                let ct2 = mesh.cell_is_curved(c2).then(|| CurvedTet::new(mesh.cell_geometry_nodes(c2)));
+                let ct1 = mesh
+                    .cell_is_curved(c1)
+                    .then(|| CurvedTet::new(mesh.cell_geometry_nodes(c1)));
+                let ct2 = mesh
+                    .cell_is_curved(c2)
+                    .then(|| CurvedTet::new(mesh.cell_geometry_nodes(c2)));
                 mesh.cell_dofs(c1, order, &mut dofs1);
                 mesh.cell_dofs(c2, order, &mut dofs2);
                 let eps1 = opt.permittivity.matrix(c1);
@@ -559,8 +624,15 @@ fn electro_term_indicators_3d(
                         let cr = cross3(ds, dt);
                         let cl = norm3(cr);
                         if cl > 1e-300 {
-                            let sgn = if dot3(cr, n_straight) < 0.0 { -1.0 } else { 1.0 };
-                            ([sgn * cr[0] / cl, sgn * cr[1] / cl, sgn * cr[2] / cl], face_rule.w[q] * 0.5 * cl)
+                            let sgn = if dot3(cr, n_straight) < 0.0 {
+                                -1.0
+                            } else {
+                                1.0
+                            };
+                            (
+                                [sgn * cr[0] / cl, sgn * cr[1] / cl, sgn * cr[2] / cl],
+                                face_rule.w[q] * 0.5 * cl,
+                            )
                         } else {
                             (n_straight, face_rule.w[q] * straight_area)
                         }
@@ -569,8 +641,10 @@ fn electro_term_indicators_3d(
                     };
                     area_acc += ds_q;
                     for ti in 0..n_term {
-                        let gv1 = eval_grad_v(c1, ct1.as_ref(), &lam1, &dn1, &dofs1, &potentials[ti]);
-                        let gv2 = eval_grad_v(c2, ct2.as_ref(), &lam2, &dn2, &dofs2, &potentials[ti]);
+                        let gv1 =
+                            eval_grad_v(c1, ct1.as_ref(), &lam1, &dn1, &dofs1, &potentials[ti]);
+                        let gv2 =
+                            eval_grad_v(c2, ct2.as_ref(), &lam2, &dn2, &dofs2, &potentials[ti]);
                         let mut flux1 = 0.0;
                         let mut flux2 = 0.0;
                         for i in 0..3 {
@@ -594,13 +668,19 @@ fn electro_term_indicators_3d(
                         + opt.permittivity.normal_scalar(c2, n_straight, 3));
                 let scale = 0.5 * h_f * opt.eps0 / eps_bar_f.max(1e-300);
                 let vals: Vec<f64> = jump_int.into_iter().map(|v| scale * v).collect();
-                out.push(FaceContrib { c1, c2: Some(c2), vals });
+                out.push(FaceContrib {
+                    c1,
+                    c2: Some(c2),
+                    vals,
+                });
             } else if cs.len() == 1 && live_cell(c1) {
                 let alpha_f = robin_map.get(&key).copied().unwrap_or(0.0);
                 if alpha_f == 0.0 && !opt.include_neumann_exterior {
                     continue;
                 }
-                let ct1 = mesh.cell_is_curved(c1).then(|| CurvedTet::new(mesh.cell_geometry_nodes(c1)));
+                let ct1 = mesh
+                    .cell_is_curved(c1)
+                    .then(|| CurvedTet::new(mesh.cell_geometry_nodes(c1)));
                 mesh.cell_dofs(c1, order, &mut dofs1);
                 let eps1 = opt.permittivity.matrix(c1);
                 let alpha_rel = alpha_f / opt.eps0;
@@ -620,8 +700,15 @@ fn electro_term_indicators_3d(
                         let cr = cross3(ds, dt);
                         let cl = norm3(cr);
                         if cl > 1e-300 {
-                            let sgn = if dot3(cr, n_straight) < 0.0 { -1.0 } else { 1.0 };
-                            ([sgn * cr[0] / cl, sgn * cr[1] / cl, sgn * cr[2] / cl], face_rule.w[q] * 0.5 * cl)
+                            let sgn = if dot3(cr, n_straight) < 0.0 {
+                                -1.0
+                            } else {
+                                1.0
+                            };
+                            (
+                                [sgn * cr[0] / cl, sgn * cr[1] / cl, sgn * cr[2] / cl],
+                                face_rule.w[q] * 0.5 * cl,
+                            )
                         } else {
                             (n_straight, face_rule.w[q] * straight_area)
                         }
@@ -685,7 +772,12 @@ fn electro_term_indicators_3d(
         }
     }
 
-    Ok(ElectroTermIndicators { eta2_by_term, vol_part, jump_part, robin_part })
+    Ok(ElectroTermIndicators {
+        eta2_by_term,
+        vol_part,
+        jump_part,
+        robin_part,
+    })
 }
 
 fn electro_term_indicators_2d(
@@ -698,7 +790,8 @@ fn electro_term_indicators_2d(
     let order = opt.order;
     let nloc = mesh.nloc(order);
     let geo = geometry(mesh);
-    let live_cell = |c: usize| -> bool { opt.skip_domain.is_none_or(|sk| !sk(mesh.cell_labels[c])) };
+    let live_cell =
+        |c: usize| -> bool { opt.skip_domain.is_none_or(|sk| !sk(mesh.cell_labels[c])) };
 
     let mut eta2_by_term = vec![vec![0.0_f64; nc]; n_term];
     let mut vol_part = vec![0.0_f64; n_term];
@@ -818,7 +911,8 @@ fn electro_term_indicators_2d(
             let eps2 = opt.permittivity.matrix(c2);
             let h_f = (geo.vol[c1] + geo.vol[c2]) / len;
             let eps_bar_f = 0.5
-                * (opt.permittivity.normal_scalar(c1, n3, 2) + opt.permittivity.normal_scalar(c2, n3, 2));
+                * (opt.permittivity.normal_scalar(c1, n3, 2)
+                    + opt.permittivity.normal_scalar(c2, n3, 2));
             let scale = 0.5 * h_f * opt.eps0 / eps_bar_f.max(1e-300);
 
             for (q, l1) in erule.lam.iter().enumerate() {
@@ -903,7 +997,12 @@ fn electro_term_indicators_2d(
         }
     }
 
-    Ok(ElectroTermIndicators { eta2_by_term, vol_part, jump_part, robin_part })
+    Ok(ElectroTermIndicators {
+        eta2_by_term,
+        vol_part,
+        jump_part,
+        robin_part,
+    })
 }
 
 /// Combines per-terminal indicators `eta_{T,i}^2` into goal-oriented relative capacitance error
@@ -918,7 +1017,10 @@ pub fn combine_goal_oriented(
 ) -> Result<ElectroGoalIndicators, String> {
     let n_term = terms.eta2_by_term.len();
     if cap_matrix.len() != n_term || cap_matrix.iter().any(|r| r.len() != n_term) {
-        return Err(format!("cap_matrix must be {n_term}x{n_term}, got {} rows", cap_matrix.len()));
+        return Err(format!(
+            "cap_matrix must be {n_term}x{n_term}, got {} rows",
+            cap_matrix.len()
+        ));
     }
     if !(eps_floor >= 0.0 && eps_floor.is_finite()) {
         return Err("eps_floor must be non-negative and finite".into());
@@ -975,10 +1077,16 @@ pub fn project_indicators_to_overlay_2d(
     plane_axes: [usize; 2],
 ) -> Result<Vec<f64>, String> {
     if mesh3.dim != 3 || m2.dim != 2 {
-        return Err("project_indicators_to_overlay_2d requires a 3D mesh and a 2D overlay mesh".into());
+        return Err(
+            "project_indicators_to_overlay_2d requires a 3D mesh and a 2D overlay mesh".into(),
+        );
     }
     if eta2_3d.len() != mesh3.n_cells() {
-        return Err(format!("{} 3D indicators for {} 3D cells", eta2_3d.len(), mesh3.n_cells()));
+        return Err(format!(
+            "{} 3D indicators for {} 3D cells",
+            eta2_3d.len(),
+            mesh3.n_cells()
+        ));
     }
     let nt2 = m2.n_cells();
     if nt2 == 0 {
@@ -997,7 +1105,9 @@ pub fn project_indicators_to_overlay_2d(
         .collect();
     let areas2: Vec<f64> = tris2
         .iter()
-        .map(|&[a, b, c]| 0.5 * ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])).abs())
+        .map(|&[a, b, c]| {
+            0.5 * ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])).abs()
+        })
         .collect();
     let cens2: Vec<[f64; 2]> = tris2
         .iter()
@@ -1069,7 +1179,9 @@ pub fn project_indicators_to_overlay_2d(
             .min_by(|&a, &b| {
                 let da = (cens2[a][0] - p[0]).powi(2) + (cens2[a][1] - p[1]).powi(2);
                 let db = (cens2[b][0] - p[0]).powi(2) + (cens2[b][1] - p[1]).powi(2);
-                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(&b))
+                da.partial_cmp(&db)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(a.cmp(&b))
             })
             .unwrap_or(0)
     };
@@ -1085,7 +1197,10 @@ pub fn project_indicators_to_overlay_2d(
             let q = mesh3.point(v[i] as usize);
             [q[ax], q[ay]]
         });
-        let cen = [0.25 * (p[0][0] + p[1][0] + p[2][0] + p[3][0]), 0.25 * (p[0][1] + p[1][1] + p[2][1] + p[3][1])];
+        let cen = [
+            0.25 * (p[0][0] + p[1][0] + p[2][0] + p[3][0]),
+            0.25 * (p[0][1] + p[1][1] + p[2][1] + p[3][1]),
+        ];
         let t_cen = locate_tri(cen);
         let x0 = p[0][0].min(p[1][0]).min(p[2][0]).min(p[3][0]);
         let x1 = p[0][0].max(p[1][0]).max(p[2][0]).max(p[3][0]);
@@ -1106,7 +1221,12 @@ pub fn project_indicators_to_overlay_2d(
             for ix in ix0..=ix1 {
                 for &t in &buckets[iy * nx + ix] {
                     let tc = cens2[t];
-                    if tc[0] >= x0 && tc[0] <= x1 && tc[1] >= y0 && tc[1] <= y1 && pt_in_tet_proj2(&p, tc) {
+                    if tc[0] >= x0
+                        && tc[0] <= x1
+                        && tc[1] >= y0
+                        && tc[1] <= y1
+                        && pt_in_tet_proj2(&p, tc)
+                    {
                         covered.push(t);
                     }
                 }
@@ -1137,7 +1257,10 @@ fn pt_in_tet_proj2(p: &[[f64; 2]; 4], q: [f64; 2]) -> bool {
         let l0 = 1.0 - l1 - l2;
         l0 >= -1e-9 && l1 >= -1e-9 && l2 >= -1e-9
     };
-    in_tri(p[0], p[1], p[2]) || in_tri(p[0], p[1], p[3]) || in_tri(p[0], p[2], p[3]) || in_tri(p[1], p[2], p[3])
+    in_tri(p[0], p[1], p[2])
+        || in_tri(p[0], p[1], p[3])
+        || in_tri(p[0], p[2], p[3])
+        || in_tri(p[1], p[2], p[3])
 }
 
 /// Options for 2D column-projected metric generation [`electro_overlay_metrics_2d`].
@@ -1227,9 +1350,15 @@ pub fn electro_overlay_metrics_2d(
     let nt = m2.n_cells();
     let nv = m2.n_points();
     if eta2_2d.len() != nt {
-        return Err(format!("{} 2D indicators for {nt} triangles", eta2_2d.len()));
+        return Err(format!(
+            "{} 2D indicators for {nt} triangles",
+            eta2_2d.len()
+        ));
     }
-    if !(opt.h_max > 0.0 && opt.h_max.is_finite() && (0.0..=1.0).contains(&opt.h_min_fraction) && opt.target_cells >= 1.0)
+    if !(opt.h_max > 0.0
+        && opt.h_max.is_finite()
+        && (0.0..=1.0).contains(&opt.h_min_fraction)
+        && opt.target_cells >= 1.0)
     {
         return Err("h_max and target_cells must be positive and h_min_fraction in [0, 1]".into());
     }
@@ -1244,7 +1373,9 @@ pub fn electro_overlay_metrics_2d(
 
     let q_smooth = (opt.order + 1) as f64;
     let q_sing = opt.q_sing.max(0.25);
-    let h_min = (opt.h_max * opt.h_min_fraction).max(1e-30 * opt.h_max).min(opt.h_max);
+    let h_min = (opt.h_max * opt.h_min_fraction)
+        .max(1e-30 * opt.h_max)
+        .min(opt.h_max);
     let max_aspect = opt.max_aspect.max(1.0);
     let rim_aspect_cap = opt.rim_anisotropy.clamp(1.0, max_aspect);
 
@@ -1278,7 +1409,12 @@ pub fn electro_overlay_metrics_2d(
         } else {
             (q_smooth, None)
         };
-        tinfo.push(TriInfo { s, area, q: q_loc, rim_normal: rim_n });
+        tinfo.push(TriInfo {
+            s,
+            area,
+            q: q_loc,
+            rim_normal: rim_n,
+        });
     }
 
     let pts2: Vec<[f64; 2]> = (0..nv as u32).map(|vi| pt2(m2, vi)).collect();
@@ -1286,15 +1422,25 @@ pub fn electro_overlay_metrics_2d(
     let eig_lo = 1.0 / (opt.h_max * opt.h_max);
     let eig_hi = 1.0 / (h_min * h_min);
     let id2 = identity::<2>();
-    let max_coarsen_ratio = if opt.target_cells >= nt as f64 { 1.25 } else { 4.0 };
+    let max_coarsen_ratio = if opt.target_cells >= nt as f64 {
+        1.25
+    } else {
+        4.0
+    };
 
     let cell_sizes_at = |tau: f64, t: usize| -> (f64, f64) {
         let ti = &tinfo[t];
         let eta = eta2_2d[t].max(0.0).sqrt();
-        let ratio = if eta > 0.0 { (tau / eta).powf(1.0 / ti.q) } else { max_coarsen_ratio };
+        let ratio = if eta > 0.0 {
+            (tau / eta).powf(1.0 / ti.q)
+        } else {
+            max_coarsen_ratio
+        };
         let h_n = (ti.s * ratio.clamp(0.2, max_coarsen_ratio)).clamp(h_min, opt.h_max);
         let h_t = if ti.rim_normal.is_some() && rim_aspect_cap > 1.0 {
-            (h_n * rim_aspect_cap).min(ti.s.max(h_n)).clamp(h_min, opt.h_max)
+            (h_n * rim_aspect_cap)
+                .min(ti.s.max(h_n))
+                .clamp(h_min, opt.h_max)
         } else {
             h_n
         };
@@ -1386,7 +1532,11 @@ pub fn electro_overlay_metrics_2d(
         let mut cx = 0.0_f64;
         for (t, ti) in tinfo.iter().enumerate() {
             let v = m2.cell(t);
-            let (l0, l1, l2) = (half_ln_det[v[0] as usize], half_ln_det[v[1] as usize], half_ln_det[v[2] as usize]);
+            let (l0, l1, l2) = (
+                half_ln_det[v[0] as usize],
+                half_ln_det[v[1] as usize],
+                half_ln_det[v[2] as usize],
+            );
             let mut acc = 0.0_f64;
             for (lam, &wq) in qr.lam.iter().zip(&qr.w) {
                 acc += wq * (lam[0] * l0 + lam[1] * l1 + lam[2] * l2).exp();
@@ -1396,7 +1546,12 @@ pub fn electro_overlay_metrics_2d(
         elements_for_complexity(cx, 2)
     };
 
-    let max_eta = eta2_2d.iter().copied().fold(0.0_f64, f64::max).sqrt().max(1e-300);
+    let max_eta = eta2_2d
+        .iter()
+        .copied()
+        .fold(0.0_f64, f64::max)
+        .sqrt()
+        .max(1e-300);
     let (mut lo, mut hi) = (max_eta * 1e-12, max_eta * 1e12);
     for _ in 0..28 {
         let mid = (lo * hi).sqrt();
@@ -1431,7 +1586,14 @@ pub struct ElectroMetric3dOptions<'a> {
 
 impl<'a> ElectroMetric3dOptions<'a> {
     pub fn new(order: usize, h_max: f64, h_min_fraction: f64, target_cells: f64) -> Self {
-        ElectroMetric3dOptions { order, q_sing: 1.0, h_max, h_min_fraction, target_cells, rim_vertices: None }
+        ElectroMetric3dOptions {
+            order,
+            q_sing: 1.0,
+            h_max,
+            h_min_fraction,
+            target_cells,
+            rim_vertices: None,
+        }
     }
 }
 
@@ -1450,7 +1612,10 @@ pub fn electro_vertex_sizes_3d(
     if eta2.len() != nc {
         return Err(format!("{} indicators for {nc} cells", eta2.len()));
     }
-    if !(opt.h_max > 0.0 && opt.h_max.is_finite() && (0.0..=1.0).contains(&opt.h_min_fraction) && opt.target_cells >= 1.0)
+    if !(opt.h_max > 0.0
+        && opt.h_max.is_finite()
+        && (0.0..=1.0).contains(&opt.h_min_fraction)
+        && opt.target_cells >= 1.0)
     {
         return Err("h_max and target_cells must be positive and h_min_fraction in [0, 1]".into());
     }
@@ -1465,24 +1630,44 @@ pub fn electro_vertex_sizes_3d(
 
     let q_smooth = opt.order as f64 + 1.5;
     let q_sing = opt.q_sing.max(0.25);
-    let h_min = (opt.h_max * opt.h_min_fraction).max(1e-30 * opt.h_max).min(opt.h_max);
+    let h_min = (opt.h_max * opt.h_min_fraction)
+        .max(1e-30 * opt.h_max)
+        .min(opt.h_max);
     let geo = geometry(mesh);
-    let size: Vec<f64> = (0..nc).map(|c| (6.0 * 2.0_f64.sqrt() * geo.vol[c]).cbrt().max(1e-30)).collect();
+    let size: Vec<f64> = (0..nc)
+        .map(|c| (6.0 * 2.0_f64.sqrt() * geo.vol[c]).cbrt().max(1e-30))
+        .collect();
     let cell_q: Vec<f64> = (0..nc)
         .map(|c| {
-            let on_rim = opt.rim_vertices.is_some_and(|rv| mesh.cell(c).iter().any(|&v| rv[v as usize]));
-            if on_rim { q_sing } else { q_smooth }
+            let on_rim = opt
+                .rim_vertices
+                .is_some_and(|rv| mesh.cell(c).iter().any(|&v| rv[v as usize]));
+            if on_rim {
+                q_sing
+            } else {
+                q_smooth
+            }
         })
         .collect();
 
     let new_size = |tau: f64, c: usize| -> f64 {
         let eta = eta2[c].max(0.0).sqrt();
-        let ratio = if eta > 0.0 { (tau / eta).powf(1.0 / cell_q[c]) } else { 4.0 };
+        let ratio = if eta > 0.0 {
+            (tau / eta).powf(1.0 / cell_q[c])
+        } else {
+            4.0
+        };
         (size[c] * ratio.clamp(0.25, 4.0)).clamp(h_min, opt.h_max)
     };
-    let predicted = |tau: f64| -> f64 { (0..nc).map(|c| (size[c] / new_size(tau, c)).powi(3)).sum() };
+    let predicted =
+        |tau: f64| -> f64 { (0..nc).map(|c| (size[c] / new_size(tau, c)).powi(3)).sum() };
 
-    let max_eta = eta2.iter().copied().fold(0.0_f64, f64::max).sqrt().max(1e-300);
+    let max_eta = eta2
+        .iter()
+        .copied()
+        .fold(0.0_f64, f64::max)
+        .sqrt()
+        .max(1e-300);
     let (mut lo, mut hi) = (max_eta * 1e-14, max_eta * 1e14);
     for _ in 0..200 {
         let mid = (lo * hi).sqrt();
@@ -1513,11 +1698,18 @@ pub fn electro_metrics_3d(
 ) -> Result<Vec<Sym<3>>, String> {
     if let Some(fl) = floor {
         if fl.len() != mesh.n_points() {
-            return Err(format!("{} floor metrics for {} vertices", fl.len(), mesh.n_points()));
+            return Err(format!(
+                "{} floor metrics for {} vertices",
+                fl.len(),
+                mesh.n_points()
+            ));
         }
     }
     let vh = electro_vertex_sizes_3d(mesh, eta2, opt)?;
-    let mut out: Vec<Sym<3>> = vh.into_iter().map(|h| isotropic::<3>(h.max(1e-300))).collect();
+    let mut out: Vec<Sym<3>> = vh
+        .into_iter()
+        .map(|h| isotropic::<3>(h.max(1e-300)))
+        .collect();
     if let Some(fl) = floor {
         for (a, b) in out.iter_mut().zip(fl) {
             *a = intersect(a, b);

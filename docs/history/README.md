@@ -2,7 +2,7 @@
 
 Plans, proposals, studies, handoff notes and status logs from the work that built nyx. They record **how and why** the code got to its present shape. They are **not current documentation**: most were written before the work landed, some describe modules that no longer exist, and their links and file paths were not kept up to date.
 
-For the current state read the [README](../../README.md), [How it works](../HOW_IT_WORKS.md), the [architecture overview](../architecture/README.md) and the [ADRs](../architecture/adr/); an ADR wins over anything in this folder.
+For the current state read the [README](../../README.md), [How it works](../HOW_IT_WORKS.md), the [OKF knowledge base](../knowledge/index.md), and the [historical ADR archive](adr/README.md).
 
 | Folder or file | What it was | What replaced it |
 |---|---|---|

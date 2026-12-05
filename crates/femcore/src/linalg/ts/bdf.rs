@@ -25,7 +25,7 @@
 //!
 //! Output at arbitrary times uses the interpolating polynomial of the history (degree = order).
 
-use super::{Solution, TsError, TsStats, scaled_rms};
+use super::{scaled_rms, Solution, TsError, TsStats};
 use crate::linalg::csr::Csr;
 use crate::linalg::direct::{Definiteness, ShiftedFactorization, ShiftedSolver};
 use crate::linalg::faer_glue::FaerScalar;
@@ -165,7 +165,9 @@ impl<T: FaerScalar> IterationMatrix<T> {
     ) -> Result<(), TsError> {
         let n = rhs.len();
         let stale = match self.c {
-            Some(c0) => (c0 - c).abs() > 1e-13 * c.abs() && (c0 - c).abs() <= self.reuse_tolerance * c0,
+            Some(c0) => {
+                (c0 - c).abs() > 1e-13 * c.abs() && (c0 - c).abs() <= self.reuse_tolerance * c0
+            }
             None => false,
         };
         if !stale {
@@ -219,7 +221,9 @@ pub fn bdf_solve<T: FaerScalar>(
 ) -> Result<Solution<T>, TsError> {
     let n = y0.len();
     if m.nrows() != n || m.ncols() != n || k.nrows() != n || k.ncols() != n {
-        return Err(TsError::InvalidArgument("M and K must be n×n with n = len(y0)"));
+        return Err(TsError::InvalidArgument(
+            "M and K must be n×n with n = len(y0)",
+        ));
     }
     if !(t_end > t0) {
         return Err(TsError::InvalidArgument("t_end must exceed t0"));
@@ -228,7 +232,9 @@ pub fn bdf_solve<T: FaerScalar>(
         return Err(TsError::InvalidArgument("max_order must be in 1..=5"));
     }
     if t_eval.windows(2).any(|w| w[1] < w[0]) || t_eval.iter().any(|&t| t < t0 || t > t_end) {
-        return Err(TsError::InvalidArgument("t_eval must be sorted and inside [t0, t_end]"));
+        return Err(TsError::InvalidArgument(
+            "t_eval must be sorted and inside [t0, t_end]",
+        ));
     }
     let started = Instant::now();
     let span = (t_end - t0).abs().max(1.0);
@@ -271,9 +277,17 @@ pub fn bdf_solve<T: FaerScalar>(
             let scale0: Vec<T> = y0.to_vec();
             let d0 = scaled_rms(y0, &scale0, opts.rtol, opts.atol);
             let d1 = scaled_rms(&ydot0, &scale0, opts.rtol, opts.atol);
-            let h0 = if d0 < 1e-5 || d1 < 1e-5 { 1e-6 } else { 0.01 * d0 / d1 };
+            let h0 = if d0 < 1e-5 || d1 < 1e-5 {
+                1e-6
+            } else {
+                0.01 * d0 / d1
+            };
             // one explicit Euler probe for the second derivative
-            let y1: Vec<T> = y0.iter().zip(&ydot0).map(|(&a, &b)| a + b.scale(h0)).collect();
+            let y1: Vec<T> = y0
+                .iter()
+                .zip(&ydot0)
+                .map(|(&a, &b)| a + b.scale(h0))
+                .collect();
             force(t0 + h0, &mut f);
             stats.forcing_evals += 1;
             k.spmv(&y1, &mut tmp);
@@ -281,7 +295,11 @@ pub fn bdf_solve<T: FaerScalar>(
             mfac.solve_block_in_place(&mut ydot1, 1)?;
             let diff: Vec<T> = ydot1.iter().zip(&ydot0).map(|(&a, &b)| a - b).collect();
             let d2 = scaled_rms(&diff, &scale0, opts.rtol, opts.atol) / h0;
-            let h1 = if d1.max(d2) <= 1e-15 { (h0 * 1e-3).max(1e-6) } else { (0.01 / d1.max(d2)).sqrt() };
+            let h1 = if d1.max(d2) <= 1e-15 {
+                (h0 * 1e-3).max(1e-6)
+            } else {
+                (0.01 / d1.max(d2)).sqrt()
+            };
             (100.0 * h0).min(h1)
         }
     };
@@ -323,7 +341,9 @@ pub fn bdf_solve<T: FaerScalar>(
 
     while t < t_end {
         if crate::progress::is_cancelled() {
-            return Err(TsError::Solver(crate::linalg::direct::SolverError::Cancelled));
+            return Err(TsError::Solver(
+                crate::linalg::direct::SolverError::Cancelled,
+            ));
         }
         steps_taken += 1;
         if steps_taken > opts.max_steps {
@@ -435,15 +455,31 @@ pub fn bdf_solve<T: FaerScalar>(
             let e: Vec<T> = row.iter().map(|v| v.scale(coef)).collect();
             scaled_rms(&e, scale_y, opts.rtol, opts.atol)
         };
-        let err_m = if order > 1 { en(1.0 / order as f64, &d[order]) } else { f64::INFINITY };
-        let err_p = if order < opts.max_order { en(1.0 / (order as f64 + 2.0), &d[order + 2]) } else { f64::INFINITY };
+        let err_m = if order > 1 {
+            en(1.0 / order as f64, &d[order])
+        } else {
+            f64::INFINITY
+        };
+        let err_p = if order < opts.max_order {
+            en(1.0 / (order as f64 + 2.0), &d[order + 2])
+        } else {
+            f64::INFINITY
+        };
         let norms = [err_m, err_norm, err_p];
         let factors: Vec<f64> = norms
             .iter()
             .enumerate()
-            .map(|(i, &e)| if e == 0.0 { f64::INFINITY } else { e.powf(-1.0 / (order as f64 + i as f64)) })
+            .map(|(i, &e)| {
+                if e == 0.0 {
+                    f64::INFINITY
+                } else {
+                    e.powf(-1.0 / (order as f64 + i as f64))
+                }
+            })
             .collect();
-        let best = (0..3).max_by(|&a, &b| factors[a].total_cmp(&factors[b])).unwrap();
+        let best = (0..3)
+            .max_by(|&a, &b| factors[a].total_cmp(&factors[b]))
+            .unwrap();
         let new_order = (order as isize + best as isize - 1) as usize;
         let factor = MAX_FACTOR.min(SAFETY * factors[best]);
         order = new_order.clamp(1, opts.max_order);
@@ -458,7 +494,11 @@ pub fn bdf_solve<T: FaerScalar>(
     stats.absorb(itm.fac.stats());
     stats.absorb(mfac.stats());
     stats.seconds = started.elapsed().as_secs_f64();
-    Ok(Solution { t: out_t, y: out_y, stats })
+    Ok(Solution {
+        t: out_t,
+        y: out_y,
+        stats,
+    })
 }
 
 #[cfg(test)]
@@ -467,13 +507,18 @@ mod tests {
 
     #[test]
     fn step_change_with_factor_one_is_the_identity() {
-        let mut d: Vec<Vec<f64>> = (0..8).map(|i| vec![i as f64 + 1.0, (i * i) as f64 - 2.0]).collect();
+        let mut d: Vec<Vec<f64>> = (0..8)
+            .map(|i| vec![i as f64 + 1.0, (i * i) as f64 - 2.0])
+            .collect();
         let before = d.clone();
         for order in 1..=5 {
             change_step(&mut d, order, 1.0);
             for i in 0..=order {
                 for e in 0..2 {
-                    assert!((d[i][e] - before[i][e]).abs() < 1e-12, "order {order} row {i}");
+                    assert!(
+                        (d[i][e] - before[i][e]).abs() < 1e-12,
+                        "order {order} row {i}"
+                    );
                 }
             }
         }
@@ -527,7 +572,17 @@ mod tests {
         let t_eval = [0.2, 0.5, 1.0];
         let mut opts = BdfOptions::new(1e-5, 1e-9);
         opts.max_order = 2;
-        let sol = bdf_solve(&m, &k, &mut |_, f| f.fill(0.0), 0.0, 1.0, &y0, &t_eval, &opts).unwrap();
+        let sol = bdf_solve(
+            &m,
+            &k,
+            &mut |_, f| f.fill(0.0),
+            0.0,
+            1.0,
+            &y0,
+            &t_eval,
+            &opts,
+        )
+        .unwrap();
         assert_eq!(sol.y.len(), t_eval.len());
         assert!(sol.stats.symbolic_analyses <= 2);
         let max_err = sol
@@ -539,7 +594,8 @@ mod tests {
                     .enumerate()
                     .map(|(idx, &yv)| {
                         let x = std::f64::consts::PI * (idx + 1) as f64 / (n as f64 + 1.0);
-                        let exact = (-lam1 * t).exp() * x.sin() + (-lamk * t).exp() * (15.0 * x).sin();
+                        let exact =
+                            (-lam1 * t).exp() * x.sin() + (-lamk * t).exp() * (15.0 * x).sin();
                         (yv - exact).abs()
                     })
                     .fold(0.0_f64, f64::max)

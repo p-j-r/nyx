@@ -272,7 +272,6 @@
       "lts_work_speedup",
       "energy_initial (J)",
       "energy_final (J)",
-      "dgtd time-domain data",
       "field frame"
     ],
     "solutions": [
@@ -327,8 +326,7 @@
       "slice_1_neff1_re",
       "slice_1_neff1_im",
       "field frame",
-      "driven port matrix",
-      "eme cascade data"
+      "driven port matrix"
     ],
     "solutions": [
       {

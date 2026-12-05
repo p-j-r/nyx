@@ -10,25 +10,26 @@
 //! solved directly near `sigma = n_target + (m - 1) * (lambda_0 / Lambda)` via `eigs_quadratic_complex`.
 
 use crate::cavity::{
-    assemble_complex, basis3_keyed, compute_3d_mode_metrics, compute_3d_mode_metrics_mixed, ned_relations, vertex_keys,
-    Ned3, C3, CURVED_QUAD_DEGREE,
+    assemble_static_multi, basis3_keyed, compute_3d_mode_metrics, compute_3d_mode_metrics_mixed, ned_relations,
+    vertex_keys, Ned3, C3, CURVED_QUAD_DEGREE,
 };
 use crate::ibc::{assemble_ibc_and_jj_3d, MU0};
 use crate::mixed_ops::{
-    add_bloch_point_c3, assemble_bloch_matrices_mixed, assemble_ibc_and_jj_3d_mixed, match_vertices_mixed,
-    simplex_cell_materials_3d, symmetry_facet_flags_mixed, vertex_keys_mixed, EmPmlTable, MixedCellMaterials,
+    add_bloch_point_c3, assemble_bloch_matrices_mixed_ref, assemble_ibc_and_jj_3d_mixed, match_vertices_mixed,
+    mixed_output_space, sample_mixed_cell_nodes, symmetry_facet_flags_mixed, vertex_keys_mixed, EmPmlTable,
+    MixedCellMaterials,
 };
 use crate::modes::C0;
 use crate::problem::{symmetry_facet_flags, Problem, Study};
 use femcore::edge_mixed::{eval_cell_basis_3d, ned_mixed_periodic_relations, NedEvalScratch, NedMixed};
 use femcore::fem::{geometry, quad_rule, quad_rule_collapsed, shape, CurvedTet};
-use femcore::fem_mixed::IsoparametricCell;
-use femcore::fields::{local_bary, node_average, CellFields};
+use femcore::fem_mixed::{lagrange_nloc, IsoparametricCell};
+use femcore::fields::{local_bary, node_average, node_average_mixed, CellFields};
 use femcore::linalg::csr::{c, CCsr, C};
 use femcore::linalg::driver::eigs_quadratic_complex;
 use femcore::mesh::mixed::MixedDiscretisation;
-use femcore::props::{PmlCoord, PmlDir};
-use nyx_physics::{Discretisation, Field, Mesh, MixedToSimplexProjector, Scalar, Solution, SolveResult};
+use femcore::props::{CellProp, CellRef, PmlCoord, PmlDir};
+use nyx_physics::{Discretisation, Field, Mesh, Scalar, Solution, SolveResult};
 use std::f64::consts::PI;
 use std::time::Instant;
 
@@ -60,11 +61,11 @@ pub struct BlochAssembly {
     pub brillouin_zone: i64,
     pub sigma: f64,
     pub n_modes: usize,
-    pub mu_inv: Vec<C3>,
+    pub mu_inv: CellProp<C3>,
     pub pml_cells: Vec<bool>,
-    pub eps_phys_re: Vec<[[f64; 3]; 3]>,
-    pub d_omega_eps: Vec<[[f64; 3]; 3]>,
-    pub mur_phys: Vec<f64>,
+    pub eps_phys_re: CellProp<[[f64; 3]; 3]>,
+    pub d_omega_eps: CellProp<[[f64; 3]; 3]>,
+    pub mur_phys: CellProp<f64>,
     pub is_non_symmetric: bool,
 }
 
@@ -94,8 +95,8 @@ fn assemble_bloch_matrices(
     mesh: &Discretisation,
     ned: &Ned3,
     k0: f64,
-    eps: &[C3],
-    mu_inv: &[C3],
+    eps: CellRef<'_, C3>,
+    mu_inv: CellRef<'_, C3>,
     pml: Option<&EmPmlTable>,
 ) -> (CCsr, CCsr, CCsr) {
     let geo = geometry(mesh);
@@ -108,76 +109,85 @@ fn assemble_bloch_matrices(
     let nc = mesh.n_cells();
     let inv_k0 = 1.0 / k0;
     let inv_k0_2 = inv_k0 * inv_k0;
-    let run = |which: usize| -> CCsr {
-        assemble_complex(nc, n, |range, coo| {
-            let (mut w, mut cu) = (Vec::new(), Vec::new());
-            let mut ke = vec![c(0.0, 0.0); nb * nb];
+    let [a0, a1, a2] = assemble_static_multi::<3, _, _, _, _, _>(
+        n,
+        nc,
+        nb,
+        |ci| ned.cell_dofs(ci),
+        |_| true,
+        || (Vec::new(), Vec::new()),
+        |ci, mats, (w, cu)| {
+            let gid = ned.key_pairs(mesh, ci);
             let mut gs = [[0.0; 3]; 4];
-            for ci in range {
-                let gid = ned.key_pairs(mesh, ci);
-                for b in 0..4 {
-                    for k in 0..3 {
-                        gs[b][k] = geo.g[ci * 12 + b * 3 + k];
-                    }
+            for b in 0..4 {
+                for k in 0..3 {
+                    gs[b][k] = geo.g[ci * 12 + b * 3 + k];
                 }
-                let is_pml = pml.is_some_and(|p| p.is_pml(ci));
-                ke.iter_mut().for_each(|x| *x = c(0.0, 0.0));
-                if curved_cell[ci] {
-                    let nodes10 = mesh.cell_geometry_nodes(ci);
-                    let ct = CurvedTet::new(nodes10);
-                    for q in 0..cquad.w.len() {
-                        let lam = [cquad.lam[q][0], cquad.lam[q][1], cquad.lam[q][2], cquad.lam[q][3]];
-                        let (gq, det) = ct.jacobian(&lam);
-                        basis3_keyed(ned.order, &lam, &gq, &gid, &mut w, &mut cu);
-                        let wq = cquad.w[q] * det.abs() / 6.0;
-                        let (ep, mui) = if let Some(p) = pml.filter(|_| is_pml) {
-                            let nv10 = &cshape2[q].0;
-                            let mut xq = [0.0; 3];
-                            for a in 0..10 {
-                                for k in 0..3 {
-                                    xq[k] += nv10[a] * nodes10[a][k];
-                                }
-                            }
-                            p.eval_3d(ci, eps[ci], mu_inv[ci], xq)
-                        } else {
-                            (eps[ci], mu_inv[ci])
-                        };
-                        add_bloch_point_c3(which, nb, &mut ke, &w, &cu, wq, inv_k0, inv_k0_2, &ep, &mui);
-                    }
-                } else if let Some(p) = pml.filter(|_| is_pml) {
-                    let vs = mesh.cell(ci);
-                    let pts = [
-                        mesh.point(vs[0] as usize),
-                        mesh.point(vs[1] as usize),
-                        mesh.point(vs[2] as usize),
-                        mesh.point(vs[3] as usize),
-                    ];
-                    for q in 0..cquad.w.len() {
-                        let lam = [cquad.lam[q][0], cquad.lam[q][1], cquad.lam[q][2], cquad.lam[q][3]];
-                        basis3_keyed(ned.order, &lam, &gs, &gid, &mut w, &mut cu);
-                        let wq = cquad.w[q] * geo.vol[ci];
+            }
+            let is_pml = pml.is_some_and(|p| p.is_pml(ci));
+            let eps_c = *eps.get_cell(&mesh.cell_labels, ci);
+            let mui_c = *mu_inv.get_cell(&mesh.cell_labels, ci);
+            let [ke0, ke1, ke2] = mats;
+            if curved_cell[ci] {
+                let nodes10 = mesh.cell_geometry_nodes(ci);
+                let ct = CurvedTet::new(nodes10);
+                for q in 0..cquad.w.len() {
+                    let lam = [cquad.lam[q][0], cquad.lam[q][1], cquad.lam[q][2], cquad.lam[q][3]];
+                    let (gq, det) = ct.jacobian(&lam);
+                    basis3_keyed(ned.order, &lam, &gq, &gid, w, cu);
+                    let wq = cquad.w[q] * det.abs() / 6.0;
+                    let (ep, mui) = if let Some(p) = pml.filter(|_| is_pml) {
+                        let nv10 = &cshape2[q].0;
                         let mut xq = [0.0; 3];
-                        for b in 0..4 {
+                        for a in 0..10 {
                             for k in 0..3 {
-                                xq[k] += lam[b] * pts[b][k];
+                                xq[k] += nv10[a] * nodes10[a][k];
                             }
                         }
-                        let (ep, mui) = p.eval_3d(ci, eps[ci], mu_inv[ci], xq);
-                        add_bloch_point_c3(which, nb, &mut ke, &w, &cu, wq, inv_k0, inv_k0_2, &ep, &mui);
-                    }
-                } else {
-                    for q in 0..quad.w.len() {
-                        let lam = [quad.lam[q][0], quad.lam[q][1], quad.lam[q][2], quad.lam[q][3]];
-                        basis3_keyed(ned.order, &lam, &gs, &gid, &mut w, &mut cu);
-                        let wq = quad.w[q] * geo.vol[ci];
-                        add_bloch_point_c3(which, nb, &mut ke, &w, &cu, wq, inv_k0, inv_k0_2, &eps[ci], &mu_inv[ci]);
-                    }
+                        p.eval_3d(ci, eps_c, mui_c, xq)
+                    } else {
+                        (eps_c, mui_c)
+                    };
+                    add_bloch_point_c3(0, nb, ke0, w, cu, wq, inv_k0, inv_k0_2, &ep, &mui);
+                    add_bloch_point_c3(1, nb, ke1, w, cu, wq, inv_k0, inv_k0_2, &ep, &mui);
+                    add_bloch_point_c3(2, nb, ke2, w, cu, wq, inv_k0, inv_k0_2, &ep, &mui);
                 }
-                coo.push_block(&ned.cell_dofs[ci], &ned.cell_dofs[ci], &ke);
+            } else if let Some(p) = pml.filter(|_| is_pml) {
+                let vs = mesh.cell(ci);
+                let pts = [
+                    mesh.point(vs[0] as usize),
+                    mesh.point(vs[1] as usize),
+                    mesh.point(vs[2] as usize),
+                    mesh.point(vs[3] as usize),
+                ];
+                for q in 0..cquad.w.len() {
+                    let lam = [cquad.lam[q][0], cquad.lam[q][1], cquad.lam[q][2], cquad.lam[q][3]];
+                    basis3_keyed(ned.order, &lam, &gs, &gid, w, cu);
+                    let wq = cquad.w[q] * geo.vol[ci];
+                    let mut xq = [0.0; 3];
+                    for b in 0..4 {
+                        for k in 0..3 {
+                            xq[k] += lam[b] * pts[b][k];
+                        }
+                    }
+                    let (ep, mui) = p.eval_3d(ci, eps_c, mui_c, xq);
+                    add_bloch_point_c3(0, nb, ke0, w, cu, wq, inv_k0, inv_k0_2, &ep, &mui);
+                    add_bloch_point_c3(1, nb, ke1, w, cu, wq, inv_k0, inv_k0_2, &ep, &mui);
+                    add_bloch_point_c3(2, nb, ke2, w, cu, wq, inv_k0, inv_k0_2, &ep, &mui);
+                }
+            } else {
+                for q in 0..quad.w.len() {
+                    let lam = [quad.lam[q][0], quad.lam[q][1], quad.lam[q][2], quad.lam[q][3]];
+                    basis3_keyed(ned.order, &lam, &gs, &gid, w, cu);
+                    let wq = quad.w[q] * geo.vol[ci];
+                    add_bloch_point_c3(0, nb, ke0, w, cu, wq, inv_k0, inv_k0_2, &eps_c, &mui_c);
+                    add_bloch_point_c3(1, nb, ke1, w, cu, wq, inv_k0, inv_k0_2, &eps_c, &mui_c);
+                    add_bloch_point_c3(2, nb, ke2, w, cu, wq, inv_k0, inv_k0_2, &eps_c, &mui_c);
+                }
             }
-        })
-    };
-    (run(0), run(1), run(2))
+        },
+    );
+    (a0, a1, a2)
 }
 
 /// Stage 1: validates `y`-periodicity and transverse PMLs, assembles `(A0, A1, A2)` on `Ned3`, and reduces them via `P^H (.) P`
@@ -238,13 +248,8 @@ pub fn assemble_bloch(mesh: &Discretisation, problem: &Problem) -> Result<BlochA
     })?;
 
     let order = if problem.order == 1 { 1 } else { 2 };
-    let tens = problem.cell_complex_permittivity(mesh)?;
-    let eps_phys_re: Vec<[[f64; 3]; 3]> = tens.iter().map(|(re, _)| *re).collect();
-    let d_omega_eps = problem.cell_d_omega_eps(mesh)?;
-    let mur = problem.materials.cell_values(mesh, "mu_r", Some(1.0))?;
-    let (eps, mu_inv) = simplex_cell_materials_3d(mesh, problem)?;
-    let mut is_non_symmetric =
-        problem.materials.is_non_symmetric() || crate::mixed_ops::is_c3_slice_non_symmetric(&eps, &mu_inv);
+    let mats = MixedCellMaterials::from_simplex_3d(mesh, problem)?;
+    let mut is_non_symmetric = mats.is_non_symmetric;
     let pml_table = EmPmlTable::from_simplex(mesh, &problem.materials, freq, true, false);
     let pml_cells = pml_table.pml_cells_mask();
 
@@ -254,8 +259,14 @@ pub fn assemble_bloch(mesh: &Discretisation, problem: &Problem) -> Result<BlochA
     let n = ned.n_dofs();
     let k0 = 2.0 * PI * freq / C0;
     let lambda0 = C0 / freq;
-    let (mut a0_full, a1_full, a2_full) =
-        assemble_bloch_matrices(mesh, &ned, k0, &eps, &mu_inv, pml_table.has_any().then_some(&pml_table));
+    let (mut a0_full, a1_full, a2_full) = assemble_bloch_matrices(
+        mesh,
+        &ned,
+        k0,
+        mats.eps_0.as_ref(),
+        mats.mu_inv_0.as_ref(),
+        pml_table.has_any().then_some(&pml_table),
+    );
     lap(&mut tl, "bloch3d: numbering and assembly");
 
     let has_sheets = !problem.pec.is_empty() || !problem.surface_impedance.is_empty() || !problem.sheet_2d.is_empty();
@@ -358,11 +369,11 @@ pub fn assemble_bloch(mesh: &Discretisation, problem: &Problem) -> Result<BlochA
         brillouin_zone,
         sigma,
         n_modes,
-        mu_inv,
+        mu_inv: mats.mu_inv_0,
         pml_cells,
-        eps_phys_re,
-        d_omega_eps,
-        mur_phys: mur,
+        eps_phys_re: mats.eps_phys_re,
+        d_omega_eps: mats.d_omega_eps,
+        mur_phys: mats.mur_phys,
         is_non_symmetric,
     })
 }
@@ -453,8 +464,9 @@ pub fn bloch_fields_cells(
                 };
                 let mut val = [c(0.0, 0.0); 3];
                 let mut cval = [c(0.0, 0.0); 3];
+                let cdofs = asm.ned.cell_dofs(ci);
                 for s in 0..nb {
-                    let coef = x[asm.ned.cell_dofs[ci][s]];
+                    let coef = x[cdofs[s] as usize];
                     for kk in 0..3 {
                         val[kk] += coef * w[s][kk];
                         cval[kk] += coef * cu[s][kk];
@@ -510,12 +522,12 @@ pub fn bloch_fields_cells(
         let h_prefactor = c(0.0, 1.0 / (omega * MU0)) * e_scale;
         let mut h_phys = vec![[c(0.0, 0.0); 3]; nc * nloc];
         for ci in 0..nc {
-            let mui = c(1.0 / asm.mur_phys[ci], 0.0);
+            let mui = c(1.0 / *asm.mur_phys.get_cell(&mesh.cell_labels, ci), 0.0);
             for a in 0..nloc {
                 let idx = ci * nloc + a;
                 let ck = curl_k_phys[idx];
                 h_phys[idx] = if asm.is_non_symmetric {
-                    let mck = crate::mixed_ops::c3_mul_vec(&asm.mu_inv[ci], ck);
+                    let mck = crate::mixed_ops::c3_mul_vec(asm.mu_inv.get_cell(&mesh.cell_labels, ci), ck);
                     [mck[0] * h_prefactor, mck[1] * h_prefactor, mck[2] * h_prefactor]
                 } else {
                     [ck[0] * mui * h_prefactor, ck[1] * mui * h_prefactor, ck[2] * mui * h_prefactor]
@@ -535,9 +547,9 @@ pub fn bloch_fields_cells(
             k_y,
             omega,
             &asm.pml_cells,
-            &asm.eps_phys_re,
-            &asm.d_omega_eps,
-            &asm.mur_phys,
+            asm.eps_phys_re.as_ref(),
+            asm.d_omega_eps.as_ref(),
+            asm.mur_phys.as_ref(),
             true,
         );
 
@@ -747,17 +759,18 @@ pub fn bloch_fields_cells(
         seconds: 0.0,
         diagnostics: Some(diagnostics),
         error_budget: Some(error_budget),
+        extensions: None,
     })
 }
 
 // ------------------------------------------------------------------ Native 3D MixedDiscretisation (`Tet + Prism + Hex`) Bloch solver
 
 /// Solves a 3D `Study::Bloch` problem natively on `Tet + Prism + Hex` (`MixedDiscretisation`).
-pub fn solve_bloch_mixed(mesh: &Mesh, mixed: &MixedDiscretisation, problem: &Problem) -> Result<SolveResult, String> {
+pub fn solve_bloch_mixed(_mesh: &Mesh, mixed: &MixedDiscretisation, problem: &Problem) -> Result<SolveResult, String> {
     let t0 = Instant::now();
     let (asm, ned_mixed) = assemble_bloch_mixed(mixed, problem)?;
     let solved = solve_bloch_eigen(&asm)?;
-    let mut r = bloch_fields_cells_mixed(mesh, mixed, &ned_mixed, problem, &asm, &solved)?;
+    let mut r = bloch_fields_cells_mixed(mixed, &ned_mixed, problem, &asm, &solved)?;
     r.seconds = t0.elapsed().as_secs_f64();
     Ok(r)
 }
@@ -831,12 +844,12 @@ pub fn assemble_bloch_mixed(
     let n = ned.n_dofs;
     let k0 = 2.0 * PI * freq / C0;
     let lambda0 = C0 / freq;
-    let (mut a0_full, a1_full, a2_full) = assemble_bloch_matrices_mixed(
+    let (mut a0_full, a1_full, a2_full) = assemble_bloch_matrices_mixed_ref(
         mesh,
         &ned,
         k0,
-        &mats.eps_0,
-        &mats.mu_inv_0,
+        mats.eps_0.as_ref(),
+        mats.mu_inv_0.as_ref(),
         pml_table.has_any().then_some(&pml_table),
     );
     lap(&mut tl, "bloch3d(mixed): numbering and assembly");
@@ -953,7 +966,6 @@ pub fn assemble_bloch_mixed(
 }
 
 pub fn bloch_fields_cells_mixed(
-    mesh: &Mesh,
     mixed: &MixedDiscretisation,
     ned: &NedMixed,
     problem: &Problem,
@@ -963,10 +975,9 @@ pub fn bloch_fields_cells_mixed(
     if solved.modes.is_empty() {
         return Err("no Bloch modes converged near the target index".into());
     }
-    let (simplex, proj) = MixedToSimplexProjector::from_mesh(mesh, mixed).map_err(|e| e.to_string())?;
+    let space = mixed_output_space(2);
     let isos: Vec<IsoparametricCell> = (0..mixed.n_cells()).map(|ci| IsoparametricCell::from_mesh(mixed, ci)).collect();
-    let nsc = simplex.n_cells();
-    let nloc = 10usize;
+    let nc = mixed.n_cells();
     let omega = (2.0 * PI * asm.freq).max(1e-300);
 
     let mut solutions = Vec::with_capacity(solved.modes.len());
@@ -982,30 +993,38 @@ pub fn bloch_fields_cells_mixed(
         let mut scratch = NedEvalScratch::new();
         let mut w = Vec::new();
         let mut cu = Vec::new();
-        let sampled = proj.sample_simplex_cell_nodes(mixed, 2, |mc, xi| {
-            let jac = eval_cell_basis_3d(mixed, ned, mc, &isos[mc], xi, &mut scratch, &mut w, &mut cu);
-            let cdofs = ned.cell_dofs(mc);
-            let mut val = [c(0.0, 0.0); 3];
-            let mut cval = [c(0.0, 0.0); 3];
-            for (s, &gd) in cdofs.iter().enumerate() {
-                let coef = x[gd];
-                for kk in 0..3 {
-                    val[kk] += coef * w[s][kk];
-                    cval[kk] += coef * cu[s][kk];
+        let (stride, sampled) = sample_mixed_cell_nodes(
+            mixed,
+            space,
+            ([c(f64::NAN, f64::NAN); 3], [c(f64::NAN, f64::NAN); 3]),
+            |mc, iso, refs, dst| {
+                let cdofs = ned.cell_dofs(mc);
+                for (loc_i, xi) in refs.iter().enumerate() {
+                    let jac = eval_cell_basis_3d(mixed, ned, mc, iso, xi, &mut scratch, &mut w, &mut cu);
+                    let mut val = [c(0.0, 0.0); 3];
+                    let mut cval = [c(0.0, 0.0); 3];
+                    for (s, &gd) in cdofs.iter().enumerate() {
+                        let coef = x[gd];
+                        for kk in 0..3 {
+                            val[kk] += coef * w[s][kk];
+                            cval[kk] += coef * cu[s][kk];
+                        }
+                    }
+                    let dy = jac.x[1] - asm.y_min;
+                    let phase_y = (-j_ky * dy).exp();
+                    let ep = [val[0] * phase_y, val[1] * phase_y, val[2] * phase_y];
+                    let ck =
+                        [(cval[0] - j_ky * val[2]) * phase_y, cval[1] * phase_y, (cval[2] + j_ky * val[0]) * phase_y];
+                    dst[loc_i] = (ep, ck);
                 }
-            }
-            let dy = jac.x[1] - asm.y_min;
-            let phase_y = (-j_ky * dy).exp();
-            let ep = [val[0] * phase_y, val[1] * phase_y, val[2] * phase_y];
-            let ck = [(cval[0] - j_ky * val[2]) * phase_y, cval[1] * phase_y, (cval[2] + j_ky * val[0]) * phase_y];
-            (ep, ck)
-        });
+            },
+        );
         let e_phys: Vec<[C; 3]> = sampled.iter().map(|p| p.0).collect();
         let curl_k_phys: Vec<[C; 3]> = sampled.iter().map(|p| p.1).collect();
 
         // Require a clear margin (> 1e-7 rel) before replacing `big` so symmetric twin maxima in
         // periodic unit cells deterministically select the first node across x86_64 and arm64.
-        let big = e_phys.iter().flat_map(|v| v.iter()).cloned().fold(c(0.0, 0.0), |m, z| {
+        let big = e_phys.iter().flat_map(|v| v.iter()).copied().filter(|z| z.is_finite()).fold(c(0.0, 0.0), |m, z| {
             if z.norm() > m.norm() * (1.0 + 1e-7) {
                 z
             } else {
@@ -1014,19 +1033,37 @@ pub fn bloch_fields_cells_mixed(
         });
         let rot = if big.norm() > 0.0 { big.conj() / big.norm() } else { c(1.0, 0.0) };
         let mag: Vec<f64> =
-            e_phys.iter().map(|v| (v[0].norm_sqr() + v[1].norm_sqr() + v[2].norm_sqr()).sqrt()).collect();
-        let mag_xz: Vec<f64> = e_phys.iter().map(|v| (v[0].norm_sqr() + v[2].norm_sqr()).sqrt()).collect();
-        let mag_y: Vec<f64> = e_phys.iter().map(|v| v[1].norm()).collect();
-        let s = 1.0 / mag.iter().cloned().fold(0.0, f64::max).max(1e-300);
-        let avg = |vals: Vec<f64>| node_average(&simplex, &vals.iter().map(|v| v * s).collect::<Vec<f64>>(), 1, 2);
+            e_phys
+                .iter()
+                .map(|v| {
+                    if v[0].is_finite() {
+                        (v[0].norm_sqr() + v[1].norm_sqr() + v[2].norm_sqr()).sqrt()
+                    } else {
+                        f64::NAN
+                    }
+                })
+                .collect();
+        let mag_xz: Vec<f64> = e_phys
+            .iter()
+            .map(|v| if v[0].is_finite() { (v[0].norm_sqr() + v[2].norm_sqr()).sqrt() } else { f64::NAN })
+            .collect();
+        let mag_y: Vec<f64> = e_phys.iter().map(|v| if v[1].is_finite() { v[1].norm() } else { f64::NAN }).collect();
+        let s = 1.0 / mag.iter().copied().filter(|x| x.is_finite()).fold(0.0, f64::max).max(1e-300);
+        let avg = |vals: Vec<f64>| {
+            let scaled: Vec<f64> = vals.iter().map(|&v| if v.is_finite() { v * s } else { f64::NAN }).collect();
+            node_average_mixed(mixed, &scaled, 1, space)
+        };
+        let rot_re = |k: usize| -> Vec<f64> {
+            e_phys.iter().map(|v| if v[k].is_finite() { (v[k] * rot).re } else { f64::NAN }).collect()
+        };
 
         let mut fields = vec![
             Field::scalar("|E|", "a.u.", avg(mag)),
             Field::scalar("|Exz|", "a.u.", avg(mag_xz)),
             Field::scalar("|Ey|", "a.u.", avg(mag_y)),
-            Field::scalar("Re Ex", "a.u.", avg(e_phys.iter().map(|v| (v[0] * rot).re).collect())),
-            Field::scalar("Re Ey", "a.u.", avg(e_phys.iter().map(|v| (v[1] * rot).re).collect())),
-            Field::scalar("Re Ez", "a.u.", avg(e_phys.iter().map(|v| (v[2] * rot).re).collect())),
+            Field::scalar("Re Ex", "a.u.", avg(rot_re(0))),
+            Field::scalar("Re Ey", "a.u.", avg(rot_re(1))),
+            Field::scalar("Re Ez", "a.u.", avg(rot_re(2))),
         ];
         if let Some(o) = so {
             for f in &mut fields {
@@ -1035,22 +1072,23 @@ pub fn bloch_fields_cells_mixed(
         }
 
         let e_scale = rot * s;
-        let mut cells = CellFields::new(&simplex, 2);
+        let mut cells = CellFields::new_mixed(mixed, 2);
         for (k, name) in ["Ex", "Ey", "Ez"].iter().enumerate() {
-            let z: Vec<C> = e_phys.iter().map(|v| v[k] * e_scale).collect();
+            let z: Vec<C> =
+                e_phys.iter().map(|v| if v[k].is_finite() { v[k] * e_scale } else { c(f64::NAN, f64::NAN) }).collect();
             cells.push_complex(*name, "a.u.", z.iter().map(|v| v.re).collect(), z.iter().map(|v| v.im).collect());
         }
 
         let h_prefactor = c(0.0, 1.0 / (omega * MU0)) * e_scale;
-        let mut h_phys = vec![[c(0.0, 0.0); 3]; nsc * nloc];
-        for sc in 0..nsc {
-            let mc = proj.parent_cell(sc);
-            let mui = c(1.0 / asm.mur_phys[mc], 0.0);
-            for a in 0..nloc {
-                let idx = sc * nloc + a;
+        let mut h_phys = vec![[c(f64::NAN, f64::NAN); 3]; nc * stride];
+        for mc in 0..nc {
+            let cell_nloc = lagrange_nloc(mixed.cell_type(mc), space);
+            let mui = c(1.0 / *asm.mur_phys.get_cell(&mixed.cell_labels, mc), 0.0);
+            for a in 0..cell_nloc {
+                let idx = mc * stride + a;
                 let ck = curl_k_phys[idx];
                 h_phys[idx] = if asm.is_non_symmetric {
-                    let mck = crate::mixed_ops::c3_mul_vec(&asm.mu_inv[mc], ck);
+                    let mck = crate::mixed_ops::c3_mul_vec(asm.mu_inv.get_cell(&mixed.cell_labels, mc), ck);
                     [mck[0] * h_prefactor, mck[1] * h_prefactor, mck[2] * h_prefactor]
                 } else {
                     [ck[0] * mui * h_prefactor, ck[1] * mui * h_prefactor, ck[2] * mui * h_prefactor]
@@ -1070,9 +1108,9 @@ pub fn bloch_fields_cells_mixed(
             k_y,
             omega,
             &asm.pml_cells,
-            &asm.eps_phys_re,
-            &asm.d_omega_eps,
-            &asm.mur_phys,
+            asm.eps_phys_re.as_ref(),
+            asm.d_omega_eps.as_ref(),
+            asm.mur_phys.as_ref(),
             true,
         );
 
@@ -1282,5 +1320,6 @@ pub fn bloch_fields_cells_mixed(
         seconds: 0.0,
         diagnostics: Some(diagnostics),
         error_budget: Some(error_budget),
+        extensions: None,
     })
 }

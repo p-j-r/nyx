@@ -184,9 +184,15 @@ pub fn axes_of_3d_periodic(periodic: &[Periodic], mesh: &SimplexMesh) -> ([usize
             c.map(|x| x / n.max(1.0))
         };
         let (a, b) = (centre(&p.source), centre(&p.dest));
-        let d = [(a[0] - b[0]).abs(), (a[1] - b[1]).abs(), (a[2] - b[2]).abs()];
+        let d = [
+            (a[0] - b[0]).abs(),
+            (a[1] - b[1]).abs(),
+            (a[2] - b[2]).abs(),
+        ];
         if d.iter().cloned().fold(0.0, f64::max) > 0.0 {
-            long = (0..3).max_by(|&i, &j| d[i].total_cmp(&d[j])).unwrap_or(long);
+            long = (0..3)
+                .max_by(|&i, &j| d[i].total_cmp(&d[j]))
+                .unwrap_or(long);
         }
     }
     let normal = if long != 2 { 2 } else { 1 };
@@ -230,8 +236,14 @@ mod tests {
     fn local_tensor_follows_the_table() {
         let l = local_tensor(&T);
         // lateral, normal, propagation = x, z, PROP_SIGN y
-        assert_eq!([l[0][0], l[1][1], l[2][2], l[0][1]], [T[0][0], T[2][2], T[1][1], T[0][2]]);
-        assert_eq!([l[0][2], l[1][2]], [PROP_SIGN * T[0][1], PROP_SIGN * T[2][1]]);
+        assert_eq!(
+            [l[0][0], l[1][1], l[2][2], l[0][1]],
+            [T[0][0], T[2][2], T[1][1], T[0][2]]
+        );
+        assert_eq!(
+            [l[0][2], l[1][2]],
+            [PROP_SIGN * T[0][1], PROP_SIGN * T[2][1]]
+        );
     }
 
     #[test]
@@ -244,7 +256,11 @@ mod tests {
                 v
             };
             let (x, z) = (e(0), e(1));
-            let cross = [x[1] * z[2] - x[2] * z[1], x[2] * z[0] - x[0] * z[2], x[0] * z[1] - x[1] * z[0]];
+            let cross = [
+                x[1] * z[2] - x[2] * z[1],
+                x[2] * z[0] - x[0] * z[2],
+                x[0] * z[1] - x[1] * z[0],
+            ];
             let right = cross == e(2);
             assert_eq!(is_left_handed(sign), !right, "sign {sign}");
         }

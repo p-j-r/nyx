@@ -31,13 +31,13 @@ use femcore::edge_mixed::{eval_cell_basis_2d, eval_cell_basis_3d, nedelec_nloc, 
 use femcore::fem::{build_face_to_cell_3d, geometry, quad_rule, quad_rule_collapsed, shape, CurvedTet};
 use femcore::fem_mixed::{
     cell_corner_ref_coords, eval_facet_jacobian, facet_lagrange_shape, facet_rule_mixed, lagrange_shape_into,
-    quad_rule_mixed, IsoparametricCell, MixedLagrangeDofMap,
+    quad_rule_mixed, quad_rules_mixed_table, IsoparametricCell, LagrangeSpace, MixedLagrangeDofMap,
 };
 use femcore::linalg::csr::{c, C};
 use femcore::material::M3;
 use femcore::mesh::mixed::{FacetType, MixedDiscretisation};
-use femcore::props::Pml;
-use nyx_physics::{Discretisation, MixedToSimplexProjector};
+use femcore::props::{CellRef, Pml};
+use nyx_physics::Discretisation;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::f64::consts::PI;
 
@@ -63,18 +63,52 @@ fn eval_sheet2d_loss_uv(sig: &[[C; 2]; 2], eu: C, ev: C) -> f64 {
 }
 
 #[inline]
-fn prolongate_p1_to_order(mesh: &Discretisation, q_p1: Vec<f64>, target_order: usize) -> Vec<f64> {
+fn prolongate_p1_to_order_edges(nv: usize, edges: &[(u32, u32)], q_p1: Vec<f64>, target_order: usize) -> Vec<f64> {
     if target_order <= 1 {
         return q_p1;
     }
-    let nv = mesh.n_points();
-    let edges = mesh.edges();
     let mut out = Vec::with_capacity(nv + edges.len());
     out.extend_from_slice(&q_p1);
     for &(a, b) in edges {
         out.push(0.5 * (q_p1[a as usize] + q_p1[b as usize]));
     }
     out
+}
+
+#[inline]
+fn prolongate_p1_to_order(mesh: &Discretisation, q_p1: Vec<f64>, target_order: usize) -> Vec<f64> {
+    prolongate_p1_to_order_edges(mesh.n_points(), mesh.edges(), q_p1, target_order)
+}
+
+#[inline]
+fn prolongate_p1_to_order_mixed(mixed: &MixedDiscretisation, q_p1: Vec<f64>, target_order: usize) -> Vec<f64> {
+    prolongate_p1_to_order_edges(mixed.n_points(), &mixed.edges, q_p1, target_order)
+}
+
+/// Computes row-sum lumped `Order1` vertex volumes (3D) or areas (2D) on a [`MixedDiscretisation`].
+fn lumped_p1_vertex_mass_mixed(mixed: &MixedDiscretisation) -> Vec<f64> {
+    let nv = mixed.n_points();
+    let mut m_v = vec![0.0_f64; nv];
+    let deg = if mixed.has_curved() { 4 } else { 2 };
+    let rules = quad_rules_mixed_table(deg);
+    let mut sh_n = Vec::new();
+    let mut sh_dn = Vec::new();
+    let mut p1_n = Vec::new();
+    let mut p1_dn = Vec::new();
+    for mc in 0..mixed.n_cells() {
+        let iso = IsoparametricCell::from_mesh(mixed, mc);
+        let rule = &rules[iso.cell_type.code() as usize];
+        let cv = mixed.cell(mc);
+        for (xi, &w_ref) in rule.pts.iter().zip(&rule.w) {
+            let jac = iso.eval_safe_into(xi, &mut sh_n, &mut sh_dn);
+            let wq = w_ref * jac.det.abs();
+            lagrange_shape_into(iso.cell_type, LagrangeSpace::Order1, xi, &mut p1_n, &mut p1_dn);
+            for (a, &v) in cv.iter().enumerate() {
+                m_v[v as usize] += wq * p1_n[a];
+            }
+        }
+    }
+    m_v
 }
 
 /// Computes conservative nodal `Q_opt` (`"W/m^3"`, length `mesh.n_dofs(target_order)`) and total physical
@@ -87,8 +121,8 @@ pub fn compute_3d_heat_source_simplex(
     x_phys: &[C],
     freq_hz: f64,
     pml_cells: &[bool],
-    eps_phys_im: &[M3],
-    mur_phys: &[f64],
+    eps_phys_im: CellRef<'_, M3>,
+    mur_phys: CellRef<'_, f64>,
     pec_labels: &[i32],
     surface_impedance: &[SurfaceImpedanceBc],
     f_ibc_default: f64,
@@ -127,8 +161,8 @@ pub fn compute_3d_heat_source_simplex_ext(
     x_phys: &[C],
     freq_hz: f64,
     pml_cells: &[bool],
-    eps_phys_im: &[M3],
-    mur_phys: &[f64],
+    eps_phys_im: CellRef<'_, M3>,
+    mur_phys: CellRef<'_, f64>,
     pec_labels: &[i32],
     surface_impedance: &[SurfaceImpedanceBc],
     f_ibc_default: f64,
@@ -159,8 +193,9 @@ pub fn compute_3d_heat_source_simplex_ext(
         for &ci in slice {
             let cv = mesh.cell(ci);
             let is_pml = pml_cells.get(ci).copied().unwrap_or(false);
-            let e_im = &eps_phys_im[ci];
+            let e_im = eps_phys_im.get_cell(&mesh.cell_labels, ci);
             let cell_has_loss = !is_pml && e_im.iter().flatten().any(|&v| v.abs() > 0.0);
+            let cdofs = ned.cell_dofs(ci);
             let gid = ned.key_pairs(mesh, ci);
             for b in 0..4 {
                 for k in 0..3 {
@@ -181,7 +216,7 @@ pub fn compute_3d_heat_source_simplex_ext(
                         basis3_keyed(ned.order, &lam, &gq, &gid, &mut w, &mut cu);
                         let mut eq = [c(0.0, 0.0); 3];
                         for s in 0..nb {
-                            let cf = x_phys[ned.cell_dofs[ci][s]];
+                            let cf = x_phys[cdofs[s] as usize];
                             for k in 0..3 {
                                 eq[k] += cf * w[s][k];
                             }
@@ -217,7 +252,7 @@ pub fn compute_3d_heat_source_simplex_ext(
                         basis3_keyed(ned.order, &lam, &gs, &gid, &mut w, &mut cu);
                         let mut eq = [c(0.0, 0.0); 3];
                         for s in 0..nb {
-                            let cf = x_phys[ned.cell_dofs[ci][s]];
+                            let cf = x_phys[cdofs[s] as usize];
                             for k in 0..3 {
                                 eq[k] += cf * w[s][k];
                             }
@@ -423,7 +458,7 @@ pub fn compute_3d_heat_source_simplex_ext(
                     let opp = 6 - lf[0] - lf[1] - lf[2];
                     let p_opp = mesh.point(cv[opp] as usize);
                     let sign = if dot(sub(p_opp, p0), n_hat) >= 0.0 { 1.0 } else { -1.0 };
-                    let sign_inv_mur = sign / mur_phys[ci];
+                    let sign_inv_mur = sign / *mur_phys.get_cell(&mesh.cell_labels, ci);
                     let gid = ned.key_pairs(mesh, ci);
                     let mut gs = [[0.0; 3]; 4];
                     for b in 0..4 {
@@ -457,9 +492,10 @@ pub fn compute_3d_heat_source_simplex_ext(
                     } else {
                         basis3_keyed(ned.order, &lam4, &gs, &gid, &mut w, &mut cu);
                     }
+                    let cdofs = ned.cell_dofs(ci);
                     let mut curl_e = [c(0.0, 0.0); 3];
                     for s in 0..nb {
-                        let cf = x_phys[ned.cell_dofs[ci][s]];
+                        let cf = x_phys[cdofs[s] as usize];
                         curl_e[0] += cf * cu[s][0];
                         curl_e[1] += cf * cu[s][1];
                         curl_e[2] += cf * cu[s][2];
@@ -491,18 +527,16 @@ pub fn compute_3d_heat_source_simplex_ext(
     Ok((q_nodal, p_loss))
 }
 
-/// Computes conservative nodal `Q_opt` (`"W/m^3"`, length `simplex.n_dofs(target_order)`) and total physical
-/// dissipated power `P_loss` (`"W"`) on a 3D `MixedDiscretisation` projected onto `simplex`.
+/// Computes conservative nodal `Q_opt` (`"W/m^3"`, length `mixed.n_dofs_lagrange(target_order)`) and total physical
+/// dissipated power `P_loss` (`"W"`) natively on a 3D `MixedDiscretisation`.
 #[allow(clippy::too_many_arguments)]
 pub fn compute_3d_heat_source_mixed(
     mixed: &MixedDiscretisation,
     ned: &NedMixed,
-    simplex: &Discretisation,
-    proj: &MixedToSimplexProjector,
     x_phys: &[C],
     freq_hz: f64,
     pml_cells: &[bool],
-    eps_phys_im: &[M3],
+    eps_phys_im: CellRef<'_, M3>,
     pec_labels: &[i32],
     surface_impedance: &[SurfaceImpedanceBc],
     f_ibc_default: f64,
@@ -513,8 +547,6 @@ pub fn compute_3d_heat_source_mixed(
     compute_3d_heat_source_mixed_ext(
         mixed,
         ned,
-        simplex,
-        proj,
         x_phys,
         freq_hz,
         pml_cells,
@@ -535,12 +567,10 @@ pub fn compute_3d_heat_source_mixed(
 pub fn compute_3d_heat_source_mixed_ext(
     mixed: &MixedDiscretisation,
     ned: &NedMixed,
-    simplex: &Discretisation,
-    proj: &MixedToSimplexProjector,
     x_phys: &[C],
     freq_hz: f64,
     pml_cells: &[bool],
-    eps_phys_im: &[M3],
+    eps_phys_im: CellRef<'_, M3>,
     pec_labels: &[i32],
     surface_impedance: &[SurfaceImpedanceBc],
     f_ibc_default: f64,
@@ -551,35 +581,22 @@ pub fn compute_3d_heat_source_mixed_ext(
     temperature_field: Option<&[f64]>,
     target_order: usize,
 ) -> Result<(Vec<f64>, f64), String> {
-    let nv_s = simplex.n_points();
-    let nsc = simplex.n_cells();
-    let geo_s = geometry(simplex);
-    let mut m_v = vec![0.0_f64; nv_s];
-    for sc in 0..nsc {
-        let cv = simplex.cell(sc);
-        let vol = geo_s.vol[sc];
-        for &v in cv {
-            m_v[v as usize] += 0.25 * vol;
-        }
-    }
+    let nv = mixed.n_points();
+    let m_v = lumped_p1_vertex_mass_mixed(mixed);
 
     let omega = (2.0 * PI * freq_hz).max(1e-300);
-    let mut b_v = vec![0.0_f64; nv_s];
+    let mut b_v = vec![0.0_f64; nv];
     let mut p_loss = 0.0_f64;
 
     let mut scratch = NedEvalScratch::new();
     let mut w = Vec::new();
     let mut cu = Vec::new();
-
-    // Map each mixed cell to its child simplex vertices for conservative load distribution
-    let mut mixed_cell_subtets: Vec<Vec<usize>> = vec![Vec::new(); mixed.n_cells()];
-    for sc in 0..nsc {
-        mixed_cell_subtets[proj.parent_cell(sc)].push(sc);
-    }
+    let mut p1_n = Vec::new();
+    let mut p1_dn = Vec::new();
 
     for mc in 0..mixed.n_cells() {
         let is_pml = pml_cells.get(mc).copied().unwrap_or(false);
-        let e_im = &eps_phys_im[mc];
+        let e_im = eps_phys_im.get_cell(&mixed.cell_labels, mc);
         if is_pml || !e_im.iter().flatten().any(|&v| v.abs() > 0.0) {
             continue;
         }
@@ -588,9 +605,10 @@ pub fn compute_3d_heat_source_mixed_ext(
         let rule = quad_rule_mixed(iso.cell_type, deg);
         let nb = nedelec_nloc(iso.cell_type, ned.order);
         let cdofs = ned.cell_dofs(mc);
-        let mut p_mc = 0.0_f64;
+        let cv = mixed.cell(mc);
         for (xi, &w_ref) in rule.pts.iter().zip(&rule.w) {
             let jac = eval_cell_basis_3d(mixed, ned, mc, &iso, xi, &mut scratch, &mut w, &mut cu);
+            lagrange_shape_into(iso.cell_type, LagrangeSpace::Order1, xi, &mut p1_n, &mut p1_dn);
             let mut eq = [c(0.0, 0.0); 3];
             for s in 0..nb {
                 let cf = x_phys[cdofs[s]];
@@ -599,15 +617,10 @@ pub fn compute_3d_heat_source_mixed_ext(
                 }
             }
             let wq = w_ref * jac.det.abs();
-            p_mc += wq * eval_quad_loss_3d(omega, e_im, &eq);
-        }
-        p_loss += p_mc;
-        let subtets = &mixed_cell_subtets[mc];
-        let vol_tot: f64 = subtets.iter().map(|&sc| geo_s.vol[sc]).sum::<f64>().max(1e-300);
-        for &sc in subtets {
-            let share = p_mc * (geo_s.vol[sc] / vol_tot);
-            for &v in simplex.cell(sc) {
-                b_v[v as usize] += 0.25 * share;
+            let q_qp = eval_quad_loss_3d(omega, e_im, &eq);
+            p_loss += wq * q_qp;
+            for (a, &v) in cv.iter().enumerate() {
+                b_v[v as usize] += wq * q_qp * p1_n[a];
             }
         }
     }
@@ -733,7 +746,7 @@ pub fn compute_3d_heat_source_mixed_ext(
                     let q_surf = 0.5 * g_eff * e_par2;
                     p_f += wq * q_surf;
                     for (a, &v_id) in fv.iter().enumerate() {
-                        if (v_id as usize) < nv_s {
+                        if (v_id as usize) < nv {
                             b_v[v_id as usize] += wq * q_surf * fvals[a];
                         }
                     }
@@ -799,7 +812,7 @@ pub fn compute_3d_heat_source_mixed_ext(
                     let q_surf = eval_sheet2d_loss_uv(&sig, eu, ev);
                     p_f += wq * q_surf;
                     for (a, &v_id) in fv.iter().enumerate() {
-                        if (v_id as usize) < nv_s {
+                        if (v_id as usize) < nv {
                             b_v[v_id as usize] += wq * q_surf * fvals[a];
                         }
                     }
@@ -814,23 +827,22 @@ pub fn compute_3d_heat_source_mixed_ext(
         let share_tri = pert_ibc_loss_w / (pert_ibc_tris.len() as f64);
         for pt in pert_ibc_tris {
             for &v in &pt.tri {
-                if (v as usize) < nv_s {
+                if (v as usize) < nv {
                     b_v[v as usize] += share_tri / 3.0;
                 }
             }
         }
     }
 
-    let mut q_p1: Vec<f64> =
-        (0..nv_s).map(|v| if m_v[v] > 1e-300 { (b_v[v] / m_v[v]).max(0.0) } else { 0.0 }).collect();
-    let int_s: f64 = (0..nv_s).map(|v| q_p1[v] * m_v[v]).sum();
+    let mut q_p1: Vec<f64> = (0..nv).map(|v| if m_v[v] > 1e-300 { (b_v[v] / m_v[v]).max(0.0) } else { 0.0 }).collect();
+    let int_s: f64 = (0..nv).map(|v| q_p1[v] * m_v[v]).sum();
     if int_s > 1e-300 && p_loss > 0.0 {
         let scale = p_loss / int_s;
         for qv in &mut q_p1 {
             *qv *= scale;
         }
     }
-    Ok((prolongate_p1_to_order(simplex, q_p1, target_order), p_loss))
+    Ok((prolongate_p1_to_order_mixed(mixed, q_p1, target_order), p_loss))
 }
 
 /// Computes conservative nodal `Q_opt` (`"W/m^3"`, normalized to 1 W axial guided Poynting power,
@@ -1116,14 +1128,12 @@ pub fn compute_2d_waveguide_heat_source_simplex(
     Ok(out)
 }
 
-/// Mixed-cell (`Tri + Quad`) 2D waveguide `Q_opt` (`"W/m^3"`, 1 W guided power normalization) projected onto `simplex`.
+/// Native mixed-cell (`Tri + Quad`) 2D waveguide `Q_opt` (`"W/m^3"`, 1 W guided power normalization).
 #[allow(clippy::too_many_arguments)]
 pub fn compute_2d_waveguide_heat_source_mixed(
     mixed: &MixedDiscretisation,
     ned: &NedMixed,
     phi_map: &MixedLagrangeDofMap,
-    simplex: &Discretisation,
-    proj: &MixedToSimplexProjector,
     problem: &Problem,
     freq_hz: f64,
     neff: &[C],
@@ -1135,17 +1145,8 @@ pub fn compute_2d_waveguide_heat_source_mixed(
     if n_modes == 0 {
         return Ok(Vec::new());
     }
-    let nv_s = simplex.n_points();
-    let nsc = simplex.n_cells();
-    let geo_s = geometry(simplex);
-    let mut m_v = vec![0.0_f64; nv_s];
-    let mut mixed_subtris: Vec<Vec<usize>> = vec![Vec::new(); mixed.n_cells()];
-    for sc in 0..nsc {
-        mixed_subtris[proj.parent_cell(sc)].push(sc);
-        for &v in simplex.cell(sc) {
-            m_v[v as usize] += geo_s.vol[sc] / 3.0;
-        }
-    }
+    let nv = mixed.n_points();
+    let m_v = lumped_p1_vertex_mass_mixed(mixed);
 
     let omega = (2.0 * PI * freq_hz).max(1e-300);
     let k0 = omega / C0;
@@ -1155,7 +1156,7 @@ pub fn compute_2d_waveguide_heat_source_mixed(
 
     let mut p_y = vec![0.0_f64; n_modes];
     let mut u_e = vec![0.0_f64; n_modes];
-    let mut b_modes = vec![vec![0.0_f64; nv_s]; n_modes];
+    let mut b_modes = vec![vec![0.0_f64; nv]; n_modes];
     let mut p_loss_raw = vec![0.0_f64; n_modes];
 
     let mut scratch = NedEvalScratch::new();
@@ -1163,6 +1164,8 @@ pub fn compute_2d_waveguide_heat_source_mixed(
     let mut curl = Vec::new();
     let mut nv_sh = Vec::new();
     let mut dxi_sh = Vec::new();
+    let mut p1_n = Vec::new();
+    let mut p1_dn = Vec::new();
     let mut gn = Vec::new();
 
     for mc in 0..mixed.n_cells() {
@@ -1173,18 +1176,21 @@ pub fn compute_2d_waveguide_heat_source_mixed(
         let rule = quad_rule_mixed(iso.cell_type, if iso.curved { 6 } else { 4 });
         let cdofs = ned.cell_dofs(mc);
         let pd = phi_map.cell_dofs(mc);
+        let cv = mixed.cell(mc);
         let nloc_e = cdofs.len();
         let nl = pd.len();
         gn.resize(nl, [0.0; 2]);
-        let er = &mats.eps_phys_re[mc];
-        let e_im = &mats.eps_phys_im[mc];
+        let er = mats.eps_phys_re.get_cell(&mixed.cell_labels, mc);
+        let e_im = mats.eps_phys_im.get_cell(&mixed.cell_labels, mc);
         let has_im = e_im.iter().flatten().any(|&v| v.abs() > 0.0);
-        let inv_om_mu = 1.0 / (omega * MU0 * mats.mur_phys[mc]);
-        let mut cell_loss = vec![0.0_f64; n_modes];
+        let inv_om_mu = 1.0 / (omega * MU0 * *mats.mur_phys.get_cell(&mixed.cell_labels, mc));
 
         for (xi, &w_ref) in rule.pts.iter().zip(&rule.w) {
             let jac = eval_cell_basis_2d(mixed, ned, mc, &iso, xi, &mut scratch, &mut w, &mut curl);
             lagrange_shape_into(iso.cell_type, phi_map.space, xi, &mut nv_sh, &mut dxi_sh);
+            if has_im {
+                lagrange_shape_into(iso.cell_type, LagrangeSpace::Order1, xi, &mut p1_n, &mut p1_dn);
+            }
             for a in 0..nl {
                 let g3 = jac.map_grad(dxi_sh[a]);
                 gn[a] = [g3[0], g3[1]];
@@ -1219,19 +1225,10 @@ pub fn compute_2d_waveguide_heat_source_mixed(
                 }
                 u_e[j] += 0.25 * EPS0 * e_eps_e * wq;
                 if has_im {
-                    cell_loss[j] += wq * eval_quad_loss_3d(omega, e_im, &eq);
-                }
-            }
-        }
-        if has_im {
-            let subtris = &mixed_subtris[mc];
-            let area_tot: f64 = subtris.iter().map(|&sc| geo_s.vol[sc]).sum::<f64>().max(1e-300);
-            for j in 0..n_modes {
-                p_loss_raw[j] += cell_loss[j];
-                for &sc in subtris {
-                    let share = cell_loss[j] * (geo_s.vol[sc] / area_tot);
-                    for &v in simplex.cell(sc) {
-                        b_modes[j][v as usize] += share / 3.0;
+                    let q_qp = eval_quad_loss_3d(omega, e_im, &eq);
+                    p_loss_raw[j] += wq * q_qp;
+                    for (a, &v) in cv.iter().enumerate() {
+                        b_modes[j][v as usize] += wq * q_qp * p1_n[a];
                     }
                 }
             }
@@ -1328,10 +1325,10 @@ pub fn compute_2d_waveguide_heat_source_mixed(
                             let ey = j_beta * phi_q;
                             let q_line = 0.5 * g_eff * (e_tan.norm_sqr() + ey.norm_sqr());
                             p_loss_raw[j] += ds * q_line;
-                            if (fv[0] as usize) < nv_s {
+                            if (fv[0] as usize) < nv {
                                 b_modes[j][fv[0] as usize] += ds * q_line * fn1[0];
                             }
-                            if (fv[1] as usize) < nv_s {
+                            if (fv[1] as usize) < nv {
                                 b_modes[j][fv[1] as usize] += ds * q_line * fn1[1];
                             }
                         }
@@ -1407,10 +1404,10 @@ pub fn compute_2d_waveguide_heat_source_mixed(
                             let ev = j_beta * phi_q;
                             let q_line = eval_sheet2d_loss_uv(&sig, eu, ev);
                             p_loss_raw[j] += ds * q_line;
-                            if (fv[0] as usize) < nv_s {
+                            if (fv[0] as usize) < nv {
                                 b_modes[j][fv[0] as usize] += ds * q_line * fn1[0];
                             }
-                            if (fv[1] as usize) < nv_s {
+                            if (fv[1] as usize) < nv {
                                 b_modes[j][fv[1] as usize] += ds * q_line * fn1[1];
                             }
                         }
@@ -1425,14 +1422,15 @@ pub fn compute_2d_waveguide_heat_source_mixed(
         let norm_power = if p_y[j].abs() > 1e-30 { p_y[j].abs() } else { u_e[j].max(1e-300) };
         let scale2 = 1.0 / norm_power;
         let q_p1: Vec<f64> =
-            (0..nv_s).map(|v| if m_v[v] > 1e-300 { (b_modes[j][v] * scale2 / m_v[v]).max(0.0) } else { 0.0 }).collect();
-        out.push((prolongate_p1_to_order(simplex, q_p1, problem.order), p_loss_raw[j] * scale2));
+            (0..nv).map(|v| if m_v[v] > 1e-300 { (b_modes[j][v] * scale2 / m_v[v]).max(0.0) } else { 0.0 }).collect();
+        out.push((prolongate_p1_to_order_mixed(mixed, q_p1, problem.order), p_loss_raw[j] * scale2));
     }
     Ok(out)
 }
 
 fn axisym_finalize_heat_source(
-    simplex: &Discretisation,
+    nv: usize,
+    edges: &[(u32, u32)],
     m_v: &[f64],
     b_modes: &[Vec<f64>],
     p_theta: &[f64],
@@ -1441,7 +1439,6 @@ fn axisym_finalize_heat_source(
     modes: &crate::axisym::AxiModes,
     order: usize,
 ) -> Vec<(Vec<f64>, f64)> {
-    let nv = simplex.n_points();
     b_modes
         .iter()
         .enumerate()
@@ -1454,7 +1451,7 @@ fn axisym_finalize_heat_source(
             let scale = 1.0 / norm_power;
             let q_p1: Vec<f64> =
                 (0..nv).map(|v| if m_v[v] > 1e-300 { (bm[v] * scale / m_v[v]).max(0.0) } else { 0.0 }).collect();
-            (prolongate_p1_to_order(simplex, q_p1, order), p_loss_raw[j] * scale)
+            (prolongate_p1_to_order_edges(nv, edges, q_p1, order), p_loss_raw[j] * scale)
         })
         .collect()
 }
@@ -1655,7 +1652,17 @@ pub fn compute_2d_axisym_heat_source_simplex(
         }
     }
 
-    Ok(axisym_finalize_heat_source(mesh, &m_v, &b_modes, &p_theta, &u_em, &p_loss_raw, modes, problem.order))
+    Ok(axisym_finalize_heat_source(
+        mesh.n_points(),
+        mesh.edges(),
+        &m_v,
+        &b_modes,
+        &p_theta,
+        &u_em,
+        &p_loss_raw,
+        modes,
+        problem.order,
+    ))
 }
 
 /// Native mixed-cell (`Tri`/`Quad`, straight & curved) conservative nodal `Q_opt` (`"W/m^3"`) and total
@@ -1664,7 +1671,6 @@ pub fn compute_2d_axisym_heat_source_mixed(
     mixed: &MixedDiscretisation,
     ned: &NedMixed,
     phi_map: &MixedLagrangeDofMap,
-    simplex: &Discretisation,
     problem: &Problem,
     modes: &crate::axisym::AxiModes,
 ) -> Result<Vec<(Vec<f64>, f64)>, String> {
@@ -1672,7 +1678,7 @@ pub fn compute_2d_axisym_heat_source_mixed(
     if n_modes == 0 {
         return Ok(Vec::new());
     }
-    let nv_s = simplex.n_points();
+    let nv = mixed.n_points();
     let nc = mixed.n_cells();
     let mats = crate::mixed_ops::MixedCellMaterials::from_problem(mixed, problem)?;
     let pml_cells: Vec<bool> =
@@ -1682,10 +1688,10 @@ pub fn compute_2d_axisym_heat_source_mixed(
     let r_tol = 1e-11 * extent;
     let m_abs_round = modes.m.abs().round() as i64;
 
-    let mut m_v = vec![0.0_f64; nv_s];
+    let mut m_v = vec![0.0_f64; nv];
     let mut p_theta = vec![0.0_f64; n_modes];
     let mut u_em = vec![0.0_f64; n_modes];
-    let mut b_modes = vec![vec![0.0_f64; nv_s]; n_modes];
+    let mut b_modes = vec![vec![0.0_f64; nv]; n_modes];
     let mut p_loss_raw = vec![0.0_f64; n_modes];
 
     let mut scratch = NedEvalScratch::new();
@@ -1707,7 +1713,9 @@ pub fn compute_2d_axisym_heat_source_mixed(
         let cdofs = ned.cell_dofs(ci);
         let pd = phi_map.cell_dofs(ci);
         let is_pml = pml_cells[ci];
-        let (er_w, eim_w, mur) = (&mats.eps_phys_re[ci], &mats.eps_phys_im[ci], mats.mur_phys[ci]);
+        let er_w = mats.eps_phys_re.get_cell(&mixed.cell_labels, ci);
+        let eim_w = mats.eps_phys_im.get_cell(&mixed.cell_labels, ci);
+        let mur = *mats.mur_phys.get_cell(&mixed.cell_labels, ci);
         let has_im = !is_pml && eim_w.iter().flatten().any(|&v| v.abs() > 0.0);
 
         for (xi, &wq) in qrule.pts.iter().zip(&qrule.w) {
@@ -1724,7 +1732,7 @@ pub fn compute_2d_axisym_heat_source_mixed(
             );
             for a in 0..p1_vals.len() {
                 let vid = cv[a] as usize;
-                if vid < nv_s {
+                if vid < nv {
                     m_v[vid] += dv * p1_vals[a];
                 }
             }
@@ -1790,7 +1798,7 @@ pub fn compute_2d_axisym_heat_source_mixed(
                     p_loss_raw[j] += dv * q_vol;
                     for a in 0..p1_vals.len() {
                         let vid = cv[a] as usize;
-                        if vid < nv_s {
+                        if vid < nv {
                             b_modes[j][vid] += dv * q_vol * p1_vals[a];
                         }
                     }
@@ -1901,10 +1909,10 @@ pub fn compute_2d_axisym_heat_source_mixed(
                         let eu = er * tau[0] + ez * tau[1];
                         let q_line = (0.5 * g_eff * (eu.norm_sqr() + et.norm_sqr())).max(0.0);
                         p_loss_raw[j] += dv_edge * q_line;
-                        if (key.0 as usize) < nv_s {
+                        if (key.0 as usize) < nv {
                             b_modes[j][key.0 as usize] += dv_edge * q_line * fn1[0];
                         }
-                        if (key.1 as usize) < nv_s {
+                        if (key.1 as usize) < nv {
                             b_modes[j][key.1 as usize] += dv_edge * q_line * fn1[1];
                         }
                     }
@@ -1984,10 +1992,10 @@ pub fn compute_2d_axisym_heat_source_mixed(
                         let eu = er * tau[0] + ez * tau[1];
                         let q_line = eval_sheet2d_loss_uv(&sig, eu, et);
                         p_loss_raw[j] += dv_edge * q_line;
-                        if (fv[0] as usize) < nv_s {
+                        if (fv[0] as usize) < nv {
                             b_modes[j][fv[0] as usize] += dv_edge * q_line * fn1[0];
                         }
-                        if (fv[1] as usize) < nv_s {
+                        if (fv[1] as usize) < nv {
                             b_modes[j][fv[1] as usize] += dv_edge * q_line * fn1[1];
                         }
                     }
@@ -1996,5 +2004,15 @@ pub fn compute_2d_axisym_heat_source_mixed(
         }
     }
 
-    Ok(axisym_finalize_heat_source(simplex, &m_v, &b_modes, &p_theta, &u_em, &p_loss_raw, modes, problem.order))
+    Ok(axisym_finalize_heat_source(
+        nv,
+        &mixed.edges,
+        &m_v,
+        &b_modes,
+        &p_theta,
+        &u_em,
+        &p_loss_raw,
+        modes,
+        problem.order,
+    ))
 }

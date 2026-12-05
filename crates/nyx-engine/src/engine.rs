@@ -154,6 +154,85 @@ fn worker_words(w: &crate::jobs::WorkerRun) -> String {
     }
 }
 
+/// Upper DOF budget for running allowlisted steady/modal local solves directly in-process instead of spawning a worker.
+pub const LOCAL_FAST_PATH_MAX_DOFS: usize = 5_000;
+
+pub(crate) fn allowlisted_local_fast_path_study(physics: &str, study: &str) -> bool {
+    matches!(
+        (physics, study),
+        ("dfs", "electrostatic" | "heat_stationary" | "conduction" | "magnetostatic")
+            | ("sms", "static")
+            | ("ems", "modes")
+    )
+}
+
+pub(crate) fn estimated_dofs_for_chain(project: &Project, chain: &[String], mesh: &nyx_physics::Mesh) -> usize {
+    let n_v = mesh.n_points();
+    let n_c = mesh.n_cells();
+    let dim = mesh.dim().max(1);
+    let mut total = 0usize;
+    for code in chain {
+        let Some(spec) = project.spec(code) else {
+            return usize::MAX;
+        };
+        if !allowlisted_local_fast_path_study(&spec.physics, &spec.study.kind) {
+            return usize::MAX;
+        }
+        let ord = spec.order.max(1) as usize;
+        let est = match (spec.physics.as_str(), spec.study.kind.as_str()) {
+            ("dfs", _) => {
+                if ord <= 1 {
+                    n_v
+                } else if ord == 2 {
+                    if dim <= 2 {
+                        n_v.saturating_mul(2).saturating_add(n_c)
+                    } else {
+                        n_v.saturating_add(3usize.saturating_mul(n_c))
+                    }
+                } else {
+                    n_v.saturating_add(ord.saturating_mul(ord).saturating_mul(n_c))
+                }
+            }
+            ("sms", "static") => {
+                let base = if ord <= 1 {
+                    n_v
+                } else if dim <= 2 {
+                    n_v.saturating_mul(2).saturating_add(n_c)
+                } else {
+                    n_v.saturating_add(3usize.saturating_mul(n_c))
+                };
+                dim.saturating_mul(base)
+            }
+            ("ems", "modes") => {
+                if ord <= 1 {
+                    3usize.saturating_mul(n_c).saturating_add(n_v)
+                } else {
+                    12usize.saturating_mul(n_c).saturating_add(n_v)
+                }
+            }
+            _ => return usize::MAX,
+        };
+        total = total.saturating_add(est);
+    }
+    total
+}
+
+pub(crate) fn can_use_local_fast_path(
+    project: &Project,
+    chain: &[String],
+    mesh: &nyx_physics::Mesh,
+    isolate_locked: bool,
+    explicit_isolate: Option<bool>,
+) -> bool {
+    !isolate_locked
+        && explicit_isolate.is_none()
+        && std::env::var_os("NYX_WORKER_DRILL").is_none()
+        && project.coupled_loop.is_none()
+        && !chain.is_empty()
+        && !chain.iter().any(|c| project.has_own_mesh(c))
+        && estimated_dofs_for_chain(project, chain, mesh) <= LOCAL_FAST_PATH_MAX_DOFS
+}
+
 fn hash_of(text: &str) -> String {
     nyx_store::util::hash_bytes(text.as_bytes())
 }
@@ -174,8 +253,17 @@ impl Engine {
         let mut e = Engine::with(crate::registry(), Arc::new(FemcoreMesher));
         e.isolable = true;
         let (lib, notes) = crate::materials::load_library(&crate::materials::default_dirs());
-        e.set_base_library_arc(Arc::new(lib));
+        e.set_base_library_arc(Arc::new(femcore::material::BaseLibrary::from_library(lib).to_library()));
         e.library_notes = notes;
+        e
+    }
+
+    /// Creates an engine sharing a pre-loaded base material library and hash without re-reading
+    /// `materials/*.toml` from disk or re-hashing them.
+    pub fn with_base_library(base_library: Arc<femcore::material::Library>, base_library_hash: String) -> Engine {
+        let mut e = Engine::with(crate::registry(), Arc::new(FemcoreMesher));
+        e.isolable = true;
+        e.set_base_library_with_hash(base_library, base_library_hash);
         e
     }
 
@@ -361,8 +449,17 @@ impl Engine {
         }
     }
 
-    pub(crate) fn base_library(&self) -> &Arc<femcore::material::Library> {
+    pub fn base_library(&self) -> &Arc<femcore::material::Library> {
         &self.base_library
+    }
+
+    pub fn base_library_hash(&self) -> &str {
+        &self.base_library_hash
+    }
+
+    pub fn set_base_library_with_hash(&mut self, library: Arc<femcore::material::Library>, hash: String) {
+        self.base_library_hash = hash;
+        self.base_library = library;
     }
 
     pub(crate) fn set_base_library_arc(&mut self, library: Arc<femcore::material::Library>) {
@@ -533,6 +630,25 @@ impl Engine {
         self.last_results_h5 = None;
         self.stages.clear();
         self.sweep_previews.clear();
+    }
+
+    /// Validates and replaces or inserts the problem spec of `id` without JSON round-tripping.
+    pub fn set_problem_typed(&mut self, id: &str, spec: nyx_physics::ProblemSpec) -> Result<(), Error> {
+        let p = crate::physics_for(&self.registry, id)?;
+        if spec.physics != id {
+            return Err(Error::invalid(format!("the problem is for '{}', not '{id}'", spec.physics)));
+        }
+        nyx_physics::validate_spec(p, &spec)?;
+        match self.project.spec_mut(id) {
+            Some(s) => *s = spec,
+            None => {
+                self.project.physics.push(spec);
+                if self.project.active.is_none() {
+                    self.project.active = Some(id.to_string());
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The mesh if one has been built for the current geometry and settings.
@@ -711,14 +827,15 @@ impl Engine {
         // in a worker process (P4)? the library the worker is given is the one this job would have used
         // asked for in the request, it must be possible or the request fails with the reason; only by the engine's default, a solve that cannot
         // be isolated (no worker, another registry or mesher, no HDF5) runs in this process as before
+        let explicit_isolate = opts.isolate;
+        let isolate_locked = self.isolate_locked;
         let explicit = self.isolate_locked || opts.isolate == Some(true) || explicit_shared;
+        let job_root = self.job_root();
         let remote = if self.isolate_locked || shared_q.is_some() || opts.isolate.unwrap_or(self.isolate_default) {
             let why_not = if self.worker.is_none() {
                 Some("this engine has no worker program (`Engine::set_worker`: nyx and nyx-mcp use themselves)")
             } else if !self.isolable {
                 Some("this engine has a registry or mesher of its own, which a worker process cannot rebuild")
-            } else if !project.mesh_by_physics.is_empty() {
-                Some("a project with per-physics meshes (`mesh_by_physics`) is solved in this process")
             } else if cfg!(not(feature = "hdf5")) {
                 Some("this build has no HDF5 support, which the worker needs to hand its results back")
             } else {
@@ -728,13 +845,14 @@ impl Engine {
                 (None, Some(worker)) => Some(crate::worker::RemoteSpec {
                     worker,
                     project_json: project.to_json(),
-                    materials: crate::worker::material_texts(&library),
+                    materials: crate::worker::material_texts_for_project(&project, &library),
                     targets: targets.clone(),
                     warm: None,
                     save_fields,
                     post_analyses: post_analyses.clone(),
                     retain_amr_data,
                     path_roots: self.path_roots.clone(),
+                    job_root,
                 }),
                 (Some(why), _) if explicit => return Err(Error::invalid(format!("`isolate` is not possible: {why}"))),
                 _ => None,
@@ -816,12 +934,16 @@ impl Engine {
                     None => None,
                 };
                 let mut warm_done: Option<crate::reuse::WarmDone> = None;
-                let mut own_models: BTreeMap<String, Arc<MeshedModel>> = BTreeMap::new();
-                let (results, failed, worker, fields_saved, post_out) = match &remote {
+                let own_models: BTreeMap<String, Arc<MeshedModel>>;
+                let run_in_worker = remote.as_ref().filter(|_| {
+                    !can_use_local_fast_path(&project, &chain, model.mesh(), isolate_locked, explicit_isolate)
+                });
+                let (results, failed, worker, fields_saved, post_out, staged_h5) = match run_in_worker {
                     None => {
                         let base = model.clone();
+                        let need_cell_fields_for_post = !post_analyses.is_empty();
                         let run = |progress: Arc<femcore::progress::Progress>| {
-                            let out = crate::solve::run_chain_models(
+                            let out = crate::solve::run_chain_models_opts(
                                 &registry,
                                 &project,
                                 base.clone(),
@@ -829,6 +951,8 @@ impl Engine {
                                 &library,
                                 progress,
                                 retain_amr_data,
+                                save_fields,
+                                need_cell_fields_for_post,
                                 mesher.as_ref(),
                             );
                             (out.model, out.results, out.failed, out.models)
@@ -894,7 +1018,7 @@ impl Engine {
                                 }
                             }
                         }
-                        (r, f, None, save_fields, pa_out)
+                        (r, f, None, save_fields, pa_out, None)
                     }
                     Some(spec) => {
                         let mut spec_w = spec.clone();
@@ -908,10 +1032,11 @@ impl Engine {
                                 calls: done.warm_calls.clone(),
                             });
                         }
-                        let (next_model, r, f, w, fs, pa) =
+                        let (next_model, own_m, r, f, w, fs, pa, staged_h5) =
                             apply_remote_done(done, model, &registry, &project, &chain, &progress)?;
                         model = next_model;
-                        (r, f, w, fs, pa)
+                        own_models = own_m;
+                        (r, f, w, fs, pa, staged_h5)
                     }
                 };
                 finish_solved(
@@ -922,6 +1047,7 @@ impl Engine {
                     worker,
                     fields_saved,
                     post_out,
+                    staged_h5,
                     &stages,
                     &solve_keys,
                     &chain,
@@ -1000,6 +1126,7 @@ impl Engine {
             post_analyses: opts.post_analyses.clone(),
             retain_amr_data: opts.retain_amr_data || self.project.mesh.retain_amr_data,
             path_roots: self.path_roots.clone(),
+            job_root: None,
         };
         let item = crate::shared_queue::NewItem {
             owner: self.owner.clone(),
@@ -1242,10 +1369,23 @@ impl Engine {
             }
             (
                 Pending::Solve { key, keys, project, .. },
-                Ok(JobOutput::Solved { model, models, results, failed, worker, fields_saved, post_analyses, .. }),
+                Ok(JobOutput::Solved {
+                    model,
+                    models,
+                    results,
+                    failed,
+                    worker,
+                    fields_saved,
+                    post_analyses,
+                    staged_h5,
+                    ..
+                }),
             ) => {
                 let (cells, dim) = (model.mesh().n_cells() as u64, model.mesh().dim() as u8);
-                let mesh = model.solver_mesh();
+                let mesh = {
+                    let refs: Vec<(String, &SolveResult)> = results.iter().map(|r| (r.physics.clone(), r)).collect();
+                    crate::meshing::snapshot_mixed_mesh(&model, &refs, &models).0
+                };
                 let solved_on = model.clone();
                 self.install_model(key, model);
                 // a job that finishes after the project changed, or after a newer job of the same physics, must not replace a result that is
@@ -1291,7 +1431,7 @@ impl Engine {
                     return Err(e);
                 }
                 self.learn(&project, &results, cells, dim, &worker);
-                let run = self.record_with_options(
+                let run = self.record_with_staged_h5(
                     &project,
                     RunOutcome::Solved(&results),
                     seconds,
@@ -1299,7 +1439,9 @@ impl Engine {
                     Some(mesh),
                     fields_saved,
                     &post_analyses,
+                    staged_h5.as_deref().filter(|s| s.fields_saved() == fields_saved).map(|s| s.path()),
                 );
+                drop(staged_h5);
                 let run_id = run["id"].as_str().map(str::to_string);
                 self.last_results_h5 = run_id
                     .as_deref()
@@ -1404,7 +1546,7 @@ impl Engine {
                 // newer one, or cancelled in the queue) never ran, so it leaves no record
                 let never_ran = matches!(e, Error::Cancelled) && log.is_empty() && seconds == 0.0;
                 if !never_ran {
-                    let mesh = self.model.as_ref().map(|(_, m)| m.solver_mesh());
+                    let mesh = self.model.as_ref().map(|(_, m)| m.mixed_mesh());
                     let _ = self.record(&project, RunOutcome::Failed(&e), seconds, &log, mesh);
                 }
                 Err(e)
@@ -1483,7 +1625,7 @@ impl Engine {
         outcome: RunOutcome,
         seconds: f64,
         log: &[String],
-        mesh: Option<Arc<femcore::mesh::SimplexMesh>>,
+        mesh: Option<Arc<femcore::mesh::MixedDiscretisation>>,
     ) -> Value {
         self.record_with_options(project, outcome, seconds, log, mesh, true, &[])
     }
@@ -1495,16 +1637,31 @@ impl Engine {
         outcome: RunOutcome,
         seconds: f64,
         log: &[String],
-        mesh: Option<Arc<femcore::mesh::SimplexMesh>>,
+        mesh: Option<Arc<femcore::mesh::MixedDiscretisation>>,
         fields_saved: bool,
         post_analyses: &[Value],
+    ) -> Value {
+        self.record_with_staged_h5(project, outcome, seconds, log, mesh, fields_saved, post_analyses, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_with_staged_h5(
+        &mut self,
+        project: &Project,
+        outcome: RunOutcome,
+        seconds: f64,
+        log: &[String],
+        mesh: Option<Arc<femcore::mesh::MixedDiscretisation>>,
+        fields_saved: bool,
+        post_analyses: &[Value],
+        staged_h5: Option<&std::path::Path>,
     ) -> Value {
         let script = self.script.clone();
         match self.link.as_mut() {
             None => Value::Null,
             Some(l) => {
                 l.script = script;
-                match l.record_with_options(
+                match l.record_with_staged_h5(
                     project,
                     outcome,
                     seconds,
@@ -1512,12 +1669,20 @@ impl Engine {
                     mesh.as_deref(),
                     fields_saved,
                     post_analyses,
+                    staged_h5,
                 ) {
                     Ok(r) => json!({ "id": r.id, "version": r.version, "status": r.status }),
                     Err(e) => json!({ "error": e.to_string() }),
                 }
             }
         }
+    }
+
+    pub(crate) fn job_root(&self) -> Option<PathBuf> {
+        self.workspace
+            .as_ref()
+            .map(|w| w.join(".tmp-jobs"))
+            .or_else(|| self.link.as_ref().map(|l| l.dir.root.join(".tmp-jobs")))
     }
 
     /// Mesh now (start and wait).
@@ -1606,19 +1771,33 @@ fn apply_remote_done(
     project: &Project,
     chain: &[String],
     progress: &Arc<femcore::progress::Progress>,
-) -> Result<(Arc<MeshedModel>, Vec<SolveResult>, Option<Error>, Option<crate::jobs::WorkerRun>, bool, Vec<Value>), Error>
-{
+) -> Result<
+    (
+        Arc<MeshedModel>,
+        BTreeMap<String, Arc<MeshedModel>>,
+        Vec<SolveResult>,
+        Option<Error>,
+        Option<crate::jobs::WorkerRun>,
+        bool,
+        Vec<Value>,
+        Option<crate::worker::StagedJobH5>,
+    ),
+    Error,
+> {
     {
         // the last word of the log: what the process cost (the log shown is the worker's, mirrored, until now)
         let _installed = femcore::progress::install(progress);
         femcore::progress::note(format!("worker process: {}", worker_words(&done.run)));
     }
+    let mut own_models: BTreeMap<String, Arc<MeshedModel>> = BTreeMap::new();
     if done.fields_saved {
         if let Some(m) = &done.mesh {
-            if !crate::worker::same_mesh(m, &model.solver_mesh()) {
-                if crate::amr::project_uses_amr(project, chain) && m.dim == model.solver_mesh().dim {
+            let made = model.mixed_mesh();
+            let matches_native = crate::worker::same_mixed_mesh(m, &made);
+            if !matches_native {
+                if crate::amr::project_uses_amr(project, chain) && m.dim == made.dim {
                     model = Arc::new(
-                        MeshedModel::new_swept(
+                        MeshedModel::from_mixed_swept(
                             m.clone(),
                             model.evaluated().clone(),
                             model.labels().clone(),
@@ -1633,6 +1812,13 @@ fn apply_remote_done(
                 }
             }
         }
+        for (code, m) in done.meshes {
+            let sweep_axis =
+                project.mesh_for(&code).sweep.as_ref().map(|_| project.mesh_for(&code).resolved_sweep_axis());
+            let own_model =
+                MeshedModel::from_mixed_swept(m, model.evaluated().clone(), model.labels().clone(), sweep_axis)?;
+            own_models.insert(code, Arc::new(own_model));
+        }
     }
     // in the order they were solved, which the file does not keep
     let order: Vec<String> =
@@ -1642,11 +1828,13 @@ fn apply_remote_done(
     stored.sort_by_key(|(code, _)| order.iter().position(|o| o == code).unwrap_or(usize::MAX));
     Ok((
         model,
+        own_models,
         stored.into_iter().map(|(_, r)| r).collect(),
         done.failed,
         Some(done.run),
         done.fields_saved,
         done.post_analyses,
+        done.staged_h5,
     ))
 }
 
@@ -1659,6 +1847,7 @@ fn finish_solved(
     worker: Option<crate::jobs::WorkerRun>,
     fields_saved: bool,
     post_analyses: Vec<Value>,
+    staged_h5: Option<crate::worker::StagedJobH5>,
     stages: &Stages,
     solve_keys: &BTreeMap<String, String>,
     chain: &[String],
@@ -1694,7 +1883,17 @@ fn finish_solved(
             l.mine.set(d);
         }
     }
-    Ok(JobOutput::Solved { model, models: own_models, results, failed, worker, reuse, fields_saved, post_analyses })
+    Ok(JobOutput::Solved {
+        model,
+        models: own_models,
+        results,
+        failed,
+        worker,
+        reuse,
+        fields_saved,
+        post_analyses,
+        staged_h5: staged_h5.map(Box::new),
+    })
 }
 
 enum SharedPhase {
@@ -1863,25 +2062,20 @@ impl SharedSolve {
                             bytes: done.warm_out.clone().map(Arc::new),
                             calls: done.warm_calls.clone(),
                         });
-                        let (next_model, results, failed, worker, fields_saved, post_out) = match apply_remote_done(
-                            done,
-                            model,
-                            &self.registry,
-                            &self.project,
-                            &self.chain,
-                            progress,
-                        ) {
-                            Ok(v) => v,
-                            Err(e) => return PollStep::done(Err(e)),
-                        };
+                        let (next_model, own_models, results, failed, worker, fields_saved, post_out, staged_h5) =
+                            match apply_remote_done(done, model, &self.registry, &self.project, &self.chain, progress) {
+                                Ok(v) => v,
+                                Err(e) => return PollStep::done(Err(e)),
+                            };
                         return PollStep::done(finish_solved(
                             next_model,
-                            BTreeMap::new(),
+                            own_models,
                             results,
                             failed,
                             worker,
                             fields_saved,
                             post_out,
+                            staged_h5,
                             &self.stages,
                             &self.solve_keys,
                             &self.chain,

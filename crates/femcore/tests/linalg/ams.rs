@@ -6,10 +6,10 @@ use femcore::linalg::ams::{Ams, AmsOptions};
 use femcore::linalg::dense::Dense;
 use femcore::linalg::ksp::{Cg, CgKind, CgOptions, Tolerances};
 use femcore::linalg::linop::{Identity, Preconditioner};
-use femcore::linalg::maxwell::{EdgeElementCube, nedelec_cube};
+use femcore::linalg::maxwell::{nedelec_cube, EdgeElementCube};
 use femcore::linalg::pc::Jacobi;
 use femcore::linalg::rng::random_vector;
-use femcore::linalg::{C64, Csr};
+use femcore::linalg::{Csr, C64};
 
 use std::f64::consts::PI;
 
@@ -18,12 +18,22 @@ fn shifted(p: &EdgeElementCube, beta: f64) -> Csr<f64> {
     Csr::axpby(1.0, &p.stiffness, beta, &p.mass)
 }
 
-fn cg_iterations<A: femcore::linalg::LinearOperator<f64>, M: Preconditioner<f64>>(a: &A, m: &M, n: usize) -> (usize, bool) {
+fn cg_iterations<A: femcore::linalg::LinearOperator<f64>, M: Preconditioner<f64>>(
+    a: &A,
+    m: &M,
+    n: usize,
+) -> (usize, bool) {
     let b = random_vector::<f64>(n, 11);
     let mut x = vec![0.0; n];
-    let info =
-        Cg::new(CgOptions { tol: Tolerances { rtol: 1e-8, max_it: 2000, ..Default::default() }, ..Default::default() })
-            .solve(a, m, &b, &mut x);
+    let info = Cg::new(CgOptions {
+        tol: Tolerances {
+            rtol: 1e-8,
+            max_it: 2000,
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .solve(a, m, &b, &mut x);
     (info.iterations, info.reason.is_converged())
 }
 
@@ -48,7 +58,10 @@ fn pcg_with_ams_is_nearly_independent_of_the_mesh_while_jacobi_degrades() {
         *ams_its.last().unwrap() as f64 <= 1.6 * ams_its[0] as f64 + 4.0,
         "AMS iterations grow with the mesh: {ams_its:?}"
     );
-    assert!(*jac_its.last().unwrap() >= 4 * ams_its.last().unwrap(), "Jacobi {jac_its:?} vs AMS {ams_its:?}");
+    assert!(
+        *jac_its.last().unwrap() >= 4 * ams_its.last().unwrap(),
+        "Jacobi {jac_its:?} vs AMS {ams_its:?}"
+    );
 }
 
 #[test]
@@ -73,23 +86,42 @@ fn the_gradient_correction_is_what_removes_the_null_space() {
 fn complex_symmetric_edge_matrix_with_cocg() {
     // A = K + (1 + 0.4i) M: complex symmetric, as from a lossy medium.
     let p = nedelec_cube(8);
-    let a: Csr<C64> = Csr::axpby(C64::ONE, &p.stiffness.to_complex(), C64::new(1.0, 0.4), &p.mass.to_complex());
+    let a: Csr<C64> = Csr::axpby(
+        C64::ONE,
+        &p.stiffness.to_complex(),
+        C64::new(1.0, 0.4),
+        &p.mass.to_complex(),
+    );
     let ne = a.nrows();
     let ams = Ams::new(&a, &p.gradient, &p.edge_vectors, &AmsOptions::default()).unwrap();
     let b = random_vector::<C64>(ne, 3);
     let mut x = vec![C64::ZERO; ne];
     let info = Cg::new(CgOptions {
         kind: CgKind::Symmetric,
-        tol: Tolerances { rtol: 1e-8, max_it: 500, ..Default::default() },
+        tol: Tolerances {
+            rtol: 1e-8,
+            max_it: 500,
+            ..Default::default()
+        },
         ..Default::default()
     })
     .solve(&a, &ams, &b, &mut x);
-    assert!(info.reason.is_converged(), "{:?} after {}", info.reason, info.iterations);
+    assert!(
+        info.reason.is_converged(),
+        "{:?} after {}",
+        info.reason,
+        info.iterations
+    );
     assert!(info.iterations <= 40, "{}", info.iterations);
     // true residual
     let mut ax = vec![C64::ZERO; ne];
     a.spmv(&x, &mut ax);
-    let r: f64 = ax.iter().zip(&b).map(|(p, q)| (*p - *q).norm_sqr()).sum::<f64>().sqrt();
+    let r: f64 = ax
+        .iter()
+        .zip(&b)
+        .map(|(p, q)| (*p - *q).norm_sqr())
+        .sum::<f64>()
+        .sqrt();
     let b0: f64 = b.iter().map(|v| v.norm_sqr()).sum::<f64>().sqrt();
     // the stopping test uses the preconditioned (natural) norm, so allow some slack in the true residual
     assert!(r / b0 < 1e-5, "{}", r / b0);
@@ -104,7 +136,11 @@ fn dense_eigenvalues(p: &EdgeElementCube) -> Vec<f64> {
     for i in 0..n {
         for j in 0..=i {
             let s: f64 = (0..j).map(|q| l[i * n + q] * l[j * n + q]).sum();
-            l[i * n + j] = if i == j { (m[i * n + i] - s).sqrt() } else { (m[i * n + j] - s) / l[j * n + j] };
+            l[i * n + j] = if i == j {
+                (m[i * n + i] - s).sqrt()
+            } else {
+                (m[i * n + j] - s) / l[j * n + j]
+            };
         }
     }
     // X = L⁻¹ K (forward substitution on columns), then C = X L⁻ᵀ = (L⁻¹ Xᵀ)ᵀ.
@@ -136,15 +172,30 @@ fn generator_reproduces_the_unit_cube_cavity_spectrum() {
         let ev = dense_eigenvalues(&p);
         let nodes = p.coords.len();
         // the gradient null space: exactly `nodes` zero eigenvalues, then the cavity modes
-        assert!(ev[nodes - 1].abs() < 1e-8 * ev[nodes + 2], "n={n}: {} vs {}", ev[nodes - 1], ev[nodes + 2]);
+        assert!(
+            ev[nodes - 1].abs() < 1e-8 * ev[nodes + 2],
+            "n={n}: {} vs {}",
+            ev[nodes - 1],
+            ev[nodes + 2]
+        );
         let modes = &ev[nodes..nodes + 5];
-        let exact = [2.0 * PI * PI, 2.0 * PI * PI, 2.0 * PI * PI, 3.0 * PI * PI, 3.0 * PI * PI];
+        let exact = [
+            2.0 * PI * PI,
+            2.0 * PI * PI,
+            2.0 * PI * PI,
+            3.0 * PI * PI,
+            3.0 * PI * PI,
+        ];
         for (g, w) in modes.iter().zip(exact) {
             assert!((g - w).abs() < 0.12 * w, "n={n}: {g} vs {w}");
         }
         // the Kuhn mesh is not symmetric under axis permutations, so the triple splits a little
         let mean = (modes[0] + modes[1] + modes[2]) / 3.0;
-        assert!(modes[2] - modes[0] < 0.15 * mean, "n={n}: triple spread {:?}", &modes[..3]);
+        assert!(
+            modes[2] - modes[0] < 0.15 * mean,
+            "n={n}: triple spread {:?}",
+            &modes[..3]
+        );
         first_errors.push((mean - exact[0]).abs());
     }
     // second-order convergence (n 3 → 5): error ratio about (5/3)² = 2.8
@@ -153,7 +204,7 @@ fn generator_reproduces_the_unit_cube_cavity_spectrum() {
 
 #[test]
 fn jacobi_davidson_with_ams_finds_cavity_modes_without_a_factorisation() {
-    use femcore::linalg::jd::{JdOptions, jacobi_davidson};
+    use femcore::linalg::jd::{jacobi_davidson, JdOptions};
     // Modes near 2π² of the unit cube; the (K − τM) correction equation is preconditioned by
     // AMS built for the SPD operator K + τM. Eigenvalues 0 (gradients) are far from the target.
     let p = nedelec_cube(8);
@@ -174,7 +225,10 @@ fn jacobi_davidson_with_ams_finds_cavity_modes_without_a_factorisation() {
     );
     assert!(r.converged);
     for v in &r.values {
-        assert!(v.im.abs() < 1e-8 && (v.re - 2.0 * PI * PI).abs() < 0.12 * 2.0 * PI * PI, "{v}");
+        assert!(
+            v.im.abs() < 1e-8 && (v.re - 2.0 * PI * PI).abs() < 0.12 * 2.0 * PI * PI,
+            "{v}"
+        );
         assert!(v.re > 1.0, "a gradient (zero) mode was returned: {v}");
     }
     assert!(r.residuals.iter().all(|&x| x < 1e-6), "{:?}", r.residuals);

@@ -24,7 +24,8 @@ const USAGE_TEXT: &str = "usage: nyx-pack --target-dir DIR --repo-root DIR [OPTI
        --notices PATH         Use pre-generated THIRD_PARTY_NOTICES.txt\n\
        --target TRIPLE        Cargo target triple override\n\
        --version VER          nyx version override\n\
-       --omit-worker          Omit standalone nyx-worker from packed binaries\n\
+       --omit-worker          Omit standalone nyx-worker from packed binaries (default)\n\
+       --include-worker       Include standalone nyx-worker in packed binaries\n\
        -V, --version          Print version and exit\n\
        -h, --help             Print this help message and exit";
 
@@ -155,7 +156,7 @@ fn run() -> Result<()> {
     let mut notices_path: Option<PathBuf> = None;
     let mut target_triple = target_triple_guess().to_string();
     let mut version = env!("CARGO_PKG_VERSION").to_string();
-    let mut include_worker = true;
+    let mut include_worker = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -179,6 +180,7 @@ fn run() -> Result<()> {
             "--target" => target_triple = next(&mut i, "--target")?,
             "--version" => version = next(&mut i, "--version")?,
             "--omit-worker" => include_worker = false,
+            "--include-worker" => include_worker = true,
             other => bail!("unknown argument '{other}'"),
         }
         i += 1;

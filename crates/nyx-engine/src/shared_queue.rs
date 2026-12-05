@@ -23,6 +23,7 @@
 
 use crate::estimate::{Estimate, History, MemoryProbe};
 use nyx_physics::Error;
+use nyx_store::flow::{current_host_identity, is_pid_alive, HostIdentity};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -125,14 +126,6 @@ pub struct RunnerLease {
     pub seq: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct HostIdentity {
-    host_id: String,
-    boot_id: String,
-    uid: u32,
-    pid_ns_inode: u64,
-}
-
 impl RunnerLease {
     fn is_local_identity(&self, cur: &HostIdentity) -> bool {
         self.version >= 1
@@ -141,265 +134,6 @@ impl RunnerLease {
             && self.boot_id == cur.boot_id
             && self.uid == cur.uid
             && self.pid_ns_inode == cur.pid_ns_inode
-    }
-}
-
-impl HostIdentity {
-    fn current() -> Self {
-        Self {
-            host_id: current_host_id(),
-            boot_id: current_boot_id(),
-            uid: current_uid(),
-            pid_ns_inode: current_pid_ns_inode(),
-        }
-    }
-}
-
-fn current_host_id() -> String {
-    #[cfg(windows)]
-    {
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn GetComputerNameExW(name_type: u32, buffer: *mut u16, size: *mut u32) -> i32;
-        }
-        const COMPUTER_NAME_DNS_HOSTNAME: u32 = 1;
-        let mut size = 0u32;
-        // SAFETY: queries required buffer size in UTF-16 code units.
-        unsafe {
-            let _ = GetComputerNameExW(COMPUTER_NAME_DNS_HOSTNAME, std::ptr::null_mut(), &mut size);
-        }
-        if size > 1 && size <= 1024 {
-            let mut buf = vec![0u16; size as usize];
-            let mut len = size;
-            // SAFETY: `buf` is valid for `len` UTF-16 elements.
-            let ok = unsafe { GetComputerNameExW(COMPUTER_NAME_DNS_HOSTNAME, buf.as_mut_ptr(), &mut len) };
-            if ok != 0 && len > 0 {
-                let name = String::from_utf16_lossy(&buf[..len as usize]);
-                let trimmed = name.trim();
-                if !trimmed.is_empty() {
-                    return trimmed.to_string();
-                }
-            }
-        }
-        std::env::var("COMPUTERNAME")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "windows-host".into())
-    }
-    #[cfg(not(windows))]
-    {
-        if let Ok(mid) = std::fs::read_to_string("/etc/machine-id") {
-            let t = mid.trim();
-            if !t.is_empty() {
-                return t.to_string();
-            }
-        }
-        extern "C" {
-            fn gethostname(name: *mut u8, len: usize) -> i32;
-        }
-        let mut buf = [0u8; 256];
-        // SAFETY: `buf` is a writable 256-byte buffer.
-        if unsafe { gethostname(buf.as_mut_ptr(), buf.len()) } == 0 {
-            let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-            if let Ok(name) = std::str::from_utf8(&buf[..end]) {
-                let t = name.trim();
-                if !t.is_empty() {
-                    return t.to_string();
-                }
-            }
-        }
-        std::env::var("HOSTNAME")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "unix-host".into())
-    }
-}
-
-fn current_boot_id() -> String {
-    #[cfg(windows)]
-    {
-        use std::ffi::c_void;
-        type NtQuerySystemInformationFn = unsafe extern "system" fn(u32, *mut c_void, u32, *mut u32) -> i32;
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn GetModuleHandleW(name: *const u16) -> *mut c_void;
-            fn GetProcAddress(module: *mut c_void, name: *const u8) -> *const c_void;
-        }
-        const SYSTEM_TIME_OF_DAY_INFORMATION: u32 = 3;
-        let mod_name: Vec<u16> = "ntdll.dll\0".encode_utf16().collect();
-        // SAFETY: looks up `NtQuerySystemInformation` in `ntdll.dll` and queries 48-byte `SYSTEM_TIMEOFDAY_INFORMATION`.
-        unsafe {
-            let hmod = GetModuleHandleW(mod_name.as_ptr());
-            if !hmod.is_null() {
-                let fp = GetProcAddress(hmod, c"NtQuerySystemInformation".as_ptr().cast());
-                if !fp.is_null() {
-                    let func: NtQuerySystemInformationFn = std::mem::transmute(fp);
-                    let mut info = [0i64; 6];
-                    let mut ret_len = 0u32;
-                    let status = func(
-                        SYSTEM_TIME_OF_DAY_INFORMATION,
-                        info.as_mut_ptr().cast(),
-                        std::mem::size_of_val(&info) as u32,
-                        &mut ret_len,
-                    );
-                    if status == 0 && info[0] != 0 {
-                        return format!("{:016x}", info[0]);
-                    }
-                }
-            }
-        }
-        String::new()
-    }
-    #[cfg(target_os = "linux")]
-    {
-        std::fs::read_to_string("/proc/sys/kernel/random/boot_id").map(|s| s.trim().to_string()).unwrap_or_default()
-    }
-    #[cfg(all(unix, not(target_os = "linux")))]
-    {
-        String::new()
-    }
-}
-
-fn current_uid() -> u32 {
-    #[cfg(unix)]
-    {
-        crate::path_guard::current_euid()
-    }
-    #[cfg(windows)]
-    {
-        use std::ffi::c_void;
-        const TOKEN_QUERY: u32 = 0x0008;
-        const TOKEN_USER: u32 = 1;
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn GetCurrentProcess() -> *mut c_void;
-            fn CloseHandle(h: *mut c_void) -> i32;
-        }
-        #[link(name = "advapi32")]
-        extern "system" {
-            fn OpenProcessToken(process: *mut c_void, access: u32, token: *mut *mut c_void) -> i32;
-            fn GetTokenInformation(
-                token: *mut c_void,
-                info_class: u32,
-                info: *mut c_void,
-                len: u32,
-                ret_len: *mut u32,
-            ) -> i32;
-            fn GetLengthSid(sid: *const c_void) -> u32;
-        }
-        // SAFETY: queries current process token SID into a dynamically sized buffer and frees the token handle.
-        unsafe {
-            let mut token: *mut c_void = std::ptr::null_mut();
-            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 || token.is_null() {
-                return 0;
-            }
-            let mut needed = 0u32;
-            let _ = GetTokenInformation(token, TOKEN_USER, std::ptr::null_mut(), 0, &mut needed);
-            let mut uid = 0u32;
-            if needed >= std::mem::size_of::<*const c_void>() as u32 {
-                let mut buf = vec![0u8; needed as usize];
-                if GetTokenInformation(token, TOKEN_USER, buf.as_mut_ptr().cast(), needed, &mut needed) != 0 {
-                    let sid_ptr = *(buf.as_ptr().cast::<*const c_void>());
-                    if !sid_ptr.is_null() {
-                        let sid_len = GetLengthSid(sid_ptr) as usize;
-                        if sid_len > 0 && sid_len <= 256 {
-                            let sid_bytes = std::slice::from_raw_parts(sid_ptr.cast::<u8>(), sid_len);
-                            let mut h: u32 = 2_166_136_261;
-                            for &b in sid_bytes {
-                                h ^= u32::from(b);
-                                h = h.wrapping_mul(16_777_619);
-                            }
-                            uid = h;
-                        }
-                    }
-                }
-            }
-            CloseHandle(token);
-            uid
-        }
-    }
-}
-
-fn current_pid_ns_inode() -> u64 {
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::fs::MetadataExt;
-        std::fs::metadata("/proc/self/ns/pid").map(|m| m.ino()).unwrap_or(0)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        0
-    }
-}
-
-fn is_pid_alive(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    #[cfg(windows)]
-    {
-        use std::ffi::c_void;
-        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
-        const ERROR_ACCESS_DENIED: u32 = 5;
-        const STILL_ACTIVE: u32 = 259;
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> *mut c_void;
-            fn GetExitCodeProcess(process: *mut c_void, exit_code: *mut u32) -> i32;
-            fn GetLastError() -> u32;
-            fn CloseHandle(handle: *mut c_void) -> i32;
-        }
-        // SAFETY: opens process handle for status query, checks exit code, and closes it immediately.
-        unsafe {
-            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-            if handle.is_null() {
-                return GetLastError() == ERROR_ACCESS_DENIED;
-            }
-            let mut exit_code = 0u32;
-            let ok = GetExitCodeProcess(handle, &mut exit_code);
-            CloseHandle(handle);
-            ok != 0 && exit_code == STILL_ACTIVE
-        }
-    }
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-            if let Some(after_comm) = stat.rfind(')') {
-                if let Some(state_ch) = stat[after_comm + 1..].trim_start().chars().next() {
-                    return !matches!(state_ch, 'Z' | 'X' | 'x');
-                }
-            }
-            return true;
-        }
-        extern "C" {
-            fn kill(pid: i32, sig: i32) -> i32;
-        }
-        let Ok(pid_i32) = i32::try_from(pid) else {
-            return false;
-        };
-        // SAFETY: signal 0 probes existence of `pid_i32` without delivering a signal.
-        let rc = unsafe { kill(pid_i32, 0) };
-        if rc == 0 {
-            return true;
-        }
-        matches!(std::io::Error::last_os_error().raw_os_error(), Some(1)) // EPERM
-    }
-    #[cfg(all(unix, not(target_os = "linux")))]
-    {
-        extern "C" {
-            fn kill(pid: i32, sig: i32) -> i32;
-        }
-        let Ok(pid_i32) = i32::try_from(pid) else {
-            return false;
-        };
-        // SAFETY: signal 0 probes existence of `pid_i32` without delivering a signal.
-        let rc = unsafe { kill(pid_i32, 0) };
-        if rc == 0 {
-            return true;
-        }
-        matches!(std::io::Error::last_os_error().raw_os_error(), Some(1)) // EPERM
     }
 }
 /// A finished item nobody collected is removed after this long.
@@ -1145,7 +879,7 @@ fn lease_is_alive(dir: &Path, lease_path: &Path) -> bool {
     let Some(lease) = read_json::<RunnerLease>(lease_path) else {
         return lease_path.exists() && age_of(lease_path).is_some_and(|a| a < Duration::from_secs(1));
     };
-    let cur = HostIdentity::current();
+    let cur = current_host_identity();
     if lease.is_local_identity(&cur) {
         if !is_pid_alive(lease.pid) {
             return false;
@@ -1228,7 +962,7 @@ impl Lease {
             return None;
         }
         let file_mode = q.file_mode();
-        let cur = HostIdentity::current();
+        let cur = current_host_identity();
         let started_ms = now_ms();
         let token = format!("{}-{}-{}", std::process::id(), started_ms, crate::path_guard::random_hex_token(8));
         let new_lease = RunnerLease {
@@ -2369,6 +2103,7 @@ pub(crate) struct SharedWatch {
     since: std::time::Instant,
     cancel_sent: bool,
     last_start: std::time::Instant,
+    last_runner_probe: std::time::Instant,
     finished: bool,
 }
 
@@ -2405,6 +2140,7 @@ impl SharedWatch {
             since: std::time::Instant::now(),
             cancel_sent: false,
             last_start: std::time::Instant::now(),
+            last_runner_probe: std::time::Instant::now(),
             finished: false,
         })
     }
@@ -2426,9 +2162,12 @@ impl SharedWatch {
             self.cancel_sent = true;
         }
         // a queue worker that ended (it was killed, or it ended just as the item was written) is replaced by the next one who looks
-        if !self.q.runner_alive() && self.last_start.elapsed() > Duration::from_secs(2) {
-            let _ = self.q.ensure_runner(&self.program);
-            self.last_start = std::time::Instant::now();
+        if self.last_runner_probe.elapsed() > Duration::from_secs(2) {
+            self.last_runner_probe = std::time::Instant::now();
+            if !self.q.runner_alive() && self.last_start.elapsed() > Duration::from_secs(2) {
+                let _ = self.q.ensure_runner(&self.program);
+                self.last_start = std::time::Instant::now();
+            }
         }
         let Some(item) = self.q.item(&self.id) else {
             self.forget();
@@ -2794,7 +2533,7 @@ mod tests {
             started_ms: now_ms(),
             host_id: "remote-compute-node-99".into(),
             boot_id: "remote-boot".into(),
-            uid: current_uid(),
+            uid: current_host_identity().uid,
             pid_ns_inode: 0,
             epoch: 1,
             seq: 7,

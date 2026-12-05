@@ -1,0 +1,45 @@
+---
+type: reference
+status: active
+crate: nyx-engine
+owned_files:
+  - crates/nyx-engine/src/engine.rs
+  - crates/nyx-engine/src/commands.rs
+  - crates/nyx-engine/src/project.rs
+  - crates/nyx-engine/src/jobs.rs
+  - crates/nyx-engine/src/queue.rs
+  - crates/nyx-engine/src/shared_queue.rs
+  - crates/nyx-engine/src/worker.rs
+  - crates/nyx-engine/src/estimate.rs
+  - crates/nyx-engine/src/process.rs
+  - crates/nyx-engine/src/sweep.rs
+  - crates/nyx-engine/src/qmc.rs
+  - crates/nyx-engine/src/reduce
+  - crates/nyx-engine/src/convergence
+  - crates/nyx-engine/src/validated.rs
+  - crates/nyx-engine/src/store_link.rs
+do_not_touch:
+  - crates/app/src
+tests:
+  - cargo test --release -p nyx-engine --locked --test contracts --test layering --test worker --test shared_queue --test sweep --test reduce
+decisions:
+  - ../decisions/0019-versioned-contracts.md
+  - ../decisions/0064-blake3-identity.md
+  - ../decisions/0084-per-physics-staleness.md
+  - ../decisions/0085-non-blocking-jobs.md
+  - ../decisions/0086-worker-isolation.md
+  - ../decisions/0157-compute-profiles-and-multi-slot-queue.md
+---
+# Engine, Shared Queue, Sweeps & Workers (`nyx-engine`)
+
+## Entry Points
+- Core & catalog: `crates/nyx-engine/src/{engine,commands,project,commandlist,apiref,validated,provenance,vvuq_report,store_link}.rs`
+- Execution & reductions: `crates/nyx-engine/src/{jobs,queue,shared_queue,worker,estimate,process,reuse,sweep,qmc,preview,figure}.rs`, `reduce/`, `convergence/`
+
+## Invariants
+- Single command catalog drives GUI, `.nys` scripts, CLI, and `docs/api/`; persisted artifacts obey `format: 1`, `b3:` identity, and per-physics `problem_key` staleness.
+- `FlatDag` reductions (`BLOCK = 2048`) execute single-pass bit-exactly across thread counts; workers enforce `ChildJob`/`PR_SET_PDEATHSIG` isolation and `solve_history.jsonl` admission estimates.
+- `Engine::call` and `sweep_run_qmc` enforce `isolate_locked` boundaries cleanly.
+
+## Known Limits
+- Phases 1–3B-1 eliminate idle queue `order.json`/FFI storms, support `RemoteDone::meshes` for MCP `mesh_by_physics`, stream `canonical_mesh_blake3`, cache effective `Library`, wire `compute_cell_fields` skips, stage worker `results.h5` under `<workspace>/.tmp-jobs/` for O(1) store placement, add DOF-gated (`<= 5_000`) allowlisted local fast-path execution, and isolate `sweep_run_qmc` samples in `nyx-worker`.

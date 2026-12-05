@@ -104,7 +104,16 @@ impl Fun {
     fn takes_complex(self) -> bool {
         matches!(
             self,
-            Fun::Abs | Fun::Abs2 | Fun::Re | Fun::Im | Fun::Conj | Fun::Sqrt | Fun::Exp | Fun::Sin | Fun::Cos | Fun::Arg
+            Fun::Abs
+                | Fun::Abs2
+                | Fun::Re
+                | Fun::Im
+                | Fun::Conj
+                | Fun::Sqrt
+                | Fun::Exp
+                | Fun::Sin
+                | Fun::Cos
+                | Fun::Arg
         )
     }
 }
@@ -156,7 +165,10 @@ fn mul(a: C, b: C) -> C {
 
 fn div(a: C, b: C) -> C {
     let d = b.re * b.re + b.im * b.im;
-    C::new((a.re * b.re + a.im * b.im) / d, (a.im * b.re - a.re * b.im) / d)
+    C::new(
+        (a.re * b.re + a.im * b.im) / d,
+        (a.im * b.re - a.re * b.im) / d,
+    )
 }
 
 /// The principal square root: `sqrt((|z| + re) / 2)` for the real part with the sign of the imaginary part on the imaginary one.
@@ -189,7 +201,9 @@ impl Tree {
             Tree::Num(_) => 0,
             Tree::Leaf(i) => i + 1,
             Tree::Neg(a) | Tree::Call(_, a) | Tree::Pow(a, _) => a.leaves(),
-            Tree::Bin(_, a, b) | Tree::Call2(_, a, b) | Tree::Cmp(_, a, b) => a.leaves().max(b.leaves()),
+            Tree::Bin(_, a, b) | Tree::Call2(_, a, b) | Tree::Cmp(_, a, b) => {
+                a.leaves().max(b.leaves())
+            }
             Tree::Where(c, a, b) => c.leaves().max(a.leaves()).max(b.leaves()),
         }
     }
@@ -288,12 +302,18 @@ impl Tree {
             Tree::Leaf(i) => !leaf_is_complex[*i],
             Tree::Neg(a) | Tree::Pow(a, _) => a.is_real_valued(leaf_is_complex),
             Tree::Bin(Op::And | Op::Or, _, _) | Tree::Cmp(..) | Tree::Call2(..) => true,
-            Tree::Bin(_, a, b) => a.is_real_valued(leaf_is_complex) && b.is_real_valued(leaf_is_complex),
-            Tree::Call(Fun::Conj | Fun::Exp | Fun::Sin | Fun::Cos, a) => a.is_real_valued(leaf_is_complex),
+            Tree::Bin(_, a, b) => {
+                a.is_real_valued(leaf_is_complex) && b.is_real_valued(leaf_is_complex)
+            }
+            Tree::Call(Fun::Conj | Fun::Exp | Fun::Sin | Fun::Cos, a) => {
+                a.is_real_valued(leaf_is_complex)
+            }
             // the root of a negative real is imaginary
             Tree::Call(Fun::Sqrt, _) => false,
             Tree::Call(..) => true,
-            Tree::Where(_, a, b) => a.is_real_valued(leaf_is_complex) && b.is_real_valued(leaf_is_complex),
+            Tree::Where(_, a, b) => {
+                a.is_real_valued(leaf_is_complex) && b.is_real_valued(leaf_is_complex)
+            }
         }
     }
 
@@ -359,8 +379,14 @@ mod tests {
     fn operations_follow_their_written_formulas() {
         let (a, b) = (C::new(1.5, -2.0), C::new(0.25, 3.0));
         let leaf = [a, b];
-        assert_eq!(Tree::Bin(Op::Mul, l(0), l(1)).eval(&leaf), C::new(1.5 * 0.25 - (-2.0) * 3.0, 1.5 * 3.0 + (-2.0) * 0.25));
-        assert_eq!(Tree::Call(Fun::Abs2, l(0)).eval(&leaf), C::new(1.5 * 1.5 + 4.0, 0.0));
+        assert_eq!(
+            Tree::Bin(Op::Mul, l(0), l(1)).eval(&leaf),
+            C::new(1.5 * 0.25 - (-2.0) * 3.0, 1.5 * 3.0 + (-2.0) * 0.25)
+        );
+        assert_eq!(
+            Tree::Call(Fun::Abs2, l(0)).eval(&leaf),
+            C::new(1.5 * 1.5 + 4.0, 0.0)
+        );
         // |z|^2 as z * conj(z) is the same number, bit for bit, with a zero imaginary part
         let zz = Tree::Bin(Op::Mul, l(0), Box::new(Tree::Call(Fun::Conj, l(0)))).eval(&leaf);
         assert_eq!(zz.re, Tree::Call(Fun::Abs2, l(0)).eval(&leaf).re);
@@ -372,7 +398,10 @@ mod tests {
         assert!((q - a).norm() < 1e-15);
         let s = Tree::Call(Fun::Sqrt, Box::new(Tree::Num(C::new(-4.0, 0.0)))).eval(&leaf);
         assert_eq!(s, C::new(0.0, 2.0));
-        assert_eq!(Tree::Bin(Op::Add, l(0), Box::new(Tree::num(1.0))).leaves(), 1);
+        assert_eq!(
+            Tree::Bin(Op::Add, l(0), Box::new(Tree::num(1.0))).leaves(),
+            1
+        );
     }
 
     #[test]
@@ -390,16 +419,34 @@ mod tests {
     fn complex_functions_reduce_to_the_real_ones_on_real_values() {
         let x = C::new(0.7, 0.0);
         let leaf = [x];
-        assert_eq!(Tree::Call(Fun::Exp, l(0)).eval(&leaf), C::new(0.7_f64.exp(), 0.0));
-        assert_eq!(Tree::Call(Fun::Sin, l(0)).eval(&leaf), C::new(0.7_f64.sin(), 0.0));
-        assert_eq!(Tree::Call(Fun::Cos, l(0)).eval(&leaf), C::new(0.7_f64.cos(), 0.0));
+        assert_eq!(
+            Tree::Call(Fun::Exp, l(0)).eval(&leaf),
+            C::new(0.7_f64.exp(), 0.0)
+        );
+        assert_eq!(
+            Tree::Call(Fun::Sin, l(0)).eval(&leaf),
+            C::new(0.7_f64.sin(), 0.0)
+        );
+        assert_eq!(
+            Tree::Call(Fun::Cos, l(0)).eval(&leaf),
+            C::new(0.7_f64.cos(), 0.0)
+        );
         // e^(i pi) = -1
-        let z = Tree::Call(Fun::Exp, Box::new(Tree::Num(C::new(0.0, std::f64::consts::PI)))).eval(&leaf);
+        let z = Tree::Call(
+            Fun::Exp,
+            Box::new(Tree::Num(C::new(0.0, std::f64::consts::PI))),
+        )
+        .eval(&leaf);
         assert!((z.re + 1.0).abs() < 1e-15 && z.im.abs() < 1e-15);
         // sin(i) = i sinh(1)
         let s = Tree::Call(Fun::Sin, Box::new(Tree::Num(C::new(0.0, 1.0)))).eval(&leaf);
         assert!(s.re.abs() < 1e-15 && (s.im - 1.0_f64.sinh()).abs() < 1e-15);
-        assert_eq!(Tree::Call(Fun::Arg, Box::new(Tree::Num(C::new(0.0, 2.0)))).eval(&leaf).re, std::f64::consts::FRAC_PI_2);
+        assert_eq!(
+            Tree::Call(Fun::Arg, Box::new(Tree::Num(C::new(0.0, 2.0))))
+                .eval(&leaf)
+                .re,
+            std::f64::consts::FRAC_PI_2
+        );
     }
 
     #[test]
@@ -407,7 +454,11 @@ mod tests {
         let leaf = [C::new(3.0, 0.0)];
         let cond = Tree::Cmp(Cmp::Gt, l(0), Box::new(Tree::num(2.0)));
         assert_eq!(cond.eval(&leaf), C::new(1.0, 0.0));
-        let w = Tree::Where(Box::new(cond), Box::new(Tree::num(10.0)), Box::new(Tree::num(20.0)));
+        let w = Tree::Where(
+            Box::new(cond),
+            Box::new(Tree::num(10.0)),
+            Box::new(Tree::num(20.0)),
+        );
         assert_eq!(w.eval(&leaf), C::new(10.0, 0.0));
         assert_eq!(w.eval(&[C::new(1.0, 0.0)]), C::new(20.0, 0.0));
         // the branch not taken is not evaluated: a division by zero there leaves no NaN
@@ -419,7 +470,10 @@ mod tests {
         assert_eq!(guarded.eval(&[C::new(0.0, 0.0)]), C::new(0.0, 0.0));
         assert_eq!(guarded.eval(&[C::new(4.0, 0.0)]), C::new(0.25, 0.0));
         // NaN compares false
-        assert_eq!(Tree::Cmp(Cmp::Eq, l(0), l(0)).eval(&[C::new(f64::NAN, 0.0)]), C::new(0.0, 0.0));
+        assert_eq!(
+            Tree::Cmp(Cmp::Eq, l(0), l(0)).eval(&[C::new(f64::NAN, 0.0)]),
+            C::new(0.0, 0.0)
+        );
     }
 
     #[test]
@@ -428,7 +482,11 @@ mod tests {
         assert!(t.check(&[false]).is_ok());
         let e = t.check(&[true]).unwrap_err();
         assert!(e.contains("complex") && e.contains("abs"), "{e}");
-        let wrapped = Tree::Cmp(Cmp::Gt, Box::new(Tree::Call(Fun::Abs, l(0))), Box::new(Tree::num(0.0)));
+        let wrapped = Tree::Cmp(
+            Cmp::Gt,
+            Box::new(Tree::Call(Fun::Abs, l(0))),
+            Box::new(Tree::num(0.0)),
+        );
         assert!(wrapped.check(&[true]).is_ok());
         assert!(Tree::Call(Fun::Log, l(0)).check(&[true]).is_err());
         assert!(Tree::Call(Fun::Exp, l(0)).check(&[true]).is_ok());

@@ -17,10 +17,10 @@
 //! of this module measure them on a closed form. They are not a guarantee for geometry that varies faster than the wave (`Size` rules
 //! and curvature stay with `meshing::geometry_floor`; combine the two by intersecting their metrics).
 
-use crate::material::{M3, M6};
-use crate::mesh::SimplexMesh;
 use super::sizing::Sizing;
 use crate::adapt::metric::{isotropic, sym_eig, Sym};
+use crate::material::{M3, M6};
+use crate::mesh::SimplexMesh;
 
 /// Vacuum speed of light (m/s).
 const C0: f64 = 299_792_458.0;
@@ -39,14 +39,19 @@ pub struct PhysicsSizing {
 
 impl Default for PhysicsSizing {
     fn default() -> Self {
-        PhysicsSizing { points_per_wavelength: None, pml_relax: 1.5, eigen_headroom: 1.5 }
+        PhysicsSizing {
+            points_per_wavelength: None,
+            pml_relax: 1.5,
+            eigen_headroom: 1.5,
+        }
     }
 }
 
 impl PhysicsSizing {
     /// Points per wavelength for an element order.
     pub fn ppw(&self, order: usize) -> f64 {
-        self.points_per_wavelength.unwrap_or(if order >= 2 { 6.0 } else { 12.0 })
+        self.points_per_wavelength
+            .unwrap_or(if order >= 2 { 6.0 } else { 12.0 })
     }
 }
 
@@ -122,7 +127,11 @@ fn wave_speed_range_opt(c: &M6, piezo: Option<(&[[f64; 6]; 3], &M3)>, rho: f64) 
     for i in 0..N {
         let z = 1.0 - 2.0 * (i as f64 + 0.5) / N as f64;
         let r = (1.0 - z * z).sqrt();
-        let q = [r * (golden * i as f64).cos(), r * (golden * i as f64).sin(), z];
+        let q = [
+            r * (golden * i as f64).cos(),
+            r * (golden * i as f64).sin(),
+            z,
+        ];
         let ChristoffelEval { g, .. } = christoffel_matrix(q, c, piezo, rho);
         let (ev, _) = sym_eig::<3>(&g);
         lo = lo.min(ev[2].max(0.0));
@@ -158,7 +167,9 @@ pub fn cell_sizes_for(
 ) -> Result<Vec<f64>, String> {
     let order = sizing.order as usize;
     if !(sz.pml_relax >= 1.0 && sz.ppw(order) > 0.0 && sizing.headroom > 0.0) {
-        return Err("points per wavelength and headroom must be positive and pml_relax at least 1".into());
+        return Err(
+            "points per wavelength and headroom must be positive and pml_relax at least 1".into(),
+        );
     }
     let lam = sizing.resolve(resolve)?;
     let ppw = sz.ppw(order);
@@ -200,9 +211,15 @@ pub fn metrics_for<const D: usize>(
     ceiling: f64,
 ) -> Result<Vec<Sym<D>>, String> {
     if mesh.dim != D {
-        return Err(format!("a {}D mesh, but metrics for {D}D were asked", mesh.dim));
+        return Err(format!(
+            "a {}D mesh, but metrics for {D}D were asked",
+            mesh.dim
+        ));
     }
-    Ok(vertex_sizes_for(sizing, resolve, mesh, pml, sz)?.into_iter().map(|h| isotropic::<D>(h.min(ceiling).max(1e-300))).collect())
+    Ok(vertex_sizes_for(sizing, resolve, mesh, pml, sz)?
+        .into_iter()
+        .map(|h| isotropic::<D>(h.min(ceiling).max(1e-300)))
+        .collect())
 }
 
 /// Adapts a tetrahedral mesh to a neutral `Sizing`: the sizes of `vertex_sizes_for` (capped at `ceiling`), graded with slope `grade`,
@@ -297,12 +314,24 @@ fn backward_wave_mpml_ratio_opt(
             recommended_mpml_ratio: 0.0,
         };
     }
-    let n_hat = [outward_normal[0] / n_norm, outward_normal[1] / n_norm, outward_normal[2] / n_norm];
+    let n_hat = [
+        outward_normal[0] / n_norm,
+        outward_normal[1] / n_norm,
+        outward_normal[2] / n_norm,
+    ];
 
     // Orthonormal tangent basis `(t1, t2)` perpendicular to `n_hat` for high-resolution grazing scan
-    let ref_v = if n_hat[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+    let ref_v = if n_hat[0].abs() < 0.9 {
+        [1.0, 0.0, 0.0]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
     let dot_rn = ref_v[0] * n_hat[0] + ref_v[1] * n_hat[1] + ref_v[2] * n_hat[2];
-    let mut t1 = [ref_v[0] - dot_rn * n_hat[0], ref_v[1] - dot_rn * n_hat[1], ref_v[2] - dot_rn * n_hat[2]];
+    let mut t1 = [
+        ref_v[0] - dot_rn * n_hat[0],
+        ref_v[1] - dot_rn * n_hat[1],
+        ref_v[2] - dot_rn * n_hat[2],
+    ];
     let t1_len = (t1[0] * t1[0] + t1[1] * t1[1] + t1[2] * t1[2]).sqrt();
     t1 = [t1[0] / t1_len, t1[1] / t1_len, t1[2] / t1_len];
     let t2 = [
@@ -391,7 +420,11 @@ fn backward_wave_mpml_ratio_opt(
     for i in 0..N_FIB {
         let z = 1.0 - 2.0 * (i as f64 + 0.5) / N_FIB as f64;
         let r = (1.0 - z * z).sqrt();
-        eval_dir([r * (golden * i as f64).cos(), r * (golden * i as f64).sin(), z]);
+        eval_dir([
+            r * (golden * i as f64).cos(),
+            r * (golden * i as f64).sin(),
+            z,
+        ]);
     }
 
     // 2. Near-grazing rings in `(t1, t2, n_hat)` where slowness skewness backward wedges concentrate
@@ -435,14 +468,28 @@ mod tests {
         let mu = e / (2.0 * (1.0 + nu));
         let lam = e * nu / ((1.0 + nu) * (1.0 - 2.0 * nu));
         assert!((vs / (mu / rho).sqrt() - 1.0).abs() < 1e-9, "shear {vs}");
-        assert!((vp / ((lam + 2.0 * mu) / rho).sqrt() - 1.0).abs() < 1e-9, "pressure {vp}");
+        assert!(
+            (vp / ((lam + 2.0 * mu) / rho).sqrt() - 1.0).abs() < 1e-9,
+            "pressure {vp}"
+        );
     }
 
     #[test]
     fn optical_wavelength_is_shortened_by_the_index() {
         let eps = [[4.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-        assert!((optical_wavelength(&eps, 1.0, 1.0) - 0.5).abs() < 1e-12, "the largest eigenvalue of the permittivity sets the index");
-        assert!((optical_wavelength(&[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], 4.0, speed_of_light() / 10e9) - speed_of_light() / 10e9 / 2.0).abs() < 1e-12);
+        assert!(
+            (optical_wavelength(&eps, 1.0, 1.0) - 0.5).abs() < 1e-12,
+            "the largest eigenvalue of the permittivity sets the index"
+        );
+        assert!(
+            (optical_wavelength(
+                &[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                4.0,
+                speed_of_light() / 10e9
+            ) - speed_of_light() / 10e9 / 2.0)
+                .abs()
+                < 1e-12
+        );
     }
 
     #[test]
@@ -460,8 +507,15 @@ mod tests {
         let iso = isotropic_stiffness(72e9, 0.17);
         for n in [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [1.0, 1.0, 1.0]] {
             let chk = backward_wave_mpml_ratio(&iso, 2200.0, n);
-            assert!(!chk.has_backward_wave, "isotropic medium flagged backward wave: {chk:?}");
-            assert!(chk.min_projection > 0.0, "isotropic min_projection = {}", chk.min_projection);
+            assert!(
+                !chk.has_backward_wave,
+                "isotropic medium flagged backward wave: {chk:?}"
+            );
+            assert!(
+                chk.min_projection > 0.0,
+                "isotropic min_projection = {}",
+                chk.min_projection
+            );
             assert_eq!(chk.recommended_mpml_ratio, 0.0);
         }
 
@@ -474,14 +528,21 @@ mod tests {
             saph_y.has_backward_wave || saph_z.has_backward_wave,
             "tilted R-plane sapphire must exhibit slowness skewness backward waves: y={saph_y:?}, z={saph_z:?}"
         );
-        let best_saph = if saph_y.recommended_mpml_ratio >= saph_z.recommended_mpml_ratio { saph_y } else { saph_z };
+        let best_saph = if saph_y.recommended_mpml_ratio >= saph_z.recommended_mpml_ratio {
+            saph_y
+        } else {
+            saph_z
+        };
         assert!(best_saph.min_projection < 0.0);
         assert!(best_saph.recommended_mpml_ratio > 0.01 && best_saph.recommended_mpml_ratio < 0.5);
 
         // 3. Rotated cubic Silicon (euler = [22.5, 0.0, 0.0], Zener ratio A = 1.564) and rotated LiNbO3
         let c_si_rot = stiffness_global(&silicon(), [22.5, 0.0, 0.0]);
         let si_chk = backward_wave_mpml_ratio(&c_si_rot, 2329.0, [1.0, 0.0, 0.0]);
-        assert!(si_chk.has_backward_wave, "rotated Si [22.5 deg] must exhibit qSV backward wave: {si_chk:?}");
+        assert!(
+            si_chk.has_backward_wave,
+            "rotated Si [22.5 deg] must exhibit qSV backward wave: {si_chk:?}"
+        );
         assert!(si_chk.min_projection < 0.0 && si_chk.recommended_mpml_ratio > 0.02);
 
         let linbo3 = Stiffness::Trigonal {
@@ -494,16 +555,27 @@ mod tests {
         };
         let c_ln_ycut = stiffness_global(&linbo3, [0.0, 128.0, 0.0]); // 128-deg Y-X LiNbO3 SAW cut
         let ln_chk = backward_wave_mpml_ratio(&c_ln_ycut, 4640.0, [0.0, 0.0, 1.0]);
-        assert!(ln_chk.has_backward_wave, "128Y-X LiNbO3 must exhibit backward wave: {ln_chk:?}");
+        assert!(
+            ln_chk.has_backward_wave,
+            "128Y-X LiNbO3 must exhibit backward wave: {ln_chk:?}"
+        );
         assert!(ln_chk.recommended_mpml_ratio > 0.01);
     }
 
     #[test]
     fn piezo_christoffel_stiffening_and_group_velocity_match_fd() {
-        use crate::material::{piezo_e_global, stiffness_global, tensor_global, coupled::EPSILON_0, Stiffness, Tensor};
+        use crate::material::{
+            coupled::EPSILON_0, piezo_e_global, stiffness_global, tensor_global, Stiffness, Tensor,
+        };
         // Wurtzite AlN parameters (solver Voigt)
         let aln_c = stiffness_global(
-            &Stiffness::Hexagonal { c11: 410e9, c12: 149e9, c13: 99e9, c33: 389e9, c44: 125e9 },
+            &Stiffness::Hexagonal {
+                c11: 410e9,
+                c12: 149e9,
+                c13: 99e9,
+                c33: 389e9,
+                c44: 125e9,
+            },
             [0.0, 0.0, 0.0],
         );
         let e_tb = [
@@ -512,7 +584,14 @@ mod tests {
             [-0.58, -0.58, 1.55, 0.0, 0.0, 0.0],
         ];
         let e_sol = piezo_e_global(&e_tb, [0.0, 0.0, 0.0]);
-        let eps_r = tensor_global(&Tensor::Diagonal { x: 9.21, y: 9.21, z: 10.12 }, [0.0, 0.0, 0.0]);
+        let eps_r = tensor_global(
+            &Tensor::Diagonal {
+                x: 9.21,
+                y: 9.21,
+                z: 10.12,
+            },
+            [0.0, 0.0, 0.0],
+        );
         let mut eps_abs = [[0.0; 3]; 3];
         for i in 0..3 {
             for j in 0..3 {
@@ -522,12 +601,19 @@ mod tests {
         let rho = 3260.0;
         let (v0_lo, v0_hi) = wave_speed_range(&aln_c, rho);
         let (vp_lo, vp_hi) = piezo_wave_speed_range(&aln_c, &e_sol, &eps_abs, rho);
-        assert!(vp_hi > v0_hi, "piezo stiffening increases max phase velocity: {vp_hi} vs {v0_hi}");
+        assert!(
+            vp_hi > v0_hi,
+            "piezo stiffening increases max phase velocity: {vp_hi} vs {v0_hi}"
+        );
         assert!(vp_lo >= v0_lo - 1e-9);
         // Analytical longitudinal z-axis stiffened velocity: sqrt((c33 + e33^2 / eps33) / rho)
         let vz_exact = ((389e9 + 1.55 * 1.55 / (EPSILON_0 * 10.12)) / rho).sqrt();
-        assert!((vp_hi - vz_exact).abs() / vz_exact < 3e-3, "vp_hi={vp_hi} vs vz_exact={vz_exact}");
-        let ChristoffelEval { g: gz, .. } = christoffel_matrix([0.0, 0.0, 1.0], &aln_c, Some((&e_sol, &eps_abs)), rho);
+        assert!(
+            (vp_hi - vz_exact).abs() / vz_exact < 3e-3,
+            "vp_hi={vp_hi} vs vz_exact={vz_exact}"
+        );
+        let ChristoffelEval { g: gz, .. } =
+            christoffel_matrix([0.0, 0.0, 1.0], &aln_c, Some((&e_sol, &eps_abs)), rho);
         let (evz, _) = sym_eig::<3>(&gz);
         assert!((evz[0].sqrt() - vz_exact).abs() / vz_exact < 1e-12);
 
@@ -535,7 +621,8 @@ mod tests {
         let k0 = [0.48_f64, 0.36, 0.80]; // norm^2 = 1.00
         let knorm = (k0[0] * k0[0] + k0[1] * k0[1] + k0[2] * k0[2]).sqrt();
         let q = [k0[0] / knorm, k0[1] / knorm, k0[2] / knorm];
-        let ChristoffelEval { g, g_pz, eps_q } = christoffel_matrix(q, &aln_c, Some((&e_sol, &eps_abs)), rho);
+        let ChristoffelEval { g, g_pz, eps_q } =
+            christoffel_matrix(q, &aln_c, Some((&e_sol, &eps_abs)), rho);
         let (ev, vecs) = sym_eig::<3>(&g);
         let vp = ev[0].sqrt();
         let p = [vecs[0][0], vecs[1][0], vecs[2][0]];
@@ -570,12 +657,17 @@ mod tests {
             let eval_omega = |kv: [f64; 3]| -> f64 {
                 let kmag = (kv[0] * kv[0] + kv[1] * kv[1] + kv[2] * kv[2]).sqrt();
                 let uq = [kv[0] / kmag, kv[1] / kmag, kv[2] / kmag];
-                let ChristoffelEval { g: gk, .. } = christoffel_matrix(uq, &aln_c, Some((&e_sol, &eps_abs)), rho);
+                let ChristoffelEval { g: gk, .. } =
+                    christoffel_matrix(uq, &aln_c, Some((&e_sol, &eps_abs)), rho);
                 let (evk, _) = sym_eig::<3>(&gk);
                 kmag * evk[0].sqrt()
             };
             let vg_fd = (eval_omega(kp) - eval_omega(km)) / (2.0 * h);
-            assert!((vg_hf[axis] - vg_fd).abs() / vp < 1e-7, "axis {axis}: {} vs {vg_fd}", vg_hf[axis]);
+            assert!(
+                (vg_hf[axis] - vg_fd).abs() / vp < 1e-7,
+                "axis {axis}: {} vs {vg_fd}",
+                vg_hf[axis]
+            );
         }
         // Check piezo backward-wave M-PML helper is callable cleanly
         let chk = piezo_backward_wave_mpml_ratio(&aln_c, &e_sol, &eps_abs, rho, [0.0, 0.0, 1.0]);

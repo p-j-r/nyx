@@ -164,7 +164,13 @@ impl Aabb3 {
     /// Slab intersection of ray `orig + t * dir` for `t in [t_min, t_max]`.
     /// Returns the entry parameter `t_enter >= t_min` when the ray hits the box.
     #[inline]
-    pub fn intersect_ray(&self, orig: [f64; 3], dir: [f64; 3], t_min: f64, t_max: f64) -> Option<f64> {
+    pub fn intersect_ray(
+        &self,
+        orig: [f64; 3],
+        dir: [f64; 3],
+        t_min: f64,
+        t_max: f64,
+    ) -> Option<f64> {
         if self.is_empty() || t_min > t_max {
             return None;
         }
@@ -386,7 +392,8 @@ impl Bvh3 {
                 let mut bin_box = [Aabb3::EMPTY; SAH_BINS];
                 let inv_span = (SAH_BINS as f64) / span;
                 for it in slice.iter() {
-                    let b = (((it.center[axis] - lo) * inv_span) as isize).clamp(0, (SAH_BINS - 1) as isize) as usize;
+                    let b = (((it.center[axis] - lo) * inv_span) as isize)
+                        .clamp(0, (SAH_BINS - 1) as isize) as usize;
                     bin_count[b] += 1;
                     bin_box[b] = bin_box[b].union(&it.bbox);
                 }
@@ -678,8 +685,12 @@ impl Bvh3 {
             } else {
                 let li = node.left_or_start;
                 let ri = node.right;
-                let tl = self.nodes[li as usize].bbox.intersect_ray(orig, dir, t_min, best_t);
-                let tr = self.nodes[ri as usize].bbox.intersect_ray(orig, dir, t_min, best_t);
+                let tl = self.nodes[li as usize]
+                    .bbox
+                    .intersect_ray(orig, dir, t_min, best_t);
+                let tr = self.nodes[ri as usize]
+                    .bbox
+                    .intersect_ray(orig, dir, t_min, best_t);
                 match (tl, tr) {
                     (Some(a), Some(b)) => {
                         if a <= b {
@@ -705,7 +716,9 @@ mod tests {
     use super::*;
 
     fn lcg(state: &mut u64) -> f64 {
-        *state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        *state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         ((*state >> 11) as f64) / ((1u64 << 53) as f64)
     }
 
@@ -716,9 +729,20 @@ mod tests {
         let mut boxes = Vec::with_capacity(n);
         let mut centers = Vec::with_capacity(n);
         for _ in 0..n {
-            let c = [lcg(&mut rng) * 10.0 - 5.0, lcg(&mut rng) * 10.0 - 5.0, lcg(&mut rng) * 10.0 - 5.0];
-            let r = [0.05 + 0.4 * lcg(&mut rng), 0.05 + 0.4 * lcg(&mut rng), 0.05 + 0.4 * lcg(&mut rng)];
-            boxes.push(Aabb3::new([c[0] - r[0], c[1] - r[1], c[2] - r[2]], [c[0] + r[0], c[1] + r[1], c[2] + r[2]]));
+            let c = [
+                lcg(&mut rng) * 10.0 - 5.0,
+                lcg(&mut rng) * 10.0 - 5.0,
+                lcg(&mut rng) * 10.0 - 5.0,
+            ];
+            let r = [
+                0.05 + 0.4 * lcg(&mut rng),
+                0.05 + 0.4 * lcg(&mut rng),
+                0.05 + 0.4 * lcg(&mut rng),
+            ];
+            boxes.push(Aabb3::new(
+                [c[0] - r[0], c[1] - r[1], c[2] - r[2]],
+                [c[0] + r[0], c[1] + r[1], c[2] + r[2]],
+            ));
             centers.push(c);
         }
         let bvh = Bvh3::build(boxes.clone());
@@ -728,7 +752,11 @@ mod tests {
         // 1. AABB overlap equivalence
         let mut got = Vec::new();
         for _ in 0..60 {
-            let lo = [lcg(&mut rng) * 8.0 - 4.0, lcg(&mut rng) * 8.0 - 4.0, lcg(&mut rng) * 8.0 - 4.0];
+            let lo = [
+                lcg(&mut rng) * 8.0 - 4.0,
+                lcg(&mut rng) * 8.0 - 4.0,
+                lcg(&mut rng) * 8.0 - 4.0,
+            ];
             let hi = [lo[0] + 1.5, lo[1] + 1.5, lo[2] + 1.5];
             let q = Aabb3::new(lo, hi);
             got.clear();
@@ -744,12 +772,18 @@ mod tests {
 
         // 2. Nearest-point equivalence (point-to-box-center distance bounded below by point-to-box distance)
         for _ in 0..80 {
-            let p = [lcg(&mut rng) * 12.0 - 6.0, lcg(&mut rng) * 12.0 - 6.0, lcg(&mut rng) * 12.0 - 6.0];
+            let p = [
+                lcg(&mut rng) * 12.0 - 6.0,
+                lcg(&mut rng) * 12.0 - 6.0,
+                lcg(&mut rng) * 12.0 - 6.0,
+            ];
             let dist_center = |id: u32| -> f64 {
                 let c = centers[id as usize];
                 ((c[0] - p[0]).powi(2) + (c[1] - p[1]).powi(2) + (c[2] - p[2]).powi(2)).sqrt()
             };
-            let bvh_hit = bvh.nearest_point(p, f64::INFINITY, |id, _| Some((dist_center(id), centers[id as usize])));
+            let bvh_hit = bvh.nearest_point(p, f64::INFINITY, |id, _| {
+                Some((dist_center(id), centers[id as usize]))
+            });
             let brute = (0..n as u32)
                 .map(|id| (id, dist_center(id)))
                 .min_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
@@ -761,15 +795,27 @@ mod tests {
 
         // 3. Ray intersection equivalence (exact box entry parameter)
         for _ in 0..80 {
-            let orig = [lcg(&mut rng) * 12.0 - 6.0, lcg(&mut rng) * 12.0 - 6.0, lcg(&mut rng) * 12.0 - 6.0];
-            let dir = [lcg(&mut rng) - 0.5, lcg(&mut rng) - 0.5, lcg(&mut rng) - 0.5];
+            let orig = [
+                lcg(&mut rng) * 12.0 - 6.0,
+                lcg(&mut rng) * 12.0 - 6.0,
+                lcg(&mut rng) * 12.0 - 6.0,
+            ];
+            let dir = [
+                lcg(&mut rng) - 0.5,
+                lcg(&mut rng) - 0.5,
+                lcg(&mut rng) - 0.5,
+            ];
             let bvh_hit = bvh.ray_intersect(orig, dir, 0.0, 100.0, |id, best_t| {
                 boxes[id as usize]
                     .intersect_ray(orig, dir, 0.0, best_t)
                     .map(|t| (t, id))
             });
             let brute = (0..n as u32)
-                .filter_map(|id| boxes[id as usize].intersect_ray(orig, dir, 0.0, 100.0).map(|t| (id, t)))
+                .filter_map(|id| {
+                    boxes[id as usize]
+                        .intersect_ray(orig, dir, 0.0, 100.0)
+                        .map(|t| (id, t))
+                })
                 .min_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
             match (bvh_hit, brute) {
                 (Some((bid, bt, _)), Some((eid, et))) => {
@@ -809,16 +855,26 @@ mod tests {
 
             let c = boxes[target].center();
             let nearest = bvh
-                .nearest_point(c, f64::INFINITY, |id, _| Some((boxes[id as usize].dist_to_point(c), id)))
+                .nearest_point(c, f64::INFINITY, |id, _| {
+                    Some((boxes[id as usize].dist_to_point(c), id))
+                })
                 .unwrap();
             assert_eq!(nearest.0, target as u32);
             assert_eq!(nearest.1, 0.0);
         }
 
         let ray_hit = bvh
-            .ray_intersect([-1.0, 0.5, 0.5], [1.0, 0.0, 0.0], 0.0, f64::INFINITY, |id, bt| {
-                boxes[id as usize].intersect_ray([-1.0, 0.5, 0.5], [1.0, 0.0, 0.0], 0.0, bt).map(|t| (t, id))
-            })
+            .ray_intersect(
+                [-1.0, 0.5, 0.5],
+                [1.0, 0.0, 0.0],
+                0.0,
+                f64::INFINITY,
+                |id, bt| {
+                    boxes[id as usize]
+                        .intersect_ray([-1.0, 0.5, 0.5], [1.0, 0.0, 0.0], 0.0, bt)
+                        .map(|t| (t, id))
+                },
+            )
             .unwrap();
         assert_eq!(ray_hit.0, 0);
     }
@@ -831,6 +887,9 @@ mod tests {
         let hit = bvh
             .nearest_point(p, f64::INFINITY, |id, _| Some((0.0, id)))
             .unwrap();
-        assert_eq!(hit.0, 0, "equal-distance ties must deterministically pick lowest item ID");
+        assert_eq!(
+            hit.0, 0,
+            "equal-distance ties must deterministically pick lowest item ID"
+        );
     }
 }

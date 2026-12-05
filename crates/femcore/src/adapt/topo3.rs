@@ -107,7 +107,11 @@ impl TaggedTopo3 {
     pub fn insert_face(&mut self, verts: [u32; 3], face_id: i32, is_sheet: bool) {
         self.face_tags.insert(
             fkey(verts[0], verts[1], verts[2]),
-            TaggedFace3 { face_id, is_sheet, oriented_verts: Some(verts) },
+            TaggedFace3 {
+                face_id,
+                is_sheet,
+                oriented_verts: Some(verts),
+            },
         );
     }
 
@@ -198,28 +202,52 @@ pub fn fkey(a: u32, b: u32, c: u32) -> Face {
 }
 
 pub fn tet_volume(p: &[[f64; 3]], t: &[u32; 4]) -> f64 {
-    let (a, b, c, d) = (p[t[0] as usize], p[t[1] as usize], p[t[2] as usize], p[t[3] as usize]);
-    let (u, v, w) = ([b[0] - a[0], b[1] - a[1], b[2] - a[2]], [c[0] - a[0], c[1] - a[1], c[2] - a[2]], [d[0] - a[0], d[1] - a[1], d[2] - a[2]]);
-    (u[0] * (v[1] * w[2] - v[2] * w[1]) - u[1] * (v[0] * w[2] - v[2] * w[0]) + u[2] * (v[0] * w[1] - v[1] * w[0])) / 6.0
+    let (a, b, c, d) = (
+        p[t[0] as usize],
+        p[t[1] as usize],
+        p[t[2] as usize],
+        p[t[3] as usize],
+    );
+    let (u, v, w) = (
+        [b[0] - a[0], b[1] - a[1], b[2] - a[2]],
+        [c[0] - a[0], c[1] - a[1], c[2] - a[2]],
+        [d[0] - a[0], d[1] - a[1], d[2] - a[2]],
+    );
+    (u[0] * (v[1] * w[2] - v[2] * w[1]) - u[1] * (v[0] * w[2] - v[2] * w[0])
+        + u[2] * (v[0] * w[1] - v[1] * w[0]))
+        / 6.0
 }
 
 fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
 fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
 }
 fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 fn unit(a: [f64; 3]) -> [f64; 3] {
     let n = dot(a, a).sqrt();
-    if n > 1e-300 { [a[0] / n, a[1] / n, a[2] / n] } else { [0.0, 0.0, 1.0] }
+    if n > 1e-300 {
+        [a[0] / n, a[1] / n, a[2] / n]
+    } else {
+        [0.0, 0.0, 1.0]
+    }
 }
 
 /// The four faces of a tetrahedron, each with the opposite vertex.
 pub fn tet_faces(t: &[u32; 4]) -> [(Face, u32); 4] {
-    [(fkey(t[1], t[2], t[3]), t[0]), (fkey(t[0], t[2], t[3]), t[1]), (fkey(t[0], t[1], t[3]), t[2]), (fkey(t[0], t[1], t[2]), t[3])]
+    [
+        (fkey(t[1], t[2], t[3]), t[0]),
+        (fkey(t[0], t[2], t[3]), t[1]),
+        (fkey(t[0], t[1], t[3]), t[2]),
+        (fkey(t[0], t[1], t[2]), t[3]),
+    ]
 }
 
 /// One surface face found while classifying: its vertices, signature and unit normal pointing out of the lower-labelled side (out of
@@ -241,10 +269,23 @@ fn find_root(p: &mut [usize], mut x: usize) -> usize {
 
 impl Work3 {
     /// Build from a mesh; the vertex metrics are `field` evaluated at the vertices.
-    pub fn from_mesh(mesh: &SimplexMesh<3>, field: &dyn MetricField<3>, opt: &TopoOptions3) -> Result<Work3, String> {
+    pub fn from_mesh(
+        mesh: &SimplexMesh<3>,
+        field: &dyn MetricField<3>,
+        opt: &TopoOptions3,
+    ) -> Result<Work3, String> {
         mesh.check_with_sheets(&opt.interior_sheet_labels)
             .map_err(|e| format!("input mesh invalid: {e}"))?;
-        let tets: Vec<[u32; 4]> = (0..mesh.n_cells()).map(|c| [mesh.cell(c)[0], mesh.cell(c)[1], mesh.cell(c)[2], mesh.cell(c)[3]]).collect();
+        let tets: Vec<[u32; 4]> = (0..mesh.n_cells())
+            .map(|c| {
+                [
+                    mesh.cell(c)[0],
+                    mesh.cell(c)[1],
+                    mesh.cell(c)[2],
+                    mesh.cell(c)[3],
+                ]
+            })
+            .collect();
         let mut w = Work3 {
             pts: mesh.points.clone(),
             met: mesh.points.iter().map(|p| field.at(p)).collect(),
@@ -269,7 +310,11 @@ impl Work3 {
         for f in 0..mesh.n_facets() {
             let v = mesh.facet(f);
             let k = fkey(v[0], v[1], v[2]);
-            let (pa, pb, pc) = (w.pts[v[0] as usize], w.pts[v[1] as usize], w.pts[v[2] as usize]);
+            let (pa, pb, pc) = (
+                w.pts[v[0] as usize],
+                w.pts[v[1] as usize],
+                w.pts[v[2] as usize],
+            );
             let n_oriented = unit(cross(sub(pb, pa), sub(pc, pa)));
             facet_info.insert(k, (mesh.facet_label[f], n_oriented));
         }
@@ -282,7 +327,11 @@ impl Work3 {
             let (sig, face_id, n) = match ts.len() {
                 1 => {
                     let lab = facet_info.get(k).map_or(i32::MIN, |x| x.0);
-                    let (a, b, c) = (w.pts[k[0] as usize], w.pts[k[1] as usize], w.pts[k[2] as usize]);
+                    let (a, b, c) = (
+                        w.pts[k[0] as usize],
+                        w.pts[k[1] as usize],
+                        w.pts[k[2] as usize],
+                    );
                     let mut n = unit(cross(sub(b, a), sub(c, a)));
                     if dot(n, sub(w.pts[ts[0].1 as usize], a)) > 0.0 {
                         n = [-n[0], -n[1], -n[2]];
@@ -290,8 +339,9 @@ impl Work3 {
                     (Sig::Bnd(lab), lab, n)
                 }
                 2 => {
-                    if let Some(&(lab, n_sheet)) =
-                        facet_info.get(k).filter(|&&(l, _)| opt.interior_sheet_labels.contains(&l))
+                    if let Some(&(lab, n_sheet)) = facet_info
+                        .get(k)
+                        .filter(|&&(l, _)| opt.interior_sheet_labels.contains(&l))
                     {
                         (Sig::Sheet(lab), lab, n_sheet)
                     } else {
@@ -301,7 +351,11 @@ impl Work3 {
                         }
                         // the normal points out of the lower-labelled side
                         let owner_opp = if l0 < l1 { ts[0].1 } else { ts[1].1 };
-                        let (a, b, c) = (w.pts[k[0] as usize], w.pts[k[1] as usize], w.pts[k[2] as usize]);
+                        let (a, b, c) = (
+                            w.pts[k[0] as usize],
+                            w.pts[k[1] as usize],
+                            w.pts[k[2] as usize],
+                        );
                         let mut n = unit(cross(sub(b, a), sub(c, a)));
                         if dot(n, sub(w.pts[owner_opp as usize], a)) > 0.0 {
                             n = [-n[0], -n[1], -n[2]];
@@ -311,12 +365,21 @@ impl Work3 {
                 }
                 _ => return Err(format!("face {k:?} shared by {} tetrahedra", ts.len())),
             };
-            sfaces.push(SFace { key: *k, sig, face_id, n });
+            sfaces.push(SFace {
+                key: *k,
+                sig,
+                face_id,
+                n,
+            });
         }
         // surface edges and the faces on them
         let mut on_edge: HashMap<Edge, Vec<usize>> = HashMap::new();
         for (i, f) in sfaces.iter().enumerate() {
-            for (a, b) in [(f.key[0], f.key[1]), (f.key[0], f.key[2]), (f.key[1], f.key[2])] {
+            for (a, b) in [
+                (f.key[0], f.key[1]),
+                (f.key[0], f.key[2]),
+                (f.key[1], f.key[2]),
+            ] {
                 on_edge.entry(ekey(a, b)).or_default().push(i);
             }
         }
@@ -326,7 +389,9 @@ impl Work3 {
         eks.sort_unstable();
         for e in &eks {
             let fs = &on_edge[*e];
-            let fold = fs.len() != 2 || sfaces[fs[0]].sig != sfaces[fs[1]].sig || dot(sfaces[fs[0]].n, sfaces[fs[1]].n) < cos_crease;
+            let fold = fs.len() != 2
+                || sfaces[fs[0]].sig != sfaces[fs[1]].sig
+                || dot(sfaces[fs[0]].n, sfaces[fs[1]].n) < cos_crease;
             if fold {
                 let mut sg: Vec<Sig> = fs.iter().map(|&i| sfaces[i].sig).collect();
                 sg.sort_unstable();
@@ -350,10 +415,16 @@ impl Work3 {
             let r = find_root(&mut parent, i);
             let id = *patch_id.entry(r).or_insert_with(|| {
                 let sig = sfaces[r].sig;
-                let frozen = matches!(sig, Sig::Bnd(l) | Sig::Sheet(l) if opt.frozen_labels.contains(&l));
+                let frozen =
+                    matches!(sig, Sig::Bnd(l) | Sig::Sheet(l) if opt.frozen_labels.contains(&l));
                 let normal = matches!(sig, Sig::Sheet(_)).then_some(sfaces[r].n);
                 let face_id = (sfaces[r].face_id != i32::MIN).then_some(sfaces[r].face_id);
-                w.patches.push(PatchInfo { sig, frozen, normal, face_id });
+                w.patches.push(PatchInfo {
+                    sig,
+                    frozen,
+                    normal,
+                    face_id,
+                });
                 (w.patches.len() - 1) as u32
             });
             w.patch_of.insert(sfaces[i].key, id);
@@ -387,7 +458,10 @@ impl Work3 {
                 VClass3::Corner
             } else if es.is_empty() {
                 let p0 = w.patch_of[&sfaces[vfaces[v][0]].key];
-                if vfaces[v].iter().all(|&fi| w.patch_of[&sfaces[fi].key] == p0) {
+                if vfaces[v]
+                    .iter()
+                    .all(|&fi| w.patch_of[&sfaces[fi].key] == p0)
+                {
                     VClass3::Surface(p0)
                 } else {
                     VClass3::Corner
@@ -396,7 +470,11 @@ impl Work3 {
                 let other = |e: &Edge| if e[0] as usize == v { e[1] } else { e[0] } as usize;
                 let (a, b) = (other(&es[0]), other(&es[1]));
                 let (d1, d2) = (unit(sub(w.pts[v], w.pts[a])), unit(sub(w.pts[b], w.pts[v])));
-                if dot(d1, d2) >= cos_corner { VClass3::Crease(0) } else { VClass3::Corner }
+                if dot(d1, d2) >= cos_corner {
+                    VClass3::Crease(0)
+                } else {
+                    VClass3::Corner
+                }
             } else {
                 VClass3::Corner
             };
@@ -410,8 +488,14 @@ impl Work3 {
             }
             let id = w.curves.len() as u32;
             let sigs = crease_sigs[&e].clone();
-            let frozen = sigs.iter().any(|s| matches!(s, Sig::Bnd(l) | Sig::Sheet(l) if opt.frozen_labels.contains(l)));
-            w.curves.push(CurveInfo { sigs, frozen, crease_id: None });
+            let frozen = sigs
+                .iter()
+                .any(|s| matches!(s, Sig::Bnd(l) | Sig::Sheet(l) if opt.frozen_labels.contains(l)));
+            w.curves.push(CurveInfo {
+                sigs,
+                frozen,
+                crease_id: None,
+            });
             let mut stack = vec![e];
             w.curve_of.insert(e, id);
             while let Some(cur) = stack.pop() {
@@ -419,7 +503,9 @@ impl Work3 {
                     if matches!(w.vclass[end as usize], VClass3::Crease(_)) {
                         w.vclass[end as usize] = VClass3::Crease(id);
                         for &n in &vcrease[end as usize] {
-                            if let std::collections::hash_map::Entry::Vacant(x) = w.curve_of.entry(n) {
+                            if let std::collections::hash_map::Entry::Vacant(x) =
+                                w.curve_of.entry(n)
+                            {
                                 x.insert(id);
                                 stack.push(n);
                             }
@@ -433,7 +519,11 @@ impl Work3 {
 
     /// Build directly from explicit CAD/PLC face, crease, and corner tags (`F1.1`), bypassing dihedral-angle heuristics and preserving
     /// boundary, interface, and interior sheet face IDs across local adaptation edits.
-    pub fn from_tagged_mesh(mesh: &SimplexMesh<3>, field: &dyn MetricField<3>, tags: &TaggedTopo3) -> Result<Work3, String> {
+    pub fn from_tagged_mesh(
+        mesh: &SimplexMesh<3>,
+        field: &dyn MetricField<3>,
+        tags: &TaggedTopo3,
+    ) -> Result<Work3, String> {
         let np = mesh.n_points() as u32;
         if mesh.cells.len() != mesh.n_cells() * 4 {
             return Err("cell array length does not match labels".into());
@@ -497,7 +587,10 @@ impl Work3 {
             if !on_face.contains_key(&k) {
                 return Err(format!("labelled facet {f} not in any cell"));
             }
-            let n_oriented = unit(cross(sub(w.pts[v[1] as usize], w.pts[v[0] as usize]), sub(w.pts[v[2] as usize], w.pts[v[0] as usize])));
+            let n_oriented = unit(cross(
+                sub(w.pts[v[1] as usize], w.pts[v[0] as usize]),
+                sub(w.pts[v[2] as usize], w.pts[v[0] as usize]),
+            ));
             facet_info.insert(k, (mesh.facet_label[f], n_oriented));
         }
         for f in tags.face_tags.keys() {
@@ -515,7 +608,9 @@ impl Work3 {
             let (sig, face_id, n) = match ts.len() {
                 1 => {
                     if tags.face_tags.get(k).is_some_and(|tf| tf.is_sheet) {
-                        return Err(format!("sheet face {k:?} lies on outer boundary (shared by 1 tet)"));
+                        return Err(format!(
+                            "sheet face {k:?} lies on outer boundary (shared by 1 tet)"
+                        ));
                     }
                     let lab = tags
                         .face_tags
@@ -523,7 +618,11 @@ impl Work3 {
                         .map(|t| t.face_id)
                         .or_else(|| facet_info.get(k).map(|x| x.0))
                         .unwrap_or(i32::MIN);
-                    let (a, b, c) = (w.pts[k[0] as usize], w.pts[k[1] as usize], w.pts[k[2] as usize]);
+                    let (a, b, c) = (
+                        w.pts[k[0] as usize],
+                        w.pts[k[1] as usize],
+                        w.pts[k[2] as usize],
+                    );
                     let mut n = unit(cross(sub(b, a), sub(c, a)));
                     if dot(n, sub(w.pts[ts[0].1 as usize], a)) > 0.0 {
                         n = [-n[0], -n[1], -n[2]];
@@ -534,18 +633,30 @@ impl Work3 {
                     let s0 = tet_volume(&w.pts, &[k[0], k[1], k[2], ts[0].1]);
                     let s1 = tet_volume(&w.pts, &[k[0], k[1], k[2], ts[1].1]);
                     if s0 == 0.0 || s1 == 0.0 || (s0 > 0.0) == (s1 > 0.0) {
-                        return Err(format!("tetrahedra {} and {} overlap across face {k:?}", ts[0].0, ts[1].0));
+                        return Err(format!(
+                            "tetrahedra {} and {} overlap across face {k:?}",
+                            ts[0].0, ts[1].0
+                        ));
                     }
                     if let Some(tf) = tags.face_tags.get(k).filter(|t| t.is_sheet) {
                         let n_sheet = if let Some(ov) = tf.oriented_verts {
                             if fkey(ov[0], ov[1], ov[2]) != *k {
-                                return Err(format!("sheet face {k:?} oriented_verts {ov:?} mismatch"));
+                                return Err(format!(
+                                    "sheet face {k:?} oriented_verts {ov:?} mismatch"
+                                ));
                             }
-                            unit(cross(sub(w.pts[ov[1] as usize], w.pts[ov[0] as usize]), sub(w.pts[ov[2] as usize], w.pts[ov[0] as usize])))
+                            unit(cross(
+                                sub(w.pts[ov[1] as usize], w.pts[ov[0] as usize]),
+                                sub(w.pts[ov[2] as usize], w.pts[ov[0] as usize]),
+                            ))
                         } else if let Some(&(_, nf)) = facet_info.get(k) {
                             nf
                         } else {
-                            let (a, b, c) = (w.pts[k[0] as usize], w.pts[k[1] as usize], w.pts[k[2] as usize]);
+                            let (a, b, c) = (
+                                w.pts[k[0] as usize],
+                                w.pts[k[1] as usize],
+                                w.pts[k[2] as usize],
+                            );
                             let mut n = unit(cross(sub(b, a), sub(c, a)));
                             if dot(n, sub(w.pts[ts[0].1 as usize], a)) > 0.0 {
                                 n = [-n[0], -n[1], -n[2]];
@@ -568,7 +679,11 @@ impl Work3 {
                             .or_else(|| facet_info.get(k).map(|x| x.0))
                             .unwrap_or(i32::MIN);
                         let owner_opp = if l0 < l1 { ts[0].1 } else { ts[1].1 };
-                        let (a, b, c) = (w.pts[k[0] as usize], w.pts[k[1] as usize], w.pts[k[2] as usize]);
+                        let (a, b, c) = (
+                            w.pts[k[0] as usize],
+                            w.pts[k[1] as usize],
+                            w.pts[k[2] as usize],
+                        );
                         let mut n = unit(cross(sub(b, a), sub(c, a)));
                         if dot(n, sub(w.pts[owner_opp as usize], a)) > 0.0 {
                             n = [-n[0], -n[1], -n[2]];
@@ -578,18 +693,29 @@ impl Work3 {
                 }
                 _ => return Err(format!("face {k:?} shared by {} tetrahedra", ts.len())),
             };
-            sfaces.push(SFace { key: *k, sig, face_id, n });
+            sfaces.push(SFace {
+                key: *k,
+                sig,
+                face_id,
+                n,
+            });
         }
 
         let mut on_edge: BTreeMap<Edge, Vec<usize>> = BTreeMap::new();
         for (i, f) in sfaces.iter().enumerate() {
-            for (a, b) in [(f.key[0], f.key[1]), (f.key[0], f.key[2]), (f.key[1], f.key[2])] {
+            for (a, b) in [
+                (f.key[0], f.key[1]),
+                (f.key[0], f.key[2]),
+                (f.key[1], f.key[2]),
+            ] {
                 on_edge.entry(ekey(a, b)).or_default().push(i);
             }
         }
         for e in tags.crease_edges.keys() {
             if !on_edge.contains_key(e) {
-                return Err(format!("tagged crease edge {e:?} does not lie on any surface face"));
+                return Err(format!(
+                    "tagged crease edge {e:?} does not lie on any surface face"
+                ));
             }
         }
         type CreaseMeta = (Vec<Sig>, Vec<(Sig, i32)>);
@@ -607,7 +733,10 @@ impl Work3 {
                 let mut sg: Vec<Sig> = fs.iter().map(|&i| sfaces[i].sig).collect();
                 sg.sort_unstable();
                 sg.dedup();
-                let mut fp: Vec<(Sig, i32)> = fs.iter().map(|&i| (sfaces[i].sig, sfaces[i].face_id)).collect();
+                let mut fp: Vec<(Sig, i32)> = fs
+                    .iter()
+                    .map(|&i| (sfaces[i].sig, sfaces[i].face_id))
+                    .collect();
                 fp.sort_unstable();
                 fp.dedup();
                 crease_meta.insert(*e, (sg, fp));
@@ -632,7 +761,12 @@ impl Work3 {
                 let frozen = fid != i32::MIN && tags.frozen_face_ids.contains(&fid);
                 let normal = matches!(sig, Sig::Sheet(_)).then_some(sfaces[r].n);
                 let face_id = (fid != i32::MIN).then_some(fid);
-                w.patches.push(PatchInfo { sig, frozen, normal, face_id });
+                w.patches.push(PatchInfo {
+                    sig,
+                    frozen,
+                    normal,
+                    face_id,
+                });
                 (w.patches.len() - 1) as u32
             });
             w.patch_of.insert(sfaces[i].key, id);
@@ -661,19 +795,29 @@ impl Work3 {
                 VClass3::Corner
             } else if es.is_empty() {
                 let p0 = w.patch_of[&sfaces[vfaces[v][0]].key];
-                if vfaces[v].iter().all(|&fi| w.patch_of[&sfaces[fi].key] == p0) {
+                if vfaces[v]
+                    .iter()
+                    .all(|&fi| w.patch_of[&sfaces[fi].key] == p0)
+                {
                     VClass3::Surface(p0)
                 } else {
                     VClass3::Corner
                 }
             } else if es.len() == 2 {
-                let (c0, c1) = (tags.crease_edges.get(&es[0]).copied(), tags.crease_edges.get(&es[1]).copied());
+                let (c0, c1) = (
+                    tags.crease_edges.get(&es[0]).copied(),
+                    tags.crease_edges.get(&es[1]).copied(),
+                );
                 let same_curve = match (c0, c1) {
                     (Some(id0), Some(id1)) => id0 == id1,
                     (None, None) => crease_meta[&es[0]].1 == crease_meta[&es[1]].1,
                     _ => false,
                 };
-                if same_curve { VClass3::Crease(0) } else { VClass3::Corner }
+                if same_curve {
+                    VClass3::Crease(0)
+                } else {
+                    VClass3::Corner
+                }
             } else {
                 VClass3::Corner
             };
@@ -685,8 +829,14 @@ impl Work3 {
             }
             let id = w.curves.len() as u32;
             let explicit_cid = tags.crease_edges.get(&e).copied();
-            let frozen = fp.iter().any(|&(_, fid)| fid != i32::MIN && tags.frozen_face_ids.contains(&fid));
-            w.curves.push(CurveInfo { sigs: sigs.clone(), frozen, crease_id: explicit_cid });
+            let frozen = fp
+                .iter()
+                .any(|&(_, fid)| fid != i32::MIN && tags.frozen_face_ids.contains(&fid));
+            w.curves.push(CurveInfo {
+                sigs: sigs.clone(),
+                frozen,
+                crease_id: explicit_cid,
+            });
             let mut stack = vec![e];
             w.curve_of.insert(e, id);
             while let Some(cur) = stack.pop() {
@@ -703,7 +853,9 @@ impl Work3 {
                             if !compat {
                                 continue;
                             }
-                            if let std::collections::hash_map::Entry::Vacant(x) = w.curve_of.entry(n) {
+                            if let std::collections::hash_map::Entry::Vacant(x) =
+                                w.curve_of.entry(n)
+                            {
                                 x.insert(id);
                                 stack.push(n);
                             }
@@ -781,7 +933,10 @@ impl Work3 {
                 let side = |t: usize| tet_volume(&self.pts, &[f[0], f[1], f[2], opp(t)]);
                 let (s0, s1) = (side(ts[0]), side(ts[1]));
                 if s0 == 0.0 || s1 == 0.0 || (s0 > 0.0) == (s1 > 0.0) {
-                    return Err(format!("tetrahedra {} and {} overlap across face {f:?}", ts[0], ts[1]));
+                    return Err(format!(
+                        "tetrahedra {} and {} overlap across face {f:?}",
+                        ts[0], ts[1]
+                    ));
                 }
             }
             let must_be_surface = ts.len() == 1 || self.tlabel[ts[0]] != self.tlabel[ts[1]];
@@ -790,11 +945,16 @@ impl Work3 {
                     let sig = self.patches[p as usize].sig;
                     let ok = match sig {
                         Sig::Bnd(_) => ts.len() == 1,
-                        Sig::Iface(_, _) => ts.len() == 2 && self.tlabel[ts[0]] != self.tlabel[ts[1]],
+                        Sig::Iface(_, _) => {
+                            ts.len() == 2 && self.tlabel[ts[0]] != self.tlabel[ts[1]]
+                        }
                         Sig::Sheet(_) => ts.len() == 2,
                     };
                     if !ok {
-                        return Err(format!("face {f:?}: patch sig {sig:?} inconsistent with {} tets", ts.len()));
+                        return Err(format!(
+                            "face {f:?}: patch sig {sig:?} inconsistent with {} tets",
+                            ts.len()
+                        ));
                     }
                 }
                 None if must_be_surface => {
@@ -827,7 +987,10 @@ impl Work3 {
                 VClass3::Corner => on_surface[v],
             };
             if !ok && v_face_count[v] > 0 {
-                return Err(format!("vertex {v}: class {c:?} but {} crease edges, on surface {}", n_crease[v], on_surface[v]));
+                return Err(format!(
+                    "vertex {v}: class {c:?} but {} crease edges, on surface {}",
+                    n_crease[v], on_surface[v]
+                ));
             }
         }
         Ok(())
@@ -847,7 +1010,10 @@ impl Work3 {
         (m, mets, tags.unwrap_or_default())
     }
 
-    fn to_mesh_internal(&self, build_tags: bool) -> (SimplexMesh<3>, Vec<Sym<3>>, Option<TaggedTopo3>) {
+    fn to_mesh_internal(
+        &self,
+        build_tags: bool,
+    ) -> (SimplexMesh<3>, Vec<Sym<3>>, Option<TaggedTopo3>) {
         let mut used = vec![false; self.pts.len()];
         // Track up to two incident (tet_label, opposite_vertex) pairs per face in deterministic cell order.
         let mut face_owners: FxMap<Face, [(i32, u32); 2]> = FxMap::default();
@@ -885,7 +1051,12 @@ impl Work3 {
         for (t, tt) in self.tets.iter().enumerate() {
             if self.talive[t] {
                 m.push_cell(
-                    &[new_id[tt[0] as usize], new_id[tt[1] as usize], new_id[tt[2] as usize], new_id[tt[3] as usize]],
+                    &[
+                        new_id[tt[0] as usize],
+                        new_id[tt[1] as usize],
+                        new_id[tt[2] as usize],
+                        new_id[tt[3] as usize],
+                    ],
                     self.tlabel[t],
                 );
             }
@@ -898,11 +1069,21 @@ impl Work3 {
             if !seen.insert(*f) {
                 continue;
             }
-            let Some(&owners) = face_owners.get(f) else { continue };
+            let Some(&owners) = face_owners.get(f) else {
+                continue;
+            };
             let cnt = face_counts.get(f).copied().unwrap_or(0);
             let p_info = &self.patches[p as usize];
-            let mut v = [new_id[f[0] as usize], new_id[f[1] as usize], new_id[f[2] as usize]];
-            let (a, b, c) = (self.pts[f[0] as usize], self.pts[f[1] as usize], self.pts[f[2] as usize]);
+            let mut v = [
+                new_id[f[0] as usize],
+                new_id[f[1] as usize],
+                new_id[f[2] as usize],
+            ];
+            let (a, b, c) = (
+                self.pts[f[0] as usize],
+                self.pts[f[1] as usize],
+                self.pts[f[2] as usize],
+            );
             let cr = cross(sub(b, a), sub(c, a));
             match p_info.sig {
                 Sig::Bnd(l) => {
@@ -917,7 +1098,11 @@ impl Work3 {
                     if let Some(tg) = &mut tags {
                         tg.face_tags.insert(
                             fkey(v[0], v[1], v[2]),
-                            TaggedFace3 { face_id: fid, is_sheet: false, oriented_verts: Some(v) },
+                            TaggedFace3 {
+                                face_id: fid,
+                                is_sheet: false,
+                                oriented_verts: Some(v),
+                            },
                         );
                     }
                 }
@@ -937,20 +1122,32 @@ impl Work3 {
                     if let Some(tg) = &mut tags {
                         tg.face_tags.insert(
                             fkey(v[0], v[1], v[2]),
-                            TaggedFace3 { face_id: fid, is_sheet: true, oriented_verts: Some(v) },
+                            TaggedFace3 {
+                                face_id: fid,
+                                is_sheet: true,
+                                oriented_verts: Some(v),
+                            },
                         );
                     }
                 }
                 Sig::Iface(_, _) => {
                     if let Some(tg) = &mut tags {
-                        let opp = if cnt >= 2 && owners[1].0 < owners[0].0 { owners[1].1 } else { owners[0].1 };
+                        let opp = if cnt >= 2 && owners[1].0 < owners[0].0 {
+                            owners[1].1
+                        } else {
+                            owners[0].1
+                        };
                         if dot(cr, sub(self.pts[opp as usize], a)) > 0.0 {
                             v.swap(1, 2);
                         }
                         let fid = p_info.face_id.unwrap_or(i32::MIN);
                         tg.face_tags.insert(
                             fkey(v[0], v[1], v[2]),
-                            TaggedFace3 { face_id: fid, is_sheet: false, oriented_verts: Some(v) },
+                            TaggedFace3 {
+                                face_id: fid,
+                                is_sheet: false,
+                                oriented_verts: Some(v),
+                            },
                         );
                     }
                 }
@@ -1030,7 +1227,10 @@ mod tests {
         let w = Work3::from_mesh(&m, &UniformSize(0.25), &TopoOptions3::default()).unwrap();
         w.check().unwrap();
         // 8 corners, 12 edges of n - 1 free vertices, 6 faces of (n - 1)^2, (n - 1)^3 inside
-        assert_eq!(count(&w), ((n - 1).pow(3), 6 * (n - 1).pow(2), 12 * (n - 1), 8));
+        assert_eq!(
+            count(&w),
+            ((n - 1).pow(3), 6 * (n - 1).pow(2), 12 * (n - 1), 8)
+        );
         assert_eq!(w.patches.len(), 6);
         assert_eq!(w.curves.len(), 12);
     }
@@ -1039,7 +1239,12 @@ mod tests {
     fn an_interface_inside_the_box_is_a_patch_of_its_own() {
         let mut m = box_tet([[0.0, 1.0], [0.0, 1.0], [0.0, 1.0]], [4, 4, 4]);
         for c in 0..m.n_cells() {
-            let z: f64 = m.cell(c).iter().map(|&v| m.points[v as usize][2]).sum::<f64>() / 4.0;
+            let z: f64 = m
+                .cell(c)
+                .iter()
+                .map(|&v| m.points[v as usize][2])
+                .sum::<f64>()
+                / 4.0;
             if z > 0.5 {
                 m.cell_label[c] = 2;
             }
@@ -1047,12 +1252,24 @@ mod tests {
         let w = Work3::from_mesh(&m, &UniformSize(0.25), &TopoOptions3::default()).unwrap();
         w.check().unwrap();
         // the plane z = 0.5 meets the four side faces in creases of a different signature than the box edges: 4 sides split in two
-        let iface: Vec<_> = w.patches.iter().filter(|p| matches!(p.sig, Sig::Iface(1, 2))).collect();
+        let iface: Vec<_> = w
+            .patches
+            .iter()
+            .filter(|p| matches!(p.sig, Sig::Iface(1, 2)))
+            .collect();
         assert_eq!(iface.len(), 1);
         // 5 vertices per side line on the interface plane, minus the 4 corners of the square, are crease vertices
-        let creases_on_plane = (0..w.pts.len()).filter(|&v| matches!(w.vclass[v], VClass3::Crease(_)) && (w.pts[v][2] - 0.5).abs() < 1e-12).count();
+        let creases_on_plane = (0..w.pts.len())
+            .filter(|&v| {
+                matches!(w.vclass[v], VClass3::Crease(_)) && (w.pts[v][2] - 0.5).abs() < 1e-12
+            })
+            .count();
         assert_eq!(creases_on_plane, (4 * 3));
-        let corners_on_plane = (0..w.pts.len()).filter(|&v| matches!(w.vclass[v], VClass3::Corner) && (w.pts[v][2] - 0.5).abs() < 1e-12).count();
+        let corners_on_plane = (0..w.pts.len())
+            .filter(|&v| {
+                matches!(w.vclass[v], VClass3::Corner) && (w.pts[v][2] - 0.5).abs() < 1e-12
+            })
+            .count();
         assert_eq!(corners_on_plane, 4);
     }
 
@@ -1099,11 +1316,18 @@ mod tests {
     #[test]
     fn tagged_mesh_round_trip_preserves_boundary_interface_sheet_creases_and_corners() {
         use crate::adapt::geom3::FacetGeometry;
-        use crate::adapt::ops3::{collapse_pass, flip_pass, smooth_pass, split_pass, surface_flip_pass, AdaptOptions3};
+        use crate::adapt::ops3::{
+            collapse_pass, flip_pass, smooth_pass, split_pass, surface_flip_pass, AdaptOptions3,
+        };
 
         let mut m = box_tet([[0.0, 1.0], [0.0, 1.0], [0.0, 1.0]], [4, 4, 4]);
         for c in 0..m.n_cells() {
-            let z: f64 = m.cell(c).iter().map(|&v| m.points[v as usize][2]).sum::<f64>() / 4.0;
+            let z: f64 = m
+                .cell(c)
+                .iter()
+                .map(|&v| m.points[v as usize][2])
+                .sum::<f64>()
+                / 4.0;
             if z > 0.5 {
                 m.cell_label[c] = 2;
             }
@@ -1121,20 +1345,31 @@ mod tests {
                 continue;
             }
             let tri = [fk[0], fk[1], fk[2]];
-            let (pa, pb, pc) = (m.points[tri[0] as usize], m.points[tri[1] as usize], m.points[tri[2] as usize]);
-            if (pa[2] - 0.5).abs() < 1e-12 && (pb[2] - 0.5).abs() < 1e-12 && (pc[2] - 0.5).abs() < 1e-12 {
+            let (pa, pb, pc) = (
+                m.points[tri[0] as usize],
+                m.points[tri[1] as usize],
+                m.points[tri[2] as usize],
+            );
+            if (pa[2] - 0.5).abs() < 1e-12
+                && (pb[2] - 0.5).abs() < 1e-12
+                && (pc[2] - 0.5).abs() < 1e-12
+            {
                 let cx = (pa[0] + pb[0] + pc[0]) / 3.0;
                 let fid = if cx < 0.5 { 10 } else { 11 };
                 tags.insert_face(tri, fid, false);
                 for (u, v) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
-                    if (m.points[u as usize][0] - 0.5).abs() < 1e-12 && (m.points[v as usize][0] - 0.5).abs() < 1e-12 {
+                    if (m.points[u as usize][0] - 0.5).abs() < 1e-12
+                        && (m.points[v as usize][0] - 0.5).abs() < 1e-12
+                    {
                         tags.insert_crease(u, v, 77);
                     }
                 }
             } else if (pa[2] - 0.25).abs() < 1e-12
                 && (pb[2] - 0.25).abs() < 1e-12
                 && (pc[2] - 0.25).abs() < 1e-12
-                && [pa, pb, pc].iter().all(|p| p[0] <= 0.5 + 1e-12 && p[1] <= 0.5 + 1e-12)
+                && [pa, pb, pc]
+                    .iter()
+                    .all(|p| p[0] <= 0.5 + 1e-12 && p[1] <= 0.5 + 1e-12)
             {
                 let mut ov = tri;
                 if cross(sub(pb, pa), sub(pc, pa))[2] < 0.0 {
@@ -1145,8 +1380,12 @@ mod tests {
         }
         // Pin box corners and sheet corners explicitly.
         for (i, p) in m.points.iter().enumerate() {
-            let box_corner = p.iter().all(|&x| x.abs() < 1e-12 || (x - 1.0).abs() < 1e-12);
-            let seam_end = (p[0] - 0.5).abs() < 1e-12 && (p[2] - 0.5).abs() < 1e-12 && (p[1].abs() < 1e-12 || (p[1] - 1.0).abs() < 1e-12);
+            let box_corner = p
+                .iter()
+                .all(|&x| x.abs() < 1e-12 || (x - 1.0).abs() < 1e-12);
+            let seam_end = (p[0] - 0.5).abs() < 1e-12
+                && (p[2] - 0.5).abs() < 1e-12
+                && (p[1].abs() < 1e-12 || (p[1] - 1.0).abs() < 1e-12);
             if box_corner || seam_end {
                 tags.insert_corner(i as u32);
             }
@@ -1185,7 +1424,10 @@ mod tests {
             } else if tf.face_id == 25 {
                 assert!(tf.is_sheet);
                 let ov = tf.oriented_verts.unwrap();
-                let cr = cross(sub(m2.points[ov[1] as usize], m2.points[ov[0] as usize]), sub(m2.points[ov[2] as usize], m2.points[ov[0] as usize]));
+                let cr = cross(
+                    sub(m2.points[ov[1] as usize], m2.points[ov[0] as usize]),
+                    sub(m2.points[ov[2] as usize], m2.points[ov[0] as usize]),
+                );
                 assert!(cr[2] > 0.0, "sheet orientation flipped: {cr:?}");
                 sheet_area += 0.5 * dot(cr, cr).sqrt();
             }
@@ -1195,7 +1437,11 @@ mod tests {
         assert!(tags2.crease_edges.values().any(|&cid| cid == 77));
         for c in 0..8 {
             let p = [(c & 1) as f64, ((c >> 1) & 1) as f64, ((c >> 2) & 1) as f64];
-            let idx = m2.points.iter().position(|&q| q == p).expect("box corner preserved");
+            let idx = m2
+                .points
+                .iter()
+                .position(|&q| q == p)
+                .expect("box corner preserved");
             assert!(tags2.corner_verts.binary_search(&(idx as u32)).is_ok());
         }
 

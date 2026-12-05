@@ -3,7 +3,10 @@
 //! `nyx-connect`: the command-line twin of the app's Connect menu. It writes nothing unless you say connect/disconnect.
 //! `--json` prints the versioned report of `nyx_connect::report` instead of text (contract `connect_report`).
 use nyx_connect::report::{change_report, change_row, list_report, test_report};
-use nyx_connect::{agent_instructions, claude_code_command, connect, disconnect, list, server_exe, snippet, test_server, Env, Status};
+use nyx_connect::{
+    agent_instructions, claude_code_command, connect, disconnect, list, server_exe, snippet,
+    test_server, Env, Status,
+};
 
 fn usage() {
     println!(
@@ -42,7 +45,15 @@ fn no_command(env: &Env, exe: &std::path::Path) {
 }
 
 fn print_list(env: &Env, exe: &std::path::Path) {
-    println!("server: {}{}", exe.display(), if exe.is_file() { "" } else { "  (NOT FOUND, build it first)" });
+    println!(
+        "server: {}{}",
+        exe.display(),
+        if exe.is_file() {
+            ""
+        } else {
+            "  (NOT FOUND, build it first)"
+        }
+    );
     for h in list(env, exe) {
         println!("{:15} {:16} {}", h.id, h.name, describe(&h.status));
     }
@@ -53,7 +64,9 @@ fn describe(s: &Status) -> String {
         Status::NotInstalled => "not installed".into(),
         Status::NotConnected => "installed, nyx not connected".into(),
         Status::Connected => "connected".into(),
-        Status::Stale { found } => format!("points at another program ({found}); run connect to update"),
+        Status::Stale { found } => {
+            format!("points at another program ({found}); run connect to update")
+        }
         Status::Unreadable { why } => format!("cannot edit its config: {why}"),
     }
 }
@@ -92,17 +105,35 @@ fn main() {
             Some(which) => {
                 let ids: Vec<&str> = if which == "all" {
                     let l = list(&env, &exe);
-                    l.iter().filter(|h| !matches!(h.status, Status::NotInstalled | Status::Unreadable { .. })).map(|h| h.id).collect()
+                    l.iter()
+                        .filter(|h| {
+                            !matches!(h.status, Status::NotInstalled | Status::Unreadable { .. })
+                        })
+                        .map(|h| h.id)
+                        .collect()
                 } else {
                     vec![which]
                 };
-                let results: Vec<_> = ids.iter().map(|id| (*id, connect(&env, id, &exe))).collect();
+                let results: Vec<_> = ids
+                    .iter()
+                    .map(|id| (*id, connect(&env, id, &exe)))
+                    .collect();
                 if json {
-                    print_json(&change_report("connect", results.iter().map(|(id, r)| change_row(id, r)).collect()));
+                    print_json(&change_report(
+                        "connect",
+                        results.iter().map(|(id, r)| change_row(id, r)).collect(),
+                    ));
                 } else {
                     for (id, r) in &results {
                         match r {
-                            Ok(d) if d.changed => println!("{id}: connected ({}){}", d.config.display(), d.backup.as_ref().map(|b| format!(", original kept as {}", b.display())).unwrap_or_default()),
+                            Ok(d) if d.changed => println!(
+                                "{id}: connected ({}){}",
+                                d.config.display(),
+                                d.backup
+                                    .as_ref()
+                                    .map(|b| format!(", original kept as {}", b.display()))
+                                    .unwrap_or_default()
+                            ),
                             Ok(_) => println!("{id}: already connected"),
                             Err(e) => eprintln!("{id}: {e}"),
                         }
@@ -139,14 +170,25 @@ fn main() {
                 print_json(&test_report(&r));
             } else {
                 match &r {
-                    Ok(i) => println!("{} {} (protocol {}), {} tools: {}", i.name, i.version, i.protocol, i.tools.len(), i.tools.join(", ")),
+                    Ok(i) => println!(
+                        "{} {} (protocol {}), {} tools: {}",
+                        i.name,
+                        i.version,
+                        i.protocol,
+                        i.tools.len(),
+                        i.tools.join(", ")
+                    ),
                     Err(e) => eprintln!("{e}"),
                 }
             }
             i32::from(r.is_err())
         }
         Some("snippet") => {
-            println!("{}\n\nClaude Code command:\n{}", snippet(&exe), claude_code_command(&exe));
+            println!(
+                "{}\n\nClaude Code command:\n{}",
+                snippet(&exe),
+                claude_code_command(&exe)
+            );
             0
         }
         Some("instructions") => {

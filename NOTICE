@@ -21,7 +21,6 @@ Parts that carry their own licence
 These parts keep the licence they came with. The choice above does not change
 them, and the AGPL and the commercial licence do not apply to them.
 
-  * crates/geom                          BSD-2-Clause (crates/geom/LICENSE)
   * the ported solver and mesher        BSD-2-Clause (docs/ports/solvers/LICENSE,
     modules of crates/femcore:             docs/ports/meshers/LICENSE). Which
     linalg, and mesh, meshing, adapt       modules come from the ports is in
@@ -47,7 +46,9 @@ them, and the AGPL and the commercial licence do not apply to them.
 Source files
 ------------
 
-Every Rust file of nyx's own code starts with the SPDX line of the choice above
-and the copyright line. Files of crates/geom and of the BSD-2-Clause ports in
-crates/femcore (linalg, adapt, meshing, mesh) carry no such line: they are
-covered by this file and by the licence texts named above.
+Every Rust file of nyx's own code (including crates/geom, since v0.5.0) starts
+with the SPDX line of the choice above and the copyright line. Files of
+crates/geom without a header and files of the BSD-2-Clause ports in
+crates/femcore (linalg, adapt, meshing, mesh) are covered by this file and by
+the licence texts named above (`LICENSE` for nyx's dual-licensed crates,
+`docs/ports/*/LICENSE` for the BSD-2-Clause port modules in `femcore`).

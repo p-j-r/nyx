@@ -45,6 +45,8 @@ pub(crate) struct RemoteSpec {
     pub retain_amr_data: bool,
     /// optional sandbox roots from parent `Engine`
     pub path_roots: Vec<PathBuf>,
+    /// optional private staging root (such as `<workspace>/.tmp-jobs`) so worker `results.h5` sits on the workspace filesystem
+    pub job_root: Option<PathBuf>,
 }
 
 /// The modes handed to a worker for a warm start (none for the first point, which only records).
@@ -53,13 +55,35 @@ pub(crate) struct WarmIo {
     pub input: Option<Arc<Vec<u8>>>,
 }
 
+/// Worker-produced `results.h5` held alongside its [`JobDir`] guard until placed into the workflow store or dropped.
+pub struct StagedJobH5 {
+    #[cfg_attr(not(feature = "hdf5"), allow(dead_code))]
+    _dir: JobDir,
+    #[cfg_attr(not(feature = "hdf5"), allow(dead_code))]
+    path: PathBuf,
+    #[cfg_attr(not(feature = "hdf5"), allow(dead_code))]
+    fields_saved: bool,
+}
+
+impl StagedJobH5 {
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn fields_saved(&self) -> bool {
+        self.fields_saved
+    }
+}
+
 /// What a worker handed back.
 pub(crate) struct RemoteDone {
     /// physics code and result, as written (sorted by code)
     #[cfg_attr(not(feature = "hdf5"), allow(dead_code))]
     pub results: Vec<(String, SolveResult)>,
     #[cfg_attr(not(feature = "hdf5"), allow(dead_code))]
-    pub mesh: Option<femcore::mesh::SimplexMesh>,
+    pub mesh: Option<femcore::mesh::MixedDiscretisation>,
+    #[cfg_attr(not(feature = "hdf5"), allow(dead_code))]
+    pub meshes: BTreeMap<String, femcore::mesh::MixedDiscretisation>,
     /// why the chain stopped, when a physics failed after others were solved or before any was
     pub failed: Option<Error>,
     pub run: WorkerRun,
@@ -68,11 +92,64 @@ pub(crate) struct RemoteDone {
     pub warm_calls: Vec<Value>,
     pub fields_saved: bool,
     pub post_analyses: Vec<Value>,
+    #[cfg_attr(not(feature = "hdf5"), allow(dead_code))]
+    pub staged_h5: Option<StagedJobH5>,
 }
 
 /// The materials of a library as TOML by name, what a worker rebuilds the library from.
 pub fn material_texts(lib: &femcore::material::Library) -> BTreeMap<String, String> {
     lib.names().iter().filter_map(|n| lib.get(n)).map(|m| (m.name.clone(), m.to_toml())).collect()
+}
+
+/// Only the materials referenced by `project` (including `project.materials` and transitive
+/// `extends` ancestors) as TOML by name, avoiding serializing all unused bundled library entries.
+pub fn material_texts_for_project(project: &Project, lib: &femcore::material::Library) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut stack: Vec<String> = Vec::new();
+    let push_assign = |m: &nyx_physics::MaterialAssign, stack: &mut Vec<String>| match m {
+        nyx_physics::MaterialAssign::Named(n) => stack.push(n.clone()),
+        nyx_physics::MaterialAssign::Oriented { material, .. } => stack.push(material.clone()),
+        nyx_physics::MaterialAssign::Props(_) | nyx_physics::MaterialAssign::PropsTensor(_) => {}
+    };
+    for s in &project.physics {
+        for m in s.materials.values() {
+            push_assign(m, &mut stack);
+        }
+    }
+    if let Some(aux) = project.coupled_loop.as_ref().and_then(|c| c.auxiliary.as_ref()) {
+        for m in aux.materials.values() {
+            push_assign(m, &mut stack);
+        }
+    }
+    for (name, raw) in &project.materials {
+        stack.push(name.clone());
+        for line in raw.lines() {
+            if let Some(rest) = line.trim().strip_prefix("extends") {
+                if let Some(val) = rest.trim_start().strip_prefix('=') {
+                    let val = val.trim_start();
+                    if let Some(q) = val.chars().next().filter(|&c| c == '"' || c == '\'') {
+                        if let Some(end) = val[1..].find(q) {
+                            let parent = val[1..1 + end].trim();
+                            if !parent.is_empty() {
+                                stack.push(parent.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    while let Some(name) = stack.pop() {
+        let key = name.to_ascii_lowercase();
+        if !seen.insert(key) {
+            continue;
+        }
+        if let Some(spec) = lib.get(&name) {
+            out.insert(spec.name.clone(), spec.to_toml());
+        }
+    }
+    out
 }
 
 fn error_from(code: &str, message: String) -> Error {
@@ -204,7 +281,14 @@ fn serve_job(dir: &Path) -> Result<(), String> {
         .filter_map(|(k, v)| v.as_str().map(|t| (k.clone(), t.to_string())))
         .collect();
     let project = Project::from_json(&read("project.nyx.json")?).map_err(|e| e.to_string())?;
-    let library = femcore::material::Library::default().with_texts(&texts).map_err(|errs| {
+    let base_dirs = crate::materials::default_dirs();
+    let library = if base_dirs.is_empty() {
+        femcore::material::Library::default().with_texts(&texts)
+    } else {
+        let (base_lib, _) = crate::materials::load_library(&base_dirs);
+        femcore::material::BaseLibrary::from_library(base_lib).to_library().with_texts(&texts)
+    }
+    .map_err(|errs| {
         format!("the materials do not read: {}", errs.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("; "))
     })?;
     let mut e = Engine::with(crate::registry(), Arc::new(crate::meshing::FemcoreMesher));
@@ -233,7 +317,11 @@ fn serve_job(dir: &Path) -> Result<(), String> {
     let retain_amr_data = job.get("retain_amr_data").and_then(Value::as_bool).unwrap_or(false);
     let post_analyses: Vec<Value> = job.get("post_analyses").and_then(Value::as_array).cloned().unwrap_or_default();
     let warm_cell = crate::reuse::WarmCell::new();
-    let mut opts = crate::queue::QueueOpts { retain_amr_data, ..Default::default() };
+    let mut opts = crate::queue::QueueOpts {
+        retain_amr_data,
+        save_fields: save_fields || !post_analyses.is_empty(),
+        ..Default::default()
+    };
     if warm_on {
         let input = std::fs::read(dir.join("warm_in.bin")).ok().map(Arc::new);
         opts.warm = Some(crate::reuse::WarmLink::for_worker(input, warm_cell.clone()));
@@ -286,11 +374,15 @@ fn serve_job(dir: &Path) -> Result<(), String> {
     let has_results = match e.results_snapshot() {
         Ok(s) => {
             let refs: Vec<(String, &SolveResult)> = s.results.iter().map(|(c, r)| (c.clone(), r.as_ref())).collect();
+            let (primary_mesh, own_mixed_meshes) = crate::meshing::snapshot_mixed_mesh(&s.model, &refs, &s.own_models);
+            let own_mesh_refs: BTreeMap<String, &femcore::mesh::MixedDiscretisation> =
+                own_mixed_meshes.iter().map(|(c, m)| (c.clone(), m.as_ref())).collect();
             let h5_path = dir.join("results.h5");
-            crate::h5io::write_results_with_full_provenance(
+            crate::h5io::write_results_mixed(
                 &h5_path,
                 &s.project,
-                &s.model.solver_mesh(),
+                &primary_mesh,
+                &own_mesh_refs,
                 &refs,
                 crate::h5io::FieldStorageLayout::L2ShuffleLzfPacked,
                 save_fields,
@@ -361,7 +453,12 @@ impl Drop for JobDir {
     }
 }
 
-fn new_job_dir() -> Result<JobDir, Error> {
+fn new_job_dir(job_root: Option<&Path>) -> Result<JobDir, Error> {
+    if let Some(root) = job_root {
+        if let Ok(dir) = crate::path_guard::create_private_temp_dir_in(root, "nyx-job") {
+            return Ok(JobDir(dir));
+        }
+    }
     let dir = crate::path_guard::create_private_temp_dir("nyx-job")
         .map_err(|e| Error::Solver(format!("could not make the job folder: {e}")))?;
     Ok(JobDir(dir))
@@ -689,14 +786,19 @@ pub(crate) fn read_done(d: &Value, dir: &Path, progress: Option<&Arc<Progress>>)
             e.get("message").and_then(Value::as_str).unwrap_or("the worker failed").to_string(),
         )
     });
-    let (results, mesh, fields_saved) = if d.get("has_results").and_then(Value::as_bool) == Some(true) {
+    let (results, mesh, meshes, fields_saved) = if d.get("has_results").and_then(Value::as_bool) == Some(true) {
         let _stage = progress.map(femcore::progress::install);
         let _s = femcore::progress::stage("reading the results of the worker");
         let stored = crate::h5io::read_results(&dir.join("results.h5")).map_err(Error::Solver)?;
         let fs = d.get("fields_saved").and_then(Value::as_bool).unwrap_or(stored.fields_saved);
-        (stored.results, fs.then_some(stored.mesh), fs)
+        (
+            stored.results,
+            if fs { stored.mixed_mesh } else { None },
+            if fs { stored.mixed_meshes } else { BTreeMap::new() },
+            fs,
+        )
     } else {
-        (vec![], None, d.get("fields_saved").and_then(Value::as_bool).unwrap_or(true))
+        (vec![], None, BTreeMap::new(), d.get("fields_saved").and_then(Value::as_bool).unwrap_or(true))
     };
     let run = WorkerRun {
         peak_working_set: d.get("peak_working_set").and_then(Value::as_u64),
@@ -712,7 +814,18 @@ pub(crate) fn read_done(d: &Value, dir: &Path, progress: Option<&Arc<Progress>>)
         .ok()
         .and_then(|t| serde_json::from_str::<Vec<Value>>(&t).ok())
         .unwrap_or_default();
-    Ok(RemoteDone { results, mesh, failed, run, warm_out, warm_calls, fields_saved, post_analyses })
+    Ok(RemoteDone {
+        results,
+        mesh,
+        meshes,
+        failed,
+        run,
+        warm_out,
+        warm_calls,
+        fields_saved,
+        post_analyses,
+        staged_h5: None,
+    })
 }
 
 /// Solves `spec` in a worker and waits for it, mirroring its stage log into `progress`. A cancel on `progress` kills the worker at once.
@@ -721,7 +834,7 @@ pub(crate) fn run_remote(spec: &RemoteSpec, progress: &Arc<Progress>) -> Result<
     if progress.is_cancelled() {
         return Err(Error::Cancelled);
     }
-    let dir = new_job_dir()?;
+    let dir = new_job_dir(spec.job_root.as_deref())?;
     write_job_files(&dir.0, spec)?;
     // what the job logged before the worker started (the mesh, a wait for memory) stays above the worker's own log
     let base = progress.log();
@@ -749,7 +862,14 @@ pub(crate) fn run_remote(spec: &RemoteSpec, progress: &Arc<Progress>) -> Result<
     let Some(d) = end.done else {
         return Err(Error::Solver(stopped_words(&end.status, &end.stderr)));
     };
-    read_done(&d, &dir.0, Some(progress))
+    let mut done = read_done(&d, &dir.0, Some(progress))?;
+    if d.get("has_results").and_then(Value::as_bool) == Some(true) {
+        let h5_path = dir.0.join("results.h5");
+        if h5_path.is_file() {
+            done.staged_h5 = Some(StagedJobH5 { _dir: dir, path: h5_path, fields_saved: done.fields_saved });
+        }
+    }
+    Ok(done)
 }
 
 #[cfg(not(feature = "hdf5"))]
@@ -760,15 +880,9 @@ pub(crate) fn run_remote(_spec: &RemoteSpec, _progress: &Arc<Progress>) -> Resul
     ))
 }
 
-/// True when the mesh a worker stored is the mesh the parent holds (meshing is deterministic, ADR 55): the check that parent and worker solved
-/// the same problem.
-pub(crate) fn same_mesh(a: &femcore::mesh::SimplexMesh, b: &femcore::mesh::SimplexMesh) -> bool {
-    a.dim == b.dim
-        && a.points == b.points
-        && a.cells == b.cells
-        && a.cell_labels == b.cell_labels
-        && a.facets == b.facets
-        && a.facet_labels == b.facet_labels
+/// True when the native mixed mesh a worker stored matches the parent's (meshing is deterministic, ADR 55).
+pub(crate) fn same_mixed_mesh(a: &femcore::mesh::MixedDiscretisation, b: &femcore::mesh::MixedDiscretisation) -> bool {
+    femcore::transfer::same_mixed_mesh(a, b)
 }
 
 #[cfg(test)]
@@ -777,8 +891,8 @@ mod tests {
 
     #[test]
     fn new_job_dir_creates_unpredictable_private_dirs_and_cleans_up() {
-        let d1 = new_job_dir().unwrap();
-        let d2 = new_job_dir().unwrap();
+        let d1 = new_job_dir(None).unwrap();
+        let d2 = new_job_dir(None).unwrap();
         assert_ne!(d1.0, d2.0);
         let n1 = d1.0.file_name().unwrap().to_str().unwrap().to_string();
         let n2 = d2.0.file_name().unwrap().to_str().unwrap().to_string();
@@ -807,10 +921,23 @@ mod tests {
         assert!(!p1.exists(), "JobDir Drop must remove temp dir");
     }
 
+    #[test]
+    fn new_job_dir_with_job_root_uses_workspace_tmp_jobs_and_cleans_up() {
+        let ws = crate::path_guard::create_private_temp_dir("nyx-ws-job-root").unwrap();
+        let job_root = ws.join(".tmp-jobs");
+        let dir = new_job_dir(Some(&job_root)).unwrap();
+        assert!(dir.0.starts_with(&job_root), "expected {} under {}", dir.0.display(), job_root.display());
+        let p = dir.0.clone();
+        drop(dir);
+        assert!(!p.exists(), "JobDir Drop must remove workspace job dir");
+        assert!(job_root.is_dir());
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
     #[cfg(feature = "hdf5")]
     #[test]
     fn write_job_files_writes_private_files() {
-        let dir = new_job_dir().unwrap();
+        let dir = new_job_dir(None).unwrap();
         let spec = RemoteSpec {
             worker: PathBuf::from("nyx-worker"),
             project_json: "{}".into(),
@@ -821,6 +948,7 @@ mod tests {
             post_analyses: vec![],
             retain_amr_data: false,
             path_roots: Vec::new(),
+            job_root: None,
         };
         write_job_files(&dir.0, &spec).unwrap();
         for name in ["project.nyx.json", "job.json"] {
@@ -838,7 +966,7 @@ mod tests {
     #[test]
     fn clean_worker_env_filters_secrets_and_isolates_home_and_tmp() {
         use std::ffi::OsString;
-        let job_dir = new_job_dir().unwrap();
+        let job_dir = new_job_dir(None).unwrap();
         let tmp_dir = job_dir.0.join("tmp");
         crate::path_guard::ensure_private_dir(&tmp_dir, 0o700).unwrap();
 

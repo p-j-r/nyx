@@ -35,7 +35,10 @@ impl SemVer {
     /// Parses tags such as `"0.3.0"`, `"v0.3.1"`, `"v0.4.0-rc.1"`, or `"0.3.0-beta.2+build.9"`.
     pub fn parse(raw: &str) -> Option<Self> {
         let s = raw.trim();
-        let s = s.strip_prefix('v').or_else(|| s.strip_prefix('V')).unwrap_or(s);
+        let s = s
+            .strip_prefix('v')
+            .or_else(|| s.strip_prefix('V'))
+            .unwrap_or(s);
         // Strip optional SemVer build metadata (`+...`)
         let without_build = s.split('+').next()?;
         let (core, pre) = match without_build.split_once('-') {
@@ -54,7 +57,12 @@ impl SemVer {
         if parts.next().is_some() {
             return None;
         }
-        Some(Self { major, minor, patch, pre })
+        Some(Self {
+            major,
+            minor,
+            patch,
+            pre,
+        })
     }
 }
 
@@ -180,7 +188,12 @@ impl UpdateChecker {
             return;
         }
         self.auto_started = true;
-        if !should_auto_check(check_updates, last_check_secs, current_unix_secs(), headless_or_script) {
+        if !should_auto_check(
+            check_updates,
+            last_check_secs,
+            current_unix_secs(),
+            headless_or_script,
+        ) {
             return;
         }
         self.start_check(ctx);
@@ -205,7 +218,10 @@ impl UpdateChecker {
         let current = env!("CARGO_PKG_VERSION").to_string();
         std::thread::spawn(move || {
             let status = fetch_latest_release(&current);
-            let outcome = CheckOutcome { status, checked_at_secs: current_unix_secs() };
+            let outcome = CheckOutcome {
+                status,
+                checked_at_secs: current_unix_secs(),
+            };
             let _ = tx.send(outcome);
             ctx.request_repaint();
         });
@@ -234,7 +250,12 @@ impl UpdateChecker {
 
 fn env_truthy(name: &str) -> bool {
     std::env::var(name)
-        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
         .unwrap_or(false)
 }
 
@@ -250,7 +271,14 @@ pub fn should_auto_check(
     now_secs: u64,
     headless_or_script: bool,
 ) -> bool {
-    should_auto_check_inner(cfg!(test), env_disabled(), check_updates, last_check_secs, now_secs, headless_or_script)
+    should_auto_check_inner(
+        cfg!(test),
+        env_disabled(),
+        check_updates,
+        last_check_secs,
+        now_secs,
+        headless_or_script,
+    )
 }
 
 fn should_auto_check_inner(
@@ -273,7 +301,10 @@ fn should_auto_check_inner(
 }
 
 fn current_unix_secs() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 /// Returns the pinned system `curl` path (`%SystemRoot%\System32\curl.exe` on Windows, `/usr/bin/curl` on Unix).
@@ -332,7 +363,9 @@ fn fetch_latest_release(current_version: &str) -> UpdateStatus {
         Err(e) => return UpdateStatus::Failed(format!("Could not run system curl: {e}")),
     };
     if !output.status.success() {
-        return UpdateStatus::Failed("Could not reach GitHub Releases (offline or rate-limited).".into());
+        return UpdateStatus::Failed(
+            "Could not reach GitHub Releases (offline or rate-limited).".into(),
+        );
     }
     if output.stdout.len() > 262_144 {
         return UpdateStatus::Failed("Release metadata response exceeded size limit.".into());
@@ -356,7 +389,12 @@ pub fn evaluate_release_json(body: &str, current_version: &str) -> UpdateStatus 
     if v.get("draft").and_then(|d| d.as_bool()).unwrap_or(false) {
         return UpdateStatus::UpToDate;
     }
-    let Some(tag) = v.get("tag_name").and_then(|t| t.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
+    let Some(tag) = v
+        .get("tag_name")
+        .and_then(|t| t.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
         return UpdateStatus::Failed("Release metadata had no tag_name.".into());
     };
     let Some(latest) = SemVer::parse(tag) else {
@@ -388,7 +426,11 @@ pub fn evaluate_release_json(body: &str, current_version: &str) -> UpdateStatus 
 
 fn sibling_setup_path(exe: &Path) -> Option<PathBuf> {
     let dir = exe.parent()?;
-    let name = if cfg!(windows) { "nyx-setup.exe" } else { "nyx-setup" };
+    let name = if cfg!(windows) {
+        "nyx-setup.exe"
+    } else {
+        "nyx-setup"
+    };
     let cand = dir.join(name);
     cand.is_file().then_some(cand)
 }
@@ -397,9 +439,11 @@ fn sibling_setup_path(exe: &Path) -> Option<PathBuf> {
 ///
 /// Returns `Err` if `nyx-setup` is missing or cannot be spawned so the UI can fall back to opening the release URL.
 pub fn launch_self_update() -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|e| format!("Could not locate current executable: {e}"))?;
-    let setup = sibling_setup_path(&exe)
-        .ok_or_else(|| "nyx-setup was not found next to nyx; opening the release page instead.".to_string())?;
+    let exe =
+        std::env::current_exe().map_err(|e| format!("Could not locate current executable: {e}"))?;
+    let setup = sibling_setup_path(&exe).ok_or_else(|| {
+        "nyx-setup was not found next to nyx; opening the release page instead.".to_string()
+    })?;
     let mut cmd = Command::new(&setup);
     cmd.args(["update", "--yes"])
         .stdin(Stdio::null())
@@ -434,7 +478,10 @@ mod tests {
         assert_eq!(v030.to_string(), "0.3.0");
         assert_eq!(v030_b1.to_string(), "0.3.0-beta.1");
         assert!(v030_a1 < v030_a2);
-        assert!(v030_a2 < v030_a10, "numeric prerelease ids compare numerically");
+        assert!(
+            v030_a2 < v030_a10,
+            "numeric prerelease ids compare numerically"
+        );
         assert!(v030_a10 < v030_b1);
         assert!(v030_b1 < v030, "stable release is greater than prerelease");
         assert!(v030 < v031);
@@ -460,14 +507,23 @@ mod tests {
             UpdateStatus::Available(rel) => {
                 assert_eq!(rel.tag, "v0.4.0");
                 assert_eq!(rel.version, SemVer::parse("0.4.0").unwrap());
-                assert_eq!(rel.html_url, "https://github.com/p-j-r/nyx/releases/tag/v0.4.0");
+                assert_eq!(
+                    rel.html_url,
+                    "https://github.com/p-j-r/nyx/releases/tag/v0.4.0"
+                );
                 assert_eq!(rel.published_at.as_deref(), Some("2026-11-30T10:00:00Z"));
             }
             other => panic!("expected Available, got {other:?}"),
         }
 
-        assert_eq!(evaluate_release_json(newer, "0.4.0"), UpdateStatus::UpToDate);
-        assert_eq!(evaluate_release_json(newer, "0.5.0"), UpdateStatus::UpToDate);
+        assert_eq!(
+            evaluate_release_json(newer, "0.4.0"),
+            UpdateStatus::UpToDate
+        );
+        assert_eq!(
+            evaluate_release_json(newer, "0.5.0"),
+            UpdateStatus::UpToDate
+        );
 
         // Untrusted html_url must fall back to RELEASES_HTML_URL
         let untrusted = r#"{"tag_name": "v0.9.0", "html_url": "https://evil.example/phish"}"#;
@@ -484,17 +540,44 @@ mod tests {
         assert!(!should_auto_check(true, None, now, false));
 
         // Pure inner rules when is_test == false
-        assert!(should_auto_check_inner(false, false, true, None, now, false));
-        assert!(!should_auto_check_inner(true, false, true, None, now, false));
-        assert!(!should_auto_check_inner(false, true, true, None, now, false), "offline env skips");
-        assert!(!should_auto_check_inner(false, false, false, None, now, false), "setting disabled skips");
-        assert!(!should_auto_check_inner(false, false, true, None, now, true), "headless/script skips");
+        assert!(should_auto_check_inner(
+            false, false, true, None, now, false
+        ));
+        assert!(!should_auto_check_inner(
+            true, false, true, None, now, false
+        ));
         assert!(
-            !should_auto_check_inner(false, false, true, Some(now - CHECK_INTERVAL_SECS + 1), now, false),
+            !should_auto_check_inner(false, true, true, None, now, false),
+            "offline env skips"
+        );
+        assert!(
+            !should_auto_check_inner(false, false, false, None, now, false),
+            "setting disabled skips"
+        );
+        assert!(
+            !should_auto_check_inner(false, false, true, None, now, true),
+            "headless/script skips"
+        );
+        assert!(
+            !should_auto_check_inner(
+                false,
+                false,
+                true,
+                Some(now - CHECK_INTERVAL_SECS + 1),
+                now,
+                false
+            ),
             "within 24h skips"
         );
         assert!(
-            should_auto_check_inner(false, false, true, Some(now - CHECK_INTERVAL_SECS), now, false),
+            should_auto_check_inner(
+                false,
+                false,
+                true,
+                Some(now - CHECK_INTERVAL_SECS),
+                now,
+                false
+            ),
             "at or beyond 24h runs"
         );
     }

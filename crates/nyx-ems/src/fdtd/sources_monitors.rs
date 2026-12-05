@@ -1136,15 +1136,7 @@ impl FdtdMonitorSpec {
 }
 
 /// Extracted resonance mode from `ResonanceFinder` (SVD Matrix-Pencil / Prony harmonic inversion).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct PronyResonance {
-    pub freq_hz: f64,
-    pub q_factor: f64,
-    pub decay_rate_rad_s: f64,
-    pub amplitude: f64,
-    pub phase_rad: f64,
-    pub rel_error: f64,
-}
+pub use nyx_physics::PronyResonance;
 
 /// Output of one `FluxMonitor`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1334,6 +1326,7 @@ pub struct PlanarDftAccumulator {
     pub patches: Vec<PlanePatch>,
     /// `n_freqs * n_patches` complex `[eu, ev, hu, hv]`.
     pub dft_eh: Vec<[C; 4]>,
+    step_sampled: Vec<(C, C, C, C)>,
 }
 
 impl PlanarDftAccumulator {
@@ -1413,6 +1406,7 @@ impl PlanarDftAccumulator {
             }
         }
         let n_tot = freqs_hz.len() * patches.len();
+        let n_patches = patches.len();
         Self {
             axis,
             u_ax,
@@ -1421,6 +1415,7 @@ impl PlanarDftAccumulator {
             freqs_hz,
             patches,
             dft_eh: vec![[c(0.0, 0.0); 4]; n_tot],
+            step_sampled: Vec::with_capacity(n_patches),
         }
     }
 
@@ -1459,7 +1454,8 @@ impl PlanarDftAccumulator {
             _ => fields_re.hz.as_slice(),
         };
 
-        let sampled: Vec<(C, C, C, C)> = if let Some(fim) = fields_im {
+        self.step_sampled.clear();
+        if let Some(fim) = fields_im {
             let eu_i = match self.u_ax {
                 0 => fim.ex.as_slice(),
                 1 => fim.ey.as_slice(),
@@ -1480,30 +1476,24 @@ impl PlanarDftAccumulator {
                 1 => fim.hy.as_slice(),
                 _ => fim.hz.as_slice(),
             };
-            self.patches
-                .iter()
-                .map(|pt| {
-                    (
-                        c(pt.stencils[0].eval(eu_r), pt.stencils[0].eval(eu_i)),
-                        c(pt.stencils[1].eval(ev_r), pt.stencils[1].eval(ev_i)),
-                        c(pt.stencils[2].eval(hu_r), pt.stencils[2].eval(hu_i)),
-                        c(pt.stencils[3].eval(hv_r), pt.stencils[3].eval(hv_i)),
-                    )
-                })
-                .collect()
+            self.step_sampled.extend(self.patches.iter().map(|pt| {
+                (
+                    c(pt.stencils[0].eval(eu_r), pt.stencils[0].eval(eu_i)),
+                    c(pt.stencils[1].eval(ev_r), pt.stencils[1].eval(ev_i)),
+                    c(pt.stencils[2].eval(hu_r), pt.stencils[2].eval(hu_i)),
+                    c(pt.stencils[3].eval(hv_r), pt.stencils[3].eval(hv_i)),
+                )
+            }));
         } else {
-            self.patches
-                .iter()
-                .map(|pt| {
-                    (
-                        c(pt.stencils[0].eval(eu_r), 0.0),
-                        c(pt.stencils[1].eval(ev_r), 0.0),
-                        c(pt.stencils[2].eval(hu_r), 0.0),
-                        c(pt.stencils[3].eval(hv_r), 0.0),
-                    )
-                })
-                .collect()
-        };
+            self.step_sampled.extend(self.patches.iter().map(|pt| {
+                (
+                    c(pt.stencils[0].eval(eu_r), 0.0),
+                    c(pt.stencils[1].eval(ev_r), 0.0),
+                    c(pt.stencils[2].eval(hu_r), 0.0),
+                    c(pt.stencils[3].eval(hv_r), 0.0),
+                )
+            }));
+        }
 
         for (fi, &freq) in self.freqs_hz.iter().enumerate() {
             let w = 2.0 * PI * freq;
@@ -1512,7 +1502,7 @@ impl PlanarDftAccumulator {
             let we = c(cse, -sne) * dt;
             let wh = c(csh, -snh) * dt;
             let row = &mut self.dft_eh[fi * np..(fi + 1) * np];
-            for (slot, &(eu, ev, hu, hv)) in row.iter_mut().zip(&sampled) {
+            for (slot, &(eu, ev, hu, hv)) in row.iter_mut().zip(&self.step_sampled) {
                 slot[0] += eu * we;
                 slot[1] += ev * we;
                 slot[2] += hu * wh;
@@ -1532,6 +1522,8 @@ pub struct VolumeFieldDft {
     pub k_range: (usize, usize),
     /// `n_freqs * n_pts` of `[Ex, Ey, Ez, Hx, Hy, Hz]`.
     pub eh_dft: Vec<[C; 6]>,
+    step_eh: Vec<[C; 6]>,
+    step_weights: Vec<(C, C)>,
 }
 
 impl VolumeFieldDft {
@@ -1551,9 +1543,12 @@ impl VolumeFieldDft {
         };
         let (ir, jr, kr) = (pick(0), pick(1), pick(2));
         let n_pts = (ir.1 - ir.0) * (jr.1 - jr.0) * (kr.1 - kr.0);
+        let n_freqs = freqs_hz.len();
         Self {
             name,
-            eh_dft: vec![[c(0.0, 0.0); 6]; freqs_hz.len() * n_pts],
+            eh_dft: vec![[c(0.0, 0.0); 6]; n_freqs * n_pts],
+            step_eh: Vec::with_capacity(n_pts),
+            step_weights: Vec::with_capacity(n_freqs),
             freqs_hz,
             i_range: ir,
             j_range: jr,
@@ -1586,7 +1581,7 @@ impl VolumeFieldDft {
         let hy_r = fields_re.hy.as_slice();
         let hz_r = fields_re.hz.as_slice();
 
-        let mut step_eh = Vec::with_capacity(n_pts);
+        self.step_eh.clear();
         for ix in self.i_range.0..self.i_range.1 {
             for iy in self.j_range.0..self.j_range.1 {
                 for iz in self.k_range.0..self.k_range.1 {
@@ -1629,7 +1624,7 @@ impl VolumeFieldDft {
                             fim.hy.as_slice(),
                             fim.hz.as_slice(),
                         );
-                        step_eh.push([
+                        self.step_eh.push([
                             c(vr[0], vi[0]),
                             c(vr[1], vi[1]),
                             c(vr[2], vi[2]),
@@ -1638,7 +1633,7 @@ impl VolumeFieldDft {
                             c(vr[5], vi[5]),
                         ]);
                     } else {
-                        step_eh.push([
+                        self.step_eh.push([
                             c(vr[0], 0.0),
                             c(vr[1], 0.0),
                             c(vr[2], 0.0),
@@ -1651,21 +1646,20 @@ impl VolumeFieldDft {
             }
         }
 
-        let weights: Vec<(C, C)> = self
-            .freqs_hz
-            .iter()
-            .map(|&f| {
-                let w = 2.0 * PI * f;
-                let (sne, cse) = (w * t_e).sin_cos();
-                let (snh, csh) = (w * t_h).sin_cos();
-                (c(cse, -sne) * dt, c(csh, -snh) * dt)
-            })
-            .collect();
+        self.step_weights.clear();
+        self.step_weights.extend(self.freqs_hz.iter().map(|&f| {
+            let w = 2.0 * PI * f;
+            let (sne, cse) = (w * t_e).sin_cos();
+            let (snh, csh) = (w * t_h).sin_cos();
+            (c(cse, -sne) * dt, c(csh, -snh) * dt)
+        }));
 
         let run_par = femcore::par::threads() > 1 && self.eh_dft.len() >= 16_384;
+        let step_eh = &self.step_eh;
+        let weights = &self.step_weights;
         femcore::par::for_chunks_mut(&mut self.eh_dft, n_pts, run_par, |fi, slice| {
             let (we, wh) = weights[fi];
-            for (slot, v) in slice.iter_mut().zip(&step_eh) {
+            for (slot, v) in slice.iter_mut().zip(step_eh) {
                 slot[0] += v[0] * we;
                 slot[1] += v[1] * we;
                 slot[2] += v[2] * we;

@@ -23,7 +23,7 @@
 //! with the boundary conditions (all of them restricted to interior dofs, as the generator in [`crate::linalg::maxwell`]
 //! does); no rotated coefficients. Written from the two papers, not from hypre's code.
 
-use crate::linalg::amg::{Amg, AmgOptions, gauss_seidel};
+use crate::linalg::amg::{gauss_seidel, Amg, AmgOptions};
 use crate::linalg::ams::{Ams, AmsOptions};
 use crate::linalg::csr::Csr;
 use crate::linalg::direct::SolverError;
@@ -46,7 +46,12 @@ pub struct AdsOptions {
 
 impl Default for AdsOptions {
     fn default() -> Self {
-        Self { amg: AmgOptions::default(), ams: AmsOptions::default(), smoother_sweeps: 1, edge_shift: 0.05 }
+        Self {
+            amg: AmgOptions::default(),
+            ams: AmsOptions::default(),
+            smoother_sweeps: 1,
+            edge_shift: 0.05,
+        }
     }
 }
 
@@ -112,8 +117,11 @@ impl<T: FaerScalar> Ads<T> {
             pis.push(pm);
             pits.push(pmt);
         }
-        let inv_diag: Vec<T> =
-            a.diagonal().into_iter().map(|d| if d == T::ZERO { T::ONE } else { T::ONE / d }).collect();
+        let inv_diag: Vec<T> = a
+            .diagonal()
+            .into_iter()
+            .map(|d| if d == T::ZERO { T::ONE } else { T::ONE / d })
+            .collect();
         let nn = pi[0].ncols();
         let z = |n: usize| vec![T::ZERO; n];
         fn arr3<X>(mut v: Vec<X>) -> [X; 3] {

@@ -2185,30 +2185,39 @@ where
         final_state.n_carrier = nc_raw.into_iter().map(|v| v.to_f64() * nc_ref).collect();
     }
 
-    let mut dft_e = vec![vec![[c(0.0, 0.0); 3]; ndofs]; n_freqs];
-    let mut dft_h = vec![vec![[c(0.0, 0.0); 3]; ndofs]; n_freqs];
-    if n_freqs > 0 {
-        let e_re_raw: Vec<[R; 4]> = ctx.copy_and_read_typed_checked(&dft_e_re_buf, n_freqs * ndofs)?;
-        let e_im_raw: Vec<[R; 4]> = ctx.copy_and_read_typed_checked(&dft_e_im_buf, n_freqs * ndofs)?;
-        let h_re_raw: Vec<[R; 4]> = ctx.copy_and_read_typed_checked(&dft_h_re_buf, n_freqs * ndofs)?;
-        let h_im_raw: Vec<[R; 4]> = ctx.copy_and_read_typed_checked(&dft_h_im_buf, n_freqs * ndofs)?;
+    let mut dft_e = Vec::new();
+    let mut dft_h = Vec::new();
+    let need_dft_readback = n_freqs > 0 && (asm.config.record_volume_dft || n_ports > 0 || n_flux > 0);
+    let (e_re_raw, e_im_raw, h_re_raw, h_im_raw): (Vec<[R; 4]>, Vec<[R; 4]>, Vec<[R; 4]>, Vec<[R; 4]>) =
+        if need_dft_readback {
+            (
+                ctx.copy_and_read_typed_checked(&dft_e_re_buf, n_freqs * ndofs)?,
+                ctx.copy_and_read_typed_checked(&dft_e_im_buf, n_freqs * ndofs)?,
+                ctx.copy_and_read_typed_checked(&dft_h_re_buf, n_freqs * ndofs)?,
+                ctx.copy_and_read_typed_checked(&dft_h_im_buf, n_freqs * ndofs)?,
+            )
+        } else {
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+        };
+    let dof_e = |fi: usize, d: usize| -> [C; 3] {
+        let off = fi * ndofs + d;
+        let er = e_re_raw[off];
+        let ei = e_im_raw[off];
+        [c(er[0].to_f64(), ei[0].to_f64()), c(er[1].to_f64(), ei[1].to_f64()), c(er[2].to_f64(), ei[2].to_f64())]
+    };
+    let dof_h = |fi: usize, d: usize| -> [C; 3] {
+        let off = fi * ndofs + d;
+        let hr = h_re_raw[off];
+        let hi = h_im_raw[off];
+        [c(hr[0].to_f64(), hi[0].to_f64()), c(hr[1].to_f64(), hi[1].to_f64()), c(hr[2].to_f64(), hi[2].to_f64())]
+    };
+    if asm.config.record_volume_dft && n_freqs > 0 {
+        dft_e = vec![vec![[c(0.0, 0.0); 3]; ndofs]; n_freqs];
+        dft_h = vec![vec![[c(0.0, 0.0); 3]; ndofs]; n_freqs];
         for fi in 0..n_freqs {
-            let off = fi * ndofs;
             for d in 0..ndofs {
-                let er = e_re_raw[off + d];
-                let ei = e_im_raw[off + d];
-                let hr = h_re_raw[off + d];
-                let hi = h_im_raw[off + d];
-                dft_e[fi][d] = [
-                    c(er[0].to_f64(), ei[0].to_f64()),
-                    c(er[1].to_f64(), ei[1].to_f64()),
-                    c(er[2].to_f64(), ei[2].to_f64()),
-                ];
-                dft_h[fi][d] = [
-                    c(hr[0].to_f64(), hi[0].to_f64()),
-                    c(hr[1].to_f64(), hi[1].to_f64()),
-                    c(hr[2].to_f64(), hi[2].to_f64()),
-                ];
+                dft_e[fi][d] = dof_e(fi, d);
+                dft_h[fi][d] = dof_h(fi, d);
             }
         }
     }
@@ -2244,8 +2253,6 @@ where
     let mut port_dft = vec![vec![(c(0.0, 0.0), c(0.0, 0.0)); n_ports]; n_freqs];
     for fi in 0..n_freqs {
         let s_hat = pulse_dft[fi];
-        let de_f = &dft_e[fi];
-        let dh_f = &dft_h[fi];
         for pi in 0..n_ports {
             let mut v_acc = c(0.0, 0.0);
             let mut i_acc = c(0.0, 0.0);
@@ -2262,8 +2269,8 @@ where
                     let mut e_m = [c(0.0, 0.0); 3];
                     let mut h_m = [c(0.0, 0.0); 3];
                     for &(b, w) in &qp.trace_minus {
-                        let eb = de_f[base + b];
-                        let hb = dh_f[base + b];
+                        let eb = dof_e(fi, base + b);
+                        let hb = dof_h(fi, base + b);
                         for k in 0..3 {
                             e_m[k] += eb[k] * w;
                             h_m[k] += hb[k] * w;
@@ -2335,8 +2342,6 @@ where
             let mut e_acc = c(0.0, 0.0);
             let mut h_acc = c(0.0, 0.0);
             let mut area_acc = 0.0;
-            let de_f = &dft_e[fi];
-            let dh_f = &dft_h[fi];
             for &(ci, lf_idx) in &fm.cell_faces {
                 let cell = &asm.cells[ci];
                 let base = cell.dof_offset;
@@ -2345,8 +2350,8 @@ where
                     let mut eq = [c(0.0, 0.0); 3];
                     let mut hq = [c(0.0, 0.0); 3];
                     for &(b, w) in &qp.trace_minus {
-                        let eb = de_f[base + b];
-                        let hb = dh_f[base + b];
+                        let eb = dof_e(fi, base + b);
+                        let hb = dof_h(fi, base + b);
                         for k in 0..3 {
                             eq[k] += eb[k] * w;
                             hq[k] += hb[k] * w;

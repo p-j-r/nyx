@@ -129,7 +129,11 @@ pub fn render_info_plist(
 /// Returns `true` when a macOS `.app` bundle must be re-signed ad-hoc:
 /// missing `_CodeSignature`, failed `codesign --verify`, or any non-Developer-ID signature
 /// (such as a previous ad-hoc signature invalidated by replacing binaries on upgrade).
-pub fn should_adhoc_resign_bundle(has_code_signature: bool, verify_ok: bool, is_developer_id: bool) -> bool {
+pub fn should_adhoc_resign_bundle(
+    has_code_signature: bool,
+    verify_ok: bool,
+    is_developer_id: bool,
+) -> bool {
     !has_code_signature || !verify_ok || !is_developer_id
 }
 

@@ -7,12 +7,13 @@ use common::*;
 use femcore::linalg::csr::{laplacian_1d, laplacian_2d};
 use femcore::linalg::direct::{Definiteness, ShiftedFactorization, ShiftedSolver};
 use femcore::linalg::ksp::{
-    Cg, CgKind, CgNorm, CgOptions, ConvergedReason, Gmres, GmresOptions, Orthogonalization, PcSide, Tolerances,
+    Cg, CgKind, CgNorm, CgOptions, ConvergedReason, Gmres, GmresOptions, Orthogonalization, PcSide,
+    Tolerances,
 };
 use femcore::linalg::linop::{Identity, LinearOperator, Preconditioner};
 use femcore::linalg::pc::Jacobi;
 use femcore::linalg::rng::random_vector;
-use femcore::linalg::{C64, Csr, Scalar};
+use femcore::linalg::{Csr, Scalar, C64};
 use std::cell::Cell;
 
 /// Helmholtz-like complex *symmetric* matrix: 2-D Laplacian − k² + iσ, with a non-constant
@@ -26,7 +27,12 @@ fn helmholtz(nx: usize, ny: usize, k2: f64, sigma: f64) -> Csr<C64> {
             (p, p, C64::new(-k2, sigma * ramp))
         })
         .collect();
-    Csr::axpby(C64::ONE, &l, C64::ONE, &Csr::from_triplets(nx * ny, nx * ny, &t).unwrap())
+    Csr::axpby(
+        C64::ONE,
+        &l,
+        C64::ONE,
+        &Csr::from_triplets(nx * ny, nx * ny, &t).unwrap(),
+    )
 }
 
 fn direct_solution(a: &Csr<C64>, b: &[C64]) -> Vec<C64> {
@@ -40,12 +46,20 @@ fn direct_solution(a: &Csr<C64>, b: &[C64]) -> Vec<C64> {
 fn true_rel_residual<T: Scalar>(a: &Csr<T>, x: &[T], b: &[T]) -> f64 {
     let mut ax = vec![T::ZERO; b.len()];
     a.spmv(x, &mut ax);
-    let r: f64 = ax.iter().zip(b).map(|(p, q)| (*q - *p).modulus_sq()).sum::<f64>().sqrt();
+    let r: f64 = ax
+        .iter()
+        .zip(b)
+        .map(|(p, q)| (*q - *p).modulus_sq())
+        .sum::<f64>()
+        .sqrt();
     r / norm(b)
 }
 
 fn tight() -> Tolerances {
-    Tolerances { rtol: 1e-10, ..Tolerances::default() }
+    Tolerances {
+        rtol: 1e-10,
+        ..Tolerances::default()
+    }
 }
 
 #[test]
@@ -56,16 +70,36 @@ fn cocg_solves_complex_symmetric_systems() {
     let exact = direct_solution(&a, &b);
     for use_jacobi in [false, true] {
         let mut x = vec![C64::ZERO; b.len()];
-        let opts = CgOptions { tol: tight(), kind: CgKind::Symmetric, record_history: true, ..Default::default() };
+        let opts = CgOptions {
+            tol: tight(),
+            kind: CgKind::Symmetric,
+            record_history: true,
+            ..Default::default()
+        };
         let info = if use_jacobi {
             Cg::new(opts).solve(&a, &Jacobi::new(&a), &b, &mut x)
         } else {
             Cg::new(opts).solve(&a, &Identity, &b, &mut x)
         };
-        assert!(info.reason.is_converged(), "jacobi={use_jacobi}: {:?} after {}", info.reason, info.iterations);
+        assert!(
+            info.reason.is_converged(),
+            "jacobi={use_jacobi}: {:?} after {}",
+            info.reason,
+            info.iterations
+        );
         assert_eq!(info.history.len(), info.iterations + 1);
-        assert!(true_rel_residual(&a, &x, &b) < 1e-8, "{}", true_rel_residual(&a, &x, &b));
-        let err = x.iter().zip(&exact).map(|(p, q)| (*p - *q).modulus_sq()).sum::<f64>().sqrt() / norm(&exact);
+        assert!(
+            true_rel_residual(&a, &x, &b) < 1e-8,
+            "{}",
+            true_rel_residual(&a, &x, &b)
+        );
+        let err = x
+            .iter()
+            .zip(&exact)
+            .map(|(p, q)| (*p - *q).modulus_sq())
+            .sum::<f64>()
+            .sqrt()
+            / norm(&exact);
         assert!(err < 1e-7, "error {err}");
     }
 }
@@ -77,12 +111,12 @@ fn cocg_equals_cg_on_real_symmetric_and_hermitian_cg_works_on_complex_hermitian(
     let b = random_vector::<f64>(900, 3);
     let run = |kind| {
         let mut x = vec![0.0; 900];
-        let info = Cg::new(CgOptions { kind, record_history: true, ..Default::default() }).solve(
-            &a,
-            &Jacobi::new(&a),
-            &b,
-            &mut x,
-        );
+        let info = Cg::new(CgOptions {
+            kind,
+            record_history: true,
+            ..Default::default()
+        })
+        .solve(&a, &Jacobi::new(&a), &b, &mut x);
         (x, info.history)
     };
     assert_eq!(run(CgKind::Hermitian), run(CgKind::Symmetric));
@@ -102,7 +136,11 @@ fn cocg_equals_cg_on_real_symmetric_and_hermitian_cg_works_on_complex_hermitian(
     let h = Csr::from_triplets(n, n, &t).unwrap();
     let b = random_vector::<C64>(n, 4);
     let mut x = vec![C64::ZERO; n];
-    let info = Cg::new(CgOptions { tol: tight(), ..Default::default() }).solve(&h, &Jacobi::new(&h), &b, &mut x);
+    let info = Cg::new(CgOptions {
+        tol: tight(),
+        ..Default::default()
+    })
+    .solve(&h, &Jacobi::new(&h), &b, &mut x);
     assert!(info.reason.is_converged());
     assert!(true_rel_residual(&h, &x, &b) < 1e-8);
 }
@@ -110,13 +148,18 @@ fn cocg_equals_cg_on_real_symmetric_and_hermitian_cg_works_on_complex_hermitian(
 #[test]
 fn hermitian_cg_detects_an_indefinite_matrix() {
     let n = 50;
-    let t: Vec<_> = (0..n).map(|i| (i, i, if i % 2 == 0 { 1.0 } else { -1.0 })).collect();
+    let t: Vec<_> = (0..n)
+        .map(|i| (i, i, if i % 2 == 0 { 1.0 } else { -1.0 }))
+        .collect();
     let a = Csr::from_triplets(n, n, &t).unwrap();
     let b = vec![1.0; n];
     let mut x = vec![0.0; n];
     let info = Cg::new(CgOptions::default()).solve(&a, &Identity, &b, &mut x);
     assert!(
-        matches!(info.reason, ConvergedReason::DivergedIndefiniteMat | ConvergedReason::DivergedBreakdown),
+        matches!(
+            info.reason,
+            ConvergedReason::DivergedIndefiniteMat | ConvergedReason::DivergedBreakdown
+        ),
         "{:?}",
         info.reason
     );
@@ -131,7 +174,11 @@ fn gmres_all_variants_solve_a_complex_symmetric_system() {
     for (side, orthog, flexible) in [
         (PcSide::Left, Orthogonalization::ClassicalGramSchmidt, false),
         (PcSide::Left, Orthogonalization::ModifiedGramSchmidt, false),
-        (PcSide::Right, Orthogonalization::ClassicalGramSchmidtIfNeeded, false),
+        (
+            PcSide::Right,
+            Orthogonalization::ClassicalGramSchmidtIfNeeded,
+            false,
+        ),
         (PcSide::Right, Orthogonalization::ClassicalGramSchmidt, true),
     ] {
         let opts = GmresOptions {
@@ -152,11 +199,22 @@ fn gmres_all_variants_solve_a_complex_symmetric_system() {
             info.iterations
         );
         assert!(
-            info.history.windows(2).all(|w| w[1] <= w[0] * (1.0 + 1e-12)),
+            info.history
+                .windows(2)
+                .all(|w| w[1] <= w[0] * (1.0 + 1e-12)),
             "GMRES residual must not increase within a cycle"
         );
-        let err = x.iter().zip(&exact).map(|(p, q)| (*p - *q).modulus_sq()).sum::<f64>().sqrt() / norm(&exact);
-        assert!(err < 1e-6, "{side:?} {orthog:?} flexible={flexible}: error {err}");
+        let err = x
+            .iter()
+            .zip(&exact)
+            .map(|(p, q)| (*p - *q).modulus_sq())
+            .sum::<f64>()
+            .sqrt()
+            / norm(&exact);
+        assert!(
+            err < 1e-6,
+            "{side:?} {orthog:?} flexible={flexible}: error {err}"
+        );
     }
 }
 
@@ -185,16 +243,31 @@ fn fgmres_handles_a_preconditioner_that_changes_every_call() {
     let a = helmholtz(30, 30, 1.0, 0.5);
     let b = random_vector::<C64>(a.nrows(), 9);
     let jac = Jacobi::new(&a);
-    let opts =
-        |flexible| GmresOptions { tol: tight(), restart: 80, side: PcSide::Right, flexible, ..Default::default() };
+    let opts = |flexible| GmresOptions {
+        tol: tight(),
+        restart: 80,
+        side: PcSide::Right,
+        flexible,
+        ..Default::default()
+    };
     let mut x = vec![C64::ZERO; b.len()];
-    let pc = Wobbly { jac: &jac, calls: Cell::new(0) };
+    let pc = Wobbly {
+        jac: &jac,
+        calls: Cell::new(0),
+    };
     let info = Gmres::new(opts(true)).solve(&a, &pc, &b, &mut x);
     assert!(info.reason.is_converged(), "{:?}", info.reason);
-    assert!(true_rel_residual(&a, &x, &b) < 1e-8, "{}", true_rel_residual(&a, &x, &b));
+    assert!(
+        true_rel_residual(&a, &x, &b) < 1e-8,
+        "{}",
+        true_rel_residual(&a, &x, &b)
+    );
     // The non-flexible version trusts a linear preconditioner and ends with a wrong solution.
     let mut x2 = vec![C64::ZERO; b.len()];
-    let pc2 = Wobbly { jac: &jac, calls: Cell::new(0) };
+    let pc2 = Wobbly {
+        jac: &jac,
+        calls: Cell::new(0),
+    };
     let _ = Gmres::new(opts(false)).solve(&a, &pc2, &b, &mut x2);
     assert!(
         true_rel_residual(&a, &x2, &b) > 1e-6,
@@ -216,15 +289,29 @@ fn edge_cases_zero_rhs_exact_guess_and_norms() {
     let mut x = direct_solution(&a, &b);
     let info = Cg::new(CgOptions {
         initial_guess_nonzero: true,
-        tol: Tolerances { rtol: 1e-6, ..Default::default() },
+        tol: Tolerances {
+            rtol: 1e-6,
+            ..Default::default()
+        },
         ..Default::default()
     })
     .solve(&a, &Identity, &b, &mut x);
-    assert!(info.reason.is_converged() && info.iterations <= 1, "{info:?}");
-    for norm in [CgNorm::Preconditioned, CgNorm::Unpreconditioned, CgNorm::Natural] {
+    assert!(
+        info.reason.is_converged() && info.iterations <= 1,
+        "{info:?}"
+    );
+    for norm in [
+        CgNorm::Preconditioned,
+        CgNorm::Unpreconditioned,
+        CgNorm::Natural,
+    ] {
         let mut x = vec![C64::ZERO; 100];
-        let info =
-            Cg::new(CgOptions { norm, tol: tight(), ..Default::default() }).solve(&a, &Jacobi::new(&a), &b, &mut x);
+        let info = Cg::new(CgOptions {
+            norm,
+            tol: tight(),
+            ..Default::default()
+        })
+        .solve(&a, &Jacobi::new(&a), &b, &mut x);
         assert!(info.reason.is_converged(), "{norm:?}");
     }
 }
@@ -234,7 +321,11 @@ fn operator_fusion_hooks_are_exercised_and_exact() {
     // Fused SpMV+dot and unfused agree bit for bit for both dot kinds on a complex matrix.
     let a = helmholtz(60, 50, 0.5, 0.3);
     let x = random_vector::<C64>(a.nrows(), 8);
-    let (mut y1, mut y2, mut y3) = (vec![C64::ZERO; a.nrows()], vec![C64::ZERO; a.nrows()], vec![C64::ZERO; a.nrows()]);
+    let (mut y1, mut y2, mut y3) = (
+        vec![C64::ZERO; a.nrows()],
+        vec![C64::ZERO; a.nrows()],
+        vec![C64::ZERO; a.nrows()],
+    );
     let dc = a.apply_dotc(&x, &mut y1);
     a.apply(&x, &mut y2);
     assert_eq!(dc, femcore::linalg::vecops::dotc(&x, &y2));
@@ -253,18 +344,48 @@ fn minres_solves_an_indefinite_symmetric_system_where_cg_breaks_down() {
     let a = Csr::axpby(1.0, &laplacian_2d(40, 40), -0.3, &Csr::identity(n)); // eigenvalues of L both sides of 0.3
     let b = random_vector::<f64>(n, 7);
     let mut x = vec![0.0; n];
-    let tol = Tolerances { rtol: 1e-9, max_it: 5000, ..Default::default() };
-    let info = Minres::new(MinresOptions { tol, record_history: true }).solve(&a, &Identity, &b, &mut x);
-    assert!(info.reason.is_converged(), "{:?} after {}", info.reason, info.iterations);
+    let tol = Tolerances {
+        rtol: 1e-9,
+        max_it: 5000,
+        ..Default::default()
+    };
+    let info = Minres::new(MinresOptions {
+        tol,
+        record_history: true,
+    })
+    .solve(&a, &Identity, &b, &mut x);
+    assert!(
+        info.reason.is_converged(),
+        "{:?} after {}",
+        info.reason,
+        info.iterations
+    );
     let mut ax = vec![0.0; n];
     a.spmv(&x, &mut ax);
-    assert!(ax.iter().zip(&b).map(|(p, q)| (p - q).powi(2)).sum::<f64>().sqrt() < 1e-7 * norm(&b));
+    assert!(
+        ax.iter()
+            .zip(&b)
+            .map(|(p, q)| (p - q).powi(2))
+            .sum::<f64>()
+            .sqrt()
+            < 1e-7 * norm(&b)
+    );
     // the monitored residual norm is non-increasing
-    assert!(info.history.windows(2).all(|w| w[1] <= w[0] * (1.0 + 1e-12)));
+    assert!(info
+        .history
+        .windows(2)
+        .all(|w| w[1] <= w[0] * (1.0 + 1e-12)));
     // plain CG on the same indefinite matrix does not converge to the tolerance within the same budget
     let mut x2 = vec![0.0; n];
-    let cg = Cg::new(CgOptions { tol, ..Default::default() }).solve(&a, &Identity, &b, &mut x2);
-    assert!(!cg.reason.is_converged(), "CG unexpectedly converged on an indefinite matrix");
+    let cg = Cg::new(CgOptions {
+        tol,
+        ..Default::default()
+    })
+    .solve(&a, &Identity, &b, &mut x2);
+    assert!(
+        !cg.reason.is_converged(),
+        "CG unexpectedly converged on an indefinite matrix"
+    );
 }
 
 #[cfg(feature = "extra-solvers")]
@@ -294,14 +415,30 @@ fn minres_with_an_spd_preconditioner_on_a_hermitian_complex_matrix() {
     let b = random_vector::<C64>(n, 3);
     let mut x = vec![C64::ZERO; n];
     let info = Minres::new(MinresOptions {
-        tol: Tolerances { rtol: 1e-9, max_it: 3000, ..Default::default() },
+        tol: Tolerances {
+            rtol: 1e-9,
+            max_it: 3000,
+            ..Default::default()
+        },
         ..Default::default()
     })
     .solve(&a, &Jacobi::new(&a), &b, &mut x);
-    assert!(info.reason.is_converged(), "{:?} after {}", info.reason, info.iterations);
+    assert!(
+        info.reason.is_converged(),
+        "{:?} after {}",
+        info.reason,
+        info.iterations
+    );
     let mut ax = vec![C64::ZERO; n];
     a.spmv(&x, &mut ax);
-    assert!(ax.iter().zip(&b).map(|(p, q)| (*p - *q).norm_sqr()).sum::<f64>().sqrt() < 1e-6 * norm(&b));
+    assert!(
+        ax.iter()
+            .zip(&b)
+            .map(|(p, q)| (*p - *q).norm_sqr())
+            .sum::<f64>()
+            .sqrt()
+            < 1e-6 * norm(&b)
+    );
 }
 
 #[cfg(feature = "extra-solvers")]
@@ -309,7 +446,11 @@ fn minres_with_an_spd_preconditioner_on_a_hermitian_complex_matrix() {
 fn bicgstab_solves_nonsymmetric_real_and_complex_symmetric_systems() {
     use femcore::linalg::ilu::Ilu;
     use femcore::linalg::ksp::{Bicgstab, BicgstabOptions};
-    let tol = Tolerances { rtol: 1e-9, max_it: 2000, ..Default::default() };
+    let tol = Tolerances {
+        rtol: 1e-9,
+        max_it: 2000,
+        ..Default::default()
+    };
     // real nonsymmetric: convection–diffusion
     let nx = 40;
     let h = 1.0 / (nx as f64 + 1.0);
@@ -335,20 +476,45 @@ fn bicgstab_solves_nonsymmetric_real_and_complex_symmetric_systems() {
     let a = Csr::from_triplets(nx * nx, nx * nx, &t).unwrap();
     let b = random_vector::<f64>(nx * nx, 5);
     let mut x = vec![0.0; nx * nx];
-    let info = Bicgstab::new(BicgstabOptions { tol, record_history: false }).solve(&a, &Ilu::ilu_k(&a, 0), &b, &mut x);
+    let info = Bicgstab::new(BicgstabOptions {
+        tol,
+        record_history: false,
+    })
+    .solve(&a, &Ilu::ilu_k(&a, 0), &b, &mut x);
     assert!(info.reason.is_converged(), "{:?}", info.reason);
     let mut ax = vec![0.0; nx * nx];
     a.spmv(&x, &mut ax);
-    assert!(ax.iter().zip(&b).map(|(p, q)| (p - q).powi(2)).sum::<f64>().sqrt() < 1e-7 * norm(&b));
+    assert!(
+        ax.iter()
+            .zip(&b)
+            .map(|(p, q)| (p - q).powi(2))
+            .sum::<f64>()
+            .sqrt()
+            < 1e-7 * norm(&b)
+    );
     // complex symmetric Helmholtz-like
     let ac = helmholtz(30, 30, 2.0, 0.5);
     let bc = random_vector::<C64>(900, 6);
     let mut xc = vec![C64::ZERO; 900];
-    let info =
-        Bicgstab::new(BicgstabOptions { tol, record_history: false }).solve(&ac, &Ilu::ilu_k(&ac, 1), &bc, &mut xc);
-    assert!(info.reason.is_converged(), "{:?} after {}", info.reason, info.iterations);
+    let info = Bicgstab::new(BicgstabOptions {
+        tol,
+        record_history: false,
+    })
+    .solve(&ac, &Ilu::ilu_k(&ac, 1), &bc, &mut xc);
+    assert!(
+        info.reason.is_converged(),
+        "{:?} after {}",
+        info.reason,
+        info.iterations
+    );
     let exact = direct_solution(&ac, &bc);
-    let err = xc.iter().zip(&exact).map(|(p, q)| (*p - *q).norm_sqr()).sum::<f64>().sqrt() / norm(&exact);
+    let err = xc
+        .iter()
+        .zip(&exact)
+        .map(|(p, q)| (*p - *q).norm_sqr())
+        .sum::<f64>()
+        .sqrt()
+        / norm(&exact);
     assert!(err < 1e-6, "{err}");
 }
 
@@ -362,24 +528,47 @@ fn cocr_solves_complex_symmetric_systems() {
     let a = helmholtz(40, 40, 2.0, 0.6);
     let n = a.nrows();
     let b = random_vector::<C64>(n, 3);
-    let tol = Tolerances { rtol: 1e-9, max_it: 3000, ..Default::default() };
+    let tol = Tolerances {
+        rtol: 1e-9,
+        max_it: 3000,
+        ..Default::default()
+    };
     let exact = direct_solution(&a, &b);
     // unpreconditioned and with a complex-symmetric incomplete Cholesky
     for (name, info, x) in [
         {
             let mut x = vec![C64::ZERO; n];
-            let i = Cocr::new(CocrOptions { tol, record_history: true }).solve(&a, &Identity, &b, &mut x);
+            let i = Cocr::new(CocrOptions {
+                tol,
+                record_history: true,
+            })
+            .solve(&a, &Identity, &b, &mut x);
             ("none", i, x)
         },
         {
             let ic = Ic::ic_k(&a, 1, false);
             let mut x = vec![C64::ZERO; n];
-            let i = Cocr::new(CocrOptions { tol, record_history: true }).solve(&a, &ic, &b, &mut x);
+            let i = Cocr::new(CocrOptions {
+                tol,
+                record_history: true,
+            })
+            .solve(&a, &ic, &b, &mut x);
             ("IC(1)", i, x)
         },
     ] {
-        assert!(info.reason.is_converged(), "{name}: {:?} after {}", info.reason, info.iterations);
-        let err = x.iter().zip(&exact).map(|(p, q)| (*p - *q).norm_sqr()).sum::<f64>().sqrt() / norm(&exact);
+        assert!(
+            info.reason.is_converged(),
+            "{name}: {:?} after {}",
+            info.reason,
+            info.iterations
+        );
+        let err = x
+            .iter()
+            .zip(&exact)
+            .map(|(p, q)| (*p - *q).norm_sqr())
+            .sum::<f64>()
+            .sqrt()
+            / norm(&exact);
         assert!(err < 1e-6, "{name}: {err}");
         eprintln!("COCR {name}: {} iterations", info.iterations);
     }
@@ -390,16 +579,36 @@ fn cocr_solves_complex_symmetric_systems() {
 fn idrs_solves_nonsymmetric_and_complex_systems_for_several_shadow_dimensions() {
     use femcore::linalg::ilu::Ilu;
     use femcore::linalg::ksp::{Idrs, IdrsOptions};
-    let tol = Tolerances { rtol: 1e-9, max_it: 4000, ..Default::default() };
+    let tol = Tolerances {
+        rtol: 1e-9,
+        max_it: 4000,
+        ..Default::default()
+    };
     let ac = helmholtz(30, 30, 2.0, 0.5);
     let bc = random_vector::<C64>(900, 6);
     let exact = direct_solution(&ac, &bc);
     let mut counts = Vec::new();
     for s in [1usize, 2, 4, 8] {
         let mut x = vec![C64::ZERO; 900];
-        let info = Idrs::new(IdrsOptions { tol, s, ..Default::default() }).solve(&ac, &Ilu::ilu_k(&ac, 1), &bc, &mut x);
-        assert!(info.reason.is_converged(), "s = {s}: {:?} after {}", info.reason, info.iterations);
-        let err = x.iter().zip(&exact).map(|(p, q)| (*p - *q).norm_sqr()).sum::<f64>().sqrt() / norm(&exact);
+        let info = Idrs::new(IdrsOptions {
+            tol,
+            s,
+            ..Default::default()
+        })
+        .solve(&ac, &Ilu::ilu_k(&ac, 1), &bc, &mut x);
+        assert!(
+            info.reason.is_converged(),
+            "s = {s}: {:?} after {}",
+            info.reason,
+            info.iterations
+        );
+        let err = x
+            .iter()
+            .zip(&exact)
+            .map(|(p, q)| (*p - *q).norm_sqr())
+            .sum::<f64>()
+            .sqrt()
+            / norm(&exact);
         assert!(err < 1e-6, "s = {s}: {err}");
         counts.push((s, info.iterations, info.matvecs));
     }
@@ -428,9 +637,21 @@ fn idrs_solves_nonsymmetric_and_complex_systems_for_several_shadow_dimensions() 
     let a = Csr::from_triplets(n, n, &t).unwrap();
     let b = random_vector::<f64>(n, 4);
     let mut x = vec![0.0; n];
-    let info = Idrs::new(IdrsOptions { tol, s: 4, ..Default::default() }).solve(&a, &Identity, &b, &mut x);
+    let info = Idrs::new(IdrsOptions {
+        tol,
+        s: 4,
+        ..Default::default()
+    })
+    .solve(&a, &Identity, &b, &mut x);
     assert!(info.reason.is_converged(), "{:?}", info.reason);
     let mut ax = vec![0.0; n];
     a.spmv(&x, &mut ax);
-    assert!(ax.iter().zip(&b).map(|(p, q)| (p - q).powi(2)).sum::<f64>().sqrt() < 1e-7 * norm(&b));
+    assert!(
+        ax.iter()
+            .zip(&b)
+            .map(|(p, q)| (p - q).powi(2))
+            .sum::<f64>()
+            .sqrt()
+            < 1e-7 * norm(&b)
+    );
 }

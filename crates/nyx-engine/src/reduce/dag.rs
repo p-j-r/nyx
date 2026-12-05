@@ -41,8 +41,8 @@ pub(super) struct ConfinementBatch {
 pub(super) enum FastLeaf<'a> {
     CellReal(&'a [f64]),
     CellComplex(&'a [f64], &'a [f64]),
-    QuadReal(&'a [f64], usize),
-    QuadComplex(&'a [f64], &'a [f64], usize),
+    QuadReal(&'a [f64], &'a [usize]),
+    QuadComplex(&'a [f64], &'a [f64], &'a [usize]),
     Const(&'a [f64]),
     Slow,
 }

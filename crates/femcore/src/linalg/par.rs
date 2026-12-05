@@ -11,12 +11,18 @@
 //! pool of a different size. Waking a sleeping worker cost 50-150 µs per region on the Linux VM the port was
 //! written on; the thresholds below keep small problems serial.
 
-/// Minimum number of scalar elements touched by one kernel call before it is run in parallel.
+/// Minimum number of `f64` scalar elements (`>= 256 KiB`) touched by one kernel call before it runs in parallel.
 #[cfg(not(miri))]
-pub const PAR_MIN_ELEMS: usize = 1 << 17;
+pub const PAR_MIN_ELEMS: usize = 32_768;
 /// Lowered parallel threshold under Miri so small `n <= 32` tests exercise parallel `RawCols` tile paths.
 #[cfg(miri)]
 pub const PAR_MIN_ELEMS: usize = 8;
+
+/// Minimum byte working set (`256 KiB`) before parallel vector kernels engage (`16_384` `C64` or `32_768` `f64`).
+#[cfg(not(miri))]
+pub const PAR_MIN_BYTES: usize = 256 * 1024;
+#[cfg(miri)]
+pub const PAR_MIN_BYTES: usize = 64;
 
 /// Creates the shared nyx pool (honouring `NYX_THREADS`) if no kernel has done so yet.
 #[inline]
@@ -50,7 +56,9 @@ where
         crate::par::on_active_pool(|| {
             use rayon::prelude::*;
             ensure_pool();
-            data.par_chunks_mut(chunk).enumerate().for_each(|(i, c)| f(i, c));
+            data.par_chunks_mut(chunk)
+                .enumerate()
+                .for_each(|(i, c)| f(i, c));
         });
         return;
     }
@@ -77,10 +85,31 @@ where
     items.iter_mut().for_each(f);
 }
 
-/// Whether a kernel touching `elems` scalars should run in parallel (never with `NYX_THREADS=1`).
+/// Runs `a` and `b` potentially in parallel when `parallel` is `true`, returning `(a(), b())`.
+pub fn join<A, B, RA, RB>(parallel: bool, a: A, b: B) -> (RA, RB)
+where
+    A: FnOnce() -> RA + Send,
+    B: FnOnce() -> RB + Send,
+    RA: Send,
+    RB: Send,
+{
+    if parallel {
+        ensure_pool();
+        return rayon::join(a, b);
+    }
+    (a(), b())
+}
+
+/// Whether a kernel touching `elems` `f64`-equivalent scalars should run in parallel (never with `NYX_THREADS=1`).
 #[inline]
 pub fn worth_parallel(elems: usize) -> bool {
     elems >= PAR_MIN_ELEMS && crate::par::threads() > 1
+}
+
+/// Whether a kernel touching `elems` items of type `T` (`>= 256 KiB` working set) should run in parallel.
+#[inline]
+pub fn worth_parallel_typed<T>(elems: usize) -> bool {
+    elems.saturating_mul(std::mem::size_of::<T>()) >= PAR_MIN_BYTES && crate::par::threads() > 1
 }
 
 /// Shared mutable access to disjoint row ranges of a column-major block (`ncols` columns of
@@ -106,8 +135,17 @@ unsafe impl<T: Send> Sync for RawCols<'_, T> {}
 impl<'a, T> RawCols<'a, T> {
     pub(crate) fn new(data: &'a mut [T], n: usize, ncols: usize) -> Self {
         let total = n.checked_mul(ncols).expect("RawCols size overflow");
-        assert!(data.len() >= total, "RawCols buffer too short: {} < {total}", data.len());
-        Self { ptr: data.as_mut_ptr(), n, ncols, _marker: std::marker::PhantomData }
+        assert!(
+            data.len() >= total,
+            "RawCols buffer too short: {} < {total}",
+            data.len()
+        );
+        Self {
+            ptr: data.as_mut_ptr(),
+            n,
+            ncols,
+            _marker: std::marker::PhantomData,
+        }
     }
 
     /// Mutable tile `start..end` of column `c` with release bounds checks.

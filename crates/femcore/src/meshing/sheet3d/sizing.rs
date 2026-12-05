@@ -3,7 +3,8 @@
 //! Sheet-stack proximity gap sizing and constrained 2D overlay triangulation.
 
 use super::bvh::{
-    chord_size, closest_point_on_seg, facing_overlap_centerline, seg_seg_closest, Bvh2, BvhItem2, GapZone,
+    chord_size, closest_point_on_seg, facing_overlap_centerline, seg_seg_closest, Bvh2, BvhItem2,
+    GapZone,
 };
 use crate::mesh::SimplexMesh;
 use crate::meshing::mesher::{mesh_chains_with_seeds, Chain, Fill, MeshParams, SheetChainExtras};
@@ -69,12 +70,16 @@ pub(super) fn validate_sheet_plan_opts(plan: &MeshPlan) -> Result<(), String> {
     }
     if let Some(se) = plan.opts.singular_edges.as_deref() {
         if se != "none" && se != "quarter_point" {
-            return Err(format!("singular_edges must be \"none\" or \"quarter_point\", got '{se}'"));
+            return Err(format!(
+                "singular_edges must be \"none\" or \"quarter_point\", got '{se}'"
+            ));
         }
     }
     if let Some(xi) = plan.opts.quarter_point_xi {
         if !(xi.is_finite() && (0.25..=0.5).contains(&xi)) {
-            return Err(format!("quarter_point_xi must be in [0.25, 0.50], got {xi}"));
+            return Err(format!(
+                "quarter_point_xi must be in [0.25, 0.50], got {xi}"
+            ));
         }
     }
     Ok(())
@@ -113,7 +118,10 @@ pub(super) fn compute_sheet3d_sizing(
     let h_global = plan.opts.h * scale_factor;
     let max_dev = plan.opts.max_dev.unwrap_or(h_global / 50.0);
     let cx = ev.complex();
-    let st = cx.stack.as_ref().ok_or("3D sheet mesher requires a prismatic layer stack")?;
+    let st = cx
+        .stack
+        .as_ref()
+        .ok_or("3D sheet mesher requires a prismatic layer stack")?;
     let ov = &st.overlay;
     let tol = cx.tol;
 
@@ -122,7 +130,8 @@ pub(super) fn compute_sheet3d_sizing(
     let mut region_h = vec![h_global; nr];
     if !structured_pml {
         for p in ev.pml_regions() {
-            region_h[p.region as usize] = region_h[p.region as usize].min((p.thickness / p.layers) * scale_factor);
+            region_h[p.region as usize] =
+                region_h[p.region as usize].min((p.thickness / p.layers) * scale_factor);
         }
     }
     if let Some((sizing, sz)) = waves {
@@ -130,7 +139,11 @@ pub(super) fn compute_sheet3d_sizing(
         if structured_pml {
             eff_sz.pml_relax = 1.0;
         }
-        for (r, w) in wave_sizes_by_region(ev, labels, sizing, &eff_sz)?.into_iter().enumerate().take(nr) {
+        for (r, w) in wave_sizes_by_region(ev, labels, sizing, &eff_sz)?
+            .into_iter()
+            .enumerate()
+            .take(nr)
+        {
             if w.is_finite() && w > 0.0 {
                 region_h[r] = region_h[r].min(w * scale_factor);
             }
@@ -183,7 +196,10 @@ pub(super) fn compute_sheet3d_sizing(
         }
     }
     let meshable: Vec<bool> = (0..nr)
-        .map(|r| !skip_region[r] && !matches!(labels.domains[r].kind, RegionKind::Hole | RegionKind::Void))
+        .map(|r| {
+            !skip_region[r]
+                && !matches!(labels.domains[r].kind, RegionKind::Hole | RegionKind::Void)
+        })
         .collect();
 
     // Map 3D region/face/edge3 sizes onto the 2D overlay cells and edges
@@ -208,7 +224,11 @@ pub(super) fn compute_sheet3d_sizing(
     let mut ov_edge_h = vec![h_global; nedge];
     let mut ov_edge_explicit_fine = vec![false; nedge];
     for (e, ed) in ov.edges.iter().enumerate() {
-        ov_edge_h[e] = [ed.left, ed.right].into_iter().flatten().map(|c| cell_h[c as usize]).fold(h_global, f64::min);
+        ov_edge_h[e] = [ed.left, ed.right]
+            .into_iter()
+            .flatten()
+            .map(|c| cell_h[c as usize])
+            .fold(h_global, f64::min);
     }
     for (fi, f) in cx.faces.iter().enumerate() {
         if let FaceGeom::Lateral { edge, .. } = f.geom {
@@ -234,10 +254,13 @@ pub(super) fn compute_sheet3d_sizing(
     }
 
     let grade = 0.35;
-    let has_explicit_fine =
-        ov_edge_h.iter().any(|&h| h < h_global * 0.999) || cell_h.iter().any(|&h| h < h_global * 0.999);
+    let has_explicit_fine = ov_edge_h.iter().any(|&h| h < h_global * 0.999)
+        || cell_h.iter().any(|&h| h < h_global * 0.999);
     let want_qp = plan.opts.singular_edges.as_deref() == Some("quarter_point");
-    let eff_gap_cells = plan.opts.gap_cells.map(|gc| if want_qp { gc.max(2.0) } else { gc });
+    let eff_gap_cells = plan
+        .opts
+        .gap_cells
+        .map(|gc| if want_qp { gc.max(2.0) } else { gc });
 
     // Coplanar gap proximity pass across all 2D sheet planes (FR-27, FR-28):
     // 1. When `gap_cells = Some(gc)`, clamps `ov_edge_h[e] <= d_gap / gc` symmetrically on both facing rims.
@@ -258,8 +281,11 @@ pub(super) fn compute_sheet3d_sizing(
     }
     all_sheet_names.sort_unstable();
     all_sheet_names.dedup();
-    let sheet_id_of: HashMap<&str, u32> =
-        all_sheet_names.iter().enumerate().map(|(i, &s)| (s, (i + 1) as u32)).collect();
+    let sheet_id_of: HashMap<&str, u32> = all_sheet_names
+        .iter()
+        .enumerate()
+        .map(|(i, &s)| (s, (i + 1) as u32))
+        .collect();
 
     let mut edge_sheet_owner = vec![0u32; nedge];
     let mut dielectric_gap_cells: HashSet<i32> = HashSet::new();
@@ -283,7 +309,11 @@ pub(super) fn compute_sheet3d_sizing(
             .filter(|l| l.region_of.iter().flatten().any(|&r| meshable[r as usize]))
             .count()
             .max(1);
-        let search_r = if eff_gap_cells.is_some() || has_explicit_fine { h_global } else { 0.35 * h_global };
+        let search_r = if eff_gap_cells.is_some() || has_explicit_fine {
+            h_global
+        } else {
+            0.35 * h_global
+        };
         // Respect explicit `eff_gap_cells` when provided; default to `2.0` for automatic narrow-gap detection (FR-28).
         let auto_gc = eff_gap_cells.unwrap_or(2.0);
 
@@ -310,7 +340,11 @@ pub(super) fn compute_sheet3d_sizing(
                     continue;
                 }
                 let sheet_name = ls.or(rs).unwrap();
-                let gap_cell = if ls.is_some() { ed.right.unwrap() } else { ed.left.unwrap() };
+                let gap_cell = if ls.is_some() {
+                    ed.right.unwrap()
+                } else {
+                    ed.left.unwrap()
+                };
                 dielectric_gap_cells.insert(gap_cell as i32 + 1);
                 let sid = sheet_id_of[sheet_name];
                 if edge_sheet_owner[e] == 0 || sid < edge_sheet_owner[e] {
@@ -318,7 +352,11 @@ pub(super) fn compute_sheet3d_sizing(
                 }
                 let n_sign = if ls.is_some() { 1.0 } else { -1.0 };
                 let curve = &ov.curves[ed.curve as usize];
-                let nsub = if matches!(curve, Curve::Line { .. }) { 1 } else { 8 };
+                let nsub = if matches!(curve, Curve::Line { .. }) {
+                    1
+                } else {
+                    8
+                };
                 let mut segs = Vec::with_capacity(nsub);
                 let mut total_len = 0.0_f64;
                 for k in 0..nsub {
@@ -341,11 +379,26 @@ pub(super) fn compute_sheet3d_sizing(
                     let n = ov.edge_normal(e as u32, tm);
                     segs.push((pa, pb, [n_sign * n[0], n_sign * n[1]]));
                 }
-                rims.push(RimEdge { e, v0: ed.v0, v1: ed.v1, sheet: sheet_name, len: total_len, bbox: ed.bbox, segs });
+                rims.push(RimEdge {
+                    e,
+                    v0: ed.v0,
+                    v1: ed.v1,
+                    sheet: sheet_name,
+                    len: total_len,
+                    bbox: ed.bbox,
+                    segs,
+                });
             }
 
             let rim_bvh = Bvh2::build(
-                rims.iter().enumerate().map(|(i, r)| BvhItem2 { id: i, bbox: r.bbox, min_h: 0.0 }).collect(),
+                rims.iter()
+                    .enumerate()
+                    .map(|(i, r)| BvhItem2 {
+                        id: i,
+                        bbox: r.bbox,
+                        min_h: 0.0,
+                    })
+                    .collect(),
             );
             let mut gap_clamps: Vec<(usize, f64)> = Vec::new();
             // Auto narrow-gap clamps: (edge_idx, h_want, overlap_len, centerline_m0, centerline_m1)
@@ -369,7 +422,9 @@ pub(super) fn compute_sheet3d_sizing(
                             }
                         }
                     }
-                    let Some((d, pa, pb, na, nb)) = best else { return };
+                    let Some((d, pa, pb, na, nb)) = best else {
+                        return;
+                    };
                     if !(d > 1e-15 * h_global && d < search_r) {
                         return;
                     }
@@ -398,10 +453,13 @@ pub(super) fn compute_sheet3d_sizing(
                     // (active when `gap_cells` is set or when `quarter_point`/`corner_grading` is enabled within
                     // `d <= 0.35 * h_global`; leaves plain `MeshPlan::simple` with `gap_cells = None` unperturbed
                     // so coarse-mesh benchmarks and explicit `gap_cells` comparisons remain exact).
-                    let enable_auto_gap = eff_gap_cells.is_some() || want_qp || plan.opts.corner_grading;
+                    let enable_auto_gap =
+                        eff_gap_cells.is_some() || want_qp || plan.opts.corner_grading;
                     if ra.sheet != rb.sheet && d <= 0.35 * h_global && enable_auto_gap {
                         let pm_best = [0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1])];
-                        let clear_gap = ov.locate(pm_best).is_some_and(|c| cell_sheet[c as usize].is_none());
+                        let clear_gap = ov
+                            .locate(pm_best)
+                            .is_some_and(|c| cell_sheet[c as usize].is_none());
                         if !clear_gap {
                             return;
                         }
@@ -413,7 +471,10 @@ pub(super) fn compute_sheet3d_sizing(
                                     facing_overlap_centerline(a0, a1, na, b0, b1, nb, d_lim)
                                 {
                                     let mc = [0.5 * (m0[0] + m1[0]), 0.5 * (m0[1] + m1[1])];
-                                    if !ov.locate(mc).is_some_and(|c| cell_sheet[c as usize].is_none()) {
+                                    if !ov
+                                        .locate(mc)
+                                        .is_some_and(|c| cell_sheet[c as usize].is_none())
+                                    {
                                         continue;
                                     }
                                     any_cl = true;
@@ -446,7 +507,8 @@ pub(super) fn compute_sheet3d_sizing(
                 let mut auto_scale = 1.0_f64;
                 if plan.opts.gap_cells.is_none() {
                     if let Some(mc) = eff_max_cells {
-                        let est_slabs = plan.opts.max_z_slabs.unwrap_or(8).max(n_active_layers) as f64;
+                        let est_slabs =
+                            plan.opts.max_z_slabs.unwrap_or(8).max(n_active_layers) as f64;
                         let budget_tris_2d = (mc as f64) / (3.0 * est_slabs);
                         let mut min_h_per_edge: HashMap<usize, (f64, f64)> = HashMap::new();
                         for &(ei, hw, ov_len, _, _) in &auto_clamps {
@@ -454,15 +516,18 @@ pub(super) fn compute_sheet3d_sizing(
                             entry.0 = entry.0.min(hw);
                             entry.1 = entry.1.max(ov_len);
                         }
-                        let est_gap_tris: f64 =
-                            min_h_per_edge.values().map(|&(hw, len)| 3.0 * (len / hw.max(1e-15))).sum();
+                        let est_gap_tris: f64 = min_h_per_edge
+                            .values()
+                            .map(|&(hw, len)| 3.0 * (len / hw.max(1e-15)))
+                            .sum();
                         let cap_tris = (0.35 * budget_tris_2d).max(128.0);
                         if est_gap_tris > cap_tris {
                             auto_scale = est_gap_tris / cap_tris;
                         }
                     }
                 }
-                let rim_len_by_edge: HashMap<usize, f64> = rims.iter().map(|r| (r.e, r.len)).collect();
+                let rim_len_by_edge: HashMap<usize, f64> =
+                    rims.iter().map(|r| (r.e, r.len)).collect();
                 for (ei, hw_raw, ov_len, m0, m1) in auto_clamps {
                     let hw = hw_raw * auto_scale;
                     if hw >= ov_edge_h[ei] {
@@ -474,7 +539,12 @@ pub(super) fn compute_sheet3d_sizing(
                     } else {
                         let lo = [m0[0].min(m1[0]), m0[1].min(m1[1]), 0.0];
                         let hi = [m0[0].max(m1[0]), m0[1].max(m1[1]), 0.0];
-                        gap_zones.push(GapZone { a: m0, b: m1, h: hw, bbox: Aabb { lo, hi } });
+                        gap_zones.push(GapZone {
+                            a: m0,
+                            b: m1,
+                            h: hw,
+                            bbox: Aabb { lo, hi },
+                        });
                     }
                 }
             }
@@ -484,7 +554,10 @@ pub(super) fn compute_sheet3d_sizing(
                 let step = h_wall.clamp(0.75 * d_seg, 1.25 * d_seg).max(1e-15);
                 let cl_len = dist2(m0, m1);
                 if cl_len <= 1e-12 * d_seg {
-                    if ov.locate(m0).is_some_and(|c| cell_sheet[c as usize].is_none()) {
+                    if ov
+                        .locate(m0)
+                        .is_some_and(|c| cell_sheet[c as usize].is_none())
+                    {
                         gap_seeds.push((m0, d_seg));
                     }
                 } else {
@@ -492,7 +565,10 @@ pub(super) fn compute_sheet3d_sizing(
                     for k in 0..n_pts {
                         let t = (k as f64 + 0.5) / (n_pts as f64);
                         let p = [m0[0] + t * (m1[0] - m0[0]), m0[1] + t * (m1[1] - m0[1])];
-                        if ov.locate(p).is_some_and(|c| cell_sheet[c as usize].is_none()) {
+                        if ov
+                            .locate(p)
+                            .is_some_and(|c| cell_sheet[c as usize].is_none())
+                        {
                             gap_seeds.push((p, d_seg));
                         }
                     }
@@ -515,7 +591,9 @@ pub(super) fn compute_sheet3d_sizing(
     let mut all_sharp_corners = Vec::new();
     if plan.opts.corner_grading {
         for &z_s in &sheet_zs {
-            let cs = crate::meshing::singularity::collect_overlay_sheet_corners(cx, z_s, &ov_edge_h, 1.0);
+            let cs = crate::meshing::singularity::collect_overlay_sheet_corners(
+                cx, z_s, &ov_edge_h, 1.0,
+            );
             if !cs.is_empty() {
                 all_sharp_corners.extend(cs.iter().copied());
                 sharp_corners_by_z.push((z_s, cs));
@@ -550,7 +628,10 @@ pub(super) fn build_overlay_mesh_2d_with_sizing(
     sz: &Sheet3dSizing,
 ) -> Result<(SimplexMesh, Vec<String>), String> {
     let cx = ev.complex();
-    let st = cx.stack.as_ref().ok_or("3D sheet mesher requires a prismatic layer stack")?;
+    let st = cx
+        .stack
+        .as_ref()
+        .ok_or("3D sheet mesher requires a prismatic layer stack")?;
     let ov = &st.overlay;
     let ncell = ov.regions.len();
     let nedge = ov.edges.len();
@@ -597,9 +678,13 @@ pub(super) fn build_overlay_mesh_2d_with_sizing(
         }
     }
     let ref_frame = if !interior_bb.is_empty() {
-        let int_ext = (interior_bb.hi[0] - interior_bb.lo[0]).max(interior_bb.hi[1] - interior_bb.lo[1]);
+        let int_ext =
+            (interior_bb.hi[0] - interior_bb.lo[0]).max(interior_bb.hi[1] - interior_bb.lo[1]);
         if int_ext > 1e-6 * h_global {
-            Some(([interior_bb.lo[0], interior_bb.lo[1]], [interior_bb.hi[0], interior_bb.hi[1]]))
+            Some((
+                [interior_bb.lo[0], interior_bb.lo[1]],
+                [interior_bb.hi[0], interior_bb.hi[1]],
+            ))
         } else {
             None
         }
@@ -631,8 +716,10 @@ pub(super) fn build_overlay_mesh_2d_with_sizing(
     } else {
         fine_edges.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
     }
-    let mut fine_cells: Vec<(usize, f64)> =
-        (0..ncell).filter(|&c| sz.cell_h[c] < h_global * 0.999).map(|c| (c, sz.cell_h[c])).collect();
+    let mut fine_cells: Vec<(usize, f64)> = (0..ncell)
+        .filter(|&c| sz.cell_h[c] < h_global * 0.999)
+        .map(|c| (c, sz.cell_h[c]))
+        .collect();
     if ref_frame.is_some() {
         fine_cells.sort_by(|a, b| {
             a.1.total_cmp(&b.1)
@@ -645,20 +732,32 @@ pub(super) fn build_overlay_mesh_2d_with_sizing(
     let fine_edge_bvh = Bvh2::build(
         fine_edges
             .iter()
-            .map(|&(e, eh)| BvhItem2 { id: e, bbox: ov.edges[e].bbox, min_h: eh })
+            .map(|&(e, eh)| BvhItem2 {
+                id: e,
+                bbox: ov.edges[e].bbox,
+                min_h: eh,
+            })
             .collect(),
     );
     let fine_cell_bvh = Bvh2::build(
         fine_cells
             .iter()
-            .map(|&(c, ch)| BvhItem2 { id: c, bbox: ov.regions[c].bbox, min_h: ch })
+            .map(|&(c, ch)| BvhItem2 {
+                id: c,
+                bbox: ov.regions[c].bbox,
+                min_h: ch,
+            })
             .collect(),
     );
     let gap_zone_bvh = Bvh2::build(
         sz.gap_zones
             .iter()
             .enumerate()
-            .map(|(i, gz)| BvhItem2 { id: i, bbox: gz.bbox, min_h: gz.h })
+            .map(|(i, gz)| BvhItem2 {
+                id: i,
+                bbox: gz.bbox,
+                min_h: gz.h,
+            })
             .collect(),
     );
     let gap_zones_ref = &sz.gap_zones;
@@ -702,7 +801,13 @@ pub(super) fn build_overlay_mesh_2d_with_sizing(
     for e in edge_order {
         let ed = &ov.edges[e];
         let eh = sz.ov_edge_h[e];
-        let mut t_pts = ov.discretize_edge(e as u32, DiscretizeOpts { max_dev, max_len: eh });
+        let mut t_pts = ov.discretize_edge(
+            e as u32,
+            DiscretizeOpts {
+                max_dev,
+                max_len: eh,
+            },
+        );
         let curve = &ov.curves[ed.curve as usize];
         let mut k = 0;
         while k + 1 < t_pts.len() && t_pts.len() < 20_000 {
@@ -724,7 +829,11 @@ pub(super) fn build_overlay_mesh_2d_with_sizing(
         let v1p = ov.vertices[ed.v1 as usize].p;
         pts[0] = [v0p[0], v0p[1]];
         pts[last] = [v1p[0], v1p[1]];
-        chains.push(Chain { pts, label: (e + 1) as i32, part: e });
+        chains.push(Chain {
+            pts,
+            label: (e + 1) as i32,
+            part: e,
+        });
         chain_owner.push(sz.edge_sheet_owner[e]);
     }
 
@@ -753,7 +862,8 @@ pub(super) fn build_overlay_mesh_2d_with_sizing(
     for &(e, eh) in &fine_edges {
         // Avoid flooding narrow PEC fingers with redundant collar fills on auto-clamped gap edges
         // (gap centerline seeds + Ruppert gradation already handle the gap cleanly).
-        if !sz.ov_edge_explicit_fine[e] && plan.opts.gap_cells.is_none() && !sz.gap_seeds.is_empty() {
+        if !sz.ov_edge_explicit_fine[e] && plan.opts.gap_cells.is_none() && !sz.gap_seeds.is_empty()
+        {
             continue;
         }
         for (mult, reach_k) in [(1.2, 2.2), (2.4, 5.0)] {
@@ -769,7 +879,8 @@ pub(super) fn build_overlay_mesh_2d_with_sizing(
                 hi: [bb.hi[0], bb.hi[1]],
                 h: h_band,
                 owner: Box::new(move |p| {
-                    ov.locate(p).is_some_and(|c| cell_h_ref[c as usize] > h_band)
+                    ov.locate(p)
+                        .is_some_and(|c| cell_h_ref[c as usize] > h_band)
                         && dist2(ov.project_edge(e as u32, p), p) <= reach
                         && local_h_2d(p) >= 0.4 * h_band
                 }),
@@ -778,7 +889,11 @@ pub(super) fn build_overlay_mesh_2d_with_sizing(
     }
     if !corners_ref.is_empty() {
         let mut sorted_corners: Vec<crate::meshing::singularity::SheetCorner> = corners_ref.clone();
-        sorted_corners.sort_by(|a, b| a.pos[0].total_cmp(&b.pos[0]).then_with(|| a.pos[1].total_cmp(&b.pos[1])));
+        sorted_corners.sort_by(|a, b| {
+            a.pos[0]
+                .total_cmp(&b.pos[0])
+                .then_with(|| a.pos[1].total_cmp(&b.pos[1]))
+        });
         for sc in sorted_corners {
             for (mult, rad_k) in [(0.25, 0.5), (0.55, 1.2)] {
                 let h_c = (sc.h_edge * mult).max(sc.h_min()).max(corner_h_floor);
@@ -823,8 +938,13 @@ pub(super) fn build_overlay_mesh_2d_with_sizing(
         .chain(sz.ov_edge_h.iter().copied())
         .fold(gap_h_min, f64::min)
         .max(1e-12 * h_global);
-    let cell_active: Vec<bool> =
-        (0..ncell).map(|c| st.layers.iter().any(|l| l.region_of[c].is_some_and(|r| sz.meshable[r as usize]))).collect();
+    let cell_active: Vec<bool> = (0..ncell)
+        .map(|c| {
+            st.layers
+                .iter()
+                .any(|l| l.region_of[c].is_some_and(|r| sz.meshable[r as usize]))
+        })
+        .collect();
     let domain_at = |cen: V2| -> Option<i32> {
         let c = ov.locate(cen)?;
         if cell_active[c as usize] {
@@ -838,12 +958,25 @@ pub(super) fn build_overlay_mesh_2d_with_sizing(
     let n_active_layers = st
         .layers
         .iter()
-        .filter(|l| l.region_of.iter().flatten().any(|&r| sz.meshable[r as usize]))
+        .filter(|l| {
+            l.region_of
+                .iter()
+                .flatten()
+                .any(|&r| sz.meshable[r as usize])
+        })
         .count()
         .max(1);
-    let est_slabs = plan.opts.max_z_slabs.unwrap_or(n_active_layers.max(4)).max(n_active_layers);
+    let est_slabs = plan
+        .opts
+        .max_z_slabs
+        .unwrap_or(n_active_layers.max(4))
+        .max(n_active_layers);
     let max_cells_2d = sz.eff_max_cells.map(|mc| {
-        let slab_div = if plan.opts.z_coarsen { est_slabs.min(8) } else { est_slabs };
+        let slab_div = if plan.opts.z_coarsen {
+            est_slabs.min(8)
+        } else {
+            est_slabs
+        };
         (mc / (3usize.saturating_mul(slab_div).max(1))).max(512)
     });
 
@@ -853,7 +986,11 @@ pub(super) fn build_overlay_mesh_2d_with_sizing(
         || !sz.gap_seeds.is_empty();
     let extras = SheetChainExtras {
         gap_seeds: &sz.gap_seeds,
-        chain_owner: if want_bridging_audit { &chain_owner } else { &[] },
+        chain_owner: if want_bridging_audit {
+            &chain_owner
+        } else {
+            &[]
+        },
         dielectric_domains: &sz.dielectric_gap_cells,
         ref_frame,
     };
@@ -888,4 +1025,3 @@ pub fn build_sized_overlay_mesh_2d(
     let sz = compute_sheet3d_sizing(ev, &labels, plan, waves)?;
     Ok(build_overlay_mesh_2d_with_sizing(ev, plan, &sz)?.0)
 }
-

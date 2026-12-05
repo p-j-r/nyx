@@ -11,7 +11,7 @@
 //! Cholesky factor of `B` (not implemented).
 
 use crate::linalg::csr::Csr;
-use crate::linalg::dense::{Dense, DenseError, hermitian_eig};
+use crate::linalg::dense::{hermitian_eig, Dense, DenseError};
 use crate::linalg::faer_glue::FaerScalar;
 use crate::linalg::rng::random_vector;
 use crate::linalg::scalar::Scalar;
@@ -33,7 +33,15 @@ pub struct ChebOptions {
 
 impl ChebOptions {
     pub fn new(nev: usize) -> Self {
-        Self { nev, nex: (nev / 4).max(4), degree: 20, tol: 1e-8, max_it: 100, lanczos_steps: 30, seed: 0xC4EB }
+        Self {
+            nev,
+            nex: (nev / 4).max(4),
+            degree: 20,
+            tol: 1e-8,
+            max_it: 100,
+            lanczos_steps: 30,
+            seed: 0xC4EB,
+        }
     }
 }
 
@@ -73,7 +81,11 @@ impl From<DenseError> for ChebError {
 }
 
 /// Upper bound of the spectrum of the Hermitian `a`: largest Lanczos Ritz value plus its residual (a rigorous bound for Hermitian matrices).
-fn spectral_upper_bound<T: FaerScalar>(a: &Csr<T>, steps: usize, seed: u64) -> Result<f64, DenseError> {
+fn spectral_upper_bound<T: FaerScalar>(
+    a: &Csr<T>,
+    steps: usize,
+    seed: u64,
+) -> Result<f64, DenseError> {
     let n = a.nrows();
     let k = steps.min(n - 1).max(2);
     let mut v = random_vector::<T>(n, seed);
@@ -137,17 +149,23 @@ fn orthonormalise<T: Scalar>(block: &mut Vec<Vec<T>>, locked: &[Vec<T>]) {
     *block = out;
 }
 
-pub fn chebyshev_subspace<T: FaerScalar>(a: &Csr<T>, opts: &ChebOptions) -> Result<ChebResult<T>, ChebError> {
+pub fn chebyshev_subspace<T: FaerScalar>(
+    a: &Csr<T>,
+    opts: &ChebOptions,
+) -> Result<ChebResult<T>, ChebError> {
     let n = a.nrows();
     let m = opts.nev + opts.nex;
     if opts.nev == 0 || a.ncols() != n || 2 * m >= n || opts.degree < 2 {
-        return Err(ChebError::InvalidArgument("need nev ≥ 1, a square matrix, 2(nev + nex) < n and degree ≥ 2"));
+        return Err(ChebError::InvalidArgument(
+            "need nev ≥ 1, a square matrix, 2(nev + nex) < n and degree ≥ 2",
+        ));
     }
     let bsup = spectral_upper_bound(a, opts.lanczos_steps, opts.seed ^ 0x55)?;
     let mut matvecs = opts.lanczos_steps.min(n);
     // starting block and a first Rayleigh–Ritz (no filtering) for the initial cutoff and lower bound
-    let mut block: Vec<Vec<T>> =
-        (0..m).map(|j| random_vector::<T>(n, opts.seed.wrapping_add(j as u64 * 7919))).collect();
+    let mut block: Vec<Vec<T>> = (0..m)
+        .map(|j| random_vector::<T>(n, opts.seed.wrapping_add(j as u64 * 7919)))
+        .collect();
     orthonormalise(&mut block, &[]);
     let mut locked: Vec<Vec<T>> = Vec::new();
     let mut locked_vals: Vec<f64> = Vec::new();
@@ -170,8 +188,9 @@ pub fn chebyshev_subspace<T: FaerScalar>(a: &Csr<T>, opts: &ChebOptions) -> Resu
             })
             .collect();
         *matvecs += k;
-        let g =
-            Dense::from_fn(k, k, |i, j| (dotc(&block[i], &ablock[j]) + dotc(&ablock[i], &block[j]).conj()).scale(0.5));
+        let g = Dense::from_fn(k, k, |i, j| {
+            (dotc(&block[i], &ablock[j]) + dotc(&ablock[i], &block[j]).conj()).scale(0.5)
+        });
         let (w, q) = hermitian_eig(&g)?;
         let rot = |vecs: &Vec<Vec<T>>| -> Vec<Vec<T>> {
             (0..k)
@@ -269,7 +288,9 @@ pub fn chebyshev_subspace<T: FaerScalar>(a: &Csr<T>, opts: &ChebOptions) -> Resu
         block = filtered;
         orthonormalise(&mut block, &locked);
         if block.len() + locked.len() < opts.nev {
-            return Err(ChebError::InvalidArgument("the filtered block lost rank: increase nex or reduce the degree"));
+            return Err(ChebError::InvalidArgument(
+                "the filtered block lost rank: increase nex or reduce the degree",
+            ));
         }
         rayleigh_ritz(&mut block, &mut ablock, &mut theta, &mut matvecs)?;
     }
@@ -293,5 +314,13 @@ pub fn chebyshev_subspace<T: FaerScalar>(a: &Csr<T>, opts: &ChebOptions) -> Resu
     values.truncate(opts.nev);
     vectors.truncate(opts.nev);
     residuals.truncate(opts.nev);
-    Ok(ChebResult { values, vectors, residuals, iterations, matvecs, converged, locked_history })
+    Ok(ChebResult {
+        values,
+        vectors,
+        residuals,
+        iterations,
+        matvecs,
+        converged,
+        locked_history,
+    })
 }

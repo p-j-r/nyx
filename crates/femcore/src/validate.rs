@@ -1,4 +1,4 @@
-﻿// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-nyx-Commercial
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-nyx-Commercial
 // Copyright (C) 2026 p-j-r
 //! Checks that run before and after a solve so that bad numbers produce a clear error instead of a silent
 //! "solution" full of NaN.
@@ -19,7 +19,13 @@ pub fn non_finite_token(text: &str) -> Option<usize> {
             b'\\' if in_str => i += 1,
             b'"' => in_str = !in_str,
             b'N' | b'i' if !in_str => {
-                let word = |w: &str| text[i..].starts_with(w) && !b.get(i + w.len()).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_') && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_'));
+                let word = |w: &str| {
+                    text[i..].starts_with(w)
+                        && !b
+                            .get(i + w.len())
+                            .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
+                        && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_'))
+                };
                 if word("NaN") || word("inf") {
                     return Some(i);
                 }
@@ -30,7 +36,6 @@ pub fn non_finite_token(text: &str) -> Option<usize> {
     }
     None
 }
-
 
 #[cfg(test)]
 mod tests {

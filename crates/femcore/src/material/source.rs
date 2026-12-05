@@ -18,7 +18,12 @@ pub struct Source {
 
 impl Source {
     pub fn text(cite: &str) -> Source {
-        Source { cite: cite.to_string(), url: None, doi: None, verified: None }
+        Source {
+            cite: cite.to_string(),
+            url: None,
+            doi: None,
+            verified: None,
+        }
     }
 
     /// True if the entry has a verification date.
@@ -49,7 +54,9 @@ fn valid_date(d: &str) -> bool {
     }
     let num = |r: std::ops::Range<usize>| d[r].parse::<u32>().ok();
     match (num(0..4), num(5..7), num(8..10)) {
-        (Some(y), Some(m), Some(day)) => y >= 1900 && (1..=12).contains(&m) && (1..=31).contains(&day),
+        (Some(y), Some(m), Some(day)) => {
+            y >= 1900 && (1..=12).contains(&m) && (1..=31).contains(&day)
+        }
         _ => false,
     }
 }
@@ -72,29 +79,56 @@ fn one(s: &Section, key: &str, v: &toml::Value) -> Result<Source, MaterialError>
             };
             for k in t.keys() {
                 if !["cite", "url", "doi", "verified"].contains(&k.as_str()) {
-                    return Err(s.err(key, format!("unknown entry '{k}' in a source; use cite, url, doi, verified")));
+                    return Err(s.err(
+                        key,
+                        format!("unknown entry '{k}' in a source; use cite, url, doi, verified"),
+                    ));
                 }
             }
-            let cite = get("cite")?.ok_or_else(|| s.err(key, "a source table needs cite = \"...\" (the citation text)"))?;
+            let cite = get("cite")?.ok_or_else(|| {
+                s.err(
+                    key,
+                    "a source table needs cite = \"...\" (the citation text)",
+                )
+            })?;
             let (url, doi, verified) = (get("url")?, get("doi")?, get("verified")?);
             if let Some(u) = &url {
                 if !(u.starts_with("http://") || u.starts_with("https://")) {
-                    return Err(s.err(key, format!("url \"{u}\" must start with http:// or https://")));
+                    return Err(s.err(
+                        key,
+                        format!("url \"{u}\" must start with http:// or https://"),
+                    ));
                 }
             }
             if let Some(d) = &doi {
                 if !d.starts_with("10.") {
-                    return Err(s.err(key, format!("doi \"{d}\" must start with 10. (write the DOI itself, not a link)")));
+                    return Err(s.err(
+                        key,
+                        format!(
+                            "doi \"{d}\" must start with 10. (write the DOI itself, not a link)"
+                        ),
+                    ));
                 }
             }
             if let Some(v) = &verified {
                 if !valid_date(v) {
-                    return Err(s.err(key, format!("verified \"{v}\" must be a date written YYYY-MM-DD")));
+                    return Err(s.err(
+                        key,
+                        format!("verified \"{v}\" must be a date written YYYY-MM-DD"),
+                    ));
                 }
             }
-            Ok(Source { cite, url, doi, verified })
+            Ok(Source {
+                cite,
+                url,
+                doi,
+                verified,
+            })
         }
-        _ => Err(s.err(key, "must be text, a table { cite, url, doi, verified }, or a list of those")),
+        _ => Err(s.err(
+            key,
+            "must be text, a table { cite, url, doi, verified }, or a list of those",
+        )),
     }
 }
 
@@ -139,6 +173,11 @@ mod tests {
 
     #[test]
     fn dates_are_checked() {
-        assert!(valid_date("2026-11-04") && !valid_date("2026-13-04") && !valid_date("04-11-2026") && !valid_date("2026-11-4"));
+        assert!(
+            valid_date("2026-11-04")
+                && !valid_date("2026-13-04")
+                && !valid_date("04-11-2026")
+                && !valid_date("2026-11-4")
+        );
     }
 }

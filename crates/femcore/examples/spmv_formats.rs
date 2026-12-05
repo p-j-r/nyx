@@ -5,7 +5,7 @@
 use femcore::linalg::bsr::{Bsr, SymCsr};
 use femcore::linalg::csr::laplacian_3d;
 use femcore::linalg::rng::random_vector;
-use femcore::linalg::{C64, Csr};
+use femcore::linalg::{Csr, C64};
 use std::time::Instant;
 
 fn blockify(a: &Csr<f64>, b: usize) -> Csr<f64> {
@@ -15,7 +15,11 @@ fn blockify(a: &Csr<f64>, b: usize) -> Csr<f64> {
         for (&j, &v) in cs.iter().zip(vs) {
             for r in 0..b {
                 for c in 0..b {
-                    let w = if r == c { 2.0 + r as f64 } else { 0.25 * (1.0 + (r + c) as f64) };
+                    let w = if r == c {
+                        2.0 + r as f64
+                    } else {
+                        0.25 * (1.0 + (r + c) as f64)
+                    };
                     t.push((i * b + r, j as usize * b + c, v * w));
                 }
             }
@@ -59,8 +63,15 @@ fn main() {
     }
     // complex symmetric
     let n = a3.nrows();
-    let d: Vec<_> = (0..n).map(|i| (i, i, C64::new(0.0, 0.1 * (i % 5) as f64))).collect();
-    let ac = Csr::axpby(C64::ONE, &a3.to_complex(), C64::ONE, &Csr::from_triplets(n, n, &d).unwrap());
+    let d: Vec<_> = (0..n)
+        .map(|i| (i, i, C64::new(0.0, 0.1 * (i % 5) as f64)))
+        .collect();
+    let ac = Csr::axpby(
+        C64::ONE,
+        &a3.to_complex(),
+        C64::ONE,
+        &Csr::from_triplets(n, n, &d).unwrap(),
+    );
     let sym = SymCsr::from_csr(&ac, false, 1e-14).unwrap();
     let x = random_vector::<C64>(n, 3);
     let mut y = vec![C64::ZERO; n];

@@ -259,7 +259,10 @@ impl Sheet2dPole {
     #[inline]
     pub fn eval(&self, omega: f64) -> Complex64 {
         let num = Complex64::new(0.0, omega * self.weight);
-        let den = Complex64::new(self.omega_0 * self.omega_0 - omega * omega, self.gamma * omega);
+        let den = Complex64::new(
+            self.omega_0 * self.omega_0 - omega * omega,
+            self.gamma * omega,
+        );
         if den.norm_sqr() <= 1e-300 {
             Complex64::new(0.0, 0.0)
         } else {
@@ -373,12 +376,17 @@ impl Sheet2d {
     /// Reads and validates a `[sheet_2d]` section from a TOML material file.
     pub fn read(s: &mut Section) -> Result<Self, MaterialError> {
         let source = read_sources(s, "source")?;
-        let model_str = s.string("model")?.unwrap_or_else(|| "kubo_graphene".to_string());
+        let model_str = s
+            .string("model")?
+            .unwrap_or_else(|| "kubo_graphene".to_string());
 
         let theta_deg = s.number("theta_deg")?;
         let theta_rad_raw = s.number("theta_rad")?;
         if theta_deg.is_some() && theta_rad_raw.is_some() {
-            return Err(s.err("theta_rad", "specify either theta_deg or theta_rad, not both"));
+            return Err(s.err(
+                "theta_rad",
+                "specify either theta_deg or theta_rad, not both",
+            ));
         }
         let theta_rad = match (theta_deg, theta_rad_raw) {
             (Some(deg), None) => deg.to_radians(),
@@ -392,12 +400,17 @@ impl Sheet2d {
                 if v[0] < 0.0 || v[1] <= v[0] {
                     return Err(s.err(
                         "T_range",
-                        format!("T_range must have 0 <= T_min < T_max (found [{}, {}])", v[0], v[1]),
+                        format!(
+                            "T_range must have 0 <= T_min < T_max (found [{}, {}])",
+                            v[0], v[1]
+                        ),
                     ));
                 }
                 Some([v[0], v[1]])
             }
-            Some(_) => return Err(s.err("T_range", "must be a two-element [T_min, T_max] array in K")),
+            Some(_) => {
+                return Err(s.err("T_range", "must be a two-element [T_min, T_max] array in K"))
+            }
         };
 
         let model = match model_str.as_str() {
@@ -731,7 +744,10 @@ impl Sheet2d {
             );
         }
         if self.theta_rad != 0.0 {
-            t.insert("theta_deg".into(), toml::Value::Float(self.theta_rad.to_degrees()));
+            t.insert(
+                "theta_deg".into(),
+                toml::Value::Float(self.theta_rad.to_degrees()),
+            );
         }
         match &self.model {
             Sheet2dModel::KuboGraphene {
@@ -967,7 +983,9 @@ pub fn kubo_graphene_tensor(
         return Err(format!("omega must be finite and positive (got {omega})"));
     }
     if !temp_k.is_finite() || temp_k < 0.0 {
-        return Err(format!("temperature must be finite and non-negative (got {temp_k})"));
+        return Err(format!(
+            "temperature must be finite and non-negative (got {temp_k})"
+        ));
     }
     if !mu_c_j.is_finite() {
         return Err(format!("mu_c must be finite (got {mu_c_j})"));
@@ -1276,8 +1294,14 @@ mod tests {
         assert!(sheet.is_non_symmetric());
         let tensor = sheet.eval_tensor(omega, None, None, None).unwrap();
         assert_eq!(tensor[0][0], tensor[1][1]);
-        assert!((tensor[0][1] + tensor[1][0]).norm() < 1e-18, "Hall anti-symmetry sigma_xy = -sigma_yx");
-        assert!(tensor[0][1].norm() > 1e-5, "non-zero Hall off-diagonal at B_0 = 5 T");
+        assert!(
+            (tensor[0][1] + tensor[1][0]).norm() < 1e-18,
+            "Hall anti-symmetry sigma_xy = -sigma_yx"
+        );
+        assert!(
+            tensor[0][1].norm() > 1e-5,
+            "non-zero Hall off-diagonal at B_0 = 5 T"
+        );
 
         // Gate oxide mapping: 10 nm Al2O3 (eps_r = 9.0) at V_g - V_CNP = 2.0 V
         let c_ox = gate_oxide_capacitance(9.0, 10e-9).unwrap();
@@ -1327,9 +1351,16 @@ poles_v = [[0.0, 2.0, 1.0]]
         let spec_a = MaterialSpec::from_toml(toml_aniso).unwrap();
         let sh_a = spec_a.sheet_2d.as_ref().unwrap();
         assert!(!sh_a.is_non_symmetric());
-        let t_a = sh_a.eval_tensor(2.0 * PI * 10.0e12, None, None, None).unwrap();
-        assert!((t_a[0][1] - t_a[1][0]).norm() < 1e-18, "rotated anisotropic sheet is symmetric");
-        assert!(t_a[0][1].norm() > 1e-6, "30-deg rotation produces symmetric off-diagonal coupling");
+        let t_a = sh_a
+            .eval_tensor(2.0 * PI * 10.0e12, None, None, None)
+            .unwrap();
+        assert!(
+            (t_a[0][1] - t_a[1][0]).norm() < 1e-18,
+            "rotated anisotropic sheet is symmetric"
+        );
+        assert!(
+            t_a[0][1].norm() > 1e-6,
+            "30-deg rotation produces symmetric off-diagonal coupling"
+        );
     }
 }
-

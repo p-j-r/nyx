@@ -12,13 +12,21 @@
 //! - 2D axisymmetric whispering-gallery cavities / disks / rings (`axisymmetric_modes` + `axisymmetric_eigenfrequency`), with exact $2\pi r$ volume and surface weights, full cylindrical strain $(S_{rr}, S_{\theta\theta}, S_{zz}, \gamma_{r\theta}, \gamma_{\theta z}, \gamma_{rz})$, azimuthal phase-matching enforcement ($m_p - m_s = M$), and azimuthally averaged photoelastic tensors $\bar{p}_{IJ}$.
 
 use crate::Analysis;
-use femcore::fem::{geometry, quad_rule, shape, Geometry};
+use femcore::fem_mixed::{
+    facet_lagrange_shape, facet_rule_mixed, facet_vertices_to_cell_ref, lagrange_nloc, lagrange_shape,
+    lagrange_shape_into, quad_rule_mixed, quad_rules_mixed_table, IsoparametricCell, LagrangeSpace,
+    MixedLagrangeDofMap,
+};
 use femcore::linalg::csr::{c, C};
 use femcore::material::coupled::delta_eps_eo_pe;
 use femcore::material::{iso_tensor, M3, M6};
+use femcore::mesh::cells::CellType;
+use femcore::mesh::mixed::{
+    cell_local_edges, cell_local_quad_faces, cell_local_tri_faces, FacetType, MixedDiscretisation, QUAD_EDGES,
+};
 use femcore::optical::{fine_rule, C0, EPS0};
-use femcore::transfer::{same_simplex_mesh, BoundaryIndex, SourceField, SourceMesh, TransferIndex, TransferOptions};
-use nyx_physics::{discretise, Discretisation, Error, FieldFrame, Mesh, Solution, SolveResult};
+use femcore::transfer::{same_mixed_mesh, BoundaryIndex, SourceMesh, TransferIndex, TransferOptions};
+use nyx_physics::{Error, FieldFrame, Mesh, Solution, SolveResult};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::PI;
@@ -708,41 +716,87 @@ impl OptomechanicsReport {
     }
 }
 
-/// Extracts per-cell complex electric field `[Ex, Ey, Ez]` (`nc * nloc`) in wafer axes from an optical [`Solution`].
+fn infer_solution_space(
+    disc: &MixedDiscretisation,
+    sol: &Solution,
+    result: &SolveResult,
+    cf_names: &[&str],
+    nodal_names: &[&str],
+) -> Result<LagrangeSpace, Error> {
+    for &name in cf_names {
+        if let Some(cf) = sol.cell_fields.iter().find(|f| f.name == name) {
+            return crate::infer_cell_field_space(disc, cf.nloc);
+        }
+    }
+    let preferred = if result.field_sample_order() <= 1 {
+        [LagrangeSpace::Order1, LagrangeSpace::Order2Serendipity, LagrangeSpace::Order2Tensor]
+    } else {
+        [LagrangeSpace::Order2Serendipity, LagrangeSpace::Order2Tensor, LagrangeSpace::Order1]
+    };
+    for &name in nodal_names {
+        if let Some(vals) = sol.flat(name) {
+            for &sp in &preferred {
+                if vals.len() == MixedLagrangeDofMap::new(disc, sp).n_dofs {
+                    return Ok(sp);
+                }
+            }
+        }
+    }
+    Ok(preferred[0])
+}
+
+fn find_padded_cell_field(sol: &Solution, name: &str, nc: usize, stride: usize) -> Option<Vec<C>> {
+    let total = nc * stride;
+    let cf = sol.cell_fields.iter().find(|f| f.name == name)?;
+    if cf.nloc != stride || cf.re.len() != total {
+        return None;
+    }
+    Some((0..total).map(|i| c(cf.re[i], cf.im.get(i).copied().unwrap_or(0.0))).collect())
+}
+
+fn scatter_nodal_to_cell(
+    disc: &MixedDiscretisation,
+    space: LagrangeSpace,
+    stride: usize,
+    sol: &Solution,
+    name: &str,
+    re_name: &str,
+) -> Option<Vec<C>> {
+    let nc = disc.n_cells();
+    let dof_map = MixedLagrangeDofMap::new(disc, space);
+    let vals = sol.flat(name).or_else(|| sol.flat(re_name))?;
+    if vals.len() != dof_map.n_dofs {
+        return None;
+    }
+    let mut out = vec![c(0.0, 0.0); nc * stride];
+    for ci in 0..nc {
+        for (a, &gd) in dof_map.cell_dofs(ci).iter().enumerate() {
+            out[ci * stride + a] = c(vals[gd], 0.0);
+        }
+    }
+    Some(out)
+}
+
+/// Extracts per-cell complex electric field `[Ex, Ey, Ez]` (`nc * stride`) in wafer axes from an optical [`Solution`].
 fn extract_optical_cell_e(
-    disc: &Discretisation,
-    order: usize,
+    disc: &MixedDiscretisation,
+    space: LagrangeSpace,
     sol: &Solution,
     is_real_waveguide_mode: bool,
-) -> Result<Vec<[C; 3]>, Error> {
+) -> Result<(Vec<[C; 3]>, usize), Error> {
     let nc = disc.n_cells();
-    let nloc = disc.nloc(order);
-    let total = nc * nloc;
+    let stride = disc.max_lagrange_nloc(space);
+    let total = nc * stride;
 
-    let find_cf = |name: &str| -> Option<Vec<C>> {
-        let cf = sol.cell_fields.iter().find(|f| f.name == name)?;
-        if cf.re.len() != total {
-            return None;
-        }
-        Some((0..total).map(|i| c(cf.re[i], cf.im.get(i).copied().unwrap_or(0.0))).collect())
-    };
-
-    let from_nodal = |name: &str, re_name: &str| -> Option<Vec<C>> {
-        let vals = sol.flat(name).or_else(|| sol.flat(re_name))?;
-        if vals.len() != disc.n_dofs(order) {
-            return None;
-        }
-        let cv = femcore::fem::cell_values_at_nodes(disc, &vals, order);
-        Some(cv.into_iter().map(|v| c(v, 0.0)).collect())
-    };
-
-    let ex = find_cf("Ex")
-        .or_else(|| from_nodal("Ex", "Re Ex"))
+    let ex = find_padded_cell_field(sol, "Ex", nc, stride)
+        .or_else(|| scatter_nodal_to_cell(disc, space, stride, sol, "Ex", "Re Ex"))
         .ok_or_else(|| Error::invalid("optical solution has no 'Ex' field (solve with save_fields: true)"))?;
-    let ez = find_cf("Ez")
-        .or_else(|| from_nodal("Ez", "Re Ez"))
+    let ez = find_padded_cell_field(sol, "Ez", nc, stride)
+        .or_else(|| scatter_nodal_to_cell(disc, space, stride, sol, "Ez", "Re Ez"))
         .ok_or_else(|| Error::invalid("optical solution has no 'Ez' field (solve with save_fields: true)"))?;
-    let ey_raw = find_cf("Ey").or_else(|| from_nodal("Ey", "Re Ey")).unwrap_or_else(|| vec![c(0.0, 0.0); total]);
+    let ey_raw = find_padded_cell_field(sol, "Ey", nc, stride)
+        .or_else(|| scatter_nodal_to_cell(disc, space, stride, sol, "Ey", "Re Ey"))
+        .unwrap_or_else(|| vec![c(0.0, 0.0); total]);
 
     let is_evanescent = sol.eigenvalue.is_some_and(|e| e[1].abs() > e[0].abs());
     let mut out = Vec::with_capacity(total);
@@ -756,45 +810,34 @@ fn extract_optical_cell_e(
         };
         out.push([ex[i], ey, ez[i]]);
     }
-    Ok(out)
+    Ok((out, stride))
 }
 
-/// Extracts per-cell complex displacement `[ux, uy, uz]` (`nc * nloc`) in wafer axes from a mechanical [`Solution`].
-fn extract_mechanical_cell_u(disc: &Discretisation, order: usize, sol: &Solution) -> Result<Vec<[C; 3]>, Error> {
+/// Extracts per-cell complex displacement `[ux, uy, uz]` (`nc * stride`) in wafer axes from a mechanical [`Solution`].
+fn extract_mechanical_cell_u(
+    disc: &MixedDiscretisation,
+    space: LagrangeSpace,
+    sol: &Solution,
+) -> Result<(Vec<[C; 3]>, usize), Error> {
     let nc = disc.n_cells();
-    let nloc = disc.nloc(order);
-    let total = nc * nloc;
+    let stride = disc.max_lagrange_nloc(space);
+    let total = nc * stride;
 
-    let find_cf = |name: &str| -> Option<Vec<C>> {
-        let cf = sol.cell_fields.iter().find(|f| f.name == name)?;
-        if cf.re.len() != total {
-            return None;
-        }
-        Some((0..total).map(|i| c(cf.re[i], cf.im.get(i).copied().unwrap_or(0.0))).collect())
-    };
-
-    let from_nodal = |name: &str, re_name: &str| -> Option<Vec<C>> {
-        let vals = sol.flat(name).or_else(|| sol.flat(re_name))?;
-        if vals.len() != disc.n_dofs(order) {
-            return None;
-        }
-        let cv = femcore::fem::cell_values_at_nodes(disc, &vals, order);
-        Some(cv.into_iter().map(|v| c(v, 0.0)).collect())
-    };
-
-    let ux = find_cf("ux")
-        .or_else(|| from_nodal("ux", "Re ux"))
+    let ux = find_padded_cell_field(sol, "ux", nc, stride)
+        .or_else(|| scatter_nodal_to_cell(disc, space, stride, sol, "ux", "Re ux"))
         .ok_or_else(|| Error::invalid("mechanical solution has no 'ux' displacement field"))?;
-    let uz = find_cf("uz")
-        .or_else(|| from_nodal("uz", "Re uz"))
+    let uz = find_padded_cell_field(sol, "uz", nc, stride)
+        .or_else(|| scatter_nodal_to_cell(disc, space, stride, sol, "uz", "Re uz"))
         .ok_or_else(|| Error::invalid("mechanical solution has no 'uz' displacement field"))?;
-    let uy = find_cf("uy").or_else(|| from_nodal("uy", "Re uy")).unwrap_or_else(|| vec![c(0.0, 0.0); total]);
+    let uy = find_padded_cell_field(sol, "uy", nc, stride)
+        .or_else(|| scatter_nodal_to_cell(disc, space, stride, sol, "uy", "Re uy"))
+        .unwrap_or_else(|| vec![c(0.0, 0.0); total]);
 
     let mut out = Vec::with_capacity(total);
     for i in 0..total {
         out.push([ux[i], uy[i], uz[i]]);
     }
-    Ok(out)
+    Ok((out, stride))
 }
 
 fn infer_optical_freq_hz(
@@ -907,21 +950,6 @@ fn bose_einstein_occupation(omega_rad_s: f64, temp_k: f64) -> f64 {
     }
 }
 
-#[inline]
-fn prolongate_p1_to_order(mesh: &Discretisation, q_p1: Vec<f64>, target_order: usize) -> Vec<f64> {
-    if target_order <= 1 {
-        return q_p1;
-    }
-    let nv = mesh.n_points();
-    let edges = mesh.edges();
-    let mut out = Vec::with_capacity(nv + edges.len());
-    out.extend_from_slice(&q_p1);
-    for &(a, b) in edges {
-        out.push(0.5 * (q_p1[a as usize] + q_p1[b as usize]));
-    }
-    out
-}
-
 fn infer_v_g(
     opt_result: &SolveResult,
     opt_sol: &Solution,
@@ -980,69 +1008,47 @@ fn check_backward_reciprocity(eps: &M3, domain_label: &str) -> Result<(), Error>
     Ok(())
 }
 
-/// Computes barycentric coordinates $\boldsymbol{\lambda}$ of physical point `x_q` inside simplex cell `ci`.
-fn point_barycentric_in_cell(disc: &Discretisation, geo: &Geometry, ci: usize, x_q: &[f64]) -> Vec<f64> {
-    let d = disc.dim;
-    let cv = disc.cell(ci);
-    let base = ci * (d + 1) * d;
-    let mut lam = vec![0.0; d + 1];
-    let p0 = disc.point(cv[0] as usize);
-    let mut dx = [0.0; 3];
-    for k in 0..d {
-        dx[k] = x_q[k] - p0[k];
-    }
-    let mut sum_other = 0.0;
-    for (v_idx, lam_v) in lam.iter_mut().enumerate().take(d + 1).skip(1) {
-        let mut lv = 0.0;
-        for (k, &dx_k) in dx.iter().enumerate().take(d) {
-            lv += geo.g[base + v_idx * d + k] * dx_k;
-        }
-        *lam_v = lv;
-        sum_other += lv;
-    }
-    lam[0] = 1.0 - sum_other;
-    lam
+#[derive(Default)]
+struct EvalScratch {
+    sh: Vec<f64>,
+    dxi: Vec<[f64; 3]>,
+    jsh: Vec<f64>,
+    jdxi: Vec<[f64; 3]>,
 }
 
 /// Evaluates complex strain $\mathbf{S}(\mathbf{x}_q) \in \mathbb{C}^6$ in wafer solver Voigt order
 /// `[xx, yy, zz, xy, yz, xz]` (for axisymmetric: `[rr, theta_theta, zz, r_theta, theta_z, r_z]`)
-/// directly at barycentric coordinates `coords` inside mechanical cell `cell`.
+/// directly at reference coordinates `xi` inside mechanical cell `cell`.
 #[allow(clippy::too_many_arguments)]
 fn eval_complex_strain_at(
-    mech_disc: &Discretisation,
-    mech_geo: &Geometry,
-    mech_order: usize,
+    mech_disc: &MixedDiscretisation,
+    mech_iso: &IsoparametricCell,
+    mech_space: LagrangeSpace,
+    mech_stride: usize,
     u_cell: &[[C; 3]],
     cell: usize,
-    coords: &[f64],
+    xi: &[f64],
     is_axisym: bool,
     q_ac: f64,
     m_mech: i64,
     x_q: &[f64],
+    sc: &mut EvalScratch,
 ) -> [C; 6] {
     let dim = mech_disc.dim;
-    let nloc = mech_disc.nloc(mech_order);
-    let (n_m, dn_m) = shape(&coords[..=dim], mech_order);
-    let base_cell = cell * nloc;
-    let base_g = cell * (dim + 1) * dim;
+    let ct = mech_disc.cell_type(cell);
+    lagrange_shape_into(ct, mech_space, xi, &mut sc.sh, &mut sc.dxi);
+    let jac = mech_iso.eval_safe_into(xi, &mut sc.jsh, &mut sc.jdxi);
+    let base_cell = cell * mech_stride;
 
     let mut u_q = [c(0.0, 0.0); 3];
     let mut g_u = [[c(0.0, 0.0); 3]; 3];
-    for a in 0..nloc {
-        let na = n_m[a];
+    for (a, &na) in sc.sh.iter().enumerate() {
         let ua = u_cell[base_cell + a];
         u_q[0] += ua[0] * na;
         u_q[1] += ua[1] * na;
         u_q[2] += ua[2] * na;
 
-        let mut gvec = [0.0_f64; 3];
-        for (k, gvec_k) in gvec.iter_mut().enumerate().take(dim) {
-            let mut ga = 0.0;
-            for v_idx in 0..=dim {
-                ga += dn_m[a * (dim + 1) + v_idx] * mech_geo.g[base_g + v_idx * dim + k];
-            }
-            *gvec_k = ga;
-        }
+        let gvec = jac.map_grad(sc.dxi[a]);
         if dim == 2 {
             // In 2D cross-section: mesh axis 0 = wafer x (or r), mesh axis 1 = wafer z
             for comp in 0..3 {
@@ -1083,6 +1089,75 @@ fn eval_complex_strain_at(
     }
 }
 
+type MixedQuadTable = ([Vec<([f64; 3], f64)>; 5], [Vec<Vec<f64>>; 5]);
+
+fn make_vol_quad_tables(dim: usize, degree_3d: usize, space: LagrangeSpace) -> MixedQuadTable {
+    let mut pts_by_ct: [Vec<([f64; 3], f64)>; 5] = Default::default();
+    let mut sh_by_ct: [Vec<Vec<f64>>; 5] = Default::default();
+    if dim == 2 {
+        let (tri_pts, tri_w) = fine_rule();
+        let tri_q: Vec<([f64; 3], f64)> =
+            tri_pts.into_iter().zip(tri_w).map(|(l, w)| ([l[1], l[2], 0.0], 0.5 * w)).collect();
+        let quad_r = quad_rule_mixed(CellType::Quad, 6);
+        let quad_q: Vec<([f64; 3], f64)> = quad_r.pts.into_iter().zip(quad_r.w).collect();
+        sh_by_ct[CellType::Tri.code() as usize] =
+            tri_q.iter().map(|(xi, _)| lagrange_shape(CellType::Tri, space, xi).0).collect();
+        sh_by_ct[CellType::Quad.code() as usize] =
+            quad_q.iter().map(|(xi, _)| lagrange_shape(CellType::Quad, space, xi).0).collect();
+        pts_by_ct[CellType::Tri.code() as usize] = tri_q;
+        pts_by_ct[CellType::Quad.code() as usize] = quad_q;
+    } else {
+        let table = quad_rules_mixed_table(degree_3d);
+        for ct in [CellType::Tet, CellType::Prism, CellType::Hex] {
+            let idx = ct.code() as usize;
+            let qr = &table[idx];
+            let q: Vec<([f64; 3], f64)> = qr.pts.iter().copied().zip(qr.w.iter().copied()).collect();
+            sh_by_ct[idx] = q.iter().map(|(xi, _)| lagrange_shape(ct, space, xi).0).collect();
+            pts_by_ct[idx] = q;
+        }
+    }
+    (pts_by_ct, sh_by_ct)
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn eval_cvec3_at(
+    disc: &MixedDiscretisation,
+    space: LagrangeSpace,
+    stride: usize,
+    cell_vals: &[[C; 3]],
+    cell: usize,
+    xi: &[f64],
+    sh: &mut Vec<f64>,
+    dxi: &mut Vec<[f64; 3]>,
+) -> [C; 3] {
+    lagrange_shape_into(disc.cell_type(cell), space, xi, sh, dxi);
+    let base = cell * stride;
+    let mut out = [c(0.0, 0.0); 3];
+    for (a, &na) in sh.iter().enumerate() {
+        let v = cell_vals[base + a];
+        out[0] += v[0] * na;
+        out[1] += v[1] * na;
+        out[2] += v[2] * na;
+    }
+    out
+}
+
+#[inline]
+fn facet_key4(vs: &[u32]) -> [u32; 4] {
+    let mut k = [u32::MAX; 4];
+    let n = vs.len().min(4);
+    k[..n].copy_from_slice(&vs[..n]);
+    k[..n].sort_unstable();
+    k
+}
+
+struct MbFaceEntry {
+    verts: [u32; 4],
+    len: u8,
+    cells: Vec<usize>,
+}
+
 /// Evaluates cross-mesh optomechanical and Brillouin coupling rates
 /// ($m_{\text{eff}}, x_{\text{zpf}}, G_{\text{OM}}, g_{\text{PE}}, g_{\text{MB}}, g_0, G_B$)
 /// between an optical pump [`SolveResult`] on `opt_mesh` and a mechanical [`SolveResult`] on `mech_mesh`.
@@ -1120,7 +1195,6 @@ struct MechDissipationData {
     m_eff_phys: f64,
     q_from_loss: bool,
     l_eff: f64,
-    dim: usize,
 }
 
 fn optomechanics_with_stokes_meshes_core(
@@ -1131,8 +1205,8 @@ fn optomechanics_with_stokes_meshes_core(
     mech_result: &SolveResult,
     opts: &OptomechanicsOptions,
 ) -> Result<(OptomechanicsReport, MechDissipationData), Error> {
-    let opt_disc = discretise(opt_mesh)?;
-    let mech_disc = discretise(mech_mesh)?;
+    let opt_disc = crate::resolve_result_mixed(opt_mesh, opt_result)?;
+    let mech_disc = crate::resolve_result_mixed(mech_mesh, mech_result)?;
     if opt_disc.dim != mech_disc.dim {
         return Err(Error::invalid(format!(
             "optical mesh dimension ({}D) does not match mechanical mesh dimension ({}D)",
@@ -1141,9 +1215,10 @@ fn optomechanics_with_stokes_meshes_core(
     }
     let dim = opt_disc.dim;
 
-    let stokes_disc_owned: Option<Discretisation> = match stokes {
-        Some((sm, _)) => {
-            let sd = discretise(sm)?;
+    let stokes_result = stokes.map(|(_, r)| r).unwrap_or(opt_result);
+    let stokes_disc_owned: Option<MixedDiscretisation> = match stokes {
+        Some((sm, sr)) => {
+            let sd = crate::resolve_result_mixed(sm, sr)?;
             if sd.dim != dim {
                 return Err(Error::invalid(format!(
                     "optical stokes mesh dimension ({}D) does not match pump mesh dimension ({dim}D)",
@@ -1154,7 +1229,6 @@ fn optomechanics_with_stokes_meshes_core(
         }
         None => None,
     };
-    let stokes_result = stokes.map(|(_, r)| r).unwrap_or(opt_result);
     let distinct_stokes_result = stokes.is_some();
 
     let opt_is_ax = opt_result.study == "axisymmetric_modes";
@@ -1171,9 +1245,6 @@ fn optomechanics_with_stokes_meshes_core(
         return Err(Error::invalid("axisymmetric optomechanics requires 2D (r, z) meshes"));
     }
 
-    let opt_order = opt_result.field_sample_order();
-    let stokes_order = stokes_result.field_sample_order();
-    let mech_order = mech_result.field_sample_order();
     let ly = if dim == 2 && !is_axisym { opts.length_m } else { 1.0 };
 
     let opt_sol = opt_result.solutions.get(opts.optical_mode_index).ok_or_else(|| {
@@ -1198,6 +1269,15 @@ fn optomechanics_with_stokes_meshes_core(
             mech_result.solutions.len()
         ))
     })?;
+
+    let opt_space = infer_solution_space(&opt_disc, opt_sol, opt_result, &["Ex", "Ez", "Ey"], &["Ex", "Re Ex", "Ez"])?;
+    let stokes_disc_ref: &MixedDiscretisation = stokes_disc_owned.as_ref().unwrap_or(&opt_disc);
+    let stokes_space =
+        infer_solution_space(stokes_disc_ref, stokes_sol, stokes_result, &["Ex", "Ez", "Ey"], &["Ex", "Re Ex", "Ez"])?;
+    let mech_space =
+        infer_solution_space(&mech_disc, mech_sol, mech_result, &["ux", "uz", "uy"], &["ux", "Re ux", "uz"])?;
+    let opt_order = opt_space.order();
+    let mech_order = mech_space.order();
 
     let f_pump = infer_optical_freq_hz(opt_result, opt_sol, opts.optical_freq_hz)?;
     let f_stokes = infer_optical_freq_hz(
@@ -1307,18 +1387,12 @@ fn optomechanics_with_stokes_meshes_core(
     }
 
     // 1. Extract and canonicalize complex mechanical mode displacement u(x) on mech_disc
-    let mut u_cell = extract_mechanical_cell_u(&mech_disc, mech_order, mech_sol)?;
+    let (mut u_cell, mech_stride) = extract_mechanical_cell_u(&mech_disc, mech_space, mech_sol)?;
     let nc_mech = mech_disc.n_cells();
-    let nloc_mech = mech_disc.nloc(mech_order);
-    let mech_geo = geometry(&mech_disc);
-    let (mech_q_lam, mech_q_w): (Vec<Vec<f64>>, Vec<f64>) = if dim == 2 {
-        let (pts, ws) = fine_rule();
-        (pts.into_iter().map(|p| p.to_vec()).collect(), ws)
-    } else {
-        let qr = quad_rule(dim, 2 * mech_order);
-        (qr.lam, qr.w)
-    };
-    let mech_q_n: Vec<Vec<f64>> = mech_q_lam.iter().map(|l| shape(l, mech_order).0).collect();
+    let mech_isos: Vec<IsoparametricCell> =
+        (0..nc_mech).map(|ci| IsoparametricCell::from_mesh(&mech_disc, ci)).collect();
+    let mech_vols: Vec<f64> = mech_isos.iter().map(IsoparametricCell::measure).collect();
+    let (mech_q_by_ct, mech_n_by_ct) = make_vol_quad_tables(dim, 2 * mech_order, mech_space);
 
     // Find peak 3D displacement norm u_max outside PML and dominant complex phasor
     let mut u_max_sq = 0.0_f64;
@@ -1328,8 +1402,9 @@ fn optomechanics_with_stokes_meshes_core(
         if mech_outside.contains(&dom) || opts.resolve_mech_rho(dom) <= 0.0 {
             continue;
         }
-        for a in 0..nloc_mech {
-            let u = u_cell[ci * nloc_mech + a];
+        let cloc_mech = lagrange_nloc(mech_disc.cell_type(ci), mech_space);
+        for a in 0..cloc_mech {
+            let u = u_cell[ci * mech_stride + a];
             let n2 = u[0].norm_sqr() + u[1].norm_sqr() + u[2].norm_sqr();
             if n2 > u_max_sq {
                 u_max_sq = n2;
@@ -1353,7 +1428,7 @@ fn optomechanics_with_stokes_meshes_core(
     // Mesh-independent physical sign gauge: compute solid centroid x_cm and radial breathing integral
     let mut mass_tot = 0.0_f64;
     let mut x_cm = [0.0_f64; 3];
-    for ci in 0..nc_mech {
+    for (ci, &vol) in mech_vols.iter().enumerate().take(nc_mech) {
         let dom = mech_disc.cell_labels[ci];
         if mech_outside.contains(&dom) {
             continue;
@@ -1371,7 +1446,7 @@ fn optomechanics_with_stokes_meshes_core(
             }
         }
         let r_wt = if is_axisym { 2.0 * PI * xc[0].max(0.0) } else { ly };
-        let dm = rho * mech_geo.vol[ci] * r_wt;
+        let dm = rho * vol * r_wt;
         mass_tot += dm;
         for k in 0..dim {
             x_cm[k] += dm * xc[k];
@@ -1405,15 +1480,16 @@ fn optomechanics_with_stokes_meshes_core(
         }
         let xc_w = femcore::section::wafer_point(&xc[..dim], dim);
         let xcm_w = femcore::section::wafer_point(&x_cm[..dim], dim);
+        let cloc_mech = lagrange_nloc(mech_disc.cell_type(ci), mech_space);
         let mut u_avg = [0.0_f64; 3];
-        for a in 0..nloc_mech {
-            let u = u_cell[ci * nloc_mech + a];
+        for a in 0..cloc_mech {
+            let u = u_cell[ci * mech_stride + a];
             for k in 0..3 {
-                u_avg[k] += (u[k] * rot0).re / (nloc_mech as f64);
+                u_avg[k] += (u[k] * rot0).re / (cloc_mech as f64);
             }
         }
         let r_wt_v = if is_axisym { 2.0 * PI * xc[0].max(0.0) } else { ly };
-        let w = rho * mech_geo.vol[ci] * r_wt_v;
+        let w = rho * mech_vols[ci] * r_wt_v;
         if is_axisym {
             i_div += w * (xc_w[0] * u_avg[0] + (xc_w[2] - xcm_w[2]) * u_avg[2]);
         } else {
@@ -1438,16 +1514,21 @@ fn optomechanics_with_stokes_meshes_core(
         1.0
     };
     let norm_scale = rot0 * sign_flip;
-    for u in &mut u_cell {
-        u[0] *= norm_scale;
-        u[1] *= norm_scale;
-        u[2] *= norm_scale;
+    for ci in 0..nc_mech {
+        let cloc_mech = lagrange_nloc(mech_disc.cell_type(ci), mech_space);
+        for a in 0..cloc_mech {
+            let u = &mut u_cell[ci * mech_stride + a];
+            u[0] *= norm_scale;
+            u[1] *= norm_scale;
+            u[2] *= norm_scale;
+        }
     }
 
     // 2. Compute modal effective mass m_eff = \int \rho |\tilde{u}|^2 dV, int |\tilde{u}|^2 dV, x_zpf,
     //    and non-PML physical domain mechanical dissipation + kinetic-energy-weighted bath temperature T_eff
     let nv_mech = mech_disc.n_points();
-    let ndof_mech = mech_disc.n_dofs(mech_order);
+    let mech_dm = femcore::fem_mixed::MixedLagrangeDofMap::new(&mech_disc, mech_space);
+    let ndof_mech = mech_dm.n_dofs;
     let temp_field_len = opts.temperature_field.as_ref().map(Vec::len);
     if let Some(len) = temp_field_len {
         if len != nv_mech && len != ndof_mech && len != nc_mech {
@@ -1456,7 +1537,6 @@ fn optomechanics_with_stokes_meshes_core(
             )));
         }
     }
-    let mut t_dofs_buf = Vec::new();
     let mut b_diss_p1 = vec![0.0_f64; nv_mech];
     let mut b_kin_p1 = vec![0.0_f64; nv_mech];
     let mut m_v_p1 = vec![0.0_f64; nv_mech];
@@ -1469,6 +1549,10 @@ fn optomechanics_with_stokes_meshes_core(
 
     let mut m_eff = 0.0_f64;
     let mut int_u2_vol = 0.0_f64;
+    let mut jsh = Vec::new();
+    let mut jdxi = Vec::new();
+    let mut strain_sc = EvalScratch::default();
+    let (mut p1_sh, mut p1_dxi) = (Vec::new(), Vec::new());
     for ci in 0..nc_mech {
         let dom = mech_disc.cell_labels[ci];
         if mech_outside.contains(&dom) {
@@ -1484,34 +1568,45 @@ fn optomechanics_with_stokes_meshes_core(
             phys_cells[ci] = true;
         }
         let has_mat_tensor = is_physical_diss && (mmat.c6.is_some() || mmat.eta6.is_some());
-        if is_physical_diss && temp_field_len == Some(ndof_mech) && ndof_mech != nv_mech {
-            mech_disc.cell_dofs(ci, mech_order, &mut t_dofs_buf);
-        }
+        let t_dofs_slice: &[usize] = if is_physical_diss && temp_field_len == Some(ndof_mech) && ndof_mech != nv_mech {
+            mech_dm.cell_dofs(ci)
+        } else {
+            &[]
+        };
+        let ct = mech_disc.cell_type(ci);
+        let idx = ct.code() as usize;
+        let q_pts = &mech_q_by_ct[idx];
+        let q_ns = &mech_n_by_ct[idx];
+        let iso = &mech_isos[ci];
         let cv = mech_disc.cell(ci);
-        for (q, (lam, &wq)) in mech_q_lam.iter().zip(&mech_q_w).enumerate() {
-            let mut x_q = [0.0_f64; 3];
-            for (v_i, &v) in cv.iter().enumerate() {
-                let p = mech_disc.point(v as usize);
-                for (k, xk) in x_q.iter_mut().enumerate().take(dim) {
-                    *xk += lam[v_i] * p[k];
-                }
-            }
-            let r_q = if is_axisym { x_q[0].max(0.0) } else { 1.0 };
+        for (q, &(xi, wq)) in q_pts.iter().enumerate() {
+            let jac = iso.eval_into(&xi, &mut jsh, &mut jdxi);
+            let r_q = if is_axisym { jac.x[0].max(0.0) } else { 1.0 };
             let mut u_q = [c(0.0, 0.0); 3];
-            for a in 0..nloc_mech {
-                let na = mech_q_n[q][a];
-                let ua = u_cell[ci * nloc_mech + a];
+            for (a, &na) in q_ns[q].iter().enumerate() {
+                let ua = u_cell[ci * mech_stride + a];
                 u_q[0] += ua[0] * na;
                 u_q[1] += ua[1] * na;
                 u_q[2] += ua[2] * na;
             }
             let u_norm_sq = u_q[0].norm_sqr() + u_q[1].norm_sqr() + u_q[2].norm_sqr();
-            let vol_q = mech_geo.vol[ci] * wq * if is_axisym { 2.0 * PI * r_q } else { ly };
+            let vol_q = jac.det.abs() * wq * if is_axisym { 2.0 * PI * r_q } else { ly };
             if is_physical_diss {
                 let e_kin_q = rho * u_norm_sq;
                 let (w_el_q, d_loc) = if has_mat_tensor {
                     let s_w = eval_complex_strain_at(
-                        &mech_disc, &mech_geo, mech_order, &u_cell, ci, lam, is_axisym, q_ac, m_mech, &x_q,
+                        &mech_disc,
+                        iso,
+                        mech_space,
+                        mech_stride,
+                        &u_cell,
+                        ci,
+                        &xi,
+                        is_axisym,
+                        q_ac,
+                        m_mech,
+                        &jac.x,
+                        &mut strain_sc,
                     );
                     let s_tb = [s_w[0], s_w[1], s_w[2], s_w[4], s_w[5], s_w[3]];
                     let s_c_s = mmat.c6.as_ref().map_or(0.0, |c6| quad_form_m6_re(c6, &s_tb));
@@ -1525,18 +1620,20 @@ fn optomechanics_with_stokes_meshes_core(
                 w_el_tot += vol_q * w_el_q;
                 d_mat_tot += vol_q * d_loc;
                 m_eff_phys += vol_q * e_kin_q;
-                for (v_i, &v) in cv.iter().enumerate() {
-                    let w_v = vol_q * lam[v_i];
-                    let vid = v as usize;
+                lagrange_shape_into(ct, LagrangeSpace::Order1, &xi, &mut p1_sh, &mut p1_dxi);
+                let n_v_cell = p1_sh.len();
+                for v_i in 0..n_v_cell {
+                    let w_v = vol_q * p1_sh[v_i];
+                    let vid = cv[v_i] as usize;
                     m_v_p1[vid] += w_v;
                     b_diss_p1[vid] += w_v * d_loc;
                     b_kin_p1[vid] += w_v * e_kin_q;
                 }
                 let t_q = if let Some(tf) = opts.temperature_field.as_ref() {
-                    if tf.len() == ndof_mech && ndof_mech != nv_mech {
-                        Some((0..nloc_mech).map(|a| mech_q_n[q][a] * tf[t_dofs_buf[a]]).sum::<f64>())
+                    if !t_dofs_slice.is_empty() {
+                        Some(t_dofs_slice.iter().enumerate().map(|(a, &gd)| q_ns[q][a] * tf[gd]).sum::<f64>())
                     } else if tf.len() == nv_mech {
-                        Some((0..=dim).map(|v_i| lam[v_i] * tf[cv[v_i] as usize]).sum::<f64>())
+                        Some((0..n_v_cell).map(|v_i| p1_sh[v_i] * tf[cv[v_i] as usize]).sum::<f64>())
                     } else {
                         Some(tf[ci])
                     }
@@ -1557,46 +1654,14 @@ fn optomechanics_with_stokes_meshes_core(
     }
     let x_zpf = (HBAR / (2.0 * m_eff * omega_mech)).sqrt();
 
-    // 3. Build 6-component interleaved complex nodal displacement `[re_x, im_x, re_y, im_y, re_z, im_z]` for BoundaryIndex
-    let n1_mech = mech_disc.n_dofs(mech_order);
-    let mut mech_u_nodal_complex = vec![0.0_f64; n1_mech * 6];
-    let mut mech_u_cnt = vec![0usize; n1_mech];
-    let mut dofs_buf = Vec::new();
-    for ci in 0..nc_mech {
-        let dom = mech_disc.cell_labels[ci];
-        if mech_outside.contains(&dom) || opts.resolve_mech_rho(dom) <= 0.0 {
-            continue;
-        }
-        mech_disc.cell_dofs(ci, mech_order, &mut dofs_buf);
-        for (a, &gd) in dofs_buf.iter().take(nloc_mech).enumerate() {
-            let u = u_cell[ci * nloc_mech + a];
-            let slot = 6 * gd;
-            mech_u_nodal_complex[slot] += u[0].re;
-            mech_u_nodal_complex[slot + 1] += u[0].im;
-            mech_u_nodal_complex[slot + 2] += u[1].re;
-            mech_u_nodal_complex[slot + 3] += u[1].im;
-            mech_u_nodal_complex[slot + 4] += u[2].re;
-            mech_u_nodal_complex[slot + 5] += u[2].im;
-            mech_u_cnt[gd] += 1;
-        }
-    }
-    for (gd, &cnt) in mech_u_cnt.iter().enumerate() {
-        if cnt > 1 {
-            let inv = 1.0 / (cnt as f64);
-            for v in &mut mech_u_nodal_complex[6 * gd..6 * gd + 6] {
-                *v *= inv;
-            }
-        }
-    }
-
-    let is_cross_mesh = !same_simplex_mesh(&opt_disc, &mech_disc)
-        || stokes_disc_owned.as_ref().is_some_and(|sd| !same_simplex_mesh(&opt_disc, sd));
+    // 3. Build cross-mesh transfer & boundary indices over MixedDiscretisation
+    let is_cross_mesh = !same_mixed_mesh(&opt_disc, &mech_disc)
+        || stokes_disc_owned.as_ref().is_some_and(|sd| !same_mixed_mesh(&opt_disc, sd));
     let mech_transfer_idx =
-        TransferIndex::new(SourceMesh::Simplex(&mech_disc), &opts.mech_domain_names, TransferOptions::default())
+        TransferIndex::new(SourceMesh::Mixed(&mech_disc), &opts.mech_domain_names, TransferOptions::default())
             .map_err(|e| Error::from_kernel(e.to_string()))?;
-    let mech_boundary_idx = BoundaryIndex::new(&mech_disc, &opts.mech_boundary_names, TransferOptions::default())
+    let mech_boundary_idx = BoundaryIndex::new_mixed(&mech_disc, &opts.mech_boundary_names, TransferOptions::default())
         .map_err(|e| Error::from_kernel(e.to_string()))?;
-    let u_nodal_source = SourceField::Nodal { values: &mech_u_nodal_complex, ncomp: 6, order: mech_order };
 
     // 4. Extract optical pump E_1(x) and Stokes E_2(x)
     let is_real_wg_pump = opt_result.study == "modes"
@@ -1604,20 +1669,22 @@ fn optomechanics_with_stokes_meshes_core(
     let is_real_wg_stokes = stokes_result.study == "modes"
         && stokes_sol.cell_fields.iter().find(|f| f.name == "Ey").is_some_and(|f| f.im.is_empty());
 
-    let e1_cell = extract_optical_cell_e(&opt_disc, opt_order, opt_sol, is_real_wg_pump)?;
+    let (e1_cell, opt_stride) = extract_optical_cell_e(&opt_disc, opt_space, opt_sol, is_real_wg_pump)?;
 
-    let stokes_disc_ref: &Discretisation = stokes_disc_owned.as_ref().unwrap_or(&opt_disc);
     let stokes_same_mesh =
-        !distinct_stokes_result || (same_simplex_mesh(&opt_disc, stokes_disc_ref) && stokes_order == opt_order);
+        !distinct_stokes_result || (same_mixed_mesh(&opt_disc, stokes_disc_ref) && stokes_space == opt_space);
 
-    let mut e2_cell = if !distinct_stokes_result && stokes_idx == opts.optical_mode_index {
-        e1_cell.clone()
+    let (mut e2_cell, stokes_stride) = if !distinct_stokes_result && stokes_idx == opts.optical_mode_index {
+        (e1_cell.clone(), opt_stride)
     } else {
-        extract_optical_cell_e(stokes_disc_ref, stokes_order, stokes_sol, is_real_wg_stokes)?
+        extract_optical_cell_e(stokes_disc_ref, stokes_space, stokes_sol, is_real_wg_stokes)?
     };
     if flip_stokes_ey {
-        for v in &mut e2_cell {
-            v[1] = -v[1];
+        for ci in 0..stokes_disc_ref.n_cells() {
+            let cloc_s = lagrange_nloc(stokes_disc_ref.cell_type(ci), stokes_space);
+            for a in 0..cloc_s {
+                e2_cell[ci * stokes_stride + a][1] = -e2_cell[ci * stokes_stride + a][1];
+            }
         }
     }
 
@@ -1627,29 +1694,21 @@ fn optomechanics_with_stokes_meshes_core(
         None
     } else {
         Some(
-            TransferIndex::new(SourceMesh::Simplex(stokes_disc_ref), stokes_dom_names, TransferOptions::default())
+            TransferIndex::new(SourceMesh::Mixed(stokes_disc_ref), stokes_dom_names, TransferOptions::default())
                 .map_err(|e| Error::from_kernel(e.to_string()))?,
         )
     };
-    let nloc_stokes = stokes_disc_ref.nloc(stokes_order);
 
     let nc_opt = opt_disc.n_cells();
-    let nloc_opt = opt_disc.nloc(opt_order);
-    let opt_geo = geometry(&opt_disc);
-    let (opt_q_lam, opt_q_w): (Vec<Vec<f64>>, Vec<f64>) = if dim == 2 {
-        let (pts, ws) = fine_rule();
-        (pts.into_iter().map(|p| p.to_vec()).collect(), ws)
-    } else {
-        let qr = quad_rule(dim, 2 * opt_order + 2);
-        (qr.lam, qr.w)
-    };
-    let opt_q_n: Vec<Vec<f64>> = opt_q_lam.iter().map(|l| shape(l, opt_order).0).collect();
+    let opt_isos: Vec<IsoparametricCell> = (0..nc_opt).map(|ci| IsoparametricCell::from_mesh(&opt_disc, ci)).collect();
+    let (opt_q_by_ct, opt_n_by_ct) = make_vol_quad_tables(dim, 2 * opt_order + 2, opt_space);
 
     let mut u_opt_1 = 0.0_f64;
     let mut u_opt_2 = 0.0_f64;
     let mut r_eff_num = 0.0_f64;
     let mut pe_integral = c(0.0, 0.0);
     let mut active_core_cells = 0usize;
+    let mut sc = EvalScratch::default();
 
     for ci in 0..nc_opt {
         let dom = opt_disc.cell_labels[ci];
@@ -1658,24 +1717,21 @@ fn optomechanics_with_stokes_meshes_core(
         }
         let mat = opts.resolve_opt_mat(dom);
         let eps_r = &mat.eps_r;
-        let cv = opt_disc.cell(ci);
         let dom_filter = opts.opt_domain_names.get(&dom).map(String::as_str);
+        let ct = opt_disc.cell_type(ci);
+        let idx = ct.code() as usize;
+        let opt_q_pts = &opt_q_by_ct[idx];
+        let opt_q_ns = &opt_n_by_ct[idx];
+        let iso = &opt_isos[ci];
 
-        for (q, (lam, &wq)) in opt_q_lam.iter().zip(&opt_q_w).enumerate() {
-            let mut x_q = [0.0_f64; 3];
-            for (v_i, &v) in cv.iter().enumerate() {
-                let pv = opt_disc.point(v as usize);
-                for k in 0..dim {
-                    x_q[k] += lam[v_i] * pv[k];
-                }
-            }
-            let r_q = if is_axisym { x_q[0].max(0.0) } else { 1.0 };
-            let vol_q = opt_geo.vol[ci] * wq * if is_axisym { 2.0 * PI * r_q } else { ly };
+        for (q, &(xi, wq)) in opt_q_pts.iter().enumerate() {
+            let jac = iso.eval_into(&xi, &mut sc.jsh, &mut sc.jdxi);
+            let r_q = if is_axisym { jac.x[0].max(0.0) } else { 1.0 };
+            let vol_q = jac.det.abs() * wq * if is_axisym { 2.0 * PI * r_q } else { ly };
 
             let mut e1_q = [c(0.0, 0.0); 3];
-            for a in 0..nloc_opt {
-                let na = opt_q_n[q][a];
-                let v1 = e1_cell[ci * nloc_opt + a];
+            for (a, &na) in opt_q_ns[q].iter().enumerate() {
+                let v1 = e1_cell[ci * opt_stride + a];
                 e1_q[0] += v1[0] * na;
                 e1_q[1] += v1[1] * na;
                 e1_q[2] += v1[2] * na;
@@ -1693,9 +1749,8 @@ fn optomechanics_with_stokes_meshes_core(
 
             if stokes_same_mesh {
                 let mut e2_q = [c(0.0, 0.0); 3];
-                for a in 0..nloc_opt {
-                    let na = opt_q_n[q][a];
-                    let v2 = e2_cell[ci * nloc_opt + a];
+                for (a, &na) in opt_q_ns[q].iter().enumerate() {
+                    let v2 = e2_cell[ci * opt_stride + a];
                     e2_q[0] += v2[0] * na;
                     e2_q[1] += v2[1] * na;
                     e2_q[2] += v2[2] * na;
@@ -1722,29 +1777,26 @@ fn optomechanics_with_stokes_meshes_core(
             }
         }
         let mut cell_touched = false;
-        for (q, (lam, &wq)) in opt_q_lam.iter().zip(&opt_q_w).enumerate() {
-            let mut x_q = [0.0_f64; 3];
-            for (v_i, &v) in cv.iter().enumerate() {
-                let pv = opt_disc.point(v as usize);
-                for k in 0..dim {
-                    x_q[k] += lam[v_i] * pv[k];
-                }
-            }
+        for (q, &(xi, wq)) in opt_q_pts.iter().enumerate() {
+            let jac = iso.eval_into(&xi, &mut sc.jsh, &mut sc.jdxi);
+            let x_q = jac.x;
             let Some(loc) = mech_transfer_idx.locate(&x_q[..dim], dom_filter) else {
                 continue;
             };
             cell_touched = true;
             let s_q = eval_complex_strain_at(
                 &mech_disc,
-                &mech_geo,
-                mech_order,
+                &mech_isos[loc.cell],
+                mech_space,
+                mech_stride,
                 &u_cell,
                 loc.cell,
-                &loc.coords,
+                &loc.coords[..3],
                 is_axisym,
                 q_ac,
                 m_mech,
                 &x_q[..dim],
+                &mut sc,
             );
             let s_conj_re = [s_q[0].re, s_q[1].re, s_q[2].re, s_q[3].re, s_q[4].re, s_q[5].re];
             let s_conj_im = [-s_q[0].im, -s_q[1].im, -s_q[2].im, -s_q[3].im, -s_q[4].im, -s_q[5].im];
@@ -1752,18 +1804,16 @@ fn optomechanics_with_stokes_meshes_core(
             let d_eps_im = delta_eps_eo_pe(eps_r, None, Some(&p_glob), None, Some(&s_conj_im));
 
             let mut e1_q = [c(0.0, 0.0); 3];
-            for a in 0..nloc_opt {
-                let na = opt_q_n[q][a];
-                let v1 = e1_cell[ci * nloc_opt + a];
+            for (a, &na) in opt_q_ns[q].iter().enumerate() {
+                let v1 = e1_cell[ci * opt_stride + a];
                 e1_q[0] += v1[0] * na;
                 e1_q[1] += v1[1] * na;
                 e1_q[2] += v1[2] * na;
             }
             let e2_q = if stokes_same_mesh {
                 let mut e2 = [c(0.0, 0.0); 3];
-                for a in 0..nloc_opt {
-                    let na = opt_q_n[q][a];
-                    let v2 = e2_cell[ci * nloc_opt + a];
+                for (a, &na) in opt_q_ns[q].iter().enumerate() {
+                    let v2 = e2_cell[ci * opt_stride + a];
                     e2[0] += v2[0] * na;
                     e2[1] += v2[1] * na;
                     e2[2] += v2[2] * na;
@@ -1773,16 +1823,16 @@ fn optomechanics_with_stokes_meshes_core(
                 let Some(sloc) = st_idx.locate(&x_q[..dim], dom_filter) else {
                     continue;
                 };
-                let (n_st, _) = shape(&sloc.coords[..=dim], stokes_order);
-                let mut e2 = [c(0.0, 0.0); 3];
-                for a in 0..nloc_stokes {
-                    let na = n_st[a];
-                    let v2 = e2_cell[sloc.cell * nloc_stokes + a];
-                    e2[0] += v2[0] * na;
-                    e2[1] += v2[1] * na;
-                    e2[2] += v2[2] * na;
-                }
-                e2
+                eval_cvec3_at(
+                    stokes_disc_ref,
+                    stokes_space,
+                    stokes_stride,
+                    &e2_cell,
+                    sloc.cell,
+                    &sloc.coords[..3],
+                    &mut sc.sh,
+                    &mut sc.dxi,
+                )
             } else {
                 [c(0.0, 0.0); 3]
             };
@@ -1796,7 +1846,7 @@ fn optomechanics_with_stokes_meshes_core(
                 }
             }
             let r_q = if is_axisym { x_q[0].max(0.0) } else { 1.0 };
-            let vol_q = opt_geo.vol[ci] * wq * if is_axisym { 2.0 * PI * r_q } else { ly };
+            let vol_q = jac.det.abs() * wq * if is_axisym { 2.0 * PI * r_q } else { ly };
             pe_integral += e_deps_e * (vol_q * EPS0);
         }
         if cell_touched {
@@ -1806,8 +1856,7 @@ fn optomechanics_with_stokes_meshes_core(
 
     // If Stokes lives on a distinct mesh, compute U_opt_2 directly on stokes_disc_ref
     if !stokes_same_mesh {
-        let stokes_geo = geometry(stokes_disc_ref);
-        let stokes_q_n: Vec<Vec<f64>> = opt_q_lam.iter().map(|l| shape(l, stokes_order).0).collect();
+        let (stokes_q_by_ct, stokes_n_by_ct) = make_vol_quad_tables(dim, 2 * opt_order + 2, stokes_space);
         for ci in 0..stokes_disc_ref.n_cells() {
             let dom = stokes_disc_ref.cell_labels[ci];
             if stokes_outside.contains(&dom) {
@@ -1815,21 +1864,18 @@ fn optomechanics_with_stokes_meshes_core(
             }
             let mat = opts.resolve_stokes_mat(dom);
             let eps_r = &mat.eps_r;
-            let cv = stokes_disc_ref.cell(ci);
-            for (q, (lam, &wq)) in opt_q_lam.iter().zip(&opt_q_w).enumerate() {
-                let mut r_q = 1.0_f64;
-                if is_axisym {
-                    r_q = 0.0;
-                    for (v_i, &v) in cv.iter().enumerate() {
-                        r_q += lam[v_i] * stokes_disc_ref.point(v as usize)[0];
-                    }
-                    r_q = r_q.max(0.0);
-                }
-                let vol_q = stokes_geo.vol[ci] * wq * if is_axisym { 2.0 * PI * r_q } else { ly };
+            let ct = stokes_disc_ref.cell_type(ci);
+            let idx = ct.code() as usize;
+            let iso = IsoparametricCell::from_mesh(stokes_disc_ref, ci);
+            let q_pts = &stokes_q_by_ct[idx];
+            let q_ns = &stokes_n_by_ct[idx];
+            for (q, &(xi, wq)) in q_pts.iter().enumerate() {
+                let jac = iso.eval_into(&xi, &mut sc.jsh, &mut sc.jdxi);
+                let r_q = if is_axisym { jac.x[0].max(0.0) } else { 1.0 };
+                let vol_q = jac.det.abs() * wq * if is_axisym { 2.0 * PI * r_q } else { ly };
                 let mut e2_q = [c(0.0, 0.0); 3];
-                for a in 0..nloc_stokes {
-                    let na = stokes_q_n[q][a];
-                    let v2 = e2_cell[ci * nloc_stokes + a];
+                for (a, &na) in q_ns[q].iter().enumerate() {
+                    let v2 = e2_cell[ci * stokes_stride + a];
                     e2_q[0] += v2[0] * na;
                     e2_q[1] += v2[1] * na;
                     e2_q[2] += v2[2] * na;
@@ -1854,44 +1900,45 @@ fn optomechanics_with_stokes_meshes_core(
     let g_om_pe_c = pe_integral * (-omega_geom / (2.0 * u_opt));
 
     // 5. Cross-mesh moving-boundary (radiation-pressure) integral over dielectric interfaces of `opt_disc`
-    let mut facet_map: BTreeMap<[u32; 3], Vec<usize>> = BTreeMap::new();
-    let fkey = |vs: &[u32]| -> [u32; 3] {
-        let mut k = [u32::MAX; 3];
-        k[..vs.len()].copy_from_slice(vs);
-        k[..vs.len()].sort_unstable();
-        k
-    };
+    let mut facet_map: BTreeMap<[u32; 4], MbFaceEntry> = BTreeMap::new();
     for ci in 0..nc_opt {
         if opt_outside.contains(&opt_disc.cell_labels[ci]) {
             continue;
         }
+        let ct = opt_disc.cell_type(ci);
         let cv = opt_disc.cell(ci);
-        for skip in 0..=dim {
-            let fv: Vec<u32> = (0..=dim).filter(|&i| i != skip).map(|i| cv[i]).collect();
-            facet_map.entry(fkey(&fv)).or_default().push(ci);
+        let mut push_mb_face = |fv: &[u32]| {
+            let entry = facet_map.entry(facet_key4(fv)).or_insert_with(|| {
+                let mut verts = [u32::MAX; 4];
+                verts[..fv.len()].copy_from_slice(fv);
+                MbFaceEntry { verts, len: fv.len() as u8, cells: Vec::with_capacity(2) }
+            });
+            entry.cells.push(ci);
+        };
+        if dim == 2 {
+            for &(la, lb) in cell_local_edges(ct) {
+                push_mb_face(&[cv[la], cv[lb]]);
+            }
+        } else {
+            for tf in cell_local_tri_faces(ct) {
+                push_mb_face(&[cv[tf[0]], cv[tf[1]], cv[tf[2]]]);
+            }
+            for qf in cell_local_quad_faces(ct) {
+                push_mb_face(&[cv[qf[0]], cv[qf[1]], cv[qf[2]], cv[qf[3]]]);
+            }
         }
     }
-    let mut explicit_facet_labels: BTreeMap<[u32; 3], i32> = BTreeMap::new();
+    let mut explicit_facet_labels: BTreeMap<[u32; 4], i32> = BTreeMap::new();
     for fi in 0..opt_disc.n_facets() {
         let lbl = opt_disc.facet_labels[fi];
         if lbl > 0 {
-            explicit_facet_labels.insert(fkey(opt_disc.facet(fi)), lbl);
+            explicit_facet_labels.insert(facet_key4(opt_disc.facet(fi)), lbl);
         }
     }
 
-    // 4-point Gauss-Legendre on [0, 1] in 2D (exact up to degree 7), degree-4 triangle rule in 3D
-    let (f_barys, f_weights): (Vec<Vec<f64>>, Vec<f64>) = if dim == 2 {
-        let a = ((3.0 - 2.0 * (6.0_f64 / 5.0).sqrt()) / 7.0).sqrt();
-        let b = ((3.0 + 2.0 * (6.0_f64 / 5.0).sqrt()) / 7.0).sqrt();
-        let wa = (18.0 + 30.0_f64.sqrt()) / 36.0;
-        let wb = (18.0 - 30.0_f64.sqrt()) / 36.0;
-        let pts = [-b, -a, a, b];
-        let ws = [wb, wa, wa, wb];
-        (pts.iter().map(|&t| vec![0.5 * (1.0 - t), 0.5 * (1.0 + t)]).collect(), ws.iter().map(|&w| 0.5 * w).collect())
-    } else {
-        let qr_f = quad_rule(2, 4);
-        (qr_f.lam, qr_f.w)
-    };
+    let edge_rule = (dim == 2).then(|| facet_rule_mixed(FacetType::Edge2, 7));
+    let tri_rule = (dim == 3).then(|| facet_rule_mixed(FacetType::Tri3, 4));
+    let quad_rule_f = (dim == 3).then(|| facet_rule_mixed(FacetType::Quad4, 4));
 
     let is_solid_opt_dom = |dom: i32| -> bool {
         if opts.resolve_mech_rho(dom) > 0.0 {
@@ -1911,11 +1958,11 @@ fn optomechanics_with_stokes_meshes_core(
     let mut mb_integral = c(0.0, 0.0);
     let mut interface_facets = 0usize;
 
-    for (key, cells) in &facet_map {
-        if cells.len() != 2 {
+    for (key, entry) in &facet_map {
+        if entry.cells.len() != 2 {
             continue;
         }
-        let (ca, cb) = (cells[0], cells[1]);
+        let (ca, cb) = (entry.cells[0], entry.cells[1]);
         let (da, db) = (opt_disc.cell_labels[ca], opt_disc.cell_labels[cb]);
         if da == db {
             continue;
@@ -1946,50 +1993,122 @@ fn optomechanics_with_stokes_meshes_core(
             continue;
         }
 
-        let fv: Vec<u32> = key.iter().copied().filter(|&v| v != u32::MAX).collect();
-        let (measure_base, n_wafer) = if dim == 2 {
-            let p0 = opt_disc.point(fv[0] as usize);
-            let p1 = opt_disc.point(fv[1] as usize);
-            let (dx, dz) = (p1[0] - p0[0], p1[1] - p0[1]);
-            let len = dx.hypot(dz);
-            if len <= 1e-30 {
-                continue;
+        let fv = &entry.verts[..entry.len as usize];
+        let cv1 = opt_disc.cell(c1);
+        let mut c1_cen = [0.0_f64; 3];
+        let inv_c1 = 1.0 / (cv1.len().max(1) as f64);
+        for &vi in cv1 {
+            let p = opt_disc.point3(vi as usize);
+            for k in 0..3 {
+                c1_cen[k] += p[k] * inv_c1;
             }
-            let mut nx = dz / len;
-            let mut nz = -dx / len;
-            let cv1 = opt_disc.cell(c1);
-            if let Some(&v_opp) = cv1.iter().find(|v| !fv.contains(v)) {
-                let po = opt_disc.point(v_opp as usize);
+        }
+
+        // Build corner / curved geometry nodes and outward reference normal from cell `c1`
+        let f_type = match fv.len() {
+            2 => FacetType::Edge2,
+            3 => FacetType::Tri3,
+            4 => FacetType::Quad4,
+            _ => continue,
+        };
+        let corners: Vec<[f64; 3]> = fv.iter().map(|&vi| opt_disc.point3(vi as usize)).collect();
+        let (f_space, f_nodes, n_flat): (LagrangeSpace, Vec<[f64; 3]>, [f64; 3]) = match f_type {
+            FacetType::Edge2 => {
+                let (p0, p1) = (corners[0], corners[1]);
+                let (dx, dz) = (p1[0] - p0[0], p1[1] - p0[1]);
+                let len = dx.hypot(dz);
+                if len <= 1e-30 {
+                    continue;
+                }
+                let (mut nx, mut nz) = (dz / len, -dx / len);
                 let mx = 0.5 * (p0[0] + p1[0]);
                 let mz = 0.5 * (p0[1] + p1[1]);
-                if (mx - po[0]) * nx + (mz - po[1]) * nz < 0.0 {
+                if (mx - c1_cen[0]) * nx + (mz - c1_cen[1]) * nz < 0.0 {
                     nx = -nx;
                     nz = -nz;
                 }
-            }
-            (len, [nx, 0.0, nz])
-        } else {
-            let p0 = opt_disc.point(fv[0] as usize);
-            let p1 = opt_disc.point(fv[1] as usize);
-            let p2 = opt_disc.point(fv[2] as usize);
-            let u = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
-            let v = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
-            let cr = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
-            let norm = (cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]).sqrt();
-            if norm <= 1e-30 {
-                continue;
-            }
-            let area = 0.5 * norm;
-            let mut n = [cr[0] / norm, cr[1] / norm, cr[2] / norm];
-            let cv1 = opt_disc.cell(c1);
-            if let Some(&v_opp) = cv1.iter().find(|v| !fv.contains(v)) {
-                let po = opt_disc.point(v_opp as usize);
-                let mc = [(p0[0] + p1[0] + p2[0]) / 3.0, (p0[1] + p1[1] + p2[1]) / 3.0, (p0[2] + p1[2] + p2[2]) / 3.0];
-                if (mc[0] - po[0]) * n[0] + (mc[1] - po[1]) * n[1] + (mc[2] - po[2]) * n[2] < 0.0 {
-                    n = [-n[0], -n[1], -n[2]];
+                let mid = opt_disc.edge_index(fv[0], fv[1]).and_then(|eid| opt_disc.edge_node(eid));
+                if let Some(m) = mid {
+                    (LagrangeSpace::Order2Serendipity, vec![p0, p1, m], [nx, 0.0, nz])
+                } else {
+                    (LagrangeSpace::Order1, vec![p0, p1], [nx, 0.0, nz])
                 }
             }
-            (area, n)
+            FacetType::Tri3 => {
+                let (p0, p1, p2) = (corners[0], corners[1], corners[2]);
+                let u = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+                let v = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+                let cr = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+                let norm = (cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]).sqrt();
+                if norm <= 1e-30 {
+                    continue;
+                }
+                let mut n = [cr[0] / norm, cr[1] / norm, cr[2] / norm];
+                let mc = [(p0[0] + p1[0] + p2[0]) / 3.0, (p0[1] + p1[1] + p2[1]) / 3.0, (p0[2] + p1[2] + p2[2]) / 3.0];
+                if (mc[0] - c1_cen[0]) * n[0] + (mc[1] - c1_cen[1]) * n[1] + (mc[2] - c1_cen[2]) * n[2] < 0.0 {
+                    n = [-n[0], -n[1], -n[2]];
+                }
+                let e01 = opt_disc.edge_index(fv[0], fv[1]).and_then(|eid| opt_disc.edge_node(eid));
+                let e02 = opt_disc.edge_index(fv[0], fv[2]).and_then(|eid| opt_disc.edge_node(eid));
+                let e12 = opt_disc.edge_index(fv[1], fv[2]).and_then(|eid| opt_disc.edge_node(eid));
+                if e01.is_some() || e02.is_some() || e12.is_some() {
+                    let mid = |opt: Option<[f64; 3]>, a: [f64; 3], b: [f64; 3]| {
+                        opt.unwrap_or([0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]), 0.5 * (a[2] + b[2])])
+                    };
+                    (
+                        LagrangeSpace::Order2Serendipity,
+                        vec![p0, p1, p2, mid(e01, p0, p1), mid(e02, p0, p2), mid(e12, p1, p2)],
+                        n,
+                    )
+                } else {
+                    (LagrangeSpace::Order1, corners, n)
+                }
+            }
+            FacetType::Quad4 => {
+                let (p0, p1, p2, p3) = (corners[0], corners[1], corners[2], corners[3]);
+                let d0 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+                let d1 = [p3[0] - p1[0], p3[1] - p1[1], p3[2] - p1[2]];
+                let cr = [d0[1] * d1[2] - d0[2] * d1[1], d0[2] * d1[0] - d0[0] * d1[2], d0[0] * d1[1] - d0[1] * d1[0]];
+                let norm = (cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]).sqrt();
+                if norm <= 1e-30 {
+                    continue;
+                }
+                let mut n = [cr[0] / norm, cr[1] / norm, cr[2] / norm];
+                let mc = [
+                    0.25 * (p0[0] + p1[0] + p2[0] + p3[0]),
+                    0.25 * (p0[1] + p1[1] + p2[1] + p3[1]),
+                    0.25 * (p0[2] + p1[2] + p2[2] + p3[2]),
+                ];
+                if (mc[0] - c1_cen[0]) * n[0] + (mc[1] - c1_cen[1]) * n[1] + (mc[2] - c1_cen[2]) * n[2] < 0.0 {
+                    n = [-n[0], -n[1], -n[2]];
+                }
+                let qfn =
+                    opt_disc.quad_face_index([fv[0], fv[1], fv[2], fv[3]]).and_then(|id| opt_disc.quad_face_node(id));
+                let emids = [
+                    opt_disc.edge_index(fv[0], fv[1]).and_then(|e| opt_disc.edge_node(e)),
+                    opt_disc.edge_index(fv[1], fv[2]).and_then(|e| opt_disc.edge_node(e)),
+                    opt_disc.edge_index(fv[2], fv[3]).and_then(|e| opt_disc.edge_node(e)),
+                    opt_disc.edge_index(fv[3], fv[0]).and_then(|e| opt_disc.edge_node(e)),
+                ];
+                if qfn.is_some() || emids.iter().any(Option::is_some) {
+                    let mut ns = corners;
+                    for (k, &(i, j)) in QUAD_EDGES.iter().enumerate() {
+                        ns.push(emids[k].unwrap_or([
+                            0.5 * (ns[i][0] + ns[j][0]),
+                            0.5 * (ns[i][1] + ns[j][1]),
+                            0.5 * (ns[i][2] + ns[j][2]),
+                        ]));
+                    }
+                    if let Some(c_mid) = qfn {
+                        ns.push(c_mid);
+                        (LagrangeSpace::Order2Tensor, ns, n)
+                    } else {
+                        (LagrangeSpace::Order2Serendipity, ns, n)
+                    }
+                } else {
+                    (LagrangeSpace::Order1, corners, n)
+                }
+            }
         };
 
         let solid_dom_name = opts.opt_domain_names.get(&d1).map(String::as_str);
@@ -2013,56 +2132,86 @@ fn optomechanics_with_stokes_meshes_core(
                 opts.mech_boundary_names.values().find(|mb| **mb == pair1 || **mb == pair2).map(String::as_str)
             });
 
-        let mut eps1_nn = 0.0_f64;
-        let mut eps2_nn = 0.0_f64;
-        for a in 0..3 {
-            for b in 0..3 {
-                eps1_nn += n_wafer[a] * eps1[a][b] * n_wafer[b];
-                eps2_nn += n_wafer[a] * eps2[a][b] * n_wafer[b];
-            }
-        }
-        let inv_eps1_minus_inv_eps2 = (1.0 / (EPS0 * eps1_nn.max(1e-30))) - (1.0 / (EPS0 * eps2_nn.max(1e-30)));
+        let f_rule = match f_type {
+            FacetType::Edge2 => edge_rule.as_ref().expect("2D edge rule"),
+            FacetType::Tri3 => tri_rule.as_ref().expect("3D tri rule"),
+            FacetType::Quad4 => quad_rule_f.as_ref().expect("3D quad rule"),
+        };
 
         let mut facet_touched = false;
-        for (bary_f, &wf) in f_barys.iter().zip(&f_weights) {
+        for (&uv, &wf) in f_rule.pts.iter().zip(&f_rule.w) {
+            let (phi_f, dphi_f) = facet_lagrange_shape(f_type, f_space, &uv);
             let mut x_q = [0.0_f64; 3];
-            for (i, &vid) in fv.iter().enumerate() {
-                let pv = opt_disc.point(vid as usize);
-                for k in 0..dim {
-                    x_q[k] += bary_f[i] * pv[k];
+            let mut t0 = [0.0_f64; 3];
+            let mut t1 = [0.0_f64; 3];
+            for (a, node) in f_nodes.iter().enumerate() {
+                for k in 0..3 {
+                    x_q[k] += phi_f[a] * node[k];
+                    t0[k] += dphi_f[a][0] * node[k];
+                    t1[k] += dphi_f[a][1] * node[k];
                 }
             }
+            let (ds_q, n_wafer) = if dim == 2 {
+                let ds = t0[0].hypot(t0[1]);
+                if ds <= 1e-30 {
+                    continue;
+                }
+                let mut nw = [t0[1] / ds, 0.0, -t0[0] / ds];
+                if nw[0] * n_flat[0] + nw[2] * n_flat[2] < 0.0 {
+                    nw = [-nw[0], 0.0, -nw[2]];
+                }
+                (ds, nw)
+            } else {
+                let cr = [t0[1] * t1[2] - t0[2] * t1[1], t0[2] * t1[0] - t0[0] * t1[2], t0[0] * t1[1] - t0[1] * t1[0]];
+                let ds = (cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]).sqrt();
+                if ds <= 1e-30 {
+                    continue;
+                }
+                let mut nw = [cr[0] / ds, cr[1] / ds, cr[2] / ds];
+                if nw[0] * n_flat[0] + nw[1] * n_flat[1] + nw[2] * n_flat[2] < 0.0 {
+                    nw = [-nw[0], -nw[1], -nw[2]];
+                }
+                (ds, nw)
+            };
+
+            let mut eps1_nn = 0.0_f64;
+            let mut eps2_nn = 0.0_f64;
+            for a in 0..3 {
+                for b in 0..3 {
+                    eps1_nn += n_wafer[a] * eps1[a][b] * n_wafer[b];
+                    eps2_nn += n_wafer[a] * eps2[a][b] * n_wafer[b];
+                }
+            }
+            let inv_eps1_minus_inv_eps2 = (1.0 / (EPS0 * eps1_nn.max(1e-30))) - (1.0 / (EPS0 * eps2_nn.max(1e-30)));
 
             // Sample complex mechanical displacement \tilde{u}(x_q) via BoundaryIndex or TransferIndex
-            let u_vec = if let Some(bname) = bname_opt {
-                let bev = mech_boundary_idx
-                    .eval_boundary(&u_nodal_source, &x_q[..dim], bname, &solid_mech_labels)
-                    .map_err(|e| Error::from_kernel(e.to_string()))?;
-                if bev.found.first().copied() == Some(true) {
-                    Some([
-                        c(bev.values[0], bev.values[1]),
-                        c(bev.values[2], bev.values[3]),
-                        c(bev.values[4], bev.values[5]),
-                    ])
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-            .or_else(|| {
-                let loc = mech_transfer_idx.locate(&x_q[..dim], solid_dom_name)?;
-                let (n_mech, _) = shape(&loc.coords[..=dim], mech_order);
-                let mut u_q = [c(0.0, 0.0); 3];
-                let base = loc.cell * nloc_mech;
-                for (a, &na) in n_mech.iter().take(nloc_mech).enumerate() {
-                    let ua = u_cell[base + a];
-                    u_q[0] += ua[0] * na;
-                    u_q[1] += ua[1] * na;
-                    u_q[2] += ua[2] * na;
-                }
-                Some(u_q)
-            });
+            let u_vec = bname_opt
+                .and_then(|bname| mech_boundary_idx.closest(&x_q[..dim], bname, &solid_mech_labels))
+                .map(|hit| {
+                    eval_cvec3_at(
+                        &mech_disc,
+                        mech_space,
+                        mech_stride,
+                        &u_cell,
+                        hit.cell,
+                        &hit.coords[..3],
+                        &mut sc.sh,
+                        &mut sc.dxi,
+                    )
+                })
+                .or_else(|| {
+                    let loc = mech_transfer_idx.locate(&x_q[..dim], solid_dom_name)?;
+                    Some(eval_cvec3_at(
+                        &mech_disc,
+                        mech_space,
+                        mech_stride,
+                        &u_cell,
+                        loc.cell,
+                        &loc.coords[..3],
+                        &mut sc.sh,
+                        &mut sc.dxi,
+                    ))
+                });
 
             let Some(u_q) = u_vec else {
                 continue;
@@ -2071,54 +2220,36 @@ fn optomechanics_with_stokes_meshes_core(
             let u_dot_n_conj = u_q[0].conj() * n_wafer[0] + u_q[1].conj() * n_wafer[1] + u_q[2].conj() * n_wafer[2];
 
             // Evaluate limiting pump fields E_1^(1,2)(x_q) on opt_disc
-            let lam1 = point_barycentric_in_cell(&opt_disc, &opt_geo, c1, &x_q[..dim]);
-            let lam2 = point_barycentric_in_cell(&opt_disc, &opt_geo, c2, &x_q[..dim]);
-            let (n1_vals, _) = shape(&lam1, opt_order);
-            let (n2_vals, _) = shape(&lam2, opt_order);
-
-            let mut e1_side1 = [c(0.0, 0.0); 3];
-            let mut e1_side2 = [c(0.0, 0.0); 3];
-            for a in 0..nloc_opt {
-                let s1 = n1_vals[a];
-                let s2 = n2_vals[a];
-                let v1_1 = e1_cell[c1 * nloc_opt + a];
-                let v1_2 = e1_cell[c2 * nloc_opt + a];
-                for k in 0..3 {
-                    e1_side1[k] += v1_1[k] * s1;
-                    e1_side2[k] += v1_2[k] * s2;
-                }
-            }
+            let Some(xi1) = facet_vertices_to_cell_ref(&opt_disc, c1, fv, uv) else {
+                continue;
+            };
+            let Some(xi2) = facet_vertices_to_cell_ref(&opt_disc, c2, fv, uv) else {
+                continue;
+            };
+            let e1_side1 = eval_cvec3_at(&opt_disc, opt_space, opt_stride, &e1_cell, c1, &xi1, &mut sc.sh, &mut sc.dxi);
+            let e1_side2 = eval_cvec3_at(&opt_disc, opt_space, opt_stride, &e1_cell, c2, &xi2, &mut sc.sh, &mut sc.dxi);
 
             // Evaluate limiting Stokes fields E_2^(1,2)(x_q)
             let (e2_side1, e2_side2) = if stokes_same_mesh {
-                let mut e2_1 = [c(0.0, 0.0); 3];
-                let mut e2_2 = [c(0.0, 0.0); 3];
-                for a in 0..nloc_opt {
-                    let s1 = n1_vals[a];
-                    let s2 = n2_vals[a];
-                    let v2_1 = e2_cell[c1 * nloc_opt + a];
-                    let v2_2 = e2_cell[c2 * nloc_opt + a];
-                    for k in 0..3 {
-                        e2_1[k] += v2_1[k] * s1;
-                        e2_2[k] += v2_2[k] * s2;
-                    }
-                }
-                (e2_1, e2_2)
+                (
+                    eval_cvec3_at(&opt_disc, opt_space, opt_stride, &e2_cell, c1, &xi1, &mut sc.sh, &mut sc.dxi),
+                    eval_cvec3_at(&opt_disc, opt_space, opt_stride, &e2_cell, c2, &xi2, &mut sc.sh, &mut sc.dxi),
+                )
             } else if let Some(ref st_idx) = stokes_transfer_idx {
-                let eval_side = |d_name: Option<&str>| -> [C; 3] {
+                let mut eval_side = |d_name: Option<&str>| -> [C; 3] {
                     let Some(loc) = st_idx.locate(&x_q[..dim], d_name) else {
                         return [c(0.0, 0.0); 3];
                     };
-                    let (ns, _) = shape(&loc.coords[..=dim], stokes_order);
-                    let mut out = [c(0.0, 0.0); 3];
-                    for a in 0..nloc_stokes {
-                        let na = ns[a];
-                        let v = e2_cell[loc.cell * nloc_stokes + a];
-                        for k in 0..3 {
-                            out[k] += v[k] * na;
-                        }
-                    }
-                    out
+                    eval_cvec3_at(
+                        stokes_disc_ref,
+                        stokes_space,
+                        stokes_stride,
+                        &e2_cell,
+                        loc.cell,
+                        &loc.coords[..3],
+                        &mut sc.sh,
+                        &mut sc.dxi,
+                    )
                 };
                 (eval_side(solid_dom_name), eval_side(clad_dom_name))
             } else {
@@ -2159,7 +2290,7 @@ fn optomechanics_with_stokes_meshes_core(
             }
             let d_perp_prod = (d2_s1.conj() * d1_s2 + d2_s2.conj() * d1_s1) * 0.5;
             let surface_density = delta_eps_epar_c - d_perp_prod * inv_eps1_minus_inv_eps2;
-            let w_surf = measure_base * wf * if is_axisym { 2.0 * PI * x_q[0].max(0.0) } else { ly };
+            let w_surf = wf * ds_q * if is_axisym { 2.0 * PI * x_q[0].max(0.0) } else { ly };
             mb_integral += u_dot_n_conj * surface_density * w_surf;
         }
         if facet_touched {
@@ -2320,7 +2451,6 @@ fn optomechanics_with_stokes_meshes_core(
         m_eff_phys,
         q_from_loss,
         l_eff,
-        dim,
     };
     Ok((report, diss))
 }
@@ -2383,35 +2513,42 @@ pub struct BrillouinHeatingField {
 impl BrillouinHeatingField {
     /// Prolongates `q_sbs_p1` from P1 vertices to `target_order` nodal DOFs on `mech_mesh`.
     pub fn prolongate_to_order(&self, mech_mesh: &Mesh, target_order: usize) -> Result<Vec<f64>, Error> {
-        let disc = discretise(mech_mesh)?;
-        Ok(prolongate_p1_to_order(&disc, self.q_sbs_p1.clone(), target_order))
+        if target_order <= 1 {
+            return Ok(self.q_sbs_p1.clone());
+        }
+        let disc = nyx_physics::discretise_mixed(mech_mesh)?;
+        let nv = disc.n_points();
+        let mut out = Vec::with_capacity(nv + disc.edges.len());
+        out.extend_from_slice(&self.q_sbs_p1);
+        for &(a, b) in &disc.edges {
+            out.push(0.5 * (self.q_sbs_p1[a as usize] + self.q_sbs_p1[b as usize]));
+        }
+        Ok(out)
     }
 
-    /// Prolongates `q_sbs_cell_p1` (zero on PML/outside cells) to `nc * disc.nloc(target_order)` per-cell DOFs.
+    /// Prolongates `q_sbs_cell_p1` (zero on PML/outside cells) to `nc * stride(target_order)` per-cell DOFs.
     pub fn prolongate_cell_to_order(&self, mech_mesh: &Mesh, target_order: usize) -> Result<Vec<f64>, Error> {
         if target_order <= 1 {
             return Ok(self.q_sbs_cell_p1.clone());
         }
-        let disc = discretise(mech_mesh)?;
+        let disc = nyx_physics::discretise_mixed(mech_mesh)?;
         let nc = disc.n_cells();
-        let nloc_p1 = disc.dim + 1;
-        let nloc_tgt = disc.nloc(target_order);
+        let nloc_p1 = disc.max_lagrange_nloc(LagrangeSpace::Order1);
+        let dm = MixedLagrangeDofMap::new(&disc, LagrangeSpace::Order2Serendipity);
+        let stride = disc.max_lagrange_nloc(LagrangeSpace::Order2Serendipity);
         let nv = disc.n_points();
-        let edges = disc.edges();
-        let mut out = vec![0.0_f64; nc * nloc_tgt];
-        let mut dofs = Vec::new();
+        let mut out = vec![0.0_f64; nc * stride];
         for ci in 0..nc {
             let src = &self.q_sbs_cell_p1[ci * nloc_p1..(ci + 1) * nloc_p1];
             if src.iter().all(|&v| v == 0.0) {
                 continue;
             }
             let cv = disc.cell(ci);
-            disc.cell_dofs(ci, target_order, &mut dofs);
-            for (a, &gd) in dofs.iter().take(nloc_tgt).enumerate() {
-                out[ci * nloc_tgt + a] = if gd < nv {
+            for (a, &gd) in dm.cell_dofs(ci).iter().enumerate() {
+                out[ci * stride + a] = if gd < nv {
                     cv.iter().position(|&v| v as usize == gd).map_or(0.0, |pos| src[pos])
                 } else {
-                    let (va, vb) = edges[gd - nv];
+                    let (va, vb) = disc.edges[gd - nv];
                     match (cv.iter().position(|&v| v == va), cv.iter().position(|&v| v == vb)) {
                         (Some(pa), Some(pb)) => 0.5 * (src[pa] + src[pb]),
                         _ => 0.0,
@@ -2441,10 +2578,10 @@ pub fn compute_brillouin_phonon_heating(
 ) -> Result<BrillouinHeatingField, Error> {
     let (mut report, diss) =
         optomechanics_with_stokes_meshes_core(opt_mesh, opt_result, stokes, mech_mesh, mech_result, opts)?;
-    let mech_disc = discretise(mech_mesh)?;
+    let mech_disc = crate::resolve_result_mixed(mech_mesh, mech_result)?;
     let nv = diss.m_v_p1.len();
     let nc = diss.phys_cells.len();
-    let nloc_p1 = diss.dim + 1;
+    let nloc_p1 = mech_disc.max_lagrange_nloc(LagrangeSpace::Order1);
 
     let Some(g_b_report) = report.sbs_gain_w_inv_m_inv.filter(|&g| g.is_finite() && g >= 0.0) else {
         return Err(Error::invalid(
@@ -2614,86 +2751,105 @@ pub fn track_mode_index(
         return Err(Error::invalid("track_mode_index: candidate SolveResult has no solutions"));
     }
 
-    let disc = discretise(mesh)?;
-    let geo = geometry(&disc);
+    let disc = crate::resolve_result_mixed(mesh, reference)?;
     let nc = disc.n_cells();
-    let ref_order = reference.field_sample_order();
-    let cand_order = candidate.field_sample_order();
+    let isos: Vec<IsoparametricCell> = (0..nc).map(|ci| IsoparametricCell::from_mesh(&disc, ci)).collect();
     let outside: BTreeSet<i32> = FieldFrame::of(reference).map(|f| f.outside.into_iter().collect()).unwrap_or_default();
 
-    let extract_vec_cell = |res: &SolveResult, sol: &Solution, order: usize| -> Result<Vec<[C; 3]>, Error> {
+    let extract_vec_cell = |res: &SolveResult, sol: &Solution| -> Result<(Vec<[C; 3]>, LagrangeSpace, usize), Error> {
         if res.physics == "sms" {
-            extract_mechanical_cell_u(&disc, order, sol)
+            let sp = infer_solution_space(&disc, sol, res, &["ux", "uz", "uy"], &["ux", "Re ux", "uz"])?;
+            let (u, stride) = extract_mechanical_cell_u(&disc, sp, sol)?;
+            Ok((u, sp, stride))
         } else if res.physics == "ems" {
+            let sp = infer_solution_space(&disc, sol, res, &["Ex", "Ez", "Ey"], &["Ex", "Re Ex", "Ez"])?;
             let is_real_wg = res.study == "modes"
                 && sol.cell_fields.iter().find(|f| f.name == "Ey").is_some_and(|f| f.im.is_empty());
-            extract_optical_cell_e(&disc, order, sol, is_real_wg)
+            let (e, stride) = extract_optical_cell_e(&disc, sp, sol, is_real_wg)?;
+            Ok((e, sp, stride))
         } else {
-            let nloc = disc.nloc(order);
-            let total = nc * nloc;
+            let ord = res.field_sample_order();
+            let sp = if ord <= 1 { LagrangeSpace::Order1 } else { LagrangeSpace::Order2Serendipity };
+            let stride = disc.max_lagrange_nloc(sp);
+            let total = nc * stride;
             if let Some(cf) = sol.cell_fields.first() {
-                if cf.re.len() == total {
-                    return Ok((0..total)
+                if cf.re.len() == total && cf.nloc == stride {
+                    let out = (0..total)
                         .map(|i| [c(cf.re[i], cf.im.get(i).copied().unwrap_or(0.0)), c(0.0, 0.0), c(0.0, 0.0)])
-                        .collect());
+                        .collect();
+                    return Ok((out, sp, stride));
                 }
             }
             if let Some(f) = sol.fields.first() {
-                if f.values.len() == disc.n_dofs(order) {
-                    let cv = femcore::fem::cell_values_at_nodes(&disc, &f.values, order);
-                    return Ok(cv.into_iter().map(|v| [c(v, 0.0), c(0.0, 0.0), c(0.0, 0.0)]).collect());
+                if let Some(cv) = scatter_nodal_to_cell(&disc, sp, stride, sol, &f.name, &f.name) {
+                    let out = cv.into_iter().map(|z| [z, c(0.0, 0.0), c(0.0, 0.0)]).collect();
+                    return Ok((out, sp, stride));
                 }
             }
             Err(Error::invalid(format!("track_mode_index: unsupported physics '{}'", res.physics)))
         }
     };
 
-    let ref_cell = extract_vec_cell(reference, ref_sol, ref_order)?;
-    let nloc_ref = disc.nloc(ref_order);
-    let nloc_cand = disc.nloc(cand_order);
-    let q_order = (ref_order + cand_order).max(2);
-    let qr = quad_rule(disc.dim, q_order);
-    let n_ref: Vec<Vec<f64>> = qr.lam.iter().map(|l| shape(l, ref_order).0).collect();
-    let n_cand: Vec<Vec<f64>> = qr.lam.iter().map(|l| shape(l, cand_order).0).collect();
+    let (ref_cell, ref_space, ref_stride) = extract_vec_cell(reference, ref_sol)?;
+    let cand_order = candidate.field_sample_order();
+    let q_order = (ref_space.order() + cand_order).max(2);
+    let (q_pts_by_ct, q_ref_by_ct) = make_vol_quad_tables(disc.dim, q_order, ref_space);
 
-    let eval_mode_pts = |cell_vals: &[[C; 3]], nloc: usize, basis: &[Vec<f64>]| -> (Vec<[C; 3]>, Vec<f64>, f64) {
-        let nq = qr.w.len();
-        let mut pts = Vec::with_capacity(nc * nq);
-        let mut wts = Vec::with_capacity(nc * nq);
-        let mut norm_sq = 0.0_f64;
-        for ci in 0..nc {
-            if outside.contains(&disc.cell_labels[ci]) {
-                continue;
-            }
-            let base = ci * nloc;
-            for (q, &wq) in qr.w.iter().enumerate() {
-                let mut v = [c(0.0, 0.0); 3];
-                for a in 0..nloc {
-                    let na = basis[q][a];
-                    let ca = cell_vals[base + a];
-                    v[0] += ca[0] * na;
-                    v[1] += ca[1] * na;
-                    v[2] += ca[2] * na;
+    let eval_mode_pts =
+        |cell_vals: &[[C; 3]], stride: usize, n_by_ct: &[Vec<Vec<f64>>; 5]| -> (Vec<[C; 3]>, Vec<f64>, f64) {
+            let mut pts = Vec::new();
+            let mut wts = Vec::new();
+            let mut norm_sq = 0.0_f64;
+            let mut jsh = Vec::new();
+            let mut jdxi = Vec::new();
+            for (ci, iso) in isos.iter().enumerate().take(nc) {
+                if outside.contains(&disc.cell_labels[ci]) {
+                    continue;
                 }
-                let wt = geo.vol[ci] * wq;
-                norm_sq += wt * (v[0].norm_sqr() + v[1].norm_sqr() + v[2].norm_sqr());
-                pts.push(v);
-                wts.push(wt);
+                let ct = disc.cell_type(ci);
+                let idx = ct.code() as usize;
+                let q_pts = &q_pts_by_ct[idx];
+                let q_ns = &n_by_ct[idx];
+                let base = ci * stride;
+                for (q, &(xi, wq)) in q_pts.iter().enumerate() {
+                    let jac = iso.eval_into(&xi, &mut jsh, &mut jdxi);
+                    let mut v = [c(0.0, 0.0); 3];
+                    for (a, &na) in q_ns[q].iter().enumerate() {
+                        let ca = cell_vals[base + a];
+                        v[0] += ca[0] * na;
+                        v[1] += ca[1] * na;
+                        v[2] += ca[2] * na;
+                    }
+                    let wt = jac.det.abs() * wq;
+                    norm_sq += wt * (v[0].norm_sqr() + v[1].norm_sqr() + v[2].norm_sqr());
+                    pts.push(v);
+                    wts.push(wt);
+                }
             }
-        }
-        (pts, wts, norm_sq)
-    };
+            (pts, wts, norm_sq)
+        };
 
-    let (ref_pts, wts, ref_norm_sq) = eval_mode_pts(&ref_cell, nloc_ref, &n_ref);
+    let (ref_pts, wts, ref_norm_sq) = eval_mode_pts(&ref_cell, ref_stride, &q_ref_by_ct);
     if !(ref_norm_sq > 0.0 && ref_norm_sq.is_finite()) {
         return Ok((ref_mode_idx.min(candidate.solutions.len() - 1), 0.0));
     }
 
+    let space_key = |sp: LagrangeSpace| -> u8 {
+        match sp {
+            LagrangeSpace::Order1 => 0,
+            LagrangeSpace::Order2Serendipity => 1,
+            LagrangeSpace::Order2Tensor => 2,
+        }
+    };
     let mut best_idx = 0usize;
     let mut best_overlap = -1.0_f64;
+    let mut cand_tables: BTreeMap<u8, [Vec<Vec<f64>>; 5]> = BTreeMap::new();
     for (j, cand_sol) in candidate.solutions.iter().enumerate() {
-        let cand_cell = extract_vec_cell(candidate, cand_sol, cand_order)?;
-        let (cand_pts, _, cand_norm_sq) = eval_mode_pts(&cand_cell, nloc_cand, &n_cand);
+        let (cand_cell, cand_space, cand_stride) = extract_vec_cell(candidate, cand_sol)?;
+        let n_by_ct = cand_tables
+            .entry(space_key(cand_space))
+            .or_insert_with(|| make_vol_quad_tables(disc.dim, q_order, cand_space).1);
+        let (cand_pts, _, cand_norm_sq) = eval_mode_pts(&cand_cell, cand_stride, n_by_ct);
         if !(cand_norm_sq > 0.0 && cand_norm_sq.is_finite()) {
             continue;
         }
@@ -2761,5 +2917,271 @@ impl Analysis for OptomechanicsAnalysis {
         Err(Error::invalid(
             "optomechanics analysis requires both optical ('ems') and mechanical ('sms') results (run via Engine::analyse_with or pass 'mechanical_result' / 'optical_result' in params)",
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use femcore::mesh::cells::CellMesh;
+    use nyx_physics::CellField;
+
+    #[test]
+    fn mixed_2d_tri_quad_and_3d_hex_prism_optomechanics_exact() {
+        let mut p11 = [[0.0_f64; 6]; 6];
+        p11[0][0] = 0.1;
+
+        let f_opt = 200.0e12;
+        let omega_opt = 2.0 * PI * f_opt;
+        let f_mech = 2.0e9;
+        let rho_si = 2330.0;
+        let eps_si = 12.0;
+        let eps_clad = 2.0;
+        let e0 = 1.0e5;
+        let alpha = 1.0e-3; // u_x = alpha * x -> S_xx = alpha
+
+        // 1. 2D Tri + Quad: Core Quad [0, 1 um]^2 (dom 1), Clad two Tris [1 um, 2 um] x [0, 1 um] (dom 2)
+        let l = 1.0e-6;
+        let ly = 2.0e-6;
+        let mut cm2 = CellMesh::<2>::new();
+        cm2.points = vec![[0.0, 0.0], [l, 0.0], [2.0 * l, 0.0], [0.0, l], [l, l], [2.0 * l, l]];
+        cm2.push_cell(CellType::Quad, &[0, 1, 4, 3], 1);
+        cm2.push_cell(CellType::Tri, &[1, 2, 4], 2);
+        cm2.push_cell(CellType::Tri, &[2, 5, 4], 2);
+        let md2 = MixedDiscretisation::from_cell_mesh(&cm2).unwrap();
+        let stride2 = md2.max_lagrange_nloc(LagrangeSpace::Order1);
+        assert_eq!(stride2, 4);
+        let nc2 = md2.n_cells();
+        let mut ex2 = vec![f64::NAN; nc2 * stride2];
+        let mut z2 = vec![f64::NAN; nc2 * stride2];
+        let mut ux2 = vec![f64::NAN; nc2 * stride2];
+        for ci in 0..nc2 {
+            let vs = md2.cell(ci);
+            for (a, &vi) in vs.iter().enumerate() {
+                ex2[ci * stride2 + a] = e0;
+                z2[ci * stride2 + a] = 0.0;
+                ux2[ci * stride2 + a] = alpha * md2.point(vi as usize)[0];
+            }
+        }
+        let opt_res2 = SolveResult {
+            physics: "ems".into(),
+            study: "modes".into(),
+            dim: 2,
+            order: 1,
+            solutions: vec![Solution {
+                value: Some(f_opt),
+                cell_fields: vec![
+                    CellField {
+                        name: "Ex".into(),
+                        unit: "V/m".into(),
+                        nloc: stride2,
+                        re: ex2,
+                        im: vec![],
+                        sample_order: Some(1),
+                    },
+                    CellField {
+                        name: "Ez".into(),
+                        unit: "V/m".into(),
+                        nloc: stride2,
+                        re: z2.clone(),
+                        im: vec![],
+                        sample_order: Some(1),
+                    },
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mech_res2 = SolveResult {
+            physics: "sms".into(),
+            study: "eigenfrequency".into(),
+            dim: 2,
+            order: 1,
+            solutions: vec![Solution {
+                value: Some(f_mech),
+                cell_fields: vec![
+                    CellField {
+                        name: "ux".into(),
+                        unit: "m".into(),
+                        nloc: stride2,
+                        re: ux2,
+                        im: vec![],
+                        sample_order: Some(1),
+                    },
+                    CellField {
+                        name: "uz".into(),
+                        unit: "m".into(),
+                        nloc: stride2,
+                        re: z2,
+                        im: vec![],
+                        sample_order: Some(1),
+                    },
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut opts2 = OptomechanicsOptions {
+            length_m: ly,
+            optical_freq_hz: Some(f_opt),
+            opt_domain_names: [(1, "Core".into()), (2, "Clad".into())].into_iter().collect(),
+            mech_domain_names: [(1, "Core".into())].into_iter().collect(),
+            ..Default::default()
+        };
+        opts2.domain_materials.insert(
+            "Core".into(),
+            OptomechanicsDomainMat {
+                eps_r: iso_tensor(eps_si),
+                photoelastic: Some(p11),
+                rho: rho_si,
+                ..Default::default()
+            },
+        );
+        opts2.domain_materials.insert(
+            "Clad".into(),
+            OptomechanicsDomainMat { eps_r: iso_tensor(eps_clad), photoelastic: None, rho: 0.0, ..Default::default() },
+        );
+
+        let m2 = Mesh::D2(cm2);
+        let rep2 = optomechanics_with_meshes(&m2, &opt_res2, &m2, &mech_res2, &opts2).unwrap();
+        let v_core2 = l * l * ly;
+        let want_u2 = EPS0 * (eps_si + eps_clad) * e0 * e0 * v_core2;
+        let want_meff2 = rho_si * v_core2 / 3.0;
+        let u_max2 = alpha * l;
+        // Core normalized u/u_max = x/L -> S_xx = 1/L; pe_int = -(eps_si^2 * p11 * S_xx) * eps0 * E0^2 * V_core
+        let pe_int2 = -(eps_si * eps_si * 0.1 * (1.0 / l)) * EPS0 * e0 * e0 * v_core2;
+        let want_g_pe2 = pe_int2 * (-omega_opt / (2.0 * want_u2));
+        // MB at x = L: u_n = 1.0, e_par = 0, d_perp_1 = eps0 * eps_si * E0, d_perp_2 = eps0 * eps_clad * E0
+        let d_prod2 = (EPS0 * eps_clad * e0) * (EPS0 * eps_si * e0);
+        let surf_dens2 = -d_prod2 * (1.0 / (EPS0 * eps_si) - 1.0 / (EPS0 * eps_clad));
+        let mb_int2 = 1.0 * surf_dens2 * (l * ly);
+        let want_g_mb2 = mb_int2 * (-omega_opt / (2.0 * want_u2));
+        let _ = u_max2;
+        assert!((rep2.u_opt_j - want_u2).abs() < 1e-12 * want_u2);
+        assert!((rep2.m_eff_kg - want_meff2).abs() < 1e-12 * want_meff2);
+        assert!((rep2.g_om_pe_rad_s_per_m - want_g_pe2).abs() < 1e-12 * want_g_pe2.abs());
+        assert!((rep2.g_om_mb_rad_s_per_m - want_g_mb2).abs() < 1e-12 * want_g_mb2.abs());
+
+        // 2. 3D Hex + Prism: Core Hex [0, L]^3 (dom 1), Clad 2 Prisms [L, 2L] x [0, L] x [0, L] (dom 2)
+        let mut cm3 = CellMesh::<3>::new();
+        cm3.points = vec![
+            [0.0, 0.0, 0.0],
+            [l, 0.0, 0.0],
+            [l, l, 0.0],
+            [0.0, l, 0.0],
+            [0.0, 0.0, l],
+            [l, 0.0, l],
+            [l, l, l],
+            [0.0, l, l],
+            [2.0 * l, 0.0, 0.0],
+            [2.0 * l, l, 0.0],
+            [2.0 * l, 0.0, l],
+            [2.0 * l, l, l],
+        ];
+        cm3.push_cell(CellType::Hex, &[0, 1, 2, 3, 4, 5, 6, 7], 1);
+        cm3.push_cell(CellType::Prism, &[1, 8, 9, 5, 10, 11], 2);
+        cm3.push_cell(CellType::Prism, &[1, 9, 2, 5, 11, 6], 2);
+        let md3 = MixedDiscretisation::from_cell_mesh(&cm3).unwrap();
+        let stride3 = md3.max_lagrange_nloc(LagrangeSpace::Order1);
+        assert_eq!(stride3, 8);
+        let nc3 = md3.n_cells();
+        let mut ex3 = vec![f64::NAN; nc3 * stride3];
+        let mut z3 = vec![f64::NAN; nc3 * stride3];
+        let mut ux3 = vec![f64::NAN; nc3 * stride3];
+        for ci in 0..nc3 {
+            let vs = md3.cell(ci);
+            for (a, &vi) in vs.iter().enumerate() {
+                ex3[ci * stride3 + a] = e0;
+                z3[ci * stride3 + a] = 0.0;
+                ux3[ci * stride3 + a] = alpha * md3.point3(vi as usize)[0];
+            }
+        }
+        let opt_res3 = SolveResult {
+            physics: "ems".into(),
+            study: "cavity".into(),
+            dim: 3,
+            order: 1,
+            solutions: vec![Solution {
+                value: Some(f_opt),
+                cell_fields: vec![
+                    CellField {
+                        name: "Ex".into(),
+                        unit: "V/m".into(),
+                        nloc: stride3,
+                        re: ex3,
+                        im: vec![],
+                        sample_order: Some(1),
+                    },
+                    CellField {
+                        name: "Ey".into(),
+                        unit: "V/m".into(),
+                        nloc: stride3,
+                        re: z3.clone(),
+                        im: vec![],
+                        sample_order: Some(1),
+                    },
+                    CellField {
+                        name: "Ez".into(),
+                        unit: "V/m".into(),
+                        nloc: stride3,
+                        re: z3.clone(),
+                        im: vec![],
+                        sample_order: Some(1),
+                    },
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mech_res3 = SolveResult {
+            physics: "sms".into(),
+            study: "eigenfrequency".into(),
+            dim: 3,
+            order: 1,
+            solutions: vec![Solution {
+                value: Some(f_mech),
+                cell_fields: vec![
+                    CellField {
+                        name: "ux".into(),
+                        unit: "m".into(),
+                        nloc: stride3,
+                        re: ux3,
+                        im: vec![],
+                        sample_order: Some(1),
+                    },
+                    CellField {
+                        name: "uy".into(),
+                        unit: "m".into(),
+                        nloc: stride3,
+                        re: z3.clone(),
+                        im: vec![],
+                        sample_order: Some(1),
+                    },
+                    CellField {
+                        name: "uz".into(),
+                        unit: "m".into(),
+                        nloc: stride3,
+                        re: z3,
+                        im: vec![],
+                        sample_order: Some(1),
+                    },
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let m3 = Mesh::D3(cm3);
+        let rep3 = optomechanics_with_meshes(&m3, &opt_res3, &m3, &mech_res3, &opts2).unwrap();
+        let v_core3 = l * l * l;
+        let want_u3 = EPS0 * (eps_si + eps_clad) * e0 * e0 * v_core3;
+        let want_meff3 = rho_si * v_core3 / 3.0;
+        let pe_int3 = -(eps_si * eps_si * 0.1 * (1.0 / l)) * EPS0 * e0 * e0 * v_core3;
+        let want_g_pe3 = pe_int3 * (-omega_opt / (2.0 * want_u3));
+        let mb_int3 = 1.0 * surf_dens2 * (l * l);
+        let want_g_mb3 = mb_int3 * (-omega_opt / (2.0 * want_u3));
+        assert!((rep3.u_opt_j - want_u3).abs() < 1e-12 * want_u3);
+        assert!((rep3.m_eff_kg - want_meff3).abs() < 1e-12 * want_meff3);
+        assert!((rep3.g_om_pe_rad_s_per_m - want_g_pe3).abs() < 1e-12 * want_g_pe3.abs());
+        assert!((rep3.g_om_mb_rad_s_per_m - want_g_mb3).abs() < 1e-12 * want_g_mb3.abs());
     }
 }

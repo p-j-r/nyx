@@ -43,11 +43,18 @@ const fn digit(b: u8) -> u8 {
 pub const fn hex(s: &str) -> Rgb {
     let b = s.as_bytes();
     assert!(b.len() == 7 && b[0] == b'#');
-    [digit(b[1]) * 16 + digit(b[2]), digit(b[3]) * 16 + digit(b[4]), digit(b[5]) * 16 + digit(b[6])]
+    [
+        digit(b[1]) * 16 + digit(b[2]),
+        digit(b[3]) * 16 + digit(b[4]),
+        digit(b[5]) * 16 + digit(b[6]),
+    ]
 }
 
 const fn pair(light: &str, dark: &str) -> Pair {
-    Pair { light: hex(light), dark: hex(dark) }
+    Pair {
+        light: hex(light),
+        dark: hex(dark),
+    }
 }
 
 /// window background
@@ -157,12 +164,28 @@ pub const SYNTAX_ROLES: [(&str, Pair); 11] = [
 ];
 
 /// Eight region colours for the dark canvas (the default canvas, also in a light window). Any two can touch: checked with all pairs.
-pub const REGIONS_ON_DARK_CANVAS: [Rgb; 8] =
-    [hex("#2B60C2"), hex("#109EC6"), hex("#C83220"), hex("#A68729"), hex("#9D71F3"), hex("#C67294"), hex("#2A7D40"), hex("#9D399B")];
+pub const REGIONS_ON_DARK_CANVAS: [Rgb; 8] = [
+    hex("#2B60C2"),
+    hex("#109EC6"),
+    hex("#C83220"),
+    hex("#A68729"),
+    hex("#9D71F3"),
+    hex("#C67294"),
+    hex("#2A7D40"),
+    hex("#9D399B"),
+];
 
 /// Eight region colours for the light canvas (only when Settings says the canvas follows a light theme).
-pub const REGIONS_ON_LIGHT_CANVAS: [Rgb; 8] =
-    [hex("#B69AF8"), hex("#E64F65"), hex("#9B084D"), hex("#2A81C2"), hex("#BD9D0D"), hex("#1F7C13"), hex("#5F36A1"), hex("#46BEBB")];
+pub const REGIONS_ON_LIGHT_CANVAS: [Rgb; 8] = [
+    hex("#B69AF8"),
+    hex("#E64F65"),
+    hex("#9B084D"),
+    hex("#2A81C2"),
+    hex("#BD9D0D"),
+    hex("#1F7C13"),
+    hex("#5F36A1"),
+    hex("#46BEBB"),
+];
 
 /// The region palette for the canvas that is drawn.
 pub fn regions(canvas: Mode) -> &'static [Rgb; 8] {
@@ -182,7 +205,11 @@ mod tests {
     fn lin(c: Rgb) -> [f64; 3] {
         c.map(|v| {
             let v = f64::from(v) / 255.0;
-            if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
         })
     }
 
@@ -200,11 +227,23 @@ mod tests {
         let l = (0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b).cbrt();
         let m = (0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b).cbrt();
         let s = (0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b).cbrt();
-        [0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s, 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s, 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s]
+        [
+            0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+            1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+            0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s,
+        ]
     }
 
-    const PROTAN: [[f64; 3]; 3] = [[0.152286, 1.052583, -0.204868], [0.114503, 0.786281, 0.099216], [-0.003882, -0.048116, 1.051998]];
-    const DEUTAN: [[f64; 3]; 3] = [[0.367322, 0.860646, -0.227968], [0.280085, 0.672501, 0.047413], [-0.011820, 0.042940, 0.968881]];
+    const PROTAN: [[f64; 3]; 3] = [
+        [0.152286, 1.052583, -0.204868],
+        [0.114503, 0.786281, 0.099216],
+        [-0.003882, -0.048116, 1.051998],
+    ];
+    const DEUTAN: [[f64; 3]; 3] = [
+        [0.367322, 0.860646, -0.227968],
+        [0.280085, 0.672501, 0.047413],
+        [-0.011820, 0.042940, 0.968881],
+    ];
 
     fn simulate(c: Rgb, m: &[[f64; 3]; 3]) -> [f64; 3] {
         let v = lin(c);
@@ -258,7 +297,13 @@ mod tests {
             ("accent", ACCENT, "tint", TINT, 4.5),
             ("on_accent", ON_ACCENT, "accent", ACCENT, 4.5),
             ("on_activity", ON_ACTIVITY, "activity", ACTIVITY, 4.5),
-            ("activity_text", ACTIVITY_TEXT, "activity_tint", ACTIVITY_TINT, 4.5),
+            (
+                "activity_text",
+                ACTIVITY_TEXT,
+                "activity_tint",
+                ACTIVITY_TINT,
+                4.5,
+            ),
             ("activity_text", ACTIVITY_TEXT, "page", PAGE, 4.5),
             ("success", SUCCESS, "page", PAGE, 4.5),
             ("success", SUCCESS, "card", CARD, 4.5),
@@ -268,11 +313,20 @@ mod tests {
             ("control_edge", CONTROL_EDGE, "card", CARD, 3.0),
             ("control_edge_high", CONTROL_EDGE_HIGH, "page", PAGE, 4.5),
             ("control_edge_high", CONTROL_EDGE_HIGH, "card", CARD, 4.5),
-            ("control_edge_high", CONTROL_EDGE_HIGH, "raised", RAISED, 4.5),
+            (
+                "control_edge_high",
+                CONTROL_EDGE_HIGH,
+                "raised",
+                RAISED,
+                4.5,
+            ),
             ("text", TEXT, "chip", CHIP, 7.0),
             ("text", TEXT, "canvas", CANVAS, 7.0),
         ];
-        table.iter().map(|(fa, a, fb, b, min)| (*fa, g(*a), *fb, g(*b), *min)).collect()
+        table
+            .iter()
+            .map(|(fa, a, fb, b, min)| (*fa, g(*a), *fb, g(*b), *min))
+            .collect()
     }
 
     #[test]
@@ -293,32 +347,62 @@ mod tests {
     fn region_palettes_reproduce_the_validator_numbers() {
         // recorded with validate_palette.py --pairs all on 2026-11-17: dark CVD 6.7 and normal 15.8, light CVD 8.8 and normal 18.4
         let (cvd, normal) = worst(&REGIONS_ON_DARK_CANVAS);
-        assert!((cvd - 6.7).abs() < 0.1 && (normal - 15.8).abs() < 0.1, "dark: {cvd:.2} {normal:.2}");
+        assert!(
+            (cvd - 6.7).abs() < 0.1 && (normal - 15.8).abs() < 0.1,
+            "dark: {cvd:.2} {normal:.2}"
+        );
         let (cvd, normal) = worst(&REGIONS_ON_LIGHT_CANVAS);
-        assert!((cvd - 8.8).abs() < 0.1 && (normal - 18.4).abs() < 0.1, "light: {cvd:.2} {normal:.2}");
+        assert!(
+            (cvd - 8.8).abs() < 0.1 && (normal - 18.4).abs() < 0.1,
+            "light: {cvd:.2} {normal:.2}"
+        );
     }
 
     #[test]
     fn any_two_regions_can_be_told_apart() {
         // the floors of the validator: colour-blind 6 (the band from 6 to 8 is legal only with a number chip and a legend, which every region has),
         // normal vision 15; all pairs, because any two regions can touch
-        for (name, p) in [("dark", &REGIONS_ON_DARK_CANVAS), ("light", &REGIONS_ON_LIGHT_CANVAS)] {
+        for (name, p) in [
+            ("dark", &REGIONS_ON_DARK_CANVAS),
+            ("light", &REGIONS_ON_LIGHT_CANVAS),
+        ] {
             let (cvd, normal) = worst(p);
-            assert!(cvd >= 6.0, "{name}: worst protan or deutan distance {cvd:.2} < 6");
-            assert!(normal >= 15.0, "{name}: worst normal-vision distance {normal:.2} < 15");
+            assert!(
+                cvd >= 6.0,
+                "{name}: worst protan or deutan distance {cvd:.2} < 6"
+            );
+            assert!(
+                normal >= 15.0,
+                "{name}: worst normal-vision distance {normal:.2} < 15"
+            );
         }
     }
 
     #[test]
     fn the_grey_of_the_far_regions_is_apart_from_every_hue_and_from_the_canvas() {
-        for (mode, set) in [(Mode::Dark, &REGIONS_ON_DARK_CANVAS), (Mode::Light, &REGIONS_ON_LIGHT_CANVAS)] {
+        for (mode, set) in [
+            (Mode::Dark, &REGIONS_ON_DARK_CANVAS),
+            (Mode::Light, &REGIONS_ON_LIGHT_CANVAS),
+        ] {
             let grey = REGION_GREY.get(mode);
-            assert!(contrast(grey, CANVAS.get(mode)) >= 3.0, "{mode:?}: grey on the canvas is {:.2}:1", contrast(grey, CANVAS.get(mode)));
+            assert!(
+                contrast(grey, CANVAS.get(mode)) >= 3.0,
+                "{mode:?}: grey on the canvas is {:.2}:1",
+                contrast(grey, CANVAS.get(mode))
+            );
             for c in set {
                 for m in [&PROTAN, &DEUTAN] {
-                    assert!(delta_e(grey, *c, Some(m)) >= 6.0, "{mode:?} {c:?}: grey is too near for a colour-blind reader ({:.1})", delta_e(grey, *c, Some(m)));
+                    assert!(
+                        delta_e(grey, *c, Some(m)) >= 6.0,
+                        "{mode:?} {c:?}: grey is too near for a colour-blind reader ({:.1})",
+                        delta_e(grey, *c, Some(m))
+                    );
                 }
-                assert!(delta_e(grey, *c, None) >= 12.0, "{mode:?} {c:?}: grey too near ({:.1})", delta_e(grey, *c, None));
+                assert!(
+                    delta_e(grey, *c, None) >= 12.0,
+                    "{mode:?} {c:?}: grey too near ({:.1})",
+                    delta_e(grey, *c, None)
+                );
             }
             assert!(oklch(grey).1 <= 0.03, "grey must stay neutral");
         }
@@ -326,11 +410,20 @@ mod tests {
 
     #[test]
     fn region_colours_stay_in_the_lightness_band_and_keep_their_chroma() {
-        for (name, p, lo, hi) in [("dark", &REGIONS_ON_DARK_CANVAS, 0.48, 0.67), ("light", &REGIONS_ON_LIGHT_CANVAS, 0.43, 0.77)] {
+        for (name, p, lo, hi) in [
+            ("dark", &REGIONS_ON_DARK_CANVAS, 0.48, 0.67),
+            ("light", &REGIONS_ON_LIGHT_CANVAS, 0.43, 0.77),
+        ] {
             for c in p {
                 let (l, ch) = oklch(*c);
-                assert!(l >= lo && l <= hi, "{name} {c:?}: L {l:.3} outside {lo}-{hi}");
-                assert!(ch >= 0.10, "{name} {c:?}: chroma {ch:.3} < 0.10 reads as grey");
+                assert!(
+                    l >= lo && l <= hi,
+                    "{name} {c:?}: L {l:.3} outside {lo}-{hi}"
+                );
+                assert!(
+                    ch >= 0.10,
+                    "{name} {c:?}: chroma {ch:.3} < 0.10 reads as grey"
+                );
             }
         }
     }
@@ -339,7 +432,13 @@ mod tests {
     fn neutrals_keep_their_chroma_low() {
         // the plum cast lives in text, accent and tint; the neutrals stay (almost) neutral (0.026 in the rule; the measured values round to it, so 0.0265)
         for mode in [Mode::Light, Mode::Dark] {
-            for (name, p) in [("page", PAGE), ("card", CARD), ("raised", RAISED), ("separator", SEPARATOR), ("canvas", CANVAS)] {
+            for (name, p) in [
+                ("page", PAGE),
+                ("card", CARD),
+                ("raised", RAISED),
+                ("separator", SEPARATOR),
+                ("canvas", CANVAS),
+            ] {
                 let (_, ch) = oklch(p.get(mode));
                 assert!(ch <= 0.0265, "{mode:?} {name}: chroma {ch:.3} > 0.026");
             }
@@ -352,15 +451,21 @@ mod tests {
         for (name, p) in SYNTAX_ROLES {
             let c_light = contrast(p.get(Mode::Light), CARD.get(Mode::Light));
             if c_light < 4.5 {
-                bad.push(format!("Light: syntax.{name} on card is {c_light:.2}:1, needs 4.5"));
+                bad.push(format!(
+                    "Light: syntax.{name} on card is {c_light:.2}:1, needs 4.5"
+                ));
             }
             let c_dark_card = contrast(p.get(Mode::Dark), CARD.get(Mode::Dark));
             if c_dark_card < 4.5 {
-                bad.push(format!("Dark: syntax.{name} on card is {c_dark_card:.2}:1, needs 4.5"));
+                bad.push(format!(
+                    "Dark: syntax.{name} on card is {c_dark_card:.2}:1, needs 4.5"
+                ));
             }
             let c_dark_canvas = contrast(p.get(Mode::Dark), CANVAS.get(Mode::Dark));
             if c_dark_canvas < 4.5 {
-                bad.push(format!("Dark: syntax.{name} on canvas is {c_dark_canvas:.2}:1, needs 4.5"));
+                bad.push(format!(
+                    "Dark: syntax.{name} on canvas is {c_dark_canvas:.2}:1, needs 4.5"
+                ));
             }
         }
         assert!(bad.is_empty(), "{}", bad.join("\n"));
@@ -368,24 +473,58 @@ mod tests {
 
     #[test]
     fn the_constants_equal_tokens_json() {
-        let doc: serde_json::Value = serde_json::from_str(include_str!("../../../docs/ux/tokens.json")).expect("tokens.json is JSON");
+        let doc: serde_json::Value =
+            serde_json::from_str(include_str!("../../../docs/ux/tokens.json"))
+                .expect("tokens.json is JSON");
         let roles = doc["roles"].as_object().expect("roles");
-        assert_eq!(roles.len(), ROLES.len(), "a role was added or removed on one side only");
+        assert_eq!(
+            roles.len(),
+            ROLES.len(),
+            "a role was added or removed on one side only"
+        );
         let h = |r: Rgb| format!("#{:02X}{:02X}{:02X}", r[0], r[1], r[2]);
         for (name, p) in ROLES {
             let j = &roles[name];
-            assert_eq!(j["light"].as_str().map(str::to_uppercase), Some(h(p.light)), "{name} light");
-            assert_eq!(j["dark"].as_str().map(str::to_uppercase), Some(h(p.dark)), "{name} dark");
+            assert_eq!(
+                j["light"].as_str().map(str::to_uppercase),
+                Some(h(p.light)),
+                "{name} light"
+            );
+            assert_eq!(
+                j["dark"].as_str().map(str::to_uppercase),
+                Some(h(p.dark)),
+                "{name} dark"
+            );
         }
         let syntax = doc["syntax"].as_object().expect("syntax");
-        assert_eq!(syntax.len(), SYNTAX_ROLES.len(), "a syntax role was added or removed on one side only");
+        assert_eq!(
+            syntax.len(),
+            SYNTAX_ROLES.len(),
+            "a syntax role was added or removed on one side only"
+        );
         for (name, p) in SYNTAX_ROLES {
             let j = &syntax[name];
-            assert_eq!(j["light"].as_str().map(str::to_uppercase), Some(h(p.light)), "syntax.{name} light");
-            assert_eq!(j["dark"].as_str().map(str::to_uppercase), Some(h(p.dark)), "syntax.{name} dark");
+            assert_eq!(
+                j["light"].as_str().map(str::to_uppercase),
+                Some(h(p.light)),
+                "syntax.{name} light"
+            );
+            assert_eq!(
+                j["dark"].as_str().map(str::to_uppercase),
+                Some(h(p.dark)),
+                "syntax.{name} dark"
+            );
         }
-        for (key, p) in [("regions_on_dark_canvas", &REGIONS_ON_DARK_CANVAS), ("regions_on_light_canvas", &REGIONS_ON_LIGHT_CANVAS)] {
-            let list: Vec<String> = doc["data"][key].as_array().expect(key).iter().map(|v| v.as_str().unwrap().to_uppercase()).collect();
+        for (key, p) in [
+            ("regions_on_dark_canvas", &REGIONS_ON_DARK_CANVAS),
+            ("regions_on_light_canvas", &REGIONS_ON_LIGHT_CANVAS),
+        ] {
+            let list: Vec<String> = doc["data"][key]
+                .as_array()
+                .expect(key)
+                .iter()
+                .map(|v| v.as_str().unwrap().to_uppercase())
+                .collect();
             let mine: Vec<String> = p.iter().map(|c| h(*c)).collect();
             assert_eq!(list, mine, "{key}");
         }

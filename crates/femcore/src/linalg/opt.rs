@@ -13,7 +13,7 @@
 
 use crate::linalg::csr::Csr;
 use crate::linalg::direct::{Definiteness, ShiftedFactorization, ShiftedSolver, SolverError};
-use crate::linalg::scalar::{C64, Scalar};
+use crate::linalg::scalar::{Scalar, C64};
 use crate::linalg::vecops::dotc;
 
 fn dot(a: &[f64], b: &[f64]) -> f64 {
@@ -72,7 +72,14 @@ pub struct MinOptions {
 
 impl Default for MinOptions {
     fn default() -> Self {
-        Self { gtol: 1e-8, ftol: 0.0, max_it: 1000, memory: 10, c1: 1e-4, c2: 0.9 }
+        Self {
+            gtol: 1e-8,
+            ftol: 0.0,
+            max_it: 1000,
+            memory: 10,
+            c1: 1e-4,
+            c2: 0.9,
+        }
     }
 }
 
@@ -120,13 +127,17 @@ fn wolfe_search(
         // the sufficient-decrease test is relaxed by a rounding allowance, otherwise the search fails once the
         // expected decrease is below the resolution of `f` (flat minima, tight gradient tolerances)
         if f > f0 + c1 * a * dg0 + round || (i > 0 && f >= f_prev + round) {
-            return zoom(&mut eval, a_prev, f_prev, dg_prev, a, f, dg, f0, dg0, c1, c2, round, x_new, g_new);
+            return zoom(
+                &mut eval, a_prev, f_prev, dg_prev, a, f, dg, f0, dg0, c1, c2, round, x_new, g_new,
+            );
         }
         if dg.abs() <= -c2 * dg0 {
             return Some((a, f));
         }
         if dg >= 0.0 {
-            return zoom(&mut eval, a, f, dg, a_prev, f_prev, dg_prev, f0, dg0, c1, c2, round, x_new, g_new);
+            return zoom(
+                &mut eval, a, f, dg, a_prev, f_prev, dg_prev, f0, dg0, c1, c2, round, x_new, g_new,
+            );
         }
         a_prev = a;
         f_prev = f;
@@ -201,7 +212,15 @@ pub fn lbfgs(fg: Fg, x0: &[f64], opts: &MinOptions) -> MinResult {
 
 /// Nonlinear conjugate gradients, Polak–Ribière⁺ with restarts (use `opts.c2 = 0.1`).
 pub fn nonlinear_cg(fg: Fg, x0: &[f64], opts: &MinOptions) -> MinResult {
-    minimise(fg, x0, &MinOptions { c2: opts.c2.min(0.4), ..opts.clone() }, Method::Cg)
+    minimise(
+        fg,
+        x0,
+        &MinOptions {
+            c2: opts.c2.min(0.4),
+            ..opts.clone()
+        },
+        Method::Cg,
+    )
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -292,9 +311,9 @@ fn minimise(fg: Fg, x0: &[f64], opts: &MinOptions, method: Method) -> MinResult 
         } else {
             1.0
         };
-        let Some((alpha, fnew)) =
-            wolfe_search(&mut *fg, &x, &d, f, &g, alpha0, opts.c1, opts.c2, &mut xn, &mut gn, &mut evals)
-        else {
+        let Some((alpha, fnew)) = wolfe_search(
+            &mut *fg, &x, &d, f, &g, alpha0, opts.c1, opts.c2, &mut xn, &mut gn, &mut evals,
+        ) else {
             // a steepest-descent restart if a quasi-Newton/CG direction failed
             if !s_hist.is_empty() {
                 s_hist.clear();
@@ -341,7 +360,15 @@ fn minimise(fg: Fg, x0: &[f64], opts: &MinOptions, method: Method) -> MinResult 
             small_f = 0;
         }
     }
-    MinResult { x, f, grad_norm: norm(&g), iterations: it, evaluations: evals, reason, history }
+    MinResult {
+        x,
+        f,
+        grad_norm: norm(&g),
+        iterations: it,
+        evaluations: evals,
+        reason,
+        history,
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -437,7 +464,9 @@ pub fn complex_adjoint_gradient(
 ) -> Result<ComplexAdjointResult, SolverError> {
     let n = k_mat.nrows();
     if k_mat.ncols() != n || f.len() != n {
-        return Err(SolverError::InvalidArgument("complex_adjoint_gradient dimension mismatch"));
+        return Err(SolverError::InvalidArgument(
+            "complex_adjoint_gradient dimension mismatch",
+        ));
     }
     let mut fac = ShiftedFactorization::new(k_mat, None, definiteness)?;
     fac.set_shift(C64::ZERO)?;
@@ -446,7 +475,9 @@ pub fn complex_adjoint_gradient(
 
     let g_u = dg_du(&u);
     if g_u.len() != n {
-        return Err(SolverError::InvalidArgument("dg_du length must match state dimension"));
+        return Err(SolverError::InvalidArgument(
+            "dg_du length must match state dimension",
+        ));
     }
 
     let lambda = match kind {
@@ -586,7 +617,11 @@ fn solve_spd_cholesky(a: &[f64], rhs: &[f64], m: usize) -> Option<Vec<f64>> {
         }
         x[i] = s / l[i * m + i];
     }
-    if x.iter().all(|v| v.is_finite()) { Some(x) } else { None }
+    if x.iter().all(|v| v.is_finite()) {
+        Some(x)
+    } else {
+        None
+    }
 }
 
 impl Subproblem<'_> {
@@ -600,7 +635,8 @@ impl Subproblem<'_> {
                 qj += l * self.q[i + 1][j];
             }
             let (sp, sq) = (pj.max(1e-30).sqrt(), qj.max(1e-30).sqrt());
-            x[j] = ((sp * self.low[j] + sq * self.upp[j]) / (sp + sq)).clamp(self.alpha[j], self.beta[j]);
+            x[j] = ((sp * self.low[j] + sq * self.upp[j]) / (sp + sq))
+                .clamp(self.alpha[j], self.beta[j]);
         }
     }
 
@@ -707,7 +743,11 @@ impl Subproblem<'_> {
 
             self.dual_neg_hessian(&y, &mut h_neg, &mut a_col);
             let nf = free.len();
-            let diag_scale = free.iter().map(|&i| h_neg[i * m + i]).fold(0.0_f64, f64::max).max(1.0);
+            let diag_scale = free
+                .iter()
+                .map(|&i| h_neg[i * m + i])
+                .fold(0.0_f64, f64::max)
+                .max(1.0);
             let mut mu_try = mu.max(1e-12 * diag_scale);
 
             // Solve (M_FF + mu I) dy_F = g_F, increasing damping if needed to ensure positive
@@ -803,7 +843,9 @@ impl Subproblem<'_> {
 /// Method of moving asymptotes. `eval(x)` returns the objective, constraints and gradients.
 pub fn mma(eval: &mut dyn FnMut(&[f64]) -> MmaEval, x0: &[f64], opts: &MmaOptions) -> MmaResult {
     let n = x0.len();
-    let range: Vec<f64> = (0..n).map(|j| (opts.xmax[j] - opts.xmin[j]).max(1e-12)).collect();
+    let range: Vec<f64> = (0..n)
+        .map(|j| (opts.xmax[j] - opts.xmin[j]).max(1e-12))
+        .collect();
     let mut x = x0.to_vec();
     let (mut x1, mut x2) = (vec![0.0; n], vec![0.0; n]);
     let (mut low, mut upp) = (vec![0.0; n], vec![0.0; n]);
@@ -835,15 +877,31 @@ pub fn mma(eval: &mut dyn FnMut(&[f64]) -> MmaEval, x0: &[f64], opts: &MmaOption
             }
         }
         let alpha: Vec<f64> = (0..n)
-            .map(|j| opts.xmin[j].max(low[j] + 0.1 * (x[j] - low[j])).max(x[j] - opts.move_limit * range[j]))
+            .map(|j| {
+                opts.xmin[j]
+                    .max(low[j] + 0.1 * (x[j] - low[j]))
+                    .max(x[j] - opts.move_limit * range[j])
+            })
             .collect();
         let beta: Vec<f64> = (0..n)
-            .map(|j| opts.xmax[j].min(upp[j] - 0.1 * (upp[j] - x[j])).min(x[j] + opts.move_limit * range[j]))
+            .map(|j| {
+                opts.xmax[j]
+                    .min(upp[j] - 0.1 * (upp[j] - x[j]))
+                    .min(x[j] + opts.move_limit * range[j])
+            })
             .collect();
         // convex separable approximations of f0 and the constraints
-        let (mut p, mut q, mut r) = (vec![vec![0.0; n]; m + 1], vec![vec![0.0; n]; m + 1], vec![0.0; m + 1]);
+        let (mut p, mut q, mut r) = (
+            vec![vec![0.0; n]; m + 1],
+            vec![vec![0.0; n]; m + 1],
+            vec![0.0; m + 1],
+        );
         for i in 0..=m {
-            let (g, fval) = if i == 0 { (&last.g0, last.f0) } else { (&last.gc[i - 1], last.c[i - 1]) };
+            let (g, fval) = if i == 0 {
+                (&last.g0, last.f0)
+            } else {
+                (&last.gc[i - 1], last.c[i - 1])
+            };
             let raa = 1e-5;
             let mut rr = fval;
             for j in 0..n {
@@ -854,12 +912,24 @@ pub fn mma(eval: &mut dyn FnMut(&[f64]) -> MmaEval, x0: &[f64], opts: &MmaOption
             }
             r[i] = rr;
         }
-        let sp = Subproblem { low: &low, upp: &upp, alpha: &alpha, beta: &beta, p, q, r };
+        let sp = Subproblem {
+            low: &low,
+            upp: &upp,
+            alpha: &alpha,
+            beta: &beta,
+            p,
+            q,
+            r,
+        };
         let mut xs = x.clone();
         let _lam = sp.solve_dual_lm(opts.penalty, &mut xs);
         x2.copy_from_slice(&x1);
         x1.copy_from_slice(&x);
-        let change = xs.iter().zip(&x).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+        let change = xs
+            .iter()
+            .zip(&x)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f64::max);
         x.copy_from_slice(&xs);
         iterations = k;
         last = eval(&x);
@@ -869,7 +939,14 @@ pub fn mma(eval: &mut dyn FnMut(&[f64]) -> MmaEval, x0: &[f64], opts: &MmaOption
         }
     }
     history.push(last.f0);
-    MmaResult { x, f0: last.f0, constraints: last.c, iterations, history, reason }
+    MmaResult {
+        x,
+        f0: last.f0,
+        constraints: last.c,
+        iterations,
+        history,
+        reason,
+    }
 }
 
 /// Computes the Hadamard surface shape derivative
@@ -907,7 +984,10 @@ pub fn boundary_shape_sensitivity_from_velocities(
         }
         let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
         if i0 >= points.len() || i1 >= points.len() || i2 >= points.len() {
-            return Err(format!("triangle {ti} vertex index out of bounds ({})", points.len()));
+            return Err(format!(
+                "triangle {ti} vertex index out of bounds ({})",
+                points.len()
+            ));
         }
         let (p0, p1, p2) = (points[i0], points[i1], points[i2]);
         let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
@@ -918,7 +998,11 @@ pub fn boundary_shape_sensitivity_from_velocities(
             0.5 * (e1[2] * e2[0] - e1[0] * e2[2]),
             0.5 * (e1[0] * e2[1] - e1[1] * e2[0]),
         ];
-        let (v0, v1, v2) = (vertex_velocities[i0], vertex_velocities[i1], vertex_velocities[i2]);
+        let (v0, v1, v2) = (
+            vertex_velocities[i0],
+            vertex_velocities[i1],
+            vertex_velocities[i2],
+        );
         let v_avg = [
             (v0[0] + v1[0] + v2[0]) / 3.0,
             (v0[1] + v1[1] + v2[1]) / 3.0,
@@ -952,7 +1036,10 @@ pub fn boundary_shape_sensitivity_nodal(
     for (ti, &tri) in boundary_tris.iter().enumerate() {
         let idx = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
         if idx.iter().any(|&i| i >= points.len()) {
-            return Err(format!("triangle {ti} vertex index out of bounds ({})", points.len()));
+            return Err(format!(
+                "triangle {ti} vertex index out of bounds ({})",
+                points.len()
+            ));
         }
         let (p0, p1, p2) = (points[idx[0]], points[idx[1]], points[idx[2]]);
         let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
@@ -1018,9 +1105,17 @@ mod tests {
                 ],
             }
         };
-        let opts = MmaOptions { max_it: 250, xtol: 1e-8, ..MmaOptions::new(vec![0.1; 5], vec![4.0; 5]) };
+        let opts = MmaOptions {
+            max_it: 250,
+            xtol: 1e-8,
+            ..MmaOptions::new(vec![0.1; 5], vec![4.0; 5])
+        };
         let res = mma(&mut ev, &[2.0, 1.5, 0.5, 1.0, 0.5], &opts);
-        assert!(res.reason.is_converged(), "MMA failed to converge: {:?}", res.reason);
+        assert!(
+            res.reason.is_converged(),
+            "MMA failed to converge: {:?}",
+            res.reason
+        );
         for (i, &ci) in res.constraints.iter().enumerate() {
             assert!(ci <= 1e-5, "constraint {i} violated: {ci:e}");
         }
@@ -1037,7 +1132,11 @@ mod tests {
         let r_sep = mma(
             &mut ev_sep,
             &[2.5; 4],
-            &MmaOptions { max_it: 200, xtol: 1e-9, ..MmaOptions::new(vec![0.05; 4], vec![9.0; 4]) },
+            &MmaOptions {
+                max_it: 200,
+                xtol: 1e-9,
+                ..MmaOptions::new(vec![0.05; 4], vec![9.0; 4])
+            },
         );
         let s: f64 = c.iter().map(|w| w.sqrt()).sum();
         for (xi, ci) in r_sep.x.iter().zip(&c) {
@@ -1052,7 +1151,9 @@ mod tests {
         let n = 6usize;
         let n_params = 4usize;
         let p0 = [1.2, 0.7, -0.4, 0.9];
-        let u_target: Vec<C64> = (0..n).map(|i| C64::new(0.3 * i as f64, -0.2 * (n - i) as f64)).collect();
+        let u_target: Vec<C64> = (0..n)
+            .map(|i| C64::new(0.3 * i as f64, -0.2 * (n - i) as f64))
+            .collect();
 
         // Build Hermitian K(p) with imaginary off-diagonals (K^H = K != K^T) and complex f(p).
         let build_kf = |p: &[f64]| -> (Csr<C64>, Vec<C64>) {
@@ -1076,18 +1177,26 @@ mod tests {
 
         let eval_obj = |p: &[f64]| -> f64 {
             let (k_mat, f) = build_kf(p);
-            let mut fac = ShiftedFactorization::new(&k_mat, None, Definiteness::PositiveDefinite).unwrap();
+            let mut fac =
+                ShiftedFactorization::new(&k_mat, None, Definiteness::PositiveDefinite).unwrap();
             fac.set_shift(C64::ZERO).unwrap();
             let mut u = f;
             fac.solve_block_in_place(&mut u, 1).unwrap();
-            let misfit: f64 = u.iter().zip(&u_target).map(|(ui, ti)| (*ui - *ti).norm_sqr()).sum();
+            let misfit: f64 = u
+                .iter()
+                .zip(&u_target)
+                .map(|(ui, ti)| (*ui - *ti).norm_sqr())
+                .sum();
             let reg: f64 = p.iter().map(|&pk| pk * pk).sum();
             0.5 * misfit + 0.1 * reg
         };
 
         let (k0, f0) = build_kf(&p0);
         assert!(k0.is_hermitian(1e-14), "expected Hermitian K");
-        assert!(!k0.is_symmetric(1e-3), "K must be non-symmetric to test K^H != K^T");
+        assert!(
+            !k0.is_symmetric(1e-3),
+            "K must be non-symmetric to test K^H != K^T"
+        );
 
         let dk_u = |k: usize, u: &[C64]| -> Vec<C64> {
             let mut out = vec![C64::ZERO; n];
@@ -1127,7 +1236,8 @@ mod tests {
                 _ => None,
             }
         };
-        let dg_du = |u: &[C64]| -> Vec<C64> { u.iter().zip(&u_target).map(|(&ui, &ti)| ui - ti).collect() };
+        let dg_du =
+            |u: &[C64]| -> Vec<C64> { u.iter().zip(&u_target).map(|(&ui, &ti)| ui - ti).collect() };
         let dg_dp = |k: usize, _u: &[C64]| -> f64 { 0.2 * p0[k] };
 
         let adj = complex_adjoint_gradient(
@@ -1179,7 +1289,9 @@ mod tests {
         let n = 6usize;
         let n_params = 4usize;
         let p0 = [0.8, -0.5, 1.1, 0.6];
-        let c_port: Vec<C64> = (0..n).map(|i| C64::new(0.2 + 0.15 * i as f64, -0.3 + 0.05 * i as f64)).collect();
+        let c_port: Vec<C64> = (0..n)
+            .map(|i| C64::new(0.2 + 0.15 * i as f64, -0.3 + 0.05 * i as f64))
+            .collect();
 
         // Build complex-symmetric K(p) (K^T = K != K^H, PML/lossy Maxwell style) and complex f(p).
         let build_kf = |p: &[f64]| -> (Csr<C64>, Vec<C64>) {
@@ -1206,13 +1318,19 @@ mod tests {
             fac.set_shift(C64::ZERO).unwrap();
             let mut u = f;
             fac.solve_block_in_place(&mut u, 1).unwrap();
-            let ctu: C64 = c_port.iter().zip(&u).fold(C64::ZERO, |acc, (&ci, &ui)| acc + ci * ui);
+            let ctu: C64 = c_port
+                .iter()
+                .zip(&u)
+                .fold(C64::ZERO, |acc, (&ci, &ui)| acc + ci * ui);
             ctu.norm_sqr() + 0.25 * p[0] * p[0]
         };
 
         let (k0, f0) = build_kf(&p0);
         assert!(k0.is_symmetric(1e-14), "expected complex-symmetric K");
-        assert!(!k0.is_hermitian(1e-3), "K must be non-Hermitian to test K^T != K^H");
+        assert!(
+            !k0.is_hermitian(1e-3),
+            "K must be non-Hermitian to test K^T != K^H"
+        );
 
         let dk_u = |k: usize, u: &[C64]| -> Vec<C64> {
             let mut out = vec![C64::ZERO; n];
@@ -1248,16 +1366,32 @@ mod tests {
         let df = |k: usize| -> Option<Vec<C64>> {
             match k {
                 0 => Some(vec![C64::new(0.2, 0.0); n]),
-                2 => Some((0..n).map(|i| C64::new(0.0, -0.35 * (1.0 + 0.1 * i as f64))).collect()),
+                2 => Some(
+                    (0..n)
+                        .map(|i| C64::new(0.0, -0.35 * (1.0 + 0.1 * i as f64)))
+                        .collect(),
+                ),
                 _ => None,
             }
         };
         // g(u) = |c^T u|^2 => dg = 2 Re((c^T u)* c^T du) = Re((2 (c^T u) conj(c))^H du).
         let dg_du = |u: &[C64]| -> Vec<C64> {
-            let ctu: C64 = c_port.iter().zip(u).fold(C64::ZERO, |acc, (&ci, &ui)| acc + ci * ui);
-            c_port.iter().map(|&ci| ctu.scale(2.0) * ci.conj()).collect()
+            let ctu: C64 = c_port
+                .iter()
+                .zip(u)
+                .fold(C64::ZERO, |acc, (&ci, &ui)| acc + ci * ui);
+            c_port
+                .iter()
+                .map(|&ci| ctu.scale(2.0) * ci.conj())
+                .collect()
         };
-        let dg_dp = |k: usize, _u: &[C64]| -> f64 { if k == 0 { 0.5 * p0[0] } else { 0.0 } };
+        let dg_dp = |k: usize, _u: &[C64]| -> f64 {
+            if k == 0 {
+                0.5 * p0[0]
+            } else {
+                0.0
+            }
+        };
 
         let adj = complex_adjoint_gradient(
             &k0,
@@ -1290,7 +1424,11 @@ mod tests {
         let mut kh_lam = vec![C64::ZERO; n];
         kh.spmv(&adj.lambda, &mut kh_lam);
         let gu = dg_du(&adj.u);
-        let adj_res = kh_lam.iter().zip(&gu).map(|(a, b)| (*a - *b).norm()).fold(0.0, f64::max);
+        let adj_res = kh_lam
+            .iter()
+            .zip(&gu)
+            .map(|(a, b)| (*a - *b).norm())
+            .fold(0.0, f64::max);
         assert!(adj_res < 1e-12, "K^H lambda != g_u: max err = {adj_res:e}");
 
         let h = 1e-6;
@@ -1328,12 +1466,18 @@ mod tests {
             ];
             // Outward-oriented boundary triangulation of the 6 box faces.
             let tris = vec![
-                [0, 2, 1], [0, 3, 2], // z = 0 (-z)
-                [4, 5, 6], [4, 6, 7], // z = c (+z)
-                [0, 1, 5], [0, 5, 4], // y = 0 (-y)
-                [3, 7, 6], [3, 6, 2], // y = b (+y)
-                [0, 4, 7], [0, 7, 3], // x = 0 (-x)
-                [1, 2, 6], [1, 6, 5], // x = a (+x)
+                [0, 2, 1],
+                [0, 3, 2], // z = 0 (-z)
+                [4, 5, 6],
+                [4, 6, 7], // z = c (+z)
+                [0, 1, 5],
+                [0, 5, 4], // y = 0 (-y)
+                [3, 7, 6],
+                [3, 6, 2], // y = b (+y)
+                [0, 4, 7],
+                [0, 7, 3], // x = 0 (-x)
+                [1, 2, 6],
+                [1, 6, 5], // x = a (+x)
             ];
             (pts, tris)
         };
@@ -1344,18 +1488,21 @@ mod tests {
         let (pts, tris) = box_mesh(a0, b0, c0);
         let vels: Vec<[f64; 3]> = pts
             .iter()
-            .map(|q| [
-                if q[0] > 0.0 { vel_dims.0 } else { 0.0 },
-                if q[1] > 0.0 { vel_dims.1 } else { 0.0 },
-                if q[2] > 0.0 { vel_dims.2 } else { 0.0 },
-            ])
+            .map(|q| {
+                [
+                    if q[0] > 0.0 { vel_dims.0 } else { 0.0 },
+                    if q[1] > 0.0 { vel_dims.1 } else { 0.0 },
+                    if q[2] > 0.0 { vel_dims.2 } else { 0.0 },
+                ]
+            })
             .collect();
 
         // 1. Constant density G = 2.5 -> J(p) = 2.5 * a(p) * b(p) * c(p).
         let g_const = vec![2.5; tris.len()];
-        let dj_const = boundary_shape_sensitivity_from_velocities(&pts, &tris, &g_const, &vels).unwrap();
-        let exact_const = 2.5
-            * (vel_dims.0 * b0 * c0 + a0 * vel_dims.1 * c0 + a0 * b0 * vel_dims.2);
+        let dj_const =
+            boundary_shape_sensitivity_from_velocities(&pts, &tris, &g_const, &vels).unwrap();
+        let exact_const =
+            2.5 * (vel_dims.0 * b0 * c0 + a0 * vel_dims.1 * c0 + a0 * b0 * vel_dims.2);
         let eps = 1e-6;
         let (ap, bp, cp) = eval_dims(p0 + eps);
         let (am, bm, cm) = eval_dims(p0 - eps);
@@ -1370,7 +1517,10 @@ mod tests {
         );
 
         // 2. Linear nodal density G(x,y,z) = 1 + 2x + 3y + 4z -> exact P1-P1 surface integral matches dJ/dp.
-        let g_nodal: Vec<f64> = pts.iter().map(|q| 1.0 + 2.0 * q[0] + 3.0 * q[1] + 4.0 * q[2]).collect();
+        let g_nodal: Vec<f64> = pts
+            .iter()
+            .map(|q| 1.0 + 2.0 * q[0] + 3.0 * q[1] + 4.0 * q[2])
+            .collect();
         let dj_nodal = boundary_shape_sensitivity_nodal(&pts, &tris, &g_nodal, &vels).unwrap();
         let j_of = |a: f64, b: f64, c: f64| a * b * c * (1.0 + a + 1.5 * b + 2.0 * c);
         let exact_nodal = vel_dims.0 * b0 * c0 * (1.0 + 2.0 * a0 + 1.5 * b0 + 2.0 * c0)

@@ -9,12 +9,16 @@ fn to_faer(a: &[f64], nrows: usize, ncols: usize) -> faer::Mat<f64> {
 /// eigenvectors (`vecs[j]` is the j-th). Uses `Par::Seq` for `n <= 1024` (`ADR 11`).
 pub fn dense_eigh(a: &[f64], n: usize) -> Result<(Vec<f64>, Vec<Vec<f64>>), String> {
     use faer::dyn_stack::{MemBuffer, MemStack};
-    use faer::linalg::evd::{ComputeEigenvectors, self_adjoint_evd, self_adjoint_evd_scratch};
+    use faer::linalg::evd::{self_adjoint_evd, self_adjoint_evd_scratch, ComputeEigenvectors};
 
     if n == 0 {
         return Ok((Vec::new(), Vec::new()));
     }
-    let m = faer::Mat::from_fn(n, n, |i, j| if i >= j { a[i * n + j] } else { a[j * n + i] });
+    let m = faer::Mat::from_fn(
+        n,
+        n,
+        |i, j| if i >= j { a[i * n + j] } else { a[j * n + i] },
+    );
     let par = crate::linalg::faer_glue::dense_par_dim(n);
     let mut u = faer::Mat::<f64>::zeros(n, n);
     let mut s = faer::diag::Diag::<f64>::zeros(n);
@@ -35,7 +39,9 @@ pub fn dense_eigh(a: &[f64], n: usize) -> Result<(Vec<f64>, Vec<Vec<f64>>), Stri
     crate::linalg::faer_glue::clear_upper_vector_state();
     res.map_err(|e| format!("eigendecomposition failed: {e:?}"))?;
     let vals: Vec<f64> = (0..n).map(|i| s[i]).collect();
-    let vecs: Vec<Vec<f64>> = (0..n).map(|j| (0..n).map(|i| u[(i, j)]).collect()).collect();
+    let vecs: Vec<Vec<f64>> = (0..n)
+        .map(|j| (0..n).map(|i| u[(i, j)]).collect())
+        .collect();
     Ok((vals, vecs))
 }
 
@@ -44,7 +50,7 @@ pub fn dense_eigh(a: &[f64], n: usize) -> Result<(Vec<f64>, Vec<Vec<f64>>), Stri
 pub fn dense_gen_eigh(k: &[f64], m: &[f64], n: usize) -> Result<(Vec<f64>, Vec<Vec<f64>>), String> {
     use faer::dyn_stack::{MemBuffer, MemStack};
     use faer::linalg::cholesky::llt::factor::{cholesky_in_place, cholesky_in_place_scratch};
-    use faer::linalg::evd::{ComputeEigenvectors, self_adjoint_evd, self_adjoint_evd_scratch};
+    use faer::linalg::evd::{self_adjoint_evd, self_adjoint_evd_scratch, ComputeEigenvectors};
 
     if n == 0 {
         return Ok((Vec::new(), Vec::new()));
@@ -52,7 +58,8 @@ pub fn dense_gen_eigh(k: &[f64], m: &[f64], n: usize) -> Result<(Vec<f64>, Vec<V
     let par = crate::linalg::faer_glue::dense_par_dim(n);
     let mut mm = to_faer(m, n, n);
     {
-        let mut llt_mem = MemBuffer::new(cholesky_in_place_scratch::<f64>(n, par, Default::default()));
+        let mut llt_mem =
+            MemBuffer::new(cholesky_in_place_scratch::<f64>(n, par, Default::default()));
         let res = cholesky_in_place(
             mm.as_mut(),
             Default::default(),
@@ -95,7 +102,9 @@ pub fn dense_gen_eigh(k: &[f64], m: &[f64], n: usize) -> Result<(Vec<f64>, Vec<V
     // x = L^-T y
     faer::linalg::triangular_solve::solve_upper_triangular_in_place(l.transpose(), u.as_mut(), par);
     crate::linalg::faer_glue::clear_upper_vector_state();
-    let vecs: Vec<Vec<f64>> = (0..n).map(|j| (0..n).map(|i| u[(i, j)]).collect()).collect();
+    let vecs: Vec<Vec<f64>> = (0..n)
+        .map(|j| (0..n).map(|i| u[(i, j)]).collect())
+        .collect();
     Ok((vals, vecs))
 }
 
@@ -118,16 +127,18 @@ pub fn thin_svd_c64(cols: &[Vec<C64>]) -> Result<(Vec<f64>, Vec<Vec<C64>>), Stri
         for col in cols {
             data.extend_from_slice(col);
         }
-        let (s, u_flat) =
-            crate::linalg::faer_glue::thin_svd_c64(&data, n, k).map_err(|e| format!("thin SVD failed: {e}"))?;
-        let u_cols = (0..k).map(|j| u_flat[j * n..(j + 1) * n].to_vec()).collect();
+        let (s, u_flat) = crate::linalg::faer_glue::thin_svd_c64(&data, n, k)
+            .map_err(|e| format!("thin SVD failed: {e}"))?;
+        let u_cols = (0..k)
+            .map(|j| u_flat[j * n..(j + 1) * n].to_vec())
+            .collect();
         Ok((s, u_cols))
     } else {
         if cols.iter().flatten().any(|v| !v.is_finite()) {
             return Err("thin SVD failed: matrix contains NaN or infinity".into());
         }
         use faer::dyn_stack::{MemBuffer, MemStack};
-        use faer::linalg::svd::{ComputeSvdVectors, svd, svd_scratch};
+        use faer::linalg::svd::{svd, svd_scratch, ComputeSvdVectors};
         let m = faer::Mat::<faer::c64>::from_fn(n, k, |i, j| cols[j][i]);
         let par = crate::linalg::faer_glue::dense_par(n * k);
         let mut s_diag = faer::diag::Diag::<faer::c64>::zeros(n);
@@ -153,7 +164,9 @@ pub fn thin_svd_c64(cols: &[Vec<C64>]) -> Result<(Vec<f64>, Vec<Vec<C64>>), Stri
         crate::linalg::faer_glue::clear_upper_vector_state();
         res?;
         let s: Vec<f64> = (0..n).map(|i| s_diag[i].re).collect();
-        let u_cols: Vec<Vec<C64>> = (0..n).map(|j| (0..n).map(|i| u[(i, j)]).collect()).collect();
+        let u_cols: Vec<Vec<C64>> = (0..n)
+            .map(|j| (0..n).map(|i| u[(i, j)]).collect())
+            .collect();
         Ok((s, u_cols))
     }
 }
@@ -166,10 +179,14 @@ pub type ThinSvdF64 = (Vec<f64>, Vec<f64>, Vec<f64>);
 /// Uses `Par::Seq` for `nrows.max(ncols) <= 1024` (`ADR 11`) so results are bitwise deterministic across `NYX_THREADS`.
 pub fn thin_svd_f64(a: &[f64], nrows: usize, ncols: usize) -> Result<ThinSvdF64, String> {
     use faer::dyn_stack::{MemBuffer, MemStack};
-    use faer::linalg::svd::{ComputeSvdVectors, svd, svd_scratch};
+    use faer::linalg::svd::{svd, svd_scratch, ComputeSvdVectors};
 
     if a.len() != nrows * ncols {
-        return Err(format!("thin_svd_f64: expected {} elements, got {}", nrows * ncols, a.len()));
+        return Err(format!(
+            "thin_svd_f64: expected {} elements, got {}",
+            nrows * ncols,
+            a.len()
+        ));
     }
     if nrows == 0 || ncols == 0 {
         return Ok((Vec::new(), Vec::new(), Vec::new()));
@@ -224,18 +241,28 @@ pub fn thin_svd_f64(a: &[f64], nrows: usize, ncols: usize) -> Result<ThinSvdF64,
 /// zeroing singular values `s <= rcond * max(s)`. Uses `Par::Seq` for `nrows.max(ncols) <= 1024`.
 pub fn pinv_f64(a: &[f64], nrows: usize, ncols: usize, rcond: f64) -> Result<Vec<f64>, String> {
     if !rcond.is_finite() || rcond < 0.0 {
-        return Err(format!("pinv_f64: rcond must be finite and >= 0, got {rcond}"));
+        return Err(format!(
+            "pinv_f64: rcond must be finite and >= 0, got {rcond}"
+        ));
     }
     if nrows == 0 || ncols == 0 {
         if a.len() != nrows * ncols {
-            return Err(format!("pinv_f64: expected {} elements, got {}", nrows * ncols, a.len()));
+            return Err(format!(
+                "pinv_f64: expected {} elements, got {}",
+                nrows * ncols,
+                a.len()
+            ));
         }
         return Ok(Vec::new());
     }
     let (s, u_row, vt_row) = thin_svd_f64(a, nrows, ncols)?;
     let k = s.len();
     let s_max = s.iter().copied().fold(0.0_f64, f64::max);
-    let tol = if s_max > 0.0 { rcond * s_max } else { f64::INFINITY };
+    let tol = if s_max > 0.0 {
+        rcond * s_max
+    } else {
+        f64::INFINITY
+    };
     let mut out = vec![0.0; ncols * nrows];
     for c in 0..k {
         if s[c] > tol {
@@ -255,16 +282,18 @@ pub fn pinv_f64(a: &[f64], nrows: usize, ncols: usize, rcond: f64) -> Result<Vec
 }
 
 /// `(U, s, V)` returned by [`svd_c64_dense`].
-pub type DenseSvdC64 = (crate::linalg::dense::Dense<C64>, Vec<f64>, crate::linalg::dense::Dense<C64>);
+pub type DenseSvdC64 = (
+    crate::linalg::dense::Dense<C64>,
+    Vec<f64>,
+    crate::linalg::dense::Dense<C64>,
+);
 
 /// Thin complex SVD of a `Dense<C64>` matrix (`nrows × ncols`): returns `(U, s, V)` such that
 /// `A = U * diag(s) * V^H` with `U` (`nrows × k`), `s` (`k = min(nrows, ncols)` descending), and `V` (`ncols × k`).
-pub fn svd_c64_dense(
-    a: &crate::linalg::dense::Dense<C64>,
-) -> Result<DenseSvdC64, String> {
+pub fn svd_c64_dense(a: &crate::linalg::dense::Dense<C64>) -> Result<DenseSvdC64, String> {
     use crate::linalg::dense::Dense;
     use faer::dyn_stack::{MemBuffer, MemStack};
-    use faer::linalg::svd::{ComputeSvdVectors, svd, svd_scratch};
+    use faer::linalg::svd::{svd, svd_scratch, ComputeSvdVectors};
 
     let nrows = a.rows();
     let ncols = a.cols();

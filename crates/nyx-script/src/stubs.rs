@@ -10,28 +10,45 @@
 use nyx_engine::commands::CommandDesc;
 use nyx_engine::Engine;
 use serde_json::Value;
+use std::collections::BTreeMap;
+use std::sync::{Mutex, OnceLock};
 
 const KEYWORDS: &[&str] = &[
-    "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del", "elif", "else", "except", "finally", "for",
-    "from", "global", "if", "import", "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while", "with", "yield",
+    "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue",
+    "def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import",
+    "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while",
+    "with", "yield",
 ];
 
 /// One docstring line must not break the triple quotes or the indentation.
 fn doc_line(s: &str) -> String {
-    s.replace("\"\"\"", "'''").replace('\\', "\\\\").replace(['\n', '\r'], " ")
+    s.replace("\"\"\"", "'''")
+        .replace('\\', "\\\\")
+        .replace(['\n', '\r'], " ")
 }
 
 fn method(c: &CommandDesc) -> String {
     let props = c.schema.get("properties").and_then(Value::as_object);
-    let required: Vec<&str> = c.schema.get("required").and_then(Value::as_array).map(|r| r.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+    let required: Vec<&str> = c
+        .schema
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|r| r.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
     let mut params = Vec::new();
     // a name that is a Python keyword cannot be written as `name=value`: the script uses `nyx.call("command", **{"from": 1})` and the stub accepts it
-    let mut open = c.schema.get("additionalProperties").and_then(Value::as_bool).unwrap_or(false);
+    let mut open = c
+        .schema
+        .get("additionalProperties")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let mut docs = Vec::new();
     for (key, def) in props.into_iter().flatten() {
         let d = def.get("description").and_then(Value::as_str).unwrap_or("");
         docs.push(format!("{key}: {}", doc_line(d)));
-        if KEYWORDS.contains(&key.as_str()) || !key.chars().all(|ch| ch.is_alphanumeric() || ch == '_') {
+        if KEYWORDS.contains(&key.as_str())
+            || !key.chars().all(|ch| ch.is_alphanumeric() || ch == '_')
+        {
             open = true;
         } else if required.contains(&key.as_str()) {
             params.push(format!("{key}: Any"));
@@ -39,7 +56,10 @@ fn method(c: &CommandDesc) -> String {
     }
     // required first, then the optional ones (a keyword-only parameter may follow another without a default, but keeping the order is clearer)
     for (key, _) in props.into_iter().flatten() {
-        if !required.contains(&key.as_str()) && !KEYWORDS.contains(&key.as_str()) && key.chars().all(|ch| ch.is_alphanumeric() || ch == '_') {
+        if !required.contains(&key.as_str())
+            && !KEYWORDS.contains(&key.as_str())
+            && key.chars().all(|ch| ch.is_alphanumeric() || ch == '_')
+        {
             params.push(format!("{key}: Any = ..."));
         }
     }
@@ -71,15 +91,36 @@ pub fn command_stub(engine: &Engine, name: &str) -> Option<String> {
 
 /// Every command with its title, one per line.
 pub fn command_list(engine: &Engine) -> String {
-    engine.catalog().iter().map(|c| format!("{:22} {}", c.name, c.title)).collect::<Vec<_>>().join("\n")
+    engine
+        .catalog()
+        .iter()
+        .map(|c| format!("{:22} {}", c.name, c.title))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// The stub of `nyx` for the commands of `engine`: a class with one method per command and the global `nyx` of that class.
+/// Cached per compiled physics registry since `Engine::catalog()` schemas are static for a build.
 pub fn nyx_pyi(engine: &Engine) -> String {
+    static CACHE: OnceLock<Mutex<BTreeMap<Vec<String>, String>>> = OnceLock::new();
+    let key: Vec<String> = engine
+        .registry()
+        .ids()
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let cache = CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+    if let Some(cached) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return cached.clone();
+    }
     let mut s = String::from("# nyx.pyi -- generated from Engine::catalog(); do not edit. `nyx` is the object every nyx script has: one method per engine command.\nfrom typing import Any\n\n");
     // the commands that wait for a job also exist as futures: `await asyncio.gather(nyx.aio.solve_run(...), nyx.aio.solve_run(...))`
     s.push_str("class _NyxAio:\n    \"\"\"The commands that wait for a job, as futures. The engine runs one heavy job at a time, so this overlaps waiting with other work and lets a script post-process each result as it arrives; it does not make solves faster.\"\"\"\n");
-    for c in engine.catalog().into_iter().filter(|c| crate::kernel::POLLABLE.contains(&c.name.as_str())) {
+    for c in engine
+        .catalog()
+        .into_iter()
+        .filter(|c| crate::kernel::POLLABLE.contains(&c.name.as_str()))
+    {
         s.push_str(&method(&c).replacen("    def ", "    async def ", 1));
     }
     s.push_str("\nclass _Nyx:\n    aio: _NyxAio\n");
@@ -89,5 +130,9 @@ pub fn nyx_pyi(engine: &Engine) -> String {
     }
     s.push_str("\nnyx: _Nyx\nparams: dict[str, Any]  # the values given to the script (script_run params); a script reads params.get(\"w\", 500e-9)\n");
     s.push_str(&crate::trace::stub());
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, s.clone());
     s
 }

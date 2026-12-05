@@ -61,6 +61,8 @@ pub struct RuntimeProvenance {
     pub nyx_threads: usize,
     #[serde(default)]
     pub nyx_factor_threads: usize,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub determinism_mode: String,
     #[serde(default)]
     pub created_utc: String,
 }
@@ -210,7 +212,8 @@ fn append_line(path: &Path, line: &str) -> Result<(), String> {
     }
     let mut f = crate::util::open_private_append(path).map_err(|e| crate::util::io_err(path, e))?;
     // one write call, newline included: concurrent appenders cannot interleave inside a line
-    f.write_all(format!("{line}\n").as_bytes()).map_err(|e| crate::util::io_err(path, e))
+    f.write_all(format!("{line}\n").as_bytes())
+        .map_err(|e| crate::util::io_err(path, e))
 }
 
 pub fn append(path: &Path, r: &RunRecord) -> Result<(), String> {
@@ -218,12 +221,21 @@ pub fn append(path: &Path, r: &RunRecord) -> Result<(), String> {
 }
 
 pub fn append_patch(path: &Path, id: &str, patch: RunPatch) -> Result<(), String> {
-    append_line(path, &serde_json::to_string(&PatchLine { id: id.into(), patch }).map_err(|e| e.to_string())?)
+    append_line(
+        path,
+        &serde_json::to_string(&PatchLine {
+            id: id.into(),
+            patch,
+        })
+        .map_err(|e| e.to_string())?,
+    )
 }
 
 /// The runs in file order with patches applied, and the number of lines that could not be read (a torn last line, say).
 pub fn read(path: &Path) -> (Vec<RunRecord>, usize) {
-    let Ok(text) = std::fs::read_to_string(path) else { return (vec![], 0) };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return (vec![], 0);
+    };
     parse(&text)
 }
 
@@ -292,14 +304,29 @@ pub fn digest(runs: &[RunRecord]) -> Digest {
             Range::add(ms.entry(k.clone()).or_default(), *v);
         }
     }
-    d.params = ps.into_iter().filter_map(|(k, v)| v.map(|v| (k, v))).collect();
-    d.metrics = ms.into_iter().filter_map(|(k, v)| v.map(|v| (k, v))).collect();
+    d.params = ps
+        .into_iter()
+        .filter_map(|(k, v)| v.map(|v| (k, v)))
+        .collect();
+    d.metrics = ms
+        .into_iter()
+        .filter_map(|(k, v)| v.map(|v| (k, v)))
+        .collect();
     d
 }
 
 /// The next run id for `runs`: `r0007_7hb` (number, then three characters of entropy so two writers cannot collide).
 pub fn next_id(runs: &[RunRecord]) -> String {
-    let n = runs.iter().filter_map(|r| r.id.strip_prefix('r').and_then(|s| s.split('_').next()).and_then(|s| s.parse::<u32>().ok())).max().unwrap_or(0) + 1;
+    let n = runs
+        .iter()
+        .filter_map(|r| {
+            r.id.strip_prefix('r')
+                .and_then(|s| s.split('_').next())
+                .and_then(|s| s.parse::<u32>().ok())
+        })
+        .max()
+        .unwrap_or(0)
+        + 1;
     format!("r{n:04}_{}", crate::util::run_suffix())
 }
 
@@ -380,21 +407,32 @@ impl Filter {
                 return parse_quantity(t).ok_or_else(|| format!("'{t}' is not a number"));
             }
             // a plain number: a unit may follow as the next word
-            match toks.get(*i).filter(|u| parse_quantity(&format!("1{u}")).is_some() && **u != "and" && **u != "between") {
+            match toks.get(*i).filter(|u| {
+                parse_quantity(&format!("1{u}")).is_some() && **u != "and" && **u != "between"
+            }) {
                 Some(u) => {
                     *i += 1;
-                    parse_quantity(&format!("{t} {u}")).ok_or_else(|| format!("'{t} {u}' is not a quantity"))
+                    parse_quantity(&format!("{t} {u}"))
+                        .ok_or_else(|| format!("'{t} {u}' is not a quantity"))
                 }
-                None => t.replace(',', ".").parse::<f64>().map_err(|_| format!("'{t}' is not a number")),
+                None => t
+                    .replace(',', ".")
+                    .parse::<f64>()
+                    .map_err(|_| format!("'{t}' is not a number")),
             }
         };
         while i < toks.len() {
             let field = toks[i].to_string();
             i += 1;
             if matches!(field.as_str(), "star" | "starred") {
-                clauses.push(Clause { field: "star".into(), cmp: Cmp::Is("true".into()) });
+                clauses.push(Clause {
+                    field: "star".into(),
+                    cmp: Cmp::Is("true".into()),
+                });
             } else {
-                let op = *toks.get(i).ok_or_else(|| format!("'{field}' needs a comparison such as > 2.4"))?;
+                let op = *toks
+                    .get(i)
+                    .ok_or_else(|| format!("'{field}' needs a comparison such as > 2.4"))?;
                 i += 1;
                 let cmp = match op {
                     ">" => Cmp::Gt(value(&mut i)?),
@@ -419,7 +457,11 @@ impl Filter {
                         i += 1;
                         Cmp::Between(a, value(&mut i)?)
                     }
-                    o => return Err(format!("'{o}' is not a comparison (use > >= < <= = != between)")),
+                    o => {
+                        return Err(format!(
+                            "'{o}' is not a comparison (use > >= < <= = != between)"
+                        ))
+                    }
                 };
                 clauses.push(Clause { field, cmp });
             }
@@ -487,12 +529,27 @@ pub fn to_csv(runs: &[&RunRecord]) -> String {
     }
     s += "\n";
     for r in runs {
-        s += &format!("{},{},{:?},{},{},{}", r.id, r.t, r.status, r.version, r.star, r.sec);
+        s += &format!(
+            "{},{},{:?},{},{},{}",
+            r.id, r.t, r.status, r.version, r.star, r.sec
+        );
         for k in &pk {
-            s += &format!(",{}", r.params.get(*k).map(|v| format!("{v:e}")).unwrap_or_default());
+            s += &format!(
+                ",{}",
+                r.params
+                    .get(*k)
+                    .map(|v| format!("{v:e}"))
+                    .unwrap_or_default()
+            );
         }
         for k in &mk {
-            s += &format!(",{}", r.metrics.get(*k).map(|v| format!("{v:e}")).unwrap_or_default());
+            s += &format!(
+                ",{}",
+                r.metrics
+                    .get(*k)
+                    .map(|v| format!("{v:e}"))
+                    .unwrap_or_default()
+            );
         }
         s += "\n";
     }
@@ -504,7 +561,14 @@ mod tests {
     use super::*;
 
     fn run(id: &str, w: f64, neff: f64) -> RunRecord {
-        RunRecord { id: id.into(), t: "2026-11-01T00:00:00Z".into(), sec: 0.1, params: [("w".to_string(), w)].into(), metrics: [("neff_re".to_string(), neff)].into(), ..Default::default() }
+        RunRecord {
+            id: id.into(),
+            t: "2026-11-01T00:00:00Z".into(),
+            sec: 0.1,
+            params: [("w".to_string(), w)].into(),
+            metrics: [("neff_re".to_string(), neff)].into(),
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -534,10 +598,27 @@ mod tests {
 
     #[test]
     fn the_filter_language_selects_runs() {
-        let rs = [run("r1", 4.5e-7, 2.38), run("r2", 5.0e-7, 2.41), run("r3", 5.5e-7, 2.45), run("r4", 6.0e-7, 2.5)];
-        let pick = |q: &str| -> Vec<String> { let f = Filter::parse(q).unwrap(); rs.iter().filter(|r| f.matches(r)).map(|r| r.id.clone()).collect() };
-        assert_eq!(pick("params.w between 450 nm and 550 nm and metrics.neff_re > 2.4"), ["r2", "r3"]);
-        assert_eq!(pick("params.w between 4.5e-7 and 5.5e-7"), ["r1", "r2", "r3"]);
+        let rs = [
+            run("r1", 4.5e-7, 2.38),
+            run("r2", 5.0e-7, 2.41),
+            run("r3", 5.5e-7, 2.45),
+            run("r4", 6.0e-7, 2.5),
+        ];
+        let pick = |q: &str| -> Vec<String> {
+            let f = Filter::parse(q).unwrap();
+            rs.iter()
+                .filter(|r| f.matches(r))
+                .map(|r| r.id.clone())
+                .collect()
+        };
+        assert_eq!(
+            pick("params.w between 450 nm and 550 nm and metrics.neff_re > 2.4"),
+            ["r2", "r3"]
+        );
+        assert_eq!(
+            pick("params.w between 4.5e-7 and 5.5e-7"),
+            ["r1", "r2", "r3"]
+        );
         assert_eq!(pick("metrics.neff_re >= 2.5"), ["r4"]);
         assert_eq!(pick("params.w < 500 nm"), ["r1"]);
         assert_eq!(pick("").len(), 4);
@@ -555,20 +636,38 @@ mod tests {
         a.version = 3;
         append(&path, &a).unwrap();
         append(&path, &run("r0002_def", 5.1e-7, 2.41)).unwrap();
-        append_patch(&path, "r0001_abc", RunPatch { star: Some(true), tags: Some(vec!["good".into()]), note: Some("keep".into()), ..Default::default() }).unwrap();
+        append_patch(
+            &path,
+            "r0001_abc",
+            RunPatch {
+                star: Some(true),
+                tags: Some(vec!["good".into()]),
+                note: Some("keep".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         // a crash in the middle of a line
-        std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(b"{\"id\":\"r0003_x\",\"t\":\"20").unwrap();
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"{\"id\":\"r0003_x\",\"t\":\"20")
+            .unwrap();
         let (runs, bad) = read(&path);
         assert_eq!(runs.len(), 2);
         assert_eq!(bad, 1);
-        assert!(runs[0].star && runs[0].tags == ["good"] && runs[0].note == "keep" && !runs[1].star);
+        assert!(
+            runs[0].star && runs[0].tags == ["good"] && runs[0].note == "keep" && !runs[1].star
+        );
         assert_eq!(next_id(&runs).split('_').next(), Some("r0003"));
         let d = digest(&runs);
         assert_eq!((d.count, d.ok, d.failed), (2, 2, 0));
         assert_eq!(d.starred, ["r0001_abc"]);
         assert_eq!(d.params["w"].n, 2);
         assert!((d.metrics["neff_re"].max - 2.41).abs() < 1e-12);
-        assert!(to_csv(&runs.iter().collect::<Vec<_>>()).starts_with("run,time,status,version,star,seconds,params.w,metrics.neff_re\n"));
+        assert!(to_csv(&runs.iter().collect::<Vec<_>>())
+            .starts_with("run,time,status,version,star,seconds,params.w,metrics.neff_re\n"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -578,23 +677,65 @@ mod tests {
         let path = dir.join("runs.jsonl");
         append(&path, &run("r0001_a", 5e-7, 2.4)).unwrap();
         append(&path, &run("r0002_b", 5e-7, 2.4)).unwrap();
-        let c = Convergence { factor: 0.6, tolerance: 1e-3, observable: "eigenvalues, matched by index".into(), passed: true, worst_relative: 2.5e-4, ..Default::default() };
-        append_patch(&path, "r0001_a", RunPatch { convergence: Some(c.clone()), ..Default::default() }).unwrap();
+        let c = Convergence {
+            factor: 0.6,
+            tolerance: 1e-3,
+            observable: "eigenvalues, matched by index".into(),
+            passed: true,
+            worst_relative: 2.5e-4,
+            ..Default::default()
+        };
+        append_patch(
+            &path,
+            "r0001_a",
+            RunPatch {
+                convergence: Some(c.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         // a later check of the same problem replaces the earlier verdict; a star patch afterwards leaves it alone
-        let failed = Convergence { passed: false, worst_relative: 0.02, ..c.clone() };
-        append_patch(&path, "r0001_a", RunPatch { convergence: Some(failed.clone()), ..Default::default() }).unwrap();
-        append_patch(&path, "r0001_a", RunPatch { star: Some(true), ..Default::default() }).unwrap();
+        let failed = Convergence {
+            passed: false,
+            worst_relative: 0.02,
+            ..c.clone()
+        };
+        append_patch(
+            &path,
+            "r0001_a",
+            RunPatch {
+                convergence: Some(failed.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        append_patch(
+            &path,
+            "r0001_a",
+            RunPatch {
+                star: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         let (runs, bad) = read(&path);
         assert_eq!(bad, 0);
         assert_eq!(runs[0].convergence, Some(failed));
         assert!(runs[0].star);
         assert_eq!(runs[1].convergence, None);
         // a record without a verdict does not write the key, so every earlier line and exemplar is unchanged
-        assert!(!serde_json::to_string(&runs[1]).unwrap().contains("convergence"));
+        assert!(!serde_json::to_string(&runs[1])
+            .unwrap()
+            .contains("convergence"));
         let old = r#"{"id":"r1","t":"2026-10-31T00:00:00Z","sec":1.0,"status":"ok","spec":"b3:1","femcore":"0.1.0","params":{},"metrics":{}}"#;
         let parsed_old = &parse(old).0[0];
         assert!(parsed_old.convergence.is_none());
-        assert!(parsed_old.build.is_none() && parsed_old.runtime.is_none() && parsed_old.diagnostics.is_none() && parsed_old.material_hashes.is_none());
+        assert!(
+            parsed_old.build.is_none()
+                && parsed_old.runtime.is_none()
+                && parsed_old.diagnostics.is_none()
+                && parsed_old.material_hashes.is_none()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -615,6 +756,7 @@ mod tests {
             cpu_arch: "x86_64".into(),
             nyx_threads: 4,
             nyx_factor_threads: 4,
+            determinism_mode: "same_threads".into(),
             created_utc: "2026-11-26T00:00:00Z".into(),
         });
         rec.diagnostics = Some(RunDiagnosticsSummary {
@@ -648,7 +790,11 @@ mod tests {
         for i in [0, 77, 199] {
             let patch = PatchLine {
                 id: format!("r{i:04}"),
-                patch: RunPatch { star: Some(true), note: Some(format!("note-{i}")), ..Default::default() },
+                patch: RunPatch {
+                    star: Some(true),
+                    note: Some(format!("note-{i}")),
+                    ..Default::default()
+                },
             };
             buf.push_str(&serde_json::to_string(&patch).unwrap());
             buf.push('\n');
@@ -664,20 +810,49 @@ mod tests {
 
     #[test]
     fn patch_artifacts_and_mesh_provenance_round_trip() {
-        let dir = std::env::temp_dir().join(format!("nyx-store-artifacts-{}", crate::util::short_id()));
+        let dir =
+            std::env::temp_dir().join(format!("nyx-store-artifacts-{}", crate::util::short_id()));
         let path = dir.join("runs.jsonl");
         let mut rec = run("r0001_art", 5e-7, 2.4);
-        rec.artifacts = vec![Artifact { kind: "log".into(), path: "r0001_art/log.txt".into(), bytes: 42 }];
+        rec.artifacts = vec![Artifact {
+            kind: "log".into(),
+            path: "r0001_art/log.txt".into(),
+            bytes: 42,
+        }];
         rec.mesh_hash = Some("b3:deadbeef".into());
         rec.mesh_cells = Some(12345);
         append(&path, &rec).unwrap();
 
         let new_artifacts = vec![
-            Artifact { kind: "log".into(), path: "r0001_art/log.txt".into(), bytes: 42 },
-            Artifact { kind: "fields".into(), path: "r0001_art/results.h5".into(), bytes: 4096 },
+            Artifact {
+                kind: "log".into(),
+                path: "r0001_art/log.txt".into(),
+                bytes: 42,
+            },
+            Artifact {
+                kind: "fields".into(),
+                path: "r0001_art/results.h5".into(),
+                bytes: 4096,
+            },
         ];
-        append_patch(&path, "r0001_art", RunPatch { artifacts: Some(new_artifacts.clone()), ..Default::default() }).unwrap();
-        append_patch(&path, "r0001_art", RunPatch { note: Some("with fields".into()), ..Default::default() }).unwrap();
+        append_patch(
+            &path,
+            "r0001_art",
+            RunPatch {
+                artifacts: Some(new_artifacts.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        append_patch(
+            &path,
+            "r0001_art",
+            RunPatch {
+                note: Some("with fields".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
 
         let (runs, bad) = read(&path);
         assert_eq!(bad, 0);
@@ -712,13 +887,19 @@ mod tests {
         for i in (n - 2000..n).rev() {
             let p = PatchLine {
                 id: format!("r{i:05}"),
-                patch: RunPatch { note: Some(format!("patched-{i}")), ..Default::default() },
+                patch: RunPatch {
+                    note: Some(format!("patched-{i}")),
+                    ..Default::default()
+                },
             };
             writeln!(buf, "{}", serde_json::to_string(&p).unwrap()).unwrap();
         }
         let first_patch = PatchLine {
             id: "r00000".into(),
-            patch: RunPatch { note: Some("patched-first".into()), ..Default::default() },
+            patch: RunPatch {
+                note: Some("patched-first".into()),
+                ..Default::default()
+            },
         };
         writeln!(buf, "{}", serde_json::to_string(&first_patch).unwrap()).unwrap();
         writeln!(buf, "not-valid-json").unwrap();

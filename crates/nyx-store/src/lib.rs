@@ -21,13 +21,11 @@ pub mod versions;
 pub mod workspace;
 
 pub use compute::{
-    BandwidthCalibration, CalibrationConfidence, ComputeEnvOverrides, ComputeMode, ComputePreferences,
-    OverrideNotice, ResolvedComputePlan,
+    BandwidthCalibration, CalibrationConfidence, ComputeEnvOverrides, ComputeMode,
+    ComputePreferences, OverrideNotice, ResolvedComputePlan,
 };
 pub use flow::WorkflowDir;
 pub use hardware::{HardwareSnapshot, PowerSource};
 pub use model::*;
 pub use runs::{BuildProvenance, RunDiagnosticsSummary, RuntimeProvenance};
-pub use workspace::{
-    Entry, Sections, Settings, Workspace, WorkspaceConfigEnv, WorkspaceSource,
-};
+pub use workspace::{Entry, Sections, Settings, Workspace, WorkspaceConfigEnv, WorkspaceSource};

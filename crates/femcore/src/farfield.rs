@@ -50,13 +50,21 @@ impl<'a> FarFieldPermittivity<'a> {
                 }
             }
         };
-        if val.is_finite() { val.max(0.0) } else { 0.0 }
+        if val.is_finite() {
+            val.max(0.0)
+        } else {
+            0.0
+        }
     }
 }
 
 #[inline]
 fn sorted2(a: u32, b: u32) -> [u32; 2] {
-    if a <= b { [a, b] } else { [b, a] }
+    if a <= b {
+        [a, b]
+    } else {
+        [b, a]
+    }
 }
 
 #[inline]
@@ -78,7 +86,11 @@ fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
 
 #[inline]
 fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
 }
 
 #[inline]
@@ -149,9 +161,20 @@ fn facet_geometry_nodes_3d(mesh: &SimplexMesh, f: usize) -> [[f64; 3]; 6] {
                 return node;
             }
         }
-        [0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1]), 0.5 * (pa[2] + pb[2])]
+        [
+            0.5 * (pa[0] + pb[0]),
+            0.5 * (pa[1] + pb[1]),
+            0.5 * (pa[2] + pb[2]),
+        ]
     };
-    [p0, p1, p2, mid(fv[0], fv[1], p0, p1), mid(fv[0], fv[2], p0, p2), mid(fv[1], fv[2], p1, p2)]
+    [
+        p0,
+        p1,
+        p2,
+        mid(fv[0], fv[1], p0, p1),
+        mid(fv[0], fv[2], p0, p2),
+        mid(fv[1], fv[2], p1, p2),
+    ]
 }
 
 /// Computes the deterministic area-weighted (3D) or length-weighted (2D) centroid of all facets carrying
@@ -174,7 +197,11 @@ pub fn farfield_centroid(mesh: &SimplexMesh, labels: &[i32]) -> [f64; 3] {
             let p0 = mesh.point(fv[0] as usize);
             let p1 = mesh.point(fv[1] as usize);
             let p2 = mesh.point(fv[2] as usize);
-            [(p0[0] + p1[0] + p2[0]) / 3.0, (p0[1] + p1[1] + p2[1]) / 3.0, (p0[2] + p1[2] + p2[2]) / 3.0]
+            [
+                (p0[0] + p1[0] + p2[0]) / 3.0,
+                (p0[1] + p1[1] + p2[1]) / 3.0,
+                (p0[2] + p1[2] + p2[2]) / 3.0,
+            ]
         };
         if fc.iter().all(|x| x.is_finite()) {
             sum_m += m;
@@ -191,7 +218,11 @@ pub fn farfield_centroid(mesh: &SimplexMesh, labels: &[i32]) -> [f64; 3] {
     }
     if mesh.n_points() > 0 {
         let (lo, hi) = mesh.bbox();
-        let c = [0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1]), 0.5 * (lo[2] + hi[2])];
+        let c = [
+            0.5 * (lo[0] + hi[0]),
+            0.5 * (lo[1] + hi[1]),
+            0.5 * (lo[2] + hi[2]),
+        ];
         if c.iter().all(|x| x.is_finite()) {
             return c;
         }
@@ -273,7 +304,12 @@ pub fn farfield_positive_measure(mesh: &SimplexMesh, labels: &[i32], center: [f6
 /// `K_{ab} = \sum_{f \in \Gamma(\text{labels})} \int_f w(f, c_f, \mathbf{x}, \mathbf{n}_f) \phi_a(\mathbf{x}) \phi_b(\mathbf{x}) \, dS`
 /// over all facets carrying one of `labels`, supporting 2D segments and 3D triangles (including curved
 /// quadratic tetrahedra `CurvedTet`) in deterministic sorted facet order (`NYX_THREADS` bit-identical).
-pub fn assemble_boundary_mass_weighted<W>(mesh: &SimplexMesh, labels: &[i32], order: usize, weight: W) -> Csr
+pub fn assemble_boundary_mass_weighted<W>(
+    mesh: &SimplexMesh,
+    labels: &[i32],
+    order: usize,
+    weight: W,
+) -> Csr
 where
     W: Fn(usize, usize, [f64; 3], [f64; 3]) -> f64 + Sync,
 {
@@ -285,7 +321,11 @@ where
     let fd = mesh.dim - 1;
     let rule = facet_rule(fd);
     let nq = rule.w.len();
-    let nloc = if order == 1 { mesh.dim } else { mesh.dim + mesh.dim * (mesh.dim - 1) / 2 };
+    let nloc = if order == 1 {
+        mesh.dim
+    } else {
+        mesh.dim + mesh.dim * (mesh.dim - 1) / 2
+    };
     let shapes_order: Vec<Vec<f64>> = rule.lam.iter().map(|lam| shape(lam, order).0).collect();
 
     if mesh.dim == 2 {
@@ -315,7 +355,11 @@ where
                 ke.fill(0.0);
                 for q in 0..nq {
                     let lam = &rule.lam[q];
-                    let x_q = [lam[0] * p0[0] + lam[1] * p1[0], lam[0] * p0[1] + lam[1] * p1[1], 0.0];
+                    let x_q = [
+                        lam[0] * p0[0] + lam[1] * p1[0],
+                        lam[0] * p0[1] + lam[1] * p1[1],
+                        0.0,
+                    ];
                     let w_val = weight(f, c_f, x_q, n_hat);
                     if w_val == 0.0 {
                         continue;
@@ -334,7 +378,8 @@ where
         })
     } else {
         let f2c = build_face_to_cell_3d_local(mesh);
-        let shapes_geom2: Vec<(Vec<f64>, Vec<f64>)> = rule.lam.iter().map(|lam| shape(lam, 2)).collect();
+        let shapes_geom2: Vec<(Vec<f64>, Vec<f64>)> =
+            rule.lam.iter().map(|lam| shape(lam, 2)).collect();
         assemble_parallel(facets.len(), n, n, |range, coo| {
             let mut dofs = Vec::new();
             let mut ke = vec![0.0; nloc * nloc];
@@ -414,7 +459,11 @@ pub fn assemble_farfield_robin(
     eps0: f64,
     eps_r: FarFieldPermittivity<'_>,
 ) -> Csr {
-    let gamma = if decay_power.is_finite() && decay_power > 0.0 { decay_power } else { 1.0 };
+    let gamma = if decay_power.is_finite() && decay_power > 0.0 {
+        decay_power
+    } else {
+        1.0
+    };
     if mesh.dim == 2 {
         let (lo, hi) = mesh.bbox();
         let r_inf = ((hi[0] - lo[0]).hypot(hi[1] - lo[1])).max(1.0e-12);
@@ -456,8 +505,10 @@ pub fn assemble_farfield_robin(
     let rule = facet_rule(2);
     let nq = rule.w.len();
     let nloc = if fe_order == 1 { 3 } else { 6 };
-    let shapes_fe: Vec<(Vec<f64>, Vec<f64>)> = rule.lam.iter().map(|lam| shape(lam, fe_order)).collect();
-    let shapes_geom2: Vec<(Vec<f64>, Vec<f64>)> = rule.lam.iter().map(|lam| shape(lam, 2)).collect();
+    let shapes_fe: Vec<(Vec<f64>, Vec<f64>)> =
+        rule.lam.iter().map(|lam| shape(lam, fe_order)).collect();
+    let shapes_geom2: Vec<(Vec<f64>, Vec<f64>)> =
+        rule.lam.iter().map(|lam| shape(lam, 2)).collect();
     let f2c = build_face_to_cell_3d_local(mesh);
 
     assemble_parallel(facets.len(), n, n, |range, coo| {
@@ -743,7 +794,12 @@ where
                     let (u, eta) = (xi[0], xi[1]);
                     let l_u = [0.5 * (1.0 - u), 0.5 * (1.0 + u)];
                     let l_v = [0.5 * (1.0 - eta), 0.5 * (1.0 + eta)];
-                    let n4 = [l_u[0] * l_v[0], l_u[1] * l_v[0], l_u[1] * l_v[1], l_u[0] * l_v[1]];
+                    let n4 = [
+                        l_u[0] * l_v[0],
+                        l_u[1] * l_v[0],
+                        l_u[1] * l_v[1],
+                        l_u[0] * l_v[1],
+                    ];
                     let dn_u = [-0.5 * l_v[0], 0.5 * l_v[0], 0.5 * l_v[1], -0.5 * l_v[1]];
                     let dn_v = [-0.5 * l_u[0], -0.5 * l_u[1], 0.5 * l_u[1], 0.5 * l_u[0]];
                     let (mut x_q, mut tu, mut tv) = ([0.0; 3], [0.0; 3], [0.0; 3]);
@@ -759,7 +815,11 @@ where
                     if jac_surf <= 1.0e-30 {
                         continue;
                     }
-                    let mut n_hat = [n_raw[0] / jac_surf, n_raw[1] / jac_surf, n_raw[2] / jac_surf];
+                    let mut n_hat = [
+                        n_raw[0] / jac_surf,
+                        n_raw[1] / jac_surf,
+                        n_raw[2] / jac_surf,
+                    ];
                     if let Some(c0) = outward_origin {
                         if dot3(sub3(x_q, c0), n_hat) < 0.0 {
                             n_hat = [-n_hat[0], -n_hat[1], -n_hat[2]];
@@ -805,7 +865,10 @@ where
     FE: Fn(usize, [f64; 3], [f64; 3]) -> [C; 3],
     FH: Fn(usize, [f64; 3], [f64; 3]) -> [C; 3],
 {
-    assert_eq!(mesh.dim, 3, "Stratton-Chu surface integral requires a 3D mesh");
+    assert_eq!(
+        mesh.dim, 3,
+        "Stratton-Chu surface integral requires a 3D mesh"
+    );
     if labels.is_empty() || directions.is_empty() {
         return vec![[c(0.0, 0.0); 3]; directions.len()];
     }
@@ -864,7 +927,11 @@ where
             }
         }
         let fb = if cnt > 0 {
-            [sum[0] / cnt as f64, sum[1] / cnt as f64, sum[2] / cnt as f64]
+            [
+                sum[0] / cnt as f64,
+                sum[1] / cnt as f64,
+                sum[2] / cnt as f64,
+            ]
         } else {
             [0.0; 3]
         };
@@ -944,13 +1011,17 @@ where
     FE: Fn(usize, [f64; 3], [f64; 3]) -> [C; 3],
     FH: Fn(usize, [f64; 3], [f64; 3]) -> [C; 3],
 {
-    assert_eq!(mesh.dim, 3, "Stratton-Chu surface integral requires a 3D mesh");
+    assert_eq!(
+        mesh.dim, 3,
+        "Stratton-Chu surface integral requires a 3D mesh"
+    );
     let facets = sorted_unique_facets(mesh, labels);
     if facets.is_empty() || directions.is_empty() {
         return vec![[c(0.0, 0.0); 3]; directions.len()];
     }
     let rule = facet_rule(2);
-    let shapes_geom2: Vec<(Vec<f64>, Vec<f64>)> = rule.lam.iter().map(|lam| shape(lam, 2)).collect();
+    let shapes_geom2: Vec<(Vec<f64>, Vec<f64>)> =
+        rule.lam.iter().map(|lam| shape(lam, 2)).collect();
     let f2c = build_face_to_cell_3d_local(mesh);
     let mut samples = Vec::with_capacity(facets.len() * rule.w.len());
 
@@ -1012,7 +1083,10 @@ mod tests {
         let m = block(2.0, 2.0, 2.0, 0.7, 3).unwrap().mesh;
         let all_labs = m.boundary_labels();
         let c = farfield_centroid(&m, &all_labs);
-        assert!((c[0] - 1.0).abs() < 1e-12 && (c[1] - 1.0).abs() < 1e-12 && (c[2] - 1.0).abs() < 1e-12, "c = {c:?}");
+        assert!(
+            (c[0] - 1.0).abs() < 1e-12 && (c[1] - 1.0).abs() < 1e-12 && (c[2] - 1.0).abs() < 1e-12,
+            "c = {c:?}"
+        );
         // Empty label slice falls back to bbox midpoint, never NaN
         let c_empty = farfield_centroid(&m, &[]);
         assert!(c_empty.iter().all(|x| x.is_finite()));
@@ -1025,19 +1099,41 @@ mod tests {
         let all_labs = m.boundary_labels();
         let center = [1.0, 1.0, 1.0];
         let eps = vec![1.0; m.n_cells()];
-        let k1 = assemble_farfield_robin(&m, &all_labs, 2, 1, 1.0, center, 1.0, FarFieldPermittivity::Scalar(&eps));
-        let k2 = assemble_farfield_robin(&m, &all_labs, 2, 2, 1.0, center, 1.0, FarFieldPermittivity::Scalar(&eps));
+        let k1 = assemble_farfield_robin(
+            &m,
+            &all_labs,
+            2,
+            1,
+            1.0,
+            center,
+            1.0,
+            FarFieldPermittivity::Scalar(&eps),
+        );
+        let k2 = assemble_farfield_robin(
+            &m,
+            &all_labs,
+            2,
+            2,
+            1.0,
+            center,
+            1.0,
+            FarFieldPermittivity::Scalar(&eps),
+        );
         let n = m.n_dofs(2);
         let ones = vec![1.0; n];
         let e1: f64 = k1.matvec(&ones).iter().sum();
         let e2: f64 = k2.matvec(&ones).iter().sum();
-        assert!(e1 > 15.0 && e1 < 16.0, "expected positive cube Robin integral ~15.35, got e1 = {e1}");
+        assert!(
+            e1 > 15.0 && e1 < 16.0,
+            "expected positive cube Robin integral ~15.35, got e1 = {e1}"
+        );
         // Order-2 Laplace-Beltrami vanishes on constant vectors so 1^T K2 1 == 1^T K1 1 to machine precision
         assert!((e2 - e1).abs() < 1e-12, "e1 = {e1}, e2 = {e2}");
     }
 
     #[test]
-    fn stratton_chu_recovers_exact_hertzian_dipole_farfield_from_mixed_tri_quad_nearfield_surface() {
+    fn stratton_chu_recovers_exact_hertzian_dipole_farfield_from_mixed_tri_quad_nearfield_surface()
+    {
         use crate::mesh::cells::{CellMesh, CellType};
 
         // Full near + intermediate + far fields `(E, H)` of a z-directed Hertzian dipole (`I * l = 1`)
@@ -1081,11 +1177,7 @@ mod tests {
                 e_r * r_hat[1] + e_th * theta_hat[1],
                 e_r * r_hat[2] + e_th * theta_hat[2],
             ];
-            let h = [
-                h_phi * phi_hat[0],
-                h_phi * phi_hat[1],
-                h_phi * phi_hat[2],
-            ];
+            let h = [h_phi * phi_hat[0], h_phi * phi_hat[1], h_phi * phi_hat[2]];
             (e, h)
         };
 
@@ -1094,7 +1186,9 @@ mod tests {
         let a = 0.75_f64;
         let n = 6usize;
         let mut cm = CellMesh::<3>::new();
-        let idx = |ix: usize, iy: usize, iz: usize| -> u32 { ((iz * (n + 1) + iy) * (n + 1) + ix) as u32 };
+        let idx = |ix: usize, iy: usize, iz: usize| -> u32 {
+            ((iz * (n + 1) + iy) * (n + 1) + ix) as u32
+        };
         for iz in 0..=n {
             let z = -a + 2.0 * a * (iz as f64) / (n as f64);
             for iy in 0..=n {
@@ -1123,7 +1217,11 @@ mod tests {
                         cm.push_cell(CellType::Prism, &[v000, v100, v110, v001, v101, v111], 1);
                         cm.push_cell(CellType::Prism, &[v000, v110, v010, v001, v111, v011], 1);
                     } else {
-                        cm.push_cell(CellType::Hex, &[v000, v100, v110, v010, v001, v101, v111, v011], 1);
+                        cm.push_cell(
+                            CellType::Hex,
+                            &[v000, v100, v110, v010, v001, v101, v111, v011],
+                            1,
+                        );
                     }
                 }
             }
@@ -1132,13 +1230,23 @@ mod tests {
             cm.push_facet(&f, 1);
         }
         let md = MixedDiscretisation::from_cell_mesh(&cm).unwrap();
-        assert!(md.facet_types.contains(&FacetType::Quad4) && md.facet_types.contains(&FacetType::Tri3));
+        assert!(
+            md.facet_types.contains(&FacetType::Quad4) && md.facet_types.contains(&FacetType::Tri3)
+        );
 
         // Probe angles: axial pole (theta=0, exact null), 30 deg, 60 deg, equator (90 deg at two azimuths), 135 deg
         let dirs: Vec<[f64; 3]> = vec![
             [0.0, 0.0, 1.0],
-            [0.5 * 0.8_f64.cos(), 0.5 * 0.8_f64.sin(), 3.0_f64.sqrt() / 2.0],
-            [(3.0_f64.sqrt() / 2.0) * 1.7_f64.cos(), (3.0_f64.sqrt() / 2.0) * 1.7_f64.sin(), 0.5],
+            [
+                0.5 * 0.8_f64.cos(),
+                0.5 * 0.8_f64.sin(),
+                3.0_f64.sqrt() / 2.0,
+            ],
+            [
+                (3.0_f64.sqrt() / 2.0) * 1.7_f64.cos(),
+                (3.0_f64.sqrt() / 2.0) * 1.7_f64.sin(),
+                0.5,
+            ],
             [1.0, 0.0, 0.0],
             [0.0, 1.0, 0.0],
             [0.5_f64.sqrt(), 0.0, -0.5_f64.sqrt()],

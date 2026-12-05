@@ -243,18 +243,17 @@ pub fn derive_compute_plan(
 
     let budget = c_eff.saturating_sub(reserve_os).max(1);
 
-    let valid_cal = prefs
-        .and_then(|p| p.calibration.as_ref())
-        .filter(|cal| {
-            cal.schema_version == 1
-                && cal.hardware_fingerprint == hw.fingerprint
-                && cal.confidence == CalibrationConfidence::High
-                && cal.bw_knee_threads >= 1
-        });
+    let valid_cal = prefs.and_then(|p| p.calibration.as_ref()).filter(|cal| {
+        cal.schema_version == 1
+            && cal.hardware_fingerprint == hw.fingerprint
+            && cal.confidence == CalibrationConfidence::High
+            && cal.bw_knee_threads >= 1
+    });
     let needs_recalibration = prefs
         .and_then(|p| p.calibration.as_ref())
         .is_some_and(|cal| {
-            cal.hardware_fingerprint != hw.fingerprint || cal.confidence == CalibrationConfidence::Noisy
+            cal.hardware_fingerprint != hw.fingerprint
+                || cal.confidence == CalibrationConfidence::Noisy
         });
 
     let manual_threads = prefs.and_then(|p| p.max_threads).filter(|&n| n >= 1);
@@ -332,7 +331,9 @@ pub fn derive_compute_plan(
         let target_slot_t = bw_ceil.clamp(2, base_width);
         let c_cpu = (total_budget / target_slot_t).clamp(1, MAX_AUTO_SLOTS);
         let c_ram = if memory_budget_bytes > 0 {
-            ((memory_budget_bytes as f64) / (4.0 * GIB)).floor().max(1.0) as usize
+            ((memory_budget_bytes as f64) / (4.0 * GIB))
+                .floor()
+                .max(1.0) as usize
         } else {
             MAX_AUTO_SLOTS
         };
@@ -341,7 +342,9 @@ pub fn derive_compute_plan(
         1
     };
 
-    let manual_slots = prefs.and_then(|p| p.max_concurrent_solves).filter(|&n| n >= 1);
+    let manual_slots = prefs
+        .and_then(|p| p.max_concurrent_solves)
+        .filter(|&n| n >= 1);
     let max_concurrent_solves = if let Some(n) = env.nyx_max_concurrent_solves {
         active_overrides.push(OverrideNotice {
             field: "max_concurrent_solves".into(),
@@ -361,8 +364,8 @@ pub fn derive_compute_plan(
     }
     .clamp(1, 16);
 
-    let slot_threads = (total_budget / max_concurrent_solves)
-        .clamp(1, single_job_threads.min(MAX_THREADS));
+    let slot_threads =
+        (total_budget / max_concurrent_solves).clamp(1, single_job_threads.min(MAX_THREADS));
     let slot_factor_threads = single_job_factor_threads.clamp(1, slot_threads);
 
     ResolvedComputePlan {
@@ -453,13 +456,7 @@ mod tests {
             avail_ram_bytes: ram / 2,
             power_source: PowerSource::Ac,
             fingerprint: compute_hardware_fingerprint(
-                "linux",
-                "x86_64",
-                physical,
-                perf,
-                eff,
-                logical,
-                ram,
+                "linux", "x86_64", physical, perf, eff, logical, ram,
             ),
         }
     }
@@ -544,7 +541,13 @@ mod tests {
         assert!(plan.needs_recalibration);
         assert_eq!(plan.mode, ComputeMode::Interactive);
         assert_eq!(plan.single_job_threads, 4);
-        assert!(plan.active_overrides.iter().any(|o| o.source == "NYX_THREADS"));
-        assert!(plan.active_overrides.iter().any(|o| o.source == "NYX_COMPUTE_PROFILE"));
+        assert!(plan
+            .active_overrides
+            .iter()
+            .any(|o| o.source == "NYX_THREADS"));
+        assert!(plan
+            .active_overrides
+            .iter()
+            .any(|o| o.source == "NYX_COMPUTE_PROFILE"));
     }
 }

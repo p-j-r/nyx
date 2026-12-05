@@ -22,7 +22,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
             "--physics" => {
                 i += 1;
                 let v = args.get(i).ok_or("--physics needs the code of a physics (dfs, sms, ems), or several separated by commas")?;
-                physics = Some(v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect());
+                physics = Some(
+                    v.split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect(),
+                );
             }
             a if a.starts_with("--") => return Err(format!("unknown option {a}")),
             a => path = Some(a.to_string()),
@@ -31,15 +36,31 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
     let path = path.ok_or("usage: nyx --batch PROJECT.nyx.json [--physics dfs|sms|ems[,...]]")?;
     let mut engine = Engine::new();
-    engine.call("project_open", &json!({ "path": path })).map_err(|e| e.to_string())?;
+    engine
+        .call("project_open", &json!({ "path": path }))
+        .map_err(|e| e.to_string())?;
     let mesh = engine.mesh_now().map_err(|e| e.to_string())?;
-    println!("{} cells, {} points", mesh["mesh"]["cells"], engine.model().map(|m| m.mesh().n_points()).unwrap_or(0));
+    println!(
+        "{} cells, {} points",
+        mesh["mesh"]["cells"],
+        engine.model().map(|m| m.mesh().n_points()).unwrap_or(0)
+    );
     engine.solve_now(physics).map_err(|e| e.to_string())?;
-    let mut ids: Vec<String> = engine.project().physics.iter().map(|s| s.physics.clone()).collect();
+    let mut ids: Vec<String> = engine
+        .project()
+        .physics
+        .iter()
+        .map(|s| s.physics.clone())
+        .collect();
     ids.retain(|id| engine.result(id).is_some());
     for id in ids {
         let (result, _) = engine.result(&id).expect("listed");
-        println!("{id}: solved in {:.2} s, {} dofs, {} solution(s)", result.seconds, result.dofs, result.solutions.len());
+        println!(
+            "{id}: solved in {:.2} s, {} dofs, {} solution(s)",
+            result.seconds,
+            result.dofs,
+            result.solutions.len()
+        );
         for (n, v) in &result.scalars {
             match v {
                 Scalar::Num(x) => println!("  {n} = {x}"),

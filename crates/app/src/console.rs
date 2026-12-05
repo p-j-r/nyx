@@ -130,7 +130,14 @@ mod tests {
         ] {
             assert!(wants_console(&args(a)), "{a:?}");
         }
-        for a in [&[][..], &["model.nyx.json"], &["--size", "1400x860"], &["--script", "quit"], &["--job", "dir"], &["--worker"]] {
+        for a in [
+            &[][..],
+            &["model.nyx.json"],
+            &["--size", "1400x860"],
+            &["--script", "quit"],
+            &["--job", "dir"],
+            &["--worker"],
+        ] {
             assert!(!wants_console(&args(a)), "{a:?}");
         }
     }

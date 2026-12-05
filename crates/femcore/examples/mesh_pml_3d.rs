@@ -7,11 +7,11 @@
 //!
 //! Usage: `cargo run --release --example pml_3d -- [phys_cells=6] [wavelengths=1]`
 
-use femcore::meshing::pml_box::{PmlSpec, build_pml};
 use femcore::mesh::cells::CellMesh;
 use femcore::mesh::fixtures::box_tet;
+use femcore::meshing::pml_box::{build_pml, PmlSpec};
 use femcore::meshing::validate::cplx::C64;
-use femcore::meshing::validate::helmholtz::{Profile, gaussian_source, rel_l2, solve};
+use femcore::meshing::validate::helmholtz::{gaussian_source, rel_l2, solve, Profile};
 use std::time::Instant;
 
 fn main() {
@@ -27,7 +27,11 @@ fn main() {
     );
     let run = |thick: f64, layers: usize, split: bool| -> (Vec<C64>, usize, usize, f64) {
         let pm = build_pml(&phys, &PmlSpec::<3>::uniform(thick, layers)).unwrap();
-        let mesh = if split { CellMesh::from_simplex(&pm.mesh.split_to_simplices().unwrap()) } else { pm.mesh.clone() };
+        let mesh = if split {
+            CellMesh::from_simplex(&pm.mesh.split_to_simplices().unwrap())
+        } else {
+            pm.mesh.clone()
+        };
         let t = Instant::now();
         let s = solve(&mesh, Some((&pm, Profile::default())), k, &src).unwrap();
         assert!(s.residual < 1e-8, "residual {}", s.residual);
@@ -37,7 +41,10 @@ fn main() {
     println!("reference (native): thickness 0.6, 6 layers, {nd} dof, band {bw}, {t:.1}s");
     let (rt, nd, bw, t) = run(0.6, 6, true);
     println!("reference (split): {nd} dof, band {bw}, {t:.1}s");
-    println!("native-reference vs split-reference (physical vertices): {:.2e}\n", rel_l2(&rt, &rq, phys.n_points()));
+    println!(
+        "native-reference vs split-reference (physical vertices): {:.2e}\n",
+        rel_l2(&rt, &rq, phys.n_points())
+    );
     println!("| thickness | layers | dof | native err | native s | split err | split s |");
     println!("|---|---|---|---|---|---|---|");
     for thick in [0.3, 0.5] {
