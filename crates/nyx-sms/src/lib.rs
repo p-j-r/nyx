@@ -869,6 +869,13 @@ pub fn run_prepared(
         );
     }
     result.log.extend(progress.log().into_iter().skip(first_line));
+    if result.physics.is_empty() {
+        result.physics = "sms".into();
+    }
+    if result.study.is_empty() {
+        result.study = problem.study.kind().into();
+    }
+    diag::maybe_warn_ignored_residual_stress(problem, &mut result);
     Ok(result)
 }
 

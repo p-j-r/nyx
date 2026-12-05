@@ -19,6 +19,10 @@
         "dim": {
           "type": "integer"
         },
+        "ephemeral": {
+          "default": false,
+          "type": "boolean"
+        },
         "h": {
           "type": "number"
         },
@@ -6388,17 +6392,23 @@
     "schema": {
       "additionalProperties": false,
       "properties": {
+        "feature_name": {
+          "type": "string"
+        },
         "name": {
+          "title": "the tag",
           "type": "string"
         },
         "sel": {
           "title": "what to tag",
           "type": "string"
+        },
+        "tag": {
+          "type": "string"
         }
       },
       "required": [
-        "sel",
-        "name"
+        "sel"
       ],
       "type": "object"
     },

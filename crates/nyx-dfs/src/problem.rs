@@ -1067,12 +1067,31 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
             let labels = ctx.resolver.domains(region)?;
             let mat = lib.require(mat_name).map_err(|e| Error::invalid(format!("region '{region}': {e}")))?;
             if matches!(study, Study::HeatStationary | Study::HeatTransient { .. }) {
+                if mat.thermal.conductivity.is_none() && mat.thermal.conductivity_t.is_none() {
+                    return Err(Error::invalid(format!(
+                        "region '{region}': material '{}' has no thermal conductivity ('k' / [thermal] conductivity) and cannot be used in {}",
+                        mat.name,
+                        study.kind()
+                    )));
+                }
                 if let Some(kt) = mat.thermal.conductivity_t.as_ref().filter(|t| is_nonconst_tensor(t)) {
                     for &l in &labels {
                         k_curves.insert(l, (kt.clone(), euler));
                     }
                 }
                 if matches!(study, Study::HeatTransient { .. }) {
+                    if mat.density.is_none() {
+                        return Err(Error::invalid(format!(
+                            "region '{region}': material '{}' has no density ('rho') and cannot be used in heat_transient",
+                            mat.name
+                        )));
+                    }
+                    if mat.thermal.specific_heat.is_none() && mat.thermal.specific_heat_t.is_none() {
+                        return Err(Error::invalid(format!(
+                            "region '{region}': material '{}' has no specific_heat ('Cp' / [thermal] specific_heat) and cannot be used in heat_transient",
+                            mat.name
+                        )));
+                    }
                     if let Some(cpt) = mat.thermal.specific_heat_t.as_ref().filter(|c| is_nonconst_curve(c)) {
                         for &l in &labels {
                             cp_curves.insert(l, cpt.clone());

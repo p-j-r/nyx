@@ -541,7 +541,7 @@
     "study": "driven"
   },
   "piezo_static": {
-    "physics": "",
+    "physics": "sms",
     "scalars": [
       "max |u| (m)",
       "max von Mises (Pa)",
@@ -668,7 +668,7 @@
         "label": "static"
       }
     ],
-    "study": ""
+    "study": "static"
   },
   "static": {
     "physics": "sms",

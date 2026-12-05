@@ -406,17 +406,24 @@ fn make_rect_plane(p0: V2, p1: V2, z0: f64, z1: f64, tol: f64) -> PlaneData {
 
 /// Builds 3D edges (`EdgeGeom::Segment`) and vertices for a slab-stitched complex in `O(E log E)` using spatial grid indices
 /// for vertical/horizontal lines and vertices plus a 1D sweep line per shared line (no linear scans).
-fn build_slab_edges3(faces: &[Face], planar: &[PlaneData], levels: &[f64], tol: f64) -> (Vec<Edge3>, Vec<Vertex>) {
+fn build_slab_edges3(
+    faces: &[Face],
+    planar: &[PlaneData],
+    levels: &[f64],
+    tol: f64,
+    diag: f64,
+) -> (Vec<Edge3>, Vec<Vertex>) {
     use std::collections::BTreeMap;
     struct Line3 {
         o: V3,
         d: V3,
         segs: Vec<(f64, f64, u32)>,
     }
-    let grid_h = (32.0 * tol).max(1e-12);
-    let line_tol = (8.0 * tol).max(1e-12);
-    let t_snap = (8.0 * tol).max(1e-12);
-    let v_tol = (8.0 * tol).max(1e-12);
+    let floor = (1e-15 * diag).max(f64::MIN_POSITIVE);
+    let grid_h = (32.0 * tol).max(floor);
+    let line_tol = (8.0 * tol).max(floor);
+    let t_snap = (8.0 * tol).max(floor);
+    let v_tol = (8.0 * tol).max(floor);
 
     let mut vlines: Vec<Line3> = vec![];
     let mut vline_grid: BTreeMap<(i64, i64), Vec<usize>> = BTreeMap::new();
@@ -760,8 +767,10 @@ fn build_slabs(
         name: String,
         prov: Vec<Prov>,
     }
-    let grid_h = (32.0 * tol).max(1e-12);
-    let pt_tol = (4.0 * tol).max(1e-12);
+    let diag = scene.bounds.diagonal();
+    let floor = (1e-15 * diag).max(f64::MIN_POSITIVE);
+    let grid_h = (32.0 * tol).max(floor);
+    let pt_tol = (4.0 * tol).max(floor);
     let cell2 = |p: V2| -> (i64, i64) { ((p[0] / grid_h).floor() as i64, (p[1] / grid_h).floor() as i64) };
     let mut finished_runs: Vec<VertRun> = vec![];
     let mut open_prev: Vec<VertRun> = vec![];
@@ -1146,7 +1155,7 @@ fn build_slabs(
     }
 
     // 5. Edges3 and vertices in O(E log E), plus LayerStack wrapper
-    let (edges3, vertices) = build_slab_edges3(&faces, &planar, &levels, tol);
+    let (edges3, vertices) = build_slab_edges3(&faces, &planar, &levels, tol, diag);
     let layers: Vec<Layer> = raws
         .iter()
         .map(|l| Layer {

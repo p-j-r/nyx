@@ -74,6 +74,10 @@ impl std::fmt::Display for SolverError {
 
 impl std::error::Error for SolverError {}
 
+/// Unwind payload carrying a [`SolverError`] out of infallible [`LinearOperator`] / [`Preconditioner`]
+/// trait methods into the surrounding eigensolver or driver `catch_unwind` boundary.
+pub(crate) struct SolverUnwind(pub(crate) SolverError);
+
 /// What the caller knows about `A − σB`, which decides the factorisation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Definiteness {
@@ -2542,7 +2546,9 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
         ))?;
         let mut vals = Vec::with_capacity(lower.row_idx.len());
         Self::shifted_values(lower, sigma, &mut vals);
-        let sym = self.sym_llt.as_ref().unwrap();
+        let sym = self.sym_llt.as_ref().ok_or(SolverError::InvalidArgument(
+            "symbolic Cholesky factor missing",
+        ))?;
         let (scale, min_d, max_d, max_e) = lower_scale_and_diag(n, lower, &vals);
         self.diagnostics.matrix_scale = scale;
         let mat = SparseColMatRef::new(Self::pattern(lower, n), T::faer_slice(&vals));
@@ -3122,6 +3128,8 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
     fn try_krylov_fallback(&mut self, sigma: T, skip_ilu: bool) -> Result<(), SolverError> {
         let n = self.n;
         self.ensure_full()?;
+        self.release_lblt_buffers();
+        self.release_lu_buffers();
         let full = self.full.as_ref().ok_or(SolverError::InvalidArgument(
             "full matrix pattern missing for Krylov fallback",
         ))?;
@@ -3147,8 +3155,37 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
         } else {
             KrylovPc::Jacobi(Jacobi::new(&csr))
         };
-        self.release_lblt_buffers();
-        self.release_lu_buffers();
+        if n > 0 {
+            let mut p = Vec::with_capacity(n);
+            for i in 0..n {
+                let v =
+                    (((i.wrapping_mul(2654435761) ^ 0x5a5a_a5a5) % 10007) as f64 / 5003.5) - 1.0;
+                p.push(T::from_f64(v));
+            }
+            let p_norm = vecops::norm2(&p).max(1e-300);
+            let mut x_probe = vec![T::ZERO; n];
+            let mut gmres = Gmres::new(GmresOptions {
+                tol: Tolerances {
+                    rtol: 1e-7,
+                    atol: 1e-30 * p_norm,
+                    dtol: 1e4,
+                    max_it: (2 * n).clamp(128, 500),
+                },
+                restart: n.clamp(1, 60),
+                side: PcSide::Right,
+                ..GmresOptions::default()
+            });
+            let _ = gmres.solve(&csr, &pc, &p, &mut x_probe);
+            if crate::progress::is_cancelled() {
+                return Err(SolverError::Cancelled);
+            }
+            let mut r_chk = vec![T::ZERO; n];
+            csc_residual_shifted_full(full, sigma, &p, &x_probe, &mut r_chk);
+            let rel = vecops::norm2(&r_chk) / p_norm;
+            if !x_probe.iter().all(|v| v.is_finite()) || !rel.is_finite() || rel > 1e-6 {
+                return Err(SolverError::Singular);
+            }
+        }
         self.krylov_state = Some(KrylovFallback { mat: csr, pc });
         self.sigma = sigma;
         self.factor_sigma = sigma;
@@ -3787,11 +3824,24 @@ impl<T: FaerScalar> ShiftedSolver<T> for ShiftedFactorization<T> {
 pub struct ShiftInvertOperator<'a, T: Scalar, S: ShiftedSolver<T>> {
     solver: &'a S,
     b: Option<&'a Csr<T>>,
+    last_error: std::sync::Mutex<Option<SolverError>>,
 }
 
 impl<'a, T: Scalar, S: ShiftedSolver<T>> ShiftInvertOperator<'a, T, S> {
     pub fn new(solver: &'a S, b: Option<&'a Csr<T>>) -> Self {
-        Self { solver, b }
+        Self {
+            solver,
+            b,
+            last_error: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// Returns the most recent [`SolverError`] captured during an operator application, if any.
+    pub fn last_error(&self) -> Option<SolverError> {
+        self.last_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 }
 
@@ -3812,18 +3862,18 @@ impl<T: Scalar, S: ShiftedSolver<T>> LinearOperator<T> for ShiftInvertOperator<'
             }
             None => y[..n * nrhs].copy_from_slice(&x[..n * nrhs]),
         }
-        self.solver
-            .solve_block_in_place(&mut y[..n * nrhs], nrhs)
-            .expect("ShiftInvertOperator solver must be factored via set_shift before apply_block");
+        if let Err(err) = self.solver.solve_block_in_place(&mut y[..n * nrhs], nrhs) {
+            *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(err.clone());
+            std::panic::resume_unwind(Box::new(SolverUnwind(err)));
+        }
     }
     fn apply_block_with_bx(&self, _x: &[T], bx: &[T], y: &mut [T], nrhs: usize) {
         let n = self.dim();
         y[..n * nrhs].copy_from_slice(&bx[..n * nrhs]);
-        self.solver
-            .solve_block_in_place(&mut y[..n * nrhs], nrhs)
-            .expect(
-            "ShiftInvertOperator solver must be factored via set_shift before apply_block_with_bx",
-        );
+        if let Err(err) = self.solver.solve_block_in_place(&mut y[..n * nrhs], nrhs) {
+            *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(err.clone());
+            std::panic::resume_unwind(Box::new(SolverUnwind(err)));
+        }
     }
 }
 
@@ -3832,6 +3882,7 @@ impl<T: Scalar, S: ShiftedSolver<T>> LinearOperator<T> for ShiftInvertOperator<'
 /// computed from a modified matrix (lower precision, dropped entries) as an approximation.
 pub struct ShiftedSolvePreconditioner<'a, T: Scalar, S: ShiftedSolver<T>> {
     solver: &'a S,
+    last_error: std::sync::Mutex<Option<SolverError>>,
     _t: std::marker::PhantomData<T>,
 }
 
@@ -3839,8 +3890,17 @@ impl<'a, T: Scalar, S: ShiftedSolver<T>> ShiftedSolvePreconditioner<'a, T, S> {
     pub fn new(solver: &'a S) -> Self {
         Self {
             solver,
+            last_error: std::sync::Mutex::new(None),
             _t: std::marker::PhantomData,
         }
+    }
+
+    /// Returns the most recent [`SolverError`] captured during a preconditioner application, if any.
+    pub fn last_error(&self) -> Option<SolverError> {
+        self.last_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 }
 
@@ -3849,9 +3909,10 @@ impl<T: Scalar, S: ShiftedSolver<T>> crate::linalg::linop::Preconditioner<T>
 {
     fn apply(&self, r: &[T], z: &mut [T]) {
         z.copy_from_slice(r);
-        self.solver.solve_block_in_place(z, 1).expect(
-            "ShiftedSolvePreconditioner solver must be factored via set_shift before apply",
-        );
+        if let Err(err) = self.solver.solve_block_in_place(z, 1) {
+            *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(err.clone());
+            std::panic::resume_unwind(Box::new(SolverUnwind(err)));
+        }
     }
 }
 
@@ -3872,9 +3933,9 @@ impl<T: FaerScalar> DirectSolve<T> {
 impl<T: FaerScalar> crate::linalg::linop::Preconditioner<T> for DirectSolve<T> {
     fn apply(&self, r: &[T], z: &mut [T]) {
         z.copy_from_slice(r);
-        self.fac
-            .solve_block_in_place(z, 1)
-            .expect("DirectSolve is always factored in DirectSolve::new");
+        if let Err(err) = self.fac.solve_block_in_place(z, 1) {
+            std::panic::resume_unwind(Box::new(SolverUnwind(err)));
+        }
     }
 }
 
@@ -4361,7 +4422,8 @@ mod tests {
         let rel_c = vecops::norm2(&r_c) / vecops::norm2(&b_vec);
         assert!(rel_c < 1e-10, "Krylov fallback residual = {rel_c:e}");
 
-        // 3. Test IterativeFallback directly when `(A - sigma B)` is strictly numerically singular (0-det rank-1 block)
+        // 3. Strictly singular pencil (`rank_def`, `zero_b`) MUST fail the deterministic GMRES probe
+        //    directly inside `set_shift` rather than accepting `ActiveFactor::Krylov` and failing later on solve (G2a-6).
         let rank_def = Csr::from_triplets(
             3,
             3,
@@ -4378,19 +4440,13 @@ mod tests {
         let mut f_it =
             ShiftedFactorization::new(&rank_def, Some(&zero_b), Definiteness::General).unwrap();
         f_it.recovery = SingularRecovery::IterativeFallback;
-        f_it.set_shift(0.0).unwrap();
-        assert!(f_it.diagnostics().krylov_fallback);
-        // Consistent RHS `[4.0, 4.0, 5.0] = A * [1.0, 1.0, 1.0]` solves cleanly to < 1e-10:
-        let mut rhs_ok = vec![4.0, 4.0, 5.0];
-        f_it.solve_block_in_place(&mut rhs_ok, 1).unwrap();
-        assert!((rhs_ok[2] - 1.0).abs() < 1e-10);
-        assert!(f_it.diagnostics().krylov_iterations > 0);
-        // Inconsistent RHS `[1.0, 0.0, 1.0]` fails cleanly instead of returning garbage:
-        let mut rhs_bad = vec![1.0, 0.0, 1.0];
-        assert_eq!(
-            f_it.solve_block_in_place(&mut rhs_bad, 1),
-            Err(SolverError::Singular)
-        );
+        assert_eq!(f_it.set_shift(0.0), Err(SolverError::Singular));
+        assert!(!f_it.diagnostics().krylov_fallback);
+        let mut f_auto_sing =
+            ShiftedFactorization::new(&rank_def, Some(&zero_b), Definiteness::General).unwrap();
+        f_auto_sing.recovery = SingularRecovery::Auto;
+        assert_eq!(f_auto_sing.set_shift(0.0), Err(SolverError::Singular));
+        assert!(!f_auto_sing.diagnostics().krylov_fallback);
 
         // Check ShiftInvertOperator on exact eigenvalue `sigma = 1.0` with Auto recovery (returns bounded finite vector)
         f_auto.set_shift(C64::new(0.2, 0.0)).unwrap();

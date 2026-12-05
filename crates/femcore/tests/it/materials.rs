@@ -98,6 +98,7 @@ fn the_library_has_its_materials() {
             "tantalum_alpha_sc",
             "tin",
             "titanium_nitride_sc",
+            "vacuum",
         ]
     );
     assert!(lib.get("Silicon").is_some(), "lookup ignores case");

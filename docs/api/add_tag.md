@@ -8,8 +8,10 @@ Gives a selection a name (a boundary group) to refer to later. [naming; dimensio
 
 | Argument | Type | Required | Default | What it is |
 |---|---|---|---|---|
-| `name` | text | yes |  | a name for the feature; default the kind and a number (`rect1`) |
+| `feature_name` | text | no |  | optional name for the Tag feature in the feature list; default `tag1`, `tag2`, ... |
+| `name` | text | no |  | the tag. the boundary group tag name delivered to Op::Tag (or pass `tag`) |
 | `sel` | text | yes |  | what to tag. selector text, e.g. `outer & plane(x = 0)` |
+| `tag` | text | no |  | alias for `name`: the boundary group tag name |
 
 Lengths are in metres and every unit is SI unless the argument says otherwise.
 
@@ -18,5 +20,5 @@ Lengths are in metres and every unit is SI unless the argument says otherwise.
 A line of a command list (`nyx check`, `nyx run`), made from the schema with placeholder values (`<...>` is text to replace):
 
 ```json
-{"cmd":"add_tag","args":{"name":"<name>","sel":"<sel>"}}
+{"cmd":"add_tag","args":{"sel":"<sel>"}}
 ```

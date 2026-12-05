@@ -384,6 +384,13 @@ impl Problem {
         self
     }
 
+    /// True if any domain (or default material) specifies a `residual_stress` tensor or non-zero scalar.
+    pub fn has_residual_stress(&self) -> bool {
+        self.materials.has_tensor(femcore::props::TensorKind::ResidualStress)
+            || self.materials.default.get("residual_stress").is_some_and(|&v| v != 0.0)
+            || self.materials.domains.values().any(|m| m.get("residual_stress").is_some_and(|&v| v != 0.0))
+    }
+
     /// True if any domain carries an active static Infinite Element.
     pub fn has_infinite_elements(&self) -> bool {
         self.infinite_elements.values().any(InfiniteElement::is_active)

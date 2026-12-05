@@ -144,6 +144,7 @@ pub enum EpsError {
     Unsupported(&'static str),
     Dense(DenseError),
     Operator(String),
+    Solver(crate::linalg::direct::SolverError),
     Cancelled,
 }
 
@@ -154,6 +155,7 @@ impl std::fmt::Display for EpsError {
             EpsError::Unsupported(m) => write!(f, "unsupported: {m}"),
             EpsError::Dense(e) => write!(f, "projected problem failed: {e}"),
             EpsError::Operator(m) => write!(f, "operator application failed: {m}"),
+            EpsError::Solver(e) => write!(f, "shifted linear solver failed: {e}"),
             EpsError::Cancelled => write!(f, "{}", crate::progress::CANCELLED),
         }
     }

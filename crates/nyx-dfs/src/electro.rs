@@ -33,6 +33,16 @@ pub const EPS0: f64 = 8.8541878128e-12;
 const E_CHARGE: f64 = 1.602_176_634e-19;
 const PLANCK_H: f64 = 6.626_070_15e-34;
 
+fn maybe_warn_uncertified_spatial_discretization(spec: &Problem, diag: &mut DfsDiag) {
+    if spec.adapt_passes == 1 && spec.flux_bounds == "none" {
+        diag.push_warning(
+            "uncertified_spatial_discretization",
+            DiagnosticSeverity::Warning,
+            "spatial discretization is uncertified (adapt_passes=1 with flux_bounds=\"none\"); recommend adapt_passes >= 4 or flux_bounds for converged capacitance",
+        );
+    }
+}
+
 // ------------------------------------------------------------------ electrostatics
 
 /// Stage 1 of electrostatics: the stiffness matrix, the load and the Dirichlet dofs.
@@ -1274,7 +1284,7 @@ pub fn solve_electrostatics_with_source_and_robin<const D: usize, S: SourceField
     });
 
     if terminals.is_empty() {
-        let (v, solver_note, diag) = solve_potential_checked(m_work, spec, &asm)?;
+        let (v, solver_note, mut diag) = solve_potential_checked(m_work, spec, &asm)?;
         let (fields, cell_fields) = electrostatics_fields_inner(m_work, order, &v, spec.compute_cell_fields);
         let en = norm_of(&components(&fields[1].values, m_work.dim));
         let kv = asm.k.matvec(&v);
@@ -1316,6 +1326,7 @@ pub fn solve_electrostatics_with_source_and_robin<const D: usize, S: SourceField
             scalars.push(amr.scalar());
         }
         scalars.push(tls.scalar());
+        maybe_warn_uncertified_spatial_discretization(spec, &mut diag);
         let (diagnostics, error_budget) = diag.finish();
         return Ok(SolveResult {
             physics: "dfs".into(),
@@ -1640,6 +1651,7 @@ pub fn solve_electrostatics_with_source_and_robin<const D: usize, S: SourceField
     };
     scalars.push(cap_data.scalar());
     scalars.push(tls.scalar());
+    maybe_warn_uncertified_spatial_discretization(spec, &mut diag);
     let (diagnostics, error_budget) = diag.finish();
 
     Ok(SolveResult {
@@ -1699,7 +1711,7 @@ fn solve_terminal_systems(
         .collect();
     let solve_direct = |log: &mut Vec<String>, diag: &mut DfsDiag| -> Result<Vec<Vec<f64>>, String> {
         let solver = DirectSolver::new(&kff, true)?;
-        let (sols, chk) = solver.solve_many_checked(&kff, &rhs_list);
+        let (sols, chk) = solver.try_solve_many_checked(&kff, &rhs_list)?;
         diag.absorb_direct(&chk);
         log.push(format!(
             "direct Cholesky: 1 factorization ({n_free} {dof_label}) served {n_term} terminal right-hand side(s)"
@@ -2001,7 +2013,7 @@ pub fn solve_electrostatics_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveRe
             vals = pairs.iter().map(|p| p.1).collect();
         }
         let coords = dof_map.dof_coordinates(&mixed);
-        let (v_mixed, solver_note, diag) =
+        let (v_mixed, solver_note, mut diag) =
             solve_spd_mixed_checked(spec.solver, mixed.dim, &coords, &k, &f, &fixed, &vals)?;
         let (fields, cell_fields) =
             electrostatics_fields_mixed(&mixed, &dof_map, order, &v_mixed, spec.compute_cell_fields);
@@ -2030,6 +2042,7 @@ pub fn solve_electrostatics_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveRe
             ));
         }
         scalars.push(tls.scalar());
+        maybe_warn_uncertified_spatial_discretization(spec, &mut diag);
         let (diagnostics, error_budget) = diag.finish();
         return Ok(SolveResult {
             physics: "dfs".into(),
@@ -2096,7 +2109,7 @@ pub fn solve_electrostatics_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveRe
         && n_free > 0;
     let tol = if spec.tol > 0.0 { spec.tol } else { 1e-10 };
     let mut log = Vec::new();
-    let (v_all, diag) = solve_terminal_systems(
+    let (v_all, mut diag) = solve_terminal_systems(
         use_amg,
         spec.solver,
         &k,
@@ -2246,6 +2259,7 @@ pub fn solve_electrostatics_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveRe
     };
     scalars.push(cap_data.scalar());
     scalars.push(tls.scalar());
+    maybe_warn_uncertified_spatial_discretization(spec, &mut diag);
     let (diagnostics, error_budget) = diag.finish();
 
     Ok(SolveResult {

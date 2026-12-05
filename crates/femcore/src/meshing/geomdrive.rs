@@ -15,7 +15,7 @@
 //! labels of an interface, `pml_materials` the stretching of every absorbing piece from the data of the `Pml` feature.
 
 use crate::mesh::{Mesh, SimplexMesh};
-use crate::meshing::mesher::{mesh_chains, Chain, Fill, MeshParams};
+use crate::meshing::mesher::{mesh_chains, Chain, Fill, MeshParams, PeriodicEdge2};
 use crate::props::{Pml, PmlCoord, PmlDir};
 use geom::eval::{Evaluated, Tier};
 use geom::labels::LabelMap;
@@ -417,6 +417,11 @@ pub(crate) struct PeriodicFrame2d {
 
 /// Synchronizes edge sizes, corner positions, and sample points across periodic edge pairs (both
 /// symmetric 1-to-1 split walls and asymmetrically split congruent walls) for any 2D `geom::complex::Complex`.
+pub(crate) struct SynchronizedPeriodicChains2d {
+    pub(crate) chains: Vec<Option<Vec<[f64; 2]>>>,
+    pub(crate) periodic_copy: Vec<Option<(usize, [f64; 2])>>,
+}
+
 pub(crate) fn synchronize_periodic_chains_2d(
     cx: &geom::complex::Complex,
     frame: PeriodicFrame2d,
@@ -424,7 +429,7 @@ pub(crate) fn synchronize_periodic_chains_2d(
     edge_h: &mut [Option<f64>],
     max_dev: f64,
     b_extent: f64,
-) -> Vec<Option<Vec<[f64; 2]>>> {
+) -> SynchronizedPeriodicChains2d {
     let PeriodicFrame2d {
         vert_to2,
         curve_to2,
@@ -931,7 +936,10 @@ pub(crate) fn synchronize_periodic_chains_2d(
         chain_pts_by_edge[i] = Some(pts);
     }
 
-    chain_pts_by_edge
+    SynchronizedPeriodicChains2d {
+        chains: chain_pts_by_edge,
+        periodic_copy,
+    }
 }
 
 /// Meshes a 2D model (the x-z cross-section) with triangles, leaving out any regions marked in `skip`
@@ -1018,7 +1026,10 @@ pub fn mesh_geom_2d_with_skip(
         let iv = cx.iv([q[0], 0.0, q[1]]);
         [iv[0], iv[1]]
     };
-    let mut chain_pts_by_edge = synchronize_periodic_chains_2d(
+    let crate::meshing::geomdrive::SynchronizedPeriodicChains2d {
+        chains: mut chain_pts_by_edge,
+        periodic_copy,
+    } = synchronize_periodic_chains_2d(
         ev.complex(),
         PeriodicFrame2d {
             vert_to2: vert2_world,
@@ -1087,6 +1098,22 @@ pub fn mesh_geom_2d_with_skip(
         .filter(|&r| domain_of[r].is_some())
         .map(|r| region_h[r])
         .fold(opts.h, f64::min);
+    let periodic_edges: Vec<PeriodicEdge2> = periodic_copy
+        .iter()
+        .enumerate()
+        .filter_map(|(dst_e, opt)| {
+            let (src_e, shift) = (*opt)?;
+            if edge_h[src_e].is_some() && edge_h[dst_e].is_some() {
+                Some(PeriodicEdge2 {
+                    src_part: src_e,
+                    dst_part: dst_e,
+                    shift,
+                })
+            } else {
+                None
+            }
+        })
+        .collect();
     let domain_at = |c: [f64; 2]| {
         ev.classify([c[0], 0.0, c[1]])
             .and_then(|r| domain_of[r as usize])
@@ -1103,6 +1130,7 @@ pub fn mesh_geom_2d_with_skip(
             max_steiner_multiplier: opts.max_steiner_multiplier,
             strict_mesh: opts.strict_mesh,
             max_cells: opts.max_cells,
+            periodic_edges,
         },
         &domain_at,
     )?;

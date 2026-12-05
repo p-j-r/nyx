@@ -15,7 +15,7 @@
 //! anywhere yet, so it cannot count as partial support; `check_not_affordable` therefore says only what is missing.
 
 use crate::engine::Engine;
-use nyx_physics::Error;
+use nyx_physics::{DiagnosticSeverity, Error};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -310,6 +310,39 @@ impl Engine {
             return none("the result is stale: the project has changed since it was solved, so no check applies");
         }
         let check_opt = self.checks.get(&stored.key);
+        if let Some(d) = stored.result.diagnostics.as_ref() {
+            let err_warns: Vec<String> = d
+                .warnings
+                .iter()
+                .filter(|w| w.severity == DiagnosticSeverity::Error)
+                .map(|w| format!("{}: {}", w.code, w.message))
+                .collect();
+            if !d.converged || !err_warns.is_empty() {
+                let reason = match (!d.converged, err_warns.is_empty()) {
+                    (true, true) => format!(
+                        "algebraic solver ({}) reported non-convergence (max residual = {:.2e})",
+                        d.solver_kind, d.max_algebraic_residual
+                    ),
+                    (false, false) => format!(
+                        "result diagnostics reported error-severity condition(s): {}",
+                        err_warns.join("; ")
+                    ),
+                    (true, false) => format!(
+                        "algebraic solver ({}) reported non-convergence (max residual = {:.2e}) and error-severity condition(s): {}",
+                        d.solver_kind,
+                        d.max_algebraic_residual,
+                        err_warns.join("; ")
+                    ),
+                    (false, true) => unreachable!(),
+                };
+                return Validated {
+                    state: Validation::Exploratory,
+                    tier: ValidationTier::NonConvergent,
+                    reason,
+                    check: check_opt.cloned(),
+                };
+            }
+        }
         let eps_alg = stored.result.diagnostics.as_ref().map(|d| d.max_algebraic_residual).unwrap_or(0.0);
         let target_tol = self.target_tolerance(physics, check_opt);
 

@@ -5,7 +5,7 @@ use std::fs;
 use std::path::Path;
 
 const EXPECTED_COMMAND_COUNT: usize = 129;
-const EXPECTED_CATALOG_HASH: &str = "b3:84478a70ff6e6a994e6d960b038e7891";
+const EXPECTED_CATALOG_HASH: &str = "b3:16c32fadb10ff5ffdaa0d5c8c3a86a2d";
 
 #[derive(Debug, Serialize)]
 pub struct ApiArgument {
@@ -262,7 +262,6 @@ fn categorize_command(name: &str) -> &'static str {
         | "add_ellipse"
         | "add_extrude"
         | "add_intersect"
-        | "add_lattice"
         | "add_overlay"
         | "add_pattern"
         | "add_periodic"
@@ -312,7 +311,6 @@ fn categorize_command(name: &str) -> &'static str {
         | "remove_physics"
         | "search_remote_materials"
         | "set_active"
-        | "set_condition"
         | "set_coupled_loop"
         | "set_material"
         | "set_physics_params"

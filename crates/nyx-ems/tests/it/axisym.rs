@@ -96,6 +96,83 @@ fn a_whispering_gallery_mode_with_positive_azimuthal_order_carries_power_along_p
     assert!(pp > 0.0 && pm < 0.0 && (pp + pm).abs() < 1e-3 * pp.abs(), "P(m) = {pp:e}, P(-m) = {pm:e}");
 }
 
+/// O1-1 & O1-2: Lossless PEC pillbox cavity (`m = 0`, `f_search = 1.3e9`, `n_modes = 5`) returns 5 modes
+/// deterministically sorted by distance to `f_search` (`Re(f)` tie-breaker) via the Hermitian shift-invert path,
+/// and recovers all 5 sorted modes even when `f_search` sits directly on a discrete cavity eigenvalue.
+#[test]
+fn pillbox_axisym_modes_at_1p3ghz_returns_five_sorted_modes_and_survives_eigenvalue_hit() {
+    let (rr, h) = (0.12, 0.18);
+    let mesh = common::parts_mesh(&[common::part(0.0, 0.0, rr, h, 1, Some(0.015))], 0.015);
+    let pi = std::f64::consts::PI;
+    // Exact m = 0 PEC pillbox modes around 1.3 GHz (note 1.3 GHz is closer to TM_011 = 1.268 GHz than TM_010 = 0.956 GHz!):
+    // TM_0np: f = (c/2) sqrt((x_0n / (pi R))^2 + (p / h)^2), p >= 0
+    // TE_0np: f = (c/2) sqrt((x'_0n / (pi R))^2 + (p / h)^2), p >= 1
+    let mut exact = Vec::new();
+    for &x0n in &[2.404_825_557_7_f64, 5.520_078_110_3] {
+        for p in 0..=3 {
+            exact.push(0.5 * C0 * ((x0n / (pi * rr)).powi(2) + (p as f64 / h).powi(2)).sqrt());
+        }
+    }
+    for &xp0n in &[3.831_705_970_2_f64, 7.015_586_669_8] {
+        for p in 1..=3 {
+            exact.push(0.5 * C0 * ((xp0n / (pi * rr)).powi(2) + (p as f64 / h).powi(2)).sqrt());
+        }
+    }
+    exact.sort_by(|a, b| a.total_cmp(b));
+    let expected_5: Vec<f64> = {
+        let mut by_dist = exact.clone();
+        by_dist.sort_by(|a, b| (a - 1.3e9).abs().total_cmp(&(b - 1.3e9).abs()).then_with(|| a.total_cmp(b)));
+        by_dist.truncate(5);
+        by_dist
+    };
+
+    let mut prob =
+        nyx_ems::Problem::new(nyx_ems::Study::AxisymmetricModes { azimuthal_order: 0, f_search: 1.3e9, n_modes: 5 }, 2);
+    prob.materials.default.insert("eps_r".into(), 1.0);
+    prob.materials.default.insert("mu_r".into(), 1.0);
+
+    let res = common::solve(&mesh, &prob).unwrap();
+    assert_eq!(res.solutions.len(), 5, "expected 5 modes, got {}", res.solutions.len());
+    let diag = res.diagnostics.as_ref().expect("solver diagnostics");
+    assert_eq!(diag.solver_kind, "shift_invert_hermitian");
+
+    let got: Vec<f64> = res.solutions.iter().map(|s| s.value.unwrap()).collect();
+    for w in got.windows(2) {
+        assert!(
+            (w[0] - 1.3e9).abs() <= (w[1] - 1.3e9).abs(),
+            "axisymmetric modes must be sorted by distance to f_search: {got:?}"
+        );
+    }
+    for (&g, &e) in got.iter().zip(&expected_5) {
+        let rel = (g - e).abs() / e;
+        assert!(rel < 2e-3, "got {got:?} vs expected {expected_5:?} (rel {rel:.2e})");
+    }
+
+    // O1-2: Place f_search directly on the exact discrete eigenfrequency got[0] (~1.268 GHz) so (A - sigma B) is singular.
+    let f_hit = got[0];
+    prob.study = nyx_ems::Study::AxisymmetricModes { azimuthal_order: 0, f_search: f_hit, n_modes: 5 };
+    let res_hit = common::solve(&mesh, &prob).unwrap();
+    assert_eq!(res_hit.solutions.len(), 5, "eigenvalue-hit retry must still return all 5 modes");
+    let got_hit: Vec<f64> = res_hit.solutions.iter().map(|s| s.value.unwrap()).collect();
+    for w in got_hit.windows(2) {
+        assert!(
+            (w[0] - f_hit).abs() <= (w[1] - f_hit).abs(),
+            "retried modes must be sorted by distance to f_search: {got_hit:?}"
+        );
+    }
+    assert!((got_hit[0] - f_hit).abs() / f_hit < 1e-6, "eigenvalue-hit nearest mode mismatch: {got_hit:?} vs {f_hit}");
+    let expected_hit: Vec<f64> = {
+        let mut by_dist = exact;
+        by_dist.sort_by(|a, b| (a - f_hit).abs().total_cmp(&(b - f_hit).abs()).then_with(|| a.total_cmp(b)));
+        by_dist.truncate(5);
+        by_dist
+    };
+    for (&gh, &eh) in got_hit.iter().zip(&expected_hit) {
+        let rel = (gh - eh).abs() / eh;
+        assert!(rel < 2e-3, "retried mode mismatch: {got_hit:?} vs {expected_hit:?}");
+    }
+}
+
 #[test]
 fn axisym_allow_empty_and_fewer_modes_warnings_and_eigenvalues() {
     let (a, b, h) = (0.10, 0.20, 0.15);

@@ -375,7 +375,18 @@ pub(crate) fn problem_cell_loss_factors(spec: &Problem, cell_labels: &[i32]) -> 
             if spec.inactive.contains(&d) {
                 0.0
             } else {
-                spec.materials.aniso.get(&d).map_or(0.0, material::Anisotropy::effective_loss_factor)
+                let an_loss = spec.materials.aniso.get(&d).map_or(0.0, material::Anisotropy::effective_loss_factor);
+                let has_an_eta = spec.materials.aniso.get(&d).is_some_and(|a| a.loss_factor.is_some());
+                let scalar_eta = if has_an_eta {
+                    0.0
+                } else {
+                    spec.materials
+                        .get(d, "eta_s")
+                        .or_else(|| spec.materials.get(d, "loss_factor"))
+                        .unwrap_or(0.0)
+                        .max(0.0)
+                };
+                an_loss + scalar_eta
             }
         })
         .collect()
@@ -420,8 +431,13 @@ pub(crate) fn solve_qep_normalized(
     let omega0 = 2.0 * std::f64::consts::PI * f_search;
     let a1 = CCsr::axpby(c(0.0, omega0), c_visc, c(0.0, 0.0), c_visc);
     let a2 = CCsr::axpby(c(-omega0 * omega0, 0.0), m, c(0.0, 0.0), m);
-    let pairs = eigs_quadratic_complex(k_star, &a1, &a2, c(1.0, 0.0), nev, tol)?;
     let n = k_star.nrows();
+    let used_dense = crate::diag::use_small_dense_gep(n, nev);
+    let pairs = if used_dense {
+        crate::diag::dense_qep_companion(k_star, &a1, &a2, c(1.0, 0.0))?
+    } else {
+        eigs_quadratic_complex(k_star, &a1, &a2, c(1.0, 0.0), nev, tol)?
+    };
     let vec_norm2 = |v: &[C]| -> f64 { v.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt() };
     let mut items: Vec<(C, Vec<C>, f64)> = Vec::with_capacity(pairs.values.len());
     for (i, &s_val) in pairs.values.iter().enumerate() {
@@ -445,6 +461,10 @@ pub(crate) fn solve_qep_normalized(
     }
     if items.is_empty() {
         return Err("no eigenfrequencies converged near the shift".into());
+    }
+    if used_dense && items.len() > nev {
+        items.sort_by(|a, b| (a.0.re - omega0).abs().total_cmp(&(b.0.re - omega0).abs()));
+        items.truncate(nev);
     }
     items.sort_by(|a, b| a.0.re.total_cmp(&b.0.re));
     let mut omegas = Vec::with_capacity(items.len());
@@ -633,6 +653,8 @@ where
     }
     let (diagnostics, error_budget) = diag.finish();
     SolveResult {
+        physics: "sms".into(),
+        study: "eigenfrequency".into(),
         order: order as u8,
         dim: d as u8,
         solutions,
@@ -643,7 +665,7 @@ where
         dofs: n,
         diagnostics: Some(diagnostics),
         error_budget: Some(error_budget),
-        ..Default::default()
+        extensions: None,
     }
 }
 
@@ -737,7 +759,11 @@ fn solve_damped_eigenfrequency_simplex(
             },
         ));
     }
-    let sigma = if f_search > 0.0 { (2.0 * std::f64::consts::PI * f_search).powi(2) } else { -1.0 };
+    let sigma = if f_search > 0.0 {
+        (2.0 * std::f64::consts::PI * f_search).powi(2)
+    } else {
+        crate::diag::zero_search_shift(&kf, &mf)
+    };
     let use_mixed_fp32 = spec.eigen_solver == "mixed_fp32";
     let pairs = if use_mixed_fp32 {
         eigs_complex_projected_mixed(&kf, &mf, c(sigma, 0.0), n_ask, 1e-9, None)?
@@ -893,7 +919,11 @@ fn solve_damped_eigenfrequency_mixed(
             |u| complex_mode_fields_mixed(mixed, dof_map, spec.order, u),
         ));
     }
-    let sigma = if f_search > 0.0 { (2.0 * std::f64::consts::PI * f_search).powi(2) } else { -1.0 };
+    let sigma = if f_search > 0.0 {
+        (2.0 * std::f64::consts::PI * f_search).powi(2)
+    } else {
+        crate::diag::zero_search_shift(&kf, &mf)
+    };
     let use_mixed_fp32 = spec.eigen_solver == "mixed_fp32";
     let pairs = if use_mixed_fp32 {
         eigs_complex_projected_mixed(&kf, &mf, c(sigma, 0.0), n_ask, 1e-9, None)?
@@ -3631,7 +3661,7 @@ pub(crate) fn zero_search_negative_shift_with<T: femcore::linalg::Scalar>(
 fn solve_real_modes_with_amg(
     mesh_dim: usize,
     free: &[usize],
-    _st: &Setup,
+    st: &Setup,
     k: &Csr,
     m: &Csr,
     nm: usize,
@@ -3644,9 +3674,15 @@ fn solve_real_modes_with_amg(
     let mut eig_note: Option<String> = None;
     let sigma = if f_search > 0.0 {
         (2.0 * std::f64::consts::PI * f_search).powi(2)
+    } else if !(0..st.d).all(|comp| st.fixed.iter().filter(|&&dof| dof / st.n1.max(1) == comp).take(2).count() >= 2)
+        || crate::diag::estimate_omega2_scale(&kff, &mff) < 1e4
+    {
+        crate::diag::zero_search_shift(&kff, &mff)
     } else {
-        zero_search_negative_shift_with(&kff, &mff, |v| v.abs())
+        -1.0
     };
+    // for the lowest modes (shift below the spectrum) K - sigma M is positive definite and large
+    // 3D problems are solved with multigrid-preconditioned CG instead of a sparse factorisation
     let big = if mesh_dim == 3 {
         free.len() > femcore::fem::LOBPCG_MIN_FREE
     } else {
@@ -3662,12 +3698,12 @@ fn solve_real_modes_with_amg(
                 "solver '{es}' requires f_search = 0 (SPD lowest modes); using shift-invert factorisation near {f_search:.3e} Hz"
             ));
         }
-        sigma <= 0.0 && !spec.prestress
+        f_search <= 0.0 && !spec.prestress
     } else {
         match spec.solver {
             LinearSolver::Direct => false,
-            LinearSolver::Iterative => sigma <= 0.0 && !spec.prestress,
-            LinearSolver::Auto => sigma <= 0.0 && !spec.prestress && big,
+            LinearSolver::Iterative => f_search <= 0.0 && !spec.prestress,
+            LinearSolver::Auto => f_search <= 0.0 && !spec.prestress && big,
         }
     };
     let eig_solve = |kff: &Csr, mff: &Csr| -> Result<(EigPairs, &'static str), String> {
@@ -3680,6 +3716,7 @@ fn solve_real_modes_with_amg(
         }
     };
     let (pairs, solver_kind) = if want_amg {
+        // no factorisation: block preconditioned CG (LOBPCG) with one multigrid cycle as preconditioner
         let shifted_full = k.add_scaled(m, -sigma);
         let sys = build_amg(&shifted_full)?;
         let factor = sys.convergence_factor();
@@ -4411,7 +4448,7 @@ pub(crate) fn solve_static_checked(
                 free.iter().enumerate().map(|(a, &i)| asm.f[i] - kx[a]).collect()
             };
             let solver = DirectSolver::new(&kff, true)?;
-            let (uf, chk) = solver.solve_checked(&kff, &rhs);
+            let (uf, chk) = solver.try_solve_checked(&kff, &rhs)?;
             diag.absorb_direct(&chk);
             for (a, &i) in free.iter().enumerate() {
                 u[i] = uf[a];
@@ -4572,7 +4609,7 @@ fn solve_static_mixed(
                 free.iter().enumerate().map(|(a, &i)| asm.f[i] - kx[a]).collect()
             };
             let solver = DirectSolver::new(&kff, true)?;
-            let (uf, chk) = solver.solve_checked(&kff, &rhs);
+            let (uf, chk) = solver.try_solve_checked(&kff, &rhs)?;
             diag.absorb_direct(&chk);
             for (a, &i) in free.iter().enumerate() {
                 u[i] = uf[a];
@@ -4771,6 +4808,7 @@ pub fn solve_solid_with_source<const D: usize, S: SourceField<D>>(
     let mut result = solve_variant_with_source::<D, S>(mesh, spec, t0, &mut tl, source)?;
     result.physics = "sms".into();
     result.study = spec.study.kind().into();
+    crate::diag::finalize_sms_result(spec, &mut result);
     Ok(result)
 }
 
@@ -4806,6 +4844,7 @@ pub fn solve_solid_mixed_with_source<const D: usize, S: SourceField<D>>(
     let mut result = solve_variant_mixed_with_source::<D, S>(raw_mesh, mixed, spec, t0, &mut tl, source)?;
     result.physics = "sms".into();
     result.study = spec.study.kind().into();
+    crate::diag::finalize_sms_result(spec, &mut result);
     Ok(result)
 }
 

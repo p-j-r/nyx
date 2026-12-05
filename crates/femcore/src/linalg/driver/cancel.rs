@@ -77,11 +77,18 @@ pub fn cancel_point() {
     }
 }
 
-/// Runs a library solve, turning a cancel raised by [`cancel_point`] into `Err("cancelled")`.
+/// Runs a library solve, turning a cancel raised by [`cancel_point`] or a [`SolverUnwind`](crate::linalg::direct::SolverUnwind)
+/// raised inside an operator/preconditioner into `Err(...)`.
 pub fn catching_cancel<R>(f: impl FnOnce() -> R) -> Result<R, String> {
     match catch_unwind(AssertUnwindSafe(f)) {
         Ok(r) => Ok(r),
         Err(payload) if payload.is::<CancelUnwind>() => Err(progress::CANCELLED.into()),
-        Err(payload) => resume_unwind(payload),
+        Err(payload) => match payload.downcast::<crate::linalg::direct::SolverUnwind>() {
+            Ok(su) => match su.0 {
+                crate::linalg::direct::SolverError::Cancelled => Err(progress::CANCELLED.into()),
+                other => Err(format!("linear solver failed: {other}")),
+            },
+            Err(payload) => resume_unwind(payload),
+        },
     }
 }

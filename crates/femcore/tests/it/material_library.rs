@@ -448,7 +448,7 @@ fn new_models_need_their_range_and_units_and_say_so() {
 #[test]
 fn every_library_material_has_a_comparative_description() {
     let lib = library();
-    assert_eq!(lib.len(), 46);
+    assert_eq!(lib.len(), 47);
     for name in lib.names() {
         let m = lib.get(&name).unwrap();
         assert_eq!(m.format, 2, "{name} should be migrated to format = 2");

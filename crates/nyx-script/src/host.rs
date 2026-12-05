@@ -14,7 +14,9 @@
 //! * time, memory, depth, commands, output: `Limits`; the worker process is stopped past them and the engine goes on
 
 use nyx_engine::Engine;
+use serde_json::Value;
 
+pub use crate::kernel::RunError;
 use crate::kernel::{Kernel, Step};
 use crate::{Limits, Options, Outcome};
 
@@ -26,8 +28,20 @@ pub fn run(
     src: &str,
     limits: &Limits,
     opts: &Options,
-) -> Result<Outcome, String> {
-    run_with_destructive(engine, name, src, limits, opts, true)
+) -> Result<Outcome, RunError> {
+    run_inner(engine, name, src, None, limits, opts, true)
+}
+
+/// Runs a script with an explicit `params` dictionary exposed to Python as `params`.
+pub fn run_with_params(
+    engine: &mut Engine,
+    name: &str,
+    src: &str,
+    params: &Value,
+    limits: &Limits,
+    opts: &Options,
+) -> Result<Outcome, RunError> {
+    run_inner(engine, name, src, Some(params), limits, opts, true)
 }
 
 /// Runs a script with explicit control over whether project-discarding commands (`kernel::is_destructive`) are allowed.
@@ -39,27 +53,32 @@ pub fn run_with_destructive(
     opts: &Options,
     allow_destructive: bool,
 ) -> Result<Outcome, String> {
-    run_with_params(engine, name, src, None, limits, opts, allow_destructive)
+    run_inner(engine, name, src, None, limits, opts, allow_destructive).map_err(|e| {
+        if e.printed.is_empty() {
+            e.message
+        } else {
+            format!("{}\n{}", e.printed.join("\n"), e.message)
+        }
+    })
 }
 
-/// Runs a script with optional initial `params` JSON input and explicit control over project-discarding commands.
-pub fn run_with_params(
+fn run_inner(
     engine: &mut Engine,
     name: &str,
     src: &str,
-    params: Option<&serde_json::Value>,
+    params: Option<&Value>,
     limits: &Limits,
     opts: &Options,
     allow_destructive: bool,
-) -> Result<Outcome, String> {
+) -> Result<Outcome, RunError> {
     let src = src.strip_prefix('\u{feff}').unwrap_or(src);
-    let mut kernel = Kernel::new(engine, limits.clone(), opts.clone())?;
+    let mut kernel = Kernel::new(engine, limits.clone(), opts.clone()).map_err(RunError::new)?;
     kernel.set_script_name(name);
     match kernel.run(engine, name, src, params, None, allow_destructive)? {
         Step::Done(o) => Ok(o),
-        Step::Running(_) => {
-            Err("internal error: a script with no time limit is still waiting".to_string())
-        }
+        Step::Running(_) => Err(RunError::new(
+            "internal error: a script with no time limit is still waiting",
+        )),
     }
 }
 

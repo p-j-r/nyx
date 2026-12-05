@@ -33,6 +33,8 @@ pub(crate) mod local_pool;
 pub mod stubs;
 pub mod trace;
 
+pub use kernel::RunError;
+
 /// What the host allows a script to use. The defaults are strict; a run may raise them (S4 decision).
 #[derive(Clone, Debug)]
 pub struct Limits {

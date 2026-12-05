@@ -1,6 +1,6 @@
 {
   "command_count": 129,
-  "catalog_hash": "b3:84478a70ff6e6a994e6d960b038e7891",
+  "catalog_hash": "b3:16c32fadb10ff5ffdaa0d5c8c3a86a2d",
   "categories": [
     "Analyses & Fields",
     "Discovery & Reference",
@@ -648,7 +648,7 @@
     },
     {
       "name": "add_lattice",
-      "category": "Geometry & Meshing",
+      "category": "Engine",
       "access": "edit",
       "summary": "Add a 2D or 3D photonic-crystal lattice",
       "description": "Expands into `Circle`/`Rect` (2D) or `Cylinder`/`Box` (3D when `height` is given) primitives and an optional `Union` feature without adding new `geom::Op` variants. Supports `hexagonal`, `square`, and `rectangular` grids with optional `omit` defects and per-site `shift` offsets.",
@@ -1610,14 +1610,21 @@
       "access": "edit",
       "summary": "Tag",
       "description": "Gives a selection a name (a boundary group) to refer to later. [naming; dimensions [2, 3]]",
-      "signature": "add_tag(name: text, sel: text)",
+      "signature": "add_tag(sel: text, [feature_name: text], [name: text], [tag: text])",
       "arguments": [
+        {
+          "name": "feature_name",
+          "type": "text",
+          "required": false,
+          "default": null,
+          "description": "optional name for the Tag feature in the feature list; default `tag1`, `tag2`, ..."
+        },
         {
           "name": "name",
           "type": "text",
-          "required": true,
+          "required": false,
           "default": null,
-          "description": "a name for the feature; default the kind and a number (`rect1`)"
+          "description": "the tag. the boundary group tag name delivered to Op::Tag (or pass `tag`)"
         },
         {
           "name": "sel",
@@ -1625,9 +1632,16 @@
           "required": true,
           "default": null,
           "description": "what to tag. selector text, e.g. `outer & plane(x = 0)`"
+        },
+        {
+          "name": "tag",
+          "type": "text",
+          "required": false,
+          "default": null,
+          "description": "alias for `name`: the boundary group tag name"
         }
       ],
-      "example": "{\"cmd\":\"add_tag\",\"args\":{\"name\":\"<name>\",\"sel\":\"<sel>\"}}",
+      "example": "{\"cmd\":\"add_tag\",\"args\":{\"sel\":\"<sel>\"}}",
       "doc_file": "docs/api/add_tag.md"
     },
     {
@@ -4846,7 +4860,7 @@
       "access": "edit",
       "summary": "New project",
       "description": "Starts an empty project (dropping the current one, its mesh and results).",
-      "signature": "project_new([dim: integer], [h: number], [title: text])",
+      "signature": "project_new([dim: integer], [ephemeral: true or false], [h: number], [title: text])",
       "arguments": [
         {
           "name": "dim",
@@ -4854,6 +4868,13 @@
           "required": false,
           "default": null,
           "description": "2 (x-z cross-section, the default) or 3"
+        },
+        {
+          "name": "ephemeral",
+          "type": "true or false",
+          "required": false,
+          "default": "false",
+          "description": "when true, marks the project ephemeral so automatic workspace storage (`auto_store`) is suppressed"
         },
         {
           "name": "h",
@@ -5809,7 +5830,7 @@
     },
     {
       "name": "set_condition",
-      "category": "Physics & Materials",
+      "category": "Engine",
       "access": "edit",
       "summary": "Add or update a boundary or domain condition",
       "description": "Updates an existing condition (by `index`, or matching `kind` and `on`) or appends a new one when no matching condition exists.",

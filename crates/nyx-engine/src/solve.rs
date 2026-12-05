@@ -26,7 +26,8 @@ use nyx_analysis::{
     OptomechanicsOptions, ScatteringDirection,
 };
 use nyx_physics::{
-    validate_spec, Ctx, Error, Field, ProblemSpec, Registry, Scalar, Sizing, SolveResult, TransferredField,
+    validate_spec, Ctx, DiagnosticSeverity, DiagnosticWarning, Error, Field, ProblemSpec, Registry, Scalar, Sizing,
+    SolveResult, SolverDiagnostics, TransferredField,
 };
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -324,9 +325,55 @@ fn solve_spec_with_inputs_opts(
     }
     let pre_audit = crate::material_warnings::preflight(p, spec, &ctx, project.strict_material_range)?;
     let mut result = p.solve_prepared(model.prepared(), spec, &mut ctx)?;
+    if result.physics.is_empty() {
+        result.physics = spec.physics.clone();
+    }
+    if result.study.is_empty() {
+        result.study = spec.study.kind.clone();
+    }
     name_domains(&mut result, model);
     crate::material_warnings::finalize(&mut result, p, spec, &ctx, project.strict_material_range, pre_audit)?;
+    append_mesh_warnings(&mut result, model);
     Ok(result)
+}
+
+fn mesh_warning_code(msg: &str) -> &'static str {
+    if msg.contains("meshed volume") && msg.contains("CAD volume") {
+        "mesh_volume_mismatch"
+    } else if msg.contains("has 0 facets in the 3D mesh") {
+        "mesh_missing_boundary"
+    } else if msg.contains("narrow coplanar sheet gap") {
+        "mesh_sheet_gap_underresolved"
+    } else if msg.starts_with("size rule ") {
+        "mesh_size_rule_ignored"
+    } else if msg.starts_with("absorbing layer uses ") {
+        "mesh_pml_layers"
+    } else {
+        "mesh_warning"
+    }
+}
+
+/// Forwards deduplicated `MeshReport` warnings from `model` into `result.diagnostics.warnings` at `Warning` severity.
+pub(crate) fn append_mesh_warnings(result: &mut SolveResult, model: &MeshedModel) {
+    let mesh_warnings = model.warnings();
+    if mesh_warnings.is_empty() {
+        return;
+    }
+    let diag = result.diagnostics.get_or_insert_with(|| SolverDiagnostics {
+        solver_kind: "direct".into(),
+        converged: true,
+        ..Default::default()
+    });
+    for msg in mesh_warnings {
+        let code = mesh_warning_code(&msg);
+        if !diag.warnings.iter().any(|w| w.code == code && w.message == msg) {
+            diag.warnings.push(DiagnosticWarning {
+                code: code.to_string(),
+                severity: DiagnosticSeverity::Warning,
+                message: msg,
+            });
+        }
+    }
 }
 
 /// Runs a self-consistent two-way Anderson-accelerated coupled loop (`femcore::linalg::snes::anderson`,

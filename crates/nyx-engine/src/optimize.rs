@@ -779,7 +779,7 @@ impl Engine {
         let t0 = Instant::now();
         let target = self.resolve_target_physics(args)?;
         self.project.check(&self.registry)?;
-        if self.auto_store && self.link.is_none() && self.workspace.is_some() {
+        if self.should_auto_store() {
             self.save_to_workspace(None)?;
         }
 

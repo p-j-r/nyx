@@ -194,6 +194,8 @@ pub fn eigs_general(
             c.copy_from_slice(prev);
         }
     }
+    let a_fro = a.frobenius();
+    let b_fro = b.frobenius();
     let finish_residuals = |out: &mut EigPairs| {
         out.residuals.clear();
         out.residuals.reserve(out.values.len());
@@ -204,13 +206,20 @@ pub fn eigs_general(
             b.spmv(vec, &mut bx);
             let ax_n = dot(&ax, &ax).sqrt();
             let bx_n = dot(&bx, &bx).sqrt();
+            let x_n = dot(vec, vec).sqrt();
             let r2: f64 = ax
                 .iter()
                 .zip(&bx)
                 .map(|(&ai, &bi)| (ai - lam * bi).powi(2))
                 .sum();
-            out.residuals
-                .push(r2.sqrt() / (ax_n + lam.abs() * bx_n + 1e-30));
+            let vec_denom = ax_n + lam.abs() * bx_n;
+            let rg_scale = (a_fro + lam.abs() * b_fro) * x_n;
+            let denom = if vec_denom < 1e-10 * rg_scale {
+                rg_scale + 1e-30
+            } else {
+                vec_denom + 1e-30
+            };
+            out.residuals.push(r2.sqrt() / denom);
         }
     };
     let mut cycles = 0usize;
@@ -259,7 +268,7 @@ pub fn eigs_general(
         }
         let rhs: Vec<Vec<f64>> = (before..e).map(|j| b.matvec(&v[j])).collect();
         matvecs += rhs.len();
-        ov.extend(solver.solve_many(&rhs));
+        ov.extend(solver.try_solve_many(&rhs)?);
         for row in h.iter_mut() {
             row.resize(e, 0.0);
         }

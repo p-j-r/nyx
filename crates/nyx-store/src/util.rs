@@ -4,6 +4,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 
 /// Seconds since 1970-01-01 UTC.
 pub fn now_secs() -> i64 {
@@ -117,8 +118,32 @@ fn b32(mut v: u64, n: usize) -> String {
 }
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
+static PROC_SECRET: OnceLock<[u8; 16]> = OnceLock::new();
 
-/// A short id: 7 base32 characters of the time in seconds (so sorting ids sorts by creation) and 2 of entropy.
+fn process_secret() -> &'static [u8; 16] {
+    PROC_SECRET.get_or_init(|| {
+        let mut bytes = [0u8; 16];
+        if getrandom::fill(&mut bytes).is_err() {
+            use std::collections::hash_map::RandomState;
+            use std::hash::{BuildHasher, Hasher};
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let mut h = RandomState::new().build_hasher();
+            h.write_u32(std::process::id());
+            h.write_u128(nanos);
+            let r1 = h.finish().to_le_bytes();
+            let r2 = RandomState::new().build_hasher().finish().to_le_bytes();
+            let digest = blake3::hash(&[&r1[..], &r2[..], &nanos.to_le_bytes()].concat());
+            bytes.copy_from_slice(&digest.as_bytes()[..16]);
+        }
+        bytes
+    })
+}
+
+/// A short id: 7 base32 characters of the time in seconds (so sorting ids sorts by creation),
+/// 2 base32 characters of a monotonic per-process counter, and 6 base32 characters of CSPRNG-seeded entropy.
 pub fn short_id() -> String {
     let t = now_secs().max(0) as u64;
     let nanos = std::time::SystemTime::now()
@@ -126,22 +151,22 @@ pub fn short_id() -> String {
         .map(|d| d.subsec_nanos() as u64)
         .unwrap_or(0);
     let c = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let h = blake3::hash(
-        &[
-            &nanos.to_le_bytes()[..],
-            &c.to_le_bytes(),
-            &(std::process::id() as u64).to_le_bytes(),
-        ]
-        .concat(),
-    );
-    let e = u16::from_le_bytes([h.as_bytes()[0], h.as_bytes()[1]]) as u64 & 1023;
-    format!("{}{}", b32(t, 7), b32(e, 2))
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(process_secret());
+    hasher.update(&nanos.to_le_bytes());
+    hasher.update(&c.to_le_bytes());
+    hasher.update(&(std::process::id() as u64).to_le_bytes());
+    let h = hasher.finalize();
+    let hb = h.as_bytes();
+    let rand30 = u64::from_le_bytes([hb[0], hb[1], hb[2], hb[3], hb[4], hb[5], hb[6], hb[7]])
+        & ((1u64 << 30) - 1);
+    format!("{}{}{}", b32(t, 7), b32(c & 1023, 2), b32(rand30, 6))
 }
 
 /// Three entropy characters for a run id (`r0007_7hb`).
 pub fn run_suffix() -> String {
     let id = short_id();
-    id[6..9].to_string()
+    id[id.len() - 3..].to_string()
 }
 
 /// Returns a 128-bit (32 lowercase hexadecimal character) OS-CSPRNG token.
@@ -564,8 +589,12 @@ pub(crate) mod tests {
         let a = short_id();
         let b = short_id();
         assert_ne!(a, b);
-        assert_eq!(a.len(), 9);
+        assert_eq!(a.len(), 15);
         assert!(b32(1000, 7) < b32(1001, 7));
+        let mut seen = std::collections::HashSet::with_capacity(2000);
+        for _ in 0..2000 {
+            assert!(seen.insert(short_id()));
+        }
     }
 
     #[test]
@@ -592,7 +621,7 @@ pub(crate) mod tests {
 
     #[test]
     fn random_token_entropy_and_uniqueness() {
-        assert_eq!(short_id().len(), 9);
+        assert_eq!(short_id().len(), 15);
         assert_eq!(run_suffix().len(), 3);
 
         let mut seen = std::collections::HashSet::with_capacity(1000);

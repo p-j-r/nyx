@@ -34,11 +34,11 @@ fn opts(root: &std::path::Path) -> Options {
     }
 }
 
-fn run(src: &str) -> Result<nyx_script::Outcome, String> {
+fn run(src: &str) -> Result<nyx_script::Outcome, nyx_script::RunError> {
     run_with(src, &Limits::default())
 }
 
-fn run_with(src: &str, limits: &Limits) -> Result<nyx_script::Outcome, String> {
+fn run_with(src: &str, limits: &Limits) -> Result<nyx_script::Outcome, nyx_script::RunError> {
     let r = root("run");
     let mut e = Engine::new();
     let out = host::run(&mut e, "test.nys", src, limits, &opts(&r));
@@ -644,16 +644,8 @@ fn on_print_streams_fragments_and_run_with_params_seeds_initial_params() {
     let mut e = Engine::new();
     let initial = json!({ "w": 4.5e-7, "label": "silicon", "count": 2 });
     let src = "print('w=', params['w'], params['label'])\nprint('count=', params['count'])\nparams['count'] + 1";
-    let out = host::run_with_params(
-        &mut e,
-        "p7.nys",
-        src,
-        Some(&initial),
-        &Limits::default(),
-        &o,
-        true,
-    )
-    .unwrap();
+    let out =
+        host::run_with_params(&mut e, "p7.nys", src, &initial, &Limits::default(), &o).unwrap();
     assert_eq!(out.value, json!(3));
     assert_eq!(
         out.printed,

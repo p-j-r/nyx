@@ -61,6 +61,70 @@ fn fock_truncation_warning_msg(max_occ: f64, subsystems: &[String], dims: &[usiz
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn normal_fock_truncation_warning(
+    sp: &LabeledSpectrum,
+    subsystems: &[String],
+    dims: &[usize],
+    p_matrix: &[Vec<f64>],
+    nl_ports: &[RomPort],
+    active_ejs: &[f64],
+    phi_exts: &[f64],
+    cb_has_passive_shunt: &[bool],
+) -> Option<String> {
+    let mut reasons = Vec::new();
+    if let Some(occ_msg) = fock_truncation_warning_msg(
+        sp.max_fock_boundary_occupation,
+        subsystems,
+        dims,
+        &sp.fock_boundary_occupation_by_subsystem,
+    ) {
+        reasons.push(occ_msg);
+    }
+    let n_nl = nl_ports.len();
+    for (m, &dim) in dims.iter().enumerate() {
+        let Some(row) = p_matrix.get(m) else { continue };
+        let p_tot: f64 = row.iter().sum();
+        let has_active_nl = row.iter().zip(active_ejs).any(|(&pmj, &ej)| pmj >= 0.05 && ej > 0.0);
+        let is_nonlinear = p_tot >= 0.1 && has_active_nl;
+        if !is_nonlinear {
+            continue;
+        }
+        let name = subsystems.get(m).map_or("subsystem", String::as_str);
+        if dim < 6 {
+            reasons.push(format!(
+                "nonlinear mode '{name}' uses fock_trunc={dim} < 6; increase fock_trunc to >= 6 for converged anharmonic levels"
+            ));
+        }
+        let dom_j = (0..n_nl).max_by(|&a, &b| row[a].total_cmp(&row[b]));
+        let is_unshunted_jj = dom_j.is_some_and(|j| {
+            let p = &nl_ports[j];
+            let ej = active_ejs.get(j).copied().unwrap_or(0.0);
+            let phi = phi_exts.get(j).copied().unwrap_or(0.0);
+            let passive_shunt = cb_has_passive_shunt.get(j).copied().unwrap_or(false);
+            row[j] >= 0.1
+                && ej > 1.0e5
+                && p.e_l_hz.unwrap_or(0.0) <= 1.0e3
+                && p.dc_shunted != Some(true)
+                && !passive_shunt
+                && phi.cos() > 1.0e-6
+        });
+        if is_unshunted_jj && dim >= 3 {
+            let a = sp.alpha_hz.get(m).copied().unwrap_or(0.0);
+            if a.is_finite() && a > 0.0 {
+                reasons.push(format!(
+                    "JJ/transmon mode '{name}' yielded positive anharmonicity alpha_Hz={a:.3e} > 0 at fock_trunc={dim} due to Fock truncation; increase fock_trunc"
+                ));
+            }
+        }
+    }
+    if reasons.is_empty() {
+        None
+    } else {
+        Some(reasons.join("; "))
+    }
+}
+
 /// One point of a flux, DC-SQUID flux, or `E_J` sweep (`phi_ext_sweep`, `flux_sweep`, `squid_flux_sweep`, `ej_hz_sweep`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct FluxSweepPoint {
@@ -408,7 +472,7 @@ where
                     continue;
                 }
                 for m in 0..n_sub {
-                    if dims[m] > 0 && (b_idx / strides[m]) % dims[m] == dims[m] - 1 {
+                    if dims[m] > 0 && (b_idx / strides[m]) % dims[m] >= dims[m].saturating_sub(2).max(1) {
                         sub_occ[m] += p;
                     }
                 }
@@ -1319,17 +1383,21 @@ impl PreparedNormalFock {
             let mut u_j = Vec::with_capacity(n_modes);
             for (m, &dm) in dims.iter().enumerate().take(n_modes) {
                 let coeff = epr_rep.s_matrix[m][j] * epr_rep.phi_zpf_matrix[m][j];
-                let mut phi_mj = Dense::<C64>::zeros(dm, dm);
-                let mut i_phi_mj = Dense::<C64>::zeros(dm, dm);
-                for n in 0..(dm - 1) {
+                let dm_pad = (dm + 8).max(16);
+                let mut phi_pad = Dense::<C64>::zeros(dm_pad, dm_pad);
+                let mut i_phi_pad = Dense::<C64>::zeros(dm_pad, dm_pad);
+                for n in 0..(dm_pad - 1) {
                     let v = coeff * ((n + 1) as f64).sqrt();
-                    phi_mj[(n, n + 1)] = C64::new(v, 0.0);
-                    phi_mj[(n + 1, n)] = C64::new(v, 0.0);
-                    i_phi_mj[(n, n + 1)] = C64::new(0.0, v);
-                    i_phi_mj[(n + 1, n)] = C64::new(0.0, v);
+                    phi_pad[(n, n + 1)] = C64::new(v, 0.0);
+                    phi_pad[(n + 1, n)] = C64::new(v, 0.0);
+                    i_phi_pad[(n, n + 1)] = C64::new(0.0, v);
+                    i_phi_pad[(n + 1, n)] = C64::new(0.0, v);
                 }
-                let phi2_mj = phi_mj.matmul(&phi_mj);
-                let u_mj = expm(&i_phi_mj);
+                let phi2_pad = phi_pad.matmul(&phi_pad);
+                let u_pad = expm(&i_phi_pad);
+                let phi_mj = Dense::from_fn(dm, dm, |r, c| phi_pad[(r, c)]);
+                let phi2_mj = Dense::from_fn(dm, dm, |r, c| phi2_pad[(r, c)]);
+                let u_mj = Dense::from_fn(dm, dm, |r, c| u_pad[(r, c)]);
                 p_j.push(phi_mj);
                 p2_j.push(phi2_mj);
                 u_j.push(u_mj);
@@ -1531,12 +1599,34 @@ fn run_normal_fock(result: &SolveResult, params: &Value) -> Result<HamiltonianRe
         None,
     );
 
+    let scale_flux_nf = jj_flux_scale();
+    let cb_has_passive_shunt: Vec<bool> = (0..n_nl)
+        .map(|j| {
+            cb_opt.as_ref().is_some_and(|cb| {
+                let inv_c_jj = cb.c_inv[j][j];
+                let c_sigma_f = if inv_c_jj > 0.0 { 1.0 / inv_c_jj } else { 0.0 };
+                let el_3d_jj = if nl_ports[j].dc_shunted != Some(false)
+                    && (cb.el_passive_hz[j][j] / scale_flux_nf) > 1.0e-6 * cb.omega_min_sq * c_sigma_f
+                {
+                    cb.el_passive_hz[j][j]
+                } else {
+                    0.0
+                };
+                el_3d_jj > 1.0e3
+            })
+        })
+        .collect();
+
     let subsystems: Vec<String> = (0..n_modes).map(|m| format!("mode_{}", m + 1)).collect();
-    let base_fock_warn = fock_truncation_warning_msg(
-        spec.max_fock_boundary_occupation,
+    let base_fock_warn = normal_fock_truncation_warning(
+        &spec,
         &subsystems,
         &dims,
-        &spec.fock_boundary_occupation_by_subsystem,
+        &epr_rep.p_matrix,
+        &nl_ports,
+        &epr_rep.e_j_hz,
+        &base_phi_exts,
+        &cb_has_passive_shunt,
     );
 
     let non_zero_bias_ports: Vec<String> = nl_ports
@@ -1572,11 +1662,15 @@ fn run_normal_fock(result: &SolveResult, params: &Value) -> Result<HamiltonianRe
                         SweepPointSpec::LoopPhase { phi_ext_rad, flux_phi0 } => {
                             phis[sweep_port] = phi_ext_rad;
                             let sp = prep_base.solve_at_biases(&dims, &strides, d_tot, &phis)?;
-                            let warn = fock_truncation_warning_msg(
-                                sp.max_fock_boundary_occupation,
+                            let warn = normal_fock_truncation_warning(
+                                &sp,
                                 &subsystems,
                                 &dims,
-                                &sp.fock_boundary_occupation_by_subsystem,
+                                &epr_rep.p_matrix,
+                                &nl_ports,
+                                &epr_rep.e_j_hz,
+                                &phis,
+                                &cb_has_passive_shunt,
                             );
                             local.push(FluxSweepPoint {
                                 phi_ext_rad,
@@ -1657,11 +1751,19 @@ fn run_normal_fock(result: &SolveResult, params: &Value) -> Result<HamiltonianRe
                                 phis[sweep_port] = if target_el <= 1.0e3 { 0.0 } else { phi_ext_rad };
                                 prep_pt.solve_at_biases(&dims, &strides, d_tot, &phis)?
                             };
-                            let warn = fock_truncation_warning_msg(
-                                sp.max_fock_boundary_occupation,
+                            let mut pt_ejs = epr_rep.e_j_hz.clone();
+                            if sweep_port < pt_ejs.len() {
+                                pt_ejs[sweep_port] = e_j_hz.max(0.0);
+                            }
+                            let warn = normal_fock_truncation_warning(
+                                &sp,
                                 &subsystems,
                                 &dims,
-                                &sp.fock_boundary_occupation_by_subsystem,
+                                &epr_rep.p_matrix,
+                                &nl_ports,
+                                &pt_ejs,
+                                &phis,
+                                &cb_has_passive_shunt,
                             );
                             local.push(FluxSweepPoint {
                                 phi_ext_rad,
@@ -3372,7 +3474,7 @@ mod tests {
             &json!({ "basis": "craig_bampton", "port_trunc": 10, "fock_trunc": [4], "n_flux_basis": 44 }),
         )
         .unwrap();
-        let rep_nf = hamiltonian_with_params(&res, &json!({ "basis": "normal_fock", "fock_trunc": [18, 4] })).unwrap();
+        let rep_nf = hamiltonian_with_params(&res, &json!({ "basis": "normal_fock", "fock_trunc": [22, 5] })).unwrap();
 
         assert!(rep_nf.regime_warning.is_some());
         assert!(rep_nf.fock_truncation_warning.is_none());
@@ -3571,5 +3673,96 @@ mod tests {
         assert!((hd.f01_hz[0] - cb.f01_hz[0]).abs() < 2.0e6, "hd={} cb={}", hd.f01_hz[0], cb.f01_hz[0]);
         assert!((hd.alpha_hz[0] - cb.alpha_hz[0]).abs() < 2.0e6);
         assert!((hd.f_cav_hz[0] - cb.f_cav_hz[0]).abs() < 1.0e3);
+    }
+
+    #[test]
+    fn ux_s5_2_normal_fock_1d_padding_and_top2_shell_truncation_warning() {
+        let scale = jj_flux_scale();
+        let ej_hz = 15.0e9_f64;
+        let ec_hz = 0.25e9_f64;
+        let c_q = (E_CHARGE * E_CHARGE) / (2.0 * PLANCK_H * ec_hz);
+        let c_r = 70.0e-15_f64;
+        let c_g = 3.0e-15_f64;
+        let omega_r = 2.0 * PI * 6.8e9_f64;
+        let l_r_inv = omega_r * omega_r * (c_r + c_g);
+
+        let mut rom = CircuitRom {
+            ports: vec![RomPort {
+                name: "jj1".into(),
+                kind: "lumped_jj".into(),
+                l_j_h: Some(scale / ej_hz),
+                e_j_hz: Some(ej_hz),
+                c_j_f: 0.0,
+                e_l_hz: None,
+                phi_ext_rad: 0.0,
+                n_g: 0.0,
+                squid_asymmetry: None,
+                z0_ohm: None,
+                direction: [0.0, 1.0, 0.0],
+                formulation: "rank1".into(),
+                dc_shunted: None,
+            }],
+            r_static: 0,
+            r_dyn: 2,
+            k_r: vec![vec![0.0, 0.0], vec![0.0, MU0 * l_r_inv]],
+            c_r: vec![],
+            m_r: vec![vec![(c_q + c_g) / EPS0, -c_g / EPS0], vec![-c_g / EPS0, (c_r + c_g) / EPS0]],
+            b_r: vec![vec![1.0], vec![0.0]],
+            c_port_f: vec![],
+            modes: vec![],
+        };
+        rom.modes = project_rom_modes(&rom, &rom.ports).unwrap();
+        let res = SolveResult { scalars: vec![rom.scalar()], ..Default::default() };
+
+        // Converged reference at [14, 6]
+        let rep_ref = hamiltonian_with_params(&res, &json!({ "basis": "normal_fock", "fock_trunc": [14, 6] })).unwrap();
+        assert!(rep_ref.alpha_hz[0] < -200.0e6);
+        assert!(rep_ref.fock_truncation_warning.is_none());
+
+        // At fock_trunc = [4, 5]:
+        // 1) hilbert_dim stays strictly 4 * 5 = 20 (1D padding sliced strictly back to dm x dm before kron_all)
+        // 2) 1D padded phi^2 and expm(i*phi) preserve physical negative transmon anharmonicity alpha_hz[0] < 0
+        // 3) top-2 shell boundary occupation (n >= dims[0] - 2 = 2) catches |2> despite even/odd cosine parity
+        // 4) nonlinear mode dim < 6 warning is also emitted
+        let rep_4 = hamiltonian_with_params(&res, &json!({ "basis": "normal_fock", "fock_trunc": [4, 5] })).unwrap();
+        assert_eq!(rep_4.hilbert_dim, 20);
+        assert!(
+            rep_4.alpha_hz[0] < -150.0e6,
+            "1D padded normal_fock at dm=4 should keep negative transmon alpha, got {:.3} MHz",
+            rep_4.alpha_hz[0] / 1e6
+        );
+        assert!(rep_4.fock_boundary_occupation_by_subsystem[0] > 0.5);
+        let w4 = rep_4.fock_truncation_warning.as_deref().expect("expected truncation warning at dm=4");
+        assert!(w4.contains("fock_trunc=4 < 6"), "warning={w4}");
+
+        // At fock_trunc = [5, 5]: dim < 6 on nonlinear mode still warns
+        let rep_5 = hamiltonian_with_params(&res, &json!({ "basis": "normal_fock", "fock_trunc": [5, 5] })).unwrap();
+        assert_eq!(rep_5.hilbert_dim, 25);
+        assert!(rep_5.fock_truncation_warning.as_deref().is_some_and(|w| w.contains("fock_trunc=5 < 6")));
+
+        // Positive alpha_Hz on an unshunted JJ/transmon mode also emits a truncation warning
+        let synthetic_pos_alpha = LabeledSpectrum {
+            f01_hz: vec![5.0e9],
+            f12_hz: vec![5.1e9],
+            f02_hz: vec![10.1e9],
+            alpha_hz: vec![0.1e9],
+            chi_matrix_hz: vec![vec![0.0]],
+            eigenvalues_hz: vec![0.0, 5.0e9, 10.1e9],
+            min_overlap: 0.99,
+            max_fock_boundary_occupation: 0.0,
+            fock_boundary_occupation_by_subsystem: vec![0.0],
+        };
+        let w_pos = normal_fock_truncation_warning(
+            &synthetic_pos_alpha,
+            &["mode_1".to_string()],
+            &[8],
+            &[vec![0.98]],
+            &rom.ports,
+            &[ej_hz],
+            &[0.0],
+            &[false],
+        )
+        .expect("expected warning on positive transmon alpha_Hz");
+        assert!(w_pos.contains("alpha_Hz"), "warning={w_pos}");
     }
 }

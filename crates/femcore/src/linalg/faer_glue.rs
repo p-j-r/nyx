@@ -588,7 +588,7 @@ mod tests {
             let d = if i == j { 3.5 + 0.1 * i as f64 } else { 0.0 };
             C64::new(
                 d + 0.05 * (((i * 17 + j * 31) as f64) * 0.13).sin(),
-                0.03 * (((i * 11 - j * 23) as f64) * 0.25).cos(),
+                0.03 * (((i as isize * 11 - j as isize * 23) as f64) * 0.25).cos(),
             )
         });
         let mat_b = Dense::from_fn(n, n, |i, j| {
