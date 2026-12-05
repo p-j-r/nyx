@@ -147,58 +147,44 @@ try {
                 cargo test --release --workspace -- --ignored
             }
             Invoke-Checked "Windows NYX_THREADS={1,4} & NYX_FACTOR_THREADS={1,4} determinism matrix" {
+                # Self-spawning cross-thread tests run once (each manages its own NYX_THREADS / NYX_FACTOR_THREADS children).
+                cargo test --release -p geom --features parallel --test arrangement --test determinism
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                cargo test --release -p femcore --test periodic_mesh3d --test electro_amr --test rt_equilibration
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                cargo test --release -p nyx-dfs --test qcap_solvers --test farfield_electro --test determinism
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                cargo test --release -p nyx-sms --test determinism
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                cargo test --release -p nyx-ems --test determinism
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                cargo test --release -p nyx-analysis --test figure3d --test circuit_vvuq --test macromodel_vf
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                cargo test --release -p nyx-engine --test squadds_engine_smoke --test dwr_amr --test vvuq_phase5_determinism
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                # Non-self-spawning thread-count parity sweeps.
                 foreach ($nt in @("1", "4")) {
                     $env:NYX_THREADS = $nt
-                    cargo test --release -p geom --features parallel --test arrangement
-                    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
                     cargo test --release -p femcore --test linalg -- determinism
                     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                    cargo test --release -p femcore --test periodic_mesh3d --test electro_amr --test rt_equilibration --test portable_kernels
+                    cargo test --release -p femcore --test portable_kernels
                     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
                     cargo test --release -p femcore --features portable-kernels --test portable_kernels
                     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                    cargo test --release -p nyx-dfs --test qcap_solvers --test farfield_electro
+                    cargo test --release -p nyx-ems --test pml_mixed_curvilinear --test dispersive_qnm
                     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                    cargo test --release -p nyx-sms --test determinism
-                    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                    cargo test --release -p nyx-ems --test pml_mixed_curvilinear
-                    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                    cargo test --release -p nyx-analysis --test figure3d --test uq_cqed --test circuit_vvuq
-                    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                    cargo test --release -p nyx-engine --test squadds_engine_smoke --test vvuq_phase4_uq
-                    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                    cargo test --release -p nyx-analysis --test macromodel_vf --test pce_sobol
+                    cargo test --release -p nyx-analysis --test uq_cqed --test pce_sobol
                     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
                     cargo test --release -p nyx-sms --test prestressed_modal
                     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                    cargo test --release -p nyx-ems --test dispersive_qnm
+                    cargo test --release -p nyx-engine --test vvuq_phase4_uq --test phase4_macromodel_pce
                     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                    cargo test --release -p nyx-engine --test dwr_amr --test phase4_macromodel_pce
-                    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                    foreach ($crate in @("nyx-dfs", "nyx-ems", "nyx-engine")) {
-                        if (Test-Path "crates/$crate/tests/determinism.rs") {
-                            cargo test --release -p $crate --test determinism
-                            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                        }
-                    }
-                    if (Test-Path "crates/nyx-engine/tests/vvuq_phase5_determinism.rs") {
-                        cargo test --release -p nyx-engine --test vvuq_phase5_determinism
-                        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                    }
                 }
                 $env:NYX_THREADS = "4"
                 foreach ($ft in @("1", "4")) {
                     $env:NYX_FACTOR_THREADS = $ft
                     cargo test --release -p nyx-ems --test golden -- golden_cavity_3d_box_v1 golden_bloch_3d_wire_v1 golden_driven_3d_prom_v1
                     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                    if (Test-Path "crates/nyx-ems/tests/determinism.rs") {
-                        cargo test --release -p nyx-ems --test determinism
-                        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                    }
-                    if (Test-Path "crates/nyx-engine/tests/vvuq_phase5_determinism.rs") {
-                        cargo test --release -p nyx-engine --test vvuq_phase5_determinism
-                        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                    }
                 }
             }
             Invoke-Checked "Full benchmarks/validation/ suites & R22 .fmsh oracle check" {

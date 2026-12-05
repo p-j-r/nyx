@@ -139,37 +139,26 @@ run_tier3() {
 
   run_step "Subprocess NYX_THREADS={1,4} & NYX_FACTOR_THREADS={1,4} determinism matrix" bash -c '
     set -euo pipefail
+    # Self-spawning cross-thread tests run once (each manages its own NYX_THREADS / NYX_FACTOR_THREADS children).
+    cargo test --release -p geom --features parallel --test arrangement --test determinism
+    cargo test --release -p femcore --test periodic_mesh3d --test electro_amr --test rt_equilibration
+    cargo test --release -p nyx-dfs --test qcap_solvers --test farfield_electro --test determinism
+    cargo test --release -p nyx-sms --test determinism
+    cargo test --release -p nyx-ems --test determinism
+    cargo test --release -p nyx-analysis --test figure3d --test circuit_vvuq --test macromodel_vf
+    cargo test --release -p nyx-engine --test squadds_engine_smoke --test dwr_amr --test vvuq_phase5_determinism
+    # Non-self-spawning thread-count parity sweeps.
     for nt in 1 4; do
-      NYX_THREADS="$nt" cargo test --release -p geom --features parallel --test arrangement
       NYX_THREADS="$nt" cargo test --release -p femcore --test linalg -- determinism
-      NYX_THREADS="$nt" cargo test --release -p femcore --test periodic_mesh3d --test electro_amr --test rt_equilibration --test portable_kernels
+      NYX_THREADS="$nt" cargo test --release -p femcore --test portable_kernels
       NYX_THREADS="$nt" cargo test --release -p femcore --features portable-kernels --test portable_kernels
-      NYX_THREADS="$nt" cargo test --release -p nyx-dfs --test qcap_solvers --test farfield_electro
-      NYX_THREADS="$nt" cargo test --release -p nyx-sms --test determinism
-      NYX_THREADS="$nt" cargo test --release -p nyx-ems --test pml_mixed_curvilinear
-      NYX_THREADS="$nt" cargo test --release -p nyx-analysis --test figure3d --test uq_cqed --test circuit_vvuq
-      NYX_THREADS="$nt" cargo test --release -p nyx-engine --test squadds_engine_smoke --test vvuq_phase4_uq
-      NYX_THREADS="$nt" cargo test --release -p nyx-analysis --test macromodel_vf --test pce_sobol
+      NYX_THREADS="$nt" cargo test --release -p nyx-ems --test pml_mixed_curvilinear --test dispersive_qnm
+      NYX_THREADS="$nt" cargo test --release -p nyx-analysis --test uq_cqed --test pce_sobol
       NYX_THREADS="$nt" cargo test --release -p nyx-sms --test prestressed_modal
-      NYX_THREADS="$nt" cargo test --release -p nyx-ems --test dispersive_qnm
-      NYX_THREADS="$nt" cargo test --release -p nyx-engine --test dwr_amr --test phase4_macromodel_pce
-      for crate in nyx-dfs nyx-ems nyx-engine; do
-        if [ -f "crates/${crate}/tests/determinism.rs" ]; then
-          NYX_THREADS="$nt" cargo test --release -p "${crate}" --test determinism
-        fi
-      done
-      if [ -f "crates/nyx-engine/tests/vvuq_phase5_determinism.rs" ]; then
-        NYX_THREADS="$nt" cargo test --release -p nyx-engine --test vvuq_phase5_determinism
-      fi
+      NYX_THREADS="$nt" cargo test --release -p nyx-engine --test vvuq_phase4_uq --test phase4_macromodel_pce
     done
     for ft in 1 4; do
       NYX_THREADS=4 NYX_FACTOR_THREADS="$ft" cargo test --release -p nyx-ems --test golden -- golden_cavity_3d_box_v1 golden_bloch_3d_wire_v1 golden_driven_3d_prom_v1
-      if [ -f "crates/nyx-ems/tests/determinism.rs" ]; then
-        NYX_THREADS=4 NYX_FACTOR_THREADS="$ft" cargo test --release -p nyx-ems --test determinism
-      fi
-      if [ -f "crates/nyx-engine/tests/vvuq_phase5_determinism.rs" ]; then
-        NYX_THREADS=4 NYX_FACTOR_THREADS="$ft" cargo test --release -p nyx-engine --test vvuq_phase5_determinism
-      fi
     done
   '
 

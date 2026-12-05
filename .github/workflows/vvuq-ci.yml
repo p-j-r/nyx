@@ -6,11 +6,19 @@ on:
   push:
     branches:
       - main
-    tags:
-      - "v*"
   schedule:
     - cron: "0 3 * * *"
   workflow_dispatch:
+    inputs:
+      run_tier3:
+        description: "Run Tier 3 cross-OS deep verification (ignored tests, determinism matrix, validation, telemetry)"
+        type: boolean
+        default: false
+      run_formal:
+        description: "Run formal/fuzz verification (Linux Miri, Kani, Bolero)"
+        type: boolean
+        default: false
+  workflow_call:
     inputs:
       run_tier3:
         description: "Run Tier 3 cross-OS deep verification (ignored tests, determinism matrix, validation, telemetry)"
@@ -39,7 +47,9 @@ jobs:
   tier1_pr_fast:
     name: "Tier 1: PR Fast Gate (${{ matrix.os }})"
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 150
+    timeout-minutes: 90
+    env:
+      PROFILE_ARGS: ${{ github.event_name == 'pull_request' && '--profile ci' || '--release' }}
     strategy:
       fail-fast: false
       matrix:
@@ -104,6 +114,8 @@ jobs:
       - name: Cache Cargo artifacts
         if: github.event_name != 'pull_request' || steps.changes.outputs.rust == 'true'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          prefix-key: ${{ github.event_name == 'pull_request' && 'tier1-ci' || 'tier1-release' }}
 
       - name: Supply-chain dependency ban check (cargo tree)
         if: github.event_name != 'pull_request' || steps.changes.outputs.rust == 'true'
@@ -120,13 +132,17 @@ jobs:
             fi
           done
 
+      - name: Install prebuilt cargo-deny & cargo-audit
+        if: runner.os == 'Linux' && (github.event_name != 'pull_request' || steps.changes.outputs.rust == 'true')
+        uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2.90.14
+        with:
+          tool: cargo-deny@0.22.0,cargo-audit@0.23.0
+
       - name: Supply-chain audit & policy check (cargo-deny + cargo-audit, Linux)
         if: runner.os == 'Linux' && (github.event_name != 'pull_request' || steps.changes.outputs.rust == 'true')
         shell: bash
         run: |
           set -euo pipefail
-          cargo install --locked cargo-deny --version 0.22.0
-          cargo install --locked cargo-audit --version 0.23.0
           cargo deny check
           cargo audit
 
@@ -139,36 +155,34 @@ jobs:
             cargo fmt -p "$pkg" -- --check
           done
 
-      - name: Clippy (--release, warnings denied)
-        if: github.event_name != 'pull_request'
-        run: cargo clippy --release --workspace --all-targets --no-deps -- -D warnings
+      - name: Clippy (single active profile, warnings denied)
+        if: github.event_name != 'pull_request' || steps.changes.outputs.rust == 'true'
+        shell: bash
+        run: cargo clippy ${PROFILE_ARGS} --workspace --all-targets --no-deps -- -D warnings
 
-      - name: Clippy ([profile.dev], full workspace incl. nyx on PR, warnings denied)
-        if: github.event_name == 'pull_request' && steps.changes.outputs.rust == 'true'
-        run: cargo clippy --workspace --all-targets --no-deps -- -D warnings
-
-      - name: Fast [profile.dev] solver canary (dfs/sms/ems closed forms)
+      - name: Fast [profile.ci] solver canary (dfs/sms/ems closed forms)
         if: github.event_name == 'pull_request' && steps.changes.outputs.rust == 'true'
         shell: bash
         run: |
-          cargo test -p nyx-dfs --test vvuq_closed_forms
-          cargo test -p nyx-sms --test vvuq_closed_forms
-          cargo test -p nyx-ems --test closed_forms
+          cargo test ${PROFILE_ARGS} -p nyx-dfs --test vvuq_closed_forms
+          cargo test ${PROFILE_ARGS} -p nyx-sms --test vvuq_closed_forms
+          cargo test ${PROFILE_ARGS} -p nyx-ems --test closed_forms
 
       - name: Build nyx-script worker, nyx-worker & nyx-connect fake_mcp binaries
         if: github.event_name != 'pull_request' || steps.changes.outputs.rust == 'true'
+        shell: bash
         run: |
-          cargo build --release -p nyx-script -p nyx-engine --bins
-          cargo build --release -p nyx-connect --example fake_mcp
+          cargo build ${PROFILE_ARGS} -p nyx-script -p nyx-engine --bins
+          cargo build ${PROFILE_ARGS} -p nyx-connect --example fake_mcp
 
       - name: Layering, contracts, API docs, path_guard, format, h5 & vvuq_report
         if: github.event_name != 'pull_request' || steps.changes.outputs.rust == 'true'
         shell: bash
         run: |
-          cargo test --release -p nyx-engine --test layering --test contracts --test geomdesc --test api_docs --test path_guard --test format --test vvuq_phase5_report --test h5
-          cargo test --release -p femcore --test contracts --test linalg_contract --test material_contract
-          cargo test --release -p geom -p nyx-physics -p nyx-dfs -p nyx-sms -p nyx-ems -p nyx-store -p nyx-mcp -p nyx-connect -p nyx-install --test contracts
-          cargo test --release -p nyx-script --test contract
+          cargo test ${PROFILE_ARGS} -p nyx-engine --test layering --test contracts --test geomdesc --test api_docs --test path_guard --test format --test vvuq_phase5_report --test h5
+          cargo test ${PROFILE_ARGS} -p femcore --test contracts --test linalg_contract --test material_contract
+          cargo test ${PROFILE_ARGS} -p geom -p nyx-physics -p nyx-dfs -p nyx-sms -p nyx-ems -p nyx-store -p nyx-mcp -p nyx-connect -p nyx-install --test contracts
+          cargo test ${PROFILE_ARGS} -p nyx-script --test contract
 
       - name: Website site-prep validation (--check)
         if: github.event_name != 'pull_request' || steps.changes.outputs.site_prep == 'true'
@@ -179,13 +193,13 @@ jobs:
         shell: bash
         run: |
           python tools/vvuq_telemetry.py --dry-run
-          cargo test --release -p nyx-analysis --test circuit_vvuq
-          cargo test --release -p nyx-engine --lib material_fetch
-          cargo test --release -p geom --test props --test gds
-          cargo test --release -p nyx-sms --test finite_guard
+          cargo test ${PROFILE_ARGS} -p nyx-analysis --test circuit_vvuq
+          cargo test ${PROFILE_ARGS} -p nyx-engine --lib material_fetch
+          cargo test ${PROFILE_ARGS} -p geom --test props --test gds
+          cargo test ${PROFILE_ARGS} -p nyx-sms --test finite_guard
           for crate in nyx-dfs nyx-ems; do
             if [ -f "crates/${crate}/tests/finite_guard.rs" ]; then
-              cargo test --release -p "${crate}" --test finite_guard
+              cargo test ${PROFILE_ARGS} -p "${crate}" --test finite_guard
             fi
           done
           for t in fuzz_gds fuzz_nyx_storage fuzz_script_trace fuzz_path_and_archive fuzz_mcp_framing; do
@@ -193,21 +207,21 @@ jobs:
             if [ -n "$manifest_hits" ] || [ -n "$(find crates -maxdepth 3 -name "${t}.rs" 2>/dev/null)" ]; then
               pkg=$(find crates -maxdepth 3 -name "${t}.rs" | head -n 1 | cut -d/ -f2)
               if [ -n "$pkg" ]; then
-                cargo test --release -p "$pkg" --test "$t"
+                cargo test ${PROFILE_ARGS} -p "$pkg" --test "$t"
               fi
             fi
           done
-          cargo test --release -p femcore --test linalg -- nleigs
-          cargo test --release -p nyx-analysis --test macromodel_vf --test pce_sobol
-          cargo test --release -p nyx-dfs --test heat_bdf2_order --test conduction_adjoint
-          cargo test --release -p nyx-sms --test prestressed_modal --test degenerate_subgradient --test piezo_adjoints
-          cargo test --release -p nyx-ems --test degenerate_subgradient --test dispersive_qnm
-          cargo test --release -p nyx-engine --test dwr_amr --test phase4_macromodel_pce
+          cargo test ${PROFILE_ARGS} -p femcore --test linalg -- nleigs
+          cargo test ${PROFILE_ARGS} -p nyx-analysis --test macromodel_vf --test pce_sobol
+          cargo test ${PROFILE_ARGS} -p nyx-dfs --test heat_bdf2_order --test conduction_adjoint
+          cargo test ${PROFILE_ARGS} -p nyx-sms --test prestressed_modal --test degenerate_subgradient --test piezo_adjoints
+          cargo test ${PROFILE_ARGS} -p nyx-ems --test degenerate_subgradient --test dispersive_qnm
+          cargo test ${PROFILE_ARGS} -p nyx-engine --test dwr_amr --test phase4_macromodel_pce
 
   tier2_pr_merge:
     name: "Tier 2: Workspace & Parity (${{ matrix.os }}, ${{ matrix.shard }})"
     needs: tier1_pr_fast
-    if: github.event_name == 'merge_group' || github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'merge_group' || github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     strategy:
@@ -264,7 +278,7 @@ jobs:
   tier3_cross_os_matrix:
     name: "Tier 3: Cross-OS Deep, Determinism, Validation & Telemetry (${{ matrix.os }})"
     needs: tier2_pr_merge
-    if: github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.run_tier3)
+    if: github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/v') || ((github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') && inputs.run_tier3)
     runs-on: ${{ matrix.os }}
     timeout-minutes: 210
     strategy:
@@ -306,37 +320,26 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # Self-spawning cross-thread tests run once (each manages its own NYX_THREADS / NYX_FACTOR_THREADS children).
+          cargo test --release -p geom --features parallel --test arrangement --test determinism
+          cargo test --release -p femcore --test periodic_mesh3d --test electro_amr --test rt_equilibration
+          cargo test --release -p nyx-dfs --test qcap_solvers --test farfield_electro --test determinism
+          cargo test --release -p nyx-sms --test determinism
+          cargo test --release -p nyx-ems --test determinism
+          cargo test --release -p nyx-analysis --test figure3d --test circuit_vvuq --test macromodel_vf
+          cargo test --release -p nyx-engine --test squadds_engine_smoke --test dwr_amr --test vvuq_phase5_determinism
+          # Non-self-spawning thread-count parity sweeps.
           for nt in 1 4; do
-            NYX_THREADS="$nt" cargo test --release -p geom --features parallel --test arrangement
             NYX_THREADS="$nt" cargo test --release -p femcore --test linalg -- determinism
-            NYX_THREADS="$nt" cargo test --release -p femcore --test periodic_mesh3d --test electro_amr --test rt_equilibration --test portable_kernels
+            NYX_THREADS="$nt" cargo test --release -p femcore --test portable_kernels
             NYX_THREADS="$nt" cargo test --release -p femcore --features portable-kernels --test portable_kernels
-            NYX_THREADS="$nt" cargo test --release -p nyx-dfs --test qcap_solvers --test farfield_electro
-            NYX_THREADS="$nt" cargo test --release -p nyx-sms --test determinism
-            NYX_THREADS="$nt" cargo test --release -p nyx-ems --test pml_mixed_curvilinear
-            NYX_THREADS="$nt" cargo test --release -p nyx-analysis --test figure3d --test uq_cqed --test circuit_vvuq
-            NYX_THREADS="$nt" cargo test --release -p nyx-engine --test squadds_engine_smoke --test vvuq_phase4_uq
-            NYX_THREADS="$nt" cargo test --release -p nyx-analysis --test macromodel_vf --test pce_sobol
+            NYX_THREADS="$nt" cargo test --release -p nyx-ems --test pml_mixed_curvilinear --test dispersive_qnm
+            NYX_THREADS="$nt" cargo test --release -p nyx-analysis --test uq_cqed --test pce_sobol
             NYX_THREADS="$nt" cargo test --release -p nyx-sms --test prestressed_modal
-            NYX_THREADS="$nt" cargo test --release -p nyx-ems --test dispersive_qnm
-            NYX_THREADS="$nt" cargo test --release -p nyx-engine --test dwr_amr --test phase4_macromodel_pce
-            for crate in nyx-dfs nyx-ems nyx-engine; do
-              if [ -f "crates/${crate}/tests/determinism.rs" ]; then
-                NYX_THREADS="$nt" cargo test --release -p "${crate}" --test determinism
-              fi
-            done
-            if [ -f "crates/nyx-engine/tests/vvuq_phase5_determinism.rs" ]; then
-              NYX_THREADS="$nt" cargo test --release -p nyx-engine --test vvuq_phase5_determinism
-            fi
+            NYX_THREADS="$nt" cargo test --release -p nyx-engine --test vvuq_phase4_uq --test phase4_macromodel_pce
           done
           for ft in 1 4; do
             NYX_THREADS=4 NYX_FACTOR_THREADS="$ft" cargo test --release -p nyx-ems --test golden -- golden_cavity_3d_box_v1 golden_bloch_3d_wire_v1 golden_driven_3d_prom_v1
-            if [ -f "crates/nyx-ems/tests/determinism.rs" ]; then
-              NYX_THREADS=4 NYX_FACTOR_THREADS="$ft" cargo test --release -p nyx-ems --test determinism
-            fi
-            if [ -f "crates/nyx-engine/tests/vvuq_phase5_determinism.rs" ]; then
-              NYX_THREADS=4 NYX_FACTOR_THREADS="$ft" cargo test --release -p nyx-engine --test vvuq_phase5_determinism
-            fi
           done
 
       - name: Cross-OS benchmarks/validation/ suites & R22 .fmsh oracle check
@@ -374,7 +377,7 @@ jobs:
     name: "Tier 3: Linux Nightly Scoped Miri (${{ matrix.mode }})"
     # Decoupled from windows-latest Tier 2 so Windows test failures never skip Linux formal verification.
     needs: tier1_pr_fast
-    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.run_formal)
+    if: github.event_name == 'schedule' || ((github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') && inputs.run_formal)
     runs-on: ubuntu-latest
     timeout-minutes: 90
     strategy:
@@ -437,7 +440,7 @@ jobs:
     name: "Tier 3: Linux Kani Bounded Model Checking (K1-K4)"
     # Decoupled from windows-latest Tier 2 so Windows test failures never skip Linux formal verification.
     needs: tier1_pr_fast
-    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.run_formal)
+    if: github.event_name == 'schedule' || ((github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') && inputs.run_formal)
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
@@ -481,7 +484,7 @@ jobs:
     name: "Tier 3: Linux Nightly Bolero LibFuzzer + ASan (${{ matrix.pkg }})"
     # Decoupled from windows-latest Tier 2 so Windows test failures never skip Linux fuzzing.
     needs: tier1_pr_fast
-    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.run_formal)
+    if: github.event_name == 'schedule' || ((github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') && inputs.run_formal)
     runs-on: ubuntu-latest
     timeout-minutes: 90
     strategy:

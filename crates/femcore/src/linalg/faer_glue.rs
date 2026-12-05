@@ -349,11 +349,13 @@ pub fn generalized_eig_c64(
 /// strictly `Par::Seq` so they are bit-identical across `NYX_THREADS` (`ADR 11`) and avoid Rayon barrier overhead.
 pub(crate) const SMALL_DENSE_SEQ_N: usize = 128;
 
-/// Parallelism for a dense `n × n` decomposition (`n <= 128` is strictly `Par::Seq`).
+/// Parallelism for a dense `n × n` decomposition (`n <= 128`, `NYX_FACTOR_THREADS=1`, or
+/// `NYX_DETERMINISTIC_FACTOR=1` stays strictly `Par::Seq`).
 #[inline]
 pub(crate) fn dense_par_dim(n: usize) -> Par {
     if n <= SMALL_DENSE_SEQ_N
         || crate::linalg::direct::deterministic_factor_env()
+        || crate::par::factor_threads() <= 1
         || crate::par::threads() <= 1
     {
         Par::Seq
@@ -362,11 +364,13 @@ pub(crate) fn dense_par_dim(n: usize) -> Par {
     }
 }
 
-/// Parallelism for dense BLR/SVD work of size `work` (`<= 128 × 128` is strictly `Par::Seq`).
+/// Parallelism for dense BLR/SVD work of size `work` (`<= 128 × 128`, `NYX_FACTOR_THREADS=1`, or
+/// `NYX_DETERMINISTIC_FACTOR=1` stays strictly `Par::Seq`).
 #[inline]
 pub(crate) fn dense_par(work: usize) -> Par {
     if work <= SMALL_DENSE_SEQ_N * SMALL_DENSE_SEQ_N
         || crate::linalg::direct::deterministic_factor_env()
+        || crate::par::factor_threads() <= 1
         || crate::par::threads() <= 1
     {
         Par::Seq

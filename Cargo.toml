@@ -40,6 +40,12 @@ debug = false
 strip = "debuginfo"
 overflow-checks = false
 
+[profile.ci]
+inherits = "release"
+opt-level = 2
+debug-assertions = true
+overflow-checks = true
+
 [profile.dist]
 inherits = "release"
 lto = "thin"

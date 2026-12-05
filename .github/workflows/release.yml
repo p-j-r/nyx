@@ -278,16 +278,24 @@ jobs:
           path: release-out/*
           if-no-files-found: error
 
+  vvuq:
+    name: "VVUQ 3-Tier Release Gate"
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    uses: ./.github/workflows/vvuq-ci.yml
+    with:
+      run_tier3: true
+      run_formal: false
+
   publish:
     name: "Checksums & GitHub Release"
-    needs: build
+    needs: [build, vvuq]
+    if: always() && needs.build.result == 'success' && (needs.vvuq.result == 'success' || needs.vvuq.result == 'skipped')
     runs-on: ubuntu-latest
-    timeout-minutes: 330
+    timeout-minutes: 30
     permissions:
       contents: write
       id-token: write
       attestations: write
-      actions: read
     steps:
       - name: Download all platform release artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -332,82 +340,6 @@ jobs:
         with:
           name: nyx-release-bundle
           path: release-assets/*
-
-      - name: Verify VVUQ 3-Tier CI passed for tag commit
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import json
-          import os
-          import subprocess
-          import sys
-          import time
-
-          repo = os.environ["GITHUB_REPOSITORY"]
-          sha = os.environ["GITHUB_SHA"]
-          tag = os.environ["GITHUB_REF_NAME"]
-          endpoint = f"repos/{repo}/actions/workflows/vvuq-ci.yml/runs?head_sha={sha}&per_page=50"
-
-          grace_deadline = time.monotonic() + 120.0
-          max_deadline = time.monotonic() + 310.0 * 60.0
-
-          while True:
-              proc = subprocess.run(
-                  ["gh", "api", endpoint],
-                  capture_output=True,
-                  text=True,
-              )
-              if proc.returncode != 0:
-                  print(f"error: failed to query vvuq-ci.yml status for {sha}: {proc.stderr.strip()}", file=sys.stderr)
-                  sys.exit(1)
-              runs = json.loads(proc.stdout).get("workflow_runs", [])
-              # Prefer the run triggered by this exact tag push (which runs Tiers 1, 2, and 3).
-              tag_runs = [
-                  r for r in runs
-                  if r.get("event") == "push" and r.get("head_branch") == tag
-              ]
-              candidates = sorted(tag_runs, key=lambda r: r.get("run_number", 0), reverse=True)
-              if not candidates:
-                  if time.monotonic() < grace_deadline:
-                      print(f"Waiting for VVUQ 3-Tier CI run for tag {tag} ({sha}) to appear...")
-                      time.sleep(15)
-                      continue
-                  print(
-                      f"error: no VVUQ 3-Tier CI (vvuq-ci.yml) run found for tag {tag} at {sha}; "
-                      "refusing to publish unverified tag.",
-                      file=sys.stderr,
-                  )
-                  sys.exit(1)
-
-              latest = candidates[0]
-              status = latest.get("status")
-              conclusion = latest.get("conclusion")
-              url = latest.get("html_url", "")
-              if status == "completed":
-                  if conclusion == "success":
-                      print(f"Verified VVUQ 3-Tier CI passed for {tag} ({sha}): {url}")
-                      sys.exit(0)
-                  print(
-                      f"error: VVUQ 3-Tier CI run for {tag} ({sha}) finished with conclusion='{conclusion}' ({url}); "
-                      "refusing to publish.",
-                      file=sys.stderr,
-                  )
-                  sys.exit(1)
-
-              if time.monotonic() >= max_deadline:
-                  print(
-                      f"error: timed out waiting for VVUQ 3-Tier CI run ({url}) for {tag} ({sha}) to finish.",
-                      file=sys.stderr,
-                  )
-                  sys.exit(1)
-
-              print(f"VVUQ 3-Tier CI for {tag} ({sha}) is '{status}' ({url}); polling in 30s...")
-              time.sleep(30)
-          PY
 
       - name: Attest build provenance for public release binaries
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
