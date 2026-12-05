@@ -1030,7 +1030,7 @@ pub fn solve_maxwell_mms<S: femcore::vvuq::SourceField<3>>(
         let ad = a_fd.matvec(&u_dir);
         let f_free: Vec<C> = free.iter().enumerate().map(|(i, &gd)| rhs[gd] - ad[i]).collect();
         let solver = femcore::linalg::driver::DirectSolver::new(&a_ff, false)?;
-        let (u_free, chk) = solver.solve_checked(&a_ff, &f_free);
+        let (u_free, chk) = solver.try_solve_checked(&a_ff, &f_free)?;
         if !chk.algebraic_residual.is_finite() || chk.algebraic_residual > 1e-3 {
             return Err(format!(
                 "Maxwell MMS direct solve backward residual too large: {:.3e}",
@@ -2204,35 +2204,53 @@ fn run_emw_eigensolve(asm: &EmwAssembly, n_ask: usize) -> Result<(EmwSolve, Vec<
             } else {
                 None
             };
+            struct CavityProjUnwind(String);
             let proj_g = |x: &mut Vec<f64>| {
                 if let Some((ref gt, ref s_solver)) = gt_solver {
                     let t = mr.matvec(x);
                     let g = gt.matvec(&t);
-                    let y = s_solver.solve(&g);
+                    let y = match s_solver.try_solve(&g) {
+                        Ok(y) => y,
+                        Err(e) if e == femcore::progress::CANCELLED => {
+                            femcore::linalg::driver::cancel_point();
+                            std::panic::resume_unwind(Box::new(CavityProjUnwind(e)));
+                        }
+                        Err(e) => std::panic::resume_unwind(Box::new(CavityProjUnwind(e))),
+                    };
                     let gy = gr.matvec(&y);
                     for (a, b) in x.iter_mut().zip(&gy) {
                         *a -= b;
                     }
                 }
             };
-            let dc_modes = extract_real_dc_modes(&asm.dc_seed_cols, Some(&d_ruiz), &kr, &mr, sigma, &proj_g);
+            let (dc_modes, pairs) =
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<_, String> {
+                    let dc_modes = extract_real_dc_modes(&asm.dc_seed_cols, Some(&d_ruiz), &kr, &mr, sigma, &proj_g);
+                    let pairs = if gt_solver.is_some() || !dc_modes.is_empty() {
+                        let project = |x: &mut Vec<f64>| {
+                            proj_g(x);
+                            for (q, mq) in &dc_modes {
+                                let alpha: f64 = mq.iter().zip(x.iter()).map(|(a, b)| a * b).sum();
+                                for (xi, qi) in x.iter_mut().zip(q) {
+                                    *xi -= alpha * qi;
+                                }
+                            }
+                        };
+                        femcore::linalg::driver::eigs_sym_indefinite(&kr, &mr, sigma, n_ask, &opts, Some(&project))?
+                    } else {
+                        femcore::linalg::driver::eigs_sym_indefinite(&kr, &mr, sigma, n_ask, &opts, None)?
+                    };
+                    Ok((dc_modes, pairs))
+                })) {
+                    Ok(r) => r?,
+                    Err(payload) => match payload.downcast::<CavityProjUnwind>() {
+                        Ok(u) => return Err(u.0),
+                        Err(payload) => std::panic::resume_unwind(payload),
+                    },
+                };
             for (q_eq, _) in &dc_modes {
                 dc_vecs.push(q_eq.iter().zip(&d_ruiz).map(|(&qi, &di)| c(qi * di, 0.0)).collect());
             }
-            let pairs = if gt_solver.is_some() || !dc_modes.is_empty() {
-                let project = |x: &mut Vec<f64>| {
-                    proj_g(x);
-                    for (q, mq) in &dc_modes {
-                        let alpha: f64 = mq.iter().zip(x.iter()).map(|(a, b)| a * b).sum();
-                        for (xi, qi) in x.iter_mut().zip(q) {
-                            *xi -= alpha * qi;
-                        }
-                    }
-                };
-                femcore::linalg::driver::eigs_sym_indefinite(&kr, &mr, sigma, n_ask, &opts, Some(&project))?
-            } else {
-                femcore::linalg::driver::eigs_sym_indefinite(&kr, &mr, sigma, n_ask, &opts, None)?
-            };
             let mut unscaled = Vec::with_capacity(pairs.vectors.len());
             for (i, v) in pairs.vectors.iter().enumerate() {
                 let yc: Vec<C> = v.iter().map(|&x| c(x, 0.0)).collect();
@@ -2261,44 +2279,71 @@ fn run_emw_eigensolve(asm: &EmwAssembly, n_ask: usize) -> Result<(EmwSolve, Vec<
             } else {
                 None
             };
+            struct CavityProjUnwind(String);
             let proj_g = |x: &mut Vec<C>| {
                 if let Some(ref s_solver) = g_solver {
                     let t = mc_eq.matvec(x);
                     let g = gh_eq.matvec(&t);
-                    let y = s_solver.solve(&g);
+                    let y = match s_solver.try_solve(&g) {
+                        Ok(y) => y,
+                        Err(e) if e == femcore::progress::CANCELLED => {
+                            femcore::linalg::driver::cancel_point();
+                            std::panic::resume_unwind(Box::new(CavityProjUnwind(e)));
+                        }
+                        Err(e) => std::panic::resume_unwind(Box::new(CavityProjUnwind(e))),
+                    };
                     let gy = g_eq.matvec(&y);
                     for (a, b) in x.iter_mut().zip(&gy) {
                         *a -= *b;
                     }
                 }
             };
-            let dc_modes = extract_complex_dc_modes(&asm.dc_seed_cols, Some(&d_ruiz), &kc_eq, &mc_eq, sigma, &proj_g);
+            let (dc_modes, pairs) =
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<_, String> {
+                    let dc_modes =
+                        extract_complex_dc_modes(&asm.dc_seed_cols, Some(&d_ruiz), &kc_eq, &mc_eq, sigma, &proj_g);
+                    let pairs = if g_solver.is_some() || !dc_modes.is_empty() {
+                        let project = |x: &mut Vec<C>| {
+                            proj_g(x);
+                            for (q, wl, denom) in &dc_modes {
+                                let num: C = wl.iter().zip(x.iter()).map(|(w, xi)| w.conj() * xi).sum();
+                                let alpha = num / *denom;
+                                for (xi, qi) in x.iter_mut().zip(q) {
+                                    *xi -= alpha * *qi;
+                                }
+                            }
+                        };
+                        femcore::linalg::driver::eigs_complex_projected(
+                            &kc_eq,
+                            &mc_eq,
+                            c(sigma, 0.0),
+                            n_ask,
+                            1e-12,
+                            500,
+                            Some(&project),
+                        )?
+                    } else {
+                        femcore::linalg::driver::eigs_complex_projected(
+                            &kc_eq,
+                            &mc_eq,
+                            c(sigma, 0.0),
+                            n_ask,
+                            1e-12,
+                            500,
+                            None,
+                        )?
+                    };
+                    Ok((dc_modes, pairs))
+                })) {
+                    Ok(r) => r?,
+                    Err(payload) => match payload.downcast::<CavityProjUnwind>() {
+                        Ok(u) => return Err(u.0),
+                        Err(payload) => std::panic::resume_unwind(payload),
+                    },
+                };
             for (q_eq, _, _) in &dc_modes {
                 dc_vecs.push(q_eq.iter().zip(&d_ruiz).map(|(&qi, &di)| qi * di).collect());
             }
-            let pairs = if g_solver.is_some() || !dc_modes.is_empty() {
-                let project = |x: &mut Vec<C>| {
-                    proj_g(x);
-                    for (q, wl, denom) in &dc_modes {
-                        let num: C = wl.iter().zip(x.iter()).map(|(w, xi)| w.conj() * xi).sum();
-                        let alpha = num / *denom;
-                        for (xi, qi) in x.iter_mut().zip(q) {
-                            *xi -= alpha * *qi;
-                        }
-                    }
-                };
-                femcore::linalg::driver::eigs_complex_projected(
-                    &kc_eq,
-                    &mc_eq,
-                    c(sigma, 0.0),
-                    n_ask,
-                    1e-12,
-                    500,
-                    Some(&project),
-                )?
-            } else {
-                femcore::linalg::driver::eigs_complex_projected(&kc_eq, &mc_eq, c(sigma, 0.0), n_ask, 1e-12, 500, None)?
-            };
             let mut unscaled = Vec::with_capacity(pairs.vectors.len());
             for (i, v) in pairs.vectors.iter().enumerate() {
                 let (x, f) = if asm.c_damp_red.nnz() > 0 {
@@ -2335,35 +2380,59 @@ fn run_emw_eigensolve(asm: &EmwAssembly, n_ask: usize) -> Result<(EmwSolve, Vec<
         } else {
             None
         };
+        struct CavityProjUnwind(String);
         let proj_g = |x: &mut Vec<f64>| {
             if let Some((ref gt, ref s_solver)) = gt_solver {
                 let t = mr.matvec(x);
                 let g = gt.matvec(&t);
-                let y = s_solver.solve(&g);
+                let y = match s_solver.try_solve(&g) {
+                    Ok(y) => y,
+                    Err(e) if e == femcore::progress::CANCELLED => {
+                        femcore::linalg::driver::cancel_point();
+                        std::panic::resume_unwind(Box::new(CavityProjUnwind(e)));
+                    }
+                    Err(e) => std::panic::resume_unwind(Box::new(CavityProjUnwind(e))),
+                };
                 let gy = gr.matvec(&y);
                 for (a, b) in x.iter_mut().zip(&gy) {
                     *a -= b;
                 }
             }
         };
-        let dc_modes = extract_real_dc_modes(&asm.dc_seed_cols, None, &kr, &mr, sigma, &proj_g);
+        let (dc_modes, pairs) = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<_, String> {
+            let dc_modes = extract_real_dc_modes(&asm.dc_seed_cols, None, &kr, &mr, sigma, &proj_g);
+            let pairs = if gt_solver.is_some() || !dc_modes.is_empty() {
+                let project = |x: &mut Vec<f64>| {
+                    proj_g(x);
+                    for (q, mq) in &dc_modes {
+                        let alpha: f64 = mq.iter().zip(x.iter()).map(|(a, b)| a * b).sum();
+                        for (xi, qi) in x.iter_mut().zip(q) {
+                            *xi -= alpha * qi;
+                        }
+                    }
+                };
+                femcore::linalg::driver::eigs_sym_indefinite(
+                    &kr,
+                    &mr,
+                    sigma,
+                    n_ask,
+                    &EigOpts::default(),
+                    Some(&project),
+                )?
+            } else {
+                femcore::linalg::driver::eigs_sym_indefinite(&kr, &mr, sigma, n_ask, &EigOpts::default(), None)?
+            };
+            Ok((dc_modes, pairs))
+        })) {
+            Ok(r) => r?,
+            Err(payload) => match payload.downcast::<CavityProjUnwind>() {
+                Ok(u) => return Err(u.0),
+                Err(payload) => std::panic::resume_unwind(payload),
+            },
+        };
         for (q, _) in &dc_modes {
             dc_vecs.push(q.iter().map(|&qi| c(qi, 0.0)).collect());
         }
-        let pairs = if gt_solver.is_some() || !dc_modes.is_empty() {
-            let project = |x: &mut Vec<f64>| {
-                proj_g(x);
-                for (q, mq) in &dc_modes {
-                    let alpha: f64 = mq.iter().zip(x.iter()).map(|(a, b)| a * b).sum();
-                    for (xi, qi) in x.iter_mut().zip(q) {
-                        *xi -= alpha * qi;
-                    }
-                }
-            };
-            femcore::linalg::driver::eigs_sym_indefinite(&kr, &mr, sigma, n_ask, &EigOpts::default(), Some(&project))?
-        } else {
-            femcore::linalg::driver::eigs_sym_indefinite(&kr, &mr, sigma, n_ask, &EigOpts::default(), None)?
-        };
         for (i, l) in pairs.values.iter().enumerate() {
             freqs.push((c(l.max(0.0).sqrt() * (C0 / (2.0 * PI)), 0.0), i));
         }
@@ -2384,36 +2453,61 @@ fn run_emw_eigensolve(asm: &EmwAssembly, n_ask: usize) -> Result<(EmwSolve, Vec<
         } else {
             None
         };
+        struct CavityProjUnwind(String);
         let proj_g = |x: &mut Vec<C>| {
             if let Some(ref s_solver) = g_solver {
                 let t = mc.matvec(x);
                 let g = g_h.matvec(&t);
-                let y = s_solver.solve(&g);
+                let y = match s_solver.try_solve(&g) {
+                    Ok(y) => y,
+                    Err(e) if e == femcore::progress::CANCELLED => {
+                        femcore::linalg::driver::cancel_point();
+                        std::panic::resume_unwind(Box::new(CavityProjUnwind(e)));
+                    }
+                    Err(e) => std::panic::resume_unwind(Box::new(CavityProjUnwind(e))),
+                };
                 let gy = g_red.matvec(&y);
                 for (a, b) in x.iter_mut().zip(&gy) {
                     *a -= *b;
                 }
             }
         };
-        let dc_modes = extract_complex_dc_modes(&asm.dc_seed_cols, None, kc, mc, sigma, &proj_g);
+        let (dc_modes, pairs) = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<_, String> {
+            let dc_modes = extract_complex_dc_modes(&asm.dc_seed_cols, None, kc, mc, sigma, &proj_g);
+            let pairs = if g_solver.is_some() || !dc_modes.is_empty() {
+                let project = |x: &mut Vec<C>| {
+                    proj_g(x);
+                    for (q, wl, denom) in &dc_modes {
+                        let num: C = wl.iter().zip(x.iter()).map(|(w, xi)| w.conj() * xi).sum();
+                        let alpha = num / *denom;
+                        for (xi, qi) in x.iter_mut().zip(q) {
+                            *xi -= alpha * *qi;
+                        }
+                    }
+                };
+                femcore::linalg::driver::eigs_complex_projected(
+                    kc,
+                    mc,
+                    c(sigma, 0.0),
+                    n_ask,
+                    1e-9,
+                    500,
+                    Some(&project),
+                )?
+            } else {
+                femcore::linalg::driver::eigs_complex_projected(kc, mc, c(sigma, 0.0), n_ask, 1e-9, 500, None)?
+            };
+            Ok((dc_modes, pairs))
+        })) {
+            Ok(r) => r?,
+            Err(payload) => match payload.downcast::<CavityProjUnwind>() {
+                Ok(u) => return Err(u.0),
+                Err(payload) => std::panic::resume_unwind(payload),
+            },
+        };
         for (q, _, _) in &dc_modes {
             dc_vecs.push(q.clone());
         }
-        let pairs = if g_solver.is_some() || !dc_modes.is_empty() {
-            let project = |x: &mut Vec<C>| {
-                proj_g(x);
-                for (q, wl, denom) in &dc_modes {
-                    let num: C = wl.iter().zip(x.iter()).map(|(w, xi)| w.conj() * xi).sum();
-                    let alpha = num / *denom;
-                    for (xi, qi) in x.iter_mut().zip(q) {
-                        *xi -= alpha * *qi;
-                    }
-                }
-            };
-            femcore::linalg::driver::eigs_complex_projected(kc, mc, c(sigma, 0.0), n_ask, 1e-9, 500, Some(&project))?
-        } else {
-            femcore::linalg::driver::eigs_complex_projected(kc, mc, c(sigma, 0.0), n_ask, 1e-9, 500, None)?
-        };
         for (i, l) in pairs.values.iter().enumerate() {
             if pairs.residuals.get(i).is_some_and(|r| *r > 1e-6) {
                 continue;

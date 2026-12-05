@@ -2428,10 +2428,10 @@ fn solve_real_transpose_adjoint(jac: &RCsr, rhs: &[f64]) -> Result<Vec<f64>, Err
     }
     let jac_t = jac.transpose();
     let solver = DirectSolver::new_general_lu(&jac_t).map_err(Error::Solver)?;
-    let mut lam = solver.solve(rhs);
+    let mut lam = solver.try_solve(rhs).map_err(Error::Solver)?;
     let ax = jac_t.matvec(&lam);
     let residual: Vec<f64> = rhs.iter().zip(&ax).map(|(&r, &v)| r - v).collect();
-    let dlam = solver.solve(&residual);
+    let dlam = solver.try_solve(&residual).map_err(Error::Solver)?;
     for (l, &dl) in lam.iter_mut().zip(&dlam) {
         *l += dl;
     }

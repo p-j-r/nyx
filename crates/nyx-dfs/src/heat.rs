@@ -207,7 +207,7 @@ fn solve_linear_heat_adaptive_bdf_uniform(
         (sol, None)
     } else {
         let s0 = DirectSolver::new(kff, true)?;
-        let (ts, chk0) = s0.solve_checked(kff, &rhs0);
+        let (ts, chk0) = s0.try_solve_checked(kff, &rhs0)?;
         diag.absorb_direct(&chk0);
         let y0f: Vec<f64> = free.iter().enumerate().map(|(a, &i)| y0[i] - ts[a]).collect();
         let sol = bdf_solve(mff, kff, &mut |_, fv| fv.fill(0.0), 0.0, t_end, &y0f, times, &bdf_opts)
@@ -231,7 +231,6 @@ fn solve_linear_heat_adaptive_bdf_uniform(
         }
     }
     diag.solver_kind = "ts_bdf_adaptive".into();
-    diag.converged = true;
     diag.iterations = Some(sol.stats.steps);
     let log = vec![format!(
         "adaptive BDF(1-2), {} steps ({} rejected, {} factorizations, {} symbolic; {} free{kind_label} dofs)",
@@ -1559,7 +1558,7 @@ fn solve_nonlinear_heat_states_simplex<const D: usize, S: SourceField<D>>(
             let kx0 = if sys.fixed.is_empty() { vec![0.0; n_free] } else { k_init_fx.matvec(&sys.vals) };
             let rhs0: Vec<f64> = free.iter().enumerate().map(|(r, &gd)| f_init[gd] - kx0[r]).collect();
             let mut u0 = DirectSolver::new(&k_init_ff, true)
-                .map(|s| s.solve(&rhs0))
+                .and_then(|s| s.try_solve(&rhs0))
                 .unwrap_or_else(|_| vec![t_ref_init; n_free]);
             if has_rad {
                 for v in &mut u0 {
@@ -2439,10 +2438,8 @@ pub(crate) fn solve_heat_states_with_source_checked<const D: usize, S: SourceFie
                         free.iter().map(|&i| u[i]).collect()
                     } else {
                         let s0 = DirectSolver::new(&kff, true)?;
-                        let (u, chk) = s0.solve_checked(&kff, &rhs0);
-                        diag.max_algebraic_residual = diag.max_algebraic_residual.max(chk.algebraic_residual);
-                        diag.rcond_estimate = chk.rcond_estimate;
-                        diag.cholesky_fallbacks += chk.cholesky_fallbacks;
+                        let (u, chk) = s0.try_solve_checked(&kff, &rhs0)?;
+                        diag.absorb_direct_keep_kind(&chk);
                         u
                     };
                     let y0f: Vec<f64> = free.iter().enumerate().map(|(a, &i)| y0[i] - ts[a]).collect();
@@ -2519,10 +2516,10 @@ pub(crate) fn solve_heat_states_with_source_checked<const D: usize, S: SourceFie
                         let s = if use_s1 { s1_d.unwrap() } else { s2_d.unwrap() };
                         let a_step = if use_s1 { &a1 } else { &a2 };
                         let (sol, chk) = if d_track.is_some() {
-                            s.solve_checked(a_step, rhs)
+                            s.try_solve_checked(a_step, rhs)?
                         } else {
                             (
-                                s.solve(rhs),
+                                s.try_solve(rhs)?,
                                 femcore::linalg::driver::DirectSolveCheck {
                                     algebraic_residual: 0.0,
                                     rcond_estimate: None,
@@ -2617,7 +2614,7 @@ pub(crate) fn solve_heat_states_with_source_checked<const D: usize, S: SourceFie
                             let mut y_h = if let Some(a) = &amg_sys {
                                 amg_solve_free_checked(a, a1_h_full.as_ref(), n, &free, &rhs1_h, amg_tol, 800)?.0
                             } else {
-                                s1_h.as_ref().unwrap().solve(&rhs1_h)
+                                s1_h.as_ref().unwrap().try_solve(&rhs1_h)?
                             };
                             for _step in 2..=sub_h * n_out {
                                 let my = mff.matvec(&y_h);
@@ -2627,7 +2624,7 @@ pub(crate) fn solve_heat_states_with_source_checked<const D: usize, S: SourceFie
                                 let ynew = if let Some(a) = &amg_sys {
                                     amg_solve_free_checked(a, a2_h_full.as_ref(), n, &free, &rhs, amg_tol, 800)?.0
                                 } else {
-                                    s2_h.as_ref().unwrap().solve(&rhs)
+                                    s2_h.as_ref().unwrap().try_solve(&rhs)?
                                 };
                                 yp_h = std::mem::replace(&mut y_h, ynew);
                             }
@@ -2652,7 +2649,7 @@ pub(crate) fn solve_heat_states_with_source_checked<const D: usize, S: SourceFie
                                 Ok((u, _, _)) => free.iter().map(|&i| u[i]).collect(),
                                 Err(_) if spec.solver == LinearSolver::Auto => {
                                     let s0 = DirectSolver::new(&kff, true)?;
-                                    let (u, chk) = s0.solve_checked(&kff, &rhs0);
+                                    let (u, chk) = s0.try_solve_checked(&kff, &rhs0)?;
                                     if !chk.algebraic_residual.is_finite() || chk.algebraic_residual > 1e-3 {
                                         return Err(format!(
                                             "steady heat direct fallback backward residual too large: {:.3e}",
@@ -2665,7 +2662,7 @@ pub(crate) fn solve_heat_states_with_source_checked<const D: usize, S: SourceFie
                             }
                         } else {
                             let s0 = DirectSolver::new(&kff, true)?;
-                            let (u, chk) = s0.solve_checked(&kff, &rhs0);
+                            let (u, chk) = s0.try_solve_checked(&kff, &rhs0)?;
                             if !chk.algebraic_residual.is_finite() || chk.algebraic_residual > 1e-3 {
                                 return Err(format!(
                                     "steady heat direct solve backward residual too large: {:.3e}",
@@ -2736,7 +2733,7 @@ pub(crate) fn solve_heat_states_with_source_checked<const D: usize, S: SourceFie
                                 )?
                                 .0
                             } else {
-                                s1_h.as_ref().unwrap().solve(&my0.iter().map(|v| v / dt_h).collect::<Vec<_>>())
+                                s1_h.as_ref().unwrap().try_solve(&my0.iter().map(|v| v / dt_h).collect::<Vec<_>>())?
                             };
                             for _step in 2..=sub_h * n_out {
                                 let my = mff.matvec(&y_h);
@@ -2746,7 +2743,7 @@ pub(crate) fn solve_heat_states_with_source_checked<const D: usize, S: SourceFie
                                 let ynew = if let Some(a) = &amg_sys {
                                     amg_solve_free_checked(a, a2_h_full.as_ref(), n, &free, &rhs, amg_tol, 800)?.0
                                 } else {
-                                    s2_h.as_ref().unwrap().solve(&rhs)
+                                    s2_h.as_ref().unwrap().try_solve(&rhs)?
                                 };
                                 yp_h = std::mem::replace(&mut y_h, ynew);
                             }
@@ -2877,10 +2874,10 @@ pub(crate) fn solve_heat_states_with_source_checked<const D: usize, S: SourceFie
                             if max_rel.is_finite() && max_rel <= 1e-7 {
                                 sol
                             } else {
-                                DirectSolver::new(&a1h_ff, true)?.solve(&rhs1h)
+                                DirectSolver::new(&a1h_ff, true)?.try_solve(&rhs1h)?
                             }
                         } else {
-                            s1_h.as_ref().unwrap().solve(&rhs1h)
+                            s1_h.as_ref().unwrap().try_solve(&rhs1h)?
                         };
                         for s in 2..=sub_h * n_out {
                             let ts_eval = s as f64 * dt_h;
@@ -2915,10 +2912,10 @@ pub(crate) fn solve_heat_states_with_source_checked<const D: usize, S: SourceFie
                                     if s2_h_fb.is_none() {
                                         s2_h_fb = Some(DirectSolver::new(a2h_ff, true)?);
                                     }
-                                    s2_h_fb.as_ref().unwrap().solve(&rhs_s)
+                                    s2_h_fb.as_ref().unwrap().try_solve(&rhs_s)?
                                 }
                             } else {
-                                s2_h.as_ref().unwrap().solve(&rhs_s)
+                                s2_h.as_ref().unwrap().try_solve(&rhs_s)?
                             };
                             tp_h = std::mem::replace(&mut tc_h, t_new);
                             ud_p_h = std::mem::replace(&mut ud_c_h, ud_s);
@@ -3354,7 +3351,7 @@ pub fn solve_heat_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult, Stri
                         None
                     } else {
                         let s0 = DirectSolver::new(&kff, true)?;
-                        let (ts, chk0) = s0.solve_checked(&kff, &rhs0);
+                        let (ts, chk0) = s0.try_solve_checked(&kff, &rhs0)?;
                         diag.absorb_direct(&chk0);
                         diag.solver_kind = "dense_eigh".into();
                         Some(ts)
@@ -3418,7 +3415,7 @@ pub fn solve_heat_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult, Stri
                         let mut yprev = y0f.clone();
                         let my0 = mff.matvec(&y0f);
                         let rhs1: Vec<f64> = my0.iter().zip(&rhs0).map(|(v, f0)| v / dt + f0).collect();
-                        let (mut y, chk1) = s1.solve_checked(&a1, &rhs1);
+                        let (mut y, chk1) = s1.try_solve_checked(&a1, &rhs1)?;
                         diag.absorb_direct(&chk1);
                         for (a, &i) in free.iter().enumerate() {
                             out[0][i] = y0f[a];
@@ -3429,7 +3426,7 @@ pub fn solve_heat_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult, Stri
                                 let mp = mff.matvec(&yprev);
                                 let rhs: Vec<f64> =
                                     (0..free.len()).map(|a| (2.0 * my[a] - 0.5 * mp[a]) / dt + rhs0[a]).collect();
-                                let (ynew, chks) = s2.solve_checked(&a2, &rhs);
+                                let (ynew, chks) = s2.try_solve_checked(&a2, &rhs)?;
                                 diag.absorb_direct(&chks);
                                 yprev = std::mem::replace(&mut y, ynew);
                             }
@@ -3448,13 +3445,13 @@ pub fn solve_heat_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult, Stri
                             let s2h = DirectSolver::new(&a2h, true)?;
                             let mut yp_h = y0f.clone();
                             let rhs1_h: Vec<f64> = my0.iter().zip(&rhs0).map(|(v, f0)| v / dt_h + f0).collect();
-                            let mut y_h = s1h.solve(&rhs1_h);
+                            let mut y_h = s1h.try_solve(&rhs1_h)?;
                             for _ in 2..=sub_h * n_out {
                                 let my = mff.matvec(&y_h);
                                 let mp = mff.matvec(&yp_h);
                                 let rhs: Vec<f64> =
                                     (0..free.len()).map(|a| (2.0 * my[a] - 0.5 * mp[a]) / dt_h + rhs0[a]).collect();
-                                let ynew = s2h.solve(&rhs);
+                                let ynew = s2h.try_solve(&rhs)?;
                                 yp_h = std::mem::replace(&mut y_h, ynew);
                             }
                             let diff_sq: f64 = y_h.iter().zip(&y).map(|(a, b)| (a - b).powi(2)).sum();
@@ -3463,13 +3460,13 @@ pub fn solve_heat_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult, Stri
                         }
                     } else {
                         let s0 = DirectSolver::new(&kff, true)?;
-                        let (ts, chk0) = s0.solve_checked(&kff, &rhs0);
+                        let (ts, chk0) = s0.try_solve_checked(&kff, &rhs0)?;
                         diag.absorb_direct(&chk0);
                         let y0f: Vec<f64> = free.iter().enumerate().map(|(a, &i)| y0[i] - ts[a]).collect();
                         let mut yprev = y0f.clone();
                         let my0 = mff.matvec(&y0f);
                         let rhs1: Vec<f64> = my0.iter().map(|v| v / dt).collect();
-                        let (mut y, chk1) = s1.solve_checked(&a1, &rhs1);
+                        let (mut y, chk1) = s1.try_solve_checked(&a1, &rhs1)?;
                         diag.absorb_direct(&chk1);
                         for (a, &i) in free.iter().enumerate() {
                             out[0][i] = ts[a] + y0f[a];
@@ -3479,7 +3476,7 @@ pub fn solve_heat_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult, Stri
                                 let my = mff.matvec(&y);
                                 let mp = mff.matvec(&yprev);
                                 let rhs: Vec<f64> = my.iter().zip(&mp).map(|(a, b)| (2.0 * a - 0.5 * b) / dt).collect();
-                                let (ynew, chks) = s2.solve_checked(&a2, &rhs);
+                                let (ynew, chks) = s2.try_solve_checked(&a2, &rhs)?;
                                 diag.absorb_direct(&chks);
                                 yprev = std::mem::replace(&mut y, ynew);
                             }
@@ -3497,13 +3494,13 @@ pub fn solve_heat_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult, Stri
                             let s1h = DirectSolver::new(&a1h, true)?;
                             let s2h = DirectSolver::new(&a2h, true)?;
                             let mut yp_h = y0f.clone();
-                            let mut y_h = s1h.solve(&my0.iter().map(|v| v / dt_h).collect::<Vec<_>>());
+                            let mut y_h = s1h.try_solve(&my0.iter().map(|v| v / dt_h).collect::<Vec<_>>())?;
                             for _ in 2..=sub_h * n_out {
                                 let my = mff.matvec(&y_h);
                                 let mp = mff.matvec(&yp_h);
                                 let rhs: Vec<f64> =
                                     my.iter().zip(&mp).map(|(a, b)| (2.0 * a - 0.5 * b) / dt_h).collect();
-                                let ynew = s2h.solve(&rhs);
+                                let ynew = s2h.try_solve(&rhs)?;
                                 yp_h = std::mem::replace(&mut y_h, ynew);
                             }
                             let diff_sq: f64 = y_h.iter().zip(&y).map(|(a, b)| (a - b).powi(2)).sum();
@@ -3948,7 +3945,7 @@ fn solve_nonlinear_heat_mixed_impl(
             let kx0 = if fixed.is_empty() { vec![0.0; n_free] } else { k_init_fx.matvec(vals) };
             let rhs0: Vec<f64> = free.iter().enumerate().map(|(r, &gd)| f_init[gd] - kx0[r]).collect();
             let mut u0 = DirectSolver::new(&k_init_ff, true)
-                .map(|s| s.solve(&rhs0))
+                .and_then(|s| s.try_solve(&rhs0))
                 .unwrap_or_else(|_| vec![t_ref_init; n_free]);
             if has_rad {
                 for v in &mut u0 {

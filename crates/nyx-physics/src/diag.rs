@@ -69,6 +69,9 @@ impl DiagBuilder {
             self.converged = false;
         } else {
             self.max_algebraic_residual = self.max_algebraic_residual.max(chk.algebraic_residual);
+            if chk.algebraic_residual > self.high_residual_error_tol {
+                self.converged = false;
+            }
         }
         self.cholesky_fallbacks += chk.cholesky_fallbacks;
         if let Some(rc) = chk.rcond_estimate {
@@ -185,22 +188,28 @@ impl DiagBuilder {
                 );
             }
         }
+        if !algebraic_rel.is_finite() || algebraic_rel > 1e-6 {
+            let is_err = !algebraic_rel.is_finite() || algebraic_rel > self.high_residual_error_tol;
+            if !is_err || !self.warnings.iter().any(|w| w.severity == DiagnosticSeverity::Error) {
+                let sev = if is_err { DiagnosticSeverity::Error } else { DiagnosticSeverity::Warning };
+                self.push_warning(
+                    "high_algebraic_residual",
+                    sev,
+                    format!("algebraic relative residual is {algebraic_rel:.3e} (> 1e-6)"),
+                );
+            }
+        }
+        if !algebraic_rel.is_finite()
+            || algebraic_rel > self.high_residual_error_tol
+            || self.warnings.iter().any(|w| w.severity == DiagnosticSeverity::Error)
+        {
+            self.converged = false;
+        }
         if !self.converged && !self.warnings.iter().any(|w| w.severity == DiagnosticSeverity::Error) {
             self.push_warning(
                 "solver_not_converged",
                 DiagnosticSeverity::Error,
                 format!("solver '{}' did not converge (max residual = {algebraic_rel:.3e})", self.solver_kind),
-            );
-        } else if !algebraic_rel.is_finite() || algebraic_rel > 1e-6 {
-            let sev = if !algebraic_rel.is_finite() || algebraic_rel > self.high_residual_error_tol {
-                DiagnosticSeverity::Error
-            } else {
-                DiagnosticSeverity::Warning
-            };
-            self.push_warning(
-                "high_algebraic_residual",
-                sev,
-                format!("algebraic relative residual is {algebraic_rel:.3e} (> 1e-6)"),
             );
         }
 
@@ -224,5 +233,101 @@ impl DiagBuilder {
             alg_below_disc_ratio,
         };
         (diag, budget)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use femcore::linalg::csr::RCsr;
+    use femcore::linalg::direct::FactorDiagnostics;
+    use femcore::linalg::driver::DirectSolver;
+
+    fn dummy_check(algebraic_residual: f64, rcond_estimate: Option<f64>) -> DirectSolveCheck {
+        let stats = DirectSolver::new(&RCsr::from_triplets(1, 1, &[(0, 0, 1.0)]).unwrap(), true).unwrap().stats();
+        DirectSolveCheck {
+            algebraic_residual,
+            rcond_estimate,
+            stats,
+            diagnostics: FactorDiagnostics::default(),
+            cholesky_fallbacks: 0,
+            pivot_growth: 1.0,
+            solver_kind: "direct_lu",
+        }
+    }
+
+    #[test]
+    fn high_residual_forces_converged_false_even_when_eigensolver_claimed_convergence() {
+        let pairs = EigPairs {
+            values: vec![1.0, 2.0],
+            vectors: vec![vec![1.0], vec![1.0]],
+            residuals: vec![1e-13, 0.84],
+            dim: 4,
+            restarts: 0,
+            matvecs: 8,
+            converged: true,
+            complex_found: false,
+        };
+        let (diag, budget) = DiagBuilder::from_eig_pairs("shift_invert_lanczos", &pairs).finish();
+        assert!(!diag.converged, "residual > high_residual_error_tol must force converged=false");
+        assert!((budget.algebraic_rel - 0.84).abs() < 1e-15);
+        assert!(
+            diag.warnings
+                .iter()
+                .any(|w| w.code == "high_algebraic_residual" && w.severity == DiagnosticSeverity::Error),
+            "expected high_algebraic_residual Error warning, got {:?}",
+            diag.warnings
+        );
+    }
+
+    #[test]
+    fn absorb_direct_keep_kind_marks_non_convergent_above_tol_and_preserves_solver_kind() {
+        let mut b = DiagBuilder::new("ems_driven_hdm");
+        b.absorb_direct_keep_kind(&dummy_check(5e-3, Some(1e-14)));
+        assert_eq!(b.solver_kind, "ems_driven_hdm");
+        assert!(!b.converged);
+        let (diag, _) = b.finish();
+        assert!(!diag.converged);
+        assert_eq!(diag.solver_kind, "ems_driven_hdm");
+        assert!(diag
+            .warnings
+            .iter()
+            .any(|w| w.code == "ill_conditioned_system" && w.severity == DiagnosticSeverity::Warning));
+        assert!(diag
+            .warnings
+            .iter()
+            .any(|w| w.code == "high_algebraic_residual" && w.severity == DiagnosticSeverity::Error));
+    }
+
+    #[test]
+    fn error_severity_warning_forces_converged_false_while_info_and_warning_keep_true() {
+        let mut ok_builder = DiagBuilder::new("direct_chol");
+        ok_builder.absorb_direct(&dummy_check(5e-6, None));
+        ok_builder.push_warning("passivity_note", DiagnosticSeverity::Info, "sigma_max = 1.0");
+        ok_builder.push_warning("coarse_mesh", DiagnosticSeverity::Warning, "adapt_passes=1");
+        let (ok_diag, _) = ok_builder.finish();
+        assert!(ok_diag.converged, "Info and Warning diagnostics with moderate residual <= tol must stay converged");
+        assert!(ok_diag
+            .warnings
+            .iter()
+            .any(|w| w.code == "high_algebraic_residual" && w.severity == DiagnosticSeverity::Warning));
+
+        let mut err_builder = DiagBuilder::new("direct_lu");
+        err_builder.absorb_direct(&dummy_check(1e-14, None));
+        err_builder.push_warning("rom_projection_failed", DiagnosticSeverity::Error, "singular Gram matrix");
+        let (err_diag, _) = err_builder.finish();
+        assert!(!err_diag.converged, "any Error-severity warning must force converged=false");
+        assert_eq!(err_diag.warnings.len(), 1);
+        assert_eq!(err_diag.warnings[0].code, "rom_projection_failed");
+    }
+
+    #[test]
+    fn non_finite_residual_forces_converged_false() {
+        let mut b = DiagBuilder::new("amg_pcg");
+        b.max_algebraic_residual = f64::NAN;
+        let (diag, budget) = b.finish();
+        assert!(!diag.converged);
+        assert!(!budget.algebraic_rel.is_finite());
+        assert!(diag.warnings.iter().any(|w| w.severity == DiagnosticSeverity::Error));
     }
 }

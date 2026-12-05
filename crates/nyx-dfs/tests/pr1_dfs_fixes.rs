@@ -394,3 +394,51 @@ fn o2_7_vacuum_material_solves_in_electro_and_rejects_cleanly_in_heat() {
         );
     }
 }
+
+#[test]
+fn ux_s1_3_uncertified_coarse_electro_emits_non_fatal_warning() {
+    let mesh = common::block(1.0e-3, 1.0e-3, 1.0e-3, 3, 3, 3);
+    let mut prob = Problem::new(Study::Electrostatic, 1);
+    prob.bcs = vec![
+        Bc { labels: vec![1], kind: BcKind::Terminal("top".into()) },
+        Bc { labels: vec![6], kind: BcKind::Ground },
+    ];
+
+    // Default `adapt_passes == 1` and `flux_bounds == "none"`: emits non-fatal Warning, stays `converged == true`.
+    let res_uncert = nyx_dfs::solve_electrostatics(&mesh, &prob).expect("electrostatics solve");
+    let diag_uncert = res_uncert.diagnostics.as_ref().expect("electrostatics diagnostics");
+    assert!(diag_uncert.converged, "UX-S1-3 warning must not flip converged to false");
+    assert!(
+        diag_uncert
+            .warnings
+            .iter()
+            .any(|w| w.code == "uncertified_spatial_discretization" && w.severity == DiagnosticSeverity::Warning),
+        "expected uncertified_spatial_discretization Warning when adapt_passes=1 & flux_bounds=none, got {:?}",
+        diag_uncert.warnings
+    );
+
+    // Enabling `flux_bounds = "report"` certifies spatial discretization and suppresses the warning.
+    let prob_cert = prob.clone().with_flux_bounds("report");
+    let res_cert = nyx_dfs::solve_electrostatics(&mesh, &prob_cert).expect("certified electrostatics solve");
+    let diag_cert = res_cert.diagnostics.as_ref().expect("certified diagnostics");
+    assert!(diag_cert.converged);
+    assert!(
+        !diag_cert.warnings.iter().any(|w| w.code == "uncertified_spatial_discretization"),
+        "flux_bounds='report' must suppress uncertified_spatial_discretization warning: {:?}",
+        diag_cert.warnings
+    );
+
+    // Mixed-cell path (`solve_electrostatics_mixed`) also emits the non-fatal Warning when uncertified.
+    let hex_mesh = build_hex_box_mesh(1.0e-3, 1.0e-3, 1.0e-3, 2, 2, 2);
+    let res_mixed = nyx_dfs::solve_electrostatics_mixed(&hex_mesh, &prob).expect("mixed electrostatics solve");
+    let diag_mixed = res_mixed.diagnostics.as_ref().expect("mixed diagnostics");
+    assert!(diag_mixed.converged);
+    assert!(
+        diag_mixed
+            .warnings
+            .iter()
+            .any(|w| w.code == "uncertified_spatial_discretization" && w.severity == DiagnosticSeverity::Warning),
+        "expected uncertified_spatial_discretization Warning on mixed electrostatics, got {:?}",
+        diag_mixed.warnings
+    );
+}

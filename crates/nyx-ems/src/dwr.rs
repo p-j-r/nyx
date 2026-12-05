@@ -508,10 +508,10 @@ fn solve_complex_transpose_adjoint(a_mat: &CCsr, rhs: &[C]) -> Result<Vec<C>, St
     }
     let a_t = a_mat.transpose();
     let solver = DirectSolver::new_general_lu(&a_t)?;
-    let mut sol = solver.solve(rhs);
+    let mut sol = solver.try_solve(rhs)?;
     let ax = a_t.matvec(&sol);
     let res: Vec<C> = rhs.iter().zip(&ax).map(|(&r, &v)| r - v).collect();
-    let dx = solver.solve(&res);
+    let dx = solver.try_solve(&res)?;
     for (s, &d) in sol.iter_mut().zip(&dx) {
         *s += d;
     }

@@ -3644,7 +3644,7 @@ pub(crate) fn solve_static_checked(
                 free.iter().enumerate().map(|(a, &i)| asm.f[i] - kx[a]).collect()
             };
             let solver = DirectSolver::new(&kff, true)?;
-            let (uf, chk) = solver.solve_checked(&kff, &rhs);
+            let (uf, chk) = solver.try_solve_checked(&kff, &rhs)?;
             diag.absorb_direct(&chk);
             for (a, &i) in free.iter().enumerate() {
                 u[i] = uf[a];
@@ -3805,7 +3805,7 @@ fn solve_static_mixed(
                 free.iter().enumerate().map(|(a, &i)| asm.f[i] - kx[a]).collect()
             };
             let solver = DirectSolver::new(&kff, true)?;
-            let (uf, chk) = solver.solve_checked(&kff, &rhs);
+            let (uf, chk) = solver.try_solve_checked(&kff, &rhs)?;
             diag.absorb_direct(&chk);
             for (a, &i) in free.iter().enumerate() {
                 u[i] = uf[a];

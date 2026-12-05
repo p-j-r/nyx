@@ -247,7 +247,7 @@ fn electro_sensitivity(
                     } else {
                         Some(DirectSolver::new(&kff, true).map_err(Error::from_kernel)?)
                     };
-                    let solve_term = |ti: usize| -> Vec<f64> {
+                    let solve_term = |ti: usize| -> Result<Vec<f64>, Error> {
                         let mut vmap: BTreeMap<i32, f64> = asm.volt.keys().map(|&l| (l, 0.0)).collect();
                         for &l in &terminals[ti].1 {
                             vmap.insert(l, 1.0);
@@ -261,15 +261,15 @@ fn electro_sensitivity(
                             let kfx = asm.k.submatrix(&free, &t_fixed);
                             let kx = kfx.matvec(&t_vals);
                             let rhs: Vec<f64> = kx.into_iter().map(|x| -x).collect();
-                            let vf = s.solve(&rhs);
+                            let vf = s.try_solve(&rhs).map_err(Error::from_kernel)?;
                             for (a, &gi) in free.iter().enumerate() {
                                 v[gi] = vf[a];
                             }
                         }
-                        v
+                        Ok(v)
                     };
-                    let vi = solve_term(*term_i);
-                    let vj = if term_i == term_j { vi.clone() } else { solve_term(*term_j) };
+                    let vi = solve_term(*term_i)?;
+                    let vj = if term_i == term_j { vi.clone() } else { solve_term(*term_j)? };
                     let kvj = asm.k.matvec(&vj);
                     let cap_ij: f64 = vi.iter().zip(&kvj).map(|(a, b)| a * b).sum();
                     aux_scalars.insert("capacitance_f".into(), cap_ij);
@@ -300,13 +300,13 @@ fn electro_sensitivity(
                         let kx = kfx.matvec(&asm.vals);
                         let rhs: Vec<f64> = free.iter().enumerate().map(|(a, &gi)| asm.f[gi] - kx[a]).collect();
                         let solver = DirectSolver::new(&kff, true).map_err(Error::from_kernel)?;
-                        let vf = solver.solve(&rhs);
+                        let vf = solver.try_solve(&rhs).map_err(Error::from_kernel)?;
                         for (a, &gi) in free.iter().enumerate() {
                             v[gi] = vf[a];
                         }
                         if free.iter().any(|&gi| asm.f[gi] != 0.0) {
                             let adj_rhs: Vec<f64> = free.iter().map(|&gi| 2.0 * q_scale * asm.f[gi]).collect();
-                            let wf = solver.solve(&adj_rhs);
+                            let wf = solver.try_solve(&adj_rhs).map_err(Error::from_kernel)?;
                             for (a, &gi) in free.iter().enumerate() {
                                 w[gi] = wf[a];
                             }
@@ -368,13 +368,13 @@ fn electro_sensitivity(
                         let kx = kfx.matvec(&asm.vals);
                         let rhs: Vec<f64> = free.iter().enumerate().map(|(a, &gi)| asm.f[gi] - kx[a]).collect();
                         let solver = DirectSolver::new(&kff, true).map_err(Error::from_kernel)?;
-                        let vf = solver.solve(&rhs);
+                        let vf = solver.try_solve(&rhs).map_err(Error::from_kernel)?;
                         for (a, &gi) in free.iter().enumerate() {
                             v[gi] = vf[a];
                         }
                         if has_load {
                             let adj_rhs: Vec<f64> = free.iter().map(|&gi| asm.f[gi]).collect();
-                            let wf = solver.solve(&adj_rhs);
+                            let wf = solver.try_solve(&adj_rhs).map_err(Error::from_kernel)?;
                             for (a, &gi) in free.iter().enumerate() {
                                 w[gi] = wf[a];
                             }
@@ -614,13 +614,13 @@ fn conduction_sensitivity(
         let kx = kfx.matvec(&asm.vals);
         let rhs: Vec<f64> = free.iter().enumerate().map(|(a, &gi)| asm.f[gi] - kx[a]).collect();
         let solver = DirectSolver::new(&kff, true).map_err(Error::from_kernel)?;
-        let vf = solver.solve(&rhs);
+        let vf = solver.try_solve(&rhs).map_err(Error::from_kernel)?;
         for (a, &gi) in free.iter().enumerate() {
             v_full[gi] = vf[a];
         }
         if free.iter().any(|&gi| asm.f[gi] != 0.0) {
             let adj_rhs: Vec<f64> = free.iter().map(|&gi| 2.0 * asm.f[gi]).collect();
-            let wf = solver.solve(&adj_rhs);
+            let wf = solver.try_solve(&adj_rhs).map_err(Error::from_kernel)?;
             for (a, &gi) in free.iter().enumerate() {
                 w_full[gi] = wf[a];
             }
@@ -958,7 +958,7 @@ fn heat_stationary_sensitivity(
                     let kx = kfx.matvec(&sys.vals);
                     let rhs: Vec<f64> = free.iter().enumerate().map(|(a, &gi)| sys.f[gi] - kx[a]).collect();
                     let s = DirectSolver::new(&kff, true).map_err(Error::from_kernel)?;
-                    let tf = s.solve(&rhs);
+                    let tf = s.try_solve(&rhs).map_err(Error::from_kernel)?;
                     for (a, &gi) in free.iter().enumerate() {
                         t_full[gi] = tf[a];
                     }
@@ -973,7 +973,7 @@ fn heat_stationary_sensitivity(
                 comp_chain_mult = mult;
                 if let Some(s) = solver_opt {
                     let gf: Vec<f64> = free.iter().map(|&gi| mult * sys.f[gi]).collect();
-                    let wf = s.solve(&gf);
+                    let wf = s.try_solve(&gf).map_err(Error::from_kernel)?;
                     for (a, &gi) in free.iter().enumerate() {
                         w_full[gi] = wf[a];
                     }
@@ -1005,7 +1005,7 @@ fn heat_stationary_sensitivity(
                 let kx = kfx.matvec(&sys.vals);
                 let rhs: Vec<f64> = free.iter().enumerate().map(|(a, &gi)| sys.f[gi] - kx[a]).collect();
                 let s = DirectSolver::new(&kff, true).map_err(Error::from_kernel)?;
-                let tf = s.solve(&rhs);
+                let tf = s.try_solve(&rhs).map_err(Error::from_kernel)?;
                 for (a, &gi) in free.iter().enumerate() {
                     t_full[gi] = tf[a];
                 }
@@ -1015,7 +1015,7 @@ fn heat_stationary_sensitivity(
             aux_scalars.insert("temperature_objective".into(), obj);
             if let Some(s) = solver_opt {
                 let gf: Vec<f64> = free.iter().map(|&gi| grad_t[gi]).collect();
-                let wf = s.solve(&gf);
+                let wf = s.try_solve(&gf).map_err(Error::from_kernel)?;
                 for (a, &gi) in free.iter().enumerate() {
                     w_full[gi] = wf[a];
                 }
