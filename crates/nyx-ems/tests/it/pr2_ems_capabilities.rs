@@ -224,9 +224,14 @@ fn complex_interface_rt(eps1: C, eps2: C, omega: f64, kt: f64, te: bool) -> (C, 
 
 #[test]
 fn o3_1_field_descriptors_include_h_across_modal_and_driven_studies() {
-    for study in ["modes", "axisymmetric_modes", "cavity", "driven"] {
+    for (study, comps) in [
+        ("modes", ["|H|", "Hx", "Hy", "Hz"]),
+        ("axisymmetric_modes", ["|H|", "Re Hx", "Re Hy", "Re Hz"]),
+        ("cavity", ["|H|", "Re Hx", "Re Hy", "Re Hz"]),
+        ("driven", ["|H|", "Re Hx", "Re Hy", "Re Hz"]),
+    ] {
         let descs = Ems.fields(study);
-        for want in ["|H|", "Re Hx", "Re Hy", "Re Hz"] {
+        for want in comps {
             let d = descs
                 .iter()
                 .find(|fd| fd.name == want)
@@ -255,15 +260,15 @@ fn o3_1_modes_emits_faraday_consistent_magnetic_fields_simplex_and_mixed() {
     cell_fields_reproduce_the_plot_fields(&mesh, &r_real);
     assert_eq!(
         field_names(&r_real, 0),
-        ["|E|", "|Exz|", "|Ey|", "Ex", "Ey", "Ez", "|H|", "Re Hx", "Re Hy", "Re Hz"]
-            .into_iter()
-            .map(String::from)
-            .collect()
+        ["|E|", "|Exz|", "|Ey|", "Ex", "Ey", "Ez", "|H|", "Hx", "Hy", "Hz"].into_iter().map(String::from).collect()
     );
     assert_eq!(
         cell_field_names(&r_real, 0),
         ["Ex", "Ey", "Ez", "Hx", "Hy", "Hz"].into_iter().map(String::from).collect()
     );
+    for cf in &r_real.solutions[0].cell_fields {
+        assert!(cf.im.is_empty(), "real propagating mode cell_field '{}' must keep im empty", cf.name);
+    }
     for name in ["Hx", "Hy", "Hz"] {
         assert_eq!(r_real.solutions[0].cell_fields.iter().find(|f| f.name == name).unwrap().unit, "A/m");
     }
@@ -287,9 +292,8 @@ fn o3_1_modes_emits_faraday_consistent_magnetic_fields_simplex_and_mixed() {
     // Verify forward Poynting flux S_y = 0.5 Re(Ez Hx^* - Ex Hz^*) > 0 everywhere nonzero
     let sy_sum: f64 = ez.iter().zip(&hx).map(|(&e, &h)| 0.5 * (e * h.conj()).re).sum();
     assert!(sy_sum > 0.0, "expected positive +y TE10 Poynting flux, got {sy_sum:.3e}");
-    // Hy is purely imaginary in real propagating mode (90 deg out of phase with Hx)
-    let hy_re_max = hy.iter().map(|z| z.re.abs()).fold(0.0_f64, f64::max);
-    assert!(hy_re_max < 1e-12 * hy_peak, "TE10 Re(Hy) should vanish, got {hy_re_max:.3e}");
+    // Real propagating mode keeps Hy in quadrature real-signed convention (im empty)
+    assert!(r_real.solutions[0].cell_fields.iter().find(|f| f.name == "Hy").unwrap().im.is_empty());
 
     // 2. Complex waveguide solver with loss + non-unit permeability mu_r = 2.5
     let mut p_c = p.clone();

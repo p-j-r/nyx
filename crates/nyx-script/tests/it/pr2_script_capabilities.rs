@@ -248,7 +248,7 @@ ex_b = nyx.extremum(expr="abs(Hx)", physics="ems")["value"]
         .iter()
         .filter_map(|f| f["name"].as_str())
         .collect();
-    for h_flat in ["|H|", "Re Hx", "Re Hy", "Re Hz"] {
+    for h_flat in ["|H|", "Hx", "Hy", "Hz"] {
         assert!(
             flat_names.contains(&h_flat),
             "missing O3-1 flat field {h_flat}: {flat_names:?}"

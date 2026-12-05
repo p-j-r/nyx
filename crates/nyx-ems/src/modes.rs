@@ -461,18 +461,7 @@ fn mode_fields_cells_with_mu(
     let hmag_c: Vec<f64> =
         (0..nc * nloc).map(|i| (hx_c[i].norm_sqr() + hy_c[i].norm_sqr() + hz_c[i].norm_sqr()).sqrt()).collect();
     let hmag_n = sc(&node_average(mesh, &hmag_c, 1, order));
-    let mut push_h_comp = |comp: (&str, f64), arr: &[C]| -> Vec<f64> {
-        let factor = s * sg * comp.1;
-        let scaled_re: Vec<f64> = arr.iter().map(|z| z.re * factor).collect();
-        let scaled_im: Vec<f64> = arr.iter().map(|z| z.im * factor).collect();
-        let avg_re = node_average(mesh, &scaled_re, 1, order);
-        cells.push_complex(format!("H{}", comp.0), "A/m", scaled_re, scaled_im);
-        avg_re
-    };
-    let re_hx = push_h_comp(lat, &hx_c);
-    let re_hz = push_h_comp(nor, &hz_c);
-    let re_hy = push_h_comp(prop, &hy_c);
-    let fields = vec![
+    let mut fields = vec![
         f("|E|", sc(&tot)),
         f("|Exz|", sc(&etn)),
         f(&format!("|E{}|", prop.0), sc(&ezn)),
@@ -480,10 +469,39 @@ fn mode_fields_cells_with_mu(
         f(&format!("E{}", lat.0), etxn.iter().map(|x| x * s * sg * lat.1).collect()),
         f(&format!("E{}", nor.0), etyn.iter().map(|x| x * s * sg * nor.1).collect()),
         fh("|H|", hmag_n),
-        fh(&format!("Re H{}", lat.0), re_hx),
-        fh(&format!("Re H{}", prop.0), re_hy),
-        fh(&format!("Re H{}", nor.0), re_hz),
     ];
+    if beta.1 == 0.0 {
+        // Real propagating waveguide solver: keep `cell_fields` strictly real (`im = []`, HDF5 `R = 1`)
+        // by storing longitudinal `Hy` in its signed real quadrature amplitude, mirroring `Ey`.
+        let mut push_h_real = |comp: (&str, f64), arr: &[C], use_im: bool| -> Vec<f64> {
+            let factor = s * sg * comp.1;
+            let vals: Vec<f64> = arr.iter().map(|z| (if use_im { z.im } else { z.re }) * factor).collect();
+            let avg = node_average(mesh, &vals, 1, order);
+            cells.push_real(format!("H{}", comp.0), "A/m", vals);
+            avg
+        };
+        let hx_v = push_h_real(lat, &hx_c, false);
+        let hz_v = push_h_real(nor, &hz_c, false);
+        let hy_v = push_h_real(prop, &hy_c, true);
+        fields.push(fh(&format!("H{}", lat.0), hx_v));
+        fields.push(fh(&format!("H{}", prop.0), hy_v));
+        fields.push(fh(&format!("H{}", nor.0), hz_v));
+    } else {
+        let mut push_h_comp = |comp: (&str, f64), arr: &[C]| -> Vec<f64> {
+            let factor = s * sg * comp.1;
+            let scaled_re: Vec<f64> = arr.iter().map(|z| z.re * factor).collect();
+            let scaled_im: Vec<f64> = arr.iter().map(|z| z.im * factor).collect();
+            let avg_re = node_average(mesh, &scaled_re, 1, order);
+            cells.push_complex(format!("H{}", comp.0), "A/m", scaled_re, scaled_im);
+            avg_re
+        };
+        let re_hx = push_h_comp(lat, &hx_c);
+        let re_hz = push_h_comp(nor, &hz_c);
+        let re_hy = push_h_comp(prop, &hy_c);
+        fields.push(fh(&format!("Re H{}", lat.0), re_hx));
+        fields.push(fh(&format!("Re H{}", prop.0), re_hy));
+        fields.push(fh(&format!("Re H{}", nor.0), re_hz));
+    }
     (fields, cells)
 }
 
@@ -969,21 +987,7 @@ fn mode_fields_cells_mixed(
         })
         .collect();
     let hmag_n = sc(&node_average_mixed(mixed, &hmag_c, 1, space));
-    let mut push_h_comp = |comp: (&str, f64), k: usize| -> Vec<f64> {
-        let factor = s * sg * comp.1;
-        let scaled_re: Vec<f64> =
-            sampled.iter().map(|v| if v[1][k].is_finite() { v[1][k].re * factor } else { f64::NAN }).collect();
-        let scaled_im: Vec<f64> =
-            sampled.iter().map(|v| if v[1][k].is_finite() { v[1][k].im * factor } else { f64::NAN }).collect();
-        let avg_re = node_average_mixed(mixed, &scaled_re, 1, space);
-        cells.push_complex(format!("H{}", comp.0), "A/m", scaled_re, scaled_im);
-        avg_re
-    };
-    let re_hx = push_h_comp(lat, 0);
-    let re_hz = push_h_comp(nor, 1);
-    let re_hy = push_h_comp(prop, 2);
-
-    let fields = vec![
+    let mut fields = vec![
         f("|E|", sc(&tot)),
         f("|Exz|", sc(&etn)),
         f(&format!("|E{}|", prop.0), sc(&ezn)),
@@ -991,9 +995,48 @@ fn mode_fields_cells_mixed(
         f(&format!("E{}", lat.0), etxn.iter().map(|x| x * s * sg * lat.1).collect()),
         f(&format!("E{}", nor.0), etyn.iter().map(|x| x * s * sg * nor.1).collect()),
         fh("|H|", hmag_n),
-        fh(&format!("Re H{}", lat.0), re_hx),
-        fh(&format!("Re H{}", prop.0), re_hy),
-        fh(&format!("Re H{}", nor.0), re_hz),
     ];
+    if beta.1 == 0.0 {
+        let mut push_h_real = |comp: (&str, f64), k: usize, use_im: bool| -> Vec<f64> {
+            let factor = s * sg * comp.1;
+            let vals: Vec<f64> = sampled
+                .iter()
+                .map(|v| {
+                    let cval = if use_im { v[1][k].im } else { v[1][k].re };
+                    if cval.is_finite() {
+                        cval * factor
+                    } else {
+                        f64::NAN
+                    }
+                })
+                .collect();
+            let avg = node_average_mixed(mixed, &vals, 1, space);
+            cells.push_real(format!("H{}", comp.0), "A/m", vals);
+            avg
+        };
+        let hx_v = push_h_real(lat, 0, false);
+        let hz_v = push_h_real(nor, 1, false);
+        let hy_v = push_h_real(prop, 2, true);
+        fields.push(fh(&format!("H{}", lat.0), hx_v));
+        fields.push(fh(&format!("H{}", prop.0), hy_v));
+        fields.push(fh(&format!("H{}", nor.0), hz_v));
+    } else {
+        let mut push_h_comp = |comp: (&str, f64), k: usize| -> Vec<f64> {
+            let factor = s * sg * comp.1;
+            let scaled_re: Vec<f64> =
+                sampled.iter().map(|v| if v[1][k].is_finite() { v[1][k].re * factor } else { f64::NAN }).collect();
+            let scaled_im: Vec<f64> =
+                sampled.iter().map(|v| if v[1][k].is_finite() { v[1][k].im * factor } else { f64::NAN }).collect();
+            let avg_re = node_average_mixed(mixed, &scaled_re, 1, space);
+            cells.push_complex(format!("H{}", comp.0), "A/m", scaled_re, scaled_im);
+            avg_re
+        };
+        let re_hx = push_h_comp(lat, 0);
+        let re_hz = push_h_comp(nor, 1);
+        let re_hy = push_h_comp(prop, 2);
+        fields.push(fh(&format!("Re H{}", lat.0), re_hx));
+        fields.push(fh(&format!("Re H{}", prop.0), re_hy));
+        fields.push(fh(&format!("Re H{}", nor.0), re_hz));
+    }
     (fields, cells)
 }
